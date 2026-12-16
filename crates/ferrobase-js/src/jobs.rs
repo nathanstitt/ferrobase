@@ -12,14 +12,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{ClaimedJob, Clock, Database, JobEnd, Origin, WriteError};
+use ferrobase_data::{ClaimedJob, Clock, Database, JobEnd, Origin, PackageName, WriteError};
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tracing::Instrument;
 use tracing::instrument::WithSubscriber;
 
-use crate::trace::{Outcome, PACKAGE, record_end};
+use crate::trace::{Outcome, record_end};
 use crate::{CallError, Class, Place, Pool, PoolSettings, Registrations, TopCall, TopTarget};
 
 /// The job permits of each shared thread by default (spec 11.3).
@@ -131,7 +131,7 @@ impl Jobs {
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|error| WriteError::ServerError(format!("the job runner needs a tokio runtime: {error}")))?;
         let registrations = pool.registrations();
-        let recovered = database.recover_jobs(&|_package, name| attempts_limit(&registrations, &settings, name))?;
+        let recovered = database.recover_jobs(&|package, name| attempts_limit(&registrations, &settings, package, name))?;
         if recovered > 0 {
             tracing::info!(recovered, "the runs that a stop cut go back to waiting");
         }
@@ -260,12 +260,13 @@ impl Drop for Jobs {
     }
 }
 
-/// The runs of a job before it fails: the `attempts` of its `jobs.define`, else the setting.
-fn attempts_limit(registrations: &Registrations, settings: &JobSettings, name: &str) -> u32 {
-    registrations
-        .jobs
-        .get(name)
-        .and_then(|index| registrations.all.get(*index))
+/// The runs of a job before it fails: the `attempts` of its `jobs.define` in its package, else the setting. A package that
+/// is not a package name has no job.
+fn attempts_limit(registrations: &Registrations, settings: &JobSettings, package: &str, name: &str) -> u32 {
+    PackageName::parse(package)
+        .ok()
+        .and_then(|package| registrations.job_of(&package, name))
+        .and_then(|index| registrations.all.get(index))
         .and_then(|registration| registration.attempts)
         .unwrap_or(settings.attempts)
 }
@@ -461,7 +462,7 @@ async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: Owned
 fn span_of(job: &ClaimedJob, request_id: &str, build_id: &str) -> tracing::Span {
     tracing::info_span!(
         "ferrobase.job",
-        package = PACKAGE,
+        package = job.package.as_str(),
         kind = "job",
         job = job.name.as_str(),
         job.id = job.id.as_str(),
@@ -488,10 +489,16 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
         }
     };
     let input = json!({ "payload": payload, "job": { "id": job.id, "name": job.name, "attempt": job.attempts } }).to_string();
+    // A package that is not a package name has no job: the row fails as a job that the bundle does not define.
+    let Ok(package) = PackageName::parse(&job.package) else {
+        drop(place);
+        tracing::error!(job_id = %job.id, name = %job.name, "job_unknown: the package of the job is not a package name; the job fails");
+        return (JobEnd::Failed { error: "unknown_job".to_string() }, Outcome::ERROR);
+    };
     let call = TopCall {
-        // By its name: each attempt finds the function in the table of its own place's generation (a thread end can move
-        // the call to a new generation).
-        target: TopTarget::Job { name: job.name.clone() },
+        // By its package and its name: each attempt finds the function in the table of its own place's generation (a
+        // thread end can move the call to a new generation).
+        target: TopTarget::Job { package, name: job.name.clone() },
         input,
         // The run's writes carry the impersonation mark of the write that enqueued the job; a job that the system
         // enqueued has none (ruling 3 of the merge of 3a into 1c).
@@ -529,7 +536,7 @@ fn failed_attempt(inner: &Inner, registrations: &Registrations, job: &ClaimedJob
             tracing::warn!(name = %job.name, job_id = %job.id, attempt, outcome, error = %text, stack, "job_attempt_failed: a run of a job failed");
         }
     }
-    let limit = attempts_limit(registrations, &inner.settings, &job.name);
+    let limit = attempts_limit(registrations, &inner.settings, &job.package, &job.name);
     if attempt < limit {
         let delay = i64::try_from(inner.settings.retry_delay(attempt).as_millis()).unwrap_or(i64::MAX);
         return JobEnd::Retry { run_at_ms: inner.clock.now_ms().saturating_add(delay), error };

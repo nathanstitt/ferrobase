@@ -19,8 +19,8 @@ use ferrobase_data::test_id;
 use ferrobase_sync::test_support::{Client, HANG_GUARD};
 use serde_json::{Value, json};
 
-/// The server code of the example (part 3a: one server directory).
-const SERVER: &str = "server/index.ts";
+/// The server code of the package `notes` of the example.
+const SERVER: &str = "packages/notes/server/index.ts";
 const SCHEMA: &str = "packages/notes/schema.ts";
 const PRIVATE: &str = "private: bool({ required: true }),";
 /// The port of a session that a test starts with no listener. It only names the lists of the guard and the sync
@@ -203,7 +203,7 @@ async fn a_field_change_needs_ferrobase_types_and_the_old_backend_runs_until_the
     assert!(message.as_deref().is_some_and(|m| m.contains("ferrobase types")), "{message:?}");
     assert_eq!(client.write("w1", note("n1", "one")).await["ok"], true, "the old backend runs");
     types(&h).await;
-    h.send_one(FileChange { path: h.path("server/ferrobase-fields.ts"), kind: ChangeKind::Update });
+    h.send_one(FileChange { path: h.path("packages/notes/server/ferrobase-fields.ts"), kind: ChangeKind::Update });
     assert_eq!(backend(&mut h).await.0, BackendState::Pending);
 }
 
@@ -312,7 +312,12 @@ async fn a_missing_file_then_its_create(import: &str, tsconfig_alias: bool, miss
     let mut h = start().await;
     let mut changes = Vec::new();
     if tsconfig_alias {
-        changes.push(replace(&h, "tsconfig.json", "\"~/*\": [\"./*\"],", "\"~/*\": [\"./*\"], \"@h/*\": [\"./server/h/*\"],"));
+        changes.push(replace(
+            &h,
+            "tsconfig.json",
+            "\"~/*\": [\"./*\"],",
+            "\"~/*\": [\"./*\"], \"@h/*\": [\"./packages/notes/server/h/*\"],",
+        ));
     }
     let server = h.read(SERVER);
     changes.push(h.write(
@@ -338,12 +343,12 @@ async fn a_missing_file_then_its_create(import: &str, tsconfig_alias: bool, miss
 
 #[tokio::test]
 async fn a_failed_load_then_a_create_of_the_missing_file_restarts() {
-    a_missing_file_then_its_create("./helpers", false, "server/helpers.ts").await;
+    a_missing_file_then_its_create("./helpers", false, "packages/notes/server/helpers.ts").await;
 }
 
 #[tokio::test]
 async fn a_failed_load_then_a_create_of_the_file_of_an_alias_restarts() {
-    a_missing_file_then_its_create("@h/a", true, "server/h/a.ts").await;
+    a_missing_file_then_its_create("@h/a", true, "packages/notes/server/h/a.ts").await;
 }
 
 /// Review of Task 19: the files of a package that a failed load did not reach stay in the Server list.
@@ -359,16 +364,16 @@ async fn a_failed_load_keeps_the_files_of_the_last_good_load() {
     assert!(lost.is_empty(), "a failed load dropped {lost:#?}");
 }
 
-/// Ruling of the review of Task 13 (M7): with no backend running (a failed load), a path below `/api/app` is `503
-/// server_busy` with `Retry-After` (the backend is on its way), and not `404`. A path below `/api/` that is not `/api/app`
-/// is the router of auth, which has no backend either: a plain 503.
+/// Ruling of the review of Task 13 (M7): with no backend running (a failed load), a path below `/api/notes` is `503
+/// server_busy` with `Retry-After` (the backend is on its way), and not `404`. A path below `/api/auth` is the router of
+/// auth, which has no backend either: a plain 503.
 #[tokio::test]
 async fn with_no_backend_a_route_path_is_503_server_busy_with_retry_after() {
     let mut h = start().await;
     let mut page = page(&mut h).await;
     a_shape_failure(&mut h, &mut page).await;
     assert_eq!(ws_refusal(&h).await, Some(503), "no backend runs");
-    for path in ["/api/app/hello", "/api/app"] {
+    for path in ["/api/notes/hello", "/api/notes"] {
         let (status, body) = h.get(path).await;
         assert_eq!(status, 503, "{path}: {body}");
         let body: Value = serde_json::from_str(&body).unwrap();
@@ -377,8 +382,8 @@ async fn with_no_backend_a_route_path_is_503_server_busy_with_retry_after() {
         assert_eq!(status, 503, "{path}");
         assert!(headers.contains(&("retry-after".to_string(), "1".to_string())), "{path}: {headers:?}");
     }
-    // Another path below `/api/` is the router of auth (1c), which a failed load takes out: a plain 503.
-    assert_eq!(h.get("/api/nothing").await.0, 503);
+    // A path below `/api/auth` is the router of auth (1c), which a failed load takes out: a plain 503.
+    assert_eq!(h.get("/api/auth/nothing").await.0, 503);
 }
 
 /// Required by the review of Task 20: a stop that fails is `failed` with its message, and the session opens no backend
@@ -671,10 +676,10 @@ async fn the_check_of_the_tables_does_not_hold_the_loop() {
 
 // The backend procedure for phones (`docs/specs/2026-12-10-native-dev-5e-design.md`, section 18; Task 17 of 5e).
 
-/// The files of the notes package of `e2e/fixture-dev` (its schema and its migrations) and the server directory of that
-/// app (part 3a: one server directory), as paths below the app and their text.
+/// The files of the notes package of `e2e/fixture-dev` (its schema, its migrations and its server code), as paths below
+/// the app and their text.
 fn notes_package() -> Vec<(String, String)> {
-    ["packages/notes", "server"]
+    ["packages/notes"]
         .into_iter()
         .flat_map(|directory| {
             let root = repo().join("e2e/fixture-dev").join(directory);

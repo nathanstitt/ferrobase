@@ -499,7 +499,12 @@ impl Pool {
         // A write of an impersonation caller has its mark, also one of `ctx.admin.db` in the same call: it acts in the call
         // of that caller. Jobs and `after` runs get the mark through the origin.
         let mark = caller.as_ref().and_then(|identity| identity.mark.clone());
-        let span = route_span(&method, entry.pattern.text(), &request_id, user.as_ref().map(|user| user.id.as_str()), place.build_id());
+        // The package of the route is the package of its registration, in the table of the generation of the place.
+        let Some(package) = place.registrations().package_of(entry.index).cloned() else {
+            return busy("server_error", "the route has no package in the table of its generation");
+        };
+        let span =
+            route_span(&package, &method, entry.pattern.text(), &request_id, user.as_ref().map(|user| user.id.as_str()), place.build_id());
         let input = json!({
             "request": { "method": method, "url": url, "headers": headers, "body": body.as_ref().map(|_| 1) },
             "params": matched.params,

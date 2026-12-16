@@ -33,6 +33,9 @@ struct State {
     running: Mutex<BTreeMap<String, usize>>,
     /// Each file that was reported as slow.
     slow: Mutex<BTreeSet<String>>,
+    /// The `server` of the compiled manifest of each package. The watch is the one value that every options type of a
+    /// build shares, so the guard of server code reads it here and the dev session replaces it when a manifest changes.
+    server_entries: Mutex<crate::ServerEntries>,
 }
 
 impl Default for CompileWatch {
@@ -51,7 +54,26 @@ impl CompileWatch {
     /// A watch that reports a compile after `threshold` (a test gives zero: each compile is then reported).
     #[must_use]
     pub fn slow_after(threshold: Duration) -> Self {
-        Self(Arc::new(State { threshold, running: Mutex::default(), slow: Mutex::default() }))
+        Self(Arc::new(State { threshold, running: Mutex::default(), slow: Mutex::default(), server_entries: Mutex::default() }))
+    }
+
+    /// This watch, with the server entries `entries` (see [`CompileWatch::set_server_entries`]).
+    #[must_use]
+    pub fn with_server_entries(self, entries: crate::ServerEntries) -> Self {
+        self.set_server_entries(entries);
+        self
+    }
+
+    /// Replaces the `server` of the compiled manifest of each package that the guard of server code starts from. A
+    /// package with no entry has `server/index.ts`. Every clone of the watch sees it; a build reads it when it starts.
+    pub fn set_server_entries(&self, entries: crate::ServerEntries) {
+        *self.0.server_entries.lock().unwrap_or_else(PoisonError::into_inner) = entries;
+    }
+
+    /// The server entries (see [`CompileWatch::set_server_entries`]).
+    #[must_use]
+    pub fn server_entries(&self) -> crate::ServerEntries {
+        self.0.server_entries.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The time after which a compile is reported.

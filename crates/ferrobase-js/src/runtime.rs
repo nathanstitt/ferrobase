@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{HookTimer, SystemTimer};
+use ferrobase_data::{HookTimer, PackageName, SystemTimer};
+use rquickjs::object::Property;
 use rquickjs::{ArrayBuffer, Ctx, Function, Object, Persistent, Promise, Runtime, Value};
 
 use crate::call::{Begun, CallEnd, CallEvent, CallStart, EventSink, RuntimeKind, ThreadGone};
@@ -158,7 +159,8 @@ pub(crate) enum Message {
 /// What a runtime thread does at its start.
 #[derive(Clone)]
 pub(crate) struct Start {
-    pub(crate) code: String,
+    /// The server bundle of the thread: each load of the thread loads it.
+    pub(crate) bundle: Arc<Bundle>,
     pub(crate) settings: RuntimeSettings,
     pub(crate) kind: RuntimeKind,
     pub(crate) timer: Arc<dyn HookTimer>,
@@ -213,8 +215,9 @@ impl ReloadStarts {
     }
 }
 
-/// A request of the turn that runs: the call, the request, its text and its buffer.
-pub(crate) type Sent = (u64, u64, String, Option<::bytes::Bytes>);
+/// A request of the turn that runs: the call, the request, its text, its buffer and its package (`None` for a request that
+/// came through the shared natives of a global).
+pub(crate) type Sent = (u64, u64, String, Option<::bytes::Bytes>, Option<PackageName>);
 
 /// The part of [`Control`] behind its lock.
 #[derive(Default)]
@@ -375,14 +378,14 @@ impl Control {
     /// of its call until its answer (`answered`). False when the call is over the limit (now or before): they are
     /// dropped, and the call ends `OutOfMemory` (the interrupt handler fires while its JS runs; else at the end of the
     /// turn).
-    fn queue_request(&self, call: u64, request: u64, text: String, bytes: Option<::bytes::Bytes>) -> bool {
+    fn queue_request(&self, call: u64, request: u64, text: String, bytes: Option<::bytes::Bytes>, package: Option<PackageName>) -> bool {
         let held = text.len().saturating_add(bytes.as_ref().map_or(0, ::bytes::Bytes::len));
         let mut state = self.state();
         if !self.count_bytes(&mut state, call, held) {
             return false;
         }
         state.requests.insert((call, request), held);
-        state.outbox.push((call, request, text, bytes));
+        state.outbox.push((call, request, text, bytes, package));
         true
     }
 
@@ -601,7 +604,7 @@ impl RuntimeThread {
         timer: Arc<dyn HookTimer>,
         stacks: Option<Arc<StackMap>>,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
-        RuntimeThread::spawn(Start { code: bundle.code.clone(), settings: *settings, kind, timer, stacks })
+        RuntimeThread::spawn(Start { bundle: Arc::new(bundle.clone()), settings: *settings, kind, timer, stacks })
     }
 
     fn spawn(start: Start) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
@@ -989,6 +992,11 @@ pub(crate) struct State {
     pub(crate) out_of_memory: Cell<bool>,
     /// The call whose JS runs now.
     pub(crate) call: Cell<Option<u64>>,
+    /// The package of each registration of the load, by its index.
+    pub(crate) packages: RefCell<Vec<PackageName>>,
+    /// The package of the call whose JS runs now (the package of its registration), or of the module that loads: the
+    /// package of a line of `console`, which is a global and has no package of its own (ruling 5 of plan 4a-2).
+    pub(crate) call_package: RefCell<Option<PackageName>>,
     /// The id of the next request of the runtime.
     next_request: Cell<u64>,
     /// The open requests.
@@ -1004,6 +1012,8 @@ pub(crate) struct State {
     /// The `CryptoKey`s of `crypto.subtle`. The key bytes stay here; it is dropped with the runtime.
     keys: RefCell<crate::web_crypto::KeyTable>,
     control: Arc<Control>,
+    /// The imports that the resolver of the load refused (the structured source of `ImportRefused`).
+    pub(crate) refusals: Arc<crate::resolver::Refusals>,
 }
 
 /// A text field of a registration record, read with a limit on its length before any copy to Rust.
@@ -1082,6 +1092,8 @@ impl State {
             rejection: RefCell::default(),
             out_of_memory: Cell::new(false),
             call: Cell::new(None),
+            packages: RefCell::default(),
+            call_package: RefCell::default(),
             next_request: Cell::new(0),
             requests: RefCell::default(),
             entry: RefCell::default(),
@@ -1090,6 +1102,7 @@ impl State {
             ids: RefCell::default(),
             keys: RefCell::default(),
             control,
+            refusals: Arc::default(),
         }
     }
 
@@ -1110,10 +1123,10 @@ impl State {
         }
     }
 
-    /// The native `register`: the index of the registration, -1 when the table is closed, -2 past
+    /// The native `register` of the package `package`: the index of the registration, -1 when the table is closed, -2 past
     /// `MAX_REGISTRATIONS`. The record is an object with no prototype that `server_module.js` makes, so each read is
-    /// of an own data property.
-    fn register(&self, record: &Object<'_>) -> rquickjs::Result<i64> {
+    /// of an own data property. The package is the value of the closure of the native, never a field of the record.
+    fn register(&self, record: &Object<'_>, package: &PackageName) -> rquickjs::Result<i64> {
         if !self.open.get() {
             return Ok(-1);
         }
@@ -1156,6 +1169,7 @@ impl State {
         let mut raw = self.raw.borrow_mut();
         let index = i64::try_from(raw.len()).map_err(|_| native_error("register", "too many registrations"))?;
         raw.push(RawRegistration {
+            package: package.clone(),
             kind,
             collection,
             operation,
@@ -1180,7 +1194,16 @@ impl State {
     /// escapes each field one time, so one call gives one line, and the JSON format keeps the text (review 6 of 3a,
     /// item 5). `flags` comes from `server_module.js`: 1 when it cut `extra`, 2 when JSON could not write it. An `extra`
     /// that either side cut gets the field `extra_cut = true`; one that JSON could not write gets `extra_invalid = true`.
-    fn log(&self, level: &str, (context, message, extra): (&Value<'_>, &Value<'_>, &Value<'_>), flags: i32) -> rquickjs::Result<()> {
+    fn log(
+        &self,
+        level: &str,
+        (context, message, extra): (&Value<'_>, &Value<'_>, &Value<'_>),
+        flags: i32,
+        package: Option<&PackageName>,
+    ) -> rquickjs::Result<()> {
+        // A package logs through its own native; `console` logs through the shared one, in the package of the call.
+        let in_call = self.call_package.borrow().clone();
+        let package = package.or(in_call.as_ref()).map(PackageName::as_str);
         let field = |value: &Value<'_>| -> rquickjs::Result<Option<(String, bool)>> { log_text(value, MAX_LOG_TEXT_BYTES) };
         let context = field(context)?.map(|(text, _)| text).unwrap_or_default();
         let message = field(message)?.map(|(text, _)| text).unwrap_or_default();
@@ -1212,10 +1235,10 @@ impl State {
         // The target is a fixed text, not the module path: `RUST_LOG=ferrobase::server_code=debug` sets the level of
         // server code alone.
         match level {
-            "debug" => tracing::debug!(target: "ferrobase::server_code", context, message, extra, extra_cut, extra_invalid),
-            "info" => tracing::info!(target: "ferrobase::server_code", context, message, extra, extra_cut, extra_invalid),
-            "warn" => tracing::warn!(target: "ferrobase::server_code", context, message, extra, extra_cut, extra_invalid),
-            "error" => tracing::error!(target: "ferrobase::server_code", context, message, extra, extra_cut, extra_invalid),
+            "debug" => tracing::debug!(target: "ferrobase::server_code", context, message, extra, extra_cut, extra_invalid, package),
+            "info" => tracing::info!(target: "ferrobase::server_code", context, message, extra, extra_cut, extra_invalid, package),
+            "warn" => tracing::warn!(target: "ferrobase::server_code", context, message, extra, extra_cut, extra_invalid, package),
+            "error" => tracing::error!(target: "ferrobase::server_code", context, message, extra, extra_cut, extra_invalid, package),
             _ => return Err(native_error("log", "an unknown log level")),
         }
         Ok(())
@@ -1260,17 +1283,17 @@ impl State {
     /// The native `request(text)`: a promise that the answer of the caller resolves. The request goes to the caller at
     /// the end of the turn, and only while its call lives: a request of a call that ended in the same turn (a promise
     /// that the call did not await) is never served (spec 7.3).
-    fn request<'js>(&self, ctx: &Ctx<'js>, text: String) -> rquickjs::Result<Promise<'js>> {
-        self.send_request(ctx, "request", text, None, false)
+    fn request<'js>(&self, ctx: &Ctx<'js>, text: String, asker: Asker) -> rquickjs::Result<Promise<'js>> {
+        self.send_request(ctx, "request", text, None, (false, asker))
     }
 
     /// The native `requestBytes(text, view)`: as `request`, with the bytes of `view` (an `ArrayBuffer`, a typed array or
     /// a `DataView`; `undefined` for none) attached. They are copied out of JS here, and count against the memory limit
     /// of the call. The promise resolves with `[text, buffer]`: the buffer is an `ArrayBuffer`, or `null` when the
     /// answer has no bytes.
-    fn request_bytes<'js>(&self, ctx: &Ctx<'js>, text: String, view: Value<'js>) -> rquickjs::Result<Promise<'js>> {
+    fn request_bytes<'js>(&self, ctx: &Ctx<'js>, text: String, view: Value<'js>, asker: Asker) -> rquickjs::Result<Promise<'js>> {
         let bytes = self.bytes_of("requestBytes", ctx, &view)?.map(::bytes::Bytes::from);
-        self.send_request(ctx, "requestBytes", text, bytes, true)
+        self.send_request(ctx, "requestBytes", text, bytes, (true, asker))
     }
 
     /// A copy of the bytes of `view` (an `ArrayBuffer`, a typed array or a `DataView`); `None` for `undefined` or `null`.
@@ -1323,18 +1346,25 @@ impl State {
         function: &'static str,
         text: String,
         bytes: Option<::bytes::Bytes>,
-        pair: bool,
+        (pair, asker): (bool, Asker),
     ) -> rquickjs::Result<Promise<'js>> {
         if self.open.get() {
             return Err(native_error(function, "a primitive does not work while the entry module loads"));
         }
-        let (call, request) = self.new_request(function)?;
         let kind = crate::side::side_kind(&text);
+        // The shared natives serve the globals (`fetch`, the timers, the body streams, the answer of a route). A request of a
+        // primitive of a package (the database, `kv`, the tokens and codes, `jobs.enqueue`, `files`, `mail`, `push`) that
+        // comes through them has no package, so Rust refuses it (ruling 2 of plan 4a-2): a package asks through its own natives.
+        if asker == Asker::Global && !kind.is_some_and(crate::side::SideKind::is_global) {
+            return Err(native_error(function, "glue: a request of a primitive of a package came through the natives of a global"));
+        }
+        let (call, request) = self.new_request(function)?;
+        let package = asker.package();
         let quiet = matches!(kind, Some(crate::side::SideKind::Timer | crate::side::SideKind::Cancel));
         let counted = kind.is_some_and(crate::side::SideKind::takes_permit);
         // The text counts against the memory limit of the call while Rust holds it (final review of 3a, item 3). Over
         // the limit it is dropped here, and the call ends `OutOfMemory`.
-        if !self.control.queue_request(call, request, text, bytes) {
+        if !self.control.queue_request(call, request, text, bytes, package) {
             return Err(native_error(function, "the call is over its memory limit"));
         }
         let (promise, resolve, reject) = ctx.promise()?;
@@ -1410,6 +1440,28 @@ fn too_long_name(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Who made a request: the natives of a global (the shared ones: no package), the natives of one package (bound to it by
+/// Rust), or a test native (a request that no check of a package applies to).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Asker {
+    Global,
+    Package(PackageName),
+    #[cfg(feature = "test-support")]
+    Test,
+}
+
+impl Asker {
+    /// The package of the requests of this asker; `None` for a global and for a test.
+    fn package(self) -> Option<PackageName> {
+        match self {
+            Asker::Package(package) => Some(package),
+            Asker::Global => None,
+            #[cfg(feature = "test-support")]
+            Asker::Test => None,
+        }
+    }
+}
+
 pub(crate) fn native_error(function: &'static str, message: &str) -> rquickjs::Error {
     rquickjs::Error::new_from_js_message("ferrobase:server", function, message)
 }
@@ -1437,13 +1489,12 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
             views.views.borrow_mut().get_or_insert_with(|| getters.save(&ctx));
         })?,
     )?;
-    let registrations = state.clone();
-    natives.set("register", Function::new(ctx.clone(), move |record: Object<'_>| registrations.register(&record))?)?;
+    // The shared `log` is the one of `console`; a package logs through its own native. There is no shared `register`.
     let log = state.clone();
     natives.set(
         "log",
         Function::new(ctx.clone(), move |level: String, context: Value<'_>, message: Value<'_>, extra: Value<'_>, flags: Value<'_>| {
-            log.log(&level, (&context, &message, &extra), flags.as_int().unwrap_or(0))
+            log.log(&level, (&context, &message, &extra), flags.as_int().unwrap_or(0), None)
         })?,
     )?;
     natives.set("randomBytes", Function::new(ctx.clone(), random_bytes)?)?;
@@ -1488,13 +1539,15 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     let requests = state.clone();
     natives.set(
         "request",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<Promise<'js>> { requests.request(&ctx, text) })?,
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<Promise<'js>> {
+            requests.request(&ctx, text, Asker::Global)
+        })?,
     )?;
     let with_bytes = state.clone();
     natives.set(
         "requestBytes",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String, view: Value<'js>| -> rquickjs::Result<Promise<'js>> {
-            with_bytes.request_bytes(&ctx, text, view)
+            with_bytes.request_bytes(&ctx, text, view, Asker::Global)
         })?,
     )?;
     let subtle = state.clone();
@@ -1520,6 +1573,51 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     ctx.globals().set("__ferrobaseNative", natives)
 }
 
+/// The natives of the package `package` (`register`, `request`, `requestBytes` and `log`), which Rust gives to the
+/// function `stage` of `ferrobase:runtime`. Each closure holds the package, so the package of a registration or of a
+/// request is a value of Rust, and no text of JS can name another one. The object has no prototype and each property is
+/// defined (not assigned, not writable, not configurable), so no getter or setter that an earlier module put on
+/// `Object.prototype` can see or replace a native.
+pub(crate) fn set_package_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, package: &PackageName) -> rquickjs::Result<Object<'js>> {
+    let natives = Object::new(ctx.clone())?;
+    natives.set_prototype(None)?;
+    let registrations = state.clone();
+    let owner = package.clone();
+    natives
+        .prop("register", Property::from(Function::new(ctx.clone(), move |record: Object<'_>| registrations.register(&record, &owner))?))?;
+    let log = state.clone();
+    let owner = package.clone();
+    natives.prop(
+        "log",
+        Property::from(Function::new(
+            ctx.clone(),
+            move |level: String, context: Value<'_>, message: Value<'_>, extra: Value<'_>, flags: Value<'_>| {
+                log.log(&level, (&context, &message, &extra), flags.as_int().unwrap_or(0), Some(&owner))
+            },
+        )?),
+    )?;
+    let requests = state.clone();
+    let owner = package.clone();
+    natives.prop(
+        "request",
+        Property::from(Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<Promise<'js>> {
+            requests.request(&ctx, text, Asker::Package(owner.clone()))
+        })?),
+    )?;
+    let with_bytes = state.clone();
+    let owner = package.clone();
+    natives.prop(
+        "requestBytes",
+        Property::from(Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, text: String, view: Value<'js>| -> rquickjs::Result<Promise<'js>> {
+                with_bytes.request_bytes(&ctx, text, view, Asker::Package(owner.clone()))
+            },
+        )?),
+    )?;
+    Ok(natives)
+}
+
 /// The natives of `__test` (feature `test-support`).
 #[cfg(feature = "test-support")]
 fn test_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<Object<'js>> {
@@ -1529,7 +1627,7 @@ fn test_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<Obje
         "mark",
         Function::new(ctx.clone(), move |text: String| -> rquickjs::Result<()> {
             let (call, request) = mark.new_request("mark")?;
-            mark.control.send(call, CallEvent::Request { request, text, bytes: None });
+            mark.control.send(call, CallEvent::Request { request, text, bytes: None, package: None });
             Ok(())
         })?,
     )?;
@@ -1539,8 +1637,16 @@ fn test_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<Obje
         Function::new(ctx.clone(), move |name: String| -> rquickjs::Result<()> {
             let (call, request) = block.new_request("block")?;
             let gate = block.control.take_gate(&name).ok_or_else(|| native_error("block", "no gate of this name"))?;
-            block.control.send(call, CallEvent::Request { request, text: format!("block:{name}"), bytes: None });
+            block.control.send(call, CallEvent::Request { request, text: format!("block:{name}"), bytes: None, package: None });
             gate.recv().map_err(|_| native_error("block", "the gate was dropped"))
+        })?,
+    )?;
+    // A raw request (a database request as it is, or `wait:<name>`) that no check of a package applies to.
+    let raw = state.clone();
+    test.set(
+        "request",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<Promise<'js>> {
+            raw.request(&ctx, text, Asker::Test)
         })?,
     )?;
     let loads = state.clone();
@@ -1567,9 +1673,10 @@ pub(crate) fn rejection_tracker(state: &Rc<State>) -> rquickjs::runtime::Rejecti
 }
 
 /// The load error of a thrown value of the server bundle.
-pub(crate) fn load_error(thrown: Thrown, memory: usize) -> LoadError {
+pub(crate) fn load_error(thrown: Thrown, memory: usize, refusals: &crate::resolver::Refusals) -> LoadError {
     match thrown {
         Thrown::OutOfMemory => LoadError::MemoryLimit { bytes: memory },
+        Thrown::Message(message) if refusals.hold(&message) => LoadError::ImportRefused(message),
         Thrown::Message(message) => LoadError::Bundle(message),
     }
 }

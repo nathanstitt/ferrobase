@@ -117,15 +117,15 @@ function pushFields(options) {
     }
 }
 
-function pushSend(options) {
+function pushSend(P, options) {
     // Not an async function: at the load, in a hook and in a transaction `push.send` throws at once, as `fetch` does.
     checkTimers('push.send')
-    return sendPush(options)
+    return sendPush(P, options)
 }
 
-async function sendPush(options) {
+async function sendPush(P, options) {
     const fields = pushFields(options)
-    // `ask` throws the `FerrobaseError` of an answer with an error.
-    const answer = await ask(sideRequest('push.send', newSideHandle(), fields))
+    // `askIn` throws the `FerrobaseError` of an answer with an error.
+    const answer = await askIn(P, sideRequest('push.send', newSideHandle(), fields))
     return { sent: answer.sent, failed: answer.failed, disabled: answer.disabled }
 }

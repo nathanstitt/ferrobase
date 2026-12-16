@@ -14,7 +14,8 @@ const HELD_HANG_GUARD: Duration = Duration::from_secs(60);
 #[cfg(feature = "test-support")]
 use ferrobase_data::TxRequest;
 use ferrobase_data::{
-    HookCall, HookError, HookInput, HookKind, HookReply, HookSession, HookTable, Operation, Row, TxServer, User, Value as RowValue,
+    HookCall, HookError, HookInput, HookKind, HookReply, HookSession, HookTable, Operation, PackageName, Row, TxServer, User,
+    Value as RowValue,
 };
 use serde_json::{Map, Value, json};
 
@@ -24,7 +25,7 @@ use crate::primitives::error_text;
 use crate::primitives::{CallScope, hook_request, is_primitive, reply_text, secret_in_lease};
 use crate::queue::Kind;
 use crate::side::{refused_in_hook, side_kind};
-use crate::trace::{Outcome, PACKAGE, record_end};
+use crate::trace::{Outcome, record_end};
 use crate::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeThread, ThreadGone, TimeoutOf, TraceContext};
 
 /// One write runtime, held for one transaction: the session of a client batch, or a server session (the write or the
@@ -77,22 +78,23 @@ impl Lease {
 
     /// Serves one request of a hook: its text as a `TxRequest`, on `tx`; the reply as text. What the request may do
     /// comes from `scope`, the kind of the call that made it, not from the text (spec 8.6).
-    fn serve(&mut self, text: &str, tx: &mut dyn TxServer, scope: &CallScope) -> String {
+    fn serve(&mut self, text: &str, tx: &mut dyn TxServer, scope: &CallScope, package: &PackageName) -> String {
         // A hook holds a write runtime: no side request (fetch, a timer, a body stream) works in it.
         if side_kind(text).is_some() {
             return refused_in_hook();
         }
+        let who = (package, &self.generation.access);
         // A token or a code request needs the key of the pool and the clock, not the transaction of the write.
         if is_primitive(text) {
             let pool = self.shared.pool.get().and_then(Weak::upgrade);
-            if let Some(answer) = pool.and_then(|pool| secret_in_lease(scope, text, &pool)) {
+            if let Some(answer) = pool.and_then(|pool| secret_in_lease(scope, text, &pool, who)) {
                 return answer;
             }
         }
         let request = if is_primitive(text) {
             // The schema plans an `expand`. The pool is attached to the database before any call.
             let database = self.shared.pool.get().and_then(Weak::upgrade).and_then(|pool| pool.database());
-            hook_request(scope, text, database.as_ref().map(|database| database.schema()))
+            hook_request(scope, text, database.as_ref().map(|database| database.schema()), who)
         } else {
             // A request of `__test` (feature `test-support`): a gate of the test, or a `Sql` request with the text
             // (`wait:<name>`, `mark:<name>`), which the transaction server of a test reads. With no test functions,
@@ -102,7 +104,7 @@ impl Lease {
                 if self.shared.threads.hook_test_request(text, &self.shared.changes) {
                     return "null".to_string();
                 }
-                Ok(TxRequest::Sql { text: text.to_string(), params: Vec::new() })
+                Ok(TxRequest::Sql { text: text.to_string(), params: Vec::new(), scope: None })
             }
             #[cfg(not(feature = "test-support"))]
             Err(error_text(&DbError {
@@ -125,7 +127,7 @@ impl Lease {
         events: &std::sync::mpsc::Receiver<CallEvent>,
         tx: &mut dyn TxServer,
         deadline: Instant,
-        scope: &CallScope,
+        (scope, call_package): (&CallScope, &PackageName),
     ) -> Waited {
         // With a held timer (`HookTimer::held`, tests only) the deadline is on the timer's clock: the engine ends the call
         // there, and the wait ends on the real clock only at the hang guard of the tests, a failure path.
@@ -146,8 +148,8 @@ impl Lease {
                     // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
                     // no more of its requests is served.
                 }
-                Ok(CallEvent::Request { request, text, .. }) => {
-                    let reply = self.serve(&text, tx, scope);
+                Ok(CallEvent::Request { request, text, package, .. }) => {
+                    let reply = self.serve(&text, tx, scope, package.as_ref().unwrap_or(call_package));
                     // A thread that ended disconnects the events too: the next wait sees it.
                     let _ = self.on_thread(|thread| thread.answer(id, request, reply));
                 }
@@ -199,11 +201,12 @@ impl Lease {
         let user = user.map(|user| user.id.as_str());
         let (collection, operation) = (&call.collection, call.operation.map(Operation::as_str));
         let (request_id, depth, build_id) = (call.origin.request_id.as_str(), call.origin.depth, self.generation.build_id());
+        let package = self.generation.registrations.package_of(call.index).map(PackageName::as_str);
         macro_rules! hook_span {
             ($name:literal, $kind:literal) => {
                 tracing::debug_span!(
                     $name,
-                    package = PACKAGE,
+                    package,
                     kind = $kind,
                     collection = %collection,
                     operation,
@@ -280,6 +283,11 @@ impl Lease {
         if now >= deadline {
             return (Err(HookError::Timeout), None);
         }
+        // The package of the call is the package of the registration of its target (ruling 5 of plan 4a-2): a request of a
+        // global (the shared natives) has no package of its own, and is served for this one.
+        let Some(package) = self.generation.package_of(target) else {
+            return (Err(HookError::Failed("the registration of the call has no package".to_string())), None);
+        };
         let call_deadline = if held { deadline } else { self.shared.timer.now() + deadline.saturating_duration_since(Instant::now()) };
         let id = self.shared.call_id();
         let (sender, events) = std::sync::mpsc::channel();
@@ -304,7 +312,7 @@ impl Lease {
         // A panic of the transaction server (the writer catches it: it fails only its batch) must not leave the call
         // waiting in the engine with its runtime: the engine reads no deadline of a call that waits. So an unwind
         // cuts the call, and the lease forgets it, before the panic goes on.
-        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(id, &events, tx, deadline, scope)));
+        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(id, &events, tx, deadline, (scope, &package))));
         self.active.pop();
         let waited = match waited {
             Ok(waited) => waited,
@@ -357,7 +365,8 @@ impl Lease {
     ) -> Result<String, HookError> {
         let origin = ferrobase_data::Origin { request_id: "migration".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
         let started = Instant::now();
-        let span = tracing::debug_span!("ferrobase.migration_step", package = PACKAGE, build_id = self.generation.build_id());
+        let package = self.generation.package_of(target).map(|package| package.as_str().to_string());
+        let span = tracing::debug_span!("ferrobase.migration_step", package, build_id = self.generation.build_id());
         let (ended, outcome) = span.in_scope(|| self.drive(target, input, origin, &CallScope::DataStep, tx, deadline));
         let outcome = match (&ended, outcome) {
             (_, Some(outcome)) => outcome,

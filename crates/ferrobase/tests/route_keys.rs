@@ -114,7 +114,7 @@ impl Scene {
     /// One request to a route of the app, from a loopback peer with no bearer: the status and the JSON body.
     async fn call(&self, method: &str, path: &str) -> (u16, Value) {
         let mut request =
-            axum::http::Request::builder().method(method).uri(format!("/api/app{path}")).body(axum::body::Body::empty()).unwrap();
+            axum::http::Request::builder().method(method).uri(format!("/api/demo{path}")).body(axum::body::Body::empty()).unwrap();
         request.extensions_mut().insert(axum::extract::ConnectInfo("127.0.0.1:5000".parse::<SocketAddr>().unwrap()));
         let response = guard("a request", tower::ServiceExt::oneshot(self.router.clone(), request)).await.unwrap();
         let status = response.status().as_u16();
@@ -193,7 +193,7 @@ fn serve_gives_tokens_and_codes_a_key() {
     key_routes::add_key_routes(app.path());
     let data = tempfile::tempdir().unwrap();
     let server = common::start_app(app.path(), data.path());
-    key_routes::assert_keys_work(&format!("{}/api/app", server.url));
+    key_routes::assert_keys_work(&format!("{}/api/notes", server.url));
 }
 
 /// K1: a token and a live code that a route made verify and redeem after a restart with the same master key. The keys are

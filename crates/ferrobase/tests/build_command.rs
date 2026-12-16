@@ -120,9 +120,9 @@ fn json_success_has_the_manifest_the_out_path_the_times_and_the_warnings() {
     for key in ["buildId", "entry", "styles", "routes", "files", "formatVersion", "server"] {
         assert_eq!(result[key], manifest[key], "{key}");
     }
-    assert_eq!(result["formatVersion"], 2);
-    assert_eq!(result["server"]["entry"], "server/index.js");
-    assert!(target.join("server/index.js").is_file() && target.join("server/index.js.map").is_file());
+    assert_eq!(result["formatVersion"], 3);
+    assert_eq!(result["server"]["packages"][0]["entry"], "server/notes.js");
+    assert!(target.join("server/notes.js").is_file() && target.join("server/notes.js.map").is_file());
     assert_eq!(result["out"], target.to_str().unwrap());
     assert!(result["durationMs"].is_u64(), "{result}");
     assert!(result["peakMemoryBytes"].as_u64().unwrap() > 1_000_000, "{result}");
@@ -303,10 +303,10 @@ fn without_json_a_failure_prints_nothing_on_stdout_and_one_error_line() {
 #[test]
 fn a_server_code_error_has_a_code_and_the_file() {
     let app = example_copy();
-    write(app.path(), "server/index.ts", "import { x } from './nowhere'\nexport default x\n");
+    write(app.path(), "packages/notes/server/index.ts", "import { x } from './nowhere'\nexport default x\n");
     let (result, _) = failure(app.path());
     assert_eq!(result["error"]["code"], "unresolved_import", "{result}");
-    assert_eq!(result["error"]["file"], "server/index.ts", "{result}");
+    assert_eq!(result["error"]["file"], "packages/notes/server/index.ts", "{result}");
     assert!(result["error"]["message"].as_str().unwrap().contains("nowhere"), "{result}");
 }
 
@@ -337,7 +337,7 @@ fn example_with_server_fixture(name: &str) -> tempfile::TempDir {
         packages += 1;
     }
     assert!(packages > 0, "the fixture {name} has no package");
-    write(app.path(), "server/index.ts", &std::fs::read_to_string(fixture.join("server/index.ts")).unwrap());
+    write(app.path(), "packages/notes/server/index.ts", &std::fs::read_to_string(fixture.join("packages/notes/server/index.ts")).unwrap());
     app
 }
 
@@ -348,7 +348,7 @@ fn a_server_module_error_reaches_the_command_in_json_and_in_text() {
     let (result, output) = failure(app.path());
     assert_eq!(result["error"]["code"], "server_node_builtin", "{result}");
     let message = result["error"]["message"].as_str().unwrap();
-    assert!(message.contains("reads-fs") && message.contains("server/index.ts"), "{message}");
+    assert!(message.contains("reads-fs") && message.contains("packages/notes/server/index.ts"), "{message}");
     assert!(stderr(&output).lines().any(|l| l.starts_with("error: ") && l.contains("reads-fs")), "{}", stderr(&output));
     let text = build(app.path(), &out.path().join("text"), &[]);
     assert_eq!(text.status.code(), Some(1));
@@ -367,7 +367,7 @@ fn the_install_script_warning_of_the_server_module_reaches_the_command_in_json_a
     let codes: Vec<&str> = warnings.iter().map(|w| w["code"].as_str().unwrap()).collect();
     assert_eq!(codes, ["server_install_script"], "{warnings:?}");
     assert!(warnings[0]["message"].as_str().unwrap().contains("has-postinstall"), "{warnings:?}");
-    let code = std::fs::read_to_string(out.path().join("json/server/index.js")).unwrap();
+    let code = std::fs::read_to_string(out.path().join("json/server/notes.js")).unwrap();
     assert!(code.contains("ferrobase:server"), "{code}");
     let text = build(app.path(), &out.path().join("text"), &[]);
     assert_eq!(text.status.code(), Some(0), "{}", stderr(&text));
@@ -391,6 +391,9 @@ fn the_codes_of_the_server_module_are_in_the_readme() {
         "server_require",
         "server_optional_require",
         "server_install_script",
+        "server_cross_package_import",
+        "server_import_outside_package",
+        "server_dir_removed",
     ];
     for code in codes {
         let row = readme
@@ -429,7 +432,7 @@ fn the_readme_tells_that_the_server_bundle_is_not_for_a_static_host() {
 #[test]
 fn a_thrown_text_with_a_line_end_is_one_escaped_line_on_stderr() {
     let app = example_copy();
-    write(app.path(), "server/index.ts", "throw new Error('first line\\nsecond \\u001b[31mline \\\\n')\n");
+    write(app.path(), "packages/notes/server/index.ts", "throw new Error('first line\\nsecond \\u001b[31mline \\\\n')\n");
     let out = tempfile::tempdir().unwrap();
     let output = build(app.path(), &out.path().join("web"), &[]);
     assert_eq!(output.status.code(), Some(1));
@@ -515,7 +518,7 @@ fn a_source_map_directory_gets_the_maps_and_the_output_has_none() {
     let in_maps: Vec<_> = walk(&maps).into_iter().filter(|p| p.extension().is_some_and(|e| e == "map")).collect();
     assert!(!in_maps.is_empty(), "no map in {}", maps.display());
     // The server bundle has its own map in the output (it is never served), whatever the flag says.
-    let server_map = target.join("server/index.js.map");
+    let server_map = target.join("server/notes.js.map");
     assert!(server_map.is_file());
     for file in walk(&target) {
         assert!(file == server_map || file.extension().is_none_or(|e| e != "map"), "{} is in the output", file.display());
@@ -526,7 +529,7 @@ fn a_source_map_directory_gets_the_maps_and_the_output_has_none() {
     // Without the flag, no map of a web file is written anywhere.
     let plain = out.path().join("plain");
     assert_eq!(build(Path::new(EXAMPLE), &plain, &[]).status.code(), Some(0));
-    let server_map = plain.join("server/index.js.map");
+    let server_map = plain.join("server/notes.js.map");
     assert!(walk(&plain).iter().all(|p| *p == server_map || p.extension().is_none_or(|e| e != "map")));
 }
 
@@ -824,10 +827,10 @@ fn error_without_paths(app: &tempfile::TempDir) -> Value {
 #[test]
 fn a_server_file_with_an_unresolved_import_has_no_absolute_path_and_a_place() {
     let app = example_copy();
-    write(app.path(), "server/index.ts", "import { x } from './nowhere'\nexport default x\n");
+    write(app.path(), "packages/notes/server/index.ts", "import { x } from './nowhere'\nexport default x\n");
     let error = error_without_paths(&app);
     assert_eq!(error["code"], "unresolved_import", "{error}");
-    assert_eq!(error["file"], "server/index.ts", "{error}");
+    assert_eq!(error["file"], "packages/notes/server/index.ts", "{error}");
     assert_eq!((error["line"].as_u64(), error["column"].as_u64()), (Some(1), Some(19)), "{error}");
     assert!(error["message"].as_str().unwrap().contains("./nowhere"), "{error}");
 }
@@ -843,7 +846,7 @@ fn a_broken_schema_has_no_absolute_path() {
 #[test]
 fn server_code_that_throws_at_load_has_no_absolute_path() {
     let app = example_copy();
-    write(app.path(), "server/index.ts", "throw new Error('boom at load')\n");
+    write(app.path(), "packages/notes/server/index.ts", "throw new Error('boom at load')\n");
     let error = error_without_paths(&app);
     assert_eq!(error["code"], "server_code_invalid", "{error}");
     assert!(error["message"].as_str().unwrap().contains("boom at load"), "{error}");

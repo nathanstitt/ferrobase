@@ -945,10 +945,12 @@ async fn u3_a_refused_file_behind_a_lib_module_then_its_fix_builds() {
 #[tokio::test]
 async fn u3_a_failed_route_blocks_no_other_route_and_opens_after_its_fix() {
     let app = App::new();
-    // The server code of part 3a: the web guard refuses an import of a file under `server/`.
-    app.write("server/index.ts", "export const hooks = {}\n");
-    let route =
-        app.write("app/srv.tsx", "import { hooks } from '../server/index'\nexport default function Page() { return String(hooks) }\n");
+    // The server code of part 3a: the web guard refuses an import of a file under `packages/<name>/server/`.
+    app.write("packages/notes/server/index.ts", "export const hooks = {}\n");
+    let route = app.write(
+        "app/srv.tsx",
+        "import { hooks } from '../packages/notes/server/index'\nexport default function Page() { return String(hooks) }\n",
+    );
     let (dev, first) = start(&app).await;
     output(&first);
     // Route A fails.
@@ -1089,6 +1091,25 @@ async fn a_held_route_that_fails_for_a_page_stays(asker: &str) {
         "{:#?}",
         task.updates
     );
+    dev.close().await.unwrap();
+}
+
+/// The guard of the web dev build follows the `server` of the compiled manifest that the options carry in the watch.
+#[tokio::test]
+async fn u3_a_file_of_the_manifest_server_graph_is_refused() {
+    let app = App::new();
+    app.write("packages/notes/src/main.ts", "import './lib/secret'\n");
+    app.write("packages/notes/src/lib/secret.ts", "export const secret = 'MARKER_SERVER_ONLY'\n");
+    app.write(
+        "app/srv.tsx",
+        "import { secret } from '../packages/notes/src/lib/secret'\nexport default function Page() { return secret }\n",
+    );
+    let entries = ferrobase_build::ServerEntries::from([("notes".to_string(), "src/main.ts".to_string())]);
+    let options = DevOptions { watch: ferrobase_build::CompileWatch::default().with_server_entries(entries), ..DevOptions::default() };
+    let (dev, first) = DevWeb::start(&app.root, options).await.unwrap();
+    output(&first);
+    let errors = failed(dev.lazy(&id_of(&app, "app/srv.tsx"), "c1").await);
+    assert!(errors.iter().any(|e| e.code == "server_code_imported"), "{errors:#?}");
     dev.close().await.unwrap();
 }
 

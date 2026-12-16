@@ -98,13 +98,17 @@ impl Server {
     /// `call_registry` of `test.greeters`, to its answer.
     fn greet(&self, input: Value, caller: Option<&User>) -> Vec<EntryOutcome> {
         let call = self.pool.call_registry("test.greeters", &input, caller);
-        self.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await.expect("an answer").unwrap() })
+        let answers = self.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await.expect("an answer").unwrap() });
+        answers.into_iter().map(|answer| answer.outcome).collect()
     }
 
     /// `call_registry` of `test.greeters` on a task of the runtime.
     fn spawn_greet(&self, input: Value) -> tokio::task::JoinHandle<Vec<EntryOutcome>> {
         let pool = self.pool.clone();
-        self.runtime.spawn(async move { pool.call_registry("test.greeters", &input, None).await.unwrap() })
+        self.runtime.spawn(async move {
+            let answers = pool.call_registry("test.greeters", &input, None).await.unwrap();
+            answers.into_iter().map(|answer| answer.outcome).collect()
+        })
     }
 
     fn join(&self, task: tokio::task::JoinHandle<Vec<EntryOutcome>>) -> Vec<EntryOutcome> {
@@ -247,7 +251,10 @@ fn a_failed_entry_writes_registry_entry_failed_with_its_mapped_stack() {
         "{PRELUDE}registries.provide('test.greeters', function greetBadly() {{ throw new Error('the first entry fails') }})
 registries.provide('test.greeters', () => ({{ greeting: 'still here' }}))"
     );
-    let server = server_from(Bundle { code, map: Some(LINE_MAP.to_string()), build_id: "t4".to_string() }, settings());
+    let server = server_from(
+        Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, Some(LINE_MAP.to_string()), "t4"),
+        settings(),
+    );
     let outcomes = server.greet(json!({ "name": "ann" }), None);
     assert_eq!(outcomes[1], answered("still here"));
     let EntryOutcome::Failed(CallError::Thrown { stack, .. }) = &outcomes[0] else { panic!("{outcomes:?}") };

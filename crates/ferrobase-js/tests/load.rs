@@ -87,8 +87,12 @@ fn schema() -> Schema {
     Schema::from_compiled(&PackageName::parse("notes").unwrap(), SCHEMA).unwrap()
 }
 
+fn access() -> ferrobase_data::PackageAccess {
+    ferrobase_data::PackageAccess::single(PackageName::parse("notes").unwrap())
+}
+
 fn bundle(code: &str) -> Bundle {
-    Bundle { code: code.to_string(), map: None, build_id: "test-build".to_string() }
+    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "test-build")
 }
 
 fn start_with(code: &str, settings: &RuntimeSettings) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
@@ -105,10 +109,24 @@ fn start(code: &str) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError>
     start_with(code, &untimed())
 }
 
+/// The error of a load of the package `notes` without its `Package` wrapper: the tests of this file load one package, and
+/// the wrapper must be there, with the package `notes`. Only a time limit, the memory limit, a fault of the glue and the cap of
+/// registrations come with no wrapper.
+fn in_package(error: LoadError) -> LoadError {
+    match error {
+        LoadError::Package { package, error } => {
+            assert_eq!(package.as_str(), "notes");
+            *error
+        }
+        LoadError::Timeout(_) | LoadError::MemoryLimit { .. } | LoadError::Glue(_) | LoadError::Registration { .. } => error,
+        other => panic!("the load error of a package has no Package wrapper: {other:?}"),
+    }
+}
+
 fn load_error_with(code: &str, settings: &RuntimeSettings) -> LoadError {
     match start_with(code, settings) {
         Ok((_, raw)) => panic!("the load must fail; it gave {raw:?}"),
-        Err(error) => error,
+        Err(error) => in_package(error),
     }
 }
 
@@ -119,14 +137,14 @@ fn load_error(code: &str) -> LoadError {
 /// The result of `Registrations::check` for a bundle that loads.
 fn check(code: &str) -> Result<Registrations, LoadError> {
     let (_runtime, raw) = start(code).unwrap();
-    Registrations::check(raw, &schema())
+    Registrations::check(raw, &schema(), &access())
 }
 
 /// The registration error of a bundle that loads: its message and its position.
 fn refused(code: &str) -> (String, String) {
     match check(code) {
         Ok(table) => panic!("the table must be refused; it is {table:?}"),
-        Err(LoadError::Registration { message, position }) => (message, position),
+        Err(LoadError::Registration { message, position, .. }) => (message, position),
         Err(other) => panic!("the error must be a registration error; it is {other:?}"),
     }
 }
@@ -157,16 +175,16 @@ jobs.define('send-notice', () => {}, { attempts: 3 })
 #[test]
 fn a_good_bundle_gives_its_table_in_registration_order() {
     let (_runtime, raw) = start(GOOD).unwrap();
-    let table = Registrations::check(raw, &schema()).unwrap();
+    let table = Registrations::check(raw, &schema(), &access()).unwrap();
     assert_eq!(table.all.len(), 6);
     let notes = CollectionName::parse("notes/notes").unwrap();
     assert_eq!(table.hooks.before[&(notes.clone(), Operation::Create)], vec![1, 2]);
     assert_eq!(table.hooks.guard[&(notes.clone(), Operation::Create)], vec![0]);
     assert_eq!(table.hooks.before_commit, vec![(3, notes.clone())]);
     assert_eq!(table.hooks.after[&(notes, Operation::Update)], vec![4]);
-    assert_eq!(table.jobs["send-notice"], 5);
+    assert_eq!(table.job_of(&PackageName::parse("notes").unwrap(), "send-notice"), Some(5));
     assert_eq!(table.all[5].attempts, Some(3));
-    assert!(table.all[1].position.starts_with("server/index.js:4:"), "{}", table.all[1].position);
+    assert!(table.all[1].position.starts_with("server/notes.js:4:"), "{}", table.all[1].position);
     let indexes: Vec<usize> = table.all.iter().map(|registration| registration.index).collect();
     assert_eq!(indexes, [0, 1, 2, 3, 4, 5]);
 }
@@ -225,7 +243,7 @@ fn a_throw_at_load_fails_with_its_message() {
     let LoadError::Bundle(message) = &error else { panic!("{error:?}") };
     assert!(message.contains("the config is missing"), "{message}");
     // The stack, with the position in the bundle as QuickJS gives it (plan 2 maps it to the TypeScript source).
-    assert!(message.contains("server/index.js:3:"), "{message}");
+    assert!(message.contains("server/notes.js:3:"), "{message}");
     assert_eq!(error.code(), "bundle");
     let host = std::env::current_dir().unwrap();
     assert!(!message.contains(host.to_str().unwrap()), "{message}");
@@ -244,7 +262,7 @@ fn a_syntax_error_in_the_bundle_names_its_position() {
     let error = load_error("const a = 1\nconst a = 2\n");
     let LoadError::Bundle(message) = &error else { panic!("{error:?}") };
     assert!(message.contains("SyntaxError"), "{message}");
-    assert!(message.contains("server/index.js:2:"), "{message}");
+    assert!(message.contains("server/notes.js:2:"), "{message}");
 }
 
 #[test]
@@ -332,9 +350,13 @@ fn unbounded_recursion_at_load_is_a_clean_error_not_an_abort() {
 fn a_registration_for_a_collection_that_does_not_exist_names_it_and_its_line() {
     let (message, position) = refused("import { hooks } from 'ferrobase:server'\n\nhooks.before('notes/drafts', 'create', () => {})\n");
     assert!(message.contains("notes/drafts"), "{message}");
-    assert!(position.starts_with("server/index.js:3:"), "{position}");
+    assert!(position.starts_with("server/notes.js:3:"), "{position}");
     let error = check("import { hooks } from 'ferrobase:server'\nhooks.beforeCommit('mail/messages', () => {})\n").unwrap_err();
-    assert!(error.to_string().contains("mail/messages") && error.to_string().contains("server/index.js:2:"), "{error}");
+    assert!(error.to_string().contains("mail/messages") && error.to_string().contains("server/notes.js:2:"), "{error}");
+    // A collection of a package that is not installed does not exist: the code of the record API (plan 4a-2, fix round 1).
+    assert_eq!(error.code(), "unknown_collection");
+    // A missing collection of the package itself is a plain registration error.
+    let error = check("import { hooks } from 'ferrobase:server'\nhooks.beforeCommit('notes/drafts', () => {})\n").unwrap_err();
     assert_eq!(error.code(), "registration");
 }
 
@@ -350,7 +372,7 @@ fn a_registration_for_an_address_that_does_not_parse() {
 fn an_operation_that_does_not_exist() {
     let (message, position) = refused("import { hooks } from 'ferrobase:server'\nhooks.guard('notes/notes', 'insert', () => {})\n");
     assert!(message.contains("insert") && message.contains("notes/notes"), "{message}");
-    assert!(position.starts_with("server/index.js:2:"), "{position}");
+    assert!(position.starts_with("server/notes.js:2:"), "{position}");
     let (message, _) = refused("import { hooks } from 'ferrobase:server'\nhooks.before('notes/notes', undefined, () => {})\n");
     assert!(message.contains("operation"), "{message}");
 }
@@ -359,7 +381,7 @@ fn an_operation_that_does_not_exist() {
 fn a_hook_that_is_not_a_function() {
     let (message, position) = refused("import { hooks } from 'ferrobase:server'\nhooks.before('notes/notes', 'create', { run: true })\n");
     assert!(message.contains("not a function") && message.contains("notes/notes"), "{message}");
-    assert!(position.starts_with("server/index.js:2:"), "{position}");
+    assert!(position.starts_with("server/notes.js:2:"), "{position}");
     let (message, _) = refused("import { jobs } from 'ferrobase:server'\njobs.define('step', 'run')\n");
     assert!(message.contains("not a function") && message.contains("step"), "{message}");
 }
@@ -369,7 +391,7 @@ fn a_job_name_twice() {
     let (message, position) =
         refused("import { jobs } from 'ferrobase:server'\njobs.define('send-notice', () => {})\njobs.define('send-notice', () => {})\n");
     assert!(message.contains("send-notice") && message.contains("twice"), "{message}");
-    assert!(position.starts_with("server/index.js:3:"), "{position}");
+    assert!(position.starts_with("server/notes.js:3:"), "{position}");
 }
 
 #[test]
@@ -484,9 +506,9 @@ fn the_objects_of_the_module_are_frozen() {
 #[test]
 fn a_bundle_with_no_registration_gives_an_empty_table() {
     let empty = Bundle::empty();
-    assert_eq!((empty.code.as_str(), empty.map.as_deref()), ("", None));
+    assert_eq!((empty.modules.len(), empty.packages.len()), (0, 0));
     let (_runtime, raw) = RuntimeThread::start(&empty, &RuntimeSettings::default()).unwrap();
-    let table = Registrations::check(raw, &schema()).unwrap();
+    let table = Registrations::check(raw, &schema(), &access()).unwrap();
     assert!(table.all.is_empty() && table.jobs.is_empty());
     assert_eq!(table.hooks, ferrobase_data::HookTable::default());
 }
@@ -517,8 +539,9 @@ fn declared_exports() -> Vec<String> {
 fn the_module_exports_exactly_the_names_that_the_declarations_give() {
     let declared = declared_exports();
     assert_eq!(declared.len(), 17, "{declared:?}");
-    let runtime = runtime("");
-    let exported = eval(&runtime, "import('ferrobase:server').then((module) => Object.keys(module).sort().join(','))");
+    // Only the entry module of a package imports `ferrobase:server`, so the entry keeps its namespace.
+    let runtime = runtime("import * as server from 'ferrobase:server'\nglobalThis.exported = Object.keys(server).sort().join(',')\n");
+    let exported = eval(&runtime, "globalThis.exported");
     // The one name that the declarations leave out: the entry that the build generates for the data steps of the
     // migrations calls it (`migration_step.rs`); app code does not.
     let hidden = "__registerMigrationStep";
@@ -731,20 +754,33 @@ fn text_encoder_and_text_decoder_follow_utf_8() {
 
 #[test]
 fn no_module_but_ferrobase_server_can_be_imported() {
-    let runtime = runtime("");
-    for name in
-        ["std", "os", "qjs:std", "qjs:os", "fs", "node:fs", "node:child_process", "./other.js", "/etc/passwd", "https://example.com/x.js"]
-    {
+    // Only the entry module of a package imports `ferrobase:server` (the resolver gives it the instance of its package); a
+    // script that is no module of the bundle gets nothing, also not `ferrobase:server`.
+    let runtime = runtime("import * as server from 'ferrobase:server'\nglobalThis.server = server\n");
+    for name in [
+        "std",
+        "os",
+        "qjs:std",
+        "qjs:os",
+        "fs",
+        "node:fs",
+        "node:child_process",
+        "./other.js",
+        "/etc/passwd",
+        "https://example.com/x.js",
+        "ferrobase:server",
+        "ferrobase:runtime",
+    ] {
         let result = eval(&runtime, &format!("import({name:?}).then(() => 'imported', (error) => 'refused: ' + error.message)"));
         assert!(result.starts_with("refused: "), "{name}: {result}");
     }
-    assert_eq!(eval(&runtime, "import('ferrobase:server').then((module) => typeof module.hooks)"), "object");
+    assert_eq!(eval(&runtime, "typeof server.hooks"), "object");
 }
 
 #[test]
 fn a_static_import_of_another_module_fails_the_load() {
     let error = load_error("import { readFileSync } from 'fs'\nreadFileSync('/etc/passwd')\n");
-    assert_eq!(error.code(), "bundle", "{error:?}");
+    assert_eq!(error.code(), "import_refused", "{error:?}");
 }
 
 #[test]
@@ -921,7 +957,7 @@ fn a_long_collection_operation_or_job_name_is_refused_and_not_copied() {
         "import { hooks } from 'ferrobase:server'\nconst c = 'x'.repeat(2 ** 20)\nfor (let i = 0; i < 3000; i++) hooks.before(c, 'create', () => {})\n",
     );
     assert!(message.contains("collection") && message.contains("longer than 256"), "{message}");
-    assert!(position.starts_with("server/index.js:3:"), "{position}");
+    assert!(position.starts_with("server/notes.js:3:"), "{position}");
     let (message, _) = refused(
         "import { jobs } from 'ferrobase:server'\nconst c = 'j'.repeat(2 ** 20)\nfor (let i = 0; i < 3000; i++) jobs.define(c + i, () => {})\n",
     );
@@ -936,9 +972,9 @@ fn more_registrations_than_the_cap_fail_the_load() {
     let error = load_error(
         "import { hooks } from 'ferrobase:server'\nconst run = () => {}\nfor (let i = 0; i < 20000; i++) { try { hooks.before('notes/notes', 'create', run) } catch {} }\n",
     );
-    let LoadError::Registration { message, position } = &error else { panic!("{error:?}") };
+    let LoadError::Registration { message, position, .. } = &error else { panic!("{error:?}") };
     assert!(message.contains("10000"), "{message}");
-    assert!(position.starts_with("server/index.js:3:"), "{position}");
+    assert!(position.starts_with("server/notes.js:3:"), "{position}");
     let (_runtime, raw) = start(
         "import { hooks } from 'ferrobase:server'\nconst run = () => {}\nfor (let i = 0; i < 10000; i++) hooks.before('notes/notes', 'create', run)\n",
     )
@@ -949,21 +985,22 @@ fn more_registrations_than_the_cap_fail_the_load() {
 #[test]
 fn a_hooked_stack_does_not_change_the_position_of_a_registration() {
     let tricks = [
-        "Error.prepareStackTrace = () => 'at (server/index.js:999:1\\x1b[2J\\r\\x07evil)'",
+        // The hook is locked: the assignment throws, and the position does not change.
+        "try { Error.prepareStackTrace = () => 'at (server/notes.js:999:1\\x1b[2J\\r\\x07evil)' } catch {}",
         "Error.stackTraceLimit = 0",
-        "Object.defineProperty(Error, 'prepareStackTrace', { value: () => 'at (server/index.js:999:1)', configurable: true })",
-        "Object.defineProperty(Error.prototype, 'stack', { get() { return '    at x (server/index.js:999:1)' }, configurable: true })",
+        "try { Object.defineProperty(Error, 'prepareStackTrace', { value: () => 'at (server/notes.js:999:1)', configurable: true }) } catch {}",
+        "Object.defineProperty(Error.prototype, 'stack', { get() { return '    at x (server/notes.js:999:1)' }, configurable: true })",
         "String.prototype.slice = function () { return 'A\\x1b[31m' + 'x'.repeat(2 ** 20) }",
-        "String.prototype.split = function () { return ['    at x (server/index.js:999:1)'] }",
+        "String.prototype.split = function () { return ['    at x (server/notes.js:999:1)'] }",
         "String.prototype.indexOf = function () { return -1 }",
-        "Reflect.apply = function () { return 'server/index.js:999:1' }",
+        "Reflect.apply = function () { return 'server/notes.js:999:1' }",
     ];
     for trick in tricks {
         let table =
             check(&format!("import {{ hooks }} from 'ferrobase:server'\n{trick}\nhooks.before('notes/notes', 'create', () => {{}})\n"))
                 .unwrap();
         let position = &table.all[0].position;
-        assert!(position.starts_with("server/index.js:3:"), "{trick}: {position:?}");
+        assert!(position.starts_with("server/notes.js:3:"), "{trick}: {position:?}");
         assert!(position.len() < 64, "{trick}: {position:?}");
     }
 }
@@ -1003,12 +1040,12 @@ fn the_registrations_survive_polluted_prototypes() {
             "import {{ hooks, jobs }} from 'ferrobase:server'\n{pollution}\nhooks.before('notes/notes', 'create', () => {{}})\njobs.define('step', () => {{}}, {{ attempts: 2 }})\nglobalThis.late = hooks\n"
         );
         let (runtime, raw) = start(&code).unwrap_or_else(|error| panic!("{pollution}: {error}"));
-        let table = Registrations::check(raw, &schema()).unwrap_or_else(|error| panic!("{pollution}: {error}"));
+        let table = Registrations::check(raw, &schema(), &access()).unwrap_or_else(|error| panic!("{pollution}: {error}"));
         let notes = CollectionName::parse("notes/notes").unwrap();
         assert_eq!(table.hooks.before[&(notes, Operation::Create)], vec![0], "{pollution}");
-        assert_eq!((table.jobs["step"], table.all[1].attempts), (1, Some(2)), "{pollution}");
+        assert_eq!((table.job_of(&PackageName::parse("notes").unwrap(), "step"), table.all[1].attempts), (Some(1), Some(2)), "{pollution}");
         let line = 2 + pollution.lines().count();
-        assert!(table.all[0].position.starts_with(&format!("server/index.js:{line}:")), "{pollution}: {}", table.all[0].position);
+        assert!(table.all[0].position.starts_with(&format!("server/notes.js:{line}:")), "{pollution}: {}", table.all[0].position);
         assert_eq!(eval(&runtime, "typeof globalThis.stolen"), "undefined", "{pollution}");
         let late = eval(&runtime, "try { late.before('notes/notes', 'create', () => {}); 'no error' } catch (error) { error.code }");
         assert_eq!(late, "unavailable_here", "{pollution}");
@@ -1197,29 +1234,29 @@ fn a_function_name_does_not_change_the_position_of_a_registration() {
          Object.defineProperty(f, 'name', { value: 'x\\n    at spoofed (server/evil.js:7:7)' })\n\
          f()\n",
     );
-    assert!(spoofed.starts_with("server/index.js:2:"), "{spoofed:?}");
+    assert!(spoofed.starts_with("server/notes.js:2:"), "{spoofed:?}");
     let computed = position_of(
         "import { hooks } from 'ferrobase:server'\n\
          const o = { ['a\\n    at (server/evil.js:1:1)']() { hooks.before('notes/notes', 'create', () => {}) } }\n\
          o['a\\n    at (server/evil.js:1:1)']()\n",
     );
-    assert!(computed.starts_with("server/index.js:2:"), "{computed:?}");
+    assert!(computed.starts_with("server/notes.js:2:"), "{computed:?}");
     let marks = position_of(
         "import { hooks } from 'ferrobase:server'\n\
          function g() { hooks.before('notes/notes', 'create', () => {}) }\n\
          Object.defineProperty(g, 'name', { value: 'a) (b:1:2) :9:9)' })\n\
          g()\n",
     );
-    assert!(marks.starts_with("server/index.js:2:"), "{marks:?}");
+    assert!(marks.starts_with("server/notes.js:2:"), "{marks:?}");
     let long = position_of(
         "import { hooks } from 'ferrobase:server'\n\
          function h() { hooks.before('notes/notes', 'create', () => {}) }\n\
          Object.defineProperty(h, 'name', { value: 'n'.repeat(10000) })\n\
          h()\n",
     );
-    assert!(long.starts_with("server/index.js:2:") && long.len() < 64, "{long:?}");
+    assert!(long.starts_with("server/notes.js:2:") && long.len() < 64, "{long:?}");
     let arrow = position_of("import { hooks } from 'ferrobase:server'\n;(() => hooks.before('notes/notes', 'create', () => {}))()\n");
-    assert!(arrow.starts_with("server/index.js:2:"), "{arrow:?}");
+    assert!(arrow.starts_with("server/notes.js:2:"), "{arrow:?}");
     let evaluated = position_of(
         "import { hooks } from 'ferrobase:server'\nglobalThis.hooks = hooks\neval(\"hooks.before('notes/notes', 'create', () => {})\")\n",
     );

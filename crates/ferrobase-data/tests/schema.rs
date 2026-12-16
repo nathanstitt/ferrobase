@@ -352,9 +352,10 @@ fn a_package_name_has_no_underscore_and_core_is_reserved() {
 
 #[test]
 fn a_table_name_that_sqlite_reserves_is_refused() {
-    // The package `sqlite` with the collection `things` makes the table `sqlite_things`, a name that SQLite reserves.
-    let error = Schema::from_compiled(&package("sqlite"), &one("", "", "null")).unwrap_err().to_string();
-    assert!(error.contains("sqlite_things"), "{error}");
+    // The package `sqlite` with the collection `things` would make the table `sqlite_things`, a name that SQLite reserves.
+    // The package name is refused first, so that table cannot be formed.
+    let error = PackageName::parse("sqlite").unwrap_err().to_string();
+    assert!(error.contains("sqlite"), "{error}");
 }
 
 /// The keywords that SQLite also takes as a column name in `CREATE TABLE`, through its fallback

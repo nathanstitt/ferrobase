@@ -24,6 +24,11 @@ fn start_with(code: &str, settings: PoolSettings) -> Result<Arc<Pool>, PoolError
     Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(pool_schema()), settings, TestTimer::held())
 }
 
+/// The values of the data entries of `name`, with no package.
+fn data(pool: &Pool, name: &str) -> Vec<serde_json::Value> {
+    pool.registry_data(name).unwrap().into_iter().map(|entry| entry.value).collect()
+}
+
 fn start(code: &str) -> Arc<Pool> {
     start_with(code, settings()).unwrap_or_else(|error| panic!("the pool did not start: {error}"))
 }
@@ -47,7 +52,7 @@ fn a_name_that_the_catalogue_does_not_have_refuses_the_bundle() {
     let (code, message, position) = refusal("registries.provide('search.sources', ['notes'])\n");
     assert_eq!(code, "unknown_registry");
     assert_eq!(message, "registries.provide: the core declares no registry `search.sources`");
-    assert!(position.starts_with("server/index.js:2:"), "{position}");
+    assert!(position.starts_with("server/notes.js:2:"), "{position}");
     // The catalogue is the one of the settings: with the empty one, a test registry is unknown too.
     let empty = PoolSettings { registries: Catalogue::empty(), ..settings() };
     assert_eq!(refusal_with("registries.provide('test.labels', ['a'])\n", empty).0, "unknown_registry");
@@ -60,7 +65,10 @@ fn a_name_that_the_catalogue_does_not_have_refuses_the_bundle() {
 fn a_second_entry_of_a_registry_of_one_refuses_the_bundle() {
     let (code, message, _) = refusal("registries.provide('test.theme', 'dark')\nregistries.provide('test.theme', 'light')\n");
     assert_eq!(code, "registry_conflict");
-    assert_eq!(message, "registries.provide: the registry `test.theme` takes one entry, and the bundle gives a second one");
+    assert_eq!(
+        message,
+        "registries.provide: the registry `test.theme` takes one entry for each package, and the package notes gives a second one"
+    );
     // The twin: two entries of a registry of many load.
     assert!(start_with("registries.provide('test.labels', ['a'])\nregistries.provide('test.labels', ['b'])\n", settings()).is_ok());
 }
@@ -114,8 +122,8 @@ fn registry_data_gives_the_values_in_registration_order() {
         "Object.prototype.toJSON = () => 'stolen'\nArray.prototype.toJSON = () => 'stolen'\n\
          registries.provide('test.labels', ['a', 'b'])\nregistries.provide('test.theme', 'dark')\nregistries.provide('test.labels', ['c'])\n",
     );
-    assert_eq!(pool.registry_data("test.labels").unwrap(), vec![json!(["a", "b"]), json!(["c"])]);
-    assert_eq!(pool.registry_data("test.theme").unwrap(), vec![json!("dark")]);
+    assert_eq!(data(&pool, "test.labels"), vec![json!(["a", "b"]), json!(["c"])]);
+    assert_eq!(data(&pool, "test.theme"), vec![json!("dark")]);
     assert_eq!(pool.registry_data("test.greeters").unwrap_err(), RegistryError::Form("test.greeters".to_string()));
     assert_eq!(pool.registry_data("test.nothing").unwrap_err(), RegistryError::Unknown("test.nothing".to_string()));
     let table = pool.registrations();
@@ -133,10 +141,10 @@ fn after_a_swap_the_watch_fires_and_registry_data_gives_the_new_values() {
     // A refused bundle changes nothing and sends nothing.
     assert!(pool.swap(bundle(&format!("{PRELUDE}registries.provide('test.labels', [1])\n"))).is_err());
     assert!(!changed.has_changed().unwrap());
-    assert_eq!(pool.registry_data("test.labels").unwrap(), vec![json!(["old"])]);
+    assert_eq!(data(&pool, "test.labels"), vec![json!(["old"])]);
     pool.swap(bundle(&format!("{PRELUDE}registries.provide('test.labels', ['new', 'newer'])\n"))).unwrap();
     runtime.block_on(async { tokio::time::timeout(HANG_GUARD, changed.changed()).await.expect("the watch").unwrap() });
-    assert_eq!(pool.registry_data("test.labels").unwrap(), vec![json!(["new", "newer"])]);
+    assert_eq!(data(&pool, "test.labels"), vec![json!(["new", "newer"])]);
 }
 
 /// L7 (spec 6.6, test 7; ruling 15).
@@ -157,7 +165,7 @@ fn more_entries_than_max_entries_refuse_the_bundle() {
     let (code, message, position) = refusal(&labels(5));
     assert_eq!(code, "registry_conflict");
     assert_eq!(message, "registries.provide: the registry `test.labels` takes at most 4 entries, and the bundle gives more");
-    assert!(position.starts_with("server/index.js:6:"), "{position}");
+    assert!(position.starts_with("server/notes.js:6:"), "{position}");
     assert!(start_with(&labels(4), settings()).is_ok());
     let greeters = |count: usize| "registries.provide('test.greeters', () => ({ greeting: 'x' }))\n".repeat(count);
     assert_eq!(refusal(&greeters(9)).0, "registry_conflict");
@@ -173,7 +181,7 @@ fn provide_after_the_load_throws_unavailable_here() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let answer = runtime.block_on(async { tokio::time::timeout(HANG_GUARD, pool.run_for_tests("late", "null")).await.expect("an answer") });
     assert_eq!(answer.unwrap(), "\"unavailable_here\"");
-    assert_eq!(pool.registry_data("test.labels").unwrap(), Vec::<serde_json::Value>::new());
+    assert_eq!(data(&pool, "test.labels"), Vec::<serde_json::Value>::new());
 }
 
 /// L9.
@@ -226,14 +234,14 @@ fn a_lone_surrogate_is_a_fault_with_its_path() {
 #[test]
 fn a_proxy_value_is_copied_as_plain_data() {
     let pool = start("registries.provide('test.labels', new Proxy(['a', 'b'], {}))\n");
-    assert_eq!(pool.registry_data("test.labels").unwrap(), vec![json!(["a", "b"])]);
+    assert_eq!(data(&pool, "test.labels"), vec![json!(["a", "b"])]);
 }
 
 /// R5: a `toJSON` on `String.prototype` has no effect on a text.
 #[test]
 fn a_to_json_on_the_string_prototype_has_no_effect() {
     let pool = start("String.prototype.toJSON = () => 'stolen'\nregistries.provide('test.theme', 'dark')\n");
-    assert_eq!(pool.registry_data("test.theme").unwrap(), vec![json!("dark")]);
+    assert_eq!(data(&pool, "test.theme"), vec![json!("dark")]);
 }
 
 /// R6: a getter at an index of `Array.prototype` does not fill a hole.

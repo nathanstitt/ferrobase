@@ -788,16 +788,31 @@ pub fn api(state: HttpState) -> Router {
     api_with(state, Router::new())
 }
 
-/// [`api`] with the more routes of [`router_with`].
-pub(crate) fn api_with(state: HttpState, extra: Router<HttpState>) -> Router {
-    Router::new()
-        .nest("/api/auth", router_with(state, extra))
-        .route("/api", any(not_found))
-        .route("/api/", any(not_found))
-        .route("/api/{*rest}", any(not_found))
+/// [`api`] without the route `/api/{*rest}`: for a server whose own router has that route and answers with
+/// [`not_found_answer`] for a path that no package serves. `/api`, `/api/` and `/api/auth` keep their answers.
+pub fn api_without_rest(state: HttpState) -> Router {
+    api_shaped(state, Router::new(), false)
 }
 
-/// [`api`] with the test route `POST /api/auth/_test/clock` (feature `test-support`), which moves `clock`. Only the
+/// [`api`] with the more routes of [`router_with`].
+pub(crate) fn api_with(state: HttpState, extra: Router<HttpState>) -> Router {
+    api_shaped(state, extra, true)
+}
+
+/// The router of [`api`]; `rest` says if it has the route `/api/{*rest}`.
+fn api_shaped(state: HttpState, extra: Router<HttpState>, rest: bool) -> Router {
+    let router = Router::new().nest("/api/auth", router_with(state, extra)).route("/api", any(not_found)).route("/api/", any(not_found));
+    if rest { router.route("/api/{*rest}", any(not_found)) } else { router }
+}
+
+/// The answer of `/api/{*rest}`: no route has this path. A router that has that route in place of [`api`] gives it for
+/// a path that no package serves.
+#[must_use]
+pub fn not_found_answer() -> AuthError {
+    AuthError::new("not_found", 404, "no route has this path")
+}
+
+/// [`api_without_rest`] with the test route `POST /api/auth/_test/clock` (feature `test-support`), which moves `clock`. Only the
 /// binary `ferrobase-test` serves it: the binary `ferrobase` serves [`api`], whatever the features of the build.
 ///
 /// The body is `{"advanceMs": <ms>}`; the answer is `{"now": <ms>}`, the new time.
@@ -827,11 +842,12 @@ pub fn api_with_clock(state: HttpState, clock: crate::test_support::ShiftedClock
         state.auth.mails_settled().await;
         Json(serde_json::json!({}))
     });
-    api_with(state, Router::new().route("/_test/clock", route).route("/_test/mails-settled", mails))
+    // Like `api_without_rest`: the one server that serves this router has the route `/api/{*rest}` in its router of routes.
+    api_shaped(state, Router::new().route("/_test/clock", route).route("/_test/mails-settled", mails), false)
 }
 
 async fn not_found() -> AuthError {
-    AuthError::new("not_found", 404, "no route has this path")
+    not_found_answer()
 }
 
 /// The answer to a method that the route's path does not have.

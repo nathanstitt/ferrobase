@@ -585,29 +585,38 @@ impl std::fmt::Debug for TestSeams {
     }
 }
 
-/// The web build of `serve` of the app in `app` (the web app and the server module, into `out`), with the React
-/// Compiler cache in `cache`. `server_fields_module` is the text that `server/ferrobase-fields.ts` must have when server
-/// code imports it (`None`: no check). Each warning of the build is one log line at `warn` and does not stop anything;
+/// The web build of `serve` of the app in `app` (the web app and the server code of each package, into `out`), with the
+/// React Compiler cache in `cache`. `server_fields_modules` is the text that `server/ferrobase-fields.ts` of each package
+/// must have when its server code imports it, by package (no text: no check). The server code is built here, in the order of the base set,
+/// so that a prebuilt build and a build of `serve` load the same packages in the same order. Each warning of the build is
+/// one log line at `warn` and does not stop anything;
 /// React Compiler gives at most one warning `react_compiler_restart` for a build, whose text tells the operator to
 /// restart the server. A cache that the build refuses (`cache_dir_invalid`: a file at its place, or a place inside the
 /// app's sources) does not stop the server: it is one log line at `warn` with the code and the reason, and the build
 /// runs with no cache. The build refuses it before it writes anything. What React Compiler did is one log line at
 /// `info`.
 async fn build_web(
-    app: &Path,
-    server_fields_module: Option<String>,
+    app: &App,
+    server_fields_modules: std::collections::BTreeMap<String, String>,
     out: &Path,
     minify: bool,
     source_maps: SourceMaps,
     cache: PathBuf,
 ) -> anyhow::Result<()> {
+    let app_argument = app.dir.to_string_lossy().into_owned();
+    let (server, _) = backend::build_server_bundle(app, &server_fields_modules, &app_argument).await;
+    let server_entries = backend::server_entries_of(app);
+    let app = &app.dir;
+    let server = server.with_context(|| format!("the web build of {} failed", app.display()))?;
     let mut options = BuildOptions {
+        watch: ferrobase_build::CompileWatch::default().with_server_entries(server_entries),
         minify,
         source_maps,
         env: ferrobase_build::process_environment(),
-        server_fields_module,
-        app_argument: app.to_string_lossy().into_owned(),
+        server_fields_modules,
+        app_argument,
         cache: Some(cache),
+        server_bundle: Some(server),
         ..Default::default()
     };
     let output = match ferrobase_build::build_web(app, out, &options).await {
@@ -699,7 +708,7 @@ pub(crate) struct LoadedBuild {
     pub(crate) site: Arc<StaticSite>,
     /// The build id of the manifest.
     pub(crate) build_id: String,
-    /// The server bundle (`server/index.js` and its map), which the pool of `serve` runs.
+    /// The server bundle (the entry module of each package, its chunks and their maps), which the pool of `serve` runs.
     pub(crate) server: Bundle,
 }
 
@@ -720,23 +729,64 @@ fn read_server_file(
     String::from_utf8(bytes).with_context(|| format!("{path} is not UTF-8 text"))
 }
 
+/// The server bundle of a verified build: the entry module of each package and the chunks, with their maps, and the set of
+/// `app`. The packages of the build must be the packages of `app` that have server code, at the same versions and in the
+/// same order: a build made for another set of packages would load code that the app does not name, or leave one out
+/// (plan 4a-2, ruling 14), and a build of another version of a package is the code of that version.
+fn read_server_bundle(
+    dir: &Path,
+    manifest: &ferrobase_build::BuildManifest,
+    expected: &[(String, String)],
+    access: ferrobase_data::PackageAccess,
+) -> anyhow::Result<Bundle> {
+    let built: Vec<(String, String)> =
+        manifest.server.packages.iter().map(|package| (package.name.clone(), package.version.clone())).collect();
+    if built != expected {
+        let list = |packages: &[(String, String)]| {
+            packages.iter().map(|(name, version)| format!("{name}@{version}")).collect::<Vec<_>>().join(", ")
+        };
+        bail!(
+            "the build has the server code of the packages [{}], and the app has server code in the packages [{}], at these versions and in this order: build the app again",
+            list(&built),
+            list(expected)
+        );
+    }
+    let read = |name: &str, map: &str| -> anyhow::Result<ferrobase_js::BundleModule> {
+        Ok(ferrobase_js::BundleModule {
+            name: name.to_string(),
+            code: read_server_file(dir, name, &manifest.server.files)?,
+            map: Some(read_server_file(dir, map, &manifest.server.files)?),
+        })
+    };
+    let mut modules = Vec::new();
+    let mut packages = Vec::new();
+    for package in &manifest.server.packages {
+        modules.push(read(&package.entry, &package.map)?);
+        let name = ferrobase_data::PackageName::parse(&package.name)
+            .with_context(|| format!("build.json names the package \"{}\", which is not a package name", package.name))?;
+        packages.push(ferrobase_js::BundlePackage { package: name, entry: package.entry.clone() });
+    }
+    for chunk in &manifest.server.modules {
+        modules.push(read(&chunk.file, &chunk.map)?);
+    }
+    Ok(Bundle { modules, packages, access, build_id: manifest.build_id.clone() })
+}
+
 /// Verifies the build output in `dir` against its `build.json`, loads its web files for serving, with the headers of
 /// the HTML answers (auth spec 11.2: the policy holds the hash of each inline script of the index), and reads its server
-/// bundle.
-async fn load_build(dir: &Path, settings: &AuthSettings) -> anyhow::Result<LoadedBuild> {
+/// bundle for the packages of `app` (see [`read_server_bundle`]).
+async fn load_build(dir: &Path, settings: &AuthSettings, app: &App) -> anyhow::Result<LoadedBuild> {
     let dir = dir.to_path_buf();
     let settings = settings.clone();
+    let expected = backend::server_package_versions(app);
+    let access = backend::access_of(app)?;
     tokio::task::spawn_blocking(move || {
         let refused = || format!("the build in {} cannot be served", dir.display());
         let manifest = ferrobase_build::read_manifest(&dir).with_context(refused)?;
         let mut site = StaticSite::load(&dir, &manifest).with_context(refused)?;
         let headers = static_files::html_headers(&settings, site.script_hashes()).map_err(|error| anyhow::anyhow!(error.message))?;
         site.set_html_headers(headers);
-        let server = Bundle {
-            code: read_server_file(&dir, &manifest.server.entry, &manifest.server.files).with_context(refused)?,
-            map: Some(read_server_file(&dir, &manifest.server.map, &manifest.server.files).with_context(refused)?),
-            build_id: manifest.build_id.clone(),
-        };
+        let server = read_server_bundle(&dir, &manifest, &expected, access).with_context(refused)?;
         Ok(LoadedBuild { site: Arc::new(site), build_id: manifest.build_id, server })
     })
     .await
@@ -905,11 +955,15 @@ pub struct AuthServe {
 }
 
 impl AuthServe {
-    /// The parts of the binary `ferrobase`: the system timer, the routes of `ferrobase_auth::http::api`, nothing at
-    /// the open.
+    /// The parts of the binary `ferrobase`: the system timer, the routes of `ferrobase_auth::http::api_without_rest`
+    /// (the route `/api/{*rest}` is in the router of the routes of the packages), nothing at the open.
     #[must_use]
     pub fn product() -> AuthServe {
-        AuthServe { timer: Arc::new(ferrobase_sync::time::SystemTimer), api: Box::new(ferrobase_auth::http::api), opened: Box::new(|_| ()) }
+        AuthServe {
+            timer: Arc::new(ferrobase_sync::time::SystemTimer),
+            api: Box::new(ferrobase_auth::http::api_without_rest),
+            opened: Box::new(|_| ()),
+        }
     }
 }
 
@@ -1389,13 +1443,15 @@ async fn start(
     if settings.mail.transport == mail_settings::MailTransport::Smtp {
         settings.mail.smtp_config(&public_host)?;
     }
-    // A directory that does not verify stops the start before anything is built: no fallback to a build.
-    let prebuilt_build = match prebuilt {
-        Some(dir) => Some(load_build(dir, &auth_inputs.settings).await?),
-        None => None,
-    };
     // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
     let app = App::load(app_dir, &auth_inputs.settings.manager_roles).await?;
+    let base_set = reload::base_set_of(&app);
+    // A directory that does not verify stops the start before anything is built: no fallback to a build. It loads after
+    // the app: the bundle of the build must have the packages of the app (plan 4a-2, ruling 14).
+    let prebuilt_build = match prebuilt {
+        Some(dir) => Some(load_build(dir, &auth_inputs.settings, &app).await?),
+        None => None,
+    };
     // The mail templates of the app (plan 1e-3, ruling 5): a bad one stops the start here, before the long builds and
     // before the database opens; the message names the file and the line.
     let templates = backend::load_templates(&app)?;
@@ -1408,14 +1464,14 @@ async fn start(
             // the web build reads and writes `cache`: the database is in `db`.
             let build = data.join("build");
             let maps = if source_maps { SourceMaps::Served } else { SourceMaps::None };
-            let fields = types_command::generated_types(&app)?.fields;
-            let built = build_web(&app.dir, Some(fields), &build, false, maps, data.join("cache")).await;
+            let fields_modules = types_command::fields_modules(&app)?;
+            let built = build_web(&app, fields_modules, &build, false, maps, data.join("cache")).await;
             if let Some(types_command::ServeTypes::NotWritten(error)) = &types {
                 let command = types_command::types_command_line(&app.dir);
                 if let Err(build_error) = built {
                     if needs_fields_module(&build_error) {
                         bail!(
-                            "the generated types of the server code could not be written ({error:#}), and the server code imports server/ferrobase-fields.ts, which is not current. Run `{command}` on a copy of the app that can be written, or serve a build of it with --prebuilt <dir>"
+                            "the generated types of the server code could not be written ({error:#}), and the server code imports a ferrobase-fields.ts of a package, which is not current. Run `{command}` on a copy of the app that can be written, or serve a build of it with --prebuilt <dir>"
                         );
                     }
                     return Err(build_error);
@@ -1425,21 +1481,21 @@ async fn start(
             } else {
                 built?;
             }
-            (load_build(&build, &auth_inputs.settings).await?, "built now".to_string())
+            (load_build(&build, &auth_inputs.settings, &app).await?, "built now".to_string())
         }
     };
     let LoadedBuild { site, build_id, server } = loaded;
     // The build id of a prebuilt directory is text of its `build.json`, and the source names the directory. The text log
     // format quotes and escapes each text field (`log_format.rs`): an escape here again would double each backslash.
     tracing::info!(%build_id, files = site.len(), %source, "web files ready");
-    let code_bytes = server.code.len();
+    let code_bytes: usize = server.modules.iter().map(|module| module.code.len()).sum();
     let inputs = BackendInputs::of_build(app, server, templates)?;
     // The native bundles of `--native` and `--prebuilt-native`: built (or read), imported and released, after the web
     // build and before the database opens. A failed build stops the start, as a failed web build does; a store that is
     // damaged does not (`release_at_start`).
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
     let native = &settings.native;
-    let released = ota::release_at_start(&inputs.app.dir, data, native, now).await?;
+    let released = ota::release_at_start(&inputs.app.dir, &backend::server_entries_of(&inputs.app), data, native, now).await?;
     // The update store. One bad OTA file must not stop the web app and sync (review of Task 14, item 2): a store that
     // does not load, or a line that does not verify, offers no update, with an `ERROR` line.
     let plain_js = if native.allow_plain_js { ota::PlainJs::Allow } else { ota::PlainJs::Refuse };
@@ -1531,6 +1587,7 @@ async fn start(
         prebuilt: prebuilt.map(Path::to_path_buf),
         source_maps,
         ledger,
+        base_set,
         builds: std::sync::atomic::AtomicU64::new(0),
         auth: reload_settings,
     });
@@ -1744,9 +1801,17 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let log = crate::test_log::Capture::start();
         let _bounds = ferrobase_build::compiler_bounds::zero_bounds();
-        super::build_web(app.path(), None, &data.path().join("build"), false, super::SourceMaps::None, data.path().join("cache"))
-            .await
-            .unwrap();
+        let loaded = crate::app::App::load(app.path(), &[]).await.unwrap();
+        super::build_web(
+            &loaded,
+            Default::default(),
+            &data.path().join("build"),
+            false,
+            super::SourceMaps::None,
+            data.path().join("cache"),
+        )
+        .await
+        .unwrap();
         let text = log.text();
         let warnings: Vec<&str> = text.lines().filter(|l| l.contains(" WARN ")).collect();
         assert_eq!(warnings.len(), 1, "{text}");

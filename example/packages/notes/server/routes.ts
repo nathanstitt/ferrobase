@@ -1,4 +1,4 @@
-// The routes of the example (below `/api/app`), the schedule of the digest, and the counter of shares.
+// The routes of the example (below `/api/notes`), the schedule of the digest, and the counter of shares.
 import { cron, kv, reject, routes, tokens } from 'ferrobase:server'
 import { eq } from '@ferrobase/client/filter'
 import { fields } from './ferrobase-fields'

@@ -38,7 +38,7 @@ The module `ferrobase:server` has more than hooks and jobs. This part lists rout
 
 ### Routes
 
-`routes.get`, `routes.post`, `routes.put`, `routes.patch` and `routes.delete` register a route below `/api/app`. They work only while the entry module loads. A route is a function `(request, ctx) => Response`. A route that answers with anything else gives a 500.
+`routes.get`, `routes.post`, `routes.put`, `routes.patch` and `routes.delete` register a route below `/api/<package>`. They work only while the entry module loads. A route is a function `(request, ctx) => Response`. A route that answers with anything else gives a 500.
 
 ```ts
 import { routes } from 'ferrobase:server'
@@ -102,7 +102,7 @@ const server = await startServer({ app: '/path/to/app', prebuilt: '/path/to/web-
 await server.clock.advance(60_000) // moves the clock of jobs, cron and timers
 await server.jobs.idle() // no schedule is due and no job runs
 await server.hooks.settled() // no `after` hook is queued or running
-const answer = await server.fetch('/api/app/hello')
+const answer = await server.fetch('/api/notes/hello')
 await server.stop()
 ```
 
@@ -110,7 +110,7 @@ await server.stop()
 
 ```ts
 const alice = await server.signIn({ role: 'member' })
-const answer = await alice.fetch('/api/app/notes/n1/title')
+const answer = await alice.fetch('/api/notes/notes/n1/title')
 ```
 
 The server has a data directory of its own that it removes at its end. The control routes below `/_test/` answer only a peer on a loopback address. `serve` and `dev` have no control route. The clock moves the jobs, the cron and the timers. It does not move the limits of hooks and calls: a test cannot make a call time out with the clock.

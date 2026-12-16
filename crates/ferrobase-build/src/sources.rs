@@ -342,6 +342,37 @@ pub(crate) fn check_app_read(app: &Path, path: &Path) -> Result<PathBuf, Refusal
     Ok(canonical)
 }
 
+/// The read rule for a file of a package of the app that the server build reads: the canonical path must be inside
+/// `package_dir` (the canonical directory of the package, also when the app links it from outside the app), not under a
+/// `node_modules` below it, not a hidden file with no extension, and not in a hidden directory of the package. Returns
+/// the canonical path.
+///
+/// # Errors
+///
+/// A [`Refusal`] when the path does not exist or is elsewhere.
+pub(crate) fn check_package_file(app: &Path, package_dir: &Path, path: &Path) -> Result<PathBuf, Refusal> {
+    let canonical = path.canonicalize().map_err(|_| Refusal { path: display(app, &normalize(path)), reason: "does not exist".into() })?;
+    if !in_package_source(package_dir, &canonical) {
+        return Err(Refusal {
+            path: display(app, &canonical),
+            reason: "is outside the directory of its package or under node_modules; a package may read only its own files here".into(),
+        });
+    }
+    if is_hidden_without_extension(&canonical) {
+        return Err(Refusal {
+            path: display(app, &canonical),
+            reason: "is a hidden file with no extension; it is no script and no import may load it".into(),
+        });
+    }
+    check_not_hidden(package_dir, &canonical).map_err(|refusal| Refusal { path: display(app, &canonical), reason: refusal.reason })?;
+    Ok(canonical)
+}
+
+/// Whether `canonical` is a file below `package_dir` (both canonical) with no `node_modules` component between them.
+pub(crate) fn in_package_source(package_dir: &Path, canonical: &Path) -> bool {
+    canonical.strip_prefix(package_dir).is_ok_and(|rest| !has_node_modules(rest))
+}
+
 /// Checks a read that build code in QuickJS asks for (`crate::uniwind`): the canonical path must be
 /// inside the app directory (not a hidden file or directory, except pnpm's `.pnpm`), or inside the root of a package of the app's `node_modules` (made
 /// canonical, so a linked package's real root counts). Returns the canonical path.

@@ -96,15 +96,15 @@ function mailFields(options) {
     return { to, replyTo, subject, text, html, template, data: sent }
 }
 
-function mailSend(options) {
+function mailSend(P, options) {
     // Not an async function: at the load, in a hook and in a transaction `mail.send` throws at once, as `fetch` does.
     checkTimers('mail.send')
-    return sendMail(options)
+    return sendMail(P, options)
 }
 
-async function sendMail(options) {
+async function sendMail(P, options) {
     const fields = mailFields(options)
-    // `ask` throws the `FerrobaseError` of an answer with an error.
-    const answer = await ask(sideRequest('mail.send', newSideHandle(), fields))
+    // `askIn` throws the `FerrobaseError` of an answer with an error.
+    const answer = await askIn(P, sideRequest('mail.send', newSideHandle(), fields))
     return { transport: answer.transport, code: answer.code }
 }

@@ -80,7 +80,7 @@ fn rejecting(reason: &str) -> String {
 }
 
 fn set_server_code(app: &Path, code: &str) {
-    std::fs::write(app.join("server/index.ts"), code).unwrap();
+    std::fs::write(app.join("packages/notes/server/index.ts"), code).unwrap();
 }
 
 /// A write of a note with `title` by alice (a user of the server on `data`); the write result.
@@ -173,6 +173,55 @@ async fn a_changed_schema_is_refused_with_schema_changed() {
     sighup(&server);
     let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed"]);
     assert_eq!(event["fields"]["event"], "schema_changed", "{event}");
+    assert_eq!(event["level"], "ERROR", "{event}");
+    assert_eq!(
+        rejected_reason(&write_note(&server, data.path(), "n1", " ").await),
+        Some("title_required"),
+        "the code of the refused build serves"
+    );
+}
+
+/// T4 (plan 4a-2, ruling 16): a package directory that comes after the start changes the base set, and a reload does not
+/// load a new base set (4c does): the reload is refused with `base_set_changed`, and the old build serves. The new
+/// package has no schema, so the schema version is the same and only the base set differs.
+#[tokio::test]
+async fn a_new_package_directory_is_refused_with_base_set_changed() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    let (server, lines, _) = serve(app.path(), data.path(), &[]);
+    common::manifest::write_manifest(app.path(), "crm", &[]);
+    set_server_code(app.path(), &rejecting("new_package"));
+    sighup(&server);
+    let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed", "base_set_changed"]);
+    assert_eq!(event["fields"]["event"], "base_set_changed", "{event}");
+    assert_eq!(event["level"], "ERROR", "{event}");
+    assert_eq!(
+        rejected_reason(&write_note(&server, data.path(), "n1", " ").await),
+        Some("title_required"),
+        "the code of the refused build serves"
+    );
+
+    // The twin: with the directory gone, the same code reloads.
+    std::fs::remove_dir_all(app.path().join("packages/crm")).unwrap();
+    sighup(&server);
+    let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed", "base_set_changed"]);
+    assert_eq!(event["fields"]["event"], "reloaded", "{event}");
+    assert_eq!(rejected_reason(&write_note(&server, data.path(), "n2", "a note").await), Some("new_package"));
+}
+
+/// A change of the peers of a package, with the same base set and the same schemas, is refused with its own event
+/// `peers_changed` (as `schema_changed` and `base_set_changed` have theirs), and the old build serves.
+#[tokio::test]
+async fn a_change_of_the_peers_is_refused_with_peers_changed() {
+    let app = example_copy();
+    common::manifest::write_manifest(app.path(), "ztools", &[]);
+    let data = tempfile::tempdir().unwrap();
+    let (server, lines, _) = serve(app.path(), data.path(), &[]);
+    common::manifest::write_manifest(app.path(), "ztools", &[("notes", "*")]);
+    set_server_code(app.path(), &rejecting("new_peers"));
+    sighup(&server);
+    let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed", "base_set_changed", "peers_changed"]);
+    assert_eq!(event["fields"]["event"], "peers_changed", "{event}");
     assert_eq!(event["level"], "ERROR", "{event}");
     assert_eq!(
         rejected_reason(&write_note(&server, data.path(), "n1", " ").await),

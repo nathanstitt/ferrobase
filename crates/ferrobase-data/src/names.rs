@@ -114,7 +114,8 @@ const CORE: &str = "core";
 pub const MAX_PACKAGE_NAME_BYTES: usize = 32;
 
 /// The names that no package can have (spec 6.1, ruling 4 of plan 4a-1), sorted: the names of the core, the first
-/// segment of each core path below `/api/`, and the first word of each core table whose name starts with `_`. A test of
+/// segment of each core path below `/api/`, the first word of each core table whose name starts with `_`, and `sqlite`
+/// (the first word of the tables that SQLite keeps, `sqlite_master` and `sqlite_sequence`). A test of
 /// the binary (`tests/reserved_names.rs`) fails when a core table or a core path has a word that is not here.
 pub const RESERVED_PACKAGE_NAMES: &[&str] = &[
     "acme",
@@ -155,6 +156,7 @@ pub const RESERVED_PACKAGE_NAMES: &[&str] = &[
     "sessions",
     "settings",
     "signing",
+    "sqlite",
     "static",
     "sync",
     "test",
@@ -178,10 +180,16 @@ pub fn first_table_word(table: &str) -> Option<&str> {
 /// core table and for a table of a package that is not in `packages`.
 #[must_use]
 pub fn table_owner<'a>(table: &str, packages: &'a BTreeSet<PackageName>) -> Option<&'a PackageName> {
-    let rest = table.strip_prefix('_').unwrap_or(table);
-    let (word, _) = rest.split_once('_')?;
+    let word = table_word(table)?;
     // A table name is an SQL identifier: `Notes_x` is `notes_x`.
     packages.iter().find(|package| package.as_str().eq_ignore_ascii_case(word))
+}
+
+/// The word of a table name that can be the name of a package: the text before the first `_` of the name, after the
+/// `_` that a private table starts with.
+pub(crate) fn table_word(table: &str) -> Option<&str> {
+    let rest = table.strip_prefix('_').unwrap_or(table);
+    rest.split_once('_').map(|(word, _)| word)
 }
 
 fn package_text_ok(text: &str) -> bool {

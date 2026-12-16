@@ -65,7 +65,7 @@ The first users are new (greenfield) apps of the same kind as tinycld. tinycld d
 
 - An **app** is a shell, like tinycld. Packages are installed onto it. An app is one project repo: the shell configuration, the base package set, and the native binary project.
 - Ferrobase supplies the client shell. The app project configures it.
-- Each instance serves exactly one app, for one org.
+- Each instance serves one app. An instance serves one org, or, in shard mode (sub-project 9), many orgs in one process. Each org of a shard has its own data directory, databases, settings, JS packages, runtime pools, caches, sync state, job queues and locks. One org never sees the data, memory or state of another org. All orgs of a shard use the same binary: no org has its own Rust code.
 - **One store binary for each app**, used by all orgs. The user types the server URL. The binary has a fixed native-module set.
 - The store binary ships the bundle of the app's base package set. If the server's bundle id is the same (section 7), the app opens immediately with no download.
 - The app connects to one server at a time. To change servers, the app changes bundles.
@@ -589,6 +589,9 @@ Each sub-project gets its own spec, plan, and build.
 | 6 | Heavy primitives (MIME, images, omnidoc port), and the Tantivy engine if necessary | 3 |
 | 7 | Admin API, CLI, MCP, and built-in docs | 1; grows with each sub-project |
 | 8 | Test server, Playwright fixture, dev TLS, native e2e | 4, 5 |
+| 9 | Shards: many orgs in one process. An org object holds all state of one org (data directory, database pool, settings, JS packages, runtime pools, caches, sync state, job queues, backup locks); the server chooses the org of each request by its host name. Org isolation is a security boundary, and tests prove it: no JS runtime serves two orgs, and no cache, static or lock is shared between orgs. No Rust code for each org. Server JS of each org's own (its own server code, not only its own package set) is a goal if the design makes it feasible; it can come in a later part | 1, 3, 4 |
+
+Until sub-project 9 is built, new code adds no process-wide state (a `static`, a global cache, a process-wide lock): state belongs to the app object, so that it can move to the org object. Decided by the owner on 2026-12-15.
 
 Sub-project 5 can start after the thin slice and run in parallel with 1 to 4. It has five parts. Each part has its own spec, plan and build.
 

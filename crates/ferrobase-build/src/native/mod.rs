@@ -9,7 +9,7 @@
 //! else runs the Reanimated worklets transform (only when the app has `react-native-worklets`), and it
 //! lowers block scoping in the final chunk (`render_chunk`), because Hermes
 //! gives a loop one binding for all its turns. The guards of the web build stay: the read rule
-//! (`crate::sources`), and the refusal of server code (`ferrobase:server`, a file under `<app>/server/`, and a
+//! (`crate::sources`), and the refusal of server code (`ferrobase:server`, a file under `packages/<p>/server/`, and a
 //! package's `server.*` until the old hook path goes).
 use std::{
     borrow::Cow,
@@ -868,7 +868,7 @@ fn plugin(
         assets: findings.assets.clone(),
         resolved: findings.resolved.clone(),
         top_level_await: findings.top_level_await.clone(),
-        server_code: crate::server_module::ServerCode::load(app),
+        server_code: crate::server_module::ServerCode::load(app, &inputs.options.watch.server_entries())?,
         entry_code: inputs.entry_code.clone(),
         tsconfig: inputs.tsconfig.cloned(),
         errors: findings.errors.clone(),

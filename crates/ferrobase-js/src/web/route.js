@@ -21,9 +21,6 @@ const noCallerDb = (() => {
     return ObjectFreeze(db)
 })()
 
-/** The `db` of `ctx.admin`: full authority. */
-const adminDb = makeView('admin', null, 'ctx.admin.db')
-
 /** The `Request` of a route call, from the `{ method, url, headers, body }` of its input. */
 function routeRequest(init) {
     // The options have no prototype: a property that the app put on `Object.prototype` is not an option.
@@ -79,8 +76,10 @@ async function runRoute(entry, input) {
     // The user that the app sees can be changed by the app; the `db` of the context keeps its own copy.
     const user = input.user === null ? null : { id: input.user.id, role: input.user.role }
     const caller = input.user === null ? null : ObjectFreeze({ __proto__: null, id: input.user.id, role: input.user.role })
-    const admin = ObjectFreeze({ db: adminDb })
-    const ctx = { user, params: input.params, route: input.route, db: caller === null ? noCallerDb : makeView('route', caller, 'ctx.db'), admin }
+    // The `db` of `ctx.admin` has full authority; both views ask through the natives of the package of the route.
+    const P = entry.P
+    const admin = ObjectFreeze({ db: P.adminDb })
+    const ctx = { user, params: input.params, route: input.route, db: caller === null ? noCallerDb : makeView(P, 'route', caller, 'ctx.db'), admin }
     const value = await entry.run(routeRequest(input.request), ctx)
     await routeRespond(value)
     return { __proto__: null, result: 'null', record: null }

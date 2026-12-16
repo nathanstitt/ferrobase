@@ -877,6 +877,12 @@ pub struct DevSession {
     /// The inputs of the last backend that started (the backend procedure compares a new load with them, and starts
     /// them again when a new start fails before its migrations).
     inputs: Arc<BackendInputs>,
+    /// The watch that every engine of the session gets: it carries the `server` of the compiled manifest of each package,
+    /// which the guard of server code in a web or native build starts from.
+    watch: ferrobase_build::CompileWatch,
+    /// Set when a manifest change moved a server entry: the guard of a running engine was made with the old entries, so
+    /// the batch starts new engines.
+    entries_moved: bool,
     /// The schema version of the last backend that started (it stays when no backend runs after a failure): a new
     /// backend with another version is rule 3 of spec 10 (review of Task 24).
     last_version: String,
@@ -1316,6 +1322,8 @@ impl DevSession {
             seq: backend.seq,
             last_version: backend.schema_version.clone(),
             backend: Some(backend),
+            watch: ferrobase_build::CompileWatch::default().with_server_entries(crate::backend::server_entries_of(&inputs.app)),
+            entries_moved: false,
             inputs,
             settings,
             auth,
@@ -1580,7 +1588,10 @@ impl DevSession {
             )
             .route("/api", any(api_answer(shared.api.clone())))
             .route("/api/", any(api_answer(shared.api.clone())))
-            .route("/api/{*rest}", any(api_answer(shared.api.clone())))
+            // The route `/api/{*rest}` is in `routes`: it answers a package and the 404 JSON of each other path.
+            .route("/api/auth", any(api_answer(shared.api.clone())))
+            .route("/api/auth/", any(api_answer(shared.api.clone())))
+            .route("/api/auth/{*rest}", any(api_answer(shared.api.clone())))
             .route("/__ferrobase/dev/client.js", get(shell))
             .route(
                 super::tls::CA_PATH,
@@ -1874,6 +1885,7 @@ impl DevSession {
             cache: Some(self.data.join("cache")),
             engine: self.engine,
             external_ids: self.external.clone(),
+            watch: self.watch.clone(),
             ..DevOptions::default()
         }
     }
@@ -2022,13 +2034,15 @@ impl DevSession {
         if classified.is_empty() {
             return;
         }
-        let classes = classified.iter().fold(Classes::default(), |all, (_, classes)| all.union(*classes));
+        let mut classes = classified.iter().fold(Classes::default(), |all, (_, classes)| all.union(*classes));
         let changed: Vec<String> = classified.iter().filter_map(|(change, _)| app_path(&self.layout, &change.path)).collect();
         // Step 9, the backend procedure (spec 15). Its steps 1 to 3 go first: the check of step 3 waits for the writer,
         // and while it waits the loop serves the dev sockets and the lazy requests, before the web task of the batch
         // (review of Task 24). Its steps 4 to 7 run after the web task and before the frames of the pages: a new schema
         // version is rule 3 of spec 10.
         let restart = if classes.server { self.backend_procedure().await } else { None };
+        // A moved server entry changes the guard of each engine, so each engine starts again, as for a config file.
+        classes.config |= std::mem::take(&mut self.entries_moved);
         let web = self.work(&classified, classes).await;
         let schema_changed = match restart {
             Some(new) => self.restart(new).await,
@@ -2078,6 +2092,11 @@ impl DevSession {
         };
         self.layout.server_read.clone_from(&new.read);
         self.layout.backend_failed = false;
+        let entries = crate::backend::server_entries_of(&new.app);
+        if entries != self.watch.server_entries() {
+            self.watch.set_server_entries(entries);
+            self.entries_moved = true;
+        }
         let new = Arc::new(new);
         let Some(running) = &self.backend else {
             // Steps 2 and 3 are skipped when no backend runs.

@@ -72,6 +72,8 @@ ferrobase-react-compiler = { path = "../ferrobase-react-compiler" }
 # Rolldown's source map type (its version): the map of the compiler's output goes to Rolldown in this form, and the
 # server module finds the source file of a `require` call in its output.
 oxc_sourcemap.workspace = true
+# `PackageName`: the grammar of a package name, which the server build checks before it makes a module name of one.
+ferrobase-data = { path = "../ferrobase-data" }
 
 [target.'cfg(unix)'.dependencies]
 # The error numbers of a file system with no lock support (`EOPNOTSUPP`, `ENOTSUP`, `ENOLCK`) for the React Compiler

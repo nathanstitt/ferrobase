@@ -133,7 +133,7 @@ fn place_timings(code: &str, idle_runtimes: usize, index: usize, count: usize) -
         idle_runtimes,
         ..PoolSettings::default()
     };
-    let bundle = Bundle { code: code.to_string(), map: None, build_id: "call-load".to_string() };
+    let bundle = Bundle::single(ferrobase_data::PackageName::core(), code, None, "call-load");
     let pool = match Pool::start(bundle, Arc::new(schema), settings) {
         Ok(pool) => pool,
         Err(error) => {
@@ -149,12 +149,14 @@ fn place_timings(code: &str, idle_runtimes: usize, index: usize, count: usize) -
         }
     };
     // A top-level call names its job by name.
-    let Some(name) = pool.registrations().jobs.iter().find(|(_, at)| **at == index).map(|(name, _)| name.clone()) else {
+    let Some((package, name)) =
+        pool.registrations().jobs.iter().find(|(_, at)| **at == index).map(|((package, name), _)| (package.clone(), name.clone()))
+    else {
         eprintln!("the pool has no job at index {index}");
         std::process::exit(1);
     };
     let call = TopCall {
-        target: TopTarget::Job { name },
+        target: TopTarget::Job { package, name },
         input: "{\"payload\":null,\"job\":{\"id\":\"load\",\"name\":\"load\",\"attempt\":1}}".to_string(),
         origin: Origin { request_id: "call-load".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None },
         limit: Duration::from_secs(60),
@@ -197,7 +199,7 @@ fn kind(calls: usize, idle_runtimes: usize) -> RuntimeKind {
 }
 
 fn start(code: &str, kind: RuntimeKind) -> (RuntimeThread, Vec<ferrobase_js::RawRegistration>) {
-    let bundle = Bundle { code: code.to_string(), map: None, build_id: "call-load".to_string() };
+    let bundle = Bundle::single(ferrobase_data::PackageName::core(), code, None, "call-load");
     let settings = RuntimeSettings { memory_bytes: CALL_MEMORY, ..RuntimeSettings::default() };
     match RuntimeThread::start_kind(&bundle, &settings, kind, Arc::new(SystemTimer)) {
         Ok(started) => started,

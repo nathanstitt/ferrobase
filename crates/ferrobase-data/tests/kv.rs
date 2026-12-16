@@ -342,7 +342,7 @@ fn raw_sql_cannot_read_or_write_kv() {
     // In a transaction too, and the transaction stays usable.
     let tx = fx.begin();
     for text in statements {
-        let TxReply::Failed(error) = tx.request(TxRequest::Sql { text: text.into(), params: Vec::new() }) else {
+        let TxReply::Failed(error) = tx.request(TxRequest::Sql { text: text.into(), params: Vec::new(), scope: None }) else {
             panic!("{text} is not refused in a transaction")
         };
         assert_eq!(error.code, "forbidden_sql", "{text}: {}", error.message);

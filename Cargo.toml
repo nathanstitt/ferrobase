@@ -36,7 +36,8 @@ rusqlite = { version = "0.37", features = ["bundled", "preupdate_hook", "limits"
 # asked for (rounded to 8 bytes). Without it QuickJS counts `malloc_usable_size`/`malloc_size` of the C allocator
 # against the memory limit of a runtime, and on macOS a large block that the process freed can count megabytes that
 # the runtime never asked for: the limit was not the same on every OS (the ruling after review 6 of 3a).
-rquickjs = { version = "=0.15.0", features = ["futures", "rust-alloc"] }
+# `loader`: the resolver of the server bundle (`ferrobase-js` `resolver.rs`, plan 4a-2, fact B8).
+rquickjs = { version = "=0.15.0", features = ["futures", "rust-alloc", "loader"] }
 rolldown = "=1.3.2"
 rolldown_error = "=1.3.2"
 # The same versions that the rolldown crate uses; tests reach them directly.

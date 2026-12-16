@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path'
 import { startServer, type TestServer } from '@ferrobase/client/testing'
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest'
 
-const example = resolve(import.meta.dirname, '..')
+const example = resolve(import.meta.dirname, '../../..')
 const binary = process.env.FERROBASE_BIN ?? resolve(example, '../target/release/ferrobase')
 
 // The seed route is of this test only. It is a private route that makes a note through `ctx.db`, so that the rules of the
@@ -32,8 +32,8 @@ beforeAll(() => {
     web = join(root, 'web')
     cpSync(example, app, { recursive: true, filter: (path) => !/\/(node_modules|dist)$/.test(path) && !path.endsWith('/vite.config.ts') })
     symlinkSync(join(example, 'node_modules'), join(app, 'node_modules'))
-    writeFileSync(join(app, 'server/test-seed.ts'), SEED)
-    const entry = join(app, 'server/index.ts')
+    writeFileSync(join(app, 'packages/notes/server/test-seed.ts'), SEED)
+    const entry = join(app, 'packages/notes/server/index.ts')
     writeFileSync(entry, `${readFileSync(entry, 'utf8')}\nimport './test-seed'\n`)
     execFileSync(binary, ['build', '--app', app, '--out', web], { stdio: ['ignore', 'ignore', 'inherit'] })
 })
@@ -57,12 +57,12 @@ afterEach(async () => {
 type Caller = Awaited<ReturnType<TestServer['signIn']>>
 
 async function addNote(caller: Caller): Promise<void> {
-    const answer = await caller.fetch('/api/app/test-note', { method: 'POST' })
+    const answer = await caller.fetch('/api/notes/test-note', { method: 'POST' })
     expect(answer.status).toBe(200)
 }
 
 async function count(caller: Caller): Promise<unknown> {
-    const answer = await caller.fetch('/api/app/notes/count')
+    const answer = await caller.fetch('/api/notes/notes/count')
     expect(answer.status).toBe(200)
     const body: unknown = await answer.json()
     return typeof body === 'object' && body !== null && 'notes' in body ? body.notes : undefined
@@ -70,7 +70,7 @@ async function count(caller: Caller): Promise<unknown> {
 
 it('the count route counts only the notes of the caller', async () => {
     const server = await start()
-    expect((await server.fetch('/api/app/notes/count')).status, 'the route is private').toBe(401)
+    expect((await server.fetch('/api/notes/notes/count')).status, 'the route is private').toBe(401)
     const alice = await server.signIn()
     const bob = await server.signIn()
     expect(await count(alice)).toBe(0)

@@ -20,23 +20,22 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::HookTimer;
+use ferrobase_data::{HookTimer, PackageName};
 use rquickjs::object::Property;
 use rquickjs::{
     Array, ArrayBuffer, AsyncContext, AsyncRuntime, Ctx, Function, Module, Object, Persistent, Promise, Value, promise::PromiseState,
 };
 
+use crate::bundle::{RUNTIME_MODULE, instance_of};
 use crate::call::{Begun, CallEnd, CallEvent, CallTarget, RuntimeKind, TimeoutOf};
 use crate::error::{Thrown, call_end_of, call_end_of_error, describe};
-use crate::runtime::{Budget, Control, JS_STACK_BYTES, Message, Open, Start, State, load_error, note_kept, rejection_tracker, set_natives};
+use crate::runtime::{
+    Budget, Control, JS_STACK_BYTES, Message, Open, Start, State, load_error, note_kept, rejection_tracker, set_natives,
+    set_package_natives,
+};
 use crate::table::MAX_REGISTRATIONS;
-use crate::{LoadError, RawRegistration, RegistrationKind, TraceContext};
-
-/// The name of the entry module in each message and stack frame. It is never a path of the host.
-pub(crate) const ENTRY: &str = "server/index.js";
-
-/// The name of the module that Rust declares.
-const MODULE: &str = "ferrobase:server";
+use crate::web::INSTANCE_MODULE;
+use crate::{Bundle, BundlePackage, LoadError, RawRegistration, RegistrationKind, TraceContext};
 
 /// The call id that `RuntimeThread::running` gives while a write runtime that is made again loads the bundle. The pool
 /// gives its calls ids from 1.
@@ -114,10 +113,23 @@ fn interrupt(ends: &Mutex<Ends>, control: &Control, timer: &dyn HookTimer) -> bo
     ends.fired.is_some()
 }
 
-/// The two module promises of a load.
+/// The module promises of one step of a load: the runtime module, or the instance and the entry module of one package.
 struct Loading {
+    /// The name of the module that Rust declares (`ferrobase:runtime`, or the instance of a package).
+    what: String,
     module: Persistent<Promise<'static>>,
-    entry: Persistent<Promise<'static>>,
+    /// The entry module of the package; `None` for the runtime module.
+    entry: Option<Persistent<Promise<'static>>>,
+}
+
+/// `error` of the load of `package`: it names the package, and keeps the code of `error`. A time limit and the memory
+/// limit stay as they are (they are the limits of the whole runtime), and so does a fault of the glue (it is no fault of the
+/// package).
+fn in_package(package: &PackageName, error: LoadError) -> LoadError {
+    match error {
+        LoadError::Timeout(_) | LoadError::MemoryLimit { .. } | LoadError::Glue(_) => error,
+        other => LoadError::Package { package: package.clone(), error: Box::new(other) },
+    }
 }
 
 /// What a turn runs first.
@@ -220,7 +232,7 @@ impl Unit {
     /// interrupt). Gives the raw registration table.
     async fn load(
         &self,
-        code: &str,
+        bundle: &Bundle,
         limit: Duration,
         timer: &dyn HookTimer,
         deadline: Option<Instant>,
@@ -234,16 +246,30 @@ impl Unit {
         self.state.open.set(true);
         self.state.reset_rejections();
         let result = async {
-            let loading = self.start_modules(code).await;
-            // A native call does not stop at the interrupt; it can end after the deadline.
-            if past() {
-                return Err(LoadError::Timeout(limit));
+            // The resolver and the loader come before the first module: QuickJS asks the resolver at each declare.
+            self.state.refusals.clear();
+            let (resolver, loader) = crate::resolver::for_bundle(bundle, self.state.refusals.clone());
+            self.runtime.set_loader(resolver, loader).await;
+            let (loading, stage) = self.start_runtime().await?;
+            let mut stage = Some(stage);
+            self.settle(loading).await?;
+            // The packages load one after the other, in the order of the bundle (dependency order): the jobs of a package
+            // run before the next package loads.
+            for package in &bundle.packages {
+                // A refusal of an earlier package must not make an error of this one a refusal.
+                self.state.refusals.clear();
+                let loading = self.start_package(bundle, package, &mut stage).await.map_err(|error| in_package(&package.package, error));
+                // A native call does not stop at the interrupt; it can end after the deadline.
+                if past() {
+                    return Err(LoadError::Timeout(limit));
+                }
+                let settled = self.settle(loading?).await.map_err(|error| in_package(&package.package, error));
+                if past() {
+                    return Err(LoadError::Timeout(limit));
+                }
+                settled?;
             }
-            let settled = self.settle(loading?).await;
-            if past() {
-                return Err(LoadError::Timeout(limit));
-            }
-            settled
+            Ok(())
         }
         .await;
         self.state.open.set(false);
@@ -252,6 +278,7 @@ impl Unit {
         }
         if let Some(position) = self.state.too_many.take() {
             return Err(LoadError::Registration {
+                code: "registration",
                 message: format!("the bundle makes more than {MAX_REGISTRATIONS} registrations"),
                 position,
             });
@@ -260,28 +287,75 @@ impl Unit {
         if self.state.entry().is_none() {
             return Err(LoadError::Glue("the module ferrobase:server gave no entry function".to_string()));
         }
-        Ok(self.state.raw.take())
+        // The package of each registration, by its index: a call finds the package of its function here, for the lines of
+        // `console`, which has no package of its own.
+        *self.state.call_package.borrow_mut() = None;
+        let raw = self.state.raw.take();
+        *self.state.packages.borrow_mut() = raw.iter().map(|registration| registration.package.clone()).collect();
+        Ok(raw)
     }
 
-    /// Evaluates `ferrobase:server` and the entry module (their synchronous parts).
-    async fn start_modules(&self, code: &str) -> Result<Loading, LoadError> {
-        let memory = self.memory;
+    /// Sets the shared natives and evaluates `ferrobase:runtime` (its synchronous part). Gives the function `stage` of the
+    /// module, read from its namespace: no code of a package can import the module, so only Rust holds it.
+    async fn start_runtime(&self) -> Result<(Loading, Persistent<Function<'static>>), LoadError> {
         self.context
-            .with(|ctx| -> Result<Loading, LoadError> {
+            .with(|ctx| -> Result<(Loading, Persistent<Function<'static>>), LoadError> {
                 set_natives(&ctx, &self.state)?;
-                let (_, module) = Module::declare(ctx.clone(), MODULE, crate::web::server_module())
+                let (declared, promise) = Module::declare(ctx.clone(), RUNTIME_MODULE, crate::web::runtime_module())
                     .and_then(Module::eval)
                     .map_err(|error| LoadError::Glue(describe(&ctx, error)))?;
-                let module = Persistent::save(&ctx, module);
-                let (_, entry) = Module::declare(ctx.clone(), ENTRY, code)
-                    .and_then(Module::eval)
-                    .map_err(|error| load_error(Thrown::with_stack(&ctx, error), memory))?;
-                Ok(Loading { module, entry: Persistent::save(&ctx, entry) })
+                let stage = declared
+                    .get::<_, Function>("stage")
+                    .map_err(|error| LoadError::Glue(format!("ferrobase:runtime has no stage: {}", describe(&ctx, error))))?;
+                let loading = Loading { what: RUNTIME_MODULE.to_string(), module: Persistent::save(&ctx, promise), entry: None };
+                Ok((loading, Persistent::save(&ctx, stage)))
             })
             .await
     }
 
-    /// Runs the jobs until none is left, and reads the end of the two modules, then the rejections that nothing
+    /// Stages the natives of `package` in the private slot of `ferrobase:runtime` (its function `stage`, which only Rust
+    /// holds), evaluates its instance of `ferrobase:server`, which takes them once, and evaluates its entry module (their
+    /// synchronous parts). No other code of the package runs before the instance: the entry module is declared after it.
+    /// A failure to stage is a fault of the glue, and its message names the cause.
+    async fn start_package(
+        &self,
+        bundle: &Bundle,
+        package: &BundlePackage,
+        stage: &mut Option<Persistent<Function<'static>>>,
+    ) -> Result<Loading, LoadError> {
+        let memory = self.memory;
+        let Some(entry) = bundle.modules.iter().find(|module| module.name == package.entry) else {
+            return Err(LoadError::Glue(format!("the bundle has no module {}", package.entry)));
+        };
+        // A line of `console` while this package loads is of this package.
+        *self.state.call_package.borrow_mut() = Some(package.package.clone());
+        let instance = instance_of(&package.package);
+        self.context
+            .with(|ctx| -> Result<Loading, LoadError> {
+                let Some(saved) = stage.take() else {
+                    return Err(LoadError::Glue("the function stage of ferrobase:runtime is gone".to_string()));
+                };
+                let function = saved.restore(&ctx).map_err(|error| LoadError::Glue(describe(&ctx, error)))?;
+                let staged = set_package_natives(&ctx, &self.state, &package.package)
+                    .and_then(|natives| function.call::<_, ()>((natives,)))
+                    .map_err(|error| {
+                        LoadError::Glue(format!("the natives of {} were not staged: {}", package.package.as_str(), describe(&ctx, error)))
+                    });
+                *stage = Some(Persistent::save(&ctx, function));
+                staged?;
+                let (_, module) = Module::declare(ctx.clone(), instance.as_str(), INSTANCE_MODULE)
+                    .and_then(Module::eval)
+                    .map_err(|error| LoadError::Glue(describe(&ctx, error)))?;
+                let module = Persistent::save(&ctx, module);
+                let (_, entry) = Module::declare(ctx.clone(), entry.name.as_str(), entry.code.as_str())
+                    .and_then(Module::eval)
+                    .map_err(|error| load_error(Thrown::with_stack(&ctx, error), memory, &self.state.refusals))?;
+                Ok(Loading { what: instance.clone(), module, entry: Some(Persistent::save(&ctx, entry)) })
+            })
+            .await
+    }
+
+    /// Runs the jobs until none is left, and reads the end of the modules of the step, then the rejections that nothing
     /// handled.
     async fn settle(&self, loading: Loading) -> Result<(), LoadError> {
         let idle = self.runtime.idle().await;
@@ -292,26 +366,28 @@ impl Unit {
         self.context
             .with(|ctx| -> Result<(), LoadError> {
                 let module = loading.module.restore(&ctx)?;
-                let entry = loading.entry.restore(&ctx)?;
+                let entry = loading.entry.map(|entry| entry.restore(&ctx)).transpose()?;
                 if let Err(job) = idle {
                     let thrown =
                         job.into_value(&ctx).map_or_else(|error| Thrown::Message(error.to_string()), |value| Thrown::read(value, true));
-                    return Err(load_error(thrown, memory));
+                    return Err(load_error(thrown, memory, &self.state.refusals));
                 }
                 match module.state() {
                     PromiseState::Resolved => {}
                     PromiseState::Rejected | PromiseState::Pending => {
-                        return Err(LoadError::Glue("the module ferrobase:server did not load".to_string()));
+                        return Err(LoadError::Glue(format!("the module {} did not load", loading.what)));
                     }
                 }
-                match entry.state() {
-                    PromiseState::Resolved => {}
-                    PromiseState::Pending => return Err(LoadError::Bundle(NEVER_RESOLVES.to_string())),
-                    PromiseState::Rejected => {
-                        return match entry.result::<Value>() {
-                            Some(Err(error)) => Err(load_error(Thrown::with_stack(&ctx, error), memory)),
-                            _ => Err(LoadError::Bundle("the entry module was rejected with no reason".to_string())),
-                        };
+                if let Some(entry) = entry {
+                    match entry.state() {
+                        PromiseState::Resolved => {}
+                        PromiseState::Pending => return Err(LoadError::Bundle(NEVER_RESOLVES.to_string())),
+                        PromiseState::Rejected => {
+                            return match entry.result::<Value>() {
+                                Some(Err(error)) => Err(load_error(Thrown::with_stack(&ctx, error), memory, &self.state.refusals)),
+                                _ => Err(LoadError::Bundle("the entry module was rejected with no reason".to_string())),
+                            };
+                        }
                     }
                 }
                 if self.state.out_of_memory.get() {
@@ -523,7 +599,8 @@ fn canonical(registration: &RawRegistration) -> String {
     let bits = |number: Option<f64>| number.map_or_else(|| "-".to_string(), |number| format!("{:016x}", number.to_bits()));
     let attempts = bits(registration.attempts);
     format!(
-        "{kind}|{}|{}|{}|{}|{}|{}|{attempts}|{}|{}|{}|{}|{}|{}|{}",
+        "{kind}|{}|{}|{}|{}|{}|{}|{}|{attempts}|{}|{}|{}|{}|{}|{}|{}",
+        text(Some(registration.package.as_str())),
         text(registration.collection.as_deref()),
         text(registration.operation.as_deref()),
         text(registration.job.as_deref()),
@@ -588,7 +665,7 @@ impl Engine {
         };
         let unit = Unit::create(memory, &control, &start.timer).await?;
         control.loads.fetch_add(1, Ordering::SeqCst);
-        let loaded = unit.load(&start.code, start.settings.load_limit, start.timer.as_ref(), None).await;
+        let loaded = unit.load(&start.bundle, start.settings.load_limit, start.timer.as_ref(), None).await;
         let raw = match loaded {
             Ok(raw) => raw,
             Err(error) => {
@@ -772,7 +849,7 @@ impl Engine {
         unit.state.budget.set(budget);
         let end = self.start.timer.now().checked_add(self.start.settings.load_limit).map_or(deadline, |load| load.min(deadline));
         self.control.set_running(Some((id, end)));
-        let loaded = unit.load(&self.start.code, self.start.settings.load_limit, self.start.timer.as_ref(), Some(deadline)).await;
+        let loaded = unit.load(&self.start.bundle, self.start.settings.load_limit, self.start.timer.as_ref(), Some(deadline)).await;
         self.control.set_running(None);
         unit.state.call.set(None);
         if let Some(call) = self.calls.get_mut(&id) {
@@ -826,7 +903,7 @@ impl Engine {
         // The test event of the start of a reload: its end is set, so a test can move its clock past the load limit.
         #[cfg(feature = "test-support")]
         self.control.reload_starts.note();
-        let loaded = unit.load(&self.start.code, self.start.settings.load_limit, self.start.timer.as_ref(), None).await;
+        let loaded = unit.load(&self.start.bundle, self.start.settings.load_limit, self.start.timer.as_ref(), None).await;
         self.control.set_running(None);
         unit.take_fired();
         let failed = match loaded {
@@ -904,11 +981,11 @@ impl Engine {
         let flow = self.run_turn(id, action).await;
         // The turn has ended on each path of `run_turn`: `running()` names no call when a request reaches its caller.
         self.control.set_running(None);
-        for (call, request, text, bytes) in self.control.take_outbox() {
+        for (call, request, text, bytes, package) in self.control.take_outbox() {
             let open = self.calls.contains_key(&call) && self.unit_of(call).is_some_and(|unit| unit.state.has_request(call, request));
             // The requests of a call that went over its memory limit are dropped (final review of 3a, item 3).
             if open && !self.control.is_over(call) {
-                self.control.send(call, CallEvent::Request { request, text, bytes });
+                self.control.send(call, CallEvent::Request { request, text, bytes, package });
             }
         }
         if flow == Flow::Stop {
@@ -944,6 +1021,8 @@ impl Engine {
         unit.arm(Some(deadline), turn_end, None, false);
         unit.state.call.set(Some(id));
         unit.state.budget.set(budget);
+        let package = self.calls.get(&id).and_then(|call| unit.state.packages.borrow().get(call.begun.target.parts().1).cloned());
+        *unit.state.call_package.borrow_mut() = package;
         *unit.state.clock.borrow_mut() = self.calls.get(&top).and_then(|call| call.begun.clock.clone());
         self.control.set_running(Some((id, turn_end.map_or(deadline, |end| end.min(deadline)))));
         let ran = unit.run(action).await;
@@ -973,6 +1052,7 @@ impl Engine {
         };
         self.control.set_running(None);
         unit.state.call.set(None);
+        *unit.state.call_package.borrow_mut() = None;
         let budget = unit.state.budget.get();
         let fired = unit.take_fired();
         if let Some(call) = self.calls.get_mut(&top) {
@@ -1205,11 +1285,14 @@ fn recreation_reason(end: &CallEnd) -> Option<&'static str> {
 
 #[cfg(test)]
 mod table_key_tests {
+    use ferrobase_data::PackageName;
+
     use super::{TableKey, canonical};
     use crate::table::{RawRegistration, RegistrationKind};
 
     fn route() -> RawRegistration {
         RawRegistration {
+            package: PackageName::parse("notes").unwrap(),
             kind: RegistrationKind::Route,
             collection: None,
             operation: None,
@@ -1240,6 +1323,7 @@ mod table_key_tests {
             ("method", RawRegistration { method: Some("POST".to_string()), ..route() }),
             ("path", RawRegistration { path: Some("/b".to_string()), ..route() }),
             ("function", RawRegistration { function: false, ..route() }),
+            ("package", RawRegistration { package: PackageName::parse("crm").unwrap(), ..route() }),
         ];
         for (field, other) in variants {
             assert_ne!(canonical(&base), canonical(&other), "{field}");

@@ -92,8 +92,8 @@ fn log_route() -> tempfile::TempDir {
             log.warn('notes.check', 'checked a note', { title: note.title })\n\
             throw new Error(note.title)\n\
         }, { public: true })\n";
-    std::fs::write(app.path().join("server/log_route.ts"), routes).unwrap();
-    let index = app.path().join("server/index.ts");
+    std::fs::write(app.path().join("packages/notes/server/log_route.ts"), routes).unwrap();
+    let index = app.path().join("packages/notes/server/index.ts");
     let mut text = std::fs::read_to_string(&index).unwrap();
     text.push_str("\nimport './log_route'\n");
     std::fs::write(index, text).unwrap();
@@ -101,7 +101,7 @@ fn log_route() -> tempfile::TempDir {
 }
 
 fn post(server: &Server, path: &str) -> u16 {
-    key_routes::call_json("POST", &format!("{}/api/app{path}", server.url)).0
+    key_routes::call_json("POST", &format!("{}/api/notes{path}", server.url)).0
 }
 
 /// Each row of the log database of `data`.

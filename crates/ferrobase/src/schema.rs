@@ -67,7 +67,7 @@ pub(crate) async fn compiled_schemas_with_files(
 ///
 /// # Errors
 /// A peer name that is not a package name: the manifest check refuses it before, so this is a guard.
-fn peers_of(package: &Package) -> anyhow::Result<Peers> {
+pub(crate) fn peers_of(package: &Package) -> anyhow::Result<Peers> {
     let parse =
         |name: &str| PackageName::parse(name).with_context(|| format!("the peer \"{name}\" of {} is not a package name", package.name));
     Ok(Peers {

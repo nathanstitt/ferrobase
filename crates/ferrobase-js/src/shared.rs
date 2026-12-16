@@ -11,7 +11,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{Origin, WriteClaim};
+use ferrobase_data::{Origin, PackageName, WriteClaim};
 
 use crate::RouteChannels;
 use crate::pool::{Generation, Shared, same_table};
@@ -66,9 +66,12 @@ pub enum TopTarget {
         /// The index of the registration.
         index: usize,
     },
-    /// A job function, by its name: each attempt finds it in the table of the generation of its own place, so a job
-    /// that a thread end moved to a new generation runs its own function there, or fails with `CallError::UnknownJob`.
+    /// A job function, by its package and its name: each attempt finds it in the table of the generation of its own place,
+    /// so a job that a thread end moved to a new generation runs its own function there, or fails with
+    /// `CallError::UnknownJob`. Two packages can define the same name: each is a job of its own.
     Job {
+        /// The package that defined the job.
+        package: PackageName,
         /// The name of `jobs.define`.
         name: String,
     },
@@ -1262,8 +1265,8 @@ impl Place {
         let target = match &call.target {
             TopTarget::After { index } => CallTarget::After { index: *index },
             // The table of this place's generation, not the one of the first place of the call.
-            TopTarget::Job { name } => match self.generation.registrations.jobs.get(name) {
-                Some(index) => CallTarget::Job { index: *index },
+            TopTarget::Job { package, name } => match self.generation.registrations.job_of(package, name) {
+                Some(index) => CallTarget::Job { index },
                 None => return Attempt::Ended(Err(CallError::UnknownJob(name.clone()))),
             },
             // The entry is of the table that the request matched. The table of this place must have the same entry at
@@ -1290,6 +1293,11 @@ impl Place {
                 }
                 CallTarget::Registry { index: *index }
             }
+        };
+        // The package of the call is the package of the registration of its target: a request of a global (the shared
+        // natives) has no package of its own, and Rust serves it for this one.
+        let Some(call_package) = self.generation.package_of(target) else {
+            return Attempt::Ended(Err(CallError::UnknownJob("a call whose registration has no package".to_string())));
         };
         let id = shared.call_id();
         let services = self.attached_services();
@@ -1365,7 +1373,8 @@ impl Place {
                     // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
                     // no more of its requests is served.
                 }
-                Some(CallEvent::Request { request, text, .. }) if is_database(&text) => {
+                Some(CallEvent::Request { request, text, package, .. }) if is_database(&text) => {
+                    let package = package.unwrap_or_else(|| call_package.clone());
                     // The limit of the call also ends a request that waits (for a write runtime, the writer or a
                     // read). A record write that the writer has begun is the exception: no write commits after the
                     // end of its call (spec 8.9), so the end waits for its answer; the hook limits bound the wait.
@@ -1373,7 +1382,7 @@ impl Place {
                     // The scope for the side requests that come during the wait: the scope that the call had when it
                     // sent this request.
                     let in_transaction = matches!(scope, CallScope::InTransaction { .. });
-                    let primitive = self.primitive(&mut scope, call, deadline, &text, (claim.clone(), job.clone()));
+                    let primitive = self.primitive(&mut scope, call, deadline, &text, (claim.clone(), job.clone()), package);
                     let mut primitive = std::pin::pin!(primitive);
                     let mut closed = false;
                     let answer = loop {
@@ -1382,7 +1391,7 @@ impl Place {
                             // A side request (and a note of a test, which is no request) is served now: a database request
                             // that waits holds none of them. The other events wait their turn, in order.
                             event = events.recv(), if !closed => match event {
-                                Some(CallEvent::Request { request, text, bytes }) if is_at_once(&text) => {
+                                Some(CallEvent::Request { request, text, bytes, .. }) if is_at_once(&text) => {
                                     self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes));
                                 }
                                 Some(event) => later.push_back(event),
@@ -1409,7 +1418,7 @@ impl Place {
                         let _ = runtime.answer(id, request, answer);
                     }
                 }
-                Some(CallEvent::Request { request, text, bytes }) => {
+                Some(CallEvent::Request { request, text, bytes, .. }) => {
                     let in_transaction = matches!(scope, CallScope::InTransaction { .. });
                     self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes));
                 }
@@ -1551,6 +1560,7 @@ impl Place {
         ends: Instant,
         text: &str,
         (claim, job): (Arc<WriteClaim>, Option<JobRun>),
+        package: PackageName,
     ) -> String {
         let Some(pool) = self.shared.pool.get().and_then(Weak::upgrade) else {
             return crate::primitives::error_text(&ferrobase_data::DbError {
@@ -1565,7 +1575,9 @@ impl Place {
             Err(answer) => return answer,
         };
         let route = call.route.as_ref().map(|route| route.scope());
-        let outside = Outside { database, pool, origin: call.origin.clone(), ends, claim, job, route };
+        let access = self.generation.access.clone();
+        let registrations = self.generation.registrations.clone();
+        let outside = Outside { database, pool, origin: call.origin.clone(), ends, claim, job, route, package, access, registrations };
         let answer = serve_outside(scope, &outside, text).await;
         // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread
         // (an `after` run): the drop of the pool joins the threads of the pool, so it goes to a helper thread.

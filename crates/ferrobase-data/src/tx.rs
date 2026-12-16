@@ -22,7 +22,7 @@ use crate::{
         transaction_gone, write_storage,
     },
     names::CollectionName,
-    raw_sql::{RawFailure, SqlValue, raw_on_writer},
+    raw_sql::{RawFailure, SqlScope, SqlValue, raw_on_writer},
     scalar::User,
     server_read::{expanded_on, find_on, get_on},
     session::{DbError, HookSession, Limit, Origin, TxReply, TxRequest, TxServer},
@@ -143,7 +143,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
                 }
             }
             TxRequest::Write { authority, ops } => self.write(&authority, ops, session),
-            TxRequest::Sql { text, params } => self.raw(&text, &params),
+            TxRequest::Sql { text, params, scope } => self.raw(&text, &params, scope.as_ref()),
             TxRequest::Enqueue(job) => self.enqueue(&job),
             TxRequest::Kv(op) => self.kv(&op),
             // The explicit transaction handles its own end before it calls `serve`: only a hook comes here.
@@ -216,10 +216,10 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
     /// A raw statement on the transaction (`raw_on_writer`): no hook and no record validation run. The progress
     /// handler stops it at the end of this scope's time (`end`). A refusal leaves the transaction usable; the limit
     /// and a failure of SQLite are fatal.
-    fn raw(&mut self, text: &str, params: &[SqlValue]) -> TxReply {
+    fn raw(&mut self, text: &str, params: &[SqlValue], scope: Option<&SqlScope>) -> TxReply {
         let end = self.end().unwrap_or_else(|| Deadline::after(self.w.timer.as_ref(), self.w.limits.db_transaction, Limit::DbTransaction));
         let start = self.w.feed.capture.recorded();
-        match raw_on_writer(self.w.conn, self.w.schema, self.w.feed, text, params, end, self.w.timer) {
+        match raw_on_writer(self.w.conn, self.w.schema, self.w.feed, (text, params, scope), end, self.w.timer) {
             Ok(rows) => TxReply::SqlRows(rows),
             Err(RawFailure::Refused(error)) => {
                 // The savepoint undid the statement's changes, and the capture forgot them.

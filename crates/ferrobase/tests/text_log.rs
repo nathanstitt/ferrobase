@@ -86,7 +86,7 @@ fn text_of_server_code_cannot_forge_a_line_or_a_field() {
         assert_eq!(answer["error"]["code"], "server_error", "{answer}");
         let origin = Origin { request_id: "forge-test".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
         for name in ["fails", "nojob\n2026-12-11T00:00:00Z ERROR FORGED name=evil"] {
-            let job = NewJob { package: "app".to_string(), name: name.to_string(), payload: "null".to_string(), key: None, delay_ms: 0 };
+            let job = NewJob { package: "notes".to_string(), name: name.to_string(), payload: "null".to_string(), key: None, delay_ms: 0 };
             built.server.database.enqueue_job(&origin, job, None).unwrap();
         }
         tokio::time::timeout(HANG_GUARD, built.jobs.idle()).await.expect("the jobs did not become idle");

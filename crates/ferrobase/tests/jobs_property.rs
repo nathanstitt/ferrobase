@@ -1,6 +1,6 @@
 //! The property test of the jobs (docs/specs/2026-12-06-js-runtime-3-design.md, section 16.4, last row; plan 2, Task 10): a
 //! random script of enqueues, failures, stops and clock moves against the real sync server and the job runner, with the
-//! server code of `tests/fixtures/faults/server/index.ts`.
+//! server code of `tests/fixtures/faults/packages/notes/server/index.ts`.
 //!
 //! The alphabet of a script (1 to 40 steps):
 //! - `Enqueue { key, delay, rejected }`: a client write of a note whose `before` hook enqueues the job `counted` (with the

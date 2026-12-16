@@ -60,7 +60,7 @@ fn run_child(name: &str, row: Option<&str>, fills_memory: bool) -> String {
 }
 
 fn bundle(code: &str) -> Bundle {
-    Bundle { code: code.to_string(), map: None, build_id: "native-loops".to_string() }
+    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "native-loops")
 }
 
 fn short_limit() -> RuntimeSettings {

@@ -373,7 +373,7 @@ fn a_source_map_over_the_limit_leaves_the_stacks_unmapped_with_one_warn_event() 
     assert_eq!(warned[0].field("bytes"), Some(bytes.to_string().as_str()));
     let runtime = tokio_runtime();
     match runtime.block_on(pool.run_for_tests("throws", "null")) {
-        Err(CallError::Thrown { stack, .. }) => assert!(stack.contains("server/index.js"), "the stack is not the bundle's: {stack}"),
+        Err(CallError::Thrown { stack, .. }) => assert!(stack.contains("server/notes.js"), "the stack is not the bundle's: {stack}"),
         other => panic!("the job gave {other:?}"),
     }
 }
@@ -405,7 +405,7 @@ fn large_map_bundle() -> (ferrobase_js::Bundle, usize) {
     let code = format!("{POOL_PRELUDE}jobs.define('throws', () => {{ throw new Error('boom') }})\n");
     let map = format!(r#"{{"version":3,"sources":["a.ts"],"names":[],"mappings":"{}AAAA"}}"#, ";".repeat(ferrobase_js::MAX_MAP_BYTES));
     let bytes = map.len();
-    (ferrobase_js::Bundle { code, map: Some(map), build_id: "large-map".to_string() }, bytes)
+    (ferrobase_js::Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, Some(map), "large-map"), bytes)
 }
 
 /// Review 6 of 3a, item 6: a thrown message with a lone surrogate keeps its text, with U+FFFD in the place of each

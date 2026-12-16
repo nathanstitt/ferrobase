@@ -656,7 +656,7 @@ fn the_ranges_that_reach_a_sensitive_address_are_named() {
 fn example_with_looping_hook() -> tempfile::TempDir {
     let app = example_copy();
     std::fs::write(
-        app.path().join("server/index.ts"),
+        app.path().join("packages/notes/server/index.ts"),
         "import { hooks, log } from 'ferrobase:server'\n\n\
          hooks.before('notes/notes', 'create', ({ record }) => {\n\
          \x20   log.info('notes.create', 'the hook of the settings test', { n: 1 })\n\

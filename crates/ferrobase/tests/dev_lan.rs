@@ -392,10 +392,10 @@ async fn the_hub_of_a_restarted_backend_has_the_union_again() {
     let mut h = start_backend().await;
     each_listener_takes_its_own_origin(&h).await;
     let server: FileChange = {
-        let text = h.read("server/index.ts");
+        let text = h.read("packages/notes/server/index.ts");
         let line = "record.title = record.title.trim()";
         assert!(text.contains(line));
-        h.write("server/index.ts", &text.replace(line, "record.title = 'NEW:' + record.title.trim()"))
+        h.write("packages/notes/server/index.ts", &text.replace(line, "record.title = 'NEW:' + record.title.trim()"))
     };
     h.send_one(server);
     loop {

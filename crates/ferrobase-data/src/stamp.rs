@@ -236,7 +236,16 @@ mod tests {
         let tables = table_names(&schema);
         let no_columns = BTreeMap::new();
         let no_files = BTreeMap::new();
-        let feed = Feed { capture: &capture, tables: &tables, columns: &no_columns, file_fields: &no_files, auth_triggers: &[] };
+        let triggers = crate::raw_sql::TriggerMap::default();
+        let feed = Feed {
+            capture: &capture,
+            tables: &tables,
+            columns: &no_columns,
+            file_fields: &no_files,
+            auth_triggers: &[],
+            access: None,
+            triggers: &triggers,
+        };
         let error = stamp(&conn, &feed, 1, 0, None).err().expect("the pass refuses a change it cannot map");
         assert_eq!(error.code(), "storage");
         assert!(error.to_string().contains("demo/items"), "{error}");

@@ -5,9 +5,9 @@ use std::path::Path;
 /// Adds the public routes of the fixture `route_keys` (`/keys/sign`, `/keys/verify/:token`, `/keys/issue`,
 /// `/keys/redeem/:id/:code`) to the app copy `app`: its server module imports them.
 pub fn add_key_routes(app: &Path) {
-    let routes = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/route_keys/server/index.ts");
-    std::fs::copy(routes, app.join("server/route_keys.ts")).unwrap();
-    let index = app.join("server/index.ts");
+    let routes = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/route_keys/packages/demo/server/index.ts");
+    std::fs::copy(routes, app.join("packages/notes/server/route_keys.ts")).unwrap();
+    let index = app.join("packages/notes/server/index.ts");
     let mut text = std::fs::read_to_string(&index).unwrap();
     text.push_str("\nimport './route_keys'\n");
     std::fs::write(index, text).unwrap();

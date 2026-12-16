@@ -103,7 +103,7 @@ async fn serve_with(pool: PoolSettings, edit: impl FnOnce(RouteSettings) -> Rout
 
 impl Served {
     fn url(&self, path: &str) -> String {
-        format!("{}/api/app{path}", self.base)
+        format!("{}/api/notes{path}", self.base)
     }
 
     /// The request of `method` at `path` with the bearer `token`.
@@ -220,7 +220,7 @@ async fn a_content_length_over_the_limit_is_413_before_the_call() {
     let addr = served.base.trim_start_matches("http://").to_string();
     let mut socket = tokio::net::TcpStream::connect(&addr).await.unwrap();
     let head = format!(
-        "POST /api/app/upload HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer t-alice\r\nContent-Length: 2000000\r\nConnection: close\r\n\r\n"
+        "POST /api/notes/upload HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer t-alice\r\nContent-Length: 2000000\r\nConnection: close\r\n\r\n"
     );
     socket.write_all(head.as_bytes()).await.unwrap();
     // The server reads the rest of a refused body for a while before it closes (so that the client gets the answer, not a
@@ -429,7 +429,7 @@ impl Served {
     }
 }
 
-const UPLOAD_HEAD: &str = "POST /api/app/upload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t-alice\r\n";
+const UPLOAD_HEAD: &str = "POST /api/notes/upload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t-alice\r\n";
 
 /// Review of Task 13, I1. The body is sent in full to a route that refuses it. A server that closes with the body unread
 /// makes the kernel reset the connection, and the client loses the 413: a loop, as the race is a matter of timing.
@@ -562,7 +562,7 @@ async fn an_upload_of_twice_the_limit_gets_the_413_every_time() {
 async fn a_stream_route_body_that_goes_idle_is_cut() {
     let served = serve_routes().await;
     let mut socket = served.connect().await;
-    let head = "POST /api/app/stream-upload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t-alice\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let head = "POST /api/notes/stream-upload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t-alice\r\nTransfer-Encoding: chunked\r\n\r\n";
     socket.write_all(format!("{head}5\r\nhello\r\n").as_bytes()).await.unwrap();
     let answer = served.advance_until_done(Duration::from_secs(30), Served::read_to_close(socket)).await;
     assert!(answer.starts_with("HTTP/1.1 500"), "the route reads a cut body: {answer}");
@@ -588,7 +588,7 @@ async fn no_refusal_keeps_the_hold_of_its_generation() {
     .await;
     let live = || served.built.pool.kept_for_tests().0;
     // Control: a match that is kept holds its generation after a swap, so this count sees a leak.
-    let held = served.built.pool.find_route("GET", "/pub");
+    let held = served.built.pool.find_route("notes", "GET", "/pub");
     assert!(matches!(held, ferrobase_js::RouteLookup::Found(_)));
     served.built.pool.swap(served.built.bundle()).unwrap();
     until("two generations", || live() == 2).await;
@@ -618,7 +618,7 @@ async fn no_refusal_keeps_the_hold_of_its_generation() {
 #[test]
 fn serve_answers_private_routes_with_401_until_1c() {
     let app = common::example_copy();
-    let index = app.path().join("server/index.ts");
+    let index = app.path().join("packages/notes/server/index.ts");
     let mut code = std::fs::read_to_string(&index).unwrap();
     code.push_str(
         "\nimport { routes } from 'ferrobase:server'\n\
@@ -629,7 +629,7 @@ fn serve_answers_private_routes_with_401_until_1c() {
     let data = tempfile::tempdir().unwrap();
     let server = common::start_app(app.path(), data.path());
     let get = |path: &str, bearer: Option<&str>| {
-        let request = ureq::get(&format!("{}/api/app{path}", server.url));
+        let request = ureq::get(&format!("{}/api/notes{path}", server.url));
         let request = match bearer {
             Some(token) => request.set("Authorization", &format!("Bearer {token}")),
             None => request,
@@ -650,9 +650,9 @@ fn serve_answers_private_routes_with_401_until_1c() {
     let (status, body) = get("/nothing", None);
     assert_eq!(status, 404);
     assert!(body.contains("not_found"), "{body}");
-    // The other paths below `/api/` are the one `/api/{*rest}` route of auth (1c): 404 JSON, never the page of the web app,
-    // and the routes of `/api/app` are reached beside it.
-    for path in ["/api/nothing", "/api", "/api/", "/api/deep/er/path", "/api/application"] {
+    // The other paths below `/api/` are 404 JSON (`/api` and `/api/` of auth (1c), the rest the one `/api/{*rest}` route of
+    // the packages), never the page of the web app, and the routes of `/api/notes` are reached beside them.
+    for path in ["/api/nothing", "/api", "/api/", "/api/deep/er/path", "/api/application", "/api/app/open", "/api/Notes/open"] {
         match ureq::get(&format!("{}{path}", server.url)).call() {
             Err(ureq::Error::Status(404, response)) => {
                 assert_eq!(response.content_type(), "application/json", "{path}");

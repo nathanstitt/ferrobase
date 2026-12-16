@@ -285,6 +285,8 @@ fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
     let app = example_copy();
     let journal = app.path().join("packages/journal");
     copy_dir(&app.path().join("packages/notes"), &journal);
+    // The copy has no server code of its own: its routes would conflict with those of `notes`.
+    std::fs::remove_dir_all(journal.join("server")).unwrap();
     common::manifest::write_manifest(app.path(), "journal", &[]);
     for table in ["notes", "authors"] {
         rename_tables(&journal, &format!("notes_{table}"), &format!("journal_{table}"));
@@ -800,14 +802,14 @@ async fn the_aggregate_interval_flag_sets_the_time_between_the_queries_of_an_agg
 #[test]
 fn serve_reports_server_code_that_throws_at_load() {
     let app = example_copy();
-    std::fs::write(app.path().join("server/index.ts"), "throw new Error('boom at load')\n").unwrap();
+    std::fs::write(app.path().join("packages/notes/server/index.ts"), "throw new Error('boom at load')\n").unwrap();
     serve_fails(app.path(), 0, &["boom at load"]);
 }
 
 #[test]
 fn serve_names_a_missing_import_of_server_code() {
     let app = example_copy();
-    std::fs::write(app.path().join("server/index.ts"), "import './no-such-file'\n").unwrap();
+    std::fs::write(app.path().join("packages/notes/server/index.ts"), "import './no-such-file'\n").unwrap();
     serve_fails(app.path(), 0, &["no-such-file"]);
 }
 
@@ -900,7 +902,7 @@ fn a_schema_import_that_is_not_allowed_stops_serve_and_build_with_the_file_and_t
 fn hooks_for_a_collection_that_the_schema_does_not_declare_stop_serve_and_build() {
     let app = example_copy();
     std::fs::write(
-        app.path().join("server/index.ts"),
+        app.path().join("packages/notes/server/index.ts"),
         "import { hooks } from 'ferrobase:server'\nhooks.before('notes/tasks', 'create', () => {})\n",
     )
     .unwrap();
@@ -982,6 +984,8 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
     let app = example_copy();
     let journal = app.path().join("packages/journal");
     copy_dir(&app.path().join("packages/notes"), &journal);
+    // The copy has no server code of its own: its routes would conflict with those of `notes`.
+    std::fs::remove_dir_all(journal.join("server")).unwrap();
     common::manifest::write_manifest(app.path(), "journal", &[]);
     for table in ["notes", "authors"] {
         rename_tables(&journal, &format!("notes_{table}"), &format!("journal_{table}"));
@@ -1011,7 +1015,7 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
 async fn a_write_through_the_websocket_runs_the_after_hook_of_the_app() {
     let app = example_copy();
     std::fs::write(
-        app.path().join("server/index.ts"),
+        app.path().join("packages/notes/server/index.ts"),
         "import { db, hooks } from 'ferrobase:server'
 hooks.after('notes/notes', 'create', async ({ record }) => {
     await db.create('notes/authors', { name: `after:${record.title}`, user: record.owner })
@@ -1090,17 +1094,17 @@ fn build_fails(app: &Path, needles: &[&str]) {
 #[test]
 fn build_names_a_missing_import_of_server_code() {
     let app = example_copy();
-    std::fs::write(app.path().join("server/index.ts"), "import './no-such-file'\n").unwrap();
+    std::fs::write(app.path().join("packages/notes/server/index.ts"), "import './no-such-file'\n").unwrap();
     build_fails(app.path(), &["no-such-file"]);
 }
 
 #[test]
 fn build_reports_server_code_that_throws_at_load_or_has_a_bad_registration() {
     let app = example_copy();
-    std::fs::write(app.path().join("server/index.ts"), "throw new Error('boom at load')\n").unwrap();
+    std::fs::write(app.path().join("packages/notes/server/index.ts"), "throw new Error('boom at load')\n").unwrap();
     build_fails(app.path(), &["boom at load"]);
     std::fs::write(
-        app.path().join("server/index.ts"),
+        app.path().join("packages/notes/server/index.ts"),
         "import { hooks } from 'ferrobase:server'\nhooks.before('notes/notes', 'frobnicate', () => {})\n",
     )
     .unwrap();
@@ -1198,7 +1202,7 @@ fn serve_builds_into_the_build_directory_of_the_data_directory() {
     let build = data.path().join("build");
     let manifest = ferrobase_build::read_manifest(&build).unwrap();
     assert_eq!(ready["buildId"], manifest.build_id, "the served build is the one in <data>/build");
-    for name in ["index.html", "server/index.js", "server/index.js.map"] {
+    for name in ["index.html", "server/notes.js", "server/notes.js.map"] {
         assert!(build.join(name).is_file(), "{name}");
     }
     assert!(!data.path().join("web").exists(), "the old place of the web output");

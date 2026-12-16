@@ -11,11 +11,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use ferrobase_data::{Clock, CronRow, Database, DbError, Origin, UlidMaker};
+use ferrobase_data::{Clock, CronRow, Database, DbError, Origin, PackageName, UlidMaker};
 use tokio::sync::watch;
 use tracing::instrument::WithSubscriber;
 
-use crate::primitives::APP_PACKAGE;
 use crate::{CronSpec, Pool};
 
 /// The `next_at` of a schedule that never matches again (`0 0 30 2 *`): never due.
@@ -37,8 +36,8 @@ struct Inner {
     clock: Arc<dyn Clock>,
     /// Goes up at each pass of the task, so that `idle` checks again.
     state: watch::Sender<u64>,
-    /// The name and the `next_at` of each schedule, as the table holds them.
-    planned: Mutex<Vec<(String, i64)>>,
+    /// The package, the name and the `next_at` of each schedule, as the table holds them.
+    planned: Mutex<Vec<(String, String, i64)>>,
     /// The generation of the pool whose schedules the table holds; `u64::MAX` before the first sync.
     synced: AtomicU64,
     /// The fires in flight.
@@ -82,11 +81,15 @@ impl Cron {
         Ok(Arc::new(Cron { inner, task }))
     }
 
-    /// The `next_at` of each schedule, for tests.
+    /// The name and the `next_at` of each schedule, for tests. Two packages can have a schedule of one name: it is then
+    /// two entries.
     #[cfg(feature = "test-support")]
     pub fn planned_for_tests(&self) -> impl Future<Output = Vec<(String, i64)>> + Send + 'static {
         let inner = self.inner.clone();
-        async move { inner.planned.lock().unwrap_or_else(PoisonError::into_inner).clone() }
+        async move {
+            let planned = inner.planned.lock().unwrap_or_else(PoisonError::into_inner);
+            planned.iter().map(|(_, name, at)| (name.clone(), *at)).collect()
+        }
     }
 
     /// Resolves when at least `count` writes of the scheduler failed (a fire or a sync).
@@ -146,39 +149,45 @@ impl Inner {
         let now = self.clock.now_ms();
         self.firing.load(Ordering::SeqCst) == 0
             && self.synced.load(Ordering::SeqCst) == self.pool.generation().0
-            && self.planned.lock().unwrap_or_else(PoisonError::into_inner).iter().all(|(_, at)| *at > now)
+            && self.planned.lock().unwrap_or_else(PoisonError::into_inner).iter().all(|(_, _, at)| *at > now)
     }
 
     fn set_planned(&self, rows: &[CronRow]) {
-        *self.planned.lock().unwrap_or_else(PoisonError::into_inner) = rows.iter().map(|row| (row.name.clone(), row.next_at)).collect();
+        *self.planned.lock().unwrap_or_else(PoisonError::into_inner) =
+            rows.iter().map(|row| (row.package.clone(), row.name.clone(), row.next_at)).collect();
     }
 
-    /// Makes the table equal to the schedules of the current generation. The generation number is read before the
-    /// table: a swap in between leaves a number that is old, so the next sync (the swap woke the task) is not skipped.
+    /// Makes the table equal to the schedules of the current generation, for each installed package: a package with no
+    /// schedule gets an empty list, which deletes its old rows. The generation number is read before the table: a swap in
+    /// between leaves a number that is old, so the next sync (the swap woke the task) is not skipped.
     fn sync(&self) -> Result<(), DbError> {
         let generation = self.pool.generation().0;
-        let registrations = self.pool.registrations();
+        let (registrations, access) = self.pool.schedules_snapshot();
         let now = self.clock.now_ms();
-        let schedules = registrations
-            .cron
-            .values()
-            .map(|entry| {
-                let first = first_run(&entry.spec, now);
-                if first == NEVER {
-                    tracing::warn!(schedule = %entry.name, spec = %entry.spec_text, "cron_never_matches: the schedule has no run in the next 5 years");
-                }
-                let row = CronRow {
-                    package: APP_PACKAGE.to_string(),
-                    name: entry.name.clone(),
-                    spec: entry.spec_text.clone(),
-                    job: entry.job.clone(),
-                    payload: entry.payload.clone(),
-                    next_at: first,
-                };
-                (row, first)
-            })
-            .collect();
-        let rows = self.database.cron_sync(APP_PACKAGE, schedules)?;
+        let mut rows = Vec::new();
+        for package in access.installed() {
+            let schedules = registrations
+                .cron
+                .iter()
+                .filter(|((owner, _), _)| owner == package)
+                .map(|(_, entry)| {
+                    let first = first_run(&entry.spec, now);
+                    if first == NEVER {
+                        tracing::warn!(package = package.as_str(), schedule = %entry.name, spec = %entry.spec_text, "cron_never_matches: the schedule has no run in the next 5 years");
+                    }
+                    let row = CronRow {
+                        package: package.as_str().to_string(),
+                        name: entry.name.clone(),
+                        spec: entry.spec_text.clone(),
+                        job: entry.job.clone(),
+                        payload: entry.payload.clone(),
+                        next_at: first,
+                    };
+                    (row, first)
+                })
+                .collect();
+            rows.extend(self.database.cron_sync(package.as_str(), schedules)?);
+        }
         self.set_planned(&rows);
         self.synced.store(generation, Ordering::SeqCst);
         self.bump();
@@ -200,23 +209,24 @@ impl Inner {
     async fn fire_due(self: &Arc<Self>) -> bool {
         let now = self.clock.now_ms();
         let registrations = self.pool.registrations();
-        let due: Vec<(String, i64)> =
-            self.planned.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(_, at)| *at <= now).cloned().collect();
+        let due: Vec<(String, String, i64)> =
+            self.planned.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(_, _, at)| *at <= now).cloned().collect();
         let mut failed = false;
-        for (name, due_at) in due {
-            // A schedule that the current table does not have is deleted by the sync that the swap wakes.
-            let Some(entry) = registrations.cron.get(&name) else { continue };
+        for (package, name, due_at) in due {
+            // A schedule that the current table does not have is deleted by the sync that the swap wakes. A schedule is
+            // found in its own package: two packages can have one name.
+            let Some(entry) = PackageName::parse(&package).ok().and_then(|owner| registrations.cron_of(&owner, &name)) else { continue };
             let next = next_run(&entry.spec, due_at, now);
             self.firing.fetch_add(1, Ordering::SeqCst);
             let origin = self.origin(now);
             let answer = blocking({
                 let database = self.database.clone();
-                let name = name.clone();
-                move || database.cron_fire(APP_PACKAGE, &name, due_at, next, &origin)
+                let (package, name) = (package.clone(), name.clone());
+                move || database.cron_fire(&package, &name, due_at, next, &origin)
             })
             .await;
             match answer {
-                Ok(true) => self.plan(&name, next),
+                Ok(true) => self.plan(&package, &name, next),
                 // A swap changed the row between the plan and the fire: read the rows again.
                 Ok(false) => failed |= self.reread().await,
                 Err(error) => {
@@ -234,18 +244,25 @@ impl Inner {
         failed
     }
 
-    fn plan(&self, name: &str, next: i64) {
+    fn plan(&self, package: &str, name: &str, next: i64) {
         let mut planned = self.planned.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = planned.iter_mut().find(|(of, _)| of == name) {
-            entry.1 = next;
+        if let Some(entry) = planned.iter_mut().find(|(owner, of, _)| owner == package && of == name) {
+            entry.2 = next;
         }
     }
 
-    /// Reads the rows of the table again. Gives true when the read failed.
+    /// Reads the rows of the table again, for each installed package. Gives true when the read failed.
     async fn reread(self: &Arc<Self>) -> bool {
+        let (_, access) = self.pool.schedules_snapshot();
         let rows = blocking({
             let database = self.database.clone();
-            move || database.cron_rows(APP_PACKAGE)
+            move || {
+                let mut rows = Vec::new();
+                for package in access.installed() {
+                    rows.extend(database.cron_rows(package.as_str())?);
+                }
+                Ok(rows)
+            }
         })
         .await;
         match rows {
@@ -262,7 +279,7 @@ impl Inner {
     }
 
     fn earliest(&self) -> Option<i64> {
-        self.planned.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(_, at)| *at).filter(|at| *at != NEVER).min()
+        self.planned.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(_, _, at)| *at).filter(|at| *at != NEVER).min()
     }
 }
 

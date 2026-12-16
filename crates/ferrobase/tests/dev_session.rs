@@ -117,23 +117,26 @@ async fn backend_state(h: &mut Harness) -> BackendState {
 #[tokio::test]
 async fn a_route_of_dev_follows_the_backend_after_a_rebuild() {
     let v1 = hello_server("v1");
-    let added: Vec<(&str, &str)> = ADDED.iter().copied().chain([("server/index.ts", v1.as_str())]).collect();
+    let added: Vec<(&str, &str)> = ADDED.iter().copied().chain([("packages/notes/server/index.ts", v1.as_str())]).collect();
     let mut h = Harness::start(&fixture(), &added, |_| {}).await;
-    let (status, body) = h.get("/api/app/hello").await;
+    let (status, body) = h.get("/api/notes/hello").await;
     assert_eq!((status, body.as_str()), (200, "v1"));
     let (status, body) = h.get("/api/nothing").await;
     assert_eq!(status, 404);
     assert!(body.contains("not_found"), "{body}");
 
-    h.send_one(h.write("server/index.ts", &hello_server("v2")));
+    h.send_one(h.write("packages/notes/server/index.ts", &hello_server("v2")));
     assert_eq!(backend_state(&mut h).await, BackendState::Restarted);
-    let (status, body) = h.get("/api/app/hello").await;
+    let (status, body) = h.get("/api/notes/hello").await;
     assert_eq!((status, body.as_str()), (200, "v2"));
 
     // A server module with no route: the new backend has none, and the answer is 404, not the answer of the old one.
-    h.send_one(h.write("server/index.ts", "import { hooks } from 'ferrobase:server'\nhooks.before('notes/notes', 'create', () => {})\n"));
+    h.send_one(h.write(
+        "packages/notes/server/index.ts",
+        "import { hooks } from 'ferrobase:server'\nhooks.before('notes/notes', 'create', () => {})\n",
+    ));
     assert_eq!(backend_state(&mut h).await, BackendState::Restarted);
-    assert_eq!(h.get("/api/app/hello").await.0, 404);
+    assert_eq!(h.get("/api/notes/hello").await.0, 404);
 }
 
 /// The blocker fix of Task 30 (spec 22): with Fast Refresh the page runs the refresh script before the entry, and the

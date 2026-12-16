@@ -441,11 +441,14 @@ async fn native_bundle_refuses_an_import_inside_a_data_url_module() {
     assert_eq!(error.code(), "unsupported_import", "{error}");
 }
 
-/// The guard of server code in the native bundle, as in the web build: a file under the canonical `<app>/server/`,
+/// The guard of server code in the native bundle, as in the web build: a file under the canonical `<app>/packages/<name>/server/`,
 /// and `ferrobase:server` are refused with their code.
 #[tokio::test]
 async fn native_bundle_refuses_server_code() {
-    let cases = [("../server/lib/secret", "server/lib/secret.ts"), ("ferrobase:server", "server/index.ts")];
+    let cases = [
+        ("../packages/notes/server/lib/secret", "packages/notes/server/lib/secret.ts"),
+        ("ferrobase:server", "packages/notes/server/index.ts"),
+    ];
     for (import, server_file) in cases {
         let (_work, app) = app();
         let server = app.join(server_file);
@@ -463,6 +466,25 @@ async fn native_bundle_refuses_server_code() {
             "{import}: {error}"
         );
     }
+}
+
+/// The guard follows the `server` of the compiled manifest, which the options carry in the watch: a file that only the
+/// custom entry imports is server code in a native bundle too.
+#[tokio::test]
+async fn native_bundle_refuses_a_file_of_the_manifest_server_graph() {
+    let (_work, app) = app();
+    std::fs::create_dir_all(app.join("packages/notes/src/lib")).unwrap();
+    std::fs::write(app.join("packages/notes/src/main.ts"), "import './lib/secret'\n").unwrap();
+    std::fs::write(app.join("packages/notes/src/lib/secret.ts"), "export const secret = 'MARKER_SERVER_ONLY'\n").unwrap();
+    std::fs::write(
+        app.join("app/srv.tsx"),
+        "import { secret } from '../packages/notes/src/lib/secret'\n\nexport default function Srv() { return secret }\n",
+    )
+    .unwrap();
+    let entries = ferrobase_build::ServerEntries::from([("notes".to_string(), "src/main.ts".to_string())]);
+    let options = NativeOptions { watch: ferrobase_build::CompileWatch::default().with_server_entries(entries), ..options(Platform::Ios) };
+    let Err(error) = bundle(&app, &options).await else { panic!("the native bundle built") };
+    assert_eq!(error.code(), "server_code_imported", "{error}");
 }
 
 #[tokio::test]

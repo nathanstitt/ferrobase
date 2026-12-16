@@ -76,7 +76,7 @@ enum Segment {
     Rest(String),
 }
 
-/// A path pattern below `/api/app` (ruling 4).
+/// A path pattern below `/api/<package>` (ruling 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutePattern {
     text: String,
@@ -264,7 +264,7 @@ impl RouteTable {
         Ok(())
     }
 
-    /// The route of `method` (`HEAD` reads `Get`) and `path` (the part after `/api/app`, raw, with its percent forms).
+    /// The route of `method` (`HEAD` reads `Get`) and `path` (the part after `/api/<package>`, raw, with its percent forms).
     /// Each segment is percent-decoded before it is compared or put in a parameter; a segment that does not decode to
     /// UTF-8, or a decoded `.` or `..`, or one with a decoded `/`, `\` or control character, or an empty one, gives
     /// `BadPath`. An empty path and `/` are the root. A trailing

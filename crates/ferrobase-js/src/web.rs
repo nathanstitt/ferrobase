@@ -44,14 +44,19 @@ pub(crate) const SCRIPT: &str = concat!(
     include_str!("web/route.js"),
 );
 
-/// The text of the module `ferrobase:server`: the JS half of the server module, then the web script.
-pub(crate) fn server_module() -> String {
+/// The text of the module `ferrobase:runtime`: the JS half of the server module, then the web script. Its one export,
+/// `bind`, makes the API of one package.
+pub(crate) fn runtime_module() -> String {
     format!("{}\n{SCRIPT}", include_str!("server_module.js"))
 }
 
+/// The text of each instance of `ferrobase:server`: the same for each package, with no package name in it (the natives
+/// that `bind` takes carry the package).
+pub(crate) const INSTANCE_MODULE: &str = include_str!("instance.js");
+
 #[cfg(test)]
 mod tests {
-    use super::{SCRIPT, server_module};
+    use super::{INSTANCE_MODULE, SCRIPT, runtime_module};
 
     /// The names that `text` declares at its top level: a line that starts (at column 0, the formatter indents all else)
     /// with `const`, `let`, `var`, `function`, `async function` or `class`, with `export` before. A top-level
@@ -83,7 +88,45 @@ mod tests {
 
     #[test]
     fn the_module_text_is_the_server_module_then_the_script() {
-        assert!(server_module().ends_with(SCRIPT));
+        assert!(runtime_module().ends_with(SCRIPT));
+    }
+
+    /// The names that the instance module exports (`export const <name> =`).
+    fn instance_exports() -> Vec<String> {
+        INSTANCE_MODULE
+            .lines()
+            .filter_map(|line| line.strip_prefix("export const "))
+            .map(|rest| rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect())
+            .collect()
+    }
+
+    /// The names of the object that `bind` returns: the keys at 8 spaces of indent, after the `__proto__` line.
+    fn api_keys() -> Vec<String> {
+        let text = include_str!("server_module.js");
+        let start = text.find("export function bind()").unwrap_or(0);
+        let body = &text[start..];
+        let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+        let body = &body[body.find("return ObjectFreeze({").unwrap_or(0)..];
+        body.lines()
+            .filter_map(|line| line.strip_prefix("        "))
+            .filter(|rest| rest.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_'))
+            .map(|rest| rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<String>())
+            .filter(|name| name != "__proto__")
+            .collect()
+    }
+
+    /// R6: the instance exports what `bind` returns, name for name, and nothing is bound twice or left out.
+    #[test]
+    fn the_instance_exports_equal_the_api() {
+        let exports = instance_exports();
+        let keys = api_keys();
+        assert!(keys.len() > 10, "the keys of bind were not found: {keys:?}");
+        assert_eq!(exports, keys);
+        let mut sorted = exports.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), exports.len(), "a name twice: {exports:?}");
+        assert!(!INSTANCE_MODULE.contains("globalThis"), "the instance reads no global");
     }
 
     #[test]

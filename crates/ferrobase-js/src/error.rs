@@ -57,6 +57,8 @@ pub enum LoadError {
     // would double each backslash.
     #[error("{message} (at {position})")]
     Registration {
+        /// The stable code: `registration`, `collection_not_a_peer` or `migration_step_package`.
+        code: &'static str,
         /// What is wrong, with the collection or the job; each text of server code in it is escaped.
         message: String,
         /// The position of the registration call: `server/index.js:12:7` as QuickJS gives it, which a pool maps
@@ -85,6 +87,20 @@ pub enum LoadError {
     /// The source map of the server bundle does not parse (`StackMap::parse`).
     #[error("the source map of the server bundle does not parse: {}", escaped(.0))]
     SourceMap(String),
+    /// An import that the resolver refuses (plan 4a-2, ruling 3): a package module that names the instance of another
+    /// package, the runtime module, or a name outside the graph of the bundle. The message names the importer and the
+    /// import.
+    #[error("{}", escaped(.0))]
+    ImportRefused(String),
+    /// The load of the module of one package failed (the entry module or a chunk that it brought): the inner error, with
+    /// the package that it came from. The code is the code of the inner error.
+    #[error("the package {package} failed to load: {error}")]
+    Package {
+        /// The package whose entry module failed.
+        package: ferrobase_data::PackageName,
+        /// What failed.
+        error: Box<LoadError>,
+    },
 }
 
 impl LoadError {
@@ -100,11 +116,13 @@ impl LoadError {
             LoadError::TooLarge { .. } => "too_large",
             LoadError::Glue(_) => "glue",
             LoadError::Poisoned => "poisoned",
-            LoadError::Registration { .. } => "registration",
+            LoadError::Registration { code, .. } => code,
             LoadError::Registry { refusal, .. } => refusal.code(),
             LoadError::RegistrationDiffers => "registration_differs",
             LoadError::Thread(_) => "thread",
             LoadError::SourceMap(_) => "source_map",
+            LoadError::ImportRefused(_) => "import_refused",
+            LoadError::Package { error, .. } => error.code(),
         }
     }
 }
@@ -118,6 +136,9 @@ pub enum RegistryRefusal {
     Conflict,
     /// `registry_value`: a data value fails its check, or the form of the entry is not the form of the registry.
     Value,
+    /// `registry_not_a_peer`: the registry belongs to an installed package that is no peer of the package that gives
+    /// the entry.
+    NotAPeer,
 }
 
 impl RegistryRefusal {
@@ -125,6 +146,7 @@ impl RegistryRefusal {
     #[must_use]
     pub fn code(self) -> &'static str {
         match self {
+            RegistryRefusal::NotAPeer => "registry_not_a_peer",
             RegistryRefusal::Unknown => "unknown_registry",
             RegistryRefusal::Conflict => "registry_conflict",
             RegistryRefusal::Value => "registry_value",

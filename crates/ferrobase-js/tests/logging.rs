@@ -153,7 +153,7 @@ impl Server {
 
     fn enqueue(&self, request_id: &str, name: &str) -> String {
         let origin = Origin { request_id: request_id.to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
-        let job = NewJob { package: "app".to_string(), name: name.to_string(), payload: "{}".to_string(), key: None, delay_ms: 0 };
+        let job = NewJob { package: "notes".to_string(), name: name.to_string(), payload: "{}".to_string(), key: None, delay_ms: 0 };
         self.db.enqueue_job(&origin, job, None).unwrap()
     }
 
@@ -209,7 +209,7 @@ fn field<'a>(span: &'a Span, name: &str) -> &'a str {
 /// The fields that each span of a call has.
 fn assert_common(span: &Span, kind: &str, level: tracing::Level) {
     assert_eq!(span.level, level, "{span:?}");
-    assert_eq!((field(span, "package"), field(span, "kind")), ("app", kind), "{span:?}");
+    assert_eq!((field(span, "package"), field(span, "kind")), ("notes", kind), "{span:?}");
     assert_eq!(field(span, "build_id"), "engine-test", "{span:?}");
     assert!(field(span, "duration_us").parse::<u64>().is_ok(), "{span:?}");
     assert!(span.fields.contains_key("depth"), "{span:?}");

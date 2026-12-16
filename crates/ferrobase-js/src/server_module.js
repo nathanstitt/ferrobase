@@ -1,8 +1,15 @@
-// The JS half of the module `ferrobase:server` (docs/specs/2026-12-06-js-runtime-3-design.md, sections 6 and 14.1).
-// Rust declares this text as the module `ferrobase:server` and evaluates it before the bundle. It also sets the
+// The JS half of server code (docs/specs/2026-12-06-js-runtime-3-design.md, sections 6 and 14.1), as the module
+// `ferrobase:runtime` (plan 4a-2, ruling 4). Rust declares this text and evaluates it before the bundle. It also sets the
 // globals of part 3a (section 6.7). It changes no built-in function of the engine: the bundle sees each one as the
-// engine gives it. The native functions come from the global `__ferrobaseNative`, which this module takes and removes
-// before any code of the app runs.
+// engine gives it. The shared native functions come from the global `__ferrobaseNative`, which this module takes and
+// removes before any code of the app runs.
+//
+// The module has two exports, `stage` (for Rust only) and `bind`. Each package has its own instance of
+// `ferrobase:server` (`instance.js`), which calls `bind` one time: Rust calls `stage` with the natives of that package
+// (`register`, `request`, `requestBytes`, `log`, each bound to the package) just before it evaluates the instance, and
+// `bind` takes them from a private slot of this module and empties it. Each primitive of a package asks through those natives, so the package of a
+// registration or of a request is a value of Rust, never a text of JS. The resolver of Rust lets no other module import
+// this one (`resolver.rs`).
 //
 // Server code runs after this module and can change each global and each prototype. So this module takes, at its
 // start, each intrinsic that its own internals use later, and calls it only through these captured references. It
@@ -11,7 +18,8 @@
 //
 // The native functions:
 // - register(record): the index of the registration, -1 when the table is closed (after the load), -2 past the
-//   largest number of registrations. `record` has no prototype, so Rust reads only its own data properties.
+//   largest number of registrations. `record` has no prototype, so Rust reads only its own data properties. The
+//   natives of a package set its package on the registration; the shared one is for the tests.
 // - log(level, context, message, extra, flags): one event with the target `ferrobase::server_code`; `flags` says that
 //   `extra` was cut (1) or that JSON could not write it (2).
 // - randomBytes(count): an ArrayBuffer of `count` random bytes.
@@ -53,6 +61,7 @@ const getter = (object, key) => uncurry(ReflectGetOwnPropertyDescriptor(object, 
 const setter = (object, key) => uncurry(ReflectGetOwnPropertyDescriptor(object, key).set)
 
 const StringSlice = uncurry(String.prototype.slice)
+const StringStartsWith = uncurry(String.prototype.startsWith)
 const StringTrim = uncurry(String.prototype.trim)
 const StringToLowerCase = uncurry(String.prototype.toLowerCase)
 const StringToWellFormed = uncurry(String.prototype.toWellFormed)
@@ -82,6 +91,12 @@ const getPrepareStackTrace = getter(Error, 'prepareStackTrace')
 const setPrepareStackTrace = setter(Error, 'prepareStackTrace')
 const getStackTraceLimit = getter(Error, 'stackTraceLimit')
 const setStackTraceLimit = setter(Error, 'stackTraceLimit')
+// Then the hook is locked to `undefined` (not writable, not configurable), before any code of a package runs. QuickJS
+// gives `CallSite.getFunction()` for each frame, also of strict code, so a hook of one package would get the API functions
+// of another package, which hold its natives. A subclass inherits the property, so no assignment on `Error` or on a
+// subclass reaches the hook, and no define changes it. Only the captured accessors above change the hook of the
+// context, which `callerPosition` does for the time of one capture.
+ReflectDefineProperty(Error, 'prepareStackTrace', { __proto__: null, value: undefined, writable: false, enumerable: false, configurable: false })
 const getStack = getter(Error.prototype, 'stack')
 
 // The call-site objects of the engine (QuickJS-ng gives V8's form to a `prepareStackTrace` function). The module
@@ -107,11 +122,30 @@ function defineValue(object, key, value) {
     ReflectDefineProperty(object, key, { __proto__: null, value, writable: true, enumerable: true, configurable: true })
 }
 
-// The functions of the table, by index: `{ kind, operation, run }`. A call of Rust names its function by its index.
+// The functions of the table, by index: `{ kind, operation, run, P }`. A call of Rust names its function by its index; `P`
+// is the context of the package that registered it (`packageContext`), whose natives the call uses.
 const table = new MapConstructor()
 
-// The names of the defined jobs, for `jobs.enqueue` (`unknown_job`). The load fills it.
-const jobNames = new MapConstructor()
+/**
+ * The context of one package, made by `bind`: its natives (bound to the package by Rust, and held here only), the names
+ * of its defined jobs (for `jobs.enqueue`, `unknown_job`; the load fills it), and its views of the database.
+ */
+function packageContext(natives) {
+    return {
+        __proto__: null,
+        register: natives.register,
+        request: natives.request,
+        requestBytes: natives.requestBytes,
+        log: natives.log,
+        jobNames: new MapConstructor(),
+        txDb: null,
+        db: null,
+        guardDb: null,
+        hookDb: null,
+        stepSql: null,
+        adminDb: null,
+    }
+}
 
 // The limits of the texts of a registration, in UTF-16 units. Rust checks the same limits in bytes.
 const MAX_ADDRESS_UNITS = 256
@@ -166,7 +200,9 @@ function callerPosition() {
         const site = sites[i]
         if (CallSiteIsNative(site)) continue
         const file = CallSiteFileName(site)
-        if (typeof file !== 'string' || file === 'ferrobase:server') continue
+        if (typeof file !== 'string' || file === 'ferrobase:runtime' || file === 'ferrobase:server' || StringStartsWith(file, 'ferrobase:server/')) {
+            continue
+        }
         const place = `${file}:${CallSiteLineNumber(site)}:${CallSiteColumnNumber(site)}`
         return place.length > MAX_POSITION_UNITS ? StringSlice(place, 0, MAX_POSITION_UNITS) : place
     }
@@ -183,7 +219,7 @@ function putText(record, key, value, limit) {
     record[key] = value
 }
 
-function register(kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload, method, path, isPublic, isStream) {
+function register(P, kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload, method, path, isPublic, isStream) {
     const record = {
         __proto__: null,
         kind,
@@ -211,11 +247,12 @@ function register(kind, name, collection, operation, job, attempts, run, cronNam
     putText(record, 'payload', cronPayload, MAX_CRON_PAYLOAD_UNITS)
     putText(record, 'method', method, MAX_OPERATION_UNITS)
     putText(record, 'path', path, MAX_ADDRESS_UNITS)
-    const index = native.register(record)
+    // The package is not in the record: the native of the package adds it (it is a value of Rust).
+    const index = P.register(record)
     if (index === -1) throw unavailable(name, 'a registration works only while the entry module loads')
     if (index === -2) throw new RangeErrorConstructor(`${name}: the bundle makes too many registrations`)
-    MapSet(table, index, { __proto__: null, kind, operation, run })
-    if (kind === 'job' && typeof job === 'string') MapSet(jobNames, job, true)
+    MapSet(table, index, { __proto__: null, kind, operation, run, P })
+    if (kind === 'job' && typeof job === 'string') MapSet(P.jobNames, job, true)
 }
 
 /**
@@ -223,12 +260,12 @@ function register(kind, name, collection, operation, job, attempts, run, cronNam
  * for each `NNNN_<name>.data.ts` file, with the key `<package>/<file stem>` and the `up` and `down` of the default export.
  * It is not in `server.d.ts`: app code does not call it, and a call after the load throws `unavailable_here`.
  */
-export function __registerMigrationStep(key, up, down) {
+function registerMigrationStep(P, key, up, down) {
     if (typeof up !== 'function') {
         throw new TypeErrorConstructor(`the data step ${StringConstructor(key)} has no function \`up\``)
     }
-    register('migrationStep', 'a data step', null, 'up', key, null, up)
-    if (typeof down === 'function') register('migrationStep', 'a data step', null, 'down', key, null, down)
+    register(P, 'migrationStep', 'a data step', null, 'up', key, null, up)
+    if (typeof down === 'function') register(P, 'migrationStep', 'a data step', null, 'down', key, null, down)
 }
 
 /** The `attempts` option as Rust reads it: null when it is not given, NaN when it cannot be a number of attempts. */
@@ -307,49 +344,56 @@ function logExtra(extra) {
     return [StringSlice(text, 0, end), EXTRA_CUT]
 }
 
-/** One log call of `log` or `console`. A log call never throws and never changes the result of its call. */
-function emit(level, context, message, extra, fromConsole) {
+/**
+ * One log call of `log` or `console`. `write` is the native `log` of the package (`log`) or the shared one (`console`).
+ * A log call never throws and never changes the result of its call.
+ */
+function emit(write, level, context, message, extra, fromConsole) {
     try {
         if (fromConsole) {
-            native.log(level, 'console', logCut(message), undefined, 0)
+            write(level, 'console', logCut(message), undefined, 0)
             return
         }
         const contextText = logCut(logString(context))
         const messageText = logCut(logString(message))
         if (extra === undefined) {
-            native.log(level, contextText, messageText, undefined, 0)
+            write(level, contextText, messageText, undefined, 0)
             return
         }
         const pair = logExtra(extra)
-        native.log(level, contextText, messageText, logCut(pair[0]), pair[1])
+        write(level, contextText, messageText, logCut(pair[0]), pair[1])
     } catch {
         try {
-            native.log(level, 'console', '[unprintable log call]', undefined, 0)
+            write(level, 'console', '[unprintable log call]', undefined, 0)
         } catch {}
     }
 }
 
-export const hooks = ObjectFreeze({
-    guard(collection, operation, run) {
-        register('guard', 'hooks.guard', collection, operation, null, null, run)
-    },
-    before(collection, operation, run) {
-        register('before', 'hooks.before', collection, operation, null, null, run)
-    },
-    beforeCommit(collection, run) {
-        register('beforeCommit', 'hooks.beforeCommit', collection, null, null, null, run)
-    },
-    after(collection, operation, run) {
-        register('after', 'hooks.after', collection, operation, null, null, run)
-    },
-})
+function hooksOf(P) {
+    return ObjectFreeze({
+        guard(collection, operation, run) {
+            register(P, 'guard', 'hooks.guard', collection, operation, null, null, run)
+        },
+        before(collection, operation, run) {
+            register(P, 'before', 'hooks.before', collection, operation, null, null, run)
+        },
+        beforeCommit(collection, run) {
+            register(P, 'beforeCommit', 'hooks.beforeCommit', collection, null, null, null, run)
+        },
+        after(collection, operation, run) {
+            register(P, 'after', 'hooks.after', collection, operation, null, null, run)
+        },
+    })
+}
 
-export const jobs = ObjectFreeze({
-    define(name, run, options) {
-        register('job', 'jobs.define', null, null, name, attemptsOf(options), run)
-    },
-    enqueue: inCallOnly('jobs.enqueue', enqueue),
-})
+function jobsOf(P) {
+    return ObjectFreeze({
+        define(name, run, options) {
+            register(P, 'job', 'jobs.define', null, null, name, attemptsOf(options), run)
+        },
+        enqueue: inCallOnly('jobs.enqueue', (name, payload, options) => enqueue(P, name, payload, options)),
+    })
+}
 
 /**
  * The JSON text of the payload of `cron.schedule` (`null` when there is none). It is the text that `jobs.enqueue` would
@@ -373,11 +417,13 @@ function cronPayloadText(options) {
 
 // `cron.schedule(name, spec, job, { payload })` (ruling 22): at the load only. Rust parses the schedule and checks the
 // name, the job (it must be defined) and the payload after the load, and names the position of the call in a refusal.
-export const cron = ObjectFreeze({
-    schedule(name, spec, job, options) {
-        register('cron', 'cron.schedule', null, null, job, null, null, name, spec, cronPayloadText(options))
-    },
-})
+function cronOf(P) {
+    return ObjectFreeze({
+        schedule(name, spec, job, options) {
+            register(P, 'cron', 'cron.schedule', null, null, job, null, null, name, spec, cronPayloadText(options))
+        },
+    })
+}
 
 // The longest fault text of a value of a registry, in UTF-8 bytes: the limit of the `spec` field (256) that Rust checks.
 const MAX_FAULT_BYTES = 256
@@ -483,18 +529,20 @@ function registryCopy(root) {
  * data entry, sent as the JSON text of its copy (`registryCopy`), or with the fault of the copy. Rust checks the name
  * against the catalogue and the value against its registry, and names the position of the call in a refusal.
  */
-export const registries = ObjectFreeze({
-    provide(name, value) {
-        if (typeof value === 'function') {
-            register('registry', 'registries.provide', null, null, null, null, value, name)
-            return
-        }
-        const copied = registryCopy(value)
-        const fault = copied.fault === null ? null : faultText(copied.fault)
-        const text = copied.fault === null ? JSONStringify(copied.value) : null
-        register('registry', 'registries.provide', null, null, null, null, null, name, fault, text)
-    },
-})
+function registriesOf(P) {
+    return ObjectFreeze({
+        provide(name, value) {
+            if (typeof value === 'function') {
+                register(P, 'registry', 'registries.provide', null, null, null, null, value, name)
+                return
+            }
+            const copied = registryCopy(value)
+            const fault = copied.fault === null ? null : faultText(copied.fault)
+            const text = copied.fault === null ? JSONStringify(copied.value) : null
+            register(P, 'registry', 'registries.provide', null, null, null, null, null, name, fault, text)
+        },
+    })
+}
 
 /**
  * A boolean option of a route as Rust reads it: null when it is not given, 1 or 0, NaN for another value. The key is an
@@ -508,33 +556,35 @@ function routeFlag(name, options, key) {
 }
 
 /** `routes.<method>(path, run, options)` (rulings 4 and 5): at the load only. Rust parses the path and checks the rest. */
-function routeRegister(method, path, run, options) {
+function routeRegister(P, method, path, run, options) {
     const name = `routes.${StringToLowerCase(method)}`
     if (options !== undefined && (options === null || typeof options !== 'object')) {
         throw typeError(name, 'the options must be an object')
     }
     const isPublic = options === undefined ? null : routeFlag(name, options, 'public')
     const isStream = options === undefined ? null : routeFlag(name, options, 'stream')
-    register('route', name, null, null, null, null, run, null, null, null, method, path, isPublic, isStream)
+    register(P, 'route', name, null, null, null, null, run, null, null, null, method, path, isPublic, isStream)
 }
 
-export const routes = ObjectFreeze({
-    get(path, run, options) {
-        routeRegister('GET', path, run, options)
-    },
-    post(path, run, options) {
-        routeRegister('POST', path, run, options)
-    },
-    put(path, run, options) {
-        routeRegister('PUT', path, run, options)
-    },
-    patch(path, run, options) {
-        routeRegister('PATCH', path, run, options)
-    },
-    delete(path, run, options) {
-        routeRegister('DELETE', path, run, options)
-    },
-})
+function routesOf(P) {
+    return ObjectFreeze({
+        get(path, run, options) {
+            routeRegister(P, 'GET', path, run, options)
+        },
+        post(path, run, options) {
+            routeRegister(P, 'POST', path, run, options)
+        },
+        put(path, run, options) {
+            routeRegister(P, 'PUT', path, run, options)
+        },
+        patch(path, run, options) {
+            routeRegister(P, 'PATCH', path, run, options)
+        },
+        delete(path, run, options) {
+            routeRegister(P, 'DELETE', path, run, options)
+        },
+    })
+}
 
 // `jobs.enqueue` (spec 6.8 and 11.2; plan 2, E4).
 const MAX_JOB_DELAY = 30 * 86_400_000
@@ -565,9 +615,9 @@ function utf8Bytes(text) {
  * `TypeError`), the payload (JSON, else `invalid_row`). In a transaction (a hook, `db.transaction`) the job is part of
  * it; else it is its own small write.
  */
-async function enqueue(name, payload, options) {
+async function enqueue(P, name, payload, options) {
     if (typeof name !== 'string') throw typeError('jobs.enqueue', 'the name must be a string')
-    if (MapGet(jobNames, name) !== true) throw new FerrobaseError('unknown_job', `jobs.enqueue: no job is defined with the name ${name}`)
+    if (MapGet(P.jobNames, name) !== true) throw new FerrobaseError('unknown_job', `jobs.enqueue: no job is defined with the name ${name}`)
     if (options !== undefined && (options === null || typeof options !== 'object')) {
         throw typeError('jobs.enqueue', 'the options must be an object')
     }
@@ -597,7 +647,7 @@ async function enqueue(name, payload, options) {
         key,
         delay: delay - (delay % 1),
     }
-    return (await ask(message)).enqueued
+    return (await askIn(P, message)).enqueued
 }
 
 // `kv` (plan 3b, rulings 20 and 21): the key-value store of the package. In a transaction (`db.transaction`, a hook) a set
@@ -614,24 +664,37 @@ const MAX_VALUE_DEPTH = 64
 const NumberIsInteger = Number.isInteger
 const ObjectSetPrototypeOf = Object.setPrototypeOf
 
-export const kv = ObjectFreeze({
-    get: inCallOnly('kv.get', kvGet),
-    set: inCallOnly('kv.set', kvSet),
-    delete: inCallOnly('kv.delete', kvDelete),
-    list: inCallOnly('kv.list', kvList),
-})
+function kvOf(P) {
+    return ObjectFreeze({
+        get: inCallOnly('kv.get', (key) => kvGet(P, key)),
+        set: inCallOnly('kv.set', (key, value, options) => kvSet(P, key, value, options)),
+        delete: inCallOnly('kv.delete', (key) => kvDelete(P, key)),
+        list: inCallOnly('kv.list', (options) => kvList(P, options)),
+    })
+}
 
 // `files` (plan 1e-2, ruling 25): the functions are in `web/files.js`. Each is a side request of full authority and
 // throws `unavailable_here` at the load, in a guard or a hook, and in a transaction, as `fetch` does.
-export const files = ObjectFreeze({ put: filesPut, get: filesGet, url: filesUrl, delete: filesDelete })
+function filesOf(P) {
+    return ObjectFreeze({
+        put: (body, options) => filesPut(P, body, options),
+        get: (id) => filesGet(P, id),
+        url: (id, options) => filesUrl(P, id, options),
+        delete: (id) => filesDelete(P, id),
+    })
+}
 
 // `mail` (plan 1e-3, ruling 17): the function is in `web/mail.js`. It is a side request of full authority and throws
 // `unavailable_here` at the load, in a guard or a hook, and in a transaction, as `fetch` does.
-export const mail = ObjectFreeze({ send: mailSend })
+function mailOf(P) {
+    return ObjectFreeze({ send: (options) => mailSend(P, options) })
+}
 
 // `push` (plan 1e-7, ruling 14): the function is in `web/push.js`. It is a side request of full authority and throws
 // `unavailable_here` at the load, in a guard or a hook, and in a transaction, as `fetch` does.
-export const push = ObjectFreeze({ send: pushSend })
+function pushOf(P) {
+    return ObjectFreeze({ send: (options) => pushSend(P, options) })
+}
 
 /** The request of a KV operation: `op` is `kv`, `kind` the operation, and each field of `fields` is a primitive. */
 function kvRequest(name, kind, fields) {
@@ -659,8 +722,8 @@ function kvOptions(name, options) {
 }
 
 /** `kv.get(key)`: the value, or null when there is no live row. */
-async function kvGet(key) {
-    const answer = await ask(kvRequest('kv.get', 'get', { key: kvKey(key) }))
+async function kvGet(P, key) {
+    const answer = await askIn(P, kvRequest('kv.get', 'get', { key: kvKey(key) }))
     return answer.value === null ? null : JSONParse(answer.value)
 }
 
@@ -668,7 +731,7 @@ async function kvGet(key) {
  * `kv.set(key, value, { ttl, ifAbsent })`: true when it set. `ttl` is milliseconds from 1 to 30 days; with `ifAbsent` the
  * row is set only when no live row has the key.
  */
-async function kvSet(key, value, options) {
+async function kvSet(P, key, value, options) {
     kvOptions('kv.set', options)
     const ttl = options === undefined || options.ttl === undefined ? null : options.ttl
     if (ttl !== null && (typeof ttl !== 'number' || !NumberIsFinite(ttl) || ttl < 1 || ttl > MAX_KV_TTL)) {
@@ -682,12 +745,12 @@ async function kvSet(key, value, options) {
         throw new FerrobaseError('invalid_row', `the value of a KV row must be JSON of at most ${MAX_KV_VALUE_BYTES} bytes`, { field: 'value' })
     }
     const fields = { key: checked, value: json, ttl: ttl === null ? null : ttl - (ttl % 1), ifAbsent }
-    return (await ask(kvRequest('kv.set', 'set', fields))).set
+    return (await askIn(P, kvRequest('kv.set', 'set', fields))).set
 }
 
 /** `kv.delete(key)`: true when a live row was deleted. */
-async function kvDelete(key) {
-    return (await ask(kvRequest('kv.delete', 'delete', { key: kvKey(key) }))).deleted
+async function kvDelete(P, key) {
+    return (await askIn(P, kvRequest('kv.delete', 'delete', { key: kvKey(key) }))).deleted
 }
 
 /**
@@ -695,7 +758,7 @@ async function kvDelete(key) {
  * given). A page stops once its keys and values hold 4 MiB (it has at least one row): its `more` is true when a live row
  * is left, and its `cursor` is the last key, for the `after` of the next page.
  */
-async function kvList(options) {
+async function kvList(P, options) {
     kvOptions('kv.list', options)
     const prefix = options === undefined || options.prefix === undefined ? null : options.prefix
     const after = options === undefined || options.after === undefined ? null : options.after
@@ -705,7 +768,7 @@ async function kvList(options) {
     if (typeof limit !== 'number' || !NumberIsInteger(limit) || limit < 1 || limit > MAX_KV_LIST) {
         throw typeError('kv.list', `the limit must be a whole number from 1 to ${MAX_KV_LIST}`)
     }
-    const answer = await ask(kvRequest('kv.list', 'list', { prefix, after, limit }))
+    const answer = await askIn(P, kvRequest('kv.list', 'list', { prefix, after, limit }))
     const rows = []
     for (let i = 0; i < answer.keys.length; i++) append(rows, { key: answer.keys[i][0], value: JSONParse(answer.keys[i][1]) })
     // The page: `more` says that a live row is left, and `cursor` (the last key) is the `after` of the next page.
@@ -736,15 +799,19 @@ const CODE_DIGITS = /^[0-9]+$/
 const INVALID_TOKEN = 'the token is not valid'
 const INVALID_CODE = 'the code is not valid'
 
-export const tokens = ObjectFreeze({
-    sign: inCallOnly('tokens.sign', tokenSign),
-    verify: inCallOnly('tokens.verify', tokenVerify),
-})
+function tokensOf(P) {
+    return ObjectFreeze({
+        sign: inCallOnly('tokens.sign', (options) => tokenSign(P, options)),
+        verify: inCallOnly('tokens.verify', (text, options) => tokenVerify(P, text, options)),
+    })
+}
 
-export const codes = ObjectFreeze({
-    issue: inCallOnly('codes.issue', codeIssue),
-    redeem: inCallOnly('codes.redeem', codeRedeem),
-})
+function codesOf(P) {
+    return ObjectFreeze({
+        issue: inCallOnly('codes.issue', (options) => codeIssue(P, options)),
+        redeem: inCallOnly('codes.redeem', (options) => codeRedeem(P, options)),
+    })
+}
 
 /** The request of `tokens` or `codes`: `op` names the operation, and each field of `fields` is a primitive. */
 function secretRequest(name, op, fields) {
@@ -785,7 +852,7 @@ function secretTtl(name, options, most, label) {
 }
 
 /** `tokens.sign({ purpose, subject, data, ttl })`: the text of a signed token, which ends `ttl` milliseconds from now. */
-async function tokenSign(options) {
+async function tokenSign(P, options) {
     const name = 'tokens.sign'
     secretOptions(name, options)
     const purpose = secretPurpose(name, options)
@@ -805,25 +872,25 @@ async function tokenSign(options) {
             throw typeError(name, `the data must be JSON of at most ${MAX_TOKEN_DATA_BYTES} bytes`)
         }
     }
-    return (await ask(secretRequest(name, 'token.sign', { purpose, subject, data, ttl }))).token
+    return (await askIn(P, secretRequest(name, 'token.sign', { purpose, subject, data, ttl }))).token
 }
 
 /**
  * `tokens.verify(text, { purpose })`: `{ subject, data, expiresAt }`, or `invalid_token` (one fixed message for each cause)
  * or `token_expired`. A text of more than 4 KiB is `invalid_token` before any request.
  */
-async function tokenVerify(text, options) {
+async function tokenVerify(P, text, options) {
     const name = 'tokens.verify'
     secretOptions(name, options)
     const purpose = secretPurpose(name, options)
     // A header or query value that is missing reads as `null`: that is a bad token from the client, not a fault of the app.
     if (typeof text !== 'string' || utf8Bytes(text) > MAX_TOKEN_BYTES || StringToWellFormed(text) !== text) throw new FerrobaseError('invalid_token', INVALID_TOKEN)
-    const answer = await ask(secretRequest(name, 'token.verify', { text, purpose }))
+    const answer = await askIn(P, secretRequest(name, 'token.verify', { text, purpose }))
     return { subject: answer.subject, data: answer.data, expiresAt: answer.expiresAt }
 }
 
 /** `codes.issue({ purpose, subject, ttl, digits })`: `{ id, code }`; `ttl` is 1 second to 1 hour, `digits` 6 to 10 (6). */
-async function codeIssue(options) {
+async function codeIssue(P, options) {
     const name = 'codes.issue'
     secretOptions(name, options)
     const purpose = secretPurpose(name, options)
@@ -834,7 +901,7 @@ async function codeIssue(options) {
     if (typeof digits !== 'number' || !NumberIsInteger(digits) || digits < MIN_CODE_DIGITS || digits > MAX_CODE_DIGITS) {
         throw typeError(name, `the digits must be a whole number from ${MIN_CODE_DIGITS} to ${MAX_CODE_DIGITS}`)
     }
-    const answer = await ask(secretRequest(name, 'code.issue', { purpose, subject, ttl, digits }))
+    const answer = await askIn(P, secretRequest(name, 'code.issue', { purpose, subject, ttl, digits }))
     return { id: answer.id, code: answer.code }
 }
 
@@ -842,7 +909,7 @@ async function codeIssue(options) {
  * `codes.redeem({ id, code, purpose })`: the subject of the code, once; `invalid_code` (one fixed message) for each other
  * case. A code that is not 6 to 10 digits is `invalid_code` before any request.
  */
-async function codeRedeem(options) {
+async function codeRedeem(P, options) {
     const name = 'codes.redeem'
     secretOptions(name, options)
     const purpose = secretPurpose(name, options)
@@ -852,7 +919,7 @@ async function codeRedeem(options) {
     if (typeof id !== 'string' || typeof code !== 'string') throw new FerrobaseError('invalid_code', INVALID_CODE)
     const shaped = code.length >= MIN_CODE_DIGITS && code.length <= MAX_CODE_DIGITS && RegExpTest(CODE_DIGITS, code)
     if (!shaped || id.length > MAX_CODE_ID_BYTES || StringToWellFormed(id) !== id) throw new FerrobaseError('invalid_code', INVALID_CODE)
-    return (await ask(secretRequest(name, 'code.redeem', { id, code, purpose }))).subject
+    return (await askIn(P, secretRequest(name, 'code.redeem', { id, code, purpose }))).subject
 }
 
 // The database primitive (spec 6.3 to 6.6). Each database call is one request: a JSON text `{ op, name, view, as,
@@ -1193,11 +1260,11 @@ function opValue(name, item) {
  * Sends one request and gives the answer object; an answer with an error throws its `FerrobaseError`. An answer that
  * says that the job run diverged (spec 11.4) makes the ids of the rest of the run random.
  */
-async function ask(message) {
+async function askVia(send, message) {
     // The request and each value nested in it are copied into objects and arrays with no prototype, so that a `toJSON` that
     // the app put on `Object.prototype` or `Array.prototype` cannot rewrite them.
     const request = safeCopy(message, 0, null)
-    const answer = JSONParse(await native.request(JSONStringify(request)))
+    const answer = JSONParse(await send(JSONStringify(request)))
     if (answer.diverged === true) jobRunId = null
     if (answer.error !== undefined) {
         const error = answer.error
@@ -1207,6 +1274,19 @@ async function ask(message) {
         })
     }
     return answer
+}
+
+/**
+ * `askVia` with the shared native: a request of a global (`fetch`, a timer, a body stream, a route answer). Rust refuses
+ * each request of a primitive of a package that comes through it (`State::send_request`).
+ */
+function ask(message) {
+    return askVia(native.request, message)
+}
+
+/** `askVia` with the native of the package `P`: Rust knows the package of the request, and the JS does not say it. */
+function askIn(P, message) {
+    return askVia(P.request, message)
 }
 
 /** Throws before anything when the module's `db` is used while a transaction of the call is open (spec 8.6). */
@@ -1250,13 +1330,13 @@ function sqlRequest(name, strings, values) {
  * A view of the database: `view` is `global`, `ctx` or `tx`; `as` is the user of `db.as(user)`, or null. `prefix`
  * names the functions in messages (`db` or `tx`).
  */
-function makeView(view, as, prefix) {
+function makeView(P, view, as, prefix) {
     const name = (fn) => `${prefix}${as === null || view === 'route' ? '' : '.as(user)'}.${fn}`
     const request = (fn, op, fields) => {
         const message = { op, name: name(fn), view, as }
         const keys = ReflectOwnKeys(fields)
         for (let i = 0; i < keys.length; i++) defineValue(message, keys[i], fields[keys[i]])
-        return ask(message)
+        return askIn(P, message)
     }
     // `key` is the own key of a write of a job run, or null (`writeKeyOption`).
     // The checks of the write are done: it takes its order number and its ids (`writeScope`, `assignIds`), then sends.
@@ -1316,12 +1396,14 @@ function makeView(view, as, prefix) {
         },
     }
     if (as === null) {
-        defineValue(functions, 'as', (user) => makeView(view, userArg(`${prefix}.as`, user), prefix))
+        defineValue(functions, 'as', (user) => makeView(P, view, userArg(`${prefix}.as`, user), prefix))
     }
     // `ctx.db` of a route (`route`, `as` is the caller) has a transaction that acts for the caller; `ctx.admin.db` (`admin`)
     // has the one of the global `db`.
-    if ((view === 'global' || view === 'admin') && as === null) defineValue(functions, 'transaction', transactionOf(view, null, `${prefix}.transaction`))
-    if (view === 'route') defineValue(functions, 'transaction', transactionOf(view, as, `${prefix}.transaction`))
+    if ((view === 'global' || view === 'admin') && as === null) {
+        defineValue(functions, 'transaction', transactionOf(P, view, null, `${prefix}.transaction`))
+    }
+    if (view === 'route') defineValue(functions, 'transaction', transactionOf(P, view, as, `${prefix}.transaction`))
     const guarded = {}
     const keys = ReflectOwnKeys(functions)
     for (let i = 0; i < keys.length; i++) defineValue(guarded, keys[i], inCallOnly(name(keys[i]), functions[keys[i]]))
@@ -1337,9 +1419,6 @@ function inCallOnly(name, run) {
     }
 }
 
-/** The handle of an open transaction of the call (spec 6.4): the API of `db`, with no `transaction`. */
-const txDb = makeView('tx', null, 'tx')
-
 /**
  * `db.transaction(run)` (spec 6.4 and 8.5): Rust takes the write runtime of the hooks and then opens the transaction;
  * `run(tx)`'s result commits it, a throw rolls it back and is thrown again. In a job run the transaction is one write
@@ -1347,17 +1426,18 @@ const txDb = makeView('tx', null, 'tx')
  * key holds an answer, `run` does not run again, and the result is the JSON value of `run`'s result in the run that
  * committed (spec 11.4). So in a job run the result of `run` must be JSON: the commit stores it with the key.
  */
-function transactionOf(view, caller, fullName) {
+function transactionOf(P, view, caller, fullName) {
     // The handle of the callback: for `ctx.db` of a route it acts for the caller, and Rust holds each request of it to that
-    // user (the transaction is bound to the caller at its begin).
-    const handle = () => (caller === null ? txDb : txDb.as(caller))
+    // user (the transaction is bound to the caller at its begin). `P.txDb` is the handle of an open transaction of the call
+    // (spec 6.4): the API of `db`, with no `transaction`.
+    const handle = () => (caller === null ? P.txDb : P.txDb.as(caller))
     return async function (run, options) {
         if (typeof run !== 'function') throw typeError(fullName, 'the argument must be a function')
         checkScope(fullName, view)
         const key = writeKeyOption(fullName, view, options)
         // The transaction takes its order number as the first run did, also when its key holds an answer.
         const scope = writeScope(view, key)
-        const begun = await ask({ op: 'begin', name: fullName, view, as: caller, key })
+        const begun = await askIn(P, { op: 'begin', name: fullName, view, as: caller, key })
         if (begun.replayed !== undefined) return JSONParse(begun.replayed)
         openTransactions++
         txScope = scope
@@ -1371,13 +1451,13 @@ function transactionOf(view, caller, fullName) {
             openTransactions--
             txScope = null
             try {
-                await ask({ op: 'rollback', name: 'tx.rollback', view: 'tx', as: null })
+                await askIn(P, { op: 'rollback', name: 'tx.rollback', view: 'tx', as: null })
             } catch {}
             throw error
         }
         openTransactions--
         txScope = null
-        await ask({ op: 'commit', name: 'tx.commit', view: 'tx', as: null, result: stored })
+        await askIn(P, { op: 'commit', name: 'tx.commit', view: 'tx', as: null, result: stored })
         return result
     }
 }
@@ -1393,10 +1473,8 @@ function storedResult(result) {
     return text === undefined ? 'null' : text
 }
 
-export const db = makeView('global', null, 'db')
-
 /** The request of `can` and `authorize`: inside a transaction of the call it reads that transaction (spec 6.6). */
-function check(name, user, operation, collection, record, set) {
+function check(P, name, user, operation, collection, record, set) {
     const checked = userArg(name, user)
     let known = false
     for (let i = 0; i < OPERATIONS.length; i++) known = known || OPERATIONS[i] === operation
@@ -1412,20 +1490,24 @@ function check(name, user, operation, collection, record, set) {
         record: writeValue(name, record),
         set: set === undefined || set === null ? null : writeValue(name, set),
     }
-    return ask(message)
+    return askIn(P, message)
 }
 
-export const can = inCallOnly('can', async (user, operation, collection, record, set) => {
-    return (await check('can', user, operation, collection, record, set)).allowed
-})
+function canOf(P) {
+    return inCallOnly('can', async (user, operation, collection, record, set) => {
+        return (await check(P, 'can', user, operation, collection, record, set)).allowed
+    })
+}
 
-export const authorize = inCallOnly('authorize', async (user, operation, collection, record, set) => {
-    const answer = await check('authorize', user, operation, collection, record, set)
-    if (!answer.allowed) throw new FerrobaseError('rule_denied', 'this write is not permitted')
-})
+function authorizeOf(P) {
+    return inCallOnly('authorize', async (user, operation, collection, record, set) => {
+        const answer = await check(P, 'authorize', user, operation, collection, record, set)
+        if (!answer.allowed) throw new FerrobaseError('rule_denied', 'this write is not permitted')
+    })
+}
 
 /** `throw reject(code, message, { field })` (spec 6.7): `code` is the app's code, in `snake_case`. */
-export function reject(code, message, options) {
+function reject(code, message, options) {
     if (typeof code !== 'string' || !RegExpTest(SNAKE_CASE, code)) throw typeError('reject', 'the code must be snake_case text')
     const field = options !== undefined && options !== null && typeof options.field === 'string' ? options.field : undefined
     return new FerrobaseError('rejected', StringConstructor(message), { reason: code, field })
@@ -1435,23 +1517,27 @@ export function reject(code, message, options) {
  * A ULID that Rust makes (spec 6.7). In a job run (spec 11.4): in a transaction the next id of its label; else the next
  * id before the next order number (`n:<k>:<n>`).
  */
-export function newId() {
+function newId() {
     if (jobRunId === null) return native.newId()
     if (openTransactions > 0 && txScope !== null) return makeId(`${txScope}:${txIndex++}`)
     return makeId(`n:${nextOrder}:${newIdCount++}`)
 }
 
-/** The `db` of a guard: `get` and `find`, which read as the user of the write. */
-const guardDb = (() => {
-    const view = makeView('ctx', null, 'db')
-    return ObjectFreeze({ get: view.get, find: view.find })
-})()
-
-/** The `db` of a `before` or `beforeCommit` hook: the transaction of its write. */
-const hookDb = makeView('ctx', null, 'db')
-
-/** The `sql` of a data step: the one tagged template, served on the connection of the migration. */
-const stepSql = makeView('ctx', null, 'ctx').sql
+/**
+ * The views of the database of one package, in its context: the module's `db`, the handle of a transaction, the `db` of a
+ * guard (`get` and `find`, which read as the user of the write), the `db` of a `before` or `beforeCommit` hook (the
+ * transaction of its write), the `sql` of a data step (the one tagged template, served on the connection of the
+ * migration), and the `db` of `ctx.admin` of a route.
+ */
+function makeViews(P) {
+    P.txDb = makeView(P, 'tx', null, 'tx')
+    P.db = makeView(P, 'global', null, 'db')
+    const guarded = makeView(P, 'ctx', null, 'db')
+    P.guardDb = ObjectFreeze({ get: guarded.get, find: guarded.find })
+    P.hookDb = makeView(P, 'ctx', null, 'db')
+    P.stepSql = makeView(P, 'ctx', null, 'ctx').sql
+    P.adminDb = makeView(P, 'admin', null, 'ctx.admin.db')
+}
 
 /** The `db` that a route call gets in place of the module's: each function throws `unavailable_here`. */
 const routeStubDb = (() => {
@@ -1467,11 +1553,11 @@ const routeStubDb = (() => {
 })()
 
 /** The `db` of the context of a call of `kind`. */
-function dbFor(kind) {
+function dbFor(P, kind) {
     if (kind === 'route') return routeStubDb
-    if (kind === 'guard') return guardDb
-    if (kind === 'before' || kind === 'beforeCommit') return hookDb
-    return db
+    if (kind === 'guard') return P.guardDb
+    if (kind === 'before' || kind === 'beforeCommit') return P.hookDb
+    return P.db
 }
 
 /**
@@ -1482,6 +1568,7 @@ function dbFor(kind) {
  */
 async function runRegistry(entry, context) {
     const user = context.user
+    const db = entry.P.db
     const ctx = ObjectFreeze({ registry: context.registry, entry: context.entry, user, db, as: user === null ? null : db.as(user) })
     const value = await entry.run(context.input, ctx)
     const copied = registryCopy(value === undefined ? null : value)
@@ -1530,11 +1617,11 @@ async function runCall(kind, index, input) {
     if (kind === 'migrationStep') {
         // A data step has `sql` only: no record API (it checks the current schema, which the migration does not have yet),
         // no `db`, no `kv`, no `jobs.enqueue`.
-        defineValue(context, 'sql', stepSql)
-        defineValue(context, 'log', log)
+        defineValue(context, 'sql', entry.P.stepSql)
+        defineValue(context, 'log', logOf(entry.P))
         defineValue(context, 'newId', newId)
     } else {
-        defineValue(context, 'db', dbFor(kind))
+        defineValue(context, 'db', dbFor(entry.P, kind))
     }
     const value = await entry.run(context)
     const result = JSONStringify(value)
@@ -1548,20 +1635,70 @@ async function runCall(kind, index, input) {
 
 native.setEntry(runCall)
 
-export const log = ObjectFreeze({
-    debug(context, message, extra) {
-        emit('debug', context, message, extra)
-    },
-    info(context, message, extra) {
-        emit('info', context, message, extra)
-    },
-    warn(context, message, extra) {
-        emit('warn', context, message, extra)
-    },
-    error(context, message, extra) {
-        emit('error', context, message, extra)
-    },
-})
+function logOf(P) {
+    const write = P.log
+    return ObjectFreeze({
+        debug(context, message, extra) {
+            emit(write, 'debug', context, message, extra)
+        },
+        info(context, message, extra) {
+            emit(write, 'info', context, message, extra)
+        },
+        warn(context, message, extra) {
+            emit(write, 'warn', context, message, extra)
+        },
+        error(context, message, extra) {
+            emit(write, 'error', context, message, extra)
+        },
+    })
+}
+
+// The natives of the package that loads next: a binding of this module, which no global or other module reaches.
+let staged = null
+
+/**
+ * Rust calls this (through the namespace of this module, which it holds) with the natives of a package before it evaluates
+ * the instance of that package. Only the instance's `bind` reads the slot, one time.
+ */
+export function stage(natives) {
+    staged = natives
+}
+
+/**
+ * The API of `ferrobase:server` for one package. The instance module of the package (`instance.js`) calls it one time: it
+ * takes the natives that Rust staged, and the slot is empty after. No other module can import this one (`resolver.rs`),
+ * so no code of an app binds again, or binds as another package.
+ */
+export function bind() {
+    const natives = staged
+    staged = null
+    if (natives === null || typeof natives !== 'object') {
+        throw new ErrorConstructor('ferrobase:runtime: bind needs the natives of a package')
+    }
+    const P = packageContext(natives)
+    makeViews(P)
+    return ObjectFreeze({
+        __proto__: null,
+        hooks: hooksOf(P),
+        jobs: jobsOf(P),
+        cron: cronOf(P),
+        registries: registriesOf(P),
+        routes: routesOf(P),
+        kv: kvOf(P),
+        files: filesOf(P),
+        mail: mailOf(P),
+        push: pushOf(P),
+        tokens: tokensOf(P),
+        codes: codesOf(P),
+        db: P.db,
+        can: canOf(P),
+        authorize: authorizeOf(P),
+        reject,
+        newId,
+        log: logOf(P),
+        __registerMigrationStep: (key, up, down) => registerMigrationStep(P, key, up, down),
+    })
+}
 
 // The globals of part 3a (spec 6.7).
 
@@ -1572,7 +1709,7 @@ function consoleCall(...args) {
         // Each part is cut first, so that a call costs no more than the cut of its text.
         line += logCut(logText(args[i]))
     }
-    emit('info', 'console', line, undefined, true)
+    emit(native.log, 'info', 'console', line, undefined, true)
 }
 
 const console = {
@@ -1873,14 +2010,22 @@ if (native.test !== undefined) {
         // request(text): the database request `text`, as it is, with no check of the JS half; a promise of the JSON text of
         // the answer (a refusal is in the text as `{ error }`, not thrown).
         request(text) {
+            return test.request(StringConstructor(text))
+        },
+        // sharedRequest(text) and sharedRequestBytes(text, view): the text through the shared natives that a global uses, so
+        // that a test shows that Rust refuses the request of a primitive that comes through them.
+        sharedRequest(text) {
             return native.request(StringConstructor(text))
+        },
+        sharedRequestBytes(text, view) {
+            return native.requestBytes(StringConstructor(text), view)
         },
         // fail(code, message, { field, reason }): the `FerrobaseError` with that code, for a test of the error map of a route.
         fail(code, message, options) {
             return new FerrobaseError(StringConstructor(code), StringConstructor(message), options)
         },
         wait(name) {
-            return native.request('wait:' + StringConstructor(name))
+            return test.request('wait:' + StringConstructor(name))
         },
         mark(name) {
             test.mark('mark:' + StringConstructor(name))

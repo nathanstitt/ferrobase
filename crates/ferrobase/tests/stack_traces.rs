@@ -69,8 +69,9 @@ fn a_throw_three_calls_deep_is_logged_with_the_typescript_files_and_lines() {
         let built = start_built("stack", settings(), JobSettings::for_pool(&settings())).await;
         // The fixture proves nothing when the throw has the same line in the bundle as in `lib/b.ts`.
         let bundle = built_bundle(built.app.path()).await;
-        let throw_line = bundle.code.lines().position(|line| line.contains("throw new Error")).unwrap() + 1;
-        assert_ne!(throw_line, 4, "the unmapped line of the throw in server/index.js:\n{}", bundle.code);
+        let code = &bundle.modules[0].code;
+        let throw_line = code.lines().position(|line| line.contains("throw new Error")).unwrap() + 1;
+        assert_ne!(throw_line, 4, "the unmapped line of the throw in server/notes.js:\n{}", code);
         let mut client = Client::connect(built.server.port, &test_id("alice")).await;
         let row = json!({ "id": test_id("n1"), "title": "deep" });
         let answer =
@@ -90,7 +91,7 @@ fn a_throw_three_calls_deep_is_logged_with_the_typescript_files_and_lines() {
 #[test]
 fn a_registration_for_an_unknown_collection_names_its_typescript_line() {
     let app = example_with_stack_server();
-    let index = app.path().join("server/index.ts");
+    let index = app.path().join("packages/notes/server/index.ts");
     let mut code = std::fs::read_to_string(&index).unwrap();
     let line = code.lines().count() + 1;
     code.push_str("hooks.before('notes/nowhere', 'create', (): void => {})\n");
@@ -116,7 +117,7 @@ fn the_stored_error_of_a_failed_job_is_mapped() {
         let built = start_built("stack", settings(), JobSettings::for_pool(&settings())).await;
         let origin = Origin { request_id: "stack-test".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
         let job =
-            NewJob { package: "app".to_string(), name: "fails-deep".to_string(), payload: "null".to_string(), key: None, delay_ms: 0 };
+            NewJob { package: "notes".to_string(), name: "fails-deep".to_string(), payload: "null".to_string(), key: None, delay_ms: 0 };
         built.server.database.enqueue_job(&origin, job, None).unwrap();
         tokio::time::timeout(HANG_GUARD, built.jobs.idle()).await.expect("the jobs did not become idle");
         built
@@ -139,7 +140,7 @@ fn stored_error_of(name: &str) -> String {
         let jobs = JobSettings { attempts: 1, ..JobSettings::for_pool(&settings()) };
         let built = start_built("stack", settings(), jobs).await;
         let origin = Origin { request_id: "stack-test".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
-        let job = NewJob { package: "app".to_string(), name: name.to_string(), payload: "null".to_string(), key: None, delay_ms: 0 };
+        let job = NewJob { package: "notes".to_string(), name: name.to_string(), payload: "null".to_string(), key: None, delay_ms: 0 };
         built.server.database.enqueue_job(&origin, job, None).unwrap();
         tokio::time::timeout(HANG_GUARD, built.jobs.idle()).await.expect("the jobs did not become idle");
         let name = name.to_string();
@@ -154,10 +155,10 @@ fn stored_error_of(name: &str) -> String {
 /// The position `server/lib/wide.ts:<line>:<column>` of the call of `made` on the line `line` of the fixture's
 /// `lib/wide.ts`, with the column in UTF-16 units from 1, as the source map counts it.
 fn position_of_made(line: usize) -> String {
-    let text = std::fs::read_to_string(fixture_dir("stack").join("server/lib/wide.ts")).unwrap();
+    let text = std::fs::read_to_string(fixture_dir("stack").join("packages/notes/server/lib/wide.ts")).unwrap();
     let source = text.lines().nth(line - 1).unwrap();
     let before = &source[..source.find("made()").unwrap()];
-    format!("server/lib/wide.ts:{line}:{}", before.encode_utf16().count() + 1)
+    format!("packages/notes/server/lib/wide.ts:{line}:{}", before.encode_utf16().count() + 1)
 }
 
 /// Task 5 follow-up (a ruling): QuickJS counts the column of a frame in bytes of UTF-8, and the map counts UTF-16 units.
@@ -178,7 +179,7 @@ fn the_bundle_keeps_the_non_ascii_text_on_the_line_of_the_throw() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let code = runtime.block_on(async {
         let app = server_code::fixture_copy("stack");
-        built_bundle(app.path()).await.code
+        built_bundle(app.path()).await.modules.remove(0).code
     });
     let line = code.lines().find(|line| line.contains("made()") && line.contains('😀')).unwrap_or_else(|| panic!("{code}"));
     assert!(line.find('😀') < line.find("made()"), "{line}");
@@ -210,8 +211,8 @@ fn example_with_stack_server() -> tempfile::TempDir {
         }
     }
     std::os::unix::fs::symlink(example.join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
-    let server = fixture_dir("stack").join("server");
-    std::fs::copy(server.join("index.ts"), app.path().join("server/index.ts")).unwrap();
-    copy_dir(&server.join("lib"), &app.path().join("server/lib"));
+    let server = fixture_dir("stack").join("packages/notes/server");
+    std::fs::copy(server.join("index.ts"), app.path().join("packages/notes/server/index.ts")).unwrap();
+    copy_dir(&server.join("lib"), &app.path().join("packages/notes/server/lib"));
     app
 }

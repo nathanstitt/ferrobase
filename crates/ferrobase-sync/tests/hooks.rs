@@ -219,7 +219,7 @@ hooks.before('notes/notes', 'create', ({ record }) => {
 ";
     let settings = PoolSettings { queue_limit: 0, ..settings(1) };
     let timer = HeldTimer::new();
-    let bundle = ferrobase_js::Bundle { code: bundle.to_string(), map: None, build_id: "test-server".to_string() };
+    let bundle = ferrobase_js::Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), bundle, None, "test-server");
     let (server, pool) = start_with_bundle(SCHEMA, bundle, settings, Arc::new(ferrobase_data::SystemClock), timer.clone()).await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     for (title, code) in [("boom-14", "server_error"), ("loop-14", "hook_timeout")] {

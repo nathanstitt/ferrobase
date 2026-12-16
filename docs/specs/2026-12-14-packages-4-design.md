@@ -679,7 +679,7 @@ These places assume the one package `app` or one server directory today. Each ch
 |---|---|---|
 | `crates/ferrobase-js/src/primitives.rs` (`APP_PACKAGE`), `cron.rs`, `trace.rs` (`PACKAGE`) | The constant `"app"` for KV, codes, tokens, cron and the log field | The package of the module instance (section 10.1) |
 | `crates/ferrobase-js/src/table.rs` | Registrations with no package | Each registration has `package`; the table hash covers it |
-| `crates/ferrobase-js/src/routes.rs`, `crates/ferrobase/src/routes_http.rs` (`PREFIX = "/api/app"`) | One prefix | `/api/<package>/`, dispatch by package |
+| `crates/ferrobase-js/src/routes.rs`, `crates/ferrobase/src/routes_http.rs` (`PREFIX = "/api/app"`) | One prefix | `/api/<package>/`: one route `/api/{*rest}` of `routes_http` reads the first segment and dispatches by package; the static core routes (`/api/auth/…`, `/api/files/…`, `/api/push/…`) stay before it |
 | `crates/ferrobase-build/src/server_module.rs` (`app.join("server")`, `server/index.ts`, `FIELDS_MODULE`) | One entry, `<app>/server/index.ts` | One entry for each package, a resolve hook for `ferrobase:server/<package>`, the cross-package import error. `package_of_source` names an npm package in an error; its default text `app` becomes the package name |
 | `crates/ferrobase/src/types_command.rs` (`ENV_FILE`, `FIELDS_FILE`) | `<app>/server/…` | `packages/<p>/server/…`, schemas of the package and its peers only |
 | `crates/ferrobase/src/app.rs` (`packages`) | Each directory of `packages/` is a package, by its name | Packages with a `manifest.ts`, plus `ferrobase.packages`, plus Rust packages |
@@ -688,13 +688,15 @@ These places assume the one package `app` or one server directory today. Each ch
 | `crates/ferrobase-data/src/names.rs` (`PackageName::parse`) | `^[a-z][a-z0-9]*$`, not `core` | Up to 32 characters, and the reserved list |
 | `crates/ferrobase-data/src/jobs.rs` (`_jobs`) | No package | The column `package`, the key `(package, name, key)` |
 | `_packages` (spec 6.2) | — | A table of the data core made at open (plan 4a-1, ruling 18) |
-| `crates/ferrobase/src/reload.rs` | `SIGHUP` refuses a schema change (`schema_changed`) | `SIGHUP` runs a base set change as an operation (4c) |
+| `crates/ferrobase/src/reload.rs` | `SIGHUP` refuses a schema change (`schema_changed`) | 4a-2: `SIGHUP` also refuses a change of the names or the versions of the base set (`base_set_changed`) and of the peers (`peers_changed`). 4c: `SIGHUP` runs a base set change as an operation |
 | The catalogue (`PoolSettings::registries`, 3c-1) | `Catalogue::empty()` | Core registries and the registries of the installed Rust packages (4b) |
-| `crates/ferrobase/src/dev/classify.rs` | The class Server is `server/` | `packages/<p>/server/`, and the manifest class (4e) |
+| `crates/ferrobase/src/dev/classify.rs` | The class Server is `server/` | 4a-2: `packages/<p>/server/**` and `packages/<p>/manifest.ts` are the class Server. A top-level `server/` stays the class Server, so that its change shows the error `server_dir_removed`. The web part of the manifest class is 4e |
 | `crates/ferrobase-sync` (`hello`) | Protocol 6 | Protocol 7, `schemaVersion`, `build`, close 4005 (4c) |
 | `crates/ferrobase-build` (route tree, 5a) | `app/` only | Package mounts and `ferrobase:packages` (4e) |
 | `example/server/` | The server code of package `app` | `example/packages/notes/server/` |
 | Tests that use `PackageName::parse("app")` (about 20 places in `ferrobase-data` and `ferrobase-sync`) | A schema of the package `app` | The name `notes`, because `app` is reserved |
+
+Built in 4a (plans 4a-1 and 4a-2): every row of 4a above.
 
 ## 21. Sequence of a typical install
 
@@ -769,7 +771,7 @@ Each item is decided as the ruling says. The owner can veto. **[hard]** marks th
 ## 24. Open risks
 
 1. **The hold of the writer during migrations.** A large data step holds every write of every client. The limit of 3b bounds it, and the plan shows row counts. A migration that must run longer has no path yet (no online migration).
-2. **The load cost of call runtimes.** Part 3c measured 2 ms to 18 ms for one runtime and one load on the Linux machine. Each package module adds to this. Eight packages can make each `after` hook, job and listener frame slower. Section 23, item 13 has the test and the fallback.
+2. **The load cost of call runtimes.** Part 3c measured 2 ms to 18 ms for one runtime and one load on the Linux machine. Each package module adds to this. Eight packages can make each `after` hook, job and listener frame slower. Section 23, item 13 has the test and the fallback. **Measured in 4a-2 (facts B10):** on the Linux machine the fixture of 8 packages × 20 registrations takes a median of 19.94 ms and 20.65 ms (at the 20 ms stop), and the real output of the one-package example takes 15.5 ms; the Mac takes about 6 ms. The owner accepted this for the merge of 4a-2 (2026-12-15). A future unit investigates it: why the Linux machine is 3 times slower, and the cost of a load (for example, a snapshot or bytecode of the bundle, or runtimes kept warm).
 3. **Two pools in memory during an operation.** With the defaults of 3a this doubles the runtime memory for the time of an operation. A small server can run out of memory. The plan of 4c checks the free memory against the pool limits before step 4 and refuses with `not_enough_memory`.
 4. **A build on the server.** An operator operation builds web and native bundles on the server (the master spec's step 3). The Hermes step takes seconds and memory. One build at a time, at low priority (master section 8), but a small server can be slow.
 5. **The npm resolver in Rust (4g).** The resolve of a package's own npm dependencies in Rust, with peers and the framework pins, is a large piece of work. pnpm's rules have many edge cases. The plan of 4g must name the subset (no workspaces, no aliases, no `overrides` from packages) and test it on real packages.
@@ -814,7 +816,7 @@ Sub-part 4a-1 (the model and the data layer) made these decisions. Where one dif
 
 **Names and versions**
 
-- The reserved list also holds `new` (the name of the temporary tables of a migration), `secrets`, `package` and `packages`, the first segments of the core paths below `/api/`, and the first word of each core table whose name starts with `_`. `app` stays reserved while the route `/api/app` exists; 4a-2 decides when it is free.
+- The reserved list also holds `new` (the name of the temporary tables of a migration), `secrets`, `package` and `packages`, the first segments of the core paths below `/api/`, and the first word of each core table whose name starts with `_`. `app` stays a reserved package name (the origin label of the built-in server code), but it is no core segment of `/api/` any more (plan 4a-2: see the end of this section).
 - A range that accepts each version is accepted only as `*`. `>=0` and `>=0.0.0` are refused (write `*`). A range with a space or a control character around it, a dangling `||`, a non-ASCII character, `x-x`, `*-*`, `x.1` or `<x` is refused (`manifest_range`).
 - A range of npm does not match a pre-release version, so `*` does not match a pre-release binary. The binary is `0.0.1`; a pre-release binary needs a decision of the owner.
 
@@ -844,3 +846,18 @@ Sub-part 4a-1 (the model and the data layer) made these decisions. Where one dif
 
 - `_jobs.package` is `TEXT NOT NULL`. The key of a waiting job is `(package, name, key)`. The twin of a job that ends `replaced` is a job of the same package, name and key. There is no migration of old rows: a data directory made before 4a-1 must be deleted.
 - A job of a schedule has the package of its `_cron` row. In 4a-1 the JS side gives `app` as the package of each job it enqueues, and the runner looks up a registration by name only; 4a-2 gives the package of the module.
+
+Sub-part 4a-2 (server code for each package) made these decisions. Where one differs from the text above, this section decides.
+
+**Routes**
+
+- The routes of a package answer at `/api/<package>/`. The router has one route `/api/{*rest}`, owned by `routes_http`. Its handler reads the first segment: a package of the running generation gets its routes, and any other first segment (a name that is not a package, or not a valid name) gets the 404 JSON answer of the auth router. The static core routes (`/api/auth/…`, `/api/files/…`, `/api/push/…`) are registered before it and keep their own answers. A router cannot hold `/api/{package}` and `/api/{*rest}` together, so no per-package route exists.
+- `app` is removed from `CORE_API_SEGMENTS`: no core path starts with `/api/app`. It stays in the reserved list of package names (it is the origin label of the built-in server code), so no package can answer at `/api/app`. The path `/api/app/…` gets the 404 JSON answer.
+
+**Server code and types**
+
+- The server bundle is format 3: one module `server/<package>.js` for each package, shared chunks, and a chunk of one package named `server/<package>_<hash>.js`. A build of format 1 or 2 is refused. `<app>/server/` is the error `server_dir_removed`.
+- `ferrobase types` writes, for each package that has a `server/` directory, `ferrobase-env.d.ts`, `ferrobase-fields.ts` and `tsconfig.json`. The first two hold the schemas of core, of the package and of its required peers and installed optional peers. The `tsconfig.json` extends the root `tsconfig.json` of the app and includes the directory. The build checks each package against its own text (`server_fields_stale`).
+- A write is checked against the package whose code makes it. A foreign-key action (for example `onDelete: 'cascade'`) is allowed across packages: it is part of the schema and not a call of server code.
+- A reload on `SIGHUP` refuses a base set whose names or versions differ from the running one (`base_set_changed`) and a change of the peers (`peers_changed`). The web guard follows the server entries of the manifests, so a package cannot share a helper file between its server and web code.
+- Packages in one app trust each other (section 16.1): the boundaries stop mistakes and are not a sandbox, and the globals are shared.

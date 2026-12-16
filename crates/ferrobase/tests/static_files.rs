@@ -2,6 +2,8 @@
 //! headers, conditional requests, the fallback, paths that try to leave the directory, and a directory
 //! that the server refuses.
 mod common;
+#[path = "common/package_server.rs"]
+mod package_server;
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -43,9 +45,9 @@ fn prebuilt() -> &'static Path {
         for (name, bytes, _) in PUBLIC {
             std::fs::write(public.join(name), bytes).unwrap();
         }
-        // The example has `server/` with the generated type files of `ferrobase types`.
-        assert!(app.path().join("server").is_dir());
-        std::fs::write(app.path().join("server/index.ts"), SERVER_CODE).unwrap();
+        // The package `notes` of the example has `server/` with the generated type files of `ferrobase types`.
+        assert!(app.path().join("packages/notes/server").is_dir());
+        std::fs::write(app.path().join("packages/notes/server/index.ts"), SERVER_CODE).unwrap();
         let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("static-files-prebuilt");
         let _ = std::fs::remove_dir_all(&out);
         let output = ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", out.to_str().unwrap()]).output().unwrap();
@@ -156,16 +158,16 @@ fn hashed_script(dir: &Path) -> String {
 fn the_server_bundle_and_its_map_are_never_served() {
     let dir = prebuilt();
     let manifest = manifest_of(dir);
-    for name in ["server/index.js", "server/index.js.map"] {
+    for name in ["server/notes.js", "server/notes.js.map"] {
         assert!(dir.join(name).is_file(), "{name} is not in the prebuilt directory");
         assert!(manifest.server.files.contains_key(name) && !manifest.files.contains_key(name), "{name}");
     }
-    assert!(std::fs::read_to_string(dir.join("server/index.js")).unwrap().contains("MARKER_SERVER_ONLY"));
+    assert!(std::fs::read_to_string(dir.join("server/notes.js")).unwrap().contains("MARKER_SERVER_ONLY"));
     let started = start_prebuilt(dir);
     for send in [get, navigate] {
         let unknown = send(&started.server, "/no/such/file.js");
         assert_eq!(unknown.status, 404);
-        for path in ["/server/index.js", "/server/index.js.map", "/Server/index.js", "/server%2Findex.js", "/server/", "/server"] {
+        for path in ["/server/notes.js", "/server/notes.js.map", "/Server/notes.js", "/server%2Fnotes.js", "/server/", "/server"] {
             let reply = send(&started.server, path);
             assert!(!reply.text().contains("MARKER_SERVER_ONLY"), "{path}");
             if path.ends_with(".js") || path.ends_with(".map") {
@@ -475,18 +477,26 @@ fn a_directory_that_does_not_verify_stops_the_start_and_names_the_directory_and_
     let empty = tempfile::tempdir().unwrap();
     refused(empty.path(), &[&name(&empty), "build.json"]);
 
-    for value in [3, 1] {
+    for value in [4, 1] {
         let version = prebuilt_copy();
         rewrite_manifest(version.path(), |m| m["formatVersion"] = serde_json::json!(value));
         refused(version.path(), &[&name(&version), "formatVersion"]);
     }
+    // The real output of format 2: one server `entry` and its `map`.
+    let old = prebuilt_copy();
+    rewrite_manifest(old.path(), |m| {
+        m["formatVersion"] = serde_json::json!(2);
+        let files = m["server"]["files"].clone();
+        m["server"] = serde_json::json!({ "entry": "server/notes.js", "files": files, "map": "server/notes.js.map" });
+    });
+    refused(old.path(), &[&name(&old), "formatVersion 2"]);
 
     // A changed server bundle stops the start as a changed web file does.
     let server = prebuilt_copy();
-    let mut code = std::fs::read(server.path().join("server/index.js")).unwrap();
+    let mut code = std::fs::read(server.path().join("server/notes.js")).unwrap();
     code.push(b' ');
-    std::fs::write(server.path().join("server/index.js"), code).unwrap();
-    refused(server.path(), &[&name(&server), "server/index.js", "does not match"]);
+    std::fs::write(server.path().join("server/notes.js"), code).unwrap();
+    refused(server.path(), &[&name(&server), "server/notes.js", "does not match"]);
 
     let changed = prebuilt_copy();
     let entry = hashed_script(changed.path());
@@ -742,4 +752,154 @@ fn a_build_at_start_lists_no_source_map_and_serves_none_by_default() {
     let script = &manifest.entry;
     assert_eq!(get(&server, &format!("/{script}.map")).status, 404);
     assert_eq!(get(&server, "/build.json").status, 404);
+}
+
+/// A copy of the example with a second package, `crm`, whose server code trims the label of each new `crm/things` row, as
+/// the server code of `notes` trims a title. The package has a migration, so that `serve` finds its table.
+fn example_with_a_second_server_package() -> tempfile::TempDir {
+    let app = example_copy();
+    common::manifest::write_manifest(app.path(), "crm", &[]);
+    std::fs::write(
+        app.path().join("packages/crm/schema.ts"),
+        "import { and, collection, defineSchema, text } from '@ferrobase/client/schema'\n\nexport default defineSchema({\n    things: collection({ fields: { label: text() }, rules: { read: () => and(), create: () => and() } }),\n})\n",
+    )
+    .unwrap();
+    let migrated =
+        exit_output(&mut ferrobase(&["migrate", "generate", "--app", app.path().to_str().unwrap(), "--package", "crm", "--name", "init"]));
+    assert_eq!(migrated.status.code(), Some(0), "{}", String::from_utf8_lossy(&migrated.stderr));
+    package_server::write_server(
+        app.path(),
+        "crm",
+        "index.ts",
+        "import { hooks } from 'ferrobase:server'\n\nhooks.before('crm/things', 'create', ({ record }) => {\n    record.label = record.label.trim()\n})\n",
+    );
+    // The new schema changes the generated types that the server code of `notes` imports.
+    let types = exit_output(&mut ferrobase(&["types", "--app", app.path().to_str().unwrap()]));
+    assert_eq!(types.status.code(), Some(0), "{}", String::from_utf8_lossy(&types.stderr));
+    app
+}
+
+/// Plan 4a-2, B6: `build` of an app with two packages that have server code writes format 3 with one entry module for
+/// each package (in the list `server.packages`), and `serve --prebuilt` of that output loads both: the hook of each package
+/// runs on its own collection.
+#[tokio::test]
+async fn a_prebuilt_output_of_two_packages_loads_both() {
+    let app = example_with_a_second_server_package();
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().join("web");
+    let built = exit_output(&mut ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", target.to_str().unwrap()]));
+    assert_eq!(built.status.code(), Some(0), "{}", String::from_utf8_lossy(&built.stderr));
+    let manifest = manifest_of(&target);
+    assert_eq!(manifest.format_version, 3);
+    let packages: Vec<(&str, &str)> = manifest.server.packages.iter().map(|p| (p.name.as_str(), p.entry.as_str())).collect();
+    assert_eq!(packages, [("crm", "server/crm.js"), ("notes", "server/notes.js")]);
+    for (_, entry) in &packages {
+        assert!(manifest.server.files.contains_key(*entry) && !manifest.files.contains_key(*entry), "{entry}");
+    }
+
+    let started = start_prebuilt_with(app.path(), &target);
+    let (mut alice, _) = connect_as(started.server.port(), started.data.path(), "alice", None).await;
+    let id = ferrobase_data::test_id("n1");
+    let rows = [
+        ("crm/things", "label", serde_json::json!({"id": id, "label": "  padded  "})),
+        (
+            "notes/notes",
+            "title",
+            serde_json::json!({"id": id, "title": "  padded  ", "private": false, "owner": ferrobase_data::test_id("alice")}),
+        ),
+    ];
+    for (collection, field, row) in rows {
+        let ok = alice.write(collection, serde_json::json!([{"op": "insert", "collection": collection, "row": row}])).await;
+        assert_eq!(ok["ok"], true, "{collection}: {ok}");
+        alice.send(serde_json::json!({"t": "sub", "id": collection, "collection": collection, "where": null})).await;
+        let snapshot = loop {
+            let message = alice.next().await;
+            if message["t"] == "snapshot" {
+                break message;
+            }
+        };
+        assert_eq!(snapshot["rows"][0][field], "padded", "{collection}");
+    }
+}
+
+/// A file of a package that only a lazy `import()` loads, and that uses `ferrobase:server`, is a chunk named for the
+/// package (`server/crm_<hash>.js`). The runtime gives that chunk the instance of `crm`: the output loads, and the hook
+/// that the chunk registers runs.
+#[tokio::test]
+async fn a_chunk_of_the_files_of_one_package_gets_the_instance_of_its_package() {
+    let app = example_with_a_second_server_package();
+    let hooks = "import { hooks } from 'ferrobase:server'\n\nhooks.before('crm/things', 'create', ({ record }) => {\n    record.label = record.label.trim()\n})\n";
+    package_server::write_server(app.path(), "crm", "lazy.ts", hooks);
+    package_server::write_server(app.path(), "crm", "index.ts", "await import('./lazy.ts')\n");
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().join("web");
+    let built = exit_output(&mut ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", target.to_str().unwrap()]));
+    assert_eq!(built.status.code(), Some(0), "{}", String::from_utf8_lossy(&built.stderr));
+    let manifest = manifest_of(&target);
+    assert!(manifest.server.modules.iter().any(|chunk| chunk.file.starts_with("server/crm_")), "{:?}", manifest.server.modules);
+
+    let started = start_prebuilt_with(app.path(), &target);
+    let (mut alice, _) = connect_as(started.server.port(), started.data.path(), "alice", None).await;
+    let id = ferrobase_data::test_id("c1");
+    let row = serde_json::json!({"id": id, "label": "  padded  "});
+    let ok = alice.write("crm/things", serde_json::json!([{"op": "insert", "collection": "crm/things", "row": row}])).await;
+    assert_eq!(ok["ok"], true, "{ok}");
+    alice.send(serde_json::json!({"t": "sub", "id": "crm/things", "collection": "crm/things", "where": null})).await;
+    let snapshot = loop {
+        let message = alice.next().await;
+        if message["t"] == "snapshot" {
+            break message;
+        }
+    };
+    assert_eq!(snapshot["rows"][0]["label"], "padded");
+}
+
+/// Plan 4a-2, ruling 14: a prebuilt output is refused when its packages are not the packages of the app that have server
+/// code, in the same order. The output of the example has `notes` alone; the app has `crm` too.
+#[test]
+fn a_prebuilt_output_whose_packages_differ_from_the_apps_is_refused() {
+    let app = example_with_a_second_server_package();
+    let data = tempfile::tempdir().unwrap();
+    let output = exit_output(&mut serve_prebuilt_command(app.path(), prebuilt(), data.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+    assert!(stderr.contains("[notes@") && stderr.contains("[crm@"), "{stderr}");
+}
+
+/// `build` of the app with two server packages, and the directory of its output (kept by the returned handles).
+fn built_with_a_second_package() -> (tempfile::TempDir, tempfile::TempDir, std::path::PathBuf) {
+    let app = example_with_a_second_server_package();
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().join("web");
+    let built = exit_output(&mut ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", target.to_str().unwrap()]));
+    assert_eq!(built.status.code(), Some(0), "{}", String::from_utf8_lossy(&built.stderr));
+    (app, out, target)
+}
+
+/// The same packages in another order are another build: the load order of the packages is the order of the dependencies.
+#[test]
+fn a_prebuilt_output_with_the_packages_of_the_app_in_another_order_is_refused() {
+    let (app, _out, target) = built_with_a_second_package();
+    let data = tempfile::tempdir().unwrap();
+    rewrite_manifest(&target, |m| m["server"]["packages"].as_array_mut().unwrap().reverse());
+    let output = exit_output(&mut serve_prebuilt_command(app.path(), &target, data.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+    assert!(stderr.contains("[notes@") && stderr.contains("[crm@") && stderr.contains("build the app again"), "{stderr}");
+}
+
+/// A build of the same package at another version is not the build of this app: its code is not the code of the version
+/// that the app has.
+#[test]
+fn a_prebuilt_output_of_another_version_of_a_package_is_refused() {
+    let (app, _out, target) = built_with_a_second_package();
+    rewrite_manifest(&target, |m| m["server"]["packages"][0]["version"] = serde_json::json!("9.9.9"));
+    let data = tempfile::tempdir().unwrap();
+    let output = exit_output(&mut serve_prebuilt_command(app.path(), &target, data.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+    assert!(stderr.contains("crm@9.9.9") && stderr.contains("build the app again"), "{stderr}");
 }

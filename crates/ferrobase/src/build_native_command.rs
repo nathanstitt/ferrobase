@@ -111,7 +111,17 @@ async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>, inte
         known_bytecode: Vec::new(),
     };
     let (app, out) = (args.app.clone(), args.out.clone());
-    let task = async move { ferrobase_build::build_native_with_report(&app, &out, &options).await.map_err(BuildFailure::of) };
+    // The manifests are read inside the task, so the time limit and SIGINT cover the read. A missing app directory is the
+    // error of the build itself (`app_dir_unreadable`): the manifests are read when there is one.
+    let task = async move {
+        if app.is_dir() {
+            let entries = crate::backend::server_entries_at(&app)
+                .await
+                .map_err(|error| BuildFailure::one(Diagnostic::new("app_invalid", format!("{error:#}"))))?;
+            options.watch.set_server_entries(entries);
+        }
+        ferrobase_build::build_native_with_report(&app, &out, &options).await.map_err(BuildFailure::of)
+    };
     // The build crate reports no finer step, so a limit names this one.
     let step: Step = Arc::new(Mutex::new("building the native bundle"));
     let limits = Limits { time: time_limit(args.time_limit_seconds), memory_mb: None, interrupt: Some(interrupt) };
@@ -198,5 +208,18 @@ mod tests {
         assert_eq!(outcome.code, 1);
         let value: serde_json::Value = serde_json::from_str(&outcome.stdout).unwrap();
         assert_eq!(value["error"]["code"], "app_dir_unreadable");
+    }
+
+    #[tokio::test]
+    async fn an_app_whose_manifests_do_not_load_is_app_invalid() {
+        // The manifests are read inside the limited task (fix round 4 of Task 4); a failed read keeps its code.
+        let work = tempfile::tempdir().unwrap();
+        let mut args = args(work.path(), true, true);
+        args.app = work.path().join("app");
+        std::fs::create_dir_all(args.app.join("packages").join("Not A Name")).unwrap();
+        let outcome = run_with(&args, None, Interrupt::never()).await;
+        let value: serde_json::Value = serde_json::from_str(&outcome.stdout).unwrap();
+        assert_eq!(value["error"]["code"], "app_invalid", "{value}");
+        assert!(!work.path().join("native").exists());
     }
 }

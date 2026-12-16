@@ -25,7 +25,12 @@ beforeAll(() => {
     if (source === undefined) throw new Error('FERROBASE_TEST_APP is not set: run the tests with vitest')
     cpSync(source, app, { recursive: true, filter: (path) => !path.endsWith('/node_modules') })
     symlinkSync(join(source, 'node_modules'), join(app, 'node_modules'))
-    cpSync(join(import.meta.dirname, 'fixtures/harness/server/index.ts'), join(app, 'server/index.ts'))
+    cpSync(join(import.meta.dirname, 'fixtures/harness/packages/notes/server/index.ts'), join(app, 'packages/notes/server/index.ts'))
+    // The harness code hooks `kinds/words`, so `notes` needs `kinds` as a peer: a hook reaches only the collections of its peers.
+    writeFileSync(
+        join(app, 'packages/notes/manifest.ts'),
+        "export default { name: 'notes', version: '1.0.0', description: 'Notes of the harness', peerVersions: { ferrobase: '*', kinds: '*' }, server: 'server/index.ts' }\n"
+    )
     execFileSync(binary, ['types', '--app', app], { stdio: ['ignore', 'ignore', 'inherit'] })
     execFileSync(binary, ['build', '--app', app, '--out', web], { stdio: ['ignore', 'ignore', 'inherit'] })
 })
@@ -47,7 +52,7 @@ afterEach(async () => {
 })
 
 async function mark(server: TestServer, name: string): Promise<unknown> {
-    const response = await server.fetch(`/api/app/mark/${name}`)
+    const response = await server.fetch(`/api/notes/mark/${name}`)
     const body: unknown = await response.json()
     return typeof body === 'object' && body !== null && 'value' in body ? body.value : undefined
 }
@@ -55,14 +60,14 @@ async function mark(server: TestServer, name: string): Promise<unknown> {
 it('startServer gives a url and a public route answers', async () => {
     const server = await start()
     expect(server.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
-    const response = await server.fetch('/api/app/ping')
+    const response = await server.fetch('/api/notes/ping')
     expect(response.status).toBe(200)
     expect(await response.json()).toEqual({ pong: true })
 })
 
 it('jobs.idle waits for a delayed job after clock.advance', async () => {
     const server = await start()
-    const queued = await server.fetch('/api/app/later/j1', { method: 'POST' })
+    const queued = await server.fetch('/api/notes/later/j1', { method: 'POST' })
     expect(await queued.json()).toEqual({ queued: true })
     await server.jobs.idle()
     expect(await mark(server, 'j1')).toBeNull()
@@ -78,7 +83,7 @@ const PROBES_WHILE_GATED = 200
 
 it('hooks.settled waits for an after hook', async () => {
     const server = await start()
-    const written = await server.fetch('/api/app/write/w1', { method: 'POST' })
+    const written = await server.fetch('/api/notes/write/w1', { method: 'POST' })
     expect(await written.json()).toEqual({ written: true })
     // The hook is running (and waits at its gate, which only the test opens) once it has set its `started` mark.
     while ((await mark(server, 'started-w1')) === null) {
@@ -90,7 +95,7 @@ it('hooks.settled waits for an after hook', async () => {
     })
     for (let probe = 0; probe < PROBES_WHILE_GATED; probe++) await mark(server, 'started-w1')
     expect(answered, 'settled answered while the hook waits at its gate').toBe(false)
-    const opened = await server.fetch('/api/app/open/w1', { method: 'POST' })
+    const opened = await server.fetch('/api/notes/open/w1', { method: 'POST' })
     expect(await opened.json()).toEqual({ opened: true })
     await settled
     expect(await mark(server, 'w1')).toBe('done')
@@ -142,18 +147,18 @@ it('stop rejects when the server exits with a failure, with what it wrote to std
 
 it('signIn gives a fetch that reaches a private route as that user', async () => {
     const server = await start()
-    expect((await server.fetch('/api/app/whoami')).status).toBe(401)
+    expect((await server.fetch('/api/notes/whoami')).status).toBe(401)
     const member = await server.signIn()
     expect(member.id).toMatch(/^[0-9A-Z]{26}$/)
-    const answer = await member.fetch('/api/app/whoami')
+    const answer = await member.fetch('/api/notes/whoami')
     expect(answer.status).toBe(200)
     expect(await answer.json()).toEqual({ id: member.id, role: 'member' })
     // Each call is a new user, and the role is the one asked for.
     const admin = await server.signIn({ role: 'admin' })
     expect(admin.id).not.toBe(member.id)
-    expect(await (await admin.fetch('/api/app/whoami')).json()).toEqual({ id: admin.id, role: 'admin' })
+    expect(await (await admin.fetch('/api/notes/whoami')).json()).toEqual({ id: admin.id, role: 'admin' })
     // The fetch keeps the other headers of the caller.
-    const withHeader = await member.fetch('/api/app/whoami', { headers: { Accept: 'application/json' } })
+    const withHeader = await member.fetch('/api/notes/whoami', { headers: { Accept: 'application/json' } })
     expect(withHeader.status).toBe(200)
 })
 
@@ -180,7 +185,7 @@ it('stop ends the child', async () => {
     const server = await start()
     await server.stop()
     // The port is closed: the child is gone.
-    await expect(server.fetch('/api/app/ping')).rejects.toThrow()
+    await expect(server.fetch('/api/notes/ping')).rejects.toThrow()
 })
 
 it('a child that exits before its ready line rejects with its stderr', async () => {

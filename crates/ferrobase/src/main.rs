@@ -23,7 +23,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Build the web app and the server bundle (server/index.js, never served) into a directory, and build and
+    /// Build the web app and the server bundle (server/<package>.js, never served) into a directory, and build and
     /// check the schemas and the server code.
     ///
     /// Stdout holds only the result: the output path, or with --json one JSON object (the fields of
@@ -328,11 +328,11 @@ enum Command {
         #[command(subcommand)]
         command: PackageCommand,
     },
-    /// Write the generated type files of the server code: server/ferrobase-env.d.ts (the schemas for the
-    /// declarations of `ferrobase:server`) and server/ferrobase-fields.ts (the field references of each
-    /// collection). Run it after a change of a schema.ts.
+    /// Write the generated type files of the server code of each package: packages/<name>/server/ferrobase-env.d.ts
+    /// (the schemas for the declarations of `ferrobase:server`) and packages/<name>/server/ferrobase-fields.ts (the
+    /// field references of each collection). Run it after a change of a schema.ts.
     ///
-    /// The command writes only a file whose content differs, and makes the directory server/ when it is absent.
+    /// The command writes only a file whose content differs, and only for a package that has a server/ directory.
     /// Stdout holds each path that it wrote, one on each line; nothing when the files were current. Exit 0: done.
     /// Exit 1: the app does not load, or a file cannot be written. Exit 2: a usage error.
     Types {

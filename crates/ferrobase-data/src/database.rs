@@ -22,6 +22,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::{
     aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes, json_bytes},
     authority::{Authority, authorize_delete, authorize_insert, authorize_update, merged_row, visible_to},
+    authorizer,
     capture::{Capture, Stored, has_net_change, id_in, load_columns, raw_id, record_changes, table_names, to_changes},
     expand::{ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
@@ -29,7 +30,8 @@ use crate::{
     keys::{KeyError, KeyField},
     names::{CollectionName, RowId, UserId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
-    raw_sql::{RawFailure, SqlCommand, SqlRow, SqlValue, prepare_raw, run_sql_command},
+    packages::PackageAccess,
+    raw_sql::{RawFailure, SqlCommand, SqlRow, SqlScope, SqlValue, TriggerMap, prepare_raw, run_sql_command},
     rule::{ROW_ALIAS, RowRule},
     scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError, index_name},
@@ -270,6 +272,10 @@ pub struct Options {
     /// failed effect left is given again at the next open, or at the next write path after
     /// [`Database::user_changes_again`]. It must not block. A panic in it is logged.
     pub on_user_changes: Box<dyn Fn(Vec<UserChange>) + Send>,
+    /// The installed packages and the peers of each. A trigger that a record write of a collection of a package fires
+    /// cannot read or write the table of a package that the package cannot address (ruling 24 of plan 4a-2). `None`: no
+    /// such check (a database with no packages).
+    pub packages: Option<Arc<PackageAccess>>,
 }
 
 /// One row of the changes table of the auth crate: its number, a user, and the kind of the change (`role`,
@@ -390,6 +396,7 @@ impl Default for Options {
             durability: Durability::Normal,
             wal_ceiling: DEFAULT_WAL_CEILING,
             on_user_changes: Box::new(|_| {}),
+            packages: None,
         }
     }
 }
@@ -755,6 +762,10 @@ pub enum WriteError {
         /// The fields of the unique index, in index order; never empty.
         fields: Vec<String>,
     },
+    /// A trigger that a record write fired reached the table of a package that the package of the written collection cannot
+    /// address (ruling 24 of plan 4a-2). The text names the table and the packages.
+    #[error("{0}")]
+    NotAPeer(String),
     /// SQLite failed, or the writer thread stopped; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
@@ -789,6 +800,7 @@ impl WriteError {
             WriteError::Busy => "server_busy",
             WriteError::NotFound { .. } => "not_found",
             WriteError::Conflict { .. } | WriteError::Referenced { .. } | WriteError::Taken { .. } => "conflict",
+            WriteError::NotAPeer(_) => "sql_not_a_peer",
             WriteError::Storage(_) => "storage",
             WriteError::KeyReused => "key_reused",
             WriteError::Stored { code, .. } => code,
@@ -1411,6 +1423,51 @@ fn unique_failure(name: &CollectionName, id: &RowId, spec: Option<&Collection>, 
     WriteError::Taken { collection: name.clone(), fields }
 }
 
+/// The layer of a record write (ruling 24 of plan 4a-2): while the statement of the write is prepared, a trigger of the
+/// written table that reads or writes the table of a package that the package of the collection cannot address is
+/// refused. The layer is of the package that owns the collection: a collection of core has no such layer, and a database
+/// with no packages (`Feed::access`) none.
+struct RecordLayer {
+    refused: Arc<Mutex<Option<String>>>,
+    _pushed: Option<authorizer::Pushed>,
+}
+
+impl RecordLayer {
+    /// # Errors
+    ///
+    /// A `storage` error when the triggers of the database cannot be read: the write must not run unchecked.
+    fn push(conn: &Connection, feed: &Feed<'_>, collection: &CollectionName) -> Result<RecordLayer, WriteError> {
+        let refused = Arc::new(Mutex::new(None));
+        let scope =
+            feed.access.zip(collection.package()).map(|(access, package)| SqlScope { package: package.clone(), access: access.clone() });
+        let pushed = match scope {
+            None => None,
+            Some(scope) => {
+                let sink = refused.clone();
+                let mut peers = crate::raw_sql::PeerCheck::new(scope, "a record write", conn, feed.triggers)
+                    .map_err(|error| write_storage(format!("the triggers of the database cannot be read: {error}")))?;
+                Some(authorizer::push(Box::new(move |context| match peers.refusal(context) {
+                    Some(message) => {
+                        sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(|| message.clone());
+                        Err(message)
+                    }
+                    None => Ok(()),
+                })))
+            }
+        };
+        Ok(RecordLayer { refused, _pushed: pushed })
+    }
+
+    /// The result of the statement, or the refusal of the layer when it made the statement fail.
+    fn finish<T>(self, result: Result<T, WriteError>) -> Result<T, WriteError> {
+        let refused = self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        match refused {
+            Some(message) => Err(WriteError::NotAPeer(message)),
+            None => result,
+        }
+    }
+}
+
 /// Inserts the row with `_seq` set to the commit's number `seq`.
 fn insert_row(conn: &Connection, name: &CollectionName, spec: &Collection, row: &Row, seq: i64, version: i64) -> Result<(), WriteError> {
     let fields: Vec<&String> = spec.fields.keys().collect();
@@ -1468,6 +1525,11 @@ pub(crate) struct Feed<'a> {
     /// The triggers of the auth guard (`AuthGuard::triggers`), whose statements raw SQL lets through; none before the
     /// guard is set.
     pub(crate) auth_triggers: &'static [&'static str],
+    /// The installed packages and their peers (`Options::packages`); `None`: the triggers of a record write are not
+    /// checked by package.
+    pub(crate) access: Option<&'a Arc<PackageAccess>>,
+    /// The triggers of the database as the writer connection last read them, for the checks of `access`.
+    pub(crate) triggers: &'a TriggerMap,
 }
 
 /// The triggers of `guard`, for [`Feed::auth_triggers`].
@@ -1797,7 +1859,8 @@ pub(crate) fn apply(
             check_relations(w.conn, &collection, spec, &row, None)?;
             crate::files::refs::attach_new(w.conn, authority, &collection, spec, &row, None)?;
             let version = w.batch.deleted.version_after(w.conn, w.feed, &collection, &id)?;
-            insert_row(w.conn, &collection, spec, &row, w.batch.seq, version)?;
+            let layer = RecordLayer::push(w.conn, w.feed, &collection)?;
+            layer.finish(insert_row(w.conn, &collection, spec, &row, w.batch.seq, version))?;
             stored_record(w.conn, &collection, spec, &id, place.records)
         }
         Op::Update { collection, id, set } => {
@@ -1824,7 +1887,8 @@ pub(crate) fn apply(
             }
             check_relations(w.conn, &collection, spec, &new, Some(&old))?;
             crate::files::refs::attach_new(w.conn, authority, &collection, spec, &new, Some(&old))?;
-            update_row(w.conn, &collection, spec, &id, &new, w.batch.seq)?;
+            let layer = RecordLayer::push(w.conn, w.feed, &collection)?;
+            layer.finish(update_row(w.conn, &collection, spec, &id, &new, w.batch.seq))?;
             stored_record(w.conn, &collection, spec, &id, place.records)
         }
         Op::Delete { collection, id } => {
@@ -1841,7 +1905,8 @@ pub(crate) fn apply(
             }
             let start = w.feed.capture.recorded();
             // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
-            delete_row(w.conn, &collection, &id)?;
+            let layer = RecordLayer::push(w.conn, w.feed, &collection)?;
+            layer.finish(delete_row(w.conn, &collection, &id))?;
             version_set_null_rows(w.conn, w.feed, start, w.batch.seq)?;
             Ok(None)
         }
@@ -3343,11 +3408,12 @@ fn mark_closed(conn: &Connection) -> Result<(), WriterError> {
     conn.execute_batch("PRAGMA synchronous = FULL; DELETE FROM _meta WHERE key = 'open';").map_err(WriterError::Storage)
 }
 
-/// A reader connection, its auth scope, and whether it has the guard yet.
+/// A reader connection, its auth scope, whether it has the guard yet, and the triggers that it last read.
 struct Reader {
     conn: Connection,
     scope: ScopeFlag,
     guarded: bool,
+    triggers: TriggerMap,
 }
 
 fn open_reader(dir: &Path) -> Result<Reader, OpenError> {
@@ -3358,7 +3424,7 @@ fn open_reader(dir: &Path) -> Result<Reader, OpenError> {
     let scope = ScopeFlag::default();
     crate::guard::register_scope_function(&conn, scope.clone()).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;").map_err(|source| OpenError::Reader { path, source })?;
-    Ok(Reader { conn, scope, guarded: false })
+    Ok(Reader { conn, scope, guarded: false, triggers: TriggerMap::default() })
 }
 
 /// Puts the writer connection back in the state that the write path needs, after a `with_writer`
@@ -3476,6 +3542,7 @@ fn writer_loop(
         hook_timer,
         request_fault,
         on_user_changes,
+        packages,
     } = options;
     #[cfg(not(any(test, feature = "test-support")))]
     let (
@@ -3490,6 +3557,7 @@ fn writer_loop(
             hook_limits,
             hook_timer,
             on_user_changes,
+            packages,
         },
         request_fault,
     ) = (options, None::<RequestFault>);
@@ -3507,6 +3575,7 @@ fn writer_loop(
     let mut last_trim: Option<i64> = None;
     let capture = Capture::default();
     capture.install(&conn);
+    let triggers = TriggerMap::default();
     let tables = table_names(&schema);
     let file_fields = crate::files::refs::file_fields(&schema);
     while let Ok(command) = commands.recv() {
@@ -3543,6 +3612,8 @@ fn writer_loop(
                     columns: &columns,
                     file_fields: &file_fields,
                     auth_triggers: auth_triggers(guard),
+                    access: packages.as_ref(),
+                    triggers: &triggers,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -3683,6 +3754,8 @@ fn writer_loop(
                     columns: &columns,
                     file_fields: &file_fields,
                     auth_triggers: auth_triggers(guard),
+                    access: packages.as_ref(),
+                    triggers: &triggers,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -3732,6 +3805,8 @@ fn writer_loop(
                     columns: &columns,
                     file_fields: &file_fields,
                     auth_triggers: auth_triggers(guard),
+                    access: packages.as_ref(),
+                    triggers: &triggers,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -3848,6 +3923,8 @@ fn writer_loop(
                     columns: &columns,
                     file_fields: &file_fields,
                     auth_triggers: auth_triggers(guard),
+                    access: packages.as_ref(),
+                    triggers: &triggers,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -5230,26 +5307,40 @@ impl Database {
     /// message is for server code, which is trusted: it can hold SQLite's message. It never goes to a client as it is
     /// (spec section 14.2).
     pub fn sql(&self, origin: Origin, text: &str, params: &[SqlValue]) -> Result<Vec<SqlRow>, DbError> {
-        self.raw(origin, text, params, None)
+        self.raw(origin, (text, params), None, None)
     }
 
     /// [`Database::sql`] for a call that can end while its statement waits or runs (spec 8.9, `WriteClaim`): a write
     /// that the writer has not begun when the caller gives `claim` up does not run, and one that the caller abandons
-    /// before its commit step rolls back. A read-only statement runs on a reader, as in `sql`.
+    /// before its commit step rolls back. A read-only statement runs on a reader, as in `sql`. `scope` is the package of
+    /// the statement: a table that the package cannot address is refused with `sql_not_a_peer`.
     ///
     /// # Errors
     ///
-    /// As [`Database::sql`], and `server_error` for a caller that had ended.
-    pub fn sql_unless_gone(&self, origin: Origin, text: &str, params: &[SqlValue], claim: Arc<WriteClaim>) -> Result<Vec<SqlRow>, DbError> {
-        self.raw(origin, text, params, Some(claim))
+    /// As [`Database::sql`], `sql_not_a_peer`, and `server_error` for a caller that had ended.
+    pub fn sql_unless_gone(
+        &self,
+        origin: Origin,
+        (text, params): (&str, &[SqlValue]),
+        claim: Arc<WriteClaim>,
+        scope: Option<SqlScope>,
+    ) -> Result<Vec<SqlRow>, DbError> {
+        self.raw(origin, (text, params), Some(claim), scope)
     }
 
-    fn raw(&self, origin: Origin, text: &str, params: &[SqlValue], claim: Option<Arc<WriteClaim>>) -> Result<Vec<SqlRow>, DbError> {
+    fn raw(
+        &self,
+        origin: Origin,
+        (text, params): (&str, &[SqlValue]),
+        claim: Option<Arc<WriteClaim>>,
+        scope: Option<SqlScope>,
+    ) -> Result<Vec<SqlRow>, DbError> {
         let end = Deadline::after(self.timer.as_ref(), self.limits.db_transaction, Limit::DbTransaction);
         let auth_triggers = self.guard.get().map_or(&[][..], |guard| guard.triggers);
         let read = self
-            .with_watched_reader(|conn, stopped| {
-                Ok(prepare_raw(conn, text, params, end, &self.timer, Some(stopped), auth_triggers)
+            .with_reader_parts(false, |conn, stopped, triggers| {
+                let scope = scope.as_ref().map(|scope| (scope, triggers));
+                Ok(prepare_raw(conn, text, params, end, &self.timer, Some(stopped), auth_triggers, scope)
                     .and_then(|prepared| if prepared.readonly() { prepared.run(None).map(Some) } else { Ok(None) }))
             })
             .map_err(|error| DbError::from(&error))?;
@@ -5257,7 +5348,8 @@ impl Database {
             return Ok(rows);
         }
         let (reply, answer) = mpsc::channel();
-        let command = SqlCommand { origin, text: text.into(), params: params.to_vec(), claim, span: crate::TraceContext::capture(), reply };
+        let command =
+            SqlCommand { origin, text: text.into(), params: params.to_vec(), claim, scope, span: crate::TraceContext::capture(), reply };
         let stopped = || DbError::from(&writer_gone());
         self.writer.send(WriterCommand::Sql(Box::new(command))).map_err(|_| stopped())?;
         answer.recv().map_err(|_| stopped())?
@@ -5453,12 +5545,22 @@ impl Database {
         self.with_watched_reader_in(in_scope, |conn, _| work(conn))
     }
 
-    /// As [`Database::with_watched_reader`], in the auth scope when `in_scope` is set. A reader gets the guard (in the
-    /// authorizer chain of its connection) before its first use after [`Database::guard_auth`].
+    /// As [`Database::with_watched_reader`], in the auth scope when `in_scope` is set.
     fn with_watched_reader_in<T>(
         &self,
         in_scope: bool,
         work: impl FnOnce(&Connection, &Arc<AtomicBool>) -> Result<T, QueryError>,
+    ) -> Result<T, QueryError> {
+        self.with_reader_parts(in_scope, |conn, stopped, _| work(conn, stopped))
+    }
+
+    /// As [`Database::with_watched_reader`], in the auth scope when `in_scope` is set; `work` also gets the map of
+    /// triggers that the reader keeps (raw SQL by package). A reader gets the guard (in the authorizer chain of its
+    /// connection) before its first use after [`Database::guard_auth`].
+    fn with_reader_parts<T>(
+        &self,
+        in_scope: bool,
+        work: impl FnOnce(&Connection, &Arc<AtomicBool>, &TriggerMap) -> Result<T, QueryError>,
     ) -> Result<T, QueryError> {
         #[cfg(any(test, feature = "test-support"))]
         if self.reads.lock().map_err(storage)?.script.pop_front() == Some(true) {
@@ -5486,7 +5588,7 @@ impl Database {
         let result = (|| {
             let _scope = in_scope.then(|| reader.scope.enter());
             conn.execute_batch("BEGIN DEFERRED").map_err(storage)?;
-            let out = work(conn, &stopped);
+            let out = work(conn, &stopped, &reader.triggers);
             // Out of the registry before the end of the transaction: no later round interrupts the `ROLLBACK`.
             self.reads.lock().map_err(storage)?.running.remove(&entry);
             let ended = conn.execute_batch("ROLLBACK").map_err(storage);

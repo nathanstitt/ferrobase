@@ -16,7 +16,7 @@ use crate::{
     expr::Expr,
     names::{CollectionName, RowId},
     order::OrderTerm,
-    raw_sql::{SqlRow, SqlValue},
+    raw_sql::{SqlRow, SqlScope, SqlValue},
     scalar::{Row, User},
 };
 
@@ -393,6 +393,9 @@ pub enum TxRequest {
         text: String,
         /// The value of each `?` marker, in order.
         params: Vec<SqlValue>,
+        /// The package of the statement and what it can address; `None` for a statement that is no code of a package (a
+        /// test, a tool).
+        scope: Option<SqlScope>,
     },
     /// `jobs.enqueue` (spec 11.2): the job is a row of `_jobs` in the transaction, and exists exactly when it commits.
     /// The answer is [`TxReply::Enqueued`]. A guard gets `unavailable_here`.

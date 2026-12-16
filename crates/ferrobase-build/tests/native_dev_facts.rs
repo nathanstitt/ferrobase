@@ -693,6 +693,27 @@ fn insert_line(app: &App, file: &str, after: &str, line: &str) -> u32 {
     u32::try_from(at + 2).unwrap()
 }
 
+/// The guard of the native dev build follows the `server` of the compiled manifest that the options carry in the watch.
+#[tokio::test]
+async fn n2_a_file_of_the_manifest_server_graph_is_refused() {
+    let entries = ferrobase_build::ServerEntries::from([("notes".to_string(), "src/main.ts".to_string())]);
+    for platform in PLATFORMS {
+        let app = App::new();
+        app.write("packages/notes/src/main.ts", "import './lib/secret'\n");
+        app.write("packages/notes/src/lib/secret.ts", "export const secret = 'MARKER_SERVER_ONLY'\n");
+        app.write(
+            "app/srv.tsx",
+            "import { secret } from '../packages/notes/src/lib/secret'\nexport default function Page() { return secret }\n",
+        );
+        let options =
+            NativeDevOptions { watch: ferrobase_build::CompileWatch::default().with_server_entries(entries.clone()), ..options(platform) };
+        let (dev, task) = DevNative::start(&app.root, options).await.unwrap();
+        let Err(errors) = &task.build else { panic!("{platform}: the task built; it must fail") };
+        assert!(errors.iter().any(|e| e.code == "server_code_imported"), "{platform}: {errors:#?}");
+        dev.close().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn n6_a_throw_in_a_compiled_component_maps_to_its_line() {
     let app = App::new();
