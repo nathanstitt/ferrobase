@@ -1853,6 +1853,7 @@ name = "ferrobase-packages"
 version = "0.0.1"
 dependencies = [
  "ferrobase-data",
+ "ferrobase-js",
  "nodejs-semver",
  "proptest",
  "serde",

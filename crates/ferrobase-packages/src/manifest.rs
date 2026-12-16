@@ -5,6 +5,7 @@ use std::path::Path;
 
 use ferrobase_data::PackageName;
 
+use crate::rust::duration_ms;
 use crate::version::{PackageVersion, VersionRange};
 
 /// The `formatVersion` of the compiled manifest (spec 5.1). **[hard]**
@@ -66,7 +67,7 @@ pub struct Capabilities {
     /// Raw SQL with full authority. A manifest can give only `true`.
     #[serde(default)]
     pub sql: bool,
-    /// Listener names (`^[a-z][a-z0-9]{0,31}$`).
+    /// Listener names (`^[a-z][a-z0-9-]{0,31}$`).
     #[serde(default)]
     pub listen: Vec<String>,
 }
@@ -280,13 +281,15 @@ struct RawCapabilities {
 type Checked<T> = Result<T, ManifestError>;
 
 /// The package whose manifest is checked.
-struct Ctx<'a> {
-    directory: &'a str,
-    file: String,
+pub(crate) struct Ctx<'a> {
+    /// The package directory (`ManifestError::package`).
+    pub(crate) directory: &'a str,
+    /// The file that the error names: `packages/<directory>/manifest.ts`, or `rust:<crate>`.
+    pub(crate) file: String,
 }
 
 impl Ctx<'_> {
-    fn err(&self, code: &'static str, field: &str, message: impl Into<String>) -> ManifestError {
+    pub(crate) fn err(&self, code: &'static str, field: &str, message: impl Into<String>) -> ManifestError {
         ManifestError {
             code,
             package: self.directory.to_string(),
@@ -358,7 +361,7 @@ impl Ctx<'_> {
 }
 
 /// The first `MAX_ECHO_CHARS` characters of `text`, with `...` when it is longer.
-fn clip(text: &str) -> String {
+pub(crate) fn clip(text: &str) -> String {
     match text.char_indices().nth(MAX_ECHO_CHARS) {
         Some((end, _)) => format!("{}...", &text[..end]),
         None => text.to_string(),
@@ -410,7 +413,7 @@ fn is_plain_relative(text: &str) -> bool {
         && text.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
-fn check_name(ctx: &Ctx, name: &str) -> Checked<()> {
+pub(crate) fn check_name(ctx: &Ctx, name: &str) -> Checked<()> {
     PackageName::parse(name).map_err(|error| ctx.err("manifest_name", "name", error.to_string()))?;
     if name == ctx.directory {
         return Ok(());
@@ -418,7 +421,7 @@ fn check_name(ctx: &Ctx, name: &str) -> Checked<()> {
     Err(ctx.err("manifest_name", "name", format!("the name \"{name}\" differs from the directory packages/{}", ctx.directory)))
 }
 
-fn check_description(ctx: &Ctx, field: &str, text: &str) -> Checked<()> {
+pub(crate) fn check_description(ctx: &Ctx, field: &str, text: &str) -> Checked<()> {
     let length = text.chars().count();
     if (1..=MAX_DESCRIPTION_CHARS).contains(&length) && !text.chars().any(is_line_break_or_control) {
         return Ok(());
@@ -470,7 +473,7 @@ fn is_setting_key(key: &str) -> bool {
     key.len() <= 48 && matches!(bytes.next(), Some(b'a'..=b'z')) && bytes.all(|b| b.is_ascii_alphanumeric())
 }
 
-fn check_settings(ctx: &Ctx, config: &BTreeMap<String, ConfigKey>, secrets: &BTreeMap<String, SecretKey>) -> Checked<()> {
+pub(crate) fn check_settings(ctx: &Ctx, config: &BTreeMap<String, ConfigKey>, secrets: &BTreeMap<String, SecretKey>) -> Checked<()> {
     let check_key = |section: &str, key: &str| {
         if is_setting_key(key) {
             return Ok(());
@@ -487,12 +490,18 @@ fn check_settings(ctx: &Ctx, config: &BTreeMap<String, ConfigKey>, secrets: &BTr
         let field = format!("config.{key}");
         if let Some(default) = &setting.default {
             let fits = match setting.key_type {
-                ConfigType::String | ConfigType::Duration => default.is_string(),
+                ConfigType::String => default.is_string(),
+                ConfigType::Duration => default.as_str().is_some_and(|text| duration_ms(text).is_some()),
                 ConfigType::Int => default.as_i64().is_some(),
                 ConfigType::Bool => default.is_boolean(),
             };
             if !fits {
-                return Err(ctx.err("manifest_key", &format!("{field}.default"), "the default does not have the JSON type of the key"));
+                let want = if setting.key_type == ConfigType::Duration {
+                    "the default of a duration is a text of 1 to 12 digits and ms, s, m, h or d (250ms, 30s, 5m, 2h, 7d)"
+                } else {
+                    "the default does not have the JSON type of the key"
+                };
+                return Err(ctx.err("manifest_key", &format!("{field}.default"), want));
             }
         }
         check_description(ctx, &format!("{field}.description"), &setting.description)?;
@@ -526,6 +535,16 @@ fn is_lower_name(text: &str, max: usize, dash: bool) -> bool {
         && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9') || (dash && b == b'-'))
 }
 
+/// `^[a-z][a-z0-9-]{0,31}$`: the one rule for a listener name, in a manifest and in the decl of a Rust package.
+pub(crate) fn is_listener_name(text: &str) -> bool {
+    is_lower_name(text, 32, true)
+}
+
+/// The capabilities of a Rust package, checked by the rules of a JS manifest.
+pub(crate) fn capabilities_of(ctx: &Ctx, fetch: Vec<String>, sql: bool, listen: Vec<String>) -> Checked<Capabilities> {
+    check_capabilities(ctx, RawCapabilities { fetch, sql: sql.then_some(true), listen })
+}
+
 fn check_capabilities(ctx: &Ctx, raw: RawCapabilities) -> Checked<Capabilities> {
     let fail = |field: &str, message: &str| ctx.err("manifest_capability", field, message);
     for (field, count) in [("capabilities.fetch", raw.fetch.len()), ("capabilities.listen", raw.listen.len())] {
@@ -547,8 +566,8 @@ fn check_capabilities(ctx: &Ctx, raw: RawCapabilities) -> Checked<Capabilities> 
     }
     let mut seen = BTreeSet::new();
     for name in &raw.listen {
-        if !is_lower_name(name, 32, false) {
-            return Err(fail("capabilities.listen", &format!("\"{}\" must match ^[a-z][a-z0-9]{{0,31}}$", clip(name))));
+        if !is_listener_name(name) {
+            return Err(fail("capabilities.listen", &format!("\"{}\" must match ^[a-z][a-z0-9-]{{0,31}}$", clip(name))));
         }
         if !seen.insert(name.as_str()) {
             return Err(fail("capabilities.listen", &format!("\"{name}\" is given two times")));

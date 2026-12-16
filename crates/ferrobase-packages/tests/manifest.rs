@@ -200,6 +200,9 @@ fn capabilities() {
     refused(&caps(json!({"sql": false})), "manifest_capability");
     refused(&caps(json!({"listen": ["imap", "imap"]})), "manifest_capability");
     refused(&caps(json!({"listen": ["Imap"]})), "manifest_capability");
+    refused(&caps(json!({"listen": ["-imap"]})), "manifest_capability");
+    // One name rule for a JS manifest and a Rust decl (D8): a `-` after the first character is allowed.
+    assert_eq!(ok(&caps(json!({"listen": ["mail-imap"]}))).capabilities.listen, ["mail-imap"]);
     refused(&caps(json!({"listen": [&"a".repeat(33)]})), "manifest_capability");
     assert!(!ok(&caps(json!({}))).capabilities.sql);
 }
