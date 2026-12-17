@@ -341,6 +341,7 @@ fn a_migration_that_fails_after_the_fill_leaves_the_old_index() {
     let package = PackageMigrations {
         package: package(),
         files: vec![MigrationFile::new("0001_x.sql", format!("-- ferrobase migration, format 1\n-- up\n{}\n", failing.join("\n")))],
+        private_tables: None,
     };
     let mut db = db;
     let error = up(&mut db, &[package]).expect_err("the last statement fails");

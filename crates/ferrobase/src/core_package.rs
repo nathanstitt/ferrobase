@@ -123,5 +123,6 @@ pub fn migrations() -> PackageMigrations {
     PackageMigrations {
         package: PackageName::core(),
         files: MIGRATIONS.iter().map(|(name, text)| MigrationFile::new(*name, *text)).collect(),
+        private_tables: None,
     }
 }

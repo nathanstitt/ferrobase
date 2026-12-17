@@ -13,8 +13,8 @@ use std::{
 
 use ferrobase_data::{PackageName, Schema, test_id};
 use ferrobase_migrate::{
-    Decisions, MigrationFile, PackageMigrations, RunError, Shape, ShapeCheckError, check_shape, checksum, down, generate, read_shape,
-    render, run_statements, status, up,
+    Decisions, MigrationFile, PackageMigrations, RunError, Shape, ShapeCheckError, check_shape as check_shape_with, checksum, down,
+    generate, read_shape, render, run_statements, status, up,
 };
 use ids::ids;
 use rusqlite::{Connection, functions::FunctionFlags, types::Value as Sql};
@@ -31,8 +31,13 @@ fn file(name: &str, up_sql: &str, down_sql: Option<&str>) -> MigrationFile {
     MigrationFile::new(name, format!("{HEADER}-- up\n{up_sql}\n{down_part}"))
 }
 
+/// `check_shape` for databases with no private table of a Rust package (`tests/private_tables.rs` has those).
+fn check_shape(conn: &Connection, schema: &Schema, skip_objects: &[&str]) -> Result<(), ShapeCheckError> {
+    check_shape_with(conn, schema, skip_objects, &std::collections::BTreeSet::new())
+}
+
 fn package(name: &PackageName, files: Vec<MigrationFile>) -> PackageMigrations {
-    PackageMigrations { package: name.clone(), files }
+    PackageMigrations { package: name.clone(), files, private_tables: None }
 }
 
 fn core(files: Vec<MigrationFile>) -> PackageMigrations {

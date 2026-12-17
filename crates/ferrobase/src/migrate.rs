@@ -752,7 +752,7 @@ mod tests {
     fn verify_refuses_a_migration_that_does_not_make_the_wanted_tables() {
         let schema = core_package::schema(&[]).expect("core");
         let package = PackageName::parse("notes").expect("name");
-        let empty = PackageMigrations { package: package.clone(), files: Vec::new() };
+        let empty = PackageMigrations { package: package.clone(), files: Vec::new(), private_tables: None };
         let mut current = Current::build(BTreeSet::new(), std::slice::from_ref(&empty)).expect("build");
         let mut wrong = empty.clone();
         wrong

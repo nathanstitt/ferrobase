@@ -16,7 +16,7 @@ fn name(text: &str) -> PackageName {
 
 fn package(text: &str, files: Vec<(&str, &str)>) -> PackageMigrations {
     let files = files.into_iter().map(|(file, sql)| MigrationFile::new(file, format!("{HEADER}-- up\n{sql}\n"))).collect();
-    PackageMigrations { package: name(text), files }
+    PackageMigrations { package: name(text), files, private_tables: None }
 }
 
 fn core() -> PackageMigrations {
@@ -26,6 +26,7 @@ fn core() -> PackageMigrations {
             "0001_users.sql",
             format!("{HEADER}-- up\nCREATE TABLE users (id TEXT PRIMARY KEY, _version INTEGER NOT NULL DEFAULT 1) STRICT;\n"),
         )],
+        private_tables: None,
     }
 }
 
@@ -263,6 +264,7 @@ fn a_down_section_changes_only_its_own_tables() {
             "0001_init.sql",
             format!("{HEADER}-- up\nCREATE TABLE crm_deals (id TEXT PRIMARY KEY) STRICT;\n-- down\n{down_sql}\n"),
         )],
+        private_tables: None,
     };
     let bad = crm("ALTER TABLE notes_notes ADD COLUMN x TEXT;\nDROP TABLE crm_deals;");
     let mut conn = open();
@@ -287,6 +289,7 @@ fn a_down_section_does_not_change_a_core_table() {
             "0001_init.sql",
             format!("{HEADER}-- up\nCREATE TABLE crm_deals (id TEXT PRIMARY KEY) STRICT;\n-- down\n{down_sql}\n"),
         )],
+        private_tables: None,
     };
     let bad = crm("ALTER TABLE users ADD COLUMN x TEXT;\nDROP TABLE crm_deals;");
     let mut conn = open();

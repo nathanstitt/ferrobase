@@ -415,6 +415,19 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled("sets the guard of the auth tables on the writer and each reader: it reads no row, it can only refuse more"),
     ),
     ("database::Database::auth_guard", Bound::NoRows),
+    ("package_scope::new", Bound::NoRows),
+    (
+        "package_scope::read",
+        Bound::Unruled(
+            "the SQL of a Rust package, which the binary links: the statement layer of its scope holds it to its private tables, core and its peers, outside the auth scope",
+        ),
+    ),
+    (
+        "package_scope::write",
+        Bound::Unruled(
+            "the SQL of a Rust package, which the binary links: a system write (no rules, no hooks, capture on) under the statement layer of its scope, outside the auth scope",
+        ),
+    ),
     ("database::Database::user_changes_again", Bound::NoRows),
     (
         "database::Database::auth_read",

@@ -21,6 +21,7 @@ pub mod keys;
 mod kv;
 pub mod names;
 pub mod order;
+pub mod package_scope;
 pub mod packages;
 mod raw_sql;
 pub mod restore_marker;

@@ -816,8 +816,10 @@ fn after_open(
     ferrobase_auth::schema::install(database).map_err(|error| StartFailure::After(anyhow::anyhow!(error.message)))?;
     let schema = app.schema.clone();
     let private = ferrobase_auth::schema::PRIVATE_OBJECTS;
+    // No Rust package is installed yet, so no private table of a package has a trigger to skip.
+    let private_tables = std::collections::BTreeSet::new();
     match database
-        .with_writer(move |conn| check_shape(conn, &schema, private))
+        .with_writer(move |conn| check_shape(conn, &schema, private, &private_tables))
         .context("the tables were not checked")
         .map_err(StartFailure::After)?
     {
@@ -1045,7 +1047,9 @@ fn migrations_of(app: &App) -> anyhow::Result<Vec<PackageMigrations>> {
 pub(crate) fn schema_pending(inputs: &BackendInputs, database: &Database) -> anyhow::Result<Option<String>> {
     let schema = inputs.app.schema.clone();
     let private = ferrobase_auth::schema::PRIVATE_OBJECTS;
-    match database.with_writer(move |conn| check_shape(conn, &schema, private)).context("the tables were not checked")? {
+    // The same set as `after_open` passes, so that serve and dev agree.
+    let private_tables = std::collections::BTreeSet::new();
+    match database.with_writer(move |conn| check_shape(conn, &schema, private, &private_tables)).context("the tables were not checked")? {
         Ok(()) => Ok(None),
         Err(ShapeCheckError::Mismatch(mismatch)) => {
             let mut text = format!("the schemas have a change with no migration file: {mismatch}");

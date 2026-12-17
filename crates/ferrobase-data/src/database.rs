@@ -567,6 +567,10 @@ pub enum QueryError {
         /// The operations counted when the handler stopped the statement.
         ops: u64,
     },
+    /// The SQL of a Rust package reached a table or ran a statement that the scope of the package refuses
+    /// (`crate::package_scope`). Its code is `package_scope`.
+    #[error("{0}")]
+    PackageScope(String),
     /// SQLite failed; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
@@ -598,6 +602,7 @@ impl QueryError {
             QueryError::InvalidKey(_) => "invalid_keys",
             QueryError::InvalidSearch(_) => "invalid_search",
             QueryError::SearchBudget { .. } => "too_many_rows",
+            QueryError::PackageScope(_) => "package_scope",
             QueryError::Storage(_) | QueryError::Internal(_) => "storage",
         }
     }
@@ -766,6 +771,10 @@ pub enum WriteError {
     /// address (ruling 24 of plan 4a-2). The text names the table and the packages.
     #[error("{0}")]
     NotAPeer(String),
+    /// The SQL of a Rust package reached a table or ran a statement that the scope of the package refuses
+    /// (`crate::package_scope`). Its code is `package_scope`.
+    #[error("{0}")]
+    PackageScope(String),
     /// SQLite failed, or the writer thread stopped; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
@@ -801,6 +810,7 @@ impl WriteError {
             WriteError::NotFound { .. } => "not_found",
             WriteError::Conflict { .. } | WriteError::Referenced { .. } | WriteError::Taken { .. } => "conflict",
             WriteError::NotAPeer(_) => "sql_not_a_peer",
+            WriteError::PackageScope(_) => "package_scope",
             WriteError::Storage(_) => "storage",
             WriteError::KeyReused => "key_reused",
             WriteError::Stored { code, .. } => code,
@@ -2987,6 +2997,8 @@ pub(crate) enum WriterCommand {
     PanicForTests,
     /// A system write of the auth crate (part 1c, spec 5.4): in the auth scope, with full authority and no session.
     System {
+        /// False for the write of a Rust package, which runs outside the auth scope.
+        in_scope: bool,
         first: Option<AlsoJob>,
         ops: Vec<Op>,
         also: AlsoJob,
@@ -3913,7 +3925,7 @@ fn writer_loop(
                 last_trim = Some(now);
                 let _ = reply.send(trim(&mut conn, now, &retention).map_err(WriterError::Storage));
             }
-            WriterCommand::System { first, ops, also, span, reply } => {
+            WriterCommand::System { in_scope, first, ops, also, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 capture.clear();
@@ -3929,7 +3941,7 @@ fn writer_loop(
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
                 let ran = {
-                    let _scope = scope.enter();
+                    let _scope = in_scope.then(|| scope.enter());
                     std::panic::catch_unwind(AssertUnwindSafe(|| system_batch(&mut conn, &schema, &feed, tools, (first, ops, also, now))))
                 };
                 // A statement that the scope let pass must not be found again in the cache outside it.
@@ -5402,7 +5414,17 @@ impl Database {
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
-        self.system_write_job(None, ops, also)
+        self.system_write_job(true, None, ops, also)
+    }
+
+    /// A system write with no op, as the write of a Rust package (`crate::package_scope`): the same transaction and
+    /// change capture as [`Database::system_write`], but outside the auth scope, so the guard of the auth tables and of
+    /// the `users` columns holds for it.
+    pub(crate) fn package_write<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(u64, T), WriteError> {
+        self.system_write_job(false, None, Vec::new(), work)
     }
 
     /// [`Database::system_write`] with the check `first`, which runs in the same transaction before each op: it reads
@@ -5418,11 +5440,13 @@ impl Database {
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
-        self.system_write_job(Some(Box::new(first)), ops, also)
+        self.system_write_job(true, Some(Box::new(first)), ops, also)
     }
 
+    /// `in_scope` runs the batch in the auth scope.
     fn system_write_job<T: Send + 'static>(
         &self,
+        in_scope: bool,
         first: Option<AlsoJob>,
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
@@ -5436,7 +5460,7 @@ impl Database {
         });
         let (reply, answer) = mpsc::channel();
         self.writer
-            .send(WriterCommand::System { first, ops, also, span: crate::TraceContext::capture(), reply })
+            .send(WriterCommand::System { in_scope, first, ops, also, span: crate::TraceContext::capture(), reply })
             .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
         let seq = answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))??;
         let value = value_rx.recv().map_err(|_| WriteError::Storage("the system write gave no value".into()))?;
