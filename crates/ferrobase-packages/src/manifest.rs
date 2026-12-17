@@ -423,7 +423,7 @@ fn is_line_break_or_control(c: char) -> bool {
 /// `settings`, `nativeModules`). The stored manifest and each check stay small.
 const MAX_ENTRIES: usize = 256;
 
-fn is_plain_relative(text: &str) -> bool {
+pub(crate) fn is_plain_relative(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= MAX_PATH_BYTES
         && !text.chars().any(|c| c == '\\' || c.is_control())
@@ -647,7 +647,7 @@ fn check_help_tokens(ctx: &Ctx, client: &ClientParts, config: &BTreeMap<String, 
     Ok(())
 }
 
-fn check_client(ctx: &Ctx, client: &ClientParts, config: &BTreeMap<String, ConfigKey>) -> Checked<()> {
+pub(crate) fn check_client(ctx: &Ctx, client: &ClientParts, config: &BTreeMap<String, ConfigKey>) -> Checked<()> {
     let fail = |field: &str, message: &str| ctx.err("manifest_client", field, message);
     if client.settings.len() > MAX_ENTRIES {
         return Err(fail("client.settings", &format!("more than {MAX_ENTRIES} screens")));
@@ -695,7 +695,8 @@ fn is_module_part(text: &str) -> bool {
     matches!(bytes.next(), Some(b'a'..=b'z' | b'0'..=b'9')) && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
 }
 
-fn is_native_module(text: &str) -> bool {
+/// The name of an npm package: the rule of a native module and of the companion of a Rust package.
+pub(crate) fn is_native_module(text: &str) -> bool {
     if text.len() > MAX_NATIVE_MODULE_BYTES {
         return false;
     }
@@ -705,7 +706,7 @@ fn is_native_module(text: &str) -> bool {
     }
 }
 
-fn check_native_modules(ctx: &Ctx, modules: Vec<String>) -> Checked<Vec<String>> {
+pub(crate) fn check_native_modules(ctx: &Ctx, modules: Vec<String>) -> Checked<Vec<String>> {
     if modules.len() > MAX_ENTRIES {
         return Err(ctx.err("manifest_native_module", "nativeModules", format!("more than {MAX_ENTRIES} modules")));
     }

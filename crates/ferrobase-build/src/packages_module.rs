@@ -364,12 +364,24 @@ impl PackageIds {
     }
 }
 
+/// The file of the app that declares the screens of the package of `request`: its `manifest.ts`, or the `package.json` of
+/// the companion of a Rust package, whose decl is in the binary.
+fn declaring_file(app: &Path, request: &FileRequest) -> String {
+    match crate::client_packages::companion_under_app(app, &request.dir) {
+        Some(under) => format!("{}/package.json", under.to_string_lossy().replace('\\', "/")),
+        None => format!("packages/{}/manifest.ts", request.package),
+    }
+}
+
 /// The error of a `file` id that does not resolve.
 pub(crate) fn missing(app: &Path, request: &FileRequest) -> BuildError {
     match &request.setting {
-        Some(id) => {
-            BuildError::SettingsComponentMissing { package: request.package.clone(), id: id.clone(), component: request.path.clone() }
-        }
+        Some(id) => BuildError::SettingsComponentMissing {
+            package: request.package.clone(),
+            id: id.clone(),
+            component: request.path.clone(),
+            file: declaring_file(app, request).into(),
+        },
         None => BuildError::FileRefused {
             importer: PACKAGES_MODULE.to_string(),
             import: format!("{FILE_PREFIX}{}/{}", request.package, request.path),

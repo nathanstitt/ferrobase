@@ -77,6 +77,7 @@ pub use watch::{CompileWatch, SLOW_COMPILE};
 pub(crate) mod cache;
 pub(crate) mod watch;
 
+use crate::client_packages::ClientPackage;
 use crate::diagnostic::Diagnostic;
 use crate::error::BuildError;
 use crate::output::ReactCompiler;
@@ -201,20 +202,31 @@ pub(crate) fn off_report(state: &str) -> ReactCompilerReport {
     ReactCompilerReport { state: state.to_string(), ..ReactCompilerReport::default() }
 }
 
-/// The package roots of the app (`<app>/packages/<name>`, canonical), each with its name `packages/<name>`: the source
-/// that the compiler reads beside the app's own.
+/// The package roots of the app (`<app>/packages/<name>`, canonical), each with its name `packages/<name>`, and the
+/// canonical directory of each client package of `client` (a Rust package's companion under `node_modules` included,
+/// ruling 7): the source that the compiler reads beside the app's own.
 ///
 /// # Errors
 ///
 /// A [`BuildError::Io`] when `<app>/packages` cannot be read.
-pub(crate) fn source_packages(app: &Path) -> Result<BTreeMap<PathBuf, String>, BuildError> {
+pub(crate) fn source_packages(app: &Path, client: &[ClientPackage]) -> Result<BTreeMap<PathBuf, String>, BuildError> {
     let mut packages = BTreeMap::new();
     for (name, dir) in crate::schema_bundle::package_dirs(app)? {
         if let Ok(root) = dir.canonicalize() {
             packages.entry(root).or_insert_with(|| format!("packages/{name}"));
         }
     }
+    add_client_sources(&mut packages, client);
     Ok(packages)
+}
+
+/// Adds the canonical directory of each package of `client` to `packages`. A directory that does not exist adds nothing.
+fn add_client_sources(packages: &mut BTreeMap<PathBuf, String>, client: &[ClientPackage]) {
+    for package in client {
+        if let Ok(root) = package.dir.canonicalize() {
+            packages.entry(root).or_insert_with(|| format!("packages/{}", package.name));
+        }
+    }
 }
 
 /// Whether the module `id` is a script of app or package source of the app `app` with the packages `packages` (see
@@ -842,7 +854,8 @@ impl Step {
     ///
     /// A [`BuildError::Io`] when `<app>/packages` or the app's `node_modules` cannot be read.
     pub(crate) fn new(app: &Path, map: bool, build: Build, cache: Option<Arc<Cache>>) -> Result<Self, BuildError> {
-        let packages = source_packages(app)?;
+        // The client packages come with the watch (`watched`).
+        let packages = source_packages(app, &[])?;
         let react = node_package_root(app, "react").map_err(|(path, source)| BuildError::Io { action: "read", path, source })?;
         // A test of a whole build sets the bounds of its thread to zero (`compiler_bounds`, feature `test-support`).
         #[cfg(feature = "test-support")]
@@ -863,9 +876,12 @@ impl Step {
         })
     }
 
-    /// The step with the watch `watch` of the build, which the caller reads (see [`CompileWatch`]).
+    /// The step with the watch `watch` of the build, which the caller reads (see [`CompileWatch`]). The client packages
+    /// of the watch are source too.
     pub(crate) fn watched(self, watch: &CompileWatch) -> Self {
-        Self { watch: watch.clone(), ..self }
+        let mut packages = self.packages;
+        add_client_sources(&mut packages, &watch.client_packages());
+        Self { watch: watch.clone(), packages, ..self }
     }
 
     /// The step with the bounds `bounds` in place of [`Bounds::SAFE`].

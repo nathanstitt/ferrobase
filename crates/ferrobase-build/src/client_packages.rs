@@ -79,6 +79,68 @@ impl ClientPackage {
 /// The packages of a build, in name order.
 pub type ClientPackages = Vec<ClientPackage>;
 
+/// The directory `dir` of a package relative to the app `app`, through its link path (ruling 38); `None` when it is not
+/// below the app.
+///
+/// `app` is canonical (a build makes it so), and the caller made `dir` from the app path as it was given. So a directory
+/// that is not below `app` as written is judged again with its parent made canonical: the directory itself may be a link
+/// (ruling 38), and its parent may not.
+pub(crate) fn dir_under_app(app: &Path, dir: &Path) -> Option<PathBuf> {
+    dir.strip_prefix(app).map(Path::to_path_buf).ok().or_else(|| {
+        let parent = dir.parent()?.canonicalize().ok()?;
+        parent.join(dir.file_name()?).strip_prefix(app).map(Path::to_path_buf).ok()
+    })
+}
+
+/// The directory `dir` of a package relative to the app when it is the companion of a Rust package: `node_modules/<npm>`
+/// (ruling 38), where a JS package's is `packages/<name>`. `None` for any other directory.
+pub(crate) fn companion_under_app(app: &Path, dir: &Path) -> Option<PathBuf> {
+    dir_under_app(app, dir).filter(|under| under.components().next().is_some_and(|first| first.as_os_str() == "node_modules"))
+}
+
+/// Whether the npm package `name` is installed for the app in `dir` (Node's lookup from the app directory, as the build
+/// resolves it): the test of the companion of a Rust package (ruling 39).
+///
+/// # Errors
+/// `BuildError::Io` for a place that cannot be read (an error other than not-found).
+pub fn npm_package_installed(dir: &Path, name: &str) -> Result<bool, BuildError> {
+    let root = node_package_root(dir, name).map_err(|(path, source)| io("read", path_from(dir, &path))(source))?;
+    Ok(root.is_some())
+}
+
+/// The checks at the start of each client build (web, native, dev web, dev native), before the route scan (ruling 39):
+/// a Rust package's companion that is not installed (`rust_client_missing`), then the native modules (ruling 13), then
+/// the `routes` and `help` of each companion (`rust_client_path`). Gives the sorted union of the native modules.
+///
+/// # Errors
+/// `BuildError::RustClientMissing`, the errors of [`native_modules_of`], `BuildError::RustClientPath`.
+pub(crate) fn check_client_packages(app: &Path, packages: &[ClientPackage]) -> Result<Vec<String>, BuildError> {
+    let mut by_name: Vec<&ClientPackage> = packages.iter().collect();
+    by_name.sort_by(|a, b| a.name.cmp(&b.name));
+    if let Some((package, npm)) = by_name.iter().find_map(|package| Some((*package, package.companion_missing.as_ref()?))) {
+        return Err(BuildError::RustClientMissing { package: package.name.clone(), npm: npm.clone() });
+    }
+    let modules = native_modules_of(app, packages)?;
+    for package in by_name.into_iter().filter(|package| companion_under_app(app, &package.dir).is_some()) {
+        for (field, path) in [("routes", &package.routes), ("help", &package.help)] {
+            if path.as_deref().is_some_and(|path| !is_directory_inside(&package.dir, path)) {
+                return Err(BuildError::RustClientPath { package: package.name.clone(), field });
+            }
+        }
+    }
+    Ok(modules)
+}
+
+/// Whether `path` (a decl path) is a plain relative path to a directory that is inside the canonical directory `dir`,
+/// with no part that is hidden or `node_modules` (ruling 31): the walk of the routes and of the help starts there.
+fn is_directory_inside(dir: &Path, path: &str) -> bool {
+    let plain = !path.is_empty()
+        && !path.contains('\\')
+        && path.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && part != "node_modules");
+    let Ok(root) = dir.canonicalize() else { return false };
+    plain && dir.join(path).canonicalize().is_ok_and(|real| real.starts_with(&root) && real.is_dir())
+}
+
 /// The sorted union of the `native_modules` of `packages`, after the check of ruling 13 against the app's `package.json`.
 ///
 /// # Errors

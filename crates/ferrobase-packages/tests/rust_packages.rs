@@ -29,6 +29,7 @@ const DEMO: PackageDecl = PackageDecl {
     top_level_paths: &[],
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
     has_seed: false,
+    client: None,
 };
 
 struct Demo;

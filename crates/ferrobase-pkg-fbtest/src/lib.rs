@@ -16,7 +16,9 @@ use ferrobase_data::WriteError;
 use ferrobase_js::seed::SeedUserArgs;
 use ferrobase_js::{Cardinality, EntryOutcome, RegistryDecl, RegistryForm, ValueFault};
 use ferrobase_packages::manifest::ConfigType;
-use ferrobase_packages::rust::{CapabilitiesDecl, EmbeddedMigration, KeyDecl, ListenerDecl, PackageDecl};
+use ferrobase_packages::rust::{
+    CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, NavDecl, PackageDecl, SettingsDecl,
+};
 use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, SeedContext};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -79,6 +81,8 @@ pub const DECL: PackageDecl = PackageDecl {
     top_level_paths: &["/.well-known/fbtest"],
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
     has_seed: true,
+    // The nine test files that install `fbtest` need no companion (ruling 40 of plan 4e): `fbclient` has the client part.
+    client: None,
 };
 
 /// The declaration of `fbputprobe`: a package with a seed that tries to put a row that a user made (plan 4d, U5).
@@ -95,6 +99,8 @@ pub const PUT_PROBE_DECL: PackageDecl = PackageDecl {
     required: &[],
     listeners: &[],
     top_level_paths: &[],
+    // Said here, not only inherited: each probe that copies this decl with `..` must have no client part (ruling 40).
+    client: None,
     ..DECL
 };
 
@@ -118,6 +124,38 @@ pub const SERIAL_PROBE_DECL: PackageDecl = PackageDecl {
 pub const STOP_PROBE_DECL: PackageDecl = PackageDecl {
     name: "fbstopprobe",
     description: "The seed of this package never ends, to test that the run stops its blocking work",
+    ..PUT_PROBE_DECL
+};
+
+/// The declaration of `fbclient`: a package with client parts in the companion npm package `@ferrobase/fbclient-client`
+/// (plan 4e, ruling 40). Its secret `token` is required and has no value in the tests, so the package is inactive: its
+/// client parts still mount (ruling 60). It has no seed.
+pub const CLIENT_PROBE_DECL: PackageDecl = PackageDecl {
+    name: "fbclient",
+    description: "The client parts of this package are in a companion npm package, to test the mount of a Rust package",
+    config: &[KeyDecl {
+        key: "greeting",
+        key_type: ConfigType::String,
+        default: Some("\"hello\""),
+        description: "The text that the help topic of the package shows",
+    }],
+    secrets: &[KeyDecl {
+        key: "token",
+        key_type: ConfigType::String,
+        default: None,
+        description: "The secret that makes the package active",
+    }],
+    required: &["token"],
+    has_seed: false,
+    client: Some(ClientDecl {
+        npm: "@ferrobase/fbclient-client",
+        routes: Some("routes"),
+        help: Some("help"),
+        nav: Some(NavDecl { label: "Test", icon: "flask", order: 99 }),
+        settings: &[SettingsDecl { id: "main", label: "Main", component: "settings/main" }],
+        native_modules: &[],
+        help_tokens: &[HelpTokenDecl { name: "fbclient-greeting", setting: "greeting" }],
+    }),
     ..PUT_PROBE_DECL
 };
 
@@ -278,6 +316,23 @@ pub fn serial_probe() -> impl RustPackage {
 /// The seed-only test package of the end of a Rust seed at its limit.
 pub fn stop_probe() -> impl RustPackage {
     Probe { decl: &STOP_PROBE_DECL, seed: |cx| Box::pin(seed_stop_probe(cx)) }
+}
+
+/// The test package of the client parts of a Rust package: no router, no service, no seed.
+pub struct ClientProbe;
+
+impl RustPackage for ClientProbe {
+    fn decl(&self) -> &'static PackageDecl {
+        &CLIENT_PROBE_DECL
+    }
+
+    fn router(&self, _cx: &Arc<PackageContext>) -> Router {
+        Router::new()
+    }
+
+    fn start(&self, _cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+        Box::pin(async { Ok(PackageHandle::none()) })
+    }
 }
 
 /// The seed of `fbserialprobe`: for each of `serial-00` to `serial-39`, a user with that name (a record write of `users`,

@@ -1,0 +1,6 @@
+{
+    "name": "@ferrobase/fbclient-client",
+    "version": "1.0.0",
+    "private": true,
+    "description": "The client parts of the test package fbclient"
+}

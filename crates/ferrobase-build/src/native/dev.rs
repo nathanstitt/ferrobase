@@ -28,7 +28,7 @@ use super::{
     Bytecode, Findings, NativeInputs, NativeMode, NativeOptions, Platform, assets::NativeAsset, bundler_options, dev_stubs,
     entry::NativeEntry, maps, native_app_name, notice, plugin, swc, worklets_version,
 };
-use crate::client_packages::{ClientOwners, native_modules_of};
+use crate::client_packages::{ClientOwners, check_client_packages};
 use crate::dev::{
     ChangeKind, ClientUpdate, EngineCore, EngineGraph, FileChange, Kind, OBSERVER, PageChange, Patch, dedup, exports, fast_refresh_state,
     joined, lock, page_change, sort_warning, with_delivery,
@@ -450,7 +450,7 @@ impl Core {
         let react_compiler = setting(&app, options.react_compiler)?;
         let cache = Cache::open(react_compiler, options.cache.as_deref(), &[], &app)?;
         let client = options.watch.client_packages();
-        native_modules_of(&app, &client)?;
+        check_client_packages(&app, &client)?;
         let scan = if plain.is_some() { RouteScan::default() } else { scan_routes_with(&app, target, &client)? };
         let tsconfig = Tsconfig::load(&app)?;
         let public = PublicEnv::load(&app, &options.env, EnvMode::Development)?;
@@ -622,7 +622,7 @@ impl Core {
     /// The body of [`DevNative::full_build`].
     async fn full_build(&self) -> Result<NativeTask, BuildError> {
         let client = self.watch.client_packages();
-        native_modules_of(&self.app, &client)?;
+        check_client_packages(&self.app, &client)?;
         let scan =
             if self.plain { RouteScan::default() } else { scan_routes_with(&self.app, ClientTarget::Native(self.platform), &client)? };
         let entry = if self.plain {

@@ -29,6 +29,8 @@ fn packages() -> Vec<Arc<dyn RustPackage>> {
             Arc::new(ferrobase_pkg_fbtest::scope_probe()),
             Arc::new(ferrobase_pkg_fbtest::serial_probe()),
             Arc::new(ferrobase_pkg_fbtest::stop_probe()),
+            // The client parts of a Rust package (plan 4e, ruling 40): an app installs it by name, with its companion.
+            Arc::new(ferrobase_pkg_fbtest::ClientProbe),
         ],
     ]
     .concat();
@@ -42,7 +44,7 @@ mod tests {
     #[test]
     fn the_binary_lists_fbtest_with_test_support() {
         let list = compiled_in().expect("each decl passes its check");
-        assert_eq!(list.names().collect::<Vec<_>>(), ["fbtest", "fbputprobe", "fbscopeprobe", "fbserialprobe", "fbstopprobe"]);
+        assert_eq!(list.names().collect::<Vec<_>>(), ["fbtest", "fbputprobe", "fbscopeprobe", "fbserialprobe", "fbstopprobe", "fbclient"]);
         assert!(list.find("fbtest").is_some());
     }
 }

@@ -108,6 +108,27 @@ pub enum BuildError {
         /// `not_listed` or `not_installed`.
         reason: &'static str,
     },
+    /// The app installs a Rust package whose client parts are in a companion npm package that the app does not have
+    /// (plan 4e, rulings 3 and 39).
+    #[error(
+        "rust_client_missing: the package {package} has client parts in the npm package {npm}, which is not installed; add it to package.json"
+    )]
+    RustClientMissing {
+        /// The Rust package.
+        package: String,
+        /// The npm name of its companion.
+        npm: String,
+    },
+    /// The `routes` or `help` of a Rust package's client part is not a directory inside its companion (ruling 39).
+    #[error(
+        "rust_client_path: the {field} directory of the package {package} is not a directory inside its companion npm package; publish the companion with it, or remove it from the decl"
+    )]
+    RustClientPath {
+        /// The Rust package.
+        package: String,
+        /// `routes` or `help`.
+        field: &'static str,
+    },
     /// A file under `app/` that One's router refuses, for example `+name.tsx` or `(group).tsx`.
     #[error("the route file {file} is not valid: {reason}")]
     InvalidRouteFile {
@@ -538,6 +559,10 @@ pub enum BuildError {
         id: String,
         /// The component as the manifest gives it, relative to the package directory.
         component: String,
+        /// The file of the app that declares the screen: `packages/<package>/manifest.ts`, or the `package.json` of the
+        /// companion of a Rust package (`node_modules/<npm>/package.json`), whose decl is in the binary. A `Box<str>`
+        /// keeps the variant smaller than `FileRefused`, so that `BuildError` keeps its size.
+        file: Box<str>,
     },
     /// A package's `manifest.ts` does not exist, does not parse, or imports a name or a file that is not there.
     #[error("the manifest {file} cannot be built: {}", reasons.join("; "))]
@@ -724,6 +749,8 @@ impl BuildError {
             BuildError::RouteConflict { .. } => "route_conflict",
             BuildError::RouteConflictPackage { .. } => "route_conflict_package",
             BuildError::NativeModuleMissing { .. } => "native_module_missing",
+            BuildError::RustClientMissing { .. } => "rust_client_missing",
+            BuildError::RustClientPath { .. } => "rust_client_path",
             BuildError::InvalidRouteFile { .. } => "invalid_route_file",
             BuildError::MissingPlatformFallback { .. } => "missing_platform_fallback",
             BuildError::ServerCodeImported { .. } => "server_code_imported",
@@ -834,8 +861,9 @@ impl BuildError {
             | BuildError::HelpCondition { file, .. }
             | BuildError::IosLinkSetInvalid { file, .. } => vec![whole(Some(file))],
             BuildError::PackageFileOutside { package, file } => vec![whole(Some(&format!("packages/{package}/{file}")))],
-            // The component names no file: the diagnostic names the package's manifest.
-            BuildError::SettingsComponentMissing { package, .. } => vec![whole(Some(&format!("packages/{package}/manifest.ts")))],
+            // The component names no file: the diagnostic names the file that declares the screen.
+            BuildError::SettingsComponentMissing { file, .. } => vec![whole(Some(file.as_ref()))],
+            BuildError::RustClientMissing { .. } => vec![whole(Some("package.json"))],
             BuildError::ServerNodeBuiltin { chain, .. }
             | BuildError::ServerNativeAddon { chain, .. }
             | BuildError::ServerExternalImport { chain, .. }
@@ -858,6 +886,8 @@ impl BuildError {
             | BuildError::Cancelled
             | BuildError::PackageMissing { .. }
             | BuildError::NativeModuleMissing { .. }
+            // The decl of a Rust package is in the binary: no file of the app names the path.
+            | BuildError::RustClientPath { .. }
             | BuildError::UnsupportedVersion { .. }
             | BuildError::Uniwind { .. }
             | BuildError::Hermes { .. }
@@ -984,6 +1014,8 @@ mod tests {
             BuildError::RouteConflict { pattern: text(), first: text(), second: text() },
             BuildError::RouteConflictPackage { package: text(), file: text(), reason: text() },
             BuildError::NativeModuleMissing { package: text(), module: text(), reason: "not_listed" },
+            BuildError::RustClientMissing { package: text(), npm: text() },
+            BuildError::RustClientPath { package: text(), field: "routes" },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
             BuildError::MissingPlatformFallback { file: text(), fallback: text() },
             BuildError::ServerCodeImported { importer: text(), import: text() },
@@ -1017,7 +1049,7 @@ mod tests {
             BuildError::HelpToken { file: text(), token: text() },
             BuildError::HelpTokenTaken { token: text(), packages: vec![] },
             BuildError::HelpCondition { file: text(), setting: text() },
-            BuildError::SettingsComponentMissing { package: text(), id: text(), component: text() },
+            BuildError::SettingsComponentMissing { package: text(), id: text(), component: text(), file: text().into() },
             BuildError::Native(vec![]),
             BuildError::NativeTransform { step: "flow-strip", file: text(), reason: text() },
             BuildError::StalePatch { patch: "x", file: text() },
@@ -1061,6 +1093,8 @@ mod tests {
                 | BuildError::RouteConflict { .. }
                 | BuildError::RouteConflictPackage { .. }
                 | BuildError::NativeModuleMissing { .. }
+                | BuildError::RustClientMissing { .. }
+                | BuildError::RustClientPath { .. }
                 | BuildError::InvalidRouteFile { .. }
                 | BuildError::MissingPlatformFallback { .. }
                 | BuildError::ServerCodeImported { .. }

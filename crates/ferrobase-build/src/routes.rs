@@ -429,17 +429,10 @@ impl RouteMounts {
     }
 }
 
-/// The routes directory of a package, relative to the app through the package's link path: `packages/notes/routes`.
-///
-/// `app` is canonical (a build makes it so), and the caller made `package.dir` from the app path as it was given. So a
-/// directory that is not below `app` as written is judged again with its parent made canonical: the directory itself
-/// may be a link (ruling 38), and its parent may not.
+/// The routes directory of a package, relative to the app through the package's link path: `packages/notes/routes`
+/// (see [`crate::client_packages::dir_under_app`]).
 fn routes_label(app: &Path, package: &ClientPackage, routes: &str) -> Result<String, BuildError> {
-    let under = package.dir.strip_prefix(app).map(Path::to_path_buf).ok().or_else(|| {
-        let parent = package.dir.parent()?.canonicalize().ok()?;
-        parent.join(package.dir.file_name()?).strip_prefix(app).map(Path::to_path_buf).ok()
-    });
-    let Some(under) = under else {
+    let Some(under) = crate::client_packages::dir_under_app(app, &package.dir) else {
         return Err(BuildError::InvalidRouteFile {
             file: package.name.clone(),
             reason: format!("the directory of the package {} is not below the app", package.name),

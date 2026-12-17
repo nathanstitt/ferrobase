@@ -1378,7 +1378,7 @@ pub(crate) async fn watch_packages_at(watch: &ferrobase_build::CompileWatch, dir
     let rust = crate::rust_packages::compiled_in()?;
     let packages = crate::app::base_set(dir, &mut std::collections::BTreeSet::new(), &rust).await?;
     watch.set_server_entries(starts_of(&packages));
-    watch.set_client_packages(crate::app::client_packages_of(&packages));
+    watch.set_client_packages(crate::app::client_packages_of(dir, &packages));
     Ok(())
 }
 

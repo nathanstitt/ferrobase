@@ -32,7 +32,7 @@ use rolldown_common::{EcmaModuleAstUsage, ModuleInfo, NormalModule, Output, Reso
 use rolldown_error::BuildDiagnostic;
 
 use crate::assets::extension;
-use crate::client_packages::{ClientRefusal, native_modules_of};
+use crate::client_packages::{ClientRefusal, check_client_packages};
 use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
@@ -984,7 +984,11 @@ fn plugin(
 ) -> Result<NativePlugin, BuildError> {
     let app = inputs.app;
     // Only the dev footer reads the package roots of the app.
-    let sources = if inputs.refresh_runtime.is_some() { crate::react_compiler::source_packages(app)? } else { BTreeMap::new() };
+    let sources = if inputs.refresh_runtime.is_some() {
+        crate::react_compiler::source_packages(app, &inputs.options.watch.client_packages())?
+    } else {
+        BTreeMap::new()
+    };
     Ok(NativePlugin {
         sources,
         refresh_runtime: inputs.refresh_runtime.map(Path::to_path_buf),
@@ -1421,7 +1425,7 @@ pub(crate) async fn bundle_native(
     let cache = Cache::open(react_compiler, options.cache.as_deref(), outputs, app)?;
     let target = ClientTarget::Native(options.platform);
     let client = options.watch.client_packages();
-    let native_modules = native_modules_of(app, &client)?;
+    let native_modules = check_client_packages(app, &client)?;
     let scan = scan_routes_with(app, target, &client)?;
     let tsconfig = Tsconfig::load(app)?;
     let public = PublicEnv::load(app, &options.env, EnvMode::Production)?.with_schema_version(options.schema_version.as_deref());
