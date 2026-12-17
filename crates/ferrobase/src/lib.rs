@@ -21,6 +21,7 @@ pub mod files_http;
 pub mod fingerprint_command;
 pub mod hermesc;
 mod http;
+pub mod listener_settings;
 pub mod log_format;
 pub mod log_service;
 pub mod log_settings;
@@ -1047,6 +1048,7 @@ where
         control,
         tls,
         rust,
+        listeners,
     } = tokio::select! {
         started = start => started?,
         signal = &mut stop => {
@@ -1091,6 +1093,9 @@ where
     if let Some(tls) = &tls {
         let http_port = tls.http01.as_ref().map(|(_, port)| *port);
         line["tls"] = serde_json::json!({"port": tls.tls_port, "httpPort": http_port});
+    }
+    if !listeners.is_empty() {
+        line["listeners"] = serde_json::json!(listeners);
     }
     ready(&line)?;
     let _close_on_panic = CloseOnPanic(database.clone());
@@ -1351,6 +1356,9 @@ struct Started {
     tls: Option<tls_service::TlsStarted>,
     /// The Rust packages that run: their routers, and their services, which end before the pool, the jobs and the database.
     rust: rust_runtime::RustRunning,
+    /// The port of each bound listener of a Rust package, by full name (`fbtest.greet`), for the ready line. The sockets are
+    /// held by the packages, which end them with their services.
+    listeners: std::collections::BTreeMap<String, u16>,
 }
 
 /// The `SIGHUP` signals that the first step of `main` catches (`catch_hangups`), for `serve_until` or for
@@ -1484,6 +1492,7 @@ async fn start(
     let app = App::load(app_dir, &auth_inputs.settings.manager_roles, rust.clone()).await?;
     // Before the database opens: two paths that overlap are a fault of the set of packages, not of the data.
     rust_runtime::check_paths(&app)?;
+    let requested_binds = listener_settings::resolve(&package_layers, &registry)?;
     let base_set = reload::base_set_of(&app);
     let setting_keys = reload::setting_keys_of(&app);
     let package_settings = package_settings::resolve_package_settings(&app, &package_layers, &mut registry)?;
@@ -1638,6 +1647,10 @@ async fn start(
     };
     // The Rust packages start after the backend and before the ops: the op `package.list` has their states when it is set.
     // A package that is active and does not start stops the start of the server (`package_start_failed`).
+    // The sockets of the listeners bind here: the state of a package needs its secrets, which the backend has opened. They
+    // are not blocking, and the packages take them in `start`.
+    let states = rust_runtime::package_states(&inputs.app, &package_layers, &registry, &auth)?;
+    let listener_binds = listener_settings::bind(&inputs.app, &requested_binds, &states, port, &settings.tls)?;
     let weak_pool = Arc::downgrade(&pool);
     let rust_running = rust_runtime::start_rust_packages(rust_runtime::RustStart {
         app: &inputs.app,
@@ -1648,7 +1661,7 @@ async fn start(
         pool: Arc::new(move || weak_pool.upgrade()),
         config: &inputs.package_config,
         secrets: Arc::new(package_secrets::AuthPackageSecrets::new(&auth, &inputs.app)),
-        listeners: std::collections::BTreeMap::new(),
+        listeners: listener_binds.sockets,
     })
     .await?;
     let packages = server_ops::PackageList { database: database.clone(), states: rust_running.states.clone() };
@@ -1704,6 +1717,7 @@ async fn start(
         control,
         tls,
         rust: rust_running,
+        listeners: listener_binds.ports,
     })
 }
 

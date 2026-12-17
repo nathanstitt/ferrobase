@@ -253,6 +253,33 @@ pub struct RustStart<'a> {
     pub listeners: BTreeMap<PackageName, BTreeMap<String, TcpListener>>,
 }
 
+/// The full keys of the required keys of `decl` that have no value now.
+fn missing_of(decl: &PackageDecl, layers: &Layers, registry: &Registry, auth: &Arc<Auth>) -> anyhow::Result<Vec<String>> {
+    missing_keys(decl, |key, kind| match kind {
+        KeyKind::Setting => Ok(layers.raw(registry, key).is_some()),
+        // The text of the error of the store is dropped: only its code goes on, as for a secret of server code.
+        KeyKind::Secret => auth
+            .secrets()
+            .get(auth, key)
+            .map(|found| found.is_some())
+            .map_err(|error| anyhow::anyhow!("the secret {key} cannot be read ({})", error.code)),
+    })
+}
+
+/// The state of each installed Rust package, in dependency order, with no log line: the binds of the listeners need it
+/// before the packages start (`start_rust_packages` decides again, from the same values).
+///
+/// # Errors
+/// A stored secret that cannot be read.
+pub fn package_states(app: &App, layers: &Layers, registry: &Registry, auth: &Arc<Auth>) -> anyhow::Result<Vec<PackageState>> {
+    let mut states = Vec::new();
+    for package in &app.packages {
+        let Some(rust) = package.rust() else { continue };
+        states.push(PackageState::of(&package.name, missing_of(rust.decl(), layers, registry, auth)?));
+    }
+    Ok(states)
+}
+
 /// Decides the state of each installed Rust package, builds the routers of the active ones and starts them (rulings 16, 17).
 ///
 /// # Errors
@@ -267,16 +294,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
     for package in &app.packages {
         let Some(rust) = package.rust() else { continue };
         let decl = rust.decl();
-        let missing = missing_keys(decl, |key, kind| match kind {
-            KeyKind::Setting => Ok(layers.raw(registry, key).is_some()),
-            // The text of the error of the store is dropped: only its code goes on, as for a secret of server code.
-            KeyKind::Secret => auth
-                .secrets()
-                .get(auth, key)
-                .map(|found| found.is_some())
-                .map_err(|error| anyhow::anyhow!("the secret {key} cannot be read ({})", error.code)),
-        })?;
-        let state = PackageState::of(&package.name, missing);
+        let state = PackageState::of(&package.name, missing_of(decl, layers, registry, auth)?);
         tracing::info!(
             event = "package_state",
             package = %package.name,

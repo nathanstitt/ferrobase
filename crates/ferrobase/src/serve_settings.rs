@@ -18,6 +18,7 @@ use crate::{
     AuthStart, Retention, ServerCodeSettings, StorageSettings,
     backup_settings::{BACKUP_KEY_ENV, BackupSettings},
     file_settings::FileSettings,
+    listener_settings,
     log_settings::LogSettings,
     mail_settings::MailSettings,
     push_settings::PushSettings,
@@ -76,6 +77,7 @@ pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registr
         .chain(BackupSettings::KEYS)
         .chain(PushSettings::KEYS)
         .chain(TlsSettings::KEYS)
+        .chain(listener_settings::KEYS)
         .copied()
         .chain(AuthSettings::key_specs())
         .chain(extra);
@@ -105,6 +107,7 @@ pub fn dev_registry() -> Result<Registry, ConfigError> {
             .chain(BackupSettings::KEYS)
             .chain(PushSettings::KEYS)
             .chain(TlsSettings::KEYS)
+            .chain(listener_settings::KEYS)
             .map(|spec| spec.key),
     );
     Ok(registry)

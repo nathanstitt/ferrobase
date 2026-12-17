@@ -536,7 +536,8 @@ fn is_lower_name(text: &str, max: usize, dash: bool) -> bool {
 }
 
 /// `^[a-z][a-z0-9-]{0,31}$`: the one rule for a listener name, in a manifest and in the decl of a Rust package.
-pub(crate) fn is_listener_name(text: &str) -> bool {
+#[must_use]
+pub fn is_listener_name(text: &str) -> bool {
     is_lower_name(text, 32, true)
 }
 
