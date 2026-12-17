@@ -253,10 +253,12 @@ impl SeedContext {
 
     /// The reentrant write of a collection row (ruling 37): in one writer transaction, the owned check of (`collection`, `id`)
     /// for (package, env), then `work(tx, exists)` in the scope of the package, then the mark. `work` writes with static SQL
-    /// (`INSERT` when `exists` is false, `UPDATE ... WHERE id = ?1` when it is true). Blocking: call it on a blocking thread.
+    /// (`INSERT` when `exists` is false, `UPDATE ... WHERE id = ?1` when it is true) the row `id`. A put that leaves the values of
+    /// the row as they were changes only the mark. Blocking: call it on a blocking thread.
     ///
     /// # Errors
-    /// `seed_row_not_seeded` (the row exists and is not owned; rolled back), `unknown_collection`, `collection_not_a_peer`,
+    /// `seed_row_not_seeded` (the row exists and is not owned; rolled back), `seed_put_no_row` (after `work`, no row has the
+    /// id `id`; rolled back), `unknown_collection`, `collection_not_a_peer`,
     /// `package_scope`, the `WriteError` of `work`.
     pub fn put(
         &self,

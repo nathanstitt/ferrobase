@@ -2754,6 +2754,7 @@ fn system_batch(
     feed: &Feed<'_>,
     tools: Tools<'_>,
     (first, ops, also, at): (Option<AlsoJob>, Vec<Op>, AlsoJob, i64),
+    quiet_unchanged: bool,
 ) -> Result<(u64, bool), WriteError> {
     let (tx, seq) = match begin_batch(conn, None)? {
         Begun::Open(tx, seq) => (tx, seq),
@@ -2776,7 +2777,9 @@ fn system_batch(
     }
     also(&tx)?;
     let number = |seq: i64| u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")));
-    if !had_ops && feed.capture.recorded() == 0 {
+    // A seed put whose row keeps its values (`quiet_unchanged`) commits its mark only, as `ctx.put` does (the T5 ruling of
+    // plan 4d). Its UPDATE touched no `_version` or `_seq`, so the row stays as it was.
+    if !had_ops && (feed.capture.recorded() == 0 || (quiet_unchanged && !has_net_change(feed))) {
         // Only private tables changed: they are not collections, so no new number and no commit event.
         tx.commit().map_err(write_storage)?;
         return Ok((number(seq - 1)?, false));
@@ -3046,6 +3049,9 @@ pub(crate) enum WriterCommand {
     System {
         /// False for the write of a Rust package, which runs outside the auth scope.
         in_scope: bool,
+        /// True for a seed put (`Database::seed_put`): a write with no net change of a collection row commits with no new
+        /// number, as a mark only (the T5 ruling of plan 4d).
+        quiet_unchanged: bool,
         first: Option<AlsoJob>,
         ops: Vec<Op>,
         also: AlsoJob,
@@ -3991,7 +3997,7 @@ fn writer_loop(
                 last_trim = Some(now);
                 let _ = reply.send(trim(&mut conn, now, &retention).map_err(WriterError::Storage));
             }
-            WriterCommand::System { in_scope, first, ops, also, span, reply } => {
+            WriterCommand::System { in_scope, quiet_unchanged, first, ops, also, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 capture.clear();
@@ -4008,7 +4014,9 @@ fn writer_loop(
                 let changes_from = changes_before(&conn, auth);
                 let ran = {
                     let _scope = in_scope.then(|| scope.enter());
-                    std::panic::catch_unwind(AssertUnwindSafe(|| system_batch(&mut conn, &schema, &feed, tools, (first, ops, also, now))))
+                    std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        system_batch(&mut conn, &schema, &feed, tools, (first, ops, also, now), quiet_unchanged)
+                    }))
                 };
                 // A statement that the scope let pass must not be found again in the cache outside it.
                 conn.flush_prepared_statement_cache();
@@ -5302,11 +5310,13 @@ impl Database {
     /// of `scope` pushed around it, then the mark with the run `run`. A row that exists and that (package, `env`) does not own is
     /// refused with `seed_row_not_seeded` and the transaction rolls back, so a row that a user made, or that another package or
     /// environment seeded, is never written; a crash leaves no row with no mark. The check and the mark are static
-    /// statements on `_seeded`. Blocking: call it on a blocking thread.
+    /// statements on `_seeded`. After `work`, the row `id` must exist. A put that leaves the values of the row as they
+    /// were changes only the mark: no new version, no new number and no commit event (the T5 ruling, as for `ctx.put`).
+    /// Blocking: call it on a blocking thread.
     ///
     /// # Errors
     ///
-    /// `seed_row_not_seeded`, `unknown_collection`, `collection_not_a_peer` (the package cannot name the collection),
+    /// `seed_row_not_seeded`, `seed_put_no_row` (after `work`, no row has the id `id`; rolled back), `unknown_collection`, `collection_not_a_peer` (the package cannot name the collection),
     /// `package_scope` (the layer refused a statement of `work`), and the error of `work`.
     pub fn seed_put<T: Send + 'static>(
         &self,
@@ -5330,7 +5340,7 @@ impl Database {
         let (env, id) = (env.to_string(), RowId::from(id));
         let package = scope.package.to_string();
         let scope = Arc::new(scope);
-        let (_, value) = self.package_write(move |tx| {
+        let (_, value) = self.system_write_job((false, true), None, Vec::new(), move |tx| {
             let Some(spec) = schema.collections.get(&name) else {
                 return Err(WriteError::UnknownCollection(name));
             };
@@ -5344,6 +5354,13 @@ impl Database {
                 });
             }
             let value = scope.write_in(tx, |tx| work(tx, exists))?;
+            // The mark names the row `id`: a work that left no such row (it wrote another id, or nothing) is refused.
+            if read_row(tx, &name, spec, &id)?.is_none() {
+                return Err(WriteError::SeedPut {
+                    code: "seed_put_no_row",
+                    message: format!("the work of the seed put of {name} wrote no row with the id {id}"),
+                });
+            }
             crate::seeded::mark_on(tx, &package, &env, &name.to_string(), id.as_str(), run).map_err(write_storage)?;
             Ok(value)
         })?;
@@ -5635,7 +5652,7 @@ impl Database {
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
-        self.system_write_job(true, None, ops, also)
+        self.system_write_job((true, false), None, ops, also)
     }
 
     /// A system write with no op, as the write of a Rust package (`crate::package_scope`): the same transaction and
@@ -5645,7 +5662,7 @@ impl Database {
         &self,
         work: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
-        self.system_write_job(false, None, Vec::new(), work)
+        self.system_write_job((false, false), None, Vec::new(), work)
     }
 
     /// [`Database::system_write`] with the check `first`, which runs in the same transaction before each op: it reads
@@ -5661,13 +5678,13 @@ impl Database {
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
-        self.system_write_job(true, Some(Box::new(first)), ops, also)
+        self.system_write_job((true, false), Some(Box::new(first)), ops, also)
     }
 
-    /// `in_scope` runs the batch in the auth scope.
+    /// `in_scope` runs the batch in the auth scope; `quiet_unchanged` is true for a seed put (`WriterCommand::System`).
     fn system_write_job<T: Send + 'static>(
         &self,
-        in_scope: bool,
+        (in_scope, quiet_unchanged): (bool, bool),
         first: Option<AlsoJob>,
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
@@ -5681,7 +5698,7 @@ impl Database {
         });
         let (reply, answer) = mpsc::channel();
         self.writer
-            .send(WriterCommand::System { in_scope, first, ops, also, span: crate::TraceContext::capture(), reply })
+            .send(WriterCommand::System { in_scope, quiet_unchanged, first, ops, also, span: crate::TraceContext::capture(), reply })
             .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
         let seq = answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))??;
         let value = value_rx.recv().map_err(|_| WriteError::Storage("the system write gave no value".into()))?;

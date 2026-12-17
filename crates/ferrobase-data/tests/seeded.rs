@@ -7,12 +7,15 @@
 mod scripted;
 mod support;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use ferrobase_data::package_scope::PackageScope;
 use ferrobase_data::seeded::{CleanReport, SeedRunRow, SeededRow};
 use ferrobase_data::{
     Clock, CollectionName, Database, HookTable, Op, Options, Origin, PackageAccess, PackageName, Row, RowId, Schema, SqlScope, TxHandle,
-    TxReply, TxRequest, Value, test_id,
+    TxReply, TxRequest, Value, WriteError, test_id,
 };
 use scripted::Scripted;
 
@@ -400,4 +403,92 @@ fn a_mark_belongs_to_its_transaction() {
     assert_eq!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(last));
     assert_eq!(fx.marks(), [("demo/notes".to_string(), "n1".to_string(), 2)]);
     assert_eq!(fx.seq(), before);
+}
+
+/// The scope of the Rust package `demo`, as the seed run gives it to `seed_put`.
+fn demo_scope() -> PackageScope {
+    let package = PackageName::parse("demo").unwrap();
+    PackageScope { package: package.clone(), private_tables: BTreeSet::new(), access: Arc::new(PackageAccess::single(package)) }
+}
+
+/// The work of a seed put of a note: an `INSERT` for a new row, an `UPDATE` of its title for a row that exists.
+fn put_note(tx: &rusqlite::Transaction<'_>, exists: bool, id: &str, title: &str) -> Result<(), WriteError> {
+    let sql = if exists { "UPDATE demo_notes SET title = ?2 WHERE id = ?1" } else { "INSERT INTO demo_notes (id, title) VALUES (?1, ?2)" };
+    tx.execute(sql, [id, title]).map(drop).map_err(|error| WriteError::Storage(error.to_string()))
+}
+
+impl Fx {
+    /// A seed put of the note `name` with `title` in the run `run`.
+    fn seed_put(&self, name: &str, run: i64, title: &'static str) -> Result<(), WriteError> {
+        let wanted = id(name);
+        self.db.seed_put("test", run, &notes(), &wanted.clone(), demo_scope(), move |tx, exists| put_note(tx, exists, &wanted, title))
+    }
+
+    /// The `_version` and `_seq` of the note `name`.
+    fn stamps(&self, name: &str) -> (i64, i64) {
+        let wanted = id(name);
+        self.db
+            .with_writer(move |conn| {
+                conn.query_row("SELECT _version, _seq FROM demo_notes WHERE id = ?1", [wanted], |r| Ok((r.get(0)?, r.get(1)?)))
+            })
+            .unwrap()
+            .unwrap()
+    }
+}
+
+/// A database whose commits are counted: each commit is a change that clients get.
+fn open_counting() -> (Fx, Arc<AtomicUsize>) {
+    let dir = tempfile::tempdir().unwrap();
+    let commits = Arc::new(AtomicUsize::new(0));
+    let counted = commits.clone();
+    let options = Options {
+        clock: Arc::new(FixedClock),
+        durability: ferrobase_data::Durability::Off,
+        on_commit: Box::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+        ..Options::default()
+    };
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    let ddl = support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    (Fx { db: Arc::new(db), _dir: dir }, commits)
+}
+
+/// seed_put (the T5 ruling, as for `ctx.put`): a Rust put with the same values changes nothing but the mark: no new version,
+/// no sequence number and no commit that a client gets. The twin: a put with a new value is a change.
+#[test]
+fn seed_put_with_the_same_values_changes_only_the_mark() {
+    let (fx, commits) = open_counting();
+    fx.seed_put("n1", 1, "first").unwrap();
+    let (stamps, seq, count) = (fx.stamps("n1"), fx.seq(), commits.load(Ordering::SeqCst));
+    assert_eq!(count, 1, "the insert is one commit");
+
+    fx.seed_put("n1", 2, "first").unwrap();
+    assert_eq!(fx.marks(), [mark_of("demo/notes", "n1", 2)], "the mark has the new run");
+    assert_eq!(fx.stamps("n1"), stamps, "no new version and no new _seq");
+    assert_eq!(fx.seq(), seq, "no new sequence number");
+    assert_eq!(commits.load(Ordering::SeqCst), count, "no commit: no client gets a change");
+
+    fx.seed_put("n1", 3, "second").unwrap();
+    assert_eq!(fx.marks(), [mark_of("demo/notes", "n1", 3)]);
+    assert_eq!(fx.seq(), seq + 1, "a new value is a new number");
+    assert_eq!(fx.stamps("n1").1, seq + 1, "the row has the new _seq");
+    assert_eq!(commits.load(Ordering::SeqCst), count + 1);
+}
+
+/// seed_put: the work must write the row that the put names. A work that writes another id, or no row, is refused and rolls
+/// back: no row and no mark. The twin is the first put of the test above.
+#[test]
+fn seed_put_refuses_a_work_that_does_not_write_its_row() {
+    let fx = open();
+    let named = id("named");
+    let other = id("other");
+    let error =
+        fx.db.seed_put("test", 1, &notes(), &named, demo_scope(), move |tx, exists| put_note(tx, exists, &other, "wrong id")).unwrap_err();
+    assert_eq!(error.code(), "seed_put_no_row", "{error}");
+    let error = fx.db.seed_put("test", 1, &notes(), &named, demo_scope(), |_, _| Ok(())).unwrap_err();
+    assert_eq!(error.code(), "seed_put_no_row", "{error}");
+    assert!(fx.note_ids().is_empty(), "the rows rolled back");
+    assert!(fx.marks().is_empty(), "no mark");
 }
