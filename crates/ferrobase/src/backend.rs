@@ -680,6 +680,7 @@ pub(crate) fn open_backend(
         allowed_origins: sync.allowed_origins.clone(),
         local_origins: sync.local_origins,
         write_key_retention: retention.write_keys,
+        generation_checks: true,
     });
     // A fresh seed run (ruling 7): one job at a time, and a job starts only when no `after` run is queued or running.
     let jobs = match seed {

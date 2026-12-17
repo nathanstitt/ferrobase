@@ -169,6 +169,9 @@ pub struct HubConfig {
     /// How long the database keeps a write key. The hub only reports it in `ready.limits`: the database
     /// (`ferrobase_data::Options::write_key_retention`) does the trim, so give both the same value.
     pub write_key_retention: Duration,
+    /// Whether a `hello` is checked against the current generation (its schema version and build), and whether
+    /// `Hub::close_stale` closes a stale socket. On by default; `ferrobase dev` turns it off.
+    pub generation_checks: bool,
 }
 
 impl Default for HubConfig {
@@ -178,6 +181,7 @@ impl Default for HubConfig {
             allowed_origins: Vec::new(),
             local_origins: true,
             write_key_retention: ferrobase_data::DEFAULT_WRITE_KEY_RETENTION,
+            generation_checks: true,
         }
     }
 }

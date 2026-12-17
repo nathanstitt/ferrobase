@@ -1,0 +1,232 @@
+//! Protocol 7: the generation of the hub (the schema version and the builds that a client must have), the refusal of a
+//! stale `hello` and the close 4005 (ruling 18, 19 and 21 of plan 4c).
+use std::sync::{Arc, mpsc};
+
+use ferrobase_data::{NextGeneration, Op, test_user};
+use ferrobase_sync::{
+    limits::HubConfig,
+    protocol::{ClientPlatform, WriteOp},
+    server::{BuildCheck, CLOSE_GENERATION_CHANGED},
+    test_support::{Client, HANG_GUARD, TestAuthenticator, TestServer, start, start_with_config, test_id},
+};
+use serde_json::{Value, json};
+
+const SCHEMA: &str = r#"{
+    "formatVersion": 6,
+    "collections": {
+        "notes": {
+            "fields": { "title": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": null, "delete": null }
+        }
+    }
+}"#;
+
+/// The reason of the close 4005.
+const REASON: &str = "generation_changed";
+
+fn token(name: &str) -> String {
+    TestAuthenticator::token(&test_id(name))
+}
+
+/// A schema version of 32 characters made of `letter`.
+fn version(letter: &str) -> String {
+    letter.repeat(32)
+}
+
+/// A hello of alice with the members of `extra` added.
+fn hello_of(extra: Value) -> Value {
+    let mut hello = json!({"t": "hello", "protocol": 7, "token": token("alice")});
+    for (key, value) in extra.as_object().into_iter().flatten() {
+        hello[key] = value.clone();
+    }
+    hello
+}
+
+/// Opens a socket, sends the hello, and returns the socket and the first answer.
+async fn say_hello(server: &TestServer, extra: Value) -> (Client, Value) {
+    let mut client = Client::connect_raw(server.port).await;
+    client.send(hello_of(extra)).await;
+    let answer = client.next().await;
+    (client, answer)
+}
+
+/// A hello that must get `ready`; returns the socket.
+async fn ready_socket(server: &TestServer, extra: Value) -> Client {
+    let (client, answer) = say_hello(server, extra.clone()).await;
+    assert_eq!(answer["t"], "ready", "{extra}: {answer}");
+    client
+}
+
+/// A hello that must get the error `generation_changed` and then the close 4005.
+async fn assert_refused(server: &TestServer, extra: Value) {
+    let (mut client, answer) = say_hello(server, extra.clone()).await;
+    assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some(REASON)), "{extra}: {answer}");
+    assert_eq!(client.read_close().await, Some((CLOSE_GENERATION_CHANGED, REASON.to_string())), "{extra}");
+}
+
+async fn assert_closed(client: &mut Client, what: &str) {
+    assert_eq!(client.read_close().await, Some((CLOSE_GENERATION_CHANGED, REASON.to_string())), "{what}");
+}
+
+/// The socket is open: it answers a `ping`.
+async fn assert_serves(client: &mut Client, what: &str) {
+    assert_eq!(client.next_ping().await, json!({"t": "pong"}), "{what}");
+}
+
+/// G1.
+#[tokio::test]
+async fn a_stale_schema_version_gets_4005() {
+    let server = start(SCHEMA).await;
+    server.hub.set_generation(version("a"), "b1".into());
+    assert_refused(&server, json!({"schemaVersion": version("c")})).await;
+    // The twins: the current version, and none.
+    ready_socket(&server, json!({"schemaVersion": version("a")})).await;
+    ready_socket(&server, json!({})).await;
+}
+
+/// G2.
+#[tokio::test]
+async fn a_stale_web_build_gets_4005() {
+    let server = start(SCHEMA).await;
+    server.hub.set_generation(version("a"), "b1".into());
+    assert_refused(&server, json!({"platform": "web", "build": "b0"})).await;
+    ready_socket(&server, json!({"platform": "web", "build": "b1"})).await;
+}
+
+/// A store with the lines `(platform, known update ids, current update id)`.
+struct Lines(Vec<(ClientPlatform, Vec<&'static str>, &'static str)>);
+
+impl BuildCheck for Lines {
+    fn stale(&self, platform: ClientPlatform, build: &str) -> bool {
+        self.0.iter().any(|(line, known, current)| *line == platform && known.contains(&build) && *current != build)
+    }
+}
+
+/// G3.
+#[tokio::test]
+async fn a_native_build_is_checked_by_the_store() {
+    let server = start(SCHEMA).await;
+    server.hub.set_generation(version("a"), "b1".into());
+    server.hub.attach_build_check(Arc::new(Lines(vec![(ClientPlatform::Ios, vec!["u0", "u1"], "u1")])));
+    assert_refused(&server, json!({"platform": "ios", "build": "u0"})).await;
+    ready_socket(&server, json!({"platform": "ios", "build": "u1"})).await;
+    // The embedded bundle of a store binary: an id that the store does not know.
+    ready_socket(&server, json!({"platform": "ios", "build": "u9"})).await;
+    // A platform with no line.
+    ready_socket(&server, json!({"platform": "android", "build": "u0"})).await;
+}
+
+/// G4.
+#[tokio::test]
+async fn close_generation_closes_each_socket_and_serves_on() {
+    let server = start(SCHEMA).await;
+    let mut first = ready_socket(&server, json!({})).await;
+    let mut second = ready_socket(&server, json!({})).await;
+    let mut silent = Client::connect_raw(server.port).await;
+    server.hub.set_generation(version("e"), "b2".into());
+    server.hub.close_generation();
+    assert_closed(&mut first, "a socket after ready").await;
+    assert_closed(&mut second, "a second socket after ready").await;
+    assert_closed(&mut silent, "a socket with no hello").await;
+    let (_client, ready) = say_hello(&server, json!({})).await;
+    assert_eq!((ready["t"].as_str(), ready["schemaVersion"].as_str()), (Some("ready"), Some(version("e").as_str())), "{ready}");
+}
+
+/// G5.
+#[tokio::test]
+async fn checks_off_accept_each_hello() {
+    let server = start_with_config(SCHEMA, HubConfig { generation_checks: false, ..HubConfig::default() }).await;
+    server.hub.set_generation(version("a"), "b1".into());
+    ready_socket(&server, json!({"schemaVersion": version("c")})).await;
+    ready_socket(&server, json!({"platform": "web", "build": "b0"})).await;
+}
+
+/// G6.
+#[tokio::test]
+async fn protocol_6_is_refused() {
+    let server = start(SCHEMA).await;
+    let mut client = Client::connect_raw(server.port).await;
+    client.send(json!({"t": "hello", "protocol": 6, "token": token("alice")})).await;
+    let error = client.next().await;
+    assert_eq!(error["code"], "unsupported_protocol", "{error}");
+    assert_eq!(error["supported"], json!({"min": 7, "max": 7}), "{error}");
+}
+
+/// G7.
+#[tokio::test]
+async fn close_stale_keeps_a_matching_socket() {
+    let server = start(SCHEMA).await;
+    // No web build is known yet: each hello passes its check.
+    server.hub.set_generation(version("a"), String::new());
+    let mut a = ready_socket(&server, json!({"schemaVersion": version("a"), "platform": "web", "build": "b1"})).await;
+    let mut b = ready_socket(&server, json!({"platform": "web", "build": "b0"})).await;
+    let mut c = ready_socket(&server, json!({})).await;
+    let mut silent = Client::connect_raw(server.port).await;
+    server.hub.set_generation(version("a"), "b1".into());
+    server.hub.close_stale();
+    assert_closed(&mut b, "the stale web build").await;
+    assert_serves(&mut a, "a matching socket").await;
+    assert_serves(&mut c, "a socket with no field").await;
+    server.hub.set_generation(version("d"), "b1".into());
+    server.hub.close_stale();
+    assert_closed(&mut a, "the stale schema version").await;
+    assert_serves(&mut c, "a socket with no field, after the second reload").await;
+    // A socket with no hello has nothing that differs.
+    silent.send(json!({"t": "hello", "protocol": 7, "token": token("alice")})).await;
+    assert_eq!(silent.next().await["schemaVersion"], version("d"));
+}
+
+/// G8.
+#[tokio::test]
+async fn an_unknown_platform_is_an_invalid_message() {
+    let server = start(SCHEMA).await;
+    let (mut client, answer) = say_hello(&server, json!({"platform": "tv"})).await;
+    assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("invalid_message")), "{answer}");
+    // The server stays up and the socket stays open: the parse error is not a close.
+    client.send(hello_of(json!({"platform": "web"}))).await;
+    assert_eq!(client.next().await["t"], "ready");
+}
+
+/// G9. The swap of an operation runs on the writer thread, with a write waiting behind the operation.
+#[tokio::test]
+async fn close_generation_inside_a_swap() {
+    let server = start(SCHEMA).await;
+    let mut first = Client::connect(server.port, &test_id("alice")).await;
+    let mut second = Client::connect(server.port, &test_id("bob")).await;
+    for (client, id) in [(&mut first, "s1"), (&mut second, "s2")] {
+        client.send(json!({"t": "sub", "id": id, "collection": "notes/notes", "where": null})).await;
+        assert_eq!(client.next().await["t"], "snapshot");
+    }
+    let (entered_tx, entered) = mpsc::channel::<()>();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let (database, hub) = (server.database.clone(), server.hub.clone());
+    let next = NextGeneration { schema: (*database.schema()).clone(), access: None };
+    let operation = std::thread::spawn(move || {
+        database.operation(
+            move |_| {
+                entered_tx.send(()).map_err(|error| error.to_string())?;
+                release_rx.recv().map_err(|error| error.to_string())
+            },
+            next,
+            move || {
+                hub.set_generation(version("d"), "b2".into());
+                hub.close_generation();
+            },
+        )
+    });
+    assert!(tokio::task::spawn_blocking(move || entered.recv_timeout(HANG_GUARD)).await.unwrap().is_ok(), "the work starts");
+    let ops: Vec<WriteOp> =
+        serde_json::from_value(json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id("n1"), "title": "held"}}]))
+            .unwrap();
+    let ops: Vec<Op> = ops.into_iter().map(|op| Op::try_from(op).unwrap()).collect();
+    let database = server.database.clone();
+    let write = std::thread::spawn(move || database.write(&test_user(test_id("alice"), "member"), ops));
+    release.send(()).unwrap();
+    let ran = tokio::task::spawn_blocking(move || operation.join()).await.unwrap();
+    assert!(matches!(ran, Ok(Ok(()))), "{ran:?}");
+    let written = tokio::task::spawn_blocking(move || write.join()).await.unwrap();
+    assert!(matches!(written, Ok(Ok(_))), "the held write commits: {written:?}");
+    assert_closed(&mut first, "the first subscriber").await;
+    assert_closed(&mut second, "the second subscriber").await;
+}

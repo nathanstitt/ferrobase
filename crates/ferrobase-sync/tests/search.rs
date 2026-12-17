@@ -171,13 +171,13 @@ async fn the_json_of_the_spec_parses_and_the_snapshot_has_snippets() {
 }
 
 #[tokio::test]
-async fn a_hello_with_protocol_5_is_refused_with_min_6_and_max_6() {
+async fn a_hello_with_protocol_5_is_refused_with_min_7_and_max_7() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
     client.send(json!({"t": "hello", "protocol": 5, "token": TestAuthenticator::token(&test_id("alice"))})).await;
     let error = client.next().await;
     assert_eq!(error["code"], "unsupported_protocol", "{error}");
-    assert_eq!(error["supported"], json!({"min": 6, "max": 6}), "{error}");
+    assert_eq!(error["supported"], json!({"min": 7, "max": 7}), "{error}");
     assert_eq!(client.close_code().await, Some(ferrobase_sync::server::CLOSE_UNSUPPORTED_PROTOCOL));
 }
 
@@ -185,7 +185,7 @@ async fn a_hello_with_protocol_5_is_refused_with_min_6_and_max_6() {
 async fn ready_names_protocol_6() {
     let server = serve().await;
     let (_client, ready) = Client::connect_resuming(server.port, &test_id("alice"), None).await;
-    assert_eq!(ready["protocol"], 6, "{ready}");
+    assert_eq!(ready["protocol"], 7, "{ready}");
 }
 
 // ---------------------------------------------------------------------------------------------- invalid_search
