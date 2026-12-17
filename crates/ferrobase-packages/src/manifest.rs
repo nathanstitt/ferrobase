@@ -110,6 +110,17 @@ pub struct ClientParts {
     pub settings: Vec<SettingsScreen>,
     /// The directory of the help topics.
     pub help: Option<String>,
+    /// The help tokens of the package, by token name (`client.helpTokens`).
+    #[serde(default)]
+    pub help_tokens: BTreeMap<String, HelpTokenSource>,
+}
+
+/// Where the value of a help token comes from (ruling 23): a `string` key of the package's own `config`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HelpTokenSource {
+    /// The key of `config`.
+    pub setting: String,
 }
 
 /// The compiled manifest (spec 5.1, ruling 6 of plan 4a-1). **[hard]** The keys are written in this order, each always.
@@ -214,14 +225,14 @@ pub fn compile_js(dir: &Path, directory: &str, json: &str) -> Result<CompiledMan
     let server = ctx.path(&root, "server", raw.server, "server/index.ts", false)?;
     let seed = ctx.path(&root, "seed", raw.seed, "seed.ts", false)?;
     let mut client = raw.client.unwrap_or_default();
-    client.routes = ctx.path(&root, "client.routes", client.routes, "", true)?;
-    client.help = ctx.path(&root, "client.help", client.help, "", true)?;
+    client.routes = ctx.path(&root, "client.routes", client.routes, "routes", true)?;
+    client.help = ctx.path(&root, "client.help", client.help, "help", true)?;
 
     let config = raw.config.unwrap_or_default();
     let secrets = raw.secrets.unwrap_or_default();
     check_settings(&ctx, &config, &secrets)?;
     let capabilities = check_capabilities(&ctx, raw.capabilities.unwrap_or_default())?;
-    check_client(&ctx, &client)?;
+    check_client(&ctx, &client, &config)?;
     let native_modules = check_native_modules(&ctx, raw.native_modules.unwrap_or_default())?;
 
     Ok(CompiledManifest {
@@ -611,11 +622,42 @@ fn is_component(text: &str) -> bool {
         && text.split('/').all(|part| !matches!(part, "." | ".."))
 }
 
-fn check_client(ctx: &Ctx, client: &ClientParts) -> Checked<()> {
+/// A part that starts with `.` or is `node_modules` (ruling 31): such a file must never reach a client bundle.
+fn has_hidden_part(text: &str) -> bool {
+    text.split('/').any(|part| part.starts_with('.') || part == "node_modules")
+}
+
+fn check_help_tokens(ctx: &Ctx, client: &ClientParts, config: &BTreeMap<String, ConfigKey>) -> Checked<()> {
+    if client.help_tokens.len() > MAX_ENTRIES {
+        return Err(ctx.err("manifest_client", "client.helpTokens", format!("more than {MAX_ENTRIES} tokens")));
+    }
+    for (token, source) in &client.help_tokens {
+        let field = format!("client.helpTokens.{}", clip(token));
+        let message = if !is_listener_name(token) {
+            "a token name must match ^[a-z][a-z0-9-]{0,31}$"
+        } else if token == "server-host" {
+            "server-host is a built-in token"
+        } else if !config.get(&source.setting).is_some_and(|key| key.key_type == ConfigType::String) {
+            "the setting must be a string key of config"
+        } else {
+            continue;
+        };
+        return Err(ctx.err("manifest_client", &field, message));
+    }
+    Ok(())
+}
+
+fn check_client(ctx: &Ctx, client: &ClientParts, config: &BTreeMap<String, ConfigKey>) -> Checked<()> {
     let fail = |field: &str, message: &str| ctx.err("manifest_client", field, message);
     if client.settings.len() > MAX_ENTRIES {
         return Err(fail("client.settings", &format!("more than {MAX_ENTRIES} screens")));
     }
+    for (field, path) in [("client.routes", &client.routes), ("client.help", &client.help)] {
+        if path.as_deref().is_some_and(has_hidden_part) {
+            return Err(fail(field, "a path part must not start with . or be node_modules"));
+        }
+    }
+    check_help_tokens(ctx, client, config)?;
     if let Some(nav) = &client.nav {
         if !is_label(&nav.label) {
             return Err(fail("client.nav.label", "a label is 1 to 64 characters"));
@@ -637,10 +679,10 @@ fn check_client(ctx: &Ctx, client: &ClientParts) -> Checked<()> {
         if !ids.insert(screen.id.as_str()) {
             return Err(fail(&format!("{field}.id"), "an id is given two times"));
         }
-        if !is_component(&screen.component) {
+        if !is_component(&screen.component) || has_hidden_part(&screen.component) {
             return Err(fail(
                 &format!("{field}.component"),
-                "a component is 1 to 255 bytes of A-Z, a-z, 0-9, _, ., / and -, with no leading / and no . or .. part",
+                "a component is 1 to 255 bytes of A-Z, a-z, 0-9, _, ., / and -, with no leading / and no part that starts with . or is node_modules",
             ));
         }
     }
