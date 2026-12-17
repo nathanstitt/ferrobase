@@ -1,6 +1,8 @@
 //! The npm source of packages: names, versions, ranges and specs; the integrity of a tarball, its safe unpack and the
-//! store of unpacked tarballs; the registry client.
+//! store of unpacked tarballs; the registry client; the dependency resolver and the edges of a lock row.
 
+mod deps;
+mod edge;
 #[cfg(feature = "test-support")]
 pub mod fake;
 mod integrity;
@@ -14,6 +16,8 @@ mod spec;
 pub mod store;
 mod tarball;
 
+pub use deps::{AppPin, DepsInput, DepsRefusal, DepsRoot, Metadata, Resolved, resolve_deps};
+pub use edge::{Edge, EdgeTarget, edges_json, parse_edges};
 pub use integrity::Integrity;
 pub use name::{NpmName, parse_scope};
 pub use packument::{Packument, Platform, VersionMeta};
