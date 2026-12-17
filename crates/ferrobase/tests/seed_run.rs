@@ -466,6 +466,37 @@ fn a_seed_cannot_delete_the_account_of_a_person_with_power() {
     assert!(!left.contains(&"vis@example.test".to_string()));
 }
 
+/// Ruling 36 (final fix pass): `seed_user_protected` also covers each role of `auth.managerRoles`, and a superuser who is not
+/// the last one. The twin is a role that is not in the list: its account goes.
+#[test]
+fn a_seed_cannot_delete_a_manager_or_a_second_superuser() {
+    let (app, dir) = seeded();
+    let db = db_of(dir.path());
+    let settings = dir.path().join("ferrobase.toml");
+    std::fs::write(&settings, "[auth]\nroles = [\"admin\", \"editor\", \"member\", \"viewer\"]\nmanagerRoles = [\"editor\"]\n").unwrap();
+    std::fs::set_permissions(&settings, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    for (email, role, superuser) in [
+        ("root@example.test", "member", true),
+        ("second@example.test", "member", true),
+        ("ed@example.test", "editor", false),
+        ("view@example.test", "viewer", false),
+    ] {
+        person(dir.path(), email, role, superuser);
+    }
+    let emails = ["second@example.test", "ed@example.test", "view@example.test"];
+    std::fs::write(app.path().join(DEMO_SEED), deleting_seed(&emails)).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(
+        report_lines(&db),
+        ["second@example.test:seed_user_protected", "ed@example.test:seed_user_protected", "view@example.test:true", "tmp:true"]
+    );
+    let left = column(&table(&db, "users"), "email");
+    for email in ["root@example.test", "second@example.test", "ed@example.test"] {
+        assert!(left.contains(&email.to_string()), "{email} stays: {left:?}");
+    }
+    assert!(!left.contains(&"view@example.test".to_string()));
+}
+
 /// Ruling 45 (fix round): an in-place report counts the jobs of its own run only, and the jobs of the server's runner are not
 /// its jobs. The run of `demo` makes 4 notes, whose `after` hooks enqueue jobs on the live backend.
 #[test]

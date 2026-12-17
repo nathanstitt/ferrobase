@@ -878,7 +878,7 @@ async fn delete_user_of(
     if owners.is_empty() && powerful {
         return Err(SeedServiceError::new(
             "seed_user_protected",
-            "a seed does not delete a superuser, an owner or an admin that no seed made",
+            "a seed does not delete a superuser, an owner, an admin or a user of a role in auth.managerRoles that no seed made",
         ));
     }
     let to_delete = id.clone();
