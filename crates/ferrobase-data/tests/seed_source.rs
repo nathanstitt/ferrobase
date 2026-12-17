@@ -232,3 +232,26 @@ fn a_seeded_database_needs_the_clock_of_its_seed() {
     };
     assert!(error.to_string().starts_with("seed_clock_mismatch"), "{error}");
 }
+
+/// The label texts are part of the stored and tested ids (rulings 3, 5, 31, 34): fixed values, computed apart from the code.
+#[test]
+fn the_label_texts_are_pinned() {
+    let hex: String = stream_seed("test", "demo").iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(hex, "339f18143550b4a69d89a88788b15ebf3cd631c086145f212564a570c078ff58");
+    assert_eq!(seed_user_id("ann@example.test"), "01KDVDNA00527K54JCP4WRWPY3");
+    assert_eq!(seed_row_id("demo", "test", "note-1").as_deref(), Some("01KDVDNA007WAVXSDVEFFFQYV0"));
+}
+
+/// A tick moves `Date`, so it ends a sleep that the new time reaches and not one that it does not.
+#[tokio::test]
+async fn a_tick_ends_the_sleeps_that_it_reaches() {
+    let clock = SeedClock::new(SEED_EPOCH_MS);
+    let mut near = clock.sleep_until(SEED_EPOCH_MS + 2);
+    let mut far = clock.sleep_until(SEED_EPOCH_MS + 3);
+    assert!(pending(&mut near));
+    assert_eq!(clock.tick(), SEED_EPOCH_MS + 1);
+    assert!(pending(&mut near), "one tick falls short");
+    assert_eq!(clock.tick(), SEED_EPOCH_MS + 2);
+    tokio::time::timeout(HANG_GUARD, near).await.expect("the tick ends the sleep that it reaches");
+    assert!(pending(&mut far), "the tick did not reach the later sleep");
+}

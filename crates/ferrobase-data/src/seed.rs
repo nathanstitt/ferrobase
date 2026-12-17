@@ -178,13 +178,16 @@ impl SeedSource {
         let mut bytes = [0_u8; 8];
         self.fill(stream, &mut bytes);
         // The 53 high bits, in two exact parts: 21 bits and 32 bits.
-        let bits = u64::from_le_bytes(bytes) >> 11;
-        let high = f64::from(u32::try_from(bits >> 32).unwrap_or(0));
-        let low = f64::from(u32::try_from(bits & u64::from(u32::MAX)).unwrap_or(0));
+        let [h0, h1, h2, h3, l0, l1, l2, l3] = (u64::from_le_bytes(bytes) >> 11).to_be_bytes();
+        let high = f64::from(u32::from_be_bytes([h0, h1, h2, h3]));
+        let low = f64::from(u32::from_be_bytes([l0, l1, l2, l3]));
         (high * 4_294_967_296.0 + low) / 9_007_199_254_740_992.0
     }
 
     /// A ULID of code (`newId()`): one tick; the time `SEED_EPOCH_MS + ticks`; 10 bytes of `stream`.
+    ///
+    /// The tick and the draw are two steps, not one atomic step. The result is the same at each run only when one call
+    /// at a time uses the source, which the serial seed pool gives (ruling 32).
     pub fn new_id(&self, stream: &str) -> String {
         let ticks = self.clock.bump();
         self.id_of(SEED_EPOCH_MS.saturating_add(ticks), stream)
@@ -200,7 +203,8 @@ impl SeedSource {
     fn id_of(&self, time_ms: i64, stream: &str) -> String {
         let mut random = [0_u8; 10];
         self.fill(stream, &mut random);
-        new_ulid(u64::try_from(time_ms).unwrap_or(0), random)
+        // The time is `SEED_EPOCH_MS` plus a count that only grows, so it is never negative.
+        new_ulid(time_ms.cast_unsigned(), random)
     }
 
     /// The count of ticks, for the `Debug` text.
@@ -226,7 +230,7 @@ fn hashed_id(label: &str) -> String {
     let digest: [u8; 32] = Sha256::digest(label.as_bytes()).into();
     let mut random = [0_u8; 10];
     random.copy_from_slice(&digest[..10]);
-    new_ulid(u64::try_from(SEED_EPOCH_MS).unwrap_or(0), random)
+    new_ulid(SEED_EPOCH_MS.cast_unsigned(), random)
 }
 
 /// The id of a seeded user with no given id (ruling 5).

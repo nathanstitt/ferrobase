@@ -58,9 +58,16 @@ pub(crate) fn apply_on(conn: &Connection, op: &CronOp, now_ms: i64, seed: Option
     match op {
         CronOp::Sync { package, schedules } => sync_on(conn, package, schedules, now_ms).map(CronAnswer::Rows),
         CronOp::Fire { package, name, due, next, origin } => {
-            fire_on(conn, package, name, *due, *next, origin, (now_ms, seed)).map(CronAnswer::Fired)
+            fire_on(conn, package, name, *due, *next, origin, Stamp { now_ms, seed }).map(CronAnswer::Fired)
         }
     }
+}
+
+/// What a fire reads from the writer: the time of its clock and the seed source of a seed run.
+#[derive(Clone, Copy)]
+pub(crate) struct Stamp<'a> {
+    pub(crate) now_ms: i64,
+    pub(crate) seed: Option<&'a SeedSource>,
 }
 
 fn storage(error: &rusqlite::Error) -> DbError {
@@ -125,8 +132,9 @@ pub(crate) fn fire_on(
     due: i64,
     next: i64,
     origin: &Origin,
-    (now_ms, seed): (i64, Option<&SeedSource>),
+    stamp: Stamp<'_>,
 ) -> Result<bool, DbError> {
+    let Stamp { now_ms, seed } = stamp;
     let moved = conn
         .execute(
             "UPDATE _cron SET next_at = ?1, updated_at = ?2 WHERE package = ?3 AND name = ?4 AND next_at = ?5",
