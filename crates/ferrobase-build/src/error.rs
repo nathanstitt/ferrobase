@@ -510,6 +510,18 @@ pub enum BuildError {
         /// The `hiddenWhen` as written.
         setting: String,
     },
+    /// The `component` of a settings screen resolves to no file of its package (ruling 10).
+    #[error(
+        "settings_component_missing: the settings screen {id} of the package {package} names the component {component}, which resolves to no file of the package"
+    )]
+    SettingsComponentMissing {
+        /// The package name.
+        package: String,
+        /// The id of the settings screen.
+        id: String,
+        /// The component as the manifest gives it, relative to the package directory.
+        component: String,
+    },
     /// A package's `manifest.ts` does not exist, does not parse, or imports a name or a file that is not there.
     #[error("the manifest {file} cannot be built: {}", reasons.join("; "))]
     ManifestBundle {
@@ -727,6 +739,7 @@ impl BuildError {
             BuildError::HelpToken { .. } => "help_token_unknown",
             BuildError::HelpTokenTaken { .. } => "help_token_taken",
             BuildError::HelpCondition { .. } => "help_condition_unknown",
+            BuildError::SettingsComponentMissing { .. } => "settings_component_missing",
             BuildError::Native(_) => "native_build_failed",
             BuildError::NativeTransform { .. } => "native_transform",
             BuildError::StalePatch { .. } => "stale_patch",
@@ -803,6 +816,8 @@ impl BuildError {
             | BuildError::HelpCondition { file, .. }
             | BuildError::IosLinkSetInvalid { file, .. } => vec![whole(Some(file))],
             BuildError::PackageFileOutside { package, file } => vec![whole(Some(&format!("packages/{package}/{file}")))],
+            // The component names no file: the diagnostic names the package's manifest.
+            BuildError::SettingsComponentMissing { package, .. } => vec![whole(Some(&format!("packages/{package}/manifest.ts")))],
             BuildError::ServerNodeBuiltin { chain, .. }
             | BuildError::ServerNativeAddon { chain, .. }
             | BuildError::ServerExternalImport { chain, .. }
@@ -982,6 +997,7 @@ mod tests {
             BuildError::HelpToken { file: text(), token: text() },
             BuildError::HelpTokenTaken { token: text(), packages: vec![] },
             BuildError::HelpCondition { file: text(), setting: text() },
+            BuildError::SettingsComponentMissing { package: text(), id: text(), component: text() },
             BuildError::Native(vec![]),
             BuildError::NativeTransform { step: "flow-strip", file: text(), reason: text() },
             BuildError::StalePatch { patch: "x", file: text() },
@@ -1057,6 +1073,7 @@ mod tests {
                 | BuildError::HelpToken { .. }
                 | BuildError::HelpTokenTaken { .. }
                 | BuildError::HelpCondition { .. }
+                | BuildError::SettingsComponentMissing { .. }
                 | BuildError::Native(_)
                 | BuildError::NativeTransform { .. }
                 | BuildError::StalePatch { .. }

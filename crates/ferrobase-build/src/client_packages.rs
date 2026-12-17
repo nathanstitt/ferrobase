@@ -136,6 +136,16 @@ impl ClientOwners {
             .map(|(index, _)| index)
     }
 
+    /// The index of the package `name`, when its directory exists.
+    pub(crate) fn index_of(&self, name: &str) -> Option<usize> {
+        self.packages.iter().position(|(known, _, _)| known == name)
+    }
+
+    /// The name of the package at `index`.
+    pub(crate) fn name_at(&self, index: usize) -> &str {
+        self.packages.get(index).map_or("", |(name, _, _)| name.as_str())
+    }
+
     /// Ruling 7: whether the file `importer` (canonical) of package `from` may read `canonical`, which `specifier`
     /// named. `Ok` for its own files, npm files and the schema graph of a required peer.
     ///

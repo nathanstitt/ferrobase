@@ -1,10 +1,13 @@
 //! One's native entry (`virtual:one-entry-native`): React Native's environment, the native WebSocket,
 //! and `createApp` with the route table of the platform.
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::NativeMode;
 use crate::client_packages::{ClientOwners, ClientPackage};
+use crate::diagnostic::Diagnostic;
 use crate::error::BuildError;
+use crate::packages_module::{PackageIds, PackagesModules};
 use crate::routes::{Route, RouteMounts, RouteScan, route_table_entries};
 
 /// The specifier of the entry, and its resolved id.
@@ -25,6 +28,14 @@ pub(crate) struct NativeEntry {
     pub(crate) mounts: RouteMounts,
     /// The packages by canonical directory: the read rule of their client code.
     pub(crate) owners: ClientOwners,
+    /// The source of `ferrobase:packages` (`crate::packages_module`).
+    pub(crate) packages_code: String,
+    /// The source of each help module, by `<package>/<topic>`.
+    pub(crate) help_modules: BTreeMap<String, String>,
+    /// What the plugin resolves and checks the ids of `ferrobase:packages` with.
+    pub(crate) package_ids: PackageIds,
+    /// The warnings of the help directories: the build adds them to its warnings.
+    pub(crate) help_warnings: Vec<Diagnostic>,
 }
 
 impl NativeEntry {
@@ -32,9 +43,14 @@ impl NativeEntry {
     ///
     /// # Errors
     ///
-    /// The errors of [`RouteMounts::of`].
+    /// The errors of [`RouteMounts::of`] and of the help topics of the packages ([`PackagesModules::of`]).
     pub(crate) fn of(app: &Path, scan: &RouteScan, mode: NativeMode, client: &[ClientPackage]) -> Result<Self, BuildError> {
+        let PackagesModules { code, help, warnings, ids } = PackagesModules::of(app, client)?;
         Ok(Self {
+            packages_code: code,
+            help_modules: help,
+            package_ids: ids,
+            help_warnings: warnings,
             code: entry_module(&scan.routes, mode),
             mounts: RouteMounts::of(app, &scan.routes, client)?,
             owners: ClientOwners::new(app, client)?,

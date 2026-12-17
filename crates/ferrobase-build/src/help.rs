@@ -23,6 +23,8 @@ const MAX_BYTES: usize = 256 * 1024;
 const KEYS: [&str; 5] = ["title", "summary", "tags", "order", "hiddenWhen"];
 /// The token that the shell always knows (ruling 23).
 const SERVER_HOST: &str = "server-host";
+/// The owner of `server-host` in the error of a package that declares it.
+const BUILT_IN: &str = "(built in)";
 /// The extensions of an image file (ruling 24), lower case.
 const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
 
@@ -31,6 +33,8 @@ const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
 pub struct HelpTopic {
     /// The topic id: the file name without `.md`.
     pub topic: String,
+    /// The topic file, relative to the app (ruling 51): the name that an error of a check over the set gives.
+    pub file: String,
     /// The title, 1 to 120 characters.
     pub title: String,
     /// The summary, 1 to 300 characters.
@@ -97,6 +101,7 @@ pub fn read_help_topics(app: &Path, package: &str, dir: &Path, help: &str) -> Re
         }
         let text = read_topic_file(app, &package_dir, &root.join(relative), &file)?;
         let mut topic = parse_topic(id, &text).map_err(|reason| BuildError::HelpTopic { file: file.clone(), reason })?;
+        topic.file.clone_from(&file);
         topic.images = topic_images(&topic.body, &image_files).map_err(|image| BuildError::HelpImage { file, image })?;
         topics.push(topic);
     }
@@ -137,6 +142,11 @@ fn walk(root: &Path) -> Result<Found, BuildError> {
         }
         let relative = entry.path().strip_prefix(root).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
         let name = entry.file_name().to_string_lossy().into_owned();
+        // Ruling 31: a hidden file, a file of a hidden directory and a file under `node_modules` never reach a bundle.
+        if relative.split('/').any(|part| part.starts_with('.') || part == "node_modules") {
+            found.ignored.push(relative);
+            continue;
+        }
         let is_image = Path::new(&name)
             .extension()
             .and_then(|extension| extension.to_str())
@@ -241,6 +251,7 @@ pub(crate) fn parse_topic(topic: &str, text: &str) -> Result<HelpTopic, String> 
     let missing = |key: &str| format!("line {closing}: the key {key} is required");
     Ok(HelpTopic {
         topic: topic.to_string(),
+        file: String::new(),
         title: fields.title.ok_or_else(|| missing("title"))?,
         summary: fields.summary.ok_or_else(|| missing("summary"))?,
         tags: fields.tags,
@@ -268,7 +279,7 @@ impl Fields {
         let Some((key, value)) = line.split_once(':') else {
             return Err("this line is not \"key: value\"".to_string());
         };
-        let key = key.trim();
+        // As tinycld's `^(\w+):`: the key starts the line and the colon follows it, so an indented line is no key.
         let Some(known) = KEYS.iter().copied().find(|known| *known == key) else {
             let shown: String = key.chars().take(40).collect();
             return Err(format!("the key {shown:?} is not a help key ({})", KEYS.join(", ")));
@@ -279,6 +290,9 @@ impl Fields {
         match known {
             "title" => self.title = Some(text_of(known, value, 120)?),
             "summary" => self.summary = Some(text_of(known, value, 300)?),
+            // As tinycld: an empty value is no tag and no order.
+            "tags" if value.trim().is_empty() => self.tags = Vec::new(),
+            "order" if value.trim().is_empty() => self.order = None,
             "tags" => self.tags = tags_of(value)?,
             "order" => self.order = Some(order_of(value)?),
             _ => self.hidden_when = Some(hidden_when_of(value)?),
@@ -413,7 +427,6 @@ fn without_code(body: &str) -> String {
 }
 
 /// The `help://<package>:<topic>` links of a body, outside code spans and fenced blocks, in text order.
-#[cfg_attr(not(test), expect(dead_code, reason = "Task 7 reads the links of a set; check_help_links is its only user"))]
 pub(crate) fn help_links(body: &str) -> Vec<String> {
     let text = without_code(body);
     let mut links = Vec::new();
@@ -424,7 +437,9 @@ pub(crate) fn help_links(body: &str) -> Vec<String> {
         if let Some(end) = url.find([')', '\n'])
             && url.get(end..).is_some_and(|tail| tail.starts_with(')'))
         {
-            links.push(url.get(..end).unwrap_or_default().trim().to_string());
+            // A link may have a title after white space (`[a](help://n:t "Title")`): the target ends before it.
+            let target = url.get(..end).unwrap_or_default();
+            links.push(target.split_whitespace().next().unwrap_or_default().to_string());
         }
     }
     links
@@ -452,11 +467,6 @@ pub(crate) fn image_refs(body: &str) -> Vec<String> {
     refs
 }
 
-/// The file of a topic in an error of a check over the set: the checks have the ids, not the files.
-fn topic_file(package: &str, topic: &str) -> String {
-    format!("packages/{package}/help/{topic}.md")
-}
-
 /// The topics of each package, each package's topics by id: the order in which the checks look for their first error.
 fn by_id(topics: &BTreeMap<String, Vec<HelpTopic>>) -> impl Iterator<Item = (&str, &HelpTopic)> {
     topics.iter().flat_map(|(package, list)| {
@@ -470,9 +480,8 @@ fn by_id(topics: &BTreeMap<String, Vec<HelpTopic>>) -> impl Iterator<Item = (&st
 ///
 /// # Errors
 /// `BuildError::HelpLink { file, link }` (`help_link_unknown`), the first in (package, topic, text) order.
-#[cfg_attr(not(test), expect(dead_code, reason = "Task 7 calls it from RouteState::of"))]
 pub(crate) fn check_help_links(topics: &BTreeMap<String, Vec<HelpTopic>>) -> Result<(), BuildError> {
-    for (package, topic) in by_id(topics) {
+    for (_, topic) in by_id(topics) {
         for link in help_links(&topic.body) {
             let target = link.strip_prefix("help://").unwrap_or(&link);
             let known = target
@@ -480,7 +489,7 @@ pub(crate) fn check_help_links(topics: &BTreeMap<String, Vec<HelpTopic>>) -> Res
                 .is_some_and(|(other, id)| topics.get(other).is_some_and(|list| list.iter().any(|candidate| candidate.topic == id)));
             if !known {
                 return Err(BuildError::HelpLink {
-                    file: topic_file(package, &topic.topic),
+                    file: topic.file.clone(),
                     link: printable(&link.chars().take(200).collect::<String>()),
                 });
             }
@@ -491,7 +500,6 @@ pub(crate) fn check_help_links(topics: &BTreeMap<String, Vec<HelpTopic>>) -> Res
 
 /// The `{{<name>}}` tokens of a body (the whole body, code included), in text order. A token is `{{` + a name that
 /// matches `^[a-z][a-z0-9-]{0,31}$` + `}}`; any other text between the braces is text.
-#[cfg_attr(not(test), expect(dead_code, reason = "Task 7 and 12 read the tokens of a body; check_help_tokens is its only user"))]
 pub(crate) fn help_tokens_of(body: &str) -> Vec<String> {
     let bytes = body.as_bytes();
     let mut tokens = Vec::new();
@@ -527,10 +535,16 @@ pub(crate) fn help_tokens_of(body: &str) -> Vec<String> {
 /// # Errors
 /// `BuildError::HelpTokenTaken { token, packages }` (`help_token_taken`); `BuildError::HelpToken { file, token }`
 /// (`help_token_unknown`), the first in (package, topic, text) order.
-#[cfg_attr(not(test), expect(dead_code, reason = "Task 7 calls it from RouteState::of"))]
 pub(crate) fn check_help_tokens(packages: &[ClientPackage], topics: &BTreeMap<String, Vec<HelpTopic>>) -> Result<(), BuildError> {
     let mut declared: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for package in packages {
+        if package.help_tokens.contains_key(SERVER_HOST) {
+            // The token of the shell: no package may give it another value.
+            return Err(BuildError::HelpTokenTaken {
+                token: SERVER_HOST.to_string(),
+                packages: vec![BUILT_IN.to_string(), package.name.clone()],
+            });
+        }
         for token in package.help_tokens.keys() {
             declared.entry(token).or_default().push(&package.name);
         }
@@ -544,10 +558,10 @@ pub(crate) fn check_help_tokens(packages: &[ClientPackage], topics: &BTreeMap<St
             });
         }
     }
-    for (package, topic) in by_id(topics) {
+    for (_, topic) in by_id(topics) {
         for token in help_tokens_of(&topic.body) {
             if token != SERVER_HOST && !declared.contains_key(token.as_str()) {
-                return Err(BuildError::HelpToken { file: topic_file(package, &topic.topic), token });
+                return Err(BuildError::HelpToken { file: topic.file.clone(), token });
             }
         }
     }
@@ -558,7 +572,6 @@ pub(crate) fn check_help_tokens(packages: &[ClientPackage], topics: &BTreeMap<St
 ///
 /// # Errors
 /// `BuildError::HelpCondition { file, setting }` (`help_condition_unknown`).
-#[cfg_attr(not(test), expect(dead_code, reason = "Task 7 calls it from RouteState::of"))]
 pub(crate) fn check_help_conditions(packages: &[ClientPackage], topics: &BTreeMap<String, Vec<HelpTopic>>) -> Result<(), BuildError> {
     for (package, topic) in by_id(topics) {
         let Some(when) = &topic.hidden_when else { continue };
@@ -567,7 +580,7 @@ pub(crate) fn check_help_conditions(packages: &[ClientPackage], topics: &BTreeMa
         let known = setting.starts_with(&own)
             && packages.iter().any(|candidate| candidate.name == package && candidate.config_bools.iter().any(|key| key == setting));
         if !known {
-            return Err(BuildError::HelpCondition { file: topic_file(package, &topic.topic), setting: when.clone() });
+            return Err(BuildError::HelpCondition { file: topic.file.clone(), setting: when.clone() });
         }
     }
     Ok(())

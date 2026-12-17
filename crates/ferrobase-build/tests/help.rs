@@ -54,6 +54,38 @@ fn the_topic_id_and_files() {
     );
 }
 
+/// A topic names its file in the help directory that the manifest gives, so a check over the set names the real file.
+#[test]
+fn a_topic_has_its_file() {
+    let (_dir, app) = app();
+    write(&app, "packages/notes/docs/help/a.md", &topic("A", "", ""));
+    let found = read_help_topics(&app, "notes", &app.join("packages/notes"), "docs/help").unwrap();
+    assert_eq!(found.topics[0].file, "packages/notes/docs/help/a.md");
+}
+
+/// Ruling 31: a hidden file or a file in a hidden directory is ignored with a warning, also a `.md` file.
+#[test]
+fn a_hidden_file_is_ignored() {
+    let (_dir, app) = app();
+    write(&app, "packages/notes/help/a.md", &topic("A", "", ""));
+    write(&app, "packages/notes/help/.draft.md", "not a topic");
+    write(&app, "packages/notes/help/.cache/b.md", "not a topic");
+    write(&app, "packages/notes/help/.cache/c.png", "png");
+    let found = read(&app).unwrap();
+    let ids: Vec<_> = found.topics.iter().map(|t| t.topic.as_str()).collect();
+    assert_eq!(ids, ["a"]);
+    assert!(found.image_files.is_empty(), "{:?}", found.image_files);
+    let warnings: Vec<_> = found.warnings.iter().map(|w| (w.code.as_str(), w.file.as_deref())).collect();
+    assert_eq!(
+        warnings,
+        [
+            ("help_file_ignored", Some("packages/notes/help/.cache/b.md")),
+            ("help_file_ignored", Some("packages/notes/help/.cache/c.png")),
+            ("help_file_ignored", Some("packages/notes/help/.draft.md")),
+        ]
+    );
+}
+
 #[test]
 fn a_large_file_is_refused() {
     let (_dir, app) = app();
@@ -132,6 +164,10 @@ fn image_links_are_checked() {
     let found = read(&app).unwrap();
     assert_eq!(found.topics[0].images, ["images/note.png"]);
     assert_eq!(found.image_files, ["images/note.dark.png", "images/note.png"]);
+
+    // A `.` part and a direct link to a dark file are paths below the help directory too.
+    write(&app, "packages/notes/help/a.md", &topic("A", "", "![n](images/./note.png) ![d](images/note.dark.png)\n"));
+    assert_eq!(read(&app).unwrap().topics[0].images, ["images/note.dark.png", "images/note.png"]);
 
     for bad in ["![n](../secret.png)", "![n](images/missing.png)", "![n](images/../../x.png)"] {
         write(&app, "packages/notes/help/a.md", &topic("A", "", &format!("{bad}\n")));

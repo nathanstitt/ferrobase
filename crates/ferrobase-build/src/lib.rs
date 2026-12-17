@@ -20,6 +20,7 @@ pub mod module_order;
 mod native;
 mod output;
 mod package_files;
+mod packages_module;
 mod pnpm_patches;
 mod public;
 mod quickjs;
@@ -45,6 +46,25 @@ pub use fingerprint::{
     installed_package, update_fingerprint,
 };
 pub use help::{HelpRead, HelpTopic, read_help_topics};
+pub use packages_module::PACKAGES_MODULE;
+
+/// The source of `ferrobase:packages` for `packages` and the help topics `topics` (by package), for the tests of the
+/// crate.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+#[must_use]
+pub fn packages_module_for_tests(packages: &[ClientPackage], topics: &std::collections::BTreeMap<String, Vec<HelpTopic>>) -> String {
+    packages_module::packages_module(packages, topics)
+}
+
+/// The source of the help module of `topic` of the package `package` (help directory `help`, image files `image_files`
+/// below it), for the tests of the crate.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+#[must_use]
+pub fn help_module_for_tests(package: &str, help: &str, topic: &HelpTopic, image_files: &[String]) -> String {
+    packages_module::help_module(package, help, topic, image_files)
+}
 pub use manifest_bundle::{build_manifest_bundle_in, build_manifest_bundle_with_files};
 pub use output::{
     BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, ServerFiles,

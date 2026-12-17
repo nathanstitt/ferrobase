@@ -38,6 +38,7 @@ use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, Collected};
 use crate::output::{Cancel, ReactCompiler};
+use crate::packages_module::{FileRefusal, Step as PackagesStep};
 use crate::react_compiler::{
     Build, CompileWatch, ReactCompilerReport, Setting, Step, VersionError, cache::Cache, off_report, package_version,
 };
@@ -46,7 +47,9 @@ use crate::routes::{EntryRefusal, scan_routes_with};
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
 use crate::uniwind::native_resolve::{NativeRule, ResolutionLog, UniwindResolutions, is_uniwind_request};
 use crate::uniwind::{NativeStyles, StyleMode, Uniwind};
-use crate::web::{SERVER_MODULE, app_name, imports_uniwind, is_dependency_missing_export, is_script, split_query, uniwind_entry};
+use crate::web::{
+    NO_IMPORTER, SERVER_MODULE, app_name, imports_uniwind, is_dependency_missing_export, is_script, split_query, uniwind_entry,
+};
 
 pub(crate) mod assets;
 pub mod dev;
@@ -460,6 +463,56 @@ impl NativePlugin {
         Ok(module)
     }
 
+    /// The ids of `ferrobase:packages` (`crate::packages_module`), as on the web: `None` when the import is no concern of
+    /// that module family.
+    async fn packages_step(&self, ctx: &PluginContext, importer: &str, args: &HookResolveIdArgs<'_>) -> Option<HookResolveIdReturn> {
+        let step = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).package_ids.step(importer, args.specifier)?;
+        let name = crate::packages_module::importer_name(importer);
+        Some(match step {
+            PackagesStep::Id(id) => Ok(Some(HookResolveIdOutput::from_id(id))),
+            // No plugin resolves it, so Rolldown reports an unresolved import.
+            PackagesStep::Unknown => Ok(None),
+            PackagesStep::Refused(reason) => {
+                let error = BuildError::UnsupportedImport { importer: name.clone(), import: args.specifier.to_string(), reason };
+                Err(self.fail(format!("{name}\0{}", args.specifier), error))
+            }
+            PackagesStep::File(request) => self.package_file(ctx, &name, args.specifier, &request).await,
+        })
+    }
+
+    /// Ruling 10, as on the web: the file of a `ferrobase:packages/file/…` id, resolved from the canonical package
+    /// directory with the platform files of the build, then the server-code guard, then `PackageIds::check`.
+    async fn package_file(
+        &self,
+        ctx: &PluginContext,
+        name: &str,
+        specifier: &str,
+        request: &crate::packages_module::FileRequest,
+    ) -> HookResolveIdReturn {
+        let key = format!("{name}\0{specifier}");
+        let Ok(dir) = request.dir.canonicalize() else {
+            return Err(self.fail(key, crate::packages_module::missing(&self.app, request)));
+        };
+        let origin = dir.join("package.json").display().to_string();
+        let options =
+            PluginContextResolveOptions { import_kind: rolldown_common::ImportKind::Import, skip_self: true, ..Default::default() };
+        let Ok(resolved) = ctx.resolve(&format!("./{}", request.path), Some(&origin), Some(options)).await? else {
+            return Err(self.fail(key, crate::packages_module::missing(&self.app, request)));
+        };
+        if self.is_server_file(resolved.id.as_str()) {
+            return Err(self.refuse_as(name.to_string(), specifier));
+        }
+        let checked = {
+            let entry = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner);
+            entry.package_ids.check(&self.app, &entry.owners, request, resolved.id.as_str())
+        };
+        match checked {
+            Ok(canonical) => Ok(Some(HookResolveIdOutput::from_id(canonical.to_string_lossy().into_owned()))),
+            Err(FileRefusal::Cross(error)) => Err(self.fail(key, error)),
+            Err(FileRefusal::File(refusal)) => Err(self.refused_file_as(name.to_string(), specifier.to_string(), specifier, refusal)),
+        }
+    }
+
     /// Whether `id` is app code: a file of the app, or a file of a package (also a link to a place outside the app, or
     /// the companion of a Rust package).
     fn is_client_code(&self, id: &str) -> bool {
@@ -567,6 +620,11 @@ impl Plugin for NativePlugin {
                 return Ok(Some(HookResolveIdOutput::from_id(self.entry_target(file)?)));
             }
             return Ok(None);
+        }
+        // `ferrobase:packages`, its help modules and the files that they import; also each import of those two virtual
+        // modules, which the module family judges before the rule of a virtual importer below.
+        if let Some(answer) = self.packages_step(ctx, importer, args).await {
+            return answer;
         }
         if args.specifier == SERVER_MODULE {
             return Err(self.refuse(importer, args.specifier));
@@ -691,20 +749,33 @@ impl Plugin for NativePlugin {
         {
             return Ok(Some(HookLoadOutput { code: native_preamble_module(runtime).into(), ..Default::default() }));
         }
+        let found = {
+            let entry = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner);
+            crate::packages_module::load_module(args.id, &entry.packages_code, &entry.help_modules)
+        };
+        if let Some(code) = found {
+            return Ok(Some(HookLoadOutput { code: code.into(), module_type: Some(ModuleType::Js), ..Default::default() }));
+        }
         if args.id.starts_with('\0') {
             return Ok(None);
         }
         // The second line of the guards: a server file and a hidden file with no extension are never loaded.
-        if self.is_server_file(args.id) {
-            return Err(self.refuse("(no importer)", args.id));
-        }
         let (file, _) = split_query(args.id);
+        // The file as the error names it: relative to the app, or `packages/<name>/<path>` for a linked package.
+        let shown = || {
+            let named = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.name_outside_app(Path::new(file));
+            named.unwrap_or_else(|| display(&self.app, Path::new(file)))
+        };
+        if self.is_server_file(args.id) {
+            return Err(self.refuse_as(NO_IMPORTER.to_string(), &shown()));
+        }
         if is_hidden_without_extension(Path::new(file)) {
             let refusal = Refusal {
                 path: display(&self.app, Path::new(file)),
                 reason: "is a hidden file with no extension; it is no script and no import may load it".into(),
             };
-            return Err(self.refused_file("(no importer)", args.id, refusal));
+            let shown = shown();
+            return Err(self.refused_file_as(NO_IMPORTER.to_string(), shown.clone(), &shown, refusal));
         }
         let ext = extension(file);
         // Native has no stylesheet: uniwind's CSS entry is its native style module, and any other CSS file is an empty
@@ -1365,6 +1436,7 @@ pub(crate) async fn bundle_native(
     let styles = Arc::default();
     let resolutions = Arc::default();
     collected.warnings.extend(scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
+    collected.warnings.extend(entry_code.lock().unwrap_or_else(PoisonError::into_inner).help_warnings.iter().cloned());
     collected.warnings.extend(name_warning);
     let inputs = NativeInputs {
         app,

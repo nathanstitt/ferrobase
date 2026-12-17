@@ -700,7 +700,9 @@ impl Core {
             refresh_runtime: runtime.as_deref(),
         };
         let step = react_compiler_step(&inputs)?;
-        let state = PluginState::new(AssetSink::memory(), RouteState::of(&app, &scan, &client)?);
+        let routes = RouteState::of(&app, &scan, &client)?;
+        let help_warnings = routes.help_warnings.clone();
+        let state = PluginState::new(AssetSink::memory(), routes);
         let plugin = web::plugin(&inputs, &state, step.as_ref().ok().cloned())?;
         let defines = client_defines(ClientTarget::Web, &app_name(&app), &public, EnvMode::Development);
         let mut bundler_options = web::options(&inputs, true, Arc::default(), defines);
@@ -742,7 +744,7 @@ impl Core {
         let mut task = dev.take_task().await;
         // The first build: no page holds an earlier output.
         task.page_change = PageChange::None;
-        task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
+        task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).chain(help_warnings));
         task.warnings.extend(unavailable);
         Ok((dev, task))
     }
@@ -859,6 +861,7 @@ impl Core {
         let client = self.watch.client_packages();
         let scan = scan_routes_with(&self.app, ClientTarget::Web, &client)?;
         let state = RouteState::of(&self.app, &scan, &client)?;
+        let help_warnings = state.help_warnings.clone();
         let _turn = self.turn.lock().await;
         self.begin().await;
         self.new_generation();
@@ -867,7 +870,7 @@ impl Core {
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         self.settle(None).await;
         let mut task = self.take_task().await;
-        task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
+        task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).chain(help_warnings));
         Ok(task)
     }
 
@@ -1442,12 +1445,17 @@ fn page_lazy_ids(code: &str, app: &Path, external: &ExternalIds) -> String {
             continue;
         };
         let id = &code[open + 1..end];
-        if !id.starts_with('/') || id.contains(['\\', '"', '\'', '\n']) {
+        let page_id = if let Some(virtual_id) = crate::packages_module::lazy_virtual_id(id) {
+            // A help module of `ferrobase:packages` has a virtual id, which the literal writes with the escape `\0`: the page
+            // gets a token for it, as for a file outside the app.
+            external.token(&virtual_id)
+        } else if !id.starts_with('/') || id.contains(['\\', '"', '\'', '\n']) {
             continue;
-        }
-        let page_id = match id.strip_prefix(&prefix) {
-            Some(file) => file.to_string(),
-            None => external.token(id),
+        } else {
+            match id.strip_prefix(&prefix) {
+                Some(file) => file.to_string(),
+                None => external.token(id),
+            }
         };
         out.push_str(&code[done..=open]);
         out.push_str(&page_id);

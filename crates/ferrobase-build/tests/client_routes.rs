@@ -268,9 +268,28 @@ async fn the_load_guard_refuses_a_server_file_that_no_import_named() {
     write(&app, "packages/notes/server/index.ts", "export const secret = 'MARKER_SERVER_ONLY'\n");
     let (dev, first) = DevWeb::start_plain_for_tests(&app, "packages/notes/server/index.ts", DevOptions::default()).await.unwrap();
     let Err(errors) = first.build else { panic!("the dev build loaded server code") };
-    assert!(errors.iter().any(|error| error.code == "server_code_imported" && error.message.contains("(no importer)")), "{errors:#?}");
-    assert!(!format!("{errors:?}").contains("MARKER_SERVER_ONLY"));
+    assert_load_guard(&app, &errors);
     dev.close().await.unwrap();
+}
+
+/// The native twin of `the_load_guard_refuses_a_server_file_that_no_import_named`.
+#[tokio::test]
+async fn the_native_load_guard_refuses_a_server_file_that_no_import_named() {
+    let app = App::new();
+    app.write("packages/notes/server/index.ts", "export const secret = 'MARKER_SERVER_ONLY'\n");
+    let (dev, first) = DevNative::start_plain_for_tests(&app.root, "packages/notes/server/index.ts", options(Platform::Ios)).await.unwrap();
+    let Err(errors) = first.build else { panic!("the dev build loaded server code") };
+    assert_load_guard(&app.root, &errors);
+    dev.close().await.unwrap();
+}
+
+/// The error of the guard of `load`: its importer is "(no importer)", the file is named relative to the app, and no
+/// text of the file or path of this machine is in it.
+fn assert_load_guard(app: &Path, errors: &[ferrobase_build::Diagnostic]) {
+    let expected = "(no importer) imports packages/notes/server/index.ts:";
+    assert!(errors.iter().any(|error| error.code == "server_code_imported" && error.message.starts_with(expected)), "{errors:#?}");
+    let text = format!("{errors:?}");
+    assert!(!text.contains("MARKER_SERVER_ONLY") && !text.contains(app.to_str().unwrap()) && !text.contains("../"), "{text}");
 }
 
 /// The dev proxy of a route file: a file that became a link after the first dev build is judged again when a page asks

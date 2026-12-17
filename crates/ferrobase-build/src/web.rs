@@ -29,6 +29,7 @@ use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, Collected, FailedBuild, io};
 use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, ServerFiles, SourceMaps, write_manifest};
+use crate::packages_module::{FileRefusal, PackageIds, PackagesModules, Step as PackagesStep};
 use crate::public::copy_public;
 use crate::react_compiler::{
     Build, CompileWatch, ReactCompilerReport, Setting, Step, cache::Cache, is_source, off_report, source_packages,
@@ -216,6 +217,9 @@ pub(crate) type Resolutions = std::collections::HashMap<String, BTreeMap<String,
 /// The virtual module that the server build gives to the hook files.
 pub(crate) const SERVER_MODULE: &str = "ferrobase:server";
 
+/// The importer of an error of the `load` hook, which knows no importer.
+pub(crate) const NO_IMPORTER: &str = "(no importer)";
+
 impl OneEntryPlugin {
     /// In dev mode, records that `specifier` of `importer` resolved to the module `id`.
     fn record(&self, importer: &str, specifier: &str, id: &str) {
@@ -362,6 +366,77 @@ impl OneEntryPlugin {
         anyhow::anyhow!(message)
     }
 
+    /// The name of the module `id` in an error of the `load` hook, which has no importer: relative to the app, or
+    /// `packages/<name>/<path>` for a file of a package that the app links from outside it. Never a path of this machine.
+    fn load_name(&self, id: &str) -> String {
+        let file = Path::new(split_query(id).0);
+        let named = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owners.name_outside_app(file);
+        named.unwrap_or_else(|| display(&self.app, file))
+    }
+
+    /// As `unsupported`, for an importer that has a name already (a virtual module of the build).
+    fn unsupported_as(&self, importer: String, specifier: &str, reason: &str) -> anyhow::Error {
+        let error = BuildError::UnsupportedImport { importer: importer.clone(), import: specifier.to_string(), reason: reason.to_string() };
+        self.record_error(format!("{importer}\0{specifier}"), error)
+    }
+
+    /// Records `error` with the others, under `key`, and makes the hook fail.
+    fn record_error(&self, key: String, error: BuildError) -> anyhow::Error {
+        let message = error.to_string();
+        self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, error));
+        anyhow::anyhow!(message)
+    }
+
+    /// The ids of `ferrobase:packages` (`crate::packages_module`): `None` when the import is no concern of that module
+    /// family.
+    async fn packages_step(&self, ctx: &PluginContext, importer: &str, args: &HookResolveIdArgs<'_>) -> Option<HookResolveIdReturn> {
+        let step = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).package_ids.step(importer, args.specifier)?;
+        Some(match step {
+            PackagesStep::Id(id) => Ok(Some(HookResolveIdOutput::from_id(id))),
+            // No plugin resolves it, so Rolldown reports an unresolved import.
+            PackagesStep::Unknown => Ok(None),
+            PackagesStep::Refused(reason) => {
+                Err(self.unsupported_as(crate::packages_module::importer_name(importer), args.specifier, &reason))
+            }
+            PackagesStep::File(request) => self.package_file(ctx, importer, args.specifier, &request).await,
+        })
+    }
+
+    /// Ruling 10: the file of a `ferrobase:packages/file/…` id, resolved from the canonical package directory with the
+    /// platform files of the web, then judged as a file of that package: the server-code guard first, then the owner and
+    /// the read rule of the package's own files (`PackageIds::check`).
+    async fn package_file(
+        &self,
+        ctx: &PluginContext,
+        importer: &str,
+        specifier: &str,
+        request: &crate::packages_module::FileRequest,
+    ) -> HookResolveIdReturn {
+        let name = crate::packages_module::importer_name(importer);
+        let Ok(dir) = request.dir.canonicalize() else {
+            return Err(self.record_error(format!("{name}\0{specifier}"), crate::packages_module::missing(&self.app, request)));
+        };
+        let origin = dir.join("package.json").display().to_string();
+        // A plain import: the inner resolve must not be a dynamic import, which dev mode would make a lazy proxy again.
+        let options =
+            PluginContextResolveOptions { import_kind: rolldown_common::ImportKind::Import, skip_self: true, ..Default::default() };
+        let Ok(resolved) = ctx.resolve(&format!("./{}", request.path), Some(&origin), Some(options)).await? else {
+            return Err(self.record_error(format!("{name}\0{specifier}"), crate::packages_module::missing(&self.app, request)));
+        };
+        if self.is_server_file(resolved.id.as_str()) {
+            return Err(self.refuse_as(name, specifier));
+        }
+        let checked = {
+            let routes = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            routes.package_ids.check(&self.app, &routes.owners, request, resolved.id.as_str())
+        };
+        match checked {
+            Ok(canonical) => Ok(Some(with_facts(&resolved, canonical.to_string_lossy().into_owned()))),
+            Err(FileRefusal::Cross(error)) => Err(self.record_error(format!("{name}\0{specifier}"), error)),
+            Err(FileRefusal::File(refusal)) => Err(self.refused_file_as(name, specifier, refusal)),
+        }
+    }
+
     /// Ruling 7 for an import in a file of a package ([`ClientOwners::judge`]): the canonical target that the importer
     /// may read, `None` when the rule of the app judges the import. A refusal is recorded with the others.
     fn client_rule(&self, importer: &str, specifier: &str, resolved: &str) -> Result<Option<PathBuf>, anyhow::Error> {
@@ -494,6 +569,11 @@ impl Plugin for OneEntryPlugin {
         if let Some(file) = self.lazy_route_file(importer, args.specifier) {
             return Ok(Some(HookResolveIdOutput::from_id(self.entry_target(&file)?)));
         }
+        // `ferrobase:packages`, its help modules and the files that they import; also each import of those two virtual
+        // modules, which the module family judges before the rule of a virtual importer below.
+        if let Some(answer) = self.packages_step(ctx, importer, args).await {
+            return answer;
+        }
         // The guard judges the imported file, whoever imports it: app code, an installed package or a linked one.
         if args.specifier == SERVER_MODULE {
             return Err(self.refuse(importer, args.specifier));
@@ -603,15 +683,26 @@ impl Plugin for OneEntryPlugin {
         }
         // The second line of the guard: a server file is never loaded, whatever path led to it.
         if self.is_server_file(args.id) {
-            return Err(self.refuse("(no importer)", args.id));
+            return Err(self.refuse_as(NO_IMPORTER.to_string(), &self.load_name(args.id)));
+        }
+        let found = {
+            let routes = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::packages_module::load_module(args.id, &routes.packages_code, &routes.help_modules)
+        };
+        if let Some(code) = found {
+            return Ok(Some(HookLoadOutput {
+                code: code.into(),
+                module_type: Some(rolldown_common::ModuleType::Js),
+                ..Default::default()
+            }));
         }
         let (file, query) = split_query(args.id);
         let ext = extension(file);
         // The second line of the read rule: no hidden file with no extension is ever loaded.
         if !args.id.starts_with('\0') && is_hidden_without_extension(Path::new(file)) {
-            return Err(self.refused_file(
-                "(no importer)",
-                args.id,
+            return Err(self.refused_file_as(
+                NO_IMPORTER.to_string(),
+                &self.load_name(args.id),
                 Refusal {
                     path: display(&self.app, Path::new(file)),
                     reason: "is a hidden file with no extension; it is no script and no import may load it".into(),
@@ -961,12 +1052,14 @@ fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
 /// an unresolved import is an error, the others go to the warnings of `collected`.
 async fn bundle_web(inputs: &BuildInputs<'_>, collected: &mut Collected) -> Result<Bundled, BuildError> {
     let app = inputs.app;
-    let owners = ClientOwners::new(app, inputs.client)?;
-    let bundled = match bundle(inputs, false, collected).await? {
+    // One route table for both runs: it reads the help topics of the packages once, and their warnings join once.
+    let routes = RouteState::of(app, inputs.scan, inputs.client)?;
+    collected.warnings.extend(routes.help_warnings.iter().cloned());
+    let bundled = match bundle(inputs, &routes, false, collected).await? {
         Ok(bundled) => bundled,
-        Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app, &owners)) => {
+        Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app, &routes.owners)) => {
             collected.warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
-            bundle(inputs, true, collected).await?.map_err(|errors| failure(&errors, app))?
+            bundle(inputs, &routes, true, collected).await?.map_err(|errors| failure(&errors, app))?
         }
         Err(errors) => return Err(failure(&errors, app)),
     };
@@ -1097,6 +1190,14 @@ pub(crate) struct RouteState {
     /// The packages by canonical directory: the read rule of their client code. Made again at each full build, with the
     /// route table, so that a package that the watch gets later is no library code.
     pub(crate) owners: ClientOwners,
+    /// The source of `ferrobase:packages` (`crate::packages_module`).
+    pub(crate) packages_code: String,
+    /// The source of each help module, by `<package>/<topic>`.
+    pub(crate) help_modules: BTreeMap<String, String>,
+    /// What the plugin resolves and checks the ids of `ferrobase:packages` with.
+    pub(crate) package_ids: PackageIds,
+    /// The warnings of the help directories (`help_file_ignored`, `help_empty`): the build adds them to its warnings.
+    pub(crate) help_warnings: Vec<Diagnostic>,
 }
 
 impl RouteState {
@@ -1104,9 +1205,14 @@ impl RouteState {
     ///
     /// # Errors
     ///
-    /// The errors of [`RouteMounts::of`].
+    /// The errors of [`RouteMounts::of`] and of the help topics of the packages ([`PackagesModules::of`]).
     pub(crate) fn of(app: &Path, scan: &RouteScan, client: &[ClientPackage]) -> Result<Self, BuildError> {
+        let PackagesModules { code, help, warnings, ids } = PackagesModules::of(app, client)?;
         Ok(Self {
+            packages_code: code,
+            help_modules: help,
+            package_ids: ids,
+            help_warnings: warnings,
             mounts: RouteMounts::of(app, &scan.routes, client)?,
             owners: ClientOwners::new(app, client)?,
             root_layouts: scan
@@ -1235,13 +1341,14 @@ pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option
 /// (also when the run fails after that), in place of those of an earlier run.
 async fn bundle(
     inputs: &BuildInputs<'_>,
+    routes: &RouteState,
     shim: bool,
     collected: &mut Collected,
 ) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
-    let BuildInputs { app, out, scan, client, public, .. } = *inputs;
+    let BuildInputs { app, out, scan, public, .. } = *inputs;
     clear_output(out)?;
     let step = react_compiler_step(inputs)?;
-    let state = PluginState::new(AssetSink::new(out), RouteState::of(app, scan, client)?);
+    let state = PluginState::new(AssetSink::new(out), routes.clone());
     let defines = client_defines(ClientTarget::Web, &app_name(app), public, inputs.mode.env_mode());
     let plugin = Pluginable::new(plugin(inputs, &state, step.as_ref().ok().cloned())?);
     let route_chunks = Arc::new(route_chunk_names(app, scan));

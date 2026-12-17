@@ -539,7 +539,8 @@ impl Core {
         let mut task = core.take_task().await;
         // The first build: no client holds an earlier output.
         task.page_change = PageChange::None;
-        task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
+        let help_warnings = lock(&core.entry).help_warnings.clone();
+        task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).chain(help_warnings));
         task.warnings.extend(name_warning);
         task.warnings.extend(unavailable);
         task.warnings.extend(core.check_refresh_copies());
@@ -627,6 +628,7 @@ impl Core {
         } else {
             Some(NativeEntry::of(&self.app, &scan, NativeMode::Dev { fast_refresh: self.refresh_code }, &client)?)
         };
+        let help_warnings = entry.as_ref().map(|entry| entry.help_warnings.clone()).unwrap_or_default();
         let _turn = self.turn.lock().await;
         self.begin().await;
         if let Some(entry) = entry {
@@ -636,7 +638,7 @@ impl Core {
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         self.settle().await;
         let mut task = self.take_task().await;
-        task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
+        task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).chain(help_warnings));
         Ok(task)
     }
 

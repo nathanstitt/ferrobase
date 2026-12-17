@@ -10,6 +10,7 @@ fn front(lines: &str) -> String {
 fn topic(id: &str, body: &str) -> HelpTopic {
     HelpTopic {
         topic: id.into(),
+        file: format!("packages/notes/docs/{id}.md"),
         title: "T".into(),
         summary: "S".into(),
         tags: Vec::new(),
@@ -149,7 +150,7 @@ fn links_outside_code_are_checked() {
     let missing = set(vec![("notes", vec![topic("a", "[c](help://notes:c)\n"), topic("b", "")])]);
     let error = check_help_links(&missing).unwrap_err();
     assert_eq!(error.code(), "help_link_unknown");
-    assert!(error.to_string().contains("packages/notes/help/a.md") && error.to_string().contains("notes:c"), "{error}");
+    assert!(error.to_string().contains("packages/notes/docs/a.md") && error.to_string().contains("notes:c"), "{error}");
     let other = set(vec![("notes", vec![topic("a", "[x](help://other:b)\n"), topic("b", "")])]);
     assert_eq!(check_help_links(&other).unwrap_err().code(), "help_link_unknown");
 }
@@ -171,7 +172,7 @@ fn tokens_must_be_declared() {
     for bad in ["{{unknown}}\n", "```\n{{unknown}}\n```\n"] {
         let error = check_help_tokens(&packages, &set(vec![("notes", vec![topic("a", bad)])])).unwrap_err();
         assert_eq!(error.code(), "help_token_unknown");
-        assert!(error.to_string().contains("packages/notes/help/a.md") && error.to_string().contains("unknown"), "{error}");
+        assert!(error.to_string().contains("packages/notes/docs/a.md") && error.to_string().contains("unknown"), "{error}");
     }
     let twice = vec![packages[0].clone(), packages[1].clone(), package("other", &[("mail-host", "pkg.other.host")], &[])];
     let error = check_help_tokens(&twice, &BTreeMap::new()).unwrap_err();
@@ -199,4 +200,54 @@ fn hidden_when_names_a_bool_setting() {
         assert_eq!(error.code(), "help_condition_unknown", "{owner} {when}");
         assert!(error.to_string().contains(when), "{error}");
     }
+    let named = HelpTopic { hidden_when: Some("pkg.notes.none".into()), ..topic("a", "") };
+    let error = check_help_conditions(&packages, &set(vec![("notes", vec![named])])).unwrap_err();
+    assert!(error.to_string().contains("packages/notes/docs/a.md"), "{error}");
+}
+
+/// A link with a title ends at the first white space: the title is no part of the topic id.
+#[test]
+fn a_link_with_a_title_ends_at_white_space() {
+    assert_eq!(help_links("[a](help://notes:b \"Title\") [c](help://notes:c\t'T')\n"), ["help://notes:b", "help://notes:c"]);
+    assert_eq!(help_links("[a](help://notes:b)\n"), ["help://notes:b"]);
+    let titled = set(vec![("notes", vec![topic("a", "[a](help://notes:b \"Title\")\n"), topic("b", "")])]);
+    check_help_links(&titled).unwrap();
+    let unknown = set(vec![("notes", vec![topic("a", "[a](help://notes:x \"Title\")\n"), topic("b", "")])]);
+    assert_eq!(check_help_links(&unknown).unwrap_err().code(), "help_link_unknown");
+}
+
+/// tinycld reads an empty `tags:` as no tag and an empty `order:` as no order.
+#[test]
+fn empty_tags_and_order_are_no_tags_and_no_order() {
+    let found = parse_topic("a", &front("title: A\nsummary: B\ntags:\norder:   \n")).unwrap();
+    assert!(found.tags.is_empty());
+    assert_eq!(found.order, None);
+    let given = parse_topic("a", &front("title: A\nsummary: B\ntags: [x]\norder: 3\n")).unwrap();
+    assert_eq!((given.tags, given.order), (vec!["x".to_string()], Some(3)));
+}
+
+/// A key starts its line, as tinycld's `^(\w+):` reads it: an indented key or a space before the colon is no key.
+#[test]
+fn a_key_starts_its_line() {
+    for bad in ["  title: A\nsummary: B\n", "title: A\n\tsummary: B\n", "title : A\nsummary: B\n"] {
+        let reason = parse_topic("a", &front(bad)).unwrap_err();
+        assert!(reason.contains("is not a help key"), "{bad:?}: {reason}");
+    }
+    parse_topic("a", &front("title: A\nsummary: B\n")).unwrap();
+}
+
+#[test]
+fn a_single_quoted_tag_keeps_its_comma() {
+    let found = parse_topic("a", &front("title: A\nsummary: B\ntags: ['a, b', c, \"d\"]\n")).unwrap();
+    assert_eq!(found.tags, ["a, b", "c", "d"]);
+}
+
+/// `server-host` is built in (ruling 23): no package may declare it.
+#[test]
+fn a_package_cannot_declare_server_host() {
+    let packages = vec![package("notes", &[("server-host", "pkg.notes.host")], &[])];
+    let error = check_help_tokens(&packages, &BTreeMap::new()).unwrap_err();
+    assert_eq!(error.code(), "help_token_taken");
+    assert!(error.to_string().contains("server-host") && error.to_string().contains("notes"), "{error}");
+    check_help_tokens(&[package("notes", &[("notes-host", "pkg.notes.host")], &[])], &BTreeMap::new()).unwrap();
 }
