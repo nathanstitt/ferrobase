@@ -141,6 +141,7 @@ fn two_package_pool() -> Arc<Pool> {
         packages: packages.iter().map(|package| BundlePackage { package: name(package), entry: format!("server/{package}.js") }).collect(),
         access,
         build_id: "seed-runtime".to_string(),
+        step_modules: Default::default(),
     };
     match Pool::start_with_timer(bundle, Arc::new(support::pool_schema()), seeded(), support::TestTimer::held()) {
         Ok(pool) => pool,

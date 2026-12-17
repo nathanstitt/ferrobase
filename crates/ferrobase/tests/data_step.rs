@@ -7,10 +7,20 @@
 //! No test sleeps or bounds a time; a process that does not end fails at the hang guard of `exit_output`.
 #[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
 mod common;
+#[path = "common/dev.rs"]
+#[expect(dead_code, reason = "the dev harness is shared with the dev tests, which use the rest of it")]
+mod dev;
+#[path = "common/package_server.rs"]
+mod package_server;
 
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use common::{PUBLIC_URL, copy_dir, exit_output, ferrobase, serve_command, serve_command_public, start_app, wait_guarded};
+use ferrobase_data::{PackageName, Schema};
+use ferrobase_js::{Pool, PoolDataSteps, PoolSettings};
+use ferrobase_migrate::{DataStep, Direction};
 use ferrobase_sync::test_support::HANG_GUARD;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/data-step");
@@ -341,4 +351,131 @@ fn the_flag_of_the_step_limit_reaches_the_pool_of_the_start() {
         assert!(stderr.contains(needle), "missing {needle:?} in: {stderr}");
     }
     assert_eq!(columns(data.path()), ["id", "title", "_version", "_seq"], "the SQL of the migration rolled back");
+}
+
+/// The stored module of the step in the ledger row `name` of `package`: `None` for a NULL.
+fn down_step_of(data: &Path, package: &str, name: &str) -> Option<String> {
+    database(data)
+        .query_row("SELECT down_step FROM _migrations WHERE package = ?1 AND name = ?2", [package, name], |row| row.get(0))
+        .unwrap()
+}
+
+/// The `(id, title, slug)` of each note in `conn`, in id order.
+fn dump(conn: &rusqlite::Connection) -> Vec<(String, String, Option<String>)> {
+    conn.prepare("SELECT id, title, slug FROM notes_notes ORDER BY id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// A database of its own with the contents of the database of `data`, at `to`.
+fn copy_database(data: &Path, to: &Path) -> rusqlite::Connection {
+    database(data).execute("VACUUM INTO ?1", [to.to_str().unwrap()]).unwrap();
+    ferrobase_data::connection::open(to).unwrap()
+}
+
+/// The compiled schema of the package `notes` of `app`.
+async fn schema_of(app: &Path) -> Arc<Schema> {
+    let script = ferrobase_build::build_schema_bundle(app, "notes").await.unwrap_or_else(|error| panic!("{error}"));
+    let json = tokio::task::spawn_blocking(move || ferrobase_js::evaluate_pure(&script, ferrobase_js::LOAD_LIMIT))
+        .await
+        .unwrap()
+        .unwrap_or_else(|error| panic!("the schema does not evaluate: {error}"));
+    Arc::new(Schema::from_compiled(&PackageName::parse("notes").unwrap(), &json).unwrap())
+}
+
+fn pool_of(bundle: ferrobase_js::Bundle, schema: Arc<Schema>) -> Arc<Pool> {
+    let settings = PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 0, ..PoolSettings::default() };
+    Pool::start(bundle, schema, settings).unwrap_or_else(|error| panic!("the pool did not start: {error}"))
+}
+
+/// Q9 (fact B9): the `down` of a step from its stored module, with the `.data.ts` file removed and the app built again, does
+/// the writes of the same `down` from the bundle of the app.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_step_runs_like_the_file() {
+    let app = fixture_app();
+    let data = dev::private_tempdir();
+    start_and_stop(app.path(), data.path());
+    let Some(code) = down_step_of(data.path(), "notes", "0002_titles.sql") else { panic!("the ledger has no stored module") };
+    let schema = schema_of(app.path()).await;
+    let with_file = package_server::built_bundle(app.path()).await;
+    assert!(with_file.step_modules.contains_key("notes/0002_titles"), "{:?}", with_file.step_modules.keys().collect::<Vec<_>>());
+    std::fs::remove_file(app.path().join(STEP)).unwrap();
+    let without_file = package_server::built_bundle(app.path()).await;
+    assert!(without_file.step_modules.is_empty() && without_file.packages.is_empty(), "the build has no step any more");
+
+    let scratch = dev::private_tempdir();
+    let by_file = copy_database(data.path(), &scratch.path().join("by-file.sqlite"));
+    let by_module = copy_database(data.path(), &scratch.path().join("by-module.sqlite"));
+    let before = dump(&by_file);
+    assert_eq!(before, dump(&by_module));
+    let (after_file, after_module) = tokio::task::spawn_blocking(move || {
+        let notes = PackageName::parse("notes").unwrap();
+        let limit = Duration::from_secs(3600);
+        let mut steps = PoolDataSteps { pool: pool_of(with_file, schema.clone()), limit };
+        steps.run(&by_file, &notes, "0002_titles", Direction::Down).unwrap();
+        drop(steps);
+        pool_of(without_file, schema).run_stored_step(&by_module, &notes, "notes/0002_titles", &code, limit).unwrap();
+        (dump(&by_file), dump(&by_module))
+    })
+    .await
+    .unwrap();
+    assert_ne!(after_file, before, "the down of the file changed the rows");
+    assert_eq!(after_module, after_file, "the stored module does what the file does");
+}
+
+/// The text of a data step that has a `down`, and the SQL of its migration.
+const REVERSIBLE_STEP: &str = "export default {\n    async up() {},\n    async down() {},\n}\n";
+const EMPTY_SQL: &str = "-- ferrobase migration, format 1\n-- up\nSELECT 1;\n-- down\nSELECT 1;\n";
+
+fn assert_stored(path: &str, code: Option<String>, package: &str) {
+    let Some(code) = code else { panic!("{path}: the ledger row of the reversible step has no down_step") };
+    assert!(code.contains(&format!("ferrobase:server/{package}")), "{path}: not the module of the step: {code}");
+}
+
+/// SM3: each path that builds the server code gives its pool the stored modules: the first start of a reversible step is
+/// not refused, and its ledger row has a `down_step`. The paths: the start of `serve` (the build of `serve`, written to the
+/// output and read back), `ferrobase seed`, and a backend restart of `dev` (`backend::build_server`, which `migrate down`
+/// uses for its own pool too).
+#[tokio::test(flavor = "multi_thread")]
+async fn each_bundle_path_carries_the_step_modules() {
+    // `serve`.
+    let app = fixture_app();
+    let data = dev::private_tempdir();
+    start_and_stop(app.path(), data.path());
+    assert_stored("serve", down_step_of(data.path(), "notes", "0002_titles.sql"), "notes");
+
+    // `ferrobase seed`, on a fixture with one more reversible step.
+    let seed_app = common::seed::fixture_app();
+    std::fs::write(seed_app.path().join("packages/demo/migrations/0002_steps.sql"), EMPTY_SQL).unwrap();
+    std::fs::write(seed_app.path().join("packages/demo/migrations/0002_steps.data.ts"), REVERSIBLE_STEP).unwrap();
+    let seed_data = dev::private_tempdir();
+    let mut seed = ferrobase(&[
+        "seed",
+        "--data",
+        seed_data.path().to_str().unwrap(),
+        "--app",
+        seed_app.path().to_str().unwrap(),
+        "--env",
+        "test",
+        "--json",
+    ]);
+    seed.env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL).env("RUST_LOG", "info");
+    common::seed::report_of(&common::seed::run(&mut seed));
+    assert_stored("seed", down_step_of(seed_data.path(), "demo", "0002_steps.sql"), "demo");
+
+    // A backend restart of `dev`: a new migration with a reversible step.
+    let mut h = dev::Harness::start(&dev::repo().join("example"), &[], |_| {}).await;
+    let sql = h.write("packages/notes/migrations/0006_steps.sql", EMPTY_SQL);
+    let step = h.write("packages/notes/migrations/0006_steps.data.ts", REVERSIBLE_STEP);
+    h.send(vec![vec![sql, step]]);
+    loop {
+        if let ferrobase::dev::events::Event::Backend { state, message, .. } = h.event().await {
+            assert_eq!(state, ferrobase::dev::events::BackendState::Restarted, "{message:?}");
+            break;
+        }
+    }
+    assert_stored("dev", down_step_of(&h.data, "notes", "0006_steps.sql"), "notes");
 }

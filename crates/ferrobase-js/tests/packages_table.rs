@@ -45,6 +45,7 @@ fn bundle(entries: &[(&str, &str)], access: PackageAccess) -> Bundle {
             .collect(),
         access,
         build_id: "table".to_string(),
+        step_modules: Default::default(),
     }
 }
 

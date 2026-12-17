@@ -248,7 +248,7 @@ async fn build_json_is_pretty_with_sorted_keys_unix_line_ends_and_a_final_newlin
     let keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(keys, ["buildId", "entry", "files", "formatVersion", "routes", "server", "styles"]);
     let server_keys: Vec<&str> = value["server"].as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(server_keys, ["files", "modules", "packages"]);
+    assert_eq!(server_keys, ["files", "modules", "packages", "stepModules"]);
     let package_keys: Vec<&str> = value["server"]["packages"][0].as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(package_keys, ["entry", "map", "name", "version"]);
 }
@@ -302,6 +302,7 @@ async fn a_server_module_given_in_the_options_is_written_and_not_built_again() {
             entry: "server/notes.js".to_string(),
             version: "1.0.0".to_string(),
         }],
+        step_modules: Vec::new(),
         warnings: Vec::new(),
     };
     let options = BuildOptions { server_bundle: Some(given.clone()), ..options(true, SourceMaps::None) };
@@ -312,6 +313,51 @@ async fn a_server_module_given_in_the_options_is_written_and_not_built_again() {
     }
     let chunks: Vec<&str> = result.manifest.server.modules.iter().map(|chunk| chunk.file.as_str()).collect();
     assert_eq!(chunks, ["server/chunk-abc.js"]);
+}
+
+/// The stored module of a data step is written under `server/steps/`, listed in `build.json`, and part of the build id:
+/// a build that differs only in the text of the module has another id, and a changed file fails the verification.
+#[tokio::test]
+async fn a_stored_step_module_is_listed_and_part_of_the_build_id() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    tiny_app(&app, &[("app/index.tsx", PAGE)]);
+    let given = |step_code: &str| ferrobase_build::ServerBundle {
+        modules: vec![ferrobase_build::OutputModule {
+            file: "server/notes.js".to_string(),
+            code: "export {}\n".to_string(),
+            map: r#"{"version":3,"sources":[],"names":[],"mappings":""}"#.to_string(),
+        }],
+        packages: vec![ferrobase_build::ServerBundlePackage {
+            name: "notes".to_string(),
+            entry: "server/notes.js".to_string(),
+            version: "1.0.0".to_string(),
+        }],
+        step_modules: vec![ferrobase_build::StepModule {
+            key: "notes/0002_titles".to_string(),
+            package: "notes".to_string(),
+            code: step_code.to_string(),
+        }],
+        warnings: Vec::new(),
+    };
+    let build = |name: &str, step_code: &str| {
+        let out = root.path().join(name);
+        let options = BuildOptions { server_bundle: Some(given(step_code)), ..options(true, SourceMaps::None) };
+        let app = app.clone();
+        async move { (ferrobase_build::build_web(&app, &out, &options).await.unwrap(), out) }
+    };
+    let (first, out) = build("one", "export const first = 1\n").await;
+    let (second, _) = build("two", "export const second = 2\n").await;
+    let file = "server/steps/notes/0002_titles.js";
+    assert_eq!(std::fs::read_to_string(out.join(file)).unwrap(), "export const first = 1\n");
+    assert!(first.manifest.server.files.contains_key(file), "{:?}", first.manifest.server.files.keys().collect::<Vec<_>>());
+    let listed: Vec<(&str, &str)> = first.manifest.server.step_modules.iter().map(|step| (step.key.as_str(), step.file.as_str())).collect();
+    assert_eq!(listed, [("notes/0002_titles", file)]);
+    assert_ne!(first.manifest.build_id, second.manifest.build_id, "the module is part of the build id");
+    assert_eq!(first.manifest.files, second.manifest.files, "only the module differs");
+    read_manifest(&out).unwrap();
+    std::fs::write(out.join(file), "export const changed = 3\n").unwrap();
+    assert!(read_manifest(&out).is_err(), "a changed step module must fail the verification");
 }
 
 /// The README tells the user that `server/` holds the server code, not minified, and that its map holds no source

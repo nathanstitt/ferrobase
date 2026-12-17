@@ -89,6 +89,7 @@ fn bundle_of(entries: &[(&str, &str)]) -> Bundle {
             .collect(),
         access: access(),
         build_id: "package-config".to_string(),
+        step_modules: Default::default(),
     }
 }
 

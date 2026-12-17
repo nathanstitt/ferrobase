@@ -51,6 +51,7 @@ use crate::{
     env::BuildEnv,
     error::{BuildError, io},
     react_compiler::CompileWatch,
+    server_module::STEPS_DIR,
 };
 
 /// The version of the build pipeline. It is part of the build id: a change of the pipeline that changes
@@ -261,11 +262,23 @@ pub struct ServerModuleFile {
     pub map: String,
 }
 
+/// The stored module of one data step with a `down`, in the output (plan 4c, ruling 11). It has no source map.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerStepFile {
+    /// The module, relative to the output: `server/steps/<package>/<stem>.js`.
+    pub file: String,
+    /// `<package>/<file stem>`: the key of the step.
+    pub key: String,
+    /// The package of the step.
+    pub package: String,
+}
+
 /// The server bundle of an output directory (spec 5.4, plan 4a-2): the entry module of each package, the chunks that
 /// they share, and their source maps, under `server/`. These files are never served: the static handler serves only
 /// [`BuildManifest::files`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ServerFiles {
     /// Every file under `server/`, by relative path with `/`: the modules and their maps.
     pub files: BTreeMap<String, FileEntry>,
@@ -273,6 +286,8 @@ pub struct ServerFiles {
     pub modules: Vec<ServerModuleFile>,
     /// The entry module of each package, in dependency order: the load order.
     pub packages: Vec<ServerPackageFile>,
+    /// The stored module of each data step that has a `down`, in the order of the bundle.
+    pub step_modules: Vec<ServerStepFile>,
 }
 
 impl ServerFiles {
@@ -302,13 +317,22 @@ impl ServerFiles {
                     version: package.version.clone(),
                 })
                 .collect(),
+            step_modules: bundle
+                .step_modules
+                .iter()
+                .filter_map(|module| {
+                    Some(ServerStepFile { file: module.file()?, key: module.key.clone(), package: module.package.clone() })
+                })
+                .collect(),
         }
     }
 
-    /// Each file that the entries and the chunks name, with its map: the files that `files` must list, in order.
+    /// Each file that the entries, the chunks and the step modules name, with the map of each entry and chunk: the files
+    /// that `files` must list, in order.
     pub(crate) fn listed(&self) -> Vec<&str> {
         let mut all: Vec<&str> = self.packages.iter().flat_map(|p| [p.entry.as_str(), p.map.as_str()]).collect();
         all.extend(self.modules.iter().flat_map(|m| [m.file.as_str(), m.map.as_str()]));
+        all.extend(self.step_modules.iter().map(|step| step.file.as_str()));
         all.sort_unstable();
         all
     }
@@ -1150,6 +1174,12 @@ fn check_server_listing(reader: &ManifestReader<'_>, server: &ServerFiles) -> Re
         reader.listed(&server.files, &chunk.map, "a server chunk map")?;
         if chunk.map != format!("{}.map", chunk.file) {
             return Err(bad(&chunk.file, "the map of a chunk is the file with .map"));
+        }
+    }
+    for step in &server.step_modules {
+        reader.listed(&server.files, &step.file, "a server step module")?;
+        if step.file != format!("{STEPS_DIR}/{}/{}.js", step.package, step.key.strip_prefix(&format!("{}/", step.package)).unwrap_or("")) {
+            return Err(bad(&step.file, "it is not the module of its step: the file is server/steps/<package>/<stem>.js"));
         }
     }
     let listed = server.listed();

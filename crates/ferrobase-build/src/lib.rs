@@ -44,7 +44,7 @@ pub use fingerprint::{
 pub use manifest_bundle::build_manifest_bundle_with_files;
 pub use output::{
     BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, ServerFiles,
-    ServerModuleFile, ServerPackageFile, SourceMaps, no_duplicate_keys, read_manifest,
+    ServerModuleFile, ServerPackageFile, ServerStepFile, SourceMaps, no_duplicate_keys, read_manifest,
 };
 pub use package_files::is_package_directory;
 pub use pnpm_patches::{patch_key_includes, workspace_patched_dependencies};
@@ -54,7 +54,7 @@ pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactComp
 pub use routes::{Route, RouteKind, RouteScan, route_table_module, scan_routes};
 pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files};
 pub use server_module::{
-    OutputModule, ServerBundle, ServerBundlePackage, ServerEntries, ServerEntry, ServerPackageInput, ServerStart,
+    OutputModule, ServerBundle, ServerBundlePackage, ServerEntries, ServerEntry, ServerPackageInput, ServerStart, StepModule,
     build_server_bundle_with_files, has_data_steps, server_entry,
 };
 pub use sources::MODULE_TREE_MARKER;

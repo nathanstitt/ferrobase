@@ -249,6 +249,13 @@ pub(crate) fn snapshot_key(inputs: &BackendInputs, env: &SeedEnv, start_ms: i64,
             bundle.update(text.as_bytes());
         }
     }
+    // The snapshot holds the ledger, which stores each stored step module.
+    for (key, code) in &inputs.bundle.step_modules {
+        for text in [key, code] {
+            bundle.update((text.len() as u64).to_le_bytes());
+            bundle.update(text.as_bytes());
+        }
+    }
     let text = KeyText {
         format: KEY_FORMAT,
         binary,

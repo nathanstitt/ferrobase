@@ -114,6 +114,7 @@ fn seeded(seed_body: &str, env: &'static str) -> Seeded {
             [(name("demo"), ferrobase_data::Peers::default()), (name("other"), ferrobase_data::Peers::default())].into_iter().collect(),
         ),
         build_id: "seed".to_string(),
+        step_modules: Default::default(),
     };
     let pool = match Pool::start_with_timer(bundle, Arc::new(schema.clone()), settings, timer.clone()) {
         Ok(pool) => pool,

@@ -43,6 +43,7 @@ fn bundle_of(names: &[&str], entries: &[&str], module_order: &[usize], extra: &[
         packages: names.iter().map(|package| BundlePackage { package: name(package), entry: format!("server/{package}.js") }).collect(),
         access: PackageAccess::new(names.iter().map(|package| (name(package), Default::default())).collect()),
         build_id: "packages".to_string(),
+        step_modules: Default::default(),
     }
 }
 

@@ -309,12 +309,13 @@ impl BackendInputs {
         Ok(BackendInputs { app, bundle, migrations, read: BTreeSet::new(), templates, mail_files: Vec::new(), package_config })
     }
 
-    /// True when the compiled schemas, the server module (its code and its map) and the list of migration files
+    /// True when the compiled schemas, the server module (its code and its map), the stored step modules and the list of migration files
     /// (package, name, text) are equal, and so are the files of `<app>/mail/` that the loader reads (their names and
     /// bytes: a changed, new or removed template is a change).
     pub(crate) fn same_as(&self, other: &BackendInputs) -> bool {
         self.app.compiled == other.app.compiled
             && (&self.bundle.modules, &self.bundle.packages) == (&other.bundle.modules, &other.bundle.packages)
+            && self.bundle.step_modules == other.bundle.step_modules
             && migration_files(&self.migrations) == migration_files(&other.migrations)
             && self.mail_files == other.mail_files
             && self.package_config == other.package_config
@@ -1203,7 +1204,8 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
         let package = ferrobase_data::PackageName::parse(name).with_context(|| format!("\"{name}\" is not a package name"))?;
         packages.push(ferrobase_js::BundlePackage { package, entry: built.entry.clone() });
     }
-    Ok(Bundle { modules, packages, access: access_of(app)?, build_id: build_id.to_string() })
+    let step_modules = server.step_modules.iter().map(|step| (step.key.clone(), step.code.clone())).collect();
+    Ok(Bundle { modules, packages, access: access_of(app)?, build_id: build_id.to_string(), step_modules })
 }
 
 /// Loads `bundle` in a scratch pool and drops it: a throw at load, a registration for a collection that the schema

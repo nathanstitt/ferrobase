@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use rusqlite::Connection;
+
 use ferrobase_data::files::Files;
 use ferrobase_data::{
     Authority, Busy, Commit, Database, DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, HookTimer,
@@ -598,6 +600,9 @@ fn sessions_refusal(settings: &PoolSettings, registrations: &Registrations) -> O
         )
     })
 }
+
+/// The build id of the bundle of a stored step module (`Pool::run_stored_step`).
+const STORED_STEP_BUILD: &str = "stored-step";
 
 /// The server code of an app: its registration table and its runtimes.
 pub struct Pool {
@@ -1317,6 +1322,40 @@ impl Pool {
     #[must_use]
     pub fn registrations(&self) -> Arc<Registrations> {
         self.shared.current().registrations.clone()
+    }
+
+    /// The stored step module of `key` (`<package>/<file stem>`) of the current generation (plan 4c, ruling 32): each
+    /// generation keeps the modules of its own bundle.
+    #[must_use]
+    pub fn step_module(&self, key: &str) -> Option<Arc<str>> {
+        self.shared.current().bundle.step_modules.get(key).map(|code| Arc::from(code.as_str()))
+    }
+
+    /// Runs the `down` of the stored step module `code` of `key` (`<package>/<file stem>`) in one new runtime, against the
+    /// transaction of `conn` (as `PoolDataSteps` does), within `limit`. The module loads as the entry of its package, so the
+    /// `sql` of the step carries the package. The runtime lives in a pool of one write runtime that loads only this module,
+    /// with the settings and the clock of this pool, and ends with the call.
+    ///
+    /// # Errors
+    /// The message of the failure of the step: the module does not load, it registers no `down` for `key`, or the `down`
+    /// throws or runs past `limit`.
+    pub fn run_stored_step(&self, conn: &Connection, package: &PackageName, key: &str, code: &str, limit: Duration) -> Result<(), String> {
+        let Some(migration) = key.strip_prefix(package.as_str()).and_then(|rest| rest.strip_prefix('/')) else {
+            return Err(format!("the data step {key} is not a step of the package {package}"));
+        };
+        let mut settings = self.settings.clone();
+        settings.write_runtimes = 1;
+        settings.server_sessions = 0;
+        settings.shared_threads = 0;
+        settings.serial = false;
+        settings.runtime.memory_bytes = settings.shared_call_memory_bytes;
+        let bundle = Bundle::single(package.clone(), code, None, STORED_STEP_BUILD);
+        let stored = Pool::start_with_timer(bundle, self.schema.clone(), settings, self.shared.timer.clone())
+            .map_err(|error| format!("the stored module of the data step {key} does not load: {error}"))?;
+        let Some(index) = stored.registrations().migration_steps.get(key).and_then(|&(_, down)| down) else {
+            return Err(format!("the stored module of the data step {key} registers no `down` function for it"));
+        };
+        crate::migration_step::call_step(&stored, conn, package, migration, index, limit)
     }
 
     /// The installed packages and the peers of each, in the current generation.
