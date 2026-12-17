@@ -5,6 +5,7 @@
 pub mod fake;
 mod integrity;
 mod name;
+mod packument;
 #[cfg(feature = "test-support")]
 pub mod rawtar;
 mod registry;
@@ -15,6 +16,7 @@ mod tarball;
 
 pub use integrity::Integrity;
 pub use name::{NpmName, parse_scope};
+pub use packument::{Packument, Platform, VersionMeta};
 pub use registry::{FetchError, HttpRegistry, MAX_PACKUMENT_BYTES, Registry, RegistrySettings};
 pub use semver::{NpmRange, NpmVersion};
 pub use spec::{DepSpec, InstallSpec, Request};
