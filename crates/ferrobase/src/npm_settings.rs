@@ -30,6 +30,18 @@ pub const KEYS: &[KeySpec] = &[
     KeySpec { key: "packages.npmTokens", place: Place::Secret, repeat: true },
 ];
 
+/// The key of the hosts of the list secret `key`: `None` for a key that holds one value. Each repeated secret key of
+/// [`KEYS`] has one (a unit test checks it); the secret store and [`NpmSettings::resolve`] compare hosts by it.
+pub(crate) fn item_key_of(key: &str) -> Option<ferrobase_auth::config_secrets::ItemKey> {
+    (key == "packages.npmTokens").then_some(ferrobase_packages::npm::host_token_key as ferrobase_auth::config_secrets::ItemKey)
+}
+
+/// The list keys among `secret_keys`, each with its host key function. Every path that makes an auth service calls it, so
+/// that none reads a list secret as one value.
+pub(crate) fn repeat_keys_of(secret_keys: &[String]) -> std::collections::BTreeMap<String, ferrobase_auth::config_secrets::ItemKey> {
+    secret_keys.iter().filter_map(|key| Some((key.clone(), item_key_of(key)?))).collect()
+}
+
 /// The secrets that the caller read (env, `.env`, `_secrets`). `Debug` shows none.
 pub struct NpmSecrets {
     /// `packages.npmToken`: the token of the default registry.
@@ -74,26 +86,38 @@ impl NpmSettings {
         };
         let mut settings = RegistrySettings::new(&default, secrets.default_token, max_bytes).map_err(|error| {
             let from = source.as_ref().map_or_else(|| "the default".to_string(), |source| source.describe("packages.npmRegistry"));
-            refusal(&error, "packages.npmRegistry", &from)
+            refusal(&as_invalid_config(error), "packages.npmRegistry", &from)
         })?;
         for (item, from) in scope_items(layers, registry)? {
             let Some((scope, url)) = item.split_once('=').filter(|(scope, _)| scope.trim().starts_with('@')) else {
                 let name = item.split('=').next().unwrap_or_default();
                 bail!("invalid_config: the setting packages.npmScopes ({from}): \"{}\" is not @<scope>=<registry URL>", clipped(name));
             };
-            settings = settings.with_scope(scope.trim(), url.trim()).map_err(|error| {
-                // The TLS rule keeps its own code; each other refusal is a bad item.
-                let error = if error.code == "npm_registry_not_tls" { error } else { NpmError { code: "invalid_config", ..error } };
-                refusal(&error, "packages.npmScopes", &from)
-            })?;
+            settings = settings
+                .with_scope(scope.trim(), url.trim())
+                .map_err(|error| refusal(&as_invalid_config(error), "packages.npmScopes", &from))?;
         }
+        let mut hosts = std::collections::BTreeSet::new();
         for (index, item) in secrets.host_tokens.iter().enumerate() {
             // An item without `=` can be a bare token: nothing of it is printed.
             let Some((host, token)) = item.split_once('=') else {
-                bail!("invalid_config: the setting packages.npmTokens: item {} is not <host>=<token>", index + 1);
+                bail!(
+                    "invalid_config: the setting packages.npmTokens: item {} is not <host>=<token> (the items of an env value are \
+                     separated by commas, so a token must not hold a comma)",
+                    index + 1
+                );
             };
             if token.is_empty() {
                 bail!("invalid_config: the setting packages.npmTokens: the item of \"{}\" has no token", clipped(host));
+            }
+            if token.contains(char::is_control) {
+                bail!("invalid_config: the setting packages.npmTokens: the token of \"{}\" holds a control character", clipped(host));
+            }
+            // The one key that the secret store uses: `h` and `h:443` are one host.
+            if let Some(key) = ferrobase_packages::npm::host_token_key(host)
+                && !hosts.insert(key.clone())
+            {
+                bail!("invalid_config: the setting packages.npmTokens: the host \"{}\" is given twice", clipped(&key));
             }
             settings = settings
                 .with_host_token(host.trim(), Zeroizing::new(token.to_string()))
@@ -123,7 +147,26 @@ fn clipped(text: &str) -> String {
     text.chars().take(60).flat_map(char::escape_debug).collect()
 }
 
+/// `error` with the code `invalid_config`, unless it is the TLS rule, which keeps its own code.
+fn as_invalid_config(error: NpmError) -> NpmError {
+    if error.code == "npm_registry_not_tls" { error } else { NpmError { code: "invalid_config", ..error } }
+}
+
 /// A refusal with the code of `error`, the key and the source.
 fn refusal(error: &NpmError, key: &str, source: &str) -> anyhow::Error {
     anyhow!("{}: the setting {key} ({source}): {}", error.code, error.message)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Each list secret key of the registry has a host key function, so no path reads it as one value.
+    #[test]
+    fn each_list_secret_key_has_a_host_key() {
+        let registry = crate::serve_settings::registry().unwrap();
+        let keys: Vec<String> = registry.repeat_secret_keys().map(String::from).collect();
+        assert_eq!(keys, ["packages.npmTokens"]);
+        let all: Vec<String> = registry.secret_keys().map(String::from).collect();
+        let found: Vec<String> = super::repeat_keys_of(&all).into_keys().collect();
+        assert_eq!(found, keys);
+    }
 }

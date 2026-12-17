@@ -24,7 +24,7 @@ pub use integrity::Integrity;
 pub use modules::{MaterializeReport, Modules, ModulesError};
 pub use name::{NpmName, parse_scope};
 pub use packument::{Packument, Platform, VersionMeta};
-pub use registry::{FetchError, HttpRegistry, MAX_PACKUMENT_BYTES, Registry, RegistrySettings};
+pub use registry::{FetchError, HttpRegistry, MAX_PACKUMENT_BYTES, Registry, RegistrySettings, host_token_key};
 pub use semver::{NpmRange, NpmVersion};
 pub use spec::{DepSpec, InstallSpec, Request};
 pub use store::{Store, StoreError, TrimReport};

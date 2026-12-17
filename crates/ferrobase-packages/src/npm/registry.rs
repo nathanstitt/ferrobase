@@ -241,6 +241,15 @@ fn host_key(host: &str, port: Option<u16>) -> String {
 /// The default ports of the schemes of a request: an item with no port matches each of them.
 const DEFAULT_PORTS: [u16; 2] = [443, 80];
 
+/// The one key of a host of `packages.npmTokens` (ruling 14): the host in lower case, an IPv6 host in brackets, and a
+/// default port (443, 80) dropped, so `h` and `h:443` are one host. `None` when `item` is not a `host[:port]`. The secret
+/// store and the settings both compare hosts by this key.
+#[must_use]
+pub fn host_token_key(item: &str) -> Option<String> {
+    let (host, port) = host_item(item.trim())?;
+    Some(host_key(&host, port.filter(|port| !DEFAULT_PORTS.contains(port))))
+}
+
 /// True when `a` and `b` have the same scheme, the same host (in lower case) and the same port.
 fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme()

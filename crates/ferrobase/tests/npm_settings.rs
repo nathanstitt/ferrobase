@@ -107,7 +107,15 @@ fn the_settings_resolve() {
 
     // A deployment key is not a `package.json` key (B4).
     let package = layers(&[], "", serde_json::json!({"ferrobase": {"packages": {"npmRegistry": "https://x.test/"}}}));
-    assert!(serve_settings::check(&package, &registry()).is_err());
+    let text = format!("{:#}", serve_settings::check(&package, &registry()).expect_err("a deployment key in package.json"));
+    assert!(text.contains("packages.npmRegistry") && text.contains("must not be set in package.json"), "{text}");
+
+    // A registry with a user, a query or a fragment is a bad item, not a TLS refusal.
+    for bad in ["https://u:p@x.test/", "https://x.test/?a=1", "https://x.test/#f", "not a url"] {
+        let env = layers(&[("FERROBASE_PACKAGES_NPM_REGISTRY", bad)], "", serde_json::Value::Null);
+        let text = message(resolve(&env, secrets(None, &[])));
+        assert!(text.contains("invalid_config") && text.contains("packages.npmRegistry") && !text.contains("u:p"), "{bad}: {text}");
+    }
 }
 
 /// BS5
@@ -134,9 +142,17 @@ fn scopes_and_host_tokens_resolve() {
     assert!(text.contains("npm_registry_not_tls"), "{text}");
     let text = message(resolve(&layers_of("@acme=https://a.test/,@acme=https://b.test/"), secrets(None, &[])));
     assert!(text.contains("invalid_config") && text.contains("acme"), "{text}");
-    for bad in ["acme=https://a.test/", "@acme", "@=https://a.test/", "@Bad Scope=https://a.test/"] {
+    for bad in [
+        "acme=https://a.test/",
+        "@acme",
+        "@=https://a.test/",
+        "@Bad Scope=https://a.test/",
+        "@acme=https://u:p@a.test/",
+        "@acme=https://a.test/?a=1",
+        "@acme=https://a.test/#f",
+    ] {
         let text = message(resolve(&layers_of(bad), secrets(None, &[])));
-        assert!(text.contains("packages.npmScopes"), "{bad}: {text}");
+        assert!(text.contains("invalid_config") && text.contains("packages.npmScopes") && !text.contains("u:p"), "{bad}: {text}");
     }
 
     let text = message(resolve(&layers_of(scopes), secrets(None, &["npm.acme.test=t1", "NPM.acme.test:443=t9"])));
@@ -144,8 +160,22 @@ fn scopes_and_host_tokens_resolve() {
     // An item with no `=` can be a bare token: it is never printed.
     let text = message(resolve(&layers_of(scopes), secrets(None, &["bare-token-value"])));
     assert!(text.contains("invalid_config") && text.contains("packages.npmTokens") && !text.contains("bare-token"), "{text}");
+    // The comma that splits an env value is named, and the part after it is never printed.
+    let text = message(resolve(&layers_of(scopes), secrets(None, &["npm.acme.test=tok-part1", "part2-secret"])));
+    assert!(text.contains("invalid_config") && text.contains("comma") && !text.contains("part2-secret"), "{text}");
     let text = message(resolve(&layers_of(scopes), secrets(None, &["npm.acme.test="])));
     assert!(text.contains("invalid_config") && text.contains("npm.acme.test"), "{text}");
+    // A control character in a token is refused with the host only.
+    for bad in ["npm.acme.test=t1\nx", "npm.acme.test=t1\rx", "npm.acme.test=t1\0x"] {
+        let text = message(resolve(&layers_of(scopes), secrets(None, &[bad])));
+        assert!(
+            text.contains("invalid_config") && text.contains("control") && text.contains("npm.acme.test") && !text.contains("t1"),
+            "{text}"
+        );
+    }
+    // `h:80` and `h:443` are one host for the secret store, so they are one host here.
+    let text = message(resolve(&layers_of(scopes), secrets(None, &["h.test:80=t1", "H.test:443=t9"])));
+    assert!(text.contains("invalid_config") && text.contains("h.test") && !text.contains("t9"), "{text}");
 
     // The file refuses a scope list that is not a list of items, and takes a list of items.
     let file = layers(&[], "[packages]\nnpmScopes = [\"@acme=https://npm.acme.test/\"]\n", serde_json::Value::Null);
@@ -215,6 +245,17 @@ fn a_repeated_secret_key_holds_items() {
     assert_eq!(stored_items(data.path()), ["127.0.0.1:9=t2"]);
     let all = secret(data.path(), &["remove", "packages.npmTokens"], "");
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&all.stdout).expect("JSON")["result"]["removed"], true);
+
+    // One host, one item: `h` and `h:443` are the same host for `set` and for `remove`.
+    for item in ["x.test=1\n", "X.TEST:443=2\n"] {
+        assert_eq!(secret(data.path(), &["set", "packages.npmTokens", "--value-stdin"], item).status.code(), Some(0));
+    }
+    assert_eq!(stored_items(data.path()), ["X.TEST:443=2"]);
+    let by_default_port = secret(data.path(), &["remove", "packages.npmTokens", "x.test:80"], "");
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&by_default_port.stdout).expect("JSON")["result"]["removed"], true);
+    let not_a_host = secret(data.path(), &["set", "packages.npmTokens", "--value-stdin"], "https://x.test=tkn9\n");
+    assert_eq!(not_a_host.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&not_a_host.stdout).contains("tkn9"));
 
     // A bare token is refused, and a plain key takes no host.
     let bare = secret(data.path(), &["set", "packages.npmTokens", "--value-stdin"], "bare-token-q10\n");

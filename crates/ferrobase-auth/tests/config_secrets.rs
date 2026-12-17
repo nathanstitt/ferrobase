@@ -142,8 +142,38 @@ async fn s5_value_limits() {
 
 const LIST: &str = "probe.secrets";
 
+/// The key of a host as the settings of npm give it, in short: lower case, a port 443 dropped, a space or a slash refused.
+fn host_key(host: &str) -> Option<String> {
+    let host = host.to_ascii_lowercase();
+    let bad = host.is_empty() || host.contains(|c: char| c.is_whitespace() || c == '/') || host.contains("://");
+    (!bad).then(|| host.trim_end_matches(":443").to_string())
+}
+
 fn list_patch() -> SettingsPatch {
-    SettingsPatch::default().repeat_secret_key(LIST)
+    SettingsPatch::default().repeat_secret_key(LIST, host_key)
+}
+
+/// L4: one host has one key (`h` and `h:443`), for `set` and for `remove`; a text that is not a host is refused.
+#[tokio::test]
+async fn l4_a_host_has_one_key() {
+    let auth = TestAuth::start(list_patch()).await;
+    let secrets = auth.auth().secrets();
+    secrets.set(auth.auth(), &cli(), LIST, value("h.test=t1")).expect("an item");
+    secrets.set(auth.auth(), &cli(), LIST, value("H.test:443=t2")).expect("the same host");
+    assert_eq!(items_of(&auth).expect("items").0, ["H.test:443=t2"]);
+    secrets.set(auth.auth(), &cli(), LIST, value("g.test:8443=t3")).expect("another host");
+    assert!(secrets.remove_item(auth.auth(), &cli(), LIST, "h.test").expect("a removal by the short form"));
+    assert_eq!(items_of(&auth).expect("items").0, ["g.test:8443=t3"]);
+    secrets.set(auth.auth(), &cli(), LIST, value("k.test=t4")).expect("an item");
+    assert!(secrets.remove_item(auth.auth(), &cli(), LIST, "K.test:443").expect("a removal by the long form"));
+    assert_eq!(items_of(&auth).expect("items").0, ["g.test:8443=t3"]);
+    for bad in ["https://x=tkn9", "a b=tkn9", "//host/=tkn9"] {
+        let refused = secrets.set(auth.auth(), &cli(), LIST, value(bad)).expect_err(bad);
+        assert_eq!(refused.code, "invalid_request", "{bad}");
+        assert!(!refused.message.contains("tkn9"), "{}", refused.message);
+    }
+    assert_eq!(secrets.remove_item(auth.auth(), &cli(), LIST, "a b").expect_err("not a host").code, "invalid_request");
+    assert_eq!(items_of(&auth).expect("items").0, ["g.test:8443=t3"]);
 }
 
 fn items_of(auth: &TestAuth) -> Option<(Vec<String>, SecretSource)> {

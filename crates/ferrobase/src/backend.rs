@@ -58,8 +58,9 @@ pub(crate) struct AuthInputs {
     secret_keys: Vec<String>,
     /// The keys of `secret_keys` that need a restart to apply (the `required` secrets of the installed Rust packages).
     restart_keys: BTreeSet<String>,
-    /// The keys of `secret_keys` that hold a list of items (`packages.npmTokens`).
-    repeat_keys: BTreeSet<String>,
+    /// The keys of `secret_keys` that hold a list of items (`packages.npmTokens`), with the key of a host of an item.
+    /// Derived from `secret_keys` by [`AuthInputs::new`], so that no start path can leave one out.
+    repeat_keys: std::collections::BTreeMap<String, ferrobase_auth::config_secrets::ItemKey>,
     /// The master key that the start loaded: the first backend takes it; a later one (a restart of `dev`) loads it again.
     first: std::sync::Mutex<Option<(MasterKey, KeySource)>>,
     pub timer: Arc<dyn Timer>,
@@ -79,19 +80,18 @@ impl AuthInputs {
             data: data.to_path_buf(),
             settings,
             env,
+            repeat_keys: crate::npm_settings::repeat_keys_of(&secret_keys),
             secret_keys,
             restart_keys: BTreeSet::new(),
-            repeat_keys: BTreeSet::new(),
             first: std::sync::Mutex::new(Some(master)),
             timer,
         }
     }
 
-    /// Names the keys of `secret_keys` that hold a list of items: the env gives their items as one value split on `,`,
-    /// and each `config secret set` stores one item.
-    pub(crate) fn with_repeat_keys(mut self, repeat_keys: impl IntoIterator<Item = String>) -> AuthInputs {
-        self.repeat_keys.extend(repeat_keys);
-        self
+    /// The keys that hold a list of items, with the key function of a host.
+    #[cfg(test)]
+    pub(crate) fn repeat_keys(&self) -> &std::collections::BTreeMap<String, ferrobase_auth::config_secrets::ItemKey> {
+        &self.repeat_keys
     }
 
     /// Adds the secret keys of the installed packages, and the keys among them that need a restart: the app loads after
@@ -1749,6 +1749,36 @@ mod tests {
         let second = started(&inputs, data.path());
         assert_eq!((second.seq, second.schema_version.as_str()), (seq, version.as_str()));
         second.stop_until(Stop::Restart, std::future::pending()).await.unwrap();
+    }
+
+    /// A seed run makes its auth inputs with `auth_inputs_of`: the list secret `packages.npmTokens` is read as two items,
+    /// not as one text that holds a token of another host.
+    #[tokio::test]
+    async fn a_seed_run_reads_two_host_tokens_as_two_items() {
+        let (_dir, app) = example_app();
+        let data = tempfile::tempdir().unwrap();
+        let inputs = load(&app).await.unwrap();
+        let process = [
+            ("FERROBASE_SECRET_KEY".to_string(), "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY".to_string()),
+            ("FERROBASE_PACKAGES_NPM_TOKENS".to_string(), "a.test=t1,b.test=t2".to_string()),
+        ];
+        let env = EnvValues::new(process.into_iter().collect(), std::collections::BTreeMap::new());
+        let layers = ferrobase_config::Layers {
+            flags: vec![("http.publicUrl".to_string(), "http://localhost".to_string())],
+            flag_names: AuthSettings::flag_names(),
+            env: env.clone(),
+            ..Default::default()
+        };
+        let settings = AuthSettings::load(&layers, &AuthSettings::test_registry()).unwrap();
+        let seed_inputs = crate::seed_run::auth_inputs_of(data.path(), settings, env, vec!["packages.npmTokens".to_string()]).unwrap();
+        assert_eq!(seed_inputs.repeat_keys().keys().collect::<Vec<_>>(), ["packages.npmTokens"]);
+        let backend = match start_backend(&inputs, data.path(), &seed_inputs, &crate::Settings::default()) {
+            Ok(backend) => backend,
+            Err(failure) => panic!("the backend did not start: {:#}", failure.into_error()),
+        };
+        let (items, _) = backend.auth.secrets().items(&backend.auth, "packages.npmTokens").unwrap().unwrap();
+        assert_eq!(items.iter().map(|item| item.to_string()).collect::<Vec<_>>(), ["a.test=t1", "b.test=t2"]);
+        backend.stop_until(Stop::Restart, std::future::pending()).await.unwrap();
     }
 
     #[tokio::test]

@@ -430,3 +430,17 @@ fn scope_settings_are_checked() {
     assert_eq!(scoped.registry_of(&name("debug")).as_str(), "https://registry.example.test/");
     assert_eq!(scoped.registry_of(&name("@acme/crm")).as_str(), "https://npm.acme.test/");
 }
+
+/// One key for each host of `packages.npmTokens`: case, a default port and a bad host (ruling 14).
+#[test]
+fn a_token_host_has_one_key() {
+    use ferrobase_packages::npm::host_token_key;
+    assert_eq!(host_token_key("NPM.Acme.test").as_deref(), Some("npm.acme.test"));
+    assert_eq!(host_token_key("npm.acme.test:443").as_deref(), Some("npm.acme.test"));
+    assert_eq!(host_token_key("npm.acme.test:80").as_deref(), Some("npm.acme.test"));
+    assert_eq!(host_token_key("npm.acme.test:8443").as_deref(), Some("npm.acme.test:8443"));
+    assert_eq!(host_token_key("[::1]:443").as_deref(), Some("[::1]"));
+    for bad in ["", "https://x", "a b", "//host/:_authToken", "x@y", "h:99999"] {
+        assert_eq!(host_token_key(bad), None, "{bad}");
+    }
+}

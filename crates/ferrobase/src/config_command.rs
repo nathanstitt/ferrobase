@@ -85,7 +85,7 @@ pub enum SecretCommand {
         /// The key.
         key: String,
         /// The host of the item to remove from a list key.
-        item: Option<String>,
+        host: Option<String>,
     },
     /// List each secret key with its source, and the keys and times of the stored rows; never a value. A stored row
     /// whose key the server does not read any more is marked unknown.
@@ -254,8 +254,8 @@ fn secret_request(command: &SecretCommand) -> anyhow::Result<Value> {
             };
             ("secret.set", json!({"key": key, "value": value.as_str()}))
         }
-        SecretCommand::Remove { key, item: None, .. } => ("secret.remove", json!({"key": key})),
-        SecretCommand::Remove { key, item: Some(host), .. } => ("secret.remove", json!({"key": key, "item": host})),
+        SecretCommand::Remove { key, host: None, .. } => ("secret.remove", json!({"key": key})),
+        SecretCommand::Remove { key, host: Some(host), .. } => ("secret.remove", json!({"key": key, "host": host})),
         SecretCommand::List { .. } => ("secret.list", json!({})),
     };
     Ok(json!({"v": ferrobase_auth::control::VERSION, "op": op, "args": args}))

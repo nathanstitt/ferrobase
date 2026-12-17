@@ -87,7 +87,7 @@ pub struct SettingsPatch {
     /// are in each server).
     pub secret_keys: Vec<(String, bool)>,
     /// The secret keys that hold a list of items (a stored item is one `set`; the env gives all as one value).
-    pub repeat_secret_keys: Vec<String>,
+    pub repeat_secret_keys: Vec<(String, crate::config_secrets::ItemKey)>,
 }
 
 impl SettingsPatch {
@@ -98,10 +98,10 @@ impl SettingsPatch {
         self
     }
 
-    /// The patch with one more secret key that holds a list of items.
+    /// The patch with one more secret key that holds a list of items; `item_key` is the key of the host of an item.
     #[must_use]
-    pub fn repeat_secret_key(mut self, key: &str) -> SettingsPatch {
-        self.repeat_secret_keys.push(key.to_string());
+    pub fn repeat_secret_key(mut self, key: &str, item_key: crate::config_secrets::ItemKey) -> SettingsPatch {
+        self.repeat_secret_keys.push((key.to_string(), item_key));
         self
     }
 
@@ -486,10 +486,10 @@ impl TestAuth {
                 .filter(|spec| spec.place == ferrobase_config::Place::Secret)
                 .map(|spec| spec.key.to_string())
                 .chain(patch.secret_keys.iter().map(|(key, _)| key.clone()))
-                .chain(patch.repeat_secret_keys.iter().cloned())
+                .chain(patch.repeat_secret_keys.iter().map(|(key, _)| key.clone()))
                 .collect(),
             restart_keys: patch.secret_keys.iter().filter(|(_, restart)| *restart).map(|(key, _)| key.clone()).collect(),
-            repeat_keys: patch.repeat_secret_keys.iter().cloned().collect(),
+            repeat_keys: patch.repeat_secret_keys.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
             env: EnvValues::new(patch.env.iter().cloned().collect(), Default::default()),
         });
         let auth = match opened {

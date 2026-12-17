@@ -29,6 +29,11 @@ use crate::{
 /// The most bytes of a secret value.
 pub const MAX_SECRET_BYTES: usize = 65_536;
 
+/// The key of the host of an item of a list key (the text before its `=`): two texts with one key are one host. `None`
+/// when the text is not a host. The caller gives the function of the key (`packages.npmTokens` compares hosts as the
+/// settings do).
+pub type ItemKey = fn(&str) -> Option<String>;
+
 /// The table of the stored secrets: the name is bound into each sealed value.
 const TABLE: &str = "_secrets";
 
@@ -76,8 +81,8 @@ pub struct Secrets {
     keys: BTreeSet<String>,
     /// The keys whose change needs a restart.
     restart: BTreeSet<String>,
-    /// The keys that hold a list of items.
-    repeat: BTreeSet<String>,
+    /// The keys that hold a list of items, with the key function of the host of an item.
+    repeat: BTreeMap<String, ItemKey>,
     /// The env values of the secret keys only (`FERROBASE_SECRET_KEY` is not kept), with where each came from.
     env: BTreeMap<String, (Zeroizing<String>, SecretSource)>,
     /// A number that grows at each change of a stored value. It holds no value.
@@ -89,7 +94,7 @@ impl Secrets {
     /// are the env names of these keys. `restart` holds the keys whose change needs a restart (the full keys of the
     /// `required` lists of the installed Rust packages).
     #[must_use]
-    pub fn new(keys: Vec<String>, restart: BTreeSet<String>, repeat: BTreeSet<String>, env: &EnvValues) -> Secrets {
+    pub fn new(keys: Vec<String>, restart: BTreeSet<String>, repeat: BTreeMap<String, ItemKey>, env: &EnvValues) -> Secrets {
         let kept = keys
             .iter()
             .filter_map(|key| {
@@ -109,7 +114,7 @@ impl Secrets {
     /// As [`Secrets::get`].
     pub fn items(&self, auth: &Auth, key: &str) -> AuthResult<Option<(Vec<Zeroizing<String>>, SecretSource)>> {
         let Some((value, source)) = self.get(auth, key)? else { return Ok(None) };
-        if !self.repeat.contains(key) {
+        if !self.repeat.contains_key(key) {
             return Ok(Some((vec![value], source)));
         }
         let separator = if source == SecretSource::Database { '\n' } else { ',' };
@@ -124,21 +129,24 @@ impl Secrets {
     ///
     /// `invalid_request` for a key that does not hold a list; `forbidden` for a user who is not a superuser; `storage`.
     pub fn remove_item(&self, auth: &Auth, actor: &Actor, key: &str, host: &str) -> AuthResult<bool> {
-        self.check_key(key)?;
-        if !self.repeat.contains(key) {
-            return Err(invalid(format!("{key} holds one value, not a list of items: remove the key")));
-        }
         superuser_only(actor)?;
+        self.check_key(key)?;
+        let Some(item_key) = self.repeat.get(key).copied() else {
+            return Err(invalid(format!("{key} holds one value, not a list of items: remove the key")));
+        };
+        let Some(host_key) = host_key_of(host, item_key) else {
+            return Err(invalid(format!("\"{}\" is not a host of the list {key}", clipped(host))));
+        };
         let service = auth.arc()?;
         let refusal = Refusal::default();
         let kept = refusal.clone();
-        let (name, host, actor, now) = (key.to_string(), host_text(host), actor.clone(), auth.timer.now_ms());
+        let (name, actor, now) = (key.to_string(), actor.clone(), auth.timer.now_ms());
         let written = auth.db.system_write(Vec::new(), move |tx| {
             let actor = actor_in(tx, &actor, now).map_err(|error| kept.refuse(error))?;
             superuser_only(&actor).map_err(|error| kept.refuse(error))?;
             let master = service.master();
             let Some(current) = stored_in(tx, &master, &name).map_err(|error| kept.refuse(error))? else { return Ok(false) };
-            let Some(rest) = without_host(&current, &host) else { return Ok(false) };
+            let Some(rest) = without_host(&current, &host_key, item_key) else { return Ok(false) };
             if rest.is_empty() {
                 tx.execute("DELETE FROM _secrets WHERE key = ?1", [&name])?;
             } else {
@@ -207,9 +215,9 @@ impl Secrets {
     pub fn set(&self, auth: &Auth, actor: &Actor, key: &str, value: Zeroizing<String>) -> AuthResult<SecretView> {
         self.check_key(key)?;
         check_value(&value)?;
-        let repeat = self.repeat.contains(key);
-        if repeat {
-            check_item(&value)?;
+        let repeat = self.repeat.get(key).copied();
+        if let Some(item_key) = repeat {
+            check_item(&value, item_key)?;
         }
         superuser_only(actor)?;
         let service = auth.arc()?;
@@ -223,9 +231,9 @@ impl Secrets {
             let master = service.master();
             // A list key stores one item for each call: the item joins the items of the row, in the place of the item of
             // its host.
-            let to_seal = if repeat {
+            let to_seal = if let Some(item_key) = repeat {
                 let current = stored_in(tx, &master, &name).map_err(|error| kept.refuse(error))?;
-                let merged = merge_item(current.as_ref().map(|text| text.as_str()), &value);
+                let merged = merge_item(current.as_ref().map(|text| text.as_str()), &value, item_key);
                 check_value(&merged).map_err(|error| kept.refuse(error))?;
                 merged
             } else {
@@ -456,35 +464,47 @@ fn check_value(value: &str) -> AuthResult<()> {
 }
 
 /// An item of a list key: `<host>=<token>` with a host, a token and no line break. The message never holds the item.
-fn check_item(item: &str) -> AuthResult<()> {
-    let well_formed =
-        item.split_once('=').is_some_and(|(host, token)| !host.trim().is_empty() && !token.is_empty()) && !item.contains(['\n', '\r']);
+fn check_item(item: &str, item_key: ItemKey) -> AuthResult<()> {
+    let well_formed = item
+        .split_once('=')
+        .is_some_and(|(host, token)| host_key_of(host, item_key).is_some() && !token.is_empty() && !token.contains(char::is_control));
     if well_formed {
         return Ok(());
     }
-    Err(invalid("a list secret takes one item <host>=<token>, with a host, a token and no line break".to_string()))
+    Err(invalid("a list secret takes one item <host>=<token>, with a valid host, a token and no control character".to_string()))
 }
 
-/// The host of an item (the text before its first `=`), as it is compared: trimmed, in lower case.
-fn host_text(item: &str) -> String {
-    item.split('=').next().unwrap_or_default().trim().to_ascii_lowercase()
+/// The key of a host text, by the function of the list.
+fn host_key_of(host: &str, item_key: ItemKey) -> Option<String> {
+    item_key(host.trim())
 }
 
-/// The stored items with `item` in the place of the item of its host, or at the end. The items are lines.
-fn merge_item(current: Option<&str>, item: &str) -> Zeroizing<String> {
-    let host = host_text(item);
+/// The key of the host of a stored line (the text before its first `=`).
+fn line_key(line: &str, item_key: ItemKey) -> Option<String> {
+    host_key_of(line.split('=').next().unwrap_or_default(), item_key)
+}
+
+/// `text` cut at 60 characters and escaped, so a message never holds raw input.
+fn clipped(text: &str) -> String {
+    text.chars().take(60).flat_map(char::escape_debug).collect()
+}
+
+/// The stored items with `item` in the place of the item of its host (`h` and `h:443` are one host), or at the end. The
+/// items are lines.
+fn merge_item(current: Option<&str>, item: &str, item_key: ItemKey) -> Zeroizing<String> {
+    let host = line_key(item, item_key);
     let mut lines: Vec<&str> = current.map(|text| text.split('\n').collect()).unwrap_or_default();
-    match lines.iter().position(|line| host_text(line) == host) {
+    match lines.iter().position(|line| line_key(line, item_key) == host) {
         Some(at) => lines[at] = item,
         None => lines.push(item),
     }
     Zeroizing::new(lines.join("\n"))
 }
 
-/// The stored items without the item of `host` (as [`host_text`] gives it); `None` when no item has that host.
-fn without_host(current: &str, host: &str) -> Option<Zeroizing<String>> {
+/// The stored items without the item whose host has the key `host_key`; `None` when no item has that host.
+fn without_host(current: &str, host_key: &str, item_key: ItemKey) -> Option<Zeroizing<String>> {
     let lines: Vec<&str> = current.split('\n').collect();
-    let kept: Vec<&str> = lines.iter().copied().filter(|line| host_text(line) != host).collect();
+    let kept: Vec<&str> = lines.iter().copied().filter(|line| line_key(line, item_key).as_deref() != Some(host_key)).collect();
     (kept.len() < lines.len()).then(|| Zeroizing::new(kept.join("\n")))
 }
 
