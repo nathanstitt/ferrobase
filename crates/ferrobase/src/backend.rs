@@ -99,6 +99,20 @@ impl AuthInputs {
         &self.env
     }
 
+    /// Loads the master key again, as the data directory and the environment give it now, and keeps it for the next backend
+    /// (plan 4d, ruling 16): a restore of a snapshot puts a new `secret.key` in the data directory after the start loaded
+    /// the key.
+    ///
+    /// # Errors
+    ///
+    /// The key source is wrong (the message of `MasterKey::load`).
+    #[expect(dead_code, reason = "the snapshot restore of task 7 loads the key again")]
+    pub(crate) fn reload_master(&self) -> anyhow::Result<()> {
+        let loaded = MasterKey::load(&self.data, &self.env).map_err(|error| anyhow::anyhow!(error.message))?;
+        *self.first.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(loaded);
+        Ok(())
+    }
+
     /// The master key and its source for a backend: the key of the start for the first, else the key as the data
     /// directory and the environment give it now (a rotation since the start is in it).
     fn master(&self) -> anyhow::Result<(MasterKey, KeySource)> {
@@ -324,8 +338,9 @@ pub(crate) struct Backend {
     pub pool: Arc<Pool>,
     /// The job runner: its drop stops it, before the database stops.
     pub jobs: Arc<Jobs>,
-    /// The scheduler of the cron: it enqueues jobs, so it stops before the job runner.
-    pub cron: Arc<Cron>,
+    /// The scheduler of the cron: it enqueues jobs, so it stops before the job runner. `None` for the backend of a seed run:
+    /// a cron fire is the time of the system, and a seed run has none.
+    pub cron: Option<Arc<Cron>>,
     /// The schema version that the hub gives its clients.
     pub schema_version: String,
     /// The migration ledger after the start: the reload of `serve` compares a new build with it.
@@ -387,6 +402,22 @@ impl Stop {
 }
 
 impl Backend {
+    /// The handles that an in-place seed run uses (ruling 39): owned, so that the run outlives the borrow of the backend.
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(dead_code, reason = "`dev --seed` (task 7) and `ferrobase seed` (task 9) make the handles")
+    )]
+    pub(crate) fn live_handles(&self) -> crate::seed_run::LiveHandles {
+        crate::seed_run::LiveHandles {
+            database: self.database.clone(),
+            auth: self.auth.clone(),
+            files: self.files.clone(),
+            mail: self.mail.clone(),
+            push: self.push.clone(),
+            jobs: self.jobs.clone(),
+        }
+    }
+
     /// Closes each sync socket with the code of `stop` and stops the database (its writer thread and its readers), so
     /// that the same data directory can open again in the process. It waits until `limit` ends: the dev session gives
     /// the end of [`STOP_LIMIT`] (and a test hook that fires it), a test of this file gives a limit that it fires.
@@ -541,7 +572,9 @@ pub(crate) fn start_backend_with(
     let pool = Pool::start_with_timer(inputs.bundle.clone(), Arc::new(inputs.app.schema.clone()), pool_settings, timer.clone())
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))
         .map_err(StartFailure::Unchanged)?;
-    let opened_backend = open_backend(inputs, data, settings, pool, timer)?;
+    let mut opened_backend = open_backend(inputs, data, settings, pool, timer)?;
+    // Each backend start of `dev` marks its database as a development database (ruling 17).
+    opened_backend.dev_mark = true;
     opened(&opened_backend.database);
     // `dev` always captures its mail (plan 1e-3, ruling 10): a mail value in the settings is not used here, so a dev
     // server never sends a mail out of the machine.
@@ -563,6 +596,11 @@ pub(crate) struct OpenedBackend {
     /// The changes of `users` that the database gives (rulings R-c and R-f of 1c): the cell keeps them until the auth
     /// service opens (`UserChanges::attach`).
     user_changes: Arc<UserChanges>,
+    /// True for the backend of a fresh seed run (`Settings::seed`): it starts no scheduler.
+    seeded: bool,
+    /// True when `finish_backend` writes the mark `_meta('dev', 1)` after the migrations: a fresh seed run and each backend
+    /// start of `dev` (ruling 17).
+    pub(crate) dev_mark: bool,
 }
 
 /// Starts the pool of the server code `bundle` with `settings` and the timer of its limits, on the blocking pool: each
@@ -599,7 +637,7 @@ pub(crate) fn open_backend(
     timer: Arc<dyn HookTimer>,
 ) -> Result<OpenedBackend, StartFailure> {
     // The native side is `serve`'s, before the backend starts (`ota::release_at_start`); the test seams are `serve`'s.
-    let Settings { retention, sync, storage, server_code, harness, .. } = settings;
+    let Settings { retention, sync, storage, server_code, harness, seed, .. } = settings;
     let limits = Limits {
         max_connections: sync.max_connections,
         max_connections_per_user: sync.max_connections_per_user,
@@ -615,7 +653,11 @@ pub(crate) fn open_backend(
         local_origins: sync.local_origins,
         write_key_retention: retention.write_keys,
     });
-    let jobs = server_code.jobs();
+    // A fresh seed run (ruling 7): one job at a time, and a job starts only when no `after` run is queued or running.
+    let jobs = match seed {
+        Some(_) => ferrobase_js::JobSettings { concurrency: 1, wait_for_after: true, ..server_code.jobs() },
+        None => server_code.jobs(),
+    };
     // Each commit goes to the hub first, then to the `after` listener of the pool. Neither waits (spec 9.4 of part 3).
     let (to_hub, after) = (hub.on_commit(), pool.after_listener());
     // Each `users` change, by any path, reaches the auth service (rulings R-c and R-f of 1c). The database opens before
@@ -643,13 +685,29 @@ pub(crate) fn open_backend(
     if let Some(harness) = harness {
         options.clock = harness.clock.clone();
     }
+    // A fresh seed run: the writer's ids and the clock of the jobs, the files and the timers come from the seed source
+    // (`Database::open` refuses a source whose clock is not the clock of the options).
+    if let Some(seed) = seed {
+        options.clock = seed.clock();
+        options.seed = Some(seed.clone());
+    }
     let db_dir = data.join("db");
     // `Database::open` makes the directory itself, after its refusal of a cut restore: no directory is made before it.
     let database = Database::open(&db_dir, inputs.app.schema.clone(), options)
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))
         .map_err(StartFailure::Unchanged)?;
     tracing::info!(db = %db_dir.display(), "database open");
-    Ok(OpenedBackend { hub, database: Arc::new(database), pool, db_dir, jobs, step_limit: server_code.migration_step_limit, user_changes })
+    Ok(OpenedBackend {
+        hub,
+        database: Arc::new(database),
+        pool,
+        db_dir,
+        jobs,
+        step_limit: server_code.migration_step_limit,
+        user_changes,
+        seeded: seed.is_some(),
+        dev_mark: seed.is_some(),
+    })
 }
 
 /// The last steps of a start: migrate, make the auth tables and set the guard, compare, read the schema version, attach
@@ -669,9 +727,12 @@ pub(crate) fn finish_backend(
     push_settings: &PushSettings,
     pre_migration: Option<&PreMigration>,
 ) -> Result<Backend, StartFailure> {
-    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes } = opened;
+    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark } = opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
     let started = after_open(inputs, &database, &db_dir, steps, pre_migration).and_then(|(schema_version, ledger, seq)| {
+        if dev_mark {
+            mark_dev(&database).map_err(StartFailure::After)?;
+        }
         hub.attach(database.clone(), schema_version.clone());
         pool.attach(database.clone());
         hub.attach_server_code(pool.clone());
@@ -699,8 +760,15 @@ pub(crate) fn finish_backend(
         let jobs = Jobs::start(pool.clone(), database.clone(), jobs)
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the job runner did not start: {error}")))?;
         // After the job runner (ruling 22): a run that the stop missed is enqueued one time, and the runner wakes for it.
-        let cron = Cron::start(pool.clone(), database.clone())
-            .map_err(|error| StartFailure::After(anyhow::anyhow!("the scheduler did not start: {}", error.message)))?;
+        // A seed run starts none: a fire of a schedule is a time of the system, and a snapshot must not hold it.
+        let cron = if seeded {
+            None
+        } else {
+            Some(
+                Cron::start(pool.clone(), database.clone())
+                    .map_err(|error| StartFailure::After(anyhow::anyhow!("the scheduler did not start: {}", error.message)))?,
+            )
+        };
         Ok((schema_version, ledger, seq, jobs, cron, service, files, mail, push))
     });
     match started {
@@ -717,6 +785,16 @@ pub(crate) fn finish_backend(
             }
         }
     }
+}
+
+/// Writes the mark `_meta('dev', 1)` of a development database (ruling 17): `ferrobase seed` needs `--production-seed` for a
+/// database that has no mark. A static statement; it writes no `_seq` stamp and no change.
+fn mark_dev(database: &Database) -> anyhow::Result<()> {
+    database
+        .with_writer(|conn| conn.execute("INSERT OR IGNORE INTO _meta (key, value) VALUES ('dev', 1)", []))
+        .context("the dev mark was not written")?
+        .context("the dev mark was not written")?;
+    Ok(())
 }
 
 /// Opens the files service at `<data>/files` (its temp directory is emptied here, the one time of a start), and repairs

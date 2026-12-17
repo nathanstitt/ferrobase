@@ -504,8 +504,10 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         seed,
         serial,
         seed_turn_limit,
+        seed_timers,
     } = pool;
     assert!(seed.is_none());
+    assert!(seed_timers.is_none());
     // The `serve` pool is not a seed run's: it runs many calls at once and gives no seed call a limit of its own.
     assert!(!serial);
     assert_eq!(seed_turn_limit, None);

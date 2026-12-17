@@ -199,6 +199,12 @@ impl Jobs {
         }
     }
 
+    /// The count of the runs that ended since the runner started (a retry counts again).
+    #[must_use]
+    pub fn ended(&self) -> u64 {
+        self.inner.ended.load(Ordering::SeqCst)
+    }
+
     /// Resolves when at least `count` runs ended (their row was changed after the run).
     #[cfg(feature = "test-support")]
     pub fn ended_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {

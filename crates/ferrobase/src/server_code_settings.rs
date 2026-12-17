@@ -239,6 +239,7 @@ impl ServerCodeSettings {
             // Only a seed run has a serial pool and a turn limit of its own for the seed call (plan 4d, Task 6).
             serial: false,
             seed_turn_limit: None,
+            seed_timers: None,
         };
         pool.registry_calls = pool.quarter_of_the_places();
         pool

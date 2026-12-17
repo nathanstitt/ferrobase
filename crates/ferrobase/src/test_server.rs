@@ -175,7 +175,8 @@ async fn stdin_ended() {
 pub(crate) struct Running {
     pub(crate) pool: Arc<Pool>,
     pub(crate) jobs: Weak<Jobs>,
-    pub(crate) cron: Weak<Cron>,
+    /// `None` for a backend that runs no scheduler (a seed run starts none).
+    pub(crate) cron: Option<Weak<Cron>>,
     pub(crate) clock: Arc<ShiftedClock>,
     pub(crate) auth: Arc<Auth>,
 }
@@ -190,8 +191,21 @@ impl Control for Running {
         // A task that ended with the server ends the wait. A request holds the tasks until it answers, so a stop that comes
         // while a test still waits stops the runner at the end of that request.
         Box::pin(async move {
-            let (Some(cron), Some(jobs)) = (cron.upgrade(), jobs.upgrade()) else { return };
-            if !until_quiet(|| cron.idle(), || jobs.idle(), IDLE_ROUNDS).await {
+            let Some(jobs) = jobs.upgrade() else { return };
+            let cron = match cron {
+                Some(cron) => match cron.upgrade() {
+                    Some(cron) => Some(cron),
+                    None => return,
+                },
+                None => None,
+            };
+            let idle = |cron: &Option<Arc<Cron>>| -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                match cron {
+                    Some(cron) => Box::pin(cron.idle()),
+                    None => Box::pin(std::future::ready(())),
+                }
+            };
+            if !until_quiet(|| idle(&cron), || jobs.idle(), IDLE_ROUNDS).await {
                 tracing::warn!(
                     rounds = IDLE_ROUNDS,
                     "/_test/jobs-idle: jobs or schedules were still pending after the last round; it answers anyway"

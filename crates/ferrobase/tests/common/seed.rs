@@ -1,0 +1,119 @@
+//! The helpers of the seed run tests (plan 4d, Task 6): a copy of the fixture, the hidden command `ferrobase-test seed-run`,
+//! and the dump of a database.
+use std::{
+    path::Path,
+    process::{Command, Output},
+};
+
+use rusqlite::types::ValueRef;
+use serde_json::{Map, Value, json};
+
+use super::{copy_dir, exit_output, ferrobase_test};
+
+pub const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/seed");
+
+/// A copy of the fixture with a link to the example's `node_modules` (the schemas import `@ferrobase/client/schema`).
+pub fn fixture_app() -> tempfile::TempDir {
+    let app = tempfile::tempdir().unwrap();
+    copy_dir(Path::new(FIXTURE), app.path());
+    let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
+    std::os::unix::fs::symlink(modules, app.path().join("node_modules")).unwrap();
+    app
+}
+
+/// `ferrobase-test seed-run --app <app> --dir <dir> --env <env> <more>`, with `info` lines on stderr.
+pub fn seed_command(app: &Path, dir: &Path, env: &str, more: &[&str]) -> Command {
+    let mut command = ferrobase_test(&["seed-run", "--app", app.to_str().unwrap(), "--dir", dir.to_str().unwrap(), "--env", env]);
+    command.args(more).env("RUST_LOG", "info");
+    command
+}
+
+/// Runs a seed command to its end.
+pub fn run(command: &mut Command) -> Output {
+    exit_output(command)
+}
+
+/// The report that a run printed: the JSON of the last line of stdout. Fails with the stderr of a run that failed.
+pub fn report_of(output: &Output) -> Value {
+    assert!(output.status.success(), "the seed run failed: {}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(text.lines().last().unwrap_or_default()).unwrap_or_else(|_| panic!("no report on stdout: {text}"))
+}
+
+pub fn stderr_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// The database file of a data directory.
+pub fn db_of(dir: &Path) -> std::path::PathBuf {
+    dir.join("db/data.sqlite")
+}
+
+fn value_json(value: ValueRef<'_>) -> Value {
+    match value {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(number) => json!(number),
+        ValueRef::Real(number) => json!(number),
+        ValueRef::Text(text) => json!(String::from_utf8_lossy(text)),
+        ValueRef::Blob(bytes) => json!(bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>()),
+    }
+}
+
+/// The rows of one table as JSON objects.
+fn rows(conn: &rusqlite::Connection, text: &str) -> Vec<Map<String, Value>> {
+    let mut statement = conn.prepare(text).unwrap();
+    let names: Vec<String> = statement.column_names().iter().map(ToString::to_string).collect();
+    statement
+        .query_map([], |row| {
+            let mut object = Map::new();
+            for (index, name) in names.iter().enumerate() {
+                object.insert(name.clone(), value_json(row.get_ref(index)?));
+            }
+            Ok(object)
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The rows of `table` of the database `db`, in id order, as JSON objects. Each table is a static statement.
+pub fn table(db: &Path, table: &str) -> Vec<Map<String, Value>> {
+    let conn = ferrobase_data::connection::open(db).unwrap();
+    let text = match table {
+        "users" => "SELECT * FROM users ORDER BY id",
+        "_credentials" => "SELECT * FROM _credentials ORDER BY user",
+        "demo_notes" => "SELECT * FROM demo_notes ORDER BY id",
+        "demo_logs" => "SELECT * FROM demo_logs ORDER BY id",
+        "_files" => "SELECT * FROM _files ORDER BY id",
+        "_jobs" => "SELECT * FROM _jobs ORDER BY id",
+        "_seeded" => "SELECT * FROM _seeded ORDER BY id, package, env",
+        "_seed_runs" => "SELECT * FROM _seed_runs ORDER BY env, run",
+        other => panic!("no static statement for the table {other}"),
+    };
+    rows(&conn, text)
+}
+
+/// The tables of a dump, in order.
+const DUMPED: [&str; 6] = ["users", "demo_notes", "demo_logs", "_files", "_jobs", "_seeded"];
+
+/// One JSON line for each row of `users`, `demo_notes`, `demo_logs`, `_files`, `_jobs` and `_seeded`.
+pub fn dump(db: &Path) -> String {
+    let mut lines = Vec::new();
+    for name in DUMPED {
+        for row in table(db, name) {
+            lines.push(json!({ "table": name, "row": row }).to_string());
+        }
+    }
+    lines.join("\n")
+}
+
+/// The string field `field` of each row, in order.
+pub fn column(rows: &[Map<String, Value>], field: &str) -> Vec<String> {
+    rows.iter().map(|row| row[field].as_str().unwrap_or_default().to_string()).collect()
+}
+
+/// The value of `key` of `_meta`.
+pub fn meta(db: &Path, key: &str) -> Option<i64> {
+    let conn = ferrobase_data::connection::open(db).unwrap();
+    conn.query_row("SELECT value FROM _meta WHERE key = ?1", [key], |row| row.get(0)).ok()
+}

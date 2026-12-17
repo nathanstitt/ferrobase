@@ -1536,6 +1536,7 @@ async fn run(
                 registry: Some(registry),
                 layers: Some(layers),
                 allow_acl,
+                seed: None,
                 #[cfg(feature = "test-support")]
                 test: ferrobase::TestSeams {
                     hold_start: test_hold_start,

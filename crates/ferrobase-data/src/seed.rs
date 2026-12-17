@@ -168,6 +168,46 @@ impl Clock for SeedClock {
 /// The pending waits of one clock, by the number of each: the time that it waits for.
 type Sleeps = Arc<Mutex<BTreeMap<u64, i64>>>;
 
+/// The clock of the calls of the seed pool of an in-place run (plan 4d, Task 6). The database of an in-place run keeps the
+/// clock of the system, and nobody jumps its seed clock, so the timers of an `after` run or a job of the seed pool cannot
+/// wait on the seed clock (they would wait for ever) or on the system clock with a time of the seed (they would end at
+/// once: the seed time is far behind the system time). This clock gives the seed time as `now_ms`, and a wait of `n` ms of
+/// seed time ends after `n` ms of the inner clock.
+pub struct SeedRealTimers {
+    seed: Arc<SeedClock>,
+    inner: Arc<dyn Clock>,
+}
+
+impl SeedRealTimers {
+    /// The clock of `seed` with the waits of `inner` (the clock of the system in the binary).
+    #[must_use]
+    pub fn new(seed: Arc<SeedClock>, inner: Arc<dyn Clock>) -> SeedRealTimers {
+        SeedRealTimers { seed, inner }
+    }
+}
+
+impl Clock for SeedRealTimers {
+    fn now_ms(&self) -> i64 {
+        Clock::now_ms(self.seed.as_ref())
+    }
+
+    fn drives_date(&self) -> bool {
+        true
+    }
+
+    /// The rest is the seed time that is still to pass, read once at the call: the inner clock waits for as long. When the
+    /// wait ends, the seed clock moves to `at_ms`, so `Date` after the wait shows the time that passed.
+    fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let rest = at_ms.saturating_sub(Clock::now_ms(self.seed.as_ref()));
+        let waited = self.inner.sleep_until(self.inner.now_ms().saturating_add(rest.max(0)));
+        let seed = self.seed.clone();
+        Box::pin(async move {
+            waited.await;
+            seed.jump_to(at_ms);
+        })
+    }
+}
+
 /// One entry of the pending waits of a clock. Its drop removes it, so a wait that ends or is dropped is gone.
 struct Registered {
     sleeps: Sleeps,

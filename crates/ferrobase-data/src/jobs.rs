@@ -315,6 +315,13 @@ pub(crate) fn running_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, S
     statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect()
 }
 
+/// The package, the name, the attempts and the error of each `failed` row, in id order.
+pub(crate) fn failed_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, String, u32, String)>> {
+    let mut statement =
+        conn.prepare("SELECT package, name, attempts, coalesce(error, '') FROM _jobs WHERE state = 'failed' ORDER BY id")?;
+    statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect()
+}
+
 /// The `run_at` of the next waiting job.
 pub(crate) fn next_run_at(conn: &Connection) -> rusqlite::Result<Option<i64>> {
     conn.query_row("SELECT min(run_at) FROM _jobs WHERE state = 'waiting'", [], |row| row.get(0))

@@ -22,7 +22,7 @@ use ferrobase_data::{
     Clock, Database, DbError, Durability, NewJob, Options, Origin, PackageName, Schema, SystemClock,
     files::{FileLimits, FileUrlKey, Files, PutFile},
     is_ulid,
-    seed::{SEED_EPOCH_MS, SeedClock, SeedSource, SeedStart, seed_row_id, seed_user_id, stream_seed},
+    seed::{SEED_EPOCH_MS, SeedClock, SeedRealTimers, SeedSource, SeedStart, seed_row_id, seed_user_id, stream_seed},
 };
 use tokio::sync::mpsc;
 
@@ -271,4 +271,25 @@ async fn the_clock_knows_its_earliest_sleep() {
     assert_eq!(clock.earliest_sleep(), Some(SEED_EPOCH_MS + 9000), "the later wait stays");
     drop(far);
     assert_eq!(clock.earliest_sleep(), None, "a dropped wait is gone");
+}
+
+/// The clock of the timers of an in-place seed run (plan 4d, Task 6): `Date` reads the seed clock, and a wait of `n` ms of
+/// seed time ends when `n` ms have passed on the inner (system) clock, not at once and not when only the seed clock moves.
+#[tokio::test]
+async fn real_timers_wait_in_inner_time_on_seed_dates() {
+    let seed = Arc::new(SeedClock::new(SEED_EPOCH_MS));
+    let inner = ferrobase_data::TestClock::at(5_000_000);
+    let clock = SeedRealTimers::new(seed.clone(), Arc::new(inner.clone()));
+    assert_eq!(clock.now_ms(), SEED_EPOCH_MS, "the time is the seed time");
+    let mut ended = clock.sleep_until(SEED_EPOCH_MS);
+    tokio::time::timeout(HANG_GUARD, &mut ended).await.expect("a time that has come ends at once");
+    let mut wait = clock.sleep_until(SEED_EPOCH_MS + 60_000);
+    assert!(pending(&mut wait), "a wait of 60 s of seed time is not over at once");
+    inner.advance(Duration::from_millis(59_999));
+    assert!(pending(&mut wait), "59,999 ms of inner time fall short");
+    inner.advance(Duration::from_millis(1));
+    assert_eq!(clock.now_ms(), SEED_EPOCH_MS, "a wait that is not over did not move the seed clock");
+    tokio::time::timeout(HANG_GUARD, wait).await.expect("60 s of inner time end the wait");
+    assert_eq!(seed.tick(), SEED_EPOCH_MS + 60_001, "the end of the wait moved the seed clock to its time; a read of code adds one");
+    assert!(clock.drives_date());
 }

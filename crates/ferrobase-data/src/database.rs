@@ -5285,6 +5285,18 @@ impl Database {
         Ok(())
     }
 
+    /// Removes the mark of one row for (`package`, `env`); `false` when it had none. The caller removes the user of a
+    /// `users` mark through the auth operations (`clean_seeded` leaves the rows of core collections).
+    ///
+    /// # Errors
+    /// `WriteError` of the writer.
+    pub fn unmark_seeded(&self, package: &str, env: &str, collection: &str, id: &str) -> Result<bool, WriteError> {
+        let (package, env, collection, id) = (package.to_string(), env.to_string(), collection.to_string(), id.to_string());
+        let (_, removed) =
+            self.system_write(Vec::new(), move |tx| crate::seeded::unmark_on(tx, &package, &env, &collection, &id).map_err(write_storage))?;
+        Ok(removed)
+    }
+
     /// `_seed_runs` of each environment, newest first.
     ///
     /// # Errors
@@ -5351,6 +5363,16 @@ impl Database {
             crate::jobs::JobAnswer::Recovered(count) => Ok(count),
             other => Err(write_storage(format!("the recovery of the jobs got the answer {other:?}"))),
         }
+    }
+
+    /// The package, the name, the attempts and the error text of each `failed` job (read on a reader connection): a fresh
+    /// seed run reports them (plan 4d, ruling 9).
+    ///
+    /// # Errors
+    ///
+    /// A failure of SQLite; [`QueryError::Stopped`] when a stop round of the writer stopped the read.
+    pub fn failed_jobs(&self) -> Result<Vec<(String, String, u32, String)>, QueryError> {
+        self.with_reader(|conn| crate::jobs::failed_rows(conn).map_err(storage))
     }
 
     /// The `run_at` of the next waiting job, if one waits (read on a reader connection).

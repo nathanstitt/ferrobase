@@ -1622,7 +1622,7 @@ impl Place {
     fn attached_services(&self) -> AttachedServices {
         let Some(pool) = self.shared.pool.get().and_then(Weak::upgrade) else { return AttachedServices::default() };
         let services = AttachedServices {
-            clock: pool.database().map(|database| database.clock()),
+            clock: pool.call_clock(),
             files: pool.files(),
             mail: pool.mail(),
             push: pool.push(),

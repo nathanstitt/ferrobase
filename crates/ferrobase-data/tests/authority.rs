@@ -464,6 +464,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::end_job", Bound::NoRows),
     ("database::Database::recover_jobs", Bound::NoRows),
     ("database::Database::next_job_at", Bound::NoRows),
+    ("database::Database::failed_jobs", Bound::NoRows),
     ("database::Database::clock", Bound::NoRows),
     ("database::Database::kill_writer_for_tests", Bound::NoRows),
     ("database::Database::stop_unclean_for_tests", Bound::NoRows),
@@ -507,6 +508,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::stale_seeded", Bound::Unruled("reads the record of seeded rows only: no row of a collection")),
     ("database::Database::seeded_owners", Bound::Unruled("reads the record of seeded rows only: no row of a collection")),
     ("database::Database::mark_seeded", Bound::Unruled("writes the record of seeded rows only: no row of a collection")),
+    ("database::Database::unmark_seeded", Bound::Unruled("writes the record of seeded rows only: no row of a collection")),
     ("database::Database::seed_runs", Bound::Unruled("reads the table of the seed runs only: no row of a collection")),
     (
         "database::Database::clean_seeded",

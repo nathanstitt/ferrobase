@@ -198,6 +198,16 @@ struct Seeded {
 }
 
 fn seeded(seed_body: &str, services: Recording, change: impl FnOnce(&mut PoolSettings)) -> Seeded {
+    seeded_on(seed_body, services, None, change)
+}
+
+/// As [`seeded`], with the clock `database_clock` for the database (`None`: the clock of the seed source, as a fresh run).
+fn seeded_on(
+    seed_body: &str,
+    services: Recording,
+    database_clock: Option<Arc<dyn ferrobase_data::Clock>>,
+    change: impl FnOnce(&mut PoolSettings),
+) -> Seeded {
     let events = collect_events();
     let timer = TestTimer::held();
     let source = Arc::new(SeedSource::new(SEED_EPOCH_MS, "test"));
@@ -217,8 +227,9 @@ fn seeded(seed_body: &str, services: Recording, change: impl FnOnce(&mut PoolSet
     let options = Options {
         durability: Durability::Off,
         hook_timer: timer.clone(),
-        clock: source.clock(),
-        seed: Some(source.clone()),
+        // A database of an in-place run has no seed source and the clock of the system.
+        seed: database_clock.is_none().then(|| source.clone()),
+        clock: database_clock.unwrap_or_else(|| source.clock()),
         on_commit: Box::new(pool.after_listener()),
         ..Options::default()
     };
@@ -507,6 +518,54 @@ fn serial_pool_and_timers() {
     support::seen(&server.pool, &timer_request());
     assert!(!server.is_stalled(), "a pool that is not serial never says that it stalled");
     server.source.clock().jump_to(SEED_EPOCH_MS + 5001);
+    support::within_guard(&ended, "the job of the twin").unwrap_or_else(|error| panic!("the job failed: {error:?}"));
+}
+
+/// A test clock that tells the test when a wait starts on it, so that the test moves the clock after the start.
+struct SpyClock {
+    clock: ferrobase_data::TestClock,
+    registered: Mutex<std::sync::mpsc::Sender<i64>>,
+}
+
+impl ferrobase_data::Clock for SpyClock {
+    fn now_ms(&self) -> i64 {
+        self.clock.now_ms()
+    }
+
+    fn sleep_until(&self, at_ms: i64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let waiting = self.clock.sleep_until(at_ms);
+        // The test has dropped the receiver when it failed first.
+        let _ = self.registered.lock().unwrap_or_else(PoisonError::into_inner).send(at_ms);
+        waiting
+    }
+}
+
+/// S12 (plan 4d, Task 6, the carried item of Task 2): in an in-place run the database clock is the clock of the system,
+/// far ahead of the seed time, so a timer of the seed pool (its `at` is the seed time plus the delay) must not end at once:
+/// it ends when the delay has passed on the inner clock. The twin: a pool with no `seed_timers` on a database with a system
+/// clock gives the old answer, a timer that ends at once.
+#[test]
+fn in_place_timers_wait_for_their_delay() {
+    let inner = ferrobase_data::TestClock::at(9_000_000);
+    let (registered, registrations) = std::sync::mpsc::channel();
+    let timers = ferrobase_js::SeedTimers(Arc::new(SpyClock { clock: inner.clone(), registered: Mutex::new(registered) }));
+    let system = Arc::new(ferrobase_data::SystemClock);
+    let server = seeded_on("", Recording::default(), Some(system.clone()), |settings| settings.seed_timers = Some(timers));
+    let ended = server.start_job("t");
+    support::seen(&server.pool, &timer_request());
+    // The wait is on the inner clock before the test moves it: the inner time that the wait ends at is relative to its start.
+    let at = support::within_guard(&registrations, "the wait on the inner clock");
+    assert_eq!(at, 9_000_000 + 5000, "5 s of seed time are 5 s of inner time");
+    assert!(ended.try_recv().is_err(), "the timer of 5 s does not end at once");
+    inner.advance(Duration::from_millis(4999));
+    assert!(ended.try_recv().is_err(), "4,999 ms fall short");
+    inner.advance(Duration::from_millis(1));
+    let value = support::within_guard(&ended, "the job with the timer").unwrap_or_else(|error| panic!("the job failed: {error:?}"));
+    let now: i64 = value.parse().unwrap();
+    assert!(now >= SEED_EPOCH_MS + 5000, "Date reads the seed time: {now}");
+
+    let server = seeded_on("", Recording::default(), Some(system), |_| {});
+    let ended = server.start_job("t");
     support::within_guard(&ended, "the job of the twin").unwrap_or_else(|error| panic!("the job failed: {error:?}"));
 }
 

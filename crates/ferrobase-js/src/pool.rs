@@ -97,6 +97,21 @@ pub struct PoolSettings {
     pub serial: bool,
     /// The turn limit of a seed call (ruling 46); `None` keeps `turn_limit`.
     pub seed_turn_limit: Option<Duration>,
+    /// Set only for the seed pool of an in-place run, whose database keeps the clock of the system (plan 4d, Task 6): the
+    /// calls of the pool then read the seed time, and a wait of `n` ms of seed time ends after `n` ms of this inner clock
+    /// (the timers of an `after` run or a job of the seed pool end at their time and not at once). `None` by default:
+    /// the calls use the clock of the database, which is the seed clock in a fresh run.
+    pub seed_timers: Option<SeedTimers>,
+}
+
+/// The inner clock of [`PoolSettings::seed_timers`].
+#[derive(Clone)]
+pub struct SeedTimers(pub Arc<dyn ferrobase_data::Clock>);
+
+impl std::fmt::Debug for SeedTimers {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SeedTimers").finish_non_exhaustive()
+    }
 }
 
 impl Default for PoolSettings {
@@ -128,6 +143,7 @@ impl Default for PoolSettings {
             seed: None,
             serial: false,
             seed_turn_limit: None,
+            seed_timers: None,
         };
         settings.after_calls = settings.half_of_the_places();
         settings.route_calls = settings.half_of_the_places();
@@ -1589,6 +1605,15 @@ impl Pool {
     /// The attached database.
     pub(crate) fn database(&self) -> Option<Arc<Database>> {
         self.database.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The clock that the calls of the pool use for their timers: the clock of the database, or, for the seed pool of an
+    /// in-place run (`PoolSettings::seed_timers`), the seed clock with the waits of the inner clock.
+    pub(crate) fn call_clock(&self) -> Option<Arc<dyn ferrobase_data::Clock>> {
+        if let (Some(source), Some(timers)) = (&self.settings.seed, &self.settings.seed_timers) {
+            return Some(Arc::new(ferrobase_data::seed::SeedRealTimers::new(source.clock(), timers.0.clone())));
+        }
+        self.database().map(|database| database.clock())
     }
 }
 

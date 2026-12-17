@@ -47,6 +47,8 @@ pub mod rust_packages;
 pub mod rust_runtime;
 mod schema;
 pub mod schema_version;
+pub mod seed_run;
+pub mod seed_settings;
 pub mod serve_settings;
 mod server_code_settings;
 pub mod server_ops;
@@ -205,6 +207,11 @@ pub struct Settings {
     pub layers: Option<ferrobase_config::Layers>,
     /// Start also when [`acl_paths`] finds an extended ACL (`--allow-acl`); without it such a start is refused.
     pub allow_acl: bool,
+    /// The seed source of a fresh seed run (plan 4d, ruling 38; `pub` because `Settings` is built with
+    /// `..Settings::default()` outside the crate). With it, the database gets the seed source and its clock, the job
+    /// runner runs one job at a time after the `after` runs, and the backend starts no scheduler. `None` for each other
+    /// start.
+    pub seed: Option<Arc<ferrobase_data::seed::SeedSource>>,
     /// The seams of the tests (feature `test-support`).
     #[cfg(feature = "test-support")]
     pub test: TestSeams,
@@ -1141,7 +1148,7 @@ where
         let running = test_server::Running {
             pool: pool.clone(),
             jobs: Arc::downgrade(&jobs),
-            cron: Arc::downgrade(&cron),
+            cron: cron.as_ref().map(Arc::downgrade),
             clock: harness.clock,
             auth: mail.clone(),
         };
@@ -1325,8 +1332,9 @@ struct Started {
     pool: Arc<Pool>,
     /// The job runner: its drop stops it, before the database closes.
     jobs: Arc<Jobs>,
-    /// The scheduler of the cron: its drop stops it, before the job runner.
-    cron: Arc<Cron>,
+    /// The scheduler of the cron: its drop stops it, before the job runner. `None` for a backend that starts none (a seed
+    /// run); `serve` always has one.
+    cron: Option<Arc<Cron>>,
     hub: Arc<Hub>,
     /// The web files; a reload replaces them.
     site: Arc<static_files::Site>,

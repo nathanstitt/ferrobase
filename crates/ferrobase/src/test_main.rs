@@ -51,6 +51,28 @@ enum Command {
         #[command(subcommand)]
         command: ferrobase::config_command::ConfigCommand,
     },
+    /// Runs the seeds of the app (plan 4d, Task 6) and prints the report as JSON on stdout. A fresh run makes a new
+    /// database in `--dir`; `--in-place` opens a backend on the database of `--dir` and seeds it.
+    SeedRun {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// The scratch directory of a fresh run, or the data directory of an in-place run.
+        #[arg(long)]
+        dir: PathBuf,
+        /// The name of the environment; the default is `test`.
+        #[arg(long)]
+        env: Option<String>,
+        /// Seeds the database of `--dir`, which holds rows already.
+        #[arg(long)]
+        in_place: bool,
+        /// The time of the system for `seed.clock = today`, in ms.
+        #[arg(long, value_name = "MS")]
+        test_system_now_ms: Option<i64>,
+        /// The limit of a seed call, in ms.
+        #[arg(long, value_name = "MS")]
+        seed_limit_ms: Option<u64>,
+    },
 }
 
 /// One `--set KEY=VALUE`.
@@ -82,6 +104,12 @@ async fn run(command: Command) -> anyhow::Result<u8> {
             print!("{}", outcome.stdout);
             eprint!("{}", outcome.stderr);
             return Ok(outcome.code);
+        }
+        Command::SeedRun { app, dir, env, in_place, test_system_now_ms, seed_limit_ms } => {
+            let args =
+                ferrobase::seed_run::SeedForTests { app, dir, env, in_place, system_now_ms: test_system_now_ms, limit_ms: seed_limit_ms };
+            println!("{}", ferrobase::seed_run::seed_for_tests(args).await?);
+            return Ok(0);
         }
     };
     // It lives as long as the server: dropping it stops it.
