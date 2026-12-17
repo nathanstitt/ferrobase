@@ -38,6 +38,8 @@ url = { workspace = true }
 ipnet = { workspace = true }
 tokio = { workspace = true }
 futures-util = { workspace = true }
+# The solver of package versions (plan 4g, Task 8).
+pubgrub = { workspace = true }
 
 [features]
 # `npm::rawtar`, `npm::fake` (the fake registry), `npm::store::make_writable_for_tests` and the test host map of the

@@ -120,6 +120,9 @@ data-encoding = "2.11"
 # that Rolldown's resolver uses (`zlib-rs`), so the resolver is compiled once.
 tar = { version = "=0.4.46", default-features = false }
 flate2 = { version = "=1.1.11", default-features = false, features = ["zlib-rs"] }
+# The solver of package versions of plan 4g (ruling 3): one version for each package name, with an explanation of a
+# conflict.
+pubgrub = "=0.4.0"
 # The STREAM construction (`EncryptorBE32`, `DecryptorBE32`) of the encrypted backup format (part 1e-6, ruling 2).
 # `aead` 0.6 has no `stream` feature: the construction moved to this crate.
 aead-stream = { version = "=0.6.0", features = ["alloc"] }
