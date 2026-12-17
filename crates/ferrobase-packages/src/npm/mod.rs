@@ -21,7 +21,7 @@ mod tarball;
 pub use deps::{AppPin, DepsInput, DepsRefusal, DepsRoot, Metadata, Resolved, resolve_deps};
 pub use edge::{Edge, EdgeTarget, edges_json, parse_edges};
 pub use integrity::Integrity;
-pub use modules::{MaterializeReport, Modules, ModulesError};
+pub use modules::{LinkFn, MODULE_TREE_MARKER, MaterializeReport, Modules, ModulesError};
 pub use name::{NpmName, parse_scope};
 pub use packument::{Packument, Platform, VersionMeta};
 pub use registry::{FetchError, HttpRegistry, MAX_PACKUMENT_BYTES, Registry, RegistrySettings, host_token_key};

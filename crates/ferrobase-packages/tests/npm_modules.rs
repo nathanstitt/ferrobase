@@ -8,7 +8,9 @@ use ferrobase_data::PackageName;
 use ferrobase_data::package_lock::LockRow;
 use ferrobase_packages::npm::rawtar::{RawEntry, raw_tgz};
 use ferrobase_packages::npm::store::make_writable_for_tests;
-use ferrobase_packages::npm::{Integrity, MaterializeReport, Modules, ModulesError, NpmName, NpmVersion, Store, UnpackLimits};
+use ferrobase_packages::npm::{
+    Integrity, MODULE_TREE_MARKER, MaterializeReport, Modules, ModulesError, NpmName, NpmVersion, Store, UnpackLimits,
+};
 
 const LIMITS: UnpackLimits = UnpackLimits { max_bytes: 256 * 1024 * 1024, max_entries: 100_000 };
 
@@ -166,7 +168,7 @@ fn entries(case: &Case) -> Vec<String> {
     if !case.modules_dir().exists() {
         return Vec::new();
     }
-    names_in(&case.modules_dir()).into_iter().filter(|name| name != "tmp").collect()
+    names_in(&case.modules_dir()).into_iter().filter(|name| name != "tmp" && name != MODULE_TREE_MARKER).collect()
 }
 
 fn strings(items: &[&str]) -> Vec<String> {
@@ -292,6 +294,70 @@ fn refusals() {
 
     let rows = [stored(&case, "JSONStream", "1.0.0", "{}", "{}"), stored(&case, "jsonstream", "1.0.0", "{}", "{}")];
     assert!(matches!(case.materialize(&rows), Err(ModulesError::Case(..))), "two names that differ only in case");
+
+    // An edge to a version that no row has would be a link to nothing.
+    let ms = stored(&case, "ms", "2.0.0", "{}", "{}");
+    let dangling = stored(&case, "debug", "4.0.0", r#"{"ms":{"range":"^2","to":"2.1.0"}}"#, "{}");
+    match case.materialize(&[dangling, ms.clone()]) {
+        Err(error @ ModulesError::EdgeMissing(..)) => {
+            assert_eq!(error.to_string(), "npm_lock_edge: an edge of debug@4.0.0 goes to ms@2.1.0, which is not in the lockfile");
+        }
+        other => panic!("expected npm_lock_edge, got {other:?}"),
+    }
+    // An alias edge reaches the row of its target name.
+    let alias = stored(&case, "debug", "4.0.0", r#"{"tiny":{"range":"npm:ms@^2","name":"ms","to":"2.1.0"}}"#, "{}");
+    assert!(matches!(case.materialize(&[alias, ms.clone()]), Err(ModulesError::EdgeMissing(..))));
+    assert!(entries(&case).is_empty(), "{:?}", entries(&case));
+
+    // Two rows with one name and version.
+    match case.materialize(&[ms.clone(), ms.clone()]) {
+        Err(error @ ModulesError::Duplicate(..)) => assert!(error.to_string().starts_with("npm_lock_duplicate: "), "{error}"),
+        other => panic!("expected npm_lock_duplicate, got {other:?}"),
+    }
+    assert!(entries(&case).is_empty(), "{:?}", entries(&case));
+
+    // A package.json that is a link: the entry could never equal its row.
+    let tgz = raw_tgz(&[
+        RawEntry::File(b("package/real.json"), b("{\"name\":\"linked\",\"version\":\"1.0.0\"}")),
+        RawEntry::Symlink(b("package/package.json"), b("real.json")),
+    ]);
+    let integrity = Integrity::of_bytes(&tgz);
+    case.store().put(&integrity, &tgz, &LIMITS).expect("put the tarball");
+    match case.materialize(&[row("linked", "1.0.0", &integrity.to_sri(), "{}", "{}")]) {
+        Err(ModulesError::NotAPackage(name, version)) => assert_eq!((name.as_str(), version.as_str()), ("linked", "1.0.0")),
+        other => panic!("expected npm_not_a_package, got {other:?}"),
+    }
+    assert!(entries(&case).is_empty(), "{:?}", entries(&case));
+    // The twin: each row alone, with its edges in the set, passes.
+    assert_eq!(case.made(&[ms]).made, strings(&["ms@2.0.0"]));
+}
+
+/// MD8: a hard link that fails with `EXDEV` gives a copy of mode 0444 and one `npm_module_copy` line; the copy is an
+/// entry that equals its row.
+#[test]
+fn a_hard_link_that_fails_is_a_copy() {
+    fn cross_device(_from: &Path, _to: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+    }
+    let case = Case::new();
+    let rows = [stored(&case, "ms", "2.0.0", "{}", "{}")];
+    let modules = Modules::open_with_link_for_tests(&case.data(), cross_device).expect("open");
+    let (log, report) = ferrobase_testlog::capture(|| modules.materialize(&case.store(), &rows, &case.app()));
+    assert_eq!(report.expect("materialize").made, strings(&["ms@2.0.0"]));
+    let copies = log.events_named("npm_module_copy");
+    assert_eq!(copies.len(), 1, "one line for the entry");
+    assert_eq!(copies[0].field("name"), Some("ms"));
+    let store = store_entry(&case, &rows[0]);
+    let package = case.package_dir("ms", "2.0.0");
+    for file in ["package.json", "index.js"] {
+        let copy = fs::symlink_metadata(package.join(file)).expect("copy");
+        let held = fs::symlink_metadata(store.join(file)).expect("store file");
+        assert_ne!(copy.ino(), held.ino(), "{file} is a copy");
+        assert_eq!(mode_of(&package.join(file)), 0o444, "{file} is read-only");
+        assert_eq!(fs::read(package.join(file)).expect("copy bytes"), fs::read(store.join(file)).expect("store bytes"));
+    }
+    let again = modules.materialize(&case.store(), &rows, &case.app()).expect("materialize again");
+    assert_eq!(again.kept, strings(&["ms@2.0.0"]), "a copy equals its row");
 }
 
 /// MD4: the trim deletes each entry and each source link that is not named; the store files stay read-only.
@@ -325,6 +391,14 @@ fn the_trim_keeps_what_is_named() {
     for file in ["package.json", "index.js", "lib/a.js"] {
         assert_eq!(mode_of(&store_entry(&case, &rows[0]).join(file)), 0o444, "the store file {file} stays read-only");
     }
+    assert!(case.modules_dir().join(MODULE_TREE_MARKER).is_file(), "the marker of the tree stays");
+
+    // A source link goes only to a directory of the tree.
+    for outside in [case.app(), case.modules_dir().join("../x"), PathBuf::from("relative/ms")] {
+        let error = modules.link_source(&cal, "3.0.0", &outside).expect_err("a link out of the tree");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{}: {error}", outside.display());
+    }
+    assert!(fs::symlink_metadata(case.data().join("packages/sources/cal/3.0.0")).is_err(), "no link is made");
 }
 
 fn npm_name_error(result: Result<MaterializeReport, ModulesError>) -> String {

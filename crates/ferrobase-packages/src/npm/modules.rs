@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, Permissions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -29,6 +29,12 @@ use crate::version::PackageVersion;
 const MAX_TMP_TRIES: u32 = 16;
 /// The directory of the entries that are made or removed, below `modules/`.
 const TMP: &str = "tmp";
+/// The empty file at the root of the module tree. The builds read it (`ferrobase_build::MODULE_TREE_MARKER`, the same
+/// text): a bare import of a file below it must find its package below it, or through a link of its entry.
+pub const MODULE_TREE_MARKER: &str = ".ferrobase-module-tree";
+
+/// The function that makes a hard link (`std::fs::hard_link`; a test gives one that fails).
+pub type LinkFn = fn(&Path, &Path) -> io::Result<()>;
 
 /// The module tree of one data directory (`<data>/packages/modules/`, ruling 16). A value, never a global.
 #[derive(Debug)]
@@ -38,6 +44,7 @@ pub struct Modules {
     /// `<data>/packages`.
     data: PathBuf,
     ids: Mutex<UlidMaker>,
+    link: LinkFn,
 }
 
 /// A refusal or a failure of the module tree.
@@ -56,6 +63,15 @@ pub enum ModulesError {
     /// (`npm_version`), an integrity value or an edge JSON (`npm_metadata`) of a row that the npm layer refuses.
     #[error("{0}")]
     Name(NpmError),
+    /// An edge of the row `{0}` goes to `{1}`, which no row of the lockfile is: its link would go to nothing.
+    #[error("npm_lock_edge: an edge of {0} goes to {1}, which is not in the lockfile")]
+    EdgeMissing(String, String),
+    /// Two rows of the lockfile with one `<name>@<version>`.
+    #[error("npm_lock_duplicate: the lockfile has two rows for {0}")]
+    Duplicate(String),
+    /// The store entry of a row has no `package.json` that is a regular file.
+    #[error("npm_not_a_package: the tarball of {0}@{1} has no package.json that is a file")]
+    NotAPackage(String, String),
     /// A write of the module tree failed.
     #[error("cannot write the module tree: {0}")]
     Io(String),
@@ -136,6 +152,11 @@ fn checked_edges(text: &str) -> Result<BTreeMap<String, Edge>, ModulesError> {
     parse_edges(text).map_err(ModulesError::Name)
 }
 
+/// `std::fs::hard_link` as a [`LinkFn`].
+fn hard_link(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)
+}
+
 /// True when the error of a hard link means "copy instead": another file system, or a file system that refuses links.
 fn needs_copy(error: &io::Error) -> bool {
     matches!(error.kind(), io::ErrorKind::CrossesDevices | io::ErrorKind::PermissionDenied)
@@ -174,8 +195,8 @@ fn same_file(file: &Path, held: &Path) -> bool {
 
 /// Copies the store entry `from` into `to` (which exists): a hard link of each regular file (a copy with mode 0444 when
 /// the link fails with `EXDEV` or `EPERM`), a new directory (0700) for each directory, `symlink` with the same target for
-/// each link. Returns true when a file was copied.
-fn copy_entry(from: &Path, to: &Path) -> io::Result<bool> {
+/// each link. `link` makes a hard link (`std::fs::hard_link`). Returns true when a file was copied.
+fn copy_entry(from: &Path, to: &Path, link: LinkFn) -> io::Result<bool> {
     let mut copied = false;
     for item in fs::read_dir(from)? {
         let item = item?;
@@ -184,11 +205,11 @@ fn copy_entry(from: &Path, to: &Path) -> io::Result<bool> {
         let target = to.join(item.file_name());
         if kind.is_dir() {
             DirBuilder::new().mode(0o700).create(&target)?;
-            copied |= copy_entry(&source, &target)?;
+            copied |= copy_entry(&source, &target, link)?;
         } else if kind.is_symlink() {
             symlink(fs::read_link(&source)?, &target)?;
         } else if kind.is_file() {
-            match fs::hard_link(&source, &target) {
+            match link(&source, &target) {
                 Ok(()) => {}
                 Err(error) if needs_copy(&error) => {
                     fs::copy(&source, &target)?;
@@ -206,16 +227,30 @@ fn copy_entry(from: &Path, to: &Path) -> io::Result<bool> {
 
 impl Modules {
     /// Opens the module tree of the data directory `data`: makes `packages/modules/tmp` and `packages/sources`, mode
-    /// 0700.
+    /// 0700, and the marker file `packages/modules/.ferrobase-module-tree` that keeps the builds' walk in the tree.
     ///
     /// # Errors
     /// An I/O error.
     pub fn open(data: &Path) -> io::Result<Modules> {
+        Self::open_with_link(data, hard_link)
+    }
+
+    /// `open` with a link function that a test gives (a hard link that fails with `EXDEV`).
+    ///
+    /// # Errors
+    /// An I/O error.
+    #[cfg(feature = "test-support")]
+    pub fn open_with_link_for_tests(data: &Path, link: LinkFn) -> io::Result<Modules> {
+        Self::open_with_link(data, link)
+    }
+
+    fn open_with_link(data: &Path, link: LinkFn) -> io::Result<Modules> {
         let data = data.join("packages");
         let root = data.join("modules");
         private_dirs().create(root.join(TMP))?;
         private_dirs().create(data.join("sources"))?;
-        Ok(Modules { root, data, ids: Mutex::new(UlidMaker::default()) })
+        fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(root.join(MODULE_TREE_MARKER))?;
+        Ok(Modules { root, data, ids: Mutex::new(UlidMaker::default()), link })
     }
 
     /// `modules/<dir>@<version>/node_modules/<name>`.
@@ -232,16 +267,21 @@ impl Modules {
     /// An entry equals its row when its `node_modules/<name>/package.json` is the store's, and its links are exactly the
     /// edges of the row, each with its target.
     ///
+    /// The caller holds the one-run mutex, or the data-directory lock with no server: a trim at the same time deletes
+    /// `modules/tmp/*` of this call, and two calls at once can replace one entry twice.
+    ///
     /// # Errors
     /// [`ModulesError`]: `Name` for a name, a version, an integrity or an edge JSON that the npm layer refuses; `Case`
-    /// for two rows with different names and one `NpmName::case_key` (or two links of one entry); `StoreMissing` for a
-    /// row whose store entry is not there; `PinMissing` for an `app` edge whose `<app>/node_modules/<name>` is not
-    /// there; `Io` for a failed write.
+    /// for two rows with different names and one `NpmName::case_key` (or two links of one entry); `Duplicate` for two
+    /// rows with one name and version; `EdgeMissing` for an edge to a version that no row has; `StoreMissing` for a row
+    /// whose store entry is not there; `NotAPackage` for a store entry whose `package.json` is not a regular file;
+    /// `PinMissing` for an `app` edge whose `<app>/node_modules/<name>` is not there; `Io` for a failed write.
     pub fn materialize(&self, store: &Store, rows: &[LockRow], app: &Path) -> Result<MaterializeReport, ModulesError> {
         let mut planned: BTreeMap<String, Planned> = BTreeMap::new();
         let mut case_keys: BTreeMap<String, String> = BTreeMap::new();
+        let keys: BTreeSet<(&str, &str)> = rows.iter().map(|row| (row.name.as_str(), row.version.as_str())).collect();
         for row in rows {
-            let next = Self::plan(store, row, app)?;
+            let next = Self::plan(store, row, app, &keys)?;
             let name = &next.npm;
             match case_keys.get(&name.case_key()) {
                 Some(other) if other != name.as_str() => return Err(ModulesError::Case(other.clone(), name.as_str().to_owned())),
@@ -250,7 +290,7 @@ impl Modules {
                 }
             }
             if planned.contains_key(&next.label) {
-                return Err(ModulesError::Io(format!("two lock rows for {}", clip(&next.label))));
+                return Err(ModulesError::Duplicate(next.label));
             }
             planned.insert(next.label.clone(), next);
         }
@@ -267,8 +307,8 @@ impl Modules {
         Ok(report)
     }
 
-    /// Checks one row and computes its entry.
-    fn plan(store: &Store, row: &LockRow, app: &Path) -> Result<Planned, ModulesError> {
+    /// Checks one row and computes its entry. `keys` holds the `(name, version)` of each row of the set.
+    fn plan(store: &Store, row: &LockRow, app: &Path, keys: &BTreeSet<(&str, &str)>) -> Result<Planned, ModulesError> {
         let name = NpmName::parse(&row.name).map_err(ModulesError::Name)?;
         let version = checked_version(&row.version)?;
         let integrity = Integrity::parse(&row.integrity).map_err(ModulesError::Name)?;
@@ -289,6 +329,12 @@ impl Modules {
             let target = match &edge.to {
                 EdgeTarget::Version(to) => {
                     let to = checked_version(to)?;
+                    if !keys.contains(&(target_name.as_str(), to.as_str())) {
+                        return Err(ModulesError::EdgeMissing(
+                            format!("{}@{}", name.as_str(), version.as_str()),
+                            format!("{}@{}", target_name.as_str(), to.as_str()),
+                        ));
+                    }
                     // From `node_modules/<key>` (one more level for a scope) up to `modules/`.
                     let mut target = PathBuf::new();
                     for _ in 0..=key_name.path_parts().len() {
@@ -304,6 +350,12 @@ impl Modules {
         }
         if !store.contains(&integrity) {
             return Err(ModulesError::StoreMissing(name.as_str().to_owned(), version.as_str().to_owned()));
+        }
+        // An entry is complete by its `package.json`; one that is a link, or none, could never be, and the entry would
+        // be made again at each start.
+        let manifest = store.entry_dir(&integrity).join("package.json");
+        if !fs::symlink_metadata(&manifest).is_ok_and(|metadata| metadata.file_type().is_file()) {
+            return Err(ModulesError::NotAPackage(name.as_str().to_owned(), version.as_str().to_owned()));
         }
         Ok(Planned {
             label: format!("{}@{}", name.as_str(), version.as_str()),
@@ -359,7 +411,7 @@ impl Modules {
     /// then removed.
     fn make(&self, planned: &Planned) -> Result<(), ModulesError> {
         let tmp = self.new_tmp("").map_err(|error| io_error(&error))?;
-        if let Err(error) = Self::fill(&tmp, planned) {
+        if let Err(error) = Self::fill(&tmp, planned, self.link) {
             remove_quietly(&tmp);
             return Err(io_error(&error));
         }
@@ -397,11 +449,11 @@ impl Modules {
     }
 
     /// Writes the files and the links of `planned` into `tmp`.
-    fn fill(tmp: &Path, planned: &Planned) -> io::Result<()> {
+    fn fill(tmp: &Path, planned: &Planned, link: LinkFn) -> io::Result<()> {
         let modules = tmp.join("node_modules");
         let package = join_parts(&modules, &planned.parts);
         private_dirs().create(&package)?;
-        if copy_entry(&planned.store, &package)? {
+        if copy_entry(&planned.store, &package, link)? {
             tracing::info!(name = %planned.npm.as_str(), version = %planned.version, "npm_module_copy");
         }
         for (parts, target) in &planned.links {
@@ -443,14 +495,22 @@ impl Modules {
         Err(last_error.unwrap_or_else(|| io::Error::other("no free name in modules/tmp")))
     }
 
-    /// `<data>/packages/sources/<package>/<version>` → `package_dir`; replaces a link that points elsewhere.
+    /// `<data>/packages/sources/<package>/<version>` → `package_dir`; replaces a link that points elsewhere. `dir` is a
+    /// directory below `modules/` (a `package_dir`), so a source link never leaves the tree. The caller holds the one-run
+    /// mutex, or the data-directory lock with no server.
     ///
     /// # Errors
-    /// `InvalidInput` for a version that is not a package version; `AlreadyExists` when the path is not a link; else an
-    /// I/O error.
+    /// `InvalidInput` for a version that is not a package version, or a `dir` that is not below `modules/` (also one
+    /// with a `.` or `..` part); `AlreadyExists` when the path is not a link; else an I/O error.
     pub fn link_source(&self, package: &PackageName, version: &str, dir: &Path) -> io::Result<PathBuf> {
         PackageVersion::parse(version)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("\"{}\" is not a package version", clip(version))))?;
+        let below = dir.strip_prefix(&self.root).is_ok_and(|rest| {
+            rest.components().next().is_some() && rest.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+        });
+        if !below {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a directory of the module tree", dir.display())));
+        }
         let parent = self.data.join("sources").join(package.as_str());
         private_dirs().create(&parent)?;
         let link = parent.join(version);
@@ -477,7 +537,9 @@ impl Modules {
     ///
     /// The trim never changes a mode: the files of an entry are hard links of the store files. The caller first makes
     /// the tree of the lock rows that the database holds with `materialize` (pre-flight F25), so that after a failed
-    /// operation the tree of the last good state comes back before the delete.
+    /// operation the tree of the last good state comes back before the delete. The caller holds the one-run mutex, or
+    /// the data-directory lock with no server, from that `materialize` to the end of the trim: the trim deletes
+    /// `modules/tmp/*` of any `materialize` at the same time.
     ///
     /// # Errors
     /// An I/O error.
@@ -490,7 +552,7 @@ impl Modules {
         for item in fs::read_dir(&self.root)? {
             let item = item?;
             let name = item.file_name().to_string_lossy().into_owned();
-            if name == TMP || keep.contains(&name) {
+            if name == TMP || name == MODULE_TREE_MARKER || keep.contains(&name) {
                 continue;
             }
             remove_any(&item.path())?;

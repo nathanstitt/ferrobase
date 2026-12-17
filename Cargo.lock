@@ -1678,6 +1678,8 @@ dependencies = [
  "rolldown_common",
  "rolldown_dev",
  "rolldown_error",
+ "rolldown_fs",
+ "rolldown_resolver",
  "rolldown_sourcemap",
  "rolldown_utils",
  "rquickjs",

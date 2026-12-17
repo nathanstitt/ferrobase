@@ -17,14 +17,25 @@ const LIMITS: UnpackLimits = UnpackLimits { max_bytes: 256 * 1024 * 1024, max_en
 /// linked to the client of the repository and a `node_modules/react` at 19.1.0.
 struct Case {
     parent: tempfile::TempDir,
+    /// The data directory is `<app>/data`, not a sibling of the app.
+    data_below_app: bool,
 }
 
 impl Case {
     fn new() -> Case {
+        Case::made(false)
+    }
+
+    /// A case whose data directory is below the app, so Node's walk from the tree reaches the app's `node_modules`.
+    fn with_data_below_app() -> Case {
+        Case::made(true)
+    }
+
+    fn made(data_below_app: bool) -> Case {
         let parent = tempfile::tempdir().expect("tempdir");
         fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).expect("mode");
-        let case = Case { parent };
-        for dir in [case.data(), case.app()] {
+        let case = Case { parent, data_below_app };
+        for dir in [case.app(), case.data()] {
             fs::create_dir(&dir).expect("dir");
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("dir mode");
         }
@@ -39,7 +50,7 @@ impl Case {
     }
 
     fn data(&self) -> PathBuf {
-        self.parent.path().join("data")
+        if self.data_below_app { self.app().join("data") } else { self.parent.path().join("data") }
     }
 
     fn app(&self) -> PathBuf {
@@ -160,19 +171,65 @@ async fn a_module_tree_package_builds() {
     assert!(all_code(&bundle).contains("from-dep-1.0.0"), "the code of dep is in the bundle:\n{}", all_code(&bundle));
 }
 
-/// Q8 (fact B8): the resolver of the web build walks the tree: `dep` to the canonical entry of `dep`, the peer `react`
-/// to the app's copy.
+/// Q8 (fact B8): the resolver of the web build, with the web build's own options, walks the tree: `dep` to the
+/// canonical entry of `dep`, the peer `react` to the app's copy, and `react-native` by the web alias to the app's
+/// `react-native-web` (a peer of `crm`).
 #[test]
 fn the_web_resolver_walks_the_tree() {
     let case = Case::new();
-    dep_tree(&case);
-    let from = case.package_dir("@acme/crm", "1.0.0").join("server");
-    let dep = ferrobase_build::web_resolve_for_tests(&from, "dep").expect("resolve dep");
+    let web = case.app().join("node_modules/react-native-web");
+    fs::create_dir_all(&web).expect("react-native-web dir");
+    fs::write(web.join("package.json"), r#"{"name":"react-native-web","version":"0.21.0","main":"index.js"}"#).expect("package.json");
+    fs::write(web.join("index.js"), "export const web = true\n").expect("index.js");
+    let rows = [
+        case.stored(
+            "@acme/crm",
+            "1.0.0",
+            &[("server/index.ts", CRM_DEP)],
+            r#"{"dep":{"range":"^1","to":"1.0.0"}}"#,
+            r#"{"react":{"range":"^19","to":"app"},"react-native-web":{"range":"*","to":"app"}}"#,
+        ),
+        case.stored("dep", "1.0.0", &[("index.js", "export const tag = 'from-dep-1.0.0'\n")], "{}", "{}"),
+    ];
+    case.materialize(&rows);
+    let from = case.package_dir("@acme/crm", "1.0.0").join("server/index.ts");
+    let resolve = |specifier: &str| match ferrobase_build::web_resolve_for_tests(&case.app(), &from, specifier) {
+        Ok(path) => path,
+        Err(error) => panic!("resolve {specifier}: {error}"),
+    };
+    let dep = resolve("dep");
     let expected = case.package_dir("dep", "1.0.0").join("index.js").canonicalize().expect("canonical dep");
     assert_eq!(dep, expected);
     assert!(dep.starts_with(case.data().canonicalize().expect("data").join("packages/modules/dep@1.0.0/node_modules/dep")));
-    let react = ferrobase_build::web_resolve_for_tests(&from, "react").expect("resolve react");
-    assert_eq!(react, case.app().join("node_modules/react/index.js").canonicalize().expect("canonical react"));
+    assert_eq!(resolve("react"), case.app().join("node_modules/react/index.js").canonicalize().expect("canonical react"));
+    assert_eq!(resolve("react-native"), web.join("index.js").canonicalize().expect("canonical react-native-web"));
+    // The builds and the npm layer name one marker file.
+    assert_eq!(ferrobase_build::MODULE_TREE_MARKER, ferrobase_packages::npm::MODULE_TREE_MARKER);
+    assert!(case.data().join("packages/modules").join(ferrobase_build::MODULE_TREE_MARKER).is_file());
+}
+
+/// A bare import from the tree finds only what the importing entry declares: with the data directory below the app, a
+/// name that the app has and the entry does not is refused, not taken from the app's `node_modules`.
+#[tokio::test]
+async fn an_undeclared_import_does_not_leave_the_tree() {
+    let case = Case::with_data_below_app();
+    let phantom = case.app().join("node_modules/phantom");
+    fs::create_dir_all(&phantom).expect("phantom dir");
+    fs::write(phantom.join("package.json"), r#"{"name":"phantom","version":"1.0.0","main":"index.js"}"#).expect("package.json");
+    fs::write(phantom.join("index.js"), "export const tag = 'the-app-copy-of-phantom'\n").expect("index.js");
+    let index = "import { routes } from 'ferrobase:server'\nimport { tag } from 'phantom'\nroutes.get('/tag', async () => Response.json({ tag }))\n";
+    let rows = [
+        case.stored("@acme/crm", "1.0.0", &[("server/index.ts", index)], "{}", "{}"),
+        case.stored("@acme/crm", "2.0.0", &[("server/index.ts", CRM_DEP)], r#"{"dep":{"range":"^1","to":"1.0.0"}}"#, "{}"),
+        case.stored("dep", "1.0.0", &[("index.js", "export const tag = 'from-dep-1.0.0'\n")], "{}", "{}"),
+    ];
+    case.materialize(&rows);
+    let error = refused(case.build(&[("crm", "@acme/crm", "1.0.0")]).await);
+    assert_eq!(error.code(), "file_refused", "{error}");
+    assert!(error.to_string().contains("node_modules/phantom"), "{error}");
+    // The twin: a declared dependency builds.
+    let bundle = built(case.build(&[("crm", "@acme/crm", "2.0.0")]).await);
+    assert!(all_code(&bundle).contains("from-dep-1.0.0"));
 }
 
 const CRM_DEBUG: &str = "import { routes } from 'ferrobase:server'\nimport * as debug from 'debug'\nroutes.get('/name', async () => Response.json({ name: debug.name }))\n";
@@ -203,13 +260,16 @@ async fn a_package_of_the_tree_builds_with_its_dependencies() {
     assert!(found.iter().any(|diagnostic| diagnostic.code == "unresolved_import"), "{found:#?}");
 }
 
-/// NB2: a native addon file in a dependency of the tree is refused.
+/// NB2: a native addon in a dependency of the tree is refused: a `.node` file, a `binding.gyp`, a `prebuilds/`
+/// directory.
 #[tokio::test]
 async fn a_native_addon_in_the_tree_is_refused() {
-    let case = Case::new();
-    case.materialize(&debug_rows(&case, &[("build/x.node", "not a real addon")]));
-    let error = refused(case.build(&[("crm", "@acme/crm", "1.0.0")]).await);
-    assert!(matches!(&error, BuildError::ServerNativeAddon { check: "file", .. }), "{error:?}");
+    for (file, check) in [("build/x.node", "file"), ("binding.gyp", "binding.gyp"), ("prebuilds/linux-x64/README.md", "prebuilds")] {
+        let case = Case::new();
+        case.materialize(&debug_rows(&case, &[(file, "not a real addon")]));
+        let error = refused(case.build(&[("crm", "@acme/crm", "1.0.0")]).await);
+        assert!(matches!(&error, BuildError::ServerNativeAddon { check: found, .. } if *found == check), "{file}: {error:?}");
+    }
 }
 
 /// NB3: a file of one tree package that imports a file of another tree package by path is refused.

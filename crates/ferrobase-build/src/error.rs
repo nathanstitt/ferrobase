@@ -120,7 +120,8 @@ pub enum BuildError {
     ServerNativeAddon {
         /// The npm package (`app` for app code that imports a `.node` file).
         package: String,
-        /// The check that found the addon: `import`, `file`, `binding.gyp`, `gypfile` or `dependency:<name>`.
+        /// The check that found the addon: `import`, `file`, `binding.gyp`, `prebuilds`, `gypfile` or
+        /// `dependency:<name>`.
         check: &'static str,
         /// The first import chain: from the entry file of the app to the first module of the package.
         chain: Vec<String>,
