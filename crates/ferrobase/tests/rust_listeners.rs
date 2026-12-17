@@ -143,6 +143,15 @@ fn failed_start(binds: &[&str]) -> String {
     failed_start_on("0", binds)
 }
 
+/// The text of a start with an active package (its secret is set) that must fail after the package started.
+fn failed_start_on_active(port: &str, binds: &[&str]) -> String {
+    let app = fbtest_app();
+    let data = private_dir();
+    let output = exit_output(&mut serve_command_on(app.path(), data.path(), port, binds, &[TOKEN_ENV]));
+    assert!(!output.status.success(), "{binds:?} must stop the start");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
 fn greeting_of(port: u16) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let mut text = String::new();
@@ -229,6 +238,25 @@ fn a_bind_on_the_http_port_conflicts() {
     let (_held, port) = held_port();
     let stderr = failed_start_on(&port.to_string(), &[&format!("fbtest.greet=127.0.0.1:{port}/plain")]);
     assert!(stderr.contains("listener_port_conflict"), "{stderr}");
+}
+
+/// Final review 1: the HTTP bind fails after the packages started. The start stops them in order (ruling 17) and the error
+/// is the bind error. The twin is N1, where the same start with a free port runs the package.
+#[test]
+fn a_failed_http_bind_stops_the_started_packages() {
+    let (_held, port) = held_port();
+    let stderr = failed_start_on_active(&port.to_string(), &[BIND_FREE]);
+    assert!(stderr.contains(&format!("cannot listen on 127.0.0.1:{port}")), "{stderr}");
+    assert!(stderr.contains("package_stopped"), "the started package must stop before the start fails: {stderr}");
+}
+
+/// The bind of the OS fails (the port is held by the test): `listener_bind` names the bind.
+#[test]
+fn a_bind_that_the_os_refuses_is_listener_bind() {
+    let (_held, port) = held_port();
+    let stderr = failed_start_on_active("0", &[&format!("fbtest.greet=127.0.0.1:{port}/plain")]);
+    assert!(stderr.contains("listener_bind"), "{stderr}");
+    assert!(stderr.contains(&format!("127.0.0.1:{port}")), "{stderr}");
 }
 
 /// The twin of the refusals: with no `listeners.bind` the ready line has no `listeners`, though the package is active.

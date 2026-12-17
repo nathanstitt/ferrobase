@@ -1667,10 +1667,32 @@ async fn start(
         listeners: listener_binds.sockets,
     })
     .await?;
-    let packages = server_ops::PackageList { database: database.clone(), states: rust_running.states.clone() };
-    server_ops::ServerOps { backup: backup_open.clone(), push: Some(push.clone()), packages: Some(packages) }.install(&auth)?;
-    let backup = backup_open.map(|service| backup_service::start_schedule(&service, database.clock()));
-    let control = backend::start_control(auth.clone(), data).await?;
+    // A step after this point can still fail (ops, control socket, HTTP bind, TLS): the started packages then stop in order
+    // (ruling 17) before the pool and the database go.
+    let after_packages = async {
+        let packages = server_ops::PackageList { database: database.clone(), states: rust_running.states.clone() };
+        server_ops::ServerOps { backup: backup_open.clone(), push: Some(push.clone()), packages: Some(packages) }.install(&auth)?;
+        let backup = backup_open.map(|service| backup_service::start_schedule(&service, database.clock()));
+        let control = backend::start_control(auth.clone(), data).await?;
+        let listener =
+            tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
+        // The clock of the files and of the TLS service: the system clock, or the shifted clock of `ferrobase test-server`.
+        let clock: Arc<dyn ferrobase_data::Clock> = match &settings.harness {
+            Some(harness) => harness.clock.clone(),
+            None => Arc::new(ferrobase_data::SystemClock),
+        };
+        // A failure stops the start before the ready line, with the message of the error.
+        let tls = tls_service::start_tls(&settings.tls, &auth, clock, acme_roots(&settings)?).await?;
+        anyhow::Ok((backup, control, listener, tls))
+    }
+    .await;
+    let (backup, control, listener, tls) = match after_packages {
+        Ok(started) => started,
+        Err(error) => {
+            rust_running.stop().await;
+            return Err(error);
+        }
+    };
 
     let site = Arc::new(static_files::Site::new(site));
     let source = Arc::new(reload::ServeSource {
@@ -1687,16 +1709,6 @@ async fn start(
     });
     let target = Arc::new(reload::ServeTarget { pool: pool.clone(), site: site.clone() });
     let reloader = Arc::new(reload::Reloader::new(Box::new(source), target, version));
-
-    let listener =
-        tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
-    // The clock of the files and of the TLS service: the system clock, or the shifted clock of `ferrobase test-server`.
-    let clock: Arc<dyn ferrobase_data::Clock> = match &settings.harness {
-        Some(harness) => harness.clock.clone(),
-        None => Arc::new(ferrobase_data::SystemClock),
-    };
-    // A failure stops the start before the ready line, with the message of the error.
-    let tls = tls_service::start_tls(&settings.tls, &auth, clock, acme_roots(&settings)?).await?;
     Ok(Started {
         log,
         lock,
