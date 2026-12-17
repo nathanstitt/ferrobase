@@ -20,7 +20,7 @@ fn migration(up: &[&str], down: Option<&[&str]>) -> Migration {
 }
 
 fn no_steps(up: Vec<String>, down: Option<Vec<String>>) -> ParsedMigration {
-    ParsedMigration { up, down, up_files: Vec::new(), down_files: Vec::new() }
+    ParsedMigration { up, down, up_files: Vec::new(), down_files: Vec::new(), down_loses: Vec::new() }
 }
 
 fn field(address: &str, field: &str) -> FileField {

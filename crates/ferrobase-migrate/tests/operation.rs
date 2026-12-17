@@ -1,0 +1,403 @@
+//! One operation of the runner: downs from the ledger, the clean-up of an uninstall and the ups, in one transaction.
+//!
+//! Each refusal has a twin that sees the same work pass, and each refusal checks that the database is as it was.
+use std::collections::BTreeSet;
+
+use ferrobase_data::PackageName;
+use ferrobase_migrate::{
+    DataStep, Direction, LedgerDown, LedgerEntry, Loss, MigrationFile, OperationRun, OperationWork, PackageMigrations, RunError,
+    SkipDataSteps, down_losses, downgrade_downs, files_with_no_down, ledger, leftover_objects, run_operation, up, up_with,
+};
+use rusqlite::Connection;
+
+const HEADER: &str = "-- ferrobase migration, format 1\n";
+
+fn name(text: &str) -> PackageName {
+    PackageName::parse(text).expect("package")
+}
+
+fn package(text: &str, files: Vec<MigrationFile>) -> PackageMigrations {
+    PackageMigrations { package: name(text), files, private_tables: None }
+}
+
+fn empty_core() -> PackageMigrations {
+    PackageMigrations { package: PackageName::core(), files: Vec::new(), private_tables: None }
+}
+
+fn open() -> Connection {
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
+    conn.execute_batch("PRAGMA foreign_keys = ON").expect("on");
+    conn
+}
+
+fn file(file_name: &str, up_sql: &str, down_sql: Option<&str>) -> MigrationFile {
+    let down_part = down_sql.map(|sql| format!("-- down\n{sql}\n")).unwrap_or_default();
+    MigrationFile::new(file_name, format!("{HEADER}-- up\n{up_sql}\n{down_part}"))
+}
+
+fn demo_one() -> MigrationFile {
+    file("0001_init.sql", "CREATE TABLE demo_notes (id TEXT PRIMARY KEY, body TEXT) STRICT;", Some("DROP TABLE demo_notes;"))
+}
+
+fn demo_two() -> MigrationFile {
+    file("0002_pinned.sql", "ALTER TABLE demo_notes ADD COLUMN pinned INTEGER;", Some("ALTER TABLE demo_notes DROP COLUMN pinned;"))
+}
+
+fn demo_bad_three() -> MigrationFile {
+    file("0003_bad.sql", "INSERT INTO demo_missing (id) VALUES ('a');", Some("DELETE FROM demo_notes;"))
+}
+
+fn demo_good_three() -> MigrationFile {
+    file("0003_more.sql", "ALTER TABLE demo_notes ADD COLUMN extra_text TEXT;", Some("ALTER TABLE demo_notes DROP COLUMN extra_text;"))
+}
+
+fn extra_one() -> MigrationFile {
+    file("0001_init.sql", "CREATE TABLE extra_things (id TEXT PRIMARY KEY) STRICT;", Some("DROP TABLE extra_things;"))
+}
+
+fn extra_two() -> MigrationFile {
+    file("0002_flag.sql", "ALTER TABLE extra_things ADD COLUMN flag INTEGER;", Some("ALTER TABLE extra_things DROP COLUMN flag;"))
+}
+
+fn columns(conn: &Connection, table: &str) -> Vec<String> {
+    conn.prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+        .and_then(|mut statement| statement.query_map([table], |r| r.get(0))?.collect())
+        .expect("columns")
+}
+
+fn applied_names(conn: &Connection, package_name: &str) -> Vec<String> {
+    ledger(conn).expect("ledger").into_iter().filter(|row| row.package == package_name).map(|row| row.name).collect()
+}
+
+/// Everything that an operation can change: the ledger and the schema text of each object.
+fn fingerprint(conn: &Connection) -> String {
+    let objects: Vec<String> = conn
+        .prepare("SELECT type || ' ' || name || ' ' || coalesce(sql, '') FROM sqlite_schema ORDER BY type, name")
+        .and_then(|mut statement| statement.query_map([], |r| r.get(0))?.collect())
+        .expect("schema");
+    format!("{:?}\n{}", ledger(conn).expect("ledger"), objects.join("\n"))
+}
+
+fn down_of(package_name: &str, names: &[&str], sql_only: bool) -> LedgerDown {
+    LedgerDown { package: name(package_name), names: names.iter().map(|n| (*n).to_string()).collect(), sql_only, private_tables: None }
+}
+
+fn operate(
+    conn: &mut Connection,
+    downs: Vec<LedgerDown>,
+    uninstall: Vec<PackageName>,
+    ups: &[PackageMigrations],
+) -> Result<OperationRun, RunError> {
+    let expected = ledger(conn).expect("ledger");
+    operate_expecting(conn, downs, uninstall, ups, expected)
+}
+
+fn operate_expecting(
+    conn: &mut Connection,
+    downs: Vec<LedgerDown>,
+    uninstall: Vec<PackageName>,
+    ups: &[PackageMigrations],
+    expected: Vec<LedgerEntry>,
+) -> Result<OperationRun, RunError> {
+    let work = OperationWork { downs, uninstall, ups, expected };
+    run_operation(conn, &work, &mut SkipDataSteps, &empty_core(), &mut |_| Ok(()), &mut |_| Ok(()))
+}
+
+fn demo_applied() -> Connection {
+    let mut conn = open();
+    up(&mut conn, &[package("demo", vec![demo_one(), demo_two()])]).expect("up");
+    conn
+}
+
+#[test]
+fn a_down_runs_from_the_ledger_with_the_file_gone() {
+    let mut conn = demo_applied();
+    assert_eq!(columns(&conn, "demo_notes"), ["id", "body", "pinned"]);
+    // The older package has only 0001: the file of 0002 is gone, its down text is in the ledger.
+    let older = [package("demo", vec![demo_one()])];
+    let run = operate(&mut conn, vec![down_of("demo", &["0002_pinned"], false)], Vec::new(), &older).expect("operation");
+    assert_eq!(run.downs.len(), 1, "{run:?}");
+    assert_eq!(run.downs[0].name, "0002_pinned.sql");
+    assert!(run.ups.is_empty(), "{run:?}");
+    assert_eq!(columns(&conn, "demo_notes"), ["id", "body"]);
+    assert_eq!(applied_names(&conn, "demo"), ["0001_init.sql"]);
+}
+
+#[test]
+fn a_row_with_no_down_text_is_refused() {
+    let mut conn = demo_applied();
+    conn.execute("UPDATE _migrations SET down = NULL WHERE name = ?1", ["0002_pinned.sql"]).expect("null");
+    let before = fingerprint(&conn);
+    let older = [package("demo", vec![demo_one()])];
+    let error = operate(&mut conn, vec![down_of("demo", &["0002_pinned"], false)], Vec::new(), &older).expect_err("no down");
+    assert_eq!(error.code(), "no_down", "{error}");
+    assert_eq!(columns(&conn, "demo_notes"), ["id", "body", "pinned"]);
+    assert_eq!(fingerprint(&conn), before);
+}
+
+#[test]
+fn an_irreversible_file_is_refused() {
+    let mut conn = demo_applied();
+    conn.execute("UPDATE _migrations SET data_step = 1, down_step = NULL WHERE name = ?1", ["0002_pinned.sql"]).expect("mark");
+    let before = fingerprint(&conn);
+    let older = [package("demo", vec![demo_one()])];
+    let error = operate(&mut conn, vec![down_of("demo", &["0002_pinned"], false)], Vec::new(), &older).expect_err("irreversible");
+    assert_eq!(error.code(), "irreversible_migration", "{error}");
+    assert_eq!(fingerprint(&conn), before);
+    // Twin: an operation that runs no data step does not need the stored step.
+    let run = operate(&mut conn, vec![down_of("demo", &["0002_pinned"], true)], Vec::new(), &older).expect("sql only");
+    assert_eq!(run.downs.len(), 1);
+    assert_eq!(columns(&conn, "demo_notes"), ["id", "body"]);
+}
+
+fn demo_and_extra_applied() -> Connection {
+    let mut conn = open();
+    up(&mut conn, &[package("demo", vec![demo_one(), demo_two()]), package("extra", vec![extra_one(), extra_two()])]).expect("up");
+    conn
+}
+
+#[test]
+fn downs_run_before_ups_in_one_transaction() {
+    let mut conn = demo_and_extra_applied();
+    let before = fingerprint(&conn);
+    let bad = [package("demo", vec![demo_one(), demo_two(), demo_bad_three()]), package("extra", vec![extra_one()])];
+    let error = operate(&mut conn, vec![down_of("extra", &["0002_flag"], false)], Vec::new(), &bad).expect_err("bad up");
+    assert_eq!(error.code(), "sql", "{error}");
+    assert_eq!(columns(&conn, "extra_things"), ["id", "flag"], "the down of extra rolled back with the failed up");
+    assert_eq!(fingerprint(&conn), before);
+    // Twin: the same work with a good file 0003 runs both halves.
+    let good = [package("demo", vec![demo_one(), demo_two(), demo_good_three()]), package("extra", vec![extra_one()])];
+    let run = operate(&mut conn, vec![down_of("extra", &["0002_flag"], false)], Vec::new(), &good).expect("operation");
+    assert_eq!(run.downs.len(), 1, "{run:?}");
+    assert_eq!(run.ups.len(), 1, "{run:?}");
+    assert_eq!(columns(&conn, "extra_things"), ["id"]);
+    assert_eq!(applied_names(&conn, "demo"), ["0001_init.sql", "0002_pinned.sql", "0003_more.sql"]);
+}
+
+fn kv_rows(conn: &Connection) -> i64 {
+    conn.query_row("SELECT count(*) FROM _kv WHERE package = 'extra'", [], |r| r.get(0)).expect("count")
+}
+
+#[test]
+fn the_clean_up_runs_in_the_transaction() {
+    let mut conn = demo_and_extra_applied();
+    conn.execute_batch("CREATE TABLE _kv (package TEXT NOT NULL, key TEXT NOT NULL) STRICT; INSERT INTO _kv VALUES ('extra', 'k');")
+        .expect("kv");
+    let before = fingerprint(&conn);
+    let ups = [package("demo", vec![demo_one(), demo_two(), demo_good_three()])];
+    let expected = ledger(&conn).expect("ledger");
+    let work = OperationWork { downs: Vec::new(), uninstall: Vec::new(), ups: &ups, expected: expected.clone() };
+    let mut clean = |c: &Connection| c.execute("DELETE FROM _kv WHERE package = 'extra'", []).map(|_| ()).map_err(|e| e.to_string());
+    let error = run_operation(&mut conn, &work, &mut SkipDataSteps, &empty_core(), &mut clean, &mut |_| Err("shape_mismatch".into()))
+        .expect_err("also");
+    assert!(matches!(&error, RunError::Also(text) if text == "shape_mismatch"), "{error:?}");
+    assert_eq!(error.code(), "operation_also");
+    assert_eq!(kv_rows(&conn), 1, "the clean-up rolled back");
+    assert_eq!(fingerprint(&conn), before);
+    // Twin: a clean-up that passes commits.
+    run_operation(&mut conn, &work, &mut SkipDataSteps, &empty_core(), &mut clean, &mut |_| Ok(())).expect("operation");
+    assert_eq!(kv_rows(&conn), 0);
+    assert_eq!(applied_names(&conn, "demo").len(), 3);
+}
+
+fn three_applied() -> Vec<LedgerEntry> {
+    let mut conn = open();
+    let files = vec![
+        file("0001_a.sql", "CREATE TABLE demo_a (id TEXT PRIMARY KEY) STRICT;", Some("DROP TABLE demo_a;")),
+        file("0002_b.sql", "CREATE TABLE demo_b (id TEXT PRIMARY KEY) STRICT;", Some("DROP TABLE demo_b;")),
+        file("0003_c.sql", "CREATE TABLE demo_c (id TEXT PRIMARY KEY) STRICT;", Some("DROP TABLE demo_c;")),
+    ];
+    up(&mut conn, &[package("demo", files)]).expect("up");
+    ledger(&conn).expect("ledger")
+}
+
+#[test]
+fn downgrade_downs_needs_a_prefix() {
+    let applied = three_applied();
+    let one = file("0001_a.sql", "CREATE TABLE demo_a (id TEXT PRIMARY KEY) STRICT;", Some("DROP TABLE demo_a;"));
+    let two = file("0002_b.sql", "CREATE TABLE demo_b (id TEXT PRIMARY KEY) STRICT;", Some("DROP TABLE demo_b;"));
+    let older = package("demo", vec![one.clone(), two.clone()]);
+    assert_eq!(downgrade_downs(&applied, &older).expect("prefix"), ["0003_c.sql"]);
+    // Twin: the same files give nothing to reverse, and a longer older set is no downgrade.
+    let same = package(
+        "demo",
+        vec![one.clone(), two.clone(), file("0003_c.sql", "CREATE TABLE demo_c (id TEXT PRIMARY KEY) STRICT;", Some("DROP TABLE demo_c;"))],
+    );
+    assert_eq!(downgrade_downs(&applied, &same).expect("same"), Vec::<String>::new());
+
+    let changed = file("0002_b.sql", "CREATE TABLE demo_b (id TEXT PRIMARY KEY, x TEXT) STRICT;", Some("DROP TABLE demo_b;"));
+    let error = downgrade_downs(&applied, &package("demo", vec![one.clone(), changed])).expect_err("changed");
+    assert!(matches!(&error, RunError::DowngradeDiverged { file, .. } if file == "0002_b.sql"), "{error:?}");
+    assert_eq!(error.code(), "downgrade_diverged");
+
+    let other = file("0004_d.sql", "CREATE TABLE demo_d (id TEXT PRIMARY KEY) STRICT;", Some("DROP TABLE demo_d;"));
+    let error = downgrade_downs(&applied, &package("demo", vec![one, two, other])).expect_err("other file");
+    assert!(matches!(&error, RunError::DowngradeDiverged { file, .. } if file == "0004_d.sql"), "{error:?}");
+}
+
+#[test]
+fn down_losses_reads_lines_and_drops() {
+    let section = "-- This step loses the data of: demo_notes.pinned\nDROP TABLE demo_old;\nINSERT INTO demo_notes (id) VALUES ('DROP TABLE nope');\nALTER TABLE demo_notes DROP COLUMN body;\n";
+    let losses = down_losses(section).expect("losses");
+    let loss = |table: &str, column: Option<&str>| Loss { table: table.into(), column: column.map(str::to_string) };
+    assert_eq!(losses, [loss("demo_notes", Some("pinned")), loss("demo_old", None), loss("demo_notes", Some("body"))]);
+    // A loss line with no column, and a drop with no `COLUMN` word.
+    let plain = "-- This step loses the data of: demo_old, demo_notes.x\nALTER TABLE demo_notes DROP y;\n";
+    assert_eq!(down_losses(plain).expect("plain"), [loss("demo_old", None), loss("demo_notes", Some("x")), loss("demo_notes", Some("y"))]);
+    assert_eq!(down_losses("CREATE INDEX demo_i ON demo_notes (id);\n").expect("none"), Vec::<Loss>::new());
+}
+
+#[test]
+fn a_stale_plan_is_refused() {
+    let mut conn = demo_applied();
+    let before = fingerprint(&conn);
+    let mut expected = ledger(&conn).expect("ledger");
+    expected.pop();
+    let older = [package("demo", vec![demo_one()])];
+    let error =
+        operate_expecting(&mut conn, vec![down_of("demo", &["0002_pinned"], false)], Vec::new(), &older, expected).expect_err("stale");
+    assert_eq!(error.code(), "plan_stale", "{error}");
+    assert_eq!(fingerprint(&conn), before);
+}
+
+/// A runner whose stored down step writes a marker row.
+struct Marker;
+
+impl DataStep for Marker {
+    fn run(&mut self, _: &Connection, _: &PackageName, _: &str, _: Direction) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn down_code(&self, _: &PackageName, _: &str) -> Option<String> {
+        Some("export default function down() {}".to_string())
+    }
+
+    fn run_stored(&mut self, conn: &Connection, _: &PackageName, _: &str, _: &str) -> Result<(), String> {
+        conn.execute("INSERT INTO extra_marks (m) VALUES ('down')", []).map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+fn extra_with_step() -> Vec<MigrationFile> {
+    vec![
+        file(
+            "0001_init.sql",
+            "CREATE TABLE extra_things (id TEXT PRIMARY KEY) STRICT;\nCREATE TABLE extra_marks (m TEXT NOT NULL) STRICT;",
+            Some("DROP TABLE extra_marks;\nDROP TABLE extra_things;"),
+        ),
+        file("0002_flag.sql", "ALTER TABLE extra_things ADD COLUMN flag INTEGER;", Some("ALTER TABLE extra_things DROP COLUMN flag;"))
+            .with_data("export function up() {}"),
+    ]
+}
+
+fn marks(conn: &Connection) -> i64 {
+    conn.query_row("SELECT count(*) FROM extra_marks", [], |r| r.get(0)).expect("count")
+}
+
+#[test]
+fn a_sql_only_down_runs_no_data_step() {
+    for (sql_only, expected_marks) in [(true, 0), (false, 1)] {
+        let mut conn = open();
+        let files = [package("extra", extra_with_step())];
+        up_with(&mut conn, &files, &mut Marker).expect("up");
+        assert_eq!(ledger(&conn).expect("ledger").iter().filter(|row| row.data_step && row.down_step.is_some()).count(), 1);
+        let older = [package("extra", vec![extra_with_step().remove(0)])];
+        let work = OperationWork {
+            downs: vec![down_of("extra", &["0002_flag"], sql_only)],
+            uninstall: Vec::new(),
+            ups: &older,
+            expected: ledger(&conn).expect("ledger"),
+        };
+        run_operation(&mut conn, &work, &mut Marker, &empty_core(), &mut |_| Ok(()), &mut |_| Ok(())).expect("operation");
+        assert_eq!(columns(&conn, "extra_things"), ["id"], "the SQL down ran (sql_only {sql_only})");
+        assert_eq!(marks(&conn), expected_marks, "sql_only {sql_only}");
+    }
+}
+
+const EXTRA_ONE_UP: &str = "CREATE TABLE extra_items (id TEXT PRIMARY KEY, name TEXT NOT NULL, _doc INTEGER NOT NULL UNIQUE) STRICT;\n\
+CREATE TABLE extra_log (n TEXT NOT NULL) STRICT;\n\
+CREATE TRIGGER extra_items_log AFTER INSERT ON extra_items BEGIN INSERT INTO extra_log (n) VALUES (new.id); END;\n\
+CREATE VIRTUAL TABLE \"_extra_items:fts\" USING fts5(\"name\", content='extra_items', content_rowid='_doc');";
+const EXTRA_ONE_DOWN: &str =
+    "DROP TABLE \"_extra_items:fts\";\nDROP TRIGGER extra_items_log;\nDROP TABLE extra_log;\nDROP TABLE extra_items;";
+const EXTRA_TWO_UP: &str = "CREATE TABLE extra_more (id TEXT PRIMARY KEY) STRICT;\nCREATE INDEX extra_items_by_name ON extra_items (name);";
+
+fn extra_files(two_down: &str) -> Vec<MigrationFile> {
+    vec![file("0001_a.sql", EXTRA_ONE_UP, Some(EXTRA_ONE_DOWN)), file("0002_b.sql", EXTRA_TWO_UP, Some(two_down))]
+}
+
+const EXTRA_TWO_DOWN: &str = "DROP INDEX extra_items_by_name;\nDROP TABLE extra_more;";
+
+fn ex_files() -> Vec<MigrationFile> {
+    vec![file("0001_a.sql", "CREATE TABLE ex_t (id TEXT PRIMARY KEY) STRICT;", Some("DROP TABLE ex_t;"))]
+}
+
+fn uninstall_db(two_down: &str) -> Connection {
+    let mut conn = open();
+    up(&mut conn, &[package("demo", vec![demo_one()]), package("ex", ex_files()), package("extra", extra_files(two_down))]).expect("up");
+    conn
+}
+
+fn object_names(conn: &Connection) -> Vec<String> {
+    conn.prepare("SELECT name FROM sqlite_schema ORDER BY name")
+        .and_then(|mut statement| statement.query_map([], |r| r.get(0))?.collect())
+        .expect("names")
+}
+
+fn has_extra_object(conn: &Connection) -> bool {
+    object_names(conn).iter().any(|object| object.contains("extra_") && !object.starts_with("ex_"))
+}
+
+#[test]
+fn an_uninstall_through_the_downs() {
+    let mut conn = uninstall_db(EXTRA_TWO_DOWN);
+    assert!(has_extra_object(&conn));
+    assert!(!leftover_objects(&conn, &name("extra")).expect("leftovers").is_empty(), "the package has objects before");
+    let work_ups: [PackageMigrations; 0] = [];
+    let run = operate(&mut conn, vec![down_of("extra", &["0002_b", "0001_a"], true)], vec![name("extra")], &work_ups).expect("uninstall");
+    assert_eq!(run.downs.len(), 2, "{run:?}");
+    assert!(!has_extra_object(&conn), "{:?}", object_names(&conn));
+    assert!(applied_names(&conn, "extra").is_empty());
+    assert_eq!(applied_names(&conn, "demo"), ["0001_init.sql"], "another package keeps its row");
+    assert!(object_names(&conn).contains(&"demo_notes".to_string()));
+}
+
+#[test]
+fn an_uninstall_with_a_file_with_no_down_is_refused() {
+    let mut conn = uninstall_db(EXTRA_TWO_DOWN);
+    conn.execute("UPDATE _migrations SET down = NULL WHERE package = 'extra' AND name = ?1", ["0001_a.sql"]).expect("null");
+    let before = fingerprint(&conn);
+    let applied = ledger(&conn).expect("ledger");
+    assert_eq!(files_with_no_down(&applied, &name("extra")), ["0001_a.sql"]);
+    let work_ups: [PackageMigrations; 0] = [];
+    let error =
+        operate(&mut conn, vec![down_of("extra", &["0002_b", "0001_a"], true)], vec![name("extra")], &work_ups).expect_err("no down");
+    assert!(matches!(&error, RunError::UninstallNeedsDown { files, .. } if files == &["0001_a.sql"]), "{error:?}");
+    assert_eq!(error.code(), "uninstall_needs_down");
+    assert_eq!(fingerprint(&conn), before, "no down of the package ran");
+}
+
+#[test]
+fn an_uninstall_that_leaves_an_object_rolls_back() {
+    let mut conn = uninstall_db("DROP INDEX extra_items_by_name;");
+    let before = fingerprint(&conn);
+    let work_ups: [PackageMigrations; 0] = [];
+    let error = operate(&mut conn, vec![down_of("extra", &["0002_b", "0001_a"], true)], vec![name("extra")], &work_ups).expect_err("left");
+    assert!(matches!(&error, RunError::UninstallLeftObjects { names, .. } if names == &["extra_more"]), "{error:?}");
+    assert_eq!(error.code(), "uninstall_left_objects");
+    assert_eq!(fingerprint(&conn), before, "every object of extra is still there");
+    assert!(has_extra_object(&conn));
+}
+
+#[test]
+fn an_uninstall_of_ex_keeps_the_objects_of_extra() {
+    let mut conn = uninstall_db(EXTRA_TWO_DOWN);
+    let extra_before: BTreeSet<String> = object_names(&conn).into_iter().filter(|object| object.contains("extra_")).collect();
+    assert!(!extra_before.is_empty());
+    assert_eq!(leftover_objects(&conn, &name("ex")).expect("leftovers"), ["ex_t"]);
+    let work_ups: [PackageMigrations; 0] = [];
+    operate(&mut conn, vec![down_of("ex", &["0001_a"], true)], vec![name("ex")], &work_ups).expect("uninstall ex");
+    let extra_after: BTreeSet<String> = object_names(&conn).into_iter().filter(|object| object.contains("extra_")).collect();
+    assert_eq!(extra_after, extra_before);
+    assert!(applied_names(&conn, "ex").is_empty());
+    assert_eq!(applied_names(&conn, "extra").len(), 2);
+}

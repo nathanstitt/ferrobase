@@ -33,9 +33,12 @@ pub use file::{FORMAT, FileError, ParsedMigration, down_section, parse, parse_do
 pub use file_steps::{FileField, FileStep};
 pub use generate::{Down, GenerateError, Migration, generate, generate_part};
 pub use read::{ShapeError, read_shape};
+// `Down` of `run` is exported as `LedgerDown`: `Down` is already the section of a generated migration.
+pub use run::Down as LedgerDown;
 pub use run::{
-    Applied, AppliedStatus, DataStep, Direction, LedgerEntry, MigrationFile, Mismatch, PackageMigrations, PackageStatus, RunError,
-    ShapeCheckError, ShapeMismatch, SkipDataSteps, Violation, check_shape, checksum, down, down_in, down_with, file_checksum, ledger,
+    Applied, AppliedStatus, DataStep, Direction, LedgerEntry, Loss, MigrationFile, Mismatch, OperationRun, OperationWork,
+    PackageMigrations, PackageStatus, RunError, ShapeCheckError, ShapeMismatch, SkipDataSteps, Violation, check_shape, checksum, down,
+    down_in, down_losses, down_with, downgrade_downs, file_checksum, files_with_no_down, ledger, leftover_objects, run_operation,
     run_statements, status, up, up_with,
 };
 pub use shape::{Check, Clause, Column, ConstraintKind, IndexShape, ObjectKind, Reference, SchemaObject, SearchObject, Shape, Table};

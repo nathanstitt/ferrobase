@@ -45,8 +45,9 @@ use sha2::{Digest, Sha256};
 use crate::{
     compare::{Difference, compare},
     ddl::wanted_shape,
-    file::{FileError, down_section, parse},
+    file::{FileError, down_loss_entries, down_section, parse, parse_down},
     file_steps::FileStep,
+    lex,
     read::{ShapeError, read_shape},
     shape::ObjectKind,
 };
@@ -656,6 +657,41 @@ pub enum RunError {
         /// The file name.
         name: String,
     },
+    /// The applied files of a package are not a prefix of the older files that a downgrade goes back to.
+    #[error(
+        "package {package}: the older version has a different migration {file} than the one that was applied, so the database cannot go back to it; nothing was changed"
+    )]
+    DowngradeDiverged {
+        /// The package.
+        package: PackageName,
+        /// The file of the older version that differs from the applied file (or is missing from the ledger).
+        file: String,
+    },
+    /// The ledger is not what the plan read: another operation changed it.
+    #[error("the migration ledger changed since the plan was made; nothing was changed")]
+    PlanStale,
+    /// The clean-up of the caller (`also_before_ups` or `also_after_ups`) refused; the text is its code.
+    #[error("the operation was refused: {0}; nothing was changed")]
+    Also(String),
+    /// An uninstall of a package with a file whose ledger row has no down text.
+    #[error(
+        "package {package}: the applied migrations {} have no down section, so the package cannot be uninstalled; nothing was changed",
+        .files.join(", ")
+    )]
+    UninstallNeedsDown {
+        /// The package.
+        package: PackageName,
+        /// The files with no down text.
+        files: Vec<String>,
+    },
+    /// After the downs of an uninstall, the database still has an object of the package.
+    #[error("package {package}: the uninstall left these objects of the package: {}; nothing was changed", .names.join(", "))]
+    UninstallLeftObjects {
+        /// The package.
+        package: PackageName,
+        /// The names of the objects.
+        names: Vec<String>,
+    },
 }
 
 impl RunError {
@@ -697,6 +733,11 @@ impl RunError {
             RunError::LinkOutside { .. } => "link_outside",
             RunError::LedgerOldFormat => "ledger_old_format",
             RunError::Irreversible { .. } => "irreversible_migration",
+            RunError::DowngradeDiverged { .. } => "downgrade_diverged",
+            RunError::PlanStale => "plan_stale",
+            RunError::Also(_) => "operation_also",
+            RunError::UninstallNeedsDown { .. } => "uninstall_needs_down",
+            RunError::UninstallLeftObjects { .. } => "uninstall_left_objects",
         }
     }
 }
@@ -887,6 +928,10 @@ struct Work {
     down: Option<String>,
     /// The private tables of the package (see [`PackageMigrations::private_tables`]).
     private_tables: Option<BTreeSet<String>>,
+    /// True for a file that runs up (and is recorded in the ledger); false for a down (its row is deleted).
+    up: bool,
+    /// The stored module of the `down` of the data step, for a down that runs from the ledger.
+    stored_step: Option<String>,
 }
 
 impl Work {
@@ -902,7 +947,7 @@ impl Work {
     /// The stored module of the `down` of the data step, for the ledger. `None` when the migration has no step, or its
     /// step has no `down`. A step that has a `down` must give its module: a ledger row with no module could not be
     /// reversed once the files are gone.
-    fn stored_step(&self, steps: &dyn DataStep) -> Result<Option<String>, RunError> {
+    fn module_to_store(&self, steps: &dyn DataStep) -> Result<Option<String>, RunError> {
         let Some(file) = &self.data_step else {
             return Ok(None);
         };
@@ -931,7 +976,10 @@ impl Work {
             return Ok(());
         };
         let failed = |message: String| RunError::DataStep { package: self.package.clone(), file: file.clone(), message };
-        let result = steps.run(conn, &self.package, self.stem(), direction);
+        let result = match (&self.stored_step, direction) {
+            (Some(code), Direction::Down) => steps.run_stored(conn, &self.package, self.stem(), code),
+            _ => steps.run(conn, &self.package, self.stem(), direction),
+        };
         let alive = match guard.map(|guard| guard.alive(conn)).transpose() {
             Ok(alive) => alive.unwrap_or(true),
             Err(error) => return Err(failed(format!("cannot check that the guard of the migration is still on the connection: {error}"))),
@@ -1204,94 +1252,106 @@ impl WriteGuard {
 fn run_files(
     conn: &Connection,
     work: &[Work],
-    record: bool,
+    core_tables: &BTreeSet<String>,
+    run: &BTreeSet<PackageName>,
+    steps: &mut dyn DataStep,
+) -> Result<(), RunError> {
+    let files: Vec<Applied> = work.iter().map(Work::applied).collect();
+    in_migration_transaction(conn, &files, |conn| {
+        conn.execute_batch(LEDGER).map_err(step("create the migration ledger"))?;
+        run_items(conn, work, core_tables, run, steps)?;
+        replace_id_after_steps(conn, work.iter().any(|item| item.data_step.is_some()))
+    })
+}
+
+/// Runs the files of `work` in order inside the open migration transaction: a file that runs up is recorded in the
+/// ledger, a file that runs down has its row deleted. The rules of [`run_files`] hold for each file.
+fn run_items(
+    conn: &Connection,
+    work: &[Work],
     core_tables: &BTreeSet<String>,
     run: &BTreeSet<PackageName>,
     steps: &mut dyn DataStep,
 ) -> Result<(), RunError> {
     let applied_at = now_ms();
-    let files: Vec<Applied> = work.iter().map(Work::applied).collect();
     let core: BTreeSet<String> = core_tables.iter().map(|table| table.to_ascii_lowercase()).collect();
-    in_migration_transaction(conn, &files, |conn| {
-        conn.execute_batch(LEDGER).map_err(step("create the migration ledger"))?;
-        // The objects of the database before the next package file. Core's files come first and are not checked, so
-        // it is read before the first package file; the objects after a file are the objects before the next one.
-        let mut before: Option<Snapshot> = None;
-        for item in work {
-            let held = !item.package.is_core();
-            if held && before.is_none() {
-                before = Some(snapshot(conn)?);
-            }
-            // The `down` of a data step runs before the SQL down section: it reads the columns that the section drops.
-            if !record {
-                let guard = held.then(|| WriteGuard::install(&item.package, run, true));
-                item.run_step(conn, steps, Direction::Down, guard.as_ref())?;
-            }
-            let failed = |source| RunError::Sql { package: item.package.clone(), file: item.name.clone(), source };
-            for statement in &item.statements {
-                // Each statement of a package file has the guard: it refuses a pragma, and a statement that writes rows
-                // refuses the rows of a table that the package does not own.
-                let _guard = held.then(|| WriteGuard::install(&item.package, run, writes_rows(statement)));
-                conn.execute_batch(statement).map_err(failed)?;
-            }
-            // The references of files follow a rename or a drop of their field in this same transaction. Each step is
-            // checked against the tables that the SQL of the section left first: a step that does not fit fails it all.
-            if !item.file_steps.is_empty() {
-                let shape = read_shape(conn).map_err(RunError::StepShape)?;
-                for file_step in &item.file_steps {
-                    file_step.check(&item.package, &shape).map_err(|reason| RunError::FileStep {
-                        package: item.package.clone(),
-                        file: item.name.clone(),
-                        step: file_step.line(),
-                        reason,
-                    })?;
-                }
-            }
+    // The objects of the database before the next package file. Core's files come first and are not checked, so
+    // it is read before the first package file; the objects after a file are the objects before the next one.
+    let mut before: Option<Snapshot> = None;
+    for item in work {
+        let held = !item.package.is_core();
+        if held && before.is_none() {
+            before = Some(snapshot(conn)?);
+        }
+        // The `down` of a data step runs before the SQL down section: it reads the columns that the section drops.
+        if !item.up {
+            let guard = held.then(|| WriteGuard::install(&item.package, run, true));
+            item.run_step(conn, steps, Direction::Down, guard.as_ref())?;
+        }
+        let failed = |source| RunError::Sql { package: item.package.clone(), file: item.name.clone(), source };
+        for statement in &item.statements {
+            // Each statement of a package file has the guard: it refuses a pragma, and a statement that writes rows
+            // refuses the rows of a table that the package does not own.
+            let _guard = held.then(|| WriteGuard::install(&item.package, run, writes_rows(statement)));
+            conn.execute_batch(statement).map_err(failed)?;
+        }
+        // The references of files follow a rename or a drop of their field in this same transaction. Each step is
+        // checked against the tables that the SQL of the section left first: a step that does not fit fails it all.
+        if !item.file_steps.is_empty() {
+            let shape = read_shape(conn).map_err(RunError::StepShape)?;
             for file_step in &item.file_steps {
-                let count = file_step.run(conn, applied_at).map_err(failed)?;
-                tracing::debug!(package = %item.package, name = %item.name, step = %file_step.line(), count, "file step");
-            }
-            if let Some(held_before) = before.as_ref().filter(|_| held) {
-                let after = snapshot(conn)?;
-                let changed = changed_rows(held_before, &after);
-                if let Some(error) = first_violation((&item.package, &item.name), run, &core, item.private_tables.as_ref(), &changed) {
-                    return Err(error);
-                }
-                before = Some(after);
-            }
-            if record {
-                let guard = held.then(|| WriteGuard::install(&item.package, run, true));
-                item.run_step(conn, steps, Direction::Up, guard.as_ref())?;
-                drop(guard);
-                let down_step = item.stored_step(steps)?;
-                conn.execute(
-                    "INSERT INTO _migrations (package, name, checksum, applied_at, down, down_step, data_step) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    rusqlite::params![
-                        item.package.as_str(),
-                        item.name,
-                        item.checksum,
-                        applied_at,
-                        item.down,
-                        down_step,
-                        item.data_step.is_some()
-                    ],
-                )
-                .map_err(step("record the migration in the ledger"))?;
-            } else {
-                conn.execute("DELETE FROM _migrations WHERE package = ?1 AND name = ?2", [item.package.as_str(), &item.name])
-                    .map_err(step("remove the migration from the ledger"))?;
+                file_step.check(&item.package, &shape).map_err(|reason| RunError::FileStep {
+                    package: item.package.clone(),
+                    file: item.name.clone(),
+                    step: file_step.line(),
+                    reason,
+                })?;
             }
         }
-        replace_id_after_steps(conn, work)
-    })
+        for file_step in &item.file_steps {
+            let count = file_step.run(conn, applied_at).map_err(failed)?;
+            tracing::debug!(package = %item.package, name = %item.name, step = %file_step.line(), count, "file step");
+        }
+        if let Some(held_before) = before.as_ref().filter(|_| held) {
+            let after = snapshot(conn)?;
+            let changed = changed_rows(held_before, &after);
+            if let Some(error) = first_violation((&item.package, &item.name), run, &core, item.private_tables.as_ref(), &changed) {
+                return Err(error);
+            }
+            before = Some(after);
+        }
+        if item.up {
+            let guard = held.then(|| WriteGuard::install(&item.package, run, true));
+            item.run_step(conn, steps, Direction::Up, guard.as_ref())?;
+            drop(guard);
+            let down_step = item.module_to_store(steps)?;
+            conn.execute(
+                "INSERT INTO _migrations (package, name, checksum, applied_at, down, down_step, data_step) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    item.package.as_str(),
+                    item.name,
+                    item.checksum,
+                    applied_at,
+                    item.down,
+                    down_step,
+                    item.data_step.is_some()
+                ],
+            )
+            .map_err(step("record the migration in the ledger"))?;
+        } else {
+            conn.execute("DELETE FROM _migrations WHERE package = ?1 AND name = ?2", [item.package.as_str(), &item.name])
+                .map_err(step("remove the migration from the ledger"))?;
+        }
+    }
+    Ok(())
 }
 
 /// A data step writes rows with no `_seq` stamp, so no client can get them as a delta: the database id changes in the
 /// same transaction, and each client then takes a new snapshot. A crash cannot leave the steps committed and the id old.
 /// A connection with no `_meta` table is not a database of a server (a bare test database or a build copy): it has no
-/// client, so it has no id to change.
-fn replace_id_after_steps(conn: &Connection, work: &[Work]) -> Result<(), RunError> {
-    if work.iter().all(|item| item.data_step.is_none()) {
+/// client, so it has no id to change. `ran_step` is true when a data step ran.
+fn replace_id_after_steps(conn: &Connection, ran_step: bool) -> Result<(), RunError> {
+    if !ran_step {
         return Ok(());
     }
     let has_meta = conn
@@ -1350,6 +1410,8 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
                 data_step: checked.file.data.as_ref().map(|_| checked.file.data_name()),
                 down,
                 private_tables: migrations.private_tables.clone(),
+                up: true,
+                stored_step: None,
             });
         }
     }
@@ -1369,7 +1431,7 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
         // Every package that the caller gives, also one with nothing pending: its tables are in the database.
         let run: BTreeSet<PackageName> =
             packages.iter().map(|migrations| migrations.package.clone()).filter(|name| !name.is_core()).collect();
-        run_files(conn, &work, true, &core_tables, &run, steps)?;
+        run_files(conn, &work, &core_tables, &run, steps)?;
     }
     for item in &work {
         tracing::debug!(package = %item.package, name = %item.name, "migration applied");
@@ -1476,6 +1538,8 @@ fn down_inner(
             data_step,
             down: None,
             private_tables: package.private_tables.clone(),
+            up: false,
+            stored_step: None,
         });
     }
     let mut skipped = SkipDataSteps;
@@ -1491,10 +1555,320 @@ fn down_inner(
             Some(core) => core_tables(std::slice::from_ref(core))?,
             None => BTreeSet::new(),
         };
-        run_files(conn, &work, false, &core_tables, &run, steps)?;
+        run_files(conn, &work, &core_tables, &run, steps)?;
     }
     tracing::info!(reversed = work.len(), "migrations reversed");
     Ok(work.iter().map(Work::applied).collect())
+}
+
+/// The applied files of one package to run down from the ledger, newest first. `sql_only`: no data step runs (an
+/// uninstall). `private_tables`: the declared private tables for the owner check (for a Rust package whose
+/// declaration is gone: the `_<package>_` names that [`leftover_objects`] finds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Down {
+    /// The package.
+    pub package: PackageName,
+    /// The ledger names of the files to reverse, newest first, with or without `.sql`.
+    pub names: Vec<String>,
+    /// True when no data step runs.
+    pub sql_only: bool,
+    /// The declared private tables of the package.
+    pub private_tables: Option<BTreeSet<String>>,
+}
+
+/// The work of one operation. `downs` in reverse dependency order (an uninstall is a [`Down`] of every applied file
+/// with `sql_only`); `uninstall` the packages whose leftovers the runner checks after their downs; `ups` in dependency
+/// order (core first).
+pub struct OperationWork<'a> {
+    /// The downs, run first.
+    pub downs: Vec<Down>,
+    /// The packages to uninstall.
+    pub uninstall: Vec<PackageName>,
+    /// The packages whose pending files run after the downs.
+    pub ups: &'a [PackageMigrations],
+    /// The ledger rows that the plan read: the runner reads the ledger again in the transaction and gives
+    /// [`RunError::PlanStale`] on a difference.
+    pub expected: Vec<LedgerEntry>,
+}
+
+/// What an operation ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationRun {
+    /// The files that ran down.
+    pub downs: Vec<Applied>,
+    /// The files that ran up.
+    pub ups: Vec<Applied>,
+}
+
+/// In one migration transaction: the downs from the ledger, then `also_before_ups` (the uninstall clean-up), then the
+/// ups, then `also_after_ups` (the `_packages` writes and the shape check), then the foreign-key check, then the commit.
+///
+/// # Errors
+///
+/// Those of [`up_with`] and [`down_with`]; [`RunError::PlanStale`], [`RunError::NoDown`], [`RunError::Irreversible`],
+/// [`RunError::UninstallNeedsDown`], [`RunError::UninstallLeftObjects`] and [`RunError::Also`]. Each error rolls back.
+pub fn run_operation(
+    conn: &mut Connection,
+    work: &OperationWork<'_>,
+    steps: &mut dyn DataStep,
+    core: &PackageMigrations,
+    also_before_ups: &mut dyn FnMut(&Connection) -> Result<(), String>,
+    also_after_ups: &mut dyn FnMut(&Connection) -> Result<(), String>,
+) -> Result<OperationRun, RunError> {
+    let span = tracing::info_span!("migrate_operation", downs = work.downs.len(), ups = work.ups.len());
+    let _entered = span.enter();
+    let mut expected = work.expected.clone();
+    expected.sort_by(|a, b| (&a.package, &a.name).cmp(&(&b.package, &b.name)));
+    let run = in_migration_transaction(conn, &[], |conn| {
+        conn.execute_batch(LEDGER).map_err(step("create the migration ledger"))?;
+        // The plan was read before the hold of the writer: the ledger must be what the plan read, or the plan is void.
+        let current = ledger(conn)?;
+        if current != expected {
+            return Err(RunError::PlanStale);
+        }
+        // Every refusal comes from `plan_operation`, before the first statement runs.
+        let planned = plan_operation(work, &current)?;
+        let core_tables = if planned.downs.iter().chain(&planned.ups).any(|item| !item.package.is_core()) {
+            core_tables(std::slice::from_ref(core))?
+        } else {
+            BTreeSet::new()
+        };
+        run_items(conn, &planned.downs, &core_tables, &planned.run, steps)?;
+        for package in &work.uninstall {
+            let names = leftover_objects(conn, package)?;
+            if !names.is_empty() {
+                return Err(RunError::UninstallLeftObjects { package: package.clone(), names });
+            }
+        }
+        also_before_ups(conn).map_err(RunError::Also)?;
+        run_items(conn, &planned.ups, &core_tables, &planned.run, steps)?;
+        replace_id_after_steps(conn, planned.downs.iter().chain(&planned.ups).any(|item| item.data_step.is_some()))?;
+        also_after_ups(conn).map_err(RunError::Also)?;
+        Ok(OperationRun { downs: planned.downs.iter().map(Work::applied).collect(), ups: planned.ups.iter().map(Work::applied).collect() })
+    })?;
+    tracing::info!(downs = run.downs.len(), ups = run.ups.len(), "operation applied");
+    Ok(run)
+}
+
+/// The files of an operation, planned against the ledger before anything runs.
+struct Planned {
+    downs: Vec<Work>,
+    ups: Vec<Work>,
+    /// The packages that can own a table: those of the ledger, of the downs and of the ups.
+    run: BTreeSet<PackageName>,
+}
+
+/// The row of `package` that `target` names (a ledger name, with or without `.sql`).
+fn find_entry<'a>(current: &'a [LedgerEntry], package: &PackageName, target: &str) -> Option<&'a LedgerEntry> {
+    current.iter().find(|row| row.package == package.as_str() && (row.name == target || row.name.strip_suffix(".sql") == Some(target)))
+}
+
+/// Reads the downs from the ledger rows and the ups against the ledger that is left after the downs. Writes nothing.
+fn plan_operation(work: &OperationWork<'_>, current: &[LedgerEntry]) -> Result<Planned, RunError> {
+    let mut resolved: Vec<(&Down, Vec<&LedgerEntry>)> = Vec::new();
+    for down in &work.downs {
+        let mut rows = Vec::new();
+        for target in &down.names {
+            let row = find_entry(current, &down.package, target)
+                .ok_or_else(|| RunError::UnknownTarget { package: down.package.clone(), target: target.clone() })?;
+            rows.push(row);
+        }
+        resolved.push((down, rows));
+    }
+    // An uninstall first: a package with a file that has no down text is refused before the down of any of its files.
+    for (down, rows) in &resolved {
+        if down.sql_only || work.uninstall.contains(&down.package) {
+            let files: Vec<String> = rows.iter().filter(|row| row.down.is_none()).map(|row| row.name.clone()).collect();
+            if !files.is_empty() {
+                return Err(RunError::UninstallNeedsDown { package: down.package.clone(), files });
+            }
+        }
+    }
+    let mut downs = Vec::new();
+    for (down, rows) in &resolved {
+        for row in rows {
+            let package = down.package.clone();
+            let section = row.down.as_deref().ok_or_else(|| RunError::NoDown { package: package.clone(), file: row.name.clone() })?;
+            let (statements, file_steps) =
+                parse_down(section).map_err(|source| RunError::Parse { package: package.clone(), file: row.name.clone(), source })?;
+            let runs_step = row.data_step && !down.sql_only;
+            if runs_step && row.down_step.is_none() {
+                return Err(RunError::Irreversible { package, name: row.name.clone() });
+            }
+            let stem = row.name.strip_suffix(".sql").unwrap_or(&row.name);
+            downs.push(Work {
+                package,
+                name: row.name.clone(),
+                checksum: String::new(),
+                statements,
+                file_steps,
+                data_step: runs_step.then(|| format!("{stem}{DATA_STEP_SUFFIX}")),
+                down: None,
+                private_tables: down.private_tables.clone(),
+                up: false,
+                stored_step: row.down_step.clone().filter(|_| runs_step),
+            });
+        }
+    }
+    let mut remaining: BTreeMap<String, Vec<LedgerRow>> = BTreeMap::new();
+    for row in current.iter().filter(|row| !downs.iter().any(|down| down.package.as_str() == row.package && down.name == row.name)) {
+        remaining.entry(row.package.clone()).or_default().push(LedgerRow {
+            name: row.name.clone(),
+            checksum: row.checksum.clone(),
+            applied_at: row.applied_at,
+        });
+    }
+    let mut ups = Vec::new();
+    for migrations in ordered(work.ups) {
+        for checked in plan(migrations, &remaining)?.into_iter().filter(|checked| !checked.applied) {
+            let parsed = parsed(&migrations.package, checked.file)?;
+            ups.push(Work {
+                package: migrations.package.clone(),
+                name: checked.file.name.clone(),
+                checksum: file_checksum(checked.file),
+                statements: parsed.up,
+                file_steps: parsed.up_files,
+                data_step: checked.file.data.as_ref().map(|_| checked.file.data_name()),
+                down: stored_down(&migrations.package, checked.file)?,
+                private_tables: migrations.private_tables.clone(),
+                up: true,
+                stored_step: None,
+            });
+        }
+    }
+    let run: BTreeSet<PackageName> = current
+        .iter()
+        .filter_map(|row| PackageName::parse(&row.package).ok())
+        .chain(work.ups.iter().map(|migrations| migrations.package.clone()))
+        .chain(work.downs.iter().map(|down| down.package.clone()))
+        .filter(|package| !package.is_core())
+        .collect();
+    Ok(Planned { downs, ups, run })
+}
+
+/// The applied files of `older`'s package after the prefix that `older` gives, newest first.
+///
+/// # Errors
+///
+/// [`RunError::BadName`] and [`RunError::DowngradeDiverged`].
+pub fn downgrade_downs(applied: &[LedgerEntry], older: &PackageMigrations) -> Result<Vec<String>, RunError> {
+    let package = &older.package;
+    let mut files = Vec::new();
+    for file in &older.files {
+        let number = number_of(&file.name).ok_or_else(|| RunError::BadName { package: package.clone(), file: file.name.clone() })?;
+        files.push((number, file));
+    }
+    files.sort_by(|a, b| (a.0, &a.1.name).cmp(&(b.0, &b.1.name)));
+    let mut rows: Vec<&LedgerEntry> = applied.iter().filter(|row| row.package == package.as_str()).collect();
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    for (index, row) in rows.iter().enumerate() {
+        let Some((_, file)) = files.get(index) else {
+            return Ok(rows[index..].iter().rev().map(|row| row.name.clone()).collect());
+        };
+        if file.name != row.name || file_checksum(file) != row.checksum {
+            return Err(RunError::DowngradeDiverged { package: package.clone(), file: file.name.clone() });
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// A loss of a down section: a loss line, a `DROP TABLE` or an `ALTER TABLE … DROP COLUMN`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loss {
+    /// The table.
+    pub table: String,
+    /// The column, or `None` when the whole table is lost.
+    pub column: Option<String>,
+}
+
+/// The losses of a stored down section, in text order.
+///
+/// # Errors
+///
+/// [`RunError::Parse`] for a section that [`crate::parse_down`] refuses.
+pub fn down_losses(section: &str) -> Result<Vec<Loss>, RunError> {
+    // A bare section has no package and no file: the error names the section.
+    let refused = |source: FileError| RunError::Parse { package: PackageName::core(), file: "the down section".to_string(), source };
+    let lines = down_loss_entries(section).map_err(refused)?;
+    let tokens = lex::tokenize(section).map_err(|source| refused(FileError::Lex { line: 1, source }))?;
+    let mut found: Vec<(usize, Loss)> = lines
+        .into_iter()
+        .map(|(at, entry)| {
+            let loss = match entry.split_once('.') {
+                Some((table, column)) => Loss { table: table.to_string(), column: Some(column.to_string()) },
+                None => Loss { table: entry, column: None },
+            };
+            (at, loss)
+        })
+        .collect();
+    for (index, token) in tokens.iter().enumerate() {
+        if let Some(loss) = dropped_by(&tokens[index..]) {
+            found.push((token.start, loss));
+        }
+    }
+    // Stable: a loss line and the drop that follows it keep the order of the text.
+    found.sort_by_key(|(at, _)| *at);
+    Ok(found.into_iter().map(|(_, loss)| loss).collect())
+}
+
+/// The loss of the statement that starts at `tokens[0]`: `DROP TABLE [IF EXISTS] <table>` or
+/// `ALTER TABLE <table> DROP [COLUMN] <column>`.
+fn dropped_by(tokens: &[lex::Token<'_>]) -> Option<Loss> {
+    // The name at `at`, with the schema in front of it left out.
+    let table_at = |at: usize| match tokens.get(at + 1) {
+        Some(dot) if dot.kind == lex::TokenKind::Dot => tokens.get(at + 2).and_then(lex::Token::name).map(|table| (table, at + 3)),
+        _ => tokens.get(at).and_then(lex::Token::name).map(|table| (table, at + 1)),
+    };
+    let first = tokens.first()?;
+    let second = tokens.get(1)?;
+    if first.is_word("DROP") && second.is_word("TABLE") {
+        let at = if tokens.get(2).is_some_and(|word| word.is_word("IF")) && tokens.get(3).is_some_and(|word| word.is_word("EXISTS")) {
+            4
+        } else {
+            2
+        };
+        return table_at(at).map(|(table, _)| Loss { table, column: None });
+    }
+    if first.is_word("ALTER") && second.is_word("TABLE") {
+        let (table, next) = table_at(2)?;
+        if !tokens.get(next)?.is_word("DROP") {
+            return None;
+        }
+        let at = if tokens.get(next + 1).is_some_and(|word| word.is_word("COLUMN")) { next + 2 } else { next + 1 };
+        let column = tokens.get(at)?.name()?;
+        return Some(Loss { table, column: Some(column) });
+    }
+    None
+}
+
+/// The names of `sqlite_schema` that `package` owns (`<package>_…`, `_<package>_…`).
+///
+/// # Errors
+///
+/// [`RunError::Step`].
+pub fn leftover_objects(conn: &Connection, package: &PackageName) -> Result<Vec<String>, RunError> {
+    // Two ranges of the lower-case names, `<package>_…` and `_<package>_…`: '`' is the character after '_'. No SQL text
+    // is built from the name; the range ends are bound.
+    let word = package.as_str();
+    let bounds = [format!("{word}_"), format!("{word}`"), format!("_{word}_"), format!("_{word}`")];
+    let names: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_schema WHERE (lower(name) >= ?1 AND lower(name) < ?2) OR (lower(name) >= ?3 AND lower(name) < ?4) ORDER BY name",
+        )
+        .and_then(|mut statement| statement.query_map(rusqlite::params![bounds[0], bounds[1], bounds[2], bounds[3]], |r| r.get(0))?.collect())
+        .map_err(step("read the objects of the package"))?;
+    // A name that has no `_` after the package word, or whose word is another package's, is not the package's.
+    let owners = BTreeSet::from([package.clone()]);
+    Ok(names.into_iter().filter(|name| ferrobase_data::table_owner(name, &owners).is_some()).collect())
+}
+
+/// The applied files of `package` whose stored `down` is `NULL`, in name order.
+#[must_use]
+pub fn files_with_no_down(applied: &[LedgerEntry], package: &PackageName) -> Vec<String> {
+    let mut names: Vec<String> =
+        applied.iter().filter(|row| row.package == package.as_str() && row.down.is_none()).map(|row| row.name.clone()).collect();
+    names.sort();
+    names
 }
 
 /// The applied and pending migrations of each package, core first, then in the order given. A pure read: it creates no ledger.
