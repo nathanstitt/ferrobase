@@ -1,5 +1,5 @@
 //! The table of the installed packages (plan 4a-1, Task 9): `record_packages` inserts a new row, updates a row whose version,
-//! manifest, schema or source changed, and writes nothing for an equal row. The clock is a `TestClock` that only the test
+//! manifest, schema, source or grants changed, and writes nothing for an equal row. The clock is a `TestClock` that only the test
 //! moves.
 use std::{sync::Arc, time::Duration};
 

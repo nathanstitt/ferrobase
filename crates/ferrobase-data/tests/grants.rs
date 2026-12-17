@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 
 use ferrobase_data::PackageName;
-use ferrobase_data::grants::{Capability, Grants, PackageGrants, host_matches, pattern_covers};
+use ferrobase_data::grants::{Capability, Grants, PackageGrants, UrlHost, host_matches, pattern_covers};
 
 fn name(text: &str) -> PackageName {
     PackageName::parse(text).unwrap()
@@ -21,7 +21,7 @@ fn the_grants_column_reads_and_writes_one_form() {
     assert_eq!(parsed, grants(&["api.example.com"], true, &["feed"]));
     assert_eq!(parsed.to_json(), text);
     assert_eq!(Grants::default().to_json(), r#"{"fetch":[],"sql":false,"listen":[]}"#);
-    for bad in [r#"{"extra":1}"#, r#"{"sql":"yes"}"#, "[]"] {
+    for bad in [r#"{"extra":1}"#, r#"{"sql":"yes"}"#, "[]", "null", r#"{"sql":false,"sql":true}"#] {
         assert!(Grants::parse(bad).is_err(), "{bad}");
     }
 }
@@ -47,9 +47,19 @@ fn a_host_matches_by_the_rules() {
         ("127.0.0.1", "[::1]", false),
         ("*", "", false),
         ("api.example.com", "", false),
+        ("*.example.com", "A.EXAMPLE.COM", true),
+        ("*.example.com", "a.example.com.", true),
+        ("[::1]", "[::1]", true),
+        // The host is read as `url` reads it: `0177.0.0.1` is `127.0.0.1`, an IP literal, so no wildcard matches it.
+        ("*.0.0.1", "0177.0.0.1", false),
+        ("127.0.0.1", "0177.0.0.1", true),
     ];
     for (pattern, host, expected) in table {
-        assert_eq!(host_matches(pattern, host), expected, "({pattern:?}, {host:?}, {expected})");
+        let matched = UrlHost::parse(host).is_some_and(|host| host_matches(pattern, &host));
+        assert_eq!(matched, expected, "({pattern:?}, {host:?}, {expected})");
+    }
+    for not_bare in ["a.com/path", "u@a.com", "a.com:8080", "a.com?x", "a.com#x"] {
+        assert!(UrlHost::parse(not_bare).is_none(), "{not_bare}");
     }
 }
 
@@ -101,7 +111,7 @@ fn package_grants_answer_for_each_package() {
 
     let app = PackageGrants::app_code([notes.clone()]);
     let of = app.of(&notes).unwrap();
-    assert!(of.allows_host("x.test"));
+    assert!(of.allows_host(&UrlHost::parse("x.test").unwrap()));
     assert!(app.allows_sql(&notes));
 
     let mut none = PackageGrants::default();

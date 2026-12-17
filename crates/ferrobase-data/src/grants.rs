@@ -65,12 +65,12 @@ impl Grants {
     /// # Errors
     /// `GrantsError` for another form.
     pub fn parse(text: &str) -> Result<Grants, GrantsError> {
-        // Serde reads a struct from an array too, so the shape is checked first.
-        let value: serde_json::Value = serde_json::from_str(text).map_err(|error| GrantsError(error.to_string()))?;
-        if !value.is_object() {
+        // Serde reads a struct from an array too, so the shape is checked first. The struct is read from the text, not from
+        // a `Value`, because a `Value` keeps the last of two equal keys and the struct refuses the second one.
+        if !text.trim_start().starts_with('{') {
             return Err(GrantsError("not an object".to_string()));
         }
-        serde_json::from_value(value).map_err(|error| GrantsError(error.to_string()))
+        serde_json::from_str(text).map_err(|error| GrantsError(error.to_string()))
     }
 
     /// The column text: the three keys, in the order fetch, sql, listen.
@@ -107,7 +107,7 @@ impl Grants {
 
     /// True when a fetch pattern matches the URL host `host` (ruling 5).
     #[must_use]
-    pub fn allows_host(&self, host: &str) -> bool {
+    pub fn allows_host(&self, host: &UrlHost) -> bool {
         self.fetch.iter().any(|pattern| host_matches(pattern, host))
     }
 
@@ -160,22 +160,48 @@ impl Grants {
     }
 }
 
+/// A host in the form that `url` gives: lower case, one trailing `.` removed, IPv4 in dotted form, IPv6 in brackets. Only
+/// the constructors make one, so `host_matches` cannot get raw text such as `0177.0.0.1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlHost(String);
+
+impl UrlHost {
+    /// The host of `url`; `None` for a URL with no host.
+    #[must_use]
+    pub fn of_url(url: &url::Url) -> Option<UrlHost> {
+        let host = url.host_str()?;
+        let host = host.strip_suffix('.').unwrap_or(host);
+        if host.is_empty() { None } else { Some(UrlHost(host.to_string())) }
+    }
+
+    /// The host of the text `text` (a bare host: no scheme, port, path or user), read as `url` reads it.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<UrlHost> {
+        let url = url::Url::parse(&format!("http://{text}/")).ok()?;
+        let bare = url.username().is_empty() && url.password().is_none() && url.port().is_none() && url.path() == "/";
+        if bare && url.query().is_none() && url.fragment().is_none() { UrlHost::of_url(&url) } else { None }
+    }
+
+    /// The host text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// True when the pattern `pattern` matches the URL host `host` (ruling 5).
 #[must_use]
-pub fn host_matches(pattern: &str, host: &str) -> bool {
-    let host = normal_host(host);
-    if host.is_empty() {
-        return false;
-    }
+pub fn host_matches(pattern: &str, host: &UrlHost) -> bool {
+    let host = host.as_str();
     if pattern == "*" {
         return true;
     }
-    if is_ip_literal(&host) {
+    if is_ip_literal(host) {
         return pattern == host;
     }
     match pattern.strip_prefix("*.") {
         None => pattern == host,
-        Some(suffix) => is_below(&host, suffix),
+        Some(suffix) => is_below(host, suffix),
     }
 }
 
@@ -191,11 +217,6 @@ pub fn pattern_covers(granted: &str, asked: &str) -> bool {
     let Some(suffix) = granted.strip_prefix("*.") else { return false };
     let host = asked.strip_prefix("*.").unwrap_or(asked);
     !is_ip_literal(host) && is_below(host, suffix)
-}
-
-fn normal_host(host: &str) -> String {
-    let lower = host.to_ascii_lowercase();
-    lower.strip_suffix('.').map_or(lower.clone(), str::to_string)
 }
 
 fn is_ip_literal(host: &str) -> bool {

@@ -340,7 +340,9 @@ async fn a_swap_changes_the_grants() {
 fn a_single_bundle_has_the_app_grant() {
     let single = Bundle::single(name("notes"), "", None, "b");
     assert!(single.grants.allows_sql(&name("notes")));
-    assert!(single.grants.of(&name("notes")).is_some_and(|grants| grants.allows_host("api.example.test")));
+    assert!(single.grants.of(&name("notes")).is_some_and(|grants| {
+        ferrobase_data::grants::UrlHost::parse("api.example.test").is_some_and(|host| grants.allows_host(&host))
+    }));
     assert_eq!(Bundle::empty().grants, PackageGrants::default());
 }
 
