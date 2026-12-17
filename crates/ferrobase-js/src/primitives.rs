@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use ferrobase_data::{
     AggregateQuery, Authority, CheckOperation, CollectionName, Database, DbError, ExpandPlan, HookSession, JobCommit, JobWriteKey,
-    KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageName, QueryError, Row, RowId, Schema, SqlScope, SqlValue,
-    TxHandle, TxReply, TxRequest, User, Value as RowValue, WriteClaim, WriteKey, condition_from_str,
+    KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants, PackageName, QueryError, Row, RowId, Schema,
+    SqlScope, SqlValue, TxHandle, TxReply, TxRequest, User, Value as RowValue, WriteClaim, WriteKey, condition_from_str,
 };
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
@@ -130,6 +130,8 @@ pub(crate) struct Outside {
     pub(crate) package: PackageName,
     /// The installed packages and the peers of each: what the package of the request can address.
     pub(crate) access: Arc<PackageAccess>,
+    /// The capabilities of each package, from the generation of the call.
+    pub(crate) grants: Arc<PackageGrants>,
     /// The registration table of the generation of the call: the jobs that its code defines.
     pub(crate) registrations: Arc<crate::Registrations>,
     /// The environment and the run of the call when it is a seed (`TopTarget::Seed`); `None` for each other call. The seed
@@ -218,6 +220,20 @@ struct Parsed {
 
 fn error(code: &'static str, message: impl Into<String>) -> DbError {
     DbError { code, message: message.into(), field: None, reason: None }
+}
+
+/// Refuses `db.sql` of a package with no grant `sql` (spec 16.3; ruling 7).
+fn refuse_ungranted_sql(request: &Request, name: &str, package: &PackageName, grants: &PackageGrants) -> Result<(), DbError> {
+    if !matches!(request, Request::Data(TxRequest::Sql { .. })) || grants.allows_sql(package) {
+        return Ok(());
+    }
+    Err(error(
+        "capability_missing",
+        format!(
+            "{name}: the package {package} has no grant sql: an app package asks for it in the capabilities of its manifest; \
+             an operator package needs `ferrobase package grant {package}:sql`"
+        ),
+    ))
 }
 
 fn unavailable(name: &str, why: &str) -> DbError {
@@ -914,7 +930,12 @@ async fn serve_package_secret(outside: &Outside, name: &str, key: &str) -> Strin
 
 /// The answer to a request of `tokens` or `codes` that a guard, a hook or a data step made, or `None` for each other
 /// request. A token works in a hook (ruling 23: each call kind but a guard and the load); a code does not.
-pub(crate) fn secret_in_lease(scope: &CallScope, text: &str, pool: &Pool, who: (&PackageName, &Arc<PackageAccess>)) -> Option<String> {
+pub(crate) fn secret_in_lease(
+    scope: &CallScope,
+    text: &str,
+    pool: &Pool,
+    who: (&PackageName, &Arc<PackageAccess>, &PackageGrants),
+) -> Option<String> {
     if !text.contains("\"token.") && !text.contains("\"code.") {
         return None;
     }
@@ -938,13 +959,20 @@ pub(crate) fn hook_request(
     scope: &CallScope,
     request: &str,
     schema: Option<&Schema>,
-    who: (&PackageName, &Arc<PackageAccess>),
+    who: (&PackageName, &Arc<PackageAccess>, &PackageGrants),
 ) -> Result<TxRequest, String> {
     let parsed = parse(request, schema, who.0, who.1).map_err(|refusal| error_text(&refusal))?;
     let refuse = |refusal: DbError| Err(error_text(&refusal));
     let name = parsed.name.as_str();
     if parsed.key.is_some() {
         return refuse(invalid(name, "only a job run has write keys"));
+    }
+    // The global `db` is refused in a hook below, before any grant check; a data step needs no grant (ruling 7).
+    if matches!(scope, CallScope::Hook)
+        && parsed.view != View::Global
+        && let Err(refusal) = refuse_ungranted_sql(&parsed.request, name, who.0, who.2)
+    {
+        return refuse(refusal);
     }
     match (scope, parsed.view, parsed.request) {
         (_, View::Route | View::Admin, _) => refuse(unavailable(name, "the views route and admin work only in a route call")),
@@ -1004,7 +1032,9 @@ pub(crate) async fn serve_outside(scope: &mut CallScope, outside: &Outside, requ
     let schema = outside.database.schema();
     let ruled = match parse(request, Some(&schema), &outside.package, &outside.access) {
         Ok(mut parsed) => match fresh_caller(outside, &parsed).await {
-            Ok(fresh) => route_rules(scope, outside, &mut parsed, fresh.as_ref()).map(|()| parsed),
+            Ok(fresh) => route_rules(scope, outside, &mut parsed, fresh.as_ref())
+                .and_then(|()| refuse_ungranted_sql(&parsed.request, &parsed.name, &outside.package, &outside.grants))
+                .map(|()| parsed),
             Err(refusal) => Err(refusal),
         },
         Err(refusal) => Err(refusal),

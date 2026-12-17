@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{
-    Authority, CollectionName, Database, Durability, Options, PackageAccess, PackageName, Peers, Schema, TestClock, Value,
+    Authority, CollectionName, Database, Durability, Options, PackageAccess, PackageGrants, PackageName, Peers, Schema, TestClock, Value,
 };
 use ferrobase_js::{
     Bundle, BundleModule, BundlePackage, Cron, JobSettings, Jobs, Pool, PoolDataSteps, PoolSettings, RouteLimits, RouteLookup,
@@ -175,6 +175,7 @@ fn bundle_of(entries: &[(&str, String)]) -> Bundle {
             .map(|(package, _)| BundlePackage { package: name(package), entry: format!("server/{package}.js") })
             .collect(),
         access: access(),
+        grants: Default::default(),
         build_id: "primitives".to_string(),
         step_modules: Default::default(),
     }
@@ -215,7 +216,9 @@ struct Stack {
 fn stack(notes: &str, crm: &str) -> Stack {
     let logs = Capturing::start();
     let timer = TestTimer::held();
-    let bundle = bundle_of(&[("notes", notes.to_string()), ("crm", crm.to_string()), ("quiet", String::new())]);
+    let mut bundle = bundle_of(&[("notes", notes.to_string()), ("crm", crm.to_string()), ("quiet", String::new())]);
+    // `sqlreach` of both packages proves the peer check, so each has the grant `sql`.
+    bundle.grants = PackageGrants::app_code([name("notes"), name("crm")]);
     let pool = Pool::start_with_timer(bundle, Arc::new(schema()), settings(), timer.clone())
         .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
     let dir = tempfile::tempdir().unwrap();

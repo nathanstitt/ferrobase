@@ -88,6 +88,7 @@ fn bundle_of(entries: &[(&str, &str)]) -> Bundle {
             .map(|(package, _)| BundlePackage { package: name(package), entry: format!("server/{package}.js") })
             .collect(),
         access: access(),
+        grants: Default::default(),
         build_id: "package-config".to_string(),
         step_modules: Default::default(),
     }

@@ -190,6 +190,7 @@ mod tests {
             ],
             packages: vec![entry("notes"), entry("crm")],
             access: PackageAccess::new([(name("notes"), Default::default()), (name("crm"), Default::default())].into()),
+            grants: ferrobase_data::PackageGrants::default(),
             build_id: String::new(),
             step_modules: Default::default(),
         })

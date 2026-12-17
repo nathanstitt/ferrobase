@@ -1678,13 +1678,14 @@ impl Place {
         };
         let route = call.route.as_ref().map(|route| route.scope());
         let access = self.generation.access.clone();
+        let grants = self.generation.grants.clone();
         let registrations = self.generation.registrations.clone();
         let seed = match &call.target {
             TopTarget::Seed { run, .. } => Some(run.clone()),
             _ => None,
         };
         let outside =
-            Outside { database, pool, origin: call.origin.clone(), ends, claim, job, route, package, access, registrations, seed };
+            Outside { database, pool, origin: call.origin.clone(), ends, claim, job, route, package, access, grants, registrations, seed };
         let answer = serve_outside(scope, &outside, text).await;
         // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread
         // (an `after` run): the drop of the pool joins the threads of the pool, so it goes to a helper thread.

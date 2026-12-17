@@ -54,7 +54,14 @@ fn fixture(count: usize, registrations: usize) -> Result<Bundle, String> {
         names.iter().map(|name| BundleModule { name: module_of(name), code: entry(name.as_str(), registrations), map: None }).collect();
     let packages = names.iter().map(|name| BundlePackage { package: name.clone(), entry: module_of(name) }).collect();
     let access = PackageAccess::new(names.iter().map(|name| (name.clone(), Default::default())).collect());
-    Ok(Bundle { modules, packages, access, build_id: "packages-load-cost".to_string(), step_modules: Default::default() })
+    Ok(Bundle {
+        modules,
+        packages,
+        access,
+        grants: Default::default(),
+        build_id: "packages-load-cost".to_string(),
+        step_modules: Default::default(),
+    })
 }
 
 /// The text of the file `relative` of the build `dir`.
@@ -89,7 +96,14 @@ fn real_build(dir: &Path) -> Result<Bundle, String> {
         modules.push(module(text(chunk, "file")?, text(chunk, "map")?)?);
     }
     let access = PackageAccess::new(names.into_iter().map(|name| (name, Default::default())).collect());
-    Ok(Bundle { modules, packages, access, build_id: text(&manifest, "buildId")?.to_string(), step_modules: Default::default() })
+    Ok(Bundle {
+        modules,
+        packages,
+        access,
+        grants: Default::default(),
+        build_id: text(&manifest, "buildId")?.to_string(),
+        step_modules: Default::default(),
+    })
 }
 
 /// Loads `bundle` `LOADS` times and prints the line of the case. Each load must work, and give `registrations`

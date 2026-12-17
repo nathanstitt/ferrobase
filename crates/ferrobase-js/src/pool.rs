@@ -302,6 +302,8 @@ pub(crate) struct Generation {
     pub(crate) registrations: Arc<Registrations>,
     /// The installed packages and the peers of each: what a call of a package can address.
     pub(crate) access: Arc<PackageAccess>,
+    /// The capabilities of each package, from the bundle. A swap may change them (plan 4f, ruling 9).
+    pub(crate) grants: Arc<ferrobase_data::PackageGrants>,
     /// The holds on the generation: each write lease of it and each of its `after` runs that waits in the backlog. An
     /// old shared thread of the generation ends only when it has no call and the generation has no hold: a commit of an
     /// old lease, and a run that waits, run the `after` hooks of their generation on it (the ruling after review 6 of
@@ -581,7 +583,8 @@ fn load(
     }
     let shared = threads.split_off(settings.write_runtimes);
     let access = Arc::new(bundle.access.clone());
-    let generation = Arc::new(Generation { number, bundle, table, stacks, registrations, access, holds: AtomicUsize::new(0) });
+    let grants = Arc::new(bundle.grants.clone());
+    let generation = Arc::new(Generation { number, bundle, table, stacks, registrations, access, grants, holds: AtomicUsize::new(0) });
     Ok(Loaded { write: threads, shared, generation })
 }
 
@@ -1384,18 +1387,33 @@ impl Pool {
         settings.server_sessions = 1;
         settings.shared_threads = 0;
         settings.serial = false;
-        let mut bundle = Bundle::single(package.clone(), code, None, STORED_STEP_BUILD);
-        // The step gets the access that the same step has from the file: its package with its peers.
-        let access = self.access();
-        if access.is_installed(package.as_str()) {
-            bundle.access = (*access).clone();
-        }
+        let bundle = self.stored_step_bundle(package, code);
         let stored = Pool::start_with_timer(bundle, self.schema.clone(), settings, self.shared.timer.clone())
             .map_err(|error| format!("the stored module of the data step {key} does not load: {error}"))?;
         let Some(index) = stored.registrations().migration_steps.get(key).and_then(|&(_, down)| down) else {
             return Err(format!("the stored module of the data step {key} registers no `down` function for it"));
         };
         crate::migration_step::call_step(&stored, conn, package, migration, index, limit)
+    }
+
+    /// The bundle of the stored step module `code` of `package` (`run_stored_step`).
+    fn stored_step_bundle(&self, package: &PackageName, code: &str) -> Bundle {
+        let mut bundle = Bundle::single(package.clone(), code, None, STORED_STEP_BUILD);
+        // The step gets the access that the same step has from the file: its package with its peers.
+        let access = self.access();
+        if access.is_installed(package.as_str()) {
+            bundle.access = (*access).clone();
+        }
+        // A data step needs no grant, and `single` would give an operator package each capability (plan 4f, ruling 35).
+        bundle.grants = ferrobase_data::PackageGrants::default();
+        bundle
+    }
+
+    /// The bundle that `run_stored_step` loads for the step module `code` of `package`: tests read its grants.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn stored_step_bundle_for_tests(&self, package: &PackageName, code: &str) -> Bundle {
+        self.stored_step_bundle(package, code)
     }
 
     /// The installed packages and the peers of each, in the current generation.

@@ -140,6 +140,7 @@ fn two_package_pool() -> Arc<Pool> {
             .collect(),
         packages: packages.iter().map(|package| BundlePackage { package: name(package), entry: format!("server/{package}.js") }).collect(),
         access,
+        grants: Default::default(),
         build_id: "seed-runtime".to_string(),
         step_modules: Default::default(),
     };

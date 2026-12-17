@@ -37,6 +37,7 @@ fn bundle(entries: &[(&str, &str)]) -> Bundle {
             .map(|(package, _)| BundlePackage { package: name(package), entry: format!("server/{package}.js") })
             .collect(),
         access: PackageAccess::new(entries.iter().map(|(package, _)| (name(package), ferrobase_data::Peers::default())).collect()),
+        grants: Default::default(),
         build_id: "seed".to_string(),
         step_modules: Default::default(),
     }
