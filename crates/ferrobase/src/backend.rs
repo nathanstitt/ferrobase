@@ -129,9 +129,13 @@ impl Control {
 ///
 /// The hook of the ops is set already, or the socket did not start.
 pub(crate) async fn start_backend_control(backend: &Backend, data: &Path) -> anyhow::Result<Control> {
-    // `dev` starts its Rust packages after this call, so the op `package.list` has no states here: `package list` reads the
-    // state offline from a `dev` server.
-    crate::server_ops::ServerOps { backup: None, push: Some(backend.push.clone()), packages: None }.install(&backend.auth)?;
+    // `dev` starts its Rust packages before this call, so the op `package.list` answers the states that this backend
+    // decided (with the app layer and the env file of `dev`), not the offline ones.
+    let packages = backend
+        .rust
+        .as_ref()
+        .map(|running| crate::server_ops::PackageList { database: backend.database.clone(), states: running.states.clone() });
+    crate::server_ops::ServerOps { backup: None, push: Some(backend.push.clone()), packages }.install(&backend.auth)?;
     start_control(backend.auth.clone(), data).await
 }
 

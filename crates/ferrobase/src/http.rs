@@ -25,7 +25,27 @@ pub const CORE_API_SEGMENTS: &[&str] = &["auth", "files", "push"];
 
 /// The paths that the core serves and a Rust package cannot declare as a top-level path (ruling 13): a declared path that
 /// is, or lies below, or holds one of these is `path_conflict`. `/__ferrobase` is the dev client of `ferrobase dev`.
-pub const CORE_PATH_PREFIXES: &[&str] = &["/api", "/ws", "/ota", "/.well-known/acme-challenge", "/__ferrobase"];
+///
+/// The list also holds the paths that the web app and the stock paths of `dev` answer, so that a package path cannot
+/// shadow them: `/assets`, `/index.html` and `/manifest.json` of the web build, `/status`, the sockets `/message` and
+/// `/hot`, `/symbolicate`, and `/_one` (the stub of a one-artifact build). `check_paths` adds the paths that `dev`
+/// refuses with 404 (`dev::native::is_refused_path`) and a bundle (`dev::native::is_bundle_path`, which covers
+/// `/index.bundle`), which those two functions own.
+pub const CORE_PATH_PREFIXES: &[&str] = &[
+    "/api",
+    "/ws",
+    "/ota",
+    "/.well-known/acme-challenge",
+    "/__ferrobase",
+    "/assets",
+    "/index.html",
+    "/manifest.json",
+    "/status",
+    "/message",
+    "/hot",
+    "/symbolicate",
+    "/_one",
+];
 
 /// The router: `/ws` for the sync protocol (behind `plain_http`), `api` below `/api/` (the router of
 /// [`ferrobase_auth::http::api_without_rest`], before the static site), `routes` for `/api/<package>` and the 404 JSON

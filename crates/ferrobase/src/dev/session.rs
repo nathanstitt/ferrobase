@@ -1299,6 +1299,11 @@ impl DevSession {
         if let Ok(Some(line)) = backend.auth.setup_token_line() {
             eprintln!("{line}");
         }
+        // The packages start first: the op `package.list` of the control socket answers their states.
+        if let Err(error) = start_rust(&inputs, &mut backend, &package_layers).await {
+            let _ = backend.stop_until(Stop::Final, Limit::default().start()).await;
+            return Err(error);
+        }
         let control = match start_backend_control(&backend, &data).await {
             Ok(control) => control,
             Err(error) => {
@@ -1307,11 +1312,6 @@ impl DevSession {
                 return Err(error);
             }
         };
-        if let Err(error) = start_rust(&inputs, &mut backend, &package_layers).await {
-            control.stop().await;
-            let _ = backend.stop_until(Stop::Final, Limit::default().start()).await;
-            return Err(error);
-        }
         let stop_limit = Limit::default();
         let secret = Arc::new(secret);
         let (clients, client_events) = Clients::new(session.clone(), secret.clone());

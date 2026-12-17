@@ -277,3 +277,29 @@ fn offline_state() {
     assert_eq!((&row["state"], &row["stateSource"]), (&json!("active"), &json!("offline")), "{row}");
     assert_eq!(row["missing"], json!([]), "{row}");
 }
+
+/// R5: the offline state reads the `.env` file of the data directory (a secret from it makes the package active) and its
+/// configuration file (a file that the checks refuse is an error of `package list`; a secret is never read from it, so a
+/// valid file with no token leaves the package inactive).
+#[test]
+fn offline_state_reads_the_env_file_and_the_config_file() {
+    let app = fbtest_app();
+    let data = private_dir();
+    drop(start(app.path(), data.path(), &[]).stop());
+
+    let env_file = data.path().join(".env");
+    std::fs::write(&env_file, "FERROBASE_PKG_FBTEST_TOKEN=t1\n").unwrap();
+    std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let row = listed(data.path(), &[]);
+    assert_eq!((&row["state"], &row["stateSource"]), (&json!("active"), &json!("offline")), "{row}");
+    std::fs::remove_file(&env_file).unwrap();
+
+    config_file(data.path(), "[pkg.fbtest]\ngreeting = \"hi\"\n");
+    let row = listed(data.path(), &[]);
+    assert_eq!((&row["state"], &row["missing"]), (&json!("inactive"), &json!(["pkg.fbtest.token"])), "{row}");
+
+    config_file(data.path(), "this is [not toml\n");
+    let output = ferrobase(&["package", "list", "--data", data.path().to_str().unwrap(), "--json"]).output().unwrap();
+    assert_ne!(output.status.code(), Some(0), "a configuration file that does not parse must stop the list");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ferrobase.toml"), "{}", String::from_utf8_lossy(&output.stderr));
+}

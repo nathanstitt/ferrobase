@@ -696,20 +696,26 @@ async fn handle(State(service): State<Arc<RouteService>>, ConnectInfo(peer): Con
     if let Some(package) = package
         && let Some(route) = rust.package(&package)
     {
-        let refusal = admit_request(service.caller.as_ref(), &service.plain_http, request.headers(), request.extensions(), peer.ip());
+        let (parts, body) = request.into_parts();
+        let refusal = admit_request(service.caller.as_ref(), &service.plain_http, &parts.headers, &parts.extensions, peer.ip());
         return match refusal {
-            Some(refusal) => refusal,
-            None => RustRoutes::answer(route, &package, request).await,
+            // The package reads its body itself; a refusal leaves it unread, as a refusal of a JavaScript route does.
+            Some(refusal) => finish_unread_body(&service, Some(body), refusal),
+            None => RustRoutes::answer(route, &package, Request::from_parts(parts, body)).await,
         };
     }
     let (parts, body) = request.into_parts();
     let mut body = Some(body);
     let response = serve(&service, &parts, peer.ip(), &mut body).await;
-    // A body that the answer did not read (a refusal before the body, a `GET` with a body) is read and dropped, and the
-    // connection closes after the answer: no unread byte makes the kernel reset it.
+    finish_unread_body(&service, body, response)
+}
+
+/// A body that the answer did not read (a refusal before the body, a `GET` with a body) is read and dropped, and the
+/// connection closes after the answer: no unread byte makes the kernel reset it.
+fn finish_unread_body(service: &Arc<RouteService>, body: Option<Body>, response: Response) -> Response {
     match body {
         Some(body) if !axum::body::HttpBody::is_end_stream(&body) => {
-            drain_later(&service, BodyStream::new(body));
+            drain_later(service, BodyStream::new(body));
             closing(response)
         }
         _ => response,

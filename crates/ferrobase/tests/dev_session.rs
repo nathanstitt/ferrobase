@@ -1152,3 +1152,41 @@ async fn dev_serves_a_rust_package() {
     assert!(body.contains("package_inactive") && body.contains("pkg.fbtest.token"), "{body}");
     inactive.stop().await;
 }
+
+/// The row of `fbtest` that `package list` gives for the data directory `data`.
+async fn fbtest_row(data: &std::path::Path) -> Value {
+    let outcome = ferrobase::package_command::list(data, true).await.unwrap();
+    let list: Value = serde_json::from_str(&outcome.stdout).unwrap();
+    list["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "fbtest")
+        .cloned()
+        .unwrap_or_else(|| panic!("no fbtest in {list}"))
+}
+
+/// `package list` on a running `dev` server gives the states that the server decided, with the dev env file (here the
+/// only source of the secret), not the offline ones. A restart of the backend gives the new states.
+#[tokio::test]
+async fn package_list_on_dev_gives_the_live_states() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let env_file = dir.path().join("token.env");
+    std::fs::write(&env_file, "FERROBASE_PKG_FBTEST_TOKEN=t1\n").unwrap();
+    std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let added = [("package.json", FBTEST_PACKAGE_JSON)];
+    let active = Harness::start(&fixture(), &added, |options| options.settings.auth.env_file = Some(env_file.clone())).await;
+    let row = fbtest_row(&active.data).await;
+    assert_eq!((row["stateSource"].as_str(), row["state"].as_str()), (Some("server"), Some("active")), "{row}");
+    active.stop().await;
+
+    let inactive = Harness::start(&fixture(), &added, |_| {}).await;
+    let row = fbtest_row(&inactive.data).await;
+    assert_eq!((row["stateSource"].as_str(), row["state"].as_str()), (Some("server"), Some("inactive")), "{row}");
+    assert_eq!(row["missing"], json!(["pkg.fbtest.token"]), "{row}");
+    inactive.stop().await;
+}

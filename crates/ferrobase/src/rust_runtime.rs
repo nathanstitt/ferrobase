@@ -22,6 +22,8 @@ use serde_json::json;
 use tower::ServiceExt as _;
 
 use crate::app::App;
+use crate::dev::native::{is_bundle_path, is_refused_path};
+use crate::files_http;
 use crate::http::CORE_PATH_PREFIXES;
 use crate::routes_http::{self, NoCallers, RouteCaller};
 
@@ -129,12 +131,18 @@ impl TopLevel {
         let routes = (self.routes)();
         let path = request.uri().path().to_owned();
         let (Some(route), Some(package)) = (routes.top_level(&path), routes.top_level_owner(&path)) else { return Err(Box::new(request)) };
-        let response = match request.extensions().get::<ConnectInfo<SocketAddr>>() {
-            None => routes_http::refuse(500, "server_error", "the server could not answer this request"),
-            Some(ConnectInfo(peer)) => match self.refusal(&request, peer.ip()) {
-                Some(refusal) => refusal,
-                None => RustRoutes::answer(route, package, request).await,
-            },
+        let refusal = match request.extensions().get::<ConnectInfo<SocketAddr>>() {
+            None => Some(routes_http::refuse(500, "server_error", "the server could not answer this request")),
+            Some(ConnectInfo(peer)) => self.refusal(&request, peer.ip()),
+        };
+        let response = match refusal {
+            // The package reads its body itself; a refusal leaves it unread, so the layer reads the rest for a while and the
+            // connection closes after the answer (as for the routes of `/api/<package>`).
+            Some(refusal) => {
+                let clock: Arc<dyn ferrobase_data::Clock> = Arc::new(ferrobase_data::SystemClock);
+                files_http::finish_unread(&clock, Some(request.into_body()), refusal)
+            }
+            None => RustRoutes::answer(route, package, request).await,
         };
         Ok(routes_http::finish(response).await)
     }
@@ -193,6 +201,12 @@ pub fn check_paths(app: &App) -> anyhow::Result<()> {
     for package in app.packages.iter().filter_map(|package| package.rust()) {
         let decl = package.decl();
         for path in decl.top_level_paths {
+            if is_refused_path(path) || is_bundle_path(path) {
+                bail!(
+                    "path_conflict: the path {path} of the package {} is a path that `dev` answers for the native client of React Native",
+                    decl.name
+                );
+            }
             if let Some((other, owner)) = taken.iter().find(|(other, _)| overlaps(path, other)) {
                 bail!(
                     "path_conflict: the path {path} of the package {} and the path {other} of {owner} overlap: a path and each path below it belong to one owner",
@@ -399,8 +413,16 @@ mod tests {
     use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, RustPackages};
     use serde_json::json;
 
-    use super::{RustRunning, RustStart, check_paths, start_rust_packages};
+    use std::future::IntoFuture as _;
+    use std::net::{IpAddr, SocketAddr};
+
+    use axum::extract::Request;
+    use axum::response::IntoResponse as _;
+    use ferrobase_auth::http::PlainHttpPeers;
+
+    use super::{RoutesSource, RustRoute, RustRoutes, RustRunning, RustStart, TopLevel, check_paths, start_rust_packages};
     use crate::app::App;
+    use crate::routes_http::{self, CallerRefusal, RouteCaller};
 
     const fn decl(name: &'static str, paths: &'static [&'static str]) -> PackageDecl {
         PackageDecl {
@@ -558,6 +580,36 @@ mod tests {
         }
     }
 
+    static SHADOW: [PackageDecl; 12] = [
+        decl("shadowa", &["/assets"]),
+        decl("shadowb", &["/assets/app"]),
+        decl("shadowc", &["/status"]),
+        decl("shadowd", &["/index.bundle"]),
+        decl("shadowe", &["/index.html"]),
+        decl("shadowf", &["/manifest.json"]),
+        decl("shadowg", &["/message"]),
+        decl("shadowh", &["/open-url"]),
+        decl("shadowi", &["/inspector/device"]),
+        decl("shadowj", &["/x/y.bundle"]),
+        decl("shadowk", &["/_one"]),
+        decl("shadowl", &["/symbolicate"]),
+    ];
+
+    /// A top-level path that the web app or the stock React Native paths of `dev` answer (the static files, `/status`,
+    /// the bundles, the assets, the sockets) is `path_conflict`: a package path would shadow it. The twin: a path that
+    /// only starts with the letters of one, and a path with `bundle` inside a segment, is no conflict.
+    #[tokio::test]
+    async fn a_path_of_the_web_app_or_the_native_dev_is_a_conflict() {
+        for decl in &SHADOW {
+            let (_dir, app) = app_with(&[decl]).await;
+            let text = format!("{:#}", check_paths(&app).expect_err(decl.top_level_paths[0]));
+            assert!(text.contains("path_conflict") && text.contains(decl.top_level_paths[0]), "{text}");
+        }
+        static NEAR_APP: PackageDecl = decl("nearapp", &["/assetsx", "/statuses", "/my.bundles", "/bundle", "/x.bundle/y"]);
+        let (_dir, app) = app_with(&[&NEAR_APP]).await;
+        check_paths(&app).expect("a name that starts like a path of the app is no conflict");
+    }
+
     /// R3: two packages whose paths overlap are `path_conflict`, and the message names both paths and both owners. The
     /// twins: `/dav` and `/davx` do not overlap, and a path that only starts with the letters of a core path is no conflict.
     #[tokio::test]
@@ -571,5 +623,82 @@ mod tests {
         check_paths(&app).expect("/dav and /davx do not overlap");
         let (_dir, app) = app_with(&[&NEAR]).await;
         check_paths(&app).expect("a name that starts like a core path is no conflict");
+    }
+
+    /// A caller source whose throttle refuses each request (429), as a client that is over the limit of 1c.
+    struct Throttled;
+
+    impl RouteCaller for Throttled {
+        fn admit(&self, _peer: IpAddr, _forwarded_for: Option<&str>) -> Result<(), CallerRefusal> {
+            Err(CallerRefusal { code: "rate_limited", status: 429, message: "too many requests".to_string(), retry_after: Some(1) })
+        }
+
+        fn caller<'a>(
+            &'a self,
+            _token: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ferrobase_js::RouteIdentity, CallerRefusal>> + Send + 'a>> {
+            Box::pin(async { Err(CallerRefusal { code: "invalid_token", status: 401, message: "no".to_string(), retry_after: None }) })
+        }
+    }
+
+    /// The head of the answer to a POST of `path` that declares a body of 1 MB and sends none, on a server whose throttle
+    /// refuses. A refusal that leaves a declared body unread must close the connection (the layer reads the rest of the
+    /// body for a while first), so that the kernel does not reset it and the client keeps the answer.
+    async fn refused_head(path: &str) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let routes = RustRoutes {
+            by_name: Arc::new(BTreeMap::from([("crm".to_string(), RustRoute::Active(axum::Router::new()))])),
+            top_level: Arc::new(vec![("/hook".to_string(), "crm".to_string())]),
+        };
+        let source: RoutesSource = Arc::new(move || routes.clone());
+        let caller: Arc<dyn RouteCaller> = Arc::new(Throttled);
+        let service = routes_http::RouteService::new(
+            Box::new(|| None),
+            caller.clone(),
+            routes_http::RouteSettings::standard(std::time::Duration::from_secs(10)),
+            "http://127.0.0.1".to_string(),
+            Arc::new(ferrobase_data::SystemClock),
+        )
+        .with_rust(source.clone());
+        let top = TopLevel::new(source, caller, PlainHttpPeers::loopback_only());
+        let app = routes_http::router(Arc::new(service)).fallback(move |request: Request| {
+            let top = top.clone();
+            async move {
+                match top.dispatch(request).await {
+                    Ok(response) => response,
+                    Err(_) => axum::http::StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).into_future());
+
+        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 1000000\r\n\r\n");
+        socket.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        let read = async {
+            let mut buffer = [0_u8; 1024];
+            while !answer.contains("\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "the connection closed before the answer: {answer:?}");
+                answer.push_str(&String::from_utf8_lossy(&buffer[..read]));
+            }
+        };
+        tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, read).await.expect("the answer did not come");
+        answer.to_ascii_lowercase()
+    }
+
+    /// A refusal of the throttle (429) before the body of a Rust route or a top-level path closes the connection, as the
+    /// refusal of a JavaScript route does.
+    #[tokio::test]
+    async fn a_refusal_of_a_rust_route_closes_the_connection() {
+        for path in ["/api/crm/ping", "/hook"] {
+            let head = refused_head(path).await;
+            assert!(head.starts_with("http/1.1 429"), "{path}: {head}");
+            assert!(head.contains("connection: close"), "{path}: {head}");
+        }
     }
 }

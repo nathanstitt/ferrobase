@@ -36,8 +36,8 @@ pub async fn list(data: &Path, json: bool) -> anyhow::Result<Outcome> {
     Ok(Outcome { code: 0, stdout, stderr: String::new() })
 }
 
-/// The rows that the server on `data` answers, or `None` when no server runs or the server has no `package.list` (a `dev`
-/// server starts its Rust packages after it sets its ops).
+/// The rows that the server on `data` answers, or `None` when no server runs or the server has no `package.list` (a
+/// server of an older build).
 async fn from_server(data: &Path) -> anyhow::Result<Option<Vec<Value>>> {
     let Some(stream) = ferrobase_auth::control::reach_socket(data).map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?
     else {
