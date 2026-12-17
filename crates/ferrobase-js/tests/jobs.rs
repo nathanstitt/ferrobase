@@ -1129,6 +1129,34 @@ async fn an_update_answer_that_holds_an_id_of_the_run_does_not_make_a_create_an_
     assert!(server.events.named("job_create_as_update").is_empty(), "{:?}", server.events.named("job_create_as_update"));
 }
 
+/// Fix round 1, item 1: in a serial pool the runner can pass its check for `after` runs before a commit queues one, and
+/// get the place after. It must give the place back, so the queued `after` run starts first (ruling 32). The hold stops the
+/// runner with its place, the commit queues the run, and the release lets the runner go on: no timing decides the order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_serial_runner_that_got_the_place_gives_it_to_a_queued_after_run() {
+    let server = server_with(SCHEMA, AFTER_AND_JOB, PoolSettings { serial: true, ..settings() }, |job_settings| JobSettings {
+        wait_for_after: true,
+        ..job_settings
+    });
+    server.jobs.hold_places_for_tests();
+    server.enqueue("first", "{}");
+    if tokio::time::timeout(HANG_GUARD, server.jobs.held_places_for_tests(1)).await.is_err() {
+        panic!("the runner did not get the place in {HANG_GUARD:?}");
+    }
+    // The runner holds the one place: the run that this commit queues cannot start yet.
+    bob_insert(&server, "notes/other", &test_id("o1"));
+    server.jobs.release_places_for_tests();
+    seen(&server.pool, "wait:a");
+    assert!(
+        !server.pool.requests_for_tests().iter().any(|request| request == "mark:job_started"),
+        "the job started before the queued after run: {:?}",
+        server.pool.requests_for_tests()
+    );
+    server.pool.open_for_tests("a");
+    server.idle().await;
+    seen(&server.pool, "mark:job_started");
+}
+
 /// An `after` hook that waits on the gate `a`, and a job that marks its start.
 const AFTER_AND_JOB: &str = "import { hooks } from 'ferrobase:server'
 hooks.after('notes/other', 'create', async () => { await __test.wait('a') })

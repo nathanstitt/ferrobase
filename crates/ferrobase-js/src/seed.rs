@@ -251,7 +251,9 @@ fn create(json: &mut Map<String, Value>, services: Arc<dyn SeedServices>, packag
         Some(Value::Bool(flag)) => *flag,
         Some(_) => return Err(invalid("superuser is true or false")),
     };
-    // The password moves out of the parsed request, so that the only copy that this half holds is the zeroed one.
+    // The password moves out of the parsed request into a `Zeroizing`, so the copy that this half keeps is zeroed at its
+    // drop. The request text that the caller owns, and the JS string, still hold it until their own drops: they are not
+    // logged (S4), and this code cannot zero them.
     let password = match json.remove("password") {
         Some(Value::String(text)) if !text.is_empty() && text.len() <= 1024 => Zeroizing::new(text),
         _ => return Err(invalid("password is a text of 1 to 1024 bytes")),

@@ -109,6 +109,11 @@ impl SeedClock {
 
     /// The smallest time that a pending `sleep_until` still has to reach, or `None` (ruling 33): the time that the run
     /// jumps to when its pool is stalled.
+    ///
+    /// It counts each `sleep_until` on this clock, not only the timers of the call: the waits of the job runner (the next
+    /// due job, the backoff after a failed claim) are on the same clock. A drain that jumps to this time can then move
+    /// the clock to a due time of a job and not to the timer of the call. It still converges: the pool stays stalled, so
+    /// the next jump reaches the next time, and each jump passes at least one wait.
     #[must_use]
     pub fn earliest_sleep(&self) -> Option<i64> {
         let now = Clock::now_ms(self);

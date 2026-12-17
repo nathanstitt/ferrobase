@@ -94,7 +94,7 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-const PRELUDE: &str = "import { jobs, hooks, db, kv, __registerSeed } from 'ferrobase:server'
+const PRELUDE: &str = "import { jobs, hooks, db, kv, mail, push, __registerSeed } from 'ferrobase:server'
 // A job that sends one request as the test names it, and gives the code of the refusal.
 jobs.define('side', async ({ payload }) => {
     const answer = JSON.parse(await __test.request(JSON.stringify({ op: payload.op, h: 1, ...payload.fields })))
@@ -402,10 +402,13 @@ fn fetch_and_timers_are_refused_in_a_seed() {
     assert_eq!(server.job("timer", "null"), r#""timed""#);
 }
 
-/// The seed of S11: a synchronous loop that ends when the test sets the flag `flag`.
-fn looping_seed(flag: &str) -> String {
-    format!("__registerSeed(async () => {{ __test.mark('{flag}'); for (;;) {{ if (__test.flag('{flag}')) break }} }})\n")
-}
+/// The seed of S11: one turn that waits on the gate `g` (the thread blocks inside the turn), then runs a loop of 2 million
+/// steps, long enough for the interrupt handler to read the end of the turn many times.
+const GATED_LOOP_SEED: &str = "__registerSeed(async () => {
+    __test.block('g')
+    for (let i = 0; i < 2000000; i++) {}
+})
+";
 
 impl Seeded {
     /// Starts the seed on the runtime of the test; the result comes on the channel.
@@ -432,18 +435,23 @@ fn a_seed_has_its_turn_limit() {
         }
     };
 
-    let server = seeded(&looping_seed("seed_turn_own"), Recording::default(), settings(Some(Duration::from_secs(2))));
+    // The turn waits on the gate while the test moves the clock 1.5 s: past the limit of the pool (1 s), before the limit
+    // of the seed (2 s). Then the turn goes on, and each read of its end by the interrupt handler decides.
+    let server = seeded(GATED_LOOP_SEED, Recording::default(), settings(Some(Duration::from_secs(2))));
+    let gate = server.pool.shared_gate_for_tests(0, "g");
     let ended = server.start();
-    support::seen(&server.pool, "mark:seed_turn_own");
+    support::seen(&server.pool, "block:g");
     server.timer.advance(Duration::from_millis(1500));
-    server.pool.set_flag_for_tests("seed_turn_own", true);
+    gate.send(()).unwrap();
     assert_eq!(support::within_guard(&ended, "the seed with its own turn limit"), Ok(()));
 
     // The twin: no limit of its own, so the limit of the pool (1 s) ends the turn.
-    let server = seeded(&looping_seed("seed_turn_pool"), Recording::default(), settings(None));
+    let server = seeded(GATED_LOOP_SEED, Recording::default(), settings(None));
+    let gate = server.pool.shared_gate_for_tests(0, "g");
     let ended = server.start();
-    support::seen(&server.pool, "mark:seed_turn_pool");
+    support::seen(&server.pool, "block:g");
     server.timer.advance(Duration::from_millis(1500));
+    gate.send(()).unwrap();
     let result = support::within_guard(&ended, "the seed with the limit of the pool");
     assert_eq!(result, Err(CallError::Timeout(TimeoutOf::Turn)));
 }
@@ -522,6 +530,30 @@ fn serial_holds_after_runs() {
     support::seen(&server.pool, "mark:after:r1");
     server.pool.open_for_tests("g");
     support::within_guard(&ended, "the job of the twin").unwrap_or_else(|error| panic!("the job failed: {error:?}"));
+}
+
+/// Fix round 1, item 4: each guard of the JS half throws at once in a seed, before any request goes to Rust (a promise
+/// that rejects later would be the refusal of Rust, which S6 covers).
+#[test]
+fn the_guards_of_the_js_half_throw_at_once_in_a_seed() {
+    let body = "__registerSeed(async (ctx) => {
+    const codes = []
+    const at_once = (name, call) => {
+        try { call(); codes.push(name + ':returned') } catch (error) { codes.push(name + ':' + error.code) }
+    }
+    at_once('fetch', () => fetch('http://127.0.0.1:1/'))
+    at_once('setTimeout', () => setTimeout(() => {}, 1))
+    at_once('setInterval', () => setInterval(() => {}, 1))
+    at_once('clearTimeout', () => clearTimeout(1))
+    at_once('mail', () => mail.send({ to: 'a@example.test', subject: 's', text: 't' }))
+    at_once('push', () => push.send({}))
+    ctx.log.info('codes', codes.join(','))
+})
+";
+    let server = seeded(body, Recording::default(), |_| {});
+    server.run().unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
+    let expected = ["fetch", "setTimeout", "setInterval", "clearTimeout", "mail", "push"].map(|name| format!("{name}:unavailable_here"));
+    assert!(server.logged(&expected.join(",")), "{:?}", server.events.all());
 }
 
 /// S7: a bad key, and an asset that is not there.

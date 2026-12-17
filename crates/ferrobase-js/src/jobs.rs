@@ -115,6 +115,9 @@ struct Inner {
     /// `test-support`).
     #[cfg(feature = "test-support")]
     ends: ClaimHold,
+    /// The hold of the runner after it got a place, before the check for `after` runs (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    places: ClaimHold,
 }
 
 /// A hold of the runner at one step (after each claim, `Jobs::hold_claims_for_tests`; before the end of the row of each
@@ -158,6 +161,8 @@ impl Jobs {
             claims: ClaimHold::default(),
             #[cfg(feature = "test-support")]
             ends: ClaimHold::default(),
+            #[cfg(feature = "test-support")]
+            places: ClaimHold::default(),
         });
         let runner = handle.spawn(run_loop(inner.clone()).with_subscriber(inner.dispatch.clone())).abort_handle();
         Ok(Arc::new(Jobs { inner, runner }))
@@ -229,6 +234,25 @@ impl Jobs {
     pub fn release_claims_for_tests(&self) {
         self.inner.claims.on.store(false, Ordering::SeqCst);
         self.inner.claims.released.send_modify(|count| *count += 1);
+    }
+
+    /// Makes the runner stop each time it got a place, before it checks for `after` runs, until `release_places_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn hold_places_for_tests(&self) {
+        self.inner.places.on.store(true, Ordering::SeqCst);
+    }
+
+    /// Resolves when at least `count` places stopped at the hold of `hold_places_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn held_places_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
+        self.counted_for_tests(count, |inner| &inner.places.held)
+    }
+
+    /// Ends the hold of the places: each held runner goes on, and so does each later one.
+    #[cfg(feature = "test-support")]
+    pub fn release_places_for_tests(&self) {
+        self.inner.places.on.store(false, Ordering::SeqCst);
+        self.inner.places.released.send_modify(|count| *count += 1);
     }
 
     /// Makes each run stop after its call ended and its place was given back, before the end of its row, until
@@ -310,6 +334,13 @@ async fn run_loop(inner: Arc<Inner>) {
         // Before the place: a runner that holds the only place of a serial pool would keep the `after` runs from theirs.
         inner.wait_for_after().await;
         let Some(place) = inner.pool.place(Class::Job).await else { return };
+        #[cfg(feature = "test-support")]
+        inner.hold_at(&inner.places).await;
+        // A commit can queue an `after` run between the check above and this place: the run goes first (ruling 32), so the
+        // place goes back, and the next turn of the loop waits for the runs.
+        if inner.settings.wait_for_after && inner.pool.after_open() {
+            continue;
+        }
         let claim = Claim::new(&inner);
         let claimed = blocking({
             let database = inner.database.clone();

@@ -1412,7 +1412,6 @@ impl Place {
                     Some(event)
                 }
                 None => tokio::select! {
-                    biased;
                     event = events.recv() => {
                         stall.release();
                         event
