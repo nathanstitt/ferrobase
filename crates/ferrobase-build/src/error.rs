@@ -91,6 +91,23 @@ pub enum BuildError {
         /// What is wrong with the file: the text after the file name in the message.
         reason: String,
     },
+    /// A native module that a package needs (spec 14.3, ruling 13) is not in the app's `package.json` or is not
+    /// installed.
+    #[error(
+        "native_module_missing: the package {package} needs the native module {module}, which {}",
+        match *reason {
+            "not_installed" => "the app's node_modules does not have; install it and build the store binary again",
+            _ => "the app's package.json does not list in dependencies, peerDependencies or devDependencies; add it and build the store binary again",
+        }
+    )]
+    NativeModuleMissing {
+        /// The package that needs the module.
+        package: String,
+        /// The module.
+        module: String,
+        /// `not_listed` or `not_installed`.
+        reason: &'static str,
+    },
     /// A file under `app/` that One's router refuses, for example `+name.tsx` or `(group).tsx`.
     #[error("the route file {file} is not valid: {reason}")]
     InvalidRouteFile {
@@ -706,6 +723,7 @@ impl BuildError {
             BuildError::ServerRequire { .. } => "server_require",
             BuildError::RouteConflict { .. } => "route_conflict",
             BuildError::RouteConflictPackage { .. } => "route_conflict_package",
+            BuildError::NativeModuleMissing { .. } => "native_module_missing",
             BuildError::InvalidRouteFile { .. } => "invalid_route_file",
             BuildError::MissingPlatformFallback { .. } => "missing_platform_fallback",
             BuildError::ServerCodeImported { .. } => "server_code_imported",
@@ -839,6 +857,7 @@ impl BuildError {
             | BuildError::NoEntryChunk
             | BuildError::Cancelled
             | BuildError::PackageMissing { .. }
+            | BuildError::NativeModuleMissing { .. }
             | BuildError::UnsupportedVersion { .. }
             | BuildError::Uniwind { .. }
             | BuildError::Hermes { .. }
@@ -964,6 +983,7 @@ mod tests {
             BuildError::ServerRequire { call: text(), chain: vec![] },
             BuildError::RouteConflict { pattern: text(), first: text(), second: text() },
             BuildError::RouteConflictPackage { package: text(), file: text(), reason: text() },
+            BuildError::NativeModuleMissing { package: text(), module: text(), reason: "not_listed" },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
             BuildError::MissingPlatformFallback { file: text(), fallback: text() },
             BuildError::ServerCodeImported { importer: text(), import: text() },
@@ -1040,6 +1060,7 @@ mod tests {
                 | BuildError::ServerRequire { .. }
                 | BuildError::RouteConflict { .. }
                 | BuildError::RouteConflictPackage { .. }
+                | BuildError::NativeModuleMissing { .. }
                 | BuildError::InvalidRouteFile { .. }
                 | BuildError::MissingPlatformFallback { .. }
                 | BuildError::ServerCodeImported { .. }

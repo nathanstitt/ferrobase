@@ -28,7 +28,7 @@ use rolldown_error::BuildDiagnostic;
 use rolldown_utils::indexmap::FxIndexMap;
 
 use crate::assets::AssetSink;
-use crate::client_packages::ClientOwners;
+use crate::client_packages::{ClientOwners, native_modules_of};
 use crate::diagnostic::Diagnostic;
 use crate::env::{BuildEnv, ClientTarget, EnvMode, PublicEnv, client_defines};
 use crate::error::BuildError;
@@ -675,6 +675,7 @@ impl Core {
         let react_compiler = setting(&app, options.react_compiler)?;
         let cache = Cache::open(react_compiler, options.cache.as_deref(), &[], &app)?;
         let client = options.watch.client_packages();
+        native_modules_of(&app, &client)?;
         let scan = if plain.is_some() { RouteScan::default() } else { scan_routes_with(&app, ClientTarget::Web, &client)? };
         let tsconfig = Tsconfig::load(&app)?;
         let public = PublicEnv::load(&app, &options.env, EnvMode::Development)?;
@@ -859,6 +860,7 @@ impl Core {
     /// The body of [`DevWeb::full_build`].
     async fn full_build(&self) -> Result<Task, BuildError> {
         let client = self.watch.client_packages();
+        native_modules_of(&self.app, &client)?;
         let scan = scan_routes_with(&self.app, ClientTarget::Web, &client)?;
         let state = RouteState::of(&self.app, &scan, &client)?;
         let help_warnings = state.help_warnings.clone();

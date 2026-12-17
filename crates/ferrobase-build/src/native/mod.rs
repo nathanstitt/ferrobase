@@ -32,7 +32,7 @@ use rolldown_common::{EcmaModuleAstUsage, ModuleInfo, NormalModule, Output, Reso
 use rolldown_error::BuildDiagnostic;
 
 use crate::assets::extension;
-use crate::client_packages::ClientRefusal;
+use crate::client_packages::{ClientRefusal, native_modules_of};
 use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
@@ -233,6 +233,8 @@ pub(crate) struct NativeBundle {
     pub react_compiler: ReactCompilerReport,
     /// The iOS link set of the bundle ([`link_set`]): none for Android; empty when the app's One has no catalog.
     pub ios_link_set: Option<link_set::IosLinkSet>,
+    /// The native modules of the packages of the set, sorted (ruling 14): the list of `native.json`.
+    pub native_modules: Vec<String>,
 }
 
 /// Takes the value of a lock, also after a panic in another thread.
@@ -1419,6 +1421,7 @@ pub(crate) async fn bundle_native(
     let cache = Cache::open(react_compiler, options.cache.as_deref(), outputs, app)?;
     let target = ClientTarget::Native(options.platform);
     let client = options.watch.client_packages();
+    let native_modules = native_modules_of(app, &client)?;
     let scan = scan_routes_with(app, target, &client)?;
     let tsconfig = Tsconfig::load(app)?;
     let public = PublicEnv::load(app, &options.env, EnvMode::Production)?.with_schema_version(options.schema_version.as_deref());
@@ -1507,6 +1510,7 @@ pub(crate) async fn bundle_native(
         uniwind_resolutions: take(&resolutions).finish(),
         react_compiler: bundled.react_compiler,
         ios_link_set,
+        native_modules,
     })
 }
 

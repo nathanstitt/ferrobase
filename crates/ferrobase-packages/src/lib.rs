@@ -3,6 +3,7 @@
 
 pub mod grants;
 pub mod manifest;
+pub mod native;
 pub mod npm;
 pub mod plan;
 pub mod rust;

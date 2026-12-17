@@ -21,7 +21,7 @@ use rolldown_error::{BuildDiagnostic, DiagnosticOptions};
 use tracing::Instrument;
 
 use crate::assets::{AssetSink, CODE_EXTENSIONS, extension, is_asset_extension};
-use crate::client_packages::{ClientOwners, ClientPackage, ClientRefusal};
+use crate::client_packages::{ClientOwners, ClientPackage, ClientRefusal, native_modules_of};
 use crate::css;
 use crate::depfix;
 use crate::dev::preamble::{FOOTER, jsx_options};
@@ -1513,6 +1513,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
     let react_compiler = crate::react_compiler::setting(app, *react_compiler)?;
     let cache = Cache::open(react_compiler, cache.as_deref(), &outputs, app)?;
     let client = watch.client_packages();
+    native_modules_of(app, &client)?;
     let scan = scan_routes_with(app, ClientTarget::Web, &client)?;
     let tsconfig = Tsconfig::load(app)?;
     let public = PublicEnv::load(app, env, EnvMode::Production)?.with_schema_version(schema_version.as_deref());

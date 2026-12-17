@@ -39,6 +39,7 @@ fn native(files: &[(&str, &str)]) -> NativeManifest {
         format_version: NATIVE_FORMAT_VERSION,
         ios_link_set: Some(ferrobase_build::IosLinkSet::default()),
         launch: "bundle.hbc".to_string(),
+        native_modules: Vec::new(),
         platform: "ios".to_string(),
     }
 }
@@ -169,6 +170,7 @@ fn write_plain_js_output(dir: &Path) {
         format_version: NATIVE_FORMAT_VERSION,
         ios_link_set: None,
         launch: "bundle.js".to_string(),
+        native_modules: Vec::new(),
         platform: "android".to_string(),
     };
     std::fs::write(dir.join("native.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
