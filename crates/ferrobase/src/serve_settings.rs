@@ -93,7 +93,8 @@ pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registr
 /// # Errors
 /// As [`registry`].
 pub fn dev_registry() -> Result<Registry, ConfigError> {
-    let mut registry = Registry::new(AuthSettings::key_specs())?;
+    // `listeners.bind` is a key of `dev` too (plan 4b, ruling 24): `dev` binds the listeners of its active Rust packages.
+    let mut registry = Registry::new(AuthSettings::key_specs().chain(listener_settings::KEYS.iter().copied()))?;
     registry.allow_env_family(PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX);
     registry.allow_env_name(BACKUP_KEY_ENV);
     // A shell that is set up for `serve` has these names: `dev` does not read them, and does not stop for them.
@@ -107,7 +108,6 @@ pub fn dev_registry() -> Result<Registry, ConfigError> {
             .chain(BackupSettings::KEYS)
             .chain(PushSettings::KEYS)
             .chain(TlsSettings::KEYS)
-            .chain(listener_settings::KEYS)
             .map(|spec| spec.key),
     );
     Ok(registry)

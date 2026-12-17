@@ -180,10 +180,80 @@ pub fn bind(app: &App, binds: &[ListenerBind], states: &[PackageState], http_por
     Ok(bound)
 }
 
+/// The sockets of a `dev` session. The session keeps the sockets across the restarts of its backend, so that a client
+/// keeps its port; each start of the packages gets a clone of each socket. A restart binds again only when the binds of
+/// the active packages changed.
+#[derive(Debug)]
+pub struct KeptListeners {
+    binds: Vec<ListenerBind>,
+    http_port: u16,
+    wanted: Option<Vec<ListenerBind>>,
+    bound: Bound,
+}
+
+/// The sockets of each package, by package and short name: what `start_rust_packages` takes.
+pub type Sockets = BTreeMap<PackageName, BTreeMap<String, TcpListener>>;
+
+impl KeptListeners {
+    /// A session with the binds `binds`, whose HTTP listener has the port `http_port`.
+    #[must_use]
+    pub fn new(binds: Vec<ListenerBind>, http_port: u16) -> KeptListeners {
+        KeptListeners { binds, http_port, wanted: None, bound: Bound::default() }
+    }
+
+    /// Checks the binds against the packages of `app` (the checks that run before the database opens).
+    ///
+    /// # Errors
+    /// An error of [`check_binds`].
+    pub fn check(&self, app: &App) -> anyhow::Result<()> {
+        check_binds(app, &self.binds, self.http_port, &TlsSettings::default())
+    }
+
+    /// The port of each bound socket, by full name.
+    #[must_use]
+    pub fn ports(&self) -> BTreeMap<String, u16> {
+        self.bound.ports.clone()
+    }
+
+    /// The sockets for a start of the packages: a clone of each kept socket. The old sockets close and the new ones bind
+    /// first when the binds of the active packages differ from the last start.
+    ///
+    /// # Errors
+    /// An error of [`bind`], or a socket that cannot be cloned.
+    pub fn sockets(&mut self, app: &App, states: &[PackageState]) -> anyhow::Result<Sockets> {
+        let active = |bind: &ListenerBind| states.iter().any(|state| state.package == bind.package.to_string() && state.state == "active");
+        let wanted: Vec<ListenerBind> = self.binds.iter().filter(|bind| active(bind)).cloned().collect();
+        if self.wanted.as_ref() != Some(&wanted) {
+            // The old sockets close first: a bind on a fixed port needs the old one gone.
+            self.bound = Bound::default();
+            self.wanted = None;
+            self.bound = bind(app, &self.binds, states, self.http_port, &TlsSettings::default())?;
+            self.wanted = Some(wanted);
+        }
+        let mut sockets = Sockets::new();
+        for (package, by_name) in &self.bound.sockets {
+            for (name, socket) in by_name {
+                let clone =
+                    socket.try_clone().map_err(|error| anyhow!("listener_bind: cannot share the socket of {package}.{name}: {error}"))?;
+                sockets.entry(package.clone()).or_default().insert(name.clone(), clone);
+            }
+        }
+        Ok(sockets)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time, no random input.
-    use super::parse_binds;
+    use std::sync::Arc;
+
+    use ferrobase_data::PackageName;
+    use ferrobase_packages::rust::{CapabilitiesDecl, ListenerDecl, PackageDecl};
+    use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, RustPackages};
+
+    use super::{KeptListeners, parse_binds};
+    use crate::app::App;
+    use crate::rust_runtime::PackageState;
 
     fn values(texts: &[&str]) -> Vec<String> {
         texts.iter().map(|text| (*text).to_owned()).collect()
@@ -249,5 +319,78 @@ mod tests {
         let many = vec![one.to_owned(); 65];
         let error = parse_binds(&many).unwrap_err().to_string();
         assert!(error.starts_with("invalid_config"), "{error}");
+    }
+
+    const LISTENING: PackageDecl = PackageDecl {
+        name: "listening",
+        version: "0.0.1",
+        crate_name: "test-crate",
+        description: "A package with one listener, for the tests of the kept sockets",
+        peer_versions: &[],
+        schema: None,
+        migrations: &[],
+        private_tables: &[],
+        registries: &[],
+        config: &[],
+        secrets: &[],
+        required: &[],
+        listeners: &[ListenerDecl { name: "greet", port: 7070 }],
+        top_level_paths: &[],
+        capabilities: CapabilitiesDecl { fetch: &[], sql: false },
+    };
+
+    struct Listening;
+
+    impl RustPackage for Listening {
+        fn decl(&self) -> &'static PackageDecl {
+            &LISTENING
+        }
+
+        fn router(&self, _cx: &Arc<PackageContext>) -> axum::Router {
+            axum::Router::new()
+        }
+
+        fn start(&self, _cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+            Box::pin(async { Ok(PackageHandle::none()) })
+        }
+    }
+
+    fn state(state: &'static str) -> PackageState {
+        PackageState { package: "listening".to_owned(), state, missing: Vec::new() }
+    }
+
+    /// A session keeps its sockets (the same port, and a socket that works) while the packages that are active stay the
+    /// same, and binds again when they change: the twin is the port that is closed while the package is inactive.
+    #[tokio::test]
+    async fn kept_sockets_stay_until_the_active_binds_change() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), serde_json::json!({"ferrobase": {"packages": ["listening"]}}).to_string()).unwrap();
+        let app = App::load(dir.path(), &[], RustPackages::new(vec![Arc::new(Listening) as Arc<dyn RustPackage>]).unwrap()).await.unwrap();
+        let binds = parse_binds(&values(&["listening.greet=127.0.0.1:0/plain"])).unwrap();
+        let mut kept = KeptListeners::new(binds, 0);
+        kept.check(&app).unwrap();
+        assert!(kept.ports().is_empty(), "nothing is bound before the first start");
+
+        let first = kept.sockets(&app, &[state("active")]).unwrap();
+        let port = *kept.ports().get("listening.greet").expect("the active package is bound");
+        assert!(port > 0);
+        let package = PackageName::parse("listening").unwrap();
+        assert!(first[&package].contains_key("greet"));
+        drop(first);
+        // The kept socket outlives the clone that a package dropped: the port still takes a connection.
+        std::net::TcpStream::connect(("127.0.0.1", port)).expect("the kept socket stays open");
+
+        let second = kept.sockets(&app, &[state("active")]).unwrap();
+        assert_eq!(kept.ports().get("listening.greet"), Some(&port), "the same binds keep the same socket");
+        assert!(second[&package].contains_key("greet"));
+        drop(second);
+
+        let none = kept.sockets(&app, &[state("inactive")]).unwrap();
+        assert!(none.is_empty() && kept.ports().is_empty(), "an inactive package has no socket");
+        let refused = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused, "{refused}");
+
+        drop(kept.sockets(&app, &[state("active")]).unwrap());
+        assert!(kept.ports().contains_key("listening.greet"), "the package is active again: bound again");
     }
 }

@@ -109,13 +109,38 @@ fn start(app: &Path, data: &Path, binds: &[&str], env: &[(&str, &str)]) -> Logge
     Logged { server: Server { child, url }, ready, log }
 }
 
-/// The code and the text of a start that must fail.
-fn failed_start(binds: &[&str]) -> String {
+/// The number of tables of the database of `data`: 0 when the file is not there. A start that applied a migration has
+/// tables.
+fn table_count(data: &Path) -> i64 {
+    let file = data.join("db/data.sqlite");
+    if !file.exists() {
+        return 0;
+    }
+    let database = ferrobase_data::connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    database.query_row("SELECT count(*) FROM sqlite_schema WHERE type = 'table'", [], |row| row.get(0)).unwrap()
+}
+
+/// A free port that this test holds open, so that no other process uses it: a bind or an HTTP port of this number never
+/// opens (the start fails first), and a conflict with it is a conflict of the test's own making.
+fn held_port() -> (TcpListener, u16) {
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    (held, port)
+}
+
+/// The text of a start on the HTTP port `port` that must fail before the database opens: the start applied no migration.
+fn failed_start_on(port: &str, binds: &[&str]) -> String {
     let app = fbtest_app();
     let data = private_dir();
-    let output = exit_output(&mut serve_command(app.path(), data.path(), binds, &[TOKEN_ENV]));
+    let output = exit_output(&mut serve_command_on(app.path(), data.path(), port, binds, &[TOKEN_ENV]));
     assert!(!output.status.success(), "{binds:?} must stop the start");
+    assert_eq!(table_count(data.path()), 0, "{binds:?}: the database must not be migrated");
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// The text of a start that must fail.
+fn failed_start(binds: &[&str]) -> String {
+    failed_start_on("0", binds)
 }
 
 fn greeting_of(port: u16) -> String {
@@ -180,31 +205,29 @@ fn an_inactive_package_binds_nothing() {
 /// and the ready line of `no_bind_no_listeners`).
 #[test]
 fn bind_errors() {
-    let cases: [(&[&str], &str); 6] = [
-        (&["fbtest.nope=127.0.0.1:0/plain"], "listener_unknown"),
-        (&["other.greet=127.0.0.1:0/plain"], "listener_unknown"),
-        (&["fbtest.greet"], "listener_needs_tls"),
-        (&["fbtest.greet=0.0.0.0:0/plain"], "listener_needs_tls"),
-        (&["fbtest.greet=127.0.0.1:47011/plain", "fbtest.greet=127.0.0.1:47011/plain"], "listener_port_conflict"),
+    let (_held, port) = held_port();
+    let twice = format!("fbtest.greet=127.0.0.1:{port}/plain");
+    let cases: [(Vec<&str>, &str); 6] = [
+        (vec!["fbtest.nope=127.0.0.1:0/plain"], "listener_unknown"),
+        (vec!["other.greet=127.0.0.1:0/plain"], "listener_unknown"),
+        (vec!["fbtest.greet"], "listener_needs_tls"),
+        (vec!["fbtest.greet=0.0.0.0:0/plain"], "listener_needs_tls"),
+        (vec![&twice, &twice], "listener_port_conflict"),
         // B22: one name two times with no overlap of ports is not a port conflict.
-        (&["fbtest.greet=127.0.0.1:0/plain", "fbtest.greet=127.0.0.1:0/plain"], "invalid_config"),
+        (vec!["fbtest.greet=127.0.0.1:0/plain", "fbtest.greet=127.0.0.1:0/plain"], "invalid_config"),
     ];
     for (binds, code) in cases {
-        let stderr = failed_start(binds);
+        let stderr = failed_start(&binds);
         assert!(stderr.contains(code), "{binds:?} must give {code}: {stderr}");
     }
 }
 
-/// A bind that names a port of the server itself conflicts: a fixed port of `--port` is not used, so the conflict is
-/// with the port that the server would bind; the test gives the same nonzero port to `--port` and to the bind.
+/// A bind that names a port of the server itself conflicts: the test gives the same nonzero port to `--port` and to the
+/// bind, and the start stops before it opens either.
 #[test]
 fn a_bind_on_the_http_port_conflicts() {
-    let app = fbtest_app();
-    let data = private_dir();
-    let mut command = serve_command_on(app.path(), data.path(), "47013", &["fbtest.greet=127.0.0.1:47013/plain"], &[TOKEN_ENV]);
-    let output = exit_output(&mut command);
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (_held, port) = held_port();
+    let stderr = failed_start_on(&port.to_string(), &[&format!("fbtest.greet=127.0.0.1:{port}/plain")]);
     assert!(stderr.contains("listener_port_conflict"), "{stderr}");
 }
 
@@ -216,6 +239,31 @@ fn no_bind_no_listeners() {
     let logged = start(app.path(), data.path(), &[], &[TOKEN_ENV]);
     assert!(logged.ready.get("listeners").is_none(), "{}", logged.ready);
     drop(logged.stop());
+    assert!(table_count(data.path()) > 0, "the twin of the failed starts: a good start migrates the database");
+}
+
+/// Ruling 24: `ferrobase test-server` reads `listeners.bind` as `serve` does (here from the env) and binds the listener of
+/// an active package: its ready line names the port, and a client reads the greeting.
+#[test]
+fn test_server_binds_the_listener_of_an_active_package() {
+    let app = fbtest_app();
+    let mut command = common::ferrobase(&["test-server", "--app", app.path().to_str().unwrap()]);
+    command
+        .env("FERROBASE_LISTENERS_BIND", BIND_FREE)
+        .env(TOKEN_ENV.0, TOKEN_ENV.1)
+        .env(GREETING_ENV.0, GREETING_ENV.1)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = command.spawn().unwrap();
+    let stdin = child.stdin.take();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
+    let port = ready["listeners"]["fbtest.greet"].as_u64().unwrap_or_else(|| panic!("no listener in {ready}"));
+    assert_eq!(greeting_of(u16::try_from(port).unwrap()), "hi\r\n");
+    drop(stdin);
+    assert_eq!(wait_guarded(&mut child).unwrap().code(), Some(0));
 }
 
 /// N4: SIGTERM ends the server with code 0, and the port is closed after it: a new connection is refused.

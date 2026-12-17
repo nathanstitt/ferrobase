@@ -1190,3 +1190,82 @@ async fn package_list_on_dev_gives_the_live_states() {
     assert_eq!(row["missing"], json!(["pkg.fbtest.token"]), "{row}");
     inactive.stop().await;
 }
+
+/// What a client of the listener on `port` reads until the end of the stream.
+async fn greeting_on(port: u16) -> String {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).await.unwrap();
+    text
+}
+
+/// The port of `fbtest.greet` that the session holds, or `None`.
+fn greet_port(h: &Harness) -> Option<u16> {
+    h.listeners.lock().unwrap().ports().get("fbtest.greet").copied()
+}
+
+/// A `dev` session with a token in an env file (mode 0600) and `listeners.bind` for `fbtest.greet` on a free port.
+async fn dev_with_greet_bind(added: &[(&str, &str)], dir: &std::path::Path) -> Harness {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env_file = dir.join("token.env");
+    std::fs::write(&env_file, "FERROBASE_PKG_FBTEST_TOKEN=t1\n").unwrap();
+    std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    Harness::start(&fixture(), added, |options| {
+        options.settings.auth.env_file = Some(env_file.clone());
+        options.settings.auth.set.push(("listeners.bind".to_string(), "fbtest.greet=127.0.0.1:0/plain".to_string()));
+    })
+    .await
+}
+
+/// Ruling 24: `dev` reads `listeners.bind` as `serve` does and binds the listener of an active package; the package serves
+/// it. The twin: with no token the package is inactive and nothing is bound.
+#[tokio::test]
+async fn dev_binds_the_listener_of_an_active_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let added = [("package.json", FBTEST_PACKAGE_JSON)];
+    let active = dev_with_greet_bind(&added, dir.path()).await;
+    let port = greet_port(&active).expect("the active package has its listener");
+    assert!(port > 0);
+    assert_eq!(greeting_on(port).await, "hello\r\n");
+    active.stop().await;
+
+    let inactive = Harness::start(&fixture(), &added, |options| {
+        options.settings.auth.set.push(("listeners.bind".to_string(), "fbtest.greet=127.0.0.1:0/plain".to_string()));
+    })
+    .await;
+    assert_eq!(greet_port(&inactive), None, "an inactive package binds nothing");
+    inactive.stop().await;
+}
+
+/// A restart of the backend keeps the socket: the port stays, and the new package instance serves it.
+#[tokio::test]
+async fn dev_keeps_its_listener_across_a_backend_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let v1 = hello_server("v1");
+    let added = [("package.json", FBTEST_PACKAGE_JSON), ("packages/notes/server/index.ts", v1.as_str())];
+    let mut h = dev_with_greet_bind(&added, dir.path()).await;
+    let port = greet_port(&h).expect("the active package has its listener");
+    assert_eq!(greeting_on(port).await, "hello\r\n");
+
+    h.send_one(h.write("packages/notes/server/index.ts", &hello_server("v2")));
+    assert_eq!(backend_state(&mut h).await, BackendState::Restarted);
+    assert_eq!(greet_port(&h), Some(port), "the same binds keep the same socket");
+    assert_eq!(greeting_on(port).await, "hello\r\n");
+    h.stop().await;
+}
+
+/// The checks of the binds run when the session starts, before the database: a bind that names a listener that no
+/// package declares stops the start.
+#[tokio::test]
+async fn dev_refuses_a_bad_bind_at_the_start() {
+    let (_copy, app, data) = dev::copy_app(&fixture(), &[("package.json", FBTEST_PACKAGE_JSON)]);
+    let mut options = Harness::options(&app, &data, 0);
+    options.settings.auth.set.push(("listeners.bind".to_string(), "fbtest.nope=127.0.0.1:0/plain".to_string()));
+    let (_sender, source) = ferrobase::dev::change::ChannelSource::new();
+    let error = ferrobase::dev::session::DevSession::start(options, Box::new(source)).await.err().expect("the start fails");
+    assert!(format!("{error:#}").contains("listener_unknown"), "{error:#}");
+    assert!(!data.join("db/data.sqlite").exists(), "no database opened");
+}

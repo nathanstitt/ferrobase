@@ -1492,7 +1492,10 @@ async fn start(
     let app = App::load(app_dir, &auth_inputs.settings.manager_roles, rust.clone()).await?;
     // Before the database opens: two paths that overlap are a fault of the set of packages, not of the data.
     rust_runtime::check_paths(&app)?;
+    // The checks of the binds run here, before the database opens and before a migration runs; the sockets bind after the
+    // backend is open, when the state of each package is known.
     let requested_binds = listener_settings::resolve(&package_layers, &registry)?;
+    listener_settings::check_binds(&app, &requested_binds, port, &settings.tls)?;
     let base_set = reload::base_set_of(&app);
     let setting_keys = reload::setting_keys_of(&app);
     let package_settings = package_settings::resolve_package_settings(&app, &package_layers, &mut registry)?;

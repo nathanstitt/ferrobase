@@ -907,6 +907,8 @@ pub struct DevSession {
     /// The layers of the start (the flags, the env, the file): each backend start resolves the settings of the packages
     /// from them again, so a package or a setting key that the session adds gets its value and its checks.
     package_layers: ferrobase_config::Layers,
+    /// The sockets of the listeners of the Rust packages (`listeners.bind`): kept across the restarts of the backend.
+    listeners: Arc<Mutex<crate::listener_settings::KeptListeners>>,
     /// The secret keys of the packages that the auth service of the start knows. Auth keeps no later key, so a change of
     /// this set needs a restart of dev.
     package_secrets: std::collections::BTreeSet<String>,
@@ -1062,9 +1064,17 @@ fn api_router(backend: &Backend, plain_http: &ferrobase_auth::http::PlainHttpPee
 ///
 /// # Errors
 /// The layers do not resolve, or `package_start_failed`.
-async fn start_rust(inputs: &BackendInputs, backend: &mut Backend, layers: &ferrobase_config::Layers) -> anyhow::Result<()> {
+async fn start_rust(
+    inputs: &BackendInputs,
+    backend: &mut Backend,
+    layers: &ferrobase_config::Layers,
+    listeners: &Mutex<crate::listener_settings::KeptListeners>,
+) -> anyhow::Result<()> {
     let mut registry = crate::serve_settings::dev_registry()?;
     crate::package_settings::resolve_package_settings(&inputs.app, layers, &mut registry)?;
+    let states = crate::rust_runtime::package_states(&inputs.app, layers, &registry, &backend.auth)?;
+    // The lock is not held across an `await`: the sockets are clones, taken here.
+    let sockets = listeners.lock().unwrap_or_else(PoisonError::into_inner).sockets(&inputs.app, &states)?;
     let pool = Arc::downgrade(&backend.pool);
     let running = crate::rust_runtime::start_rust_packages(crate::rust_runtime::RustStart {
         app: &inputs.app,
@@ -1075,7 +1085,7 @@ async fn start_rust(inputs: &BackendInputs, backend: &mut Backend, layers: &ferr
         pool: Arc::new(move || pool.upgrade()),
         config: &inputs.package_config,
         secrets: Arc::new(crate::package_secrets::AuthPackageSecrets::new(&backend.auth, &inputs.app)),
-        listeners: BTreeMap::new(),
+        listeners: sockets,
     })
     .await?;
     backend.rust = Some(running);
@@ -1259,6 +1269,9 @@ impl DevSession {
         let rust = crate::rust_packages_of(&settings)?;
         let mut loaded = BackendInputs::load(&app, &auth_inputs.settings.manager_roles, rust, Arc::default()).await?;
         crate::rust_runtime::check_paths(&loaded.app)?;
+        let binds = crate::listener_settings::resolve(&package_layers, &registry)?;
+        let kept_listeners = Arc::new(Mutex::new(crate::listener_settings::KeptListeners::new(binds, port)));
+        kept_listeners.lock().unwrap_or_else(PoisonError::into_inner).check(&loaded.app)?;
         let package_settings = crate::package_settings::resolve_package_settings(&loaded.app, &package_layers, &mut registry)?;
         for warning in &package_settings.warnings {
             tracing::warn!(code = warning.code, "{}: {}", warning.code, warning.message);
@@ -1300,7 +1313,7 @@ impl DevSession {
             eprintln!("{line}");
         }
         // The packages start first: the op `package.list` of the control socket answers their states.
-        if let Err(error) = start_rust(&inputs, &mut backend, &package_layers).await {
+        if let Err(error) = start_rust(&inputs, &mut backend, &package_layers, &kept_listeners).await {
             let _ = backend.stop_until(Stop::Final, Limit::default().start()).await;
             return Err(error);
         }
@@ -1394,6 +1407,7 @@ impl DevSession {
             settings,
             auth,
             package_layers,
+            listeners: kept_listeners,
             package_secrets,
             control: Some(control),
             backend_error: None,
@@ -1477,6 +1491,13 @@ impl DevSession {
     #[must_use]
     pub fn kept(&self) -> KeptCounts {
         KeptCounts { site: self.shared.site.clone(), pages: self.kept_pages.clone(), engine: self.kept_engine.clone() }
+    }
+
+    /// The kept sockets of the listeners of the Rust packages (their ports). A test hook.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn listener_hook(&self) -> Arc<Mutex<crate::listener_settings::KeptListeners>> {
+        self.listeners.clone()
     }
 
     /// The test hooks of the backend procedure.
@@ -2175,6 +2196,7 @@ impl DevSession {
         let loaded = BackendInputs::load_reading(&self.app, &mut read, &self.auth.settings.manager_roles, rust, config).await;
         let loaded = loaded.and_then(|mut new| {
             crate::rust_runtime::check_paths(&new.app)?;
+            self.listeners.lock().unwrap_or_else(PoisonError::into_inner).check(&new.app)?;
             new.package_config = self.resolve_package_settings(&new.app)?;
             Ok(new)
         });
@@ -2372,7 +2394,7 @@ impl DevSession {
     /// The Rust packages start first: when one that is active does not start, the backend stops in order, the slot stays
     /// `None`, and the text of the failure is the error.
     async fn run_backend(&mut self, inputs: Arc<BackendInputs>, mut backend: Backend) -> Result<(), String> {
-        if let Err(error) = start_rust(&inputs, &mut backend, &self.package_layers).await {
+        if let Err(error) = start_rust(&inputs, &mut backend, &self.package_layers, &self.listeners).await {
             let message = format!("{error:#}");
             if let Err(stop) = backend.stop_until(Stop::Restart, self.limit()).await {
                 let message = format!("{message}; the backend did not stop: {stop}");
