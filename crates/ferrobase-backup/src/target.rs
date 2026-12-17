@@ -399,7 +399,7 @@ impl LocalTarget {
     ///
     /// # Errors
     /// Each error of a set; the set stays with no seal.
-    #[allow(clippy::too_many_arguments, reason = "the inputs of one set; a struct for one caller adds nothing")]
+    #[expect(clippy::too_many_arguments, reason = "the inputs of one set; a struct for one caller adds nothing")]
     pub fn write_db_only_set_blocking(
         &self,
         source: &rusqlite::Connection,
@@ -415,7 +415,7 @@ impl LocalTarget {
 
     /// The one writer of both blocking sets. `blobs` is the sorted list of hashes with the source that gives them, or `None`
     /// for a set with no blob.
-    #[allow(clippy::too_many_arguments, reason = "the inputs of one set; a struct for one caller adds nothing")]
+    #[expect(clippy::too_many_arguments, reason = "the inputs of one set; a struct for one caller adds nothing")]
     fn write_blocking_set(
         &self,
         source: &rusqlite::Connection,
@@ -579,7 +579,7 @@ impl LocalTarget {
     ///
     /// # Errors
     /// Each error of a set; the set stays with no seal.
-    #[allow(clippy::too_many_arguments, reason = "the inputs of one set; a struct for one caller adds nothing")]
+    #[expect(clippy::too_many_arguments, reason = "the inputs of one set; a struct for one caller adds nothing")]
     pub fn write_db_set_with_blobs_blocking(
         &self,
         source: &rusqlite::Connection,
