@@ -151,6 +151,47 @@ impl NativeHooks {
     }
 }
 
+/// The variable of [`grant_fault`].
+const GRANT_FAULT: &str = "FERROBASE_TEST_GRANT_FAULT";
+
+/// A step of a grant change on a running server that a test changes (plan 4f, Task 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GrantFault {
+    /// The swap of the pool generation fails.
+    Swap,
+    /// The change waits inside its blocking work for one line on `<data>/test-gate.sock`.
+    Gate,
+}
+
+/// The fault that `FERROBASE_TEST_GRANT_FAULT` names now (`swap` or `gate`). The variable is read at each use.
+pub(crate) fn grant_fault() -> Option<GrantFault> {
+    match std::env::var(GRANT_FAULT).ok().as_deref() {
+        Some("swap") => Some(GrantFault::Swap),
+        Some("gate") => Some(GrantFault::Gate),
+        _ => None,
+    }
+}
+
+/// The gate of [`GrantFault::Gate`]: binds the socket `path`, logs `grant_change_gate`, and blocks until one line comes on
+/// one connection.
+///
+/// # Errors
+/// The socket cannot be bound or read.
+pub(crate) fn grant_gate(path: &Path) -> std::io::Result<()> {
+    use std::io::BufRead as _;
+    let remove = || match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    };
+    remove()?;
+    let listener = std::os::unix::net::UnixListener::bind(path)?;
+    tracing::info!(event = "grant_change_gate", "grant_change_gate: the grant change waits for a line on {}", path.display());
+    let (stream, _) = listener.accept()?;
+    let mut line = String::new();
+    std::io::BufReader::new(stream).read_line(&mut line)?;
+    remove()
+}
+
 /// The variable of [`hold_schema_evaluation`].
 const HOLD_SCHEMA_EVALUATION: &str = "FERROBASE_TEST_HOLD_SCHEMA_EVALUATION";
 

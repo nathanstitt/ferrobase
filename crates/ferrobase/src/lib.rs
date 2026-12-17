@@ -20,6 +20,7 @@ pub mod file_settings;
 pub mod files_command;
 pub mod files_http;
 pub mod fingerprint_command;
+pub mod grants_command;
 pub mod hermesc;
 mod http;
 pub mod listener_settings;

@@ -869,6 +869,13 @@ impl Pool {
         (current.number, current.build_id().to_string())
     }
 
+    /// The server bundle of the current generation. A grant change swaps this bundle with other grants (plan 4f): a reload
+    /// can leave the pool newer than the inputs of its owner, so the owner reads the code from the pool.
+    #[must_use]
+    pub fn current_bundle(&self) -> Bundle {
+        self.shared.current().bundle.clone()
+    }
+
     /// Resolves when no `after` run is queued or running.
     pub fn settled(&self) -> impl Future<Output = ()> + Send + 'static {
         self.shared.after.settled()

@@ -1089,6 +1089,41 @@ enum PackageCommand {
         #[command(flatten)]
         op: OperationFlags,
     },
+    /// Print what a package asks for (`capabilities`), what it has (`grants`) and who gives it (`grantedBy`: `binary`, `app` or
+    /// `operator`). A running server answers; with no server the command reads the database read-only.
+    Grants {
+        /// The name of the package.
+        name: String,
+        #[arg(long)]
+        data: PathBuf,
+        /// Print one JSON document: `{"package", "kind", "origin", "capabilities", "grants", "grantedBy"}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take a capability away from an operator package: `<package>:<fetch|sql|listen>`. A running `serve` applies it at once
+    /// (one swap of the pool generation; a call in flight keeps its grant until it ends); with no server the next start does.
+    Revoke {
+        /// The package and the capability.
+        #[arg(value_name = "PACKAGE:CAPABILITY")]
+        grant: String,
+        #[arg(long)]
+        data: PathBuf,
+        /// Print one JSON document: `{"package", "capability", "grants"}`, or `{"status": "error", "code", ...}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Give an operator package a capability that its manifest asks and that it has not: `<package>:<fetch|sql|listen>`. Applied
+    /// as `revoke` is.
+    Grant {
+        /// The package and the capability.
+        #[arg(value_name = "PACKAGE:CAPABILITY")]
+        grant: String,
+        #[arg(long)]
+        data: PathBuf,
+        /// Print one JSON document: `{"package", "capability", "grants"}`, or `{"status": "error", "code", ...}`.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the record of the package operations, newest first, or the one operation with its plan.
     Ops {
         /// The id of one operation.
@@ -1197,7 +1232,12 @@ impl Command {
                 | MigrateCommand::Down { json, .. } => *json,
             },
             Command::Package { command } => match command {
-                PackageCommand::List { json, .. } | PackageCommand::Check { json, .. } | PackageCommand::Ops { json, .. } => *json,
+                PackageCommand::List { json, .. }
+                | PackageCommand::Check { json, .. }
+                | PackageCommand::Ops { json, .. }
+                | PackageCommand::Grants { json, .. }
+                | PackageCommand::Revoke { json, .. }
+                | PackageCommand::Grant { json, .. } => *json,
                 PackageCommand::Install { op, .. }
                 | PackageCommand::Upgrade { op, .. }
                 | PackageCommand::Downgrade { op, .. }
@@ -1888,6 +1928,13 @@ async fn run(
                 ferrobase::package_command::operate(op.into_args(kind, names, files_gone, GrantFlags::default())).await
             }
             PackageCommand::Ops { id, data, json } => ferrobase::package_command::ops(&data, id.as_deref(), json).await,
+            PackageCommand::Grants { name, data, json } => ferrobase::package_command::grants(&data, &name, json).await,
+            PackageCommand::Revoke { grant, data, json } => {
+                ferrobase::package_command::change(&data, &grant, ferrobase::grants_command::GrantChange::Revoke, json).await
+            }
+            PackageCommand::Grant { grant, data, json } => {
+                ferrobase::package_command::change(&data, &grant, ferrobase::grants_command::GrantChange::Grant, json).await
+            }
         },
         Command::Data { command: DataCommand::NewId { data, json } } => ferrobase::data_command::new_id(&data, json),
         Command::Data { command: DataCommand::Reindex { app, data, collection, check, json } } => {

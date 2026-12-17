@@ -249,6 +249,16 @@ async fn server_answer(
     Ok(Err(OpRefused::new(code, message)))
 }
 
+/// The end of a command that a refusal stopped: exit 1 and the refusal as the JSON `{status, code, message, details}` or as
+/// one line on stderr.
+fn refusal_outcome(refusal: &crate::operation::OpRefused, json: bool) -> Outcome {
+    if json {
+        let value = json!({"status": "error", "code": refusal.code, "message": refusal.message, "details": refusal.details});
+        return Outcome { code: 1, stdout: document(&value), stderr: String::new() };
+    }
+    Outcome { code: 1, stdout: String::new(), stderr: format!("error: {}\n", ferrobase_build::printable(&refusal.to_string())) }
+}
+
 /// What the operator asked, as the command line gave it.
 pub struct OperateArgs {
     /// `--app`.
@@ -288,13 +298,7 @@ pub struct OperateArgs {
 /// A spec that does not read, a server that does not answer, or a record that cannot be written.
 pub async fn operate(args: OperateArgs) -> anyhow::Result<Outcome> {
     use crate::operation::{Actor, OpRefused, OpRequest, Spec};
-    let refused = |refusal: &OpRefused, json: bool| {
-        if json {
-            let value = json!({"status": "error", "code": refusal.code, "message": refusal.message, "details": refusal.details});
-            return Outcome { code: 1, stdout: document(&value), stderr: String::new() };
-        }
-        Outcome { code: 1, stdout: String::new(), stderr: format!("error: {}\n", ferrobase_build::printable(&refusal.to_string())) }
-    };
+    let refused = refusal_outcome;
     // The grants are read first (ruling 11 of plan 4f); a server reads the texts again.
     let grants = match crate::operation::request::parse_grants(&args.grants) {
         Ok(grants) => grants,
@@ -400,6 +404,114 @@ pub async fn operate(args: OperateArgs) -> anyhow::Result<Outcome> {
         None => String::new(),
     };
     Ok(Outcome { code, stdout, stderr })
+}
+
+/// The answer of the server on `data` to `package.grants`: its JSON, the refusal of the server, or `None` when no server
+/// runs or the server has no such op.
+async fn grants_from_server(data: &Path, name: &str) -> anyhow::Result<Option<Result<Value, crate::operation::OpRefused>>> {
+    let Some(stream) = ferrobase_auth::control::reach_socket(data).map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?
+    else {
+        return Ok(None);
+    };
+    let answer = ferrobase_auth::control::call(stream, &control_request("package.grants", json!({ "name": name })))
+        .await
+        .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
+    if answer["ok"] == true {
+        return Ok(Some(Ok(answer["result"].clone())));
+    }
+    let code = answer["error"]["code"].as_str().unwrap_or("operation_failed");
+    if code == "unknown_op" {
+        return Ok(None);
+    }
+    let message = answer["error"]["message"].as_str().unwrap_or("no message");
+    Ok(Some(Err(crate::operation::OpRefused::new(code, message))))
+}
+
+/// The grants of `name` from the database of `data`, read-only (no server runs).
+fn grants_offline(data: &Path, name: &str) -> anyhow::Result<Result<Value, crate::operation::OpRefused>> {
+    let file = database_file(data)?;
+    let conn = connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .with_context(|| format!("cannot open {} to read", file.display()))?;
+    let rows = rows_on(&conn).with_context(|| format!("cannot read the installed packages of {}", file.display()))?;
+    match rows.iter().find(|row| row.name == name) {
+        Some(row) => Ok(Ok(crate::grants_command::show(row)?)),
+        None => Ok(Err(crate::grants_command::not_installed(name))),
+    }
+}
+
+/// One line for each capability: what the package asks and what it has.
+fn grants_text(shown: &Value) -> String {
+    let field = |name: &str| shown[name].as_str().unwrap_or_default().to_owned();
+    let mut text = format!("{}  {}  {}  granted by {}\n", field("package"), field("kind"), field("origin"), field("grantedBy"));
+    for capability in ferrobase_data::grants::Capability::ALL {
+        let name = capability.name();
+        text.push_str(&format!("  {name}  asked {}  granted {}\n", shown["capabilities"][name], shown["grants"][name]));
+    }
+    ferrobase_build::printable(&text)
+}
+
+/// `ferrobase package grants <name> --data <dir> [--json]` (ruling 13): what the package asks, what it has, and who gives
+/// it. A server that runs on `data` answers; with no server (and beside a `dev` session) the command reads the database
+/// read-only, as `package list` does (ruling 40).
+///
+/// # Errors
+/// A data directory with no database, and an answer of the server that is not a refusal or a grant document.
+pub async fn grants(data: &Path, name: &str, json: bool) -> anyhow::Result<Outcome> {
+    let answer = match grants_from_server(data, name).await? {
+        Some(answer) => answer,
+        None => grants_offline(data, name)?,
+    };
+    let shown = match answer {
+        Ok(shown) => shown,
+        Err(refusal) => return Ok(refusal_outcome(&refusal, json)),
+    };
+    let stdout = if json { document(&shown) } else { grants_text(&shown) };
+    Ok(Outcome { code: 0, stdout, stderr: String::new() })
+}
+
+/// `ferrobase package revoke|grant <name>:<capability> --data <dir> [--json]` (rulings 13 and 19): through the server that
+/// holds the data directory (one swap of the pool generation), or with no server under the lock of the directory (the
+/// next start applies it). A `dev` session has no such op: `operations_need_serve`.
+///
+/// # Errors
+/// A server that does not answer, or a database that cannot be written.
+pub async fn change(data: &Path, grant: &str, kind: crate::grants_command::GrantChange, json: bool) -> anyhow::Result<Outcome> {
+    let (verb, done_text) = match kind {
+        crate::grants_command::GrantChange::Revoke => ("revoke", "revoked"),
+        crate::grants_command::GrantChange::Grant => ("grant", "granted"),
+    };
+    let spec = match crate::operation::request::parse_grants(&[grant.to_string()]) {
+        Ok(mut specs) => specs.pop().context("plan_internal_error: one grant text gave no grant")?,
+        Err(refusal) => return Ok(refusal_outcome(&refusal, json)),
+    };
+    let done = match ferrobase_auth::control::reach(data) {
+        Ok(ferrobase_auth::control::Reach::Socket(stream)) => {
+            match server_answer(stream, &control_request(&format!("package.{verb}"), json!({ "grant": grant }))).await? {
+                Ok(done) => done,
+                Err(refusal) => return Ok(refusal_outcome(&refusal, json)),
+            }
+        }
+        Ok(ferrobase_auth::control::Reach::Direct(plain)) => {
+            // The lock of every other command: the plain lock goes first, as a second lock of the same file from this
+            // process would not be granted.
+            drop(plain);
+            let changed = crate::seed_run::off_the_workers(|| crate::grants_command::change_offline(data, &spec, kind));
+            match changed {
+                Ok(done) => done,
+                Err(error) => match error.downcast_ref::<crate::operation::OpRefused>() {
+                    Some(refusal) => return Ok(refusal_outcome(refusal, json)),
+                    None => return Err(error),
+                },
+            }
+        }
+        Ok(ferrobase_auth::control::Reach::Unreachable { cause }) => {
+            let cause = cause.map(|text| format!(": {text}")).unwrap_or_default();
+            anyhow::bail!("server_unreachable: a server holds the data directory and its control socket does not answer{cause}")
+        }
+        Err(error) => anyhow::bail!("{}: {}", error.code, error.message),
+    };
+    let stdout = if json { document(&done) } else { format!("{}:{} {done_text}\n", spec.package, spec.capability.name()) };
+    Ok(Outcome { code: 0, stdout, stderr: String::new() })
 }
 
 /// `ferrobase package ops [id] --data <dir> [--json]`: the record of the operations, through the server or read-only

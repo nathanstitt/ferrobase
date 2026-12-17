@@ -18,6 +18,7 @@ use ferrobase_packages::{
 };
 
 /// Where the code of a package comes from.
+#[derive(Clone)]
 pub enum PackageSource {
     /// A directory of the app.
     Local {
@@ -50,6 +51,7 @@ impl Origin {
 }
 
 /// One package of the installed set: the base set of the app and the operator packages.
+#[derive(Clone)]
 pub struct Package {
     /// The name of the package; for a local package of the app it is the name of its directory.
     pub name: PackageName,
@@ -121,7 +123,8 @@ pub(crate) struct PackageDir {
     pub dir: PathBuf,
 }
 
-/// The app: its base set and the merged schema.
+/// The app: its base set and the merged schema. A clone is what a grant change of a running server swaps in.
+#[derive(Clone)]
 pub struct App {
     /// The directory of the app.
     pub dir: PathBuf,

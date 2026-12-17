@@ -317,6 +317,19 @@ impl BackendInputs {
         Ok(BackendInputs { app, bundle, migrations, read: BTreeSet::new(), templates, mail_files: Vec::new(), package_config })
     }
 
+    /// The same inputs with `app` and `bundle` of a grant change (plan 4f, ruling 27): each other field is kept.
+    pub(crate) fn with_grants(&self, app: App, bundle: Bundle) -> BackendInputs {
+        BackendInputs {
+            app,
+            bundle,
+            migrations: self.migrations.clone(),
+            read: self.read.clone(),
+            templates: self.templates.clone(),
+            mail_files: self.mail_files.clone(),
+            package_config: self.package_config.clone(),
+        }
+    }
+
     /// True when the compiled schemas, the server module (its code and its map), the stored step modules and the list of migration files
     /// (package, name, text) are equal, and so are the files of `<app>/mail/` that the loader reads (their names and
     /// bytes: a changed, new or removed template is a change).
