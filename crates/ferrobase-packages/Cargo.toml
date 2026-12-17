@@ -51,6 +51,8 @@ ferrobase-packages = { path = ".", features = ["test-support"] }
 # RG5: the capture of the log events of the fetches.
 ferrobase-testlog = { path = "../ferrobase-testlog" }
 proptest.workspace = true
+# `examples/record_npm.rs`: the sha1 check of a tarball that has no sha512 value (pre-flight F34).
+sha1 = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

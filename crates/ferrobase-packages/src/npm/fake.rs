@@ -7,6 +7,8 @@
 //! Each helper panics when a part does not work: it is a test helper.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::Router;
@@ -17,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, oneshot};
 
-use super::Integrity;
+use super::{Integrity, NpmName};
 pub use crate::npm::rawtar::{RawEntry, raw_tgz, tgz};
 
 /// One version that the fake serves. The packument and the tarball are made from it.
@@ -114,6 +116,8 @@ struct Inner {
     answers: BTreeMap<String, u16>,
     holds: BTreeMap<String, Hold>,
     replaced: BTreeMap<(String, String), Vec<u8>>,
+    /// The recorded packuments (`start_recorded`): the bytes to serve, by npm name.
+    recorded: BTreeMap<String, Vec<u8>>,
 }
 
 struct FakeState {
@@ -167,6 +171,29 @@ impl FakeRegistry {
         for package in packages {
             registry.publish(package);
         }
+        registry
+    }
+
+    /// Serves the packuments and tarballs that `examples/record_npm.rs` recorded in `dir`, beside the packages `extra`
+    /// that the test made (pre-flight F16). Each `<url_part>.json` of `dir` is served as it is, but for the tarball URL
+    /// of each version, which is the route of this fake; each `tarballs/<dir_part>-<version>.tgz` is served as it is.
+    /// A package of `extra` with the name of a recorded package is not served.
+    pub async fn start_recorded(dir: &Path, extra: Vec<FakePackage>) -> FakeRegistry {
+        let registry = FakeRegistry::start(extra).await;
+        let url = registry.url();
+        let mut state = registry.state.inner();
+        for file in json_files(dir) {
+            let (name, versions, bytes) = recorded_packument(&file, &url);
+            for version in versions {
+                let tarball = dir.join("tarballs").join(format!("{}-{version}.tgz", name.dir_part()));
+                // A version that the packument lists and the recorder did not read has no tarball: it is a 404.
+                if let Ok(bytes) = fs::read(&tarball) {
+                    state.replaced.insert((name.as_str().to_string(), version), bytes);
+                }
+            }
+            state.recorded.insert(name.as_str().to_string(), bytes);
+        }
+        drop(state);
         registry
     }
 
@@ -303,9 +330,44 @@ fn tarball(state: &FakeState, rest: &str) -> Response {
     }
 }
 
+/// The `*.json` files of `dir`, in name order.
+fn json_files(dir: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
+    let mut files: Vec<PathBuf> = entries
+        .map(|entry| entry.unwrap_or_else(|error| panic!("{}: {error}", dir.display())).path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// The name, the version texts and the bytes to serve of a recorded packument: the file as it is, with `dist.tarball` of
+/// each version set to the route of the fake at `url`.
+fn recorded_packument(file: &Path, url: &str) -> (NpmName, Vec<String>, Vec<u8>) {
+    let bytes = fs::read(file).unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+    let mut root: Value = serde_json::from_slice(&bytes).unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+    let text = root.get("name").and_then(Value::as_str).unwrap_or_else(|| panic!("{} has no name", file.display())).to_string();
+    let name = NpmName::parse(&text).unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+    let mut versions = Vec::new();
+    if let Some(entries) = root.get_mut("versions").and_then(Value::as_object_mut) {
+        for (version, entry) in entries {
+            if let Some(dist) = entry.get_mut("dist").and_then(Value::as_object_mut) {
+                dist.insert("tarball".to_string(), json!(format!("{url}-/t/{text}/{version}.tgz")));
+            }
+            versions.push(version.clone());
+        }
+    }
+    let served = serde_json::to_vec(&root).unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+    (name, versions, served)
+}
+
 fn packument(state: &FakeState, path: &str) -> Response {
     let name = path.trim_start_matches('/').replace("%2f", "/").replace("%2F", "/");
     let inner = state.inner();
+    if let Some(bytes) = inner.recorded.get(&name) {
+        let headers = [(header::CONTENT_TYPE, "application/vnd.npm.install-v1+json")];
+        return (headers, Body::from(bytes.clone())).into_response();
+    }
     let Some(package) = inner.packages.get(&name) else {
         return StatusCode::NOT_FOUND.into_response();
     };
