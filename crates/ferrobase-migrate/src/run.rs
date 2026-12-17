@@ -1808,8 +1808,13 @@ pub struct Loss {
 /// wraps it.
 pub fn down_losses(section: &str) -> Result<Vec<Loss>, FileError> {
     let lines = down_loss_entries(section)?;
-    // The section was tokenized when `down_loss_entries` parsed it, so no token error is left to report.
-    let tokens = lex::tokenize(section).unwrap_or_default();
+    // `down_loss_entries` tokenized the same text, so this does not fail; a failure is an error, never fewer losses.
+    let tokens = lex::tokenize(section).map_err(|source| {
+        let at = match source {
+            lex::LexError::Unterminated { at, .. } | lex::LexError::Unexpected { at, .. } => at,
+        };
+        FileError::Lex { line: section.get(..at).map_or(1, |text| text.matches('\n').count() + 1), source }
+    })?;
     let mut found: Vec<(usize, Loss)> = lines
         .into_iter()
         .map(|(at, entry)| {
