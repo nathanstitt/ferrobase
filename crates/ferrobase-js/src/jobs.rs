@@ -394,7 +394,7 @@ async fn run_loop(inner: Arc<Inner>) {
         if inner.settings.wait_for_after && inner.pool().after_open() {
             continue;
         }
-        let claim = Claim::new(&inner);
+        let mut claim = Claim::new(&inner);
         let claimed = blocking({
             let database = inner.database.clone();
             move || Ok(database.claim_job())
@@ -428,8 +428,8 @@ async fn run_loop(inner: Arc<Inner>) {
                     let Some((next, next_key)) = place_of(&inner).await else { return };
                     (place, key) = (next, next_key);
                 }
-                let on = PoolRun::new(&inner, key);
-                runs.spawn(run_job(inner.clone(), job, place, permit, (claim, on)).with_subscriber(inner.dispatch.clone()));
+                claim.on_pool(key);
+                runs.spawn(run_job(inner.clone(), job, place, permit, claim).with_subscriber(inner.dispatch.clone()));
                 continue;
             }
             Ok(None) => backoff = None,
@@ -499,52 +499,43 @@ async fn place_of(inner: &Inner) -> Option<(Place, PoolKey)> {
     }
 }
 
-/// A run of a job on one pool: counted in `Inner::on_pools` from before the run to after the end of its row.
-struct PoolRun {
-    inner: Arc<Inner>,
-    key: PoolKey,
-}
-
-impl PoolRun {
-    fn new(inner: &Arc<Inner>, key: PoolKey) -> PoolRun {
-        let mut on_pools = inner.on_pools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match on_pools.iter_mut().find(|(address, _)| *address == key) {
-            Some((_, count)) => *count += 1,
-            None => on_pools.push((key, 1)),
-        }
-        drop(on_pools);
-        PoolRun { inner: inner.clone(), key }
-    }
-}
-
-impl Drop for PoolRun {
-    fn drop(&mut self) {
-        let mut on_pools = self.inner.on_pools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(index) = on_pools.iter().position(|(address, _)| *address == self.key) {
-            on_pools[index].1 = on_pools[index].1.saturating_sub(1);
-            if on_pools[index].1 == 0 {
-                on_pools.swap_remove(index);
-            }
-        }
-        drop(on_pools);
-        self.inner.bump_state();
-    }
-}
-
-/// A claim of the runner: counted as running from before the claim; its drop counts the end.
+/// A claim of the runner: counted as running from before the claim; its drop counts the end. After `on_pool`, the run is
+/// counted in `Inner::on_pools` too, from before the run to after the end of its row.
 struct Claim {
     inner: Arc<Inner>,
+    pool: Option<PoolKey>,
 }
 
 impl Claim {
     fn new(inner: &Arc<Inner>) -> Claim {
         inner.running.fetch_add(1, Ordering::SeqCst);
-        Claim { inner: inner.clone() }
+        Claim { inner: inner.clone(), pool: None }
+    }
+
+    /// Counts the run on the pool of the key `key`.
+    fn on_pool(&mut self, key: PoolKey) {
+        let mut on_pools = self.inner.on_pools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match on_pools.iter_mut().find(|(address, _)| *address == key) {
+            Some((_, count)) => *count += 1,
+            None => on_pools.push((key, 1)),
+        }
+        drop(on_pools);
+        self.pool = Some(key);
     }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
+        // The count of the pool goes first: `idle` sees `running` at 0 only after the count of each pool is 0 too.
+        if let Some(key) = self.pool {
+            let mut on_pools = self.inner.on_pools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(index) = on_pools.iter().position(|(address, _)| *address == key) {
+                on_pools[index].1 = on_pools[index].1.saturating_sub(1);
+                if on_pools[index].1 == 0 {
+                    on_pools.swap_remove(index);
+                }
+            }
+        }
         self.inner.running.fetch_sub(1, Ordering::SeqCst);
         self.inner.bump_state();
     }
@@ -609,7 +600,7 @@ impl Inner {
 
 /// One run of a claimed job on `place`, then the end of its row. The permit and the claim (with the count of its pool) go
 /// at the end.
-async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: OwnedSemaphorePermit, claim: (Claim, PoolRun)) {
+async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: OwnedSemaphorePermit, claim: Claim) {
     let request_id = request_id(inner.clock.now_ms());
     // The generation of the place runs the job (spec 11.5): its build id, and its table below.
     let span = span_of(&job, &request_id, place.build_id());
