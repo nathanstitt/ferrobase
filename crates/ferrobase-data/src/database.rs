@@ -3403,6 +3403,7 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag) -> Result<Connection, O
     conn.execute_batch(crate::route_codes::ROUTE_CODES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::cron::CRON_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::packages::PACKAGES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::package_lock::PACKAGE_LOCK_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::seeded::SEEDED_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::files::FILES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
@@ -5230,6 +5231,14 @@ impl Database {
     /// `QueryError` of SQLite.
     pub fn package_rows(&self) -> Result<Vec<crate::PackageRow>, QueryError> {
         self.with_reader(|conn| crate::packages::rows_on(conn).map_err(storage))
+    }
+
+    /// The rows of `_package_lock`, by name and version.
+    ///
+    /// # Errors
+    /// `QueryError` of SQLite.
+    pub fn lock_rows(&self) -> Result<Vec<crate::LockRow>, QueryError> {
+        self.with_reader(|conn| crate::package_lock::lock_rows_on(conn).map_err(storage))
     }
 
     /// Writes the base set `rows` (each with `installed_at` and `updated_at` ignored: the writer's time is used) in one
