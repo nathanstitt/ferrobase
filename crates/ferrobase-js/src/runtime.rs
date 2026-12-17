@@ -1027,6 +1027,19 @@ pub(crate) struct State {
     pub(crate) refusals: Arc<crate::resolver::Refusals>,
 }
 
+/// The seed source of a call and the package of the call, whose name is the stream (`core` with no package). It borrows
+/// the package, so a draw makes no `String`.
+struct SeedCall<'a> {
+    source: &'a Arc<SeedSource>,
+    package: std::cell::Ref<'a, Option<PackageName>>,
+}
+
+impl SeedCall<'_> {
+    fn stream(&self) -> &str {
+        self.package.as_ref().map_or("core", PackageName::as_str)
+    }
+}
+
 /// A text field of a registration record, read with a limit on its length before any copy to Rust.
 enum Bounded {
     /// Not a text.
@@ -1122,13 +1135,11 @@ impl State {
     /// The seed source and the stream of the call, when a call (not a module load) of a seeded pool runs. The stream
     /// is the package of the call, and `core` when the call has none (ruling 3 of plan 4d). A load reads the system:
     /// the number of loads of a run is not fixed.
-    fn seed_of_call(&self) -> Option<(&Arc<SeedSource>, String)> {
+    fn seed_of_call(&self) -> Option<SeedCall<'_>> {
         if self.open.get() {
             return None;
         }
-        let source = self.seed.as_ref()?;
-        let stream = self.call_package.borrow().as_ref().map_or_else(|| "core".to_string(), |package| package.as_str().to_string());
-        Some((source, stream))
+        Some(SeedCall { source: self.seed.as_ref()?, package: self.call_package.borrow() })
     }
 
     /// The native `randomBytes(count)`: `count` bytes, at most 65,536, from the seed stream or from the system.
@@ -1138,7 +1149,7 @@ impl State {
         }
         let mut bytes = vec![0_u8; count];
         match self.seed_of_call() {
-            Some((source, stream)) => source.fill(&stream, &mut bytes),
+            Some(seed) => seed.source.fill(seed.stream(), &mut bytes),
             None => getrandom::fill(&mut bytes).map_err(|error| native_error("randomBytes", &error.to_string()))?,
         }
         ArrayBuffer::new(ctx, bytes)
@@ -1146,8 +1157,8 @@ impl State {
 
     /// The native `newId()`: a ULID of the time now; two ids of one runtime go up (spec 6.7).
     fn new_id(&self) -> rquickjs::Result<String> {
-        if let Some((source, stream)) = self.seed_of_call() {
-            return Ok(source.new_id(&stream));
+        if let Some(seed) = self.seed_of_call() {
+            return Ok(seed.source.new_id(seed.stream()));
         }
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1558,7 +1569,7 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     let random = state.clone();
     natives.set(
         "mathRandom",
-        Function::new(ctx.clone(), move || -> f64 { random.seed_of_call().map_or(-1.0, |(source, stream)| source.next_f64(&stream)) })?,
+        Function::new(ctx.clone(), move || -> f64 { random.seed_of_call().map_or(-1.0, |seed| seed.source.next_f64(seed.stream())) })?,
     )?;
     let ids = state.clone();
     natives.set("newId", Function::new(ctx.clone(), move || ids.new_id())?)?;
@@ -1576,8 +1587,8 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     natives.set(
         "nowMs",
         Function::new(ctx.clone(), move || -> i64 {
-            if let Some((source, _)) = times.seed_of_call() {
-                return ferrobase_data::Clock::now_ms(source.clock().as_ref());
+            if let Some(seed) = times.seed_of_call() {
+                return ferrobase_data::Clock::now_ms(seed.source.clock().as_ref());
             }
             match times.clock.borrow().as_ref() {
                 Some(clock) => clock.now_ms(),
@@ -1591,8 +1602,8 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     natives.set(
         "dateNow",
         Function::new(ctx.clone(), move || -> i64 {
-            if let Some((source, _)) = dates.seed_of_call() {
-                return source.clock().tick();
+            if let Some(seed) = dates.seed_of_call() {
+                return seed.source.clock().tick();
             }
             match dates.clock.borrow().as_ref() {
                 Some(clock) if clock.drives_date() => clock.now_ms(),

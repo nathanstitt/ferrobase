@@ -770,6 +770,8 @@ async fn code_value(outside: &Outside, name: &str, secret: Secret) -> Result<Val
                 return Err(invalid(name, "a purpose, a subject, a ttl or the digits are out of their limit"));
             }
             let no_bytes = |cause: &dyn std::fmt::Display| error("server_error", format!("{name}: no random bytes: {cause}"));
+            // The digits and the id come from the operating system also in a seeded pool, by design: the streams of a seed
+            // are public, and a code protects an account.
             let code = outside.pool.new_code(digits).map_err(|cause| no_bytes(&cause))?;
             let mut random = [0_u8; 10];
             getrandom::fill(&mut random).map_err(|cause| no_bytes(&cause))?;
