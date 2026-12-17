@@ -1668,6 +1668,18 @@ function fieldsOf(row) {
     return fields
 }
 
+/** Whether the row `found` has each of the values `fields` gives for `names`. A value that is not a primitive is compared as JSON. */
+function sameFields(found, fields, names) {
+    for (let i = 0; i < names.length; i++) {
+        const given = fields[names[i]]
+        const has = found[names[i]]
+        if (given === has) continue
+        if (given === null || has === null || typeof given !== 'object' || typeof has !== 'object') return false
+        if (JSONStringify(given) !== JSONStringify(has)) return false
+    }
+    return true
+}
+
 /**
  * `ctx.put(collection, row)` (plan 4d, ruling 26): the reentrant write of a seed, in one transaction with full authority
  * (hooks and validation apply). A row that does not exist is created; a row that the seed owns (the record of seeding has
@@ -1677,18 +1689,26 @@ function fieldsOf(row) {
  */
 async function seedPut(P, collection, row) {
     if (typeof collection !== 'string') throw typeError('ctx.put', 'the collection must be text')
-    if (!isPlainObject(row) || typeof row.id !== 'string' || row.id === '') {
+    if (!isPlainObject(row)) {
         throw new FerrobaseError('invalid_row', 'ctx.put needs a row with a text id: use ctx.id(key) or ctx.newId()')
     }
+    // Each property is read one time, so that an accessor or a Proxy cannot give the row one id and the mark another.
     const id = row.id
+    if (typeof id !== 'string' || id === '') {
+        throw new FerrobaseError('invalid_row', 'ctx.put needs a row with a text id: use ctx.id(key) or ctx.newId()')
+    }
+    const fields = fieldsOf(row)
+    const created = { id }
+    const names = ReflectOwnKeys(fields)
+    for (let i = 0; i < names.length; i++) defineValue(created, names[i], fields[names[i]])
     await P.db.transaction(async (tx) => {
         const owned = (await seedRecord(P, 'seed.owned', collection, id)).allowed
         const found = await tx.get(collection, id)
         if (found === null) {
-            await tx.create(collection, row)
+            await tx.create(collection, created)
         } else if (owned) {
-            const fields = fieldsOf(row)
-            if (ReflectOwnKeys(fields).length > 0) await tx.update(collection, id, fields)
+            // A put of the values that the row has changes nothing: no `_version`, no sequence number, no change for a client.
+            if (names.length > 0 && !sameFields(found, fields, names)) await tx.update(collection, id, fields)
         } else {
             throw new FerrobaseError(
                 'seed_row_not_seeded',

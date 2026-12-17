@@ -37,7 +37,9 @@ const SCHEMA: &str = r#"{
 
 /// The jobs of the tests: a job that sends the request of the seed as the test names it, inside `db.transaction`, and a job
 /// that reads `_seeded` with raw SQL.
-const PRELUDE: &str = "import { jobs, db, kv, __registerSeed } from 'ferrobase:server'
+const PRELUDE: &str = "import { jobs, hooks, db, kv, __registerSeed } from 'ferrobase:server'
+// A hook of the table runs for a put: it changes the title `hook-me`.
+hooks.before('demo/notes', 'create', ({ record }) => { if (record.title === 'hook-me') record.title = 'hooked' })
 jobs.define('seed_in_tx', async ({ payload }) => {
     return await db.transaction(async () => {
         const text = JSON.stringify({ op: payload.op, name: 'test', view: 'tx', as: null, collection: 'demo/notes', id: 'x1' })
@@ -95,12 +97,22 @@ fn seeded(seed_body: &str, env: &'static str) -> Seeded {
     let timer = TestTimer::held();
     let source = Arc::new(SeedSource::new(SEED_EPOCH_MS, env));
     let settings = PoolSettings { seed: Some(source.clone()), ..shared_settings(1, 4) };
-    let schema = Schema::from_compiled(&name("demo"), SCHEMA).unwrap();
+    // `other` is installed and is no peer of `demo`.
+    let mut schema = Schema::from_compiled(&name("demo"), SCHEMA).unwrap();
+    schema.merge(Schema::from_compiled(&name("other"), SCHEMA).unwrap()).unwrap();
     let code = format!("{PRELUDE}{seed_body}");
     let bundle = Bundle {
-        modules: vec![BundleModule { name: "server/demo.js".to_string(), code, map: None }],
-        packages: vec![BundlePackage { package: name("demo"), entry: "server/demo.js".to_string() }],
-        access: PackageAccess::new([(name("demo"), ferrobase_data::Peers::default())].into_iter().collect()),
+        modules: vec![
+            BundleModule { name: "server/demo.js".to_string(), code, map: None },
+            BundleModule { name: "server/other.js".to_string(), code: "export {}\n".to_string(), map: None },
+        ],
+        packages: vec![
+            BundlePackage { package: name("demo"), entry: "server/demo.js".to_string() },
+            BundlePackage { package: name("other"), entry: "server/other.js".to_string() },
+        ],
+        access: PackageAccess::new(
+            [(name("demo"), ferrobase_data::Peers::default()), (name("other"), ferrobase_data::Peers::default())].into_iter().collect(),
+        ),
         build_id: "seed".to_string(),
     };
     let pool = match Pool::start_with_timer(bundle, Arc::new(schema.clone()), settings, timer.clone()) {
@@ -312,20 +324,92 @@ fn seed_requests_only_in_a_seed_transaction() {
     assert_eq!(server.job("sql_seeded", "null"), r#""forbidden_sql""#);
 }
 
-/// A put to a collection of a package that is not installed is refused, and nothing is marked.
+/// A put to a collection of a package that is not installed is `unknown_collection`, and to one of an installed package that
+/// is no peer `collection_not_a_peer` (the request of `seed.mark` itself, too); nothing is marked.
 #[test]
-fn a_put_to_an_unknown_collection_marks_nothing() {
+fn a_put_to_a_collection_that_is_not_its_own_marks_nothing() {
     let body = "__registerSeed(async (ctx) => {
-    try {
-        await ctx.put('other/notes', { id: ctx.id('o1'), title: 'x' })
-        ctx.log.info('seed', 'peer:answered')
-    } catch (error) {
-        ctx.log.info('seed', 'peer:' + error.code)
+    const codes = []
+    for (const collection of ['ghost/notes', 'other/notes']) {
+        try { await ctx.put(collection, { id: ctx.id('o1'), title: 'x' }); codes.push('answered') } catch (error) { codes.push(error.code) }
     }
+    const text = JSON.stringify({ op: 'seed.mark', name: 'test', view: 'tx', as: null, collection: 'other/notes', id: 'x1' })
+    await db.transaction(async () => { codes.push(JSON.parse(await __test.request(text)).error?.code) })
+    ctx.log.info('seed', 'peer:' + codes.join(','))
 })
 ";
     let server = seeded(body, "test");
     server.run(1).unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
-    assert!(server.logged("peer:unknown_collection"), "{:?}", server.events.all());
+    assert!(server.logged("peer:unknown_collection,collection_not_a_peer,collection_not_a_peer"), "{:?}", server.events.all());
     assert!(server.marks().is_empty());
+}
+
+impl Seeded {
+    fn seq(&self) -> i64 {
+        self.db.with_writer(|conn| conn.query_row("SELECT value FROM _meta WHERE key = 'seq'", [], |r| r.get(0)).unwrap()).unwrap()
+    }
+}
+
+/// A run again that puts the same values changes no row: no `_version`, no sequence number (so no change reaches a client);
+/// only the run of the mark goes up. The twin: a changed value is an update.
+#[test]
+fn a_put_of_the_same_values_changes_nothing() {
+    let body = "__registerSeed(async (ctx) => {
+    const second = (await kv.get('ran')) !== null
+    if (!second) await kv.set('ran', 1)
+    await ctx.put('demo/notes', { id: ctx.id('s1'), title: 'same', body: second ? 'changed' : 'b' })
+    await ctx.put('demo/notes', { id: ctx.id('s2'), title: 'same' })
+})
+";
+    let server = seeded(body, "test");
+    server.run(1).unwrap_or_else(|error| panic!("the first run failed: {error:?}"));
+    let (changing, unchanged) = (seed_row_id("demo", "test", "s1").unwrap(), seed_row_id("demo", "test", "s2").unwrap());
+    let after_first = server.seq();
+    server.run(2).unwrap_or_else(|error| panic!("the second run failed: {error:?}"));
+    assert_eq!(server.field(&unchanged, "_version"), Some(Value::Int(1)), "an unchanged row was updated");
+    assert_eq!(server.field(&changing, "_version"), Some(Value::Int(2)), "the twin: a changed value is an update");
+    // The one update is the only commit with a number: the kv write and the marks have none.
+    assert_eq!(server.seq(), after_first + 1, "a put of the same values took a sequence number");
+    let runs: Vec<i64> = server.marks().iter().map(|mark| mark.4).collect();
+    assert_eq!(runs, [2, 2], "the run of each mark goes up");
+}
+
+/// `row.id` is read one time: a getter that gives other ids cannot create one row and mark another.
+#[test]
+fn a_getter_cannot_split_the_id_of_a_put() {
+    let body = "__registerSeed(async (ctx) => {
+    let reads = 0
+    const ids = [ctx.id('g1'), ctx.id('g2'), ctx.id('g3')]
+    const row = { title: 'getter' }
+    Object.defineProperty(row, 'id', { enumerable: true, get() { return ids[reads++ % 3] } })
+    await ctx.put('demo/notes', row)
+    ctx.log.info('seed', 'reads:' + reads)
+})
+";
+    let server = seeded(body, "test");
+    server.run(1).unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
+    let rows = server.db.find_records(&Authority::Full, &notes(), None, &[], None).unwrap();
+    assert_eq!(rows.len(), 1);
+    let created = rows[0].get("id").cloned();
+    let marks = server.marks();
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert_eq!(created, Some(Value::Text(marks[0].3.clone())), "the row and its mark have two ids");
+    assert!(server.logged("reads:1"), "{:?}", server.events.all());
+}
+
+/// The hooks and the validation of the collection apply to a put, as the plan rules. The twin: a title that no hook changes.
+#[test]
+fn hooks_and_validation_apply_to_a_put() {
+    let body = "__registerSeed(async (ctx) => {
+    await ctx.put('demo/notes', { id: ctx.id('h1'), title: 'hook-me' })
+    await ctx.put('demo/notes', { id: ctx.id('h2'), title: 'plain' })
+    try { await ctx.put('demo/notes', { id: ctx.id('h3'), title: 7 }) } catch (error) { ctx.log.info('seed', 'invalid:' + error.code) }
+})
+";
+    let server = seeded(body, "test");
+    server.run(1).unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
+    assert_eq!(server.field(&seed_row_id("demo", "test", "h1").unwrap(), "title"), text("hooked"));
+    assert_eq!(server.field(&seed_row_id("demo", "test", "h2").unwrap(), "title"), text("plain"));
+    assert!(server.logged("invalid:invalid_row"), "{:?}", server.events.all());
+    assert_eq!(server.marks().len(), 2, "a refused put left a mark");
 }

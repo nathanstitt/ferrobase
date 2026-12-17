@@ -275,6 +275,26 @@ fn ctx_db_reads_as_the_caller_and_admin_db_reads_all() {
     assert_eq!(body, json!({ "caller": null, "admin": "bob's note", "own": 0 }));
 }
 
+/// Plan 4d, Task 5: raw SQL of a route (full authority) cannot read the record of seeding, and a seed request of a route is
+/// refused; the twin: a statement on no `_` table is served.
+#[test]
+fn a_route_cannot_read_the_record_of_seeding() {
+    let seed_request = r#"JSON.stringify({ op: 'seed.owned', name: 't', view: 'ctx', as: null, collection: 'notes/notes', id: 'x' })"#;
+    let server = server(&format!(
+        "routes.get('/seeded', async (request, ctx) => {{
+    const code = async (run) => {{ try {{ await run(); return 'answered' }} catch (error) {{ return error.code }} }}
+    return Response.json({{
+        seeded: await code(() => ctx.admin.db.sql`SELECT * FROM _seeded`),
+        runs: await code(() => ctx.admin.db.sql`SELECT * FROM _seed_runs`),
+        request: JSON.parse(await __test.request({seed_request})).error?.code,
+        twin: await code(() => ctx.admin.db.sql`SELECT 1 AS one`),
+    }})
+}})"
+    ));
+    let body = json_of(&server, server.route("GET", "/seeded", Some(alice())), 200);
+    assert_eq!(body, json!({ "seeded": "forbidden_sql", "runs": "forbidden_sql", "request": "unavailable_here", "twin": "answered" }));
+}
+
 /// R3: the global `db` throws in a route, and Rust refuses a `global` request of the call (the text sent by a test native,
 /// with no check in JS); the twin: the same text in a job is served.
 #[test]

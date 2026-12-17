@@ -220,7 +220,7 @@ fn clean_deletes_rows_and_records() {
     fx.mark("demo/notes", "a", 1);
     fx.mark("demo/notes", "b", 1);
     let report = fx.db.clean_seeded("test", vec![seeded_row("demo/notes", "b")]).unwrap();
-    assert_eq!(report, CleanReport { deleted: 1, kept: Vec::new() });
+    assert_eq!(report, CleanReport { deleted: 1, ..CleanReport::default() });
     assert_eq!(fx.note_ids(), [id("a"), id("c")]);
     assert_eq!(fx.marks(), [mark_of("demo/notes", "a", 1)]);
     assert!(fx.tombstoned("b"), "the delete leaves a tombstone for the clients");
@@ -231,6 +231,43 @@ fn clean_deletes_rows_and_records() {
     let report = fx.db.clean_seeded("test", vec![seeded_row("demo/notes", "gone")]).unwrap();
     assert_eq!(report, CleanReport::default());
     assert_eq!(fx.marks(), [mark_of("demo/notes", "a", 1)]);
+}
+
+/// K4 (review 1): the clean-up deletes only a row that (package, env) marked. A row with no mark (a row of a user) and a row
+/// that only another environment marked stay, with their data and their marks, and are counted; the rows beside them in the
+/// same chunk are deleted. The twin: the marked row goes.
+#[test]
+fn clean_never_deletes_a_row_that_its_env_did_not_mark() {
+    let fx = open();
+    fx.put_notes(&["mine", "users", "other-env"]);
+    fx.mark("demo/notes", "mine", 1);
+    fx.db.mark_seeded("demo", "demo", "demo/notes", &id("other-env"), 1).unwrap();
+    let rows = vec![seeded_row("demo/notes", "mine"), seeded_row("demo/notes", "users"), seeded_row("demo/notes", "other-env")];
+    let report = fx.db.clean_seeded("test", rows).unwrap();
+    assert_eq!(report, CleanReport { deleted: 1, skipped: 2, ..CleanReport::default() });
+    let mut left = vec![id("users"), id("other-env")];
+    left.sort();
+    assert_eq!(fx.note_ids(), left);
+    assert_eq!(fx.db.seeded_owners("demo/notes", &id("other-env")).unwrap(), [("demo".to_string(), "demo".to_string())]);
+    assert!(fx.marks().is_empty(), "the mark of the deleted row went with it");
+}
+
+/// K1 (review 1): an unknown run is an error, and a run that ended is not ended again (a `failed` or `interrupted` run is
+/// never set back to `done`).
+#[test]
+fn a_run_ends_once_and_only_when_it_exists() {
+    let fx = open();
+    assert!(fx.db.end_seed_run("test", 99, None).is_err(), "an unknown run");
+    assert_eq!(fx.db.begin_seed_run("test").unwrap(), 1);
+    fx.db.end_seed_run("test", 1, Some("a seed threw")).unwrap();
+    assert!(fx.db.end_seed_run("test", 1, None).is_err(), "a failed run is not set to done");
+    assert_eq!(fx.db.begin_seed_run("test").unwrap(), 2);
+    assert_eq!(fx.db.begin_seed_run("test").unwrap(), 3);
+    assert!(fx.db.end_seed_run("test", 2, None).is_err(), "an interrupted run is not set to done");
+    assert_eq!(
+        fx.db.seed_runs().unwrap()[1..],
+        [run_row("test", 2, "failed", Some("interrupted"), true), run_row("test", 1, "failed", Some("a seed threw"), true)]
+    );
 }
 
 /// K4: 1,001 stale rows are 3 commits.
@@ -255,7 +292,7 @@ fn a_clean_up_commits_in_chunks_of_500() {
     assert_eq!(stale.len(), 1001);
     let before = fx.seq();
     let report = fx.db.clean_seeded("test", stale).unwrap();
-    assert_eq!(report, CleanReport { deleted: 1001, kept: Vec::new() });
+    assert_eq!(report, CleanReport { deleted: 1001, ..CleanReport::default() });
     assert_eq!(fx.seq(), before + 3);
     assert!(fx.note_ids().is_empty());
     assert!(fx.marks().is_empty());
@@ -350,13 +387,17 @@ fn a_mark_belongs_to_its_transaction() {
     assert_eq!(tx.request(TxRequest::Rollback), TxReply::Done);
     assert!(fx.marks().is_empty(), "a rolled-back transaction left a mark");
 
-    // The twin: the same with a commit; a second transaction that only raises the run commits too.
+    // The twin: the same with a commit; a second transaction that only raises the run commits too. A mark is no change of a
+    // record: the commit takes no sequence number (no client gets a change).
     let before = fx.seq();
+    let last = u64::try_from(before).unwrap();
     let tx = fx.begin();
     assert_eq!(tx.request(mark_request("n1", 1)), TxReply::Done);
-    assert_eq!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(u64::try_from(before + 1).unwrap()));
+    assert_eq!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(last));
+    assert_eq!(fx.marks(), [("demo/notes".to_string(), "n1".to_string(), 1)]);
     let tx = fx.begin();
     assert_eq!(tx.request(mark_request("n1", 2)), TxReply::Done);
-    assert_eq!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(u64::try_from(before + 2).unwrap()));
+    assert_eq!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(last));
     assert_eq!(fx.marks(), [("demo/notes".to_string(), "n1".to_string(), 2)]);
+    assert_eq!(fx.seq(), before);
 }

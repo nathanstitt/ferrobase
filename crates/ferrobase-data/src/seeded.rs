@@ -65,6 +65,9 @@ pub struct CleanReport {
     /// Each row that it kept, with its reason: the delete was refused (a `restrict` relation points to it), or its
     /// collection is not in the schema any more. The row keeps its `_seeded` mark.
     pub kept: Vec<(SeededRow, String)>,
+    /// The count of the rows that it did not delete because (package, env) has no mark on them: a row of a user, or of another
+    /// environment. Nothing of them changed.
+    pub skipped: usize,
 }
 
 /// The most rows of one clean-up transaction (ruling 44).
@@ -92,13 +95,13 @@ pub(crate) fn mark_on(conn: &Connection, package: &str, env: &str, collection: &
     Ok(())
 }
 
-/// Removes the mark of the row.
-pub(crate) fn unmark_on(conn: &Connection, package: &str, env: &str, collection: &str, id: &str) -> rusqlite::Result<()> {
-    conn.execute(
+/// Removes the mark of the row; whether there was one.
+pub(crate) fn unmark_on(conn: &Connection, package: &str, env: &str, collection: &str, id: &str) -> rusqlite::Result<bool> {
+    let removed = conn.execute(
         "DELETE FROM _seeded WHERE package = ?1 AND env = ?2 AND collection = ?3 AND id = ?4",
         params![package, env, collection, id],
     )?;
-    Ok(())
+    Ok(removed > 0)
 }
 
 /// Starts the next run of `env` (ruling 57): each `running` run of `env` becomes `failed` with the error `interrupted`.
@@ -112,13 +115,17 @@ pub(crate) fn begin_run_on(conn: &Connection, env: &str, now_ms: i64) -> rusqlit
     Ok(next)
 }
 
-/// Ends the run: `done`, or `failed` with the error text.
+/// Ends the run: `done`, or `failed` with the error text. Only a `running` run ends: an unknown run, and a run that ended
+/// already (a `failed` or `interrupted` run is never set back to `done`), is `QueryReturnedNoRows`.
 pub(crate) fn end_run_on(conn: &Connection, env: &str, run: i64, error: Option<&str>, now_ms: i64) -> rusqlite::Result<()> {
     let state = if error.is_some() { "failed" } else { "done" };
-    conn.execute(
-        "UPDATE _seed_runs SET state = ?3, ended_at = ?4, error = ?5 WHERE env = ?1 AND run = ?2",
+    let changed = conn.execute(
+        "UPDATE _seed_runs SET state = ?3, ended_at = ?4, error = ?5 WHERE env = ?1 AND run = ?2 AND state = 'running'",
         params![env, run, state, now_ms, error],
     )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
     Ok(())
 }
 
@@ -186,13 +193,17 @@ fn plan_of(db: &Database, row: &SeededRow) -> Result<Plan, WriteError> {
     }
 }
 
-/// One system write: `ops`, and the removal of the marks of `marks` in the same transaction.
-fn write_unmarking(db: &Database, env: &str, ops: Vec<Op>, marks: Vec<SeededRow>) -> Result<(), WriteError> {
+/// One system write: `ops`, and the removal of the marks of `marks` in the same transaction. With `strict`, a row with no
+/// mark of (package, env) in this transaction is `Forbidden` and the whole write rolls back: a delete of a row that no seed
+/// of this environment wrote never commits (the plan was made outside the transaction, so it is checked again here).
+fn write_unmarking(db: &Database, env: &str, ops: Vec<Op>, marks: Vec<SeededRow>, strict: bool) -> Result<(), WriteError> {
     let env = env.to_string();
-    // The marks are of rows that the same transaction deletes or that are already gone, so no row of a user is touched.
     db.system_write(ops, move |tx| {
         for row in &marks {
-            unmark_on(tx, &row.package, &env, &row.collection, &row.id).map_err(write_storage)?;
+            let marked = unmark_on(tx, &row.package, &env, &row.collection, &row.id).map_err(write_storage)?;
+            if strict && !marked {
+                return Err(WriteError::Forbidden);
+            }
         }
         Ok(())
     })
@@ -227,21 +238,22 @@ fn clean_chunk(db: &Database, env: &str, chunk: &[SeededRow], report: &mut Clean
         |row: &SeededRow, collection: &CollectionName| Op::Delete { collection: collection.clone(), id: RowId::from(row.id.clone()) };
     let ops: Vec<Op> = doomed.iter().map(|(row, collection)| delete(row, collection)).collect();
     let marks: Vec<SeededRow> = doomed.iter().map(|(row, _)| (*row).clone()).chain(gone.iter().cloned()).collect();
-    if write_unmarking(db, env, ops, marks).is_ok() {
+    if write_unmarking(db, env, ops, marks, true).is_ok() {
         report.deleted += doomed.len();
         return Ok(());
     }
     for (row, collection) in &doomed {
-        match write_unmarking(db, env, vec![delete(row, collection)], vec![(*row).clone()]) {
+        match write_unmarking(db, env, vec![delete(row, collection)], vec![(*row).clone()], true) {
             Ok(()) => report.deleted += 1,
+            Err(WriteError::Forbidden) => report.skipped += 1,
             Err(refusal @ WriteError::Referenced { .. }) => report.kept.push(((*row).clone(), refusal.to_string())),
             // A cascade of an earlier row of the chunk deleted it: only its mark is left.
-            Err(WriteError::NotFound { .. }) => write_unmarking(db, env, Vec::new(), vec![(*row).clone()])?,
+            Err(WriteError::NotFound { .. }) => write_unmarking(db, env, Vec::new(), vec![(*row).clone()], false)?,
             Err(error) => return Err(error),
         }
     }
     if !gone.is_empty() {
-        write_unmarking(db, env, Vec::new(), gone)?;
+        write_unmarking(db, env, Vec::new(), gone, false)?;
     }
     Ok(())
 }

@@ -554,8 +554,19 @@ pub(crate) fn serve_transaction(
         // No net change (also after the `beforeCommit` hooks), as an empty batch: no stamp, no new number, no publish. An
         // enqueue is a change (plan 2, E10): a transaction that only enqueued commits.
         (Stop::Commit(reply, _, keyed), None) if !crate::jobs::commits(feed, &batch) => {
-            roll_back(tx, origin);
-            match u64::try_from(batch.seq - 1) {
+            // The mark of a seeded row is no change of a record: it commits with no stamp and no new number, so a put of the
+            // values that a row has gives no client a change (plan 4d, review 1 of Task 5).
+            let marked = if batch.seeded_written > 0 {
+                tx.commit().map_err(|error| write_storage(format!("the commit of a seed mark failed: {error}")))
+            } else {
+                roll_back(tx, origin);
+                Ok(())
+            };
+            let number = marked.and_then(|()| {
+                u64::try_from(batch.seq - 1)
+                    .map_err(|error| write_storage(format!("the sequence number {} is out of range: {error}", batch.seq - 1)))
+            });
+            match number {
                 Ok(seq) => {
                     if let Some((keyed, result)) = keyed {
                         store_unchanged(conn, &keyed, seq, Some(&result), at);
@@ -563,7 +574,6 @@ pub(crate) fn serve_transaction(
                     Ended::Unchanged { seq, reply }
                 }
                 Err(error) => {
-                    let error = write_storage(format!("the sequence number {} is out of range: {error}", batch.seq - 1));
                     let _ = reply.send(TxReply::Failed(DbError::from(&error)));
                     Ended::RolledBack
                 }

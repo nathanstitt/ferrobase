@@ -47,6 +47,10 @@ export interface SeedContext {
      *   not give keeps its value, and `null` clears it.
      * - Any other row (a user made it, or another package or environment seeded it) rejects with `seed_row_not_seeded`,
      *   and nothing of the put is kept.
+     * - A put of the values that the row already has changes nothing (no new version, no change for a client); only its run
+     *   is marked.
+     *
+     * Puts run one at a time: `await` each put. A `Promise.all` of puts rejects all but one of them with `unavailable_here`.
      *
      * A write through `ctx.db` is not recorded: it is not reentrant, and a later run does not delete its row.
      */
