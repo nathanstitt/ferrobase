@@ -224,7 +224,8 @@ impl Database {
     ///
     /// An unknown collection, or a SQLite failure.
     pub fn get_record(&self, authority: &Authority, collection: &CollectionName, id: &RowId) -> Result<Option<Row>, QueryError> {
-        self.with_reader(|conn| get_on(conn, self.schema(), authority, collection, id))
+        let schema = self.schema();
+        self.with_reader(|conn| get_on(conn, &schema, authority, collection, id))
     }
 
     /// `db.find` of server code outside a transaction: `find_on` on a reader connection.
@@ -240,7 +241,8 @@ impl Database {
         order: &[OrderTerm],
         limit: Option<usize>,
     ) -> Result<Vec<Row>, QueryError> {
-        self.with_reader(|conn| find_on(conn, self.schema(), authority, collection, filter, order, limit))
+        let schema = self.schema();
+        self.with_reader(|conn| find_on(conn, &schema, authority, collection, filter, order, limit))
     }
 
     /// `find_records` with the related records of `plan`: each record has the key `expand`, with the related records by
@@ -260,9 +262,10 @@ impl Database {
         limit: Option<usize>,
         plan: &ExpandPlan,
     ) -> Result<Vec<Row>, QueryError> {
+        let schema = self.schema();
         self.with_reader(|conn| {
-            let rows = find_on(conn, self.schema(), authority, collection, filter, order, limit)?;
-            expanded_on(conn, self.schema(), authority, collection, rows, plan)
+            let rows = find_on(conn, &schema, authority, collection, filter, order, limit)?;
+            expanded_on(conn, &schema, authority, collection, rows, plan)
         })
     }
 
@@ -279,7 +282,8 @@ impl Database {
         filter: Option<&Expr>,
         query: &AggregateQuery,
     ) -> Result<AggregateSnapshot, QueryError> {
-        self.with_reader(|conn| aggregate_on(conn, self.schema(), authority, collection, filter, query))
+        let schema = self.schema();
+        self.with_reader(|conn| aggregate_on(conn, &schema, authority, collection, filter, query))
     }
 
     /// The related rows of `rows` along `plan`, for `authority`, with `ExpandLimits::default()` and no `only` filter.
@@ -294,7 +298,8 @@ impl Database {
         rows: &[Row],
         plan: &ExpandPlan,
     ) -> Result<Vec<NodeRows>, QueryError> {
-        self.with_reader(|conn| expand_on(conn, self.schema(), authority, collection, rows, plan, ExpandLimits::default()))
+        let schema = self.schema();
+        self.with_reader(|conn| expand_on(conn, &schema, authority, collection, rows, plan, ExpandLimits::default()))
     }
 
     /// The stored rows of `ids` for `old` of the guards of a write by `user`, from one read transaction. `None` for
@@ -316,8 +321,8 @@ impl Database {
         // the row with every field. Both are reads, so each error is the read's own `QueryError`.
         self.with_reader(|conn| {
             ids.iter()
-                .map(|(collection, id)| match get_on(conn, schema, &as_user, collection, id)? {
-                    Some(_) => get_on(conn, schema, &Authority::Full, collection, id),
+                .map(|(collection, id)| match get_on(conn, &schema, &as_user, collection, id)? {
+                    Some(_) => get_on(conn, &schema, &Authority::Full, collection, id),
                     None => Ok(None),
                 })
                 .collect()

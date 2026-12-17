@@ -66,7 +66,8 @@ impl Database {
         let extent = Extent::Limit(limit);
         // A search is a read of the sync server: the rules of its user apply (part 3a; server code has no search).
         let authority = &Authority::User(user.clone());
-        let read = self.ordered_read(authority, collection, filter, order, &extent)?;
+        let schema = self.schema();
+        let read = Self::ordered_read(&schema, authority, collection, filter, order, &extent)?;
         let parts = search_parts(read.definition, collection, search, Scope::All)?;
         let Some(parts) = parts else {
             let seq = self.with_reader(read_seq)?;
@@ -110,7 +111,7 @@ impl Database {
         parts: &SearchParts,
     ) -> Result<Vec<Row>, QueryError> {
         let window = effective_filter(read.filter, read.order.terms(), end);
-        let condition = self.condition(read.definition, authority, collection, window.as_ref(), read.order)?;
+        let condition = Self::condition(read.schema, read.definition, authority, collection, window.as_ref(), read.order)?;
         let condition = with_condition(&condition, parts.matched.clone());
         limited_search_rows(conn, collection, &condition, authority, &parts.snippets)
     }
@@ -134,7 +135,8 @@ impl Database {
         budget: u64,
     ) -> Result<Snapshot, QueryError> {
         let authority = &Authority::User(user.clone());
-        let condition = self.checked_condition(authority, collection, filter, Some(window))?;
+        let schema = self.schema();
+        let condition = Self::checked_condition(&schema, authority, collection, filter, Some(window))?;
         let Some(parts) = search_parts(condition.definition, collection, search, Scope::All)? else {
             return self.no_term_snapshot(collection);
         };
@@ -176,7 +178,8 @@ impl Database {
         budget: u64,
     ) -> Result<Snapshot, QueryError> {
         let authority = &Authority::User(user.clone());
-        let condition = self.checked_condition(authority, collection, filter, Some(window))?;
+        let schema = self.schema();
+        let condition = Self::checked_condition(&schema, authority, collection, filter, Some(window))?;
         let Some(parts) = search_parts(condition.definition, collection, search, Scope::Ids)? else {
             return self.no_term_snapshot(collection);
         };
@@ -485,7 +488,8 @@ mod tests {
         let (_dir, db) = budget_db();
         let (user, order, extent) = (alice(), id_desc(), Extent::Limit(50));
         let authority = Authority::User(user.clone());
-        let read = db.ordered_read(&authority, &notes(), None, &order, &extent).expect("read");
+        let schema = db.schema();
+        let read = Database::ordered_read(&schema, &authority, &notes(), None, &order, &extent).expect("read");
         let parts = search_parts(read.definition, &notes(), &checked(&db, "many"), Scope::All).expect("parts").expect("a term");
         let (end_ops, rows_ops) = db
             .with_reader(|conn| {
@@ -516,7 +520,8 @@ mod tests {
     fn the_id_query_is_not_affected() {
         let (_dir, db) = budget_db();
         let (user, order, extent) = (alice(), id_desc(), Extent::Limit(50));
-        let read = db.ordered_read(&Authority::User(user.clone()), &notes(), None, &order, &extent).expect("read");
+        let schema = db.schema();
+        let read = Database::ordered_read(&schema, &Authority::User(user.clone()), &notes(), None, &order, &extent).expect("read");
         let index = read.definition.search.clone().expect("index");
         let query = read_text("many", false).expect("text");
         let by_ids = engine().condition("demo_notes", &index, &query, Scope::Ids);

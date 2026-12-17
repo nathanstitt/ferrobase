@@ -2763,7 +2763,9 @@ impl Connection {
             Ok(collection) => collection,
             Err(failure) => return unknown(failure.to_string()),
         };
-        let Some(definition) = database.schema().collections.get(&collection) else {
+        // One schema for the whole request: an operation can replace the schema of the database meanwhile.
+        let schema = database.schema();
+        let Some(definition) = schema.collections.get(&collection) else {
             return unknown(format!("unknown collection \"{collection}\""));
         };
         let search = match search {
@@ -2803,7 +2805,7 @@ impl Connection {
             }
         };
         // The plan depends on the schema and the paths alone, never on a user or a row.
-        let plan = match expand.map(|paths| database.schema().expand_plan(&collection, &paths)).transpose() {
+        let plan = match expand.map(|paths| schema.expand_plan(&collection, &paths)).transpose() {
             Ok(plan) => plan,
             Err(failure) => {
                 let failure = QueryError::InvalidExpand(failure);
@@ -2817,7 +2819,7 @@ impl Connection {
         if let Some(plan) = &plan {
             span.record("nodes", plan.nodes().len());
         }
-        let dependent = database.schema().is_dependent(&collection);
+        let dependent = schema.is_dependent(&collection);
         let definition = definition.clone();
         let user = session.user.clone();
         // `since` is a claim of the client: it is used only on a resumed connection or when it is at or above
@@ -3077,7 +3079,8 @@ impl Connection {
             Ok(collection) => collection,
             Err(failure) => return unknown(failure.to_string()),
         };
-        let Some(definition) = database.schema().collections.get(&collection) else {
+        let schema = database.schema();
+        let Some(definition) = schema.collections.get(&collection) else {
             return unknown(format!("unknown collection \"{collection}\""));
         };
         let filter = match filter.as_ref().map(read_condition).transpose() {
@@ -3436,6 +3439,9 @@ impl Connection {
         let mut out = Vec::new();
         let mut reads = Vec::new();
         let mut ended = Vec::new();
+        // One schema for the commit. The swap of an operation closes each session of the old schema (ruling 17 of plan
+        // 4c); a collection that the schema no longer has gives no frame here.
+        let schema = database.schema();
         for (id, subscription) in subscriptions.iter_mut() {
             if commit.seq <= subscription.synced_seq {
                 if matches!(subscription.tracking, Tracking::Queried { .. }) {
@@ -3443,8 +3449,7 @@ impl Connection {
                 }
                 continue;
             }
-            // The schema does not change while the server runs, and `subscribe` found the collection in it.
-            let Some(definition) = database.schema().collections.get(&subscription.collection) else { continue };
+            let Some(definition) = schema.collections.get(&subscription.collection) else { continue };
             // The subscription's own frames of this commit.
             let mut own = Vec::new();
             match &mut subscription.tracking {
@@ -3528,7 +3533,8 @@ impl Connection {
 fn commit_scope<'c>(database: &Database, commit: &'c Commit, dependents: bool) -> (BTreeSet<&'c CollectionName>, BTreeSet<CollectionName>) {
     let touched: BTreeSet<&CollectionName> = commit.changes.iter().map(|change| &change.collection).collect();
     let affected = if dependents {
-        touched.iter().flat_map(|collection| database.schema().dependents_of(collection)).collect()
+        let schema = database.schema();
+        touched.iter().flat_map(|collection| schema.dependents_of(collection)).collect()
     } else {
         BTreeSet::new()
     };
@@ -3850,7 +3856,8 @@ async fn follow(
     }
     let rows = snapshot.rows.len();
     let mut frames = Vec::new();
-    let Some(definition) = query.database.schema().collections.get(query.collection) else {
+    let schema = query.database.schema();
+    let Some(definition) = schema.collections.get(query.collection) else {
         return Err(end_with(query.collection, kind, "unknown_collection", format!("unknown collection \"{}\"", query.collection), None));
     };
     let counts = diff(definition, sub, seq, sent, snapshot.rows, scope.as_ref(), &mut frames);

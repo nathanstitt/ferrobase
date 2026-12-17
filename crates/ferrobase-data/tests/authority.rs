@@ -454,6 +454,13 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("server_read::Database::expand_records", Bound::Authority),
     ("server_read::Database::stored_rows", Bound::User),
     ("database::Database::schema", Bound::NoRows),
+    ("database::Database::access", Bound::NoRows),
+    (
+        "database::Database::operation",
+        Bound::Unruled(
+            "a package operation (plan 4c, ruling 17): the raw writer connection in the system scope, with capture off; not for serving clients",
+        ),
+    ),
     ("database::Database::close", Bound::NoRows),
     ("database::Database::wait_for_writer_end", Bound::NoRows),
     // `_jobs` holds no record of a collection: an enqueue is server code's own, with full authority by design.
