@@ -5,6 +5,8 @@ use std::cmp::Ordering;
 use super::{NpmError, clip};
 use crate::version::PackageVersion;
 
+/// The longest version of the registry, in bytes.
+const MAX_VERSION_BYTES: usize = 256;
 /// The longest loose range, in bytes.
 const MAX_RANGE_BYTES: usize = 1024;
 
@@ -21,8 +23,11 @@ impl NpmVersion {
     /// # Errors
     /// `npm_version`.
     pub fn parse(text: &str) -> Result<NpmVersion, NpmError> {
-        let parsed = nodejs_semver::Version::parse(text)
-            .map_err(|_| NpmError::new("npm_version", format!("\"{}\" is not a version", clip(text))))?;
+        let refused = || NpmError::new("npm_version", format!("\"{}\" is not a version", clip(text)));
+        if text.len() > MAX_VERSION_BYTES {
+            return Err(refused());
+        }
+        let parsed = nodejs_semver::Version::parse(text).map_err(|_| refused())?;
         Ok(NpmVersion { text: text.to_owned(), parsed })
     }
 

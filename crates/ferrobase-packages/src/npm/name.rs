@@ -4,12 +4,13 @@ use super::{NpmError, clip};
 
 /// The longest name, in bytes.
 const MAX_NAME_BYTES: usize = 214;
-/// Names that npm refuses and that no package may use as a part.
-const RESERVED_PARTS: [&str; 2] = ["node_modules", "favicon.ico"];
+/// Whole names that npm refuses (compared in lower case: a file system may fold case).
+const RESERVED_NAMES: [&str; 2] = ["node_modules", "favicon.ico"];
 
 /// An npm package name that is safe as a path: `name` or `@scope/name`, 1 to 214 bytes, each part of
-/// `[A-Za-z0-9._~!'()*-]`, not starting with `.` or `_`, not `node_modules` or `favicon.ico`, no `..`, no `%`, no
-/// white space, no control character. Upper case is accepted (old names such as `JSONStream`).
+/// `[A-Za-z0-9._~!'()*-]`, no part `.` or `..`, no `%`, no white space, no control character. As in
+/// validate-npm-package-name, the whole name does not start with `.` or `_` and is not `node_modules` or `favicon.ico`.
+/// Upper case is accepted (old names such as `JSONStream`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NpmName(String);
 
@@ -56,6 +57,13 @@ impl NpmName {
         self.joined("+")
     }
 
+    /// `dir_part` in lower case: two names with one `case_key` share a directory on a case-insensitive file system
+    /// (the module tree refuses the second, `npm_case_conflict`).
+    #[must_use]
+    pub fn case_key(&self) -> String {
+        self.dir_part().to_ascii_lowercase()
+    }
+
     /// The scope and the name below it; `parse` made sure that a scoped name has exactly one `/`.
     fn split(&self) -> (Option<&str>, &str) {
         match self.0.split_once('/') {
@@ -89,8 +97,12 @@ fn check_name(text: &str) -> Result<(), &'static str> {
     if text.is_empty() || text.len() > MAX_NAME_BYTES {
         return Err("a name has 1 to 214 bytes");
     }
-    if text.contains("..") {
-        return Err("a name has no \"..\"");
+    // As validate-npm-package-name: the leading character and the reserved names are rules of the whole name.
+    if text.starts_with(['.', '_']) {
+        return Err("a name does not start with . or _");
+    }
+    if RESERVED_NAMES.iter().any(|reserved| text.eq_ignore_ascii_case(reserved)) {
+        return Err("a reserved name");
     }
     if text.starts_with('@') {
         let (scope, name) = text.split_once('/').ok_or("a scoped name is @scope/name")?;
@@ -103,21 +115,19 @@ fn check_name(text: &str) -> Result<(), &'static str> {
 
 fn check_scope(text: &str) -> Result<(), &'static str> {
     let part = text.strip_prefix('@').ok_or("a scope starts with @")?;
-    if text.len() > MAX_NAME_BYTES || text.contains("..") {
-        return Err("a scope is short and has no \"..\"");
+    if text.len() > MAX_NAME_BYTES {
+        return Err("a name has 1 to 214 bytes");
     }
     check_part(part)
 }
 
+/// One path part: never empty, never `.` or `..` (the part is a directory name), only URL-safe bytes.
 fn check_part(part: &str) -> Result<(), &'static str> {
     if part.is_empty() {
         return Err("a part of a name is not empty");
     }
-    if part.starts_with(['.', '_']) {
-        return Err("a part of a name does not start with . or _");
-    }
-    if RESERVED_PARTS.contains(&part) {
-        return Err("a reserved name");
+    if part == "." || part == ".." {
+        return Err("a part of a name is not . or ..");
     }
     if !part.bytes().all(is_name_byte) {
         return Err("a name has only letters, digits and . _ ~ ! ' ( ) * -");

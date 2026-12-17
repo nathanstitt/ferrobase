@@ -6,7 +6,7 @@ mod spec;
 
 pub use name::{NpmName, parse_scope};
 pub use semver::{NpmRange, NpmVersion};
-pub use spec::{DepSpec, InstallSpec};
+pub use spec::{DepSpec, InstallSpec, Request};
 
 /// The longest piece of input that an error message holds, in characters.
 const CLIP_CHARS: usize = 120;
