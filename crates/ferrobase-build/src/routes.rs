@@ -356,7 +356,7 @@ struct Mount {
 pub(crate) enum EntryRefusal {
     /// The file is server code: the build reports `server_code_imported`.
     Server,
-    /// The file is not where a route file of its kind must be: the text is the message of the build's error.
+    /// The file is not where a route file of its kind must be: the text is the reason of the build's `file_refused` error (it follows "the file <route file>").
     Outside(String),
 }
 
@@ -409,7 +409,7 @@ impl RouteMounts {
             return Err(EntryRefusal::Server);
         }
         let outside = |package: &str, why: Option<String>| {
-            let place = format!("the route file {file} is not a file inside the route directory app/ or the routes directory of {package}");
+            let place = format!("is not a file inside the route directory app/ or the routes directory of {package}");
             EntryRefusal::Outside(why.map_or(place.clone(), |why| format!("{place}: {why}")))
         };
         let Some(mount) = self.files.get(file) else {
@@ -421,8 +421,7 @@ impl RouteMounts {
             return if inside { Ok(id) } else { Err(outside("a package (a route cannot be a link to another place)", None)) };
         };
         let package = format!("package {}", mount.package);
-        let canonical = check_package_file(app, &mount.package_dir, &target)
-            .map_err(|refusal| outside(&package, Some(format!("{} {}", refusal.path, refusal.reason))))?;
+        let canonical = check_package_file(app, &mount.package_dir, &target).map_err(|refusal| outside(&package, Some(refusal.reason)))?;
         if !in_package_source(&mount.routes_dir, &canonical) {
             return Err(outside(&package, None));
         }
@@ -1226,7 +1225,7 @@ mod tests {
 
         // A file of the table that is not under `app/` and that no package mounts.
         let text = refusal_text(mounts.check(app.path(), "lib/outside.tsx", not_server));
-        assert!(text.contains("the route file lib/outside.tsx is not a file inside the route directory app/ or the routes directory of"));
+        assert!(text.starts_with("is not a file inside the route directory app/ or the routes directory of"), "{text}");
         // A route file of the shell that became a link to a file outside `app/`.
         std::fs::remove_file(app.path().join("app/index.tsx")).unwrap();
         std::os::unix::fs::symlink(app.path().join("lib/outside.tsx"), app.path().join("app/index.tsx")).unwrap();
@@ -1238,11 +1237,11 @@ mod tests {
             std::os::unix::fs::symlink(app.path().join(target), app.path().join("packages/notes/routes/index.tsx")).unwrap();
             let text = refusal_text(mounts.check(app.path(), "packages/notes/routes/index.tsx", not_server));
             assert!(
-                text.contains(
-                    "the route file packages/notes/routes/index.tsx is not a file inside the route directory app/ or the routes directory of package notes"
-                ),
+                text.starts_with("is not a file inside the route directory app/ or the routes directory of package notes"),
                 "{target}: {text}"
             );
+            // The text names no path of the machine.
+            assert!(!text.contains(app.path().to_str().unwrap()), "{text}");
         }
         // A file that is gone.
         refusal_text(mounts.check(app.path(), "packages/notes/routes/missing.tsx", not_server));

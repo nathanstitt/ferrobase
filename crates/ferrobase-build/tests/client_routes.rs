@@ -134,13 +134,53 @@ fn native_options(watch: CompileWatch) -> NativeOptions {
     }
 }
 
-/// The plain JavaScript of the native build of `app`, or its error.
+/// The plain JavaScript of the native build of `app` into `dir`, or its error.
+async fn native_build(app: &Path, packages: Vec<ClientPackage>, dir: &Path) -> Result<String, BuildError> {
+    let options = native_options(CompileWatch::default().with_client_packages(packages));
+    build_native(app, dir, &options).await?;
+    Ok(std::fs::read_to_string(dir.join("bundle.js")).unwrap())
+}
+
 async fn native_bundle(app: &Path, packages: Vec<ClientPackage>) -> Result<String, BuildError> {
     let out = tempfile::tempdir().unwrap();
+    native_build(app, packages, &out.path().join("native")).await
+}
+
+/// A good build of `app` with no package into `dir` (so the output is not empty), then the refused build with `packages`
+/// into the same directory: the error, with no file of the output holding `marker`. A failed build leaves the last good
+/// output as it was, so a marker in any file would come from the refused build.
+async fn native_refused(app: &Path, packages: Vec<ClientPackage>, marker: &str) -> BuildError {
+    let out = tempfile::tempdir().unwrap();
     let dir = out.path().join("native");
-    let options = native_options(CompileWatch::default().with_client_packages(packages));
-    build_native(app, &dir, &options).await?;
-    Ok(std::fs::read_to_string(dir.join("bundle.js")).unwrap())
+    native_build(app, Vec::new(), &dir).await.unwrap();
+    assert!(!texts(&dir).is_empty(), "the good build wrote no file");
+    let Err(error) = native_build(app, packages, &dir).await else { panic!("the build mounted a refused file") };
+    assert_no_file_has(&dir, marker);
+    error
+}
+
+/// As `native_refused`, for the web build.
+async fn web_refused(app: &Path, packages: Vec<ClientPackage>, marker: &str) -> BuildError {
+    let out = tempfile::tempdir().unwrap();
+    let dir = out.path().join("web");
+    let good = BuildOptions { minify: false, ..Default::default() };
+    build_web(app, &dir, &good).await.unwrap();
+    assert!(!texts(&dir).is_empty(), "the good build wrote no file");
+    let watch = CompileWatch::default().with_client_packages(packages);
+    let options = BuildOptions { minify: false, watch, ..Default::default() };
+    let Err(error) = build_web(app, &dir, &options).await else { panic!("the build mounted a refused file") };
+    assert_no_file_has(&dir, marker);
+    error
+}
+
+/// The first dev build must fail, and no text of it holds `marker`.
+async fn dev_refused(app: &Path, packages: Vec<ClientPackage>, marker: &str) -> Vec<ferrobase_build::Diagnostic> {
+    let watch = CompileWatch::default().with_client_packages(packages);
+    let (dev, first) = DevWeb::start(app, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
+    let Err(errors) = first.build else { panic!("the dev build mounted a refused file") };
+    assert!(!format!("{errors:?}{:?}", first.warnings).contains(marker));
+    dev.close().await.unwrap();
+    errors
 }
 
 /// E3.
@@ -164,17 +204,13 @@ async fn a_native_build_has_the_package_routes() {
 async fn a_route_file_outside_its_directory_is_refused() {
     let (_dir, app) = web_app();
     write(&app, "packages/notes/server/index.tsx", "export default function S() { return 'MARKER_SERVER_ONLY' }\n");
-    let out = tempfile::tempdir().unwrap();
-    let watch = CompileWatch::default().with_client_packages(vec![notes(&app, "server")]);
-    let options = BuildOptions { minify: false, watch, ..Default::default() };
-    let Err(error) = build_web(&app, out.path(), &options).await else { panic!("the build mounted server code") };
+    let error = web_refused(&app, vec![notes(&app, "server")], "MARKER_SERVER_ONLY").await;
     // The guard of `load` also refuses the file, as the importer "(no importer)"; the importer here is the entry's.
     assert!(
         matches!(&error, BuildError::ServerCodeImported { importer, import }
             if importer == "virtual:one-entry" && import == "packages/notes/server/index.tsx"),
         "{error:?}"
     );
-    assert_no_file_has(out.path(), "MARKER_SERVER_ONLY");
 }
 
 /// E4, native.
@@ -182,7 +218,7 @@ async fn a_route_file_outside_its_directory_is_refused() {
 async fn a_native_route_file_outside_its_directory_is_refused() {
     let app = App::new();
     write(&app.root, "packages/notes/server/index.tsx", "export default function S() { return 'MARKER_SERVER_ONLY' }\n");
-    let Err(error) = native_bundle(&app.root, vec![notes(&app.root, "server")]).await else { panic!("the build mounted server code") };
+    let error = native_refused(&app.root, vec![notes(&app.root, "server")], "MARKER_SERVER_ONLY").await;
     assert!(
         matches!(&error, BuildError::ServerCodeImported { importer, import }
             if importer == "virtual:one-entry-native" && import == "packages/notes/server/index.tsx"),
@@ -196,12 +232,9 @@ async fn a_native_route_file_outside_its_directory_is_refused() {
 async fn a_route_file_in_a_hidden_directory_is_refused() {
     let (_dir, app) = web_app();
     write(&app, "packages/notes/.r/index.tsx", "export default function S() { return 'MARKER_HIDDEN_ROUTE' }\n");
-    let out = tempfile::tempdir().unwrap();
-    let watch = CompileWatch::default().with_client_packages(vec![notes(&app, ".r")]);
-    let options = BuildOptions { minify: false, watch, ..Default::default() };
-    let Err(error) = build_web(&app, out.path(), &options).await else { panic!("the build mounted a hidden directory") };
+    let error = web_refused(&app, vec![notes(&app, ".r")], "MARKER_HIDDEN_ROUTE").await;
+    assert_eq!(error.code(), "file_refused", "{error}");
     assert!(error.to_string().contains("hidden"), "{error}");
-    assert_no_file_has(out.path(), "MARKER_HIDDEN_ROUTE");
 }
 
 /// The twin of E4, native.
@@ -209,7 +242,8 @@ async fn a_route_file_in_a_hidden_directory_is_refused() {
 async fn a_native_route_file_in_a_hidden_directory_is_refused() {
     let app = App::new();
     write(&app.root, "packages/notes/.r/index.tsx", "export default function S() { return 'MARKER_HIDDEN_ROUTE' }\n");
-    let Err(error) = native_bundle(&app.root, vec![notes(&app.root, ".r")]).await else { panic!("the build mounted a hidden directory") };
+    let error = native_refused(&app.root, vec![notes(&app.root, ".r")], "MARKER_HIDDEN_ROUTE").await;
+    assert_eq!(error.code(), "file_refused", "{error}");
     assert!(error.to_string().contains("hidden"), "{error}");
 }
 
@@ -218,20 +252,59 @@ async fn a_native_route_file_in_a_hidden_directory_is_refused() {
 async fn a_dev_route_file_that_is_server_code_is_refused() {
     let (_dir, app) = web_app();
     write(&app, "packages/notes/server/index.tsx", "export default function S() { return 'MARKER_SERVER_ONLY' }\n");
-    let watch = CompileWatch::default().with_client_packages(vec![notes(&app, "server")]);
-    let (dev, first) = DevWeb::start(&app, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
-    let Err(errors) = &first.build else { panic!("the dev build mounted server code") };
+    let errors = dev_refused(&app, vec![notes(&app, "server")], "MARKER_SERVER_ONLY").await;
     assert!(
         errors.iter().any(|error| error.code == "server_code_imported"
             && error.message.starts_with("virtual:one-entry imports packages/notes/server/index.tsx")),
         "{errors:#?}"
     );
+}
+
+/// The guard of `load` alone: the plain entry of a dev engine is no import, so no resolve hook judges it, and `load`
+/// refuses the server file with the importer "(no importer)". Mutation-checked against `load`'s guard.
+#[tokio::test]
+async fn the_load_guard_refuses_a_server_file_that_no_import_named() {
+    let (_dir, app) = web_app();
+    write(&app, "packages/notes/server/index.ts", "export const secret = 'MARKER_SERVER_ONLY'\n");
+    let (dev, first) = DevWeb::start_plain_for_tests(&app, "packages/notes/server/index.ts", DevOptions::default()).await.unwrap();
+    let Err(errors) = first.build else { panic!("the dev build loaded server code") };
+    assert!(errors.iter().any(|error| error.code == "server_code_imported" && error.message.contains("(no importer)")), "{errors:#?}");
+    assert!(!format!("{errors:?}").contains("MARKER_SERVER_ONLY"));
     dev.close().await.unwrap();
+}
+
+/// The dev proxy of a route file: a file that became a link after the first dev build is judged again when a page asks
+/// for its chunk. A link to server code and a link to another file of the package are both refused.
+#[tokio::test]
+async fn a_route_file_that_became_a_link_is_refused_by_the_lazy_proxy() {
+    for (target, marker, code) in [
+        ("packages/notes/server/x.tsx", "MARKER_SERVER_ONLY", "server_code_imported"),
+        ("packages/notes/lib/own.tsx", "MARKER_OWN_LIB", "file_refused"),
+    ] {
+        let (_dir, app) = web_app();
+        write_notes_routes(&app.join("packages/notes"), "routes");
+        write(&app, target, &format!("export default function X() {{ return '{marker}' }}\n"));
+        let watch = CompileWatch::default().with_client_packages(vec![notes(&app, "routes")]);
+        let (dev, first) = DevWeb::start(&app, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
+        assert!(first.build.is_ok(), "{:#?}", first.build.as_ref().err());
+        let route = app.join("packages/notes/routes/index.tsx");
+        std::fs::remove_file(&route).unwrap();
+        std::os::unix::fs::symlink(app.join(target), &route).unwrap();
+        dev.register_client("c1").await;
+        let id = "packages/notes/routes/index.tsx?rolldown-lazy=1";
+        let Err(error) = dev.lazy(id, "c1").await else { panic!("{target}: the lazy compile gave a refused file") };
+        let text = format!("{error:?}");
+        assert!(text.contains(code), "{target}: {text}");
+        assert!(!text.contains(marker), "{target}: {text}");
+        dev.close().await.unwrap();
+    }
 }
 
 /// A package whose routes directory is a link to a directory outside the app (a sibling repository).
 fn link_notes(app: &Path, outside: &Path) {
     write_notes_routes(&outside.join("notes"), "routes");
+    // The native fixture has a package `notes` of its own.
+    std::fs::remove_dir_all(app.join("packages/notes")).ok();
     std::fs::create_dir_all(app.join("packages")).unwrap();
     std::os::unix::fs::symlink(outside.join("notes"), app.join("packages/notes")).unwrap();
 }
@@ -246,6 +319,33 @@ async fn a_linked_package_routes_build() {
     assert_has_the_notes_routes(out.path(), &routes, &entry);
     // The path in the table is the one through the link: no absolute path and no outside directory in the output.
     assert!(!entry.contains(outside.path().to_str().unwrap()), "{entry}");
+}
+
+/// E5, native build.
+#[tokio::test]
+async fn a_linked_package_routes_build_on_native() {
+    let app = App::new();
+    let outside = tempfile::tempdir().unwrap();
+    link_notes(&app.root, &outside.path().canonicalize().unwrap());
+    let bundle = native_bundle(&app.root, vec![notes(&app.root, "routes")]).await.unwrap();
+    assert!(bundle.contains("\"/app/notes/index.tsx\"") && bundle.contains("\"/app/notes/[id].tsx\""), "the bundle has no key");
+    assert!(bundle.contains("MARKER_NOTES_INDEX") && bundle.contains("MARKER_NOTES_ID"), "the bundle has no route text");
+    assert!(!bundle.contains(outside.path().to_str().unwrap()), "the bundle names the outside directory");
+}
+
+/// E5, native dev.
+#[tokio::test]
+async fn a_linked_package_routes_build_in_dev_native() {
+    let app = App::new();
+    let outside = tempfile::tempdir().unwrap();
+    link_notes(&app.root, &outside.path().canonicalize().unwrap());
+    let watch = CompileWatch::default().with_client_packages(vec![notes(&app.root, "routes")]);
+    let (dev, first) = DevNative::start(&app.root, ferrobase_build::NativeDevOptions { watch, ..options(Platform::Ios) }).await.unwrap();
+    let chunk = &first.build.as_ref().unwrap_or_else(|errors| panic!("{errors:#?}")).chunk;
+    assert!(chunk.contains("\"/app/notes/index.tsx\""), "the first build has no mount");
+    let text = dev.bundle().await.unwrap().build_text.clone();
+    assert!(text.contains("MARKER_NOTES_INDEX") && text.contains("MARKER_NOTES_ID"), "the route text is not in the bundle");
+    dev.close().await.unwrap();
 }
 
 /// E5, dev: the lazy id of the route of a linked package compiles to a chunk with the route's text.
@@ -276,7 +376,7 @@ async fn the_dev_native_entry_has_the_mount() {
         DevNative::start(&app.root, ferrobase_build::NativeDevOptions { watch: watch.clone(), ..options(Platform::Ios) }).await.unwrap();
     let chunk = &first.build.as_ref().unwrap_or_else(|errors| panic!("{errors:#?}")).chunk;
     assert!(chunk.contains("\"/app/notes/index.tsx\""), "the first build has no mount");
-    assert!(chunk.contains("MARKER_NOTES_INDEX") || dev.bundle().await.unwrap().build_text.contains("MARKER_NOTES_INDEX"));
+    assert!(dev.bundle().await.unwrap().build_text.contains("MARKER_NOTES_INDEX"), "the route text is not in the bundle");
     assert!(!chunk.contains("\"/app/other/index.tsx\""));
 
     app.write("packages/other/routes/index.tsx", "export default function O() { return 'MARKER_OTHER_INDEX' }\n");

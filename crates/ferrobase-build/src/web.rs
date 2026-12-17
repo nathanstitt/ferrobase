@@ -263,7 +263,7 @@ impl OneEntryPlugin {
             .check(&self.app, file, |id| self.is_server_file(id));
         checked.map_err(|refusal| match refusal {
             EntryRefusal::Server => self.refuse_as(ENTRY.to_string(), file),
-            EntryRefusal::Outside(message) => anyhow::anyhow!(message),
+            EntryRefusal::Outside(reason) => self.refused_file_as(ENTRY.to_string(), file, Refusal { path: file.to_string(), reason }),
         })
     }
 
@@ -350,8 +350,12 @@ impl OneEntryPlugin {
 
     /// Records an import of a file that the read rule refuses (`crate::sources`) and makes the hook fail.
     fn refused_file(&self, importer: &str, specifier: &str, refusal: Refusal) -> anyhow::Error {
+        self.refused_file_as(display_name(&self.app, Path::new(importer)), specifier, refusal)
+    }
+
+    /// As `refused_file`, for an importer that has a name already (the entry, which is no file).
+    fn refused_file_as(&self, importer: String, specifier: &str, refusal: Refusal) -> anyhow::Error {
         let import = if Path::new(specifier).is_absolute() { path_from(&self.app, Path::new(specifier)) } else { specifier.to_string() };
-        let importer = display_name(&self.app, Path::new(importer));
         let error = BuildError::FileRefused { importer: importer.clone(), import, path: refusal.path, reason: refusal.reason };
         let message = error.to_string();
         self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((format!("{importer}\0{specifier}"), error));

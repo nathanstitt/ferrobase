@@ -406,7 +406,11 @@ impl NativePlugin {
             self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).mounts.check(&self.app, file, |id| self.is_server_file(id));
         checked.map_err(|refusal| match refusal {
             EntryRefusal::Server => self.refuse_as(ENTRY.to_string(), file),
-            EntryRefusal::Outside(message) => anyhow::anyhow!(message),
+            EntryRefusal::Outside(reason) => {
+                let import = file.to_string();
+                let error = BuildError::FileRefused { importer: ENTRY.to_string(), import: import.clone(), path: import, reason };
+                self.fail(format!("{ENTRY}\0{file}"), error)
+            }
         })
     }
 
