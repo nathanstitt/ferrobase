@@ -124,6 +124,8 @@ fn dark_twin(image: &str) -> Option<String> {
 struct ModulePackage {
     /// The directory of the package as the caller gave it (a link path, ruling 38).
     dir: PathBuf,
+    /// Whether the package is a Rust package whose files are in a companion npm package.
+    companion: bool,
     /// `client.help`, relative to `dir`.
     help: Option<String>,
     /// (id, component) of each settings screen.
@@ -176,6 +178,8 @@ pub(crate) struct FileRequest {
     pub(crate) path: String,
     /// The directory of the package, as the caller gave it.
     pub(crate) dir: PathBuf,
+    /// Whether the package is a Rust package whose files are in a companion npm package.
+    pub(crate) companion: bool,
     /// The id of the settings screen whose component this is; `None` for a help image.
     pub(crate) setting: Option<String>,
 }
@@ -223,7 +227,13 @@ impl PackagesModules {
             .iter()
             .map(|package| {
                 let settings = package.settings.iter().map(|s| (s.id.clone(), s.component.clone())).collect();
-                (package.name.clone(), ModulePackage { dir: package.dir.clone(), help: package.help.clone(), settings })
+                let module = ModulePackage {
+                    dir: package.dir.clone(),
+                    companion: package.companion.is_some(),
+                    help: package.help.clone(),
+                    settings,
+                };
+                (package.name.clone(), module)
             })
             .collect();
         let ids = PackageIds { packages, help: help.keys().cloned().collect() };
@@ -320,7 +330,13 @@ impl PackageIds {
                 None
             }
         };
-        Some(Step::File(FileRequest { package: name.to_string(), path: path.to_string(), dir: package.dir.clone(), setting }))
+        Some(Step::File(FileRequest {
+            package: name.to_string(),
+            path: path.to_string(),
+            dir: package.dir.clone(),
+            companion: package.companion,
+            setting,
+        }))
     }
 
     /// Checks the target `resolved` (a module id) of the request `request` as a file of its package: the owner of the
@@ -367,9 +383,10 @@ impl PackageIds {
 /// The file of the app that declares the screens of the package of `request`: its `manifest.ts`, or the `package.json` of
 /// the companion of a Rust package, whose decl is in the binary.
 fn declaring_file(app: &Path, request: &FileRequest) -> String {
-    match crate::client_packages::companion_under_app(app, &request.dir) {
-        Some(under) => format!("{}/package.json", under.to_string_lossy().replace('\\', "/")),
-        None => format!("packages/{}/manifest.ts", request.package),
+    if request.companion {
+        format!("{}/package.json", crate::client_packages::dir_label(app, &request.dir))
+    } else {
+        format!("packages/{}/manifest.ts", request.package)
     }
 }
 

@@ -41,6 +41,7 @@ fn notes(app: &Path, routes: &str) -> ClientPackage {
         name: "notes".into(),
         version: "1.0.0".into(),
         dir: app.join("packages/notes"),
+        companion: None,
         companion_missing: None,
         routes: Some(routes.into()),
         nav: None,

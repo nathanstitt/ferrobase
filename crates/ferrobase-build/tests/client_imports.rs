@@ -68,6 +68,7 @@ fn package(root: &Path, name: &str, schema: bool, peers: &[&str]) -> ClientPacka
         name: name.into(),
         version: "1.0.0".into(),
         dir: root.join("packages").join(name),
+        companion: None,
         companion_missing: None,
         routes: Some("routes".into()),
         nav: None,

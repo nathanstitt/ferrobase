@@ -703,26 +703,41 @@ pub(crate) fn client_packages_of(dir: &Path, packages: &[Package]) -> ferrobase_
     found
 }
 
-/// The directory of the client files of `package` and the npm name of a companion that is not installed. `None` for a
-/// Rust package with no client part.
-fn client_dir_of(app: &Path, package: &Package) -> Option<(PathBuf, Option<String>)> {
+/// Where the client files of a package are.
+struct ClientDir {
+    /// The directory, a link path.
+    dir: PathBuf,
+    /// The npm name of the companion of a Rust package.
+    companion: Option<String>,
+    /// The npm name of a companion that is not installed.
+    missing: Option<String>,
+}
+
+/// The directory of the client files of `package`. `None` for a Rust package with no client part.
+fn client_dir_of(app: &Path, package: &Package) -> Option<ClientDir> {
     let npm = match &package.source {
-        PackageSource::Local { dir } | PackageSource::Npm { dir, .. } => return Some((dir.clone(), None)),
+        PackageSource::Local { dir } | PackageSource::Npm { dir, .. } => {
+            return Some(ClientDir { dir: dir.clone(), companion: None, missing: None });
+        }
         PackageSource::Rust(rust) => rust.decl().client?.npm,
     };
-    // The link path, never the canonical place in a store (ruling 38): the build reads the files through it.
-    let dir = app.join("node_modules").join(npm);
-    let installed = ferrobase_build::npm_package_installed(app, npm).unwrap_or_else(|error| {
-        // A place that cannot be read is no installed companion: the build then stops with `rust_client_missing`.
-        tracing::warn!(package = %package.name, npm, %error, "the companion npm package of a Rust package cannot be read");
-        false
-    });
-    Some((dir, (!installed).then(|| npm.to_string())))
+    // Where Node's lookup finds the companion: the app's `node_modules` or one above it (a hoisted workspace). The link
+    // path, never the canonical place in a store: the build reads the files through it.
+    let (dir, missing) = match ferrobase_build::companion_link(app, npm) {
+        Ok(Some(link)) => (link, None),
+        Ok(None) => (app.join("node_modules").join(npm), Some(npm.to_string())),
+        Err(error) => {
+            // The check at the start of each build looks again and stops with this read error.
+            tracing::warn!(package = %package.name, npm, %error, "the companion npm package of a Rust package cannot be read");
+            (app.join("node_modules").join(npm), None)
+        }
+    };
+    Some(ClientDir { dir, companion: Some(npm.to_string()), missing })
 }
 
 /// The client parts of one package; `None` for a Rust package with no client part.
 fn client_package_of(app: &Path, package: &Package) -> Option<ferrobase_build::ClientPackage> {
-    let (dir, companion_missing) = client_dir_of(app, package)?;
+    let ClientDir { dir, companion, missing: companion_missing } = client_dir_of(app, package)?;
     let manifest = &package.manifest;
     let name = package.name.as_str();
     let full_key = |key: &str| format!("pkg.{name}.{key}");
@@ -731,6 +746,7 @@ fn client_package_of(app: &Path, package: &Package) -> Option<ferrobase_build::C
         name: name.to_string(),
         version: manifest.version.clone(),
         dir,
+        companion,
         companion_missing,
         routes: client.routes.clone(),
         nav: client.nav.as_ref().map(|nav| ferrobase_build::ClientNav {

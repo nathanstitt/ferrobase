@@ -8,6 +8,7 @@ fn package(name: &str) -> ClientPackage {
         name: name.to_string(),
         version: "1.0.0".to_string(),
         dir: PathBuf::from(format!("app/packages/{name}")),
+        companion: None,
         companion_missing: None,
         routes: None,
         nav: None,

@@ -60,6 +60,7 @@ fn package(app: &Path, name: &str, modules: &[&str]) -> ClientPackage {
         name: name.into(),
         version: "1.0.0".into(),
         dir: app.join("packages").join(name),
+        companion: None,
         companion_missing: None,
         routes: None,
         nav: None,

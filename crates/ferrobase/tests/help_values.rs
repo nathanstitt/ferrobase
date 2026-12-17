@@ -227,6 +227,7 @@ fn package(name: &str, bools: &[&str], tokens: &[(&str, &str)], app: &Path) -> C
         name: name.to_string(),
         version: "1.0.0".to_string(),
         dir: app.join("packages").join(name),
+        companion: None,
         companion_missing: None,
         routes: None,
         nav: None,

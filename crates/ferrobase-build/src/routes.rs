@@ -430,15 +430,20 @@ impl RouteMounts {
 }
 
 /// The routes directory of a package, relative to the app through the package's link path: `packages/notes/routes`
-/// (see [`crate::client_packages::dir_under_app`]).
+/// (see [`crate::client_packages::dir_under_app`]). The companion of a Rust package may be in a `node_modules` above the
+/// app, where Node's lookup finds it: `../node_modules/<npm>/routes` (see [`crate::client_packages::dir_label`]).
 fn routes_label(app: &Path, package: &ClientPackage, routes: &str) -> Result<String, BuildError> {
-    let Some(under) = crate::client_packages::dir_under_app(app, &package.dir) else {
-        return Err(BuildError::InvalidRouteFile {
-            file: package.name.clone(),
-            reason: format!("the directory of the package {} is not below the app", package.name),
-        });
+    let base = match crate::client_packages::dir_under_app(app, &package.dir) {
+        Some(under) => under.to_string_lossy().replace('\\', "/"),
+        None if package.companion.is_some() => crate::client_packages::dir_label(app, &package.dir),
+        None => {
+            return Err(BuildError::InvalidRouteFile {
+                file: package.name.clone(),
+                reason: format!("the directory of the package {} is not below the app", package.name),
+            });
+        }
     };
-    Ok(format!("{}/{}", under.to_string_lossy().replace('\\', "/"), routes.trim_end_matches('/')))
+    Ok(format!("{base}/{}", routes.trim_end_matches('/')))
 }
 
 /// The route files of one package, as `(key, source file)`: the key is `app/<package>/<path under the routes
@@ -911,6 +916,7 @@ mod tests {
             name: name.into(),
             version: "1.0.0".into(),
             dir: app.join("packages").join(name),
+            companion: None,
             companion_missing: None,
             routes: routes.map(Into::into),
             nav: None,

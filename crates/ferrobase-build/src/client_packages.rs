@@ -8,7 +8,9 @@ use std::{
 
 use crate::{
     error::{BuildError, CrossPackageImport, io},
-    sources::{Refusal, check_package_file, display, in_installed_package, in_package_source, node_package_root, path_from},
+    sources::{
+        Refusal, check_package_file, display, in_installed_package, in_package_source, node_package_link, node_package_root, path_from,
+    },
 };
 
 /// One navigation entry of a package (spec 5.2 `client.nav`).
@@ -41,8 +43,11 @@ pub struct ClientPackage {
     /// The version text.
     pub version: String,
     /// The directory of the client files, as a link path, never canonical (ruling 38): `<app>/packages/<name>` for a JS
-    /// package (also when it is a link), `<app>/node_modules/<npm>` for the companion of a Rust package.
+    /// package (also when it is a link); for the companion of a Rust package, `<dir>/node_modules/<npm>` where Node's
+    /// lookup from the app finds it (the app or a directory above it, as a hoisted workspace has it).
     pub dir: PathBuf,
+    /// The npm name of the companion when the package is a Rust package (ruling 3); `None` for a JS package.
+    pub companion: Option<String>,
     /// The npm name of a Rust package's companion that is not installed (ruling 39); `None` for a JS package and for an
     /// installed companion. Each client build stops with `rust_client_missing` when one is `Some`.
     pub companion_missing: Option<String>,
@@ -79,6 +84,12 @@ impl ClientPackage {
 /// The packages of a build, in name order.
 pub type ClientPackages = Vec<ClientPackage>;
 
+/// `dir` with its parent made canonical and its last part kept: the link path of a directory that may itself be a link
+/// (ruling 38), in the form of the canonical app. `None` when the parent cannot be made canonical.
+fn link_form(dir: &Path) -> Option<PathBuf> {
+    Some(dir.parent()?.canonicalize().ok()?.join(dir.file_name()?))
+}
+
 /// The directory `dir` of a package relative to the app `app`, through its link path (ruling 38); `None` when it is not
 /// below the app.
 ///
@@ -86,42 +97,58 @@ pub type ClientPackages = Vec<ClientPackage>;
 /// that is not below `app` as written is judged again with its parent made canonical: the directory itself may be a link
 /// (ruling 38), and its parent may not.
 pub(crate) fn dir_under_app(app: &Path, dir: &Path) -> Option<PathBuf> {
-    dir.strip_prefix(app).map(Path::to_path_buf).ok().or_else(|| {
-        let parent = dir.parent()?.canonicalize().ok()?;
-        parent.join(dir.file_name()?).strip_prefix(app).map(Path::to_path_buf).ok()
-    })
+    dir.strip_prefix(app).map(Path::to_path_buf).ok().or_else(|| link_form(dir)?.strip_prefix(app).map(Path::to_path_buf).ok())
 }
 
-/// The directory `dir` of a package relative to the app when it is the companion of a Rust package: `node_modules/<npm>`
-/// (ruling 38), where a JS package's is `packages/<name>`. `None` for any other directory.
-pub(crate) fn companion_under_app(app: &Path, dir: &Path) -> Option<PathBuf> {
-    dir_under_app(app, dir).filter(|under| under.components().next().is_some_and(|first| first.as_os_str() == "node_modules"))
+/// The name of the directory `dir` relative to the app `app` through its link path, with `/`: `packages/notes`,
+/// `node_modules/@scope/name`, or `../node_modules/@scope/name` for a companion in a directory above the app. It has no
+/// path of this machine and no place in a store, whatever `dir`'s form is.
+pub(crate) fn dir_label(app: &Path, dir: &Path) -> String {
+    let relative = match dir_under_app(app, dir) {
+        Some(under) => under.to_string_lossy().into_owned(),
+        None => path_from(app, &link_form(dir).unwrap_or_else(|| dir.to_path_buf())),
+    };
+    relative.replace('\\', "/")
 }
 
-/// Whether the npm package `name` is installed for the app in `dir` (Node's lookup from the app directory, as the build
-/// resolves it): the test of the companion of a Rust package (ruling 39).
+/// The place of the companion `npm` where Node's lookup from the app directory `dir` finds it: the link path
+/// `<dir or a directory above>/node_modules/<npm>`, never the canonical place in a store (rulings 38 and 39). `None` when
+/// no `node_modules` has it.
 ///
 /// # Errors
-/// `BuildError::Io` for a place that cannot be read (an error other than not-found).
-pub fn npm_package_installed(dir: &Path, name: &str) -> Result<bool, BuildError> {
-    let root = node_package_root(dir, name).map_err(|(path, source)| io("read", path_from(dir, &path))(source))?;
-    Ok(root.is_some())
+/// `BuildError::Io` (`read`, the file relative to `dir`) for a place that cannot be read (an error other than not-found).
+pub fn companion_link(dir: &Path, npm: &str) -> Result<Option<PathBuf>, BuildError> {
+    node_package_link(dir, npm).map_err(|(path, source)| io("read", path_from(dir, &path))(source))
 }
 
 /// The checks at the start of each client build (web, native, dev web, dev native), before the route scan (ruling 39):
-/// a Rust package's companion that is not installed (`rust_client_missing`), then the native modules (ruling 13), then
-/// the `routes` and `help` of each companion (`rust_client_path`). Gives the sorted union of the native modules.
+/// a Rust package's companion that is not installed (`rust_client_missing`) or that the lookup cannot read (`io`), then
+/// the native modules (ruling 13), then the directory of each companion (`rust_client_dir`) and its `routes` and `help`
+/// (`rust_client_path`). Gives the sorted union of the native modules.
 ///
 /// # Errors
-/// `BuildError::RustClientMissing`, the errors of [`native_modules_of`], `BuildError::RustClientPath`.
+/// `BuildError::RustClientMissing`, `BuildError::Io`, the errors of [`native_modules_of`], `BuildError::RustClientDir`,
+/// `BuildError::RustClientPath`.
 pub(crate) fn check_client_packages(app: &Path, packages: &[ClientPackage]) -> Result<Vec<String>, BuildError> {
     let mut by_name: Vec<&ClientPackage> = packages.iter().collect();
     by_name.sort_by(|a, b| a.name.cmp(&b.name));
-    if let Some((package, npm)) = by_name.iter().find_map(|package| Some((*package, package.companion_missing.as_ref()?))) {
-        return Err(BuildError::RustClientMissing { package: package.name.clone(), npm: npm.clone() });
+    for package in &by_name {
+        let missing = |npm: &str| BuildError::RustClientMissing { package: package.name.clone(), npm: npm.to_string() };
+        if let Some(npm) = &package.companion_missing {
+            return Err(missing(npm));
+        }
+        // The load of the app made the list; a lookup that cannot read is an error of its own, not "not installed".
+        if let Some(npm) = &package.companion
+            && companion_link(app, npm)?.is_none()
+        {
+            return Err(missing(npm));
+        }
     }
     let modules = native_modules_of(app, packages)?;
-    for package in by_name.into_iter().filter(|package| companion_under_app(app, &package.dir).is_some()) {
+    let canonical: Vec<(&ClientPackage, PathBuf)> =
+        by_name.iter().filter_map(|package| Some((*package, package.dir.canonicalize().ok()?))).collect();
+    for package in by_name.into_iter().filter(|package| package.companion.is_some()) {
+        check_companion_dir(app, package, &canonical)?;
         for (field, path) in [("routes", &package.routes), ("help", &package.help)] {
             if path.as_deref().is_some_and(|path| !is_directory_inside(&package.dir, path)) {
                 return Err(BuildError::RustClientPath { package: package.name.clone(), field });
@@ -129,6 +156,24 @@ pub(crate) fn check_client_packages(app: &Path, packages: &[ClientPackage]) -> R
         }
     }
     Ok(modules)
+}
+
+/// The directory of a companion is one of its own: not the app, not a directory that holds the app, and not the
+/// directory of another package or a directory inside it or around it. Else the companion would own the shell's files or
+/// another package's, and its files could read them as its own.
+fn check_companion_dir(app: &Path, package: &ClientPackage, canonical: &[(&ClientPackage, PathBuf)]) -> Result<(), BuildError> {
+    let refused = |other: &str| BuildError::RustClientDir { package: package.name.clone(), other: other.to_string() };
+    let Some((_, dir)) = canonical.iter().find(|(known, _)| known.name == package.name) else {
+        return Err(io("read", dir_label(app, &package.dir))(std::io::Error::from(std::io::ErrorKind::NotFound)));
+    };
+    if app.starts_with(dir) {
+        return Err(refused(THE_APP));
+    }
+    let overlaps = |other: &Path| dir.starts_with(other) || other.starts_with(dir);
+    match canonical.iter().find(|(other, other_dir)| other.name != package.name && overlaps(other_dir)) {
+        Some((other, _)) => Err(refused(&other.name)),
+        None => Ok(()),
+    }
 }
 
 /// Whether `path` (a decl path) is a plain relative path to a directory that is inside the canonical directory `dir`,
@@ -189,6 +234,10 @@ pub(crate) struct ClientOwners {
     packages: Vec<(String, PathBuf, Vec<String>)>,
     /// The canonical files of the schema graph of each package that has a schema, by name.
     schema_graphs: BTreeMap<String, BTreeSet<PathBuf>>,
+    /// The name of each package's directory relative to the app ([`dir_label`]), by name.
+    labels: BTreeMap<String, String>,
+    /// `<app>/<label>` of each package: the form of a module id that the route table gives (a link path, not canonical).
+    links: Vec<PathBuf>,
 }
 
 /// What the build calls a file of the app outside the packages in the error of a refused import.
@@ -213,14 +262,17 @@ impl ClientOwners {
     pub(crate) fn new(app: &Path, packages: &[ClientPackage]) -> Result<ClientOwners, BuildError> {
         let mut owners = ClientOwners { app: app.to_path_buf(), ..ClientOwners::default() };
         for package in packages {
+            let label = dir_label(app, &package.dir);
             let dir = match package.dir.canonicalize() {
                 Ok(dir) => dir,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(io("read", &package.dir)(error)),
+                Err(error) => return Err(io("read", label.as_str())(error)),
             };
             if let Some(schema) = &package.schema {
                 owners.schema_graphs.insert(package.name.clone(), crate::server_module::schema_graph(&dir, schema)?);
             }
+            owners.links.push(app.join(&label));
+            owners.labels.insert(package.name.clone(), label);
             owners.packages.push((package.name.clone(), dir, package.required_peers.clone()));
         }
         owners.packages.sort_by(|a, b| a.0.cmp(&b.0));
@@ -305,7 +357,14 @@ impl ClientOwners {
 
     /// Whether `id` is a file of a package (not under a `node_modules` below the package).
     pub(crate) fn owns(&self, id: &str) -> bool {
-        self.owner_of(Path::new(crate::web::split_query(id).0)).is_some()
+        let path = Path::new(crate::web::split_query(id).0);
+        self.owner_of(path).is_some() || self.under_link(path)
+    }
+
+    /// Whether `path` is below the link path of a package (not under a `node_modules` below it): a route file of a
+    /// companion that the route table names through its link.
+    fn under_link(&self, path: &Path) -> bool {
+        self.links.iter().any(|link| in_package_source(link, path))
     }
 
     /// Whether `canonical` is a file of the app with no `node_modules` part below the app.
@@ -343,14 +402,17 @@ impl ClientOwners {
         let path = Path::new(crate::web::split_query(id).0);
         path.strip_prefix(&self.app).is_ok_and(|rest| !rest.components().any(|c| c.as_os_str() == "node_modules"))
             || self.owner_of(path).is_some()
+            || self.under_link(path)
     }
 
-    /// The name of the file `canonical` of package `index` in an error: `packages/<name>/<path>`, whatever the place of
-    /// the package is on this machine.
+    /// The name of the file `canonical` of package `index` in an error: its path relative to the app through the
+    /// package's link path (`packages/<name>/<path>`, `node_modules/<npm>/<path>`), whatever the place of the package is
+    /// on this machine.
     pub(crate) fn label(&self, index: usize, canonical: &Path) -> String {
         let (name, dir, _) = &self.packages[index];
         let rest = canonical.strip_prefix(dir).unwrap_or(canonical);
-        format!("packages/{name}/{}", rest.to_string_lossy().replace('\\', "/"))
+        let base = self.labels.get(name).cloned().unwrap_or_else(|| format!("packages/{name}"));
+        format!("{base}/{}", rest.to_string_lossy().replace('\\', "/"))
     }
 }
 
@@ -363,6 +425,7 @@ mod native_module_tests {
             name: "notes".into(),
             version: "1.0.0".into(),
             dir: PathBuf::from("packages/notes"),
+            companion: None,
             companion_missing: None,
             routes: None,
             nav: None,

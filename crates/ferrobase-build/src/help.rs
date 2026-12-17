@@ -14,7 +14,7 @@ use crate::{
     diagnostic::{Diagnostic, printable},
     error::{BuildError, io},
     package_files::is_package_directory,
-    sources::{check_package_file, in_package_source, path_from},
+    sources::{check_package_file, in_package_source},
 };
 
 /// The most bytes of a topic file.
@@ -72,9 +72,11 @@ pub struct HelpRead {
 /// (`help_image_invalid`); `BuildError::Io` for a directory that cannot be read.
 pub fn read_help_topics(app: &Path, package: &str, dir: &Path, help: &str) -> Result<HelpRead, BuildError> {
     let help_dir = dir.join(help);
-    let shown = |relative: &str| if relative.is_empty() { path_from(app, &help_dir) } else { path_from(app, &help_dir.join(relative)) };
-    let package_dir = dir.canonicalize().map_err(io("read", dir))?;
-    let root = help_dir.canonicalize().map_err(io("read", &help_dir))?;
+    // Through the package's link path, whatever the form of `dir` is: no path of this machine in an error.
+    let base = format!("{}/{}", crate::client_packages::dir_label(app, dir), help.trim_end_matches('/'));
+    let shown = |relative: &str| if relative.is_empty() { base.clone() } else { format!("{base}/{relative}") };
+    let package_dir = dir.canonicalize().map_err(io("read", crate::client_packages::dir_label(app, dir)))?;
+    let root = help_dir.canonicalize().map_err(io("read", base.as_str()))?;
     if !in_package_source(&package_dir, &root) {
         return Err(BuildError::HelpTopic {
             file: shown(""),

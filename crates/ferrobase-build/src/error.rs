@@ -119,6 +119,17 @@ pub enum BuildError {
         /// The npm name of its companion.
         npm: String,
     },
+    /// The directory of a Rust package's companion is the app, holds the app, or is, holds or is inside the directory of
+    /// another package: a companion is a directory of its own.
+    #[error(
+        "rust_client_dir: the companion npm package of the package {package} leads to a directory that is or holds {other}, or is inside it; a companion must be a directory of its own"
+    )]
+    RustClientDir {
+        /// The Rust package.
+        package: String,
+        /// `the app`, or the name of the other package.
+        other: String,
+    },
     /// The `routes` or `help` of a Rust package's client part is not a directory inside its companion (ruling 39).
     #[error(
         "rust_client_path: the {field} directory of the package {package} is not a directory inside its companion npm package; publish the companion with it, or remove it from the decl"
@@ -751,6 +762,7 @@ impl BuildError {
             BuildError::NativeModuleMissing { .. } => "native_module_missing",
             BuildError::RustClientMissing { .. } => "rust_client_missing",
             BuildError::RustClientPath { .. } => "rust_client_path",
+            BuildError::RustClientDir { .. } => "rust_client_dir",
             BuildError::InvalidRouteFile { .. } => "invalid_route_file",
             BuildError::MissingPlatformFallback { .. } => "missing_platform_fallback",
             BuildError::ServerCodeImported { .. } => "server_code_imported",
@@ -888,6 +900,7 @@ impl BuildError {
             | BuildError::NativeModuleMissing { .. }
             // The decl of a Rust package is in the binary: no file of the app names the path.
             | BuildError::RustClientPath { .. }
+            | BuildError::RustClientDir { .. }
             | BuildError::UnsupportedVersion { .. }
             | BuildError::Uniwind { .. }
             | BuildError::Hermes { .. }
@@ -1016,6 +1029,7 @@ mod tests {
             BuildError::NativeModuleMissing { package: text(), module: text(), reason: "not_listed" },
             BuildError::RustClientMissing { package: text(), npm: text() },
             BuildError::RustClientPath { package: text(), field: "routes" },
+            BuildError::RustClientDir { package: text(), other: text() },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
             BuildError::MissingPlatformFallback { file: text(), fallback: text() },
             BuildError::ServerCodeImported { importer: text(), import: text() },
@@ -1095,6 +1109,7 @@ mod tests {
                 | BuildError::NativeModuleMissing { .. }
                 | BuildError::RustClientMissing { .. }
                 | BuildError::RustClientPath { .. }
+                | BuildError::RustClientDir { .. }
                 | BuildError::InvalidRouteFile { .. }
                 | BuildError::MissingPlatformFallback { .. }
                 | BuildError::ServerCodeImported { .. }

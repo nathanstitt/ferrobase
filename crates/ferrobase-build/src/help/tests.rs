@@ -26,6 +26,7 @@ fn package(name: &str, tokens: &[(&str, &str)], bools: &[&str]) -> ClientPackage
         name: name.into(),
         version: "1.0.0".into(),
         dir: std::path::PathBuf::from(format!("packages/{name}")),
+        companion: None,
         companion_missing: None,
         routes: None,
         nav: None,

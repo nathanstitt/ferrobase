@@ -1124,7 +1124,16 @@ impl Core {
 
     /// The body of [`DevWeb::lazy_ids`].
     fn lazy_ids(&self) -> Vec<String> {
-        lock(&self.state.routes).files.iter().map(|file| format!("{}{LAZY_PROXY_QUERY}", Path::new(file).display())).collect()
+        let files = lock(&self.state.routes).files.clone();
+        files
+            .iter()
+            .map(|file| match page_file(file) {
+                Some(file) => format!("{file}{LAZY_PROXY_QUERY}"),
+                // A route file of a companion above the app (`../node_modules/<npm>/…`): a page sees a token, as for any
+                // file outside the app (`page_lazy_ids`).
+                None => self.external.token(&format!("{}/{file}{LAZY_PROXY_QUERY}", self.app.display())),
+            })
+            .collect()
     }
 
     /// What the last task gave, each part taken, with the observer's update in place of an update in the task: its
@@ -1454,7 +1463,7 @@ fn page_lazy_ids(code: &str, app: &Path, external: &ExternalIds) -> String {
         } else if !id.starts_with('/') || id.contains(['\\', '"', '\'', '\n']) {
             continue;
         } else {
-            match id.strip_prefix(&prefix) {
+            match id.strip_prefix(&prefix).and_then(page_file) {
                 Some(file) => file.to_string(),
                 None => external.token(id),
             }
@@ -1508,6 +1517,13 @@ fn engine_lazy_id(app: &Path, external: &ExternalIds, page_id: &str) -> Option<S
         return None;
     }
     Some(format!("{}/{file}{LAZY_PROXY_QUERY}", app.display()))
+}
+
+/// `file` (relative to the app) when a page may name it as it is: normal parts only. A route file of a companion above
+/// the app (`../node_modules/<npm>/…`) is no such file: the page gets a token for it, as `engine_lazy_id` refuses `..`.
+fn page_file(file: &str) -> Option<&str> {
+    let path = Path::new(file.split_once('?').map_or(file, |(path, _)| path));
+    path.components().all(|part| matches!(part, std::path::Component::Normal(_))).then_some(file)
 }
 
 /// The canonical form of a path, or the path as it is when it cannot be made canonical.

@@ -5,6 +5,7 @@ use super::*;
 fn ids() -> PackageIds {
     let package = |help: Option<&str>, settings: &[(&str, &str)]| ModulePackage {
         dir: PathBuf::from("/app/packages/x"),
+        companion: false,
         help: help.map(String::from),
         settings: settings.iter().map(|(id, component)| ((*id).to_string(), (*component).to_string())).collect(),
     };
@@ -24,6 +25,7 @@ fn file(package: &str, path: &str, setting: Option<&str>) -> Option<Step> {
         package: package.into(),
         path: path.into(),
         dir: PathBuf::from("/app/packages/x"),
+        companion: false,
         setting: setting.map(String::from),
     }))
 }

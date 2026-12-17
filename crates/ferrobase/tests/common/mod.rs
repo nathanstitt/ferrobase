@@ -347,6 +347,15 @@ pub fn example_copy() -> tempfile::TempDir {
     app
 }
 
+/// A temporary directory of mode 0700 (the umask of the Linux build machine is 002).
+#[allow(dead_code, reason = "only a part of the test binaries make a private directory with it")]
+pub fn private_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
 pub fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {

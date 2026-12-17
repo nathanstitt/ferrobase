@@ -216,15 +216,19 @@ pub(crate) fn source_packages(app: &Path, client: &[ClientPackage]) -> Result<BT
             packages.entry(root).or_insert_with(|| format!("packages/{name}"));
         }
     }
-    add_client_sources(&mut packages, client);
+    add_client_sources(app, &mut packages, client);
     Ok(packages)
 }
 
-/// Adds the canonical directory of each package of `client` to `packages`. A directory that does not exist adds nothing.
-fn add_client_sources(packages: &mut BTreeMap<PathBuf, String>, client: &[ClientPackage]) {
+/// Adds each package of `client` to `packages`, named by its directory relative to the app through its link path
+/// (`node_modules/<npm>` for a companion): its canonical directory, and `<app>/<that name>`, the form of the module id
+/// of a route file that the route table names through the link. A directory that does not exist adds nothing.
+fn add_client_sources(app: &Path, packages: &mut BTreeMap<PathBuf, String>, client: &[ClientPackage]) {
     for package in client {
         if let Ok(root) = package.dir.canonicalize() {
-            packages.entry(root).or_insert_with(|| format!("packages/{}", package.name));
+            let label = crate::client_packages::dir_label(app, &package.dir);
+            packages.entry(app.join(&label)).or_insert_with(|| label.clone());
+            packages.entry(root).or_insert(label);
         }
     }
 }
@@ -880,7 +884,7 @@ impl Step {
     /// of the watch are source too.
     pub(crate) fn watched(self, watch: &CompileWatch) -> Self {
         let mut packages = self.packages;
-        add_client_sources(&mut packages, &watch.client_packages());
+        add_client_sources(&self.app, &mut packages, &watch.client_packages());
         Self { watch: watch.clone(), packages, ..self }
     }
 
@@ -952,9 +956,10 @@ impl Step {
     }
 
     /// The name of `file` in the report and for the compiler: as errors name it; a file of a package that the
-    /// app links from outside is named through the link.
+    /// app links from outside, or of a companion (in the app's `node_modules` or above the app), is named through the
+    /// link.
     fn name(&self, file: &Path) -> String {
-        if !file.starts_with(&self.app)
+        if !is_app_code(&self.app, &file.to_string_lossy())
             && let Some((root, name)) = self.package_of(file)
             && let Ok(rest) = file.strip_prefix(root)
         {

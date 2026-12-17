@@ -66,11 +66,24 @@ pub(crate) fn display(app: &Path, path: &Path) -> String {
 ///
 /// The path that cannot be read and the error, for an error other than not-found.
 pub(crate) fn node_package_root(from: &Path, name: &str) -> Result<Option<PathBuf>, (PathBuf, std::io::Error)> {
+    match node_package_link(from, name)? {
+        Some(candidate) => candidate.canonicalize().map(Some).map_err(|error| (candidate, error)),
+        None => Ok(None),
+    }
+}
+
+/// As [`node_package_root`], but the place as the lookup found it: `<ancestor>/node_modules/<name>`, the link path, not
+/// made canonical.
+///
+/// # Errors
+///
+/// The path that cannot be read and the error, for an error other than not-found.
+pub(crate) fn node_package_link(from: &Path, name: &str) -> Result<Option<PathBuf>, (PathBuf, std::io::Error)> {
     for dir in from.ancestors() {
         let candidate = dir.join("node_modules").join(name);
         let manifest = candidate.join("package.json");
         match std::fs::metadata(&manifest) {
-            Ok(found) if found.is_file() => return candidate.canonicalize().map(Some).map_err(|error| (candidate, error)),
+            Ok(found) if found.is_file() => return Ok(Some(candidate)),
             Ok(_) => {}
             Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
             Err(error) => return Err((manifest, error)),

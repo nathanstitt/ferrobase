@@ -68,6 +68,7 @@ fn notes(dir: &Path) -> ClientPackage {
         name: "notes".into(),
         version: "1.0.0".into(),
         dir: dir.to_path_buf(),
+        companion: None,
         companion_missing: None,
         routes: Some("routes".into()),
         nav: Some(ClientNav { label: "Notes".into(), icon: "notebook".into(), order: 10 }),
