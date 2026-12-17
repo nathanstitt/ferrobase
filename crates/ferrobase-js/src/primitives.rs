@@ -19,6 +19,7 @@ use ferrobase_data::{
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
+use crate::package_config::PackageSecretError;
 use crate::route_call::{CallerGone, RouteIdentity, RouteScope};
 use crate::tokens::{self, SignRequest};
 use crate::{Lease, Pool, SessionFor};
@@ -166,6 +167,11 @@ enum Request {
     /// A request of `tokens` or `codes` (ruling 23): it is no `TxRequest`, because a token touches no table and a code is
     /// never part of a record write.
     Secret(Secret),
+    /// `secrets.get` (plan 4b, ruling 15): the secret `key` of the package of the call.
+    PackageSecret {
+        /// The short key.
+        key: String,
+    },
 }
 
 /// A request of `tokens` or `codes`. The text of a token or a code is held as `Zeroizing` memory: it is wiped when the
@@ -474,6 +480,14 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
         // `tokens.sign`, `tokens.verify`, `codes.issue` and `codes.redeem` (ruling 23): the JS half checked the limits, and
         // `tokens.rs` checks them again. The request names no package: it is the package of the call.
         "token.sign" | "token.verify" | "code.issue" | "code.redeem" => Request::Secret(secret_of(&op, &mut message, &name)?),
+        // `secrets.get`: the JS half checked the key; the request names no package, it is the package of the call.
+        "secret.get" => {
+            let key = text_of(&message, "key", &name)?;
+            if key.is_empty() || key.len() > MAX_SECRET_KEY_BYTES {
+                return Err(invalid(&name, "a secret key is 1 to 48 bytes"));
+            }
+            Request::PackageSecret { key: key.to_string() }
+        }
         _ => return Err(invalid(&name, "the request names no known operation")),
     };
     if let Request::Data(data) = &request {
@@ -505,7 +519,10 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
     // The own key of a write of a job run (plan 2, Task 2B): the JS half checked it. Only a record write and the begin
     // of a transaction have one.
     let key = match (message.get("key"), &request) {
-        (None | Some(Value::Null), _) | (_, Request::Data(TxRequest::Enqueue(_) | TxRequest::Kv(_))) => None,
+        // The `key` of `secret.get` is the short key of the secret, not the key of a write.
+        (None | Some(Value::Null), _) | (_, Request::Data(TxRequest::Enqueue(_) | TxRequest::Kv(_)) | Request::PackageSecret { .. }) => {
+            None
+        }
         (Some(Value::String(key)), Request::Begin | Request::Data(TxRequest::Write { .. })) => {
             Some(WriteKey::parse(key).map_err(|cause| invalid(&name, &format!("the key is not a write key: {cause}")))?)
         }
@@ -812,6 +829,65 @@ async fn serve_secret(outside: &Outside, name: &str, view: View, in_transaction:
     answer.map_or_else(|refusal| error_text(&refusal), |value| value.to_string())
 }
 
+/// The longest short key of a secret, in bytes (the same limit as a key of a setting).
+const MAX_SECRET_KEY_BYTES: usize = 48;
+
+/// `{"value": <text or null>}`, written into one `Zeroizing` buffer. `json!` and `to_string` would make two copies that
+/// nothing wipes. The buffer has room for the worst escape (6 bytes for 1), so it never moves to a new allocation.
+fn secret_answer(value: Option<&str>) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(value.map_or(0, |text| text.len() * 6) + 16));
+    out.push_str("{\"value\":");
+    match value {
+        None => out.push_str("null"),
+        Some(text) => {
+            out.push('"');
+            for ch in text.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\u{8}' => out.push_str("\\b"),
+                    '\u{c}' => out.push_str("\\f"),
+                    control if control < ' ' => {
+                        out.push_str("\\u00");
+                        for nibble in [u32::from(control) >> 4, u32::from(control) & 0xf] {
+                            out.push(char::from_digit(nibble, 16).unwrap_or('0'));
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            out.push('"');
+        }
+    }
+    out.push('}');
+    out
+}
+
+/// The answer text to `secrets.get`: `{"value": <text or null>}`. The text of the value is in no log line and in no error:
+/// a refusal has the code of the failure and no more.
+async fn serve_package_secret(outside: &Outside, name: &str, key: &str) -> String {
+    let Some(secrets) = outside.pool.package_secrets() else {
+        return error_text(&error("secret_unavailable", format!("{name}: the secrets of the packages are not attached")));
+    };
+    let (package, text_key) = (outside.package.clone(), key.to_string());
+    // The store of secrets reads the database, so the read leaves the thread of the call.
+    let read = blocking(move || Ok(secrets.get(&package, &text_key))).await;
+    let answer = match read {
+        // The buffer holds the one copy of the answer, and it is wiped on a drop. `std::mem::take` moves it out with no copy.
+        Ok(Ok(value)) => return std::mem::take(&mut *secret_answer(value.as_deref().map(String::as_str))),
+        Ok(Err(PackageSecretError::Unknown { .. })) => {
+            error("secret_unknown_key", format!("{name}: the package {} declares no secret {key}", outside.package.as_str()))
+        }
+        // The text of the failure is dropped: it comes from the store of secrets, and a value must not travel in it.
+        Ok(Err(PackageSecretError::Unavailable(_))) => error("secret_unavailable", format!("{name}: the secret could not be read")),
+        Err(failure) => failure,
+    };
+    error_text(&answer)
+}
+
 /// The answer to a request of `tokens` or `codes` that a guard, a hook or a data step made, or `None` for each other
 /// request. A token works in a hook (ruling 23: each call kind but a guard and the load); a code does not.
 pub(crate) fn secret_in_lease(scope: &CallScope, text: &str, pool: &Pool, who: (&PackageName, &Arc<PackageAccess>)) -> Option<String> {
@@ -850,6 +926,9 @@ pub(crate) fn hook_request(
         (_, View::Route | View::Admin, _) => refuse(unavailable(name, "the views route and admin work only in a route call")),
         // `Lease::serve` answers a request of `tokens` or `codes` before it comes here (`secret_in_lease`).
         (_, _, Request::Secret(_)) => refuse(unavailable(name, "tokens and codes are not served as a request of the database")),
+        (_, _, Request::PackageSecret { .. }) => {
+            refuse(unavailable(name, "a guard, a hook or a data step reads no secret: secrets.get works in a route, a job or an after run"))
+        }
         (CallScope::Guard { .. } | CallScope::Hook, View::Global, _) => {
             refuse(unavailable(name, "db is not available in a guard or a hook: use ctx.db; the call holds the single writer"))
         }
@@ -947,6 +1026,7 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
     // A token takes no table and a code is no part of a transaction, so neither goes to the handle of an open transaction.
     let request = match request {
         Request::Secret(secret) => return Answer::Text(serve_secret(outside, &name, view, in_transaction.is_some(), secret).await),
+        Request::PackageSecret { key } => return Answer::Text(serve_package_secret(outside, &name, &key).await),
         request => request,
     };
     // The writes of a job run that take a key (plan 2, Task 2B): a record write outside a transaction and the begin of
@@ -960,6 +1040,7 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
     let reply = match (in_transaction, view, request) {
         // Served above: this arm is a defect of this function, and it answers with an error.
         (_, _, Request::Secret(_)) => TxReply::Failed(invalid(&name, "a request of tokens or codes was not served first")),
+        (_, _, Request::PackageSecret { .. }) => TxReply::Failed(invalid(&name, "a request of a secret was not served first")),
         (Some(tx), View::Transaction, Request::Data(request)) => on_handle(tx, request, outside).await,
         (Some(tx), View::Transaction, Request::Commit) => {
             *scope = CallScope::Outside;

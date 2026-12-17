@@ -217,10 +217,12 @@ pub fn generated_types(app: &App, package: &PackageName) -> anyhow::Result<Gener
 /// [`generated_types`] for `package` with the peers `peers`.
 fn generated_for(app: &App, package: &PackageName, peers: &Peers) -> anyhow::Result<GeneratedTypes> {
     // The schemas that the code of `package` can address: core's collections come in each case.
+    // A Rust peer has no types yet (ruling 22): its `@ferrobase/<name>-schema` package comes with the first product one.
     let visible: BTreeSet<String> = [package, &PackageName::core()]
         .into_iter()
         .chain(&peers.required)
         .chain(&peers.optional)
+        .filter(|name| !is_rust(app, name))
         .map(|name| name.as_str().to_string())
         .collect();
     let packages: Vec<PackageName> = app
@@ -263,11 +265,20 @@ fn generated_for(app: &App, package: &PackageName, peers: &Peers) -> anyhow::Res
     Ok(GeneratedTypes { env, fields })
 }
 
+/// True when `name` is an installed Rust package of `app`.
+fn is_rust(app: &App, name: &PackageName) -> bool {
+    app.packages.iter().any(|package| &package.name == name && package.rust().is_some())
+}
+
 /// The packages of the app that have a `server` directory, with that directory: the packages that the generated files are
-/// for. A package without one has no server code, and nothing is written for it. (A manifest that names a `server`
-/// entry needs the directory: the app does not load without it.)
+/// for. A package without one has no server code, and nothing is written for it; a Rust package has no directory. (A
+/// manifest that names a `server` entry needs the directory: the app does not load without it.)
 fn server_dirs(app: &App) -> Vec<(&PackageName, PathBuf)> {
-    app.packages.iter().map(|package| (&package.name, package.dir.join("server"))).filter(|(_, dir)| dir.is_dir()).collect()
+    app.packages
+        .iter()
+        .filter_map(|package| Some((&package.name, package.local_dir()?.join("server"))))
+        .filter(|(_, dir)| dir.is_dir())
+        .collect()
 }
 
 /// The directory `<package>/server` that `dir` names, checked: it must stay inside its package, so that a link in the
@@ -326,7 +337,20 @@ fn write_if_changed(path: &Path, text: &str) -> anyhow::Result<bool> {
 ///
 /// See [`generated_types`].
 pub(crate) fn fields_modules(app: &App) -> anyhow::Result<BTreeMap<String, String>> {
-    app.packages.iter().map(|package| Ok((package.name.to_string(), generated_types(app, &package.name)?.fields))).collect()
+    app.packages
+        .iter()
+        .filter(|package| package.rust().is_none())
+        .map(|package| Ok((package.name.to_string(), generated_types(app, &package.name)?.fields)))
+        .collect()
+}
+
+/// One `info` line for each Rust peer that the generated files of a package leave out (ruling 22).
+fn log_rust_peers(app: &App, package: &PackageName) {
+    let Some(found) = app.packages.iter().find(|candidate| &candidate.name == package) else { return };
+    let Ok(peers) = crate::schema::peers_of(found) else { return };
+    for peer in peers.required.iter().chain(&peers.optional).filter(|peer| is_rust(app, peer)) {
+        tracing::info!(package = %package, peer = %peer, "types_rust_peer_later: the types of the Rust package {peer} are left out of the types of {package}");
+    }
 }
 
 /// Writes each generated file whose content differs, in the `server` directory of each package that has one, with the
@@ -340,6 +364,7 @@ pub fn write_types(app: &App) -> anyhow::Result<Vec<PathBuf>> {
     let mut written = Vec::new();
     for (package, dir) in server_dirs(app) {
         let generated = generated_types(app, package)?;
+        log_rust_peers(app, package);
         let dir = checked_server_dir(package, &dir)?;
         for (name, text) in [(ENV_FILE, &generated.env), (FIELDS_FILE, &generated.fields), (TSCONFIG_FILE, &TSCONFIG.to_string())] {
             let path = dir.join(name.trim_start_matches("server/"));
@@ -421,7 +446,7 @@ pub(crate) fn write_types_for_serve(app: &App) -> ServeTypes {
 /// An app that does not load (`App::load`), or a write that fails (see [`write_types`]).
 pub async fn run(app_dir: &Path) -> anyhow::Result<Outcome> {
     // The types follow the fields; the manager roles change only rules (1c spec 5.1).
-    let app = App::load(app_dir, &[]).await?;
+    let app = App::load(app_dir, &[], crate::rust_packages::compiled_in()?).await?;
     let written = write_types(&app)?;
     let stdout: String = written.iter().map(|path| format!("{}\n", path.display())).collect();
     Ok(Outcome { code: 0, stdout, stderr: String::new() })
@@ -456,6 +481,7 @@ mod tests {
             schema: crate::core_package::schema(&[]).unwrap(),
             packages: Vec::new(),
             compiled: vec![("core".into(), crate::core_package::COMPILED_SCHEMA.into())],
+            rust: Default::default(),
         };
         let generated = generated_for(&app, &PackageName::parse("solo").unwrap(), &Peers::default()).unwrap();
         // A module (`export {}`), as the form with imports is: tsc reads the block as an addition to the declarations.

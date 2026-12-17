@@ -1,0 +1,20 @@
+{
+  "formatVersion": 6,
+  "collections": {
+    "items": {
+      "fields": {
+        "title": {
+          "type": "text",
+          "required": false
+        }
+      },
+      "indexes": [],
+      "rules": {
+        "read": {},
+        "create": null,
+        "update": null,
+        "delete": null
+      }
+    }
+  }
+}

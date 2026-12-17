@@ -8,11 +8,13 @@ use std::sync::Arc;
 use anyhow::bail;
 use ferrobase_auth::control::{ExtraFuture, ExtraOps};
 use ferrobase_auth::{Actor, Auth, AuthError};
+use ferrobase_data::Database;
 use ferrobase_js::push::{AppPushRefusal, AppPushRequest, AppPushTarget};
 use serde_json::{Map, Value, json};
 
 use crate::backup_service::{BackupOps, BackupService};
 use crate::push_service::PushService;
+use crate::rust_runtime::PackageState;
 
 /// The title of `push.test` when the caller gives none.
 const TEST_TITLE: &str = "Test";
@@ -26,6 +28,17 @@ pub struct ServerOps {
     pub backup: Option<Arc<BackupService>>,
     /// The push service of the backend.
     pub push: Option<Arc<PushService>>,
+    /// The installed packages with the state of the Rust ones, for `package.list`.
+    pub packages: Option<PackageList>,
+}
+
+/// What the op `package.list` answers from: the database for the rows of `_packages`, and the states that the start decided
+/// (they change only at a restart, ruling 16).
+pub struct PackageList {
+    /// The open database.
+    pub database: Arc<Database>,
+    /// The state of each installed Rust package.
+    pub states: Vec<PackageState>,
 }
 
 impl ServerOps {
@@ -38,6 +51,17 @@ impl ServerOps {
             bail!("the control ops of the server could not be set: another part of the server holds the hook of the extra ops");
         }
         Ok(())
+    }
+
+    /// The rows of `_packages` with the state of each Rust package, as the server knows it.
+    async fn package_list(&self, args: Value) -> Result<Value, AuthError> {
+        Arguments::read("package.list", args, &[])?;
+        let list = self.packages.as_ref().ok_or_else(unknown_op)?;
+        let (database, states) = (list.database.clone(), list.states.clone());
+        let rows = blocking(move || database.package_rows().map_err(|error| AuthError::storage(error.to_string()))).await?;
+        let packages =
+            crate::package_command::rows_json(&rows, &states, "server").map_err(|error| AuthError::storage(format!("{error:#}")))?;
+        Ok(json!({ "packages": packages }))
     }
 
     async fn push_op(&self, op: &str, args: Value) -> Result<Value, AuthError> {
@@ -94,11 +118,14 @@ impl ServerOps {
 
 impl ExtraOps for ServerOps {
     fn names(&self) -> &'static [&'static str] {
-        &["backup.now", "backup.list", "push.devices", "push.remove", "push.test", "push.captured"]
+        &["backup.now", "backup.list", "package.list", "push.devices", "push.remove", "push.test", "push.captured"]
     }
 
     fn run<'a>(&'a self, actor: &'a Actor, op: &'a str, args: Value) -> ExtraFuture<'a> {
         Box::pin(async move {
+            if op == "package.list" {
+                return self.package_list(args).await;
+            }
             if op.starts_with("backup.") {
                 let service = self.backup.as_ref().ok_or_else(unknown_op)?;
                 return BackupOps(service.clone()).run(actor, op, args).await;

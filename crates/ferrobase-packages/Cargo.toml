@@ -8,11 +8,19 @@ publish = false
 
 [dependencies]
 ferrobase-data = { path = "../ferrobase-data" }
+# `RegistryDecl` and `Catalogue`: a Rust package declares its registries (`rust.rs`).
+ferrobase-js = { path = "../ferrobase-js" }
+# `RustPackage::router` gives an axum `Router` (`rust_package.rs`).
+axum = { workspace = true }
 nodejs-semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_path_to_error = { workspace = true }
 thiserror = { workspace = true }
+# The span of a package context (`rust_package.rs`).
+tracing = { workspace = true }
+# A secret of a package is cleared when it drops.
+zeroize = { workspace = true }
 
 [dev-dependencies]
 proptest.workspace = true

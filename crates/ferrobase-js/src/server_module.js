@@ -134,6 +134,7 @@ function packageContext(natives) {
     return {
         __proto__: null,
         register: natives.register,
+        configGet: natives.configGet,
         request: natives.request,
         requestBytes: natives.requestBytes,
         log: natives.log,
@@ -688,6 +689,40 @@ function filesOf(P) {
 // `unavailable_here` at the load, in a guard or a hook, and in a transaction, as `fetch` does.
 function mailOf(P) {
     return ObjectFreeze({ send: (options) => mailSend(P, options) })
+}
+
+/** The error of `config.get`: Rust throws `config_unknown_key: …` as a plain `Error`, and this gives it its `code`. */
+function configError(error) {
+    const message = error.message
+    if (typeof message === 'string' && StringStartsWith(message, 'config_unknown_key:')) return new FerrobaseError('config_unknown_key', message)
+    return error
+}
+
+// `config` (plan 4b, ruling 15): the settings of this package, read at once from the pool's copy. They change at a
+// restart, so the function works at the load too.
+function configOf(P) {
+    return ObjectFreeze({
+        __proto__: null,
+        get(key) {
+            if (typeof key !== 'string') throw typeError('config.get', 'the key must be text')
+            try {
+                return P.configGet(key)
+            } catch (error) {
+                throw configError(error)
+            }
+        },
+    })
+}
+
+async function secretGet(P, key) {
+    if (typeof key !== 'string') throw typeError('secrets.get', 'the key must be text')
+    return (await askIn(P, secretRequest('secrets.get', 'secret.get', { key }))).value
+}
+
+// `secrets` (plan 4b, ruling 15): Rust reads `pkg.<package>.<key>` at each call, so a secret that changes is read at
+// once. The request names no package: it is the package of the natives.
+function secretsOf(P) {
+    return ObjectFreeze({ __proto__: null, get: inCallOnly('secrets.get', (key) => secretGet(P, key)) })
 }
 
 // `push` (plan 1e-7, ruling 14): the function is in `web/push.js`. It is a side request of full authority and throws
@@ -1688,6 +1723,8 @@ export function bind() {
         files: filesOf(P),
         mail: mailOf(P),
         push: pushOf(P),
+        config: configOf(P),
+        secrets: secretsOf(P),
         tokens: tokensOf(P),
         codes: codesOf(P),
         db: P.db,

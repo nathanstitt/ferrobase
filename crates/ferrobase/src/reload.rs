@@ -224,6 +224,12 @@ pub(crate) struct ServeSource {
     /// The name and the version of each package of the base set at the start ([`base_set_of`]): a reload does not load
     /// another base set (4c makes that an operation).
     pub(crate) base_set: Vec<(String, String)>,
+    /// The declared settings and secrets of each package at the start ([`setting_keys_of`]). The start resolved the
+    /// values and gave auth the secret keys, so a reload cannot take other declarations.
+    pub(crate) setting_keys: Vec<(String, DeclaredKeys)>,
+    /// The available Rust packages of the running server: the candidate loads with the same value, so that the base sets
+    /// compare.
+    pub(crate) rust: ferrobase_packages::rust_package::RustPackages,
     /// The number of the last reload build.
     pub(crate) builds: AtomicU64,
     /// The start-time settings of auth (1c): the manager roles of the core rules, and the policy of the HTML answers of
@@ -236,15 +242,40 @@ pub(crate) fn base_set_of(app: &App) -> Vec<(String, String)> {
     app.packages.iter().map(|package| (package.name.to_string(), package.manifest.version.clone())).collect()
 }
 
+/// The declared settings (key and type) and secrets (key) of one package. A description or a default is not part of it:
+/// a change of either does not change what auth and `config.get` know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeclaredKeys {
+    config: Vec<(String, ferrobase_packages::manifest::ConfigType)>,
+    secrets: Vec<String>,
+}
+
+/// The name of each package and its declared keys, in the order of the base set.
+pub(crate) fn setting_keys_of(app: &App) -> Vec<(String, DeclaredKeys)> {
+    app.packages
+        .iter()
+        .map(|package| {
+            let config = package.manifest.config.iter().map(|(key, declared)| (key.clone(), declared.key_type)).collect();
+            let secrets = package.manifest.secrets.keys().cloned().collect();
+            (package.name.to_string(), DeclaredKeys { config, secrets })
+        })
+        .collect()
+}
+
 impl ServeSource {
     async fn candidate(&self) -> Result<Candidate, Refusal> {
-        let app = App::load(&self.app_dir, &self.auth.manager_roles).await.map_err(|error| Refusal::new("app", &error))?;
+        let app =
+            App::load(&self.app_dir, &self.auth.manager_roles, self.rust.clone()).await.map_err(|error| Refusal::new("app", &error))?;
         let base_set = base_set_of(&app);
         if base_set != self.base_set {
             let detail = format!(
                 "the base set of the build is {base_set:?}, and the running server has {:?}: a change of the packages or of their versions needs a start",
                 self.base_set
             );
+            return Err(Refusal { code: "base_set_changed", detail });
+        }
+        if setting_keys_of(&app) != self.setting_keys {
+            let detail = "a package declares other settings or secrets than at the start: a change of them needs a start".to_string();
             return Err(Refusal { code: "base_set_changed", detail });
         }
         let schema_version = crate::schema_version::schema_version(&app.compiled, &self.ledger);

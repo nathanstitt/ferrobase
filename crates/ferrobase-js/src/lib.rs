@@ -38,6 +38,7 @@ mod jobs;
 mod lease;
 pub mod mail;
 mod migration_step;
+mod package_config;
 mod pool;
 mod primitives;
 mod pure;
@@ -69,6 +70,7 @@ pub use error::{LoadError, RegistryRefusal};
 pub use jobs::{JobSettings, Jobs};
 pub use lease::Lease;
 pub use migration_step::PoolDataSteps;
+pub use package_config::{PackageConfig, PackageSecretError, PackageSecrets};
 #[cfg(feature = "test-support")]
 pub use pool::OutgoingEvent;
 pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, RouteHold, SessionFor, WAIT_GUARD, default_server_sessions};

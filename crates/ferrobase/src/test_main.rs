@@ -42,6 +42,9 @@ enum Command {
         /// Before the ready line, stdout holds `{"event":"test_provider","issuer":...}`.
         #[arg(long)]
         test_provider: bool,
+        /// The binary acts as if it lacked this Rust package (the test of `package_unavailable`); repeat it for more.
+        #[arg(long = "test-without-rust-package", value_name = "NAME", hide = true)]
+        test_without_rust_package: Vec<String>,
     },
     /// `ferrobase config`, with the registry of the test keys (`probe.secret`): the shipped binary has none of them.
     Config {
@@ -70,9 +73,9 @@ fn registry() -> anyhow::Result<ferrobase_config::Registry> {
 }
 
 async fn run(command: Command) -> anyhow::Result<u8> {
-    let (app, data, port, public_url, set, aggregate_interval_ms, test_provider) = match command {
-        Command::Serve { app, data, port, public_url, set, aggregate_interval_ms, test_provider } => {
-            (app, data, port, public_url, set, aggregate_interval_ms, test_provider)
+    let (app, data, port, public_url, set, aggregate_interval_ms, test_provider, without_rust) = match command {
+        Command::Serve { app, data, port, public_url, set, aggregate_interval_ms, test_provider, test_without_rust_package } => {
+            (app, data, port, public_url, set, aggregate_interval_ms, test_provider, test_without_rust_package)
         }
         Command::Config { command } => {
             let outcome = ferrobase::config_command::run(command, registry()?).await?;
@@ -110,6 +113,7 @@ async fn run(command: Command) -> anyhow::Result<u8> {
             ..Default::default()
         },
         registry: Some(registry()?),
+        test: ferrobase::TestSeams { without_rust, ..ferrobase::TestSeams::default() },
         ..ferrobase::Settings::default()
     };
     ferrobase::serve_for_tests(&app, &data, port, settings, provider.as_ref()).await.map(|()| 0)

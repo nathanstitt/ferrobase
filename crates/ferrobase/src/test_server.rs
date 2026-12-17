@@ -109,7 +109,11 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     };
     let ready = |line: &serde_json::Value| -> anyhow::Result<()> {
         use std::io::Write;
-        print!("{}", json_line(&json!({"event": "ready", "url": line["url"], "buildId": line["buildId"]})));
+        let mut ready = json!({"event": "ready", "url": line["url"], "buildId": line["buildId"]});
+        if let Some(listeners) = line.get("listeners") {
+            ready["listeners"] = listeners.clone();
+        }
+        print!("{}", json_line(&ready));
         std::io::stdout().flush()?;
         Ok(())
     };

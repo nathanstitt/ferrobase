@@ -363,7 +363,7 @@ fn a_data_directory_with_the_first_core_migration_only_gets_the_role_at_start() 
     std::fs::create_dir_all(data.path().join("db")).unwrap();
     let mut conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     let core = ferrobase::core_package::migrations();
-    let first = ferrobase_migrate::PackageMigrations { package: core.package, files: core.files[..1].to_vec() };
+    let first = ferrobase_migrate::PackageMigrations { package: core.package, files: core.files[..1].to_vec(), private_tables: None };
     ferrobase_migrate::up(&mut conn, &[first]).unwrap();
     for name in ["dave", "erin"] {
         conn.execute("INSERT INTO users (id) VALUES (?1)", [test_id(name)]).unwrap();
@@ -408,13 +408,13 @@ async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_row
     std::fs::create_dir_all(data.path().join("db")).unwrap();
     let mut conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     let core = ferrobase::core_package::migrations();
-    let core_1b = ferrobase_migrate::PackageMigrations { package: core.package, files: core.files[..2].to_vec() };
+    let core_1b = ferrobase_migrate::PackageMigrations { package: core.package, files: core.files[..2].to_vec(), private_tables: None };
     let notes = ferrobase_migrate::PackageMigrations::from_dir(
         ferrobase_data::PackageName::parse("notes").unwrap(),
         &Path::new(EXAMPLE).join("packages/notes/migrations"),
     )
     .unwrap();
-    let notes_1b = ferrobase_migrate::PackageMigrations { package: notes.package, files: notes.files[..1].to_vec() };
+    let notes_1b = ferrobase_migrate::PackageMigrations { package: notes.package, files: notes.files[..1].to_vec(), private_tables: None };
     ferrobase_migrate::up(&mut conn, &[core_1b, notes_1b]).unwrap();
     conn.execute_batch(
         "CREATE TABLE _meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);

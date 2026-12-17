@@ -1,0 +1,36 @@
+//! The Rust packages that this binary holds (plan 4b, ruling 6). This file is the only one that names them.
+
+use std::sync::Arc;
+
+use ferrobase_packages::manifest::ManifestError;
+use ferrobase_packages::rust_package::{RustPackage, RustPackages};
+
+/// The Rust packages that this binary holds, one line each under its feature (ruling 6). It makes a new value at each
+/// call: no `static` holds the list.
+///
+/// # Errors
+/// A decl that fails its check (a bug of the binary).
+pub fn compiled_in() -> Result<RustPackages, ManifestError> {
+    RustPackages::new(packages())
+}
+
+/// One statement for each package, under its feature (an attribute on an expression is not stable). A statement rebinds
+/// the list, so a build with no package has no `mut` that it does not use.
+fn packages() -> Vec<Arc<dyn RustPackage>> {
+    let packages: Vec<Arc<dyn RustPackage>> = Vec::new();
+    #[cfg(feature = "pkg-fbtest")]
+    let packages = [packages, vec![Arc::new(ferrobase_pkg_fbtest::Fbtest) as Arc<dyn RustPackage>]].concat();
+    packages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compiled_in;
+
+    #[test]
+    fn the_binary_lists_fbtest_with_test_support() {
+        let list = compiled_in().expect("each decl passes its check");
+        assert_eq!(list.names().collect::<Vec<_>>(), ["fbtest"]);
+        assert!(list.find("fbtest").is_some());
+    }
+}

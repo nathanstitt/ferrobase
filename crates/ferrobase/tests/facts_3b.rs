@@ -123,3 +123,30 @@ async fn the_packages_are_the_one_api_catch_all_beside_the_core_routes() {
     });
     assert!(twice.is_err(), "two equal routes in one merge panic");
 }
+
+/// Fact B2 (plan 4b): a handler that forwards its `Request` to a `Router` with `tower::ServiceExt::oneshot` keeps the full
+/// URI path (no prefix is cut) and the `ConnectInfo<SocketAddr>` extension, from a route and from the fallback of a router.
+/// The package routers of Rust packages rely on both.
+#[tokio::test]
+async fn a_forwarded_request_keeps_its_path_and_peer() {
+    use std::net::SocketAddr;
+
+    use axum::extract::{ConnectInfo, Request};
+    use axum::http::Uri;
+    use tower::ServiceExt as _;
+
+    let seen = |ConnectInfo(peer): ConnectInfo<SocketAddr>, uri: Uri| async move { format!("{} {}", uri.path(), peer.ip()) };
+    let inner = Router::new().route("/api/pkg/{*rest}", get(seen)).route("/.well-known/pkg/{*rest}", get(seen));
+    let from_route = inner.clone();
+    let outer = Router::new()
+        .route("/api/pkg/{*rest}", get(move |request: Request| async move { from_route.oneshot(request).await }))
+        .fallback(move |request: Request| async move { inner.oneshot(request).await });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, outer.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+    let client = ferrobase_client_tls::builder().unwrap().build().unwrap();
+    for path in ["/api/pkg/a/b", "/.well-known/pkg/deep/er"] {
+        let answer = tokio::time::timeout(HANG_GUARD, client.get(format!("{base}{path}")).send()).await.unwrap().unwrap();
+        assert_eq!(answer.text().await.unwrap(), format!("{path} 127.0.0.1"), "{path}");
+    }
+}

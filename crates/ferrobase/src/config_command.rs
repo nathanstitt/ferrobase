@@ -11,7 +11,7 @@ use std::{
 };
 
 use ferrobase_auth::settings::{AuthSettings, SettingKind};
-use ferrobase_config::{KeySpec, Layers, Place, Raw, Registry, Source};
+use ferrobase_config::{KeyInfo, Layers, PackageKey, Place, Raw, Registry, Source};
 use ferrobase_mail::smtp::Security;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -170,7 +170,35 @@ async fn secret(command: SecretCommand, registry: Registry) -> Outcome {
     Outcome { code: 0, stdout: secret_text(&command, &answer["result"]), stderr: String::new() }
 }
 
+/// Adds the settings and secrets of each package of the app (`--app`, else the current directory) to `registry`, so that
+/// a command names a secret as `pkg.<package>.<key>`.
+async fn with_package_keys(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Registry> {
+    let mut registry = registry.clone();
+    let dir = common.app.clone().unwrap_or_else(|| PathBuf::from("."));
+    let rust = crate::rust_packages::compiled_in()?;
+    for package in crate::app::base_set(&dir, &mut BTreeSet::new(), &rust).await? {
+        let name = package.name.as_str();
+        let settings = package.manifest.config.keys().map(|key| PackageKey { key: key.clone(), secret: false });
+        let secrets = package.manifest.secrets.keys().map(|key| PackageKey { key: key.clone(), secret: true });
+        registry.add_package_keys(name, &settings.chain(secrets).collect::<Vec<_>>())?;
+    }
+    Ok(registry)
+}
+
 async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry: Registry, wrote: bool) -> Value {
+    // The manifests of the app are read for a package key only: a core secret needs none, and an app that does not load
+    // must not stop it. A `list` goes on with the core keys and says why the package keys are missing.
+    let registry = match command {
+        SecretCommand::Set { key, .. } | SecretCommand::Remove { key, .. } if !key.starts_with("pkg.") => registry,
+        _ => match with_package_keys(common, &registry).await {
+            Ok(with_packages) => with_packages,
+            Err(error) if matches!(command, SecretCommand::List { .. }) => {
+                tracing::warn!("the keys of the packages are not listed, as the app does not load: {error:#}");
+                registry
+            }
+            Err(error) => return answer_failure("invalid_request", &format!("{error:#}")),
+        },
+    };
     let inputs = DirectInputs::new(&common.app, &common.public_url, &common.env_file, &common.config, registry);
     // A refusal that the CLI can decide makes nothing: not the data directory, not the lock, not a key file.
     if let Some(refusal) = refuse_before_send(command, &common.data, &inputs.secret_keys) {
@@ -193,9 +221,9 @@ async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry:
 /// The refusal of a `set` of a key that this binary does not read, and of a `set` or `remove` on a data directory that
 /// does not exist (a typo in `--data` must not make a deployment). The first is also a refusal of the server; the CLI
 /// says it first so that nothing is made.
-fn refuse_before_send(command: &SecretCommand, data: &Path, keys: &[&str]) -> Option<Value> {
+fn refuse_before_send(command: &SecretCommand, data: &Path, keys: &[String]) -> Option<Value> {
     let (SecretCommand::Set { key, .. } | SecretCommand::Remove { key, .. }) = command else { return None };
-    if matches!(command, SecretCommand::Set { .. }) && !keys.contains(&key.as_str()) {
+    if matches!(command, SecretCommand::Set { .. }) && !keys.contains(key) {
         let message =
             format!("{} is not a secret key of this server; the secret keys are: {}", ferrobase_config::shown_key(key), keys.join(", "));
         return Some(answer_failure("invalid_request", &message));
@@ -237,7 +265,10 @@ fn warn_if_shared(path: &Path) {
 /// The text of a successful secret command.
 fn secret_text(command: &SecretCommand, result: &Value) -> String {
     match command {
-        SecretCommand::Set { key, .. } => format!("stored the secret {}{}\n", printable_lines(key), secret_notes(result)),
+        SecretCommand::Set { key, .. } => {
+            let restart = if result["restartNeeded"] == true { "; restart the server to apply it" } else { "" };
+            format!("stored the secret {}{restart}{}\n", printable_lines(key), secret_notes(result))
+        }
         SecretCommand::Remove { key, .. } if result["removed"] == true => format!("removed the secret {}\n", printable_lines(key)),
         SecretCommand::Remove { key, .. } => format!("no stored value for {}\n", printable_lines(key)),
         SecretCommand::List { .. } => {
@@ -396,7 +427,7 @@ fn entries(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Vec<Ent
     Ok(entries)
 }
 
-fn entry(spec: KeySpec, layers: &Layers, registry: &Registry, defaults: &Defaults) -> Entry {
+fn entry(spec: KeyInfo<'_>, layers: &Layers, registry: &Registry, defaults: &Defaults) -> Entry {
     let key = spec.key.to_string();
     if spec.place == Place::Secret {
         let source = layers.secret_source(registry, spec.key).map(|source| source.describe(spec.key));
@@ -581,6 +612,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "tls.mode" => plain(json!("off")),
         "tls.port" => plain(json!(tls.port)),
         "tls.bind" => plain(json!(tls.bind.iter().map(ToString::to_string).collect::<Vec<_>>())),
+        "listeners.bind" => plain(json!(Vec::<String>::new())),
         "tls.domains" => derived(json!(tls.domains)),
         "tls.acme.directory" => plain(json!("letsencrypt")),
         "tls.acme.challenge" => plain(json!("tls-alpn-01")),
@@ -689,4 +721,22 @@ fn render(entries: &[Entry], json: bool) -> String {
         return json_line(&json!({"keys": entries.iter().map(json_entry).collect::<Vec<_>>()}));
     }
     entries.iter().map(|entry| line(entry) + "\n").collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_command() -> SecretCommand {
+        let common = ConfigCommon { data: PathBuf::from("."), json: false, app: None, public_url: None, env_file: None, config: None };
+        SecretCommand::Set { common, key: "pkg.fbtest.token".to_string(), value_stdin: true, value_file: None }
+    }
+
+    #[test]
+    fn a_set_that_needs_a_restart_says_so() {
+        let needed = secret_text(&set_command(), &json!({"key": "pkg.fbtest.token", "restartNeeded": true}));
+        assert_eq!(needed, "stored the secret pkg.fbtest.token; restart the server to apply it\n");
+        let twin = secret_text(&set_command(), &json!({"key": "pkg.fbtest.token", "restartNeeded": false}));
+        assert_eq!(twin, "stored the secret pkg.fbtest.token\n");
+    }
 }

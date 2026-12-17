@@ -1536,6 +1536,7 @@ dependencies = [
  "ferrobase-mail",
  "ferrobase-migrate",
  "ferrobase-packages",
+ "ferrobase-pkg-fbtest",
  "ferrobase-push",
  "ferrobase-s3",
  "ferrobase-sync",
@@ -1852,7 +1853,9 @@ dependencies = [
 name = "ferrobase-packages"
 version = "0.0.1"
 dependencies = [
+ "axum",
  "ferrobase-data",
+ "ferrobase-js",
  "nodejs-semver",
  "proptest",
  "serde",
@@ -1860,6 +1863,26 @@ dependencies = [
  "serde_path_to_error",
  "tempfile",
  "thiserror",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "ferrobase-pkg-fbtest"
+version = "0.0.1"
+dependencies = [
+ "axum",
+ "ferrobase-build",
+ "ferrobase-data",
+ "ferrobase-js",
+ "ferrobase-packages",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]

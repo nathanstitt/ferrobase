@@ -538,7 +538,8 @@ fn declared_exports() -> Vec<String> {
 #[test]
 fn the_module_exports_exactly_the_names_that_the_declarations_give() {
     let declared = declared_exports();
-    assert_eq!(declared.len(), 17, "{declared:?}");
+    // 4b added `config` and `secrets`.
+    assert_eq!(declared.len(), 19, "{declared:?}");
     // Only the entry module of a package imports `ferrobase:server`, so the entry keeps its namespace.
     let runtime = runtime("import * as server from 'ferrobase:server'\nglobalThis.exported = Object.keys(server).sort().join(',')\n");
     let exported = eval(&runtime, "globalThis.exported");

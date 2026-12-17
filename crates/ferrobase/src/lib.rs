@@ -21,6 +21,7 @@ pub mod files_http;
 pub mod fingerprint_command;
 pub mod hermesc;
 mod http;
+pub mod listener_settings;
 pub mod log_format;
 pub mod log_service;
 pub mod log_settings;
@@ -33,6 +34,8 @@ pub mod migrate;
 pub mod ota;
 pub mod ota_command;
 pub mod package_command;
+mod package_secrets;
+pub mod package_settings;
 pub mod push_command;
 pub mod push_http;
 pub mod push_service;
@@ -40,6 +43,8 @@ pub mod push_settings;
 pub mod rate_window;
 mod reload;
 pub mod routes_http;
+pub mod rust_packages;
+pub mod rust_runtime;
 mod schema;
 pub mod schema_version;
 pub mod serve_settings;
@@ -527,7 +532,7 @@ pub(crate) fn auth_start(
         AllowedOrigin::parse(&public_origin).map_err(|error| anyhow::anyhow!("the origin {public_origin} of the public URL: {error}"))?,
     );
     tracing::info!(public_url = %public_origin, "start-time settings loaded");
-    Ok(AuthInputs::new(data, auth_settings, env, registry.secret_keys().collect(), master, timer))
+    Ok(AuthInputs::new(data, auth_settings, env, registry.secret_keys().map(String::from).collect(), master, timer))
 }
 
 /// The native side of `serve`: the platforms whose bundles it builds and releases at start, their channel, prebuilt
@@ -568,6 +573,9 @@ pub struct TestSeams {
     pub panic_at_stop: bool,
     /// `--test-acme-root <path>`: the PEM roots of the ACME client, in place of the system roots (plan 1e-8, ruling 27).
     pub acme_root: Option<PathBuf>,
+    /// `--test-without-rust-package <name>`: the binary behaves as if it lacked this Rust package (the test of
+    /// `package_unavailable`).
+    pub without_rust: Vec<String>,
 }
 
 #[cfg(feature = "test-support")]
@@ -581,6 +589,7 @@ impl std::fmt::Debug for TestSeams {
             .field("hold_job_ends", &self.hold_job_ends)
             .field("panic_at_stop", &self.panic_at_stop)
             .field("acme_root", &self.acme_root)
+            .field("without_rust", &self.without_rust)
             .finish()
     }
 }
@@ -1038,6 +1047,8 @@ where
         backup,
         control,
         tls,
+        rust,
+        listeners,
     } = tokio::select! {
         started = start => started?,
         signal = &mut stop => {
@@ -1082,6 +1093,9 @@ where
     if let Some(tls) = &tls {
         let http_port = tls.http01.as_ref().map(|(_, port)| *port);
         line["tls"] = serde_json::json!({"port": tls.tls_port, "httpPort": http_port});
+    }
+    if !listeners.is_empty() {
+        line["listeners"] = serde_json::json!(listeners);
     }
     ready(&line)?;
     let _close_on_panic = CloseOnPanic(database.clone());
@@ -1133,6 +1147,10 @@ where
         };
         test_server::control_router(Arc::new(running), listener_port)
     });
+    // The routes of the Rust packages: a value of this start, so a restart of the process (the one way a state changes) is
+    // the one way that they change.
+    let rust_routes = rust.routes.clone();
+    let rust_source: rust_runtime::RoutesSource = Arc::new(move || rust_routes.clone());
     // The caller of a route is the identity of 1c's authenticator, and `request.url` has the public origin.
     let route_service = routes_http::RouteService::new(
         Box::new({
@@ -1144,7 +1162,9 @@ where
         mail.settings().public_origin(),
         Arc::new(ferrobase_data::SystemClock),
     )
-    .with_plain_http(plain_http.clone());
+    .with_plain_http(plain_http.clone())
+    .with_rust(rust_source.clone());
+    let top_level = rust_runtime::TopLevel::new(rust_source, Arc::new(routes_http::AuthRouteCaller::of(&mail)), plain_http.clone());
     let routes = routes_http::router(Arc::new(route_service));
     let redirect = matches!(file_settings.store, file_settings::StoreChoice::S3(ref keys) if keys.redirect);
     let file_routes = files_http::router(Arc::new(
@@ -1171,7 +1191,7 @@ where
     };
     // The auth guard and the throttle of routes read the peer address (`ConnectInfo`).
     let port80_rule = plain_http.clone();
-    let app = http::app_router(hub.clone(), plain_http, api(auth_http), routes, site, ota);
+    let app = http::app_router(hub.clone(), plain_http, api(auth_http), routes, site, ota, top_level);
     // With TLS on, each answer carries HSTS (ruling 10), also the loopback one. An answer that hyper makes before the
     // router sees the request (a head that does not parse, a head over the limit) cannot carry it: no layer is below hyper.
     let (loopback_app, tls_handle, tls_guard, mut servers) = match tls {
@@ -1241,6 +1261,10 @@ where
     if tokio::time::timeout(backend::STOP_LIMIT, hub.close_all(ferrobase_sync::server::CLOSE_GOING_AWAY, "the server stops")).await.is_err()
     {
         tracing::warn!(event = "sockets_not_closed", "the sync sockets did not close in time; the database closes now");
+    }
+    // The services of the Rust packages use the database and the pool: they end before both.
+    if tokio::time::timeout(backend::STOP_LIMIT, rust.stop()).await.is_err() {
+        tracing::warn!(event = "packages_not_stopped", "the services of a Rust package did not end in time; the database closes now");
     }
     // Each mail that still waits for a worker is logged as dropped (1c review 22, item 4).
     mail.close_mail();
@@ -1330,6 +1354,11 @@ struct Started {
     control: backend::Control,
     /// The TLS service and its listeners, when `tls.mode` is on (plan 1e-8).
     tls: Option<tls_service::TlsStarted>,
+    /// The Rust packages that run: their routers, and their services, which end before the pool, the jobs and the database.
+    rust: rust_runtime::RustRunning,
+    /// The port of each bound listener of a Rust package, by full name (`fbtest.greet`), for the ready line. The sockets are
+    /// held by the packages, which end them with their services.
+    listeners: std::collections::BTreeMap<String, u16>,
 }
 
 /// The `SIGHUP` signals that the first step of `main` catches (`catch_hangups`), for `serve_until` or for
@@ -1400,6 +1429,19 @@ pub(crate) fn hook_timer(settings: &Settings) -> Arc<dyn HookTimer> {
     Arc::new(SystemTimer)
 }
 
+/// The Rust packages that this binary holds, for a start of `serve` or `dev`: with the feature `test-support`, without the
+/// packages that the seam `--test-without-rust-package` names.
+#[cfg_attr(not(feature = "test-support"), expect(unused_variables, reason = "only the test seams read the settings"))]
+pub(crate) fn rust_packages_of(settings: &Settings) -> anyhow::Result<ferrobase_packages::rust_package::RustPackages> {
+    #[cfg_attr(not(feature = "test-support"), expect(unused_mut, reason = "only the test seams remove a package"))]
+    let mut rust = rust_packages::compiled_in()?;
+    #[cfg(feature = "test-support")]
+    for name in &settings.test.without_rust {
+        rust = rust.without(name);
+    }
+    Ok(rust)
+}
+
 /// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users.
 async fn start(
     app_dir: &Path,
@@ -1415,13 +1457,16 @@ async fn start(
     // First, before anything reads or writes the data directory; held until the process ends.
     let lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
-    let registry = settings.registry_or_default()?;
+    let mut registry = settings.registry_or_default()?;
+    let rust = rust_packages_of(&settings)?;
     // The caller's layers (`serve` read them to check its own keys), else the start reads them now.
     let layers = match settings.layers.take() {
         Some(layers) => layers,
         None => serve_settings::layers(data, Some(app_dir), prebuilt, &settings.auth)?,
     };
-    let auth_inputs = auth_start(data, layers, &registry, auth_timer, &mut settings.sync.allowed_origins)?;
+    // Auth takes the layers; the settings of the packages are read after the app loads (ruling 12).
+    let package_layers = layers.clone();
+    let mut auth_inputs = auth_start(data, layers, &registry, auth_timer, &mut settings.sync.allowed_origins)?;
     // A bad backup key, or an S3 target with a schedule and no key, stops the start before the long steps. `test-server`
     // has no backup service.
     if settings.harness.is_none() {
@@ -1444,8 +1489,21 @@ async fn start(
         settings.mail.smtp_config(&public_host)?;
     }
     // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
-    let app = App::load(app_dir, &auth_inputs.settings.manager_roles).await?;
+    let app = App::load(app_dir, &auth_inputs.settings.manager_roles, rust.clone()).await?;
+    // Before the database opens: two paths that overlap are a fault of the set of packages, not of the data.
+    rust_runtime::check_paths(&app)?;
+    // The checks of the binds run here, before the database opens and before a migration runs; the sockets bind after the
+    // backend is open, when the state of each package is known.
+    let requested_binds = listener_settings::resolve(&package_layers, &registry)?;
+    listener_settings::check_binds(&app, &requested_binds, port, &settings.tls)?;
     let base_set = reload::base_set_of(&app);
+    let setting_keys = reload::setting_keys_of(&app);
+    let package_settings = package_settings::resolve_package_settings(&app, &package_layers, &mut registry)?;
+    for warning in &package_settings.warnings {
+        tracing::warn!(code = warning.code, "{}: {}", warning.code, warning.message);
+    }
+    auth_inputs.add_package_keys(package_settings.secret_keys, package_settings.restart_keys);
+    let package_config = package_settings.config;
     // A directory that does not verify stops the start before anything is built: no fallback to a build. It loads after
     // the app: the bundle of the build must have the packages of the app (plan 4a-2, ruling 14).
     let prebuilt_build = match prebuilt {
@@ -1489,7 +1547,7 @@ async fn start(
     // format quotes and escapes each text field (`log_format.rs`): an escape here again would double each backslash.
     tracing::info!(%build_id, files = site.len(), %source, "web files ready");
     let code_bytes: usize = server.modules.iter().map(|module| module.code.len()).sum();
-    let inputs = BackendInputs::of_build(app, server, templates)?;
+    let inputs = BackendInputs::of_build(app, server, templates, package_config.clone())?;
     // The native bundles of `--native` and `--prebuilt-native`: built (or read), imported and released, after the web
     // build and before the database opens. A failed build stops the start, as a failed web build does; a store that is
     // damaged does not (`release_at_start`).
@@ -1505,7 +1563,8 @@ async fn start(
     let updates = ota.as_ref().map(|service| ready_updates(service, native, &released));
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
     log_server_code_settings(&settings.server_code);
-    let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), settings.server_code.pool(), timer.clone())
+    let pool_settings = inputs.app.pool_settings(settings.server_code.pool(), package_config)?;
+    let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
     tracing::info!(%build_id, code_bytes, "server code loaded");
@@ -1532,9 +1591,22 @@ async fn start(
     // is not used here, so a test server never sends a push out of the machine.
     let capture_only = push_settings::PushSettings::default();
     let push_settings = if settings.harness.is_some() { &capture_only } else { &settings.push };
-    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files, mail: mailer, push } =
-        backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, push_settings, pre_migration.as_ref())
-            .map_err(StartFailure::into_error)?;
+    let backend::Backend {
+        hub,
+        database,
+        pool,
+        jobs,
+        cron,
+        schema_version: version,
+        ledger,
+        seq,
+        auth,
+        files,
+        mail: mailer,
+        push,
+        rust: _,
+    } = backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, push_settings, pre_migration.as_ref())
+        .map_err(StartFailure::into_error)?;
     if settings.files.s3_keys_unused {
         tracing::warn!(
             event = "files_s3_keys_unused",
@@ -1576,9 +1648,51 @@ async fn start(
         )?),
         false => None,
     };
-    server_ops::ServerOps { backup: backup_open.clone(), push: Some(push.clone()) }.install(&auth)?;
-    let backup = backup_open.map(|service| backup_service::start_schedule(&service, database.clock()));
-    let control = backend::start_control(auth.clone(), data).await?;
+    // The Rust packages start after the backend and before the ops: the op `package.list` has their states when it is set.
+    // A package that is active and does not start stops the start of the server (`package_start_failed`).
+    // The sockets of the listeners bind here: the state of a package needs its secrets, which the backend has opened. They
+    // are not blocking, and the packages take them in `start`.
+    let states = rust_runtime::package_states(&inputs.app, &package_layers, &registry, &auth)?;
+    let listener_binds = listener_settings::bind(&inputs.app, &requested_binds, &states, port, &settings.tls)?;
+    let weak_pool = Arc::downgrade(&pool);
+    let rust_running = rust_runtime::start_rust_packages(rust_runtime::RustStart {
+        app: &inputs.app,
+        layers: &package_layers,
+        registry: &registry,
+        auth: &auth,
+        database: &database,
+        pool: Arc::new(move || weak_pool.upgrade()),
+        config: &inputs.package_config,
+        secrets: Arc::new(package_secrets::AuthPackageSecrets::new(&auth, &inputs.app)),
+        listeners: listener_binds.sockets,
+    })
+    .await?;
+    // A step after this point can still fail (ops, control socket, HTTP bind, TLS): the started packages then stop in order
+    // (ruling 17) before the pool and the database go.
+    let after_packages = async {
+        let packages = server_ops::PackageList { database: database.clone(), states: rust_running.states.clone() };
+        server_ops::ServerOps { backup: backup_open.clone(), push: Some(push.clone()), packages: Some(packages) }.install(&auth)?;
+        let backup = backup_open.map(|service| backup_service::start_schedule(&service, database.clock()));
+        let control = backend::start_control(auth.clone(), data).await?;
+        let listener =
+            tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
+        // The clock of the files and of the TLS service: the system clock, or the shifted clock of `ferrobase test-server`.
+        let clock: Arc<dyn ferrobase_data::Clock> = match &settings.harness {
+            Some(harness) => harness.clock.clone(),
+            None => Arc::new(ferrobase_data::SystemClock),
+        };
+        // A failure stops the start before the ready line, with the message of the error.
+        let tls = tls_service::start_tls(&settings.tls, &auth, clock, acme_roots(&settings)?).await?;
+        anyhow::Ok((backup, control, listener, tls))
+    }
+    .await;
+    let (backup, control, listener, tls) = match after_packages {
+        Ok(started) => started,
+        Err(error) => {
+            rust_running.stop().await;
+            return Err(error);
+        }
+    };
 
     let site = Arc::new(static_files::Site::new(site));
     let source = Arc::new(reload::ServeSource {
@@ -1588,21 +1702,13 @@ async fn start(
         source_maps,
         ledger,
         base_set,
+        setting_keys,
+        rust,
         builds: std::sync::atomic::AtomicU64::new(0),
         auth: reload_settings,
     });
     let target = Arc::new(reload::ServeTarget { pool: pool.clone(), site: site.clone() });
     let reloader = Arc::new(reload::Reloader::new(Box::new(source), target, version));
-
-    let listener =
-        tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
-    // The clock of the files and of the TLS service: the system clock, or the shifted clock of `ferrobase test-server`.
-    let clock: Arc<dyn ferrobase_data::Clock> = match &settings.harness {
-        Some(harness) => harness.clock.clone(),
-        None => Arc::new(ferrobase_data::SystemClock),
-    };
-    // A failure stops the start before the ready line, with the message of the error.
-    let tls = tls_service::start_tls(&settings.tls, &auth, clock, acme_roots(&settings)?).await?;
     Ok(Started {
         log,
         lock,
@@ -1625,6 +1731,8 @@ async fn start(
         backup,
         control,
         tls,
+        rust: rust_running,
+        listeners: listener_binds.ports,
     })
 }
 
@@ -1801,7 +1909,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let log = crate::test_log::Capture::start();
         let _bounds = ferrobase_build::compiler_bounds::zero_bounds();
-        let loaded = crate::app::App::load(app.path(), &[]).await.unwrap();
+        let loaded = crate::app::App::load(app.path(), &[], Default::default()).await.unwrap();
         super::build_web(
             &loaded,
             Default::default(),

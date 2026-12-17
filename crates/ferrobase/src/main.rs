@@ -970,12 +970,14 @@ enum MigrateCommand {
 
 #[derive(Subcommand)]
 enum PackageCommand {
-    /// Print the installed packages that the database holds: name, kind, origin, version and source. Reads the database
-    /// beside a running server. Exit 1 when the data directory has no database.
+    /// Print the installed packages that the database holds: name, kind, origin, version and source, and for a Rust package
+    /// its state (`active` or `inactive`, with the keys that have no value). A running server gives the state that it
+    /// decided; with no server the command computes it from the env, the `.env` file, the configuration file and the stored
+    /// secrets (`stateSource` is then `offline`). Exit 1 when the data directory has no database.
     List {
         #[arg(long)]
         data: PathBuf,
-        /// Print one JSON document: `{"packages": [{name, kind, origin, version, source, grants}]}`.
+        /// Print one JSON document: `{"packages": [{name, kind, origin, version, source, grants, state, missing, stateSource}]}`.
         #[arg(long)]
         json: bool,
     },
@@ -1543,6 +1545,7 @@ async fn run(
                     hold_job_ends: test_hold_job_ends,
                     panic_at_stop: test_panic_at_stop,
                     acme_root: test_acme_root,
+                    without_rust: Vec::new(),
                 },
             };
             ferrobase::serve(&app, &data, values.port, values.source_maps, prebuilt.as_deref(), settings).await.map(done)
@@ -1625,7 +1628,7 @@ async fn run(
             MigrateCommand::Down { app, data, package, to, json } => migrate::down(&app, &data, &package, &to, json).await,
         },
         Command::Package { command } => match command {
-            PackageCommand::List { data, json } => ferrobase::package_command::list(&data, json),
+            PackageCommand::List { data, json } => ferrobase::package_command::list(&data, json).await,
             PackageCommand::Check { app, json } => ferrobase::package_command::check(&app, json).await,
         },
         Command::Data { command: DataCommand::NewId { data, json } } => ferrobase::data_command::new_id(&data, json),

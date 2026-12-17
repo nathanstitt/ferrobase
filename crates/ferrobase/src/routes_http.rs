@@ -44,6 +44,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
+use crate::rust_runtime::{RoutesSource, RustRoutes};
+
 /// The path below which the routes of the packages are: `/api/<package>`.
 const PREFIX: &str = "/api/";
 
@@ -305,6 +307,8 @@ pub struct RouteService {
     clock: Arc<dyn Clock>,
     /// The bytes of bodies that wait for a place, over all requests.
     buffered: AtomicU64,
+    /// The routes of the Rust packages of now: a first segment that names one goes to its router.
+    rust: RoutesSource,
 }
 
 impl RouteService {
@@ -317,7 +321,24 @@ impl RouteService {
         origin: String,
         clock: Arc<dyn Clock>,
     ) -> RouteService {
-        RouteService { pool, caller, settings, origin, plain_http: PlainHttpPeers::loopback_only(), clock, buffered: AtomicU64::new(0) }
+        RouteService {
+            pool,
+            caller,
+            settings,
+            origin,
+            plain_http: PlainHttpPeers::loopback_only(),
+            clock,
+            buffered: AtomicU64::new(0),
+            rust: Arc::new(RustRoutes::default),
+        }
+    }
+
+    /// The service with the Rust packages of `rust` (the default has none): a request to `/api/<package>/` of one of them
+    /// goes to its router, after the throttle and the rule of plain HTTP, and is answered 503 when the package is inactive.
+    #[must_use]
+    pub fn with_rust(mut self, rust: RoutesSource) -> RouteService {
+        self.rust = rust;
+        self
     }
 
     /// The service with the rule of plain HTTP of the server (`serve` or `dev`): a request that carries a bearer needs a peer that the rule allows.
@@ -649,15 +670,52 @@ fn forwarded(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The refusal of a request before anything of it is read, or `None`: the limit of 1c counts it (also one that no route
+/// matches, ruling 28), and a bearer must not cross a plain HTTP link from a peer that the rule of the server does not
+/// allow (as `/api/auth`). The routes of packages and the top-level paths of Rust packages take the same two rules.
+pub(crate) fn admit_request(
+    caller: &dyn RouteCaller,
+    plain_http: &PlainHttpPeers,
+    headers: &HeaderMap,
+    extensions: &axum::http::Extensions,
+    peer: IpAddr,
+) -> Option<Response> {
+    if let Err(refusal) = caller.admit(peer, forwarded_for(headers).as_deref()) {
+        return Some(refused(&refusal));
+    }
+    let tls = extensions.get::<TlsTransport>().is_some();
+    if headers.contains_key(AUTHORIZATION) && !plain_http.allows(peer, tls, headers.contains_key(ORIGIN)) {
+        return Some(refuse(403, "insecure_transport", INSECURE_TRANSPORT));
+    }
+    None
+}
+
 async fn handle(State(service): State<Arc<RouteService>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    let rust = (service.rust)();
+    let package = package_and_path(request.uri().path()).map(|(package, _)| package.to_owned());
+    if let Some(package) = package
+        && let Some(route) = rust.package(&package)
+    {
+        let (parts, body) = request.into_parts();
+        let refusal = admit_request(service.caller.as_ref(), &service.plain_http, &parts.headers, &parts.extensions, peer.ip());
+        return match refusal {
+            // The package reads its body itself; a refusal leaves it unread, as a refusal of a JavaScript route does.
+            Some(refusal) => finish_unread_body(&service, Some(body), refusal),
+            None => RustRoutes::answer(route, &package, Request::from_parts(parts, body)).await,
+        };
+    }
     let (parts, body) = request.into_parts();
     let mut body = Some(body);
     let response = serve(&service, &parts, peer.ip(), &mut body).await;
-    // A body that the answer did not read (a refusal before the body, a `GET` with a body) is read and dropped, and the
-    // connection closes after the answer: no unread byte makes the kernel reset it.
+    finish_unread_body(&service, body, response)
+}
+
+/// A body that the answer did not read (a refusal before the body, a `GET` with a body) is read and dropped, and the
+/// connection closes after the answer: no unread byte makes the kernel reset it.
+fn finish_unread_body(service: &Arc<RouteService>, body: Option<Body>, response: Response) -> Response {
     match body {
         Some(body) if !axum::body::HttpBody::is_end_stream(&body) => {
-            drain_later(&service, BodyStream::new(body));
+            drain_later(service, BodyStream::new(body));
             closing(response)
         }
         _ => response,
@@ -668,14 +726,8 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
     // A first segment that is no package name is the 404 JSON of `/api/{*rest}`, which the limit of 1c did not count
     // before this layer either.
     let Some((package, path)) = package_and_path(parts.uri.path()) else { return not_found_json() };
-    // Each request counts in the limit of 1c before anything is read, also one that no route matches (ruling 28).
-    if let Err(refusal) = service.caller.admit(peer, forwarded_for(&parts.headers).as_deref()) {
-        return refused(&refusal);
-    }
-    // A bearer must not cross a plain HTTP link from a peer that the rule of the server does not allow (as `/api/auth`).
-    let tls = parts.extensions.get::<TlsTransport>().is_some();
-    if parts.headers.contains_key(AUTHORIZATION) && !service.plain_http.allows(peer, tls, parts.headers.contains_key(ORIGIN)) {
-        return refuse(403, "insecure_transport", INSECURE_TRANSPORT);
+    if let Some(refusal) = admit_request(service.caller.as_ref(), &service.plain_http, &parts.headers, &parts.extensions, peer) {
+        return refusal;
     }
     // `dev` has no backend between a failed load and the next good one: the client sends the request again.
     let Some(pool) = (service.pool)() else { return busy() };

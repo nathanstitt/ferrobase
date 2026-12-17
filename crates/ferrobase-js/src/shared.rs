@@ -1127,6 +1127,7 @@ pub(crate) fn start_shared(shared: &Shared, generation: &Generation) -> Result<R
         shared.threads.start.kind,
         shared.timer.clone(),
         generation.stacks.clone(),
+        shared.package_config.clone(),
     )?;
     if !same_table(&raw, &generation.table) {
         return Err(LoadError::RegistrationDiffers);

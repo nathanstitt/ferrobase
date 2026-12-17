@@ -167,6 +167,10 @@ pub struct PackageMigrations {
     pub package: PackageName,
     /// The files, in any order.
     pub files: Vec<MigrationFile>,
+    /// The private tables that the package declares, lower case: `Some` for a Rust package (also an empty set), `None`
+    /// for core and for a JS package, which declare none. A `_` name that a `Some` set lacks and that starts with
+    /// `_<package>_` is [`RunError::PrivateTableUndeclared`]; for `None` it stays [`RunError::ObjectNotOwned`].
+    pub private_tables: Option<BTreeSet<String>>,
 }
 
 impl PackageMigrations {
@@ -185,7 +189,7 @@ impl PackageMigrations {
                 let package_dir = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
                 return Err(RunError::LinkOutside { path: dir.to_path_buf(), package_dir, dangling: true });
             }
-            return Ok(PackageMigrations { package, files: Vec::new() });
+            return Ok(PackageMigrations { package, files: Vec::new(), private_tables: None });
         }
         let read_dir = |source| RunError::ReadDir { dir: dir.to_path_buf(), source };
         // The migrations directory and each file in it resolve to a path inside the canonical directory of the package
@@ -243,7 +247,7 @@ impl PackageMigrations {
             }
         }
         files.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(PackageMigrations { package, files })
+        Ok(PackageMigrations { package, files, private_tables: None })
     }
 }
 
@@ -491,6 +495,18 @@ pub enum RunError {
         /// The name of the object.
         object: String,
     },
+    /// The migration of a Rust package made, changed or dropped a private table that the package does not declare.
+    #[error(
+        "migration_private_table: the migration packages/{package}/migrations/{file} makes the private table {table}, which the package does not declare; add it to private_tables"
+    )]
+    PrivateTableUndeclared {
+        /// The package of the file.
+        package: PackageName,
+        /// The file name.
+        file: String,
+        /// The name of the table.
+        table: String,
+    },
     /// A package's migration made a TEMP table, view, trigger or index.
     #[error(
         "migration_temp_object: the migration packages/{package}/migrations/{file} makes the temporary object {object}; a package migration makes no TEMP object, which would live as long as the connection"
@@ -735,6 +751,8 @@ struct Work {
     file_steps: Vec<FileStep>,
     /// The file name of the data step of the migration, when it has one.
     data_step: Option<String>,
+    /// The private tables of the package (see [`PackageMigrations::private_tables`]).
+    private_tables: Option<BTreeSet<String>>,
 }
 
 impl Work {
@@ -878,6 +896,7 @@ fn first_violation(
     (package, file): (&PackageName, &str),
     run: &BTreeSet<PackageName>,
     core: &BTreeSet<String>,
+    private_tables: Option<&BTreeSet<String>>,
     changed: &[(&SchemaRow, bool)],
 ) -> Option<RunError> {
     let foreign = |table: &str, owner: PackageName| RunError::ForeignTableChanged {
@@ -912,7 +931,23 @@ fn first_violation(
             return Some(foreign(&name, owner));
         }
         if is_private(&name) || is_private(&table) {
-            return Some(not_owned(if is_private(&name) { &name } else { &table }));
+            let Some(declared) = private_tables else {
+                return Some(not_owned(if is_private(&name) { &name } else { &table }));
+            };
+            // A declared table, and an index or a trigger on it, is the package's own.
+            if declared.contains(&name) || declared.contains(&table) {
+                continue;
+            }
+            let rest: Vec<&String> = [&name, &table].into_iter().filter(|object| is_private(object)).collect();
+            // A `_` name of core or of another package stays refused, also when a name of the package is beside it.
+            if let Some(other) = rest.iter().find(|object| !object.starts_with(&format!("_{own_prefix}"))) {
+                return Some(not_owned(other));
+            }
+            return rest.first().map(|object| RunError::PrivateTableUndeclared {
+                package: package.clone(),
+                file: file.to_string(),
+                table: (*object).clone(),
+            });
         }
         if *added && !stem.starts_with(&own_prefix) {
             return Some(not_owned(&name));
@@ -1067,7 +1102,8 @@ fn run_files(
             }
             if let Some(held_before) = before.as_ref().filter(|_| held) {
                 let after = snapshot(conn)?;
-                if let Some(error) = first_violation((&item.package, &item.name), run, &core, &changed_rows(held_before, &after)) {
+                let changed = changed_rows(held_before, &after);
+                if let Some(error) = first_violation((&item.package, &item.name), run, &core, item.private_tables.as_ref(), &changed) {
                     return Err(error);
                 }
                 before = Some(after);
@@ -1151,6 +1187,7 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
                 statements: parsed.up,
                 file_steps: parsed.up_files,
                 data_step: checked.file.data.as_ref().map(|_| checked.file.data_name()),
+                private_tables: migrations.private_tables.clone(),
             });
         }
     }
@@ -1275,6 +1312,7 @@ fn down_inner(
             statements,
             file_steps,
             data_step,
+            private_tables: package.private_tables.clone(),
         });
     }
     let mut skipped = SkipDataSteps;
@@ -1539,12 +1577,22 @@ fn package_of(schema: &Schema, table: &str) -> Option<PackageName> {
 /// `skip_objects` names the core's private triggers (part 1c, ruling R-g: the auth crate makes them at each start, and
 /// no schema declares them). A trigger is skipped when its name is in the list and its table is the table of a core
 /// collection; the same name on a package's table is still a difference, so a package cannot use the list.
-pub fn check_shape(conn: &Connection, schema: &Schema, skip_objects: &[&str]) -> Result<(), ShapeCheckError> {
+///
+/// `private_tables` holds the declared private tables of the Rust packages: each trigger on one of them is skipped,
+/// because the package's migration made it and no schema declares it.
+pub fn check_shape(
+    conn: &Connection,
+    schema: &Schema,
+    skip_objects: &[&str],
+    private_tables: &BTreeSet<String>,
+) -> Result<(), ShapeCheckError> {
     let mut current = read_shape(conn).map_err(ShapeCheckError::Read)?;
     let core_tables: BTreeSet<String> =
         schema.collections.keys().filter(|name| name.package().is_none_or(PackageName::is_core)).map(CollectionName::table).collect();
     current.objects.retain(|object| {
-        !(object.kind == ObjectKind::Trigger && skip_objects.contains(&object.name.as_str()) && core_tables.contains(&object.table))
+        let core_private = skip_objects.contains(&object.name.as_str()) && core_tables.contains(&object.table);
+        let package_private = private_tables.contains(&object.table.to_ascii_lowercase());
+        !(object.kind == ObjectKind::Trigger && (core_private || package_private))
     });
     let wanted = wanted_shape(schema).map_err(ShapeCheckError::Wanted)?;
     let differences = compare(&current, &wanted);

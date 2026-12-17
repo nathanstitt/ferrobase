@@ -187,14 +187,15 @@ pub(crate) struct Unit {
 impl Unit {
     /// A new runtime with the memory limit `memory`, the JS stack limit, its own interrupt handler and rejection
     /// tracker, and one `AsyncContext::full` (so it has `DOMException`: facts file, section 12, fact 1b).
-    async fn create(memory: usize, control: &Arc<Control>, timer: &Arc<dyn HookTimer>) -> Result<Unit, LoadError> {
+    async fn create(memory: usize, control: &Arc<Control>, start: &Start) -> Result<Unit, LoadError> {
+        let timer = &start.timer;
         let runtime = AsyncRuntime::new()?;
         runtime.set_memory_limit(memory).await;
         runtime.set_max_stack_size(JS_STACK_BYTES).await;
         let ends = Arc::new(Mutex::new(Ends::default()));
         let (handler_ends, handler_control, handler_timer) = (ends.clone(), control.clone(), timer.clone());
         runtime.set_interrupt_handler(Some(Box::new(move || interrupt(&handler_ends, &handler_control, handler_timer.as_ref())))).await;
-        let state = Rc::new(State::new(control.clone()));
+        let state = Rc::new(State::new(control.clone(), start.package_config.clone()));
         runtime.set_host_promise_rejection_tracker(Some(rejection_tracker(&state))).await;
         let context = AsyncContext::full(&runtime).await?;
         Ok(Unit {
@@ -663,7 +664,7 @@ impl Engine {
             RuntimeKind::Write => start.settings.memory_bytes,
             RuntimeKind::Shared { call_memory_bytes, .. } => call_memory_bytes,
         };
-        let unit = Unit::create(memory, &control, &start.timer).await?;
+        let unit = Unit::create(memory, &control, start).await?;
         control.loads.fetch_add(1, Ordering::SeqCst);
         let loaded = unit.load(&start.bundle, start.settings.load_limit, start.timer.as_ref(), None).await;
         let raw = match loaded {
@@ -840,7 +841,7 @@ impl Engine {
             Some(call) => (call.begun.deadline, call.budget),
             None => return Err(None),
         };
-        let unit = match Unit::create(call_memory_bytes, &self.control, &self.start.timer).await {
+        let unit = match Unit::create(call_memory_bytes, &self.control, &self.start).await {
             Ok(unit) => unit,
             Err(error) => return Err(Some(self.call_load_failed(id, &error))),
         };
@@ -892,7 +893,7 @@ impl Engine {
 
     /// Makes the runtime of a write thread with a new load (on the real clock, under the load limit).
     async fn reload_write(&mut self) -> Result<(), CallEnd> {
-        let unit = Unit::create(self.start.settings.memory_bytes, &self.control, &self.start.timer)
+        let unit = Unit::create(self.start.settings.memory_bytes, &self.control, &self.start)
             .await
             .map_err(|error| CallEnd::LoadFailed(error.to_string()))?;
         self.control.loads.fetch_add(1, Ordering::SeqCst);

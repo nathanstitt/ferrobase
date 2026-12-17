@@ -51,6 +51,35 @@ fn check_refuses_a_file_that_changes_a_table_of_a_package_that_is_not_a_peer() {
     migrate("check", app.path(), &["--package", "crm"]).assert_code(0);
 }
 
+/// The app of the example that names the Rust package `fbtest`.
+fn app_with_fbtest() -> tempfile::TempDir {
+    let app = example_copy();
+    std::fs::write(app.path().join("package.json"), r#"{"ferrobase": {"packages": ["fbtest"]}}"#).unwrap();
+    app
+}
+
+/// The migrations of a Rust package are in the binary: `check` only reads them, so it works for `fbtest`, and `generate`
+/// and `down`, which change files or data, refuse with a text that says so (review of Task 5, findings 3 and 4). The twin:
+/// `generate` for a package of the app is not refused for its kind.
+#[test]
+fn a_rust_package_is_checked_and_its_changes_are_refused() {
+    let app = app_with_fbtest();
+    migrate("check", app.path(), &["--package", "fbtest"]).assert_code(0);
+
+    let generated = migrate("generate", app.path(), &["--package", "fbtest", "--name", "more"]);
+    generated.assert_code(1);
+    assert!(generated.stderr.contains("Rust package fbtest") && generated.stderr.contains("binary"), "{}", generated.stderr);
+
+    let data = tempfile::tempdir().unwrap();
+    let down = migrate("down", app.path(), &["--data", data.path().to_str().unwrap(), "--package", "fbtest", "--to", "none"]);
+    down.assert_code(1);
+    assert!(down.stderr.contains("Rust package fbtest") && down.stderr.contains("binary"), "{}", down.stderr);
+    assert!(!down.stderr.contains("no package"), "{}", down.stderr);
+
+    let twin = migrate("generate", app.path(), &["--package", "notes", "--name", "more", "--dry-run"]);
+    assert!(!twin.stderr.contains("Rust package"), "{}", twin.stderr);
+}
+
 /// A dependant whose manifest does not load may still require the package: it is not skipped, the way back names it.
 #[test]
 fn down_refuses_while_a_dependant_cannot_be_read() {

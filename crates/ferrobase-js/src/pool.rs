@@ -19,6 +19,7 @@ use crate::after::{self, Backlog};
 use crate::egress::{Egress, EgressSettings};
 use crate::lease::{Lease, NoRuntime};
 use crate::mail::AppMail;
+use crate::package_config::{PackageConfig, PackageSecrets};
 use crate::push::AppPush;
 use crate::queue::{Changes, Grant, Kind, Queue};
 use crate::registries::Catalogue;
@@ -85,6 +86,8 @@ pub struct PoolSettings {
     pub egress: EgressSettings,
     /// The registries that the embedder declares (part 3c-1). Empty by default: the core declares none.
     pub registries: Catalogue,
+    /// The resolved settings of each package (plan 4b, ruling 15). Empty by default.
+    pub package_config: Arc<PackageConfig>,
 }
 
 impl Default for PoolSettings {
@@ -112,6 +115,7 @@ impl Default for PoolSettings {
             guard_limits: HookLimits::default(),
             egress: EgressSettings::default(),
             registries: Catalogue::empty(),
+            package_config: Arc::new(PackageConfig::default()),
         };
         settings.after_calls = settings.half_of_the_places();
         settings.route_calls = settings.half_of_the_places();
@@ -355,6 +359,8 @@ pub(crate) struct Shared {
     generations: Mutex<Vec<Weak<Generation>>>,
     /// The limits of a write runtime.
     runtime: RuntimeSettings,
+    /// The settings of the packages: each runtime that restarts reads them (`config.get`).
+    pub(crate) package_config: Arc<PackageConfig>,
     /// The subscriber of the log of the pool's threads: the one of the thread that started the pool.
     pub(crate) dispatch: tracing::Dispatch,
     /// The client sessions that can wait.
@@ -448,6 +454,7 @@ impl Shared {
                 RuntimeKind::Write,
                 self.timer.clone(),
                 generation.stacks.clone(),
+                self.package_config.clone(),
             )
         })?;
         if !same_table(&raw, &generation.table) {
@@ -502,8 +509,11 @@ fn load(
             .iter()
             .map(|(runtime, kind)| {
                 let (bundle, timer, kind, stacks) = (&bundle, timer.clone(), *kind, stacks.clone());
+                let config = settings.package_config.clone();
                 scope.spawn(move || {
-                    tracing::dispatcher::with_default(dispatch, || RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks))
+                    tracing::dispatcher::with_default(dispatch, || {
+                        RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks, config)
+                    })
                 })
             })
             .collect();
@@ -575,6 +585,8 @@ pub struct Pool {
     mail: Mutex<Option<Arc<dyn AppMail>>>,
     /// The push service of `push` (`attach_push`).
     push: Mutex<Option<Arc<dyn AppPush>>>,
+    /// The secrets of the packages (`attach_package_secrets`).
+    package_secrets: Mutex<Option<Arc<dyn PackageSecrets>>>,
     /// The scripted bytes of the next codes (`script_code_bytes_for_tests`).
     #[cfg(feature = "test-support")]
     code_bytes: Mutex<Option<std::collections::VecDeque<u8>>>,
@@ -636,6 +648,7 @@ impl Pool {
             generations: Mutex::new(vec![Arc::downgrade(&generation)]),
             current: Mutex::new(generation),
             runtime: settings.runtime,
+            package_config: settings.package_config.clone(),
             dispatch,
             queue_limit: settings.queue_limit,
             queue_wait: settings.queue_wait,
@@ -660,6 +673,7 @@ impl Pool {
             files: Mutex::new(None),
             mail: Mutex::new(None),
             push: Mutex::new(None),
+            package_secrets: Mutex::new(None),
             #[cfg(feature = "test-support")]
             code_bytes: Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -1161,6 +1175,18 @@ impl Pool {
     /// Gives the pool the push service of `push` (plan 1e-7). With none attached, `push.send` throws `unavailable_here`.
     pub fn attach_push(&self, push: Arc<dyn AppPush>) {
         *self.push.lock().unwrap_or_else(PoisonError::into_inner) = Some(push);
+    }
+
+    /// Gives the pool the secrets of the packages (plan 4b, ruling 15). With none attached, no package reads a secret.
+    pub fn attach_package_secrets(&self, secrets: Arc<dyn PackageSecrets>) {
+        *self.package_secrets.lock().unwrap_or_else(PoisonError::into_inner) = Some(secrets);
+    }
+
+    /// The attached secrets of the packages. Not public: a Rust package holds the pool (`PackageContext::pool`) and must not
+    /// read the secrets of another package. The natives of the package instances read it (Task 6).
+    #[must_use]
+    pub(crate) fn package_secrets(&self) -> Option<Arc<dyn PackageSecrets>> {
+        self.package_secrets.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The attached push service.

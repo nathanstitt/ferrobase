@@ -61,7 +61,7 @@ impl Fx {
             .with_writer(move |conn| generate(&read_shape(conn).unwrap(), &schema, &package(), &decisions).unwrap().unwrap())
             .unwrap();
         self.files.push(MigrationFile::new(name, render(&migration)));
-        let all = PackageMigrations { package: package(), files: self.files.clone() };
+        let all = PackageMigrations { package: package(), files: self.files.clone(), private_tables: None };
         self.db.with_writer(move |conn| up(conn, &[all]).unwrap()).unwrap();
     }
 
@@ -71,7 +71,7 @@ impl Fx {
         let file = MigrationFile::new(name, format!("-- ferrobase migration, format 1\n-- up\n{up_section}\n"));
         let mut files = self.files.clone();
         files.push(file.clone());
-        let all = PackageMigrations { package: package(), files };
+        let all = PackageMigrations { package: package(), files, private_tables: None };
         let result = self.db.with_writer(move |conn| up(conn, &[all]).map(|_| ()).map_err(|error| error.to_string())).unwrap();
         if result.is_ok() {
             self.files.push(file);
@@ -82,7 +82,7 @@ impl Fx {
     /// Reverses the last migration with the runner.
     fn down_one(&mut self) {
         let to = self.files[self.files.len() - 2].name.clone();
-        let all = PackageMigrations { package: package(), files: self.files.clone() };
+        let all = PackageMigrations { package: package(), files: self.files.clone(), private_tables: None };
         self.db.with_writer(move |conn| down(conn, &all, Some(&to)).unwrap()).unwrap();
         self.files.pop();
     }

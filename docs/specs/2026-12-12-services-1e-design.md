@@ -15,7 +15,7 @@ A deployment of Ferrobase sends mail, keeps files, sends push notifications, mak
 | Item | Where it goes |
 |---|---|
 | Jobs, retries, cron | Part 3a (jobs) and part 3b (cron) |
-| A JS API for app secrets (`secrets.get` in server code) | Sub-project 4 (secrets for each package). 1e-1 keeps the names `app.*` free for it |
+| A JS API for app secrets (`secrets.get` in server code) | Sub-project 4 (secrets for each package). 1e-1 kept the names `app.*` free for it. The names `app.*` are released: packages use `pkg.<package>.<key>` (spec 4, ruling 15) |
 | The admin API and its pages for files, backups, logs, push devices | Sub-project 7. 1e gives CLI commands and control-socket ops |
 | A native module that gets a push token on the phone | The app. 1e gives the route that takes a token, and a client helper |
 | Image transforms other than thumbnails (crop by hand, filters, formats) | Sub-project 6 (images) |

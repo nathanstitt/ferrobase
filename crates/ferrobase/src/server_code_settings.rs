@@ -6,7 +6,7 @@
 //! `package.json`, the default. These settings have the first source and the last one now; [`ServerCodeFlags`] holds
 //! the given values as options, so that the other sources fill the same options before [`ServerCodeFlags::settings`]
 //! makes the defaults.
-use std::{collections::BTreeMap, num::NonZero, time::Duration};
+use std::{collections::BTreeMap, num::NonZero, sync::Arc, time::Duration};
 
 use anyhow::bail;
 use ferrobase_config::{KeySpec, Layers, Place, Raw, Registry, Source};
@@ -232,6 +232,8 @@ impl ServerCodeSettings {
             egress: self.egress(),
             // A Rust package of the server adds its declarations here later; the core declares none.
             registries: ferrobase_js::Catalogue::empty(),
+            // The binary sets it from the settings of the packages after the app loads (Task 5).
+            package_config: Arc::default(),
         };
         pool.registry_calls = pool.quarter_of_the_places();
         pool

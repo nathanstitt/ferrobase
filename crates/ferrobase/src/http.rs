@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::{
     Router,
     extract::{ConnectInfo, Request},
-    http::{HeaderMap, Method, Uri, header::ORIGIN},
+    http::header::ORIGIN,
     response::Response,
     routing::get,
 };
@@ -14,6 +14,7 @@ use ferrobase_auth::http::{PlainHttpPeers, TlsTransport, guard::INSECURE_TRANSPO
 use ferrobase_sync::server::{Hub, upgrade_on};
 
 use crate::ota::OtaService;
+use crate::rust_runtime::TopLevel;
 use crate::static_files::Site;
 
 /// The first segment of each path below `/api/` that the core serves (spec 6.1). A new core router below `/api/` adds
@@ -22,12 +23,38 @@ use crate::static_files::Site;
 /// segment (it stays a reserved package name).
 pub const CORE_API_SEGMENTS: &[&str] = &["auth", "files", "push"];
 
+/// The paths that the core serves and a Rust package cannot declare as a top-level path (ruling 13): a declared path that
+/// is, or lies below, or holds one of these is `path_conflict`. `/__ferrobase` is the dev client of `ferrobase dev`.
+///
+/// The list also holds the paths that the web app and the stock paths of `dev` answer, so that a package path cannot
+/// shadow them: `/assets`, `/index.html` and `/manifest.json` of the web build, `/status`, the sockets `/message` and
+/// `/hot`, `/symbolicate`, and `/_one` (the stub of a one-artifact build). `check_paths` adds the paths that `dev`
+/// refuses with 404 (`dev::native::is_refused_path`) and a bundle (`dev::native::is_bundle_path`, which covers
+/// `/index.bundle`), which those two functions own.
+pub const CORE_PATH_PREFIXES: &[&str] = &[
+    "/api",
+    "/ws",
+    "/ota",
+    "/.well-known/acme-challenge",
+    "/__ferrobase",
+    "/assets",
+    "/index.html",
+    "/manifest.json",
+    "/status",
+    "/message",
+    "/hot",
+    "/symbolicate",
+    "/_one",
+];
+
 /// The router: `/ws` for the sync protocol (behind `plain_http`), `api` below `/api/` (the router of
 /// [`ferrobase_auth::http::api_without_rest`], before the static site), `routes` for `/api/<package>` and the 404 JSON
 /// of each other path below `/api/` (the one route `/api/{*rest}` of `routes_http`), `ota` (when the server serves updates: final review of 5c, S10) for `/ota/v1` and each path below
 /// it (the raw path, with no percent-decoding: the prefix is reserved), and the files of `site` that serve now for every
 /// other request. Serve it with `into_make_service_with_connect_info::<SocketAddr>()`: the auth guard, the rule of `/ws`
 /// and the throttle of routes read the peer address.
+///
+/// The fallback answers `/ota/v1` first, then the top-level paths that the Rust packages declared (`rust`), then the files.
 pub fn app_router(
     hub: Arc<Hub>,
     plain_http: PlainHttpPeers,
@@ -35,15 +62,22 @@ pub fn app_router(
     routes: Router,
     site: Arc<Site>,
     ota: Option<Arc<OtaService>>,
+    rust: TopLevel,
 ) -> Router {
-    sync_router(hub, plain_http).merge(api).merge(routes).fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+    sync_router(hub, plain_http).merge(api).merge(routes).fallback(move |request: Request| {
         // The files of one build answer the whole request, also when a reload replaces them meanwhile.
         let files = site.current();
         let ota = ota.clone();
+        let rust = rust.clone();
         async move {
-            match ota {
-                Some(ota) if OtaService::handles(uri.path()) => ota.respond(&method, uri.path(), &headers).await,
-                _ => files.respond(&method, uri.path(), &headers).await,
+            if let Some(ota) = ota
+                && OtaService::handles(request.uri().path())
+            {
+                return ota.respond(request.method(), request.uri().path(), request.headers()).await;
+            }
+            match rust.dispatch(request).await {
+                Ok(response) => response,
+                Err(request) => files.respond(request.method(), request.uri().path(), request.headers()).await,
             }
         }
     })
@@ -96,7 +130,7 @@ mod tests {
     fn router() -> Router {
         let rule = PlainHttpPeers::LoopbackAndProxies(vec!["10.0.0.0/8".parse().unwrap()]);
         let site = Arc::new(Site::new(Arc::new(StaticSite::empty())));
-        super::app_router(Hub::new(), rule, Router::new(), Router::new(), site, None)
+        super::app_router(Hub::new(), rule, Router::new(), Router::new(), site, None, crate::rust_runtime::TopLevel::none())
     }
 
     /// The status and the error code ("" for none) of an upgrade of `/ws` from `peer`, over TLS when `tls`.

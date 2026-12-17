@@ -86,3 +86,29 @@ fn each_package_gets_the_schemas_of_itself_and_its_peers() {
         assert_eq!(read(app.path(), &format!("packages/{name}/server/tsconfig.json")), TSCONFIG, "{name}");
     }
 }
+
+/// P8: a Rust peer has no types yet (ruling 22). `ferrobase types` leaves it out of the files of its dependant, with one
+/// `info` line, and the build of the app checks the files against the same text and passes.
+#[test]
+fn a_rust_peer_has_no_types_yet() {
+    let app = example_copy();
+    write_manifest(app.path(), "crm", &[("fbtest", "*")]);
+    write(app.path(), "packages/crm/server/index.ts", "import { fields } from './ferrobase-fields'\n\nvoid fields\n");
+    let mut command = ferrobase(&["types", "--app", app.path().to_str().unwrap()]);
+    let output = exit_output(command.env("RUST_LOG", "ferrobase=info"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let lines: Vec<&str> = stderr.lines().filter(|line| line.contains("types_rust_peer_later")).collect();
+    assert_eq!(lines.len(), 1, "{stderr}");
+    assert!(lines[0].contains("crm") && lines[0].contains("fbtest"), "{}", lines[0]);
+
+    let fields = read(app.path(), "packages/crm/server/ferrobase-fields.ts");
+    let env = read(app.path(), "packages/crm/server/ferrobase-env.d.ts");
+    assert!(!fields.contains("fbtest") && !env.contains("fbtest"), "{fields}\n{env}");
+    // The twin: core and the package of the code itself are there.
+    assert!(fields.contains("users:") && env.contains("Schemas"), "{fields}\n{env}");
+
+    let out = tempfile::tempdir().unwrap();
+    let built = exit_output(&mut ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", out.path().to_str().unwrap()]));
+    assert_eq!(built.status.code(), Some(0), "{}", String::from_utf8_lossy(&built.stderr));
+}

@@ -377,8 +377,9 @@ fn guard_survives_a_table_rebuild() {
 #[test]
 fn the_shape_check_skips_the_listed_objects() {
     let dir = tempfile::tempdir().expect("dir");
-    let check =
-        |db: &Database, skip: &'static [&'static str]| db.with_writer(move |conn| check_shape(conn, &schema(), skip)).expect("writer");
+    let check = |db: &Database, skip: &'static [&'static str]| {
+        db.with_writer(move |conn| check_shape(conn, &schema(), skip, &std::collections::BTreeSet::new())).expect("writer")
+    };
     {
         let (db, _) = open(dir.path());
         check(&db, PRIVATE_OBJECTS).expect("the listed triggers are skipped");

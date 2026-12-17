@@ -1123,3 +1123,191 @@ async fn a_native_only_file_does_not_fail_the_web_build() {
     built(h.event().await);
     h.stop().await;
 }
+
+/// The `package.json` of the fixture with `fbtest` named in `ferrobase.packages`.
+const FBTEST_PACKAGE_JSON: &str =
+    r#"{ "name": "fixture-dev", "private": true, "version": "0.0.0", "type": "module", "ferrobase": { "packages": ["fbtest"] } }"#;
+
+/// R6: `ferrobase dev` of an app that names `fbtest` serves its route through the dev router when the secret has a value
+/// (here from an env file, with mode 0600). The twin: with no value the package is inactive, and the same route is 503.
+#[tokio::test]
+async fn dev_serves_a_rust_package() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let env_file = dir.path().join("token.env");
+    std::fs::write(&env_file, "FERROBASE_PKG_FBTEST_TOKEN=t1\n").unwrap();
+    std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let added = [("package.json", FBTEST_PACKAGE_JSON)];
+    let active = Harness::start(&fixture(), &added, |options| options.settings.auth.env_file = Some(env_file.clone())).await;
+    let (status, body) = active.get("/api/fbtest/state").await;
+    assert_eq!((status, serde_json::from_str::<Value>(&body).ok()), (200, Some(json!({"greeting": "hello", "tokens": 0}))), "{body}");
+    active.stop().await;
+
+    let inactive = Harness::start(&fixture(), &added, |_| {}).await;
+    let (status, body) = inactive.get("/api/fbtest/state").await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("package_inactive") && body.contains("pkg.fbtest.token"), "{body}");
+    inactive.stop().await;
+}
+
+/// The row of `fbtest` that `package list` gives for the data directory `data`.
+async fn fbtest_row(data: &std::path::Path) -> Value {
+    let outcome = ferrobase::package_command::list(data, true).await.unwrap();
+    let list: Value = serde_json::from_str(&outcome.stdout).unwrap();
+    list["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "fbtest")
+        .cloned()
+        .unwrap_or_else(|| panic!("no fbtest in {list}"))
+}
+
+/// `package list` on a running `dev` server gives the states that the server decided, with the dev env file (here the
+/// only source of the secret), not the offline ones. Each session here is its own start of the backend.
+#[tokio::test]
+async fn package_list_on_dev_gives_the_live_states() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let env_file = dir.path().join("token.env");
+    std::fs::write(&env_file, "FERROBASE_PKG_FBTEST_TOKEN=t1\n").unwrap();
+    std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let added = [("package.json", FBTEST_PACKAGE_JSON)];
+    let active = Harness::start(&fixture(), &added, |options| options.settings.auth.env_file = Some(env_file.clone())).await;
+    let row = fbtest_row(&active.data).await;
+    assert_eq!((row["stateSource"].as_str(), row["state"].as_str()), (Some("server"), Some("active")), "{row}");
+    active.stop().await;
+
+    let inactive = Harness::start(&fixture(), &added, |_| {}).await;
+    let row = fbtest_row(&inactive.data).await;
+    assert_eq!((row["stateSource"].as_str(), row["state"].as_str()), (Some("server"), Some("inactive")), "{row}");
+    assert_eq!(row["missing"], json!(["pkg.fbtest.token"]), "{row}");
+    inactive.stop().await;
+}
+
+/// What a client of the listener on `port` reads until the end of the stream.
+async fn greeting_on(port: u16) -> String {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).await.unwrap();
+    text
+}
+
+/// The port of `fbtest.greet` that the session holds, or `None`.
+fn greet_port(h: &Harness) -> Option<u16> {
+    h.listeners.lock().unwrap().ports().get("fbtest.greet").copied()
+}
+
+/// A `dev` session with a token in an env file (mode 0600) and `listeners.bind` for `fbtest.greet` on a free port.
+async fn dev_with_greet_bind(added: &[(&str, &str)], dir: &std::path::Path) -> Harness {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env_file = dir.join("token.env");
+    std::fs::write(&env_file, "FERROBASE_PKG_FBTEST_TOKEN=t1\n").unwrap();
+    std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    Harness::start(&fixture(), added, |options| {
+        options.settings.auth.env_file = Some(env_file.clone());
+        options.settings.auth.set.push(("listeners.bind".to_string(), "fbtest.greet=127.0.0.1:0/plain".to_string()));
+    })
+    .await
+}
+
+/// Ruling 24: `dev` reads `listeners.bind` as `serve` does and binds the listener of an active package; the package serves
+/// it. The twin: with no token the package is inactive and nothing is bound.
+#[tokio::test]
+async fn dev_binds_the_listener_of_an_active_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let added = [("package.json", FBTEST_PACKAGE_JSON)];
+    let active = dev_with_greet_bind(&added, dir.path()).await;
+    let port = greet_port(&active).expect("the active package has its listener");
+    assert!(port > 0);
+    assert_eq!(greeting_on(port).await, "hello\r\n");
+    active.stop().await;
+
+    let inactive = Harness::start(&fixture(), &added, |options| {
+        options.settings.auth.set.push(("listeners.bind".to_string(), "fbtest.greet=127.0.0.1:0/plain".to_string()));
+    })
+    .await;
+    assert_eq!(greet_port(&inactive), None, "an inactive package binds nothing");
+    inactive.stop().await;
+}
+
+/// A restart of the backend keeps the socket: the port stays, and the new package instance serves it. The log tells the
+/// instances apart: the restart stops the old package and starts the new one, and the greeting of the same socket then
+/// comes from the new instance.
+#[tokio::test]
+async fn dev_keeps_its_listener_across_a_backend_restart() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let dir = tempfile::tempdir().unwrap();
+    let v1 = hello_server("v1");
+    let added = [("package.json", FBTEST_PACKAGE_JSON), ("packages/notes/server/index.ts", v1.as_str())];
+    let mut h = dev_with_greet_bind(&added, dir.path()).await;
+    let port = greet_port(&h).expect("the active package has its listener");
+    assert_eq!(greeting_on(port).await, "hello\r\n");
+    assert_eq!((capture.named("package_state").len(), capture.named("package_stopped").len()), (1, 0));
+
+    h.send_one(h.write("packages/notes/server/index.ts", &hello_server("v2")));
+    assert_eq!(backend_state(&mut h).await, BackendState::Restarted);
+    assert_eq!(
+        (capture.named("package_state").len(), capture.named("package_stopped").len()),
+        (2, 1),
+        "the old instance stopped and a new one started"
+    );
+    assert_eq!(greet_port(&h), Some(port), "the same binds keep the same socket");
+    assert_eq!(greeting_on(port).await, "hello\r\n");
+    h.stop().await;
+}
+
+/// The re-resolve of the package settings at a backend restart logs its warnings (a key of a package that is not
+/// installed), and a change of the secret keys warns one time with its own code: a later batch with the same change does
+/// not warn again.
+#[tokio::test]
+async fn dev_warns_at_a_restart_about_settings_and_new_secret_keys_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let capture = ferrobase_testlog::Capturing::start();
+    let (dir, app, data) = dev::copy_app(&fixture(), &[("package.json", FBTEST_PACKAGE_JSON)]);
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = data.join("ferrobase.toml");
+    std::fs::write(&file, "[pkg.nosuch]\nx = 1\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut h = Harness::start_on(&app, &data, vec![dir], |_| {}).await;
+    assert_eq!(capture.named("unknown_package_setting").len(), 1, "the start warns");
+
+    h.send_one(h.write("packages/notes/server/index.ts", &hello_server("v2")));
+    assert_eq!(backend_state(&mut h).await, BackendState::Restarted);
+    assert_eq!(capture.named("unknown_package_setting").len(), 2, "the re-resolve warns again");
+    assert!(capture.named("secret_keys_changed").is_empty());
+
+    let manifest = "export default { name: 'crm', version: '1.0.0', description: 'Test package crm', peerVersions: { ferrobase: '*' }, secrets: { token: { description: 'A token' } } }\n";
+    h.send_one(h.write("packages/crm/manifest.ts", manifest));
+    assert_eq!(backend_state(&mut h).await, BackendState::Restarted);
+    h.send_one(h.write("packages/notes/server/index.ts", &hello_server("v3")));
+    assert_eq!(backend_state(&mut h).await, BackendState::Restarted);
+    let warned = capture.named("secret_keys_changed");
+    assert_eq!(warned.len(), 1, "one warning for one change: {warned:?}");
+    assert_eq!(warned[0].field("code"), Some("secret_keys_changed"), "{:?}", warned[0]);
+    h.stop().await;
+}
+
+/// The checks of the binds run when the session starts, before the database: a bind that names a listener that no
+/// package declares stops the start.
+#[tokio::test]
+async fn dev_refuses_a_bad_bind_at_the_start() {
+    let (_copy, app, data) = dev::copy_app(&fixture(), &[("package.json", FBTEST_PACKAGE_JSON)]);
+    let mut options = Harness::options(&app, &data, 0);
+    options.settings.auth.set.push(("listeners.bind".to_string(), "fbtest.nope=127.0.0.1:0/plain".to_string()));
+    let (_sender, source) = ferrobase::dev::change::ChannelSource::new();
+    let error = ferrobase::dev::session::DevSession::start(options, Box::new(source)).await.err().expect("the start fails");
+    assert!(format!("{error:#}").contains("listener_unknown"), "{error:#}");
+    assert!(!data.join("db/data.sqlite").exists(), "no database opened");
+}

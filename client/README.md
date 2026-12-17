@@ -86,6 +86,23 @@ The timers run on the clock of the server. A timer that is still waiting when it
 - One call has at most 8 fetches in flight (`--fetch-calls`), and the process has at most 256 (`--fetch-connections`). The default `User-Agent` is `ferrobase`.
 - A fetch has no time limit of its own. It ends with its call (`--call-limit-ms`), or with its `AbortSignal`.
 
+### Settings and secrets of a package
+
+`config.get(key)` and `await secrets.get(key)` read the keys that the package declares. The full key is `pkg.<package>.<key>` (see "Rust packages" in the main README for the sources). A key that the package does not declare throws `config_unknown_key` or `secret_unknown_key`.
+
+- `config.get` is synchronous. It gives a text, an integer or a boolean. A `duration` gives milliseconds. It gives `undefined` when the key has no value and no default. A setting changes at a restart.
+- `secrets.get` gives a text, or `null` when the secret has no value. It reads the secret at each call. It works in a route, a job and an `after` run, and inside `db.transaction`. It is refused in a guard, a hook and a data step, and while the module loads (`unavailable_here`).
+
+```ts
+import { config, routes, secrets } from 'ferrobase:server'
+
+routes.get('/hello', async () => {
+    const greeting = config.get('greeting') ?? 'hello'
+    const token = await secrets.get('token')
+    return Response.json({ greeting, hasToken: token !== null })
+})
+```
+
 ### KV and cron
 
 - `kv.get`, `kv.set(key, value, { ttl, ifAbsent })`, `kv.delete` and `kv.list({ prefix, after, limit })` keep JSON values (at most 64 KiB) under keys of 1 to 512 bytes. In a hook or in `db.transaction`, a KV call is part of the transaction. A guard cannot use KV.
