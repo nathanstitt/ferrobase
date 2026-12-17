@@ -8,14 +8,10 @@
 //! A seed run binds no listener and starts no Rust package, so two paths that would deadlock the serial pool cannot
 //! happen here: a job or an `after` run that fetches a route of its own server, and a Rust package that calls a registry
 //! inside a call. A run that starts Rust packages (a later task) must refuse or time-box both.
-#![cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "the commands that run a seed outside the tests (`ferrobase seed`, `dev --seed`) come in tasks 7 and 9")
-)]
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -28,7 +24,7 @@ use ferrobase_auth::{
     settings::AuthSettings,
 };
 use ferrobase_data::{
-    Database, HookTimer, SystemClock, SystemTimer,
+    Database, HookTimer, SystemClock,
     files::Files,
     seed::{SeedClock, SeedSource, seed_user_id},
 };
@@ -63,6 +59,51 @@ pub(crate) struct LiveHandles {
     pub mail: Arc<MailService>,
     pub push: Arc<PushService>,
     pub jobs: Arc<Jobs>,
+    /// The timer of the limits of the backend: the seed pool shares it with the writer (a hook deadline of the writer is on
+    /// this clock; with the timer of the system it would be a deadline of another clock in a held-limits test).
+    pub timer: Arc<dyn HookTimer>,
+}
+
+impl LiveHandles {
+    /// Weak handles: the control op of a backend keeps these, so that it does not hold the auth service (its owner), the
+    /// job runner or the database open after the backend stopped.
+    pub(crate) fn downgrade(&self) -> LiveWeak {
+        LiveWeak {
+            database: Arc::downgrade(&self.database),
+            auth: Arc::downgrade(&self.auth),
+            files: Arc::downgrade(&self.files),
+            mail: Arc::downgrade(&self.mail),
+            push: Arc::downgrade(&self.push),
+            jobs: Arc::downgrade(&self.jobs),
+            timer: self.timer.clone(),
+        }
+    }
+}
+
+/// [`LiveHandles`] that do not own what they name.
+pub(crate) struct LiveWeak {
+    database: Weak<Database>,
+    auth: Weak<Auth>,
+    files: Weak<Files>,
+    mail: Weak<MailService>,
+    push: Weak<PushService>,
+    jobs: Weak<Jobs>,
+    timer: Arc<dyn HookTimer>,
+}
+
+impl LiveWeak {
+    /// The handles, or `None` when the backend stopped.
+    pub(crate) fn upgrade(&self) -> Option<LiveHandles> {
+        Some(LiveHandles {
+            database: self.database.upgrade()?,
+            auth: self.auth.upgrade()?,
+            files: self.files.upgrade()?,
+            mail: self.mail.upgrade()?,
+            push: self.push.upgrade()?,
+            jobs: self.jobs.upgrade()?,
+            timer: self.timer.clone(),
+        })
+    }
 }
 
 /// Where a run writes (rulings 6, 39, 42).
@@ -149,7 +190,7 @@ pub(crate) async fn run_seeds(run: SeedRun<'_>) -> anyhow::Result<SeedReport> {
 /// no other task waits behind it on this worker. `work` borrows the inputs, so it cannot go to `spawn_blocking`;
 /// `block_in_place` hands the worker's queue to another worker. A current-thread runtime has no other worker: `work` runs
 /// in place, as `serve` runs its own start.
-fn off_the_workers<T>(work: impl FnOnce() -> T) -> T {
+pub(crate) fn off_the_workers<T>(work: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(work),
         _ => work(),
@@ -219,7 +260,7 @@ async fn in_place(
         inputs.app.pool_settings(seed_pool_settings(server_code.pool(), source, false, limit), inputs.package_config.clone())?;
     // The database keeps the clock of the system, so a timer of a seed call waits in system time (ruling 33).
     pool_settings.seed_timers = Some(SeedTimers(Arc::new(SystemClock)));
-    let timer: Arc<dyn HookTimer> = Arc::new(SystemTimer);
+    let timer = handles.timer.clone();
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer)
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;

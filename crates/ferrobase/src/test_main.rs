@@ -45,6 +45,10 @@ enum Command {
         /// The binary acts as if it lacked this Rust package (the test of `package_unavailable`); repeat it for more.
         #[arg(long = "test-without-rust-package", value_name = "NAME", hide = true)]
         test_without_rust_package: Vec<String>,
+        /// A seed run of the control op `seed.run` logs `seed_run_held` after it took the lock of the run, and waits for a
+        /// line on stdin.
+        #[arg(long, hide = true)]
+        test_hold_seed: bool,
     },
     /// `ferrobase config`, with the registry of the test keys (`probe.secret`): the shipped binary has none of them.
     Config {
@@ -121,10 +125,18 @@ fn registry() -> anyhow::Result<ferrobase_config::Registry> {
 }
 
 async fn run(command: Command) -> anyhow::Result<u8> {
-    let (app, data, port, public_url, set, aggregate_interval_ms, test_provider, without_rust) = match command {
-        Command::Serve { app, data, port, public_url, set, aggregate_interval_ms, test_provider, test_without_rust_package } => {
-            (app, data, port, public_url, set, aggregate_interval_ms, test_provider, test_without_rust_package)
-        }
+    let (app, data, port, public_url, set, aggregate_interval_ms, test_provider, without_rust, hold_seed) = match command {
+        Command::Serve {
+            app,
+            data,
+            port,
+            public_url,
+            set,
+            aggregate_interval_ms,
+            test_provider,
+            test_without_rust_package,
+            test_hold_seed,
+        } => (app, data, port, public_url, set, aggregate_interval_ms, test_provider, test_without_rust_package, test_hold_seed),
         Command::Config { command } => {
             let outcome = ferrobase::config_command::run(command, registry()?).await?;
             print!("{}", outcome.stdout);
@@ -186,7 +198,7 @@ async fn run(command: Command) -> anyhow::Result<u8> {
             ..Default::default()
         },
         registry: Some(registry()?),
-        test: ferrobase::TestSeams { without_rust, ..ferrobase::TestSeams::default() },
+        test: ferrobase::TestSeams { without_rust, hold_seed, ..ferrobase::TestSeams::default() },
         ..ferrobase::Settings::default()
     };
     ferrobase::serve_for_tests(&app, &data, port, settings, provider.as_ref()).await.map(|()| 0)

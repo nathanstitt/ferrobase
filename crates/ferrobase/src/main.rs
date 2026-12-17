@@ -403,6 +403,35 @@ enum Command {
         #[command(subcommand)]
         command: PushCli,
     },
+    /// Run the seeds of the app on a data directory. A directory with no database gets the seeded rows (a failed run leaves
+    /// it with none); a directory with a database gets an in-place run that sets back the rows and the users that a seed
+    /// owns, deletes the seeded rows that no seed writes now, and touches no row that a person made. When a server runs
+    /// on the directory, the run goes through its control socket and the command waits for its end. A database that no
+    /// `ferrobase dev` run marked needs --production-seed. A database with a migration that is not applied is refused:
+    /// start `serve` first. Exit 0: done. Exit 1: an error (a failed in-place run is partly re-seeded: run it again).
+    /// Exit 2: a usage error.
+    Seed {
+        /// The data directory.
+        #[arg(long)]
+        data: PathBuf,
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// The environment: a name of 1 to 32 characters (a to z, 0 to 9, -), the first one a letter. Default: the setting
+        /// seed.env, else dev.
+        #[arg(long, value_name = "NAME")]
+        env: Option<String>,
+        /// Seed a database that `ferrobase dev` did not make. The run logs one `production_seed` warning.
+        #[arg(long)]
+        production_seed: bool,
+        /// The call limit and the turn limit of a seed, in ms (1 to 86,400,000). Default: the setting seed.limitMs, else
+        /// 600,000.
+        #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1..=86_400_000))]
+        seed_limit_ms: Option<u64>,
+        /// Print the report as one JSON document.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -808,8 +837,8 @@ struct DevRunArgs {
     /// that a seed owns and touches no other row. A backend restart of the session does not seed again.
     #[arg(long)]
     seed: bool,
-    /// The environment of --seed: a name of 1 to 32 characters (a to z, 0 to 9, -), the first one a letter. Default:
-    /// the setting seed.env, else dev.
+    /// The environment of the seed at the start (it needs the seed flag): a name of 1 to 32 characters (a to z, 0 to 9, -),
+    /// the first one a letter. Default: the setting seed.env, else dev.
     #[arg(long, value_name = "NAME", requires = "seed")]
     env: Option<String>,
 }
@@ -1040,6 +1069,7 @@ impl Command {
             Command::Auth { command } => command.json(),
             Command::Logs(args) => args.json,
             Command::Files { command: FilesCommand::MigrateStore { json, .. } } => *json,
+            Command::Seed { json, .. } => *json,
             Command::Backup { command } => match command {
                 BackupCli::Now { json, .. } | BackupCli::List { json, .. } | BackupCli::Restore { json, .. } => *json,
                 BackupCli::NewKey => false,
@@ -1093,6 +1123,7 @@ impl Command {
             | Command::Files { .. }
             | Command::Backup { .. }
             | Command::Push { .. }
+            | Command::Seed { .. }
             | Command::Auth { .. } => "warn",
         }
     }
@@ -1561,6 +1592,7 @@ async fn run(
                     panic_at_stop: test_panic_at_stop,
                     acme_root: test_acme_root,
                     without_rust: Vec::new(),
+                    hold_seed: false,
                 },
             };
             ferrobase::serve(&app, &data, values.port, values.source_maps, prebuilt.as_deref(), settings).await.map(done)
@@ -1657,6 +1689,10 @@ async fn run(
         Command::Config { command } => ferrobase::config_command::run(command, ferrobase::serve_settings::registry()?).await,
         Command::Logs(args) => Ok(ferrobase::logs_command::run(&args)),
         Command::Backup { command } => ferrobase::backup_command::run(command.into_command()).await,
+        Command::Seed { data, app, env, production_seed, seed_limit_ms, json } => {
+            let limit = seed_limit_ms.map(std::time::Duration::from_millis);
+            ferrobase::seed_command::run(ferrobase::seed_command::SeedArgs { data, app, env, production_seed, json, limit }).await
+        }
         Command::Push { command } => {
             let (data, json, command) = command.into_parts();
             ferrobase::push_command::run(&data, json, command).await

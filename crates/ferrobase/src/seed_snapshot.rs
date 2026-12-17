@@ -606,9 +606,10 @@ pub(crate) async fn start_seed(
     Ok(Started { key: Some(key), made, in_place: None })
 }
 
-/// Waits for a line on stdin (the seams of `--test-hold-make` and `--test-hold-restore`), after it logs `event`.
+/// Waits for a line on stdin (the seams of `--test-hold-make`, `--test-hold-restore` and `--test-hold-seed`), after it logs
+/// `event`.
 #[cfg(feature = "test-support")]
-async fn hold_line(event: &'static str) -> anyhow::Result<()> {
+pub(crate) async fn hold_line(event: &'static str) -> anyhow::Result<()> {
     tracing::info!(event, "{event}");
     tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()))
         .await

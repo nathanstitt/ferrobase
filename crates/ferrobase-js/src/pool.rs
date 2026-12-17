@@ -1720,6 +1720,13 @@ impl Pool {
         if ferrobase_data::timer_is_held(self.shared.timer.as_ref()) { self.shared.timer.now() } else { Instant::now() }
     }
 
+    /// The timer of the limits of the pool. A second pool on the same database (the seed pool of an in-place run) takes it,
+    /// so that the limits of its hooks and the limits of the writer are on one clock.
+    #[must_use]
+    pub fn hook_timer(&self) -> Arc<dyn HookTimer> {
+        self.shared.timer.clone()
+    }
+
     /// True when the timer of the pool is held (a test): no wait of the pool ends by the wall clock.
     pub(crate) fn timer_is_held(&self) -> bool {
         ferrobase_data::timer_is_held(self.shared.timer.as_ref())

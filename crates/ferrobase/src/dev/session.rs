@@ -1141,6 +1141,15 @@ fn seed_on_start(
     crate::seed_snapshot::on_start_of(name.as_deref(), app, layers, registry, "dev").map(Some)
 }
 
+/// What the op `seed.run` of a backend of this session starts with (plan 4d, ruling 29).
+fn seed_setup(
+    inputs: &Arc<BackendInputs>,
+    layers: &ferrobase_config::Layers,
+    server_code: &crate::ServerCodeSettings,
+) -> anyhow::Result<crate::server_ops::SeedSetup> {
+    Ok(crate::server_ops::SeedSetup::new(inputs.clone(), layers.clone(), crate::serve_settings::dev_registry()?, server_code.clone()))
+}
+
 /// A random session id: 16 bytes as hex.
 fn session_id() -> anyhow::Result<String> {
     let mut bytes = [0u8; 16];
@@ -1364,7 +1373,8 @@ impl DevSession {
                 return Err(error);
             }
         }
-        let control = match start_backend_control(&backend, &data).await {
+        let setup = seed_setup(&inputs, &package_layers, &settings.server_code)?;
+        let control = match start_backend_control(&backend, &data, setup).await {
             Ok(control) => control,
             Err(error) => {
                 // No backend may stay with no stop (review 30): it stops in order before the error goes out.
@@ -2348,9 +2358,40 @@ impl DevSession {
         }
     }
 
+    /// Waits until no seed run holds `gate`, and takes it. The loop serves the dev sockets and the lazy requests meanwhile, as
+    /// the check of step 3 does.
+    async fn wait_for_seed_run(&mut self, gate: Arc<tokio::sync::Mutex<()>>) -> tokio::sync::OwnedMutexGuard<()> {
+        /// What the wait takes next.
+        enum Next {
+            Free(tokio::sync::OwnedMutexGuard<()>),
+            Client(ClientEvent),
+            Lazy(LazyRequest),
+        }
+        loop {
+            let next = tokio::select! {
+                biased;
+                guard = gate.clone().lock_owned() => Next::Free(guard),
+                Some(event) = self.client_events.recv() => Next::Client(event),
+                Some(request) = self.lazy_requests.recv() => Next::Lazy(request),
+            };
+            match next {
+                Next::Free(guard) => return guard,
+                Next::Client(event) => self.client_turn(event).await,
+                Next::Lazy(request) => self.lazy_turn(request).await,
+            }
+        }
+    }
+
     /// Steps 4 to 7: stop the running backend, start one with `new`. `true` when it started with another schema
     /// version.
     async fn restart(&mut self, new: Arc<BackendInputs>) -> bool {
+        // A seed run of the control op uses the pool and the database of this backend: the restart waits for its end, and
+        // goes on with the lock held, so that the next run is the one of the new backend (plan 4d, ruling 43).
+        let gate = self.control.as_ref().and_then(Control::seed_gate);
+        let _seed_run = match gate {
+            Some(gate) => Some(self.wait_for_seed_run(gate).await),
+            None => None,
+        };
         if let Some(running) = self.backend.take() {
             // New upgrades get 503 from now on (review of Task 20): the slot is `None`, and the guard is dropped at the
             // end of the statement, so the stop does not wait with the lock held.
@@ -2468,7 +2509,11 @@ impl DevSession {
         self.trim = Some(begin_trim(&self.threads, &backend.files));
         *self.shared.api.write().await = Some(api_router(&backend, &self.shared.plain_http));
         self.shared.callers.set(Some(&backend.auth));
-        match start_backend_control(&backend, &self.data).await {
+        let control = match seed_setup(&inputs, &self.package_layers, &self.settings.server_code) {
+            Ok(setup) => start_backend_control(&backend, &self.data, setup).await,
+            Err(error) => Err(error),
+        };
+        match control {
             Ok(control) => self.control = Some(control),
             Err(error) => tracing::warn!(error = %format!("{error:#}"), "the control socket of the new backend did not start"),
         }

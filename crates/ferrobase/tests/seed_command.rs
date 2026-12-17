@@ -1,0 +1,439 @@
+//! `ferrobase seed` (plan 4d, Task 9): on a new data directory, on a directory with a database, and through the control
+//! socket of a running server (the op `seed.run`). The fixture `tests/fixtures/seed` has the packages `demo` and `extra`.
+//! No test sleeps or bounds a time: each wait is on a line, on a frame or on the end of a process, and `HANG_GUARD` is a
+//! failure path only.
+#![cfg(unix)]
+#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
+mod common;
+
+use std::{
+    collections::BTreeMap,
+    io::{BufRead as _, BufReader, Write as _},
+    os::unix::fs::PermissionsExt as _,
+    path::Path,
+    process::{ChildStdin, Command, Stdio},
+    sync::mpsc::Receiver,
+};
+
+use common::{
+    PUBLIC_URL, Server, auth_json, ferrobase, ferrobase_test,
+    seed::{column, db_of, dump, fixture_app, meta, report_of, run, seed_command, stderr_of, table},
+    serve_command, start_command,
+};
+use ferrobase_auth::secrets::SECRET_KEY_ENV;
+use ferrobase_data::seed::{seed_row_id, seed_user_id};
+use ferrobase_sync::test_support::{Client, HANG_GUARD, test_id};
+use serde_json::{Value, json};
+
+const DEMO_SEED: &str = "packages/demo/seed.ts";
+const EXTRA_SEED: &str = "packages/extra/seed.ts";
+const DEMO_SERVER: &str = "packages/demo/server/index.ts";
+const SEED_PASSWORD: &str = "seed-password";
+
+/// `ferrobase seed --data <data> --app <app> --env <env> --json <more>`, with `info` lines on stderr. The public URL comes
+/// from the environment of the process: the command has no flag for it.
+fn seed_cli(app: &Path, data: &Path, env: &str, more: &[&str]) -> Command {
+    let mut command = ferrobase(&["seed", "--data", data.to_str().unwrap(), "--app", app.to_str().unwrap(), "--env", env, "--json"]);
+    command.args(more).env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL).env("RUST_LOG", "info");
+    command
+}
+
+/// A fixture copy, and a data directory that `ferrobase seed` made from it.
+fn seeded() -> (tempfile::TempDir, tempfile::TempDir) {
+    let app = fixture_app();
+    let data = tempfile::tempdir().unwrap();
+    report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
+    (app, data)
+}
+
+/// The seed of `demo` that first deletes the visitors of the demo (ruling 36), then seeds as the fixture does.
+fn demo_reset_seed(app: &Path) {
+    let seed = std::fs::read_to_string(app.join(DEMO_SEED)).unwrap();
+    let head = "export default defineSeed(async (ctx) => {\n";
+    let guard = "    const visitors = ['visitor@example.test']\n    for (const user of await ctx.users.list({ seeded: false })) {\n        if (visitors.includes(user.email)) await ctx.users.delete(user.email)\n    }\n";
+    assert!(seed.contains(head));
+    std::fs::write(app.join(DEMO_SEED), seed.replace(head, &format!("{head}{guard}"))).unwrap();
+}
+
+/// The fixture seed of `demo` with no note `n2`.
+fn without_n2(app: &Path) {
+    let seed = std::fs::read_to_string(app.join(DEMO_SEED)).unwrap();
+    let changed = seed.replace("    await ctx.put('demo/notes', { id: ctx.id('n2'), title: titles, owner: ann.id })\n", "");
+    assert_ne!(seed, changed);
+    std::fs::write(app.join(DEMO_SEED), changed).unwrap();
+}
+
+/// The fixture seed of `demo` with the note `n4` after `n1`.
+fn with_n4(app: &Path) {
+    let seed = std::fs::read_to_string(app.join(DEMO_SEED)).unwrap();
+    let n1 = "    await ctx.put('demo/notes', { id: ctx.id('n1'), title: 'first', owner: ann.id })\n";
+    let n4 = "    await ctx.put('demo/notes', { id: ctx.id('n4'), title: 'fourth', owner: ann.id })\n";
+    assert!(seed.contains(n1));
+    std::fs::write(app.join(DEMO_SEED), seed.replace(n1, &format!("{n1}{n4}"))).unwrap();
+}
+
+/// The access token of the user `user` (an id or an email), from `ferrobase auth token`.
+fn token_of(data: &Path, user: &str) -> String {
+    let answer = auth_json(data, &["token", "--user", user], "");
+    assert_eq!(answer["ok"], true, "{answer}");
+    answer["result"]["accessToken"].as_str().unwrap().to_string()
+}
+
+/// The status that a sign-in of `email` with `password` gets.
+fn sign_in_status(server: &Server, email: &str, password: &str) -> u16 {
+    let body = json!({"name": email, "password": password}).to_string();
+    match ureq::post(&format!("{}/api/auth/sign-in", server.url)).set("Content-Type", "application/json").send_string(&body) {
+        Ok(answer) => answer.status(),
+        Err(ureq::Error::Status(status, _)) => status,
+        Err(error) => panic!("no answer to the sign-in: {error}"),
+    }
+}
+
+/// A client of a running server that follows the notes and the logs of the demo.
+struct Watch {
+    client: Client,
+    notes: BTreeMap<String, Value>,
+    logs: BTreeMap<String, Value>,
+    answers: usize,
+}
+
+impl Watch {
+    /// Connects with `token`, and waits for the snapshots of `demo/notes` and `demo/logs`.
+    async fn connect(server: &Server, token: &str) -> Watch {
+        let (mut client, ready) = Client::connect_with_token(server.port(), token).await;
+        assert_eq!(ready["t"], "ready", "{ready}");
+        client.send(json!({"t": "sub", "id": "notes", "collection": "demo/notes", "where": null})).await;
+        client.send(json!({"t": "sub", "id": "logs", "collection": "demo/logs", "where": null})).await;
+        let mut watch = Watch { client, notes: BTreeMap::new(), logs: BTreeMap::new(), answers: 0 };
+        watch.until(|watch| watch.answers == 2).await;
+        watch
+    }
+
+    fn apply(&mut self, frame: &Value) {
+        let rows = match frame["sub"].as_str() {
+            Some("notes") => &mut self.notes,
+            Some("logs") => &mut self.logs,
+            _ => return,
+        };
+        let id_of = |row: &Value| row["id"].as_str().unwrap_or_default().to_string();
+        match frame["t"].as_str() {
+            Some("snapshot") => {
+                *rows = frame["rows"].as_array().unwrap().iter().map(|row| (id_of(row), row.clone())).collect();
+                self.answers += 1;
+            }
+            Some("delta") => {
+                rows.extend(frame["rows"].as_array().unwrap().iter().map(|row| (id_of(row), row.clone())));
+                for id in frame["deletes"].as_array().unwrap() {
+                    rows.remove(id.as_str().unwrap());
+                }
+                self.answers += 1;
+            }
+            Some("change") => match frame["event"].as_str() {
+                Some("insert" | "update") => {
+                    rows.insert(id_of(&frame["row"]), frame["row"].clone());
+                }
+                Some("delete") => {
+                    rows.remove(frame["id"].as_str().unwrap());
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// Reads frames until `done` holds. A frame that never comes ends at the hang guard of the client.
+    async fn until(&mut self, done: impl Fn(&Watch) -> bool) {
+        while !done(self) {
+            let frame = self.client.next().await;
+            self.apply(&frame);
+        }
+    }
+
+    /// The title of the note `id`.
+    fn title(&self, id: &str) -> Option<&str> {
+        self.notes.get(id).and_then(|row| row["title"].as_str())
+    }
+}
+
+/// The lines of the stderr of a child, on a channel.
+fn lines_of(stderr: std::process::ChildStderr) -> Receiver<String> {
+    let (sent, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if sent.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    lines
+}
+
+/// The next line of `lines` that holds `needle`. `HANG_GUARD` is a failure path only.
+fn wait_line(lines: &Receiver<String>, needle: &str) -> String {
+    loop {
+        match lines.recv_timeout(HANG_GUARD) {
+            Ok(line) if line.contains(needle) => return line,
+            Ok(_) => {}
+            Err(error) => panic!("no line with {needle:?} on stderr in {HANG_GUARD:?}: {error}"),
+        }
+    }
+}
+
+/// `ferrobase-test serve` of `app` on `data` with `more`: the server, its stdin, and the lines of its stderr.
+fn start_test_server(app: &Path, data: &Path, more: &[&str]) -> (Server, ChildStdin, Receiver<String>) {
+    let mut command = ferrobase_test(&[
+        "serve",
+        "--app",
+        app.to_str().unwrap(),
+        "--data",
+        data.to_str().unwrap(),
+        "--port",
+        "0",
+        "--public-url",
+        PUBLIC_URL,
+    ]);
+    command.args(more).env("RUST_LOG", "info").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let (stdin, stderr) = (child.stdin.take().unwrap(), child.stderr.take().unwrap());
+    let lines = lines_of(stderr);
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let Ok(ready) = serde_json::from_str::<Value>(&line) else {
+        let ended = child.wait().unwrap();
+        let log: Vec<String> = lines.try_iter().collect();
+        panic!("no ready line: {line:?}; the server ended with {ended}: {}", log.join("\n"));
+    };
+    assert_eq!(ready["event"], "ready");
+    (Server { child, url: ready["url"].as_str().unwrap().to_string() }, stdin, lines)
+}
+
+/// A person with `ferrobase auth create-user`: the id.
+fn person(data: &Path, email: &str, role: &str, superuser: bool) -> String {
+    let mut args = vec!["create-user", "--email", email, "--role", role, "--password-stdin"];
+    if superuser {
+        args.push("--superuser");
+    }
+    let made = auth_json(data, &args, "a long password of a person\n");
+    assert_eq!(made["ok"], true, "{made}");
+    made["result"]["user"]["id"].as_str().unwrap().to_string()
+}
+
+/// P1: a new data directory gets the seeds, the same rows as a run of the seed command of the tests, and a server of the
+/// directory starts and signs the seeded user in. Its twin is P9, the directory with a key in the environment.
+#[test]
+fn seed_a_new_data_directory() {
+    let app = fixture_app();
+    let (data, reference) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let report = report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
+    assert_eq!(report["seeded"], json!(["demo", "extra"]), "{report}");
+    assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(1), Some("done")), "{report}");
+    report_of(&run(&mut seed_command(app.path(), reference.path(), "test", &[])));
+    let (made, want) = (dump(&db_of(data.path())), dump(&db_of(reference.path())));
+    assert!(!made.is_empty());
+    assert_eq!(made, want, "the dump of the seeded directory is the dump of a fresh run");
+    assert!(!data.path().join("seed-run").exists(), "the scratch directory is gone");
+    let server = start_command(&mut serve_command(app.path(), data.path()));
+    assert_eq!(sign_in_status(&server, "ann@example.test", SEED_PASSWORD), 200);
+}
+
+/// P2 (review focus 1): the nightly demo reset on a running server. A visitor changed a seeded note, made a note, changed the
+/// name and the password of the demo user and made an account; the run sets the seeded rows back, keeps the visitor's note,
+/// removes the visitor's account, and the connected client sees each change. The twin is P1 (the same seed with nothing to set
+/// back).
+#[tokio::test]
+async fn the_demo_reset_on_a_running_server() {
+    let app = fixture_app();
+    demo_reset_seed(app.path());
+    let data = tempfile::tempdir().unwrap();
+    let report = report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
+    assert_eq!(report["run"], 1, "{report}");
+    let server = start_command(&mut serve_command(app.path(), data.path()));
+    let ann = seed_user_id("ann@example.test");
+    let n1 = seed_row_id("demo", "test", "n1").unwrap();
+    let mut watch = Watch::connect(&server, &token_of(data.path(), &ann)).await;
+    assert_eq!(watch.title(&n1), Some("first"));
+
+    // The visitor's changes: a client write, then the account.
+    let own = test_id("u1");
+    let ops = json!([
+        {"op": "update", "collection": "demo/notes", "id": n1, "set": {"title": "visitor"}},
+        {"op": "insert", "collection": "demo/notes", "row": {"id": own, "title": "mine", "owner": ann}},
+    ]);
+    let written = watch.client.write("w1", ops).await;
+    assert_eq!(written["ok"], true, "{written}");
+    watch.until(|watch| watch.title(&n1) == Some("visitor") && watch.title(&own) == Some("mine")).await;
+    person(data.path(), "root@example.test", "member", true);
+    let root = token_of(data.path(), "root@example.test");
+    let patched = ureq::request("PATCH", &format!("{}/api/auth/admin/users/{ann}", server.url))
+        .set("Authorization", &format!("Bearer {root}"))
+        .set("Content-Type", "application/json")
+        .send_string(&json!({"name": "Visitor"}).to_string())
+        .unwrap();
+    assert_eq!(patched.status(), 200);
+    let changed = auth_json(data.path(), &["set-password", "--user", &ann, "--password-stdin"], "a long password of the visitor\n");
+    assert_eq!(changed["ok"], true, "{changed}");
+    assert_eq!(sign_in_status(&server, "ann@example.test", SEED_PASSWORD), 401, "the password is the visitor's now");
+    person(data.path(), "visitor@example.test", "member", false);
+
+    let report = report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
+    assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(2), Some("done")), "{report}");
+    // The new password of the visitor ended the sessions of the first client: a new client reads what the run left.
+    let watch = Watch::connect(&server, &token_of(data.path(), &ann)).await;
+    assert_eq!(watch.title(&n1), Some("first"), "the title of the demo note is set back");
+    assert_eq!(watch.title(&own), Some("mine"), "the note of the visitor is not changed");
+    let db = db_of(data.path());
+    let users = table(&db, "users");
+    assert_eq!(column(&users, "email"), ["ann@example.test", "root@example.test"].map(String::from), "the visitor's account is gone");
+    let ann_row = users.iter().find(|row| row["id"] == ann.as_str()).unwrap();
+    assert_eq!(ann_row["name"], "Ann", "the name of the demo user is set back");
+    assert_eq!(table(&db, "demo_notes").iter().find(|row| row["id"] == own.as_str()).unwrap()["title"], "mine");
+    assert_eq!(sign_in_status(&server, "ann@example.test", SEED_PASSWORD), 200, "the seed password works again");
+}
+
+/// P3: after a run, the seed no longer writes `n2`: the next run deletes it, reports one row deleted, and the client gets the
+/// delete.
+#[tokio::test]
+async fn a_seed_that_no_longer_writes_a_row() {
+    let (app, data) = seeded();
+    // The server runs the seed code of its start: the change comes before it.
+    without_n2(app.path());
+    let server = start_command(&mut serve_command(app.path(), data.path()));
+    let mut watch = Watch::connect(&server, &token_of(data.path(), &seed_user_id("ann@example.test"))).await;
+    let n2 = seed_row_id("demo", "test", "n2").unwrap();
+    assert!(watch.notes.contains_key(&n2));
+    let report = report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
+    assert_eq!((report["run"].as_i64(), report["deleted"].as_u64()), (Some(2), Some(1)), "{report}");
+    watch.until(|watch| !watch.notes.contains_key(&n2)).await;
+}
+
+/// Q7 (fact B7): the second pool of the run writes to the live database: its `before` hook ran (the stamp), the pool of the
+/// server ran the `after` hook and its job (the log row), and the hub sent both changes to the client.
+#[tokio::test]
+async fn a_second_pool_writes_to_a_live_database() {
+    let (app, data) = seeded();
+    // The server runs the seed code of its start: the change comes before it.
+    with_n4(app.path());
+    let server = start_command(&mut serve_command(app.path(), data.path()));
+    let mut watch = Watch::connect(&server, &token_of(data.path(), &seed_user_id("ann@example.test"))).await;
+    report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
+    let n4 = seed_row_id("demo", "test", "n4").unwrap();
+    let logged = |watch: &Watch| watch.logs.values().any(|log| log["text"].as_str().is_some_and(|text| text.starts_with("log:fourth:")));
+    watch.until(|watch| watch.notes.contains_key(&n4) && logged(watch)).await;
+    assert!(watch.notes[&n4]["stamp"].is_i64(), "the before hook ran on the second pool: {}", watch.notes[&n4]);
+}
+
+/// P4: a directory with no dev mark needs the flag, and the check is read-only: the database file is as it was. With the
+/// flag the run goes, with one `production_seed` line, and the database id and the key are those of before.
+#[test]
+fn a_production_directory_needs_the_flag() {
+    let app = fixture_app();
+    let data = tempfile::tempdir().unwrap();
+    drop(start_command(&mut serve_command(app.path(), data.path())));
+    let db = db_of(data.path());
+    let (key, id) = (std::fs::read(data.path().join("secret.key")).unwrap(), meta(&db, "database_id"));
+    assert!(meta(&db, "dev").is_none(), "a start of serve writes no dev mark");
+    let before = std::fs::read(&db).unwrap();
+
+    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    assert!(!refused.status.success());
+    assert!(stderr_of(&refused).contains("production_seed_needed"), "{}", stderr_of(&refused));
+    assert_eq!(std::fs::read(&db).unwrap(), before, "a refusal changes no byte");
+
+    let output = run(&mut seed_cli(app.path(), data.path(), "test", &["--production-seed"]));
+    let report = report_of(&output);
+    assert_eq!(report["seeded"], json!(["demo", "extra"]), "{report}");
+    let stderr = stderr_of(&output);
+    assert_eq!(stderr.lines().filter(|line| line.contains("production_seed")).count(), 1, "{stderr}");
+    assert_eq!(column(&table(&db, "users"), "email"), ["ann@example.test"]);
+    assert_eq!(meta(&db, "database_id"), id, "the database keeps its id");
+    assert_eq!(std::fs::read(data.path().join("secret.key")).unwrap(), key, "the key is the same");
+    assert!(meta(&db, "dev").is_none(), "a run on a production directory does not make it a development directory");
+}
+
+/// P5: one run at a time. The first op waits (the hidden flag holds it after it took the lock of the run); the second answers
+/// `seed_running` at once; when the first is let go it ends `done`.
+#[test]
+fn one_run_at_a_time() {
+    let (app, data) = seeded();
+    let (_server, mut stdin, lines) = start_test_server(app.path(), data.path(), &["--test-hold-seed"]);
+    let mut first = seed_cli(app.path(), data.path(), "test", &[]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    wait_line(&lines, "seed_run_held");
+    let second = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    assert!(!second.status.success());
+    assert!(stderr_of(&second).contains("seed_running"), "{}", stderr_of(&second));
+    stdin.write_all(b"\n").unwrap();
+    stdin.flush().unwrap();
+    first.stdin.take();
+    let output = first.wait_with_output().unwrap();
+    let report = report_of(&output);
+    assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(2), Some("done")), "{report}");
+}
+
+/// P7: a pending migration is refused before any open: the database file is as it was. The twin is P1.
+#[test]
+fn pending_migrations_are_refused() {
+    let (app, data) = seeded();
+    let migration =
+        "-- ferrobase migration, format 1\n-- up\nUPDATE demo_notes SET title = title;\n-- down\nUPDATE demo_notes SET title = title;\n";
+    std::fs::write(app.path().join("packages/demo/migrations/0002_more.sql"), migration).unwrap();
+    let db = db_of(data.path());
+    let before = std::fs::read(&db).unwrap();
+    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    assert!(!refused.status.success());
+    assert!(stderr_of(&refused).contains("seed_migrations_pending"), "{}", stderr_of(&refused));
+    assert_eq!(std::fs::read(&db).unwrap(), before, "a refusal changes no byte");
+}
+
+/// P8: after a reload the op is held; a new start of the same directory gives `done`.
+#[test]
+fn a_reload_holds_the_seed_op() {
+    let (app, data) = seeded();
+    let (server, _stdin, lines) = start_test_server(app.path(), data.path(), &[]);
+    let path = app.path().join(DEMO_SERVER);
+    let code = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{code}\n// a change of the reload test\n")).unwrap();
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(server.child.id()).unwrap());
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
+    wait_line(&lines, "reloaded");
+    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    assert!(!refused.status.success());
+    assert!(stderr_of(&refused).contains("seed_reload_pending"), "{}", stderr_of(&refused));
+    drop(server);
+
+    let (_again, _stdin, _lines) = start_test_server(app.path(), data.path(), &[]);
+    let report = report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
+    assert_eq!(report["state"], "done", "{report}");
+}
+
+/// P6: a seed that fails on a new directory leaves the directory with no database and no scratch directory.
+#[test]
+fn a_failed_new_directory_stays_empty() {
+    let app = fixture_app();
+    std::fs::write(app.path().join(EXTRA_SEED), "export default async () => { throw new Error('broken seed') }\n").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let output = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    assert!(!output.status.success());
+    assert!(stderr_of(&output).contains("seed_failed"), "{}", stderr_of(&output));
+    assert!(!data.path().join("db").exists(), "no database");
+    assert!(!data.path().join("seed-run").exists(), "no scratch directory");
+}
+
+/// P9: a master key in the environment is the key of the new directory: no key file, and a server with the same key starts.
+/// The twin: with no key in the environment the directory has a key file (0600).
+#[test]
+fn a_new_directory_keeps_its_env_key() {
+    let app = fixture_app();
+    let key = data_encoding::BASE64URL_NOPAD.encode(&[7_u8; 32]);
+    let data = tempfile::tempdir().unwrap();
+    report_of(&run(seed_cli(app.path(), data.path(), "test", &[]).env(SECRET_KEY_ENV, &key)));
+    assert!(!data.path().join("secret.key").exists(), "the key is in the environment only");
+    let server = start_command(serve_command(app.path(), data.path()).env(SECRET_KEY_ENV, &key));
+    assert_eq!(sign_in_status(&server, "ann@example.test", SEED_PASSWORD), 200);
+    drop(server);
+
+    let plain = tempfile::tempdir().unwrap();
+    report_of(&run(&mut seed_cli(app.path(), plain.path(), "test", &[])));
+    let mode = std::fs::metadata(plain.path().join("secret.key")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}

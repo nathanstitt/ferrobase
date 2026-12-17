@@ -143,6 +143,8 @@ The dev server has the auth of `serve`: make each user with `ferrobase auth crea
 | `--allow-acl` | As for `serve`. |
 | `--no-fast-refresh` | No React Fast Refresh: a JavaScript change reloads the page. A style change still swaps the stylesheet. |
 | `--watch-poll` | Read the file system at an interval, for a file system that gives no change events. |
+| `--seed` | Seed the database at the start. An empty database gets the snapshot of the environment (made one time in `<app>/.ferrobase/cache/seed`). A database with data gets an in-place run of the seeds (see "Seed a data directory"). A backend restart of the session does not seed again. |
+| `--env <name>` | The environment of `--seed`. Only with `--seed`. The setting `seed.env`, else `dev`, by default. |
 | `--native <ios\|android>` | One native engine for the platform. Give it once for each platform; the same platform two times is a usage error. See "Native dev mode". |
 
 ### Native dev mode
@@ -1134,6 +1136,18 @@ Commands:
 - `ferrobase migrate status` prints the errors of the set, and exits with code 1, when the set fails its check.
 
 At each start the server writes one row of `_packages` for each package. A package that the record holds and that the app no longer has stops the start (`package_removed`). `ferrobase.packages` in `package.json` names the Rust packages that the binary has (see "Rust packages"). A name that has `@` or `/` is a source that is not supported yet and stops the load (`package_source_later`).
+
+## Seed a data directory
+
+`ferrobase seed --data <dir> --app <dir> [--env <name>] [--production-seed] [--seed-limit-ms <ms>] [--json]` runs the `seed.ts` of the packages of the app on a data directory. The environment is `--env`, else the setting `seed.env`, else `dev`. The limit of a seed call is `--seed-limit-ms`, else the setting `seed.limitMs`, else 600,000 ms.
+
+- A directory with no database gets the seeded rows, a new key (`secret.key`, unless the environment gives the master key) and its files. A run that fails leaves the directory with no database.
+- A directory with a database gets an in-place run. It sets back the rows and the users that a seed owns, deletes the seeded rows that no seed writes now, and touches no row that a person made. A run that fails is partly done: run it again.
+- When a server runs on the directory, the command sends the run to it through the control socket (`seed.run`) and waits for its end. The server runs the seed code that it started with: after a reload of the server code, the run is refused (`seed_reload_pending`). Restart the server, then run the seed again. One run at a time: a second run is refused (`seed_running`).
+- A database that `ferrobase dev` or a seed run did not mark needs `--production-seed` (`production_seed_needed`). The run then logs one `production_seed` warning, and the directory stays a production directory.
+- A database with a migration that is not applied is refused (`seed_migrations_pending`). Start `ferrobase serve` once, then run the seed again.
+
+Exit 0: done. Exit 1: an error. Exit 2: a usage error. `--json` prints the report (`env`, `run`, `state`, `seeded`, `deleted`, `kept`, `released`, `jobsRun`) as one JSON document.
 
 ## Rust packages
 

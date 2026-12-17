@@ -42,6 +42,7 @@ use crate::{
     routes_http::MasterTokenKey,
     rust_runtime::RustRunning,
     schema_version,
+    server_ops::{LiveSeed, SeedSetup},
     store_service::{START_SWEEP_LIMIT, StoreStart, open_store, start_store, sweep_at_start},
     types_command,
 };
@@ -131,9 +132,16 @@ impl AuthInputs {
 pub(crate) struct Control {
     task: tokio::task::JoinHandle<()>,
     stop: tokio::sync::oneshot::Sender<()>,
+    /// The lock of the run of the op `seed.run` of this backend, when it has the op (`dev` holds a restart while it is held).
+    one_run: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl Control {
+    /// The lock that a seed run of this backend holds.
+    pub(crate) fn seed_gate(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.one_run.clone()
+    }
+
     /// Stops the socket; a clean stop removes its file.
     pub(crate) async fn stop(self) {
         let _ = self.stop.send(());
@@ -146,15 +154,19 @@ impl Control {
 /// # Errors
 ///
 /// The hook of the ops is set already, or the socket did not start.
-pub(crate) async fn start_backend_control(backend: &Backend, data: &Path) -> anyhow::Result<Control> {
+pub(crate) async fn start_backend_control(backend: &Backend, data: &Path, seed: SeedSetup) -> anyhow::Result<Control> {
     // `dev` starts its Rust packages before this call, so the op `package.list` answers the states that this backend
     // decided (with the app layer and the env file of `dev`), not the offline ones.
     let packages = backend
         .rust
         .as_ref()
         .map(|running| crate::server_ops::PackageList { database: backend.database.clone(), states: running.states.clone() });
-    crate::server_ops::ServerOps { backup: None, push: Some(backend.push.clone()), packages }.install(&backend.auth)?;
-    start_control(backend.auth.clone(), data).await
+    let live = Arc::new(LiveSeed::new(seed, &backend.live_handles(), &backend.pool));
+    let one_run = live.one_run();
+    crate::server_ops::ServerOps { backup: None, push: Some(backend.push.clone()), packages, seed: Some(live) }.install(&backend.auth)?;
+    let mut control = start_control(backend.auth.clone(), data).await?;
+    control.one_run = Some(one_run);
+    Ok(control)
 }
 
 /// Starts the control socket of `data` for `auth`, and returns when its file is bound with mode 0600.
@@ -179,7 +191,7 @@ pub(crate) async fn start_control(auth: Arc<Auth>, data: &Path) -> anyhow::Resul
         }
     });
     tokio::select! {
-        Ok(()) = is_bound => Ok(Control { task, stop }),
+        Ok(()) = is_bound => Ok(Control { task, stop, one_run: None }),
         Ok(message) = failure => anyhow::bail!("the control socket did not start: {message}"),
         else => anyhow::bail!("the control socket did not start"),
     }
@@ -415,6 +427,7 @@ impl Backend {
             mail: self.mail.clone(),
             push: self.push.clone(),
             jobs: self.jobs.clone(),
+            timer: self.pool.hook_timer(),
         }
     }
 
@@ -596,8 +609,9 @@ pub(crate) struct OpenedBackend {
     /// The changes of `users` that the database gives (rulings R-c and R-f of 1c): the cell keeps them until the auth
     /// service opens (`UserChanges::attach`).
     user_changes: Arc<UserChanges>,
-    /// True for the backend of a fresh seed run (`Settings::seed`): it starts no scheduler.
-    seeded: bool,
+    /// True for the backend of a fresh seed run (`Settings::seed`) and of `ferrobase seed` on a database: it starts no
+    /// scheduler.
+    pub(crate) seeded: bool,
     /// True when `finish_backend` writes the mark `_meta('dev', 1)` after the migrations: a fresh seed run and each backend
     /// start of `dev` (ruling 17).
     pub(crate) dev_mark: bool,
