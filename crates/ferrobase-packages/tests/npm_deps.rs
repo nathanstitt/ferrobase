@@ -26,11 +26,17 @@ fn entry(package: &str, version: &str, body: &str) -> String {
     )
 }
 
+/// A packument with the dist-tags `tags`; each item is `(version, body)`.
+fn packument_with_tags(package: &str, tags: &[(&str, &str)], versions: &[(&str, &str)]) -> Arc<Packument> {
+    let entries: Vec<String> = versions.iter().map(|(version, body)| entry(package, version, body)).collect();
+    let tags: Vec<String> = tags.iter().map(|(tag, version)| format!("\"{tag}\": \"{version}\"")).collect();
+    let text = format!("{{\"name\": \"{package}\", \"dist-tags\": {{{}}}, \"versions\": {{{}}}}}", tags.join(","), entries.join(","));
+    Arc::new(Packument::parse(text.as_bytes(), &name(package)).expect("packument"))
+}
+
 /// A packument whose `latest` is `latest`; each item is `(version, body)`.
 fn packument_with_latest(package: &str, latest: &str, versions: &[(&str, &str)]) -> Arc<Packument> {
-    let entries: Vec<String> = versions.iter().map(|(version, body)| entry(package, version, body)).collect();
-    let text = format!("{{\"name\": \"{package}\", \"dist-tags\": {{\"latest\": \"{latest}\"}}, \"versions\": {{{}}}}}", entries.join(","));
-    Arc::new(Packument::parse(text.as_bytes(), &name(package)).expect("packument"))
+    packument_with_tags(package, &[("latest", latest)], versions)
 }
 
 /// A packument whose `latest` is its last version.
@@ -166,12 +172,13 @@ fn a_chain_and_a_shared_dependency() {
 
 #[test]
 fn locked_rows_are_kept() {
-    let index = || map(vec![packument("ms", &[("2.1.2", ""), ("2.1.3", ""), ("3.0.0", "")])]);
+    // The packuments are read only for the platform check of a reused row: `ms` 2.1.2 there has no `tiny` edge.
+    let index = || map(vec![packument("ms", &[("2.1.2", ""), ("2.1.3", ""), ("3.0.0", "")]), packument("tiny", &[("1.0.0", "")])]);
     let locked_ms = lock_row(None, "ms", "2.1.2", r#"{"tiny":{"range":"^1","to":"1.0.0"}}"#, "{}");
     let locked_tiny = lock_row(None, "tiny", "1.0.0", "{}", "{}");
     let stray = lock_row(None, "stray", "1.0.0", "{}", "{}");
 
-    // The locked `ms` 2.1.2 satisfies `^2`: it stays, with its locked edges (no packument of `tiny` is read).
+    // The locked `ms` 2.1.2 satisfies `^2`: it stays, with its locked edges.
     let mut case = Case::new(vec![root("crm", "@acme/crm", "1.0.0", r#", "dependencies": {"ms": "^2"}"#)]);
     case.locked = vec![locked_ms.clone(), locked_tiny.clone(), stray.clone()];
     let resolved = case.ok(index());
@@ -308,6 +315,7 @@ fn an_optional_peer_is_not_installed_alone() {
     let resolved = Case::new(vec![root("crm", "@acme/crm", "1.0.0", r#", "dependencies": {"a": "^1"}"#)]).ok(index());
     assert!(versions_of(&resolved, "immer").is_empty());
     assert_eq!(row(&resolved, "a", "1.0.0").peers, "{}");
+    assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
 
     let resolved = Case::new(vec![root("crm", "@acme/crm", "1.0.0", r#", "dependencies": {"a": "^1", "b": "^1"}"#)]).ok(index());
     assert_eq!(versions_of(&resolved, "immer"), vec!["10.1.0"]);
@@ -401,7 +409,8 @@ fn the_result_does_not_depend_on_order() {
             key("supports-color", "9.4.0")
         ]
     );
-    assert_eq!(forward.prefetched, vec![vec!["debug".to_owned()], vec!["supports-color".to_owned()]]);
+    // The locked `ms` is read for the platform check of the reused row, so its breadth prefetches it.
+    assert_eq!(forward.prefetched, vec![vec!["debug".to_owned(), "ms".to_owned()], vec!["supports-color".to_owned()]]);
     assert_eq!(forward.prefetched, backward.prefetched);
     for names in &forward.prefetched {
         let mut sorted = names.clone();
@@ -566,14 +575,22 @@ fn an_alias_key_that_is_a_real_name() {
 
 #[test]
 fn two_names_of_one_directory_are_refused() {
-    let index = || map(vec![packument("JSONStream", &[("1.0.0", "")]), packument("jsonstream", &[("1.0.0", ""), ("2.0.0", "")])]);
-    let crm = |body: &str| Case::new(vec![root("crm", "@acme/crm", "1.0.0", body)]);
-    let refusal = crm(r#", "dependencies": {"JSONStream": "^1", "jsonstream": "^1"}"#).refused(index());
+    // Two dependants, so the two names are two rows (two keys of one row are refused by the entry rule).
+    let index = |range: &str| {
+        map(vec![
+            packument("a", &[("1.0.0", r#", "dependencies": {"JSONStream": "^1"}"#)]),
+            packument("b", &[("1.0.0", &format!(r#", "dependencies": {{"jsonstream": "{range}"}}"#))]),
+            packument("JSONStream", &[("1.0.0", "")]),
+            packument("jsonstream", &[("1.0.0", ""), ("2.0.0", "")]),
+        ])
+    };
+    let case = Case::new(vec![root("crm", "@acme/crm", "1.0.0", r#", "dependencies": {"a": "^1", "b": "^1"}"#)]);
+    let refusal = case.refused(index("^1"));
     assert_eq!(refusal.code, "npm_case_conflict");
-    assert!(detail_has(&refusal, "JSONStream@1.0.0"), "{refusal:?}");
+    assert!(detail_has(&refusal, "JSONStream@1.0.0 and jsonstream@1.0.0"), "{refusal:?}");
     // The twin: other versions are other directories.
-    let resolved = crm(r#", "dependencies": {"JSONStream": "^1", "jsonstream": "^2"}"#).ok(index());
-    assert_eq!(resolved.rows.len(), 3);
+    let resolved = case.ok(index("^2"));
+    assert_eq!(resolved.rows.len(), 5);
 }
 
 #[test]
@@ -661,4 +678,209 @@ fn the_row_budget() {
     let refusal = case.refused(index);
     assert_eq!(refusal.code, "npm_too_large");
     assert!(detail_has(&refusal, "10000 rows"), "{refusal:?}");
+}
+
+#[test]
+fn a_name_in_dependencies_and_peers_has_one_edge() {
+    let index = || {
+        map(vec![
+            packument("x", &[("1.0.0", r#", "dependencies": {"react": "^18"}, "peerDependencies": {"react": "^18"}"#)]),
+            packument("react", &[("18.3.1", ""), ("19.1.0", "")]),
+        ])
+    };
+    let mut case = Case::new(vec![root("crm", "@acme/crm", "1.0.0", r#", "dependencies": {"x": "^1"}"#)]);
+    let resolved = case.ok(index());
+    assert_eq!(row(&resolved, "x", "1.0.0").dependencies, r#"{"react":{"range":"^18","to":"18.3.1"}}"#);
+    assert_eq!(row(&resolved, "x", "1.0.0").peers, "{}");
+
+    // With a pin outside the range: the regular entry still wins (its own copy), and no peer edge goes to the app.
+    case.pins = vec![pin("react", "19.1.0")];
+    let resolved = case.ok(index());
+    assert_eq!(row(&resolved, "x", "1.0.0").dependencies, r#"{"react":{"range":"^18","to":"18.3.1"}}"#);
+    assert_eq!(row(&resolved, "x", "1.0.0").peers, "{}");
+    assert!(warned(&resolved, "npm_duplicate_of_app", "x@1.0.0 → react@^18"), "{:?}", resolved.warnings);
+    assert!(!warned(&resolved, "npm_peer_range_unmet", ""), "{:?}", resolved.warnings);
+}
+
+#[test]
+fn the_pass_budget() {
+    // Each pass picks one more peer `p<n>` again (the second-round range `<1.9` of `q`), so `names` names take
+    // `names + 1` passes.
+    let case_of = |names: usize| {
+        let ps: Vec<String> = (1..=names).map(|index| format!("p{index}")).collect();
+        let peers = |range: &str| ps.iter().map(|p| format!(r#""{p}": "{range}""#)).collect::<Vec<_>>().join(",");
+        let a_body = format!(r#", "peerDependencies": {{{}, "q": "^1"}}"#, peers("^1"));
+        let q_body = format!(r#", "peerDependencies": {{{}}}"#, peers("<1.9"));
+        let mut packuments = vec![packument("a", &[("1.0.0", &a_body)]), packument("q", &[("1.0.0", &q_body)])];
+        packuments.extend(ps.iter().map(|p| packument(p, &[("1.5.0", ""), ("1.9.0", "")])));
+        (Case::new(vec![root("crm", "@acme/crm", "1.0.0", r#", "dependencies": {"a": "^1"}"#)]), map(packuments))
+    };
+    let (case, index) = case_of(60);
+    let resolved = case.ok(index);
+    assert_eq!(versions_of(&resolved, "p60"), vec!["1.5.0"]);
+    let (case, index) = case_of(65);
+    let refusal = case.refused(index);
+    assert_eq!(refusal.code, "npm_too_large");
+    assert!(detail_has(&refusal, "64 passes"), "{refusal:?}");
+}
+
+#[test]
+fn a_peer_conflict_under_an_optional_edge_drops_it() {
+    let index = || {
+        map(vec![
+            packument("a", &[("1.0.0", r#", "peerDependencies": {"p": "^1"}"#)]),
+            packument("o", &[("1.0.0", r#", "peerDependencies": {"p": "^2"}"#)]),
+            packument("p", &[("1.0.0", ""), ("2.0.0", "")]),
+        ])
+    };
+    let crm = |body: &str| Case::new(vec![root("crm", "@acme/crm", "1.0.0", body)]);
+    let resolved = crm(r#", "dependencies": {"a": "^1"}, "optionalDependencies": {"o": "^1"}"#).ok(index());
+    assert_eq!(keys(&resolved), vec![key("@acme/crm", "1.0.0"), key("a", "1.0.0"), key("p", "1.0.0")]);
+    assert!(warned(&resolved, "npm_optional_skipped", "@acme/crm@1.0.0 → o@^1"), "{:?}", resolved.warnings);
+    // The twin: both required.
+    let refusal = crm(r#", "dependencies": {"a": "^1", "o": "^1"}"#).refused(index());
+    assert_eq!(refusal.code, "npm_peer_conflict");
+}
+
+#[test]
+fn a_peer_outside_a_regular_row_warns() {
+    let index = |a_peer: &str| {
+        map(vec![
+            packument("a", &[("1.0.0", &format!(r#", "peerDependencies": {{"react": "{a_peer}"}}"#))]),
+            packument("react", &[("18.3.1", ""), ("19.1.0", "")]),
+        ])
+    };
+    let case = Case::new(vec![root("crm", "@acme/crm", "1.0.0", r#", "dependencies": {"react": "^19", "a": "^1"}"#)]);
+    let resolved = case.ok(index("^18"));
+    assert_eq!(versions_of(&resolved, "react"), vec!["18.3.1", "19.1.0"]);
+    assert!(warned(&resolved, "npm_peer_unmet", "a@1.0.0 → react@^18"), "{:?}", resolved.warnings);
+    // The twin: the regular row fits the peer.
+    let resolved = case.ok(index("^19"));
+    assert_eq!(versions_of(&resolved, "react"), vec!["19.1.0"]);
+    assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+}
+
+#[test]
+fn a_new_peer_row_takes_latest_first() {
+    let index = map(vec![
+        packument("a", &[("1.0.0", r#", "peerDependencies": {"zustand": "^4"}"#)]),
+        packument_with_latest("zustand", "4.4.0", &[("4.4.0", ""), ("4.5.2", "")]),
+    ]);
+    let resolved = Case::new(vec![root("crm", "@acme/crm", "1.0.0", r#", "dependencies": {"a": "^1"}"#)]).ok(index);
+    assert_eq!(versions_of(&resolved, "zustand"), vec!["4.4.0"]);
+}
+
+#[test]
+fn two_keys_of_one_row_that_differ_in_case_are_refused() {
+    let index = || map(vec![packument("x", &[("1.0.0", "")])]);
+    let crm = |body: &str| Case::new(vec![root("crm", "@acme/crm", "1.0.0", body)]);
+    let refusal = crm(r#", "dependencies": {"Foo": "npm:x@^1", "foo": "npm:x@^1"}"#).refused(index());
+    assert_eq!(refusal.code, "npm_case_conflict");
+    assert!(detail_has(&refusal, "Foo"), "{refusal:?}");
+    assert!(detail_has(&refusal, "foo"), "{refusal:?}");
+    let resolved = crm(r#", "dependencies": {"Foo": "npm:x@^1", "bar": "npm:x@^1"}"#).ok(index());
+    assert_eq!(versions_of(&resolved, "x"), vec!["1.0.0"]);
+}
+
+#[test]
+fn a_tag_peer_with_a_pin_checks_the_tag() {
+    let index = |tag: &str| {
+        map(vec![
+            packument("use-z", &[("1.0.0", &format!(r#", "peerDependencies": {{"react": "{tag}"}}"#))]),
+            packument_with_tags("react", &[("latest", "19.1.0"), ("next", "19.2.0-rc.1")], &[("19.1.0", ""), ("19.2.0-rc.1", "")]),
+        ])
+    };
+    let mut case = Case::new(vec![root("crm", "@acme/crm", "1.0.0", r#", "dependencies": {"use-z": "^1"}"#)]);
+    case.pins = vec![pin("react", "19.1.0")];
+    let resolved = case.ok(index("next"));
+    assert_eq!(row(&resolved, "use-z", "1.0.0").peers, r#"{"react":{"range":"next","to":"app"}}"#);
+    assert!(warned(&resolved, "npm_peer_range_unmet", "use-z@1.0.0 → react@next"), "{:?}", resolved.warnings);
+    let resolved = case.ok(index("latest"));
+    assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+}
+
+#[test]
+fn a_reused_row_is_checked_against_the_platform() {
+    let index = || {
+        map(vec![
+            packument("esb", &[("1.0.0", r#", "optionalDependencies": {"@esb/darwin": "1.0.0", "@esb/linux": "1.0.0"}"#)]),
+            packument("@esb/darwin", &[("1.0.0", r#", "os": ["darwin"]"#)]),
+            packument("@esb/linux", &[("1.0.0", r#", "os": ["linux"]"#)]),
+        ])
+    };
+    // The lock of a darwin server.
+    let locked_esb = lock_row(None, "esb", "1.0.0", r#"{"@esb/darwin":{"range":"1.0.0","to":"1.0.0"}}"#, "{}");
+    let mut locked_darwin = lock_row(None, "@esb/darwin", "1.0.0", "{}", "{}");
+    locked_darwin.optional = true;
+    let mut case = Case::new(vec![root("crm", "@acme/crm", "1.0.0", r#", "dependencies": {"esb": "^1"}"#)]);
+    case.locked = vec![locked_esb.clone(), locked_darwin];
+
+    // On linux the row is resolved again, at its locked version.
+    let resolved = case.ok(index());
+    assert_eq!(keys(&resolved), vec![key("@acme/crm", "1.0.0"), key("@esb/linux", "1.0.0"), key("esb", "1.0.0")]);
+    assert_eq!(row(&resolved, "esb", "1.0.0").dependencies, r#"{"@esb/linux":{"range":"1.0.0","to":"1.0.0"}}"#);
+
+    // On darwin the locked row is reused unchanged.
+    case.platform = Platform { os: "darwin".to_owned(), cpu: "arm64".to_owned(), libc: None };
+    let resolved = case.ok(index());
+    assert_eq!(row(&resolved, "esb", "1.0.0"), &locked_esb);
+    assert!(versions_of(&resolved, "@esb/linux").is_empty());
+}
+
+#[test]
+fn the_warnings_of_a_version() {
+    let index = || {
+        map(vec![
+            packument("old", &[("1.0.0", r#", "deprecated": "use new""#)]),
+            packument("gyp", &[("1.0.0", r#", "hasInstallScript": true"#)]),
+            packument("musl-only", &[("1.0.0", r#", "libc": ["musl"]"#)]),
+        ])
+    };
+    let crm = |body: &str| Case::new(vec![root("crm", "@acme/crm", "1.0.0", body)]);
+    let resolved = crm(r#", "dependencies": {"old": "^1", "gyp": "^1"}"#).ok(index());
+    assert!(warned(&resolved, "npm_deprecated", "old@1.0.0"), "{:?}", resolved.warnings);
+    assert!(warned(&resolved, "npm_install_script_skipped", "gyp@1.0.0"), "{:?}", resolved.warnings);
+    assert_eq!(resolved.warnings.len(), 2, "{:?}", resolved.warnings);
+
+    let mut case = crm(r#", "dependencies": {"musl-only": "^1"}"#);
+    assert_eq!(case.refused(index()).code, "npm_platform");
+    case.platform = Platform { os: "linux".to_owned(), cpu: "x64".to_owned(), libc: Some("musl".to_owned()) };
+    assert_eq!(versions_of(&case.ok(index()), "musl-only"), vec!["1.0.0"]);
+}
+
+#[test]
+fn aliases_in_a_reused_row_and_in_a_peer() {
+    let cliui = r#", "dependencies": {"string-width": "^5.1.2", "string-width-cjs": "npm:string-width@^4.2.0"}"#;
+    let index = || {
+        map(vec![
+            packument("@isaacs/cliui", &[("8.0.2", cliui)]),
+            packument("string-width", &[("4.2.3", ""), ("5.1.2", "")]),
+            packument("a", &[("1.0.0", r#", "peerDependencies": {"r": "npm:react@^19"}"#)]),
+            packument("react", &[("19.1.0", "")]),
+        ])
+    };
+    let locked_cliui = lock_row(
+        None,
+        "@isaacs/cliui",
+        "8.0.2",
+        r#"{"string-width":{"range":"^5.1.2","to":"5.1.2"},"string-width-cjs":{"range":"npm:string-width@^4.2.0","name":"string-width","to":"4.2.3"}}"#,
+        "{}",
+    );
+    let mut case = Case::new(vec![root("crm", "@acme/crm", "1.0.0", r#", "dependencies": {"@isaacs/cliui": "^8"}"#)]);
+    case.locked = vec![
+        locked_cliui.clone(),
+        lock_row(None, "string-width", "4.2.3", "{}", "{}"),
+        lock_row(None, "string-width", "5.1.2", "{}", "{}"),
+    ];
+    let resolved = case.ok(index());
+    assert_eq!(row(&resolved, "@isaacs/cliui", "8.0.2"), &locked_cliui);
+    assert_eq!(versions_of(&resolved, "string-width"), vec!["4.2.3", "5.1.2"]);
+
+    let mut case = Case::new(vec![root("crm", "@acme/crm", "1.0.0", r#", "dependencies": {"a": "^1"}"#)]);
+    let resolved = case.ok(index());
+    assert_eq!(row(&resolved, "a", "1.0.0").peers, r#"{"r":{"range":"npm:react@^19","name":"react","to":"19.1.0"}}"#);
+    case.pins = vec![pin("react", "19.1.0")];
+    let resolved = case.ok(index());
+    assert_eq!(row(&resolved, "a", "1.0.0").peers, r#"{"r":{"range":"npm:react@^19","name":"react","to":"app"}}"#);
+    assert!(versions_of(&resolved, "react").is_empty());
 }

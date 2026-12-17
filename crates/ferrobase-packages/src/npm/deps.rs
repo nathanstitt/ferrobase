@@ -20,6 +20,8 @@ use super::{
 const MAX_NAMES: usize = 2_000;
 /// The most rows of one resolve (ruling 29).
 const MAX_ROWS: usize = 10_000;
+/// The most passes of one resolve (ruling 29): each pass after the first drops an optional branch or picks a peer again.
+const MAX_PASSES: usize = 64;
 
 /// A framework pin (ruling 5): a name of the app's root `dependencies` and the version in `<app>/node_modules`.
 #[derive(Debug, Clone)]
@@ -108,8 +110,9 @@ impl DepsRefusal {
 /// dependency.
 pub fn resolve_deps(input: &DepsInput<'_>, meta: &mut dyn Metadata) -> Result<Resolved, DepsRefusal> {
     let mut retry = Retry::default();
-    // Each pass that ends in `Again` adds an optional edge to drop or a peer name to pick again, so the passes end.
-    loop {
+    // Each pass that ends in `Again` adds an optional edge to drop or a peer name to pick again, so the passes end; the
+    // pass budget bounds the work that a crafted registry can cause (ruling 29).
+    for _ in 0..MAX_PASSES {
         let mut resolver = Resolver::new(input, &mut *meta, retry);
         resolver.add_kept()?;
         resolver.add_roots()?;
@@ -125,6 +128,7 @@ pub fn resolve_deps(input: &DepsInput<'_>, meta: &mut dyn Metadata) -> Result<Re
             Pass::Again(next) => retry = next,
         }
     }
+    Err(DepsRefusal::one("npm_too_large", format!("the resolve needs more than {MAX_PASSES} passes (the pass budget of one resolve)")))
 }
 
 /// A row key: the npm name and the version text.
@@ -154,6 +158,8 @@ struct Failure {
     code: &'static str,
     detail: String,
     from: Key,
+    /// The peer name of an `npm_peer_conflict`: the entries of one conflict fail together.
+    group: Option<NpmName>,
 }
 
 /// Why one edge failed: a public code and a reason.
@@ -312,7 +318,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
                 Ok(integrity) => self.add_fresh(&root.npm, root.meta.clone(), integrity, Some(root.package.as_str().to_owned()))?,
                 Err(fail) => {
                     let detail = format!("{}@{}: {}", key.0, key.1, fail.reason);
-                    self.failures.push(Failure { code: fail.code, detail, from: key });
+                    self.failures.push(Failure { code: fail.code, detail, from: key, group: None });
                 }
             }
         }
@@ -365,9 +371,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
                 continue;
             };
             for (entry, (spec, _)) in regular_entries(meta) {
-                if let Some(name) = self.needs_packument(entry, spec) {
-                    names.insert(name);
-                }
+                names.extend(self.needs_packument(entry, spec));
             }
         }
         self.prefetch(names);
@@ -380,32 +384,48 @@ impl<'a, 'm> Resolver<'a, 'm> {
         }
     }
 
-    /// The target name of an entry when no rule but the packument can answer it now.
-    fn needs_packument(&self, entry: &str, spec: &str) -> Option<NpmName> {
-        let key = NpmName::parse(entry).ok()?;
-        let spec = DepSpec::parse(spec).ok()?;
+    /// The names whose packuments an entry will read now: the target when only the packument can answer it, or each
+    /// name of a locked row that it reuses (for the platform check).
+    fn needs_packument(&self, entry: &str, spec: &str) -> Vec<NpmName> {
+        let (Ok(key), Ok(spec)) = (NpmName::parse(entry), DepSpec::parse(spec)) else {
+            return Vec::new();
+        };
         let (target, request) = spec.target(&key);
         if self.input.package_npm_names.contains(target) {
-            return None;
+            return Vec::new();
         }
         if let Request::Range(range) = &request {
-            let pinned = self.pins.get(target).is_some_and(|pin| range.satisfies(pin));
-            if pinned || self.best_locked(target, range).is_some() || self.best_chosen(target, range).is_some() {
-                return None;
+            if self.pins.get(target).is_some_and(|pin| range.satisfies(pin)) {
+                return Vec::new();
+            }
+            if let Some(version) = self.best_locked(target, range) {
+                let closure = self.lock_closure((target.as_str().to_owned(), version));
+                return closure.iter().filter_map(|(name, _)| NpmName::parse(name).ok()).collect();
+            }
+            if self.best_chosen(target, range).is_some() {
+                return Vec::new();
             }
         }
-        Some(target.clone())
+        vec![target.clone()]
     }
 
-    /// Resolves the regular entries of a fresh row and collects its peer entries.
+    /// Resolves the regular entries of a fresh row and collects its peer entries. A name in both `dependencies` and
+    /// `peerDependencies` gives one edge, the regular one (npm's Arborist).
     fn expand(&mut self, key: &Key) -> Result<(), DepsRefusal> {
         let Some(Node::Fresh { meta, walked: false, .. }) = self.rows.get(key) else {
             return Ok(());
         };
         let meta = meta.clone();
         let label = format!("{}@{}", key.0, key.1);
+        let regular = regular_entries(&meta);
+        let peer_entries: Vec<(&String, &String)> = meta
+            .peer_dependencies
+            .iter()
+            .filter(|(entry, _)| !regular.contains_key(entry.as_str()) && !meta.bundled.contains(*entry))
+            .collect();
+        self.check_entry_case(key, regular.keys().copied().chain(peer_entries.iter().map(|(entry, _)| entry.as_str())));
         let mut dependencies = Edges::new();
-        for (entry, (spec, optional)) in regular_entries(&meta) {
+        for (entry, (spec, optional)) in regular {
             if self.retry.excluded.contains(&(key.clone(), entry.to_owned())) {
                 continue;
             }
@@ -417,12 +437,12 @@ impl<'a, 'm> Resolver<'a, 'm> {
             }
         }
         let mut peers = Edges::new();
-        for (entry, spec) in &meta.peer_dependencies {
+        for (entry, spec) in peer_entries {
             if self.retry.excluded.contains(&(key.clone(), entry.clone())) {
                 continue;
             }
             let optional = meta.optional_peers.contains(entry);
-            match self.peer_entry(key, &label, entry, spec, optional) {
+            match self.peer_entry(key, &label, entry, spec, optional)? {
                 Ok(Some(edge)) => {
                     peers.insert(entry.clone(), (edge, optional));
                 }
@@ -438,13 +458,34 @@ impl<'a, 'm> Resolver<'a, 'm> {
         Ok(())
     }
 
+    /// `npm_case_conflict` for two entry keys of one row that name one directory under its `node_modules` on a
+    /// case-insensitive file system.
+    fn check_entry_case<'k>(&mut self, key: &Key, entries: impl Iterator<Item = &'k str>) {
+        let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+        for entry in entries {
+            let Ok(name) = NpmName::parse(entry) else {
+                continue;
+            };
+            if let Some(first) = seen.insert(name.case_key(), entry) {
+                let detail = format!(
+                    "{}@{}: the entries {} and {} name one directory on a case-insensitive file system",
+                    key.0,
+                    key.1,
+                    clip(first),
+                    clip(entry)
+                );
+                self.failures.push(Failure { code: "npm_case_conflict", detail, from: key.clone(), group: None });
+            }
+        }
+    }
+
     /// A failed edge: a refusal detail, or the warning of a skipped optional entry.
     fn edge_failed(&mut self, from: &Key, entry: &str, spec: &str, optional: bool, fail: Fail) {
         let text = format!("{}@{} → {}@{}: {}", from.0, from.1, clip(entry), clip(spec), fail.reason);
         if optional {
             self.warnings.insert(format!("npm_optional_skipped: {text}"));
         } else {
-            self.failures.push(Failure { code: fail.code, detail: text, from: from.clone() });
+            self.failures.push(Failure { code: fail.code, detail: text, from: from.clone(), group: None });
         }
     }
 
@@ -501,8 +542,18 @@ impl<'a, 'm> Resolver<'a, 'm> {
     fn version_for(&mut self, target: &NpmName, request: &Request) -> Result<Result<String, Fail>, DepsRefusal> {
         if let Request::Range(range) = request {
             if let Some(version) = self.best_locked(target, range) {
-                self.add_locked((target.as_str().to_owned(), version.clone()))?;
-                return Ok(Ok(version));
+                let key = (target.as_str().to_owned(), version.clone());
+                if self.rows.contains_key(&key) {
+                    return Ok(Ok(version));
+                }
+                if self.locked_fits_platform(&key)? {
+                    self.add_locked(key)?;
+                    return Ok(Ok(version));
+                }
+                // The lock came from a server of another platform: the row is resolved again at its locked version.
+                if let Some(version) = self.fresh_at(target, &version)? {
+                    return Ok(Ok(version));
+                }
             }
             if let Some(version) = self.best_chosen(target, range) {
                 return Ok(Ok(version));
@@ -525,19 +576,95 @@ impl<'a, 'm> Resolver<'a, 'm> {
         Ok(Ok(version))
     }
 
-    /// One peer entry: an edge to the app, no edge (a Ferrobase package), or a request for the peer decision.
-    fn peer_entry(&mut self, from: &Key, label: &str, entry: &str, spec_text: &str, optional: bool) -> Result<Option<Edge>, Fail> {
-        let key = NpmName::parse(entry)?;
-        let spec = DepSpec::parse(spec_text)?;
-        let (target, request) = spec.target(&key);
-        if self.input.package_npm_names.contains(target) {
+    /// The row of `version` of `target` made from its packument (platform and integrity checked), or `None` when the
+    /// packument does not have that version or it does not pass the checks.
+    fn fresh_at(&mut self, target: &NpmName, version: &str) -> Result<Option<String>, DepsRefusal> {
+        let Ok(packument) = self.read(target)? else {
             return Ok(None);
+        };
+        let Some(meta) = packument.versions.get(version) else {
+            return Ok(None);
+        };
+        let Ok(integrity) = self.checked(target, meta) else {
+            return Ok(None);
+        };
+        self.add_fresh(target, meta.clone(), integrity, None)?;
+        Ok(Some(version.to_owned()))
+    }
+
+    /// The keys of a locked row and of each locked row that it reaches.
+    fn lock_closure(&self, start: Key) -> Vec<Key> {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![start];
+        while let Some(key) = stack.pop() {
+            let Some(locked) = self.lock.get(&key) else {
+                continue;
+            };
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            for (entry, edge) in locked.dependencies.iter().chain(&locked.peers) {
+                if let EdgeTarget::Version(version) = &edge.to {
+                    stack.push((edge.target(entry).to_owned(), version.clone()));
+                }
+            }
+        }
+        seen.into_iter().collect()
+    }
+
+    /// False when a row of the locked closure is for another platform (the lock has no `os`, `cpu` or `libc`: the
+    /// packument says). A row whose packument or version cannot be read is not checked.
+    fn locked_fits_platform(&mut self, start: &Key) -> Result<bool, DepsRefusal> {
+        for (name, version) in self.lock_closure(start.clone()) {
+            if self.rows.contains_key(&(name.clone(), version.clone())) {
+                continue;
+            }
+            let Ok(npm) = NpmName::parse(&name) else {
+                continue;
+            };
+            let Ok(packument) = self.read(&npm)? else {
+                continue;
+            };
+            if packument.versions.get(&version).is_some_and(|meta| !self.input.platform.matches(meta)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// One peer entry: an edge to the app, no edge (a Ferrobase package), or a request for the peer decision. The outer
+    /// error is a budget.
+    fn peer_entry(
+        &mut self,
+        from: &Key,
+        label: &str,
+        entry: &str,
+        spec_text: &str,
+        optional: bool,
+    ) -> Result<Result<Option<Edge>, Fail>, DepsRefusal> {
+        let key = match NpmName::parse(entry) {
+            Ok(key) => key,
+            Err(error) => return Ok(Err(error.into())),
+        };
+        let spec = match DepSpec::parse(spec_text) {
+            Ok(spec) => spec,
+            Err(error) => return Ok(Err(error.into())),
+        };
+        let (target, request) = spec.target(&key);
+        let target = target.clone();
+        if self.input.package_npm_names.contains(&target) {
+            return Ok(Ok(None));
         }
         let alias = matches!(spec, DepSpec::Alias { .. }).then(|| target.as_str().to_owned());
-        if let Some(pin) = self.pins.get(target) {
-            if let Request::Range(range) = &request
-                && !range.satisfies(pin)
-            {
+        if let Some(pin) = self.pins.get(&target).cloned() {
+            let fits = match &request {
+                Request::Range(range) => range.satisfies(&pin),
+                Request::Tag(tag) => match self.read(&target)? {
+                    Ok(packument) => packument.dist_tags.get(tag).is_some_and(|version| version == pin.as_str()),
+                    Err(fail) => return Ok(Err(fail)),
+                },
+            };
+            if !fits {
                 self.warnings.insert(format!(
                     "npm_peer_range_unmet: {label} → {}@{}: the app has {} {}, outside the range",
                     clip(entry),
@@ -546,7 +673,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
                     pin.as_str()
                 ));
             }
-            return Ok(Some(Edge { range: spec_text.to_owned(), name: alias, to: EdgeTarget::App }));
+            return Ok(Ok(Some(Edge { range: spec_text.to_owned(), name: alias, to: EdgeTarget::App })));
         }
         self.requests.push(PeerRequest {
             from: from.clone(),
@@ -557,7 +684,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
             request,
             optional,
         });
-        Ok(None)
+        Ok(Ok(None))
     }
 
     /// Decides the peer version of each name that a required peer entry asks (and, when `last`, of each name that
@@ -637,8 +764,12 @@ impl<'a, 'm> Resolver<'a, 'm> {
                 }
                 continue;
             }
+            let others = self.chosen.get(name.as_str()).cloned().unwrap_or_default();
             match self.new_peer_row(&name, &constraints)? {
                 Ok(version) => {
+                    if !others.is_empty() {
+                        self.peer_unmet(&name, &members, &others, &version);
+                    }
                     self.decided.insert(name, version);
                     added = true;
                 }
@@ -708,7 +839,28 @@ impl<'a, 'm> Resolver<'a, 'm> {
             let request = &self.requests[*index];
             let text = format!("{}@{} → {}@{}: {reason}", request.from.0, request.from.1, clip(&request.key), clip(&request.spec));
             let from = request.from.clone();
-            self.failures.push(Failure { code: "npm_peer_conflict", detail: text, from });
+            self.failures.push(Failure { code: "npm_peer_conflict", detail: text, from, group: Some(name.clone()) });
+        }
+    }
+
+    /// `npm_peer_unmet` (as pnpm's unmet peer) for each required entry of a peer name whose rows in the set are
+    /// outside its range, so the peer got a copy of its own.
+    fn peer_unmet(&mut self, name: &NpmName, members: &[usize], others: &[NpmVersion], version: &str) {
+        let others: Vec<&str> = others.iter().map(NpmVersion::as_str).collect();
+        for index in members {
+            let request = &self.requests[*index];
+            if request.optional {
+                continue;
+            }
+            self.warnings.insert(format!(
+                "npm_peer_unmet: {}@{} → {}@{}: the set has {} {}, outside the range; this peer gets its own copy {version}",
+                request.from.0,
+                request.from.1,
+                clip(&request.key),
+                clip(&request.spec),
+                name.as_str(),
+                others.join(", ")
+            ));
         }
     }
 
@@ -842,7 +994,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
                 },
                 Node::Locked(locked) => {
                     let Some(locked) = self.lock.get(locked) else {
-                        continue;
+                        return Err(DepsRefusal::one("npm_metadata", format!("the lock has no row {}@{}", clip(&key.0), clip(&key.1))));
                     };
                     LockRow { optional, ..locked.row.clone() }
                 }
@@ -868,6 +1020,9 @@ impl<'a, 'm> Resolver<'a, 'm> {
         failures.sort_by(|left, right| left.detail.cmp(&right.detail));
         let mut hard = Vec::new();
         let mut drops: BTreeMap<(Key, String), String> = BTreeMap::new();
+        // A peer conflict one of whose entries is under an optional edge drops that branch; its other entries wait for
+        // the next pass, where the conflict may be gone.
+        let mut dropping_groups = BTreeSet::new();
         for failure in failures {
             // Each row from which the failed row is reached through required edges only.
             let mut above = BTreeSet::new();
@@ -897,7 +1052,11 @@ impl<'a, 'm> Resolver<'a, 'm> {
                     format!("npm_optional_skipped: {}@{} → {}@{}: {}", parent.0, parent.1, clip(&entry), clip(&spec), failure.detail);
                 drops.entry((parent, entry)).or_insert(warning);
             }
+            if let Some(group) = failure.group {
+                dropping_groups.insert(group);
+            }
         }
+        hard.retain(|failure| failure.group.as_ref().is_none_or(|group| !dropping_groups.contains(group)));
         refuse(hard)?;
         for (edge, warning) in drops {
             self.retry.excluded.insert(edge);
@@ -995,7 +1154,9 @@ fn check_case(rows: &[LockRow]) -> Result<(), DepsRefusal> {
     let mut seen: BTreeMap<String, &LockRow> = BTreeMap::new();
     let mut details = Vec::new();
     for row in rows {
-        let folded = format!("{}@{}", row.name.replace('/', "+"), row.version).to_ascii_lowercase();
+        // The module directory rule of Task 1 (`NpmName::case_key`); each row name was read as an npm name.
+        let case_key = NpmName::parse(&row.name).map_or_else(|_| row.name.to_ascii_lowercase(), |name| name.case_key());
+        let folded = format!("{case_key}@{}", row.version.to_ascii_lowercase());
         match seen.get(&folded) {
             Some(first) if first.name != row.name || first.version != row.version => {
                 details.push(format!(
