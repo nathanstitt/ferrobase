@@ -102,6 +102,7 @@ jobs.define('work', async ({ payload, job, db }) => {
 })
 jobs.define('cutter', async () => {
     __test.mark('cutter')
+    __test.block('cutter-turn')
     __test.wait('cut').then(() => { __test.mark('pending-after-cut'); log.info('cut', 'pending-after-cut') })
     ;(async () => { for (;;) { await __test.wait('cut'); __test.mark('loop-after-cut'); log.info('cut', 'loop-after-cut') } })()
     await new Promise(() => {})
@@ -398,12 +399,21 @@ async fn the_memory_limit_of_a_call_ends_only_that_call_and_no_write_session() {
 /// the call comes, not in the next call of the thread either.
 ///
 /// Mutation: the cut call keeps its runtime (the runtime is not dropped at the end of the call) → the gate wakes the
-/// loop, and `loop-after-cut` is a request of the log.
+/// loop, and `loop-after-cut` is a request of the log. The test moves the timer while the first turn runs (after
+/// `mark:cutter`, before `wait:cut`) → the watchdog abandons the thread: `abandoned` is 1, and the next call can end
+/// `recreated`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn criterion_1_a_cut_call_runs_no_js() {
     let server = server();
+    // The first turn of the cutter waits at this gate after its mark: a slow thread, in each run. A mark goes out during
+    // the turn, but the requests of a turn go out after its end: the test moves the timer only after `wait:cut`. Moved
+    // past the grace of a thread (2 s) while the turn runs, the timer makes the turn stuck, and the watchdog abandons
+    // the thread with each call on it.
+    let first_turn = server.pool.shared_gate_for_tests(0, "cutter-turn");
     server.enqueue("cutter", json!({}));
     seen(&server.pool, "mark:cutter");
+    first_turn.send(()).unwrap();
+    seen(&server.pool, "wait:cut");
     server.pool.wake_limits_for_tests();
     // Past the limit of a call (10 s).
     server.timer.advance(Duration::from_secs(11));
@@ -414,6 +424,7 @@ async fn criterion_1_a_cut_call_runs_no_js() {
     server.work(json!({ "name": "next" }));
     // The retry of the cutter is not due: `idle` ends when the next call ended.
     server.idle().await;
+    assert_eq!(server.pool.counts().abandoned, 0, "the cut of a call that waits abandons no thread");
     assert_eq!(server.attempts_of("next"), [1]);
     let after_cut = server.pool.requests_for_tests().into_iter().filter(|seen| seen.ends_with("after-cut")).collect::<Vec<_>>();
     assert!(after_cut.is_empty(), "the cut call made requests after the cut: {after_cut:?}");
