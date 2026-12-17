@@ -638,7 +638,6 @@ fn unused_s3_keys_are_named() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_s3_store_gives_its_blobs() {
     use ferrobase::blob_source::FilesBlobSource;
-    use ferrobase_backup::target::BlobSource as _;
 
     struct Fixed;
     impl ferrobase_s3::S3Secret for Fixed {
@@ -674,9 +673,119 @@ async fn an_s3_store_gives_its_blobs() {
     let record = files.put(put, receiver).await.unwrap();
     assert_eq!(s3.object(&object_key_of(&s3, bytes)).as_deref(), Some(&bytes[..]), "the bucket holds the bytes");
 
-    let source = FilesBlobSource(files.clone());
-    let (known, unknown) =
-        tokio::task::spawn_blocking(move || (source.read_blob(&record.hash), source.read_blob(&"ab".repeat(32)))).await.unwrap();
-    assert_eq!(known, Ok(Some(bytes.to_vec())));
-    assert_eq!(unknown, Ok(None));
+    let source = FilesBlobSource::new(files.clone(), tokio::runtime::Handle::current());
+    let answers = on_plain_thread(source, vec![record.hash.clone(), "ab".repeat(32)]).await;
+    assert_eq!(answers, vec![(Ok(true), bytes.to_vec()), (Ok(false), Vec::new())]);
+}
+
+/// Reads each hash through `source` on a plain `std::thread`, as the writer thread of the database does: the thread has no
+/// runtime context. Gives the answer and the bytes of each read.
+async fn on_plain_thread(source: ferrobase::blob_source::FilesBlobSource, hashes: Vec<String>) -> Vec<(Result<bool, String>, Vec<u8>)> {
+    use ferrobase_backup::target::BlobSource as _;
+    tokio::task::spawn_blocking(move || {
+        std::thread::spawn(move || {
+            hashes
+                .iter()
+                .map(|hash| {
+                    let mut got = Vec::new();
+                    let found = source.read_blob(hash, &mut |chunk| {
+                        got.extend_from_slice(chunk);
+                        Ok(())
+                    });
+                    (found, got)
+                })
+                .collect()
+        })
+        .join()
+        .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+/// A files service on the local store of an auth scene.
+fn local_files(auth: &ferrobase_auth::test_support::TestAuth) -> ferrobase_data::files::Files {
+    ferrobase_data::files::Files::open(
+        &auth.data_dir().join("files"),
+        auth.database().clone(),
+        Arc::new(ferrobase::files_http::MasterFileKey::of(auth.auth())),
+        ferrobase::file_settings::FileSettings::default().limits(),
+        "http://localhost".into(),
+    )
+    .unwrap()
+}
+
+/// BS4b: with the local store, `FilesBlobSource` gives the bytes of a stored hash from a plain thread, `Ok(false)` for an
+/// unknown hash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_store_gives_its_blobs() {
+    let auth = ferrobase_auth::test_support::TestAuth::start(ferrobase_auth::test_support::SettingsPatch::default()).await;
+    let files = Arc::new(local_files(&auth));
+    let (sender, receiver) = tokio::sync::mpsc::channel(2);
+    sender.try_send(Ok(bytes::Bytes::from_static(b"bs4b-bytes"))).unwrap();
+    drop(sender);
+    let put = ferrobase_data::files::PutFile { owner: None, name: "a.txt", claimed_type: Some("text/plain") };
+    let record = files.put(put, receiver).await.unwrap();
+
+    let source = ferrobase::blob_source::FilesBlobSource::new(files, tokio::runtime::Handle::current());
+    let answers = on_plain_thread(source, vec![record.hash, "ab".repeat(32)]).await;
+    assert_eq!(answers, vec![(Ok(true), b"bs4b-bytes".to_vec()), (Ok(false), Vec::new())]);
+}
+
+/// A store whose stream gives one chunk and then `NotFound`, as a blob that goes while it is read; its other methods are
+/// those of the store under it.
+#[derive(Debug)]
+struct GoneMidStream(Arc<dyn ferrobase_data::files::BlobStore>);
+
+impl ferrobase_data::files::BlobStore for GoneMidStream {
+    fn put<'a>(&'a self, hash: &'a str, temp: ferrobase_data::files::TempBlob) -> ferrobase_data::files::StoreFuture<'a, ()> {
+        self.0.put(hash, temp)
+    }
+
+    fn open<'a>(
+        &'a self,
+        _hash: &'a str,
+        _range: Option<ferrobase_data::files::ByteRange>,
+    ) -> ferrobase_data::files::StoreFuture<'a, ferrobase_data::files::BlobStream> {
+        Box::pin(async {
+            let (sender, receiver) = tokio::sync::mpsc::channel(2);
+            // The channel has room for both items and its receiver is alive: the sends cannot fail.
+            let _ = sender.send(Ok(bytes::Bytes::from_static(b"a part"))).await;
+            let _ = sender.send(Err(std::io::Error::from(std::io::ErrorKind::NotFound))).await;
+            Ok(ferrobase_data::files::BlobStream::from_chunks(receiver, None))
+        })
+    }
+
+    fn delete<'a>(&'a self, hash: &'a str) -> ferrobase_data::files::StoreFuture<'a, bool> {
+        self.0.delete(hash)
+    }
+
+    fn exists<'a>(&'a self, hash: &'a str) -> ferrobase_data::files::StoreFuture<'a, bool> {
+        self.0.exists(hash)
+    }
+
+    fn presign_get<'a>(
+        &'a self,
+        hash: &'a str,
+        get: ferrobase_data::files::PresignGet<'a>,
+    ) -> ferrobase_data::files::StoreFuture<'a, Option<String>> {
+        self.0.presign_get(hash, get)
+    }
+
+    fn identity(&self) -> ferrobase_data::files::StoreIdentity {
+        self.0.identity()
+    }
+}
+
+/// BS4c: a blob that goes after the first chunk is `Ok(false)`, not a failed read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blob_gone_mid_stream_is_missing() {
+    let auth = ferrobase_auth::test_support::TestAuth::start(ferrobase_auth::test_support::SettingsPatch::default()).await;
+    let files = local_files(&auth);
+    let under = files.store().clone();
+    let files = Arc::new(files.with_store(Arc::new(GoneMidStream(under))));
+
+    let source = ferrobase::blob_source::FilesBlobSource::new(files, tokio::runtime::Handle::current());
+    let answers = on_plain_thread(source, vec!["cd".repeat(32)]).await;
+    assert_eq!(answers, vec![(Ok(false), b"a part".to_vec())]);
 }

@@ -449,7 +449,7 @@ impl LocalTarget {
                 if cancel.load(Ordering::SeqCst) {
                     return Err(BackupError::Cancelled);
                 }
-                lists.add(hash, inner.blob_into_pool(hash, source_blobs)?);
+                lists.add(hash, inner.blob_into_pool(hash, source_blobs, cancel)?);
             }
         }
         let mut parts = vec![PartEntry { name: "db.sqlite".into(), bytes: copy.bytes, sha256: copy.sha256.clone(), count: None }];
@@ -563,11 +563,13 @@ fn sorted_hashes(list: &[String]) -> Result<Vec<String>, BackupError> {
 
 /// Gives the bytes of a blob by its hash through the files service's own read path (local store or S3; ruling 15).
 pub trait BlobSource: Send + Sync {
-    /// `Ok(None)` when the store has no blob of `hash`; `Err` for an I/O error.
+    /// Gives each chunk of the blob `hash`, in order, to `sink`; the blob is never held whole. `Ok(true)` when the whole
+    /// blob went to `sink`; `Ok(false)` when the store has no blob of `hash` (the chunks that went before are void). When
+    /// `sink` gives an `Err`, the source stops and gives an `Err`.
     ///
     /// # Errors
-    /// A text for a failed read; the text holds no key and no path.
-    fn read_blob(&self, hash: &str) -> Result<Option<Vec<u8>>, String>;
+    /// A text for a failed read or a failed `sink`; the text holds no key and no path.
+    fn read_blob(&self, hash: &str, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<bool, String>;
 }
 
 impl LocalTarget {
@@ -721,15 +723,15 @@ impl Inner {
         if self.blobs.is_some() { Ok(()) } else { Err(BackupError::Io(ErrorKind::PermissionDenied)) }
     }
 
-    /// Moves the synced work file `tmp` to `dest` and makes the move durable.
-    fn place(&self, tmp: &Path, dest: &Path) -> Result<(), BackupError> {
+    /// Moves the synced work file `tmp` to `dest` and makes the move durable, up to the directory `stop`.
+    fn place(&self, tmp: &Path, dest: &Path, stop: &Path) -> Result<(), BackupError> {
         let Some(dir) = dest.parent() else { return Err(BackupError::BadName) };
         private_dirs(dir)?;
         std::fs::rename(tmp, dest)?;
         sync_dir(dir)?;
-        // A new set directory, or a new `parts/`, is an entry of the directory above it.
+        // A new directory of the path (a set directory, `parts/`, `aa/`) is an entry of the directory above it.
         let mut up = dir;
-        while up != self.root.join("sets") {
+        while up != stop {
             let Some(parent) = up.parent() else { break };
             sync_dir(parent)?;
             up = parent;
@@ -751,7 +753,7 @@ impl Inner {
             return Err(BackupError::FileChanged);
         }
         output.sync_all()?;
-        self.place(&tmp, &dest)
+        self.place(&tmp, &dest, &self.root.join("sets"))
     }
 
     fn put_bytes(&self, set: &SetId, name: &str, bytes: &[u8]) -> Result<(), BackupError> {
@@ -769,7 +771,7 @@ impl Inner {
         let mut output = create_private(&tmp)?;
         output.write_all(bytes)?;
         output.sync_all()?;
-        self.place(&tmp, &dest)
+        self.place(&tmp, &dest, &self.root.join("sets"))
     }
 
     fn get_file(&self, set: &SetId, name: &str, to: &Path, max: u64) -> Result<(String, u64), BackupError> {
@@ -883,42 +885,53 @@ impl Inner {
     /// Puts the blob `hash` in the pool from `source`, unless the pool has it. The bytes are checked against the hash before
     /// they are placed; a read that failed is `Store`, never a lost blob. The copy goes to `blobs/tmp/` and is renamed into
     /// place, as the writer of an async set does.
-    fn blob_into_pool(&self, hash: &str, source: &dyn BlobSource) -> Result<BlobOutcome, BackupError> {
+    fn blob_into_pool(&self, hash: &str, source: &dyn BlobSource, cancel: &AtomicBool) -> Result<BlobOutcome, BackupError> {
         self.writable()?;
         if self.pool_has(hash)? {
             return Ok(BlobOutcome::Present);
-        }
-        let bytes = match source.read_blob(hash) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                tracing::warn!(event = "backup_blob_missing", hash = %crate::writer::hash12(hash), "backup_blob_missing");
-                return Ok(BlobOutcome::Missing);
-            }
-            // The text of the source is not kept: it can name a place.
-            Err(_) => return Err(BackupError::Store(ErrorKind::Other)),
-        };
-        if HEXLOWER.encode(&Sha256::digest(&bytes)) != hash {
-            return Err(BackupError::BlobCorrupt { hash12: crate::writer::hash12(hash) });
         }
         let dest = self.pool_path(hash)?;
         let tmp = self.root.join("blobs").join("tmp").join(format!("backup-{}", random_name()?));
         let mut work = WorkFiles::default();
         work.track(tmp.clone());
         let mut output = create_private(&tmp)?;
-        output.write_all(&bytes)?;
+        let (mut hasher, mut size) = (Sha256::new(), 0_u64);
+        // The sink can only give a text back: the fault of the writer waits here for the end of the read.
+        let mut fault: Option<BackupError> = None;
+        let read = source.read_blob(hash, &mut |chunk| {
+            if cancel.load(Ordering::SeqCst) {
+                fault = Some(BackupError::Cancelled);
+                return Err("the set was stopped".to_string());
+            }
+            hasher.update(chunk);
+            size += chunk.len() as u64;
+            output.write_all(chunk).map_err(|error| {
+                fault = Some(error.into());
+                "the blob could not be written".to_string()
+            })
+        });
+        if let Some(fault) = fault {
+            return Err(fault);
+        }
+        match read {
+            Ok(true) => {}
+            // A partial copy of a blob that is gone is removed with the work file.
+            Ok(false) => {
+                tracing::warn!(event = "backup_blob_missing", hash = %crate::writer::hash12(hash), "backup_blob_missing");
+                return Ok(BlobOutcome::Missing);
+            }
+            Err(text) => {
+                tracing::warn!(event = "backup_blob_read_failed", hash = %crate::writer::hash12(hash), cause = %text, "backup_blob_read_failed");
+                return Err(BackupError::Store(ErrorKind::Other));
+            }
+        }
+        if HEXLOWER.encode(&hasher.finalize()) != hash {
+            return Err(BackupError::BlobCorrupt { hash12: crate::writer::hash12(hash) });
+        }
         output.sync_all()?;
         drop(output);
-        let Some(dir) = dest.parent() else { return Err(BackupError::BadName) };
-        private_dirs(dir)?;
-        std::fs::rename(&tmp, &dest)?;
-        sync_dir(dir)?;
-        // A new `aa/` or `aa/bb/` is an entry of the directory above it.
-        let mut up = dir;
-        while let Some(parent) = up.parent().filter(|parent| parent.starts_with(self.root.join("blobs").join("sha256"))) {
-            sync_dir(parent)?;
-            up = parent;
-        }
-        Ok(BlobOutcome::Copied(bytes.len() as u64))
+        self.place(&tmp, &dest, &self.root.join("blobs"))?;
+        Ok(BlobOutcome::Copied(size))
     }
 
     fn pool_get(&self, hash: &str, to: &Path, max: u64) -> Result<(String, u64), BackupError> {

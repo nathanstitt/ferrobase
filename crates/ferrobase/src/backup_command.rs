@@ -453,7 +453,8 @@ async fn list_direct(given: &Given, from: SetPlace) -> Result<Vec<Value>, Failed
             Ok(manifest) => {
                 let bytes: u64 = manifest.parts.iter().map(|part| part.bytes).sum();
                 let blobs = manifest.parts.iter().find(|part| part.name == "blobs.txt").and_then(|part| part.count).unwrap_or(0);
-                sets.push(json!({"id": id.as_str(), "kind": manifest.kind.as_str(), "at": manifest.at, "bytes": bytes, "blobs": blobs, "status": "ok"}));
+                let missing = ferrobase_backup::restore::missing_blobs(&manifest);
+                sets.push(json!({"id": id.as_str(), "kind": manifest.kind.as_str(), "at": manifest.at, "bytes": bytes, "blobs": blobs, "blobsMissing": missing, "status": "ok"}));
             }
             // The key is wrong or missing for the whole target: that is the answer, not a damaged set.
             Err(error @ (BackupError::WrongKey | BackupError::NoKey)) => return Err(backup_failure(&error)),
@@ -471,7 +472,9 @@ fn list_line(set: &Value) -> String {
     if set["status"] == "damaged" {
         return format!("{id}  {kind}  {when}  damaged\n");
     }
-    format!("{id}  {kind}  {when}  {} bytes  {} blobs\n", set["bytes"].as_u64().unwrap_or(0), set["blobs"].as_u64().unwrap_or(0))
+    let lost = set["blobsMissing"].as_u64().unwrap_or(0);
+    let lost = if lost > 0 { format!("  {lost} blobs lost before the set") } else { String::new() };
+    format!("{id}  {kind}  {when}  {} bytes  {} blobs{lost}\n", set["bytes"].as_u64().unwrap_or(0), set["blobs"].as_u64().unwrap_or(0))
 }
 
 /// The UTC time of a set id (`YYYYMMDDTHHMMSSZ-...`) as `YYYY-MM-DDTHH:MM:SSZ`. The id passed its form check.
@@ -572,6 +575,7 @@ async fn restore_locked(given: &Given, set: &str, from: SetPlace, replace: bool)
         "blobs": report.blobs,
         "blobsRestored": report.blobs_restored,
         "blobsPresent": report.blobs_present,
+        "blobsMissing": report.blobs_missing,
         "replaced": replaced,
         "masterKey": word,
     });
@@ -584,6 +588,12 @@ async fn restore_locked(given: &Given, set: &str, from: SetPlace, replace: bool)
         report.blobs_present,
         report.new_database_id
     );
+    if report.blobs_missing > 0 {
+        text.push_str(&format!(
+            "{} blobs were lost before the set was made: their files are missing (see the log)\n",
+            report.blobs_missing
+        ));
+    }
     if let Some(path) = &replaced {
         if replace {
             text.push_str(&format!("the old database is in {path}/db\n"));

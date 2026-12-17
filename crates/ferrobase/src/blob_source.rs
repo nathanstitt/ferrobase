@@ -1,47 +1,85 @@
 //! The blobs of the files service as a [`BlobSource`] for a backup set (task 5 of part 4c, ruling 15).
 
+use bytes::Bytes;
 use ferrobase_backup::target::BlobSource;
 use ferrobase_data::files::Files;
 use std::io::ErrorKind;
 use std::sync::Arc;
+use tokio::runtime::Handle;
+use tokio::sync::mpsc::Sender;
+
+/// What the read task tells the blocking caller.
+enum Message {
+    Chunk(Bytes),
+    End,
+    Missing,
+    Failed(String),
+}
 
 /// Reads the blob of a hash through the store of the files service: the same read path as a download, so a local store and
-/// an S3 store both work.
+/// an S3 store both work. A blob goes to the caller in chunks and is never held whole.
 ///
-/// A call blocks its thread until the read ends, and the read runs on the runtime of the caller's context. The caller is a
-/// thread that may block: a blocking task, or the writer thread of the database inside the context of the runtime.
-pub struct FilesBlobSource(pub Arc<Files>);
+/// The read runs as a task on the runtime of `handle`, which the value takes at its construction. A call waits for the
+/// chunks on its own thread, so it must come from a plain thread (the writer thread of the database, a blocking task) and
+/// never from a thread of a runtime: such a call would stop that runtime thread, and on a `current_thread` runtime it would
+/// never end.
+pub struct FilesBlobSource {
+    files: Arc<Files>,
+    handle: Handle,
+}
 
-impl BlobSource for FilesBlobSource {
-    fn read_blob(&self, hash: &str) -> Result<Option<Vec<u8>>, String> {
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| "no runtime for the read of a blob".to_string())?;
-        let (files, hash) = (self.0.clone(), hash.to_string());
-        let (sender, receiver) = std::sync::mpsc::channel();
-        // The read is a task of the runtime, and this thread waits on a channel: it never enters the runtime a second time.
-        handle.spawn(async move {
-            // The caller is gone when the send fails: no one needs the answer.
-            let _ = sender.send(read_all(&files, &hash).await);
-        });
-        receiver.recv().map_err(|_| "the read of a blob was cut".to_string())?
+impl FilesBlobSource {
+    /// A source over `files` that reads on the runtime of `handle`.
+    #[must_use]
+    pub fn new(files: Arc<Files>, handle: Handle) -> FilesBlobSource {
+        FilesBlobSource { files, handle }
     }
 }
 
-/// The bytes of the blob of `hash`: `Ok(None)` when the store says it has no such blob. The text of an error is the kind of
-/// the error: the store can name a place or a bucket in its own text.
-async fn read_all(files: &Files, hash: &str) -> Result<Option<Vec<u8>>, String> {
-    let mut stream = match files.store().open(hash, None).await {
-        Ok(stream) => stream,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("store read failed: {:?}", error.kind())),
-    };
-    let mut bytes = Vec::new();
-    loop {
-        match stream.next_chunk().await {
-            Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
-            Ok(None) => return Ok(Some(bytes)),
-            // A blob that goes while it is read is a lost blob, as one that is not there.
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("store read failed: {:?}", error.kind())),
+impl BlobSource for FilesBlobSource {
+    fn read_blob(&self, hash: &str, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<bool, String> {
+        let (files, hash) = (self.files.clone(), hash.to_string());
+        // Two chunks in flight: the task reads ahead by one chunk, not by the blob.
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+        self.handle.spawn(async move { pump(&files, &hash, &sender).await });
+        loop {
+            match receiver.blocking_recv() {
+                Some(Message::Chunk(chunk)) => sink(&chunk)?,
+                Some(Message::End) => return Ok(true),
+                Some(Message::Missing) => return Ok(false),
+                Some(Message::Failed(text)) => return Err(text),
+                None => return Err("the read of a blob was cut".to_string()),
+            }
         }
     }
+}
+
+/// Reads the blob of `hash` and sends its chunks. The task ends when the caller drops its end. The text of an error is the
+/// kind of the error: the store can name a place or a bucket in its own text.
+async fn pump(files: &Files, hash: &str, sender: &Sender<Message>) {
+    let mut stream = match files.store().open(hash, None).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            // The caller is gone when the send fails: no one needs the answer.
+            let _ = sender.send(failure(&error)).await;
+            return;
+        }
+    };
+    loop {
+        let message = match stream.next_chunk().await {
+            Ok(Some(chunk)) => Message::Chunk(chunk),
+            Ok(None) => Message::End,
+            Err(error) => failure(&error),
+        };
+        let last = !matches!(message, Message::Chunk(_));
+        // The caller is gone when the send fails: no one needs the rest.
+        if sender.send(message).await.is_err() || last {
+            return;
+        }
+    }
+}
+
+/// A blob that is not there, or that goes while it is read, is a lost blob; another fault is a failed read.
+fn failure(error: &std::io::Error) -> Message {
+    if error.kind() == ErrorKind::NotFound { Message::Missing } else { Message::Failed(format!("store read failed: {:?}", error.kind())) }
 }

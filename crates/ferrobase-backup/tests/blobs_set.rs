@@ -48,29 +48,46 @@ struct StoreSource {
 }
 
 impl BlobSource for StoreSource {
-    fn read_blob(&self, hash: &str) -> Result<Option<Vec<u8>>, String> {
+    fn read_blob(&self, hash: &str, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<bool, String> {
         self.reads.lock().unwrap().push(hash.to_string());
-        self.handle.block_on(async {
-            let mut stream = match self.files.store().open(hash, None).await {
-                Ok(stream) => stream,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error.to_string()),
-            };
-            let mut bytes = Vec::new();
-            while let Some(chunk) = stream.next_chunk().await.map_err(|error| error.to_string())? {
-                bytes.extend_from_slice(&chunk);
-            }
-            Ok(Some(bytes))
-        })
+        let mut stream = match self.handle.block_on(self.files.store().open(hash, None)) {
+            Ok(stream) => stream,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+        };
+        while let Some(chunk) = self.handle.block_on(stream.next_chunk()).map_err(|error| error.to_string())? {
+            sink(&chunk)?;
+        }
+        Ok(true)
     }
 }
 
-/// A source with a fixed answer for each hash.
-struct Fixed(Result<Option<Vec<u8>>, String>);
+/// A source with a fixed answer for each hash: the bytes go to the sink in chunks of `chunk` bytes. After the first chunk
+/// it sets `stop`, as a stop of the server does.
+struct Fixed {
+    answer: Result<Option<Vec<u8>>, String>,
+    chunk: usize,
+    stop: Option<Arc<AtomicBool>>,
+    chunks_given: Mutex<usize>,
+}
+
+impl Fixed {
+    fn new(answer: Result<Option<Vec<u8>>, String>) -> Fixed {
+        Fixed { answer, chunk: 1000, stop: None, chunks_given: Mutex::new(0) }
+    }
+}
 
 impl BlobSource for Fixed {
-    fn read_blob(&self, _hash: &str) -> Result<Option<Vec<u8>>, String> {
-        self.0.clone()
+    fn read_blob(&self, _hash: &str, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<bool, String> {
+        let Some(bytes) = self.answer.clone()? else { return Ok(false) };
+        for piece in bytes.chunks(self.chunk) {
+            sink(piece)?;
+            *self.chunks_given.lock().unwrap() += 1;
+            if let Some(stop) = &self.stop {
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -125,11 +142,20 @@ impl Scene {
 
     /// Writes a set of the listed hashes on a blocking thread.
     async fn write(&self, blobs: &[&str], source: Arc<dyn BlobSource>) -> Result<SetReport, BackupError> {
+        self.write_stoppable(blobs, source, Arc::new(AtomicBool::new(false))).await
+    }
+
+    /// Like `write`, with the stop flag of the set.
+    async fn write_stoppable(
+        &self,
+        blobs: &[&str],
+        source: Arc<dyn BlobSource>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<SetReport, BackupError> {
         let (target, db_file) = (self.target.clone(), database_file(&self.data.join("db")));
         let blobs: Vec<String> = blobs.iter().map(|hash| (*hash).to_string()).collect();
         tokio::task::spawn_blocking(move || {
             let database = open_source(&db_file).unwrap();
-            let cancel = AtomicBool::new(false);
             target.write_db_set_with_blobs_blocking(
                 &database,
                 OWNER,
@@ -174,14 +200,23 @@ async fn a_set_with_blobs_holds_the_files_of_its_list() {
     let source = scene.store_source();
     let read = {
         let (source, hash) = (source.clone(), record.hash.clone());
-        tokio::task::spawn_blocking(move || source.read_blob(&hash)).await.unwrap()
+        tokio::task::spawn_blocking(move || {
+            let mut got = Vec::new();
+            let found = source.read_blob(&hash, &mut |chunk| {
+                got.extend_from_slice(chunk);
+                Ok(())
+            });
+            (found, got)
+        })
+        .await
+        .unwrap()
     };
-    assert_eq!(read, Ok(Some(b"the bytes of a file".to_vec())));
+    assert_eq!(read, (Ok(true), b"the bytes of a file".to_vec()));
     let unknown = {
         let source = source.clone();
-        tokio::task::spawn_blocking(move || source.read_blob(NO_BLOB)).await.unwrap()
+        tokio::task::spawn_blocking(move || source.read_blob(NO_BLOB, &mut |_| Ok(()))).await.unwrap()
     };
-    assert_eq!(unknown, Ok(None));
+    assert_eq!(unknown, Ok(false));
     let refused = scene.files.store().open("not a hash", None).await;
     assert_ne!(refused.err().map(|error| error.kind()), Some(io::ErrorKind::NotFound));
 }
@@ -259,7 +294,7 @@ async fn an_io_error_fails_the_set_with_no_seal() {
     let scene = Scene::new();
     let listed = scene.upload(b"first blob").await;
 
-    let result = scene.write(&[&listed.hash], Arc::new(Fixed(Err("disk gone".to_string())))).await;
+    let result = scene.write(&[&listed.hash], Arc::new(Fixed::new(Err("disk gone".to_string())))).await;
     assert!(matches!(result, Err(BackupError::Store(_))), "{result:?}");
     let sets = scene.target.sets().await.unwrap();
     assert!(sets.iter().all(|(_, sealed)| !sealed), "{sets:?}");
@@ -273,7 +308,7 @@ async fn bytes_of_another_hash_fail_the_set() {
     let scene = Scene::new();
     let listed = scene.upload(b"first blob").await;
 
-    let result = scene.write(&[&listed.hash], Arc::new(Fixed(Ok(Some(b"other bytes".to_vec()))))).await;
+    let result = scene.write(&[&listed.hash], Arc::new(Fixed::new(Ok(Some(b"other bytes".to_vec()))))).await;
     assert!(matches!(result, Err(BackupError::BlobCorrupt { .. })), "{result:?}");
     let sets = scene.target.sets().await.unwrap();
     assert!(sets.iter().all(|(_, sealed)| !sealed), "{sets:?}");
@@ -285,7 +320,109 @@ async fn bytes_of_another_hash_fail_the_set() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_name_that_is_not_a_hash_is_refused() {
     let scene = Scene::new();
-    let result = scene.write(&["../etc/passwd"], Arc::new(Fixed(Ok(None)))).await;
+    let result = scene.write(&["../etc/passwd"], Arc::new(Fixed::new(Ok(None)))).await;
     assert!(matches!(result, Err(BackupError::BadName)), "{result:?}");
     assert!(scene.target.sets().await.unwrap().iter().all(|(_, sealed)| !sealed));
+}
+
+/// The bytes of a blob that is longer than three chunks of the source, and its hash.
+fn long_blob() -> (Vec<u8>, String) {
+    let bytes: Vec<u8> = (0..3_007_u32).map(|n| u8::try_from(n % 251).unwrap()).collect();
+    let hash = sha_hex(&bytes);
+    (bytes, hash)
+}
+
+/// BS5: a blob that comes in many chunks is written whole and with equal bytes, and the source gave it in chunks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blob_of_many_chunks_is_streamed_into_the_pool() {
+    let scene = Scene::new();
+    let (bytes, hash) = long_blob();
+    let source = Arc::new(Fixed::new(Ok(Some(bytes.clone()))));
+
+    let report = scene.write(&[&hash], source.clone()).await.unwrap();
+    assert_eq!((report.blobs, report.blobs_copied), (1, 1));
+    assert_eq!(*source.chunks_given.lock().unwrap(), 4);
+    assert_eq!(std::fs::read(scene.pool_file(&hash)).unwrap(), bytes);
+    assert_eq!(manifest_of(&scene, &report).blob_bytes, bytes.len() as u64);
+}
+
+/// BS5b: bytes of the wrong hash after many chunks are refused: nothing is in the pool, no work file stays, no seal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_hash_after_the_stream_places_nothing() {
+    let scene = Scene::new();
+    let (mut bytes, hash) = long_blob();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+
+    let result = scene.write(&[&hash], Arc::new(Fixed::new(Ok(Some(bytes))))).await;
+    assert!(matches!(result, Err(BackupError::BlobCorrupt { .. })), "{result:?}");
+    assert!(!scene.pool_file(&hash).exists());
+    assert_eq!(std::fs::read_dir(scene.target_root().join("blobs/tmp")).unwrap().count(), 0);
+    assert!(scene.target.sets().await.unwrap().iter().all(|(_, sealed)| !sealed));
+}
+
+/// BS5c: the stop flag is read between the chunks: a stop after the first chunk ends the set with `Cancelled`, with no
+/// more chunk read, nothing in the pool and no seal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_between_chunks_ends_the_set() {
+    let scene = Scene::new();
+    let (bytes, hash) = long_blob();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut fixed = Fixed::new(Ok(Some(bytes)));
+    fixed.stop = Some(stop.clone());
+    let source = Arc::new(fixed);
+
+    let result = scene.write_stoppable(&[&hash], source.clone(), stop).await;
+    assert!(matches!(result, Err(BackupError::Cancelled)), "{result:?}");
+    assert_eq!(*source.chunks_given.lock().unwrap(), 1, "the source stopped at the first chunk after the flag");
+    assert!(!scene.pool_file(&hash).exists());
+    assert_eq!(std::fs::read_dir(scene.target_root().join("blobs/tmp")).unwrap().count(), 0);
+    assert!(scene.target.sets().await.unwrap().iter().all(|(_, sealed)| !sealed));
+}
+
+/// A source that gives a chunk and then says that the blob is gone.
+struct GoneAfterOneChunk;
+
+impl BlobSource for GoneAfterOneChunk {
+    fn read_blob(&self, _hash: &str, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<bool, String> {
+        sink(b"a part")?;
+        Ok(false)
+    }
+}
+
+/// BS5d: a blob that goes while it is read is a lost blob: it is listed as missing, the partial copy is removed, the set is
+/// sealed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blob_that_goes_mid_read_is_missing() {
+    let scene = Scene::new();
+    let report = scene.write(&[NO_BLOB], Arc::new(GoneAfterOneChunk)).await.unwrap();
+    assert_eq!(report.blobs, 0);
+    assert_eq!(std::fs::read_to_string(scene.set_dir(&report).join("missing.txt")).unwrap(), format!("{NO_BLOB}\n"));
+    assert!(!scene.pool_file(NO_BLOB).exists());
+    assert_eq!(std::fs::read_dir(scene.target_root().join("blobs/tmp")).unwrap().count(), 0);
+}
+
+/// BS6: the files and directories of the set and of the pool are private: 0600 and 0700.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_set_and_the_pool_are_private() {
+    let scene = Scene::new();
+    let (bytes, hash) = long_blob();
+    let report = scene.write(&[&hash], Arc::new(Fixed::new(Ok(Some(bytes))))).await.unwrap();
+
+    let mut checked = 0;
+    for root in [scene.set_dir(&report), scene.target_root().join("blobs/sha256")] {
+        let mut stack = vec![root];
+        while let Some(path) = stack.pop() {
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let want = if meta.is_dir() { 0o700 } else { 0o600 };
+            assert_eq!(meta.permissions().mode() & 0o777, want, "{}", path.display());
+            checked += 1;
+            if meta.is_dir() {
+                stack.extend(std::fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path()));
+            }
+        }
+    }
+    // The set directory with its 4 files (db, blobs, manifest, seal) and the pool path of one blob (sha256, 2 levels, the
+    // blob): 5 + 4.
+    assert_eq!(checked, 9);
 }

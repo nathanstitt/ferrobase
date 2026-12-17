@@ -231,7 +231,8 @@ fn the_last_ten_stay() {
     add_migration(app.path(), data.path(), "0006_a.sql", "mk_a");
     start_and_stop(app.path(), data.path());
     let after_one = stamps(data.path());
-    assert_eq!((after_one.len(), &after_one[..9]), (10, &planted[1..]), "{after_one:?}");
+    assert_eq!(after_one.len(), 10, "{after_one:?}");
+    assert_eq!(&after_one[..9], &planted[1..], "{after_one:?}");
     assert!(after_one[9].as_str() > "20200110", "the set of the start is the newest: {after_one:?}");
 
     add_migration(app.path(), data.path(), "0007_b.sql", "mk_b");
@@ -323,11 +324,20 @@ async fn dev_makes_no_set() {
 struct DiskBlobs(PathBuf);
 
 impl ferrobase_backup::target::BlobSource for DiskBlobs {
-    fn read_blob(&self, hash: &str) -> Result<Option<Vec<u8>>, String> {
-        match std::fs::read(self.0.join("files/sha256").join(&hash[0..2]).join(&hash[2..4]).join(hash)) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.to_string()),
+    fn read_blob(&self, hash: &str, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<bool, String> {
+        use std::io::Read as _;
+        let path = self.0.join("files/sha256").join(&hash[0..2]).join(&hash[2..4]).join(hash);
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut chunk = [0_u8; 8];
+        loop {
+            match file.read(&mut chunk).map_err(|error| error.to_string())? {
+                0 => return Ok(true),
+                read => sink(&chunk[..read])?,
+            }
         }
     }
 }
@@ -372,7 +382,9 @@ fn the_restore_brings_the_blobs_back() {
     let owner = ferrobase_data::ensure_backup_owner_id(&ferrobase_data::connection::open(live_db(data.path())).unwrap()).unwrap();
     let source = open_read_only(&live_db(data.path()));
     let target = LocalTarget::open(&data.path().join("backups/pre-migration")).unwrap();
-    let blobs = [hash.clone()];
+    // The second hash has no blob: the set lists it as lost.
+    let lost = "ab".repeat(32);
+    let blobs = [hash.clone(), lost.clone()];
     let report = target
         .write_db_set_with_blobs_blocking(
             &source,
@@ -401,10 +413,17 @@ fn the_restore_brings_the_blobs_back() {
         assert!(!content.windows(key.len()).any(|window| window == key), "{} holds the master key", file.display());
     }
 
+    assert_eq!(std::fs::read_to_string(set_dir.join("missing.txt")).unwrap(), format!("{lost}\n"));
+    let listed = exit_output(ferrobase(&["backup", "list", "--from", "pre-migration", "--json", "--data"]).arg(data.path()));
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed["sets"][0]["blobsMissing"], 1, "the list shows the lost blob: {listed}");
+
     std::fs::remove_file(&blob).unwrap();
     let id = report.set.as_str().to_string();
     let output =
         exit_output(ferrobase(&["backup", "restore", &id, "--from", "pre-migration", "--replace", "--json", "--data"]).arg(data.path()));
     assert_eq!(output.status.code(), Some(0), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let restored: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(restored["blobsMissing"], 1, "the restore reports the lost blob: {restored}");
     assert_eq!(std::fs::read(&blob).unwrap(), bytes, "the restore brought the blob back");
 }

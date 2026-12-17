@@ -104,6 +104,9 @@ pub struct RestoreReport {
     pub blobs_restored: u64,
     /// The blobs that the files store had.
     pub blobs_present: u64,
+    /// The blobs that the set could not hold because they were lost before it was made (`missing.txt`): the restored rows
+    /// that name them have no file.
+    pub blobs_missing: u64,
     /// The directory where the old files went (the old `db/` with `--replace`, the old `backups/`, old parts), if any. A
     /// rerun of a cut restore names the directory of the first run.
     pub replaced: Option<PathBuf>,
@@ -226,6 +229,16 @@ pub async fn restore_with_hooks(
     }
 
     let counts = restore_blobs(target, &data, &list_staged, list_count).await?;
+    let blobs_missing = missing_blobs(&manifest);
+    if let Some(entry) = manifest.part("missing.txt") {
+        // One line for each blob that was lost before the set: the operator learns which files the rows lost.
+        let staged = staging.join("missing.txt");
+        stage_file(target, &set, entry, &staged).await?;
+        let text = blocking(move || std::fs::read_to_string(&staged).map_err(Into::into)).await?;
+        for hash in text.lines().filter(|hash| hash.len() == 64) {
+            tracing::warn!(event = "backup_restore_blob_missing", hash = %hash, "backup_restore_blob_missing");
+        }
+    }
 
     let (old_id, new_id) = {
         let (db_staged, expected, database_id) = (db_staged.clone(), db_entry.clone(), manifest.database_id.clone());
@@ -272,6 +285,7 @@ pub async fn restore_with_hooks(
         blobs: counts.total,
         blobs_restored: counts.restored,
         blobs_present: counts.present,
+        blobs_missing,
         replaced,
         backups_moved: outcome.backups_moved,
     })
@@ -471,9 +485,17 @@ fn resume_switch(resume: Resume, hooks: Option<std::sync::Arc<dyn SwitchHooks>>)
         blobs,
         blobs_restored: 0,
         blobs_present: blobs,
+        blobs_missing: missing_blobs(&manifest),
         replaced: replaced.map(PathBuf::from),
         backups_moved,
     })
+}
+
+/// The count of blobs that `missing.txt` of the set lists: each line is a 64-character hash and a newline, and the manifest
+/// holds the length of the file under the seal.
+#[must_use]
+pub fn missing_blobs(manifest: &Manifest) -> u64 {
+    manifest.part("missing.txt").map_or(0, |entry| entry.bytes / 65)
 }
 
 /// The database id of a database file that passes `integrity_check`, read through a read-only open.
