@@ -214,6 +214,13 @@ pub enum BuildError {
         .0.importer, .0.package, .0.import, .0.other
     )]
     ServerCrossPackageImport(Box<CrossPackageImport>),
+    /// A client file of one package imports a file of another package, or a file of the app outside `packages/`
+    /// (`other` is `the app` then). The schema of a required peer is the one file graph that a package may read.
+    #[error(
+        "client_cross_package_import: {} (package {}) imports {}, a file of {}; a client file of a package may import its own files, npm modules and the schema of a required peer",
+        .0.importer, .0.package, .0.import, .0.other
+    )]
+    ClientCrossPackageImport(Box<CrossPackageImport>),
     /// A file that is no file of a package (an npm module, or a file of the app outside `packages/`) imports
     /// `ferrobase:server`: the module is the instance of one package.
     #[error(
@@ -631,6 +638,7 @@ impl BuildError {
             BuildError::SeedShape { .. } => "seed_shape",
             BuildError::ServerFieldsStale { .. } => "server_fields_stale",
             BuildError::ServerCrossPackageImport(_) => "server_cross_package_import",
+            BuildError::ClientCrossPackageImport(_) => "client_cross_package_import",
             BuildError::ServerImportOutsidePackage { .. } => "server_import_outside_package",
             BuildError::ServerDirRemoved => "server_dir_removed",
             BuildError::ServerExternalImport { .. } => "server_external_import",
@@ -746,7 +754,7 @@ impl BuildError {
             | BuildError::ServerImportOutsidePackage { importer }
             | BuildError::UnsupportedImport { importer, .. }
             | BuildError::FileRefused { importer, .. } => vec![whole(Some(importer))],
-            BuildError::ServerCrossPackageImport(found) => vec![whole(Some(&found.importer))],
+            BuildError::ServerCrossPackageImport(found) | BuildError::ClientCrossPackageImport(found) => vec![whole(Some(&found.importer))],
             BuildError::Public { path, .. } => vec![whole(Some(&format!("public/{path}")))],
             BuildError::ServerFieldsStale { file, .. } => vec![whole(Some(file))],
             BuildError::ServerDirRemoved => vec![whole(Some("server"))],
@@ -868,6 +876,12 @@ mod tests {
                 package: text(),
                 other: text(),
             })),
+            BuildError::ClientCrossPackageImport(Box::new(CrossPackageImport {
+                importer: text(),
+                import: text(),
+                package: text(),
+                other: text(),
+            })),
             BuildError::ServerImportOutsidePackage { importer: text() },
             BuildError::ServerDirRemoved,
             BuildError::ServerExternalImport { import: text(), chain: vec![] },
@@ -936,6 +950,7 @@ mod tests {
                 | BuildError::SeedShape { .. }
                 | BuildError::ServerFieldsStale { .. }
                 | BuildError::ServerCrossPackageImport(_)
+                | BuildError::ClientCrossPackageImport(_)
                 | BuildError::ServerImportOutsidePackage { .. }
                 | BuildError::ServerDirRemoved
                 | BuildError::ServerExternalImport { .. }

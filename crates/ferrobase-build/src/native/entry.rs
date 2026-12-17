@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use super::NativeMode;
-use crate::client_packages::ClientPackage;
+use crate::client_packages::{ClientOwners, ClientPackage};
 use crate::error::BuildError;
 use crate::routes::{Route, RouteMounts, RouteScan, route_table_entries};
 
@@ -23,6 +23,8 @@ pub(crate) struct NativeEntry {
     pub(crate) code: String,
     /// The places of the route files of the packages.
     pub(crate) mounts: RouteMounts,
+    /// The packages by canonical directory: the read rule of their client code.
+    pub(crate) owners: ClientOwners,
 }
 
 impl NativeEntry {
@@ -32,7 +34,11 @@ impl NativeEntry {
     ///
     /// The errors of [`RouteMounts::of`].
     pub(crate) fn of(app: &Path, scan: &RouteScan, mode: NativeMode, client: &[ClientPackage]) -> Result<Self, BuildError> {
-        Ok(Self { code: entry_module(&scan.routes, mode), mounts: RouteMounts::of(app, &scan.routes, client)? })
+        Ok(Self {
+            code: entry_module(&scan.routes, mode),
+            mounts: RouteMounts::of(app, &scan.routes, client)?,
+            owners: ClientOwners::new(app, client)?,
+        })
     }
 }
 

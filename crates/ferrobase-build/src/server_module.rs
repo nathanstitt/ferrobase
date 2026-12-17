@@ -252,13 +252,34 @@ fn server_entries(package: &Path, start: &ServerStart) -> Result<Vec<PathBuf>, B
 /// # Errors
 /// `BuildError::Io` for a file of the graph that cannot be read.
 fn server_graph(package: &Path, start: &ServerStart) -> Result<BTreeSet<PathBuf>, BuildError> {
+    import_graph(package, server_entries(package, start)?)
+}
+
+/// The canonical files of the schema graph of the package at `package` (canonical): its `schema` file (relative to the
+/// package) and each file of the package that a file of the graph imports by a relative path. A schema file that does
+/// not exist gives an empty graph.
+///
+/// # Errors
+/// `BuildError::Io` for a file of the graph that cannot be read.
+pub(crate) fn schema_graph(package: &Path, schema: &str) -> Result<BTreeSet<PathBuf>, BuildError> {
+    let path = package.join(schema);
+    let start = match path.canonicalize() {
+        Ok(file) if in_package_source(package, &file) => vec![file],
+        Ok(_) => Vec::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(io("read", &path)(error)),
+    };
+    import_graph(package, start)
+}
+
+/// The files of the package at `package` that the files `pending` reach by relative imports, `pending` included.
+fn import_graph(package: &Path, mut pending: Vec<PathBuf>) -> Result<BTreeSet<PathBuf>, BuildError> {
     let resolver = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
         extensions: SOURCE_EXTENSIONS.map(String::from).to_vec(),
         // `tsc` maps `./x.js` to `./x.ts`.
         extension_alias: vec![(".js".to_string(), [".ts", ".tsx", ".js"].map(String::from).to_vec())],
         ..oxc_resolver::ResolveOptions::default()
     });
-    let mut pending = server_entries(package, start)?;
     let mut graph = BTreeSet::new();
     while let Some(file) = pending.pop() {
         if !graph.insert(file.clone()) {

@@ -32,6 +32,7 @@ use rolldown_common::{EcmaModuleAstUsage, ModuleInfo, NormalModule, Output, Reso
 use rolldown_error::BuildDiagnostic;
 
 use crate::assets::extension;
+use crate::client_packages::ClientRefusal;
 use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
@@ -45,9 +46,7 @@ use crate::routes::{EntryRefusal, scan_routes_with};
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
 use crate::uniwind::native_resolve::{NativeRule, ResolutionLog, UniwindResolutions, is_uniwind_request};
 use crate::uniwind::{NativeStyles, StyleMode, Uniwind};
-use crate::web::{
-    SERVER_MODULE, app_name, imports_uniwind, is_app_code, is_dependency_missing_export, is_script, split_query, uniwind_entry,
-};
+use crate::web::{SERVER_MODULE, app_name, imports_uniwind, is_dependency_missing_export, is_script, split_query, uniwind_entry};
 
 pub(crate) mod assets;
 pub mod dev;
@@ -456,8 +455,22 @@ impl NativePlugin {
         Ok(module)
     }
 
-    /// The read rule for a resolved import: a script by `check_script`, any other file by `check_read`.
+    /// Whether `id` is app code: a file of the app, or a file of a package (also a link to a place outside the app, or
+    /// the companion of a Rust package).
+    fn is_client_code(&self, id: &str) -> bool {
+        self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.is_client_code(id)
+    }
+
+    /// The read rule for a resolved import: ruling 7 for an importer that is a file of a package (the read rule of its
+    /// own files, and `ClientOwners::may_read`), else a script by `check_script`, any other file by `check_read`.
     fn check_target(&self, importer: &str, specifier: &str, id: &str) -> Result<(), anyhow::Error> {
+        let judged = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.judge(importer, specifier, id);
+        match judged {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(ClientRefusal::File(refusal)) => return Err(self.refused_file(importer, specifier, refusal)),
+            Err(ClientRefusal::Cross { key, error }) => return Err(self.fail(key, error)),
+        }
         let (importer_file, _) = split_query(importer);
         let (file, _) = split_query(id);
         let specifier_path = split_query(specifier).0;
@@ -583,6 +596,24 @@ impl Plugin for NativePlugin {
             },
             resolved => resolved,
         };
+        // Ruling 8: a file of a package that is a link to a place outside the app has no `node_modules` above it, so its
+        // bare imports resolve from the app, as they do for a file of the app. The plugin then gives the result itself,
+        // because Rolldown would resolve the import from the importer again and fail.
+        let mut from_app = false;
+        let resolution = match resolution {
+            Err(_)
+                if self.is_client_code(importer)
+                    && !Path::new(importer).starts_with(&self.app)
+                    && crate::sources::package_name(args.specifier).is_some() =>
+            {
+                let origin = self.app.join("package.json").display().to_string();
+                let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+                let retried = ctx.resolve(args.specifier, Some(&origin), Some(options)).await?;
+                from_app = retried.is_ok();
+                retried
+            }
+            resolution => resolution,
+        };
         match resolution {
             Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
             // Spec 8: in dev mode no client speaks Metro's protocol, so React Native's HMR client is a stub.
@@ -602,9 +633,9 @@ impl Plugin for NativePlugin {
                 }
                 self.record(importer, args.specifier, resolved.id.as_str());
                 // Rolldown would resolve the request again from the importer, not from the app.
-                Ok(pinned.then(|| HookResolveIdOutput::from_resolved_id(resolved)))
+                Ok((pinned || from_app).then(|| HookResolveIdOutput::from_resolved_id(resolved)))
             }
-            Err(error) if pinned && !is_app_code(&self.app, importer) => Err(self.fail(
+            Err(error) if pinned && !self.is_client_code(importer) => Err(self.fail(
                 format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier),
                 BuildError::Uniwind {
                     reason: format!(
@@ -615,7 +646,7 @@ impl Plugin for NativePlugin {
                 },
             )),
             // A library's own unresolved import stays Rolldown's to report.
-            Err(_) if !is_app_code(&self.app, importer) => Ok(None),
+            Err(_) if !self.is_client_code(importer) => Ok(None),
             Err(_) => {
                 let message = explain_unresolved(&self.app, self.tsconfig.as_ref(), Path::new(importer), args.specifier);
                 let file = crate::resolve::relative(&self.app, Path::new(importer));
@@ -697,7 +728,7 @@ impl Plugin for NativePlugin {
             Err(error) => return Err(self.fail(display(&self.app, Path::new(args.id)), error)),
         };
         let code = patched.as_deref().unwrap_or(source);
-        if code.contains("env") && is_app_code(&self.app, args.id) {
+        if code.contains("env") && self.is_client_code(args.id) {
             let uses = scan_env_uses(args.id, code);
             if !uses.is_empty() {
                 let file = crate::resolve::relative(&self.app, Path::new(args.id));

@@ -21,7 +21,7 @@ use rolldown_error::{BuildDiagnostic, DiagnosticOptions};
 use tracing::Instrument;
 
 use crate::assets::{AssetSink, CODE_EXTENSIONS, extension, is_asset_extension};
-use crate::client_packages::ClientPackage;
+use crate::client_packages::{ClientOwners, ClientPackage, ClientRefusal};
 use crate::css;
 use crate::depfix;
 use crate::dev::preamble::{FOOTER, jsx_options};
@@ -362,16 +362,40 @@ impl OneEntryPlugin {
         anyhow::anyhow!(message)
     }
 
+    /// Ruling 7 for an import in a file of a package ([`ClientOwners::judge`]): the canonical target that the importer
+    /// may read, `None` when the rule of the app judges the import. A refusal is recorded with the others.
+    fn client_rule(&self, importer: &str, specifier: &str, resolved: &str) -> Result<Option<PathBuf>, anyhow::Error> {
+        let judged = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owners.judge(importer, specifier, resolved);
+        judged.map_err(|refusal| match refusal {
+            ClientRefusal::File(refusal) => self.refused_file(importer, specifier, refusal),
+            ClientRefusal::Cross { key, error } => {
+                let message = error.to_string();
+                self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, error));
+                anyhow::anyhow!(message)
+            }
+        })
+    }
+
+    /// Whether `id` is app code: a file of the app, or a file of a package (also a link to a place outside the app, or
+    /// the companion of a Rust package).
+    fn is_client_code(&self, id: &str) -> bool {
+        self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owners.is_client_code(id)
+    }
+
     /// The read rule for a resolved import that is no script (an asset, `?url`, CSS, JSON, text): the
     /// canonical target must be one that the importer may read, and its type (judged on the canonical
     /// name, so a symlink cannot rename a file) must be one that the build copies or bundles. Returns the
     /// module id: the canonical path, with the query of `resolved`.
-    fn checked_file(&self, importer: &str, specifier: &str, resolved: &str) -> Result<String, anyhow::Error> {
+    fn checked_file(&self, importer: &str, specifier: &str, resolved: &str, client: Option<PathBuf>) -> Result<String, anyhow::Error> {
         let (file, query) = split_query(resolved);
         let (importer_file, _) = split_query(importer);
         let specifier_path = split_query(specifier).0;
-        let canonical = check_read(&self.app, Path::new(importer_file), specifier_path, Path::new(file))
-            .map_err(|refusal| self.refused_file(importer, specifier, refusal))?;
+        // A file that ruling 7 let a package read is judged already (`client_rule`).
+        let canonical = match client {
+            Some(canonical) => canonical,
+            None => check_read(&self.app, Path::new(importer_file), specifier_path, Path::new(file))
+                .map_err(|refusal| self.refused_file(importer, specifier, refusal))?,
+        };
         let ext = extension(&canonical.to_string_lossy());
         if ext != "css" && !is_asset_extension(&ext) && !CODE_EXTENSIONS.contains(&ext.as_str()) {
             return Err(self.unsupported(
@@ -478,20 +502,43 @@ impl Plugin for OneEntryPlugin {
             self.record(importer, args.specifier, &output.id);
             return Ok(Some(output));
         }
-        let app_code = is_app_code(&self.app, importer);
+        let app_code = self.is_client_code(importer);
         self.check_specifier(importer, args.specifier)?;
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
         // `file.css?url` and `image.png?url`: the file's URL. The id keeps the query so that `load` sees it.
         let (path, query) = split_query(args.specifier);
         let url_form = query == "url" && (extension(path) == "css" || is_asset_extension(&extension(path)));
         let specifier = if url_form { path } else { args.specifier };
-        let resolution = ctx.resolve(specifier, Some(importer), Some(options)).await?;
+        let mut resolution = ctx.resolve(specifier, Some(importer), Some(options)).await?;
+        // Ruling 8: a file of a package that is a link to a place outside the app has no `node_modules` above it, so its
+        // bare imports resolve from the app, as they do for a file of the app. The plugin then gives the result itself,
+        // because Rolldown would resolve the import from the importer again and fail.
+        let from_app = resolution.is_err()
+            && app_code
+            && !Path::new(importer).starts_with(&self.app)
+            && crate::sources::package_name(specifier).is_some();
+        if from_app {
+            let origin = self.app.join("package.json").display().to_string();
+            let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+            resolution = ctx.resolve(specifier, Some(&origin), Some(options)).await?;
+        }
+        let from_app = from_app && resolution.is_ok();
         if let Ok(resolved) = &resolution {
             self.record(importer, args.specifier, resolved.id.as_str());
+        }
+        // Ruling 7: what a file of a package may read. The server-code guard below speaks first for a server file.
+        let mut client = None;
+        if let Ok(resolved) = &resolution
+            && !importer.starts_with('\0')
+            && !resolved.id.starts_with('\0')
+            && !self.is_server_file(resolved.id.as_str())
+        {
+            client = self.client_rule(importer, args.specifier, resolved.id.as_str())?;
         }
         // The read rule covers every real file, scripts included: a script is no exception (an extensionless
         // file such as `.env` is valid JavaScript). The server-code guard below speaks first for a server file.
         if let Ok(resolved) = &resolution
+            && client.is_none()
             && !importer.starts_with('\0')
             && !resolved.id.starts_with('\0')
             && is_script(resolved.id.as_str())
@@ -506,7 +553,7 @@ impl Plugin for OneEntryPlugin {
         match resolution {
             Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
             Ok(resolved) if !importer.starts_with('\0') && !resolved.id.starts_with('\0') && !is_script(resolved.id.as_str()) => {
-                let id = self.checked_file(importer, args.specifier, resolved.id.as_str())?;
+                let id = self.checked_file(importer, args.specifier, resolved.id.as_str(), client)?;
                 Ok(Some(with_facts(&resolved, if url_form { format!("{}?url", split_query(&id).0) } else { id })))
             }
             Ok(resolved) if url_form => Ok(Some(with_facts(&resolved, format!("{}?url", resolved.id)))),
@@ -522,9 +569,9 @@ impl Plugin for OneEntryPlugin {
                         ),
                     ));
                 }
-                Ok(None)
+                Ok(from_app.then(|| with_facts(&resolved, resolved.id.to_string())))
             }
-            Ok(_) => Ok(None),
+            Ok(resolved) => Ok(from_app.then(|| with_facts(&resolved, resolved.id.to_string()))),
             // A library's own unresolved import stays Rolldown's to report.
             Err(_) if !app_code => Ok(None),
             Err(_) => {
@@ -630,7 +677,7 @@ impl Plugin for OneEntryPlugin {
             }
         };
         let code = patched.as_deref().unwrap_or(args.code);
-        if code.contains("env") && is_app_code(&self.app, args.id) {
+        if code.contains("env") && self.is_client_code(args.id) {
             let uses = scan_env_uses(args.id, code);
             if !uses.is_empty() {
                 let file = relative(&self.app, Path::new(args.id));
@@ -1039,6 +1086,9 @@ pub(crate) struct RouteState {
     pub(crate) root_layouts: BTreeSet<String>,
     /// Where each route file of a package must be: the entry's import of the file is checked against it.
     pub(crate) mounts: RouteMounts,
+    /// The packages by canonical directory: the read rule of their client code. Made again at each full build, with the
+    /// route table, so that a package that the watch gets later is no library code.
+    pub(crate) owners: ClientOwners,
 }
 
 impl RouteState {
@@ -1050,6 +1100,7 @@ impl RouteState {
     pub(crate) fn of(app: &Path, scan: &RouteScan, client: &[ClientPackage]) -> Result<Self, BuildError> {
         Ok(Self {
             mounts: RouteMounts::of(app, &scan.routes, client)?,
+            owners: ClientOwners::new(app, client)?,
             root_layouts: scan
                 .routes
                 .iter()

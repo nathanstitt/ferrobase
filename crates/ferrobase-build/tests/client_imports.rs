@@ -1,0 +1,430 @@
+//! The read rule of the client code of packages (plan 4e, Task 5, rulings 7, 8 and 33): a client file of a package may
+//! import its own files, npm modules and the schema graph of a required peer. Each test runs on web and on native
+//! (iOS, plain JavaScript); the cross-package and guard tests run in dev too.
+#[path = "support/native_app.rs"]
+#[expect(dead_code, reason = "these tests write their files with their own helper and read none")]
+mod native_app;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use ferrobase_build::dev::{DevOptions, DevWeb, LazyError};
+use ferrobase_build::{
+    BuildOptions, Bytecode, Cancel, ClientPackage, CompileWatch, DevNative, Diagnostic, NativeOptions, Platform, build_native, build_web,
+};
+use native_app::{App, options};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Web,
+    Native,
+    DevWeb,
+    DevNative,
+}
+
+const ALL: [Mode; 2] = [Mode::Web, Mode::Native];
+const WITH_DEV: [Mode; 4] = [Mode::Web, Mode::Native, Mode::DevWeb, Mode::DevNative];
+
+/// The app of a test: its canonical root, and what keeps its directory.
+struct Fixture {
+    root: PathBuf,
+    _keep: Box<dyn std::any::Any>,
+}
+
+fn write(root: &Path, relative: &str, text: &str) {
+    let file = root.join(relative);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+}
+
+/// An app for `mode`, where `@ferrobase/client/schema` resolves from the app.
+fn app(mode: Mode) -> Fixture {
+    if matches!(mode, Mode::Native | Mode::DevNative) {
+        let app = App::new();
+        // The native fixture has a package `notes` of its own.
+        std::fs::remove_dir_all(app.root.join("packages/notes")).unwrap();
+        let root = app.root.clone();
+        return Fixture { root, _keep: Box::new(app) };
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "package.json", "{\"name\": \"tiny\"}");
+    write(&root, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
+    write(&root, "node_modules/one/index.js", "export function createApp() {}\nexport function registerPreloadedRoute() {}\n");
+    write(
+        &root,
+        "node_modules/@ferrobase/client/package.json",
+        "{\"name\": \"@ferrobase/client\", \"exports\": {\"./schema\": \"./schema.js\"}}",
+    );
+    write(&root, "node_modules/@ferrobase/client/schema.js", "export const defineSchema = (x) => x\n");
+    write(&root, "app/index.tsx", "export default function Page() { return 'MARKER_SHELL_HOME' }\n");
+    Fixture { root, _keep: Box::new(dir) }
+}
+
+fn package(root: &Path, name: &str, schema: bool, peers: &[&str]) -> ClientPackage {
+    ClientPackage {
+        name: name.into(),
+        version: "1.0.0".into(),
+        dir: root.join("packages").join(name),
+        companion_missing: None,
+        routes: Some("routes".into()),
+        nav: None,
+        settings: Vec::new(),
+        help: None,
+        native_modules: Vec::new(),
+        schema: schema.then(|| "schema.ts".into()),
+        required_peers: peers.iter().map(|p| (*p).to_string()).collect(),
+        help_tokens: BTreeMap::new(),
+        config_bools: Vec::new(),
+    }
+}
+
+/// `notes` (a schema that imports `./fields.ts`, and one route) and `extra` (a peer `notes` when `peer`), with `body` as
+/// the route of `extra`.
+fn notes_and_extra(root: &Path, body: &str, peer: bool) -> Vec<ClientPackage> {
+    let dir = root.join("packages/notes");
+    write(&dir, "schema.ts", "import { fields } from './fields'\nexport default { name: 'MARKER_NOTES_SCHEMA', fields }\n");
+    write(&dir, "fields.ts", "export const fields = ['MARKER_NOTES_FIELDS']\n");
+    write(&dir, "routes/index.tsx", "export default function Index() { return 'MARKER_NOTES_INDEX' }\n");
+    write(root, "packages/extra/routes/index.tsx", body);
+    vec![package(root, "extra", false, if peer { &["notes"] } else { &[] }), package(root, "notes", true, &[])]
+}
+
+fn texts(dir: &Path) -> String {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|e| e.file_type().is_file())
+        .map(|e| String::from_utf8_lossy(&std::fs::read(e.path()).unwrap()).into_owned())
+        .collect()
+}
+
+fn native_options(watch: CompileWatch) -> NativeOptions {
+    NativeOptions {
+        platform: Platform::Ios,
+        minify: false,
+        bytecode: Bytecode::PlainJs,
+        fingerprint: None,
+        env: ferrobase_build::BuildEnv::new(),
+        cancel: Cancel::new(),
+        react_compiler: ferrobase_build::ReactCompiler::FromApp,
+        cache: None,
+        watch,
+        known_bytecode: Vec::new(),
+        schema_version: None,
+    }
+}
+
+/// A build of `root` for `mode` with `packages`: its text (all the output of a web build, the bundle of a native build,
+/// the bundle of a dev native build, empty for a dev web build), or the diagnostics of its error. A web or native build
+/// is made over a good build of the same app with no package, so a `marker` in the output of a failed build would come
+/// from that build.
+async fn run(mode: Mode, root: &Path, packages: Vec<ClientPackage>, marker: &str) -> Result<String, Vec<Diagnostic>> {
+    let watch = CompileWatch::default().with_client_packages(packages);
+    match mode {
+        Mode::Web => {
+            let out = tempfile::tempdir().unwrap();
+            build_web(root, out.path(), &BuildOptions { minify: false, ..Default::default() }).await.unwrap();
+            assert!(!texts(out.path()).is_empty());
+            let result = build_web(root, out.path(), &BuildOptions { minify: false, watch, ..Default::default() }).await;
+            match result {
+                Ok(_) => Ok(texts(out.path())),
+                Err(error) => {
+                    let errors = error.diagnostics();
+                    assert!(!texts(out.path()).contains(marker), "web: a failed build left {marker} in its output: {errors:#?}");
+                    Err(errors)
+                }
+            }
+        }
+        Mode::Native => {
+            let out = tempfile::tempdir().unwrap();
+            let dir = out.path().join("native");
+            build_native(root, &dir, &native_options(CompileWatch::default())).await.unwrap();
+            assert!(!texts(&dir).is_empty());
+            match build_native(root, &dir, &native_options(watch)).await {
+                Ok(_) => Ok(std::fs::read_to_string(dir.join("bundle.js")).unwrap()),
+                Err(error) => {
+                    let errors = error.diagnostics();
+                    assert!(!texts(&dir).contains(marker), "native: a failed build left {marker} in its output: {errors:#?}");
+                    Err(errors)
+                }
+            }
+        }
+        Mode::DevWeb => {
+            let (dev, first) = DevWeb::start(root, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
+            // A dev route compiles when a page asks for it: its imports meet the read rule then.
+            let mut result = first.build.map(|_| String::new());
+            if result.is_ok() {
+                dev.register_client("c1").await;
+                for id in dev.lazy_ids() {
+                    match dev.lazy(&id, "c1").await {
+                        Ok(chunk) => result = result.map(|text| text + &chunk.code),
+                        Err(LazyError::Failed(errors)) => {
+                            result = Err(errors);
+                            break;
+                        }
+                        Err(LazyError::Unknown) => panic!("{id}: the id of a route is unknown"),
+                    }
+                }
+            }
+            dev.close().await.unwrap();
+            result
+        }
+        Mode::DevNative => {
+            let (dev, first) = DevNative::start(root, ferrobase_build::NativeDevOptions { watch, ..options(Platform::Ios) }).await.unwrap();
+            let result = match first.build {
+                Ok(_) => Ok(dev.bundle().await.unwrap().build_text.to_string()),
+                Err(errors) => Err(errors),
+            };
+            dev.close().await.unwrap();
+            result
+        }
+    }
+}
+
+/// The diagnostics of a build that must fail, with `marker` in none of them.
+async fn refused(mode: Mode, root: &Path, packages: Vec<ClientPackage>, marker: &str) -> Vec<Diagnostic> {
+    match run(mode, root, packages, marker).await {
+        Ok(_) => panic!("{mode:?}: the build took a refused import"),
+        Err(errors) => {
+            assert!(!format!("{errors:?}").contains(marker), "{mode:?}: {errors:#?}");
+            errors
+        }
+    }
+}
+
+/// A build that must pass, with its text.
+async fn built(mode: Mode, root: &Path, packages: Vec<ClientPackage>) -> String {
+    run(mode, root, packages, "MARKER_NONE").await.unwrap_or_else(|errors| panic!("{mode:?}: {errors:#?}"))
+}
+
+/// The first diagnostic, which must have `code` and say each of `says`.
+fn assert_first(mode: Mode, errors: &[Diagnostic], code: &str, says: &[&str]) {
+    let first = errors.first().unwrap_or_else(|| panic!("{mode:?}: no diagnostic"));
+    assert_eq!(first.code, code, "{mode:?}: {errors:#?}");
+    for text in says {
+        assert!(first.message.contains(text), "{mode:?}: {text} is not in {}", first.message);
+    }
+}
+
+/// A package `name` that is a link to a directory outside the app: returns the directory (it lives as long as `keep`).
+fn link(root: &Path, name: &str, keep: &Path) -> PathBuf {
+    let target = keep.join(name);
+    std::fs::create_dir_all(root.join("packages")).unwrap();
+    std::os::unix::fs::symlink(&target, root.join("packages").join(name)).unwrap();
+    target
+}
+
+/// B2, Q2: a package that is a link to a directory outside the app has no `node_modules` of its own. A route file that the
+/// entry imports has the id of its path through the link, and its bare imports resolve; a file that it imports by a
+/// relative path has the real path, and its bare imports do not resolve with no help (ruling 8).
+#[tokio::test]
+async fn a_linked_package_resolves_its_imports() {
+    for mode in ALL {
+        let fixture = app(mode);
+        let outside = tempfile::tempdir().unwrap();
+        let notes = link(&fixture.root, "notes", &outside.path().canonicalize().unwrap());
+        write(
+            &notes,
+            "routes/index.tsx",
+            "import { defineSchema } from '@ferrobase/client/schema'\nimport { helper } from '../lib/helper'\nexport default function Index() { return defineSchema(helper) + 'MARKER_NOTES_INDEX' }\n",
+        );
+        write(
+            &notes,
+            "lib/helper.ts",
+            "import { defineSchema } from '@ferrobase/client/schema'\nexport const helper = defineSchema('MARKER_HELPER')\n",
+        );
+        let text = built(mode, &fixture.root, vec![package(&fixture.root, "notes", false, &[])]).await;
+        assert!(text.contains("MARKER_HELPER") && text.contains("MARKER_NOTES_INDEX"), "{mode:?}");
+    }
+}
+
+/// X1: a package cannot import a file of another package, by a relative path, and (ruling 33) by its name.
+#[tokio::test]
+async fn a_package_file_cannot_import_another_package() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        let body = "import notes from '../../notes/routes/index'\nexport default function E() { return notes }\n";
+        let packages = notes_and_extra(root, body, true);
+        let errors = refused(mode, root, packages.clone(), "MARKER_NOTES_INDEX").await;
+        assert_first(
+            mode,
+            &errors,
+            "client_cross_package_import",
+            &["packages/extra/routes/index.tsx", "(package extra)", "imports ../../notes/routes/index", "a file of notes"],
+        );
+    }
+}
+
+/// X1, twin: the schema graph of a required peer is readable (`schema.ts` and the `fields.ts` that it imports).
+#[tokio::test]
+async fn a_package_can_import_the_schema_graph_of_a_required_peer() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        let body = "import schema from '../../notes/schema'\nexport default function E() { return schema.name }\n";
+        let text = built(mode, root, notes_and_extra(root, body, true)).await;
+        assert!(text.contains("MARKER_NOTES_FIELDS"), "{mode:?}: the schema graph is not in the output");
+    }
+}
+
+/// X1, bare-name twin (ruling 33): the name of a package that the app links in `node_modules` reaches its files all the
+/// same.
+#[tokio::test]
+async fn a_package_cannot_reach_another_package_by_its_name() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        let body = "import notes from '@acme/notes/routes/index'\nexport default function E() { return notes }\n";
+        let packages = notes_and_extra(root, body, true);
+        write(root, "packages/notes/package.json", "{\"name\": \"@acme/notes\"}");
+        std::fs::create_dir_all(root.join("node_modules/@acme")).unwrap();
+        std::os::unix::fs::symlink(root.join("packages/notes"), root.join("node_modules/@acme/notes")).unwrap();
+        let errors = refused(mode, root, packages, "MARKER_NOTES_INDEX").await;
+        assert_first(
+            mode,
+            &errors,
+            "client_cross_package_import",
+            &["packages/extra/routes/index.tsx", "(package extra)", "imports @acme/notes/routes/index", "a file of notes"],
+        );
+    }
+}
+
+/// The guard of server code speaks first: the server code of another package is `server_code_imported`, not a cross
+/// package import (ruling 7: after the server-code guard).
+#[tokio::test]
+async fn the_server_code_of_another_package_is_refused_as_server_code() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "packages/notes/server/util.ts", "export const secret = 'MARKER_REFUSED'\n");
+        let body = "import { secret } from '../../notes/server/util'\nexport default function E() { return secret }\n";
+        let errors = refused(mode, root, notes_and_extra(root, body, true), "MARKER_REFUSED").await;
+        assert_first(mode, &errors, "server_code_imported", &["packages/extra/routes/index.tsx"]);
+    }
+}
+
+/// X2: a package cannot import a file of the app outside `packages/`.
+#[tokio::test]
+async fn a_package_file_cannot_import_the_app() {
+    for mode in ALL {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "lib/db.ts", "export const db = 'MARKER_REFUSED_DB'\n");
+        write(
+            root,
+            "packages/notes/routes/index.tsx",
+            "import { db } from '../../../lib/db'\nexport default function Index() { return db }\n",
+        );
+        let errors = refused(mode, root, vec![package(root, "notes", false, &[])], "MARKER_REFUSED_DB").await;
+        assert_first(
+            mode,
+            &errors,
+            "client_cross_package_import",
+            &["packages/notes/routes/index.tsx", "(package notes)", "imports ../../../lib/db", "a file of the app;"],
+        );
+    }
+}
+
+/// X2, twin: the shell may import a file of a package.
+#[tokio::test]
+async fn the_shell_can_import_a_package_file() {
+    for mode in ALL {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "packages/notes/schema.ts", "export default { name: 'MARKER_NOTES_SCHEMA' }\n");
+        write(root, "packages/notes/routes/index.tsx", "export default function Index() { return 'MARKER_NOTES_INDEX' }\n");
+        write(
+            root,
+            "app/index.tsx",
+            "import schema from '../packages/notes/schema'\nexport default function Page() { return schema.name }\n",
+        );
+        let text = built(mode, root, vec![package(root, "notes", true, &[])]).await;
+        assert!(text.contains("MARKER_NOTES_SCHEMA"), "{mode:?}");
+    }
+}
+
+/// X3: the schema of an optional peer is refused: only a required peer's graph may be read.
+#[tokio::test]
+async fn the_schema_of_an_optional_peer_is_refused() {
+    for mode in ALL {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        let body = "import schema from '../../notes/schema'\nexport default function E() { return schema.name }\n";
+        let errors = refused(mode, root, notes_and_extra(root, body, false), "MARKER_NOTES_SCHEMA").await;
+        assert_first(mode, &errors, "client_cross_package_import", &["(package extra)", "imports ../../notes/schema", "a file of notes"]);
+    }
+}
+
+/// X4: the guards of server code and of hidden files hold for the files of a package.
+#[tokio::test]
+async fn the_guards_hold_for_package_files() {
+    let cases =
+        [("../server/util", "server_code_imported"), ("../.secret.json", "file_refused"), ("ferrobase:server", "server_code_imported")];
+    for mode in WITH_DEV {
+        for (import, code) in cases {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            // Not `server/index.ts`: the web build bundles that entry, so its text would be in the output.
+            write(root, "packages/notes/server/util.ts", "export const secret = 'MARKER_REFUSED'\n");
+            write(root, "packages/notes/.secret.json", "{\"key\": \"MARKER_REFUSED\"}\n");
+            write(
+                root,
+                "packages/notes/routes/index.tsx",
+                &format!("import secret from '{import}'\nexport default function Index() {{ return String(secret) }}\n"),
+            );
+            let errors = refused(mode, root, vec![package(root, "notes", false, &[])], "MARKER_REFUSED").await;
+            assert_first(mode, &errors, code, &["packages/notes/routes/index.tsx", import]);
+        }
+    }
+}
+
+/// X4, twin: an own file and the schema builder of `@ferrobase/client` build.
+#[tokio::test]
+async fn a_package_file_can_import_its_own_files_and_the_schema_builder() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "packages/notes/lib/helper.ts", "export const helper = 'MARKER_HELPER'\n");
+        write(
+            root,
+            "packages/notes/routes/index.tsx",
+            "import { defineSchema } from '@ferrobase/client/schema'\nimport { helper } from '../lib/helper'\nexport default function Index() { return defineSchema(helper) }\n",
+        );
+        let text = built(mode, root, vec![package(root, "notes", false, &[])]).await;
+        assert!(text.contains("MARKER_HELPER"), "{mode:?}");
+    }
+}
+
+/// The error that the plugin makes for an import of app code that does not resolve: Rolldown's own report of a library's
+/// import has the same code, and the text "Could not resolve".
+fn is_app_code_error(diagnostic: &Diagnostic) -> bool {
+    diagnostic.code == "unresolved_import" && diagnostic.message.contains("cannot resolve \"./missing\"")
+}
+
+/// X5: a package that is a link to a directory outside the app is app code: an import that does not resolve is the error
+/// `unresolved_import`, not a library warning, in a route file and in a file that it imports.
+#[tokio::test]
+async fn a_linked_package_is_app_code() {
+    for mode in ALL {
+        let fixture = app(mode);
+        let outside = tempfile::tempdir().unwrap();
+        let notes = link(&fixture.root, "notes", &outside.path().canonicalize().unwrap());
+        write(&notes, "routes/index.tsx", "import './missing'\nexport default function Index() { return 'MARKER_NOTES_INDEX' }\n");
+        let errors = refused(mode, &fixture.root, vec![package(&fixture.root, "notes", false, &[])], "MARKER_NONE").await;
+        assert!(
+            errors.iter().any(|d| is_app_code_error(d) && d.file.as_deref() == Some("packages/notes/routes/index.tsx")),
+            "{mode:?}: {errors:#?}"
+        );
+
+        // The file that the route imports has the real path, outside the app.
+        write(&notes, "routes/index.tsx", "import '../lib/helper'\nexport default function Index() { return 'MARKER_NOTES_INDEX' }\n");
+        write(&notes, "lib/helper.ts", "import './missing'\nexport const helper = 1\n");
+        let errors = refused(mode, &fixture.root, vec![package(&fixture.root, "notes", false, &[])], "MARKER_NONE").await;
+        assert!(
+            errors.iter().any(|d| is_app_code_error(d) && d.file.as_deref().is_some_and(|f| f.ends_with("notes/lib/helper.ts"))),
+            "{mode:?}: {errors:#?}"
+        );
+    }
+}
