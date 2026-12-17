@@ -238,7 +238,7 @@ fn a_failed_rerun_deletes_nothing_and_converges() {
     let output = in_place(app.path(), dir.path(), "test");
     assert!(!output.status.success());
     let stderr = stderr_of(&output);
-    assert!(stderr.contains("seed_failed") && stderr.contains("partly re-seeded"), "{stderr}");
+    assert!(stderr.contains("seed_failed") && stderr.contains("partly re-seeded; run the seed again: "), "{stderr}");
     let n1 = seed_row_id("demo", "test", "n1").unwrap();
     assert_eq!(row(&db, "demo_notes", &n1).unwrap()["title"], "first-b");
     assert_eq!(table(&db, "demo_notes").len(), 3, "nothing is deleted");

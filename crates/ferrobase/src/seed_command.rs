@@ -72,8 +72,9 @@ pub(crate) struct Plan {
 pub(crate) fn plan_of(layers: &Layers, registry: &Registry, env: Option<&str>, limit_ms: Option<u64>) -> anyhow::Result<Plan> {
     let env = seed_env_of(env, layers, registry, DEFAULT_ENV)?;
     let limit = seed_limit_of(limit_ms, layers, registry)?;
-    let now =
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(0));
+    // A clock that cannot be read is an error: a seed clock that starts at the epoch would put the dates of the rows in 1970.
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).context("the system clock is before 1970")?;
+    let now = i64::try_from(since.as_millis()).context("the system clock is too far in the future")?;
     let start_ms = seed_start_of(layers, registry)?.start_ms(now);
     Ok(Plan { env, limit, start_ms })
 }
@@ -88,7 +89,11 @@ pub async fn run(args: SeedArgs) -> anyhow::Result<Outcome> {
     let json = args.json;
     let report = match control::reach(&args.data) {
         Ok(Reach::Socket(stream)) => through_server(stream, &args).await?,
-        Ok(Reach::Direct(lock)) => {
+        Ok(Reach::Direct(plain)) => {
+            // The lock of every other command (it also refuses a cut restore). The plain lock goes first: a second lock of the
+            // same file from this process would not be granted.
+            drop(plain);
+            let lock = crate::lock_data_dir(&args.data)?;
             let done = direct(&args).await;
             // The lock goes last: the moves and the stop of the backend end before it.
             drop(lock);
@@ -120,10 +125,12 @@ fn text_of(report: &Value) -> String {
 /// The op `seed.run` of the server that holds the directory. The answer comes when the run ends (ruling 49).
 async fn through_server(stream: std::os::unix::net::UnixStream, args: &SeedArgs) -> anyhow::Result<Value> {
     let limit_ms = args.limit.map(|limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX));
+    // The server seeds with the app of its start: the op compares this path with its own, so that `--app` is not ignored.
+    let app = std::fs::canonicalize(&args.app).with_context(|| format!("cannot read {}", args.app.display()))?;
     let request = json!({
         "v": control::VERSION,
         "op": "seed.run",
-        "args": { "env": args.env, "productionSeed": args.production_seed, "limitMs": limit_ms },
+        "args": { "app": app, "env": args.env, "productionSeed": args.production_seed, "limitMs": limit_ms },
     });
     let answer = control::call(stream, &request).await.map_err(|error| anyhow!("{}: {}", error.code, error.message))?;
     if answer["ok"] == true {
@@ -270,6 +277,8 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
 /// A fresh run for a directory with no database (rulings 19, 47).
 async fn fresh(args: &SeedArgs) -> anyhow::Result<SeedReport> {
     let data = &args.data;
+    // The settings and the app first: a refusal of them removes nothing.
+    let Prepared { inputs, auth, env_values, secret_keys, settings, plan, .. } = prepare(args).await?;
     let db = data.join("db");
     // `db/` with no database in it: an empty directory is replaced by the move; anything else is not ours to remove.
     if std::fs::symlink_metadata(&db).is_ok() {
@@ -281,7 +290,6 @@ async fn fresh(args: &SeedArgs) -> anyhow::Result<SeedReport> {
     remove_path(&data.join("files"))?;
     let scratch = data.join("seed-run");
     remove_path(&scratch)?;
-    let Prepared { inputs, auth, env_values, secret_keys, settings, plan, .. } = prepare(args).await?;
     std::fs::DirBuilder::new().mode(0o700).create(&scratch).with_context(|| format!("cannot make {}", scratch.display()))?;
     let kind = RunKind::Fresh(Box::new(FreshRun {
         dir: &scratch,

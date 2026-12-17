@@ -48,6 +48,9 @@ use crate::{
     server_code_settings::ServerCodeSettings,
 };
 
+/// The start of the text of a failed in-place run; the error of the cause follows it.
+pub(crate) const PARTLY_DONE: &str = "partly re-seeded; run the seed again: ";
+
 /// The handles of a running backend that an in-place run uses (ruling 39): owned, so that the run outlives the borrow of
 /// the backend. The pool of the backend is not here: the seed pool of an in-place run is its own, and the `after` runs
 /// of its commits stay on the pool of the backend (ruling 45).
@@ -343,7 +346,7 @@ impl Drive<'_> {
                 let mut text = format!("{error:#}");
                 if self.clock.is_none() {
                     tracing::warn!(event = "seed_partly_done", env = %self.env.as_str(), run, "seed_partly_done: partly re-seeded; run the seed again");
-                    text.push_str(" (partly re-seeded; run the seed again)");
+                    text = format!("{PARTLY_DONE}{text}");
                 }
                 if let Err(end_error) = self.end(run, Some(text.clone())).await {
                     tracing::error!("the failed seed run was not recorded: {end_error:#}");

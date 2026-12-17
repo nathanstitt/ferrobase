@@ -92,6 +92,8 @@ pub struct LiveSeed {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RunArguments {
+    /// The app directory of the command: the server seeds with the app of its start, so the two must be one.
+    app: std::path::PathBuf,
     env: Option<String>,
     #[serde(default)]
     production_seed: bool,
@@ -99,8 +101,15 @@ struct RunArguments {
 }
 
 /// The refusals of a seed that have a code of their own.
-const SEED_CODES: [&str; 6] =
-    ["seed_env_name", "invalid_config", "seed_job_failed", "seed_failed", "production_seed_needed", "seed_migrations_pending"];
+const SEED_CODES: [&str; 7] = [
+    "seed_env_name",
+    "invalid_config",
+    "seed_job_failed",
+    "seed_failed",
+    "production_seed_needed",
+    "seed_migrations_pending",
+    "seed_app_mismatch",
+];
 
 impl LiveSeed {
     pub(crate) fn new(setup: SeedSetup, handles: &LiveHandles, pool: &Arc<Pool>) -> LiveSeed {
@@ -126,21 +135,21 @@ impl LiveSeed {
     /// The op `seed.run { env, productionSeed, limitMs }`: the seeds on the database of this backend. It answers when the run
     /// ends (ruling 49).
     async fn run(&self, args: Value) -> Result<Value, AuthError> {
-        let RunArguments { env, production_seed, limit_ms } =
-            serde_json::from_value(args).map_err(|_| invalid("seed.run", "the arguments are env, productionSeed and limitMs"))?;
+        let RunArguments { app, env, production_seed, limit_ms } =
+            serde_json::from_value(args).map_err(|_| invalid("seed.run", "the arguments are app, env, productionSeed and limitMs"))?;
+        let own = std::fs::canonicalize(&self.inputs.app.dir)
+            .map_err(|error| AuthError::storage(format!("cannot read {}: {error}", self.inputs.app.dir.display())))?;
+        if std::fs::canonicalize(&app).ok().as_ref() != Some(&own) {
+            return Err(AuthError::new(
+                "seed_app_mismatch",
+                409,
+                format!("the server runs the app {}, not {}: give its app directory", own.display(), app.display()),
+            ));
+        }
         let plan =
             crate::seed_command::plan_of(&self.layers, &self.registry, env.as_deref(), limit_ms).map_err(|error| seed_refusal(&error))?;
         let handles = self.handles.upgrade().ok_or_else(|| AuthError::new("unavailable_here", 503, "the server is stopping"))?;
-        // A reload swapped the pool: the inputs of this op are those of the start, and a seed pool beside a newer main pool
-        // would run code that the server does not run (ruling 43).
-        let current = self.pool.upgrade().map(|pool| pool.generation().0);
-        if current != Some(self.generation) {
-            return Err(AuthError::new(
-                "seed_reload_pending",
-                409,
-                "the server reloaded its server code after its start: restart the server, then run the seed again",
-            ));
-        }
+        self.check_generation("after its start")?;
         let _run = self
             .one_run
             .clone()
@@ -171,6 +180,8 @@ impl LiveSeed {
         if self.hold {
             crate::seed_snapshot::hold_line("seed_run_held").await.map_err(|error| AuthError::storage(format!("{error:#}")))?;
         }
+        // A reload can come while the run waits for the lock or for the hold: the check is made again just before the run.
+        self.check_generation("while the seed waited")?;
         let run = SeedRun {
             inputs: &self.inputs,
             kind: RunKind::InPlace(handles),
@@ -180,7 +191,24 @@ impl LiveSeed {
             server_code: self.server_code.clone(),
         };
         let report = run_seeds(run).await.map_err(|error| failed(&error))?;
+        // A reload during the run: the seed pool ran the old code beside the new one. The run is done and recorded, but it is
+        // not reported as a success: the next run, after a restart, runs the code that the server runs.
+        self.check_generation("during the run")?;
         serde_json::to_value(report).map_err(|error| AuthError::storage(format!("the report does not serialize: {error}")))
+    }
+
+    /// A reload swapped the pool: the inputs of this op are those of the start, and a seed pool beside a newer main pool would
+    /// run code that the server does not run (ruling 43). `when` says where the reload came.
+    fn check_generation(&self, when: &str) -> Result<(), AuthError> {
+        let current = self.pool.upgrade().map(|pool| pool.generation().0);
+        if current == Some(self.generation) {
+            return Ok(());
+        }
+        Err(AuthError::new(
+            "seed_reload_pending",
+            409,
+            format!("the server reloaded its server code {when}: restart the server, then run the seed again"),
+        ))
     }
 }
 
@@ -194,7 +222,9 @@ fn seed_refusal(error: &anyhow::Error) -> AuthError {
 /// The failure of a run: the code of the text, else `seed_failed`.
 fn failed(error: &anyhow::Error) -> AuthError {
     let text = format!("{error:#}");
-    let code = SEED_CODES.iter().find(|code| text.starts_with(*code)).copied().unwrap_or("seed_failed");
+    // The text of a failed in-place run starts with the advice; the code of the cause follows it.
+    let cause = text.strip_prefix(crate::seed_run::PARTLY_DONE).unwrap_or(&text);
+    let code = SEED_CODES.iter().find(|code| cause.starts_with(*code)).copied().unwrap_or("seed_failed");
     AuthError::new(code, 500, text)
 }
 

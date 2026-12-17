@@ -271,16 +271,12 @@ async fn the_demo_reset_on_a_running_server() {
         .send_string(&json!({"name": "Visitor"}).to_string())
         .unwrap();
     assert_eq!(patched.status(), 200);
-    let changed = auth_json(data.path(), &["set-password", "--user", &ann, "--password-stdin"], "a long password of the visitor\n");
-    assert_eq!(changed["ok"], true, "{changed}");
-    assert_eq!(sign_in_status(&server, "ann@example.test", SEED_PASSWORD), 401, "the password is the visitor's now");
     person(data.path(), "visitor@example.test", "member", false);
 
     let report = report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
     assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(2), Some("done")), "{report}");
-    // The new password of the visitor ended the sessions of the first client: a new client reads what the run left.
-    let watch = Watch::connect(&server, &token_of(data.path(), &ann)).await;
-    assert_eq!(watch.title(&n1), Some("first"), "the title of the demo note is set back");
+    // The client that was open all along gets the change of the run.
+    watch.until(|watch| watch.title(&n1) == Some("first")).await;
     assert_eq!(watch.title(&own), Some("mine"), "the note of the visitor is not changed");
     let db = db_of(data.path());
     let users = table(&db, "users");
@@ -288,6 +284,12 @@ async fn the_demo_reset_on_a_running_server() {
     let ann_row = users.iter().find(|row| row["id"] == ann.as_str()).unwrap();
     assert_eq!(ann_row["name"], "Ann", "the name of the demo user is set back");
     assert_eq!(table(&db, "demo_notes").iter().find(|row| row["id"] == own.as_str()).unwrap()["title"], "mine");
+
+    // The password of the visitor: the next run sets the seed password back.
+    let changed = auth_json(data.path(), &["set-password", "--user", &ann, "--password-stdin"], "a long password of the visitor\n");
+    assert_eq!(changed["ok"], true, "{changed}");
+    assert_eq!(sign_in_status(&server, "ann@example.test", SEED_PASSWORD), 401, "the password is the visitor's now");
+    report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
     assert_eq!(sign_in_status(&server, "ann@example.test", SEED_PASSWORD), 200, "the seed password works again");
 }
 
@@ -436,4 +438,98 @@ fn a_new_directory_keeps_its_env_key() {
     report_of(&run(&mut seed_cli(app.path(), plain.path(), "test", &[])));
     let mode = std::fs::metadata(plain.path().join("secret.key")).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
+}
+
+/// A data directory that a restore left cut in the middle of its switch: the marker, the restored key and a restored file,
+/// and no database.
+fn cut_restore_directory() -> tempfile::TempDir {
+    let data = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(data.path().join("restore")).unwrap();
+    std::fs::write(data.path().join("restore/switching"), "set1\nreplace=false\nfrom=target\n").unwrap();
+    std::fs::write(data.path().join("secret.key"), "restored key").unwrap();
+    std::fs::create_dir_all(data.path().join("files")).unwrap();
+    std::fs::write(data.path().join("files/keep"), "restored file").unwrap();
+    data
+}
+
+/// A directory with a cut restore is refused before any removal: the restored key and files stay, and no database is made.
+#[test]
+fn a_cut_restore_is_refused_before_any_removal() {
+    let app = fixture_app();
+    let data = cut_restore_directory();
+    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    assert!(!refused.status.success(), "{}", stderr_of(&refused));
+    assert!(stderr_of(&refused).contains("cut in the middle"), "{}", stderr_of(&refused));
+    assert_eq!(std::fs::read_to_string(data.path().join("secret.key")).unwrap(), "restored key");
+    assert_eq!(std::fs::read_to_string(data.path().join("files/keep")).unwrap(), "restored file");
+    assert!(!data.path().join("db").exists(), "no database");
+    assert!(!data.path().join("seed-run").exists(), "no scratch directory");
+}
+
+/// A setting that the run refuses stops it before any removal: the key and the files of a directory with no database stay.
+#[test]
+fn a_bad_setting_is_refused_before_any_removal() {
+    let app = fixture_app();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(data.path().join("secret.key"), "a key").unwrap();
+    std::fs::create_dir_all(data.path().join("files")).unwrap();
+    std::fs::write(data.path().join("files/keep"), "a file").unwrap();
+    let refused = run(&mut seed_cli(app.path(), data.path(), "Bad_Name", &[]));
+    assert!(!refused.status.success(), "{}", stderr_of(&refused));
+    assert!(stderr_of(&refused).contains("seed_env_name"), "{}", stderr_of(&refused));
+    assert_eq!(std::fs::read_to_string(data.path().join("secret.key")).ok().as_deref(), Some("a key"));
+    assert_eq!(std::fs::read_to_string(data.path().join("files/keep")).ok().as_deref(), Some("a file"));
+}
+
+/// P4 through the op: a server on a directory that no development run marked refuses the seed without the flag, and runs it
+/// with the flag.
+#[test]
+fn the_op_needs_the_production_flag() {
+    let app = fixture_app();
+    let data = tempfile::tempdir().unwrap();
+    let _server = start_command(&mut serve_command(app.path(), data.path()));
+    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    assert!(!refused.status.success());
+    assert!(stderr_of(&refused).contains("production_seed_needed"), "{}", stderr_of(&refused));
+    assert!(table(&db_of(data.path()), "users").is_empty(), "a refusal seeds nothing");
+    let report = report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &["--production-seed"])));
+    assert_eq!(report["state"], "done", "{report}");
+    assert_eq!(column(&table(&db_of(data.path()), "users"), "email"), ["ann@example.test"]);
+}
+
+/// Through the socket the app of the command must be the app of the server: another app is refused, and nothing is seeded.
+#[test]
+fn the_op_refuses_another_app() {
+    let (app, data) = seeded();
+    let _server = start_command(&mut serve_command(app.path(), data.path()));
+    let other = fixture_app();
+    let before = dump(&db_of(data.path()));
+    let refused = run(&mut seed_cli(other.path(), data.path(), "test", &[]));
+    assert!(!refused.status.success());
+    assert!(stderr_of(&refused).contains("seed_app_mismatch"), "{}", stderr_of(&refused));
+    assert_eq!(dump(&db_of(data.path())), before, "a refusal seeds nothing");
+}
+
+/// A reload while a run waits: the run does not go on with the old code. It ends with `seed_reload_pending`, and the rows
+/// stay as they were.
+#[test]
+fn a_reload_during_a_run_refuses_the_run() {
+    let (app, data) = seeded();
+    let (server, mut stdin, lines) = start_test_server(app.path(), data.path(), &["--test-hold-seed"]);
+    let mut first = seed_cli(app.path(), data.path(), "test", &[]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    wait_line(&lines, "seed_run_held");
+    let before = dump(&db_of(data.path()));
+    let path = app.path().join(DEMO_SERVER);
+    let code = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{code}\n// a change during the run\n")).unwrap();
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(server.child.id()).unwrap());
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
+    wait_line(&lines, "reloaded");
+    stdin.write_all(b"\n").unwrap();
+    stdin.flush().unwrap();
+    first.stdin.take();
+    let output = first.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(stderr_of(&output).contains("seed_reload_pending"), "{}", stderr_of(&output));
+    assert_eq!(dump(&db_of(data.path())), before, "the run wrote nothing");
 }
