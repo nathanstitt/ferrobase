@@ -872,9 +872,14 @@ mod tests {
         assert!(!is_empty(data_with("INSERT INTO _kv (id) VALUES ('k')").path()).unwrap(), "a key-value row");
         assert!(!is_empty(data_with("UPDATE _meta SET value = 1 WHERE key = 'seq'").path()).unwrap(), "a write");
         // Fix round 1, item 5: a restore deletes the keyed rows, so a database with one of them is not empty.
-        for table in ["_oauth_providers", "_tls_certs", "_acme_accounts", "_totp"] {
-            let more = format!("INSERT INTO {table} (id) VALUES ('x')");
-            assert!(!is_empty(data_with(&more).path()).unwrap(), "a row of {table}");
+        let keyed = [
+            ("_oauth_providers", "INSERT INTO _oauth_providers (id) VALUES ('x')"),
+            ("_tls_certs", "INSERT INTO _tls_certs (id) VALUES ('x')"),
+            ("_acme_accounts", "INSERT INTO _acme_accounts (id) VALUES ('x')"),
+            ("_totp", "INSERT INTO _totp (id) VALUES ('x')"),
+        ];
+        for (table, insert) in keyed {
+            assert!(!is_empty(data_with(insert).path()).unwrap(), "a row of {table}");
         }
     }
 
@@ -952,11 +957,15 @@ mod tests {
         ..ferrobase_pkg_fbtest::DECL
     };
 
-    struct Plain;
+    /// `plain` at another version.
+    const PLAIN_NEXT: ferrobase_packages::rust::PackageDecl = ferrobase_packages::rust::PackageDecl { version: "99.0.0", ..PLAIN };
+
+    /// A test Rust package with the decl that it holds.
+    struct Plain(&'static ferrobase_packages::rust::PackageDecl);
 
     impl ferrobase_packages::rust_package::RustPackage for Plain {
         fn decl(&self) -> &'static ferrobase_packages::rust::PackageDecl {
-            &PLAIN
+            self.0
         }
 
         fn router(&self, _cx: &Arc<ferrobase_packages::rust_package::PackageContext>) -> axum::Router {
@@ -996,9 +1005,15 @@ mod tests {
         let same = inputs_with(again.path(), vec![Arc::new(ferrobase_pkg_fbtest::Fbtest)]).await;
         assert_eq!(key(&fbtest), key(&same), "and it is stable");
 
+        // The version: the same package at two versions gives two keys.
+        let (first, second) = (app(), app());
+        let old = inputs_with(first.path(), vec![Arc::new(Plain(&PLAIN))]).await;
+        let new = inputs_with(second.path(), vec![Arc::new(Plain(&PLAIN_NEXT))]).await;
+        assert_ne!(key(&old), key(&new), "the version of the Rust package is in the key");
+
         // No JS seed here, so only the Rust decl can make a seed.
         let empty = tempfile::tempdir().unwrap();
-        let plain = inputs_with(empty.path(), vec![Arc::new(Plain)]).await;
+        let plain = inputs_with(empty.path(), vec![Arc::new(Plain(&PLAIN))]).await;
         assert!(!has_seed(&plain.app), "a Rust package with has_seed false has no seed");
         let seeded = tempfile::tempdir().unwrap();
         let rust = inputs_with(seeded.path(), vec![Arc::new(ferrobase_pkg_fbtest::Fbtest)]).await;
