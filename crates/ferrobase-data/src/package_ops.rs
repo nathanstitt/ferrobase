@@ -170,8 +170,12 @@ fn bad_state() -> WriteError {
 }
 
 /// Ends each active operation, which a stop left (ruling 28): one at the step `committed` becomes `done_with_errors`
-/// (`interrupted_after_commit`), the others `interrupted` with the step that they reached. Gives the ids.
-fn interrupt_on(conn: &Connection, now_ms: i64) -> Result<Vec<String>, WriteError> {
+/// (`interrupted_after_commit`), the others `interrupted` with the step that they reached. Gives the ids. The caller holds
+/// the lock of the data directory, so no live process owns an active row.
+///
+/// # Errors
+/// `storage` for a failure of SQLite.
+pub fn interrupt_ops_on(conn: &Connection, now_ms: i64) -> Result<Vec<String>, WriteError> {
     let active: Vec<(String, Option<String>)> = {
         let mut statement = conn
             .prepare("SELECT id, step FROM _package_ops WHERE state IN ('planned', 'running') ORDER BY rowid")
@@ -336,7 +340,7 @@ impl Database {
     /// `WriteError` of the writer.
     pub fn interrupt_ops(&self) -> Result<Vec<String>, WriteError> {
         let now_ms = self.now_ms();
-        let (_, ids) = self.system_write(Vec::new(), move |tx| interrupt_on(tx, now_ms))?;
+        let (_, ids) = self.system_write(Vec::new(), move |tx| interrupt_ops_on(tx, now_ms))?;
         Ok(ids)
     }
 }

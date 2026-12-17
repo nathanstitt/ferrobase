@@ -536,6 +536,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("package_ops::Database::op", Bound::Unruled("reads the record of package operations only: no row of a collection")),
     ("package_ops::Database::ops", Bound::Unruled("reads the record of package operations only: no row of a collection")),
     ("package_ops::Database::interrupt_ops", Bound::Unruled("writes the record of package operations only: no row of a collection")),
+    ("package_ops::interrupt_ops_on", Bound::Unruled("writes the record of package operations only: no row of a collection")),
     ("package_ops::op_on", Bound::Unruled("reads the record of package operations only: no row of a collection")),
     ("package_ops::ops_on", Bound::Unruled("reads the record of package operations only: no row of a collection")),
     (

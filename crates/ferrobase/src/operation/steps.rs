@@ -34,6 +34,7 @@ use crate::{
     backend::{self, PRE_MIGRATION_KEEP},
     blob_source::FilesBlobSource,
     file_settings::FileSettings,
+    seed_run::off_the_workers,
 };
 
 /// The most rows that `package ops` lists.
@@ -138,8 +139,7 @@ fn stored_dir(row: &PackageRow) -> Option<PathBuf> {
 
 /// The manifest of the local operator directory `path` and its canonical path.
 async fn local_manifest(app_dir: &Path, path: &Path) -> Result<(CompiledManifest, PathBuf), OpRefused> {
-    let dir = path
-        .canonicalize()
+    let dir = off_the_workers(|| path.canonicalize())
         .map_err(|error| OpRefused::new("package_source_gone", format!("the directory {} cannot be read: {error}", path.display())))?;
     let manifest = crate::manifest::load_manifest_at(app_dir, &dir).await.map_err(|error| {
         match error.chain().find_map(|cause| cause.downcast_ref::<ferrobase_packages::manifest::ManifestError>()) {
@@ -360,23 +360,81 @@ fn private_tables_of_removal(
     Ok(Some(names.into_iter().filter(|name| name.starts_with('_')).collect()))
 }
 
-/// The losses of the downs of a downgrade, with the rows of their tables. A `DROP TABLE` of a table that the same section
-/// makes again (`RENAME TO` the name: the rebuild of a generated down) or whose column the section names is no loss of
-/// the whole table: the copy keeps its rows.
+/// The prefix of a loss line of a down section (the text that `migrate generate` writes).
+const LOSS_LINE: &str = "-- This step loses the data of: ";
+
+/// The name of the statement `tokens` when it is exactly `<words…> <name>`: the words of `words`, in order, then one name.
+fn statement_name(tokens: &[ferrobase_migrate::lex::Token<'_>], words: &[&str]) -> Option<String> {
+    let (last, head) = tokens.split_last()?;
+    if head.len() != words.len() || !head.iter().zip(words).all(|(token, word)| token.is_word(word)) {
+        return None;
+    }
+    last.name()
+}
+
+/// The tables of `section` that a `DROP TABLE` drops only as the generated rebuild of a table: the statement before the
+/// drop is `INSERT INTO <new> … SELECT … FROM <table>`, and the statement after it is exactly `ALTER TABLE <new> RENAME
+/// TO <table>`, with the same `<new>`. The copy keeps the rows. A table that any other `DROP TABLE` drops is not in the
+/// set: a hand-written drop, or a drop next to a comment with the same text, is a loss.
+fn rebuilt_only(section: &str) -> Result<BTreeSet<String>, String> {
+    use ferrobase_migrate::lex::TokenKind;
+    let tokens = ferrobase_migrate::lex::tokenize(section).map_err(|error| error.to_string())?;
+    let statements: Vec<&[ferrobase_migrate::lex::Token<'_>]> =
+        tokens.split(|token| token.kind == TokenKind::Semicolon).filter(|statement| !statement.is_empty()).collect();
+    let (mut rebuilt, mut dropped) = (BTreeSet::new(), BTreeSet::new());
+    for (index, statement) in statements.iter().enumerate() {
+        let Some(table) =
+            statement_name(statement, &["DROP", "TABLE"]).or_else(|| statement_name(statement, &["DROP", "TABLE", "IF", "EXISTS"]))
+        else {
+            continue;
+        };
+        let copy = index.checked_sub(1).and_then(|before| statements.get(before)).and_then(|before| {
+            let into = before.len() > 4 && before[0].is_word("INSERT") && before[1].is_word("INTO");
+            let from =
+                before.len() >= 2 && before[before.len() - 2].is_word("FROM") && before[before.len() - 1].name().as_ref() == Some(&table);
+            let select = before.iter().any(|token| token.is_word("SELECT"));
+            (into && from && select).then(|| before[2].name()).flatten()
+        });
+        let renamed = statements.get(index + 1).and_then(|after| {
+            let shape = after.len() == 6 && after[0].is_word("ALTER") && after[1].is_word("TABLE") && after[3].is_word("RENAME");
+            (shape && after[4].is_word("TO") && after[5].name().as_ref() == Some(&table)).then(|| after[2].name()).flatten()
+        });
+        match (copy, renamed) {
+            (Some(new), Some(again)) if new == again => rebuilt.insert(table),
+            _ => dropped.insert(table),
+        };
+    }
+    Ok(rebuilt.difference(&dropped).cloned().collect())
+}
+
+/// The losses of a stored down section that need the permission of spec 8.4: each loss of [`ferrobase_migrate::down_losses`]
+/// but the whole-table loss of a table that the section drops only as a generated rebuild ([`rebuilt_only`]) and that no
+/// loss line names whole.
+fn counted_losses(section: &str) -> Result<Vec<ferrobase_migrate::Loss>, String> {
+    let losses = ferrobase_migrate::down_losses(section).map_err(|error| error.to_string())?;
+    let rebuilt = rebuilt_only(section)?;
+    let declared: BTreeSet<&str> = section
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix(LOSS_LINE))
+        .flat_map(|list| list.split(',').map(str::trim))
+        .filter(|item| !item.contains('.'))
+        .collect();
+    Ok(losses
+        .into_iter()
+        .filter(|loss| loss.column.is_some() || !rebuilt.contains(&loss.table) || declared.contains(loss.table.as_str()))
+        .collect())
+}
+
+/// The losses of the downs of a downgrade, with the rows of their tables ([`counted_losses`]).
 fn losses_of(conn: &rusqlite::Connection, ledger: &[LedgerEntry], downs: &[LedgerDown]) -> Result<Vec<Value>, OpRefused> {
     let mut found = Vec::new();
     for down in downs {
         for name in &down.names {
             let Some(row) = ledger.iter().find(|row| row.package == down.package.as_str() && row.name == *name) else { continue };
             let Some(section) = &row.down else { continue };
-            let losses = ferrobase_migrate::down_losses(section)
-                .map_err(|error| OpRefused::new("parse", format!("the down of {}/{}: {error}", row.package, row.name)))?;
+            let losses = counted_losses(section)
+                .map_err(|error| OpRefused::new("migration_parse", format!("the down of {}/{}: {error}", row.package, row.name)))?;
             for loss in &losses {
-                let rebuilt = section.contains(&format!("RENAME TO \"{}\"", loss.table))
-                    || losses.iter().any(|other| other.table == loss.table && other.column.is_some());
-                if loss.column.is_none() && rebuilt {
-                    continue;
-                }
                 let rows = ferrobase_data::uninstall::count_rows_on(conn, &down.package, &loss.table)
                     .map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
                 found.push(
@@ -388,6 +446,16 @@ fn losses_of(conn: &rusqlite::Connection, ledger: &[LedgerEntry], downs: &[Ledge
     Ok(found)
 }
 
+/// The migrations of the downgraded package `name` in the new set. There is no fallback: an empty list of files would
+/// reverse every applied file of the package (or of core).
+fn older_migrations(migrations: &[PackageMigrations], name: &str) -> Result<PackageMigrations, OpRefused> {
+    migrations
+        .iter()
+        .find(|package| package.package.as_str() == name)
+        .cloned()
+        .ok_or_else(|| OpRefused::new("plan_internal_error", format!("the new set has no migrations of the downgraded package {name:?}")))
+}
+
 /// Step 1: the plan on a read-only open, with every refusal (ruling 25).
 async fn plan_step(app_dir: &Path, data: &Path, request: &OpRequest, dir: &mut DirSettings) -> Result<Planned, OpRefused> {
     let internal = |error: anyhow::Error| OpRefused::new("plan_internal_error", format!("{error:#}"));
@@ -396,14 +464,14 @@ async fn plan_step(app_dir: &Path, data: &Path, request: &OpRequest, dir: &mut D
         return Err(OpRefused::new("plan_failed", "the plan failed (test fault)"));
     }
     let rust = rust_packages().map_err(internal)?;
-    let (rows, ledger) = {
+    let (rows, ledger) = off_the_workers(|| {
         let conn = super::record::read_only(data).map_err(internal)?.ok_or_else(|| {
             OpRefused::new("no_database", format!("the data directory {} has no database: start `ferrobase serve` once", data.display()))
         })?;
         let rows = ferrobase_data::packages::rows_on(&conn).map_err(|error| internal(error.into()))?;
         let ledger = ferrobase_migrate::ledger(&conn).map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
-        (rows, ledger)
-    };
+        Ok::<_, OpRefused>((rows, ledger))
+    })?;
     let asked = asked(app_dir, request, &rows, &rust).await?;
     let installed = installed_of(&rows)?;
     let binary = PackageVersion::parse(env!("CARGO_PKG_VERSION")).map_err(|error| internal(anyhow::anyhow!("{error}")))?;
@@ -428,112 +496,123 @@ async fn plan_step(app_dir: &Path, data: &Path, request: &OpRequest, dir: &mut D
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;
     let migrations = backend::migrations_of(&new_app).map_err(internal)?;
 
-    let conn = super::record::read_only(data).map_err(internal)?.ok_or_else(|| OpRefused::new("no_database", "the database is gone"))?;
-    // The downs: a downgrade goes back to the files of the older version; an uninstall is a down of every applied file.
-    let mut downs = Vec::new();
-    for change in &asked.changes {
-        let Change::Downgrade(manifest, _) = change else { continue };
-        let older = migrations.iter().find(|package| package.package.as_str() == manifest.name).cloned();
-        let older = older.unwrap_or_else(|| PackageMigrations {
-            package: PackageName::parse(&manifest.name).unwrap_or_else(|_| PackageName::core()),
-            files: Vec::new(),
-            private_tables: None,
-        });
-        let names = ferrobase_migrate::downgrade_downs(&ledger, &older).map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
-        if !names.is_empty() {
-            downs.push(LedgerDown { package: older.package.clone(), names, sql_only: false, private_tables: older.private_tables.clone() });
+    // The reads of the database (and the `dbstat` counts, which read each page of a table) block: off the async workers.
+    let (downs, removals) = off_the_workers(|| -> Result<(Vec<LedgerDown>, Vec<Removal>), OpRefused> {
+        let conn =
+            super::record::read_only(data).map_err(internal)?.ok_or_else(|| OpRefused::new("no_database", "the database is gone"))?;
+        // The downs: a downgrade goes back to the files of the older version; an uninstall is a down of every applied file.
+        let mut downs = Vec::new();
+        for change in &asked.changes {
+            let Change::Downgrade(manifest, _) = change else { continue };
+            let older = older_migrations(&migrations, &manifest.name)?;
+            let names =
+                ferrobase_migrate::downgrade_downs(&ledger, &older).map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
+            if !names.is_empty() {
+                downs.push(LedgerDown {
+                    package: older.package.clone(),
+                    names,
+                    sql_only: false,
+                    private_tables: older.private_tables.clone(),
+                });
+            }
         }
-    }
-    let mut removals = Vec::new();
-    for package in &asked.uninstall {
-        let Some(row) = rows.iter().find(|row| row.name == package.as_str()) else { continue };
-        let no_down = ferrobase_migrate::files_with_no_down(&ledger, package);
-        if !no_down.is_empty() {
+        let mut removals = Vec::new();
+        for package in &asked.uninstall {
+            let Some(row) = rows.iter().find(|row| row.name == package.as_str()) else { continue };
+            let no_down = ferrobase_migrate::files_with_no_down(&ledger, package);
+            if !no_down.is_empty() {
+                return Err(OpRefused {
+                    code: "uninstall_needs_down".to_string(),
+                    message: format!(
+                        "the package {package} has applied migrations with no down section ({}), so it cannot be uninstalled; nothing was changed",
+                        no_down.join(", ")
+                    ),
+                    details: no_down,
+                });
+            }
+            let mut names: Vec<String> =
+                ledger.iter().filter(|entry| entry.package == package.as_str()).map(|entry| entry.name.clone()).collect();
+            names.sort();
+            names.reverse();
+            let (collections, file_fields) = stored_collections(row, package)?;
+            let private_tables = private_tables_of_removal(&conn, row, package, &rust)?;
+            let down = LedgerDown { package: package.clone(), names, sql_only: true, private_tables };
+            removals.push(Removal { package: package.clone(), collections, file_fields, down });
+        }
+        // Each down of a downgrade must be reversible from the ledger, before any write.
+        for down in &downs {
+            for name in &down.names {
+                let Some(entry) = ledger.iter().find(|entry| entry.package == down.package.as_str() && entry.name == *name) else {
+                    continue;
+                };
+                if entry.down.is_none() {
+                    let error = RunError::NoDown { package: down.package.clone(), file: name.clone() };
+                    return Err(OpRefused::new(error.code(), error.to_string()));
+                }
+                if entry.data_step && entry.down_step.is_none() {
+                    let error = RunError::Irreversible { package: down.package.clone(), name: name.clone() };
+                    return Err(OpRefused::new(error.code(), error.to_string()));
+                }
+            }
+        }
+        let all_downs: Vec<LedgerDown> = downs.iter().cloned().chain(removals.iter().map(|removal| removal.down.clone())).collect();
+        plan.down = all_downs.iter().flat_map(|down| down.names.iter().map(|name| (down.package.to_string(), stem(name)))).collect();
+
+        // The ups: the files of the new set that the ledger lacks after the downs.
+        let downed: BTreeSet<(String, String)> =
+            all_downs.iter().flat_map(|down| down.names.iter().map(|name| (down.package.to_string(), name.clone()))).collect();
+        let applied: BTreeSet<(String, String)> =
+            ledger.iter().map(|entry| (entry.package.clone(), entry.name.clone())).filter(|key| !downed.contains(key)).collect();
+        plan.up = migrations
+            .iter()
+            .flat_map(|package| package.files.iter().map(|file| (package.package.to_string(), file.name.clone())))
+            .filter(|key| !applied.contains(key))
+            .map(|(package, name)| (package, stem(&name)))
+            .collect();
+
+        for removal in &removals {
+            let owned = ferrobase_data::uninstall::owned_on(&conn, &removal.package, &removal.collections)
+                .map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
+            plan.removes.push(removes_json(&conn, &owned).map_err(|error| internal(error.into()))?);
+        }
+        plan.data_loss = losses_of(&conn, &ledger, &downs)?;
+        let lost: Vec<String> = plan
+            .data_loss
+            .iter()
+            .filter(|loss| loss["rows"].as_u64().unwrap_or(0) > 0)
+            .map(|loss| match loss["column"].as_str() {
+                Some(column) => format!("{}.{column} ({} rows)", loss["table"].as_str().unwrap_or_default(), loss["rows"]),
+                None => format!("{} ({} rows)", loss["table"].as_str().unwrap_or_default(), loss["rows"]),
+            })
+            .collect();
+        if !lost.is_empty() && !request.allow_data_loss {
             return Err(OpRefused {
-                code: "uninstall_needs_down".to_string(),
+                code: "data_loss_needs_permission".to_string(),
                 message: format!(
-                    "the package {package} has applied migrations with no down section ({}), so it cannot be uninstalled; nothing was changed",
-                    no_down.join(", ")
+                    "the downs lose the data of {}; give --allow-data-loss to accept it (the backup keeps it)",
+                    lost.join(", ")
                 ),
-                details: no_down,
+                details: lost,
             });
         }
-        let mut names: Vec<String> =
-            ledger.iter().filter(|entry| entry.package == package.as_str()).map(|entry| entry.name.clone()).collect();
-        names.sort();
-        names.reverse();
-        let (collections, file_fields) = stored_collections(row, package)?;
-        let private_tables = private_tables_of_removal(&conn, row, package, &rust)?;
-        let down = LedgerDown { package: package.clone(), names, sql_only: true, private_tables };
-        removals.push(Removal { package: package.clone(), collections, file_fields, down });
-    }
-    // Each down of a downgrade must be reversible from the ledger, before any write.
-    for down in &downs {
-        for name in &down.names {
-            let Some(entry) = ledger.iter().find(|entry| entry.package == down.package.as_str() && entry.name == *name) else { continue };
-            if entry.down.is_none() {
-                let error = RunError::NoDown { package: down.package.clone(), file: name.clone() };
-                return Err(OpRefused::new(error.code(), error.to_string()));
-            }
-            if entry.data_step && entry.down_step.is_none() {
-                let error = RunError::Irreversible { package: down.package.clone(), name: name.clone() };
-                return Err(OpRefused::new(error.code(), error.to_string()));
-            }
+
+        // The memory of a loaded idle pool of the new set (ruling 23), once for each operation.
+        let pool_settings = new_app.pool_settings(dir.settings.server_code.pool(), package_settings.config.clone()).map_err(internal)?;
+        let need = crate::memory::pool_need_bytes(&pool_settings);
+        #[cfg_attr(not(feature = "test-support"), expect(unused_mut, reason = "only the test fault sets the free memory"))]
+        let mut free = crate::memory::available_bytes();
+        #[cfg(feature = "test-support")]
+        if fault::is(OpFault::Memory) {
+            free = Some(0);
         }
-    }
-    let all_downs: Vec<LedgerDown> = downs.iter().cloned().chain(removals.iter().map(|removal| removal.down.clone())).collect();
-    plan.down = all_downs.iter().flat_map(|down| down.names.iter().map(|name| (down.package.to_string(), stem(name)))).collect();
-
-    // The ups: the files of the new set that the ledger lacks after the downs.
-    let downed: BTreeSet<(String, String)> =
-        all_downs.iter().flat_map(|down| down.names.iter().map(|name| (down.package.to_string(), name.clone()))).collect();
-    let applied: BTreeSet<(String, String)> =
-        ledger.iter().map(|entry| (entry.package.clone(), entry.name.clone())).filter(|key| !downed.contains(key)).collect();
-    plan.up = migrations
-        .iter()
-        .flat_map(|package| package.files.iter().map(|file| (package.package.to_string(), file.name.clone())))
-        .filter(|key| !applied.contains(key))
-        .map(|(package, name)| (package, stem(&name)))
-        .collect();
-
-    for removal in &removals {
-        let owned = ferrobase_data::uninstall::owned_on(&conn, &removal.package, &removal.collections)
-            .map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
-        plan.removes.push(removes_json(&conn, &owned).map_err(|error| internal(error.into()))?);
-    }
-    plan.data_loss = losses_of(&conn, &ledger, &downs)?;
-    let lost: Vec<String> = plan
-        .data_loss
-        .iter()
-        .filter(|loss| loss["rows"].as_u64().unwrap_or(0) > 0)
-        .map(|loss| match loss["column"].as_str() {
-            Some(column) => format!("{}.{column} ({} rows)", loss["table"].as_str().unwrap_or_default(), loss["rows"]),
-            None => format!("{} ({} rows)", loss["table"].as_str().unwrap_or_default(), loss["rows"]),
-        })
-        .collect();
-    if !lost.is_empty() && !request.allow_data_loss {
-        return Err(OpRefused {
-            code: "data_loss_needs_permission".to_string(),
-            message: format!("the downs lose the data of {}; give --allow-data-loss to accept it (the backup keeps it)", lost.join(", ")),
-            details: lost,
-        });
-    }
-
-    // The memory of a loaded idle pool of the new set (ruling 23), once for each operation.
-    let pool_settings = new_app.pool_settings(dir.settings.server_code.pool(), package_settings.config.clone()).map_err(internal)?;
-    let need = crate::memory::pool_need_bytes(&pool_settings);
-    #[cfg_attr(not(feature = "test-support"), expect(unused_mut, reason = "only the test fault sets the free memory"))]
-    let mut free = crate::memory::available_bytes();
-    #[cfg(feature = "test-support")]
-    if fault::is(OpFault::Memory) {
-        free = Some(0);
-    }
-    plan.memory = Some(json!({ "need": need, "free": free }));
-    if request.skip_memory_check {
-        tracing::warn!(need, "memory_check_skipped: --skip-memory-check; the operation does not compare the memory that it needs");
-    } else {
-        crate::memory::check_memory(need, free).map_err(|text| OpRefused::of_text(&text, "not_enough_memory"))?;
-    }
+        plan.memory = Some(json!({ "need": need, "free": free }));
+        if request.skip_memory_check {
+            tracing::warn!(need, "memory_check_skipped: --skip-memory-check; the operation does not compare the memory that it needs");
+        } else {
+            crate::memory::check_memory(need, free).map_err(|text| OpRefused::of_text(&text, "not_enough_memory"))?;
+        }
+        Ok((downs, removals))
+    })?;
 
     let mut new_rows = asked.rows;
     for row in &mut new_rows {
@@ -564,6 +643,7 @@ async fn build_step(planned: &Planned, id: &str, ops_dir: &Path) -> Result<ferro
     let app_argument = app.dir.to_string_lossy().into_owned();
     let (server, _) = backend::build_server_bundle(app, &fields_modules, &app_argument).await;
     let server = server.map_err(|error| failed("build_failed", error.to_string()))?;
+    // The writes of the build output block: off the async workers.
     let write = || -> std::io::Result<()> {
         let server_dir = ops_dir.join("server");
         std::fs::create_dir_all(&server_dir)?;
@@ -582,7 +662,8 @@ async fn build_step(planned: &Planned, id: &str, ops_dir: &Path) -> Result<ferro
         }
         Ok(())
     };
-    write().map_err(|error| failed("build_failed", format!("the build output cannot be written in {}: {error}", ops_dir.display())))?;
+    off_the_workers(write)
+        .map_err(|error| failed("build_failed", format!("the build output cannot be written in {}: {error}", ops_dir.display())))?;
     backend::bundle_of(app, &server, id).map_err(|error| failed("build_failed", format!("{error:#}")))
 }
 
@@ -646,7 +727,7 @@ async fn run_started(data: &Path, dir: &DirSettings, planned: &Planned, id: &str
         step_line(id, step, "failed");
         (OpState::Failed, Some(step_error(code, step, &message)))
     };
-    let record = |step: &str| set_step(data, id, step).map_err(|error| format!("{error:#}"));
+    let record = |step: &str| off_the_workers(|| set_step(data, id, step)).map_err(|error| format!("{error:#}"));
     if let Err(message) = record("build") {
         return failed("storage", "build", message);
     }
@@ -676,27 +757,24 @@ async fn run_started(data: &Path, dir: &DirSettings, planned: &Planned, id: &str
     step_line(id, "load", "ok");
 
     // Steps 5 and 6: the database with the new schema (ruling 44), and one hold of the writer.
-    let opened = (|| {
+    let opened = off_the_workers(|| {
+        let access = backend::access_of(app)?;
         let templates = backend::load_templates(app)?;
         let auth = crate::seed_run::auth_inputs_of(data, dir.auth.clone(), dir.env_values.clone(), planned.secret_keys.clone())?;
-        crate::seed_run::off_the_workers(|| backend::open_for_operation(app, data, &auth, &dir.settings.files, templates))
-    })();
-    let opened = match opened {
+        anyhow::Ok((access, backend::open_for_operation(app, data, &auth, &dir.settings.files, templates)?))
+    });
+    let (access, opened) = match opened {
         Ok(opened) => opened,
         Err(error) => {
             let _ = tokio::task::spawn_blocking(move || drop(pool)).await;
-            return failed("storage", "backup", format!("{error:#}"));
+            return failed("open_failed", "open", format!("{error:#}"));
         }
-    };
-    let access = match backend::access_of(app) {
-        Ok(access) => access,
-        Err(error) => return failed("plan_internal_error", "migrate", format!("{error:#}")),
     };
     let next = ferrobase_data::NextGeneration { schema: app.schema.clone(), access: Some(Arc::new(access)) };
     let work = hold_work(data, dir, planned, id, pool, opened.store.clone());
     let database = opened.database.clone();
-    let result = crate::seed_run::off_the_workers(move || database.operation(work, next, || {}));
-    if let Err(error) = crate::seed_run::off_the_workers(|| opened.stop()) {
+    let result = off_the_workers(move || database.operation(work, next, || {}));
+    if let Err(error) = off_the_workers(|| opened.stop()) {
         tracing::error!(operation = %id, error = %error, "the database of the operation did not stop");
     }
     match result {
@@ -711,10 +789,12 @@ async fn run_started(data: &Path, dir: &DirSettings, planned: &Planned, id: &str
         }
         Err(ferrobase_data::OperationError::Writer(error)) => {
             // The commit stands when the transaction wrote its last step (ruling 28).
-            let committed = record_conn(data)
-                .ok()
-                .and_then(|conn| ferrobase_data::package_ops::op_on(&conn, id).ok().flatten())
-                .is_some_and(|row| row.step.as_deref() == Some("committed"));
+            let committed = off_the_workers(|| {
+                record_conn(data)
+                    .ok()
+                    .and_then(|conn| ferrobase_data::package_ops::op_on(&conn, id).ok().flatten())
+                    .is_some_and(|row| row.step.as_deref() == Some("committed"))
+            });
             step_line(id, "migrate", "failed");
             let state = if committed { OpState::DoneWithErrors } else { OpState::Failed };
             (state, Some(step_error("writer", "migrate", &error.to_string())))
@@ -816,6 +896,28 @@ fn now_ms() -> i64 {
         .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
 }
 
+/// Ends each `planned` or `running` row of `_package_ops` with the rule of ruling 28 (`committed` → `done_with_errors`,
+/// else `interrupted`) and removes the build directory of each. The caller holds the exclusive lock of the data directory,
+/// which `serve` holds too, so such a row belongs to a process that died. A database with no such row is not opened for
+/// writing.
+fn mark_crashed(data: &Path) -> anyhow::Result<()> {
+    if !super::record::has_active_op(data)? {
+        return Ok(());
+    }
+    let conn = record_conn(data)?;
+    let ids =
+        ferrobase_data::package_ops::interrupt_ops_on(&conn, now_ms()).map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
+    for id in ids {
+        tracing::warn!(operation = %id, "operation_interrupted: a package operation of a process that ended was marked");
+        // The id comes from the table: only a ULID names a directory, and only a real directory (not a link) is removed.
+        let build = data.join("packages").join("ops").join(&id);
+        if ferrobase_data::is_ulid(&id) && std::fs::symlink_metadata(&build).is_ok_and(|meta| meta.is_dir()) {
+            std::fs::remove_dir_all(&build).with_context(|| format!("cannot remove {}", build.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Steps 1 to 6 on a data directory that this process holds (no server; ruling 25). A refusal of the plan is an
 /// [`OpRefused`] in the error, with nothing written; an operation that started ends with its row (`done`, `failed` or
 /// `done_with_errors`).
@@ -823,10 +925,15 @@ fn now_ms() -> i64 {
 /// # Errors
 /// The [`OpRefused`] of a plan; a data directory that cannot be locked or read; a record that cannot be written.
 pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyhow::Result<OpOutcome> {
-    crate::check_data_dir(data, false)?;
     // Held to the end: no server and no other command runs on the directory while the operation runs.
-    let lock = crate::lock_data_dir(data)?;
-    let mut dir = dir_settings(app_dir, data)?;
+    let lock = off_the_workers(|| {
+        crate::check_data_dir(data, false)?;
+        crate::lock_data_dir(data)
+    })?;
+    if !request.dry_run {
+        off_the_workers(|| mark_crashed(data))?;
+    }
+    let mut dir = off_the_workers(|| dir_settings(app_dir, data))?;
     let planned = match plan_step(app_dir, data, &request, &mut dir).await {
         Ok(planned) => planned,
         Err(refused) => {
@@ -840,7 +947,7 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
 
     // Step 2: the record.
     let id = new_op_id(now_ms());
-    {
+    off_the_workers(|| -> anyhow::Result<()> {
         let conn = record_conn(data)?;
         op_begin_on(&conn, &id, request.kind.as_str(), &planned.plan, request.actor.as_str(), now_ms())
             .map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
@@ -853,22 +960,71 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
                 [],
             )?;
         }
-    }
+        #[cfg(feature = "test-support")]
+        if fault::is(OpFault::StalePackages) {
+            // Another writer between step 1 and the hold: a `_packages` row of another version than the plan read.
+            conn.execute("UPDATE _packages SET version = '0.0.1' WHERE name = 'demo'", [])?;
+        }
+        Ok(())
+    })?;
     let ops_dir = data.join("packages").join("ops").join(&id);
     let ended = run_started(data, &dir, &planned, &id, &ops_dir).await;
-    // The build output of the operation goes with its end.
-    if let Err(error) = std::fs::remove_dir_all(&ops_dir)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(operation = %id, error = %error, "the build directory of the operation was not removed");
-    }
     let (state, error) = ended;
-    let conn = record_conn(data)?;
-    op_end_on(&conn, &id, state, error.as_ref(), now_ms()).map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
-    drop(conn);
+    off_the_workers(|| -> anyhow::Result<()> {
+        // The build output of the operation goes with its end.
+        if let Err(error) = std::fs::remove_dir_all(&ops_dir)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(operation = %id, error = %error, "the build directory of the operation was not removed");
+        }
+        let conn = record_conn(data)?;
+        op_end_on(&conn, &id, state, error.as_ref(), now_ms()).map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))
+    })?;
     if let Some(error) = &error {
         tracing::error!(operation = %id, code = %error["code"].as_str().unwrap_or_default(), "operation_failed");
     }
     drop(lock);
     Ok(OpOutcome { operation: Some(id), plan: planned.plan, state: state.as_str().to_string(), error })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The down of a column drop as `migrate generate` writes it (the fixture `extra-1.1.0`, 0002).
+    const GENERATED: &str = "-- This step loses the data of: extra_items.pinned\n\
+CREATE TABLE \"_new_extra_items\" (\"id\" TEXT PRIMARY KEY NOT NULL, \"title\" TEXT NOT NULL) STRICT;\n\
+INSERT INTO \"_new_extra_items\" (\"id\", \"title\")\nSELECT \"id\", \"title\" FROM \"extra_items\";\n\
+DROP TABLE \"extra_items\";\n\
+ALTER TABLE \"_new_extra_items\" RENAME TO \"extra_items\";\n\
+CREATE INDEX \"ix_extra_items:_seq\" ON \"extra_items\" (\"_seq\");\n";
+
+    fn losses(section: &str) -> Vec<(String, Option<String>)> {
+        counted_losses(section).unwrap().into_iter().map(|loss| (loss.table, loss.column)).collect()
+    }
+
+    #[test]
+    fn the_generated_rebuild_loses_only_the_column() {
+        assert_eq!(losses(GENERATED), [("extra_items".to_string(), Some("pinned".to_string()))]);
+    }
+
+    #[test]
+    fn a_hand_written_drop_and_create_loses_the_table() {
+        let section = "-- This step loses the data of: extra_items.pinned\nDROP TABLE \"extra_items\";\n\
+CREATE TABLE \"_new_extra_items\" (\"id\" TEXT PRIMARY KEY NOT NULL) STRICT;\n\
+ALTER TABLE \"_new_extra_items\" RENAME TO \"extra_items\";\n";
+        assert!(losses(section).contains(&("extra_items".to_string(), None)), "{:?}", losses(section));
+    }
+
+    #[test]
+    fn a_comment_with_the_rename_text_is_no_rebuild() {
+        let section = "-- ALTER TABLE \"_new_extra_items\" RENAME TO \"extra_items\"\nDROP TABLE \"extra_items\";\n";
+        assert_eq!(losses(section), [("extra_items".to_string(), None)]);
+    }
+
+    #[test]
+    fn a_downgrade_of_a_package_that_the_new_set_lacks_is_refused() {
+        let refused = older_migrations(&[], "extra").map(drop).map_err(|refusal| refusal.code);
+        assert_eq!(refused, Err("plan_internal_error".to_string()));
+    }
 }

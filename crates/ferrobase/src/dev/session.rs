@@ -1299,7 +1299,7 @@ impl DevSession {
         let mut auth_inputs = crate::auth_start(&data, layers, &registry, timer, &mut settings.sync.allowed_origins)?;
         let rust = crate::rust_packages_of(&settings)?;
         // The operator packages of the data directory are in the set (ruling 36 of plan 4c).
-        let operator = crate::operation::record::operator_rows(&data)?;
+        let operator = crate::seed_run::off_the_workers(|| crate::operation::record::operator_rows(&data))?;
         let mut loaded = BackendInputs::load(&app, &auth_inputs.settings.manager_roles, rust, Arc::default(), &operator).await?;
         crate::rust_runtime::check_paths(&loaded.app)?;
         let binds = crate::listener_settings::resolve(&package_layers, &registry)?;
@@ -2265,7 +2265,7 @@ impl DevSession {
         let (rust, config) = (self.inputs.app.rust.clone(), self.inputs.package_config.clone());
         // The operator packages of the data directory are in the set (ruling 36 of plan 4c); `dev` runs no operation, so
         // the rows change only when an operator ran one with no server.
-        let loaded = match crate::operation::record::operator_rows(&self.data) {
+        let loaded = match crate::seed_run::off_the_workers(|| crate::operation::record::operator_rows(&self.data)) {
             Ok(operator) => {
                 BackendInputs::load_reading(&self.app, &mut read, &self.auth.settings.manager_roles, rust, config, &operator).await
             }

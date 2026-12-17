@@ -54,6 +54,21 @@ pub fn operator_rows(data: &Path) -> anyhow::Result<Vec<PackageRow>> {
     read().with_context(|| format!("cannot read the installed packages of {}", data.display()))
 }
 
+/// True when the database of `data` has a `planned` or `running` operation, read-only (no byte changes).
+///
+/// # Errors
+/// The database cannot be opened or read.
+pub(crate) fn has_active_op(data: &Path) -> anyhow::Result<bool> {
+    let Some(conn) = read_only(data)? else { return Ok(false) };
+    let read = || -> rusqlite::Result<bool> {
+        if !has_table(&conn, "_package_ops")? {
+            return Ok(false);
+        }
+        conn.query_row("SELECT EXISTS (SELECT 1 FROM _package_ops WHERE state IN ('planned', 'running'))", [], |row| row.get(0))
+    };
+    read().with_context(|| format!("cannot read the operations of {}", data.display()))
+}
+
 /// The operations of the database of `data`, read-only: the newest `limit`, newest first, or the one of `id`.
 ///
 /// # Errors

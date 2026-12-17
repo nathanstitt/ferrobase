@@ -381,12 +381,23 @@ fn a_downgrade_with_data_loss_needs_the_flag() {
     );
     assert_eq!(fixture.state(), before, "a refusal writes nothing and makes no backup");
 
-    fixture.op(&["downgrade", &fixture.spec("extra-1.0.0"), "--allow-data-loss"]).done();
+    let value = fixture.op(&["downgrade", &fixture.spec("extra-1.0.0"), "--allow-data-loss"]).done();
     let columns = strings(&database(fixture.data()), "SELECT name FROM pragma_table_info('extra_items') WHERE name = 'pinned'", []);
     assert!(columns.is_empty(), "{columns:?}");
     let marker = strings(&database(fixture.data()), "SELECT title FROM extra_items WHERE id = '0000000000000000000000000D'", []);
     assert_eq!(marker, [vec!["downgraded".to_string()]], "the stored down step ran");
     assert_eq!(package_row(fixture.data(), "extra")[0][3], "1.0.0");
+    let ledger = strings(&database(fixture.data()), "SELECT name FROM _migrations WHERE package = 'extra' ORDER BY name", []);
+    assert_eq!(ledger, [vec!["0001_init.sql".to_string()]], "the ledger row of 0002 is gone");
+
+    // The backup set of the downgrade holds the column and its value.
+    let id = value["operation"].as_str().unwrap();
+    let backup: Value =
+        serde_json::from_str(&strings(&database(fixture.data()), "SELECT backup FROM _package_ops WHERE id = ?1", [id])[0][0]).unwrap();
+    let set_db = fixture.data().join("backups/pre-migration/sets").join(backup["set"].as_str().unwrap()).join("db.sqlite");
+    let set = ferrobase_data::connection::open_with_flags(&set_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let pinned = strings(&set, "SELECT CAST(pinned AS TEXT) FROM extra_items WHERE id = '0000000000000000000000000P'", []);
+    assert_eq!(pinned, [vec!["1".to_string()]], "the backup keeps the lost column");
 }
 
 /// L5b: a downgrade to files that differ from the applied ones is `downgrade_diverged`.
@@ -482,4 +493,59 @@ fn a_changed_record_in_the_hold_is_plan_stale() {
     assert_eq!(value["error"]["step"], "migrate", "{value}");
     assert_eq!(objects(fixture.data(), "extra_"), Vec::<String>::new());
     assert!(package_row(fixture.data(), "extra").is_empty());
+}
+
+/// L9b: a `_packages` row that changed between the plan and the hold is `plan_stale` too (the check-then-act of the rows).
+#[test]
+fn a_changed_package_row_in_the_hold_is_plan_stale() {
+    let fixture = Fixture::started();
+    let run = fixture.op_with(&["install", &fixture.spec("extra-1.0.0")], &[("FERROBASE_TEST_OP_FAULT", "stale_packages")]);
+    let value = run.json();
+    assert_eq!((run.code, value["state"].as_str()), (Some(1), Some("failed")), "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(value["error"]["code"], "plan_stale", "{value}");
+    assert_eq!(objects(fixture.data(), "extra_"), Vec::<String>::new());
+    assert!(package_row(fixture.data(), "extra").is_empty());
+}
+
+/// A row of `_package_ops` that a killed direct operation left `running` at `step`, with its build directory.
+fn crashed_row(fixture: &Fixture, step: &str) -> PathBuf {
+    ferrobase_data::connection::open(fixture.data().join("db/data.sqlite"))
+        .unwrap()
+        .execute(
+            "INSERT INTO _package_ops (id, kind, plan, state, started_at, actor, step) VALUES ('01MA2F0000000000000000CRSH', 'uninstall', '{}', 'running', 0, 'cli', ?1)",
+            [step],
+        )
+        .unwrap();
+    let build = fixture.data().join("packages/ops/01MA2F0000000000000000CRSH");
+    std::fs::create_dir_all(&build).unwrap();
+    build
+}
+
+/// The state and the error code of the crashed row of [`crashed_row`].
+fn crashed_state(data: &Path) -> Vec<Vec<String>> {
+    strings(&database(data), "SELECT state, json_extract(error, '$.code') FROM _package_ops WHERE id = '01MA2F0000000000000000CRSH'", [])
+}
+
+/// A direct operation that a kill left `running` does not block the next one: the next one, under the lock of the data
+/// directory, marks it `interrupted` and removes its build directory.
+#[test]
+fn a_crashed_direct_operation_is_marked_by_the_next_one() {
+    let fixture = Fixture::started();
+    let build = crashed_row(&fixture, "migrate");
+    fixture.op(&["install", &fixture.spec("extra-1.0.0")]).done();
+    assert_eq!(crashed_state(fixture.data()), [vec!["interrupted".to_string(), "interrupted".to_string()]]);
+    assert!(!build.exists(), "the build directory of the crashed operation is removed");
+}
+
+/// A crash after the commit, then a gone source: `uninstall --files-gone` still runs, and marks the row
+/// `done_with_errors`.
+#[test]
+fn a_crash_after_the_commit_with_a_gone_source_is_cleaned_with_files_gone() {
+    let fixture = Fixture::started();
+    fixture.op(&["install", &fixture.spec("extra-1.0.0")]).done();
+    crashed_row(&fixture, "committed");
+    std::fs::remove_dir_all(fixture.dir("extra-1.0.0")).unwrap();
+    fixture.op(&["uninstall", "extra", "--files-gone"]).done();
+    assert_eq!(crashed_state(fixture.data()), [vec!["done_with_errors".to_string(), "interrupted_after_commit".to_string()]]);
+    assert_eq!(objects(fixture.data(), "extra_"), Vec::<String>::new());
 }

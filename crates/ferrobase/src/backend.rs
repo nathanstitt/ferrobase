@@ -949,6 +949,11 @@ pub(crate) fn open_for_operation(
             AuthCredentials::new(PASSWORD_KEY),
             database.clock(),
         )?;
+        // These writes come before the backup set of the operation, and that is safe: `schema::install` makes only the auth
+        // tables and triggers that a started server has already; `master.settle` in `open_auth` finishes a key rotation
+        // that a stop cut, and `user_changes.attach` ends the sessions of user changes. They are the bookkeeping of auth
+        // that each start of `serve` does, they change no row of a package and no row that the operation reads or writes,
+        // and the backup set then holds their result.
         let service = open_auth(&database, &hub, auth, &user_changes, &mail)?;
         let store = start_store(&files.store, &database, &service, &data.join("files"))?;
         anyhow::Ok((service, store))

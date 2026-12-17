@@ -1514,7 +1514,7 @@ async fn start(
     }
     // The operator packages that `_packages` names (a read-only open, before any write) load with the base set (rulings 4
     // and 36 of plan 4c): a local operator directory that is gone stops the start with `package_source_gone`.
-    let operator = operation::record::operator_rows(data)?;
+    let operator = seed_run::off_the_workers(|| operation::record::operator_rows(data))?;
     // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
     let app = App::load(app_dir, &auth_inputs.settings.manager_roles, rust.clone(), &operator).await?;
     // Before the database opens: two paths that overlap are a fault of the set of packages, not of the data.

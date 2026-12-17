@@ -27,6 +27,8 @@ pub enum OpFault {
     HoldGate,
     /// A ledger row is added after step 1, so the hold finds another ledger.
     Stale,
+    /// A `_packages` row changes its version after step 1, so the hold finds other rows.
+    StalePackages,
 }
 
 impl OpFault {
@@ -42,6 +44,7 @@ impl OpFault {
             "kill_in_hold" => OpFault::KillInHold,
             "hold_gate" => OpFault::HoldGate,
             "stale" => OpFault::Stale,
+            "stale_packages" => OpFault::StalePackages,
             _ => return None,
         })
     }
