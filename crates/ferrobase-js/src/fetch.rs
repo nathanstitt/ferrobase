@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use ::bytes::Bytes;
+use futures_util::{FutureExt, Stream, StreamExt};
 use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, USER_AGENT};
 use reqwest::{Method, StatusCode};
 use tokio::sync::OwnedSemaphorePermit;
@@ -266,28 +267,65 @@ fn header_pairs(headers: &HeaderMap) -> Vec<[String; 2]> {
 /// The body of an answer as a stream of the call. A task fills it and keeps the connection and the permits until the
 /// body ends (they are freed before the stream shows its end or its error) or the stream is dropped (a cancel, the end of
 /// the call).
-fn answer_body(response: reqwest::Response, permits: Arc<Permits>) -> Incoming {
+///
+/// The stream comes back when the task has read the whole body and freed the permits, when the buffer is full and the
+/// task waits for the JS, or when the next chunk is not there yet (a streamed body: the peer sends the rest later, or
+/// never). So a body that came whole with the answer and that the buffer holds has freed its permits before the answer
+/// of the fetch goes to the JS, and the next fetch of the call finds them free, in any order of the threads, even when
+/// the JS does not read the body.
+async fn answer_body<B, E>(mut body: B, permits: Arc<Permits>) -> Incoming
+where
+    B: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    E: Send + 'static,
+{
     let (sender, chunks) = tokio::sync::mpsc::channel(ANSWER_CHUNKS);
     let held = permits.clone();
+    // The drop of `ready` without a send (the end of the body, after the release) also ends the wait below.
+    let (ready, waited) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(async move {
-        let mut response = response;
+        let mut ready = Some(ready);
+        let mut answer_now = move || {
+            if let Some(ready) = ready.take() {
+                let _ = ready.send(());
+            }
+        };
         let failure = loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) => {
-                    if sender.send(Ok(chunk)).await.is_err() {
+            // `next` is cancel-safe: a poll that finds no chunk loses nothing.
+            let step = match body.next().now_or_never() {
+                Some(step) => step,
+                None => {
+                    // The rest of the body is not there yet: the JS gets its answer now.
+                    answer_now();
+                    body.next().await
+                }
+            };
+            match step {
+                Some(Ok(chunk)) => {
+                    let chunk = match sender.try_send(Ok(chunk)) {
+                        Ok(()) => continue,
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break None,
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(chunk)) => chunk,
+                    };
+                    // The buffer is full: the rest waits for the JS, which gets its answer now.
+                    answer_now();
+                    if sender.send(chunk).await.is_err() {
                         break None;
                     }
                 }
-                Ok(None) => break None,
-                Err(_) => break Some(StreamError::Cut),
+                None => break None,
+                Some(Err(_)) => break Some(StreamError::Cut),
             }
         };
         held.release();
+        drop(answer_now);
         if let Some(failure) = failure {
             let _ = sender.send(Err(failure)).await;
         }
     });
-    Incoming::new(chunks, u64::MAX).pumped_by(task.abort_handle(), permits)
+    let incoming = Incoming::new(chunks, u64::MAX).pumped_by(task.abort_handle(), permits);
+    // An error is a task that ended (or was aborted) without a send: the permits are free either way.
+    let _ = waited.await;
+    incoming
 }
 
 /// The permit of one fetch of a call. A call has `per_call` of them; the one past the cap is refused at once with
@@ -328,8 +366,11 @@ async fn answer(egress: &Egress, prepared: Prepared, call: OwnedSemaphorePermit,
         (status.as_u16() == 204 || status.as_u16() == 205 || status.as_u16() == 304, header_pairs(response.headers()));
     let text = status.canonical_reason().unwrap_or("").to_string();
     // Both permits go with the body, or are freed here when the answer has none.
-    let body =
-        if answer_has_no_body { None } else { Some(streams.add_incoming(answer_body(response, Permits::new(vec![call, connection])))) };
+    let body = if answer_has_no_body {
+        None
+    } else {
+        Some(streams.add_incoming(answer_body(response.bytes_stream(), Permits::new(vec![call, connection])).await))
+    };
     let answer = serde_json::json!({
         "status": status.as_u16(),
         "statusText": text,
@@ -339,4 +380,70 @@ async fn answer(egress: &Egress, prepared: Prepared, call: OwnedSemaphorePermit,
         "body": body,
     });
     Ok((status.as_u16(), answer.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::sync::Arc;
+
+    use ::bytes::Bytes;
+    use futures_util::StreamExt;
+    use futures_util::stream::{self, BoxStream};
+    use tokio::sync::Semaphore;
+
+    use super::{ANSWER_CHUNKS, answer_body};
+    use crate::side::Permits;
+
+    /// A body of `chunks` chunks that are all there at once, then its end.
+    fn whole(chunks: usize) -> BoxStream<'static, Result<Bytes, Infallible>> {
+        stream::iter((0..chunks).map(|_| Ok(Bytes::from_static(b"0123456789")))).boxed()
+    }
+
+    /// The one permit of a test, taken, and its semaphore.
+    fn taken() -> (Arc<Semaphore>, Arc<Permits>) {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let Ok(permit) = semaphore.clone().try_acquire_owned() else { panic!("the one permit is free") };
+        (semaphore, Permits::new(vec![permit]))
+    }
+
+    /// The permits of an answer body that the buffer holds whole are free when the answer of the fetch goes to the JS, so
+    /// that the next fetch of the call finds them free in any order of the threads (an unread small body does not hold
+    /// them). On a runtime of one thread, the task that `answer_body` spawns runs only when the code waits, and the test
+    /// does not wait after `answer_body`.
+    ///
+    /// Mutation: the answer does not wait for the task (the task frees the permits later) → the permit is taken.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_body_that_the_buffer_holds_whole_frees_its_permits_before_the_answer() {
+        let (semaphore, permits) = taken();
+        let incoming = answer_body(whole(ANSWER_CHUNKS), permits).await;
+        assert_eq!(semaphore.available_permits(), 1, "the permit of a body read whole is free at the answer");
+        drop(incoming);
+    }
+
+    /// The twin: a body larger than the buffer keeps its permits at the answer (the task waits for the JS), and the
+    /// answer does not wait for the JS.
+    ///
+    /// Mutation: the answer waits for the end of the body → the test hangs (nothing reads the stream).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_body_larger_than_the_buffer_keeps_its_permits_at_the_answer() {
+        let (semaphore, permits) = taken();
+        let incoming = answer_body(whole(ANSWER_CHUNKS + 2), permits).await;
+        assert_eq!(semaphore.available_permits(), 0, "the permit of a body that is not read whole is taken at the answer");
+        drop(incoming);
+        assert_eq!(semaphore.available_permits(), 1, "the drop of the stream frees the permit");
+    }
+
+    /// A streamed body (its next chunk is not there yet) keeps its permits, and the answer does not wait for the rest of
+    /// the body: the peer can send it much later, or never.
+    ///
+    /// Mutation: the answer waits until the buffer is full or the body ends → the test hangs.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_streamed_body_answers_before_its_rest_comes() {
+        let (semaphore, permits) = taken();
+        let incoming = answer_body(whole(1).chain(stream::pending()).boxed(), permits).await;
+        assert_eq!(semaphore.available_permits(), 0, "the permit of a body that is not at its end is taken at the answer");
+        drop(incoming);
+        assert_eq!(semaphore.available_permits(), 1, "the drop of the stream frees the permit");
+    }
 }

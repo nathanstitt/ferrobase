@@ -93,7 +93,13 @@ jobs.define('work', async ({ payload, job, db }) => {
     if (first && spec.then === 'never') await new Promise(() => {})
     if (first && spec.then === 'panic') __test.panic()
     if (first && spec.then === 'txloop') {
-        await db.transaction(async (tx) => { for (let i = 0; ; i++) { __test.mark(`tx:${i}`); await tx.create('notes/results', { name: `tx${i}` }) } })
+        await db.transaction(async (tx) => {
+            for (let i = 0; ; i++) {
+                __test.mark(`tx:${i}`)
+                if (i === 3) { __test.block('tx-turn'); await __test.wait('tx-cut') }
+                await tx.create('notes/results', { name: `tx${i}` })
+            }
+        })
     }
     if (spec.then === 'tx') {
         await db.transaction(async (tx) => { await tx.create('notes/notes', { id: spec.note, title: spec.name, owner: spec.owner }) })
@@ -754,18 +760,29 @@ async fn a_cut_hook_in_the_writer_scope_frees_the_writer_after_one_statement_at_
 }
 
 /// Subject 5 for a `db.transaction` of a job: a job that is cut inside its callback frees the writer after one statement at
-/// most (the next client write commits), and makes no request after the cut.
+/// most (the next client write commits), and makes no request after the cut. The cut comes while the callback waits after
+/// three statements, with the transaction open.
 ///
 /// Mutation: the transaction of a cut call stays open → the next write does not commit, and the hang guard ends the test.
+/// The test moves the timer while the fourth turn runs (after `mark:tx:3`, before `wait:tx-cut`) → the watchdog abandons
+/// the thread: `abandoned` is 1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_job_cut_inside_db_transaction_frees_the_writer_after_one_statement_at_most() {
     let server = server();
+    // The fourth turn of the loop waits at this gate after its mark: a slow thread, in each run. A mark goes out during
+    // the turn, but the requests of a turn go out after its end: the test moves the timer only after `wait:tx-cut`, which
+    // holds the open transaction until the cut. Moved past the grace of a thread (2 s) while the turn runs, the timer
+    // makes the turn stuck, and the watchdog abandons the thread with each call on it.
+    let fourth_turn = server.pool.shared_gate_for_tests(0, "tx-turn");
     server.work(json!({ "name": "txloop", "then": "txloop" }));
     seen(&server.pool, "mark:tx:3");
+    fourth_turn.send(()).unwrap();
+    seen(&server.pool, "wait:tx-cut");
     // Past the limit of a call (10 s).
     server.timer.advance(Duration::from_secs(11));
     server.pool.wake_limits_for_tests();
     server.jobs_ended(1).await;
+    assert_eq!(server.pool.counts().abandoned, 0, "the cut of a call that waits abandons no thread");
     let at_cut = server.pool.requests_for_tests().iter().filter(|seen| seen.starts_with("mark:tx:")).count();
     committed(&server.send_write("next", "plain"), "the write after the cut");
     let after = server.pool.requests_for_tests().iter().filter(|seen| seen.starts_with("mark:tx:")).count();
