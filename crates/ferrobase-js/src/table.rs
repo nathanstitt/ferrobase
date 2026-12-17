@@ -54,6 +54,9 @@ pub enum RegistrationKind {
     /// The `up` or the `down` of a data step of a migration, which the entry of the build registers with the hidden
     /// function `__registerMigrationStep` (`job` is `<package>/<file stem>`; `operation` is `up` or `down`).
     MigrationStep,
+    /// The seed of a package, which the entry of the build registers with the hidden function `__registerSeed` (plan 4d).
+    /// Only `Pool::run_seed` calls it.
+    Seed,
     /// `registries.provide` (part 3c-1): `name` is the registry; a data entry has the JSON text of its value in `payload`
     /// and the fault that the JS half found in `spec`; a function entry has `function` true.
     Registry,
@@ -66,6 +69,7 @@ impl RegistrationKind {
         match name {
             "route" => Some(RegistrationKind::Route),
             "migrationStep" => Some(RegistrationKind::MigrationStep),
+            "seed" => Some(RegistrationKind::Seed),
             "guard" => Some(RegistrationKind::Guard),
             "before" => Some(RegistrationKind::Before),
             "beforeCommit" => Some(RegistrationKind::BeforeCommit),
@@ -90,6 +94,7 @@ impl RegistrationKind {
             // A message of a route names its method (`routes.get`).
             RegistrationKind::Route => "routes",
             RegistrationKind::MigrationStep => "migration step",
+            RegistrationKind::Seed => "seed",
             RegistrationKind::Registry => "registries.provide",
         }
     }
@@ -214,6 +219,8 @@ pub struct Registrations {
     pub cron: BTreeMap<(PackageName, String), CronEntry>,
     /// The data steps of migrations, by `<package>/<file stem>`: the index of the `up` and of the `down` (when it has one).
     pub migration_steps: BTreeMap<String, (usize, Option<usize>)>,
+    /// The index of the seed of each package that has one.
+    pub seeds: BTreeMap<PackageName, usize>,
     /// The entries of each registry, in the order of the calls.
     pub registries: BTreeMap<String, Vec<RegistryEntry>>,
 }
@@ -283,6 +290,7 @@ impl Registrations {
             jobs: BTreeMap::new(),
             cron: BTreeMap::new(),
             migration_steps: BTreeMap::new(),
+            seeds: BTreeMap::new(),
             registries: BTreeMap::new(),
         };
         for (index, registration) in raw.into_iter().enumerate() {
@@ -386,6 +394,15 @@ impl Registrations {
                     slot.1 = Some(index);
                 } else {
                     slot.0 = index;
+                }
+            }
+            (RegistrationKind::Seed, _, _, _) => {
+                if self.seeds.insert(registration.package.clone(), index).is_some() {
+                    return Err(refuse_with(
+                        "seed_twice",
+                        format!("the package {} registers its seed twice", registration.package),
+                        &registration.position,
+                    ));
                 }
             }
             (RegistrationKind::Route, _, _, _) if registration.route.is_some() => {
@@ -613,6 +630,12 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
             ));
         }
         checked.job = Some(key);
+        return Ok(checked);
+    }
+    if raw.kind == RegistrationKind::Seed {
+        if !raw.function {
+            return Err(refuse(format!("{function}: the seed is not a function"), &checked.position));
+        }
         return Ok(checked);
     }
     if raw.kind == RegistrationKind::Route {

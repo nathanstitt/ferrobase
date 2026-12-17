@@ -57,7 +57,7 @@ pub enum LoadError {
     // would double each backslash.
     #[error("{message} (at {position})")]
     Registration {
-        /// The stable code: `registration`, `collection_not_a_peer` or `migration_step_package`.
+        /// The stable code: `registration`, `collection_not_a_peer`, `migration_step_package` or `seed_twice`.
         code: &'static str,
         /// What is wrong, with the collection or the job; each text of server code in it is escaped.
         message: String,

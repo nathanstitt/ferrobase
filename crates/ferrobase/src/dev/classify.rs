@@ -143,7 +143,9 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     // The server code of a package: each file under `packages/<name>/server/`, the entry and what it imports there, and
     // the generated files of `ferrobase types`. A Create or a Delete there can be the entry. A `server/` of the app root
     // is refused by the build (`server_dir_removed`), so it is server code too: its change shows the error.
-    let server_code = top == "server" || (top == "packages" && parts.len() >= 3 && folded[2] == "server");
+    // The seed of a package and its assets are read by the server build only (plan 4d, ruling 56).
+    let seed = package && ((parts.len() == 3 && name == "seed.ts") || (parts.len() >= 3 && folded[2] == "seed-assets"));
+    let server_code = top == "server" || (top == "packages" && parts.len() >= 3 && folded[2] == "server") || seed;
     let migration = package && parts.len() >= 3 && folded[2] == "migrations";
     // Production's route walk reads each `.ts` and `.tsx` file under `app/`, also in a dot directory. A Delete can be
     // of a directory (also one with a dot in its name, `app/v1.2`) that held routes that no batch named.
@@ -289,6 +291,10 @@ mod tests {
             ("packages/notes/server/helpers/x.ts", Create, "server"),
             ("packages/notes/server/ferrobase-fields.ts", Update, "server"),
             ("packages/notes/server", Delete, "server"),
+            // The seed and its assets: a restart of the backend only. The web build never reads them (ruling 56).
+            ("packages/notes/seed.ts", Create, "server"),
+            ("packages/notes/seed.ts", Update, "server"),
+            ("packages/notes/seed-assets/a.png", Update, "server"),
             // Only a directory `server/` of a package is server code: a `server.ts` is a file of the package.
             ("packages/notes/server.ts", Update, "web style"),
             ("packages/notes/migrations/0002_x.sql", Create, "server"),

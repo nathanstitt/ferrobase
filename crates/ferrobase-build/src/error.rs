@@ -172,6 +172,14 @@ pub enum BuildError {
         /// What is wrong with the default export.
         reason: String,
     },
+    /// The default export of the seed of a package (`packages/<package>/seed.ts`) is not a function.
+    #[error("{file}: {reason}; the default export of a seed is a function of the seed context, or `defineSeed(<function>)`")]
+    SeedShape {
+        /// The seed file, relative to the app.
+        file: String,
+        /// What is wrong with the default export.
+        reason: String,
+    },
     /// Server code imports `packages/<package>/server/ferrobase-fields.ts`, and the file is not the text that
     /// `ferrobase types` writes for the schemas of that package (spec 6.9): the module is code of the bundle.
     #[error(
@@ -608,6 +616,7 @@ impl BuildError {
             BuildError::ServerNativeAddon { .. } => "server_native_addon",
             BuildError::ServerImportsSchema { .. } => "server_imports_schema",
             BuildError::MigrationStepShape { .. } => "migration_step_shape",
+            BuildError::SeedShape { .. } => "seed_shape",
             BuildError::ServerFieldsStale { .. } => "server_fields_stale",
             BuildError::ServerCrossPackageImport(_) => "server_cross_package_import",
             BuildError::ServerImportOutsidePackage { .. } => "server_import_outside_package",
@@ -697,6 +706,7 @@ impl BuildError {
             BuildError::RouteConflict { first, .. } => vec![whole(Some(first))],
             BuildError::InvalidRouteFile { file, .. }
             | BuildError::MigrationStepShape { file, .. }
+            | BuildError::SeedShape { file, .. }
             | BuildError::MissingPlatformFallback { file, .. }
             | BuildError::Tsconfig { file, .. }
             | BuildError::TsconfigOutsideApp { file, .. }
@@ -836,6 +846,7 @@ mod tests {
             BuildError::ServerNativeAddon { package: text(), check: "file", chain: vec![] },
             BuildError::ServerImportsSchema { importer: text(), import: text() },
             BuildError::MigrationStepShape { file: text(), reason: text() },
+            BuildError::SeedShape { file: text(), reason: text() },
             BuildError::ServerFieldsStale { reason: "absent", app: text(), file: text() },
             BuildError::ServerCrossPackageImport(Box::new(CrossPackageImport {
                 importer: text(),
@@ -907,6 +918,7 @@ mod tests {
                 | BuildError::ServerNativeAddon { .. }
                 | BuildError::ServerImportsSchema { .. }
                 | BuildError::MigrationStepShape { .. }
+                | BuildError::SeedShape { .. }
                 | BuildError::ServerFieldsStale { .. }
                 | BuildError::ServerCrossPackageImport(_)
                 | BuildError::ServerImportOutsidePackage { .. }

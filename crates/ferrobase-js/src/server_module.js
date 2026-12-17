@@ -269,6 +269,17 @@ function registerMigrationStep(P, key, up, down) {
     if (typeof down === 'function') register(P, 'migrationStep', 'a data step', null, 'down', key, null, down)
 }
 
+/**
+ * The hidden registration of the seed of a package (plan 4d, ruling 23): the entry that the build generates calls it with
+ * the default export of `seed.ts`. It is not in `server.d.ts`; a call after the load throws `unavailable_here`.
+ */
+function registerSeed(P, run) {
+    if (typeof run !== 'function') {
+        throw new TypeErrorConstructor('the default export of a seed is not a function')
+    }
+    register(P, 'seed', 'a seed', null, null, null, null, run)
+}
+
 /** The `attempts` option as Rust reads it: null when it is not given, NaN when it cannot be a number of attempts. */
 function attemptsOf(options) {
     if (options === undefined) return null
@@ -1734,6 +1745,7 @@ export function bind() {
         newId,
         log: logOf(P),
         __registerMigrationStep: (key, up, down) => registerMigrationStep(P, key, up, down),
+        __registerSeed: (run) => registerSeed(P, run),
     })
 }
 

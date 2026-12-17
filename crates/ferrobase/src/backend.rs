@@ -1014,7 +1014,8 @@ fn server_packages(app: &App) -> impl Iterator<Item = (&crate::app::Package, fer
     // A Rust package has no directory: it has no server code to build.
     app.packages.iter().filter_map(|package| {
         let dir = package.local_dir()?;
-        ferrobase_build::server_entry(dir, package.manifest.server.as_deref()).map(|entry| (package, entry))
+        ferrobase_build::server_entry(dir, package.manifest.server.as_deref(), package.manifest.seed.as_deref())
+            .map(|entry| (package, entry))
     })
 }
 
@@ -1043,6 +1044,7 @@ pub(crate) async fn build_server_bundle(
                 entry: entry.file(),
                 version: package.manifest.version.as_str(),
                 fields_module: fields_modules.get(package.name.as_str()).map(String::as_str),
+                seed: package.manifest.seed.as_deref(),
             })
         })
         .collect();

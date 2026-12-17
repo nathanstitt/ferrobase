@@ -63,6 +63,11 @@ pub enum CallTarget {
         /// The index of the registration.
         index: usize,
     },
+    /// The seed of a package.
+    Seed {
+        /// The index of the registration.
+        index: usize,
+    },
 }
 
 impl CallTarget {
@@ -77,6 +82,7 @@ impl CallTarget {
             CallTarget::Route { index } => ("route", index),
             CallTarget::Registry { index } => ("registry", index),
             CallTarget::MigrationStep { index } => ("migrationStep", index),
+            CallTarget::Seed { index } => ("seed", index),
         }
     }
 }

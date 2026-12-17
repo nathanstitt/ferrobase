@@ -543,12 +543,14 @@ fn the_module_exports_exactly_the_names_that_the_declarations_give() {
     // Only the entry module of a package imports `ferrobase:server`, so the entry keeps its namespace.
     let runtime = runtime("import * as server from 'ferrobase:server'\nglobalThis.exported = Object.keys(server).sort().join(',')\n");
     let exported = eval(&runtime, "globalThis.exported");
-    // The one name that the declarations leave out: the entry that the build generates for the data steps of the
-    // migrations calls it (`migration_step.rs`); app code does not.
-    let hidden = "__registerMigrationStep";
-    let visible: Vec<&str> = exported.split(',').filter(|name| *name != hidden).collect();
+    // The names that the declarations leave out: the entry that the build generates calls them, for the data steps of the
+    // migrations (`migration_step.rs`) and for the seed (`seed_call.rs`); app code does not.
+    let hidden = ["__registerMigrationStep", "__registerSeed"];
+    let visible: Vec<&str> = exported.split(',').filter(|name| !hidden.contains(name)).collect();
     assert_eq!(visible.join(","), declared.join(","));
-    assert!(exported.split(',').any(|name| name == hidden), "{exported}");
+    for name in hidden {
+        assert!(exported.split(',').any(|exported| exported == name), "{name} is not exported: {exported}");
+    }
 }
 
 /// The names of `globalThis` after the load, sorted. A binding upgrade that adds a global fails here. The tests build
