@@ -66,7 +66,7 @@ type FileFields = Vec<(CollectionName, String)>;
 type Cleanup = (PackageName, Vec<CollectionName>, FileFields);
 
 /// An uninstall, as the stored row and the ledger give it (the files may be gone).
-struct Removal {
+pub(crate) struct Removal {
     package: PackageName,
     collections: Vec<CollectionName>,
     file_fields: FileFields,
@@ -79,11 +79,15 @@ pub(crate) struct Planned {
     pub(crate) new_app: App,
     pub(crate) package_config: Arc<ferrobase_js::PackageConfig>,
     /// The `_packages` rows that step 1 read: the hold compares (name, version, origin).
-    rows: Vec<(String, String, String)>,
-    ledger: Vec<LedgerEntry>,
-    downs: Vec<LedgerDown>,
-    removals: Vec<Removal>,
+    pub(crate) rows: Vec<(String, String, String)>,
+    pub(crate) ledger: Vec<LedgerEntry>,
+    pub(crate) downs: Vec<LedgerDown>,
+    pub(crate) removals: Vec<Removal>,
+    /// The rows of `_packages` of the packages that the operation installs or changes.
     pub(crate) new_rows: Vec<PackageRow>,
+    /// The rows of `_packages` that the transaction writes: the new rows of an operator operation, each row of origin
+    /// `app` of the new set for a `base_set` operation (ruling 42: never a row of origin `operator`).
+    pub(crate) record_rows: Vec<PackageRow>,
     /// The rows of `_packages` of origin `operator` of the new set: the kept ones and the new ones.
     pub(crate) operator: Vec<PackageRow>,
     /// The secret keys of the registry and of the packages of the new set: the auth service of the hold keeps them.
@@ -96,6 +100,53 @@ impl Planned {
     /// The packages that the operation uninstalls.
     pub(crate) fn uninstalled(&self) -> Vec<PackageName> {
         self.removals.iter().map(|removal| removal.package.clone()).collect()
+    }
+
+    /// What the hold of the operation needs.
+    pub(crate) fn hold(&self) -> HoldPlan {
+        HoldPlan::of(&self.rows, &self.ledger, &self.downs, &self.removals, &self.new_app, &self.record_rows)
+    }
+}
+
+/// What the work of the hold needs (ruling 17): the facts of the plan that it checks again, the downs, the uninstall
+/// clean-up, the ups, the shape and the rows of `_packages` that it writes.
+pub(crate) struct HoldPlan {
+    rows: Vec<(String, String, String)>,
+    ledger: Vec<LedgerEntry>,
+    downs: Vec<LedgerDown>,
+    uninstall: Vec<PackageName>,
+    removals: Vec<Cleanup>,
+    /// The migrations of the new set, or the text of the error that read them (the hold fails with it).
+    ups: Result<Vec<PackageMigrations>, String>,
+    schema: Schema,
+    private_tables: BTreeSet<String>,
+    record_rows: Vec<PackageRow>,
+}
+
+impl HoldPlan {
+    /// The hold of a plan of `app`: the downs of a downgrade first, then the downs of each uninstall.
+    pub(crate) fn of(
+        rows: &[(String, String, String)],
+        ledger: &[LedgerEntry],
+        downs: &[LedgerDown],
+        removals: &[Removal],
+        app: &App,
+        record_rows: &[PackageRow],
+    ) -> HoldPlan {
+        HoldPlan {
+            rows: rows.to_vec(),
+            ledger: ledger.to_vec(),
+            downs: downs.iter().cloned().chain(removals.iter().map(|removal| removal.down.clone())).collect(),
+            uninstall: removals.iter().map(|removal| removal.package.clone()).collect(),
+            removals: removals
+                .iter()
+                .map(|removal| (removal.package.clone(), removal.collections.clone(), removal.file_fields.clone()))
+                .collect(),
+            ups: backend::migrations_of(app).map_err(|error| format!("{error:#}")),
+            schema: app.schema.clone(),
+            private_tables: backend::private_tables_of(app),
+            record_rows: record_rows.to_vec(),
+        }
     }
 }
 
@@ -278,7 +329,7 @@ async fn asked(app_dir: &Path, request: &OpRequest, rows: &[PackageRow], rust: &
 }
 
 /// The installed packages as the planner reads them.
-fn installed_of(rows: &[PackageRow]) -> Result<Vec<Installed>, OpRefused> {
+pub(crate) fn installed_of(rows: &[PackageRow]) -> Result<Vec<Installed>, OpRefused> {
     rows.iter()
         .map(|row| {
             let manifest: CompiledManifest = serde_json::from_str(&row.manifest).map_err(|error| {
@@ -532,82 +583,16 @@ pub(crate) async fn plan_step(
     let (downs, removals, memory_need) = off_the_workers(|| -> Result<(Vec<LedgerDown>, Vec<Removal>, u64), OpRefused> {
         let conn =
             super::record::read_only(data).map_err(internal)?.ok_or_else(|| OpRefused::new("no_database", "the database is gone"))?;
-        // The downs: a downgrade goes back to the files of the older version; an uninstall is a down of every applied file.
-        let mut downs = Vec::new();
-        for change in &asked.changes {
-            let Change::Downgrade(manifest, _) = change else { continue };
-            let older = older_migrations(&migrations, &manifest.name)?;
-            let names =
-                ferrobase_migrate::downgrade_downs(&ledger, &older).map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
-            if !names.is_empty() {
-                downs.push(LedgerDown {
-                    package: older.package.clone(),
-                    names,
-                    sql_only: false,
-                    private_tables: older.private_tables.clone(),
-                });
-            }
-        }
-        let mut removals = Vec::new();
-        for package in &asked.uninstall {
-            let Some(row) = rows.iter().find(|row| row.name == package.as_str()) else { continue };
-            let no_down = ferrobase_migrate::files_with_no_down(&ledger, package);
-            if !no_down.is_empty() {
-                return Err(OpRefused {
-                    code: "uninstall_needs_down".to_string(),
-                    message: format!(
-                        "the package {package} has applied migrations with no down section ({}), so it cannot be uninstalled; nothing was changed",
-                        no_down.join(", ")
-                    ),
-                    details: no_down,
-                });
-            }
-            let mut names: Vec<String> =
-                ledger.iter().filter(|entry| entry.package == package.as_str()).map(|entry| entry.name.clone()).collect();
-            names.sort();
-            names.reverse();
-            let (collections, file_fields) = stored_collections(row, package)?;
-            let private_tables = private_tables_of_removal(&conn, row, package, &rust)?;
-            let down = LedgerDown { package: package.clone(), names, sql_only: true, private_tables };
-            removals.push(Removal { package: package.clone(), collections, file_fields, down });
-        }
-        // Each down of a downgrade must be reversible from the ledger, before any write.
-        for down in &downs {
-            for name in &down.names {
-                let Some(entry) = ledger.iter().find(|entry| entry.package == down.package.as_str() && entry.name == *name) else {
-                    continue;
-                };
-                if entry.down.is_none() {
-                    let error = RunError::NoDown { package: down.package.clone(), file: name.clone() };
-                    return Err(OpRefused::new(error.code(), error.to_string()));
-                }
-                if entry.data_step && entry.down_step.is_none() {
-                    let error = RunError::Irreversible { package: down.package.clone(), name: name.clone() };
-                    return Err(OpRefused::new(error.code(), error.to_string()));
-                }
-            }
-        }
-        let all_downs: Vec<LedgerDown> = downs.iter().cloned().chain(removals.iter().map(|removal| removal.down.clone())).collect();
-        plan.down = all_downs.iter().flat_map(|down| down.names.iter().map(|name| (down.package.to_string(), stem(name)))).collect();
-
-        // The ups: the files of the new set that the ledger lacks after the downs.
-        let downed: BTreeSet<(String, String)> =
-            all_downs.iter().flat_map(|down| down.names.iter().map(|name| (down.package.to_string(), name.clone()))).collect();
-        let applied: BTreeSet<(String, String)> =
-            ledger.iter().map(|entry| (entry.package.clone(), entry.name.clone())).filter(|key| !downed.contains(key)).collect();
-        plan.up = migrations
+        let downgraded: Vec<&str> = asked
+            .changes
             .iter()
-            .flat_map(|package| package.files.iter().map(|file| (package.package.to_string(), file.name.clone())))
-            .filter(|key| !applied.contains(key))
-            .map(|(package, name)| (package, stem(&name)))
+            .filter_map(|change| match change {
+                Change::Downgrade(manifest, _) => Some(manifest.name.as_str()),
+                _ => None,
+            })
             .collect();
-
-        for removal in &removals {
-            let owned = ferrobase_data::uninstall::owned_on(&conn, &removal.package, &removal.collections)
-                .map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
-            plan.removes.push(removes_json(&conn, &owned).map_err(|error| internal(error.into()))?);
-        }
-        plan.data_loss = losses_of(&conn, &ledger, &downs)?;
+        let (downs, removals) = downs_and_removals(&conn, &ledger, &rows, &migrations, &downgraded, &asked.uninstall, &rust)?;
+        fill_plan(&conn, &mut plan, &ledger, &migrations, &downs, &removals)?;
         let lost: Vec<String> = plan
             .data_loss
             .iter()
@@ -643,6 +628,7 @@ pub(crate) async fn plan_step(
     for row in &mut new_rows {
         row.schema = new_app.compiled.iter().find(|(owner, _)| *owner == row.name).map(|(_, json)| json.clone());
     }
+    let record_rows = new_rows.clone();
     let plan = serde_json::to_value(&plan).map_err(|error| internal(error.into()))?;
     let rows = rows.iter().map(|row| (row.name.clone(), row.version.clone(), row.origin.clone())).collect();
     let mut secret_keys: Vec<String> = dir.registry.secret_keys().map(String::from).collect();
@@ -658,10 +644,108 @@ pub(crate) async fn plan_step(
         downs,
         removals,
         new_rows,
+        record_rows,
         operator,
         secret_keys,
         memory_need,
     })
+}
+
+/// The downs of the downgrades of the packages `downgraded` (back to the files of the older version in `migrations`) and
+/// the removals of the packages `uninstall` (a down of every applied file, SQL only), with each refusal of step 1:
+/// `downgrade_diverged`, `uninstall_needs_down`, `no_down` and `irreversible_migration`. Reads only.
+pub(crate) fn downs_and_removals(
+    conn: &rusqlite::Connection,
+    ledger: &[LedgerEntry],
+    rows: &[PackageRow],
+    migrations: &[PackageMigrations],
+    downgraded: &[&str],
+    uninstall: &[PackageName],
+    rust: &RustPackages,
+) -> Result<(Vec<LedgerDown>, Vec<Removal>), OpRefused> {
+    // The downs: a downgrade goes back to the files of the older version; an uninstall is a down of every applied file.
+    let mut downs = Vec::new();
+    for name in downgraded {
+        let older = older_migrations(migrations, name)?;
+        let names = ferrobase_migrate::downgrade_downs(ledger, &older).map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
+        if !names.is_empty() {
+            downs.push(LedgerDown { package: older.package.clone(), names, sql_only: false, private_tables: older.private_tables.clone() });
+        }
+    }
+    let mut removals = Vec::new();
+    for package in uninstall {
+        let Some(row) = rows.iter().find(|row| row.name == package.as_str()) else { continue };
+        let no_down = ferrobase_migrate::files_with_no_down(ledger, package);
+        if !no_down.is_empty() {
+            return Err(OpRefused {
+                code: "uninstall_needs_down".to_string(),
+                message: format!(
+                    "the package {package} has applied migrations with no down section ({}), so it cannot be uninstalled; nothing was changed",
+                    no_down.join(", ")
+                ),
+                details: no_down,
+            });
+        }
+        let mut names: Vec<String> =
+            ledger.iter().filter(|entry| entry.package == package.as_str()).map(|entry| entry.name.clone()).collect();
+        names.sort();
+        names.reverse();
+        let (collections, file_fields) = stored_collections(row, package)?;
+        let private_tables = private_tables_of_removal(conn, row, package, rust)?;
+        let down = LedgerDown { package: package.clone(), names, sql_only: true, private_tables };
+        removals.push(Removal { package: package.clone(), collections, file_fields, down });
+    }
+    // Each down of a downgrade must be reversible from the ledger, before any write.
+    for down in &downs {
+        for name in &down.names {
+            let Some(entry) = ledger.iter().find(|entry| entry.package == down.package.as_str() && entry.name == *name) else {
+                continue;
+            };
+            if entry.down.is_none() {
+                let error = RunError::NoDown { package: down.package.clone(), file: name.clone() };
+                return Err(OpRefused::new(error.code(), error.to_string()));
+            }
+            if entry.data_step && entry.down_step.is_none() {
+                let error = RunError::Irreversible { package: down.package.clone(), name: name.clone() };
+                return Err(OpRefused::new(error.code(), error.to_string()));
+            }
+        }
+    }
+    Ok((downs, removals))
+}
+
+/// Fills the `down`, `up`, `removes` and `dataLoss` of `plan` (ruling 24) from the ledger, the migrations of the new set,
+/// the downs and the removals. Reads only (the `dbstat` counts read each page of a table).
+pub(crate) fn fill_plan(
+    conn: &rusqlite::Connection,
+    plan: &mut Plan,
+    ledger: &[LedgerEntry],
+    migrations: &[PackageMigrations],
+    downs: &[LedgerDown],
+    removals: &[Removal],
+) -> Result<(), OpRefused> {
+    let all_downs: Vec<&LedgerDown> = downs.iter().chain(removals.iter().map(|removal| &removal.down)).collect();
+    plan.down = all_downs.iter().flat_map(|down| down.names.iter().map(|name| (down.package.to_string(), stem(name)))).collect();
+
+    // The ups: the files of the new set that the ledger lacks after the downs.
+    let downed: BTreeSet<(String, String)> =
+        all_downs.iter().flat_map(|down| down.names.iter().map(|name| (down.package.to_string(), name.clone()))).collect();
+    let applied: BTreeSet<(String, String)> =
+        ledger.iter().map(|entry| (entry.package.clone(), entry.name.clone())).filter(|key| !downed.contains(key)).collect();
+    plan.up = migrations
+        .iter()
+        .flat_map(|package| package.files.iter().map(|file| (package.package.to_string(), file.name.clone())))
+        .filter(|key| !applied.contains(key))
+        .map(|(package, name)| (package, stem(&name)))
+        .collect();
+
+    for removal in removals {
+        let owned = ferrobase_data::uninstall::owned_on(conn, &removal.package, &removal.collections)
+            .map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
+        plan.removes.push(removes_json(conn, &owned).map_err(|error| OpRefused::new("plan_internal_error", error.to_string()))?);
+    }
+    plan.data_loss = losses_of(conn, ledger, downs)?;
+    Ok(())
 }
 
 /// The free memory now (ruling 23); with the test fault `memory`, none.
@@ -828,12 +912,18 @@ async fn run_started(data: &Path, dir: &DirSettings, planned: &Planned, id: &str
         }
     };
     let next = ferrobase_data::NextGeneration { schema: app.schema.clone(), access: Some(Arc::new(access)) };
-    let work = hold_work(data, dir.server_code.migration_step_limit, planned, id, pool, opened.store.clone());
+    let work = hold_work(data, dir.server_code.migration_step_limit, planned.hold(), id, pool, opened.store.clone());
     let database = opened.database.clone();
     let result = off_the_workers(move || database.operation(work, next, || {}));
     if let Err(error) = off_the_workers(|| opened.stop()) {
         tracing::error!(operation = %id, error = %error, "the database of the operation did not stop");
     }
+    off_the_workers(|| end_of_hold(data, id, result))
+}
+
+/// The end state and the error JSON of the hold of an operation with no server (`run_direct` and a start), from the
+/// result of `Database::operation`. It blocks (a read of the record after a writer error).
+pub(crate) fn end_of_hold(data: &Path, id: &str, result: Result<(), ferrobase_data::OperationError>) -> (OpState, Option<Value>) {
     match result {
         Ok(()) => {
             step_line(id, "migrate", "ok");
@@ -846,12 +936,10 @@ async fn run_started(data: &Path, dir: &DirSettings, planned: &Planned, id: &str
         }
         Err(ferrobase_data::OperationError::Writer(error)) => {
             // The commit stands when the transaction wrote its last step (ruling 28).
-            let committed = off_the_workers(|| {
-                record_conn(data)
-                    .ok()
-                    .and_then(|conn| ferrobase_data::package_ops::op_on(&conn, id).ok().flatten())
-                    .is_some_and(|row| row.step.as_deref() == Some("committed"))
-            });
+            let committed = record_conn(data)
+                .ok()
+                .and_then(|conn| ferrobase_data::package_ops::op_on(&conn, id).ok().flatten())
+                .is_some_and(|row| row.step.as_deref() == Some("committed"));
             step_line(id, "migrate", "failed");
             let state = if committed { OpState::DoneWithErrors } else { OpState::Failed };
             (state, Some(step_error("writer", "migrate", &error.to_string())))
@@ -866,26 +954,14 @@ async fn run_started(data: &Path, dir: &DirSettings, planned: &Planned, id: &str
 pub(crate) fn hold_work(
     data: &Path,
     limit: std::time::Duration,
-    planned: &Planned,
+    hold: HoldPlan,
     id: &str,
     pool: Arc<ferrobase_js::Pool>,
     store: Arc<dyn ferrobase_data::files::BlobStore>,
 ) -> impl FnOnce(&mut rusqlite::Connection) -> Result<(), String> + Send + 'static {
     let id = id.to_string();
     let root = data.join("backups").join("pre-migration");
-    let expected_rows = planned.rows.clone();
-    let ledger = planned.ledger.clone();
-    let downs: Vec<LedgerDown> = planned.downs.iter().cloned().chain(planned.removals.iter().map(|removal| removal.down.clone())).collect();
-    let uninstall: Vec<PackageName> = planned.removals.iter().map(|removal| removal.package.clone()).collect();
-    let removals: Vec<Cleanup> = planned
-        .removals
-        .iter()
-        .map(|removal| (removal.package.clone(), removal.collections.clone(), removal.file_fields.clone()))
-        .collect();
-    let ups = backend::migrations_of(&planned.new_app);
-    let schema = planned.new_app.schema.clone();
-    let private_tables = backend::private_tables_of(&planned.new_app);
-    let new_rows = planned.new_rows.clone();
+    let HoldPlan { rows: expected_rows, ledger, downs, uninstall, removals, ups, schema, private_tables, record_rows: new_rows } = hold;
     let source = FilesBlobSource::of_store(store, tokio::runtime::Handle::current());
     #[cfg(feature = "test-support")]
     let gate = data.join(TEST_GATE);
@@ -933,6 +1009,10 @@ pub(crate) fn hold_work(
             if fault::is(OpFault::Migrate) {
                 return Err("operation_fault: the migration failed before its commit (test fault)".to_string());
             }
+            #[cfg(feature = "test-support")]
+            if fault::is(OpFault::KillInHold) {
+                fault::abort_now("inside the migration transaction, after its statements");
+            }
             // The last statement before the commit (ruling 28).
             op_set_on(conn, &id, OpState::Running, "committed").map_err(|error| format!("{}: {error}", error.code()))
         };
@@ -941,18 +1021,23 @@ pub(crate) fn hold_work(
         ferrobase_migrate::run_operation(conn, &work, &mut steps, &core, &mut before, &mut after).map(drop).map_err(|error| {
             let (code, message) = run_error_parts(&error);
             fail(&code, "migrate", message)
-        })
+        })?;
+        #[cfg(feature = "test-support")]
+        if fault::is(OpFault::KillAfterCommit) {
+            fault::abort_now("after the commit, before the end of the row");
+        }
+        Ok(())
     }
 }
 
 /// A plain connection for the record writes outside the hold: the process holds the lock of the data directory, so no
 /// other writer runs.
-fn record_conn(data: &Path) -> anyhow::Result<rusqlite::Connection> {
+pub(crate) fn record_conn(data: &Path) -> anyhow::Result<rusqlite::Connection> {
     let file = data.join("db").join("data.sqlite");
     ferrobase_data::connection::open(&file).with_context(|| format!("cannot open {}", file.display()))
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
@@ -962,7 +1047,7 @@ fn now_ms() -> i64 {
 /// else `interrupted`) and removes the build directory of each. The caller holds the exclusive lock of the data directory,
 /// which `serve` holds too, so such a row belongs to a process that died. A database with no such row is not opened for
 /// writing.
-fn mark_crashed(data: &Path) -> anyhow::Result<()> {
+pub(crate) fn mark_crashed(data: &Path) -> anyhow::Result<()> {
     if !super::record::has_active_op(data)? {
         return Ok(());
     }

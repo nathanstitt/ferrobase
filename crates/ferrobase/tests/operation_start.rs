@@ -1,0 +1,649 @@
+//! The operations of a start and of a `SIGHUP` (plan 4c, Task 13): the refusals of a start (`package_ahead`,
+//! `package_removed`, `package_source_gone`) that change no byte, the start-time `base_set` operation of
+//! `--allow-downgrade` and `--allow-uninstall`, the record of an operation that a kill cut, the `SIGHUP` that runs a
+//! change of the base set as an operation, and the clean-up of `<data>/packages/ops/`. The tests run the real binary on a
+//! copy of `tests/fixtures/ops` (the fixture of Task 11).
+//!
+//! Test rules: no sleep, no poll, no time bound, no random input, no fixed port. Data and app directories are `tempdir`s
+//! with mode 0700. A test waits on the ready line, a log line, the answer of a command, a frame or the exit of a process;
+//! `HANG_GUARD` is a failure path only.
+#[allow(dead_code, reason = "this binary uses a part of the helpers")]
+mod common;
+
+use std::{
+    io::{BufRead as _, BufReader, Write as _},
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, mpsc::Receiver},
+};
+
+use common::{Server, copy_dir, exit_output, ferrobase, token_for};
+use ferrobase_sync::test_support::{Client, HANG_GUARD};
+use serde_json::{Value, json};
+
+const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ops");
+const PUBLIC_URL: &str = "http://localhost";
+/// The id of a row of `_package_ops` that a test writes as a process that died would leave it.
+const CRASHED: &str = "01MA2F0000000000000000CRSH";
+
+/// A directory with mode 0700.
+fn private_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+/// A copy of the fixture (the app and the operator directories) and an empty data directory.
+struct Fixture {
+    root: tempfile::TempDir,
+    data: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Fixture {
+        let root = private_dir();
+        copy_dir(Path::new(FIXTURE), root.path());
+        let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
+        std::os::unix::fs::symlink(modules, root.path().join("app/node_modules")).unwrap();
+        Fixture { root, data: private_dir() }
+    }
+
+    fn app(&self) -> PathBuf {
+        self.root.path().join("app")
+    }
+
+    fn data(&self) -> &Path {
+        self.data.path()
+    }
+
+    /// The canonical path of an operator directory of the copy, as a spec.
+    fn spec(&self, name: &str) -> String {
+        self.root.path().join(name).canonicalize().unwrap().to_string_lossy().into_owned()
+    }
+
+    /// Copies the directory `name` of the fixture into `app/packages/<package>`.
+    fn add_package(&self, name: &str, package: &str) {
+        copy_dir(&self.root.path().join(name), &self.app().join("packages").join(package));
+    }
+
+    /// Lays the files of demo 1.0.1 (a third migration, `demo_tags`) over demo 1.0.0.
+    fn demo_1_0_1(&self) {
+        copy_dir(&self.root.path().join("demo-1.0.1"), &self.app().join("packages/demo"));
+    }
+
+    /// Puts back the files of demo 1.0.0: the app is older than the data directory.
+    fn demo_1_0_0(&self) {
+        let demo = self.app().join("packages/demo");
+        std::fs::remove_file(demo.join("migrations/0003_tags.sql")).unwrap();
+        for file in ["manifest.ts", "schema.ts"] {
+            std::fs::copy(Path::new(FIXTURE).join("app/packages/demo").join(file), demo.join(file)).unwrap();
+        }
+    }
+
+    /// `ferrobase package <args> --app <app> --data <data> --json`, through the server that holds the data directory.
+    fn op(&self, args: &[&str]) -> Run {
+        let mut command = ferrobase(&["package"]);
+        command.args(args).arg("--app").arg(self.app()).arg("--data").arg(self.data()).arg("--json");
+        Run::of(&mut command)
+    }
+
+    /// [`Fixture::op`] on a blocking thread, for a test that keeps a socket open meanwhile.
+    async fn op_async(self: &Arc<Self>, args: &[&str]) -> Run {
+        let (fixture, args) = (self.clone(), args.iter().map(ToString::to_string).collect::<Vec<_>>());
+        tokio::task::spawn_blocking(move || fixture.op(&args.iter().map(String::as_str).collect::<Vec<_>>())).await.unwrap()
+    }
+
+    fn serve_command(&self, env: &[(&str, &str)], args: &[&str]) -> Command {
+        let mut command = ferrobase(&["serve", "--app", self.app().to_str().unwrap(), "--data", self.data().to_str().unwrap()]);
+        command.args(["--port", "0", "--public-url", PUBLIC_URL, "--test-held-limits"]).args(args).env("RUST_LOG", "info");
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        command
+    }
+
+    /// Starts `ferrobase serve` with `env` and `args` and waits for its ready line.
+    fn serve(&self, env: &[(&str, &str)], args: &[&str]) -> Serving {
+        Serving::start(self.serve_command(env, args))
+    }
+
+    /// A start of `serve` that must stop with no ready line: its exit status and its stderr.
+    fn refused_start(&self, env: &[(&str, &str)], args: &[&str]) -> (std::process::ExitStatus, String) {
+        let output = exit_output(&mut self.serve_command(env, args));
+        (output.status, String::from_utf8(output.stderr).unwrap())
+    }
+
+    /// A start and an orderly stop: the database and its auth tables exist.
+    fn started(self) -> Fixture {
+        drop(self.serve(&[], &[]));
+        self
+    }
+
+    /// The bytes of the database file and of its WAL file, and the rows of `_package_ops`: what a refused start must leave
+    /// as it was.
+    fn state(&self) -> (String, Option<String>, Vec<Vec<String>>) {
+        let digest = |bytes: Vec<u8>| data_encoding::HEXLOWER.encode(&<sha2::Sha256 as sha2::Digest>::digest(bytes));
+        let db = digest(std::fs::read(self.data().join("db/data.sqlite")).unwrap());
+        // A read-only open (this check's own too) leaves an empty WAL file: empty and absent are the same state.
+        let wal = std::fs::read(self.data().join("db/data.sqlite-wal")).ok().filter(|bytes| !bytes.is_empty()).map(digest);
+        (db, wal, ops_rows(self.data()))
+    }
+}
+
+/// The end of one command.
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    fn of(command: &mut Command) -> Run {
+        let output = exit_output(command);
+        Run {
+            code: output.status.code(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+        }
+    }
+
+    /// The JSON of an operation that ended `done`.
+    fn done(&self) -> Value {
+        let value: Value = serde_json::from_str(&self.stdout)
+            .unwrap_or_else(|e| panic!("stdout is not one JSON document ({e}): {}\nstderr: {}", self.stdout, self.stderr));
+        assert_eq!((self.code, value["state"].as_str()), (Some(0), Some("done")), "{}\nstderr: {}", self.stdout, self.stderr);
+        value
+    }
+}
+
+/// A `serve` that runs, its ready line and the lines of its log. Its drop stops it in order (`SIGTERM`).
+struct Serving {
+    server: Server,
+    lines: Receiver<String>,
+    /// Each line read so far, in order.
+    seen: Vec<String>,
+}
+
+impl Serving {
+    fn start(mut command: Command) -> Serving {
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (sent, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if sent.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let Ok(ready) = serde_json::from_str::<Value>(&line) else {
+            let ended = child.wait().unwrap();
+            let log: Vec<String> = lines.try_iter().collect();
+            panic!("no ready line: {line:?}; the server ended with {ended}: {}", log.join("\n"));
+        };
+        assert_eq!(ready["event"], "ready", "{ready}");
+        let url = ready["url"].as_str().unwrap().to_string();
+        Serving { server: Server { child, url }, lines, seen: Vec::new() }
+    }
+
+    fn port(&self) -> u16 {
+        self.server.port()
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.server.url)
+    }
+
+    /// The next line of the log that `wanted` accepts (each line read is kept in `seen`).
+    fn wait_line(&mut self, wanted: impl Fn(&str) -> bool) -> String {
+        loop {
+            match self.lines.recv_timeout(HANG_GUARD) {
+                Ok(line) => {
+                    self.seen.push(line.clone());
+                    if wanted(&line) {
+                        return line;
+                    }
+                }
+                Err(error) => panic!("no wanted line on stderr in {HANG_GUARD:?}: {error}\n{}", self.seen.join("\n")),
+            }
+        }
+    }
+
+    /// Sends `SIGHUP` to the process.
+    fn sighup(&self) {
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.server.child.id()).unwrap());
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
+    }
+
+    /// Waits for the exit of the process (it was not asked to stop), and gives its status.
+    fn exit(mut self) -> std::process::ExitStatus {
+        common::wait_guarded(&mut self.server.child).unwrap()
+    }
+}
+
+/// The status and the body of a `GET`.
+fn get(url: &str) -> (u16, Vec<u8>) {
+    let read = |response: ureq::Response| {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut response.into_reader(), &mut bytes).unwrap();
+        bytes
+    };
+    match ureq::get(url).call() {
+        Ok(response) => (response.status(), read(response)),
+        Err(ureq::Error::Status(code, response)) => (code, read(response)),
+        Err(error) => panic!("{url}: {error}"),
+    }
+}
+
+fn database(data: &Path) -> rusqlite::Connection {
+    ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+}
+
+fn strings(conn: &rusqlite::Connection, sql: &str, bound: impl rusqlite::Params) -> Vec<Vec<String>> {
+    let mut statement = conn.prepare(sql).unwrap();
+    let width = statement.column_count();
+    statement
+        .query_map(bound, |row| (0..width).map(|index| row.get::<_, Option<String>>(index).map(Option::unwrap_or_default)).collect())
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The names of `sqlite_schema` that start with `prefix` (a bound range, no SQL text from a value).
+fn objects(data: &Path, prefix: &str) -> Vec<String> {
+    let end = format!("{prefix}\u{10FFFF}");
+    strings(&database(data), "SELECT name FROM sqlite_schema WHERE name >= ?1 AND name < ?2 ORDER BY name", [prefix, end.as_str()])
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect()
+}
+
+/// The (name, origin, version) of each row of `_packages`.
+fn packages(data: &Path) -> Vec<Vec<String>> {
+    strings(&database(data), "SELECT name, origin, version FROM _packages ORDER BY name", [])
+}
+
+/// The (kind, state, actor) of each row of `_package_ops`, newest first.
+fn ops_rows(data: &Path) -> Vec<Vec<String>> {
+    strings(&database(data), "SELECT kind, state, actor FROM _package_ops ORDER BY rowid DESC", [])
+}
+
+/// The error code of each row of `_package_ops`, newest first.
+fn ops_codes(data: &Path) -> Vec<String> {
+    strings(&database(data), "SELECT coalesce(json_extract(error, '$.code'), '') FROM _package_ops ORDER BY rowid DESC", [])
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect()
+}
+
+/// The database file of the backup set of the newest row of `_package_ops`; the set has its seal.
+fn backup_db(data: &Path) -> PathBuf {
+    let backup = strings(&database(data), "SELECT coalesce(backup, '') FROM _package_ops ORDER BY rowid DESC LIMIT 1", []);
+    let backup: Value = serde_json::from_str(&backup[0][0]).unwrap_or_else(|error| panic!("no backup ({error}): {backup:?}"));
+    let set = data.join("backups/pre-migration/sets").join(backup["set"].as_str().unwrap());
+    assert!(set.join("seal").is_file(), "{backup}");
+    set.join("db.sqlite")
+}
+
+/// Writes a row of `_package_ops` that a process that died in the hold would leave: `running`, step `migrate`.
+fn crashed_row(data: &Path) {
+    ferrobase_data::connection::open(data.join("db/data.sqlite"))
+        .unwrap()
+        .execute(
+            "INSERT INTO _package_ops (id, kind, plan, state, started_at, actor, step) VALUES (?1, 'install', '{}', 'running', 0, 'cli', 'migrate')",
+            [CRASHED],
+        )
+        .unwrap();
+}
+
+/// A socket with `hello` of `token` and the fields `fields`, and its first answer.
+async fn hello(port: u16, token: &str, fields: Value) -> (Client, Value) {
+    let mut client = Client::connect_raw(port).await;
+    let mut frame = json!({"t": "hello", "protocol": 7, "token": token});
+    for (key, value) in fields.as_object().unwrap() {
+        frame[key] = value.clone();
+    }
+    client.send(frame).await;
+    let answer = client.next().await;
+    (client, answer)
+}
+
+/// A socket whose `hello` with `fields` got `ready`.
+async fn ready(port: u16, token: &str, fields: Value) -> (Client, Value) {
+    let (client, answer) = hello(port, token, fields).await;
+    assert_eq!(answer["t"], "ready", "{answer}");
+    (client, answer)
+}
+
+/// The token of a user `ann`, made through the server that runs.
+async fn token(data: &Path) -> String {
+    let data = data.to_path_buf();
+    tokio::task::spawn_blocking(move || token_for(&data, "ann")).await.unwrap()
+}
+
+/// The close of `client` is 4005 `generation_changed`.
+async fn closed_4005(client: &mut Client) {
+    let close = client.read_close().await;
+    assert_eq!(close.as_ref().map(|(code, reason)| (*code, reason.as_str())), Some((4005, "generation_changed")), "{close:?}");
+}
+
+/// The gate of a test hook: connects to `<data>/test-gate.sock` and sends one line, which lets the held step go on.
+fn open_gate(data: &Path) {
+    let mut stream = std::os::unix::net::UnixStream::connect(data.join("test-gate.sock")).unwrap();
+    stream.write_all(b"go\n").unwrap();
+}
+
+/// `line` is the last line of a reload: it reloaded, it ran an operation, or it was refused.
+fn reload_end(line: &str) -> bool {
+    ["reloaded", "reload_operation", "base_set_changed", "base_set_refused", "schema_changed", "reload_failed"]
+        .iter()
+        .any(|event| line.contains(&format!("event=\"{event}\"")))
+}
+
+/// The client build id that the page `/` of `serving` names (its meta tag).
+fn page_build(serving: &Serving) -> String {
+    let page = String::from_utf8(get(&serving.url("/")).1).unwrap();
+    let marker = "<meta name=\"ferrobase-build\" content=\"";
+    let start = page.find(marker).unwrap_or_else(|| panic!("no build meta tag: {page}")) + marker.len();
+    page[start..].split('"').next().unwrap().to_string()
+}
+
+/// T1 (ruling 9): an app older than the data directory stops the start with `package_ahead` and changes no byte; with
+/// `--allow-downgrade demo` the start runs the down of 0003 from the ledger as a `base_set` operation with a backup.
+#[test]
+fn an_older_app_stops_with_package_ahead() {
+    let fixture = Fixture::new();
+    fixture.demo_1_0_1();
+    let fixture = fixture.started();
+    assert_eq!(objects(fixture.data(), "demo_tags"), ["demo_tags"]);
+    fixture.demo_1_0_0();
+
+    let before = fixture.state();
+    let (status, stderr) = fixture.refused_start(&[], &[]);
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains("package_ahead") && stderr.contains("demo") && stderr.contains("--allow-downgrade demo"), "{stderr}");
+    assert_eq!(fixture.state(), before, "a refused start writes nothing");
+
+    drop(fixture.serve(&[], &["--allow-downgrade", "demo"]));
+    assert_eq!(ops_rows(fixture.data()), [vec!["base_set".to_string(), "done".into(), "start".into()]]);
+    assert!(objects(fixture.data(), "demo_tags").is_empty(), "the down of 0003 ran");
+    assert_eq!(packages(fixture.data()).iter().find(|row| row[0] == "demo").map(|row| row[2].clone()), Some("1.0.0".to_string()));
+    let ledger = strings(&database(fixture.data()), "SELECT name FROM _migrations WHERE package = 'demo' ORDER BY name", []);
+    assert_eq!(ledger, [vec!["0001_init.sql".to_string()], vec!["0002_search.sql".to_string()]]);
+    let set = backup_db(fixture.data());
+    let kept = strings(&database_file(&set), "SELECT name FROM sqlite_schema WHERE name = 'demo_tags'", []);
+    assert_eq!(kept.len(), 1, "the backup holds the table of 0003");
+}
+
+/// A read-only connection to the database file `file`.
+fn database_file(file: &Path) -> rusqlite::Connection {
+    ferrobase_data::connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+}
+
+/// T2 (ruling 8): an app that lost a package directory stops the start with `package_removed` and changes no byte; with
+/// `--allow-uninstall applater` the start drops it as a `base_set` operation, with a backup that holds its rows.
+#[test]
+fn a_lost_directory_stops_with_package_removed() {
+    let fixture = Fixture::new().started();
+    ferrobase_data::connection::open(fixture.data().join("db/data.sqlite"))
+        .unwrap()
+        .execute("INSERT INTO applater_things (id, name) VALUES ('thing1', 'kept in the backup')", [])
+        .unwrap();
+    std::fs::remove_dir_all(fixture.app().join("packages/applater")).unwrap();
+
+    let before = fixture.state();
+    let (status, stderr) = fixture.refused_start(&[], &[]);
+    assert!(!status.success(), "{stderr}");
+    assert!(
+        stderr.contains("package_removed") && stderr.contains("start with --allow-uninstall applater to drop its data, or restore it"),
+        "{stderr}"
+    );
+    assert_eq!(fixture.state(), before, "a refused start writes nothing");
+
+    drop(fixture.serve(&[], &["--allow-uninstall", "applater"]));
+    assert_eq!(ops_rows(fixture.data()), [vec!["base_set".to_string(), "done".into(), "start".into()]]);
+    assert!(objects(fixture.data(), "applater_").is_empty(), "{:?}", objects(fixture.data(), "applater_"));
+    assert!(!packages(fixture.data()).iter().any(|row| row[0] == "applater"), "{:?}", packages(fixture.data()));
+    let set = backup_db(fixture.data());
+    let kept = strings(&database_file(&set), "SELECT name FROM applater_things", []);
+    assert_eq!(kept, [vec!["kept in the backup".to_string()]], "the backup restores the rows of applater");
+}
+
+/// T3 (ruling 4): an operator directory that moved stops the start with `package_source_gone` and changes no byte; the
+/// twin: back in its place, the start passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_operator_directory_stops_the_start() {
+    let fixture = Arc::new(Fixture::new());
+    let serving = fixture.serve(&[], &[]);
+    fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await.done();
+    drop(serving);
+    let (home, moved) = (fixture.root.path().join("extra-1.0.0"), fixture.root.path().join("extra-moved"));
+    std::fs::rename(&home, &moved).unwrap();
+
+    let before = fixture.state();
+    let (status, stderr) = fixture.refused_start(&[], &[]);
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains("package_source_gone") && stderr.contains("extra"), "{stderr}");
+    assert_eq!(fixture.state(), before, "a refused start writes nothing");
+
+    std::fs::rename(&moved, &home).unwrap();
+    let serving = fixture.serve(&[], &[]);
+    assert_eq!(get(&serving.url("/api/extra/hello")), (200, b"extra 1.0.0".to_vec()));
+}
+
+/// T4 (ruling 28): a kill inside the migration transaction of an install leaves a `running` row; the next start marks it
+/// `interrupted`, and SQLite rolled the change back. The twin: a start-time `base_set` operation killed the same way runs
+/// again at the next start and ends `done`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kill_in_the_hold_is_interrupted_at_the_next_start() {
+    let fixture = Arc::new(Fixture::new());
+    let serving = fixture.serve(&[("FERROBASE_TEST_OP_FAULT", "kill-in-hold")], &[]);
+    let install = tokio::spawn({
+        let fixture = fixture.clone();
+        async move { fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await }
+    });
+    let status = tokio::task::spawn_blocking(move || serving.exit()).await.unwrap();
+    assert!(!status.success(), "the process aborted: {status}");
+    drop(install.await.unwrap());
+    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "running".into(), "cli".into()]]);
+
+    drop(fixture.serve(&[], &[]));
+    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "interrupted".into(), "cli".into()]]);
+    assert_eq!(ops_codes(fixture.data()), ["interrupted"]);
+    assert!(objects(fixture.data(), "extra_").is_empty(), "{:?}", objects(fixture.data(), "extra_"));
+    assert!(!packages(fixture.data()).iter().any(|row| row[0] == "extra"), "{:?}", packages(fixture.data()));
+
+    // The twin: a start that adds `more` is killed in its hold; the next start runs the change again.
+    fixture.add_package("more", "more");
+    let (status, stderr) = fixture.refused_start(&[("FERROBASE_TEST_OP_FAULT", "kill-in-hold")], &[]);
+    assert!(!status.success(), "{stderr}");
+    assert!(objects(fixture.data(), "more_").is_empty(), "SQLite rolled the kill back");
+    let serving = fixture.serve(&[], &[]);
+    assert_eq!(get(&serving.url("/api/more/hello")), (200, b"more 1.0.0".to_vec()));
+    drop(serving);
+    let rows = ops_rows(fixture.data());
+    assert_eq!(
+        rows[..2],
+        [vec!["base_set".to_string(), "done".into(), "start".into()], vec!["base_set".to_string(), "interrupted".into(), "start".into()]]
+    );
+    assert_eq!(objects(fixture.data(), "more_items"), ["more_items"]);
+}
+
+/// T4b (ruling 28): a kill after the commit and before the end of the row: the next start marks the row
+/// `done_with_errors` with `interrupted_after_commit`, and the package is installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kill_after_the_commit_is_done_with_errors() {
+    let fixture = Arc::new(Fixture::new());
+    let serving = fixture.serve(&[("FERROBASE_TEST_OP_FAULT", "kill-after-commit")], &[]);
+    let install = tokio::spawn({
+        let fixture = fixture.clone();
+        async move { fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await }
+    });
+    let status = tokio::task::spawn_blocking(move || serving.exit()).await.unwrap();
+    assert!(!status.success(), "the process aborted: {status}");
+    drop(install.await.unwrap());
+
+    let serving = fixture.serve(&[], &[]);
+    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "done_with_errors".into(), "cli".into()]]);
+    assert_eq!(ops_codes(fixture.data()), ["interrupted_after_commit"]);
+    assert!(packages(fixture.data()).iter().any(|row| row[0] == "extra" && row[1] == "operator"), "{:?}", packages(fixture.data()));
+    assert_eq!(get(&serving.url("/api/extra/hello")), (200, b"extra 1.0.0".to_vec()));
+}
+
+/// T4c (row 46): a refused start does not mark a `running` row (no byte changes); the next good start marks it.
+#[test]
+fn a_refused_start_does_not_mark_the_row() {
+    let fixture = Fixture::new().started();
+    crashed_row(fixture.data());
+    std::fs::remove_dir_all(fixture.app().join("packages/applater")).unwrap();
+    let before = fixture.state();
+    let (status, stderr) = fixture.refused_start(&[], &[]);
+    assert!(!status.success() && stderr.contains("package_removed"), "{stderr}");
+    assert_eq!(fixture.state(), before, "a refused start writes nothing");
+    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "running".into(), "cli".into()]]);
+
+    copy_dir(&Path::new(FIXTURE).join("app/packages/applater"), &fixture.app().join("packages/applater"));
+    drop(fixture.serve(&[], &[]));
+    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "interrupted".into(), "cli".into()]]);
+}
+
+/// T5: a `SIGHUP` that finds a new package runs a `base_set` operation (actor `sighup`): the client gets 4005 and the
+/// package serves. The twin: with `--prebuilt`, the reload is refused with `base_set_changed` as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sighup_runs_a_base_set_change_as_an_operation() {
+    let fixture = Arc::new(Fixture::new());
+    let mut serving = fixture.serve(&[], &[]);
+    let token = token(fixture.data()).await;
+    let (mut client, _) = ready(serving.port(), &token, json!({})).await;
+    assert_eq!(get(&serving.url("/api/more/hello")).0, 404);
+    fixture.add_package("more", "more");
+    serving.sighup();
+    let line = serving.wait_line(reload_end);
+    assert!(line.contains("event=\"reload_operation\""), "{line}");
+    closed_4005(&mut client).await;
+    assert_eq!(ops_rows(fixture.data()), [vec!["base_set".to_string(), "done".into(), "sighup".into()]]);
+    assert_eq!(get(&serving.url("/api/more/hello")), (200, b"more 1.0.0".to_vec()));
+    drop(serving);
+
+    // The twin with `--prebuilt`: the build of the app without `more`.
+    let fixture = Fixture::new();
+    let out = private_dir();
+    let built = ferrobase(&["build", "--app", fixture.app().to_str().unwrap(), "--out", out.path().to_str().unwrap()]).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let mut serving = fixture.serve(&[], &["--prebuilt", out.path().to_str().unwrap()]);
+    fixture.add_package("more", "more");
+    serving.sighup();
+    let line = serving.wait_line(reload_end);
+    assert!(line.contains("event=\"base_set_changed\""), "{line}");
+    assert!(ops_rows(fixture.data()).is_empty(), "{:?}", ops_rows(fixture.data()));
+    assert_eq!(get(&serving.url("/api/more/hello")).0, 404);
+}
+
+/// T6: a start with no change of the set writes no operation row (the first start of a database included).
+#[test]
+fn a_start_with_no_change_writes_no_operation() {
+    let fixture = Fixture::new().started();
+    drop(fixture.serve(&[], &[]));
+    assert!(!packages(fixture.data()).is_empty());
+    assert!(ops_rows(fixture.data()).is_empty(), "{:?}", ops_rows(fixture.data()));
+}
+
+/// T7 (ruling 50): a `SIGHUP` during an install waits for it; its `base_set` operation then runs and ends `done`, and it
+/// keeps the operator package.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sighup_waits_for_an_operation_and_keeps_operator_packages() {
+    let fixture = Arc::new(Fixture::new());
+    let mut serving = fixture.serve(&[("FERROBASE_TEST_OP_FAULT", "hold-gate")], &[]);
+    let install = tokio::spawn({
+        let fixture = fixture.clone();
+        async move { fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await }
+    });
+    serving.wait_line(|line| line.contains("operation_hold_gate"));
+    fixture.add_package("more", "more");
+    serving.sighup();
+    serving.wait_line(|line| line.contains("reload_requested"));
+    open_gate(fixture.data());
+    install.await.unwrap().done();
+    // The operation of the reload comes after the install, and holds the same gate.
+    serving.wait_line(|line| line.contains("operation_hold_gate"));
+    open_gate(fixture.data());
+    let line = serving.wait_line(reload_end);
+    assert!(line.contains("event=\"reload_operation\""), "{line}");
+    assert_eq!(
+        ops_rows(fixture.data()),
+        [vec!["base_set".to_string(), "done".into(), "sighup".into()], vec!["install".to_string(), "done".into(), "cli".into()]]
+    );
+    let rows = packages(fixture.data());
+    assert!(rows.iter().any(|row| row[0] == "more" && row[1] == "app"), "{rows:?}");
+    assert!(rows.iter().any(|row| row[0] == "extra" && row[1] == "operator"), "{rows:?}");
+}
+
+/// T8 (ruling 20): a start removes each ULID-named directory of `<data>/packages/ops/`, and keeps a ULID-named link (and
+/// its target) and a directory of another name, with one `warn` line each.
+#[test]
+fn the_start_removes_only_ulid_directories() {
+    let fixture = Fixture::new();
+    let ops = fixture.data().join("packages/ops");
+    std::fs::create_dir_all(&ops).unwrap();
+    for dir in [fixture.data().join("packages"), ops.clone()] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let (built, linked) = ("01MA2F0000000000000000ABC1", "01MA2F0000000000000000ABC2");
+    std::fs::create_dir(ops.join(built)).unwrap();
+    std::fs::write(ops.join(built).join("index.html"), "old").unwrap();
+    let outside = private_dir();
+    std::fs::write(outside.path().join("kept.txt"), "kept").unwrap();
+    std::os::unix::fs::symlink(outside.path(), ops.join(linked)).unwrap();
+    std::fs::create_dir(ops.join("keep")).unwrap();
+
+    let mut serving = fixture.serve(&[], &[]);
+    assert!(!ops.join(built).exists(), "the ULID directory is removed");
+    assert!(std::fs::symlink_metadata(ops.join(linked)).is_ok_and(|meta| meta.file_type().is_symlink()), "the link stays");
+    assert!(outside.path().join("kept.txt").is_file(), "the target of the link stays");
+    assert!(ops.join("keep").is_dir(), "a directory of another name stays");
+    // One `warn` line for each kept entry, in the order of the directory listing.
+    let kept = [serving.wait_line(|line| line.contains("ops_entry_kept")), serving.wait_line(|line| line.contains("ops_entry_kept"))];
+    for name in [linked, "keep"] {
+        assert_eq!(kept.iter().filter(|line| line.contains(&format!("ops/{name}\""))).count(), 1, "{name}: {kept:?}");
+    }
+}
+
+/// I3 (review of Task 9): a ledger that does not give the schema version of the migration files of the app stops the
+/// start with `schema_version_mismatch`; the twin: the same app with its own ledger starts.
+#[test]
+fn a_ledger_of_another_set_stops_the_start() {
+    let fixture = Fixture::new().started();
+    drop(fixture.serve(&[], &[]));
+    ferrobase_data::connection::open(fixture.data().join("db/data.sqlite"))
+        .unwrap()
+        .execute(
+            "INSERT INTO _migrations (package, name, checksum, applied_at, down, down_step, data_step) VALUES ('ghost', '0001_ghost.sql', 'ghost', 0, NULL, NULL, 0)",
+            [],
+        )
+        .unwrap();
+    let (status, stderr) = fixture.refused_start(&[], &[]);
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains("schema_version_mismatch"), "{stderr}");
+}
+
+/// I4 (review of Task 9): after a `SIGHUP` that changes a client file, the new page names the new client build, and a web
+/// `hello` with it gets `ready` (the hub has the client build id of the new build).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_page_after_a_sighup_is_not_stale() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.app().join("app")).unwrap();
+    std::fs::write(fixture.app().join("app/index.tsx"), "export default function Index() {\n    return null\n}\n").unwrap();
+    let mut serving = fixture.serve(&[], &[]);
+    let token = token(fixture.data()).await;
+    let old = page_build(&serving);
+    std::fs::write(fixture.app().join("app/index.tsx"), "export default function Index() {\n    return 'changed'\n}\n").unwrap();
+    serving.sighup();
+    serving.wait_line(|line| line.contains("reloaded"));
+    let new = page_build(&serving);
+    assert_ne!(new, old, "the client build changed");
+    ready(serving.port(), &token, json!({"platform": "web", "build": new})).await;
+}

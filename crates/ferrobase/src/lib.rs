@@ -221,6 +221,12 @@ pub struct Settings {
     /// What a start seeds (plan 4d, ruling 38; `pub` as `seed`): an empty database gets the snapshot of the environment,
     /// and a database with data gets an in-place run on the first backend. `None` seeds nothing.
     pub seed_on_start: Option<seed_snapshot::SeedOnStart>,
+    /// `serve --allow-downgrade <name>` (ruling 9 of plan 4c): a package of the data directory that is newer than the app is
+    /// downgraded at start, from the ledger. Empty for each other start (`dev` and `test-server` have no such flag).
+    pub allow_downgrade: Vec<String>,
+    /// `serve --allow-uninstall <name>` (ruling 8 of plan 4c): a package of origin `app` that the app no longer has is
+    /// uninstalled at start. Empty for each other start.
+    pub allow_uninstall: Vec<String>,
     /// The seams of the tests (feature `test-support`).
     #[cfg(feature = "test-support")]
     pub test: TestSeams,
@@ -1552,6 +1558,19 @@ async fn start(
     let operator = seed_run::off_the_workers(|| operation::record::operator_rows(data))?;
     // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
     let app = App::load(app_dir, &auth_inputs.settings.manager_roles, rust.clone(), &operator).await?;
+    // Rulings 8, 9, 20 and 28 of plan 4c: the refusals of the set of packages on a read-only open (a refused start writes
+    // nothing), then the marks of the operations of a process that died and the removal of the build directories that no
+    // operation holds. `test-server` starts on a new directory and has none of these.
+    let base_set_change = match settings.harness {
+        Some(_) => None,
+        None => {
+            let allow = operation::base_set::Allow {
+                downgrade: settings.allow_downgrade.iter().cloned().collect(),
+                uninstall: settings.allow_uninstall.iter().cloned().collect(),
+            };
+            seed_run::off_the_workers(|| operation::base_set::at_start(data, &app, &allow))?
+        }
+    };
     // Before the database opens: two paths that overlap are a fault of the set of packages, not of the data.
     rust_runtime::check_paths(&app)?;
     // The checks of the binds run here, before the database opens and before a migration runs; the sockets bind after the
@@ -1648,6 +1667,19 @@ async fn start(
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
     tracing::info!(%build_id, code_bytes, "server code loaded");
+    // The change of the base set (rulings 8, 9 and 15 of plan 4c): one `base_set` operation of actor `start`, with its backup,
+    // before the backend opens. Its pool is the pool of the start, which runs the data steps.
+    if let Some(change) = &base_set_change {
+        let run = operation::base_set::StartRun {
+            data,
+            app: &inputs.app,
+            pool: pool.clone(),
+            auth: &auth_inputs,
+            files: &settings.files,
+            step_limit: settings.server_code.migration_step_limit,
+        };
+        seed_run::off_the_workers(|| operation::base_set::run_at_start(change, &run))?;
+    }
 
     // The live generation (ruling 16 of plan 4c), before the backend: the job runner and the scheduler read its pool. The
     // facts that the backend gives (the ledger, the Rust packages) come in the full generation after the start.
@@ -1710,6 +1742,14 @@ async fn start(
         commit,
     } = backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, push_settings, pre_migration.as_ref())
         .map_err(StartFailure::into_error)?;
+    // The client of this start was built with the schema version of the migration files of the app (ruling 22); the hub
+    // gives the one of the ledger. After the migrations they are one value; a difference (a ledger with rows of another
+    // set) would refuse each client of this build with 4005, so the start stops (review of Task 9, I3).
+    if version != schema_version {
+        bail!(
+            "schema_version_mismatch: the migration ledger of the database gives the schema version {version}, and the migration files of the app give {schema_version}: the ledger has rows that the app does not have, or lacks rows that it has; restore the data directory of this app, or use a new one"
+        );
+    }
     // The hub runs the guards and hooks of a write on the pool of the current generation (fact C30).
     hub.attach_server_code(Arc::new(live::LiveCode(Arc::downgrade(&live))));
     // A web client sends the client build id of its page: the hub refuses a page of another build with 4005.
@@ -1905,7 +1945,14 @@ async fn start(
         auth: reload_settings,
     });
     let target = Arc::new(reload::ServeTarget { live: Arc::downgrade(&live), site: site.clone(), hub: Arc::downgrade(&hub) });
-    let reloader = Arc::new(reload::Reloader::new(Box::new(source), target, version).with_live(Arc::downgrade(&live), one_run));
+    let reloader = reload::Reloader::new(Box::new(source), target, version).with_live(Arc::downgrade(&live), one_run);
+    // A build of the app source with another base set or schema runs as a `base_set` operation (Task 13 of plan 4c);
+    // `serve --prebuilt` refuses it (`base_set_changed`), and `test-server` has no operations.
+    let reloader = match (&operations, prebuilt) {
+        (Some(operations), None) => reloader.with_operations(Arc::downgrade(operations)),
+        _ => reloader,
+    };
+    let reloader = Arc::new(reloader);
     Ok(Started {
         log,
         lock,

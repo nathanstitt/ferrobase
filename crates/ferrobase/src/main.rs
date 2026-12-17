@@ -191,6 +191,16 @@ enum Command {
         /// build goes to <data>/build.
         #[arg(long, value_name = "DIR")]
         prebuilt: Option<PathBuf>,
+        /// Run the downgrade of this package at start when the data directory has a newer version of it than the app (or
+        /// this binary, for a Rust package) gives: the downs come from the migration ledger, after a backup, and the data
+        /// that they drop is lost (the log lists it). Without it such a start stops with package_ahead. Any number of
+        /// times.
+        #[arg(long = "allow-downgrade", value_name = "NAME")]
+        allow_downgrade: Vec<String>,
+        /// Uninstall this package at start when the app no longer has it: its tables and its rows go, after a backup.
+        /// Without it such a start stops with package_removed. Any number of times.
+        #[arg(long = "allow-uninstall", value_name = "NAME")]
+        allow_uninstall: Vec<String>,
         /// Keep the record of a deleted row this many days (at least 1). A client that was offline longer
         /// gets full snapshots when it reconnects, not only the changes.
         #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..))]
@@ -1635,6 +1645,8 @@ async fn run(
             allow_acl,
             source_maps,
             prebuilt,
+            allow_downgrade,
+            allow_uninstall,
             tombstone_retention_days,
             write_key_retention_days,
             allow_origin,
@@ -1735,6 +1747,8 @@ async fn run(
                 allow_acl,
                 seed: None,
                 seed_on_start: None,
+                allow_downgrade,
+                allow_uninstall,
                 #[cfg(feature = "test-support")]
                 test: ferrobase::TestSeams {
                     hold_start: test_hold_start,

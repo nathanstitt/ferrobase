@@ -15,6 +15,7 @@ use ferrobase_sync::server::Hub;
 
 use crate::app::App;
 use crate::live::Live;
+use crate::operation::live::Operations;
 use crate::server_ops::{HOLDER_RELOAD, OneRun};
 use crate::static_files::{Site, StaticSite};
 
@@ -74,6 +75,9 @@ pub(crate) enum ReloadOutcome {
     Reloaded { build_id: String },
     /// Nothing changed; the code of the refusal.
     Refused { code: &'static str },
+    /// The build had another base set or schema, and the reload ran its change as a `base_set` operation (Task 13 of plan
+    /// 4c); the end state of the operation.
+    Operated { state: &'static str },
 }
 
 /// The requests of the reloader, behind its lock.
@@ -93,6 +97,9 @@ pub(crate) struct Reloader {
     live: Option<Weak<Live>>,
     /// The one-run mutex of `serve`: a reload waits for an operation and a seed run (ruling 50 of plan 4c).
     one_run: Option<OneRun>,
+    /// The package operations of `serve` from the app source: a build with another base set or schema becomes a
+    /// `base_set` operation. `None` for `serve --prebuilt`, which refuses such a build (`base_set_changed`).
+    operations: Option<Weak<Operations>>,
     requests: Mutex<Requests>,
     /// True while no reload runs or waits, for a test.
     idle: tokio::sync::watch::Sender<bool>,
@@ -108,6 +115,7 @@ impl Reloader {
             schema_version,
             live: None,
             one_run: None,
+            operations: None,
             requests: Mutex::new(Requests::default()),
             idle: tokio::sync::watch::Sender::new(true),
             seq: AtomicU64::new(0),
@@ -119,6 +127,13 @@ impl Reloader {
     pub(crate) fn with_live(mut self, live: Weak<Live>, one_run: OneRun) -> Reloader {
         self.live = Some(live);
         self.one_run = Some(one_run);
+        self
+    }
+
+    /// A reload whose build has another base set or schema runs the change as a `base_set` operation of `operations`
+    /// (actor `sighup`; Task 13 of plan 4c), with the one-run mutex that the reload took.
+    pub(crate) fn with_operations(mut self, operations: Weak<Operations>) -> Reloader {
+        self.operations = Some(operations);
         self
     }
 
@@ -134,7 +149,7 @@ impl Reloader {
     /// `reload_failed` (error), `schema_changed` (error), `base_set_changed` (error) or `peers_changed` (error), each with `started_seq` and `ended_seq`.
     pub(crate) async fn reload(&self) -> ReloadOutcome {
         // An operation or a seed run ends first; the reload then reads the generation that it left.
-        let _one_run = match &self.one_run {
+        let mut one_run = match &self.one_run {
             Some(one_run) => Some(one_run.take(HOLDER_RELOAD).await),
             None => None,
         };
@@ -165,6 +180,29 @@ impl Reloader {
                 }
             }
         };
+        // A build with another base set or schema: its change runs as a `base_set` operation, which holds the one-run mutex
+        // of this reload to its end (Task 13 of plan 4c). `serve --prebuilt` has no operations and refuses it as before.
+        if let Err(refusal) = &result
+            && matches!(refusal.code, "base_set_changed" | "schema_changed")
+            && let Some(operations) = self.operations.as_ref().and_then(Weak::upgrade)
+            && let Some(guard) = one_run.take()
+        {
+            tracing::info!(event = "reload_base_set", code = refusal.code, detail = %refusal.detail, "the reload runs the change of the set as an operation");
+            let ended = operations.base_set(guard).await;
+            let ended_seq = self.seq.fetch_add(1, Ordering::SeqCst);
+            return match ended {
+                Ok((id, state)) => {
+                    let state = state.as_str();
+                    tracing::info!(event = "reload_operation", operation = %id, state, started_seq, ended_seq, "reload_operation: the change of the set ran as an operation");
+                    ReloadOutcome::Operated { state }
+                }
+                Err(refused) => {
+                    tracing::error!(event = "base_set_refused", code = %refused.code, detail = %refused, started_seq, ended_seq, "base_set_refused: the reload is refused; the running build serves");
+                    ReloadOutcome::Refused { code: "base_set_refused" }
+                }
+            };
+        }
+        drop(one_run);
         let ended_seq = self.seq.fetch_add(1, Ordering::SeqCst);
         match result {
             Ok(build_id) => {

@@ -266,6 +266,82 @@ impl Operations {
         Ok(answer)
     }
 
+    /// A `SIGHUP` whose build has another base set or schema (ruling 50): the change of the set as one `base_set`
+    /// operation of actor `sighup`, through the live steps. `guard` is the one-run mutex that the reload took (it waited
+    /// for an operation or a seed run); the operation holds it to its end. The plan loads the app with the operator rows of
+    /// the live generation and never uninstalls an operator package; it downgrades and uninstalls nothing (no
+    /// `--allow-*` of a reload). Resolves when the operation ended: its id and its end state.
+    ///
+    /// # Errors
+    /// The refusal of the plan (nothing was written), or a stop of `serve`.
+    pub(crate) async fn base_set(self: &Arc<Self>, guard: OneRunGuard) -> Result<(String, OpState), OpRefused> {
+        let stopped = || OpRefused::new("stopping", "the server is stopping");
+        if *self.stop.borrow() {
+            return Err(stopped());
+        }
+        let context = self.context().ok_or_else(stopped)?;
+        let mut dir = self.dir();
+        let (app_dir, data) = (self.parts.app_dir.clone(), self.parts.data.clone());
+        let operator = context.live.current().operator.clone();
+        let app = crate::app::App::load(&app_dir, &dir.auth.manager_roles, self.parts.rust_packages.clone(), &operator)
+            .await
+            .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
+        crate::rust_runtime::check_paths(&app).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "path_conflict"))?;
+        let settings = crate::package_settings::resolve_package_settings(&app, &dir.layers, &mut dir.registry)
+            .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;
+        let pool_settings = app
+            .pool_settings(dir.server_code.pool(), settings.config.clone())
+            .map_err(|error| OpRefused::new("plan_internal_error", format!("{error:#}")))?;
+        let memory_need = crate::memory::pool_need_bytes(&pool_settings);
+        let mut secret_keys: Vec<String> = dir.registry.secret_keys().map(String::from).collect();
+        secret_keys.extend(settings.secret_keys);
+        // The reads of the plan block (the database, the `dbstat` counts): on a blocking thread, with the app back after.
+        let (plan, app) = tokio::task::spawn_blocking(move || {
+            let read = super::record::read_only(&data)
+                .map_err(|error| OpRefused::new("plan_internal_error", format!("{error:#}")))?
+                .ok_or_else(|| OpRefused::new("no_database", "the database is gone"))?;
+            let plan = super::base_set::plan_base_set(&read, &app, &super::base_set::Allow::default())?;
+            Ok::<_, OpRefused>((plan, app))
+        })
+        .await
+        .map_err(|_| OpRefused::new("plan_internal_error", "the plan of the reload stopped"))??;
+        let planned = plan.into_planned(app, settings.config, secret_keys, memory_need);
+
+        let (database, plan_json) = (context.database.clone(), planned.plan.clone());
+        let id = blocking(move || database.op_begin(OpKind::BaseSet.as_str(), &plan_json, Actor::Sighup.as_str()))
+            .await
+            .map_err(|error| OpRefused::new(error.code, error.message))?
+            .map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
+        step_line(&id, "plan", "ok");
+        let request = OpRequest {
+            kind: OpKind::BaseSet,
+            specs: Vec::new(),
+            dry_run: false,
+            allow_data_loss: false,
+            files_gone: false,
+            skip_memory_check: false,
+            actor: Actor::Sighup,
+        };
+        // The task of the operation is the one that a stop of `serve` waits for (ruling 51); the reload waits for its end.
+        let (ended, end) = tokio::sync::oneshot::channel();
+        let this = self.clone();
+        let task_id = id.clone();
+        let task = tokio::spawn(async move {
+            this.run_task(context, planned, task_id, request, dir, guard).await;
+            let _ = ended.send(());
+        });
+        *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
+        end.await.map_err(|_| stopped())?;
+        let database = self.parts.database.upgrade().ok_or_else(stopped)?;
+        let row_id = id.clone();
+        let row = blocking(move || database.op(&row_id))
+            .await
+            .map_err(|error| OpRefused::new(error.code, error.message))?
+            .map_err(|error| OpRefused::new("storage", error.to_string()))?
+            .ok_or_else(|| OpRefused::new("operation_unknown", format!("no operation has the id {id}")))?;
+        Ok((id, row.state))
+    }
+
     /// Steps 3 to 7, then the end of the row; the guard of the one-run mutex goes at the end.
     async fn run_task(&self, context: Context, planned: Planned, id: String, request: OpRequest, dir: DirSettings, guard: OneRunGuard) {
         let ops_dir = self.parts.data.join("packages").join("ops").join(&id);
@@ -388,8 +464,14 @@ impl Operations {
 
         // Steps 5 and 6: one hold of the writer (ruling 17). A stop waits for it (ruling 51).
         let old = context.live.current();
-        let work =
-            hold_work(&self.parts.data, dir.server_code.migration_step_limit, &planned, id, pool.clone(), context.files.store().clone());
+        let work = hold_work(
+            &self.parts.data,
+            dir.server_code.migration_step_limit,
+            planned.hold(),
+            id,
+            pool.clone(),
+            context.files.store().clone(),
+        );
         let Planned { new_app, new_rows, operator, package_config, .. } = planned;
         let set = NewSet { app: new_app, new_rows, operator, package_config, uninstalled };
         let (next_generation, next) = match self.next_generation(&old, set, &loaded, &pool) {

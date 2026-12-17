@@ -33,7 +33,7 @@ pub(crate) fn read_only(data: &Path) -> anyhow::Result<Option<Connection>> {
 }
 
 /// True when the database of `conn` has the table `name`. A static text with a bound name.
-fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+pub(crate) fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)", [name], |row| row.get(0))
 }
 

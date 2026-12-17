@@ -21,8 +21,11 @@ pub enum OpFault {
     Migrate,
     /// The publish of step 7 fails (a live operation).
     Publish,
-    /// The process kills itself inside the migration transaction.
+    /// The process aborts inside the migration transaction, after its DDL and before its commit (`kill-in-hold`).
     KillInHold,
+    /// The process aborts after the commit of the migration transaction and before the end of the row
+    /// (`kill-after-commit`).
+    KillAfterCommit,
     /// Inside the work of the hold, the server logs `operation_hold_gate` and waits for one line on the Unix socket
     /// `<data>/test-gate.sock` (`hold-gate`).
     HoldGate,
@@ -45,7 +48,8 @@ impl OpFault {
             "backup" => OpFault::Backup,
             "migrate" => OpFault::Migrate,
             "publish" => OpFault::Publish,
-            "kill_in_hold" => OpFault::KillInHold,
+            "kill-in-hold" => OpFault::KillInHold,
+            "kill-after-commit" => OpFault::KillAfterCommit,
             "hold-gate" => OpFault::HoldGate,
             "build-gate" => OpFault::BuildGate,
             "stale" => OpFault::Stale,
@@ -59,6 +63,13 @@ impl OpFault {
 #[must_use]
 pub fn is(fault: OpFault) -> bool {
     std::env::var(FAULT_VARIABLE).ok().as_deref().and_then(OpFault::parse) == Some(fault)
+}
+
+/// The faults `kill-in-hold` and `kill-after-commit`: one `error` line `operation_killed`, then the process aborts as a
+/// kill would end it (no destructor, no rollback by the process: SQLite recovers at the next open).
+pub fn abort_now(place: &str) -> ! {
+    tracing::error!(event = "operation_killed", place, "operation_killed: the process aborts (test fault)");
+    std::process::abort()
 }
 
 /// The file name of the Unix socket of a gate in the data directory.

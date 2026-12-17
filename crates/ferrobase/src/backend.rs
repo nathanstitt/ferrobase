@@ -37,6 +37,7 @@ use crate::{
     live::CommitCell,
     mail_service::{AuthCredentials, MailService, PASSWORD_KEY},
     mail_settings::MailSettings,
+    operation::base_set,
     package_secrets::AuthPackageSecrets,
     push_service::PushService,
     push_settings::PushSettings,
@@ -833,7 +834,7 @@ pub(crate) fn finish_backend(
 ) -> Result<Backend, StartFailure> {
     let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark, commit, source } = opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
-    let started = after_open(inputs, &database, &db_dir, steps, pre_migration).and_then(|(schema_version, ledger, seq)| {
+    let started = after_open(inputs, &database, &db_dir, steps, pre_migration, dev_mark).and_then(|(schema_version, ledger, seq)| {
         if dev_mark {
             mark_dev(&database).map_err(StartFailure::After)?;
         }
@@ -1107,10 +1108,12 @@ fn after_open(
     db_dir: &Path,
     mut steps: PoolDataSteps,
     pre_migration: Option<&PreMigration>,
+    dev: bool,
 ) -> Result<(String, Ledger, u64), StartFailure> {
     let app = &inputs.app;
-    // Before the backup set and the migrations: an app that lost an installed package changes nothing.
-    refuse_lost_packages(database, app)?;
+    // Before the backup set and the migrations: an app that lost an installed package, or that is older than the data,
+    // changes nothing.
+    refuse_lost_packages(database, app, dev)?;
     // No client is connected yet: `with_writer` runs these with change capture off. The migrations run in one
     // transaction: a failure leaves the database as it was. A data step writes with no `_seq` stamp, so a start that ran
     // one gives the database a new id in that same transaction: each client takes new snapshots (ruling 2).
@@ -1172,46 +1175,27 @@ fn after_open(
     Ok((version, ledger, seq))
 }
 
-/// Stops the start when `_packages` names a package that the base set of `app` lacks (ruling 19 of plan 4a-1): its
-/// uninstall comes with sub-part 4c, and a start with no package would find its tables unowned. A row of kind `rust` whose
-/// package the binary lacks is `package_unavailable` (spec 9.4, ruling 9); the other rows are `package_removed`.
-fn refuse_lost_packages(database: &Database, app: &App) -> Result<(), StartFailure> {
+/// Stops the start when `_packages` names a package that the set of `app` lacks, or a package that is newer than the one
+/// that `app` gives (`operation::base_set::refusals`): `package_unavailable`, `package_removed` and `package_ahead`, each
+/// one listed. `dev` (a development database) names the deletion of the dev data; `serve` names `--allow-uninstall` and
+/// `--allow-downgrade` (its start ran the operation of those flags before the database opened).
+fn refuse_lost_packages(database: &Database, app: &App, dev: bool) -> Result<(), StartFailure> {
     let stored =
         database.package_rows().map_err(|error| StartFailure::Unchanged(anyhow::anyhow!("cannot read the installed packages: {error}")))?;
-    let lost: Vec<String> = stored
-        .iter()
-        .filter_map(|row| {
-            let name = &row.name;
-            if row.kind == "rust" && app.rust.find(name).is_none() {
-                return Some(format!(
-                    "package_unavailable: the package {name} is installed, and this binary does not have it; use the binary that has it, or a new data directory"
-                ));
-            }
-            if app.packages.iter().any(|package| package.name.as_str() == row.name) {
-                return None;
-            }
-            let gone = if row.kind == "rust" {
-                "the app no longer names it in ferrobase.packages and no package needs it".to_string()
-            } else {
-                format!("the app no longer has packages/{name}")
-            };
-            Some(format!(
-                "package_removed: the package {name} is installed and {gone}; its uninstall comes with a later version (sub-part 4c); restore it or use a new data directory"
-            ))
-        })
-        .collect();
+    let hint = if dev { base_set::Hint::Dev } else { base_set::Hint::Serve };
+    let lost = base_set::refusals(&stored, app, &base_set::Allow::default(), hint);
     if lost.is_empty() {
         return Ok(());
     }
     Err(StartFailure::Unchanged(anyhow::anyhow!("{}", lost.join("\n"))))
 }
 
-/// Writes one row of `_packages` for each package of the base set (ruling 19 of plan 4a-1): a package that is new or
-/// whose version, manifest, schema or source changed. A start with no change writes no row. Only the packages of origin
-/// `app` are written: an operator row keeps its origin and its absolute source (ruling 42 of plan 4c).
-fn record_base_set(database: &Database, app: &App) -> Result<(), StartFailure> {
-    let rows = app
-        .packages
+/// The row of `_packages` of each package of origin `app` of `app` (ruling 42 of plan 4c: an operator row is not one).
+///
+/// # Errors
+/// A manifest that cannot be written as JSON.
+pub(crate) fn app_rows(app: &App) -> Result<Vec<PackageRow>, serde_json::Error> {
+    app.packages
         .iter()
         .filter(|package| package.origin == crate::app::Origin::App)
         .map(|package| {
@@ -1230,8 +1214,14 @@ fn record_base_set(database: &Database, app: &App) -> Result<(), StartFailure> {
                 updated_at: 0,
             })
         })
-        .collect::<Result<Vec<_>, serde_json::Error>>()
-        .map_err(|error| StartFailure::After(anyhow::anyhow!("cannot write the manifest of a package: {error}")))?;
+        .collect()
+}
+
+/// Writes one row of `_packages` for each package of the base set (ruling 19 of plan 4a-1): a package that is new or
+/// whose version, manifest, schema or source changed. A start with no change writes no row. Only the packages of origin
+/// `app` are written: an operator row keeps its origin and its absolute source (ruling 42 of plan 4c).
+fn record_base_set(database: &Database, app: &App) -> Result<(), StartFailure> {
+    let rows = app_rows(app).map_err(|error| StartFailure::After(anyhow::anyhow!("cannot write the manifest of a package: {error}")))?;
     let changed = database
         .record_packages(rows)
         .map_err(|error| StartFailure::After(anyhow::anyhow!("cannot record the installed packages: {error}")))?;
