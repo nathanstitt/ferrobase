@@ -59,7 +59,9 @@ pub enum ConfigCommand {
 /// The commands of `ferrobase config secret`.
 #[derive(Debug, Clone, clap::Subcommand)]
 pub enum SecretCommand {
-    /// Store the value of a secret key. The value is one of stdin (one trailing line feed is removed) and a file.
+    /// Store the value of a secret key. The value is one of stdin (one trailing line feed is removed) and a file. For a key
+    /// that holds a list of items (`packages.npmTokens`) the value is one item `<host>=<token>`: it replaces the item of
+    /// the same host, else it joins the list.
     #[command(group(clap::ArgGroup::new("value").required(true).multiple(false).args(["value_stdin", "value_file"])))]
     Set {
         /// The flags of the command.
@@ -74,13 +76,16 @@ pub enum SecretCommand {
         #[arg(long, value_name = "PATH")]
         value_file: Option<PathBuf>,
     },
-    /// Remove the stored value of a key. `{"removed": true}` when a row went.
+    /// Remove the stored value of a key. `{"removed": true}` when a row went. For a key that holds a list of items
+    /// (`packages.npmTokens`), a host removes the one item of that host and no host removes the whole list.
     Remove {
         /// The flags of the command.
         #[command(flatten)]
         common: ConfigCommon,
         /// The key.
         key: String,
+        /// The host of the item to remove from a list key.
+        host: Option<String>,
     },
     /// List each secret key with its source, and the keys and times of the stored rows; never a value. A stored row
     /// whose key the server does not read any more is marked unknown.
@@ -249,7 +254,8 @@ fn secret_request(command: &SecretCommand) -> anyhow::Result<Value> {
             };
             ("secret.set", json!({"key": key, "value": value.as_str()}))
         }
-        SecretCommand::Remove { key, .. } => ("secret.remove", json!({"key": key})),
+        SecretCommand::Remove { key, host: None, .. } => ("secret.remove", json!({"key": key})),
+        SecretCommand::Remove { key, host: Some(host), .. } => ("secret.remove", json!({"key": key, "host": host})),
         SecretCommand::List { .. } => ("secret.list", json!({})),
     };
     Ok(json!({"v": ferrobase_auth::control::VERSION, "op": op, "args": args}))
@@ -587,6 +593,9 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
             Security::Tls => "tls",
             Security::None => "none",
         })),
+        "packages.npmRegistry" => plain(json!(crate::npm_settings::DEFAULT_REGISTRY)),
+        "packages.npmScopes" => plain(json!([])),
+        "packages.maxUnpackedMb" => plain(json!(crate::npm_settings::DEFAULT_MAX_UNPACKED_MB)),
         "mail.smtp.username" => plain(json!(mail.username)),
         "mail.smtp.timeoutSeconds" => plain(json!(mail.timeout_seconds)),
         "mail.smtp.pool" => plain(json!(mail.pool)),

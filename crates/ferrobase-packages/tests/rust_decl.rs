@@ -60,6 +60,7 @@ fn a_good_decl_compiles() {
     assert_eq!(manifest.description, "A demo package");
     assert!(manifest.peer_versions.is_empty());
     assert!(manifest.optional_peers.is_empty());
+    assert!(manifest.peer_sources.is_empty());
     assert!(manifest.schema.is_none() && manifest.migrations.is_none() && manifest.server.is_none() && manifest.seed.is_none());
     assert_eq!(manifest.config.keys().map(String::as_str).collect::<Vec<_>>(), ["greeting", "window"]);
     assert_eq!(manifest.config["window"].default, Some(json!("5m")));

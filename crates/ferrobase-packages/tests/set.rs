@@ -18,6 +18,7 @@ fn manifest(name: &str, version: &str, peers: &[(&str, &str)], optional: &[&str]
         description: "a test package".to_owned(),
         peer_versions,
         optional_peers: optional.iter().map(|peer| (*peer).to_owned()).collect(),
+        peer_sources: BTreeMap::new(),
         schema: None,
         migrations: None,
         server: None,

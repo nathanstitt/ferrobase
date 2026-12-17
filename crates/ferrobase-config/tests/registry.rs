@@ -89,6 +89,18 @@ fn r9_an_error_shows_its_message() {
 }
 
 #[test]
+fn a_repeated_secret_key_is_listed_apart() {
+    let keys = [
+        KeySpec { key: "a.token", place: Place::Secret, repeat: false },
+        KeySpec { key: "a.tokens", place: Place::Secret, repeat: true },
+        KeySpec { key: "a.list", place: Place::Deployment, repeat: true },
+    ];
+    let registry = Registry::new(keys).unwrap();
+    assert_eq!(registry.repeat_secret_keys().collect::<Vec<_>>(), vec!["a.tokens"]);
+    assert_eq!(registry.secret_keys().collect::<Vec<_>>(), vec!["a.token", "a.tokens"]);
+}
+
+#[test]
 fn r5_secret_keys_are_listed() {
     let registry = Registry::new(ferrobase_config::test_keys()).unwrap();
     let secrets: Vec<_> = registry.secret_keys().collect();

@@ -185,6 +185,7 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
             "_jobs",
             "_kv",
             "_meta",
+            "_package_lock",
             "_packages",
             "_route_codes",
             "_seed_runs",

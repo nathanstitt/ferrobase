@@ -79,6 +79,7 @@ pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registr
         .chain(TlsSettings::KEYS)
         .chain(listener_settings::KEYS)
         .chain(crate::seed_settings::KEYS)
+        .chain(crate::npm_settings::KEYS)
         .copied()
         .chain(AuthSettings::key_specs())
         .chain(extra);
@@ -112,6 +113,7 @@ pub fn dev_registry() -> Result<Registry, ConfigError> {
             .chain(BackupSettings::KEYS)
             .chain(PushSettings::KEYS)
             .chain(TlsSettings::KEYS)
+            .chain(crate::npm_settings::KEYS)
             .map(|spec| spec.key),
     );
     Ok(registry)

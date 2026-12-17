@@ -88,7 +88,7 @@ fn the_compiled_form() {
     let manifest = run(&dir, &base()).expect("compiles");
     assert_eq!(
         manifest.to_json().expect("json"),
-        r#"{"formatVersion":1,"kind":"js","name":"notes","version":"1.0.0","description":"Notes","peerVersions":{"ferrobase":"*"},"optionalPeers":[],"schema":"schema.ts","migrations":"migrations","server":"server/index.ts","seed":null,"config":{},"secrets":{},"capabilities":{"fetch":[],"sql":false,"listen":[]},"client":{"routes":null,"nav":null,"settings":[],"help":null},"nativeModules":[]}"#
+        r#"{"formatVersion":1,"kind":"js","name":"notes","version":"1.0.0","description":"Notes","peerVersions":{"ferrobase":"*"},"optionalPeers":[],"peerSources":{},"schema":"schema.ts","migrations":"migrations","server":"server/index.ts","seed":null,"config":{},"secrets":{},"capabilities":{"fetch":[],"sql":false,"listen":[]},"client":{"routes":null,"nav":null,"settings":[],"help":null},"nativeModules":[]}"#
     );
 
     let bare = ok(&base());
@@ -158,6 +158,53 @@ fn peers() {
     let manifest = ok(&with(&[("peerVersions", peers), ("optionalPeers", json!(["calendar"]))]));
     assert_eq!(manifest.required_peers(), vec!["mail"]);
     assert_eq!(manifest.optional_peers, vec!["calendar".to_string()]);
+}
+
+fn with_sources(sources: Value) -> Value {
+    with(&[("peerVersions", json!({"ferrobase": "*", "calendar": "^2"})), ("peerSources", sources)])
+}
+
+#[test]
+fn peer_sources_name_npm_packages_of_peers() {
+    let manifest = ok(&with_sources(json!({"calendar": "@acme/ferrobase-calendar"})));
+    let expected: std::collections::BTreeMap<String, String> = [("calendar".to_string(), "@acme/ferrobase-calendar".to_string())].into();
+    assert_eq!(manifest.peer_sources, expected);
+
+    for (sources, field) in [
+        (json!({"mail": "x"}), "peerSources.mail"),
+        (json!({"ferrobase": "x"}), "peerSources.ferrobase"),
+        (json!({"calendar": "../x"}), "peerSources.calendar"),
+    ] {
+        let error = refused(&with_sources(sources.clone()), "manifest_peer_sources");
+        assert_eq!(error.field, field, "{sources}");
+    }
+
+    assert!(ok(&base()).peer_sources.is_empty());
+}
+
+#[test]
+fn peer_sources_of_every_peer_compile() {
+    // peerVersions holds at most 256 keys, one of them `ferrobase`, so 255 sources is the most that a manifest can reach.
+    let letter = |index: u32| char::from(b'a' + (index % 26) as u8);
+    let mut peers = serde_json::Map::new();
+    peers.insert("ferrobase".to_string(), json!("*"));
+    let mut sources = serde_json::Map::new();
+    for index in 0..255u32 {
+        let name = format!("peer{}{}", letter(index / 26), letter(index));
+        peers.insert(name.clone(), json!("^1"));
+        sources.insert(name.clone(), json!(format!("pkg-{name}")));
+    }
+    let value = with(&[("peerVersions", Value::Object(peers)), ("peerSources", Value::Object(sources))]);
+    assert_eq!(ok(&value).peer_sources.len(), 255);
+}
+
+#[test]
+fn the_compiled_json_has_peer_sources() {
+    let manifest = ok(&with_sources(json!({"calendar": "@acme/ferrobase-calendar"})));
+    let text = manifest.to_json().expect("json");
+    assert!(text.contains(r#""peerSources":{"calendar":"@acme/ferrobase-calendar"}"#), "{text}");
+    let back: CompiledManifest = serde_json::from_str(&text).expect("parses");
+    assert_eq!(back, manifest);
 }
 
 #[test]

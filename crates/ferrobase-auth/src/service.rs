@@ -64,6 +64,9 @@ pub struct AuthParts {
     /// The full keys of the `required` lists of the installed Rust packages: a new value of one takes effect at the next
     /// start only.
     pub restart_keys: BTreeSet<String>,
+    /// The keys of `secret_keys` that hold a list of items, each with the function that gives the key of the host of an
+    /// item: the env gives the items as one value split on `,`, and each `set` stores one item.
+    pub repeat_keys: std::collections::BTreeMap<String, crate::config_secrets::ItemKey>,
     /// The `FERROBASE_` values: the service keeps those of `secret_keys` only.
     pub env: EnvValues,
 }
@@ -403,8 +406,9 @@ impl Auth {
     /// `storage` when the master key does not fit the database, a signing key cannot be loaded or made, the hasher
     /// cannot be made, or the database cannot be read.
     pub fn open(parts: AuthParts) -> AuthResult<Arc<Auth>> {
-        let AuthParts { db, data, settings, master, timer, mailer, templates, sockets, secret_keys, restart_keys, env } = parts;
-        let secrets = Secrets::new(secret_keys, restart_keys, &env);
+        let AuthParts { db, data, settings, master, timer, mailer, templates, sockets, secret_keys, restart_keys, repeat_keys, env } =
+            parts;
+        let secrets = Secrets::new(secret_keys, restart_keys, repeat_keys, &env);
         drop(env);
         master.check(&db)?;
         let clock: Arc<dyn Clock> = timer.clone();

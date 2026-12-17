@@ -57,6 +57,7 @@ pub use server_module::{
     OutputModule, ServerBundle, ServerBundlePackage, ServerEntries, ServerEntry, ServerPackageInput, ServerStart,
     build_server_bundle_with_files, has_data_steps, server_entry,
 };
+pub use sources::MODULE_TREE_MARKER;
 pub use text::{same_generated_text, shell_word};
 pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifact_stub, tailwind_entry_css};
 
@@ -89,6 +90,29 @@ pub fn one_members_rewrite_for_tests(shared: &std::path::Path, code: &str, id: &
 pub fn one_members_resolves_for_tests(shared: &std::path::Path) -> impl Fn(&[String]) -> bool {
     let members = native::one_members::OneMembers::new(shared);
     move |path| members.resolves(path)
+}
+
+/// The file that Rolldown's resolver, made as the web build makes it (`resolve::web_resolve_options()`, the browser
+/// platform, the app as `cwd`, no tsconfig), gives for an import of `specifier` from the file `importer`, for the tests
+/// of the module tree (plan 4g, fact B8). The read rule of the build is not applied.
+///
+/// # Errors
+/// The text of the resolve error.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn web_resolve_for_tests(app: &std::path::Path, importer: &std::path::Path, specifier: &str) -> Result<std::path::PathBuf, String> {
+    use oxc_resolver::FileSystem as _;
+    let resolver = rolldown_resolver::Resolver::new(
+        rolldown_fs::OsFileSystem::new(false),
+        app.to_path_buf(),
+        rolldown_common::Platform::Browser,
+        &rolldown_common::TsConfig::Auto(false),
+        resolve::web_resolve_options(),
+    );
+    resolver
+        .resolve(Some(importer), specifier, rolldown_common::ImportKind::Import, false)
+        .map(|resolved| std::path::PathBuf::from(resolved.path.as_str()))
+        .map_err(|error| error.to_string())
 }
 
 /// The Tailwind version that uniwind's native path of `app` compiles as (the dependency of uniwind's own

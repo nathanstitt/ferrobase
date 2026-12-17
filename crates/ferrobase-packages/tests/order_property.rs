@@ -30,6 +30,7 @@ fn manifest(index: usize, peers: &BTreeSet<usize>) -> CompiledManifest {
         description: "a test package".to_owned(),
         peer_versions,
         optional_peers: Vec::new(),
+        peer_sources: BTreeMap::new(),
         schema: None,
         migrations: None,
         server: None,

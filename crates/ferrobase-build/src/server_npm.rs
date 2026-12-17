@@ -166,9 +166,9 @@ impl Package {
         if name.starts_with("..") { linked_package_label(&file).unwrap_or(name) } else { name }
     }
 
-    /// The first of the five checks for a native addon (spec 5.3) that finds one, in the order of the spec;
-    /// `None` when the package passes all five. `imports_addon` is check 1: bundled code of the package imports a
-    /// file whose name ends in `.node`.
+    /// The first of the checks for a native addon (the five of spec 5.3, and a `prebuilds/` directory after
+    /// `binding.gyp`) that finds one; `None` when the package passes each. `imports_addon` is check 1: bundled code of
+    /// the package imports a file whose name ends in `.node`.
     ///
     /// # Errors
     ///
@@ -183,6 +183,12 @@ impl Package {
         if self.root.join("binding.gyp").is_file() {
             return Ok(Some("binding.gyp"));
         }
+        // The directory of prebuilt addons that `prebuildify` writes and `node-gyp-build` loads, also when its files
+        // do not end in `.node` (plan 4g, Task 9). As in check 2, a link is followed only when its real target is inside
+        // the package's real root: the check reads only the package.
+        if self.holds_prebuilds() {
+            return Ok(Some("prebuilds"));
+        }
         if self.manifest.get("gypfile").and_then(serde_json::Value::as_bool) == Some(true) {
             return Ok(Some("gypfile"));
         }
@@ -192,6 +198,18 @@ impl Package {
             .zip(LOADER_CHECKS)
             .find(|(name, _)| named("dependencies", name) || named("optionalDependencies", name))
             .map(|(_, check)| *check))
+    }
+
+    /// Whether the package has a `prebuilds/` directory: a directory, or a link whose real target is a directory
+    /// inside the package's real root (a link that leaves the package is not followed, as in check 2).
+    fn holds_prebuilds(&self) -> bool {
+        let path = self.root.join("prebuilds");
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else { return false };
+        if metadata.file_type().is_dir() {
+            return true;
+        }
+        metadata.file_type().is_symlink()
+            && matches!((path.canonicalize(), self.root.canonicalize()), (Ok(target), Ok(root)) if target.starts_with(&root) && target.is_dir())
     }
 
     /// Check 2: a file of the package's directory, outside its own `node_modules`, has a name that ends in `.node`.

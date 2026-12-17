@@ -38,8 +38,12 @@ fn x1_show_prints_each_key_with_its_source() {
     assert!(stdout.contains("http.publicUrl = \"https://a.example\"  # the flag --public-url"), "{stdout}");
     assert!(stdout.contains("http.port = 8080  # the default"), "{stdout}");
     assert!(stdout.contains("serverCode.writeRuntimes = <derived: "), "{stdout}");
-    // 4d added seed.clock, seed.env and seed.limitMs.
-    assert_eq!(stdout.lines().filter(|line| line.contains(" = ")).count(), 143);
+    // 4d added seed.clock, seed.env and seed.limitMs; 4g added packages.npmRegistry, npmScopes and maxUnpackedMb.
+    assert_eq!(stdout.lines().filter(|line| line.contains(" = ")).count(), 146);
+    assert!(stdout.lines().any(|line| line == "packages.npmRegistry = \"https://registry.npmjs.org/\"  # the default"), "{stdout}");
+    assert!(stdout.lines().any(|line| line == "packages.maxUnpackedMb = 256  # the default"), "{stdout}");
+    assert!(stdout.lines().any(|line| line == "packages.npmToken: not set"), "{stdout}");
+    assert!(stdout.lines().any(|line| line == "packages.npmTokens: not set"), "{stdout}");
     for key in ["seed.clock", "seed.env", "seed.limitMs"] {
         assert!(stdout.lines().any(|line| line.starts_with(&format!("{key} = "))), "{key}: {stdout}");
     }

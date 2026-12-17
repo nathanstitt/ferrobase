@@ -2,7 +2,9 @@
 //! dependency order.
 
 pub mod manifest;
+pub mod npm;
 pub mod rust;
 pub mod rust_package;
 pub mod set;
+pub mod solve;
 pub mod version;

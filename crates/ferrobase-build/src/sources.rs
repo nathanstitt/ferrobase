@@ -16,7 +16,16 @@
 //! `@scope`); for a linked package, the nearest directory above the file whose `package.json` has a
 //! `name`. Every refusal names the path relative to the app, or from its `node_modules` part, never as
 //! an absolute path of the build machine.
+//!
+//! A file below a module tree (a directory with the file [`MODULE_TREE_MARKER`], the npm packages of the data
+//! directory) has one more rule: a bare import must find its package below the tree, or through a link of its own
+//! entry (an `app` edge). Node's walk would else go on above the tree, to a `node_modules` of the app when the data
+//! directory is below the app, and reach a package that the importer does not declare.
 use std::path::{Component, Path, PathBuf};
+
+/// The empty file at the root of a module tree (`<data>/packages/modules/`). `ferrobase_packages::npm::Modules`
+/// writes it; it has the same text.
+pub const MODULE_TREE_MARKER: &str = ".ferrobase-module-tree";
 
 /// Why a file may not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +204,7 @@ pub(crate) fn check_read(app: &Path, importer: &Path, specifier: &str, target: &
     let canonical =
         target.canonicalize().map_err(|_| Refusal { path: display(app, &normalize(target)), reason: "does not exist".into() })?;
     let importer = importer.canonicalize().unwrap_or_else(|_| importer.to_path_buf());
+    check_tree_import(app, &importer, specifier, &canonical)?;
     let from_app = is_app_file(app, &importer);
     if from_app && is_app_file(app, &canonical) {
         // A hidden file or directory of the app (`.env.local.json`, `.git/`) is never an import's data.
@@ -216,6 +226,44 @@ pub(crate) fn check_read(app: &Path, importer: &Path, specifier: &str, target: &
         "is outside the importing package's root; a package may read its own files, and another package's files by that package's name"
     };
     Err(Refusal { path: display(app, &canonical), reason: reason.into() })
+}
+
+/// The rule of a module tree (see the module text): when `importer` (canonical) is below a module tree and
+/// `specifier` is bare, Node's walk from the importer for the name of the specifier, or for the name of the package
+/// of the target (the resolver's `alias` and `browser` map one name to another), must find a `<dir>/node_modules/<name>`
+/// below the tree (a link of its entry, also one to the app's copy of a pin) whose real root holds the target.
+///
+/// # Errors
+/// A [`Refusal`] that names the target.
+fn check_tree_import(app: &Path, importer: &Path, specifier: &str, canonical: &Path) -> Result<(), Refusal> {
+    let Some(name) = package_name(specifier) else { return Ok(()) };
+    let Some(tree) = importer.ancestors().skip(1).find(|dir| dir.join(MODULE_TREE_MARKER).is_file()) else { return Ok(()) };
+    let dir = importer.parent().unwrap_or(importer);
+    let declared = |name: &str| {
+        dir.ancestors()
+            .find(|ancestor| ancestor.join("node_modules").join(name).exists())
+            .filter(|ancestor| ancestor.starts_with(tree))
+            .and_then(|ancestor| ancestor.join("node_modules").join(name).canonicalize().ok())
+            .is_some_and(|root| canonical.starts_with(root))
+    };
+    if declared(name) || target_package_name(canonical).is_some_and(|target| declared(&target)) {
+        return Ok(());
+    }
+    Err(Refusal {
+        path: display(app, canonical),
+        reason: format!(
+            "is not a dependency of the importing package of the module tree: its entry has no node_modules/{name}; a package of the tree imports only the packages of its lock row"
+        ),
+    })
+}
+
+/// The package name of a file below a `node_modules` directory: the part after the last `node_modules` (two parts for
+/// a `@scope`).
+fn target_package_name(file: &Path) -> Option<String> {
+    let parts: Vec<String> = file.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect();
+    let at = parts.iter().rposition(|part| part == "node_modules")?;
+    let first = parts.get(at + 1)?;
+    if first.starts_with('@') { parts.get(at + 2).map(|second| format!("{first}/{second}")) } else { Some(first.clone()) }
 }
 
 /// Whether a module file is one that no import may load: a name that starts with a dot and has no
@@ -279,6 +327,8 @@ pub(crate) fn check_script(app: &Path, importer: &Path, specifier: &str, by_alia
             reason: "is a hidden file with no extension; it is no script and no import may load it".into(),
         });
     }
+    // Before the fallback below, which allows any installed package by a bare name.
+    check_tree_import(app, &importer.canonicalize().unwrap_or_else(|_| importer.to_path_buf()), specifier, &canonical)?;
     // A tsconfig `paths` alias from app code: the canonical target must be an app file or a file of an
     // installed package (a package that the app links is the app's own choice).
     if by_alias && is_app_file(app, &importer.canonicalize().unwrap_or_else(|_| importer.to_path_buf())) {
@@ -460,6 +510,45 @@ mod tests {
         assert_eq!(opened_path(&file), Some(root.join("one.css")));
         let (text, target) = read_with_target(&root.join("entry.css")).unwrap();
         assert_eq!((text.as_str(), target), (".a {}\n", root.join("two.css")));
+    }
+
+    /// A file of a module tree below the app (`<app>/data/packages/modules/`): a bare import of a name that the entry
+    /// links (also a link to the app's copy) passes the read rules of the web, native and server builds; a name that
+    /// only the app's `node_modules` has is refused by both rules.
+    #[test]
+    fn a_bare_import_of_the_tree_stays_in_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().canonicalize().unwrap();
+        let write = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        for name in ["phantom", "react"] {
+            write(&app.join("node_modules").join(name).join("package.json"), &format!("{{\"name\":\"{name}\"}}"));
+            write(&app.join("node_modules").join(name).join("index.js"), "export {}\n");
+        }
+        let tree = app.join("data/packages/modules");
+        write(&tree.join(MODULE_TREE_MARKER), "");
+        let crm = tree.join("crm@1.0.0/node_modules/crm");
+        write(&crm.join("package.json"), "{\"name\":\"crm\"}");
+        write(&crm.join("index.js"), "export {}\n");
+        let dep = tree.join("dep@1.0.0/node_modules/dep");
+        write(&dep.join("package.json"), "{\"name\":\"dep\"}");
+        write(&dep.join("index.js"), "export {}\n");
+        std::os::unix::fs::symlink("../../dep@1.0.0/node_modules/dep", tree.join("crm@1.0.0/node_modules/dep")).unwrap();
+        std::os::unix::fs::symlink(app.join("node_modules/react"), tree.join("crm@1.0.0/node_modules/react")).unwrap();
+        let importer = crm.join("index.js");
+        for (specifier, target) in [("dep", dep.join("index.js")), ("react", app.join("node_modules/react/index.js"))] {
+            assert_eq!(check_script(&app, &importer, specifier, false, &target), Ok(target.clone()), "{specifier}");
+            assert_eq!(check_read(&app, &importer, specifier, &target), Ok(target.clone()), "{specifier}");
+        }
+        let phantom = app.join("node_modules/phantom/index.js");
+        let script = check_script(&app, &importer, "phantom", false, &phantom).unwrap_err();
+        assert_eq!(script.path, "node_modules/phantom/index.js");
+        assert!(check_read(&app, &importer, "phantom", &phantom).is_err());
+        // The twin: the same import from app code passes.
+        write(&app.join("app/index.ts"), "export {}\n");
+        assert_eq!(check_script(&app, &app.join("app/index.ts"), "phantom", false, &phantom), Ok(phantom.clone()));
     }
 
     #[test]

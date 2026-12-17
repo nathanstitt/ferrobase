@@ -66,7 +66,7 @@ pub use bytes::{DataViewGetters, js_bytes_to_vec};
 pub use call::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf};
 pub use cron::Cron;
 pub use cron_spec::{CronError, CronSpec};
-pub use egress::EgressSettings;
+pub use egress::{EgressGuard, EgressLookupError, EgressRefused, EgressSettings};
 pub use error::{LoadError, RegistryRefusal};
 pub use jobs::{JobSettings, Jobs};
 pub use lease::Lease;

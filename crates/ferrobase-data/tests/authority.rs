@@ -500,6 +500,12 @@ const ENTRIES: &[(&str, Bound)] = &[
         "packages::rows_on",
         Bound::Unruled("reads the table of the installed packages only on the connection that it is given: no row of a collection"),
     ),
+    (
+        "package_lock::lock_rows_on",
+        Bound::Unruled("reads the lockfile table only on the connection that it is given: no row of a collection"),
+    ),
+    ("package_lock::replace_lock_on", Bound::Unruled("writes the lockfile table only: no row of a collection")),
+    ("database::Database::lock_rows", Bound::Unruled("reads the lockfile table only: no row of a collection")),
     ("database::Database::package_rows", Bound::Unruled("reads the table of the installed packages only: no row of a collection")),
     ("database::Database::record_packages", Bound::Unruled("writes the table of the installed packages only: no row of a collection")),
     // Plan 4d, Task 5: the record of seeding. A seed run is server code with full authority (spec 15.1).

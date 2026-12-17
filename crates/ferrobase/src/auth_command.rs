@@ -919,6 +919,7 @@ fn open_direct_parts(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Resul
         sockets: Arc::new(NoSockets),
         secret_keys,
         restart_keys: std::collections::BTreeSet::new(),
+        repeat_keys: crate::npm_settings::repeat_keys_of(&inputs.secret_keys),
         env,
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
