@@ -122,6 +122,7 @@ struct HelloFields {
 }
 
 /// The generation that a client must have: the schema version of the server and the client build id of its web files.
+#[derive(Clone, PartialEq, Eq)]
 struct Generation {
     schema_version: Option<String>,
     /// Empty when the server knows no web build: then no web client is stale by its build.
@@ -417,6 +418,9 @@ struct Feed {
     binding: Binding,
     /// What the `hello` of the connection said about its build, for `Hub::close_stale`.
     hello: HelloFields,
+    /// The generation at the join. A `hello` with no `build` and no `schemaVersion` cannot prove that it is current, so
+    /// `Hub::close_stale` closes it when the generation is no longer this one.
+    joined: Generation,
 }
 
 /// The receiving ends of a connection's `Feed`.
@@ -1034,8 +1038,17 @@ impl Hub {
     /// `HubConfig::generation_checks` off it closes nothing.
     pub fn close_stale(&self) {
         // The check of the store runs outside the lock of the index, which `on_commit` takes on the writer thread.
-        let hellos: Vec<(u64, HelloFields)> = locked(&self.connections).feeds.iter().map(|(id, feed)| (*id, feed.hello.clone())).collect();
-        let stale: Vec<u64> = hellos.into_iter().filter(|(_, hello)| self.is_stale(hello)).map(|(id, _)| id).collect();
+        let hellos: Vec<(u64, HelloFields, Generation)> =
+            locked(&self.connections).feeds.iter().map(|(id, feed)| (*id, feed.hello.clone(), feed.joined.clone())).collect();
+        let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let stale: Vec<u64> = hellos
+            .into_iter()
+            .filter(|(_, hello, joined)| {
+                let unproven = self.generation_checks && hello.schema_version.is_none() && hello.build.is_none() && *joined != current;
+                unproven || self.is_stale(hello)
+            })
+            .map(|(id, _, _)| id)
+            .collect();
         if !stale.is_empty() {
             tracing::debug!(connections = stale.len(), code = CLOSE_GENERATION_CHANGED, "closing the connections of a stale build");
         }
@@ -1176,7 +1189,8 @@ impl Hub {
         if let Some(stopped) = self.stopped() {
             return Err(stopped);
         }
-        index.insert(id, Feed { commits, closer, user: user.clone(), binding: binding.clone(), hello: hello.clone() });
+        let joined = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        index.insert(id, Feed { commits, closer, user: user.clone(), binding: binding.clone(), hello: hello.clone(), joined });
         let revokes = index.revokes;
         drop(index);
         Ok((Registration { connections: self.connections.clone(), id }, FeedReceiver { commits: commits_receiver, closed }, revokes))

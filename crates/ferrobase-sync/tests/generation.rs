@@ -167,15 +167,32 @@ async fn close_stale_keeps_a_matching_socket() {
     server.hub.set_generation(version("a"), "b1".into());
     server.hub.close_stale();
     assert_closed(&mut b, "the stale web build").await;
+    // A socket with no field cannot prove that it is current: the web build changed, so it closes too.
+    assert_closed(&mut c, "a socket with no field, after a change of the generation").await;
     assert_serves(&mut a, "a matching socket").await;
-    assert_serves(&mut c, "a socket with no field").await;
     server.hub.set_generation(version("d"), "b1".into());
     server.hub.close_stale();
     assert_closed(&mut a, "the stale schema version").await;
-    assert_serves(&mut c, "a socket with no field, after the second reload").await;
     // A socket with no hello has nothing that differs.
     silent.send(json!({"t": "hello", "protocol": 7, "token": token("alice")})).await;
     assert_eq!(silent.next().await["schemaVersion"], version("d"));
+}
+
+/// A socket whose hello had no `build` and no `schemaVersion` closes when the generation changes, and only then.
+#[tokio::test]
+async fn close_stale_closes_a_field_less_socket_only_when_the_generation_changed() {
+    let server = start(SCHEMA).await;
+    server.hub.set_generation(version("a"), "b1".into());
+    let mut client = ready_socket(&server, json!({})).await;
+    server.hub.set_generation(version("a"), "b1".into());
+    server.hub.close_stale();
+    assert_serves(&mut client, "the generation is the same").await;
+    server.hub.set_generation(version("d"), "b1".into());
+    server.hub.close_stale();
+    assert_closed(&mut client, "the schema version changed").await;
+    // It reconnects and is told the new version.
+    let (_client, ready) = say_hello(&server, json!({})).await;
+    assert_eq!(ready["schemaVersion"], version("d"));
 }
 
 /// G8.
