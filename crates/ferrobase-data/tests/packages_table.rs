@@ -3,7 +3,7 @@
 //! moves.
 use std::{sync::Arc, time::Duration};
 
-use ferrobase_data::{Database, Options, PackageName, PackageRow, Schema, TestClock};
+use ferrobase_data::{Database, Grants, Options, PackageName, PackageRow, Schema, TestClock};
 
 const NOW: i64 = 1_796_860_800_000;
 
@@ -66,6 +66,31 @@ fn record_inserts_updates_and_keeps() {
     assert_eq!(updated[0].version, "1.1.0");
     assert_eq!(updated[0].installed_at, NOW);
     assert_eq!(updated[0].updated_at, NOW + 60_000);
+}
+
+/// G7: a change of `grants` alone is recorded by `record_on` and by `set_grants`; an equal row is not written; a name with
+/// no row is not added.
+#[test]
+fn a_grant_change_is_recorded() {
+    let fx = open();
+    fx.db.record_packages(vec![row("notes", "1.0.0")]).unwrap();
+
+    fx.clock.advance(Duration::from_secs(1));
+    let mut sql = row("notes", "1.0.0");
+    sql.grants = r#"{"fetch":[],"sql":true,"listen":[]}"#.to_string();
+    assert_eq!(fx.db.record_packages(vec![sql.clone()]).unwrap(), ["notes"]);
+    assert_eq!(fx.db.package_rows().unwrap()[0].grants, sql.grants);
+    assert_eq!(fx.db.record_packages(vec![sql]).unwrap(), Vec::<String>::new());
+
+    fx.clock.advance(Duration::from_secs(60));
+    let fetch = Grants { fetch: vec!["api.example.com".to_string()], sql: false, listen: Vec::new() };
+    assert!(fx.db.set_grants("notes", &fetch).unwrap());
+    let rows = fx.db.package_rows().unwrap();
+    assert_eq!(rows[0].grants, fetch.to_json());
+    assert_eq!(rows[0].updated_at, NOW + 61_000);
+
+    assert!(!fx.db.set_grants("ghost", &fetch).unwrap());
+    assert_eq!(fx.db.package_rows().unwrap().len(), 1, "no row was added");
 }
 
 /// A change of the manifest, of the schema or of the source alone also updates; a stored row that the call lacks stays.

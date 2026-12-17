@@ -15,6 +15,7 @@ pub mod database;
 pub mod expand;
 pub mod expr;
 pub mod files;
+pub mod grants;
 pub mod guard;
 mod jobs;
 pub mod keys;
@@ -66,6 +67,7 @@ pub use expand::{
     MAX_EXPAND_PATH_BYTES, MAX_EXPAND_PATHS, MAX_EXPANDED_BYTES, NodeRows,
 };
 pub use expr::{Expr, ExprError, SessionField};
+pub use grants::{Capability, Grants, PackageGrants};
 pub use guard::{AUTH_SCOPE_FUNCTION, AuthGuard, Denied, explain as explain_denied};
 pub use jobs::{ClaimedJob, JobEnd, MAX_JOB_ERROR, MAX_JOB_PAYLOAD, NewJob};
 pub use keys::{KeyError, KeyField};
