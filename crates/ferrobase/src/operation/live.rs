@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 #[cfg(feature = "test-support")]
 use super::fault::{self, OpFault, TEST_GATE};
-use super::request::{Actor, OpKind, OpRefused, OpRequest, Spec};
+use super::request::{Actor, OpKind, OpRefused, OpRequest, Spec, parse_grants};
 use super::steps::{
     DirSettings, MemoryCheck, OPS_LIST_LIMIT, Planned, free_memory, hold_work, memory_check, plan_step, step_error, step_line,
 };
@@ -132,6 +132,12 @@ struct OpArguments {
     skip_memory_check: bool,
     #[serde(default)]
     keep_prebuilt_native: bool,
+    /// Each `--grant` as the operator wrote it (ruling 11 of plan 4f).
+    #[serde(default)]
+    grants: Vec<String>,
+    /// `--grant-all`.
+    #[serde(default)]
+    grant_all: bool,
 }
 
 /// What an operation does with the native bundles (Task 14): the platforms that step 3 builds for the new set, its
@@ -292,7 +298,7 @@ impl Operations {
             AuthError::new(
                 "invalid_request",
                 400,
-                "the arguments are specs, dryRun, allowDataLoss, filesGone, skipMemoryCheck and keepPrebuiltNative",
+                "the arguments are specs, dryRun, allowDataLoss, filesGone, skipMemoryCheck, keepPrebuiltNative, grants and grantAll",
             )
         })?;
         if self.parts.prebuilt {
@@ -302,6 +308,10 @@ impl Operations {
                 "this server serves a prebuilt directory: a package operation builds the app, so it needs a server of the app source",
             ));
         }
+        let grants = match parse_grants(&arguments.grants) {
+            Ok(grants) => grants,
+            Err(refused) => return Ok(refusal(&refused)),
+        };
         let mut specs = Vec::with_capacity(arguments.specs.len());
         for text in &arguments.specs {
             match Spec::parse(text) {
@@ -317,6 +327,8 @@ impl Operations {
             files_gone: arguments.files_gone,
             skip_memory_check: arguments.skip_memory_check,
             keep_prebuilt_native: arguments.keep_prebuilt_native,
+            grants,
+            grant_all: arguments.grant_all,
             actor,
         };
         if *self.stop.borrow() {
@@ -451,6 +463,9 @@ impl Operations {
             files_gone: false,
             skip_memory_check: false,
             keep_prebuilt_native: false,
+            // A base set takes no grant: each app package gets what its manifest asks (ruling 11 of plan 4f).
+            grants: Vec::new(),
+            grant_all: false,
             actor: Actor::Sighup,
         };
         // The task of the operation is the one that a stop of `serve` waits for (ruling 51); the reload waits for its end.

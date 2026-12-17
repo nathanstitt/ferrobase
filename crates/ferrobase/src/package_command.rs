@@ -269,6 +269,10 @@ pub struct OperateArgs {
     pub skip_memory_check: bool,
     /// `--keep-prebuilt-native`.
     pub keep_prebuilt_native: bool,
+    /// Each `--grant <package>:<capability>`, as the operator wrote it.
+    pub grants: Vec<String>,
+    /// `--grant-all`.
+    pub grant_all: bool,
     /// `--json`.
     pub json: bool,
     /// `--no-wait`.
@@ -291,6 +295,11 @@ pub async fn operate(args: OperateArgs) -> anyhow::Result<Outcome> {
         }
         Outcome { code: 1, stdout: String::new(), stderr: format!("error: {}\n", ferrobase_build::printable(&refusal.to_string())) }
     };
+    // The grants are read first (ruling 11 of plan 4f); a server reads the texts again.
+    let grants = match crate::operation::request::parse_grants(&args.grants) {
+        Ok(grants) => grants,
+        Err(refusal) => return Ok(refused(&refusal, args.json)),
+    };
     let mut specs = Vec::with_capacity(args.specs.len());
     for text in &args.specs {
         match Spec::parse(text) {
@@ -303,7 +312,16 @@ pub async fn operate(args: OperateArgs) -> anyhow::Result<Outcome> {
         Ok(ferrobase_auth::control::Reach::Socket(stream)) => {
             let request = control_request(
                 &format!("package.{kind}"),
-                json!({"specs": args.specs, "dryRun": args.dry_run, "allowDataLoss": args.allow_data_loss, "filesGone": args.files_gone, "skipMemoryCheck": args.skip_memory_check, "keepPrebuiltNative": args.keep_prebuilt_native}),
+                json!({
+                    "specs": args.specs,
+                    "dryRun": args.dry_run,
+                    "allowDataLoss": args.allow_data_loss,
+                    "filesGone": args.files_gone,
+                    "skipMemoryCheck": args.skip_memory_check,
+                    "keepPrebuiltNative": args.keep_prebuilt_native,
+                    "grants": args.grants,
+                    "grantAll": args.grant_all,
+                }),
             );
             let started = match server_answer(stream, &request).await? {
                 Ok(started) => started,
@@ -343,6 +361,8 @@ pub async fn operate(args: OperateArgs) -> anyhow::Result<Outcome> {
                 files_gone: args.files_gone,
                 skip_memory_check: args.skip_memory_check,
                 keep_prebuilt_native: args.keep_prebuilt_native,
+                grants,
+                grant_all: args.grant_all,
                 actor: Actor::Cli,
             };
             match crate::operation::run_direct(&args.app, &args.data, request).await {

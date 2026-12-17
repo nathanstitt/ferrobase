@@ -1,7 +1,7 @@
 //! The request of a package operation (plan 4c, rulings 3, 4, 6 and 24): what the operator asked, and its end.
 use std::path::PathBuf;
 
-use ferrobase_packages::{plan::ChangeKind, version::PackageVersion};
+use ferrobase_packages::{grants::GrantSpec, plan::ChangeKind, version::PackageVersion};
 
 /// One package of a request, as the operator wrote it (ruling 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,8 +137,31 @@ pub struct OpRequest {
     /// `--keep-prebuilt-native`: on a `serve` with `--prebuilt-native`, an operation that changes the schema version goes
     /// on and ends `done_with_errors`; without it the plan refuses with `prebuilt_native_stale` (Task 14, I2).
     pub keep_prebuilt_native: bool,
+    /// Each `--grant <package>:<capability>` (ruling 11 of plan 4f).
+    pub grants: Vec<GrantSpec>,
+    /// `--grant-all`: each capability that an operator package of the operation asks.
+    pub grant_all: bool,
     /// Who asked.
     pub actor: Actor,
+}
+
+/// Reads each `--grant` of the command (ruling 11 of plan 4f), before any other step.
+///
+/// # Errors
+/// `invalid_grant`, with one detail for each text that is not `<name>:<fetch|sql|listen>`.
+pub fn parse_grants(texts: &[String]) -> Result<Vec<GrantSpec>, OpRefused> {
+    let mut grants = Vec::with_capacity(texts.len());
+    let mut invalid = Vec::new();
+    for text in texts {
+        match GrantSpec::parse(text) {
+            Ok(spec) => grants.push(spec),
+            Err(refusal) => invalid.extend(refusal.details),
+        }
+    }
+    if invalid.is_empty() {
+        return Ok(grants);
+    }
+    Err(OpRefused { code: "invalid_grant".to_string(), message: invalid.join("; "), details: invalid })
 }
 
 /// The end of an operation: its id (none for a dry run), its plan JSON and its row.

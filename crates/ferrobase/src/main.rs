@@ -1051,6 +1051,8 @@ enum PackageCommand {
         specs: Vec<String>,
         #[command(flatten)]
         op: OperationFlags,
+        #[command(flatten)]
+        grant: GrantFlags,
     },
     /// Upgrade operator packages to a higher version: the path of the directory that holds it, or the name (the stored
     /// directory is read again).
@@ -1060,6 +1062,8 @@ enum PackageCommand {
         specs: Vec<String>,
         #[command(flatten)]
         op: OperationFlags,
+        #[command(flatten)]
+        grant: GrantFlags,
     },
     /// Downgrade operator packages to a lower version: the path of the directory that holds it, or `<name>@<version>`.
     /// The newer migrations run down from the text that the ledger keeps.
@@ -1069,6 +1073,8 @@ enum PackageCommand {
         specs: Vec<String>,
         #[command(flatten)]
         op: OperationFlags,
+        #[command(flatten)]
+        grant: GrantFlags,
     },
     /// Uninstall operator packages: each object of the package, its rows of the core tables, its files and its secrets
     /// go, after a backup set. A package with an applied migration that has no down section cannot be uninstalled.
@@ -1124,6 +1130,18 @@ struct OperationFlags {
     no_wait: bool,
 }
 
+/// The grant flags of an install, an upgrade and a downgrade (plan 4f, ruling 11).
+#[derive(clap::Args, Default)]
+struct GrantFlags {
+    /// Give an operator package of the operation a capability that its manifest asks: `<package>:<fetch|sql|listen>`.
+    /// Give it once for each capability.
+    #[arg(long = "grant", value_name = "PACKAGE:CAPABILITY")]
+    grants: Vec<String>,
+    /// Give each operator package of the operation each capability that its manifest asks.
+    #[arg(long)]
+    grant_all: bool,
+}
+
 impl OperationFlags {
     /// The arguments of `package_command::operate`.
     fn into_args(
@@ -1131,6 +1149,7 @@ impl OperationFlags {
         kind: ferrobase::operation::OpKind,
         specs: Vec<String>,
         files_gone: bool,
+        grant: GrantFlags,
     ) -> ferrobase::package_command::OperateArgs {
         ferrobase::package_command::OperateArgs {
             app: self.app,
@@ -1142,6 +1161,8 @@ impl OperationFlags {
             files_gone,
             skip_memory_check: self.skip_memory_check,
             keep_prebuilt_native: self.keep_prebuilt_native,
+            grants: grant.grants,
+            grant_all: grant.grant_all,
             json: self.json,
             no_wait: self.no_wait,
         }
@@ -1853,17 +1874,18 @@ async fn run(
         Command::Package { command } => match command {
             PackageCommand::List { data, json } => ferrobase::package_command::list(&data, json).await,
             PackageCommand::Check { app, json } => ferrobase::package_command::check(&app, json).await,
-            PackageCommand::Install { specs, op } => {
-                ferrobase::package_command::operate(op.into_args(ferrobase::operation::OpKind::Install, specs, false)).await
+            PackageCommand::Install { specs, op, grant } => {
+                ferrobase::package_command::operate(op.into_args(ferrobase::operation::OpKind::Install, specs, false, grant)).await
             }
-            PackageCommand::Upgrade { specs, op } => {
-                ferrobase::package_command::operate(op.into_args(ferrobase::operation::OpKind::Upgrade, specs, false)).await
+            PackageCommand::Upgrade { specs, op, grant } => {
+                ferrobase::package_command::operate(op.into_args(ferrobase::operation::OpKind::Upgrade, specs, false, grant)).await
             }
-            PackageCommand::Downgrade { specs, op } => {
-                ferrobase::package_command::operate(op.into_args(ferrobase::operation::OpKind::Downgrade, specs, false)).await
+            PackageCommand::Downgrade { specs, op, grant } => {
+                ferrobase::package_command::operate(op.into_args(ferrobase::operation::OpKind::Downgrade, specs, false, grant)).await
             }
             PackageCommand::Uninstall { names, files_gone, op } => {
-                ferrobase::package_command::operate(op.into_args(ferrobase::operation::OpKind::Uninstall, names, files_gone)).await
+                let kind = ferrobase::operation::OpKind::Uninstall;
+                ferrobase::package_command::operate(op.into_args(kind, names, files_gone, GrantFlags::default())).await
             }
             PackageCommand::Ops { id, data, json } => ferrobase::package_command::ops(&data, id.as_deref(), json).await,
         },

@@ -267,7 +267,7 @@ pub(crate) fn plan_base_set(conn: &rusqlite::Connection, app: &App, allow: &Allo
     let (downs, removals) = steps::downs_and_removals(conn, &ledger, &rows, &migrations, &downgraded, &uninstall, &app.rust)?;
     steps::fill_plan(conn, &mut plan, &ledger, &migrations, &downs, &removals)?;
 
-    let record_rows = backend::app_rows(app).map_err(|error| internal(error.to_string()))?;
+    let record_rows = backend::app_rows(app).map_err(|error| internal(format!("{error:#}")))?;
     let changed: BTreeSet<&str> = changes
         .iter()
         .filter_map(|change| match change {

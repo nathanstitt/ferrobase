@@ -1257,3 +1257,22 @@ fn the_grant_is_checked_before_the_egress_rules() {
     assert_eq!(result(&hop_server.job(&runtime, "wg5"), "wg5 hop"), "capability_missing");
     assert_eq!(site.requests_for("/redirect/302").len(), 1);
 }
+
+/// WG6 (plan 4f, Task 3 review). A call after `Pool::swap` reads the grants of the new generation: a swap that gives the
+/// grant lets the next fetch through, and a swap that takes it back refuses the next one.
+#[test]
+fn a_swap_changes_the_grant_of_the_next_fetch() {
+    let runtime = tokio_runtime();
+    let (port, site) = serve(&runtime);
+    let body = probing("jobs.define('wg6', () => probe('http://127.0.0.1:$PORT/hello'))", &[("$PORT", port)]);
+    let server = server_of(granted(&body, Grants::default()), loopback());
+    assert_eq!(result(&server.job(&runtime, "wg6"), "wg6 before"), "capability_missing");
+
+    server.pool.swap(granted(&body, fetch_grant(&["127.0.0.1"]))).unwrap();
+    assert_eq!(result(&server.job(&runtime, "wg6"), "wg6 granted"), 200);
+    assert_eq!(site.requests_for("/hello").len(), 1);
+
+    server.pool.swap(granted(&body, Grants::default())).unwrap();
+    assert_eq!(result(&server.job(&runtime, "wg6"), "wg6 revoked"), "capability_missing");
+    assert_eq!(site.requests_for("/hello").len(), 1, "a revoked fetch reached the site");
+}
