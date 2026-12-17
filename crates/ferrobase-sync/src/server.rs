@@ -106,6 +106,13 @@ pub trait BuildCheck: Send + Sync {
     fn stale(&self, platform: ClientPlatform, build: &str) -> bool;
 }
 
+/// True for a `build` or a `schemaVersion` that the hub may keep for the life of a socket: absent, or at most
+/// `MAX_ID_BYTES` bytes of printable ASCII. The text of a client is bounded before the hub stores it or hands it to a
+/// `BuildCheck`.
+fn hello_field_ok(field: Option<&str>) -> bool {
+    field.is_none_or(|text| text.len() <= MAX_ID_BYTES && text.bytes().all(|byte| (0x20..=0x7e).contains(&byte)))
+}
+
 /// What a `hello` said about the build of its client; the hub keeps it for each socket, for [`Hub::close_stale`].
 #[derive(Debug, Clone, Default)]
 struct HelloFields {
@@ -1026,9 +1033,6 @@ impl Hub {
     /// current generation. A socket with no field that differs, and one with no `hello`, stays. With
     /// `HubConfig::generation_checks` off it closes nothing.
     pub fn close_stale(&self) {
-        if !self.generation_checks {
-            return;
-        }
         // The check of the store runs outside the lock of the index, which `on_commit` takes on the writer thread.
         let hellos: Vec<(u64, HelloFields)> = locked(&self.connections).feeds.iter().map(|(id, feed)| (*id, feed.hello.clone())).collect();
         let stale: Vec<u64> = hellos.into_iter().filter(|(_, hello)| self.is_stale(hello)).map(|(id, _)| id).collect();
@@ -2586,6 +2590,13 @@ impl Connection {
         let Some(schema_version) = self.hub.schema_version() else {
             return vec![error("storage", "the server has no schema version", None)];
         };
+        if !hello_field_ok(fields.build.as_deref()) || !hello_field_ok(fields.schema_version.as_deref()) {
+            return vec![error(
+                "invalid_message",
+                format!("build and schemaVersion are at most {MAX_ID_BYTES} printable ASCII characters"),
+                None,
+            )];
+        }
         if let Some(refusal) = self.generation_refusal(&fields) {
             return refusal;
         }
@@ -2619,6 +2630,8 @@ impl Connection {
         if let Some(refusal) = self.generation_refusal(&fields) {
             return refusal;
         }
+        // `ready` and the session fingerprint name the generation of this check, not the one of the first read.
+        let schema_version = self.hub.schema_version().unwrap_or(schema_version);
         // A revoke came between: read the session again. A revoke after the join finds the connection in the index.
         if joined_at != revokes {
             match self.identity_of(token).await {

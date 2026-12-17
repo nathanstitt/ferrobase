@@ -1893,8 +1893,10 @@ impl Client {
     /// reason (`None` when the socket ends with no close frame). Panics when nothing comes within `HANG_GUARD`.
     pub async fn read_close(&mut self) -> Option<(u16, String)> {
         self.backlog.clear();
+        // One deadline for the whole read: the pings of the server must not restart it.
+        let end = tokio::time::Instant::now() + HANG_GUARD;
         loop {
-            match tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("no close frame within the hang guard") {
+            match tokio::time::timeout_at(end, self.socket.next()).await.expect("no close frame within the hang guard") {
                 None | Some(Err(_)) => return None,
                 Some(Ok(Message::Close(frame))) => {
                     self.answer_close().await;

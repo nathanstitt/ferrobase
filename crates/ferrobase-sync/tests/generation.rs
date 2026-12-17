@@ -6,7 +6,7 @@ use ferrobase_data::{NextGeneration, Op, test_user};
 use ferrobase_sync::{
     limits::HubConfig,
     protocol::{ClientPlatform, WriteOp},
-    server::{BuildCheck, CLOSE_GENERATION_CHANGED},
+    server::{BuildCheck, CLOSE_GENERATION_CHANGED, CLOSE_UNSUPPORTED_PROTOCOL},
     test_support::{Client, HANG_GUARD, TestAuthenticator, TestServer, start, start_with_config, test_id},
 };
 use serde_json::{Value, json};
@@ -151,6 +151,7 @@ async fn protocol_6_is_refused() {
     let error = client.next().await;
     assert_eq!(error["code"], "unsupported_protocol", "{error}");
     assert_eq!(error["supported"], json!({"min": 7, "max": 7}), "{error}");
+    assert_eq!(client.close_code().await, Some(CLOSE_UNSUPPORTED_PROTOCOL));
 }
 
 /// G7.
@@ -229,4 +230,58 @@ async fn close_generation_inside_a_swap() {
     assert!(matches!(written, Ok(Ok(_))), "the held write commits: {written:?}");
     assert_closed(&mut first, "the first subscriber").await;
     assert_closed(&mut second, "the second subscriber").await;
+}
+
+/// The hub keeps the `build` and the `schemaVersion` of each socket, so a long or non-printable one is refused.
+#[tokio::test]
+async fn a_long_or_unprintable_build_or_schema_version_is_an_invalid_message() {
+    let server = start(SCHEMA).await;
+    // At the bound the field passes the size check: a build with the web platform is not stale while no web build is known.
+    ready_socket(&server, json!({"platform": "web", "build": "x".repeat(128)})).await;
+    // A schema version at the bound passes the size check and then fails the generation check.
+    assert_refused(&server, json!({"schemaVersion": "x".repeat(128)})).await;
+    for extra in [
+        json!({"platform": "web", "build": "x".repeat(129)}),
+        json!({"schemaVersion": "x".repeat(129)}),
+        json!({"platform": "web", "build": "b\n1"}),
+        json!({"platform": "web", "build": "b\u{e9}"}),
+        json!({"schemaVersion": "a\u{7f}"}),
+    ] {
+        let (mut client, answer) = say_hello(&server, extra.clone()).await;
+        assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("invalid_message")), "{extra}: {answer}");
+        // The socket stays open and takes a good hello.
+        client.send(hello_of(json!({}))).await;
+        assert_eq!(client.next().await["t"], "ready", "{extra}");
+    }
+}
+
+/// A `set_generation` between the first check of a hello and its join: the second check refuses a stale field.
+#[tokio::test]
+async fn a_hello_that_a_set_generation_overtakes_at_the_join_is_refused() {
+    let server = start(SCHEMA).await;
+    server.hub.set_generation(version("a"), String::new());
+    let gate = server.hub.hold_hello_joins().await;
+    let mut client = Client::connect_raw(server.port).await;
+    client.send(hello_of(json!({"schemaVersion": version("a")}))).await;
+    server.hub.until("the hello waits at the join", |hub| hub.hellos_at_join() == 1).await;
+    server.hub.set_generation(version("d"), String::new());
+    drop(gate);
+    let answer = client.next().await;
+    assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some(REASON)), "{answer}");
+    assert_eq!(client.read_close().await, Some((CLOSE_GENERATION_CHANGED, REASON.to_string())));
+}
+
+/// The same overtaking, for a hello with no field: its `ready` names the new schema version, not the one that it read first.
+#[tokio::test]
+async fn a_ready_after_an_overtaking_set_generation_names_the_new_schema_version() {
+    let server = start(SCHEMA).await;
+    server.hub.set_generation(version("a"), String::new());
+    let gate = server.hub.hold_hello_joins().await;
+    let mut client = Client::connect_raw(server.port).await;
+    client.send(hello_of(json!({}))).await;
+    server.hub.until("the hello waits at the join", |hub| hub.hellos_at_join() == 1).await;
+    server.hub.set_generation(version("d"), String::new());
+    drop(gate);
+    let ready = client.next().await;
+    assert_eq!((ready["t"].as_str(), ready["schemaVersion"].as_str()), (Some("ready"), Some(version("d").as_str())), "{ready}");
 }
