@@ -191,6 +191,61 @@ fn the_ready_line_has_the_build_id() {
     assert_eq!(started.ready["buildId"], manifest_of(prebuilt()).build_id);
 }
 
+/// B4, the server half (4c plan, Task 9): each HTML answer has `<meta name="ferrobase-build" content="<client build
+/// id>">` in its head, and the policy still holds the hash of each inline script of the answer (the tag is no script). The
+/// etag and the length are those of the bytes that the client gets.
+#[test]
+fn each_html_answer_names_the_build() {
+    use sha2::{Digest, Sha256};
+    let manifest = manifest_of(prebuilt());
+    assert_eq!(manifest.client_build_id.len(), 64, "the client build id is a SHA-256: {:?}", manifest.client_build_id);
+    assert_ne!(manifest.client_build_id, manifest.build_id, "the client id has no server part");
+    let tag = format!("<meta name=\"ferrobase-build\" content=\"{}\">", manifest.client_build_id);
+    let started = start_prebuilt(prebuilt());
+    for reply in [get(&started.server, "/"), get(&started.server, "/index.html"), navigate(&started.server, "/notes/some/page")] {
+        assert_eq!(reply.status, 200);
+        let html = reply.text();
+        assert_eq!(html.matches(&tag).count(), 1, "one tag in {html}");
+        assert!(html.find(&tag) < html.find("</head>"), "the tag is in the head: {html}");
+        let policy = reply.header("content-security-policy").expect("a policy").to_string();
+        let scripts = inline_scripts(&html);
+        assert!(!scripts.is_empty());
+        for script in &scripts {
+            assert!(directive(&policy, "script-src").contains(&csp_hash(script).as_str()), "{script:?}: {policy}");
+        }
+        let sha256: String = Sha256::digest(&reply.body).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(reply.header("etag"), Some(format!("\"{sha256}\"").as_str()));
+        assert_eq!(reply.header("content-length"), Some(reply.body.len().to_string().as_str()));
+    }
+    // Twin: a file that is no HTML is served as the build wrote it.
+    let asset = get(&started.server, &format!("/{}", hashed_script(prebuilt())));
+    assert!(!asset.text().contains("name=\"ferrobase-build\""));
+}
+
+/// B3 and B6, the web half (4c plan, Task 9): the schema version that the build at start defines for the client is
+/// the `schemaVersion` of the `ready` frame, and the code of the client library holds it (the library reads the
+/// global `__FERROBASE_SCHEMA_VERSION__` to fill `hello`).
+#[tokio::test]
+async fn the_build_knows_the_schema_version() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app(Path::new(EXAMPLE), data.path());
+    let (_alice, ready) = connect_as(server.port(), data.path(), "alice", None).await;
+    let version = ready["schemaVersion"].as_str().expect("a schema version in ready").to_string();
+    assert_eq!(version.len(), 32, "{ready}");
+    let literal = format!("\"{version}\"");
+    let mut holders = Vec::new();
+    for entry in std::fs::read_dir(data.path().join("build/assets")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|extension| extension == "js") {
+            let code = std::fs::read_to_string(&path).unwrap();
+            if code.contains(&literal) && code.contains("schemaVersion") {
+                holders.push(path);
+            }
+        }
+    }
+    assert!(!holders.is_empty(), "no script of the build has the schema version {version} beside the hello of the client");
+}
+
 /// The build id of a prebuilt directory is text of `build.json`, which the check of the directory does not compute
 /// again. The ready line and the log escape the characters that move the cursor or hide text: the ready line as JSON
 /// escapes (a parser reads the same value), the log line as a quoted field with the escapes that Rust writes.

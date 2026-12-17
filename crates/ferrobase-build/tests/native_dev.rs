@@ -126,6 +126,7 @@ async fn the_compiler_cache_of_dev_is_not_the_cache_of_production() {
         cache: Some(cache.clone()),
         watch: ferrobase_build::CompileWatch::default(),
         known_bytecode: Vec::new(),
+        schema_version: None,
     };
     let built = build_native(&app.root, &work.path().join("native"), &production).await.unwrap();
     let compiled = built.react_compiler.cache_misses;
@@ -494,6 +495,7 @@ fn production_options(platform: Platform) -> NativeOptions {
         cache: None,
         watch: ferrobase_build::CompileWatch::default(),
         known_bytecode: Vec::new(),
+        schema_version: None,
     }
 }
 

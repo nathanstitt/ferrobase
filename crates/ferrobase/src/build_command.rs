@@ -487,6 +487,10 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
         react_compiler: react_compiler_option(args.react_compiler),
         cache: args.cache.clone(),
         watch,
+        // No define: the schema version depends on the manager roles, which are a setting of `serve`, so a prebuilt
+        // directory cannot hold the version of the server that will serve it. Its client sends no version and is never
+        // closed for one; `serve` builds its own output with the define.
+        schema_version: None,
     };
     let mut output = ferrobase_build::build_web_with_report(&app.dir, &args.out, &options).await.map_err(BuildFailure::of)?;
     output.warnings.extend(stale_types);

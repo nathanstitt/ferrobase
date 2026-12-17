@@ -634,6 +634,11 @@ async fn build_web(
     let app_argument = app.dir.to_string_lossy().into_owned();
     let (server, _) = backend::build_server_bundle(app, &server_fields_modules, &app_argument).await;
     let server_entries = backend::server_entries_of(app);
+    // The client code gets the schema version of this server as a define: its `hello` sends it, and the server closes a
+    // client of another version (protocol 7). A prebuilt directory (`ferrobase build`) has none: the build does not know
+    // the manager roles of the server that will serve it.
+    let schema_version =
+        backend::schema_version_of(app).with_context(|| format!("the schema version of {} was not computed", app.dir.display()))?;
     let app = &app.dir;
     let server = server.with_context(|| format!("the web build of {} failed", app.display()))?;
     let mut options = BuildOptions {
@@ -645,6 +650,7 @@ async fn build_web(
         app_argument,
         cache: Some(cache),
         server_bundle: Some(server),
+        schema_version: Some(schema_version),
         ..Default::default()
     };
     let output = match ferrobase_build::build_web(app, out, &options).await {
@@ -736,6 +742,9 @@ pub(crate) struct LoadedBuild {
     pub(crate) site: Arc<StaticSite>,
     /// The build id of the manifest.
     pub(crate) build_id: String,
+    /// The client build id of the manifest: the id that the pages of `site` name in their meta tag and that the hub
+    /// compares with the `build` of a web `hello`.
+    pub(crate) client_build_id: String,
     /// The server bundle (the entry module of each package, its chunks and their maps), which the pool of `serve` runs.
     pub(crate) server: Bundle,
 }
@@ -819,7 +828,7 @@ async fn load_build(dir: &Path, settings: &AuthSettings, app: &App) -> anyhow::R
         let headers = static_files::html_headers(&settings, site.script_hashes()).map_err(|error| anyhow::anyhow!(error.message))?;
         site.set_html_headers(headers);
         let server = read_server_bundle(&dir, &manifest, &expected, access).with_context(refused)?;
-        Ok(LoadedBuild { site: Arc::new(site), build_id: manifest.build_id, server })
+        Ok(LoadedBuild { site: Arc::new(site), build_id: manifest.build_id, client_build_id: manifest.client_build_id, server })
     })
     .await
     .context("the build was not loaded")?
@@ -1576,7 +1585,7 @@ async fn start(
             (load_build(&build, &auth_inputs.settings, &app).await?, "built now".to_string())
         }
     };
-    let LoadedBuild { site, build_id, server } = loaded;
+    let LoadedBuild { site, build_id, client_build_id, server } = loaded;
     // The build id of a prebuilt directory is text of its `build.json`, and the source names the directory. The text log
     // format quotes and escapes each text field (`log_format.rs`): an escape here again would double each backslash.
     tracing::info!(%build_id, files = site.len(), %source, "web files ready");
@@ -1596,7 +1605,9 @@ async fn start(
     // damaged does not (`release_at_start`).
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
     let native = &settings.native;
-    let released = ota::release_at_start(&inputs.app.dir, &backend::server_entries_of(&inputs.app), data, native, now).await?;
+    let schema_version = backend::schema_version_of(&inputs.app).context("the schema version was not computed")?;
+    let released =
+        ota::release_at_start(&inputs.app.dir, &backend::server_entries_of(&inputs.app), data, native, now, &schema_version).await?;
     // The update store. One bad OTA file must not stop the web app and sync (review of Task 14, item 2): a store that
     // does not load, or a line that does not verify, offers no update, with an `ERROR` line.
     let plain_js = if native.allow_plain_js { ota::PlainJs::Allow } else { ota::PlainJs::Refuse };
@@ -1650,6 +1661,8 @@ async fn start(
         rust: _,
     } = backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, push_settings, pre_migration.as_ref())
         .map_err(StartFailure::into_error)?;
+    // A web client sends the client build id of its page: the hub refuses a page of another build with 4005.
+    hub.set_generation(version.clone(), client_build_id);
     if settings.files.s3_keys_unused {
         tracing::warn!(
             event = "files_s3_keys_unused",

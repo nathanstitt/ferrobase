@@ -505,6 +505,7 @@ mod tests {
             cache: None,
             watch: crate::CompileWatch::default(),
             known_bytecode: Vec::new(),
+            schema_version: None,
         }
     }
 

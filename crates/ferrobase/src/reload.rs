@@ -307,7 +307,8 @@ impl ServeSource {
                 }
             }
         };
-        let crate::LoadedBuild { site, build_id, server } = loaded;
+        // The hub's web build follows a swap in the reload work of a later task, not here.
+        let crate::LoadedBuild { site, build_id, client_build_id: _, server } = loaded;
         Ok(Candidate { build_id, schema_version, site, server, dir })
     }
 }

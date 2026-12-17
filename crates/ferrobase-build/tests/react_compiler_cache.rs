@@ -98,6 +98,7 @@ fn native_options(platform: Platform, cache: Option<&Path>) -> NativeOptions {
         cache: cache.map(Path::to_path_buf),
         watch: ferrobase_build::CompileWatch::default(),
         known_bytecode: Vec::new(),
+        schema_version: None,
     }
 }
 

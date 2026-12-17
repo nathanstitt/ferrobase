@@ -155,6 +155,7 @@ fn options(platform: Platform, fingerprint: Option<String>) -> NativeOptions {
         cache: None,
         watch: ferrobase_build::CompileWatch::default(),
         known_bytecode: Vec::new(),
+        schema_version: None,
     }
 }
 

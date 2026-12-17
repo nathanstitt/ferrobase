@@ -39,6 +39,7 @@ fn options(platform: Platform) -> NativeOptions {
         cache: None,
         watch: ferrobase_build::CompileWatch::default(),
         known_bytecode: Vec::new(),
+        schema_version: None,
     }
 }
 
@@ -103,6 +104,47 @@ async fn native_bundle_builds_for_each_platform() {
         assert!(code.contains("MARKER_PLATFORM_NATIVE"), "{name}: no native platform file");
         assert!(!code.contains("MARKER_PLATFORM_WEB"), "{name}: the web platform file is in the bundle");
         assert!(!code.contains("MARKER_PLATFORM_DEFAULT"), "{name}: the plain platform file is in the bundle");
+    }
+}
+
+/// 4c plan, B6 and Q6 (native): the global `__FERROBASE_SCHEMA_VERSION__` reaches the code of a package in `node_modules`,
+/// as the client library reads it, and the bundle id covers it. Without a schema version the name stays: a client that
+/// reads it with `typeof` finds none and sends `null`.
+#[tokio::test]
+async fn the_schema_version_is_a_define() {
+    let (_work, app) = app();
+    add_package(
+        &app,
+        "schema-reader",
+        &[
+            ("package.json", r#"{"name":"schema-reader","main":"index.js"}"#),
+            (
+                "index.js",
+                "export const read = () => (typeof __FERROBASE_SCHEMA_VERSION__ === 'string' ? __FERROBASE_SCHEMA_VERSION__ : 'MARKER_NO_DEFINE')\n",
+            ),
+        ],
+    );
+    std::fs::write(
+        app.join("app/schema-reader.tsx"),
+        "import { read } from 'schema-reader'\nexport default function SchemaReader() { return read() }\n",
+    )
+    .unwrap();
+    for platform in [Platform::Ios, Platform::Android] {
+        let name = platform.as_str();
+        let with = NativeOptions { schema_version: Some("MARKER_SCHEMA_VERSION".into()), ..options(platform) };
+        let code = bundle(&app, &with).await.unwrap();
+        assert!(code.contains("\"MARKER_SCHEMA_VERSION\""), "{name}: the define did not reach the package");
+        let without = bundle(&app, &options(platform)).await.unwrap();
+        assert!(!without.contains("MARKER_SCHEMA_VERSION"), "{name}: a build with no schema version has none");
+        assert!(without.contains("__FERROBASE_SCHEMA_VERSION__"), "{name}: the global is not replaced without a schema version");
+        let app = app.as_path();
+        let id = |options: NativeOptions| async move {
+            let out = tempfile::tempdir().unwrap();
+            build_native(app, &out.path().join("native"), &options).await.unwrap().manifest.bundle_id
+        };
+        let first = id(with.clone()).await;
+        assert_eq!(first, id(with.clone()).await, "{name}: the same input gives the same bundle id");
+        assert_ne!(first, id(options(platform)).await, "{name}: the bundle id covers the schema version");
     }
 }
 

@@ -301,6 +301,7 @@ fn options() -> NativeOptions {
         cache: None,
         watch: ferrobase_build::CompileWatch::default(),
         known_bytecode: Vec::new(),
+        schema_version: None,
     }
 }
 

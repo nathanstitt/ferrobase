@@ -300,6 +300,45 @@ fn attribute_names(text: &[u8]) -> Vec<&[u8]> {
     names
 }
 
+/// The HTML of `html` with `<meta name="ferrobase-build" content="…">` added: before `</head>`, else after the `<head>`
+/// tag, else at the start. The id is hex, so it needs no escape. A web client reads the tag and sends it in `hello`
+/// (protocol 7); the tag is no script, so the hashes of the policy do not change.
+fn insert_build_tag(html: &[u8], client_build_id: &str) -> Vec<u8> {
+    let tag = format!("<meta name=\"ferrobase-build\" content=\"{client_build_id}\">");
+    let lower = html.to_ascii_lowercase();
+    let find = |needle: &[u8]| lower.windows(needle.len()).position(|window| window == needle);
+    let at = find(b"</head>").or_else(|| {
+        let open = find(b"<head")?;
+        // The end of the `<head ...>` tag.
+        lower[open..].iter().position(|byte| *byte == b'>').map(|end| open + end + 1)
+    });
+    let at = at.unwrap_or(0);
+    let mut out = Vec::with_capacity(html.len() + tag.len());
+    out.extend_from_slice(&html[..at]);
+    out.extend_from_slice(tag.as_bytes());
+    out.extend_from_slice(&html[at..]);
+    out
+}
+
+/// `entry` with the build tag in its bytes. The bytes of the file are read and checked against the manifest first (a
+/// page is held in memory whatever its size: the tag changes the bytes, and the etag and the length follow them).
+fn with_build_tag(entry: Entry, path: &str, client_build_id: &str) -> Result<Entry, LoadError> {
+    let original = match &entry.content {
+        Content::Memory(bytes) => bytes.to_vec(),
+        Content::Disk(disk) => {
+            let bytes = std::fs::read(disk).map_err(|source| LoadError::Read { file: path.to_string(), source })?;
+            if bytes.len() as u64 != entry.bytes || hex_sha256(&bytes) != entry.sha256 {
+                return Err(LoadError::Changed { file: path.to_string() });
+            }
+            bytes
+        }
+    };
+    let tagged = insert_build_tag(&original, client_build_id);
+    let sha256 = hex_sha256(&tagged);
+    let etag = HeaderValue::from_str(&format!("\"{sha256}\"")).map_err(|_| LoadError::Changed { file: path.to_string() })?;
+    Ok(Entry { bytes: tagged.len() as u64, sha256, etag, content: Content::Memory(Bytes::from(tagged)), ..entry })
+}
+
 /// The `'sha256-…'` source of a script text.
 fn script_hash(script: &[u8]) -> String {
     format!("'sha256-{}'", data_encoding::BASE64.encode(&Sha256::digest(script)))
@@ -334,10 +373,12 @@ impl StaticSite {
             };
             let etag = HeaderValue::from_str(&format!("\"{}\"", file.sha256)).map_err(|_| LoadError::Changed { file: path.clone() })?;
             let cache_control = if path.starts_with("assets/") { IMMUTABLE } else { NO_CACHE };
-            entries.insert(
-                path.clone(),
-                Entry { content, bytes: file.bytes, sha256: file.sha256.clone(), etag, content_type: content_type(path), cache_control },
-            );
+            let mut entry =
+                Entry { content, bytes: file.bytes, sha256: file.sha256.clone(), etag, content_type: content_type(path), cache_control };
+            if entry.is_html() && !manifest.client_build_id.is_empty() {
+                entry = with_build_tag(entry, path, &manifest.client_build_id)?;
+            }
+            entries.insert(path.clone(), entry);
         }
         // The policy of the page needs the hash of each inline script of the index (fact B9).
         let script_hashes = match entries.get("index.html") {

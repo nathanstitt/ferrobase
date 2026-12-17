@@ -63,8 +63,8 @@ pub const PIPELINE_VERSION: u32 = 4;
 
 /// The `formatVersion` that this crate writes and reads. Version 2 has the key `server` (spec 5.4) with one `entry` and its
 /// `map`; version 3 has one entry module for each package, with its version, and the chunks (plan 4a-2, ruling 8); version
-/// 4 adds `server.stepModules`, the stored module of each data step with a `down` (plan 4c). A build of format 1, 2 or 3
-/// is refused.
+/// 4 adds `server.stepModules`, the stored module of each data step with a `down`, and `clientBuildId` (plan 4c). A build
+/// of format 1, 2 or 3 is refused.
 pub const FORMAT_VERSION: u32 = 4;
 
 /// The directory of the output that holds the server bundle. The static handler serves only `files`, and no path
@@ -216,6 +216,10 @@ pub struct BuildOptions {
     /// files when it stops the build. A compile that runs longer than the watch's threshold gives one log line at
     /// `warn`. The default watch has the threshold [`crate::SLOW_COMPILE`].
     pub watch: CompileWatch,
+    /// The schema version of the server that the build is made for (the binary computes it from the compiled schemas and
+    /// the migration files). The build defines the global `__FERROBASE_SCHEMA_VERSION__` as this text for the client code,
+    /// and the build ids cover it. `None`: no define, and the client sends no schema version.
+    pub schema_version: Option<String>,
 }
 
 /// Whether the build runs React Compiler.
@@ -354,6 +358,10 @@ impl ServerFiles {
 pub struct BuildManifest {
     /// A hash of the build pipeline, the options and the content of the output, the server bundle included.
     pub build_id: String,
+    /// A hash of the client files, the public env and the schema version, with no part of the server bundle: a change of
+    /// server code only keeps it. A web client reads it from the page (`<meta name="ferrobase-build">`) and sends it in
+    /// `hello`, so a server-only swap does not close a web client.
+    pub client_build_id: String,
     /// The entry chunk, relative to the output.
     pub entry: String,
     /// Every file of the output that a client can get, by relative path with `/`: all files except
@@ -414,12 +422,12 @@ pub(crate) fn put(hasher: &mut Sha256, field: &str) {
     hasher.update(field.as_bytes());
 }
 
-/// The build id: see the module documentation. The files of `files` come first, then the text `server`, then the
-/// files of `server`: one id names the client code and the server code that go together.
-fn build_id(parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>, server: &BTreeMap<String, FileEntry>) -> String {
-    let ManifestParts { options, public_env, react_compiler, .. } = *parts;
+/// Starts a hash with everything that the client part of a build depends on: the pipeline, the options, the public env,
+/// the schema version and the client files. The two ids of a build start with it, under their own tag.
+fn client_hasher(tag: &str, parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>) -> Sha256 {
+    let ManifestParts { options, public_env, react_compiler, schema_version, .. } = *parts;
     let mut hasher = Sha256::new();
-    put(&mut hasher, "ferrobase build id");
+    put(&mut hasher, tag);
     put(&mut hasher, &PIPELINE_VERSION.to_string());
     put(&mut hasher, env!("CARGO_PKG_VERSION"));
     put(&mut hasher, if options.minify { "minify" } else { "no minify" });
@@ -437,11 +445,33 @@ fn build_id(parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>, serv
         put(&mut hasher, name);
         put(&mut hasher, value);
     }
+    // The schema version is a define of the client code, so the files hold it; it is also a field of its own, so that the
+    // ids name it also where a build leaves no trace of it in the files.
+    match schema_version {
+        Some(version) => {
+            put(&mut hasher, "schema version");
+            put(&mut hasher, version);
+        }
+        None => put(&mut hasher, "no schema version"),
+    }
     put(&mut hasher, &files.len().to_string());
     for (path, entry) in files {
         put(&mut hasher, path);
         put(&mut hasher, &entry.sha256);
     }
+    hasher
+}
+
+/// The client build id: the client files and the public env, and no part of the server bundle. A web client reads it
+/// from the page and sends it in `hello`; a change of server code only keeps it.
+fn client_build_id(parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>) -> String {
+    hex(&client_hasher("ferrobase client build id", parts, files).finalize())
+}
+
+/// The build id: see the module documentation. The files of `files` come first, then the text `server`, then the
+/// files of `server`: one id names the client code and the server code that go together.
+fn build_id(parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>, server: &BTreeMap<String, FileEntry>) -> String {
+    let mut hasher = client_hasher("ferrobase build id", parts, files);
     put(&mut hasher, SERVER_DIR);
     put(&mut hasher, &server.len().to_string());
     for (path, entry) in server {
@@ -469,6 +499,8 @@ pub(crate) struct ManifestParts<'a> {
     pub(crate) server: ServerFiles,
     /// The React Compiler field of the id (`ReactCompilerReport::id_text`).
     pub(crate) react_compiler: &'a str,
+    /// The schema version that the client code was defined with (`BuildOptions::schema_version`).
+    pub(crate) schema_version: Option<&'a str>,
 }
 
 /// Hashes every file under `dir`, makes the manifest and writes `build.json` into `dir`, last. The files under
@@ -477,6 +509,7 @@ pub(crate) fn write_manifest(dir: &Path, parts: ManifestParts<'_>) -> Result<Bui
     let (server, files): (BTreeMap<_, _>, BTreeMap<_, _>) = digest_tree(dir)?.into_iter().partition(|(path, _)| is_server_path(path));
     let manifest = BuildManifest {
         build_id: build_id(&parts, &files, &server),
+        client_build_id: client_build_id(&parts, &files),
         entry: parts.entry,
         files,
         format_version: FORMAT_VERSION,

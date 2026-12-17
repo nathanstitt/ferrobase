@@ -147,6 +147,7 @@ pub async fn uniwind_native_module_for_tests(app: &std::path::Path, platform: Pl
         cache: None,
         watch: CompileWatch::default(),
         known_bytecode: Vec::new(),
+        schema_version: None,
     };
     native::bundle_native(app, &options, &[], &mut error::Collected::default())
         .await?
@@ -248,6 +249,7 @@ pub async fn uniwind_resolutions_for_tests(
         cache: None,
         watch: CompileWatch::default(),
         known_bytecode: Vec::new(),
+        schema_version: None,
     };
     Ok(native::bundle_native(app, &options, &[], &mut error::Collected::default()).await?.uniwind_resolutions)
 }

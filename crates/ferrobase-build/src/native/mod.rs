@@ -210,6 +210,9 @@ pub struct NativeOptions {
     /// Bytecode files of earlier builds. When the bundle id of this build is one of them, the build copies that file
     /// and runs no compiler. Empty: the build compiles.
     pub known_bytecode: Vec<KnownBytecode>,
+    /// The schema version of the server that the bundle is made for (see [`crate::BuildOptions::schema_version`]): the
+    /// global `__FERROBASE_SCHEMA_VERSION__` of the bundle, and a part of its bundle id. `None`: no define.
+    pub schema_version: Option<String>,
 }
 
 /// The result of a native bundle.
@@ -1292,7 +1295,7 @@ pub(crate) async fn bundle_native(
     let target = ClientTarget::Native(options.platform);
     let scan = scan_routes_for(app, target)?;
     let tsconfig = Tsconfig::load(app)?;
-    let public = PublicEnv::load(app, &options.env, EnvMode::Production)?;
+    let public = PublicEnv::load(app, &options.env, EnvMode::Production)?.with_schema_version(options.schema_version.as_deref());
     let (native_name, name_warning) = native_app_name(app)?;
     let defines = client_defines(target, &native_name, &public, EnvMode::Production);
     let entry_code = Arc::new(Mutex::new(entry_module(&scan.routes, NativeMode::Production)));

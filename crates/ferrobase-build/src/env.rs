@@ -105,6 +105,10 @@ fn is_valid_name(name: &str) -> bool {
     chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// The global that the build defines as the schema version of the server (`BuildOptions::schema_version`): the client
+/// sends it in `hello`, and the server closes a socket with a version that it does not serve (protocol 7).
+pub(crate) const SCHEMA_VERSION_DEFINE: &str = "__FERROBASE_SCHEMA_VERSION__";
+
 fn is_public(name: &str) -> bool {
     name.starts_with(PUBLIC_PREFIX) && is_valid_name(name)
 }
@@ -218,6 +222,8 @@ fn parse_value(rest: &str) -> Result<String, &'static str> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PublicEnv {
     values: BTreeMap<String, String>,
+    /// The schema version of the server that the build is made for: the value of the global `__FERROBASE_SCHEMA_VERSION__`.
+    schema_version: Option<String>,
 }
 
 impl PublicEnv {
@@ -257,7 +263,13 @@ impl PublicEnv {
         tracing::info!(public_names = values.len(), ignored_names = ignored_count, "env values for the web build");
         // The names only; never a value, and never a name that is not public.
         tracing::debug!(names = ?values.keys().collect::<Vec<_>>(), "public env names");
-        Ok(Self { values })
+        Ok(Self { values, schema_version: None })
+    }
+
+    /// The same values, with the schema version that the define `__FERROBASE_SCHEMA_VERSION__` gets (none: no define).
+    pub(crate) fn with_schema_version(mut self, schema_version: Option<&str>) -> Self {
+        self.schema_version = schema_version.map(str::to_string);
+        self
     }
 
     /// The `(name, value)` pairs, sorted by name: what the build id hashes.
@@ -360,6 +372,11 @@ pub(crate) fn client_defines(target: ClientTarget, app_name: &str, public: &Publ
         ("import.meta.env", "{}"),
     ] {
         list.insert(key.to_string(), value.to_string());
+    }
+    // The client reads this global for the `schemaVersion` of its `hello` (protocol 7). With no version the name is not
+    // defined, and the client finds no global and sends `null`.
+    if let Some(version) = &public.schema_version {
+        list.insert(SCHEMA_VERSION_DEFINE.to_string(), js_string(version));
     }
     // `ONE_APP_NAME`: `one/src/vite/one.ts` line 1025, read by `one/src/platform/app-info`.
     let one = one_client_env(target, mode).into_iter().chain([("ONE_APP_NAME".to_string(), js_string(app_name))]);

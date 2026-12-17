@@ -94,13 +94,15 @@ fn link_set_file_differs(app: &Path, dir: &Path, bundle_fingerprint: &str) -> Op
 /// the import or the release (`ios_link_set_missing`, `ios_group_not_linked`, `plain_js_refused`, …).
 ///
 /// `server_entries`: the manifest `server` entries of the app's packages, which the caller loaded already; the guard of
-/// each build uses them.
+/// each build uses them. `schema_version` is the schema version of this server: each bundle that this start builds
+/// defines it for its client (a prebuilt directory has what its builder gave).
 pub async fn release_at_start(
     app: &Path,
     server_entries: &ferrobase_build::ServerEntries,
     data: &Path,
     native: &NativeServe,
     now: u64,
+    schema_version: &str,
 ) -> anyhow::Result<Vec<StartUpdate>> {
     let channel = native.channel.clone().unwrap_or_else(Channel::production);
     let plain_js = if native.allow_plain_js { PlainJs::Allow } else { PlainJs::Refuse };
@@ -147,6 +149,7 @@ pub async fn release_at_start(
                 cache: Some(data.join("cache")),
                 watch: CompileWatch::default().with_server_entries(server_entries.clone()),
                 known_bytecode,
+                schema_version: Some(schema_version.to_string()),
             };
             let out = data.join("native").join(platform.as_str());
             build(app, &out, options).await?;

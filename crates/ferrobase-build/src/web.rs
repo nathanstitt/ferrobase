@@ -1284,6 +1284,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         react_compiler,
         cache,
         watch,
+        schema_version,
     } = options;
     let minify = *minify;
     let app_argument = app_argument.as_str();
@@ -1306,7 +1307,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
     let cache = Cache::open(react_compiler, cache.as_deref(), &outputs, app)?;
     let scan = scan_routes(app)?;
     let tsconfig = Tsconfig::load(app)?;
-    let public = PublicEnv::load(app, env, EnvMode::Production)?;
+    let public = PublicEnv::load(app, env, EnvMode::Production)?.with_schema_version(schema_version.as_deref());
     tracing::debug!(routes = scan.routes.len(), files = route_table_files(&scan.routes).len(), "routes");
     collected.warnings.extend(scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
     collected.warnings.extend(vite_config_warning(app));
@@ -1405,6 +1406,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
             routes,
             server: server_files,
             react_compiler: &bundled.react_compiler.id_text(Build::Web),
+            schema_version: schema_version.as_deref(),
         },
     )?;
     let mut files: Vec<String> = manifest.files.keys().chain(manifest.server.files.keys()).cloned().collect();

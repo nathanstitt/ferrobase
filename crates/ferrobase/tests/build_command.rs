@@ -1216,3 +1216,36 @@ fn the_help_of_build_and_build_native_names_the_react_compiler_flags() {
         assert_eq!(help_lines(command, "--cache"), cache, "{command}");
     }
 }
+
+/// The ids of a build of `app`: (the build id, the client build id) of its `build.json`.
+fn ids_of_build(app: &Path) -> (String, String) {
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().join("web");
+    let output = build(app, &target, &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let manifest: Value = serde_json::from_slice(&std::fs::read(target.join("build.json")).unwrap()).unwrap();
+    let text = |key: &str| manifest[key].as_str().unwrap_or_default().to_string();
+    (text("buildId"), text("clientBuildId"))
+}
+
+/// 4c plan, CB1: the client build id hashes the files of the client and the public env, and no file of the server, so a
+/// swap that changes server code only keeps the id that a web client sends. A change of a client file changes both ids.
+#[test]
+fn a_server_only_change_keeps_the_client_build_id() {
+    let base = ids_of_build(example_copy().path());
+    assert_eq!(base.1.len(), 64, "the client build id is a SHA-256: {base:?}");
+    assert_ne!(base.0, base.1, "the client id has no server part: {base:?}");
+    // The same app twice: the same ids (the ids name content).
+    assert_eq!(ids_of_build(example_copy().path()), base);
+
+    let server = example_copy();
+    write(server.path(), "packages/notes/server/index.ts", "export const marker = 'A_SERVER_ONLY_CHANGE'\n");
+    let after_server = ids_of_build(server.path());
+    assert_eq!(after_server.1, base.1, "a server file changed: the client id stays");
+    assert_ne!(after_server.0, base.0, "a server file changed: the build id changes");
+
+    let client = app_with_index("export default function Index() { return null }\n");
+    let after_client = ids_of_build(client.path());
+    assert_ne!(after_client.1, base.1, "a client file changed: the client id changes");
+    assert_ne!(after_client.0, base.0, "a client file changed: the build id changes");
+}

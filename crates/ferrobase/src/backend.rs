@@ -354,6 +354,20 @@ pub(crate) fn migration_files(migrations: &[PackageMigrations]) -> Vec<(String, 
     files
 }
 
+/// The schema version that a server of `app` has after its migrations. The ledger then holds exactly the migration files
+/// of the set, so the version is that of `app.compiled` and these files; the builds define it for the client before the
+/// database opens (the test `the_build_knows_the_schema_version` holds that it equals the version of `ready`).
+///
+/// # Errors
+///
+/// A migration directory that cannot be read.
+pub(crate) fn schema_version_of(app: &App) -> anyhow::Result<String> {
+    let migrations = migrations_of(app)?;
+    let ledger: Ledger =
+        migration_files(&migrations).into_iter().map(|(package, name, checksum)| (package, name.to_string(), checksum)).collect();
+    Ok(schema_version::schema_version(&app.compiled, &ledger))
+}
+
 /// The rows of the migration ledger as (package, file name, checksum), in order of package and file name.
 pub(crate) type Ledger = Vec<(String, String, String)>;
 
