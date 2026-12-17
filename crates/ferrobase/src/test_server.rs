@@ -43,6 +43,8 @@ pub trait Control: Send + Sync {
     fn advance(&self, by_ms: i64) -> Option<i64>;
     /// Makes a user of `role` (a superuser when `superuser`) and a session of it.
     fn user(&self, role: String, superuser: bool) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>>;
+    /// Makes a session of the user that has `email` (a seeded user, whose password the test does not need).
+    fn session(&self, email: String) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>>;
 }
 
 /// A user that `/_test/user` made: its id and an access token of a new session of it.
@@ -82,6 +84,8 @@ pub struct TestServerArgs {
     pub app: PathBuf,
     /// A directory of `ferrobase build` to serve in place of a build.
     pub prebuilt: Option<PathBuf>,
+    /// The seed environment (`--env`); `None`: the setting `seed.env`, else `test`.
+    pub env: Option<String>,
     /// The limits of routes and of `fetch` (`--route-*` and `--fetch-*`); the other settings of server code are the defaults.
     pub server_code: crate::ServerCodeSettings,
 }
@@ -125,10 +129,17 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
         no_config: true,
         ..crate::AuthStart::default()
     };
+    // The environment of the seed (ruling 20): `--env`, else `seed.env`, else `test`. The start seeds only an app that a
+    // package seeds; an app with no seed writes no cache. The layers are the start's own, read one time here.
+    let registry = crate::serve_settings::registry().context("cannot make the registry of the settings")?;
+    let layers = crate::serve_settings::layers(data.path(), Some(&args.app), args.prebuilt.as_deref(), &auth)?;
+    let seed_on_start = crate::seed_snapshot::on_start_of(args.env.as_deref(), &args.app, &layers, &registry, "test")?;
     let settings = Settings {
         harness: Some(Harness { clock: Arc::new(ShiftedClock::new()) }),
         server_code: args.server_code,
         auth,
+        layers: Some(layers),
+        seed_on_start: Some(seed_on_start),
         ..Settings::default()
     };
     let serve = Serve {
@@ -222,29 +233,18 @@ impl Control for Running {
         let auth = self.auth.clone();
         Box::pin(async move { make_user(&auth, role, superuser).await })
     }
+
+    fn session(&self, email: String) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>> {
+        let auth = self.auth.clone();
+        Box::pin(async move { session_of(&auth, email).await })
+    }
 }
 
 /// A user and a session of it, made by the operations of 1c that `ferrobase auth create-user` and `ferrobase auth token` run,
 /// as the system (the user row, its credentials and the session row are written by 1c's code, not by a raw write). The
 /// password is random and never leaves this function: the token is the way in.
 async fn make_user(auth: &Arc<Auth>, role: String, superuser: bool) -> Result<NewUser, UserRefusal> {
-    let refuse = |error: AuthError| {
-        // A refusal of the arguments (an unknown role) is the caller's to read; a failure of the storage is not.
-        if error.status < 500 {
-            UserRefusal {
-                status: StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_REQUEST),
-                code: error.code.to_string(),
-                message: error.message,
-            }
-        } else {
-            tracing::warn!(code = error.code, message = %error.message, "/_test/user failed");
-            UserRefusal {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                code: "server_error".to_string(),
-                message: "the user was not made".to_string(),
-            }
-        }
-    };
+    let refuse = |error: AuthError| refusal_of(error, "/_test/user", "the user was not made");
     let id = random::ulid(auth.timer().now_ms()).map_err(refuse)?;
     let password = random::token("Pw-").map_err(refuse)?;
     let create = UserCreate {
@@ -265,6 +265,36 @@ async fn make_user(auth: &Arc<Auth>, role: String, superuser: bool) -> Result<Ne
         .await
         .map_err(|error| refuse(AuthError::storage(format!("the session task failed: {error}"))))?
         .map_err(refuse)?;
+    Ok(NewUser { id: answer.user.id, token: answer.access_token })
+}
+
+/// The refusal that an auth error makes. A refusal of the arguments (an unknown role, an unknown user) is the caller's to
+/// read; a failure of the storage is not.
+fn refusal_of(error: AuthError, route: &str, failed: &str) -> UserRefusal {
+    if error.status < 500 {
+        UserRefusal {
+            status: StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_REQUEST),
+            code: error.code.to_string(),
+            message: error.message,
+        }
+    } else {
+        tracing::warn!(code = error.code, message = %error.message, "{route} failed");
+        UserRefusal { status: StatusCode::INTERNAL_SERVER_ERROR, code: "server_error".to_string(), message: failed.to_string() }
+    }
+}
+
+/// A session of the user that has `email`, by the operations that `ferrobase auth token` runs, as the system. The user and
+/// the session are read and written by 1c's code on a blocking thread (the storage calls block).
+async fn session_of(auth: &Arc<Auth>, email: String) -> Result<NewUser, UserRefusal> {
+    let refuse = |error: AuthError| refusal_of(error, "/_test/session", "the session was not made");
+    let auth = auth.clone();
+    let answer = tokio::task::spawn_blocking(move || {
+        let id = auth.resolve_user(&email)?;
+        ops::session_token(&auth, &Actor::System, &id, false)
+    })
+    .await
+    .map_err(|error| refuse(AuthError::storage(format!("the session task failed: {error}"))))?
+    .map_err(refuse)?;
     Ok(NewUser { id: answer.user.id, token: answer.access_token })
 }
 
@@ -292,7 +322,8 @@ async fn until_quiet<C: Future<Output = ()>, J: Future<Output = ()>>(
 
 /// The control routes, all `POST` with a JSON body: `/_test/settled` and `/_test/jobs-idle` answer `{}` when they hold,
 /// `/_test/clock` `{"advanceMs": n}` (n of 0 or more) answers `{"now": ms}`, `/_test/user` `{"role": r, "superuser"?: b}`
-/// answers `{"id", "token"}` (a new user and an access token of its session). Each route is behind [`control_guard`].
+/// answers `{"id", "token"}` (a new user and an access token of its session), `/_test/session` `{"email": e}` answers the same
+/// for the user that has the email (404 `not_found` for none). Each route is behind [`control_guard`].
 /// `port` is the port that the server listens on.
 pub fn control_router(control: Arc<dyn Control>, port: u16) -> Router {
     Router::new()
@@ -300,6 +331,7 @@ pub fn control_router(control: Arc<dyn Control>, port: u16) -> Router {
         .route("/_test/jobs-idle", post(jobs_idle))
         .route("/_test/clock", post(clock))
         .route("/_test/user", post(user))
+        .route("/_test/session", post(session))
         .layer(middleware::from_fn_with_state(port, guard))
         .with_state(control)
 }
@@ -392,6 +424,23 @@ struct UserBody {
 /// superuser that it makes exists only there (ruling 25).
 async fn user(State(control): State<Arc<dyn Control>>, Json(body): Json<UserBody>) -> Response {
     match control.user(body.role, body.superuser).await {
+        Ok(made) => Json(json!({"id": made.id, "token": made.token})).into_response(),
+        Err(refusal) => (refusal.status, Json(json!({"error": {"code": refusal.code, "message": refusal.message}}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionBody {
+    email: String,
+}
+
+/// `{"email": "ann@example.test"}`: a session of the user that has the email, as `{"id", "token"}`; 404 `not_found` for no
+/// such user. It is the way into a seeded user without its password (ruling 20). It is in [`control_router`] only, which
+/// only `test-server` serves: no password is needed because the route mints a session for any email, so it must never be on
+/// `serve` or `dev`.
+async fn session(State(control): State<Arc<dyn Control>>, Json(body): Json<SessionBody>) -> Response {
+    match control.session(body.email).await {
         Ok(made) => Json(json!({"id": made.id, "token": made.token})).into_response(),
         Err(refusal) => (refusal.status, Json(json!({"error": {"code": refusal.code, "message": refusal.message}}))).into_response(),
     }

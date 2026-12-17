@@ -20,6 +20,6 @@ jobs.define<{ title: string }>('log', async ({ payload, db }) => {
 })
 
 routes.get('/titles', async (_request, ctx) => {
-    const notes = await ctx.db.find('demo/notes', { orderBy: [{ field: 'id', direction: 'asc' }] })
+    const notes = await ctx.db.find('demo/notes', { orderBy: [{ field: 'id', direction: 'asc', nulls: 'last' }] })
     return Response.json(notes.map((note) => note.title))
 })

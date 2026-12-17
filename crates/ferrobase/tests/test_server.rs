@@ -18,8 +18,9 @@ use std::{
 };
 
 use axum::extract::connect_info::MockConnectInfo;
-use common::{EXAMPLE, copy_dir, exit_output, ferrobase, start_app_with, wait_guarded};
+use common::{EXAMPLE, copy_dir, exit_output, ferrobase, seed::fixture_app, start_app_with, wait_guarded};
 use ferrobase::test_server::{Control, NewUser, UserRefusal, control_router};
+use ferrobase_data::seed::{seed_row_id, seed_user_id};
 use serde_json::{Value, json};
 
 /// The app of these tests and its web build: the example, one more package (`kinds`, which the client tests use too) and
@@ -104,12 +105,18 @@ fn start_test_server_on(app: &Path, web: &Path, tmp: &Path) -> TestServer {
 
 /// As `start_test_server_on`, with more variables in the environment of the child.
 fn start_test_server_with_env(app: &Path, web: &Path, tmp: &Path, env: &[(&str, &str)]) -> TestServer {
+    start_test_server_with(app, web, tmp, env, &[], Stdio::inherit())
+}
+
+/// As `start_test_server_with_env`, with more arguments, and the stderr of the child where `stderr` says.
+fn start_test_server_with(app: &Path, web: &Path, tmp: &Path, env: &[(&str, &str)], more: &[&str], stderr: Stdio) -> TestServer {
     let mut child = ferrobase(&["test-server", "--app", app.to_str().unwrap(), "--prebuilt", web.to_str().unwrap()])
+        .args(more)
         .env("TMPDIR", tmp)
         .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(stderr)
         .spawn()
         .unwrap();
     let stdin = child.stdin.take();
@@ -392,6 +399,10 @@ impl Control for Stub {
     fn user(&self, _role: String, _superuser: bool) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>> {
         Box::pin(async { Ok(NewUser { id: "u1".to_string(), token: "t1".to_string() }) })
     }
+
+    fn session(&self, _email: String) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>> {
+        Box::pin(async { Ok(NewUser { id: "u1".to_string(), token: "t1".to_string() }) })
+    }
 }
 
 /// The real control router, served on a socket of the test with the peer address `peer` for each connection.
@@ -406,8 +417,13 @@ async fn serve_control(peer: &str) -> u16 {
     port
 }
 
-const CONTROL_ROUTES: [(&str, &str); 4] =
-    [("/_test/settled", "{}"), ("/_test/jobs-idle", "{}"), ("/_test/clock", "{\"advanceMs\":5}"), ("/_test/user", "{\"role\":\"member\"}")];
+const CONTROL_ROUTES: [(&str, &str); 5] = [
+    ("/_test/settled", "{}"),
+    ("/_test/jobs-idle", "{}"),
+    ("/_test/clock", "{\"advanceMs\":5}"),
+    ("/_test/user", "{\"role\":\"member\"}"),
+    ("/_test/session", "{\"email\":\"ann@example.test\"}"),
+];
 
 async fn post(port: u16, path: &str, body: &str, host: Option<&str>, content_type: &str) -> (u16, String) {
     let mut request = ferrobase_client_tls::builder()
@@ -558,4 +574,142 @@ fn the_user_route_is_not_on_serve() {
         }
         other => panic!("/_test/user is not a route of serve: {other:?}"),
     }
+}
+
+/// X10: `serve` has no `/_test/session`. A route of `serve` that is not there falls to its static-file fallback, which
+/// answers a POST with 405 and its `Allow` (as X4 and X9), so a route that mints a session for any email is not there.
+#[test]
+fn the_session_route_is_not_on_serve() {
+    let harness = harness();
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app_with(&harness.app, data.path(), &["--prebuilt", harness.web.to_str().unwrap()]);
+    let answer = ureq::post(&format!("{}/_test/session", server.url))
+        .set("Content-Type", "application/json")
+        .send_string("{\"email\":\"ann@example.test\"}");
+    match answer {
+        Err(ureq::Error::Status(code, response)) => {
+            assert_eq!(code, 405);
+            assert_eq!(response.header("Allow"), Some("GET, HEAD"));
+        }
+        other => panic!("/_test/session is not a route of serve: {other:?}"),
+    }
+}
+
+/// The web build of the seed fixture of Task 6 (`demo` and `extra`), made once for the run. The build does not depend on the
+/// copy of the app that a test serves, so each test copies the fixture itself: the cache of snapshots is in the copy.
+fn seeded_web() -> &'static Path {
+    static WEB: OnceLock<PathBuf> = OnceLock::new();
+    WEB.get_or_init(|| {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-server-seeded");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let app = fixture_app();
+        let web = root.join("web");
+        run_ok(&["build", "--app", app.path().to_str().unwrap(), "--out", web.to_str().unwrap()]);
+        web
+    })
+}
+
+/// `test-server` on `app` with the arguments `more`; its stderr (at `info`) goes to the file `log`.
+fn start_seeded(app: &Path, tmp: &Path, more: &[&str], log: &Path) -> TestServer {
+    let stderr = Stdio::from(std::fs::File::create(log).unwrap());
+    start_test_server_with(app, seeded_web(), tmp, &[("RUST_LOG", "info")], more, stderr)
+}
+
+fn session_of(server: &TestServer, email: &str) -> (u16, Value) {
+    answer_of(
+        ureq::post(&format!("{}/_test/session", server.url))
+            .set("Content-Type", "application/json")
+            .send_string(&json!({ "email": email }).to_string()),
+    )
+}
+
+/// The id of the user `email` and the titles that the route of `demo` answers to its session.
+fn titles_as(server: &TestServer, email: &str) -> (String, Value) {
+    let (status, session) = session_of(server, email);
+    assert_eq!(status, 200, "{session}");
+    let token = session["token"].as_str().unwrap().to_string();
+    assert!(!token.is_empty(), "{session}");
+    let (status, titles) = get_with(&format!("{}/api/demo/titles", server.url), Some(&token));
+    assert_eq!(status, 200, "{titles}");
+    (session["id"].as_str().unwrap().to_string(), titles)
+}
+
+/// The titles of the seed of `env`, in the order of their ids: the id of a seeded row depends on its package and its env.
+fn seeded_titles(env: &str, rows: &[(&str, &str, &str)]) -> Value {
+    let mut pairs: Vec<(String, &str)> =
+        rows.iter().map(|(package, key, title)| (seed_row_id(package, env, key).unwrap(), *title)).collect();
+    pairs.sort();
+    Value::from(pairs.into_iter().map(|(_, title)| title).collect::<Vec<_>>())
+}
+
+const TEST_ROWS: [(&str, &str, &str); 3] = [("demo", "n1", "first"), ("demo", "n2", "second"), ("extra", "e1", "extra")];
+
+fn read_log(log: &Path) -> String {
+    std::fs::read_to_string(log).unwrap()
+}
+
+/// T1: a test server of an app with seeds serves the seed of the environment `test`; `/_test/session` gives a session of the
+/// seeded user, whose id is the id that the seed source derives from the email, and its token reads the seeded rows.
+#[test]
+fn a_test_server_serves_the_seed() {
+    let (app, tmp, logs) = (fixture_app(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut server = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("one.log"));
+    let (id, titles) = titles_as(&server, "ann@example.test");
+    assert_eq!(id, seed_user_id("ann@example.test"));
+    assert_eq!(titles, seeded_titles("test", &TEST_ROWS));
+    server.end_stdin();
+}
+
+/// T2: a second test server on the same app reuses the snapshot of the first (and the first made it); the rows are the same.
+#[test]
+fn a_second_test_server_reuses_the_snapshot() {
+    let (app, tmp, logs) = (fixture_app(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (first_log, second_log) = (logs.path().join("one.log"), logs.path().join("two.log"));
+    let mut first = start_seeded(app.path(), tmp.path(), &[], &first_log);
+    let (_, titles) = titles_as(&first, "ann@example.test");
+    first.end_stdin();
+    assert!(read_log(&first_log).contains("seed_snapshot_made"), "{}", read_log(&first_log));
+    assert!(!read_log(&first_log).contains("seed_snapshot_reused"), "{}", read_log(&first_log));
+
+    let mut second = start_seeded(app.path(), tmp.path(), &[], &second_log);
+    let (_, again) = titles_as(&second, "ann@example.test");
+    second.end_stdin();
+    assert!(read_log(&second_log).contains("seed_snapshot_reused"), "{}", read_log(&second_log));
+    assert!(!read_log(&second_log).contains("seed_snapshot_made"), "{}", read_log(&second_log));
+    assert_eq!(titles, again);
+}
+
+/// T3: `--env demo` seeds the environment `demo` (its seed writes a row that `test` does not), and the cache holds one
+/// snapshot for each environment.
+#[test]
+fn an_environment_of_its_own() {
+    let (app, tmp, logs) = (fixture_app(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut test = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("one.log"));
+    let (_, titles) = titles_as(&test, "ann@example.test");
+    test.end_stdin();
+    assert!(!titles.as_array().unwrap().contains(&json!("demo only")), "{titles}");
+
+    let mut demo = start_seeded(app.path(), tmp.path(), &["--env", "demo"], &logs.path().join("two.log"));
+    let (_, titles) = titles_as(&demo, "ann@example.test");
+    demo.end_stdin();
+    let rows = [TEST_ROWS[0], TEST_ROWS[1], TEST_ROWS[2], ("demo", "n3", "demo only")];
+    assert_eq!(titles, seeded_titles("demo", &rows));
+
+    let keys = std::fs::read_dir(app.path().join(".ferrobase/cache/seed"))
+        .unwrap()
+        .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+        .count();
+    assert_eq!(keys, 2, "one snapshot for each environment");
+}
+
+/// T4: an app with no seed writes no cache, and `/_test/session` of an email that no user has answers 404 `not_found`.
+#[test]
+fn no_seed_no_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = start_test_server(tmp.path());
+    let (status, answer) = session_of(&server, "nobody@example.test");
+    assert_eq!(status, 404, "{answer}");
+    assert_eq!(answer["error"]["code"], "not_found", "{answer}");
+    assert!(!harness().app.join(".ferrobase").exists(), "a start with no seed makes no cache");
 }

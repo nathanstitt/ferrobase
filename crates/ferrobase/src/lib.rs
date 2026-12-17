@@ -1560,6 +1560,14 @@ async fn start(
     tracing::info!(%build_id, files = site.len(), %source, "web files ready");
     let code_bytes: usize = server.modules.iter().map(|module| module.code.len()).sum();
     let inputs = BackendInputs::of_build(app, server, templates, package_config.clone())?;
+    // `test-server` is the only start that sets `seed_on_start` (ruling 20): an empty data directory gets the snapshot of the
+    // environment before the pool and the backend start. Its directory is one that the harness just made, so the answer for
+    // a directory with data (an in-place run on the first backend) is never `Some` here.
+    if let Some(on) = &settings.seed_on_start
+        && seed_snapshot::has_seed(&inputs.app)
+    {
+        seed_snapshot::seed_at_start(&inputs, data, on, &auth_inputs, &settings.server_code).await?;
+    }
     // The native bundles of `--native` and `--prebuilt-native`: built (or read), imported and released, after the web
     // build and before the database opens. A failed build stops the start, as a failed web build does; a store that is
     // damaged does not (`release_at_start`).

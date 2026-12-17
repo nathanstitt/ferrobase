@@ -294,6 +294,10 @@ enum Command {
         /// Serve the web app and load the server bundle from this directory (made by `ferrobase build`), and build none.
         #[arg(long, value_name = "DIR")]
         prebuilt: Option<PathBuf>,
+        /// The seed environment: a name of 1 to 32 characters (a to z, 0 to 9, -), the first one a letter. An app with a
+        /// seed starts with the snapshot of this environment. Default: the setting seed.env, else test.
+        #[arg(long, value_name = "NAME")]
+        env: Option<String>,
         /// The limits of routes and of `fetch`, as for `serve`.
         #[command(flatten)]
         routes: ferrobase::RouteFlags,
@@ -1561,9 +1565,9 @@ async fn run(
             };
             ferrobase::serve(&app, &data, values.port, values.source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
-        Command::TestServer { app, prebuilt, routes } => {
+        Command::TestServer { app, prebuilt, env, routes } => {
             let server_code = routes.settings()?;
-            ferrobase::test_server::run(ferrobase::test_server::TestServerArgs { app, prebuilt, server_code }).await.map(done)
+            ferrobase::test_server::run(ferrobase::test_server::TestServerArgs { app, prebuilt, env, server_code }).await.map(done)
         }
         Command::Dev { command: Some(DevCommand::Device { app, port, platform, ios_bundle_id, json }), .. } => {
             let args = ferrobase::dev::device::DeviceArgs { app, port, platforms: platform, ios_bundle_id, json };
