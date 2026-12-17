@@ -65,7 +65,7 @@ Each sub-part has its own plan, ships alone, and leaves a server that builds and
 | # | Sub-part | Contents | Depends on |
 |---|---|---|---|
 | 3c-1 | Registries | The catalogue, `registries.provide`, the registry call class, a test registry (feature `test-support` only) | 3a, 3b |
-| 3c-2 | Listeners on loopback (deferred) | `listeners.define`, the binds, the framer, the listener call class, the connection state, output, identity, limits, swap and stop, `dev` and `test-server` | 3a, 3b, 1c |
+| 3c-2 | Listeners on loopback (deferred) | `listeners.define`, the binds, the framer, the listener call class, the connection state, output, identity, limits, swap and stop, `dev` and `test-server`. It must call `PackageGrants::check_listeners` with the defined names at each load and refuse the bundle with `capability_missing` (sub-part 4f) | 3a, 3b, 1c |
 | 3c-3 | TLS listeners (deferred) | A bind on an address that is not loopback, TLS with the certificates of `Tls::certificate(name)`, the handshake limits | 3c-2, 1e-8 merged |
 
 3c-1 and 3c-2 do not depend on each other and can run in parallel. 3c-3 starts after 1e-8 merges.
