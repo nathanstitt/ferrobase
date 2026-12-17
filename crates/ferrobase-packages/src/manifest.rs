@@ -5,6 +5,7 @@ use std::path::Path;
 
 use ferrobase_data::PackageName;
 
+use crate::npm::NpmName;
 use crate::rust::duration_ms;
 use crate::version::{PackageVersion, VersionRange};
 
@@ -132,6 +133,8 @@ pub struct CompiledManifest {
     pub peer_versions: BTreeMap<String, String>,
     /// The peers that may be absent.
     pub optional_peers: Vec<String>,
+    /// The npm name of each peer that the server may install from npm, by package name.
+    pub peer_sources: BTreeMap<String, String>,
     /// The schema file.
     pub schema: Option<String>,
     /// The migrations directory.
@@ -203,6 +206,7 @@ pub fn compile_js(dir: &Path, directory: &str, json: &str) -> Result<CompiledMan
     check_description(&ctx, "description", &raw.description)?;
     let peer_versions = check_peers(&ctx, &raw.name, raw.peer_versions)?;
     let optional_peers = check_optional_peers(&ctx, &peer_versions, raw.optional_peers.unwrap_or_default())?;
+    let peer_sources = check_peer_sources(&ctx, &peer_versions, raw.peer_sources.unwrap_or_default())?;
 
     let root = dir.canonicalize().map_err(|_| ctx.err("manifest_path", "", "the package directory cannot be read"))?;
     let schema = ctx.path(&root, "schema", raw.schema, "schema.ts", false)?;
@@ -228,6 +232,7 @@ pub fn compile_js(dir: &Path, directory: &str, json: &str) -> Result<CompiledMan
         description: raw.description,
         peer_versions,
         optional_peers,
+        peer_sources,
         schema,
         migrations,
         server,
@@ -256,6 +261,7 @@ struct RawManifest {
     description: String,
     peer_versions: Option<BTreeMap<String, String>>,
     optional_peers: Option<Vec<String>>,
+    peer_sources: Option<BTreeMap<String, String>>,
     schema: Option<String>,
     migrations: Option<String>,
     server: Option<String>,
@@ -465,6 +471,23 @@ fn check_optional_peers(ctx: &Ctx, peers: &BTreeMap<String, String>, optional: V
         return Err(ctx.err("manifest_peers", "optionalPeers", format!("{message}: \"{}\"", clip(peer))));
     }
     Ok(optional)
+}
+
+fn check_peer_sources(ctx: &Ctx, peers: &BTreeMap<String, String>, sources: BTreeMap<String, String>) -> Checked<BTreeMap<String, String>> {
+    if sources.len() > MAX_ENTRIES {
+        return Err(ctx.err("manifest_peer_sources", "peerSources", format!("peerSources has more than {MAX_ENTRIES} entries")));
+    }
+    for (peer, npm) in &sources {
+        let field = format!("peerSources.{}", clip(peer));
+        if peer == "ferrobase" {
+            return Err(ctx.err("manifest_peer_sources", &field, "ferrobase is not a package; it has no npm name"));
+        }
+        if !peers.contains_key(peer) {
+            return Err(ctx.err("manifest_peer_sources", &field, "a peer source must be a key of peerVersions"));
+        }
+        NpmName::parse(npm).map_err(|error| ctx.err("manifest_peer_sources", &field, format!("the npm name is not valid: {error}")))?;
+    }
+    Ok(sources)
 }
 
 /// `^[a-z][a-zA-Z0-9]{0,47}$`

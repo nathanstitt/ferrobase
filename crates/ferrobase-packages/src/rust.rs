@@ -129,6 +129,7 @@ pub fn compile_rust(decl: &PackageDecl) -> Result<CompiledManifest, ManifestErro
         description: decl.description.to_string(),
         peer_versions,
         optional_peers: Vec::new(),
+        peer_sources: BTreeMap::new(),
         schema: None,
         migrations: None,
         server: None,

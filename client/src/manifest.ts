@@ -17,6 +17,8 @@ export interface ManifestDefinition {
     description: string
     peerVersions: { ferrobase: string } & Record<string, string>
     optionalPeers?: string[]
+    /** The npm name of each peer that the server may install from npm. */
+    peerSources?: Record<string, string>
     schema?: string
     migrations?: string
     server?: string

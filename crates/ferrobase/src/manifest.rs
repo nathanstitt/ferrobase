@@ -186,6 +186,23 @@ export default defineManifest({
     }
 
     #[tokio::test]
+    async fn a_manifest_with_peer_sources_loads() {
+        let app = app();
+        let with_sources = SPEC_MANIFEST.replace(
+            "optionalPeers: ['calendar'],",
+            "optionalPeers: ['calendar'],\n    peerSources: { calendar: '@acme/ferrobase-calendar' },",
+        );
+        assert_ne!(with_sources, SPEC_MANIFEST);
+        write(app.path(), "packages/crm/manifest.ts", &with_sources);
+        for file in ["schema.ts", "server/index.ts", "seed.ts", "routes/index.tsx", "help/start.md", "migrations/.keep"] {
+            write(app.path(), &format!("packages/crm/{file}"), "\n");
+        }
+        let (result, _read) = load(app.path()).await;
+        let compiled = result.unwrap();
+        assert_eq!(compiled.peer_sources.get("calendar").map(String::as_str), Some("@acme/ferrobase-calendar"));
+    }
+
+    #[tokio::test]
     async fn a_manifest_that_reads_the_clock_is_manifest_eval_and_the_same_manifest_without_it_loads() {
         let app = app();
         write(app.path(), "packages/crm/manifest.ts", &manifest_with("'Customers.'"));
