@@ -63,6 +63,7 @@ use std::{
 use crate::client_packages::ClientPackage;
 use crate::env::ClientTarget;
 use crate::error::{BuildError, io};
+use crate::sources::{check_package_file, in_package_source};
 
 /// What a route file is to One's router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -330,9 +331,114 @@ fn route_glob(app: &Path) -> Result<Vec<String>, BuildError> {
     Ok(walk_route_files(&root, "app", None)?.into_iter().map(|file| format!("app/{file}")).collect())
 }
 
+/// Where the route files of the packages must be: the check that the entry of a build makes for each file that its
+/// route table imports (rulings 31 and 32).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RouteMounts {
+    /// The mount of each route file of a package, by its file relative to the app (the one that the table imports).
+    files: BTreeMap<String, Mount>,
+}
+
+/// The package of a mounted route file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mount {
+    package: String,
+    /// The canonical directory of the package.
+    package_dir: PathBuf,
+    /// The canonical routes directory of the package.
+    routes_dir: PathBuf,
+}
+
+/// Why the entry's import of a route file is refused.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EntryRefusal {
+    /// The file is server code: the build reports `server_code_imported`.
+    Server,
+    /// The file is not where a route file of its kind must be: the text is the message of the build's error.
+    Outside(String),
+}
+
+impl RouteMounts {
+    /// The mounts of the package route files in `routes`.
+    ///
+    /// # Errors
+    ///
+    /// `BuildError::Io` when the directory of a package with routes cannot be made canonical.
+    pub(crate) fn of(app: &Path, routes: &[Route], packages: &[ClientPackage]) -> Result<Self, BuildError> {
+        let mut files = BTreeMap::new();
+        for package in packages {
+            let Some(routes_dir) = &package.routes else { continue };
+            let label = format!("{}/", routes_label(app, package, routes_dir)?);
+            let key_prefix = format!("app/{}/", package.name);
+            let mounted: Vec<String> = routes
+                .iter()
+                .filter(|route| route.key.starts_with(&key_prefix))
+                .flat_map(|route| std::iter::once(&route.file).chain(&route.fallback))
+                .map(|file| slash(file))
+                .filter(|file| file.starts_with(&label))
+                .collect();
+            if mounted.is_empty() {
+                continue;
+            }
+            let package_dir = package.dir.canonicalize().map_err(io("read", &package.dir))?;
+            let routes_dir = package.dir.join(routes_dir).canonicalize().map_err(io("read", package.dir.join(routes_dir)))?;
+            for file in mounted {
+                files.insert(
+                    file,
+                    Mount { package: package.name.clone(), package_dir: package_dir.clone(), routes_dir: routes_dir.clone() },
+                );
+            }
+        }
+        Ok(Self { files })
+    }
+
+    /// The module id of the route file `file` (relative to the app, as the route table writes it) for the entry's import.
+    /// The guard of server code speaks first, before any rule of place (ruling 32). A file of a package must be a file
+    /// of its routes directory that `check_package_file` takes (not hidden, no `node_modules` below the package); any
+    /// other file must be inside `<app>/app` with no `node_modules` below it. `is_server` judges an id.
+    ///
+    /// # Errors
+    ///
+    /// [`EntryRefusal`].
+    pub(crate) fn check(&self, app: &Path, file: &str, is_server: impl Fn(&str) -> bool) -> Result<String, EntryRefusal> {
+        let target = app.join(file);
+        let id = target.display().to_string();
+        if is_server(&id) {
+            return Err(EntryRefusal::Server);
+        }
+        let outside = |package: &str, why: Option<String>| {
+            let place = format!("the route file {file} is not a file inside the route directory app/ or the routes directory of {package}");
+            EntryRefusal::Outside(why.map_or(place.clone(), |why| format!("{place}: {why}")))
+        };
+        let Some(mount) = self.files.get(file) else {
+            // A route file of the shell: a real file inside `<app>/app`, not under `node_modules`.
+            let root = app.join("app").canonicalize();
+            let inside = target.canonicalize().ok().zip(root.ok()).is_some_and(|(found, root)| {
+                found.strip_prefix(&root).is_ok_and(|rest| !rest.components().any(|c| c.as_os_str() == "node_modules"))
+            });
+            return if inside { Ok(id) } else { Err(outside("a package (a route cannot be a link to another place)", None)) };
+        };
+        let package = format!("package {}", mount.package);
+        let canonical = check_package_file(app, &mount.package_dir, &target)
+            .map_err(|refusal| outside(&package, Some(format!("{} {}", refusal.path, refusal.reason))))?;
+        if !in_package_source(&mount.routes_dir, &canonical) {
+            return Err(outside(&package, None));
+        }
+        Ok(id)
+    }
+}
+
 /// The routes directory of a package, relative to the app through the package's link path: `packages/notes/routes`.
+///
+/// `app` is canonical (a build makes it so), and the caller made `package.dir` from the app path as it was given. So a
+/// directory that is not below `app` as written is judged again with its parent made canonical: the directory itself
+/// may be a link (ruling 38), and its parent may not.
 fn routes_label(app: &Path, package: &ClientPackage, routes: &str) -> Result<String, BuildError> {
-    let Ok(under) = package.dir.strip_prefix(app) else {
+    let under = package.dir.strip_prefix(app).map(Path::to_path_buf).ok().or_else(|| {
+        let parent = package.dir.parent()?.canonicalize().ok()?;
+        parent.join(package.dir.file_name()?).strip_prefix(app).map(Path::to_path_buf).ok()
+    });
+    let Some(under) = under else {
         return Err(BuildError::InvalidRouteFile {
             file: package.name.clone(),
             reason: format!("the directory of the package {} is not below the app", package.name),
@@ -970,6 +1076,112 @@ mod tests {
             // Twin: the same package with no routes scans.
             assert!(scan_routes_with(app.path(), ClientTarget::Web, &[package(app.path(), name, None)]).is_ok(), "{name}");
         }
+    }
+
+    /// The mounts of the routes of `app` for the packages `packages`.
+    fn mounts_of(app: &Path, packages: &[ClientPackage]) -> RouteMounts {
+        let scan = scan_routes_with(app, ClientTarget::Web, packages).unwrap();
+        RouteMounts::of(app, &scan.routes, packages).unwrap()
+    }
+
+    fn not_server(_: &str) -> bool {
+        false
+    }
+
+    fn refusal_text(result: Result<String, EntryRefusal>) -> String {
+        match result {
+            Err(EntryRefusal::Outside(text)) => text,
+            other => panic!("the file must be refused as outside: {other:?}"),
+        }
+    }
+
+    /// E4b: a route file of the shell must be inside `<app>/app`, and a route file of a package inside the routes
+    /// directory of its package; each twin passes.
+    #[test]
+    fn e4b_the_entry_branch_checks_the_directory() {
+        let app = app_with(&[
+            "app/index.tsx",
+            "lib/outside.tsx",
+            "packages/notes/lib/own.tsx",
+            "packages/notes/routes/index.tsx",
+            "packages/notes/routes/sub/[id].tsx",
+        ]);
+        let mounts = mounts_of(app.path(), &[package(app.path(), "notes", Some("routes"))]);
+        let id = |file: &str| app.path().join(file).display().to_string();
+        for file in ["app/index.tsx", "packages/notes/routes/index.tsx", "packages/notes/routes/sub/[id].tsx"] {
+            assert_eq!(mounts.check(app.path(), file, not_server), Ok(id(file)), "{file}");
+        }
+
+        // A file of the table that is not under `app/` and that no package mounts.
+        let text = refusal_text(mounts.check(app.path(), "lib/outside.tsx", not_server));
+        assert!(text.contains("the route file lib/outside.tsx is not a file inside the route directory app/ or the routes directory of"));
+        // A route file of the shell that became a link to a file outside `app/`.
+        std::fs::remove_file(app.path().join("app/index.tsx")).unwrap();
+        std::os::unix::fs::symlink(app.path().join("lib/outside.tsx"), app.path().join("app/index.tsx")).unwrap();
+        refusal_text(mounts.check(app.path(), "app/index.tsx", not_server));
+        // A route file of the package that became a link to a file of the shell, or to another file of the package:
+        // the canonical target is not inside the routes directory, whatever name the table has for it.
+        for target in ["lib/outside.tsx", "packages/notes/lib/own.tsx"] {
+            std::fs::remove_file(app.path().join("packages/notes/routes/index.tsx")).ok();
+            std::os::unix::fs::symlink(app.path().join(target), app.path().join("packages/notes/routes/index.tsx")).unwrap();
+            let text = refusal_text(mounts.check(app.path(), "packages/notes/routes/index.tsx", not_server));
+            assert!(
+                text.contains(
+                    "the route file packages/notes/routes/index.tsx is not a file inside the route directory app/ or the routes directory of package notes"
+                ),
+                "{target}: {text}"
+            );
+        }
+        // A file that is gone.
+        refusal_text(mounts.check(app.path(), "packages/notes/routes/missing.tsx", not_server));
+    }
+
+    /// The caller reads the packages from the app path as the user wrote it, and a build makes the app canonical: a
+    /// package directory below a link to the app (macOS `/var` is a link to `/private/var`) is still below the app.
+    #[test]
+    fn a_package_directory_below_a_link_to_the_app_is_below_the_app() {
+        let app = app_with(&["app/index.tsx", "packages/notes/routes/index.tsx"]);
+        let canonical = app.path().canonicalize().unwrap();
+        let via = tempfile::tempdir().unwrap();
+        let linked = via.path().join("linked-app");
+        std::os::unix::fs::symlink(&canonical, &linked).unwrap();
+        let packages = [package(&linked, "notes", Some("routes"))];
+        let scan = scan_routes_with(&canonical, ClientTarget::Web, &packages).unwrap();
+        assert_eq!(files_of(&scan).into_iter().filter(|(key, _)| key.starts_with("app/notes/")).count(), 1, "{:?}", scan.routes);
+        let mounts = RouteMounts::of(&canonical, &scan.routes, &packages).unwrap();
+        assert!(mounts.check(&canonical, "packages/notes/routes/index.tsx", not_server).is_ok());
+        // The twin: a directory that is no package of the app stays refused.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let outside = [package(elsewhere.path(), "notes", Some("routes"))];
+        let error = scan_routes_with(&canonical, ClientTarget::Web, &outside).unwrap_err();
+        assert!(error.to_string().contains("not below the app"), "{error}");
+    }
+
+    /// Ruling 32: the guard of server code speaks first, also for a file that the rule of place refuses.
+    #[test]
+    fn the_entry_guard_of_server_code_speaks_before_the_rule_of_place() {
+        let app = app_with(&["app/index.tsx", "packages/notes/server/index.tsx"]);
+        let mounts = mounts_of(app.path(), &[package(app.path(), "notes", Some("server"))]);
+        let file = "packages/notes/server/index.tsx";
+        // The twin: where no guard knows the file, it passes.
+        assert!(mounts.check(app.path(), file, not_server).is_ok());
+        let id = app.path().join(file).display().to_string();
+        assert_eq!(mounts.check(app.path(), file, |judged| judged == id), Err(EntryRefusal::Server));
+        assert_eq!(mounts.check(app.path(), "lib/outside.tsx", |_| true), Err(EntryRefusal::Server));
+    }
+
+    /// Ruling 31 (E4 twin): a routes directory that is hidden (`.r`) is refused by the rule of the package's files,
+    /// though its files are inside it; the directory is no `compile_js` product, so the test names it by a
+    /// `ClientPackage`.
+    #[test]
+    fn a_hidden_routes_directory_is_refused_by_the_package_file_rule() {
+        let app = app_with(&["app/index.tsx", "packages/notes/.r/index.tsx", "packages/notes/routes/index.tsx"]);
+        let mounts = mounts_of(app.path(), &[package(app.path(), "notes", Some(".r"))]);
+        let text = refusal_text(mounts.check(app.path(), "packages/notes/.r/index.tsx", not_server));
+        assert!(text.contains("hidden"), "{text}");
+        // The twin: the same file in a plain directory passes.
+        let mounts = mounts_of(app.path(), &[package(app.path(), "notes", Some("routes"))]);
+        assert!(mounts.check(app.path(), "packages/notes/routes/index.tsx", not_server).is_ok());
     }
 
     #[test]

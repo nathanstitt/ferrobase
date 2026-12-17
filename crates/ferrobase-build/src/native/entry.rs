@@ -1,7 +1,11 @@
 //! One's native entry (`virtual:one-entry-native`): React Native's environment, the native WebSocket,
 //! and `createApp` with the route table of the platform.
+use std::path::Path;
+
 use super::NativeMode;
-use crate::routes::{Route, route_table_entries};
+use crate::client_packages::ClientPackage;
+use crate::error::BuildError;
+use crate::routes::{Route, RouteMounts, RouteScan, route_table_entries};
 
 /// The specifier of the entry, and its resolved id.
 pub(crate) const ENTRY: &str = "virtual:one-entry-native";
@@ -9,6 +13,27 @@ pub(crate) const ENTRY_RESOLVED: &str = "\0one-entry-native";
 
 fn json_string(text: &str) -> String {
     serde_json::to_string(text).expect("a string always serializes")
+}
+
+/// The native entry of a build: its source and the places that its route files must be in. A full build of dev mode
+/// replaces both together, so the plugin never judges a route file by the places of another table.
+#[derive(Debug, Default)]
+pub(crate) struct NativeEntry {
+    /// The source of the entry ([`entry_module`]).
+    pub(crate) code: String,
+    /// The places of the route files of the packages.
+    pub(crate) mounts: RouteMounts,
+}
+
+impl NativeEntry {
+    /// The entry of the routes of `scan` in `app`, for the packages `client`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`RouteMounts::of`].
+    pub(crate) fn of(app: &Path, scan: &RouteScan, mode: NativeMode, client: &[ClientPackage]) -> Result<Self, BuildError> {
+        Ok(Self { code: entry_module(&scan.routes, mode), mounts: RouteMounts::of(app, &scan.routes, client)? })
+    }
 }
 
 /// The source of the native entry, from the routes of one platform (`routes::scan_routes_for`).

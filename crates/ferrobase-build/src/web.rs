@@ -21,6 +21,7 @@ use rolldown_error::{BuildDiagnostic, DiagnosticOptions};
 use tracing::Instrument;
 
 use crate::assets::{AssetSink, CODE_EXTENSIONS, extension, is_asset_extension};
+use crate::client_packages::ClientPackage;
 use crate::css;
 use crate::depfix;
 use crate::dev::preamble::{FOOTER, jsx_options};
@@ -33,7 +34,7 @@ use crate::react_compiler::{
     Build, CompileWatch, ReactCompilerReport, Setting, Step, cache::Cache, is_source, off_report, source_packages,
 };
 use crate::resolve::{Tsconfig, explain_unresolved, web_resolve_options};
-use crate::routes::{RouteKind, RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
+use crate::routes::{EntryRefusal, RouteKind, RouteMounts, RouteScan, chunk_name, route_table_files, route_table_module, scan_routes_with};
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
 use crate::tailwind::{self, TAILWIND_VERSION, check_version};
 use crate::uniwind::Uniwind;
@@ -229,10 +230,41 @@ impl OneEntryPlugin {
     }
 
     fn refuse(&self, importer: &str, specifier: &str) -> anyhow::Error {
-        let importer = display_name(&self.app, Path::new(importer));
+        self.refuse_as(display_name(&self.app, Path::new(importer)), specifier)
+    }
+
+    /// As `refuse`, for an importer that has a name already (the entry, which is no file).
+    fn refuse_as(&self, importer: String, specifier: &str) -> anyhow::Error {
         let error = BuildError::ServerCodeImported { importer: importer.clone(), import: specifier.to_string() };
         self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((importer, specifier.to_string()));
         anyhow::anyhow!(error)
+    }
+
+    /// The route file (relative to the app) when `importer` is the lazy proxy of a file of the route table and
+    /// `specifier` is the path of that same file.
+    fn lazy_route_file(&self, importer: &str, specifier: &str) -> Option<String> {
+        let proxy = importer.strip_suffix(rolldown_common::LAZY_PROXY_QUERY)?;
+        if proxy != specifier {
+            return None;
+        }
+        let file = Path::new(specifier).strip_prefix(&self.app).ok()?.to_string_lossy().replace('\\', "/");
+        let routes = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        routes.files.binary_search(&file).is_ok().then_some(file)
+    }
+
+    /// The module id of the route file `file` that the entry imports: the server-code guard first, then the rule of
+    /// place of the file's kind (`RouteMounts::check`).
+    fn entry_target(&self, file: &str) -> Result<String, anyhow::Error> {
+        let checked = self
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mounts
+            .check(&self.app, file, |id| self.is_server_file(id));
+        checked.map_err(|refusal| match refusal {
+            EntryRefusal::Server => self.refuse_as(ENTRY.to_string(), file),
+            EntryRefusal::Outside(message) => anyhow::anyhow!(message),
+        })
     }
 
     /// Records an import that this version does not support and makes the hook fail.
@@ -418,21 +450,17 @@ impl Plugin for OneEntryPlugin {
         let Some(importer) = args.importer else { return Ok(None) };
         if importer == ENTRY_RESOLVED {
             if let Some(file) = args.specifier.strip_prefix("./") {
-                // Defence in depth: the scan refuses links in `app/`, and the route table is still checked here: a
-                // route file must be a real file inside `<app>/app`, and not under a `node_modules` directory.
-                let target = self.app.join(file);
-                let root = self.app.join("app").canonicalize();
-                let inside = target.canonicalize().ok().zip(root.ok()).is_some_and(|(t, root)| {
-                    t.strip_prefix(&root).is_ok_and(|rest| !rest.components().any(|c| c.as_os_str() == "node_modules"))
-                });
-                if !inside {
-                    anyhow::bail!(
-                        "the route file {file} is not a file inside the route directory app/ (a route cannot be a link to another place)"
-                    );
-                }
-                return Ok(Some(HookResolveIdOutput::from_id(target.display().to_string())));
+                // Defence in depth: the scan refuses links in `app/` and in a routes directory, and the route table is
+                // still checked here (the guard of server code, then the rule of place of the file).
+                return Ok(Some(HookResolveIdOutput::from_id(self.entry_target(file)?)));
             }
             return Ok(None);
+        }
+        // In dev mode a route is lazy: Rolldown's proxy of the route file imports it by its path. The route table
+        // named the file, so it gets the check of the entry's import, not the read rule: the real path of a package
+        // that the app links is outside the app, and the rule of a package's own file does not know the package.
+        if let Some(file) = self.lazy_route_file(importer, args.specifier) {
+            return Ok(Some(HookResolveIdOutput::from_id(self.entry_target(&file)?)));
         }
         // The guard judges the imported file, whoever imports it: app code, an installed package or a linked one.
         if args.specifier == SERVER_MODULE {
@@ -976,6 +1004,8 @@ pub(crate) struct BuildInputs<'a> {
     pub(crate) minify: bool,
     pub(crate) source_maps: &'a SourceMaps,
     pub(crate) scan: &'a RouteScan,
+    /// The client packages that the scan read, from the watch at the start of the build.
+    pub(crate) client: &'a [ClientPackage],
     pub(crate) tsconfig: Option<&'a Tsconfig>,
     pub(crate) public: &'a PublicEnv,
     pub(crate) uniwind: Option<&'a Uniwind>,
@@ -1003,12 +1033,19 @@ pub(crate) struct RouteState {
     /// layout as a function and keeps its first module, so a hot update cannot reach it; with no footer it is no
     /// component module, and its change reloads the page (spec 11, the table).
     pub(crate) root_layouts: BTreeSet<String>,
+    /// Where each route file of a package must be: the entry's import of the file is checked against it.
+    pub(crate) mounts: RouteMounts,
 }
 
 impl RouteState {
-    /// The route table of the routes of `scan`, in the app `app`.
-    pub(crate) fn of(app: &Path, scan: &RouteScan) -> Self {
-        Self {
+    /// The route table of the routes of `scan`, in the app `app`, for the packages `client`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`RouteMounts::of`].
+    pub(crate) fn of(app: &Path, scan: &RouteScan, client: &[ClientPackage]) -> Result<Self, BuildError> {
+        Ok(Self {
+            mounts: RouteMounts::of(app, &scan.routes, client)?,
             root_layouts: scan
                 .routes
                 .iter()
@@ -1023,7 +1060,7 @@ impl RouteState {
                     scan.routes.iter().flat_map(|r| std::iter::once(&r.file).chain(&r.fallback)).map(|f| app.join(f).display().to_string()),
                 )
                 .collect(),
-        }
+        })
     }
 }
 
@@ -1138,10 +1175,10 @@ async fn bundle(
     shim: bool,
     collected: &mut Collected,
 ) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
-    let BuildInputs { app, out, scan, public, .. } = *inputs;
+    let BuildInputs { app, out, scan, client, public, .. } = *inputs;
     clear_output(out)?;
     let step = react_compiler_step(inputs)?;
-    let state = PluginState::new(AssetSink::new(out), RouteState::of(app, scan));
+    let state = PluginState::new(AssetSink::new(out), RouteState::of(app, scan, client)?);
     let defines = client_defines(ClientTarget::Web, &app_name(app), public, inputs.mode.env_mode());
     let plugin = Pluginable::new(plugin(inputs, &state, step.as_ref().ok().cloned())?);
     let route_chunks = Arc::new(route_chunk_names(app, scan));
@@ -1305,7 +1342,8 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         .collect();
     let react_compiler = crate::react_compiler::setting(app, *react_compiler)?;
     let cache = Cache::open(react_compiler, cache.as_deref(), &outputs, app)?;
-    let scan = scan_routes(app)?;
+    let client = watch.client_packages();
+    let scan = scan_routes_with(app, ClientTarget::Web, &client)?;
     let tsconfig = Tsconfig::load(app)?;
     let public = PublicEnv::load(app, env, EnvMode::Production)?.with_schema_version(schema_version.as_deref());
     tracing::debug!(routes = scan.routes.len(), files = route_table_files(&scan.routes).len(), "routes");
@@ -1328,6 +1366,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         minify,
         source_maps,
         scan: &scan,
+        client: &client,
         tsconfig: tsconfig.as_ref(),
         public: &public,
         uniwind: uniwind.as_ref(),

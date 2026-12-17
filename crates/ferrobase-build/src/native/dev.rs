@@ -26,7 +26,7 @@ use rolldown_utils::indexmap::FxIndexMap;
 
 use super::{
     Bytecode, Findings, NativeInputs, NativeMode, NativeOptions, Platform, assets::NativeAsset, bundler_options, dev_stubs,
-    entry::entry_module, maps, native_app_name, notice, plugin, swc, worklets_version,
+    entry::NativeEntry, maps, native_app_name, notice, plugin, swc, worklets_version,
 };
 use crate::dev::{
     ChangeKind, ClientUpdate, EngineCore, EngineGraph, FileChange, Kind, OBSERVER, PageChange, Patch, dedup, exports, fast_refresh_state,
@@ -38,7 +38,7 @@ use crate::error::BuildError;
 use crate::output::{Cancel, ReactCompiler};
 use crate::react_compiler::{Build, CompileWatch, ReactCompilerReport, Setting, Step, cache::Cache, off_report, setting};
 use crate::resolve::Tsconfig;
-use crate::routes::{RouteScan, scan_routes_for};
+use crate::routes::{RouteScan, scan_routes_with};
 use crate::uniwind::{NativeStyles, Uniwind};
 use crate::web::{app_name, is_dependency_missing_export};
 
@@ -168,8 +168,11 @@ struct Core {
     fast_refresh: AtomicBool,
     /// The plain entry of `start_plain_for_tests`: its engine has no routes to read again.
     plain: bool,
-    /// The source of the native entry, shared with the plugin: `full_build` writes it again from the routes.
-    entry: Arc<Mutex<String>>,
+    /// The source of the native entry and the places of its route files, shared with the plugin: `full_build` writes
+    /// them again from the routes.
+    entry: Arc<Mutex<NativeEntry>>,
+    /// The watch of the start: each full build reads the client packages from it again.
+    watch: CompileWatch,
     findings: Findings,
     /// uniwind's native style module of each CSS entry, shared with the plugin. The start of each task keeps only the
     /// modules that are still current, so that a task makes each other style module again from its inputs, once.
@@ -445,7 +448,8 @@ impl Core {
         let target = ClientTarget::Native(options.platform);
         let react_compiler = setting(&app, options.react_compiler)?;
         let cache = Cache::open(react_compiler, options.cache.as_deref(), &[], &app)?;
-        let scan = if plain.is_some() { RouteScan::default() } else { scan_routes_for(&app, target)? };
+        let client = options.watch.client_packages();
+        let scan = if plain.is_some() { RouteScan::default() } else { scan_routes_with(&app, target, &client)? };
         let tsconfig = Tsconfig::load(&app)?;
         let public = PublicEnv::load(&app, &options.env, EnvMode::Development)?;
         let (native_name, name_warning) = if plain.is_some() { (app_name(&app), None) } else { native_app_name(&app)? };
@@ -454,15 +458,16 @@ impl Core {
         let uniwind = Uniwind::detect(&app)?;
         let runtime = if options.fast_refresh { dev_stubs::native_refresh_runtime(&app)? } else { None };
         let (fast_refresh, unavailable) = fast_refresh_state(options.fast_refresh, runtime.as_deref());
-        let entry_text = match plain {
-            None => entry_module(&scan.routes, NativeMode::Dev { fast_refresh }),
+        let entry = match plain {
+            None => NativeEntry::of(&app, &scan, NativeMode::Dev { fast_refresh }, &client)?,
             // A plain directory has no routes: the entry imports the plain entry by its path, after the preamble.
             Some(entry) => {
                 let first = if fast_refresh { dev_stubs::preamble_import() } else { "" };
-                format!("{first}import {};\n", serde_json::Value::String(app.join(entry).to_string_lossy().into_owned()))
+                let code = format!("{first}import {};\n", serde_json::Value::String(app.join(entry).to_string_lossy().into_owned()));
+                NativeEntry { code, ..NativeEntry::default() }
             }
         };
-        let entry_code = Arc::new(Mutex::new(entry_text));
+        let entry_code = Arc::new(Mutex::new(entry));
         let native_options = NativeOptions {
             platform: options.platform,
             minify: false,
@@ -513,6 +518,7 @@ impl Core {
             fast_refresh: AtomicBool::new(fast_refresh),
             plain: plain.is_some(),
             entry: entry_code,
+            watch: options.watch.clone(),
             findings,
             styles,
             step,
@@ -612,11 +618,18 @@ impl Core {
 
     /// The body of [`DevNative::full_build`].
     async fn full_build(&self) -> Result<NativeTask, BuildError> {
-        let scan = if self.plain { RouteScan::default() } else { scan_routes_for(&self.app, ClientTarget::Native(self.platform))? };
+        let client = self.watch.client_packages();
+        let scan =
+            if self.plain { RouteScan::default() } else { scan_routes_with(&self.app, ClientTarget::Native(self.platform), &client)? };
+        let entry = if self.plain {
+            None
+        } else {
+            Some(NativeEntry::of(&self.app, &scan, NativeMode::Dev { fast_refresh: self.refresh_code }, &client)?)
+        };
         let _turn = self.turn.lock().await;
         self.begin().await;
-        if !self.plain {
-            *lock(&self.entry) = entry_module(&scan.routes, NativeMode::Dev { fast_refresh: self.refresh_code });
+        if let Some(entry) = entry {
+            *lock(&self.entry) = entry;
         }
         self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;

@@ -41,7 +41,7 @@ use crate::react_compiler::{
     Build, CompileWatch, ReactCompilerReport, Setting, Step, VersionError, cache::Cache, off_report, package_version,
 };
 use crate::resolve::{Tsconfig, explain_unresolved};
-use crate::routes::scan_routes_for;
+use crate::routes::{EntryRefusal, scan_routes_with};
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
 use crate::uniwind::native_resolve::{NativeRule, ResolutionLog, UniwindResolutions, is_uniwind_request};
 use crate::uniwind::{NativeStyles, StyleMode, Uniwind};
@@ -67,7 +67,7 @@ use crate::dev::preamble::FOOTER;
 use crate::web::Resolutions;
 use assets::{NativeAsset, is_native_asset_extension};
 use dev_stubs::{HMR_CLIENT_STUB, NATIVE_PREAMBLE, NATIVE_PREAMBLE_RESOLVED, hmr_client_stub, is_hmr_client, native_preamble_module};
-use entry::{ENTRY, ENTRY_RESOLVED, entry_module};
+use entry::{ENTRY, ENTRY_RESOLVED, NativeEntry};
 pub use hermes::{BYTECODE_VERSION, HERMES_COMMIT, HERMES_TAG, HermesCompiler, bytecode_version};
 pub use link_set::{
     IosLinkSet, LinkCatalog, LinkUsage, LinkedSet, SdkManifest, app_ios_link_set, app_link_catalog, check_linked, compiled_link_set,
@@ -317,8 +317,9 @@ struct NativePlugin {
     top_level_await: Arc<Mutex<BTreeMap<String, String>>>,
     /// The app's server code by canonical path (`crate::server_module::ServerCode`).
     server_code: crate::server_module::ServerCode,
-    /// The source of `virtual:one-entry-native`. A full build of dev mode replaces it (`dev::DevNative::full_build`).
-    entry_code: Arc<Mutex<String>>,
+    /// The source of `virtual:one-entry-native` and the places of its route files. A full build of dev mode replaces it
+    /// (`dev::DevNative::full_build`).
+    entry_code: Arc<Mutex<NativeEntry>>,
     /// The app's tsconfig, for the read rule of an alias and the message of an import that does not resolve.
     tsconfig: Option<Tsconfig>,
     /// The first error of a hook, by a key to sort them: refusals, unsupported imports, SWC errors.
@@ -375,7 +376,11 @@ impl NativePlugin {
     }
 
     fn refuse(&self, importer: &str, specifier: &str) -> anyhow::Error {
-        let importer = display(&self.app, Path::new(importer));
+        self.refuse_as(display(&self.app, Path::new(importer)), specifier)
+    }
+
+    /// As `refuse`, for an importer that has a name already (the entry, which is no file).
+    fn refuse_as(&self, importer: String, specifier: &str) -> anyhow::Error {
         let error = BuildError::ServerCodeImported { importer: importer.clone(), import: specifier.to_string() };
         self.refused.lock().unwrap_or_else(PoisonError::into_inner).push((importer, specifier.to_string()));
         anyhow::anyhow!(error)
@@ -392,6 +397,17 @@ impl NativePlugin {
         let (file, _) = split_query(id);
         let canonical = Path::new(file).canonicalize().unwrap_or_else(|_| PathBuf::from(file));
         self.server_code.contains(&canonical)
+    }
+
+    /// The module id of the route file `file` that the entry imports: the server-code guard first, then the rule of
+    /// place of the file's kind (`RouteMounts::check`).
+    fn entry_target(&self, file: &str) -> Result<String, anyhow::Error> {
+        let checked =
+            self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).mounts.check(&self.app, file, |id| self.is_server_file(id));
+        checked.map_err(|refusal| match refusal {
+            EntryRefusal::Server => self.refuse_as(ENTRY.to_string(), file),
+            EntryRefusal::Outside(message) => anyhow::anyhow!(message),
+        })
     }
 
     /// The module of the CSS file `file`: uniwind's native style module when the file has `@import "uniwind"` and the
@@ -519,18 +535,8 @@ impl Plugin for NativePlugin {
         let Some(importer) = args.importer else { return Ok(None) };
         if importer == ENTRY_RESOLVED {
             if let Some(file) = args.specifier.strip_prefix("./") {
-                // As on the web: a route file must be a real file inside `<app>/app`, not under `node_modules`.
-                let target = self.app.join(file);
-                let root = self.app.join("app").canonicalize();
-                let inside = target.canonicalize().ok().zip(root.ok()).is_some_and(|(t, root)| {
-                    t.strip_prefix(&root).is_ok_and(|rest| !rest.components().any(|c| c.as_os_str() == "node_modules"))
-                });
-                if !inside {
-                    anyhow::bail!(
-                        "the route file {file} is not a file inside the route directory app/ (a route cannot be a link to another place)"
-                    );
-                }
-                return Ok(Some(HookResolveIdOutput::from_id(target.display().to_string())));
+                // As on the web: the guard of server code, then the rule of place of the file.
+                return Ok(Some(HookResolveIdOutput::from_id(self.entry_target(file)?)));
             }
             return Ok(None);
         }
@@ -624,7 +630,7 @@ impl Plugin for NativePlugin {
     async fn load(&self, ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
         self.loaded.lock().unwrap_or_else(PoisonError::into_inner).insert(args.id.to_string());
         if args.id == ENTRY_RESOLVED {
-            let code = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let code = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).code.clone();
             return Ok(Some(HookLoadOutput { code: code.into(), ..Default::default() }));
         }
         if args.id == HMR_CLIENT_STUB {
@@ -820,8 +826,9 @@ fn scaled_asset(importer: &str, specifier: &str) -> Option<String> {
 struct NativeInputs<'a> {
     app: &'a Path,
     options: &'a NativeOptions,
-    /// The source of the entry, shared with the plugin: a full build of dev mode replaces it.
-    entry_code: &'a Arc<Mutex<String>>,
+    /// The source of the entry and the places of its route files, shared with the plugin: a full build of dev mode
+    /// replaces it.
+    entry_code: &'a Arc<Mutex<NativeEntry>>,
     tsconfig: Option<&'a Tsconfig>,
     defines: &'a [(String, String)],
     worklets_version: Option<&'a str>,
@@ -1293,12 +1300,13 @@ pub(crate) async fn bundle_native(
     let react_compiler = crate::react_compiler::setting(app, options.react_compiler)?;
     let cache = Cache::open(react_compiler, options.cache.as_deref(), outputs, app)?;
     let target = ClientTarget::Native(options.platform);
-    let scan = scan_routes_for(app, target)?;
+    let client = options.watch.client_packages();
+    let scan = scan_routes_with(app, target, &client)?;
     let tsconfig = Tsconfig::load(app)?;
     let public = PublicEnv::load(app, &options.env, EnvMode::Production)?.with_schema_version(options.schema_version.as_deref());
     let (native_name, name_warning) = native_app_name(app)?;
     let defines = client_defines(target, &native_name, &public, EnvMode::Production);
-    let entry_code = Arc::new(Mutex::new(entry_module(&scan.routes, NativeMode::Production)));
+    let entry_code = Arc::new(Mutex::new(NativeEntry::of(app, &scan, NativeMode::Production, &client)?));
     let worklets_version = worklets_version(app)?;
     let uniwind = Uniwind::detect(app)?;
     // One's files of the iOS link set are read before the bundle, so a bad file fails first.

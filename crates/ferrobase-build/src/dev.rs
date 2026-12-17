@@ -34,7 +34,7 @@ use crate::error::BuildError;
 use crate::output::{ReactCompiler, SourceMaps};
 use crate::react_compiler::{CompileWatch, ReactCompilerReport, Step, cache::Cache, off_report, setting};
 use crate::resolve::Tsconfig;
-use crate::routes::{RouteScan, scan_routes};
+use crate::routes::{RouteScan, scan_routes_with};
 use crate::uniwind::Uniwind;
 use crate::web::{
     self, BuildInputs, Mode, PluginState, Resolutions, RouteState, app_name, is_dependency_missing_export, react_compiler_step,
@@ -337,6 +337,8 @@ pub struct DevWeb {
 struct Core {
     base: EngineCore,
     app: PathBuf,
+    /// The watch of the start: each full build reads the client packages from it again.
+    watch: CompileWatch,
     /// The option of the start.
     fast_refresh: bool,
     /// With Fast Refresh: the refresh script of the dev page ([`REFRESH_PATH`]), read once at the start.
@@ -671,7 +673,8 @@ impl Core {
         let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
         let react_compiler = setting(&app, options.react_compiler)?;
         let cache = Cache::open(react_compiler, options.cache.as_deref(), &[], &app)?;
-        let scan = if plain.is_some() { RouteScan::default() } else { scan_routes(&app)? };
+        let client = options.watch.client_packages();
+        let scan = if plain.is_some() { RouteScan::default() } else { scan_routes_with(&app, ClientTarget::Web, &client)? };
         let tsconfig = Tsconfig::load(&app)?;
         let public = PublicEnv::load(&app, &options.env, EnvMode::Development)?;
         let uniwind = Uniwind::detect(&app)?;
@@ -685,6 +688,7 @@ impl Core {
             minify: false,
             source_maps: &SourceMaps::Served,
             scan: &scan,
+            client: &client,
             tsconfig: tsconfig.as_ref(),
             public: &public,
             uniwind: uniwind.as_ref(),
@@ -695,7 +699,7 @@ impl Core {
             refresh_runtime: runtime.as_deref(),
         };
         let step = react_compiler_step(&inputs)?;
-        let state = PluginState::new(AssetSink::memory(), RouteState::of(&app, &scan));
+        let state = PluginState::new(AssetSink::memory(), RouteState::of(&app, &scan, &client)?);
         let plugin = web::plugin(&inputs, &state, step.as_ref().ok().cloned())?;
         let defines = client_defines(ClientTarget::Web, &app_name(&app), &public, EnvMode::Development);
         let mut bundler_options = web::options(&inputs, true, Arc::default(), defines);
@@ -710,6 +714,7 @@ impl Core {
         let dev = Core {
             base,
             app,
+            watch: options.watch.clone(),
             fast_refresh,
             refresh_script,
             engine_number: options.engine,
@@ -850,11 +855,13 @@ impl Core {
 
     /// The body of [`DevWeb::full_build`].
     async fn full_build(&self) -> Result<Task, BuildError> {
-        let scan = scan_routes(&self.app)?;
+        let client = self.watch.client_packages();
+        let scan = scan_routes_with(&self.app, ClientTarget::Web, &client)?;
+        let state = RouteState::of(&self.app, &scan, &client)?;
         let _turn = self.turn.lock().await;
         self.begin().await;
         self.new_generation();
-        *lock(&self.state.routes) = RouteState::of(&self.app, &scan);
+        *lock(&self.state.routes) = state;
         self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         self.settle(None).await;
