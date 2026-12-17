@@ -412,7 +412,7 @@ fn check_passes_on_the_example_and_needs_no_data_directory() {
 #[test]
 fn migrate_check_passes_with_a_reversible_data_step() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/data-step");
-    let app = tempfile::tempdir().unwrap();
+    let app = tempfile::Builder::new().permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700)).tempdir().unwrap();
     common::copy_dir(&fixture, app.path());
     let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
     std::os::unix::fs::symlink(modules, app.path().join("node_modules")).unwrap();

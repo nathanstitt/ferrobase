@@ -112,7 +112,8 @@ fn a_data_step_with_a_down_and_no_module_is_refused() {
 
 #[test]
 fn an_old_ledger_stops_the_runner() {
-    let dir = tempfile::tempdir().expect("dir");
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().expect("dir");
     let path = dir.path().join("old.sqlite");
     {
         let conn = ferrobase_data::connection::open(&path).expect("open");
@@ -125,6 +126,9 @@ fn an_old_ledger_stops_the_runner() {
     let mut conn = ferrobase_data::connection::open(&path).expect("open");
     let error = up(&mut conn, &[package(vec![init_with_down()])]).expect_err("old ledger");
     assert_eq!(error.code(), "ledger_old_format", "{error}");
+    let message = error.to_string();
+    assert!(message.contains("delete the data directory"), "{message}");
+    assert!(message.contains("older than"), "{message}");
     assert!(matches!(ledger(&conn), Err(RunError::LedgerOldFormat)));
     drop(conn);
     assert_eq!(std::fs::read(&path).expect("bytes"), before, "the database file is unchanged");
@@ -160,6 +164,14 @@ fn the_down_section_parses_back() {
         assert_eq!(files, whole.down_files, "{text}");
     }
     assert!(!parse(FILE_STEP_FILE).expect("parse").down_files.is_empty(), "the fixture has a file step");
+}
+
+/// A line number of an error counts the lines of the stored section, not the lines that `parse_down` adds before it.
+#[test]
+fn an_error_of_a_stored_section_names_the_line_of_the_section() {
+    let section = "SELECT 1;\nSELECT 'no end;\n";
+    let error = parse_down(section).expect_err("the string has no end");
+    assert_eq!(error, ferrobase_migrate::FileError::Unterminated { line: 2, what: "string" }, "{error}");
 }
 
 #[test]

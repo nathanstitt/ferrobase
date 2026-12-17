@@ -645,7 +645,7 @@ pub enum RunError {
     },
     /// The ledger `_migrations` has no `down` column: it is the ledger of an older Ferrobase.
     #[error(
-        "the migration ledger _migrations has no down column: it is the ledger of an older Ferrobase, which this version cannot read; nothing was changed"
+        "the migration ledger _migrations has no down column: this data directory is older than the ledger of this version of Ferrobase, which has no upgrade path; delete the data directory and start again; nothing was changed"
     )]
     LedgerOldFormat,
     /// An applied migration has no down text in the ledger, so it cannot be reversed.

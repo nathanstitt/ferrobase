@@ -436,8 +436,31 @@ pub fn down_section(text: &str) -> Result<Option<String>, FileError> {
 ///
 /// # Errors
 ///
-/// The refusals of [`parse`].
+/// The refusals of [`parse`]; a line number counts the lines of `section` from 1.
 pub fn parse_down(section: &str) -> Result<(Vec<String>, Vec<FileStep>), FileError> {
-    let parsed = parse(&format!("{HEADER}{FORMAT}\n{UP}\n{DOWN}\n{section}"))?;
+    // The header, `-- up` and `-- down` lines that the function adds before the section.
+    const ADDED_LINES: usize = 3;
+    let parsed = parse(&format!("{HEADER}{FORMAT}\n{UP}\n{DOWN}\n{section}")).map_err(|error| error.before_lines(ADDED_LINES))?;
     Ok((parsed.down.unwrap_or_default(), parsed.down_files))
+}
+
+impl FileError {
+    /// The error with each line number moved up by `count` lines, for a text that was read with `count` lines added.
+    fn before_lines(mut self, count: usize) -> FileError {
+        match &mut self {
+            FileError::TextBeforeUp { line }
+            | FileError::DownBeforeUp { line }
+            | FileError::SecondMarker { line, .. }
+            | FileError::NearMarker { line, .. }
+            | FileError::Unterminated { line, .. }
+            | FileError::NoSemicolon { line }
+            | FileError::Forbidden { line, .. }
+            | FileError::BadFileStep { line, .. }
+            | FileError::NearFileStep { line, .. }
+            | FileError::FileStepInStatement { line }
+            | FileError::Lex { line, .. } => *line = line.saturating_sub(count),
+            _ => {}
+        }
+        self
+    }
 }
