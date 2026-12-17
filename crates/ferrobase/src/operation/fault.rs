@@ -23,8 +23,12 @@ pub enum OpFault {
     Publish,
     /// The process kills itself inside the migration transaction.
     KillInHold,
-    /// The migration transaction waits for a line on stdin.
+    /// Inside the work of the hold, the server logs `operation_hold_gate` and waits for one line on the Unix socket
+    /// `<data>/test-gate.sock` (`hold-gate`).
     HoldGate,
+    /// In step 3, the server logs `operation_build_gate` and waits for one line on the Unix socket `<data>/test-gate.sock`
+    /// (`build-gate`); a stop of `serve` cuts the wait.
+    BuildGate,
     /// A ledger row is added after step 1, so the hold finds another ledger.
     Stale,
     /// A `_packages` row changes its version after step 1, so the hold finds other rows.
@@ -42,7 +46,8 @@ impl OpFault {
             "migrate" => OpFault::Migrate,
             "publish" => OpFault::Publish,
             "kill_in_hold" => OpFault::KillInHold,
-            "hold_gate" => OpFault::HoldGate,
+            "hold-gate" => OpFault::HoldGate,
+            "build-gate" => OpFault::BuildGate,
             "stale" => OpFault::Stale,
             "stale_packages" => OpFault::StalePackages,
             _ => return None,
@@ -54,4 +59,51 @@ impl OpFault {
 #[must_use]
 pub fn is(fault: OpFault) -> bool {
     std::env::var(FAULT_VARIABLE).ok().as_deref().and_then(OpFault::parse) == Some(fault)
+}
+
+/// The file name of the Unix socket of a gate in the data directory.
+pub const TEST_GATE: &str = "test-gate.sock";
+
+/// The gate of `hold-gate`, on the writer thread inside the hold: binds the socket `path`, logs `operation_hold_gate`,
+/// and blocks until one line comes on one connection.
+///
+/// # Errors
+/// The socket cannot be bound or read.
+pub fn hold_gate(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::BufRead as _;
+    remove_socket(path)?;
+    let listener = std::os::unix::net::UnixListener::bind(path)?;
+    tracing::info!(event = "operation_hold_gate", "operation_hold_gate: the hold waits for a line on {}", path.display());
+    let (stream, _) = listener.accept()?;
+    let mut line = String::new();
+    std::io::BufReader::new(stream).read_line(&mut line)?;
+    remove_socket(path)
+}
+
+/// The gate of `build-gate`, in step 3: binds the socket `path`, logs `operation_build_gate`, and waits until one line
+/// comes on one connection. The drop of the future (a stop of `serve`) ends the wait.
+///
+/// # Errors
+/// The socket cannot be bound or read.
+pub async fn build_gate(path: &std::path::Path) -> std::io::Result<()> {
+    use tokio::io::AsyncBufReadExt as _;
+    let remove = async || match tokio::fs::remove_file(path).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    };
+    remove().await?;
+    let listener = tokio::net::UnixListener::bind(path)?;
+    tracing::info!(event = "operation_build_gate", "operation_build_gate: the build waits for a line on {}", path.display());
+    let (stream, _) = listener.accept().await?;
+    let mut line = String::new();
+    tokio::io::BufReader::new(stream).read_line(&mut line).await?;
+    remove().await
+}
+
+/// Removes the socket file `path`; a file that is not there is no error.
+fn remove_socket(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }

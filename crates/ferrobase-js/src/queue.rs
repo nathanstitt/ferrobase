@@ -626,10 +626,22 @@ impl Queue {
         self.state().slots.len()
     }
 
+    /// The slots that have a thread now.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn threads_for_tests(&self) -> usize {
+        self.state().slots.values().filter(|entry| entry.thread.is_some()).count()
+    }
+
     /// The thread of the slot `slot`, when it has one.
     #[cfg(feature = "test-support")]
     pub(crate) fn thread(&self, slot: usize) -> Option<Runtime> {
         self.state().slots.get(&slot).and_then(|entry| entry.thread.clone())
+    }
+
+    /// True when no session holds a slot and no old slot is left: no write of the pool runs.
+    pub(crate) fn all_free(&self) -> bool {
+        let state = self.state();
+        state.clients_waiting() == 0 && state.slots.values().all(|entry| entry.free && !entry.old)
     }
 
     /// The counts now. The recreations are read from each thread.

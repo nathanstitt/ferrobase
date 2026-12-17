@@ -821,6 +821,14 @@ impl Pool {
         (live, self.shared.queue.slots_for_tests(), self.shared.threads.slots_for_tests())
     }
 
+    /// The write runtimes and the shared threads that have a thread now: (write, shared). Both are 0 after
+    /// [`Pool::retire`].
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn threads_for_tests(&self) -> (usize, usize) {
+        (self.shared.queue.threads_for_tests(), self.shared.threads.threads_for_tests())
+    }
+
     /// The number of the current generation.
     pub(crate) fn current_generation(&self) -> u64 {
         self.shared.current().number
@@ -1675,17 +1683,16 @@ impl Pool {
     }
 }
 
-impl Drop for Pool {
-    /// Drops each thread of the pool: the stop flag of a thread stops a call that runs before the join. A lease that
-    /// still exists keeps its place in the queue until its own drop, and its calls fail. The `after` runs that wait in
-    /// the backlog are lost (spec 9.4), each with the `error` event `after_hook_lost`; the dispatcher ends, and with it
-    /// each run that runs.
-    fn drop(&mut self) {
-        #[cfg(feature = "test-support")]
-        if let Some(sender) = self.drop_thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            let _ = sender.send(std::thread::current().name().unwrap_or("").to_string());
+impl Pool {
+    /// Stops the pool while other holders keep its `Arc` (ruling 30 of plan 4c): the work of the drop. The stop flag is
+    /// set, the queues close, the threads are joined, and each new call is refused (a route call with `pool_retired`, a
+    /// session or a place with no runtime). The `after` runs that wait are lost, each with `after_hook_lost`. A second
+    /// call, and the drop after it, do nothing more. It joins threads: call it on a blocking thread, never on an async
+    /// worker.
+    pub fn retire(&self) {
+        if self.shared.stopped.swap(true, Ordering::SeqCst) {
+            return;
         }
-        self.shared.stopped.store(true, Ordering::SeqCst);
         self.shared.watch.notify_one();
         let lost = self.shared.after.close();
         tracing::dispatcher::with_default(&self.shared.dispatch, || {
@@ -1698,6 +1705,44 @@ impl Drop for Pool {
         drop(write);
         drop(shared);
         self.shared.changes.bump();
+    }
+
+    /// Blocks until no call of the pool runs (no place of a shared thread is held, no session or lease of a write runtime
+    /// is held or waited for, and no `after` run is queued or running), until `limit`, or until `cancel` is true: true when
+    /// the pool is idle. The caller that sets `cancel` calls [`Pool::wake_waits`]. The drain of an old pool (ruling 30 of
+    /// plan 4c) runs it on a blocking thread before it retires the pool.
+    pub fn wait_idle(&self, limit: Duration, cancel: &AtomicBool) -> bool {
+        let idle = || {
+            let threads = self.shared.threads.counts();
+            let (after_running, after_queued) = self.shared.after.counts();
+            threads.calls == 0 && threads.waiting == 0 && after_running == 0 && after_queued == 0 && self.shared.queue.all_free()
+        };
+        self.shared.changes.wait_until(|| cancel.load(Ordering::SeqCst) || idle(), limit) && idle()
+    }
+
+    /// Wakes each [`Pool::wait_idle`], which reads its `cancel` again.
+    pub fn wake_waits(&self) {
+        self.shared.changes.bump();
+    }
+
+    /// True after [`Pool::retire`] or the start of the drop: the pool takes no new call.
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        self.shared.stopped.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Pool {
+    /// Drops each thread of the pool ([`Pool::retire`], when no retire ran before): the stop flag of a thread stops a call
+    /// that runs before the join. A lease that still exists keeps its place in the queue until its own drop, and its
+    /// calls fail. The `after` runs that wait in the backlog are lost (spec 9.4), each with the `error` event
+    /// `after_hook_lost`; the dispatcher ends, and with it each run that runs.
+    fn drop(&mut self) {
+        #[cfg(feature = "test-support")]
+        if let Some(sender) = self.drop_thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = sender.send(std::thread::current().name().unwrap_or("").to_string());
+        }
+        self.retire();
     }
 }
 
@@ -1725,6 +1770,11 @@ fn collection_of(op: &Op) -> &ferrobase_data::CollectionName {
 
 impl ServerCode for Pool {
     fn session(&self, ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        // A retired pool takes no new call (ruling 30 of plan 4c): the write is refused as busy, and its client sends it
+        // again to the current generation.
+        if self.is_retired() {
+            return Err(Busy);
+        }
         if !needs_session(&self.shared.current().registrations.hooks, ops) {
             return Ok(None);
         }

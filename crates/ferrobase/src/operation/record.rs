@@ -54,6 +54,24 @@ pub fn operator_rows(data: &Path) -> anyhow::Result<Vec<PackageRow>> {
     read().with_context(|| format!("cannot read the installed packages of {}", data.display()))
 }
 
+/// [`operator_rows`] through a connection that makes and changes no file of the data directory (no `-wal` or `-shm` file
+/// either; `connection::open_unchanged`), for a command that must write nothing (`config secret list`, `config show`).
+///
+/// # Errors
+/// The database cannot be opened or read.
+pub(crate) fn operator_rows_unchanged(data: &Path) -> anyhow::Result<Vec<PackageRow>> {
+    let Some(file) = database_file(data)? else { return Ok(Vec::new()) };
+    let conn = connection::open_unchanged(&file, false).with_context(|| format!("cannot open {} to read", file.display()))?;
+    let read = || -> rusqlite::Result<Vec<PackageRow>> {
+        if !has_table(&conn, "_packages")? {
+            return Ok(Vec::new());
+        }
+        let rows = ferrobase_data::packages::rows_on(&conn)?;
+        Ok(rows.into_iter().filter(|row| row.origin == Origin::Operator.as_str()).collect())
+    };
+    read().with_context(|| format!("cannot read the installed packages of {}", data.display()))
+}
+
 /// True when the database of `data` has a `planned` or `running` operation, read-only (no byte changes).
 ///
 /// # Errors

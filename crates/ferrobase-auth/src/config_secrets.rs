@@ -78,7 +78,9 @@ pub struct SecretView {
 
 /// The stored configuration secrets, and the env values of the same keys.
 pub struct Secrets {
-    keys: BTreeSet<String>,
+    /// The secret keys of the server: those of the start, and those that a package operation added
+    /// ([`Secrets::add_keys`]).
+    keys: std::sync::RwLock<BTreeSet<String>>,
     /// The keys whose change needs a restart.
     restart: BTreeSet<String>,
     /// The keys that hold a list of items, with the key function of the host of an item.
@@ -103,7 +105,7 @@ impl Secrets {
                 Some((key.clone(), (Zeroizing::new(value.to_string()), source)))
             })
             .collect();
-        Secrets { keys: keys.into_iter().collect(), restart, repeat, env: kept, generation: watch::channel(0).0 }
+        Secrets { keys: std::sync::RwLock::new(keys.into_iter().collect()), restart, repeat, env: kept, generation: watch::channel(0).0 }
     }
 
     /// The items in use of `key` and where they come from. A key that holds a list gives each item: the env value split
@@ -171,6 +173,18 @@ impl Secrets {
             tracing::info!(key, "an item of a stored configuration secret was removed");
         }
         Ok(gone)
+    }
+
+    /// Adds `keys` to the secret keys of the server (plan 4c, ruling 41): the keys of a package that an operation installed
+    /// on the running server. A stored value of them can then be set and read; an env value of them is not read (the env
+    /// is read at the start only).
+    pub fn add_keys(&self, keys: &[String]) {
+        self.keys.write().unwrap_or_else(std::sync::PoisonError::into_inner).extend(keys.iter().cloned());
+    }
+
+    /// The secret keys now.
+    fn key_set(&self) -> BTreeSet<String> {
+        self.keys.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// The value in use of `key` and where it comes from: the env value, then the `.env` value, then the stored value.
@@ -316,8 +330,9 @@ impl Secrets {
                     .collect()
             })
             .map_err(|error| AuthError::storage(format!("the stored secrets cannot be read: {error}")))?;
-        let mut views: Vec<SecretView> = self.keys.iter().map(|key| self.view(key, rows.get(key))).collect();
-        views.extend(rows.iter().filter(|(key, _)| !self.keys.contains(key.as_str())).map(|(key, row)| SecretView {
+        let keys = self.key_set();
+        let mut views: Vec<SecretView> = keys.iter().map(|key| self.view(key, rows.get(key))).collect();
+        views.extend(rows.iter().filter(|(key, _)| !keys.contains(key.as_str())).map(|(key, row)| SecretView {
             key: key.clone(),
             source: Some(SecretSource::Database),
             updated_at: Some(row.0),
@@ -353,10 +368,11 @@ impl Secrets {
     }
 
     fn check_key(&self, key: &str) -> AuthResult<()> {
-        if self.keys.contains(key) {
+        let known = self.key_set();
+        if known.contains(key) {
             return Ok(());
         }
-        let keys: Vec<&str> = self.keys.iter().map(String::as_str).collect();
+        let keys: Vec<&str> = known.iter().map(String::as_str).collect();
         // A text that is not of the form of a key can be a secret that was typed in the place of a key: it is not echoed.
         Err(invalid(format!(
             "{} is not a secret key of this server; the secret keys are: {}",
@@ -369,7 +385,7 @@ impl Secrets {
 /// The keys only: a value can be a secret.
 impl fmt::Debug for Secrets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Secrets").field("keys", &self.keys).field("env", &self.env.keys()).finish()
+        f.debug_struct("Secrets").field("keys", &self.key_set()).field("env", &self.env.keys()).finish()
     }
 }
 

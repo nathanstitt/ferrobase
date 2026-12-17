@@ -583,6 +583,12 @@ impl Auth {
         &self.secrets
     }
 
+    /// Adds the secret keys of a package that an operation installed on the running server (plan 4c, ruling 41): `secret
+    /// set` then accepts them, and server code reads them. Per instance: another service in the process keeps its keys.
+    pub fn add_secret_keys(&self, keys: &[String]) {
+        self.secrets.add_keys(keys);
+    }
+
     /// The master key that is current now. Code that seals a value and writes it reads the key inside its writer
     /// closure: the rotation swaps the key on the writer, so a value sealed there always fits the committed check value.
     #[must_use]

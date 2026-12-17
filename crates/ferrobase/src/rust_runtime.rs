@@ -36,6 +36,9 @@ pub enum RustRoute {
     Inactive {
         /// The full keys.
         missing: Vec<String>,
+        /// True for a package that an operation installed or stopped on the running server: it serves after the next
+        /// start (plan 4c, ruling 7).
+        restart_needed: bool,
     },
 }
 
@@ -86,18 +89,49 @@ impl RustRoutes {
                 Ok(response) => response,
                 Err(never) => match never {},
             },
-            RustRoute::Inactive { missing } => inactive_answer(package, missing),
+            RustRoute::Inactive { missing, restart_needed } => inactive_answer(package, missing, *restart_needed),
         }
+    }
+
+    /// These routes after an operation (plan 4c, ruling 7): each package of `installed` (with its declared top-level paths)
+    /// is inactive with `restart_needed` until the next start, and each package of `removed` has no route.
+    #[must_use]
+    pub fn after_operation(&self, installed: &[(String, Vec<String>)], removed: &[String]) -> RustRoutes {
+        let mut by_name: BTreeMap<String, RustRoute> =
+            self.by_name.iter().filter(|(name, _)| !removed.contains(name)).map(|(name, route)| (name.clone(), route.clone())).collect();
+        let mut top_level: Vec<(String, String)> =
+            self.top_level.iter().filter(|(_, package)| !removed.contains(package)).cloned().collect();
+        for (name, paths) in installed {
+            by_name.insert(name.clone(), RustRoute::Inactive { missing: Vec::new(), restart_needed: true });
+            top_level.retain(|(_, package)| package != name);
+            top_level.extend(paths.iter().map(|path| (path.clone(), name.clone())));
+        }
+        RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level) }
+    }
+
+    /// These routes with the package `name` inactive with `restart_needed` (a package that an operation stopped).
+    #[must_use]
+    pub fn stopped(&self, name: &str) -> RustRoutes {
+        let mut by_name: BTreeMap<String, RustRoute> = self.by_name.iter().map(|(key, route)| (key.clone(), route.clone())).collect();
+        if by_name.contains_key(name) {
+            by_name.insert(name.to_string(), RustRoute::Inactive { missing: Vec::new(), restart_needed: true });
+        }
+        RustRoutes { by_name: Arc::new(by_name), top_level: self.top_level.clone() }
     }
 }
 
-/// The answer of an inactive package: 503 with the full keys that have no value.
-fn inactive_answer(package: &str, missing: &[String]) -> Response {
-    let error = json!({
-        "code": "package_inactive",
-        "message": format!("the package {package} is inactive: a required setting has no value"),
-        "missing": missing,
-    });
+/// The answer of an inactive package: 503 with the full keys that have no value, and `restartNeeded` for a package that
+/// serves after the next start.
+fn inactive_answer(package: &str, missing: &[String], restart_needed: bool) -> Response {
+    let message = if restart_needed {
+        format!("the package {package} is inactive: an operation changed it on the running server, and it serves after a restart")
+    } else {
+        format!("the package {package} is inactive: a required setting has no value")
+    };
+    let mut error = json!({ "code": "package_inactive", "message": message, "missing": missing });
+    if restart_needed {
+        error["restartNeeded"] = json!(true);
+    }
     routes_http::error_answer(503, &error, None)
 }
 
@@ -203,9 +237,22 @@ pub struct RustRunning {
 }
 
 impl RustRunning {
-    /// Stops each handle, in reverse order.
-    pub async fn stop(self) {
-        let handles = self.handles.into_inner().unwrap_or_else(PoisonError::into_inner);
+    /// Stops the services of the package `name` (plan 4c, ruling 7: a live uninstall stops them before the backup) and
+    /// logs `package_stopped`. False when the package has no started services.
+    pub async fn stop_one(&self, name: &PackageName) -> bool {
+        let handle = {
+            let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(index) = handles.iter().position(|(package, _)| package == name) else { return false };
+            handles.remove(index).1
+        };
+        handle.stop().await;
+        tracing::info!(event = "package_stopped", package = %name, "package_stopped: the services of the package {name} ended");
+        true
+    }
+
+    /// Stops each handle that is not stopped yet, in reverse order.
+    pub async fn stop(&self) {
+        let handles = std::mem::take(&mut *self.handles.lock().unwrap_or_else(PoisonError::into_inner));
         for (package, handle) in handles.into_iter().rev() {
             handle.stop().await;
             tracing::info!(event = "package_stopped", package = %package, "package_stopped: the services of the package {package} ended");
@@ -369,7 +416,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                 }
             }
         } else {
-            by_name.insert(package.name.to_string(), RustRoute::Inactive { missing: state.missing.clone() });
+            by_name.insert(package.name.to_string(), RustRoute::Inactive { missing: state.missing.clone(), restart_needed: false });
         }
         states.push(state);
     }

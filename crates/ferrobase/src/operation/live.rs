@@ -1,0 +1,678 @@
+//! The operation on a running `serve` (plan 4c, Task 12): the control ops `package.*` (ruling 25), the steps of a live
+//! operation and the swap of the live generation under the hold of the writer (rulings 16, 17), the drain of the old pool
+//! (ruling 30) and the stop of `serve` during an operation (ruling 51).
+//!
+//! The steps: (1) the plan, with the one-run mutex taken (ruling 2); (2) the record; (3) the build of the web files and
+//! the server bundle into `<data>/packages/ops/<id>/`; (4) the memory check, the load of the new pool, its services and the
+//! secret keys of the new set, then the stop of each uninstalled Rust package (ruling 7); (5) and (6) one hold of the
+//! writer: the backup, the migration transaction and the swap; (7) the drain of the old pool.
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, PoisonError, Weak},
+    time::Duration,
+};
+
+use ferrobase_auth::{Auth, AuthError};
+use ferrobase_data::{Database, PackageName, files::Files, package_ops::OpState};
+use ferrobase_js::{Cron, Jobs, Pool};
+use ferrobase_packages::rust_package::RustPackages;
+use ferrobase_sync::server::Hub;
+use serde_json::{Value, json};
+
+#[cfg(feature = "test-support")]
+use super::fault::{self, OpFault, TEST_GATE};
+use super::request::{Actor, OpKind, OpRefused, OpRequest, Spec};
+use super::steps::{
+    DirSettings, MemoryCheck, OPS_LIST_LIMIT, Planned, free_memory, hold_work, memory_check, plan_step, step_error, step_line,
+};
+use crate::{
+    backend::{self, Services},
+    live::{CommitCell, Generation, Live},
+    mail_service::MailService,
+    push_service::PushService,
+    rust_runtime::{Activity, PackageState, RustRunning},
+    server_ops::{HOLDER_OPERATION, OneRun, OneRunGuard},
+    static_files::Site,
+};
+
+/// The longest wait of the drain of an old pool (ruling 30).
+const DRAIN_LIMIT: Duration = Duration::from_secs(30);
+
+/// What the operations of one `serve` reach (a value of the start). The handles of the start are weak: the auth service
+/// owns the ops, and a strong handle would keep the service, the hub and the database open after the stop.
+pub(crate) struct OperationsParts {
+    pub(crate) live: Weak<Live>,
+    pub(crate) data: PathBuf,
+    pub(crate) app_dir: PathBuf,
+    /// The one-run mutex of `LiveSeed::one_run()` and its holder label (ruling 2).
+    pub(crate) one_run: OneRun,
+    pub(crate) hub: Weak<Hub>,
+    pub(crate) site: Weak<Site>,
+    pub(crate) database: Weak<Database>,
+    pub(crate) auth: Weak<Auth>,
+    pub(crate) files: Weak<Files>,
+    pub(crate) mail: Weak<MailService>,
+    pub(crate) push: Weak<PushService>,
+    pub(crate) jobs: Weak<Jobs>,
+    pub(crate) cron: Option<Weak<Cron>>,
+    pub(crate) rust: Weak<RustRunning>,
+    pub(crate) commit: Arc<CommitCell>,
+    /// The settings of the start: the layers, the registry before the keys of the packages, auth, server code, files.
+    pub(crate) dir: DirSettings,
+    /// The Rust packages of the binary, as the start has them.
+    pub(crate) rust_packages: RustPackages,
+    pub(crate) source_maps: bool,
+    /// `serve --prebuilt`: each operation is refused with `needs_app_source` (ruling 27).
+    pub(crate) prebuilt: bool,
+}
+
+/// The package operations of one `serve`: the control ops, and the task of the operation that runs.
+pub(crate) struct Operations {
+    parts: OperationsParts,
+    /// True from the stop of `serve` on (ruling 51).
+    stop: tokio::sync::watch::Sender<bool>,
+    /// The task of the operation that runs, or that ran last.
+    task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Goes up at the end of each operation: `package.ops` with `wait` reads the row again.
+    ends: tokio::sync::watch::Sender<u64>,
+}
+
+/// The strong handles of one operation, taken at its start and held to its end.
+struct Context {
+    live: Arc<Live>,
+    hub: Arc<Hub>,
+    site: Arc<Site>,
+    database: Arc<Database>,
+    auth: Arc<Auth>,
+    files: Arc<Files>,
+    mail: Arc<MailService>,
+    push: Arc<PushService>,
+    jobs: Arc<Jobs>,
+    cron: Option<Arc<Cron>>,
+    rust: Arc<RustRunning>,
+}
+
+/// The arguments of `package.install|upgrade|downgrade|uninstall` (ruling 25).
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OpArguments {
+    specs: Vec<String>,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    allow_data_loss: bool,
+    #[serde(default)]
+    files_gone: bool,
+    #[serde(default)]
+    skip_memory_check: bool,
+}
+
+/// The arguments of `package.ops`.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OpsArguments {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    wait: bool,
+}
+
+/// The end of a step that did not go on: the end state of the row and its error.
+type Ended = (OpState, Option<Value>);
+
+fn stopping() -> AuthError {
+    AuthError::new("unavailable_here", 503, "the server is stopping")
+}
+
+fn storage(error: impl std::fmt::Display) -> AuthError {
+    AuthError::storage(error.to_string())
+}
+
+/// The answer of a refusal of a plan: `{refused: {code, message, details}}`. Its code is a code of the planner or of a
+/// step-1 check, which the CLI shows as it shows a refusal with no server.
+fn refusal(refused: &OpRefused) -> Value {
+    json!({ "refused": { "code": refused.code, "message": refused.message, "details": refused.details } })
+}
+
+/// Runs `work` on a blocking thread.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, AuthError> {
+    tokio::task::spawn_blocking(work).await.map_err(|_| AuthError::storage("a blocking step of the operation stopped"))
+}
+
+impl Operations {
+    pub(crate) fn new(parts: OperationsParts) -> Arc<Operations> {
+        Arc::new(Operations {
+            parts,
+            stop: tokio::sync::watch::Sender::new(false),
+            task: std::sync::Mutex::new(None),
+            ends: tokio::sync::watch::Sender::new(0),
+        })
+    }
+
+    /// A control op `package.*`.
+    pub(crate) async fn run(self: &Arc<Self>, op: &str, args: Value) -> Result<Value, AuthError> {
+        let kind = match op {
+            "package.ops" => return self.ops(args).await,
+            "package.install" => OpKind::Install,
+            "package.upgrade" => OpKind::Upgrade,
+            "package.downgrade" => OpKind::Downgrade,
+            "package.uninstall" => OpKind::Uninstall,
+            _ => return Err(AuthError::new("unknown_op", 400, "this server has no such op")),
+        };
+        self.start(kind, args).await
+    }
+
+    /// The stop of `serve` (ruling 51): an operation before its hold is cancelled (`failed`, `stopped`), the hold is waited
+    /// for, and the drain is cut. Resolves when the task of the operation ended.
+    pub(crate) async fn stop(&self) {
+        self.stop.send_replace(true);
+        let task = self.task.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+    }
+
+    fn context(&self) -> Option<Context> {
+        let parts = &self.parts;
+        Some(Context {
+            live: parts.live.upgrade()?,
+            hub: parts.hub.upgrade()?,
+            site: parts.site.upgrade()?,
+            database: parts.database.upgrade()?,
+            auth: parts.auth.upgrade()?,
+            files: parts.files.upgrade()?,
+            mail: parts.mail.upgrade()?,
+            push: parts.push.upgrade()?,
+            jobs: parts.jobs.upgrade()?,
+            cron: match &parts.cron {
+                Some(cron) => Some(cron.upgrade()?),
+                None => None,
+            },
+            rust: parts.rust.upgrade()?,
+        })
+    }
+
+    /// A copy of the settings of the start for one plan (the plan adds the keys of the new set to its registry).
+    fn dir(&self) -> DirSettings {
+        let dir = &self.parts.dir;
+        DirSettings {
+            server_code: dir.server_code.clone(),
+            files: dir.files.clone(),
+            timer: dir.timer.clone(),
+            layers: dir.layers.clone(),
+            registry: dir.registry.clone(),
+            auth: dir.auth.clone(),
+            env_values: dir.env_values.clone(),
+        }
+    }
+
+    /// Steps 1 and 2 of `package.<kind>`, and the task of the other steps; the answer comes at once (ruling 25).
+    async fn start(self: &Arc<Self>, kind: OpKind, args: Value) -> Result<Value, AuthError> {
+        let arguments: OpArguments = serde_json::from_value(args).map_err(|_| {
+            AuthError::new("invalid_request", 400, "the arguments are specs, dryRun, allowDataLoss, filesGone and skipMemoryCheck")
+        })?;
+        if self.parts.prebuilt {
+            return Err(AuthError::new(
+                "needs_app_source",
+                409,
+                "this server serves a prebuilt directory: a package operation builds the app, so it needs a server of the app source",
+            ));
+        }
+        let mut specs = Vec::with_capacity(arguments.specs.len());
+        for text in &arguments.specs {
+            match Spec::parse(text) {
+                Ok(spec) => specs.push(spec),
+                Err(text) => return Ok(refusal(&OpRefused::of_text(&text, "invalid_spec"))),
+            }
+        }
+        let request = OpRequest {
+            kind,
+            specs,
+            dry_run: arguments.dry_run,
+            allow_data_loss: arguments.allow_data_loss,
+            files_gone: arguments.files_gone,
+            skip_memory_check: arguments.skip_memory_check,
+            actor: Actor::Cli,
+        };
+        if *self.stop.borrow() {
+            return Err(stopping());
+        }
+        // Held from step 1 to the end of step 7 (Global Constraints); a refusal names the holder (ruling 2).
+        let guard = self.parts.one_run.try_take(HOLDER_OPERATION)?;
+        let context = self.context().ok_or_else(stopping)?;
+        let mut dir = self.dir();
+        let (app_dir, data) = (self.parts.app_dir.clone(), self.parts.data.clone());
+        let planned = match plan_step(&app_dir, &data, &request, &mut dir, self.parts.rust_packages.clone(), MemoryCheck::AtLoad).await {
+            Ok(planned) => planned,
+            Err(refused) => {
+                tracing::error!(code = %refused.code, "operation_refused: {refused}");
+                return Ok(refusal(&refused));
+            }
+        };
+        if request.dry_run {
+            return Ok(json!({ "operation": Value::Null, "plan": planned.plan, "state": OpState::Planned.as_str() }));
+        }
+        let (database, plan, kind_text) = (context.database.clone(), planned.plan.clone(), request.kind.as_str());
+        let id = blocking(move || database.op_begin(kind_text, &plan, Actor::Cli.as_str()))
+            .await?
+            .map_err(|error| AuthError::new(error.code(), 409, error.to_string()))?;
+        step_line(&id, "plan", "ok");
+        let answer = json!({ "operation": id, "plan": planned.plan, "state": OpState::Planned.as_str() });
+        let this = self.clone();
+        let task = tokio::spawn(async move {
+            this.run_task(context, planned, id, request, dir, guard).await;
+        });
+        *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
+        Ok(answer)
+    }
+
+    /// Steps 3 to 7, then the end of the row; the guard of the one-run mutex goes at the end.
+    async fn run_task(&self, context: Context, planned: Planned, id: String, request: OpRequest, dir: DirSettings, guard: OneRunGuard) {
+        let ops_dir = self.parts.data.join("packages").join("ops").join(&id);
+        let (state, error) = self.steps(&context, planned, &id, &request, &dir, &ops_dir).await;
+        if state != OpState::Done
+            && let Err(error) = tokio::fs::remove_dir_all(&ops_dir).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(operation = %id, error = %error, "the build directory of the operation was not removed");
+        }
+        let (database, end_id, end_error) = (context.database.clone(), id.clone(), error.clone());
+        match blocking(move || database.op_end(&end_id, state, end_error.as_ref())).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(operation = %id, error = %error, "the end of the operation was not recorded"),
+            Err(error) => tracing::error!(operation = %id, error = %error.message, "the end of the operation was not recorded"),
+        }
+        if let Some(error) = &error {
+            tracing::error!(operation = %id, code = %error["code"].as_str().unwrap_or_default(), "operation_failed");
+        }
+        drop(guard);
+        drop(context);
+        self.ends.send_modify(|count| *count += 1);
+    }
+
+    /// The stop of `serve`, or `work` (a step before the hold): a stop cancels the step (ruling 51).
+    async fn until_stop<T>(&self, step: &str, work: impl Future<Output = Result<T, Ended>>) -> Result<T, Ended> {
+        let mut stop = self.stop.subscribe();
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => {
+                Err((OpState::Failed, Some(step_error("stopped", step, "the server stopped during the operation"))))
+            }
+            result = work => result,
+        }
+    }
+
+    /// Steps 3 to 7 (ruling 25): the end state and the error JSON.
+    async fn steps(&self, context: &Context, planned: Planned, id: &str, request: &OpRequest, dir: &DirSettings, ops_dir: &Path) -> Ended {
+        let failed = |code: &str, step: &str, message: String| -> Ended {
+            step_line(id, step, "failed");
+            (OpState::Failed, Some(step_error(code, step, &message)))
+        };
+        let record = |step: &'static str| {
+            let (database, id) = (context.database.clone(), id.to_string());
+            async move {
+                match blocking(move || database.op_set(&id, OpState::Running, step)).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(error.to_string()),
+                    Err(error) => Err(error.message),
+                }
+            }
+        };
+
+        // Step 3: the web files and the server bundle of the new set.
+        let built = self.until_stop("build", async {
+            record("build").await.map_err(|message| failed("storage", "build", message))?;
+            #[cfg(feature = "test-support")]
+            if fault::is(OpFault::BuildGate) {
+                fault::build_gate(&self.parts.data.join(TEST_GATE))
+                    .await
+                    .map_err(|error| failed("test_gate", "build", error.to_string()))?;
+            }
+            #[cfg(feature = "test-support")]
+            if fault::is(OpFault::Build) {
+                return Err(failed("build_failed", "build", "the build failed (test fault)".to_string()));
+            }
+            self.build(&planned, ops_dir, dir).await.map_err(|message| failed("build_failed", "build", message))
+        });
+        let loaded = match built.await {
+            Ok(loaded) => loaded,
+            Err(ended) => return ended,
+        };
+        step_line(id, "build", "ok");
+
+        // Step 4: the memory check, the pool of the new set and its services; then the stop of the uninstalled Rust
+        // packages (ruling 7), the last step before the hold.
+        let pool = self.until_stop("load", async {
+            record("load").await.map_err(|message| failed("storage", "load", message))?;
+            memory_check(request, planned.memory_need, free_memory())
+                .map_err(|refused| failed(&refused.code, "memory", refused.message))?;
+            #[cfg(feature = "test-support")]
+            if fault::is(OpFault::Load) {
+                return Err(failed("load_failed", "load", "the load failed (test fault)".to_string()));
+            }
+            let app = &planned.new_app;
+            let settings = app
+                .pool_settings(dir.server_code.pool(), planned.package_config.clone())
+                .map_err(|error| failed("load_failed", "load", format!("{error:#}")))?;
+            let pool = backend::start_pool(loaded.server.clone(), app.schema.clone(), settings, dir.timer.clone())
+                .await
+                .map_err(|error| failed("load_failed", "load", format!("{error:#}")))?;
+            let services = Services {
+                database: context.database.clone(),
+                auth: context.auth.clone(),
+                files: context.files.clone(),
+                mail: context.mail.clone(),
+                push: context.push.clone(),
+            };
+            backend::attach_services(&pool, &services, app);
+            // `secret set` and `secrets.get` of the new set know its secret keys (ruling 41).
+            context.auth.add_secret_keys(&planned.secret_keys);
+            Ok(pool)
+        });
+        let pool = match pool.await {
+            Ok(pool) => pool,
+            Err(ended) => return ended,
+        };
+        step_line(id, "load", "ok");
+        let uninstalled = planned.uninstalled();
+        let mut stopped = Vec::new();
+        for package in &uninstalled {
+            if context.rust.stop_one(package).await {
+                stopped.push(package.clone());
+            }
+        }
+        if *self.stop.borrow() {
+            self.after_failure(context, &pool, &stopped).await;
+            return (OpState::Failed, Some(step_error("stopped", "load", "the server stopped during the operation")));
+        }
+
+        // Steps 5 and 6: one hold of the writer (ruling 17). A stop waits for it (ruling 51).
+        let old = context.live.current();
+        let work =
+            hold_work(&self.parts.data, dir.server_code.migration_step_limit, &planned, id, pool.clone(), context.files.store().clone());
+        let Planned { new_app, new_rows, operator, package_config, .. } = planned;
+        let set = NewSet { app: new_app, new_rows, operator, package_config, uninstalled };
+        let (next_generation, next) = match self.next_generation(&old, set, &loaded, &pool) {
+            Ok(next) => next,
+            Err(message) => {
+                self.after_failure(context, &pool, &stopped).await;
+                return failed("plan_internal_error", "migrate", message);
+            }
+        };
+        let swap = {
+            let (commit, site, live, hub) = (self.parts.commit.clone(), context.site.clone(), context.live.clone(), context.hub.clone());
+            let (new_pool, new_site, version, client_build) =
+                (pool.clone(), loaded.site.clone(), next_generation.schema_version.clone(), next_generation.client_build_id.clone());
+            let id = id.to_string();
+            move || {
+                // Pointer replacements only (ruling 17): no lock that a writer command can wait for.
+                commit.set(&new_pool);
+                site.replace(new_site);
+                live.replace(next_generation);
+                hub.set_generation(version, client_build);
+                step_line(&id, "swap", "ok");
+                hub.close_generation();
+            }
+        };
+        let database = context.database.clone();
+        let result = match tokio::task::spawn_blocking(move || database.operation(work, next, swap)).await {
+            Ok(result) => result,
+            Err(error) => {
+                self.after_failure(context, &pool, &stopped).await;
+                return failed("operation_failed", "migrate", format!("the hold did not end: {error}"));
+            }
+        };
+        let committed = match result {
+            Ok(()) => {
+                step_line(id, "migrate", "ok");
+                None
+            }
+            Err(ferrobase_data::OperationError::Work(text)) => {
+                step_line(id, "migrate", "failed");
+                self.after_failure(context, &pool, &stopped).await;
+                let error = serde_json::from_str(&text).unwrap_or_else(|_| step_error("operation_failed", "migrate", &text));
+                return (OpState::Failed, Some(error));
+            }
+            Err(ferrobase_data::OperationError::Writer(error)) => {
+                step_line(id, "migrate", "failed");
+                let (database, row_id) = (context.database.clone(), id.to_string());
+                let committed = blocking(move || database.op(&row_id))
+                    .await
+                    .ok()
+                    .and_then(|row| row.ok().flatten())
+                    .is_some_and(|row| row.step.as_deref() == Some("committed"));
+                if !committed {
+                    self.after_failure(context, &pool, &stopped).await;
+                    return (OpState::Failed, Some(step_error("writer", "migrate", &error.to_string())));
+                }
+                // The change is in the database and the swap ran: the operation is done with errors (ruling 28).
+                Some(step_error("writer", "migrate", &error.to_string()))
+            }
+        };
+        loaded.site.own_dir(ops_dir.to_path_buf());
+        if let Some(cron) = &context.cron {
+            cron.pool_replaced();
+        }
+
+        // Step 7: the drain of the old pool (ruling 30); a stop cuts it (ruling 51).
+        let drained = self.drain(context, &old).await;
+        drop(old);
+        match (committed, drained) {
+            (Some(error), _) => (OpState::DoneWithErrors, Some(error)),
+            // The change is complete: the stop cut only the wait of the drain. (The publish of step 7 is Task 14's; a stop
+            // that cuts it ends the row `done_with_errors`, ruling 51.)
+            (None, Drain::Stopped | Drain::Ended) => (OpState::Done, None),
+        }
+    }
+
+    /// Step 3: builds the web files and the server bundle of the new set into `ops_dir` (ruling 20), and loads them.
+    async fn build(&self, planned: &Planned, ops_dir: &Path, dir: &DirSettings) -> Result<crate::LoadedBuild, String> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let app = &planned.new_app;
+        let make = {
+            let ops_dir = ops_dir.to_path_buf();
+            move || -> std::io::Result<()> {
+                std::fs::create_dir_all(&ops_dir)?;
+                // `<data>/packages`, `ops/` and `ops/<id>/`: private to the user, as the rest of the data directory.
+                let parents = ops_dir.parent().into_iter().chain(ops_dir.parent().and_then(Path::parent));
+                for dir in parents.chain([ops_dir.as_path()]) {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+                }
+                Ok(())
+            }
+        };
+        tokio::task::spawn_blocking(make)
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| format!("the build directory {} cannot be made: {error}", ops_dir.display()))?;
+        let fields_modules = crate::types_command::fields_modules(app).map_err(|error| format!("{error:#}"))?;
+        let maps = if self.parts.source_maps { ferrobase_build::SourceMaps::Served } else { ferrobase_build::SourceMaps::None };
+        crate::build_web(app, fields_modules, ops_dir, false, maps, self.parts.data.join("cache"))
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        crate::load_build(ops_dir, &dir.auth, app).await.map_err(|error| format!("{error:#}"))
+    }
+
+    /// The generation of the new set and the schema and access of the writer (ruling 16).
+    fn next_generation(
+        &self,
+        old: &Arc<Generation>,
+        set: NewSet,
+        loaded: &crate::LoadedBuild,
+        pool: &Arc<Pool>,
+    ) -> Result<(Arc<Generation>, ferrobase_data::NextGeneration), String> {
+        let NewSet { app, new_rows, operator, package_config, uninstalled } = set;
+        let migrations = backend::migrations_of(&app).map_err(|error| format!("{error:#}"))?;
+        let ledger: backend::Ledger = backend::migration_files(&migrations)
+            .into_iter()
+            .map(|(package, name, checksum)| (package, name.to_string(), checksum))
+            .collect();
+        let schema_version = crate::schema_version::schema_version(&app.compiled, &ledger);
+        let access = backend::access_of(&app).map_err(|error| format!("{error:#}"))?;
+        let templates = backend::load_templates(&app).map_err(|error| format!("{error:#}"))?;
+        let (base_set, setting_keys, schema) = (crate::reload::base_set_of(&app), crate::reload::setting_keys_of(&app), app.schema.clone());
+        let inputs = backend::BackendInputs::of_build(app, loaded.server.clone(), templates, package_config)
+            .map_err(|error| format!("{error:#}"))?;
+        // A Rust package installed on the running server is inactive until the next start (ruling 7).
+        let removed: Vec<String> = uninstalled.iter().map(ToString::to_string).collect();
+        let installed: Vec<(String, Vec<String>)> = new_rows
+            .iter()
+            .filter(|row| row.kind == "rust" && old.rust_routes.package(&row.name).is_none())
+            .map(|row| {
+                let paths = self.parts.rust_packages.find(&row.name).map(|package| package.decl().top_level_paths).unwrap_or_default();
+                (row.name.clone(), paths.iter().map(|path| (*path).to_string()).collect())
+            })
+            .collect();
+        let mut states: Vec<PackageState> = old.states.iter().filter(|state| !removed.contains(&state.package)).cloned().collect();
+        states.extend(installed.iter().map(|(name, _)| PackageState {
+            package: name.clone(),
+            state: Activity::Inactive,
+            missing: Vec::new(),
+        }));
+        let generation = Generation {
+            pool: pool.clone(),
+            inputs: Arc::new(inputs),
+            rust_routes: old.rust_routes.after_operation(&installed, &removed),
+            states,
+            schema_version,
+            build_id: loaded.build_id.clone(),
+            client_build_id: loaded.client_build_id.clone(),
+            ledger,
+            base_set,
+            setting_keys,
+            operator,
+            number: old.number + 1,
+            reloaded: false,
+            handle: old.handle.clone(),
+        };
+        let next = ferrobase_data::NextGeneration { schema, access: Some(Arc::new(access)) };
+        Ok((Arc::new(generation), next))
+    }
+
+    /// After a failure that left the old generation: the new pool ends on a blocking thread, and a Rust package that the
+    /// operation stopped stays stopped and inactive with `restart_needed` until a restart (ruling 7).
+    async fn after_failure(&self, context: &Context, pool: &Arc<Pool>, stopped: &[PackageName]) {
+        let pool = pool.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || pool.retire()).await {
+            tracing::error!(error = %error, "the pool of a failed operation did not end");
+        }
+        if stopped.is_empty() {
+            return;
+        }
+        let current = context.live.current();
+        let mut routes = current.rust_routes.clone();
+        for package in stopped {
+            tracing::warn!(
+                event = "package_stopped_by_failed_operation",
+                package = %package,
+                "package_stopped_by_failed_operation: the package {package} stays stopped until a restart"
+            );
+            routes = routes.stopped(package.as_str());
+        }
+        let mut generation = current.reloaded(current.build_id.clone(), current.client_build_id.clone());
+        generation.number = current.number;
+        generation.reloaded = current.reloaded;
+        generation.rust_routes = routes;
+        context.live.replace(Arc::new(generation));
+    }
+
+    /// Step 7: waits until the `after` runs and the job runs of the old pool end, or the drain limit, then retires the old
+    /// pool on a blocking thread (ruling 30). A stop of `serve` cuts the wait.
+    async fn drain(&self, context: &Context, old: &Arc<Generation>) -> Drain {
+        let old_pool = old.pool.clone();
+        let limit = drain_limit();
+        let started = std::time::Instant::now();
+        // The wait for the calls (routes, streams, client writes) blocks on the pool's own signal: on a blocking thread, and
+        // `cancel` ends it at the stop or at the limit.
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let quiet = {
+            let (settled, jobs) = (old_pool.settled(), context.jobs.ended_on(&old_pool));
+            let (pool, cancel) = (old_pool.clone(), cancel.clone());
+            async move {
+                settled.await;
+                jobs.await;
+                let rest = limit.saturating_sub(started.elapsed());
+                tokio::task::spawn_blocking(move || pool.wait_idle(rest, &cancel)).await.unwrap_or(false)
+            }
+        };
+        let mut stop = self.stop.subscribe();
+        let drained = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => {
+                tracing::warn!(generation = old.number, "drain_stopped: the server stops; the calls of the old pool are cut");
+                Drain::Stopped
+            }
+            idle = tokio::time::timeout(limit, quiet) => {
+                if !matches!(idle, Ok(true)) {
+                    tracing::warn!(generation = old.number, "drain_limit: calls of the old pool still ran at the drain limit; they are cut");
+                }
+                Drain::Ended
+            }
+        };
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        old_pool.wake_waits();
+        let retired = old_pool.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || retired.retire()).await {
+            tracing::error!(error = %error, "the old pool did not end");
+        }
+        tracing::info!(event = "pool_retired", generation = old.number, "pool_retired: the pool of generation {} ended", old.number);
+        #[cfg(feature = "test-support")]
+        context.live.note_retired(old.number, old_pool);
+        drained
+    }
+
+    /// `package.ops {id?, wait?}`: the newest rows, or the row of `id`; with `wait`, when the operation ends.
+    async fn ops(&self, args: Value) -> Result<Value, AuthError> {
+        let OpsArguments { id, wait } =
+            serde_json::from_value(args).map_err(|_| AuthError::new("invalid_request", 400, "the arguments are id and wait"))?;
+        let database = self.parts.database.upgrade().ok_or_else(stopping)?;
+        let Some(id) = id else {
+            let rows = blocking(move || database.ops(OPS_LIST_LIMIT)).await?.map_err(storage)?;
+            return Ok(json!({ "ops": rows }));
+        };
+        let mut ends = self.ends.subscribe();
+        let mut stop = self.stop.subscribe();
+        loop {
+            ends.borrow_and_update();
+            let (reader, of) = (database.clone(), id.clone());
+            let row = blocking(move || reader.op(&of))
+                .await?
+                .map_err(storage)?
+                .ok_or_else(|| AuthError::new("operation_unknown", 404, format!("no operation has the id {id}")))?;
+            let active = matches!(row.state, OpState::Planned | OpState::Running);
+            if !wait || !active || *stop.borrow() {
+                return serde_json::to_value(row).map_err(storage);
+            }
+            tokio::select! {
+                changed = ends.changed() => if changed.is_err() { return Err(stopping()) },
+                _ = stop.wait_for(|stopped| *stopped) => {}
+            }
+        }
+    }
+}
+
+/// What the generation of the new set takes of the plan.
+struct NewSet {
+    app: crate::app::App,
+    new_rows: Vec<ferrobase_data::PackageRow>,
+    operator: Vec<ferrobase_data::PackageRow>,
+    package_config: Arc<ferrobase_js::PackageConfig>,
+    uninstalled: Vec<PackageName>,
+}
+
+/// How a drain ended.
+enum Drain {
+    /// The old pool went quiet, or the drain limit came.
+    Ended,
+    /// A stop of `serve` cut the drain.
+    Stopped,
+}
+
+/// The limit of the drain: 30 s; with the feature `test-support`, `FERROBASE_TEST_DRAIN_MS` (read at each operation).
+fn drain_limit() -> Duration {
+    #[cfg(feature = "test-support")]
+    if let Some(ms) = std::env::var("FERROBASE_TEST_DRAIN_MS").ok().and_then(|text| text.parse::<u64>().ok()) {
+        return Duration::from_millis(ms);
+    }
+    DRAIN_LIMIT
+}

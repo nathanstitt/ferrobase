@@ -175,17 +175,32 @@ async fn secret(command: SecretCommand, registry: Registry) -> Outcome {
     Outcome { code: 0, stdout: secret_text(&command, &answer["result"]), stderr: String::new() }
 }
 
-/// Adds the settings and secrets of each package of the app (`--app`, else the current directory) to `registry`, so that
-/// a command names a secret as `pkg.<package>.<key>`.
+/// Adds the settings and secrets of each package of the app (`--app`, else the current directory) and of each operator
+/// package of the data directory (its stored manifest in `_packages`, plan 4c: a package that an operation installed) to
+/// `registry`, so that a command names a secret as `pkg.<package>.<key>`.
 async fn with_package_keys(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Registry> {
     let mut registry = registry.clone();
     let dir = common.app.clone().unwrap_or_else(|| PathBuf::from("."));
     let rust = crate::rust_packages::compiled_in()?;
+    let mut added = BTreeSet::new();
     for package in crate::app::base_set(&dir, &mut BTreeSet::new(), &rust).await? {
         let name = package.name.as_str();
         let settings = package.manifest.config.keys().map(|key| PackageKey { key: key.clone(), secret: false });
         let secrets = package.manifest.secrets.keys().map(|key| PackageKey { key: key.clone(), secret: true });
         registry.add_package_keys(name, &settings.chain(secrets).collect::<Vec<_>>())?;
+        added.insert(name.to_string());
+    }
+    let data = common.data.clone();
+    // A read that makes no file: `config show` and `secret list` write nothing (spec ruling 38).
+    let operator = tokio::task::spawn_blocking(move || crate::operation::record::operator_rows_unchanged(&data)).await??;
+    for row in operator.iter().filter(|row| !added.contains(&row.name)) {
+        let manifest: ferrobase_packages::manifest::CompiledManifest =
+            anyhow::Context::with_context(serde_json::from_str(&row.manifest), || {
+                format!("the stored manifest of the package {} does not read", row.name)
+            })?;
+        let settings = manifest.config.keys().map(|key| PackageKey { key: key.clone(), secret: false });
+        let secrets = manifest.secrets.keys().map(|key| PackageKey { key: key.clone(), secret: true });
+        registry.add_package_keys(&row.name, &settings.chain(secrets).collect::<Vec<_>>())?;
     }
     Ok(registry)
 }

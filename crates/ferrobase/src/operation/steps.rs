@@ -26,7 +26,7 @@ use ferrobase_packages::{
 use serde_json::{Value, json};
 
 #[cfg(feature = "test-support")]
-use super::fault::{self, OpFault};
+use super::fault::{self, OpFault, TEST_GATE, hold_gate};
 use super::request::{OpKind, OpOutcome, OpRefused, OpRequest, Spec};
 use crate::{
     AuthStart, ServerCodeFlags, Settings,
@@ -41,12 +41,12 @@ use crate::{
 pub const OPS_LIST_LIMIT: u32 = 50;
 
 /// One `info` line for each step (ruling 29).
-fn step_line(operation: &str, step: &str, outcome: &str) {
+pub(crate) fn step_line(operation: &str, step: &str, outcome: &str) {
     tracing::info!(operation, step, outcome, "operation_step");
 }
 
 /// The error JSON of a failed step (ruling 29).
-fn step_error(code: &str, step: &str, message: &str) -> Value {
+pub(crate) fn step_error(code: &str, step: &str, message: &str) -> Value {
     json!({ "code": code, "step": step, "message": message })
 }
 
@@ -73,28 +73,42 @@ struct Removal {
     down: LedgerDown,
 }
 
-/// The facts of step 1 that the hold uses.
-struct Planned {
-    plan: Value,
-    new_app: App,
-    package_config: Arc<ferrobase_js::PackageConfig>,
+/// The facts of step 1 that the later steps use.
+pub(crate) struct Planned {
+    pub(crate) plan: Value,
+    pub(crate) new_app: App,
+    pub(crate) package_config: Arc<ferrobase_js::PackageConfig>,
     /// The `_packages` rows that step 1 read: the hold compares (name, version, origin).
     rows: Vec<(String, String, String)>,
     ledger: Vec<LedgerEntry>,
     downs: Vec<LedgerDown>,
     removals: Vec<Removal>,
-    new_rows: Vec<PackageRow>,
+    pub(crate) new_rows: Vec<PackageRow>,
+    /// The rows of `_packages` of origin `operator` of the new set: the kept ones and the new ones.
+    pub(crate) operator: Vec<PackageRow>,
     /// The secret keys of the registry and of the packages of the new set: the auth service of the hold keeps them.
-    secret_keys: Vec<String>,
+    pub(crate) secret_keys: Vec<String>,
+    /// The memory that a loaded idle pool of the new set needs (ruling 23).
+    pub(crate) memory_need: u64,
 }
 
-/// The settings of a data directory as `serve` resolves them, with no database open.
-struct DirSettings {
-    settings: Settings,
-    layers: ferrobase_config::Layers,
-    registry: ferrobase_config::Registry,
-    auth: ferrobase_auth::settings::AuthSettings,
-    env_values: ferrobase_auth::secrets::EnvValues,
+impl Planned {
+    /// The packages that the operation uninstalls.
+    pub(crate) fn uninstalled(&self) -> Vec<PackageName> {
+        self.removals.iter().map(|removal| removal.package.clone()).collect()
+    }
+}
+
+/// The settings of a data directory as `serve` resolves them (with no database open, or the values of the start).
+pub(crate) struct DirSettings {
+    pub(crate) server_code: crate::ServerCodeSettings,
+    pub(crate) files: FileSettings,
+    /// The timer of the limits of the pool and of the writer.
+    pub(crate) timer: Arc<dyn ferrobase_data::HookTimer>,
+    pub(crate) layers: ferrobase_config::Layers,
+    pub(crate) registry: ferrobase_config::Registry,
+    pub(crate) auth: ferrobase_auth::settings::AuthSettings,
+    pub(crate) env_values: ferrobase_auth::secrets::EnvValues,
 }
 
 fn dir_settings(app_dir: &Path, data: &Path) -> anyhow::Result<DirSettings> {
@@ -111,7 +125,8 @@ fn dir_settings(app_dir: &Path, data: &Path) -> anyhow::Result<DirSettings> {
         ..Settings::default()
     };
     let (auth, env_values) = crate::load_auth_settings(layers.clone(), &registry)?;
-    Ok(DirSettings { settings, layers, registry, auth, env_values })
+    let timer = crate::hook_timer(&settings);
+    Ok(DirSettings { server_code: settings.server_code, files: settings.files, timer, layers, registry, auth, env_values })
 }
 
 /// The Rust packages of the binary. With the feature `test-support`, `FERROBASE_TEST_WITHOUT_RUST_PACKAGE` (read at each
@@ -456,14 +471,30 @@ fn older_migrations(migrations: &[PackageMigrations], name: &str) -> Result<Pack
         .ok_or_else(|| OpRefused::new("plan_internal_error", format!("the new set has no migrations of the downgraded package {name:?}")))
 }
 
-/// Step 1: the plan on a read-only open, with every refusal (ruling 25).
-async fn plan_step(app_dir: &Path, data: &Path, request: &OpRequest, dir: &mut DirSettings) -> Result<Planned, OpRefused> {
+/// When the memory check of ruling 23 runs: in step 1 (with no server), or in step 4 of a live operation, after the row
+/// is written (the check runs once for each operation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemoryCheck {
+    /// In the plan: a refusal writes nothing.
+    InPlan,
+    /// In step 4: the caller checks.
+    AtLoad,
+}
+
+/// Step 1: the plan on a read-only open, with every refusal (ruling 25). `rust` is the Rust packages of the binary.
+pub(crate) async fn plan_step(
+    app_dir: &Path,
+    data: &Path,
+    request: &OpRequest,
+    dir: &mut DirSettings,
+    rust: RustPackages,
+    memory: MemoryCheck,
+) -> Result<Planned, OpRefused> {
     let internal = |error: anyhow::Error| OpRefused::new("plan_internal_error", format!("{error:#}"));
     #[cfg(feature = "test-support")]
     if fault::is(OpFault::Plan) {
         return Err(OpRefused::new("plan_failed", "the plan failed (test fault)"));
     }
-    let rust = rust_packages().map_err(internal)?;
     let (rows, ledger) = off_the_workers(|| {
         let conn = super::record::read_only(data).map_err(internal)?.ok_or_else(|| {
             OpRefused::new("no_database", format!("the data directory {} has no database: start `ferrobase serve` once", data.display()))
@@ -492,12 +523,13 @@ async fn plan_step(app_dir: &Path, data: &Path, request: &OpRequest, dir: &mut D
     let new_app = App::load(app_dir, &dir.auth.manager_roles, rust.clone(), &operator)
         .await
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
+    crate::rust_runtime::check_paths(&new_app).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "path_conflict"))?;
     let package_settings = crate::package_settings::resolve_package_settings(&new_app, &dir.layers, &mut dir.registry)
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;
     let migrations = backend::migrations_of(&new_app).map_err(internal)?;
 
     // The reads of the database (and the `dbstat` counts, which read each page of a table) block: off the async workers.
-    let (downs, removals) = off_the_workers(|| -> Result<(Vec<LedgerDown>, Vec<Removal>), OpRefused> {
+    let (downs, removals, memory_need) = off_the_workers(|| -> Result<(Vec<LedgerDown>, Vec<Removal>, u64), OpRefused> {
         let conn =
             super::record::read_only(data).map_err(internal)?.ok_or_else(|| OpRefused::new("no_database", "the database is gone"))?;
         // The downs: a downgrade goes back to the files of the older version; an uninstall is a down of every applied file.
@@ -597,21 +629,14 @@ async fn plan_step(app_dir: &Path, data: &Path, request: &OpRequest, dir: &mut D
         }
 
         // The memory of a loaded idle pool of the new set (ruling 23), once for each operation.
-        let pool_settings = new_app.pool_settings(dir.settings.server_code.pool(), package_settings.config.clone()).map_err(internal)?;
+        let pool_settings = new_app.pool_settings(dir.server_code.pool(), package_settings.config.clone()).map_err(internal)?;
         let need = crate::memory::pool_need_bytes(&pool_settings);
-        #[cfg_attr(not(feature = "test-support"), expect(unused_mut, reason = "only the test fault sets the free memory"))]
-        let mut free = crate::memory::available_bytes();
-        #[cfg(feature = "test-support")]
-        if fault::is(OpFault::Memory) {
-            free = Some(0);
-        }
+        let free = free_memory();
         plan.memory = Some(json!({ "need": need, "free": free }));
-        if request.skip_memory_check {
-            tracing::warn!(need, "memory_check_skipped: --skip-memory-check; the operation does not compare the memory that it needs");
-        } else {
-            crate::memory::check_memory(need, free).map_err(|text| OpRefused::of_text(&text, "not_enough_memory"))?;
+        if memory == MemoryCheck::InPlan {
+            memory_check(request, need, free)?;
         }
-        Ok((downs, removals))
+        Ok((downs, removals, need))
     })?;
 
     let mut new_rows = asked.rows;
@@ -622,7 +647,39 @@ async fn plan_step(app_dir: &Path, data: &Path, request: &OpRequest, dir: &mut D
     let rows = rows.iter().map(|row| (row.name.clone(), row.version.clone(), row.origin.clone())).collect();
     let mut secret_keys: Vec<String> = dir.registry.secret_keys().map(String::from).collect();
     secret_keys.extend(package_settings.secret_keys);
-    Ok(Planned { plan, new_app, package_config: package_settings.config, rows, ledger, downs, removals, new_rows, secret_keys })
+    // The operator rows of the new set, with the schema of each new row.
+    let operator = operator.into_iter().map(|row| new_rows.iter().find(|new| new.name == row.name).cloned().unwrap_or(row)).collect();
+    Ok(Planned {
+        plan,
+        new_app,
+        package_config: package_settings.config,
+        rows,
+        ledger,
+        downs,
+        removals,
+        new_rows,
+        operator,
+        secret_keys,
+        memory_need,
+    })
+}
+
+/// The free memory now (ruling 23); with the test fault `memory`, none.
+pub(crate) fn free_memory() -> Option<u64> {
+    #[cfg(feature = "test-support")]
+    if fault::is(OpFault::Memory) {
+        return Some(0);
+    }
+    crate::memory::available_bytes()
+}
+
+/// The memory check of ruling 23, or its `warn` line with `--skip-memory-check`.
+pub(crate) fn memory_check(request: &OpRequest, need: u64, free: Option<u64>) -> Result<(), OpRefused> {
+    if request.skip_memory_check {
+        tracing::warn!(need, "memory_check_skipped: --skip-memory-check; the operation does not compare the memory that it needs");
+        return Ok(());
+    }
+    crate::memory::check_memory(need, free).map_err(|text| OpRefused::of_text(&text, "not_enough_memory"))
 }
 
 /// The `_package_ops` step of the operation `id`, written outside the hold.
@@ -747,8 +804,8 @@ async fn run_started(data: &Path, dir: &DirSettings, planned: &Planned, id: &str
     }
     let app = &planned.new_app;
     let pool = async {
-        let settings = app.pool_settings(dir.settings.server_code.pool(), planned.package_config.clone())?;
-        backend::start_pool(bundle, app.schema.clone(), settings, crate::hook_timer(&dir.settings)).await
+        let settings = app.pool_settings(dir.server_code.pool(), planned.package_config.clone())?;
+        backend::start_pool(bundle, app.schema.clone(), settings, dir.timer.clone()).await
     };
     let pool = match pool.await {
         Ok(pool) => pool,
@@ -761,7 +818,7 @@ async fn run_started(data: &Path, dir: &DirSettings, planned: &Planned, id: &str
         let access = backend::access_of(app)?;
         let templates = backend::load_templates(app)?;
         let auth = crate::seed_run::auth_inputs_of(data, dir.auth.clone(), dir.env_values.clone(), planned.secret_keys.clone())?;
-        anyhow::Ok((access, backend::open_for_operation(app, data, &auth, &dir.settings.files, templates)?))
+        anyhow::Ok((access, backend::open_for_operation(app, data, &auth, &dir.files, templates)?))
     });
     let (access, opened) = match opened {
         Ok(opened) => opened,
@@ -771,7 +828,7 @@ async fn run_started(data: &Path, dir: &DirSettings, planned: &Planned, id: &str
         }
     };
     let next = ferrobase_data::NextGeneration { schema: app.schema.clone(), access: Some(Arc::new(access)) };
-    let work = hold_work(data, dir, planned, id, pool, opened.store.clone());
+    let work = hold_work(data, dir.server_code.migration_step_limit, planned, id, pool, opened.store.clone());
     let database = opened.database.clone();
     let result = off_the_workers(move || database.operation(work, next, || {}));
     if let Err(error) = off_the_workers(|| opened.stop()) {
@@ -806,9 +863,9 @@ async fn run_started(data: &Path, dir: &DirSettings, planned: &Planned, id: &str
 /// The backup set (ruling 15), then the migration transaction with the checks of step 1 again, the uninstall clean-up, the
 /// record writes, the shape check (ruling 34) and the step `committed` as its last statement (ruling 28). An `Err` is the
 /// JSON text of `{code, step, message}`, after the transaction rolled back.
-fn hold_work(
+pub(crate) fn hold_work(
     data: &Path,
-    dir: &DirSettings,
+    limit: std::time::Duration,
     planned: &Planned,
     id: &str,
     pool: Arc<ferrobase_js::Pool>,
@@ -829,10 +886,15 @@ fn hold_work(
     let schema = planned.new_app.schema.clone();
     let private_tables = backend::private_tables_of(&planned.new_app);
     let new_rows = planned.new_rows.clone();
-    let limit = dir.settings.server_code.migration_step_limit;
     let source = FilesBlobSource::of_store(store, tokio::runtime::Handle::current());
+    #[cfg(feature = "test-support")]
+    let gate = data.join(TEST_GATE);
     move |conn: &mut rusqlite::Connection| -> Result<(), String> {
         let fail = |code: &str, step: &str, message: String| step_error(code, step, &message).to_string();
+        #[cfg(feature = "test-support")]
+        if fault::is(OpFault::HoldGate) {
+            hold_gate(&gate).map_err(|error| fail("test_gate", "backup", error.to_string()))?;
+        }
         let ups = ups.map_err(|error| fail("plan_internal_error", "migrate", format!("{error:#}")))?;
         let now = now_ms();
         op_set_on(conn, &id, OpState::Running, "backup").map_err(|error| fail(error.code(), "backup", error.to_string()))?;
@@ -934,7 +996,8 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
         off_the_workers(|| mark_crashed(data))?;
     }
     let mut dir = off_the_workers(|| dir_settings(app_dir, data))?;
-    let planned = match plan_step(app_dir, data, &request, &mut dir).await {
+    let rust = rust_packages()?;
+    let planned = match plan_step(app_dir, data, &request, &mut dir, rust, MemoryCheck::InPlan).await {
         Ok(planned) => planned,
         Err(refused) => {
             tracing::error!(code = %refused.code, "operation_refused: {refused}");

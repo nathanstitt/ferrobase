@@ -6,4 +6,5 @@ export default defineManifest({
     description: 'The package of the app of the operation tests',
     peerVersions: { ferrobase: '*' },
     seed: 'seed.ts',
+    server: 'server/index.ts',
 })

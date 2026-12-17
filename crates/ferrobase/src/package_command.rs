@@ -208,19 +208,43 @@ fn control_request(op: &str, args: Value) -> Value {
 /// One request to the server on `data`: its result, or the error `code: message`. `unknown_op` (a `dev` session, which runs
 /// no operation) is `operations_need_serve` (ruling 27).
 async fn call_server(stream: std::os::unix::net::UnixStream, request: &Value) -> anyhow::Result<Value> {
+    match server_answer(stream, request).await? {
+        Ok(result) => Ok(result),
+        Err(refused) => anyhow::bail!("{}: {}", refused.code, refused.message),
+    }
+}
+
+/// One request to the server on `data`: its result, or the refusal of the server (its code and its text; a result
+/// `{refused: {code, message, details}}` is a refusal of a plan too). `unknown_op` is `operations_need_serve`.
+///
+/// # Errors
+/// The socket fails.
+async fn server_answer(
+    stream: std::os::unix::net::UnixStream,
+    request: &Value,
+) -> anyhow::Result<Result<Value, crate::operation::OpRefused>> {
+    use crate::operation::OpRefused;
     let answer =
         ferrobase_auth::control::call(stream, request).await.map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
     if answer["ok"] == true {
-        return Ok(answer["result"].clone());
+        let result = answer["result"].clone();
+        if let Some(refused) = result.get("refused").filter(|refused| refused.is_object()) {
+            let text = |key: &str| refused[key].as_str().unwrap_or_default().to_string();
+            let details =
+                refused["details"].as_array().into_iter().flatten().filter_map(|detail| detail.as_str().map(String::from)).collect();
+            return Ok(Err(OpRefused { code: text("code"), message: text("message"), details }));
+        }
+        return Ok(Ok(result));
     }
     let code = answer["error"]["code"].as_str().unwrap_or("operation_failed");
     let message = answer["error"]["message"].as_str().unwrap_or("no message");
     if code == "unknown_op" {
-        anyhow::bail!(
-            "operations_need_serve: the server on this data directory runs no package operation (a `ferrobase dev` session); stop it, or run the operation on `ferrobase serve`"
-        );
+        return Ok(Err(OpRefused::new(
+            "operations_need_serve",
+            "the server on this data directory runs no package operation (a `ferrobase dev` session); stop it, or run the operation on `ferrobase serve`",
+        )));
     }
-    anyhow::bail!("{code}: {message}")
+    Ok(Err(OpRefused::new(code, message)))
 }
 
 /// What the operator asked, as the command line gave it.
@@ -277,7 +301,10 @@ pub async fn operate(args: OperateArgs) -> anyhow::Result<Outcome> {
                 &format!("package.{kind}"),
                 json!({"specs": args.specs, "dryRun": args.dry_run, "allowDataLoss": args.allow_data_loss, "filesGone": args.files_gone, "skipMemoryCheck": args.skip_memory_check}),
             );
-            let started = call_server(stream, &request).await?;
+            let started = match server_answer(stream, &request).await? {
+                Ok(started) => started,
+                Err(refusal) => return Ok(refused(&refusal, args.json)),
+            };
             let id = started["operation"].as_str().map(str::to_string);
             match id {
                 Some(id) if !args.no_wait => {

@@ -3,7 +3,7 @@
 //!
 //! No answer holds a device token, a title, a body or a data value. A refusal of the push service has its fixed code and
 //! text (`rate_limited` is 429, any other 400).
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, PoisonError, Weak};
 
 use anyhow::bail;
 use ferrobase_auth::control::{ExtraFuture, ExtraOps};
@@ -37,6 +37,9 @@ pub struct ServerOps {
     pub packages: Option<PackageList>,
     /// What the op `seed.run` needs of the running backend (ruling 29).
     pub seed: Option<Arc<LiveSeed>>,
+    /// The package operations of `serve` (plan 4c, ruling 25); `dev` and `test-server` have none (ruling 27), so their
+    /// `package.*` ops are `unknown_op`.
+    pub(crate) operations: Option<Arc<crate::operation::live::Operations>>,
 }
 
 /// What a backend starts the op `seed.run` with: the inputs it runs with, the layers of its start (the settings `seed.*`
@@ -71,19 +74,97 @@ impl SeedSetup {
     }
 }
 
+/// The one-run mutex of a backend (plan 4d; plan 4c, ruling 2) and the label of its holder. A seed run, a package
+/// operation and a `SIGHUP` reload of `serve` hold it; `dev` holds the mutex for a restart of its backend. The label is a
+/// value of the instance, set when the guard is taken and cleared when it drops: a refusal names the holder.
+#[derive(Clone)]
+pub(crate) struct OneRun {
+    mutex: Arc<tokio::sync::Mutex<()>>,
+    holder: Arc<std::sync::Mutex<Option<&'static str>>>,
+}
+
+/// The label of a seed run.
+pub(crate) const HOLDER_SEED: &str = "seed";
+/// The label of a package operation.
+pub(crate) const HOLDER_OPERATION: &str = "operation";
+/// The label of a `SIGHUP` reload.
+pub(crate) const HOLDER_RELOAD: &str = "reload";
+
+/// The guard of [`OneRun`]: its drop lets the mutex go and clears the label.
+pub(crate) struct OneRunGuard {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    holder: Arc<std::sync::Mutex<Option<&'static str>>>,
+}
+
+impl Drop for OneRunGuard {
+    fn drop(&mut self) {
+        *self.holder.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+impl OneRun {
+    pub(crate) fn new() -> OneRun {
+        OneRun { mutex: Arc::new(tokio::sync::Mutex::new(())), holder: Arc::new(std::sync::Mutex::new(None)) }
+    }
+
+    /// The mutex itself, for `dev`, which holds it for a restart of its backend (with no label).
+    pub(crate) fn mutex(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.mutex.clone()
+    }
+
+    /// The guard with the label `label`, or the refusal that names the holder: `seed_running` for a seed run (and for a
+    /// holder with no label, a restart of `dev`), else `operation_running`. It never waits.
+    pub(crate) fn try_take(&self, label: &'static str) -> Result<OneRunGuard, AuthError> {
+        let mut holder = self.holder.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.mutex.clone().try_lock_owned() {
+            Ok(guard) => {
+                *holder = Some(label);
+                drop(holder);
+                Ok(OneRunGuard { _guard: guard, holder: self.holder.clone() })
+            }
+            Err(_) => Err(match *holder {
+                Some(HOLDER_SEED) | None => {
+                    AuthError::new("seed_running", 409, "a seed run is in progress on this server: wait for it to end")
+                }
+                Some(_) => {
+                    AuthError::new("operation_running", 409, "a package operation is in progress on this server: wait for it to end")
+                }
+            }),
+        }
+    }
+
+    /// The guard with the label `label`, when the holder lets it go (a `SIGHUP` reload waits; ruling 50).
+    pub(crate) async fn take(&self, label: &'static str) -> OneRunGuard {
+        let guard = self.mutex.clone().lock_owned().await;
+        *self.holder.lock().unwrap_or_else(PoisonError::into_inner) = Some(label);
+        OneRunGuard { _guard: guard, holder: self.holder.clone() }
+    }
+}
+
+/// What a seed run reads of the current generation: the inputs to seed with, the number of the generation, and whether a
+/// reload made it (its code is newer than its inputs).
+pub(crate) struct SeedGeneration {
+    pub(crate) inputs: Arc<BackendInputs>,
+    pub(crate) number: u64,
+    pub(crate) reloaded: bool,
+}
+
+/// The current generation of a backend, for a seed run: `None` when the backend stopped.
+pub(crate) type SeedSource = Arc<dyn Fn() -> Option<SeedGeneration> + Send + Sync>;
+
 /// What the op `seed.run` needs of a running backend (ruling 29). It holds the backend's handles weakly: the auth service
 /// owns the ops, so a strong handle would keep the service, the job runner and the database open after the stop.
 pub struct LiveSeed {
-    inputs: Arc<BackendInputs>,
+    /// The generation now: the inputs of the start and the generation of the pool (`dev`), or the live generation of
+    /// `serve`, which an operation replaces (plan 4c).
+    current: SeedSource,
     handles: LiveWeak,
-    pool: Weak<Pool>,
     layers: Layers,
     registry: Registry,
     server_code: ServerCodeSettings,
-    /// The generation of the pool at the start: a reload of `serve` swaps it.
-    generation: u64,
-    /// One run at a time. `dev` holds a restart of the backend while it is locked (it shares the `Arc`).
-    one_run: Arc<tokio::sync::Mutex<()>>,
+    /// One run at a time. `dev` holds a restart of the backend while it is locked (it shares the mutex); an operation and a
+    /// reload of `serve` hold it too.
+    one_run: OneRun,
     #[cfg(feature = "test-support")]
     hold: bool,
 }
@@ -112,16 +193,26 @@ const SEED_CODES: [&str; 7] = [
 ];
 
 impl LiveSeed {
+    /// The op of a backend with one pool (`dev`): the inputs of `setup`, and the generation of `pool` (a reload swaps it).
     pub(crate) fn new(setup: SeedSetup, handles: &LiveHandles, pool: &Arc<Pool>) -> LiveSeed {
+        let (inputs, pool, start) = (setup.inputs.clone(), Arc::downgrade(pool), pool.generation().0);
+        let current: SeedSource = Arc::new(move || {
+            let number = pool.upgrade()?.generation().0;
+            Some(SeedGeneration { inputs: inputs.clone(), number, reloaded: number != start })
+        });
+        LiveSeed::with_source(setup, handles, current, OneRun::new())
+    }
+
+    /// The op of `serve` (plan 4c): the inputs and the number of the live generation `current`, and the one-run mutex
+    /// `one_run` that the operations and the reloads share.
+    pub(crate) fn with_source(setup: SeedSetup, handles: &LiveHandles, current: SeedSource, one_run: OneRun) -> LiveSeed {
         LiveSeed {
-            inputs: setup.inputs,
+            current,
             handles: handles.downgrade(),
-            pool: Arc::downgrade(pool),
             layers: setup.layers,
             registry: setup.registry,
             server_code: setup.server_code,
-            generation: pool.generation().0,
-            one_run: Arc::new(tokio::sync::Mutex::new(())),
+            one_run,
             #[cfg(feature = "test-support")]
             hold: setup.hold,
         }
@@ -129,7 +220,7 @@ impl LiveSeed {
 
     /// The lock of the run.
     pub(crate) fn one_run(&self) -> Arc<tokio::sync::Mutex<()>> {
-        self.one_run.clone()
+        self.one_run.mutex()
     }
 
     /// The op `seed.run { env, productionSeed, limitMs }`: the seeds on the database of this backend. It answers when the run
@@ -137,8 +228,10 @@ impl LiveSeed {
     async fn run(&self, args: Value) -> Result<Value, AuthError> {
         let RunArguments { app, env, production_seed, limit_ms } =
             serde_json::from_value(args).map_err(|_| invalid("seed.run", "the arguments are app, env, productionSeed and limitMs"))?;
-        let own = std::fs::canonicalize(&self.inputs.app.dir)
-            .map_err(|error| AuthError::storage(format!("cannot read {}: {error}", self.inputs.app.dir.display())))?;
+        let stopping = || AuthError::new("unavailable_here", 503, "the server is stopping");
+        let start = (self.current)().ok_or_else(stopping)?;
+        let own = std::fs::canonicalize(&start.inputs.app.dir)
+            .map_err(|error| AuthError::storage(format!("cannot read {}: {error}", start.inputs.app.dir.display())))?;
         if std::fs::canonicalize(&app).ok().as_ref() != Some(&own) {
             return Err(AuthError::new(
                 "seed_app_mismatch",
@@ -148,13 +241,11 @@ impl LiveSeed {
         }
         let plan =
             crate::seed_command::plan_of(&self.layers, &self.registry, env.as_deref(), limit_ms).map_err(|error| seed_refusal(&error))?;
-        let handles = self.handles.upgrade().ok_or_else(|| AuthError::new("unavailable_here", 503, "the server is stopping"))?;
-        self.check_generation("after its start")?;
-        let _run = self
-            .one_run
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| AuthError::new("seed_running", 409, "a seed run is in progress on this server: wait for it to end"))?;
+        let handles = self.handles.upgrade().ok_or_else(stopping)?;
+        let _run = self.one_run.try_take(HOLDER_SEED)?;
+        // Under the lock: an operation or a reload ends before a run reads the generation.
+        let start = (self.current)().ok_or_else(stopping)?;
+        self.check_generation(&start, "after its start")?;
         let database = handles.database.clone();
         let marked = blocking(move || {
             // The writer reads it: a static statement, and the one connection that sees each commit.
@@ -181,9 +272,9 @@ impl LiveSeed {
             crate::seed_snapshot::hold_line("seed_run_held").await.map_err(|error| AuthError::storage(format!("{error:#}")))?;
         }
         // A reload can come while the run waits for the lock or for the hold: the check is made again just before the run.
-        self.check_generation("while the seed waited")?;
+        self.check_generation(&start, "while the seed waited")?;
         let run = SeedRun {
-            inputs: &self.inputs,
+            inputs: &start.inputs,
             kind: RunKind::InPlace(handles),
             env: plan.env,
             start_ms: plan.start_ms,
@@ -193,15 +284,16 @@ impl LiveSeed {
         let report = run_seeds(run).await.map_err(|error| failed(&error))?;
         // A reload during the run: the seed pool ran the old code beside the new one. The run is done and recorded, but it is
         // not reported as a success: the next run, after a restart, runs the code that the server runs.
-        self.check_generation("during the run")?;
+        self.check_generation(&start, "during the run")?;
         serde_json::to_value(report).map_err(|error| AuthError::storage(format!("the report does not serialize: {error}")))
     }
 
-    /// A reload swapped the pool: the inputs of this op are those of the start, and a seed pool beside a newer main pool would
-    /// run code that the server does not run (ruling 43). `when` says where the reload came.
-    fn check_generation(&self, when: &str) -> Result<(), AuthError> {
-        let current = self.pool.upgrade().map(|pool| pool.generation().0);
-        if current == Some(self.generation) {
+    /// A reload swapped the code: the inputs of the generation are older than the code that serves, and a seed pool beside
+    /// a newer main pool would run code that the server does not run (ruling 43). The generation must also be the one that
+    /// the run started with. `when` says where the reload came.
+    fn check_generation(&self, start: &SeedGeneration, when: &str) -> Result<(), AuthError> {
+        let current = (self.current)().map(|now| (now.number, now.reloaded));
+        if current == Some((start.number, false)) {
             return Ok(());
         }
         Err(AuthError::new(
@@ -235,9 +327,22 @@ pub struct PackageList {
     pub database: Arc<Database>,
     /// The state of each installed Rust package.
     pub states: Vec<PackageState>,
+    /// The live generation of `serve`, whose states win over `states` (an operation changes them, plan 4c).
+    pub(crate) live: Option<Weak<crate::live::Live>>,
 }
 
 impl ServerOps {
+    /// The ops of a backend that runs no package operation (`dev`, a test): the backup, push, package list and seed ops.
+    #[must_use]
+    pub fn without_operations(
+        backup: Option<Arc<BackupService>>,
+        push: Option<Arc<PushService>>,
+        packages: Option<PackageList>,
+        seed: Option<Arc<LiveSeed>>,
+    ) -> ServerOps {
+        ServerOps { backup, push, packages, seed, operations: None }
+    }
+
     /// Sets the hook on `auth`. The hook is set one time, so this is the one call of a backend.
     ///
     /// # Errors
@@ -253,7 +358,8 @@ impl ServerOps {
     async fn package_list(&self, args: Value) -> Result<Value, AuthError> {
         Arguments::read("package.list", args, &[])?;
         let list = self.packages.as_ref().ok_or_else(unknown_op)?;
-        let (database, states) = (list.database.clone(), list.states.clone());
+        let live = list.live.as_ref().and_then(Weak::upgrade).map(|live| live.current().states.clone());
+        let (database, states) = (list.database.clone(), live.unwrap_or_else(|| list.states.clone()));
         let rows = blocking(move || database.package_rows().map_err(|error| AuthError::storage(error.to_string()))).await?;
         let packages =
             crate::package_command::rows_json(&rows, &states, "server").map_err(|error| AuthError::storage(format!("{error:#}")))?;
@@ -314,13 +420,30 @@ impl ServerOps {
 
 impl ExtraOps for ServerOps {
     fn names(&self) -> &'static [&'static str] {
-        &["backup.now", "backup.list", "package.list", "push.devices", "push.remove", "push.test", "push.captured", "seed.run"]
+        &[
+            "backup.now",
+            "backup.list",
+            "package.list",
+            "package.install",
+            "package.upgrade",
+            "package.downgrade",
+            "package.uninstall",
+            "package.ops",
+            "push.devices",
+            "push.remove",
+            "push.test",
+            "push.captured",
+            "seed.run",
+        ]
     }
 
     fn run<'a>(&'a self, actor: &'a Actor, op: &'a str, args: Value) -> ExtraFuture<'a> {
         Box::pin(async move {
             if op == "package.list" {
                 return self.package_list(args).await;
+            }
+            if op.starts_with("package.") {
+                return self.operations.as_ref().ok_or_else(unknown_op)?.run(op, args).await;
             }
             if op == "seed.run" {
                 return self.seed.as_ref().ok_or_else(unknown_op)?.run(args).await;

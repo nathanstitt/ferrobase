@@ -483,6 +483,10 @@ impl Pool {
         if !entry.public && caller.is_none() {
             return error_response(401, "invalid_token", "sign in to use this route", None, None);
         }
+        // A pool that an operation retired takes no new call (ruling 30 of plan 4c).
+        if self.is_retired() {
+            return busy("pool_retired", "this generation of the server code has ended; send the request again");
+        }
         // A route request runs on the generation whose table it matched, or not at all (ruling 31, C1).
         let Some(place) = self.route_place(limits.wait, generation, entry.stream).await else {
             return busy("server_busy", "the server is busy; send the request again");

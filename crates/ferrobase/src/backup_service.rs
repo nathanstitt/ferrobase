@@ -61,6 +61,9 @@ impl Opened {
     }
 }
 
+/// The schema version of the current generation of `serve`; `None` when the server stops.
+pub(crate) type SchemaSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// The backup service of a server (ruling 20).
 pub struct BackupService {
     held: Held,
@@ -74,6 +77,9 @@ pub struct BackupService {
     /// The schema version of the app that the server serves; `None` on the direct path of the CLI, which loads no app (the
     /// manifest then holds `null`).
     schema_version: Option<String>,
+    /// The schema version of the current generation of `serve`, read at each set (plan 4c: an operation changes it); it
+    /// wins over `schema_version`.
+    schema_source: std::sync::OnceLock<SchemaSource>,
     /// One set (and its prune) at a time. It is tried by a run, never waited for; only the stop waits for it. The guard
     /// moves into the task of the set (see `run_now`), so it is held until the set and its blocking copy end.
     run: Arc<tokio::sync::Mutex<()>>,
@@ -116,6 +122,12 @@ impl BackupService {
     ) -> anyhow::Result<Arc<BackupService>> {
         let secret: Arc<dyn S3Secret> = AuthS3Secret::of(auth, S3_SECRET_KEY);
         BackupService::open_with_secret(settings, data, database, files, secret, env, schema_version)
+    }
+
+    /// Each later set names the schema version that `source` gives at its start (the live generation of `serve`, which an
+    /// operation changes; plan 4c). Set one time, at the start; a second call changes nothing.
+    pub(crate) fn set_schema_source(&self, source: SchemaSource) {
+        let _ = self.schema_source.set(source);
     }
 
     /// As [`BackupService::open`], with the S3 secret given (the tests give a fixed one: the secret keys of a test auth
@@ -179,6 +191,7 @@ impl BackupService {
             key,
             parts: backup_parts(),
             schema_version,
+            schema_source: std::sync::OnceLock::new(),
             run: Arc::new(tokio::sync::Mutex::new(())),
             cancel: Arc::new(AtomicBool::new(false)),
             runs: tokio::sync::watch::channel(0).0,
@@ -303,6 +316,10 @@ impl BackupService {
         // Before the copy: the copy then holds the id too.
         let owner = self.owner_id().await?;
         let connection = self.source_connection().await?;
+        let schema_version = match self.schema_source.get() {
+            Some(source) => source(),
+            None => self.schema_version.clone(),
+        };
         let source = SetSource {
             database: connection,
             files: Some(&self.files),
@@ -310,7 +327,7 @@ impl BackupService {
             kind,
             at_ms: self.database.now_ms(),
             binary: env!("CARGO_PKG_VERSION"),
-            schema_version: self.schema_version.as_deref(),
+            schema_version: schema_version.as_deref(),
             key_check: target.key_check(),
             owner: &owner,
         };

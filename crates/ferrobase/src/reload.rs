@@ -8,11 +8,14 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use ferrobase_js::{Bundle, Pool};
+use ferrobase_js::Bundle;
+use ferrobase_sync::server::Hub;
 
 use crate::app::App;
+use crate::live::Live;
+use crate::server_ops::{HOLDER_RELOAD, OneRun};
 use crate::static_files::{Site, StaticSite};
 
 /// A future of a reload step.
@@ -22,6 +25,8 @@ pub(crate) type StepFuture = Pin<Box<dyn Future<Output = Result<Candidate, Refus
 pub(crate) struct Candidate {
     /// The build id of its manifest.
     pub(crate) build_id: String,
+    /// The client build id of its manifest: the hub compares it with the `build` of a web `hello` (ruling 21 of plan 4c).
+    pub(crate) client_build_id: String,
     /// The schema version of the app of the build (the function of the start).
     pub(crate) schema_version: String,
     /// Its web files.
@@ -84,6 +89,10 @@ pub(crate) struct Reloader {
     target: Arc<dyn Target>,
     /// The schema version of the running server: a build with another one is refused (`schema_changed`).
     schema_version: String,
+    /// The live generation of `serve`: its schema version wins over `schema_version` (an operation changes it).
+    live: Option<Weak<Live>>,
+    /// The one-run mutex of `serve`: a reload waits for an operation and a seed run (ruling 50 of plan 4c).
+    one_run: Option<OneRun>,
     requests: Mutex<Requests>,
     /// True while no reload runs or waits, for a test.
     idle: tokio::sync::watch::Sender<bool>,
@@ -97,15 +106,38 @@ impl Reloader {
             source,
             target,
             schema_version,
+            live: None,
+            one_run: None,
             requests: Mutex::new(Requests::default()),
             idle: tokio::sync::watch::Sender::new(true),
             seq: AtomicU64::new(0),
         }
     }
 
+    /// The reloader of `serve`: the schema version is the one of the live generation `live`, and each reload takes the
+    /// one-run mutex `one_run` (it waits; ruling 50 of plan 4c).
+    pub(crate) fn with_live(mut self, live: Weak<Live>, one_run: OneRun) -> Reloader {
+        self.live = Some(live);
+        self.one_run = Some(one_run);
+        self
+    }
+
+    /// The schema version that a build must have.
+    fn schema_version(&self) -> String {
+        match self.live.as_ref().and_then(Weak::upgrade) {
+            Some(live) => live.current().schema_version.clone(),
+            None => self.schema_version.clone(),
+        }
+    }
+
     /// Runs one reload: build or read, verify, compare the schema version, load, replace. Logs `reloaded` (info),
     /// `reload_failed` (error), `schema_changed` (error), `base_set_changed` (error) or `peers_changed` (error), each with `started_seq` and `ended_seq`.
     pub(crate) async fn reload(&self) -> ReloadOutcome {
+        // An operation or a seed run ends first; the reload then reads the generation that it left.
+        let _one_run = match &self.one_run {
+            Some(one_run) => Some(one_run.take(HOLDER_RELOAD).await),
+            None => None,
+        };
         let started_seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let result = match self.source.next().await {
             Err(refusal) => Err(refusal),
@@ -116,7 +148,8 @@ impl Reloader {
                 if let Some(dir) = candidate.dir.take() {
                     candidate.site.own_dir(dir);
                 }
-                if candidate.schema_version == self.schema_version {
+                let running = self.schema_version();
+                if candidate.schema_version == running {
                     let build_id = candidate.build_id.clone();
                     let target = self.target.clone();
                     match tokio::task::spawn_blocking(move || target.install(candidate)).await {
@@ -125,8 +158,8 @@ impl Reloader {
                     }
                 } else {
                     let detail = format!(
-                        "the build has the schema version {}, and the running server has {}: a schema change needs a start with its migrations",
-                        candidate.schema_version, self.schema_version
+                        "the build has the schema version {}, and the running server has {running}: a schema change needs a start with its migrations",
+                        candidate.schema_version
                     );
                     Err(Refusal { code: "schema_changed", detail })
                 }
@@ -219,19 +252,14 @@ pub(crate) struct ServeSource {
     pub(crate) data: PathBuf,
     pub(crate) prebuilt: Option<PathBuf>,
     pub(crate) source_maps: bool,
-    /// The migration ledger at the start: no migration runs after it.
-    pub(crate) ledger: Vec<(String, String, String)>,
-    /// The name and the version of each package of the base set at the start ([`base_set_of`]): a reload does not load
-    /// another base set (4c makes that an operation).
-    pub(crate) base_set: Vec<(String, String)>,
-    /// The declared settings and secrets of each package at the start ([`setting_keys_of`]). The start resolved the
-    /// values and gave auth the secret keys, so a reload cannot take other declarations.
-    pub(crate) setting_keys: Vec<(String, DeclaredKeys)>,
+    /// The live generation (fact C30): its migration ledger (no migration runs in a reload), its base set ([`base_set_of`]:
+    /// a reload does not load another one), its declared settings and secrets ([`setting_keys_of`]: the start or the last
+    /// operation gave auth the secret keys, so a reload cannot take other declarations) and its operator rows (ruling 50 of
+    /// plan 4c: the candidate loads the same operator packages).
+    pub(crate) live: Weak<Live>,
     /// The available Rust packages of the running server: the candidate loads with the same value, so that the base sets
     /// compare.
     pub(crate) rust: ferrobase_packages::rust_package::RustPackages,
-    /// The rows of `_packages` that the start read (ruling 36 of plan 4c): the candidate loads the same operator packages.
-    pub(crate) operator: Vec<ferrobase_data::PackageRow>,
     /// The number of the last reload build.
     pub(crate) builds: AtomicU64,
     /// The start-time settings of auth (1c): the manager roles of the core rules, and the policy of the HTML answers of
@@ -266,22 +294,28 @@ pub(crate) fn setting_keys_of(app: &App) -> Vec<(String, DeclaredKeys)> {
 
 impl ServeSource {
     async fn candidate(&self) -> Result<Candidate, Refusal> {
-        let app = App::load(&self.app_dir, &self.auth.manager_roles, self.rust.clone(), &self.operator)
+        let current = self
+            .live
+            .upgrade()
+            .map(|live| live.current())
+            .ok_or_else(|| Refusal { code: "stopping", detail: "the server is stopping".to_string() })?;
+        let app = App::load(&self.app_dir, &self.auth.manager_roles, self.rust.clone(), &current.operator)
             .await
             .map_err(|error| Refusal::new("app", &error))?;
         let base_set = base_set_of(&app);
-        if base_set != self.base_set {
+        if base_set != current.base_set {
             let detail = format!(
                 "the base set of the build is {base_set:?}, and the running server has {:?}: a change of the packages or of their versions needs a start",
-                self.base_set
+                current.base_set
             );
             return Err(Refusal { code: "base_set_changed", detail });
         }
-        if setting_keys_of(&app) != self.setting_keys {
+        if setting_keys_of(&app) != current.setting_keys {
             let detail = "a package declares other settings or secrets than at the start: a change of them needs a start".to_string();
             return Err(Refusal { code: "base_set_changed", detail });
         }
-        let schema_version = crate::schema_version::schema_version(&app.compiled, &self.ledger);
+        let schema_version = crate::schema_version::schema_version(&app.compiled, &current.ledger);
+        drop(current);
         let (loaded, dir) = match &self.prebuilt {
             Some(dir) => (crate::load_build(dir, &self.auth, &app).await.map_err(|error| Refusal::new("verify", &error))?, None),
             None => {
@@ -307,9 +341,8 @@ impl ServeSource {
                 }
             }
         };
-        // The hub's web build follows a swap in the reload work of a later task, not here.
-        let crate::LoadedBuild { site, build_id, client_build_id: _, server } = loaded;
-        Ok(Candidate { build_id, schema_version, site, server, dir })
+        let crate::LoadedBuild { site, build_id, client_build_id, server } = loaded;
+        Ok(Candidate { build_id, client_build_id, schema_version, site, server, dir })
     }
 }
 
@@ -320,20 +353,34 @@ impl Source for Arc<ServeSource> {
     }
 }
 
-/// The pool and the web files of `serve`.
+/// What a reload of `serve` replaces: the code of the pool of the live generation (it has no pool of its own), the
+/// generation itself, the web files, and the generation of the hub.
 pub(crate) struct ServeTarget {
-    pub(crate) pool: Arc<Pool>,
+    pub(crate) live: Weak<Live>,
     pub(crate) site: Arc<Site>,
+    pub(crate) hub: Weak<Hub>,
 }
 
 impl Target for ServeTarget {
     fn install(&self, candidate: Candidate) -> Result<(), Refusal> {
-        let Candidate { site, server, .. } = candidate;
-        // The web files change in the last step of the swap, under the lock of the current generation: no new call
-        // runs the new code while the old files serve, and the reverse.
-        self.pool
-            .swap_then(server, || self.site.replace(site))
-            .map_err(|error| Refusal { code: error.code(), detail: format!("the server code of the build was refused: {error}") })
+        let stopping = || Refusal { code: "stopping", detail: "the server is stopping".to_string() };
+        let (live, hub) = (self.live.upgrade().ok_or_else(stopping)?, self.hub.upgrade().ok_or_else(stopping)?);
+        let Candidate { site, server, build_id, client_build_id, .. } = candidate;
+        let current = live.current();
+        let next = Arc::new(current.reloaded(build_id, client_build_id.clone()));
+        // The web files and the generation change in the last step of the swap, under the lock of the current generation of
+        // the pool: no new call runs the new code while the old files serve, and the reverse.
+        current
+            .pool
+            .swap_then(server, || {
+                self.site.replace(site);
+                live.replace(next);
+            })
+            .map_err(|error| Refusal { code: error.code(), detail: format!("the server code of the build was refused: {error}") })?;
+        // A reload keeps the schema; a socket closes only when a field of its `hello` is stale now (ruling 19 of plan 4c).
+        hub.set_generation(current.schema_version.clone(), client_build_id);
+        hub.close_stale();
+        Ok(())
     }
 }
 
@@ -387,6 +434,7 @@ mod tests {
                 let server = Bundle::single(ferrobase_data::PackageName::core(), "", None, number.to_string());
                 Ok(Candidate {
                     build_id: number.to_string(),
+                    client_build_id: String::new(),
                     schema_version: "v".to_string(),
                     site: Arc::new(StaticSite::empty()),
                     server,

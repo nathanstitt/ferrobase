@@ -23,6 +23,7 @@ pub mod fingerprint_command;
 pub mod hermesc;
 mod http;
 pub mod listener_settings;
+pub(crate) mod live;
 pub mod log_format;
 pub mod log_service;
 pub mod log_settings;
@@ -86,7 +87,7 @@ use ferrobase_auth::{Auth, http::HttpState, secrets::EnvValues, settings::AuthSe
 use ferrobase_build::{BuildOptions, SourceMaps};
 use ferrobase_config::{Layers, Registry};
 use ferrobase_data::{Database, HookTimer, SystemTimer};
-use ferrobase_js::{Bundle, Cron, Jobs, Pool};
+use ferrobase_js::{Bundle, Cron, Jobs};
 use ferrobase_sync::{
     limits::{AllowedOrigin, Limits},
     server::Hub,
@@ -1066,7 +1067,8 @@ where
         listener,
         seq,
         build_id,
-        pool,
+        live,
+        operations,
         jobs,
         cron,
         reloader,
@@ -1170,8 +1172,9 @@ where
     };
     // The control routes of `ferrobase test-server`, and no other command (ruling 26).
     let harness_control = harness.map(|harness| {
+        // `test-server` runs no operation: the pool of its start serves to its end.
         let running = test_server::Running {
-            pool: pool.clone(),
+            pool: live.current().pool.clone(),
             jobs: Arc::downgrade(&jobs),
             cron: cron.as_ref().map(Arc::downgrade),
             clock: harness.clock,
@@ -1179,15 +1182,18 @@ where
         };
         test_server::control_router(Arc::new(running), listener_port)
     });
-    // The routes of the Rust packages: a value of this start, so a restart of the process (the one way a state changes) is
-    // the one way that they change.
-    let rust_routes = rust.routes.clone();
-    let rust_source: rust_runtime::RoutesSource = Arc::new(move || rust_routes.clone());
-    // The caller of a route is the identity of 1c's authenticator, and `request.url` has the public origin.
+    // The routes of the Rust packages: those of the live generation, which an operation replaces (a package that it installs
+    // is inactive until a restart, ruling 7 of plan 4c). Each request reads the generation once.
+    let rust_source: rust_runtime::RoutesSource = {
+        let live = Arc::downgrade(&live);
+        Arc::new(move || live.upgrade().map(|live| live.current().rust_routes.clone()).unwrap_or_default())
+    };
+    // The caller of a route is the identity of 1c's authenticator, and `request.url` has the public origin. The pool is the
+    // one of the live generation (fact C30).
     let route_service = routes_http::RouteService::new(
         Box::new({
-            let pool = pool.clone();
-            move || Some(pool.clone())
+            let live = Arc::downgrade(&live);
+            move || live.upgrade().map(|live| live.current().pool.clone())
         }),
         Arc::new(routes_http::AuthRouteCaller::of(&mail)),
         route_settings,
@@ -1198,6 +1204,8 @@ where
     .with_rust(rust_source.clone());
     let top_level = rust_runtime::TopLevel::new(rust_source, Arc::new(routes_http::AuthRouteCaller::of(&mail)), plain_http.clone());
     let routes = routes_http::router(Arc::new(route_service));
+    // The files service is one value of the start: no generation replaces it, and the pool of an operation gets it in its
+    // step 4 (`backend::attach_services`).
     let redirect = matches!(file_settings.store, file_settings::StoreChoice::S3(ref keys) if keys.redirect);
     let file_routes = files_http::router(Arc::new(
         files_http::FileService::new(
@@ -1217,6 +1225,8 @@ where
     // Ended at the stop below, before the database closes; dropped (aborted) at each other exit of this function.
     let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
     let routes = routes.merge(file_routes).merge(push_routes);
+    #[cfg(feature = "test-support")]
+    let routes = routes.merge(live::test_router(Arc::downgrade(&live)));
     let routes = match harness_control {
         Some(control) => routes.merge(control),
         None => routes,
@@ -1280,6 +1290,11 @@ where
     // removes its file, and no CLI command reaches a server that stops. The trim ends before it, as in `dev`: no sweep
     // runs when the database closes. The backup schedule ends before both: its cancel flag stops a copy within one step,
     // and a set that was cut has no seal.
+    // A package operation ends before all of them (ruling 51 of plan 4c): a step before its hold is cancelled, its hold is
+    // waited for (never cut), and its drain is cut. Its `package.ops` waiter then gets the row before the socket stops.
+    if let Some(operations) = &operations {
+        operations.stop().await;
+    }
     if let Some(backup) = backup {
         backup.end().await;
     }
@@ -1315,10 +1330,15 @@ where
     drop(hub);
     drop(cron);
     drop(jobs);
+    drop(operations);
     tokio::task::spawn_blocking(move || database.close())
         .await
         .context("the stop of the database did not end")?
         .context("the database did not close in order")?;
+    // The pool of the live generation ends on a blocking thread, never on this worker (ruling 30 of plan 4c).
+    let pool = live.current().pool.clone();
+    drop(live);
+    tokio::task::spawn_blocking(move || pool.retire()).await.context("the stop of the pool did not end")?;
     // After the last line of the stop is logged, and before the lock is released: the writer of the log ends and the
     // Sentry client closes (its own deadline).
     if let Some(log) = log {
@@ -1354,7 +1374,10 @@ struct Started {
     log: Option<log_service::LogGuard>,
     lock: std::fs::File,
     database: Arc<Database>,
-    pool: Arc<Pool>,
+    /// The live generation (ruling 16 of plan 4c): the pool, the routes and the inputs that each request reads.
+    live: Arc<live::Live>,
+    /// The package operations of `serve` (plan 4c, Task 12); `test-server` has none.
+    operations: Option<Arc<operation::live::Operations>>,
     /// The job runner: its drop stops it, before the database closes.
     jobs: Arc<Jobs>,
     /// The scheduler of the cron: its drop stops it, before the job runner. `None` for a backend that starts none (a seed
@@ -1388,7 +1411,8 @@ struct Started {
     /// The TLS service and its listeners, when `tls.mode` is on (plan 1e-8).
     tls: Option<tls_service::TlsStarted>,
     /// The Rust packages that run: their routers, and their services, which end before the pool, the jobs and the database.
-    rust: rust_runtime::RustRunning,
+    /// An operation stops one of them (ruling 7 of plan 4c).
+    rust: Arc<rust_runtime::RustRunning>,
     /// The port of each bound listener of a Rust package, by full name (`fbtest.greet`), for the ready line. The sockets are
     /// held by the packages, which end them with their services.
     listeners: std::collections::BTreeMap<String, u16>,
@@ -1491,6 +1515,8 @@ async fn start(
     let lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
     let mut registry = settings.registry_or_default()?;
+    // Before the keys of the packages: the plan of a live operation resolves the settings of its new set on a copy of it.
+    let base_registry = registry.clone();
     let rust = rust_packages_of(&settings)?;
     // The caller's layers (`serve` read them to check its own keys), else the start reads them now.
     let layers = match settings.layers.take() {
@@ -1623,8 +1649,30 @@ async fn start(
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
     tracing::info!(%build_id, code_bytes, "server code loaded");
 
-    // The start sequence of `dev` (the backend of spec 15 of part 5d), with the hold of a test between its steps.
-    let opened = backend::open_backend(&inputs, data, &settings, pool, timer).map_err(StartFailure::into_error)?;
+    // The live generation (ruling 16 of plan 4c), before the backend: the job runner and the scheduler read its pool. The
+    // facts that the backend gives (the ledger, the Rust packages) come in the full generation after the start.
+    let live = live::Live::new(live::Generation {
+        pool: pool.clone(),
+        inputs: inputs.clone(),
+        rust_routes: rust_runtime::RustRoutes::default(),
+        states: Vec::new(),
+        schema_version: schema_version.clone(),
+        build_id: build_id.clone(),
+        client_build_id: client_build_id.clone(),
+        ledger: Vec::new(),
+        base_set: base_set.clone(),
+        setting_keys: setting_keys.clone(),
+        operator: operator.clone(),
+        number: 0,
+        reloaded: false,
+        handle: tokio::runtime::Handle::current(),
+    });
+    let operation_timer = timer.clone();
+    // The start sequence of `dev` (the backend of spec 15 of part 5d), with the hold of a test between its steps. `serve`
+    // checks the generation of each `hello`; `test-server` does not (spec 18).
+    let mut opened = backend::open_backend_checking(&inputs, data, &settings, pool, timer, settings.harness.is_none())
+        .map_err(StartFailure::into_error)?;
+    opened.source = Some(live.pool_source());
     #[cfg(feature = "test-support")]
     if settings.test.hold_start {
         tracing::info!("the start waits for a line on stdin (--test-hold-start)");
@@ -1648,7 +1696,7 @@ async fn start(
     let backend::Backend {
         hub,
         database,
-        pool,
+        pool: _,
         jobs,
         cron,
         schema_version: version,
@@ -1659,10 +1707,13 @@ async fn start(
         mail: mailer,
         push,
         rust: _,
+        commit,
     } = backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, push_settings, pre_migration.as_ref())
         .map_err(StartFailure::into_error)?;
+    // The hub runs the guards and hooks of a write on the pool of the current generation (fact C30).
+    hub.attach_server_code(Arc::new(live::LiveCode(Arc::downgrade(&live))));
     // A web client sends the client build id of its page: the hub refuses a page of another build with 4005.
-    hub.set_generation(version.clone(), client_build_id);
+    hub.set_generation(version.clone(), client_build_id.clone());
     if settings.files.s3_keys_unused {
         tracing::warn!(
             event = "files_s3_keys_unused",
@@ -1704,29 +1755,61 @@ async fn start(
         )?),
         false => None,
     };
+    // Each set names the schema version of the current generation (fact C30): an operation changes it.
+    if let Some(service) = &backup_open {
+        let current = Arc::downgrade(&live);
+        service.set_schema_source(Arc::new(move || current.upgrade().map(|live| live.current().schema_version.clone())));
+    }
     // The Rust packages start after the backend and before the ops: the op `package.list` has their states when it is set.
     // A package that is active and does not start stops the start of the server (`package_start_failed`).
     // The sockets of the listeners bind here: the state of a package needs its secrets, which the backend has opened. They
     // are not blocking, and the packages take them in `start`.
     let states = rust_runtime::package_states(&inputs.app, &package_layers, &registry, &auth)?;
     let listener_binds = listener_settings::bind(&inputs.app, &requested_binds, &states, port, &settings.tls)?;
-    let weak_pool = Arc::downgrade(&pool);
-    let rust_running = rust_runtime::start_rust_packages(rust_runtime::RustStart {
-        app: &inputs.app,
-        layers: &package_layers,
-        registry: &registry,
-        auth: &auth,
-        database: &database,
-        pool: Arc::new(move || weak_pool.upgrade()),
-        config: &inputs.package_config,
-        secrets: Arc::new(package_secrets::AuthPackageSecrets::new(&auth, &inputs.app)),
-        listeners: listener_binds.sockets,
-    })
-    .await?;
+    // The Rust packages reach the pool of the current generation, not the pool of the start (row 55 of the pre-flight).
+    let pool_of_live = {
+        let live = Arc::downgrade(&live);
+        Arc::new(move || live.upgrade().map(|live| live.current().pool.clone()))
+    };
+    let rust_running = Arc::new(
+        rust_runtime::start_rust_packages(rust_runtime::RustStart {
+            app: &inputs.app,
+            layers: &package_layers,
+            registry: &registry,
+            auth: &auth,
+            database: &database,
+            pool: pool_of_live,
+            config: &inputs.package_config,
+            secrets: Arc::new(package_secrets::AuthPackageSecrets::new(&auth, &inputs.app)),
+            listeners: listener_binds.sockets,
+        })
+        .await?,
+    );
+    // The full first generation: the ledger, the routes and the states of the start.
+    live.replace(Arc::new(live::Generation {
+        pool: live.current().pool.clone(),
+        inputs: inputs.clone(),
+        rust_routes: rust_running.routes.clone(),
+        states: rust_running.states.clone(),
+        schema_version: version.clone(),
+        build_id: build_id.clone(),
+        client_build_id,
+        ledger,
+        base_set,
+        setting_keys,
+        operator,
+        number: 0,
+        reloaded: false,
+        handle: tokio::runtime::Handle::current(),
+    }));
+    let site = Arc::new(static_files::Site::new(site));
+    // The one-run mutex of the seed runs, the operations and the reloads (ruling 2 of plan 4c).
+    let one_run = server_ops::OneRun::new();
     // A step after this point can still fail (ops, control socket, HTTP bind, TLS): the started packages then stop in order
     // (ruling 17) before the pool and the database go.
     let after_packages = async {
-        let packages = server_ops::PackageList { database: database.clone(), states: rust_running.states.clone() };
+        let packages =
+            server_ops::PackageList { database: database.clone(), states: rust_running.states.clone(), live: Some(Arc::downgrade(&live)) };
         let setup = server_ops::SeedSetup::new(inputs.clone(), package_layers.clone(), registry.clone(), settings.server_code.clone());
         #[cfg(feature = "test-support")]
         let setup = setup.with_hold(settings.test.hold_seed);
@@ -1737,11 +1820,56 @@ async fn start(
             mail: mailer.clone(),
             push: push.clone(),
             jobs: jobs.clone(),
-            timer: pool.hook_timer(),
+            timer: live.current().pool.hook_timer(),
         };
-        let live = Arc::new(server_ops::LiveSeed::new(setup, &handles, &pool));
-        server_ops::ServerOps { backup: backup_open.clone(), push: Some(push.clone()), packages: Some(packages), seed: Some(live) }
-            .install(&auth)?;
+        let current: server_ops::SeedSource = {
+            let live = Arc::downgrade(&live);
+            Arc::new(move || {
+                let current = live.upgrade()?.current();
+                Some(server_ops::SeedGeneration { inputs: current.inputs.clone(), number: current.number, reloaded: current.reloaded })
+            })
+        };
+        let seed = Arc::new(server_ops::LiveSeed::with_source(setup, &handles, current, one_run.clone()));
+        // `test-server` runs no package operation (ruling 27 of plan 4c); `serve --prebuilt` refuses each one.
+        let operations = settings.harness.is_none().then(|| {
+            operation::live::Operations::new(operation::live::OperationsParts {
+                live: Arc::downgrade(&live),
+                data: data.to_path_buf(),
+                app_dir: app_dir.to_path_buf(),
+                one_run: one_run.clone(),
+                hub: Arc::downgrade(&hub),
+                site: Arc::downgrade(&site),
+                database: Arc::downgrade(&database),
+                auth: Arc::downgrade(&auth),
+                files: Arc::downgrade(&files),
+                mail: Arc::downgrade(&mailer),
+                push: Arc::downgrade(&push),
+                jobs: Arc::downgrade(&jobs),
+                cron: cron.as_ref().map(Arc::downgrade),
+                rust: Arc::downgrade(&rust_running),
+                commit: commit.clone(),
+                dir: operation::steps::DirSettings {
+                    server_code: settings.server_code.clone(),
+                    files: settings.files.clone(),
+                    timer: operation_timer.clone(),
+                    layers: package_layers.clone(),
+                    registry: base_registry.clone(),
+                    auth: auth_inputs.settings.clone(),
+                    env_values: auth_inputs.env().clone(),
+                },
+                rust_packages: rust.clone(),
+                source_maps,
+                prebuilt: prebuilt.is_some(),
+            })
+        });
+        server_ops::ServerOps {
+            backup: backup_open.clone(),
+            push: Some(push.clone()),
+            packages: Some(packages),
+            seed: Some(seed),
+            operations: operations.clone(),
+        }
+        .install(&auth)?;
         let backup = backup_open.map(|service| backup_service::start_schedule(&service, database.clock()));
         let control = backend::start_control(auth.clone(), data).await?;
         let listener =
@@ -1753,10 +1881,10 @@ async fn start(
         };
         // A failure stops the start before the ready line, with the message of the error.
         let tls = tls_service::start_tls(&settings.tls, &auth, clock, acme_roots(&settings)?).await?;
-        anyhow::Ok((backup, control, listener, tls))
+        anyhow::Ok((backup, control, listener, tls, operations))
     }
     .await;
-    let (backup, control, listener, tls) = match after_packages {
+    let (backup, control, listener, tls, operations) = match after_packages {
         Ok(started) => started,
         Err(error) => {
             rust_running.stop().await;
@@ -1764,27 +1892,26 @@ async fn start(
         }
     };
 
-    let site = Arc::new(static_files::Site::new(site));
+    // The reload reads the live generation (ledger, base set, setting keys, operator rows, schema version) and replaces it
+    // (fact C30; ruling 50: it takes the one-run mutex and waits for an operation).
     let source = Arc::new(reload::ServeSource {
         app_dir: app_dir.to_path_buf(),
         data: data.to_path_buf(),
         prebuilt: prebuilt.map(Path::to_path_buf),
         source_maps,
-        ledger,
-        base_set,
-        setting_keys,
+        live: Arc::downgrade(&live),
         rust,
-        operator,
         builds: std::sync::atomic::AtomicU64::new(0),
         auth: reload_settings,
     });
-    let target = Arc::new(reload::ServeTarget { pool: pool.clone(), site: site.clone() });
-    let reloader = Arc::new(reload::Reloader::new(Box::new(source), target, version));
+    let target = Arc::new(reload::ServeTarget { live: Arc::downgrade(&live), site: site.clone(), hub: Arc::downgrade(&hub) });
+    let reloader = Arc::new(reload::Reloader::new(Box::new(source), target, version).with_live(Arc::downgrade(&live), one_run));
     Ok(Started {
         log,
         lock,
         database,
-        pool,
+        live,
+        operations,
         jobs,
         cron,
         hub,

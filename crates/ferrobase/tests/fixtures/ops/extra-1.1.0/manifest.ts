@@ -5,4 +5,5 @@ export default defineManifest({
     version: '1.1.0',
     description: 'An operator package of the operation tests',
     peerVersions: { ferrobase: '*', demo: '^1' },
+    server: 'server/index.ts',
 })

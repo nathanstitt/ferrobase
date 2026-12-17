@@ -68,7 +68,7 @@ pub use cron::Cron;
 pub use cron_spec::{CronError, CronSpec};
 pub use egress::{EgressGuard, EgressLookupError, EgressRefused, EgressSettings};
 pub use error::{LoadError, RegistryRefusal};
-pub use jobs::{JobSettings, Jobs};
+pub use jobs::{JobSettings, Jobs, JobsPoolSource};
 pub use lease::Lease;
 pub use migration_step::PoolDataSteps;
 pub use package_config::{PackageConfig, PackageSecretError, PackageSecrets};

@@ -34,6 +34,7 @@ use crate::{
     core_package,
     file_settings::{FileSettings, StoreChoice},
     files_http::MasterFileKey,
+    live::CommitCell,
     mail_service::{AuthCredentials, MailService, PASSWORD_KEY},
     mail_settings::MailSettings,
     package_secrets::AuthPackageSecrets,
@@ -167,13 +168,16 @@ impl Control {
 pub(crate) async fn start_backend_control(backend: &Backend, data: &Path, seed: SeedSetup) -> anyhow::Result<Control> {
     // `dev` starts its Rust packages before this call, so the op `package.list` answers the states that this backend
     // decided (with the app layer and the env file of `dev`), not the offline ones.
-    let packages = backend
-        .rust
-        .as_ref()
-        .map(|running| crate::server_ops::PackageList { database: backend.database.clone(), states: running.states.clone() });
+    let packages = backend.rust.as_ref().map(|running| crate::server_ops::PackageList {
+        database: backend.database.clone(),
+        states: running.states.clone(),
+        live: None,
+    });
     let live = Arc::new(LiveSeed::new(seed, &backend.live_handles(), &backend.pool));
     let one_run = live.one_run();
-    crate::server_ops::ServerOps { backup: None, push: Some(backend.push.clone()), packages, seed: Some(live) }.install(&backend.auth)?;
+    // `dev` runs no package operation (ruling 27 of plan 4c): its `package.*` ops are `unknown_op`.
+    crate::server_ops::ServerOps { backup: None, push: Some(backend.push.clone()), packages, seed: Some(live), operations: None }
+        .install(&backend.auth)?;
     let mut control = start_control(backend.auth.clone(), data).await?;
     control.one_run = Some(one_run);
     Ok(control)
@@ -403,6 +407,8 @@ pub(crate) struct Backend {
     /// The Rust packages that run on this backend. `None` from [`finish_backend`]: `dev` starts them after the backend
     /// (they start asynchronously), and its stop ends them before the pool, the jobs and the database. `serve` keeps its own.
     pub rust: Option<RustRunning>,
+    /// The cell whose pool gets each commit: the swap of an operation of `serve` replaces its pool.
+    pub commit: Arc<CommitCell>,
 }
 
 /// The longest time that the stop of a backend ([`Backend::stop_until`]) waits for the sync sockets and the database.
@@ -643,6 +649,39 @@ pub(crate) struct OpenedBackend {
     /// True when `finish_backend` writes the mark `_meta('dev', 1)` after the migrations: a fresh seed run and each backend
     /// start of `dev` (ruling 17).
     pub(crate) dev_mark: bool,
+    /// The cell whose pool gets each commit (`on_commit`, ruling 16 of plan 4c): the pool of the open, until the swap of an
+    /// operation of `serve` replaces it.
+    pub(crate) commit: Arc<CommitCell>,
+    /// The pool source of the job runner and the scheduler: `serve` sets the source of its live generation; with none, they
+    /// run on the pool of this backend.
+    pub(crate) source: Option<ferrobase_js::JobsPoolSource>,
+}
+
+/// The services of a backend that a pool gets (ruling 41 of plan 4c): the start attaches them to its pool, and a live
+/// operation to the pool of the new set.
+pub(crate) struct Services {
+    pub(crate) database: Arc<Database>,
+    pub(crate) auth: Arc<Auth>,
+    pub(crate) files: Arc<Files>,
+    pub(crate) mail: Arc<MailService>,
+    pub(crate) push: Arc<PushService>,
+}
+
+/// Gives `pool` the services of the backend (ruling 41 of plan 4c): the database, push, the secrets of the packages of
+/// `app`, the key of tokens and codes, files and mail. `finish_backend` and step 4 of a live operation call it. The hub's
+/// server code is not set here: `serve` gives the hub the pool of its live generation (`LiveCode`), so the pool of an
+/// operation reaches the hub only at the swap.
+pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) {
+    pool.attach(services.database.clone());
+    pool.attach_push(services.push.clone());
+    // `secrets.get` of server code and `PackageContext::secret` of a Rust package read the stored secrets at each call.
+    pool.attach_package_secrets(Arc::new(AuthPackageSecrets::new(&services.auth, app)));
+    // The keys of `tokens` and `codes` are sub-keys of the master key of the service (plan 3b, ruling 23): there is no key
+    // file of their own. A route that runs before this point cannot, because the hub takes no connection yet.
+    pool.attach_token_key(Arc::new(MasterTokenKey::of(&services.auth)));
+    pool.attach_files(services.files.clone());
+    // The pool holds the mail of server code; the sender ends when the pool and the backend both let it go.
+    pool.attach_mail(services.mail.clone());
 }
 
 /// Starts the pool of the server code `bundle` with `settings` and the timer of its limits, on the blocking pool: each
@@ -678,6 +717,23 @@ pub(crate) fn open_backend(
     pool: Arc<Pool>,
     timer: Arc<dyn HookTimer>,
 ) -> Result<OpenedBackend, StartFailure> {
+    open_backend_checking(inputs, data, settings, pool, timer, false)
+}
+
+/// [`open_backend`], with the checks of the generation of the hub on or off (`HubConfig::generation_checks`, ruling 19 of
+/// plan 4c): `serve` has them; `dev`, `test-server` and a seed run have none (spec 18).
+///
+/// # Errors
+///
+/// As [`open_backend`].
+pub(crate) fn open_backend_checking(
+    inputs: &BackendInputs,
+    data: &Path,
+    settings: &Settings,
+    pool: Arc<Pool>,
+    timer: Arc<dyn HookTimer>,
+    generation_checks: bool,
+) -> Result<OpenedBackend, StartFailure> {
     // The native side is `serve`'s, before the backend starts (`ota::release_at_start`); the test seams are `serve`'s.
     let Settings { retention, sync, storage, server_code, harness, seed, .. } = settings;
     let limits = Limits {
@@ -694,15 +750,18 @@ pub(crate) fn open_backend(
         allowed_origins: sync.allowed_origins.clone(),
         local_origins: sync.local_origins,
         write_key_retention: retention.write_keys,
-        generation_checks: true,
+        generation_checks,
     });
     // A fresh seed run (ruling 7): one job at a time, and a job starts only when no `after` run is queued or running.
     let jobs = match seed {
         Some(_) => ferrobase_js::JobSettings { concurrency: 1, wait_for_after: true, ..server_code.jobs() },
         None => server_code.jobs(),
     };
-    // Each commit goes to the hub first, then to the `after` listener of the pool. Neither waits (spec 9.4 of part 3).
-    let (to_hub, after) = (hub.on_commit(), pool.after_listener());
+    // Each commit goes to the hub first, then to the `after` listener of the pool of the cell (the pool of this open, until
+    // the swap of an operation of `serve` replaces it). Neither waits (spec 9.4 of part 3).
+    let commit = CommitCell::new();
+    commit.set(&pool);
+    let (to_hub, after) = (hub.on_commit(), commit.listener());
     // Each `users` change, by any path, reaches the auth service (rulings R-c and R-f of 1c). The database opens before
     // the service, so the cell keeps the changes until `attach`.
     let user_changes = UserChanges::new();
@@ -750,6 +809,8 @@ pub(crate) fn open_backend(
         user_changes,
         seeded: seed.is_some(),
         dev_mark: seed.is_some(),
+        commit,
+        source: None,
     })
 }
 
@@ -770,7 +831,7 @@ pub(crate) fn finish_backend(
     push_settings: &PushSettings,
     pre_migration: Option<&PreMigration>,
 ) -> Result<Backend, StartFailure> {
-    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark } = opened;
+    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark, commit, source } = opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
     let started = after_open(inputs, &database, &db_dir, steps, pre_migration).and_then(|(schema_version, ledger, seq)| {
         if dev_mark {
@@ -790,17 +851,20 @@ pub(crate) fn finish_backend(
         // Synchronous, under the lock of the data directory: it needs the service for the devices and the secrets. The
         // one `Pusher` of the backend is made here, and the routes and the pool share it.
         let push = PushService::open(push_settings, &auth.data, &service, database.clock()).map_err(StartFailure::After)?;
-        pool.attach_push(push.clone());
-        // `secrets.get` of server code and `PackageContext::secret` of a Rust package read the stored secrets at each call.
-        pool.attach_package_secrets(Arc::new(AuthPackageSecrets::new(&service, &inputs.app)));
-        // The keys of `tokens` and `codes` are sub-keys of the master key of the service (plan 3b, ruling 23): there is no
-        // key file of their own. A route that runs before this point cannot, because the hub takes no connection yet.
-        pool.attach_token_key(Arc::new(MasterTokenKey::of(&service)));
         let files = open_files(&database, &service, auth, file_settings).map_err(StartFailure::After)?;
-        pool.attach_files(files.clone());
-        // The pool holds the mail of server code; the sender ends when the pool and the backend both let it go.
-        pool.attach_mail(mail.clone());
-        let jobs = Jobs::start(pool.clone(), database.clone(), jobs)
+        let services =
+            Services { database: database.clone(), auth: service.clone(), files: files.clone(), mail: mail.clone(), push: push.clone() };
+        attach_services(&pool, &services, &inputs.app);
+        // The pool of the jobs and the schedules: the pool of this backend, or the pool source of `serve`, which an
+        // operation replaces (ruling 16 of plan 4c).
+        let source: ferrobase_js::JobsPoolSource = match source {
+            Some(source) => source,
+            None => {
+                let pool = pool.clone();
+                Arc::new(move || pool.clone())
+            }
+        };
+        let jobs = Jobs::start_with_source(source.clone(), database.clone(), jobs)
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the job runner did not start: {error}")))?;
         // After the job runner (ruling 22): a run that the stop missed is enqueued one time, and the runner wakes for it.
         // A seed run starts none: a fire of a schedule is a time of the system, and a snapshot must not hold it.
@@ -808,7 +872,7 @@ pub(crate) fn finish_backend(
             None
         } else {
             Some(
-                Cron::start(pool.clone(), database.clone())
+                Cron::start_with_source(source, database.clone())
                     .map_err(|error| StartFailure::After(anyhow::anyhow!("the scheduler did not start: {}", error.message)))?,
             )
         };
@@ -816,7 +880,7 @@ pub(crate) fn finish_backend(
     });
     match started {
         Ok((schema_version, ledger, seq, jobs, cron, auth, files, mail, push)) => {
-            Ok(Backend { hub, database, pool, jobs, cron, schema_version, ledger, seq, auth, files, mail, push, rust: None })
+            Ok(Backend { hub, database, pool, jobs, cron, schema_version, ledger, seq, auth, files, mail, push, rust: None, commit })
         }
         Err(failure) => {
             // The hub can hold the pool, and the pool the database: neither is used again.
