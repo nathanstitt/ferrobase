@@ -21,6 +21,7 @@ pub mod files_command;
 pub mod files_http;
 pub mod fingerprint_command;
 pub mod grants_command;
+pub mod help_values;
 pub mod hermesc;
 mod http;
 pub mod listener_settings;
@@ -1094,6 +1095,7 @@ where
         tls,
         rust,
         listeners,
+        help_values,
     } = tokio::select! {
         started = start => started?,
         signal = &mut stop => {
@@ -1235,7 +1237,12 @@ where
     let push_routes = push_http::serve_router(&mail, files_clock.clone(), apns_topic);
     // Ended at the stop below, before the database closes; dropped (aborted) at each other exit of this function.
     let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
-    let routes = routes.merge(file_routes).merge(push_routes);
+    let help_routes = help_values::router(Arc::new(help_values::HelpRoutes {
+        values: Arc::new(move || help_values.clone()),
+        caller: Arc::new(routes_http::AuthRouteCaller::of(&mail)),
+        plain_http: http::serve_plain_http(&mail),
+    }));
+    let routes = routes.merge(file_routes).merge(push_routes).merge(help_routes);
     #[cfg(feature = "test-support")]
     let routes = routes.merge(live::test_router(Arc::downgrade(&live)));
     let routes = match harness_control {
@@ -1427,6 +1434,8 @@ struct Started {
     /// The port of each bound listener of a Rust package, by full name (`fbtest.greet`), for the ready line. The sockets are
     /// held by the packages, which end them with their services.
     listeners: std::collections::BTreeMap<String, u16>,
+    /// The values of `GET /api/packages/help-values`, for the life of this start.
+    help_values: Arc<help_values::HelpValues>,
 }
 
 /// The `SIGHUP` signals that the first step of `main` catches (`catch_hangups`), for `serve_until` or for
@@ -1651,6 +1660,9 @@ async fn start(
     let code_bytes: usize = server.modules.iter().map(|module| module.code.len()).sum();
     // Shared with the op `seed.run`, which seeds with the inputs of this start.
     let inputs = Arc::new(BackendInputs::of_build(app, server, templates, package_config.clone())?);
+    // The help values of the packages (ruling 28): read from the settings of this start, not from a build, so a prebuilt
+    // directory gets them too (ruling 36).
+    let help_values = Arc::new(help_values::help_values_for(&inputs.app, &package_config).await);
     // `test-server` is the only start that sets `seed_on_start` (ruling 20): an empty data directory gets the snapshot of the
     // environment before the pool and the backend start. Its directory is one that the harness just made, so the answer for
     // a directory with data (an in-place run on the first backend) is never `Some` here.
@@ -2030,6 +2042,7 @@ async fn start(
         tls,
         rust: rust_running,
         listeners: listener_binds.ports,
+        help_values,
     })
 }
 

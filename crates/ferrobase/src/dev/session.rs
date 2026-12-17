@@ -763,6 +763,9 @@ struct Shared {
     /// request, as the pool, so that a restart of the backend does not leave the routers of the old database in service.
     /// It is a field of this session, not a static.
     rust: Arc<RwLock<RustRoutes>>,
+    /// The values of `GET /api/packages/help-values` from the last good load of the backend (ruling 36). It is a field
+    /// of this session, not a static.
+    help_values: Arc<RwLock<Arc<crate::help_values::HelpValues>>>,
     /// The router of `/api/` of the auth service of the backend that runs (part 1c); `None` while no backend runs
     /// (`/api/` is 503).
     api: Arc<tokio::sync::RwLock<Option<Router>>>,
@@ -790,6 +793,16 @@ impl Shared {
 
     fn set_rust(&self, routes: RustRoutes) {
         *self.rust.write().unwrap_or_else(PoisonError::into_inner) = routes;
+    }
+
+    fn set_help_values(&self, values: Arc<crate::help_values::HelpValues>) {
+        *self.help_values.write().unwrap_or_else(PoisonError::into_inner) = values;
+    }
+
+    /// The help values of the backend that runs now.
+    fn help_source(&self) -> crate::help_values::HelpSource {
+        let values = self.help_values.clone();
+        Arc::new(move || values.read().unwrap_or_else(PoisonError::into_inner).clone())
     }
 
     /// The routes of the Rust packages of the backend that runs now.
@@ -1320,6 +1333,7 @@ impl DevSession {
         let seed_on = seed_on_start(seed.as_ref(), &loaded.app, &app, &package_layers, &registry)?;
         let auth = Arc::new(auth_inputs);
         let inputs = Arc::new(loaded);
+        let help_values = Arc::new(crate::help_values::help_values_for(&inputs.app, &inputs.package_config).await);
         // Each step that can fail comes before the backend start, so an error here leaves no backend that has no stop
         // (review 30).
         let session = session_id()?;
@@ -1434,6 +1448,7 @@ impl DevSession {
             pool: Arc::new(RwLock::new(Some(backend.pool.clone()))),
             files: Arc::new(RwLock::new(Some(backend.files.clone()))),
             rust: Arc::new(RwLock::new(backend.rust.as_ref().map(|running| running.routes.clone()).unwrap_or_default())),
+            help_values: Arc::new(RwLock::new(help_values)),
             api: Arc::new(tokio::sync::RwLock::new(Some(api_router(&backend, &plain_http)))),
             callers: {
                 let callers = DevCallers::default();
@@ -1687,11 +1702,18 @@ impl DevSession {
             apns_topic: None,
             plain_http: shared.plain_http.clone(),
         }));
+        // The help values: signed-in users only, with the rule of plain HTTP of the other core routes.
+        let help_routes = crate::help_values::router(Arc::new(crate::help_values::HelpRoutes {
+            values: shared.help_source(),
+            caller: shared.callers.clone(),
+            plain_http: shared.plain_http.clone(),
+        }));
         let lists = Arc::new(lists);
         let router = Router::new()
             .merge(routes)
             .merge(file_routes)
             .merge(push_routes)
+            .merge(help_routes)
             .route(
                 "/ws",
                 any({
@@ -2538,6 +2560,8 @@ impl DevSession {
         self.shared.set_pool(Some(backend.pool.clone()));
         self.shared.set_files(Some(backend.files.clone()));
         self.shared.set_rust(backend.rust.as_ref().map(|running| running.routes.clone()).unwrap_or_default());
+        // Each good load of the backend reads the help topics and the settings again (ruling 36).
+        self.shared.set_help_values(Arc::new(crate::help_values::help_values_for(&inputs.app, &inputs.package_config).await));
         self.trim = Some(begin_trim(&self.threads, &backend.files));
         *self.shared.api.write().await = Some(api_router(&backend, &self.shared.plain_http));
         self.shared.callers.set(Some(&backend.auth));

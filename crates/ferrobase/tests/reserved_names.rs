@@ -129,6 +129,8 @@ fn each_served_core_table_is_named() {
 fn each_core_api_segment_is_reserved() {
     assert!(!CORE_API_SEGMENTS.is_empty());
     assert!(!CORE_API_SEGMENTS.contains(&"app"));
+    // The route `/api/packages/help-values` (plan 4e, ruling 37).
+    assert!(CORE_API_SEGMENTS.contains(&"packages"));
     assert_eq!(PackageName::parse("app"), Err(NameError::ReservedPackage("app".to_string())));
     for segment in CORE_API_SEGMENTS {
         assert_eq!(PackageName::parse(segment), Err(NameError::ReservedPackage((*segment).to_string())), "{segment}");

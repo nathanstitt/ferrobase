@@ -21,7 +21,7 @@ use crate::static_files::Site;
 /// its segment here; `tests/reserved_names.rs` checks that each one is reserved. The routes of a package are at
 /// `/api/<package>/`: the one route `/api/{*rest}` of `routes_http` splits the first segment, and `app` is no core
 /// segment (it stays a reserved package name).
-pub const CORE_API_SEGMENTS: &[&str] = &["auth", "files", "push"];
+pub const CORE_API_SEGMENTS: &[&str] = &["auth", "files", "packages", "push"];
 
 /// The paths that the core serves and a Rust package cannot declare as a top-level path (ruling 13): a declared path that
 /// is, or lies below, or holds one of these is `path_conflict`. `/__ferrobase` is the dev client of `ferrobase dev`.
