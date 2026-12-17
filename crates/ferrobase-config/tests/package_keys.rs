@@ -171,6 +171,18 @@ fn k6_a_secret_is_refused_in_the_file_a_flag_and_package_json() {
 }
 
 #[test]
+fn k8_a_value_on_the_section_pkg_is_an_error() {
+    let registry = registry();
+    let dir = tempfile::tempdir().unwrap();
+    let error = with_file(dir.path(), "pkg = 1\n").check_packages(&registry).unwrap_err();
+    assert!(error.message.contains("pkg"), "{error}");
+    let error = with_file(dir.path(), "pkg.crm = 1\n").check_packages(&registry).unwrap_err();
+    assert!(error.message.contains("pkg.crm"), "{error}");
+    // The twin: the key of an unknown package is a warning.
+    assert_eq!(with_file(dir.path(), "pkg.mail.port = 1\n").check_packages(&registry).unwrap().len(), 1);
+}
+
+#[test]
 fn k6_the_early_check_still_refuses_a_core_secret_in_the_file() {
     let registry = registry();
     let dir = tempfile::tempdir().unwrap();

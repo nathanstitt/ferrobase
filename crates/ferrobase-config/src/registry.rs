@@ -122,6 +122,9 @@ impl Registry {
                 return Err(refuse(format!("the key {inner} is below the key {outer}, which holds a value")));
             }
             let env = Registry::env_name(spec.key);
+            if env.starts_with("FERROBASE_PKG_") {
+                return Err(refuse(format!("the key {} is in the section pkg, which is for the keys of packages", spec.key)));
+            }
             if let Some(other) = registry.by_env.get(&env) {
                 return Err(refuse(format!("the keys {other} and {} have one env name, {env}", spec.key)));
             }

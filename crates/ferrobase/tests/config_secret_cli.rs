@@ -213,6 +213,8 @@ fn a_secret_of_a_package_of_the_app_is_stored() {
     let refused = set(app.path());
     assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
     assert_eq!(answer(&refused)["error"]["code"], "invalid_request");
+    let message = answer(&refused)["error"]["message"].as_str().expect("message").to_string();
+    assert!(message.contains("is not a secret key"), "{message}");
     let declared = text_before.replace(
         "server: 'server/index.ts',",
         "server: 'server/index.ts',\n    secrets: { token: { description: 'The token of the notes' } },",
@@ -223,6 +225,37 @@ fn a_secret_of_a_package_of_the_app_is_stored() {
     assert_eq!(stored_now.status.code(), Some(0), "{}", text(&stored_now));
     assert_eq!(answer(&stored_now)["result"]["key"], "pkg.notes.token");
     assert_eq!(ferrobase_auth::config_secrets::stored_value_for_tests(data.path(), "pkg.notes.token").as_str(), MARKER);
+}
+
+/// A directory whose `packages/web` is no ferrobase package (an ordinary JS monorepo) does not stop a command on a core
+/// secret; only a package key needs the manifests, and a `list` goes on with a warning.
+#[test]
+fn a_bad_app_stops_a_package_key_only() {
+    let app = tempfile::tempdir().expect("app");
+    std::fs::create_dir_all(app.path().join("packages/web")).expect("dirs");
+    std::fs::write(app.path().join("packages/web/package.json"), "{}").expect("package.json");
+    let data = tempfile::tempdir().expect("data");
+    let run_in = |args: &[&str]| {
+        let mut command = ferrobase_test(&["config", "secret"]);
+        command.args(args).args(["--data", data.path().to_str().expect("path"), "--public-url", URL, "--json"]);
+        command.args(["--app", app.path().to_str().expect("path")]);
+        run(command, &format!("{MARKER}\n"))
+    };
+    let set = run_in(&["set", "probe.secret", "--value-stdin"]);
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set));
+    let listed = run_in(&["list"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", text(&listed));
+    assert_eq!(answer(&listed)["result"]["secrets"][0]["key"], "probe.secret");
+    assert!(String::from_utf8_lossy(&listed.stderr).contains("manifest_missing"), "the warning: {}", text(&listed));
+    let removed = run_in(&["remove", "probe.secret"]);
+    assert_eq!(removed.status.code(), Some(0), "{}", text(&removed));
+    // The twin: a package key needs the manifests, so the load error is the answer.
+    for args in [&["set", "pkg.web.token", "--value-stdin"][..], &["remove", "pkg.web.token"]] {
+        let refused = run_in(args);
+        assert_eq!(refused.status.code(), Some(1), "{args:?}: {}", text(&refused));
+        let message = answer(&refused)["error"]["message"].as_str().expect("message").to_string();
+        assert!(message.contains("manifest_missing"), "{args:?}: {message}");
+    }
 }
 
 /// Final review M3, M6: a key of no key form is not echoed (the text can be a secret typed in its place), and `list`

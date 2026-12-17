@@ -25,6 +25,15 @@ fn r2_a_key_once_and_no_key_below_a_key() {
 }
 
 #[test]
+fn r2b_the_section_pkg_is_for_packages() {
+    for key in ["pkg.crm.syncDays", "pkg.x", "pkgX.y"] {
+        let error = Registry::new([start(key)]).err().unwrap_or_else(|| panic!("{key} was accepted"));
+        assert!(error.message.contains(key), "{}", error.message);
+    }
+    assert!(Registry::new([start("pk.x"), start("pkgs.y")]).is_ok(), "the twin: other sections pass");
+}
+
+#[test]
 fn r3_section_names_and_families() {
     let mut registry = Registry::new([start("serverCode.writeRuntimes"), start("auth.roles")]).unwrap();
     registry.allow_env_family("FERROBASE_AUTH_PROVIDER_", "_CLIENT_SECRET");

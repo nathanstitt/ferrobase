@@ -171,14 +171,12 @@ async fn secret(command: SecretCommand, registry: Registry) -> Outcome {
 }
 
 /// Adds the settings and secrets of each package of the app (`--app`, else the current directory) to `registry`, so that
-/// a command names a secret as `pkg.<package>.<key>`. A package that `registry` has already is skipped.
-async fn with_package_keys(common: &ConfigCommon, mut registry: Registry) -> anyhow::Result<Registry> {
+/// a command names a secret as `pkg.<package>.<key>`.
+async fn with_package_keys(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Registry> {
+    let mut registry = registry.clone();
     let dir = common.app.clone().unwrap_or_else(|| PathBuf::from("."));
     for package in crate::app::base_set(&dir, &mut BTreeSet::new()).await? {
         let name = package.name.as_str();
-        if registry.package_names().any(|added| added == name) {
-            continue;
-        }
         let settings = package.manifest.config.keys().map(|key| PackageKey { key: key.clone(), secret: false });
         let secrets = package.manifest.secrets.keys().map(|key| PackageKey { key: key.clone(), secret: true });
         registry.add_package_keys(name, &settings.chain(secrets).collect::<Vec<_>>())?;
@@ -187,9 +185,18 @@ async fn with_package_keys(common: &ConfigCommon, mut registry: Registry) -> any
 }
 
 async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry: Registry, wrote: bool) -> Value {
-    let registry = match with_package_keys(common, registry).await {
-        Ok(registry) => registry,
-        Err(error) => return answer_failure("invalid_request", &format!("{error:#}")),
+    // The manifests of the app are read for a package key only: a core secret needs none, and an app that does not load
+    // must not stop it. A `list` goes on with the core keys and says why the package keys are missing.
+    let registry = match command {
+        SecretCommand::Set { key, .. } | SecretCommand::Remove { key, .. } if !key.starts_with("pkg.") => registry,
+        _ => match with_package_keys(common, &registry).await {
+            Ok(with_packages) => with_packages,
+            Err(error) if matches!(command, SecretCommand::List { .. }) => {
+                tracing::warn!("the keys of the packages are not listed, as the app does not load: {error:#}");
+                registry
+            }
+            Err(error) => return answer_failure("invalid_request", &format!("{error:#}")),
+        },
     };
     let inputs = DirectInputs::new(&common.app, &common.public_url, &common.env_file, &common.config, registry);
     // A refusal that the CLI can decide makes nothing: not the data directory, not the lock, not a key file.
@@ -712,4 +719,22 @@ fn render(entries: &[Entry], json: bool) -> String {
         return json_line(&json!({"keys": entries.iter().map(json_entry).collect::<Vec<_>>()}));
     }
     entries.iter().map(|entry| line(entry) + "\n").collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_command() -> SecretCommand {
+        let common = ConfigCommon { data: PathBuf::from("."), json: false, app: None, public_url: None, env_file: None, config: None };
+        SecretCommand::Set { common, key: "pkg.fbtest.token".to_string(), value_stdin: true, value_file: None }
+    }
+
+    #[test]
+    fn a_set_that_needs_a_restart_says_so() {
+        let needed = secret_text(&set_command(), &json!({"key": "pkg.fbtest.token", "restartNeeded": true}));
+        assert_eq!(needed, "stored the secret pkg.fbtest.token; restart the server to apply it\n");
+        let twin = secret_text(&set_command(), &json!({"key": "pkg.fbtest.token", "restartNeeded": false}));
+        assert_eq!(twin, "stored the secret pkg.fbtest.token\n");
+    }
 }

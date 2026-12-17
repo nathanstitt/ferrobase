@@ -126,6 +126,9 @@ fn unknown_package_key(shown_name: &str) -> ConfigWarning {
 /// Judges the key `key` of the section `pkg` from `source`: an error for an undeclared key of an added package or a
 /// secret in a place that must not hold it, a warning for a key of a package that was not added.
 fn judge_key(registry: &Registry, key: &str, source: &Source, warnings: &mut Vec<ConfigWarning>) -> Result<(), ConfigError> {
+    if key == "pkg" {
+        return Err(refuse(format!("the key pkg in {} is a section of packages and holds no value", source.describe(key))));
+    }
     let package = key.strip_prefix("pkg.").and_then(|rest| rest.split('.').next());
     let Some(package) = package.filter(|package| registry.package_names().any(|added| added == *package)) else {
         let described = format!("the key {} in {}", shown(key), source.describe(key));
