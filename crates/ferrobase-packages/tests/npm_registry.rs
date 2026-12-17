@@ -444,3 +444,18 @@ fn a_token_host_has_one_key() {
         assert_eq!(host_token_key(bad), None, "{bad}");
     }
 }
+
+/// A real abbreviated packument can be several MB (`use-sync-external-store` has 2 400 versions, 2.4 MB): the client
+/// reads it whole (the limit is 64 MiB), and the packument parses.
+#[tokio::test]
+async fn a_packument_of_three_megabytes_comes_back() {
+    let note = "x".repeat(1000);
+    let versions: Vec<FakeVersion> =
+        (0..3000).map(|patch| FakeVersion { deprecated: Some(note.clone()), ..version("big", &format!("1.0.{patch}")) }).collect();
+    let fake = FakeRegistry::start(vec![FakePackage { name: "big".to_string(), versions, ..FakePackage::default() }]).await;
+    let registry = client(settings_for(&fake.url()));
+    let bytes = registry.packument(&name("big")).await.unwrap();
+    assert!(bytes.len() > 3_000_000, "{} bytes", bytes.len());
+    let packument = ferrobase_packages::npm::Packument::parse(&bytes, &name("big")).unwrap();
+    assert_eq!(packument.versions.len(), 3000);
+}

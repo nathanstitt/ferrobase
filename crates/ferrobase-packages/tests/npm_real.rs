@@ -309,3 +309,57 @@ async fn an_old_sha1_package_is_refused() {
     let resolved = real.resolved();
     assert!(resolved.rows.iter().any(|row| row.name == "ms" && row.version == "0.1.0"));
 }
+
+/// The names of the recorded alias tree of `@isaacs/cliui` 8.0.2 (the tarballs of its versions are recorded).
+const CLIUI_TREE: [&str; 11] = [
+    "@isaacs/cliui",
+    "ansi-regex",
+    "ansi-styles",
+    "color-convert",
+    "color-name",
+    "eastasianwidth",
+    "emoji-regex",
+    "is-fullwidth-code-point",
+    "string-width",
+    "strip-ansi",
+    "wrap-ansi",
+];
+
+/// A real tree with `npm:` aliases: `@isaacs/cliui` has `string-width-cjs: npm:string-width@^4.2.0` beside the plain
+/// `string-width@^5.1.2`. Each alias is an edge with the target name, and its row is a second version of the target.
+#[tokio::test]
+async fn a_real_alias_tree_resolves_and_materializes() {
+    let real = Real::start(&fixture_dir(), &CLIUI_TREE, &[("@isaacs/cliui", "8.0.2")]).await;
+    let resolved = real.resolved();
+    let edges = parse_edges(&row(&resolved, "@isaacs/cliui").dependencies).expect("edges");
+    for (alias, target) in [("string-width-cjs", "string-width"), ("strip-ansi-cjs", "strip-ansi"), ("wrap-ansi-cjs", "wrap-ansi")] {
+        let edge = edges.get(alias).unwrap_or_else(|| panic!("no edge {alias}: {edges:?}"));
+        assert_eq!(edge.name.as_deref(), Some(target), "{alias}");
+        assert!(matches!(edge.to, EdgeTarget::Version(_)), "{alias}");
+    }
+    assert_eq!(edges["string-width-cjs"].to, EdgeTarget::Version("4.2.3".to_owned()));
+    assert_eq!(edges["string-width"].to, EdgeTarget::Version("5.1.2".to_owned()));
+    let widths: Vec<&str> = resolved.rows.iter().filter(|row| row.name == "string-width").map(|row| row.version.as_str()).collect();
+    assert_eq!(widths, ["4.2.3", "5.1.2"]);
+
+    let data = private_dir();
+    let app = private_dir();
+    let store = Store::open(data.path()).expect("store");
+    for row in &resolved.rows {
+        let bytes = match real.registry.tarball(&name(&row.name), &row.resolved).await {
+            Ok(bytes) => bytes,
+            Err(error) => panic!("the tarball of {}@{}: {error}", row.name, row.version),
+        };
+        let integrity = Integrity::parse(&row.integrity).expect("integrity");
+        let put = store.put(&integrity, &bytes, &LIMITS);
+        assert!(put.is_ok(), "{}@{}: {put:?}", row.name, row.version);
+    }
+    let modules = Modules::open(data.path()).expect("modules");
+    let report = modules.materialize(&store, &resolved.rows, app.path()).expect("the module tree is made");
+    assert_eq!(report.made.len(), resolved.rows.len(), "{report:?}");
+    // The alias directory holds the target package, in the node_modules of the entry of `@isaacs/cliui`.
+    let alias = data.path().join("packages/modules/@isaacs+cliui@8.0.2/node_modules/string-width-cjs/package.json");
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(&alias).expect("the alias directory")).expect("json");
+    assert_eq!((manifest["name"].as_str(), manifest["version"].as_str()), (Some("string-width"), Some("4.2.3")));
+    make_writable_for_tests(data.path()).expect("writable");
+}
