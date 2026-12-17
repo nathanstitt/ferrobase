@@ -8,8 +8,9 @@
 //! A seed run binds no listener and starts no Rust package, so two paths that would deadlock the serial pool cannot
 //! happen here: a job or an `after` run that fetches a route of its own server, and a Rust package that calls a registry
 //! inside a call. The seed of a Rust package (Task 11) keeps both out: its `SeedContext` holds no pool (a registry call is
-//! not possible), it runs on the tasks of the run and not in a place of the serial pool, and the run starts no service of
-//! the package. The call limit of a seed (`seed.limitMs`) also ends a Rust seed that does not return.
+//! not possible), it runs on the tasks of the run with no JS call (in a fresh run it holds the one place of the serial pool
+//! but runs no call on it), and the run starts no service of the package. The call limit of a seed (`seed.limitMs`) also
+//! ends a Rust seed that does not return.
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -32,7 +33,7 @@ use ferrobase_data::{
     seed::{SeedClock, SeedSource, seed_user_id},
 };
 use ferrobase_js::{
-    CallError, Jobs, Pool, PoolSettings, SeedTimers,
+    CallError, Class, Jobs, Pool, PoolSettings, SeedTimers,
     seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed},
 };
 use ferrobase_packages::rust_package::{RustPackage, SeedContext};
@@ -413,7 +414,24 @@ impl Drive<'_> {
     /// The seed of a Rust package (ruling 37), whether the package is active or not: no service of it starts. The seed gets
     /// the scope of its package on the database, and it holds no pool, so it cannot wait for the serial seed pool. The call
     /// limit ends a seed that does not return.
+    ///
+    /// In a fresh run the seed holds the one place of the serial pool for its whole run (ruling 32): the `after` runs that
+    /// its writes start and the claims of the job runner wait until it ends, so they draw no id and no time between its
+    /// draws. When the seed ends (in each way), its context ends: each later put fails with `seed_ended`. The run then waits
+    /// until the blocking work of the seed has dropped each clone of the context, before it frees the place and before the
+    /// caller records the run; so no write of the seed comes after a failed run is recorded.
     async fn seed_rust(&self, name: &PackageName, rust: &Arc<dyn RustPackage>, info: SeedRunInfo) -> anyhow::Result<()> {
+        let place = match self.clock {
+            Some(_) => Some(self.pool.place(Class::Job).await.context("the seed pool ended before the Rust seed got its place")?),
+            None => None,
+        };
+        let outcome = self.seed_rust_held(name, rust, info).await;
+        drop(place);
+        outcome
+    }
+
+    /// [`Drive::seed_rust`] after its place.
+    async fn seed_rust_held(&self, name: &PackageName, rust: &Arc<dyn RustPackage>, info: SeedRunInfo) -> anyhow::Result<()> {
         let decl = rust.decl();
         let access = self.app.access().context("the packages of the app have no access table")?;
         let scope = PackageScope {
@@ -422,7 +440,7 @@ impl Drive<'_> {
             access: Arc::new(access),
         };
         let services: Arc<dyn SeedServices> = self.services.clone();
-        let cx = SeedContext::new(
+        let (cx, end) = SeedContext::new(
             name.clone(),
             PackageDb::new(self.database.clone(), scope),
             self.database.clone(),
@@ -433,7 +451,14 @@ impl Drive<'_> {
         let Some(seed) = rust.seed(cx) else {
             bail!("seed_failed: the Rust package {name} says that it has a seed (has_seed) and gives none (seed_missing)");
         };
-        match tokio::time::timeout(self.limit, seed).await {
+        // The future of the seed drops at the end of this statement, with its clone of the context.
+        let outcome = tokio::time::timeout(self.limit, seed).await;
+        end.end();
+        if outcome.is_err() {
+            tracing::warn!(package = %name, "seed_rust_stopping: the Rust seed met seed.limitMs; the run waits until its blocking work stops");
+        }
+        blocking(move || end.wait_stopped()).await?;
+        match outcome {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => bail!("seed_failed: the seed of the Rust package {name} failed: {error}"),
             Err(_) => {

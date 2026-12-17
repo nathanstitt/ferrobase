@@ -23,9 +23,12 @@ fn packages() -> Vec<Arc<dyn RustPackage>> {
         packages,
         vec![
             Arc::new(ferrobase_pkg_fbtest::Fbtest) as Arc<dyn RustPackage>,
-            // The two seed-only packages of the seed tests (plan 4d, U4 and U5): an app installs them by name only.
+            // The seed-only packages of the seed tests (plan 4d, U4, U5, the serial place and the end of a Rust seed): an app
+            // installs them by name only.
             Arc::new(ferrobase_pkg_fbtest::put_probe()),
             Arc::new(ferrobase_pkg_fbtest::scope_probe()),
+            Arc::new(ferrobase_pkg_fbtest::serial_probe()),
+            Arc::new(ferrobase_pkg_fbtest::stop_probe()),
         ],
     ]
     .concat();
@@ -39,7 +42,7 @@ mod tests {
     #[test]
     fn the_binary_lists_fbtest_with_test_support() {
         let list = compiled_in().expect("each decl passes its check");
-        assert_eq!(list.names().collect::<Vec<_>>(), ["fbtest", "fbputprobe", "fbscopeprobe"]);
+        assert_eq!(list.names().collect::<Vec<_>>(), ["fbtest", "fbputprobe", "fbscopeprobe", "fbserialprobe", "fbstopprobe"]);
         assert!(list.find("fbtest").is_some());
     }
 }

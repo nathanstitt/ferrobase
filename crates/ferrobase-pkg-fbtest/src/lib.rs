@@ -13,6 +13,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use ferrobase_data::WriteError;
+use ferrobase_js::seed::SeedUserArgs;
 use ferrobase_js::{Cardinality, EntryOutcome, RegistryDecl, RegistryForm, ValueFault};
 use ferrobase_packages::manifest::ConfigType;
 use ferrobase_packages::rust::{CapabilitiesDecl, EmbeddedMigration, KeyDecl, ListenerDecl, PackageDecl};
@@ -20,6 +21,7 @@ use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFutu
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tracing::Instrument;
+use zeroize::Zeroizing;
 
 /// The most bytes of a token and of a label.
 const MAX_TEXT_BYTES: usize = 64;
@@ -102,6 +104,25 @@ pub const SCOPE_PROBE_DECL: PackageDecl = PackageDecl {
     description: "The seed of this package writes the private table of another package, to test its scope",
     ..PUT_PROBE_DECL
 };
+
+/// The declaration of `fbserialprobe`: a package with a seed that puts many rows of `fbtest/items`, each with a new id and a
+/// time of the seed clock, to test that a fresh run keeps the JS `after` runs and the jobs until the seed ends (ruling 32).
+pub const SERIAL_PROBE_DECL: PackageDecl = PackageDecl {
+    name: "fbserialprobe",
+    description: "The seed of this package puts many rows, to test that a Rust seed holds the serial place of a fresh run",
+    ..PUT_PROBE_DECL
+};
+
+/// The declaration of `fbstopprobe`: a package with a seed that puts rows on a blocking thread until a put fails, and that
+/// never returns, to test the end of a Rust seed at `seed.limitMs`.
+pub const STOP_PROBE_DECL: PackageDecl = PackageDecl {
+    name: "fbstopprobe",
+    description: "The seed of this package never ends, to test that the run stops its blocking work",
+    ..PUT_PROBE_DECL
+};
+
+/// The rows that `fbserialprobe` puts.
+pub const SERIAL_ROWS: usize = 40;
 
 /// The row that `fbputprobe` puts and its test makes: a row of a user, which no seed owns.
 pub const USER_ROW: &str = "user-row-1";
@@ -247,6 +268,61 @@ pub fn put_probe() -> impl RustPackage {
 /// The seed-only test package of the scope (U4).
 pub fn scope_probe() -> impl RustPackage {
     Probe { decl: &SCOPE_PROBE_DECL, seed: |cx| Box::pin(seed_scope_probe(cx)) }
+}
+
+/// The seed-only test package of the serial place of a Rust seed.
+pub fn serial_probe() -> impl RustPackage {
+    Probe { decl: &SERIAL_PROBE_DECL, seed: |cx| Box::pin(seed_serial_probe(cx)) }
+}
+
+/// The seed-only test package of the end of a Rust seed at its limit.
+pub fn stop_probe() -> impl RustPackage {
+    Probe { decl: &STOP_PROBE_DECL, seed: |cx| Box::pin(seed_stop_probe(cx)) }
+}
+
+/// The seed of `fbserialprobe`: for each of `serial-00` to `serial-39`, a user with that name (a record write of `users`,
+/// which starts the `after` hooks of a JS package), then the row of `fbtest/items` with that id and a title of a new id and a
+/// time of the seed clock.
+async fn seed_serial_probe(cx: SeedContext) -> Result<(), PackageError> {
+    for number in 0..SERIAL_ROWS {
+        let name = format!("serial-{number:02}");
+        let args = SeedUserArgs {
+            id: None,
+            email: format!("{name}@example.test"),
+            role: "member".to_string(),
+            name: Some(name.clone()),
+            username: None,
+            superuser: false,
+            password: Zeroizing::new("seed-password".to_string()),
+        };
+        cx.create_user(args)
+            .await
+            .map_err(|error| PackageError { code: "fbtest_seed_user", message: format!("{}: {}", error.code, error.message) })?;
+        let cx = cx.clone();
+        blocking(move || {
+            let title = format!("{}:{}", cx.new_id(), cx.now_ms());
+            cx.put("fbtest/items", &name.clone(), move |tx, exists| put_item(tx, exists, &name, &title)).map_err(|error| seed_error(&error))
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// The seed of `fbstopprobe`: puts the rows `stop-<n>` on a blocking thread that it does not wait for, until a put fails; then
+/// logs `fbstopprobe_stopped` with the count of the puts and the code of the failure. The seed itself never returns.
+async fn seed_stop_probe(cx: SeedContext) -> Result<(), PackageError> {
+    drop(tokio::task::spawn_blocking(move || {
+        let mut puts: u64 = 0;
+        loop {
+            let id = format!("stop-{puts:06}");
+            if let Err(error) = cx.put("fbtest/items", &id.clone(), move |tx, exists| put_item(tx, exists, &id, "stop")) {
+                tracing::info!("fbstopprobe_stopped: {puts} puts, then {}", error.code());
+                return;
+            }
+            puts += 1;
+        }
+    }));
+    std::future::pending().await
 }
 
 impl RustPackage for Probe {

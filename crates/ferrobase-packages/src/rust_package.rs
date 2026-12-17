@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::TcpListener;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::seed::{SeedSource, seed_row_id};
@@ -183,7 +184,11 @@ impl PackageContext {
 /// }
 /// ```
 ///
-/// The database calls block the thread: an async seed runs them in `spawn_blocking` with a clone of the context.
+/// The database calls block the thread: an async seed runs them in `spawn_blocking` with a clone of the context. When the
+/// seed ends (it returns, fails or meets `seed.limitMs`), each later [`SeedContext::put`] fails with `seed_ended`, and the run
+/// waits until each clone of the context is dropped before it goes on: a blocking work must stop at that failure (or at
+/// [`SeedContext::is_ended`]) and drop its clone. A clone of `db()` that the work holds apart from the context is not
+/// waited for.
 #[derive(Clone)]
 pub struct SeedContext {
     package: PackageName,
@@ -192,10 +197,33 @@ pub struct SeedContext {
     run: SeedRunInfo,
     seed: Arc<SeedSource>,
     services: Arc<dyn SeedServices>,
+    /// Set by the run when the seed ends.
+    ended: Arc<AtomicBool>,
+    /// One sender for each clone: the run's [`SeedEnd::stopped`] ends when the last clone drops. It never sends.
+    _live: mpsc::Sender<()>,
+}
+
+/// The run's side of a [`SeedContext`]: it ends the seed and waits for the clones of the context.
+pub struct SeedEnd {
+    ended: Arc<AtomicBool>,
+    live: mpsc::Receiver<()>,
+}
+
+impl SeedEnd {
+    /// Ends the seed: each later put of each clone fails with `seed_ended`.
+    pub fn end(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
+
+    /// Blocks until each clone of the context is dropped. Blocking: call it on a blocking thread.
+    pub fn wait_stopped(self) {
+        // `recv` fails only when each sender (each clone) is gone; no clone sends.
+        while self.live.recv().is_ok() {}
+    }
 }
 
 impl SeedContext {
-    /// A context of the seed of `package` in the run `run`.
+    /// A context of the seed of `package` in the run `run`, and the run's end of it.
     #[must_use]
     pub fn new(
         package: PackageName,
@@ -204,8 +232,17 @@ impl SeedContext {
         run: SeedRunInfo,
         seed: Arc<SeedSource>,
         services: Arc<dyn SeedServices>,
-    ) -> SeedContext {
-        SeedContext { package, db, database, run, seed, services }
+    ) -> (SeedContext, SeedEnd) {
+        let ended = Arc::new(AtomicBool::new(false));
+        let (live, receiver) = mpsc::channel();
+        let cx = SeedContext { package, db, database, run, seed, services, ended: ended.clone(), _live: live };
+        (cx, SeedEnd { ended, live: receiver })
+    }
+
+    /// True after the seed ended: a blocking work stops and drops its clone.
+    #[must_use]
+    pub fn is_ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
     }
 
     /// The package.
@@ -257,15 +294,18 @@ impl SeedContext {
     /// the row as they were changes only the mark. Blocking: call it on a blocking thread.
     ///
     /// # Errors
-    /// `seed_row_not_seeded` (the row exists and is not owned; rolled back), `seed_put_no_row` (after `work`, no row has the
-    /// id `id`; rolled back), `unknown_collection`, `collection_not_a_peer`,
-    /// `package_scope`, the `WriteError` of `work`.
+    /// `seed_ended` (the seed ended; nothing is written), `seed_row_not_seeded` (the row exists and is not owned; rolled
+    /// back), `seed_put_no_row` (after `work`, no row has the id `id`; rolled back), `unknown_collection`,
+    /// `collection_not_a_peer`, `package_scope`, the `WriteError` of `work`.
     pub fn put(
         &self,
         collection: &str,
         id: &str,
         work: impl FnOnce(&rusqlite::Transaction<'_>, bool) -> Result<(), WriteError> + Send + 'static,
     ) -> Result<(), WriteError> {
+        if self.is_ended() {
+            return Err(WriteError::SeedPut { code: SEED_ENDED, message: format!("the seed of {} ended; stop its work", self.package) });
+        }
         let name = CollectionName::parse(collection).map_err(|_| WriteError::SeedPut {
             code: "unknown_collection",
             message: "the address of a collection is `<package>/<collection>`".to_string(),
@@ -274,10 +314,18 @@ impl SeedContext {
     }
 
     /// Creates the user, or sets a user of this seed back (ruling 12): the same service as `ctx.users.create` of a JS seed.
+    /// After the end of the seed it fails with `seed_ended`.
     pub fn create_user(&self, args: SeedUserArgs) -> SeedFuture<Result<SeedUser, SeedServiceError>> {
+        if self.is_ended() {
+            let error = SeedServiceError::new(SEED_ENDED, &format!("the seed of {} ended; stop its work", self.package));
+            return Box::pin(async move { Err(error) });
+        }
         self.services.create_user(self.package.clone(), self.run.clone(), args)
     }
 }
+
+/// The code of a put or a user call after the end of its seed.
+const SEED_ENDED: &str = "seed_ended";
 
 /// Stops the services of a started package. The caller calls `stop`. A handle that drops with no `stop` (a later package
 /// failed to start) must still leave no task: a package ties its tasks to the closure that it gives to `new`, so that
