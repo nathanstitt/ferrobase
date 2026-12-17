@@ -22,6 +22,7 @@ mod kv;
 pub mod names;
 pub mod order;
 pub mod package_lock;
+pub mod package_ops;
 pub mod package_scope;
 pub mod packages;
 mod raw_sql;
@@ -40,6 +41,7 @@ mod shifted_clock;
 mod stamp;
 mod trace;
 mod tx;
+pub mod uninstall;
 mod wire;
 mod write_key;
 
