@@ -11,7 +11,8 @@ mod common;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
-use ferrobase::CORE_API_SEGMENTS;
+use ferrobase::{CORE_API_SEGMENTS, CORE_PATH_PREFIXES};
+use ferrobase_build::RESERVED_MOUNTS;
 use ferrobase_data::{NameError, PackageName, first_table_word};
 
 /// The names of the `_` tables of the database of a data directory that `serve` has opened on the example app: the open
@@ -131,5 +132,25 @@ fn each_core_api_segment_is_reserved() {
     assert_eq!(PackageName::parse("app"), Err(NameError::ReservedPackage("app".to_string())));
     for segment in CORE_API_SEGMENTS {
         assert_eq!(PackageName::parse(segment), Err(NameError::ReservedPackage((*segment).to_string())), "{segment}");
+    }
+}
+
+/// R3 (plan 4e, ruling 58): the first segment of each core path that a package name can take is a reserved mount, so a
+/// package of that name cannot mount routes that the core would hide. A new core path with a free name fails here.
+#[test]
+fn each_core_path_word_that_a_package_can_take_is_a_reserved_mount() {
+    let mut takeable = Vec::new();
+    for prefix in CORE_PATH_PREFIXES {
+        let word = prefix.trim_start_matches('/').split('/').next().unwrap_or_default();
+        if PackageName::parse(word).is_ok() {
+            takeable.push(word);
+        }
+    }
+    assert!(takeable.contains(&"status") && takeable.contains(&"hot"), "{takeable:?}");
+    for word in takeable {
+        assert!(RESERVED_MOUNTS.contains(&word), "{word} is a core path and no reserved mount");
+    }
+    for mount in RESERVED_MOUNTS {
+        assert!(PackageName::parse(mount).is_ok(), "{mount} is a reserved name of the core already; it needs no reserved mount");
     }
 }

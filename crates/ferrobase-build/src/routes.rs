@@ -283,7 +283,11 @@ fn walk_route_files(root: &Path, label: &str, mut skipped: Option<&mut Vec<Strin
     let mut walk = walkdir::WalkDir::new(root).follow_links(false).min_depth(1).into_iter();
     while let Some(entry) = walk.next() {
         let entry = entry.map_err(|e| {
-            let path = e.path().map_or_else(|| root.to_path_buf(), Path::to_path_buf);
+            // The label, not the canonical path: a companion in a store has a path of the machine.
+            let path = match e.path().map(|p| relative(root, p)) {
+                Some(rel) if !rel.is_empty() && Path::new(&rel).is_relative() => format!("{label}/{rel}"),
+                _ => label.to_string(),
+            };
             io("read", path)(e.into())
         })?;
         let name = entry.file_name().to_string_lossy();
@@ -296,11 +300,9 @@ fn walk_route_files(root: &Path, label: &str, mut skipped: Option<&mut Vec<Strin
             if is_dir {
                 walk.skip_current_dir();
             }
-            if is_script || entry.path().is_dir() {
-                skipped.push(format!(
-                    "{label}/{rel}: route_file_ignored: a hidden file or directory and a node_modules directory are no routes; it is ignored"
-                ));
-            }
+            skipped.push(format!(
+                "{label}/{rel}: route_file_ignored: a hidden file or directory and a node_modules directory are no routes; it is ignored"
+            ));
             continue;
         }
         // A link that could be a route (a `.ts` or `.tsx` name, or a directory that the walk would enter) is refused. Any
@@ -461,10 +463,16 @@ fn package_route_files(
     let root = match package.dir.join(routes).canonicalize() {
         Ok(root) => root,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(io("read", package.dir.join(routes))(error)),
+        Err(error) => return Err(io("read", label.as_str())(error)),
     };
     if !root.is_dir() {
         return Ok(Vec::new());
+    }
+    // The package directory may be a link (ruling 38), but `routes` may not lead out of it: a link at `routes`, or at a
+    // part of it, would put files of another place into the bundle under this package's label (ruling 5).
+    let inside = package.dir.canonicalize().is_ok_and(|dir| root.starts_with(dir));
+    if !inside {
+        return Err(refused_link(&label));
     }
     Ok(walk_route_files(&root, &label, Some(warnings))?
         .into_iter()
@@ -475,7 +483,11 @@ fn package_route_files(
 /// The first names of the paths that the core (or dev) answers before any route: a package of these names cannot mount
 /// routes (ruling 58). The names are the ones of `CORE_PATH_PREFIXES` in the `ferrobase` crate that a route of the app can
 /// meet, and `index`, the home of the shell.
-const RESERVED_MOUNTS: &[&str] = &["index", "status", "message", "hot", "symbolicate"];
+pub const RESERVED_MOUNTS: &[&str] = &["index", "status", "message", "hot", "symbolicate"];
+
+/// The targets whose route files count for ruling 6: a file that is a route of one of them is at its mount.
+const MOUNT_TARGETS: [ClientTarget; 3] =
+    [ClientTarget::Web, ClientTarget::Native(crate::native::Platform::Ios), ClientTarget::Native(crate::native::Platform::Android)];
 
 /// The mounts of `packages` against the files of the shell (rulings 6 and 58): the first conflict, by key order.
 fn check_mounts(shell: &[Candidate], packages: &[(&ClientPackage, String)]) -> Result<(), BuildError> {
@@ -545,9 +557,17 @@ pub(crate) fn scan_routes_for(app: &Path, target: ClientTarget) -> Result<RouteS
 pub(crate) fn scan_routes_with(app: &Path, target: ClientTarget, packages: &[ClientPackage]) -> Result<RouteScan, BuildError> {
     let mut warnings = Vec::new();
     let mut shell = Vec::new();
+    let mut every_target = Vec::new();
     for file in route_glob(app)? {
-        if let Some(found) = candidate(target, file.clone(), file, &mut warnings)? {
+        if let Some(found) = candidate(target, file.clone(), file.clone(), &mut warnings)? {
             shell.push(found);
+        }
+        // Ruling 6 is about the key, which exists on each target: `app/notes.ios.tsx` is at the mount of `notes` on
+        // the web too. Errors and warnings of a file are the ones of `target` above.
+        for other in MOUNT_TARGETS {
+            if let Ok(Some(found)) = candidate(other, file.clone(), file.clone(), &mut Vec::new()) {
+                every_target.push(found);
+            }
         }
     }
     let mut mounts = Vec::new();
@@ -556,7 +576,7 @@ pub(crate) fn scan_routes_with(app: &Path, target: ClientTarget, packages: &[Cli
             mounts.push((package, routes.as_str(), routes_label(app, package, routes)?));
         }
     }
-    check_mounts(&shell, &mounts.iter().map(|(package, _, label)| (*package, label.clone())).collect::<Vec<_>>())?;
+    check_mounts(&every_target, &mounts.iter().map(|(package, _, label)| (*package, label.clone())).collect::<Vec<_>>())?;
     let mut found_all = shell;
     for (package, routes, _) in &mounts {
         for (key, file) in package_route_files(app, package, routes, &mut warnings)? {
@@ -726,12 +746,21 @@ pub(crate) fn route_table_files(routes: &[Route]) -> Vec<String> {
 /// The entries of One's route table, sorted by key: `(key, Some(file))` for a route file and `(fallback key, None)` for
 /// a plain file that One's router needs a key for (the client never loads it). A key has no first `/`.
 pub(crate) fn route_table_entries(routes: &[Route]) -> Vec<(String, Option<String>)> {
-    let mut entries: Vec<(String, Option<String>)> = routes
-        .iter()
-        .flat_map(|r| std::iter::once((r.key.clone(), Some(slash(&r.file)))).chain(r.fallback_key.iter().map(|key| (key.clone(), None))))
-        .collect();
-    entries.sort();
-    entries
+    table_rows(routes).into_iter().map(|(key, file, is_fallback)| (key, (!is_fallback).then_some(file))).collect()
+}
+
+/// `(key, file, is a fallback)` for each key of the table, sorted by key: the one place that knows which keys a route
+/// gives. A fallback's file is the plain file beside the platform file.
+fn table_rows(routes: &[Route]) -> Vec<(String, String, bool)> {
+    let mut rows = Vec::new();
+    for route in routes {
+        rows.push((route.key.clone(), slash(&route.file), false));
+        if let (Some(key), Some(file)) = (&route.fallback_key, &route.fallback) {
+            rows.push((key.clone(), slash(file), true));
+        }
+    }
+    rows.sort();
+    rows
 }
 
 /// Ports One's `virtual:one-entry` for a web SPA: the route table and the `createApp` call. The
@@ -742,17 +771,9 @@ pub(crate) fn route_table_entries(routes: &[Route]) -> Vec<(String, Option<Strin
 #[must_use]
 pub fn route_table_module(routes: &[Route]) -> String {
     // The web build loads the plain file of a `.web` route too, as it always did: its key maps to its own file.
-    let mut pairs: Vec<(&str, String)> = Vec::new();
-    for route in routes {
-        pairs.push((&route.key, slash(&route.file)));
-        if let (Some(key), Some(file)) = (&route.fallback_key, &route.fallback) {
-            pairs.push((key, slash(file)));
-        }
-    }
-    pairs.sort();
-    let table: String = pairs
+    let table: String = table_rows(routes)
         .iter()
-        .map(|(key, file)| format!("  {}: () => import({}),\n", json_string(&format!("/{key}")), json_string(&format!("./{file}"))))
+        .map(|(key, file, _)| format!("  {}: () => import({}),\n", json_string(&format!("/{key}")), json_string(&format!("./{file}"))))
         .collect();
     format!(
         "import {{ createApp, registerPreloadedRoute as _registerPreloadedRoute }} from 'one'\n\
@@ -1051,15 +1072,106 @@ mod tests {
             "packages/notes/routes/.hidden.tsx",
             "packages/notes/routes/.private/x.tsx",
             "packages/notes/routes/node_modules/y/index.tsx",
+            "packages/notes/routes/.DS_Store",
         ]);
         let scan = scan_routes_with(app.path(), ClientTarget::Web, &[package(app.path(), "notes", Some("routes"))]).unwrap();
         assert_eq!(files_of(&scan), [("app/notes/index.tsx", "packages/notes/routes/index.tsx")]);
         let ignored: Vec<_> = scan.warnings.iter().filter(|w| w.contains("route_file_ignored")).collect();
-        assert_eq!(ignored.len(), 3, "{:?}", scan.warnings);
-        for path in ["routes/.hidden.tsx", "routes/.private", "routes/node_modules"] {
+        assert_eq!(ignored.len(), 4, "{:?}", scan.warnings);
+        for path in ["routes/.hidden.tsx", "routes/.private", "routes/node_modules", "routes/.DS_Store"] {
             let expected = format!("packages/notes/{path}: route_file_ignored");
             assert_eq!(ignored.iter().filter(|w| w.starts_with(&expected)).count(), 1, "{path}: {ignored:?}");
         }
+    }
+
+    /// Fix round 1, issue 1: a link at `routes`, or at a part of it, leads out of the package.
+    #[test]
+    fn r5_a_routes_directory_that_is_a_link_out_of_the_package_is_refused() {
+        let outside = app_with(&["x.tsx", "b/y.tsx"]);
+        let app = app_with(&["packages/notes/other/index.tsx"]);
+        std::os::unix::fs::symlink(outside.path(), app.path().join("packages/notes/routes")).unwrap();
+        let error = scan_routes_with(app.path(), ClientTarget::Web, &[package(app.path(), "notes", Some("routes"))]).unwrap_err();
+        assert!(
+            matches!(&error, BuildError::InvalidRouteFile { file, reason } if file == "packages/notes/routes" && reason.contains("link")),
+            "{error:?}"
+        );
+        // A link at a part of a longer `routes`.
+        std::os::unix::fs::symlink(outside.path(), app.path().join("packages/notes/a")).unwrap();
+        let error = scan_routes_with(app.path(), ClientTarget::Web, &[package(app.path(), "notes", Some("a/b"))]).unwrap_err();
+        assert!(matches!(&error, BuildError::InvalidRouteFile { file, .. } if file == "packages/notes/a/b"), "{error:?}");
+        // Twin: a link that stays inside the package is no escape.
+        let app = app_with(&["packages/notes/real/index.tsx"]);
+        std::os::unix::fs::symlink(app.path().join("packages/notes/real"), app.path().join("packages/notes/routes")).unwrap();
+        let scan = scan_routes_with(app.path(), ClientTarget::Web, &[package(app.path(), "notes", Some("routes"))]).unwrap();
+        assert_eq!(files_of(&scan), [("app/notes/index.tsx", "packages/notes/routes/index.tsx")]);
+    }
+
+    /// Fix round 1, issue 2: ruling 6 is about the key, which exists on every target.
+    #[test]
+    fn r4_a_platform_file_of_the_shell_at_a_mount_is_refused_on_every_target() {
+        use crate::native::Platform;
+        // The first file in key order is reported: `.ios` and `.native` sort before `.tsx`, `.web` after it.
+        for (shell, first) in [
+            ("app/notes.ios.tsx", "app/notes.ios.tsx"),
+            ("app/notes.web.tsx", "app/notes.tsx"),
+            ("app/notes.native.tsx", "app/notes.native.tsx"),
+        ] {
+            let app = app_with(&[shell, "app/notes.tsx", "packages/notes/routes/index.tsx"]);
+            let packages = [package(app.path(), "notes", Some("routes"))];
+            for target in [ClientTarget::Web, ClientTarget::Native(Platform::Ios), ClientTarget::Native(Platform::Android)] {
+                let error = scan_routes_with(app.path(), target, &packages).unwrap_err();
+                assert!(
+                    matches!(&error, BuildError::RouteConflictPackage { package, file, .. } if package == "notes" && file == first),
+                    "{shell} {target:?}: {error:?}"
+                );
+            }
+        }
+        // A platform file with no plain file is no route of the web, and it is still a file at the mount.
+        let app = app_with(&["app/notes.ios.tsx", "packages/notes/routes/index.tsx"]);
+        let error = scan_routes_with(app.path(), ClientTarget::Web, &[package(app.path(), "notes", Some("routes"))]).unwrap_err();
+        assert!(matches!(&error, BuildError::RouteConflictPackage { file, .. } if file == "app/notes.ios.tsx"), "{error:?}");
+    }
+
+    /// Fix round 1: the first conflict in key order is the one that is reported.
+    #[test]
+    fn r4_the_first_conflict_in_key_order_is_reported() {
+        let app = app_with(&["app/notes/z.tsx", "app/notes/a.tsx", "app/(g)/notes/b.tsx", "packages/notes/routes/index.tsx"]);
+        let error = scan_routes_with(app.path(), ClientTarget::Web, &[package(app.path(), "notes", Some("routes"))]).unwrap_err();
+        assert!(matches!(&error, BuildError::RouteConflictPackage { file, .. } if file == "app/(g)/notes/b.tsx"), "{error:?}");
+    }
+
+    /// Fix round 1: a routes directory that is missing or is a file gives no routes; a package directory that is not
+    /// below the app is refused.
+    #[test]
+    fn a_missing_routes_directory_gives_no_routes_and_a_foreign_package_directory_is_refused() {
+        let app = app_with(&["app/index.tsx", "packages/notes/routes"]);
+        let scan = scan_routes_with(app.path(), ClientTarget::Web, &[package(app.path(), "notes", Some("routes"))]).unwrap();
+        assert_eq!(files_of(&scan), [("app/index.tsx", "app/index.tsx")]);
+        let scan = scan_routes_with(app.path(), ClientTarget::Web, &[package(app.path(), "other", Some("routes"))]).unwrap();
+        assert_eq!(files_of(&scan), [("app/index.tsx", "app/index.tsx")]);
+        let elsewhere = app_with(&["routes/index.tsx"]);
+        let mut foreign = package(app.path(), "notes", Some("routes"));
+        foreign.dir = elsewhere.path().to_path_buf();
+        let error = scan_routes_with(app.path(), ClientTarget::Web, &[foreign]).unwrap_err();
+        assert!(matches!(&error, BuildError::InvalidRouteFile { reason, .. } if reason.contains("not below the app")), "{error:?}");
+    }
+
+    /// Fix round 1: a read error names a path relative to the app, never the canonical one.
+    #[test]
+    fn a_read_error_in_a_package_walk_names_a_path_relative_to_the_app() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let store = app_with(&["routes/sub/x.tsx"]);
+        let app = app_with(&[]);
+        std::fs::create_dir_all(app.path().join("node_modules/@acme")).unwrap();
+        std::os::unix::fs::symlink(store.path(), app.path().join("node_modules/@acme/x-client")).unwrap();
+        let sub = store.path().join("routes/sub");
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut companion = package(app.path(), "x", Some("routes"));
+        companion.dir = app.path().join("node_modules/@acme/x-client");
+        let result = scan_routes_with(app.path(), ClientTarget::Web, &[companion]);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = result.unwrap_err();
+        assert!(matches!(&error, BuildError::Io { path, .. } if path == Path::new("node_modules/@acme/x-client/routes/sub")), "{error:?}");
     }
 
     /// R6 (ruling 58).
