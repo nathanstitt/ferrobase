@@ -1364,14 +1364,22 @@ fn starts_of(packages: &[crate::app::Package]) -> ferrobase_build::ServerEntries
         .collect()
 }
 
-/// As [`server_entries_of`], for the app in `dir`: loads the manifests of its packages.
+/// Sets the server entries and the client packages of `app` on `watch` (ruling 2).
+pub(crate) fn set_watch_packages(watch: &ferrobase_build::CompileWatch, app: &App) {
+    watch.set_server_entries(server_entries_of(app));
+    watch.set_client_packages(app.client_packages());
+}
+
+/// As [`set_watch_packages`], for the app in `dir`: loads the manifests of its packages.
 ///
 /// # Errors
 /// The app's manifests do not load (the errors of `app::base_set`).
-pub(crate) async fn server_entries_at(dir: &std::path::Path) -> anyhow::Result<ferrobase_build::ServerEntries> {
+pub(crate) async fn watch_packages_at(watch: &ferrobase_build::CompileWatch, dir: &std::path::Path) -> anyhow::Result<()> {
     let rust = crate::rust_packages::compiled_in()?;
     let packages = crate::app::base_set(dir, &mut std::collections::BTreeSet::new(), &rust).await?;
-    Ok(starts_of(&packages))
+    watch.set_server_entries(starts_of(&packages));
+    watch.set_client_packages(crate::app::client_packages_of(&packages));
+    Ok(())
 }
 
 /// The packages that the code of a package may address: every package of the base set, with its peers.

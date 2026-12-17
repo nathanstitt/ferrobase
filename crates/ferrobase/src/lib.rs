@@ -642,16 +642,17 @@ async fn build_web(
 ) -> anyhow::Result<()> {
     let app_argument = app.dir.to_string_lossy().into_owned();
     let (server, _) = backend::build_server_bundle(app, &server_fields_modules, &app_argument).await;
-    let server_entries = backend::server_entries_of(app);
     // The client code gets the schema version of this server as a define: its `hello` sends it, and the server closes a
     // client of another version (protocol 7). A prebuilt directory (`ferrobase build`) has none: the build does not know
     // the manager roles of the server that will serve it.
     let schema_version =
         backend::schema_version_of(app).with_context(|| format!("the schema version of {} was not computed", app.dir.display()))?;
+    let watch = ferrobase_build::CompileWatch::default();
+    backend::set_watch_packages(&watch, app);
     let app = &app.dir;
     let server = server.with_context(|| format!("the web build of {} failed", app.display()))?;
     let mut options = BuildOptions {
-        watch: ferrobase_build::CompileWatch::default().with_server_entries(server_entries),
+        watch,
         minify,
         source_maps,
         env: ferrobase_build::process_environment(),
@@ -1686,8 +1687,16 @@ async fn start(
     // stops the start, as a failed web build does; a store that is damaged does not (`release_at_start`).
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
     let native = &settings.native;
-    let released =
-        ota::release_at_start(&inputs.app.dir, &backend::server_entries_of(&inputs.app), data, native, now, &schema_version).await?;
+    let released = ota::release_at_start(
+        &inputs.app.dir,
+        &backend::server_entries_of(&inputs.app),
+        &inputs.app.client_packages(),
+        data,
+        native,
+        now,
+        &schema_version,
+    )
+    .await?;
     // The update store. One bad OTA file must not stop the web app and sync (review of Task 14, item 2): a store that
     // does not load, or a line that does not verify, offers no update, with an `ERROR` line.
     let plain_js = if native.allow_plain_js { ota::PlainJs::Allow } else { ota::PlainJs::Refuse };

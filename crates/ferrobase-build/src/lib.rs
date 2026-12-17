@@ -1,6 +1,7 @@
 //! Builds with Rolldown, with no Node: the server module, each package's schema bundle, the web SPA
 //! and the React Native bundle; and the runtime fingerprint of an app binary for each platform.
 mod assets;
+mod client_packages;
 #[cfg(feature = "test-support")]
 pub mod compiler_bounds;
 mod css;
@@ -34,6 +35,7 @@ mod text;
 mod uniwind;
 mod web;
 
+pub use client_packages::{ClientNav, ClientPackage, ClientPackages, ClientSettings};
 pub use diagnostic::{Diagnostic, hides_text, printable};
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
 pub use error::{BuildError, CrossPackageImport, FailedBuild};

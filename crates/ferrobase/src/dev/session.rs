@@ -1464,7 +1464,11 @@ impl DevSession {
             seq: backend.seq,
             last_version: backend.schema_version.clone(),
             backend: Some(backend),
-            watch: ferrobase_build::CompileWatch::default().with_server_entries(crate::backend::server_entries_of(&inputs.app)),
+            watch: {
+                let watch = ferrobase_build::CompileWatch::default();
+                crate::backend::set_watch_packages(&watch, &inputs.app);
+                watch
+            },
             entries_moved: false,
             inputs,
             settings,
@@ -2308,6 +2312,11 @@ impl DevSession {
         if entries != self.watch.server_entries() {
             self.watch.set_server_entries(entries);
             self.entries_moved = true;
+        }
+        // Task 13 makes a change of the client packages a Routes batch; until then no build reads them.
+        let client_packages = new.app.client_packages();
+        if client_packages != self.watch.client_packages() {
+            self.watch.set_client_packages(client_packages);
         }
         let new = Arc::new(new);
         let Some(running) = &self.backend else {

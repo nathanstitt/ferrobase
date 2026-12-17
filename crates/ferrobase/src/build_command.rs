@@ -474,7 +474,7 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
     set_step(&step, "building the web app");
     tracing::info!("building the web app");
     let stale_types = crate::types_command::stale_declaration_warnings(&app, &args.app).map_err(|e| failure_of(&e, "app_invalid"))?;
-    watch.set_server_entries(crate::backend::server_entries_of(&app));
+    crate::backend::set_watch_packages(&watch, &app);
     let options = BuildOptions {
         minify: args.minify,
         source_maps: args.source_maps.clone().map_or(SourceMaps::None, SourceMaps::Directory),

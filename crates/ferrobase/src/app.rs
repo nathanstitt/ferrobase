@@ -10,7 +10,7 @@ use ferrobase_data::{PackageGrants, PackageName, PackageRow, Schema, grants::Gra
 use ferrobase_js::{Catalogue, CatalogueError, PoolSettings};
 use ferrobase_packages::{
     grants::asked_of,
-    manifest::{CompiledManifest, ManifestError},
+    manifest::{CompiledManifest, ConfigType, ManifestError},
     npm::{AppPin, NpmName},
     rust::compile_rust,
     rust_package::{RustPackage, RustPackages},
@@ -696,6 +696,49 @@ pub fn npm_pins(app: &Path) -> anyhow::Result<Vec<AppPin>> {
     Ok(pins)
 }
 
+/// The client parts of `packages`, in name order (see [`App::client_packages`]).
+pub(crate) fn client_packages_of(packages: &[Package]) -> ferrobase_build::ClientPackages {
+    let mut found: Vec<_> = packages.iter().filter_map(client_package_of).collect();
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found
+}
+
+/// The client parts of one package; `None` for a package with no directory of its own (a Rust package, until Task 11).
+fn client_package_of(package: &Package) -> Option<ferrobase_build::ClientPackage> {
+    let dir = package.local_dir()?;
+    let manifest = &package.manifest;
+    let name = package.name.as_str();
+    let full_key = |key: &str| format!("pkg.{name}.{key}");
+    let client = &manifest.client;
+    Some(ferrobase_build::ClientPackage {
+        name: name.to_string(),
+        version: manifest.version.clone(),
+        dir: dir.to_path_buf(),
+        companion_missing: None,
+        routes: client.routes.clone(),
+        nav: client.nav.as_ref().map(|nav| ferrobase_build::ClientNav {
+            label: nav.label.clone(),
+            icon: nav.icon.clone(),
+            order: nav.order,
+        }),
+        settings: client
+            .settings
+            .iter()
+            .map(|screen| ferrobase_build::ClientSettings {
+                id: screen.id.clone(),
+                label: screen.label.clone(),
+                component: screen.component.clone(),
+            })
+            .collect(),
+        help: client.help.clone(),
+        native_modules: manifest.native_modules.clone(),
+        schema: manifest.schema.clone(),
+        required_peers: manifest.required_peers().into_iter().map(str::to_string).collect(),
+        help_tokens: client.help_tokens.iter().map(|(token, source)| (token.clone(), full_key(&source.setting))).collect(),
+        config_bools: manifest.config.iter().filter(|(_, key)| key.key_type == ConfigType::Bool).map(|(key, _)| full_key(key)).collect(),
+    })
+}
+
 impl App {
     /// Loads the base set of `packages/*` (each manifest, checked as a set, in dependency order) and the merged schema of
     /// their `schema.ts` files, with `manager_roles` (the setting `auth.managerRoles`) in the core rules. The core text
@@ -743,6 +786,12 @@ impl App {
         let (schema, texts) = crate::schema::compiled_schemas_with_files(dir, &packages, read, manager_roles).await?;
         let compiled = texts.into_iter().map(|(name, json)| (name.to_string(), json)).collect();
         Ok(App { dir: dir.to_path_buf(), schema, packages, compiled, rust })
+    }
+
+    /// The client parts of each package of the app, in name order (ruling 3). Task 11 adds the Rust packages.
+    #[must_use]
+    pub fn client_packages(&self) -> ferrobase_build::ClientPackages {
+        client_packages_of(&self.packages)
     }
 
     /// The registries of the installed Rust packages, in dependency order (ruling 20). The core declares none, and an

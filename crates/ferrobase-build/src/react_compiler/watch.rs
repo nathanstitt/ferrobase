@@ -36,6 +36,8 @@ struct State {
     /// The `server` of the compiled manifest of each package. The watch is the one value that every options type of a
     /// build shares, so the guard of server code reads it here and the dev session replaces it when a manifest changes.
     server_entries: Mutex<crate::ServerEntries>,
+    /// The client parts of each package (ruling 2), set by the caller beside the server entries.
+    client_packages: Mutex<crate::ClientPackages>,
 }
 
 impl Default for CompileWatch {
@@ -54,7 +56,13 @@ impl CompileWatch {
     /// A watch that reports a compile after `threshold` (a test gives zero: each compile is then reported).
     #[must_use]
     pub fn slow_after(threshold: Duration) -> Self {
-        Self(Arc::new(State { threshold, running: Mutex::default(), slow: Mutex::default(), server_entries: Mutex::default() }))
+        Self(Arc::new(State {
+            threshold,
+            running: Mutex::default(),
+            slow: Mutex::default(),
+            server_entries: Mutex::default(),
+            client_packages: Mutex::default(),
+        }))
     }
 
     /// This watch, with the server entries `entries` (see [`CompileWatch::set_server_entries`]).
@@ -74,6 +82,25 @@ impl CompileWatch {
     #[must_use]
     pub fn server_entries(&self) -> crate::ServerEntries {
         self.0.server_entries.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// This watch, with the client packages `packages` (see [`CompileWatch::set_client_packages`]).
+    #[must_use]
+    pub fn with_client_packages(self, packages: crate::ClientPackages) -> Self {
+        self.set_client_packages(packages);
+        self
+    }
+
+    /// Replaces the client parts of the packages. A build whose caller gives none mounts no package. Every clone of the
+    /// watch sees it; a build reads it when it starts.
+    pub fn set_client_packages(&self, packages: crate::ClientPackages) {
+        *self.0.client_packages.lock().unwrap_or_else(PoisonError::into_inner) = packages;
+    }
+
+    /// The client packages (see [`CompileWatch::set_client_packages`]).
+    #[must_use]
+    pub fn client_packages(&self) -> crate::ClientPackages {
+        self.0.client_packages.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The time after which a compile is reported.

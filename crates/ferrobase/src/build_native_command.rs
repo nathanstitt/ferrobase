@@ -118,10 +118,9 @@ async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>, inte
     // error of the build itself (`app_dir_unreadable`): the manifests are read when there is one.
     let task = async move {
         if app.is_dir() {
-            let entries = crate::backend::server_entries_at(&app)
+            crate::backend::watch_packages_at(&options.watch, &app)
                 .await
                 .map_err(|error| BuildFailure::one(Diagnostic::new("app_invalid", format!("{error:#}"))))?;
-            options.watch.set_server_entries(entries);
         }
         ferrobase_build::build_native_with_report(&app, &out, &options).await.map_err(BuildFailure::of)
     };
