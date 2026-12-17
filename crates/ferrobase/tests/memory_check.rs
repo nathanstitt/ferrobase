@@ -1,9 +1,63 @@
 //! The memory check of an operation (plan 4c, task 10). The texts are fixed; no test reads the real memory.
 
-use ferrobase::memory::{check_memory, free_of, pool_need_bytes};
+use std::path::Path;
+
+use ferrobase::memory::{cgroup_free, check_memory, free_of, free_with_cgroup, pool_need_bytes};
 use ferrobase_js::{PoolSettings, RuntimeSettings};
 
 const MIB: u64 = 1024 * 1024;
+
+/// One level of a fake cgroup tree: `memory.max`, `memory.current` and an `inactive_file` line of `memory.stat`.
+fn level(root: &Path, path: &str, max: &str, current: &str, inactive_file: u64) {
+    let dir = root.join(path);
+    std::fs::create_dir_all(&dir).expect("dir");
+    std::fs::write(dir.join("memory.max"), format!("{max}\n")).expect("max");
+    std::fs::write(dir.join("memory.current"), format!("{current}\n")).expect("current");
+    std::fs::write(dir.join("memory.stat"), format!("anon 1\ninactive_file {inactive_file}\nactive_file 7\n")).expect("stat");
+}
+
+fn tree() -> tempfile::TempDir {
+    tempfile::tempdir().expect("tempdir")
+}
+
+#[test]
+fn the_tightest_cgroup_of_the_path_counts() {
+    let root = tree();
+    level(root.path(), "app.slice", "600", "100", 0);
+    level(root.path(), "app.slice/svc.service", "1000", "100", 0);
+    // The service has 900 left, its slice has 500 left.
+    assert_eq!(cgroup_free(root.path(), "0::/app.slice/svc.service\n"), Some(500));
+    // A parent with no limit leaves the limit of the child.
+    level(root.path(), "app.slice", "max", "100", 0);
+    assert_eq!(cgroup_free(root.path(), "0::/app.slice/svc.service\n"), Some(900));
+    // No limit anywhere: no cgroup value.
+    level(root.path(), "app.slice/svc.service", "max", "100", 0);
+    assert_eq!(cgroup_free(root.path(), "0::/app.slice/svc.service\n"), None);
+    // A path with `..` does not leave the root.
+    level(root.path(), "app.slice/svc.service", "1000", "100", 0);
+    assert_eq!(cgroup_free(root.path(), "0::/../app.slice/svc.service\n"), Some(900));
+    // A cgroup v1 line gives nothing.
+    assert_eq!(cgroup_free(root.path(), "4:memory:/app.slice\n"), None);
+}
+
+#[test]
+fn the_page_cache_is_not_used_memory() {
+    let root = tree();
+    level(root.path(), "svc", "1000", "900", 800);
+    assert_eq!(cgroup_free(root.path(), "0::/svc\n"), Some(900));
+    level(root.path(), "svc", "1000", "900", 0);
+    assert_eq!(cgroup_free(root.path(), "0::/svc\n"), Some(100));
+}
+
+#[test]
+fn the_cgroup_lowers_the_meminfo_value() {
+    let root = tree();
+    level(root.path(), "svc", "1073741824", "536870912", 0);
+    let text = meminfo(2_048_000);
+    assert_eq!(free_with_cgroup(&text, root.path(), "0::/svc\n"), Some(536_870_912));
+    assert_eq!(free_with_cgroup(&text, root.path(), "0::/missing\n"), Some(2_097_152_000));
+    assert_eq!(free_with_cgroup("", root.path(), "0::/svc\n"), None);
+}
 
 fn meminfo(kib: u64) -> String {
     format!("MemTotal:       4096000 kB\nMemFree:         100000 kB\nMemAvailable:  {kib} kB\nBuffers:           1000 kB\n")

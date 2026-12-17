@@ -1,13 +1,14 @@
 //! The memory of the process, for `ferrobase build`, and the free memory of the system, for the memory check of an
 //! operation (plan 4c, ruling 23).
 
+use std::path::Path;
+
 /// The free memory (ruling 23), or `None` on a system with no reader.
 #[must_use]
 pub fn available_bytes() -> Option<u64> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let max = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok();
-    let current = std::fs::read_to_string("/sys/fs/cgroup/memory.current").ok();
-    free_of(&meminfo, max.as_deref(), current.as_deref())
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    free_with_cgroup(&meminfo, Path::new("/sys/fs/cgroup"), &own)
 }
 
 /// The free memory from the text of `/proc/meminfo` (the `MemAvailable` line, in KiB), lowered to `memory.max -
@@ -28,12 +29,42 @@ pub fn free_of(meminfo: &str, cgroup_max: Option<&str>, cgroup_current: Option<&
     })
 }
 
+/// The free memory of the cgroup of the process.
+#[must_use]
+pub fn cgroup_free(root: &Path, proc_cgroup: &str) -> Option<u64> {
+    let own = proc_cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+    // A `..` or an empty part is dropped, so the path cannot leave `root`.
+    let parts: Vec<&str> = own.trim().split('/').filter(|part| !part.is_empty() && *part != "." && *part != "..").collect();
+    (0..=parts.len()).filter_map(|depth| level_free(&parts[..depth].iter().fold(root.to_path_buf(), |dir, part| dir.join(part)))).min()
+}
+
+/// What one cgroup directory has left: `memory.max` less `memory.current`, where the inactive file cache of
+/// `memory.stat` does not count as used (the kernel can drop it). `None` when it has no number limit.
+fn level_free(dir: &Path) -> Option<u64> {
+    let number = |name: &str| std::fs::read_to_string(dir.join(name)).ok()?.trim().parse::<u64>().ok();
+    let limit = number("memory.max")?;
+    let current = number("memory.current")?;
+    let cache = std::fs::read_to_string(dir.join("memory.stat"))
+        .ok()
+        .and_then(|stat| stat.lines().find_map(|line| line.strip_prefix("inactive_file ")?.trim().parse::<u64>().ok()));
+    Some(limit.saturating_sub(current.saturating_sub(cache.unwrap_or(0))))
+}
+
+/// The free memory of the system from `meminfo`, lowered by the cgroup of the process (`proc_cgroup` is the text of
+/// `/proc/self/cgroup`; `root` is the mount of cgroup v2).
+#[must_use]
+pub fn free_with_cgroup(meminfo: &str, root: &Path, proc_cgroup: &str) -> Option<u64> {
+    let available = free_of(meminfo, None, None)?;
+    Some(cgroup_free(root, proc_cgroup).map_or(available, |free| available.min(free)))
+}
+
 /// The need of a loaded idle pool of `settings` (ruling 23): one runtime of each write runtime and one call place of
 /// each shared thread. It is not a cap of the calls.
 #[must_use]
 pub fn pool_need_bytes(settings: &ferrobase_js::PoolSettings) -> u64 {
-    let runtimes = (settings.write_runtimes as u64).saturating_mul(settings.runtime.memory_bytes as u64);
-    let calls = (settings.shared_threads as u64).saturating_mul(settings.shared_call_memory_bytes as u64);
+    let wide = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
+    let runtimes = wide(settings.write_runtimes).saturating_mul(wide(settings.runtime.memory_bytes));
+    let calls = wide(settings.shared_threads).saturating_mul(wide(settings.shared_call_memory_bytes));
     runtimes.saturating_add(calls)
 }
 
