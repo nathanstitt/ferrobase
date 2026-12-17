@@ -1469,8 +1469,8 @@ async fn start(
     // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
     let app = App::load(app_dir, &auth_inputs.settings.manager_roles, rust.clone()).await?;
     let base_set = reload::base_set_of(&app);
-    let package_settings = package_settings::resolve_package_settings(&app, &package_layers, &mut registry)?;
     let setting_keys = reload::setting_keys_of(&app);
+    let package_settings = package_settings::resolve_package_settings(&app, &package_layers, &mut registry)?;
     for warning in &package_settings.warnings {
         tracing::warn!(code = warning.code, "{}: {}", warning.code, warning.message);
     }
@@ -1619,13 +1619,13 @@ async fn start(
         source_maps,
         ledger,
         base_set,
+        setting_keys,
         rust,
         builds: std::sync::atomic::AtomicU64::new(0),
         auth: reload_settings,
     });
     let target = Arc::new(reload::ServeTarget { pool: pool.clone(), site: site.clone() });
     let reloader = Arc::new(reload::Reloader::new(Box::new(source), target, version));
-        setting_keys,
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
