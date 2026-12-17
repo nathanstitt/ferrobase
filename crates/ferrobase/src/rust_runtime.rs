@@ -152,20 +152,41 @@ impl TopLevel {
     }
 }
 
+/// Whether a Rust package runs: it is active when each required setting and secret has a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Activity {
+    /// Each required setting and secret has a value: the package runs.
+    Active,
+    /// A required setting or secret has no value: the package does not start.
+    Inactive,
+}
+
+impl Activity {
+    /// The word of the state in a log line, an op answer and a row of `package list`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Activity::Active => "active",
+            Activity::Inactive => "inactive",
+        }
+    }
+}
+
 /// The state of one installed Rust package.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PackageState {
     /// The package.
     pub package: String,
-    /// `active` or `inactive`.
-    pub state: &'static str,
+    /// Whether the package runs.
+    pub state: Activity,
     /// The full keys of the required settings and secrets that have no value.
     pub missing: Vec<String>,
 }
 
 impl PackageState {
     fn of(package: &PackageName, missing: Vec<String>) -> PackageState {
-        let state = if missing.is_empty() { "active" } else { "inactive" };
+        let state = if missing.is_empty() { Activity::Active } else { Activity::Inactive };
         PackageState { package: package.to_string(), state, missing }
     }
 }
@@ -312,11 +333,11 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
         tracing::info!(
             event = "package_state",
             package = %package.name,
-            state = state.state,
+            state = state.state.as_str(),
             missing = ?state.missing,
             "package_state: the package {} is {}{}",
             package.name,
-            state.state,
+            state.state.as_str(),
             if state.missing.is_empty() { String::new() } else { format!("; no value for {}", state.missing.join(", ")) }
         );
         top_level.extend(decl.top_level_paths.iter().map(|path| ((*path).to_owned(), package.name.to_string())));
@@ -420,7 +441,7 @@ mod tests {
     use axum::response::IntoResponse as _;
     use ferrobase_auth::http::PlainHttpPeers;
 
-    use super::{RoutesSource, RustRoute, RustRoutes, RustRunning, RustStart, TopLevel, check_paths, start_rust_packages};
+    use super::{Activity, RoutesSource, RustRoute, RustRoutes, RustRunning, RustStart, TopLevel, check_paths, start_rust_packages};
     use crate::app::App;
     use crate::routes_http::{self, CallerRefusal, RouteCaller};
 
@@ -551,7 +572,7 @@ mod tests {
 
         let (result, ends) = start_probes(false).await;
         let running = result.expect("both start");
-        assert_eq!(running.states.iter().map(|state| state.state).collect::<Vec<_>>(), ["active", "active"]);
+        assert_eq!(running.states.iter().map(|state| state.state).collect::<Vec<_>>(), [Activity::Active, Activity::Active]);
         assert!(ends.lock().unwrap().is_empty(), "no service ends before the stop");
         running.stop().await;
         assert_eq!(*ends.lock().unwrap(), ["zzprobe", "aaprobe"], "the stop runs in reverse order");

@@ -12,7 +12,7 @@ use ferrobase_packages::manifest::is_listener_name;
 use ferrobase_packages::rust::ListenerDecl;
 
 use crate::app::App;
-use crate::rust_runtime::PackageState;
+use crate::rust_runtime::{Activity, PackageState};
 use crate::tls_settings::{TlsModeSetting, TlsSettings};
 
 /// The most values that `listeners.bind` takes.
@@ -164,7 +164,7 @@ pub fn bind(app: &App, binds: &[ListenerBind], states: &[PackageState], http_por
     let mut bound = Bound::default();
     for bind in binds {
         let full = format!("{}.{}", bind.package, bind.name);
-        let active = states.iter().any(|state| state.package == bind.package.to_string() && state.state == "active");
+        let active = states.iter().any(|state| state.package == bind.package.to_string() && state.state == Activity::Active);
         if !active {
             tracing::info!(event = "listener_not_bound", name = %full, reason = "inactive", "listener_not_bound: the package {} is inactive, so {full} is not bound", bind.package);
             continue;
@@ -221,7 +221,8 @@ impl KeptListeners {
     /// # Errors
     /// An error of [`bind`], or a socket that cannot be cloned.
     pub fn sockets(&mut self, app: &App, states: &[PackageState]) -> anyhow::Result<Sockets> {
-        let active = |bind: &ListenerBind| states.iter().any(|state| state.package == bind.package.to_string() && state.state == "active");
+        let active =
+            |bind: &ListenerBind| states.iter().any(|state| state.package == bind.package.to_string() && state.state == Activity::Active);
         let wanted: Vec<ListenerBind> = self.binds.iter().filter(|bind| active(bind)).cloned().collect();
         if self.wanted.as_ref() != Some(&wanted) {
             // The old sockets close first: a bind on a fixed port needs the old one gone.
@@ -253,7 +254,7 @@ mod tests {
 
     use super::{KeptListeners, parse_binds};
     use crate::app::App;
-    use crate::rust_runtime::PackageState;
+    use crate::rust_runtime::{Activity, PackageState};
 
     fn values(texts: &[&str]) -> Vec<String> {
         texts.iter().map(|text| (*text).to_owned()).collect()
@@ -355,7 +356,7 @@ mod tests {
         }
     }
 
-    fn state(state: &'static str) -> PackageState {
+    fn state(state: Activity) -> PackageState {
         PackageState { package: "listening".to_owned(), state, missing: Vec::new() }
     }
 
@@ -371,7 +372,7 @@ mod tests {
         kept.check(&app).unwrap();
         assert!(kept.ports().is_empty(), "nothing is bound before the first start");
 
-        let first = kept.sockets(&app, &[state("active")]).unwrap();
+        let first = kept.sockets(&app, &[state(Activity::Active)]).unwrap();
         let port = *kept.ports().get("listening.greet").expect("the active package is bound");
         assert!(port > 0);
         let package = PackageName::parse("listening").unwrap();
@@ -380,17 +381,17 @@ mod tests {
         // The kept socket outlives the clone that a package dropped: the port still takes a connection.
         std::net::TcpStream::connect(("127.0.0.1", port)).expect("the kept socket stays open");
 
-        let second = kept.sockets(&app, &[state("active")]).unwrap();
+        let second = kept.sockets(&app, &[state(Activity::Active)]).unwrap();
         assert_eq!(kept.ports().get("listening.greet"), Some(&port), "the same binds keep the same socket");
         assert!(second[&package].contains_key("greet"));
         drop(second);
 
-        let none = kept.sockets(&app, &[state("inactive")]).unwrap();
+        let none = kept.sockets(&app, &[state(Activity::Inactive)]).unwrap();
         assert!(none.is_empty() && kept.ports().is_empty(), "an inactive package has no socket");
         let refused = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap_err();
         assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused, "{refused}");
 
-        drop(kept.sockets(&app, &[state("active")]).unwrap());
+        drop(kept.sockets(&app, &[state(Activity::Active)]).unwrap());
         assert!(kept.ports().contains_key("listening.greet"), "the package is active again: bound again");
     }
 }

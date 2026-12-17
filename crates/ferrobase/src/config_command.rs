@@ -612,6 +612,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "tls.mode" => plain(json!("off")),
         "tls.port" => plain(json!(tls.port)),
         "tls.bind" => plain(json!(tls.bind.iter().map(ToString::to_string).collect::<Vec<_>>())),
+        "listeners.bind" => plain(json!(Vec::<String>::new())),
         "tls.domains" => derived(json!(tls.domains)),
         "tls.acme.directory" => plain(json!("letsencrypt")),
         "tls.acme.challenge" => plain(json!("tls-alpn-01")),
