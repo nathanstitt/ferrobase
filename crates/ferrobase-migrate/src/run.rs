@@ -1619,7 +1619,9 @@ pub fn run_operation(
     let _entered = span.enter();
     let mut expected = work.expected.clone();
     expected.sort_by(|a, b| (&a.package, &a.name).cmp(&(&b.package, &b.name)));
-    let run = in_migration_transaction(conn, &[], |conn| {
+    // The files of the operation, for the error of the foreign-key check: it runs after the work, outside the closure.
+    let mut files: Vec<Applied> = Vec::new();
+    let result = in_migration_transaction(conn, &[], |conn| {
         conn.execute_batch(LEDGER).map_err(step("create the migration ledger"))?;
         // The plan was read before the hold of the writer: the ledger must be what the plan read, or the plan is void.
         let current = ledger(conn)?;
@@ -1628,6 +1630,7 @@ pub fn run_operation(
         }
         // Every refusal comes from `plan_operation`, before the first statement runs.
         let planned = plan_operation(work, &current)?;
+        files = planned.downs.iter().chain(&planned.ups).map(Work::applied).collect();
         let core_tables = if planned.downs.iter().chain(&planned.ups).any(|item| !item.package.is_core()) {
             core_tables(std::slice::from_ref(core))?
         } else {
@@ -1645,6 +1648,10 @@ pub fn run_operation(
         replace_id_after_steps(conn, planned.downs.iter().chain(&planned.ups).any(|item| item.data_step.is_some()))?;
         also_after_ups(conn).map_err(RunError::Also)?;
         Ok(OperationRun { downs: planned.downs.iter().map(Work::applied).collect(), ups: planned.ups.iter().map(Work::applied).collect() })
+    });
+    let run = result.map_err(|error| match error {
+        RunError::ForeignKeys { violations, total, .. } => RunError::ForeignKeys { violations, total, files },
+        other => other,
     })?;
     tracing::info!(downs = run.downs.len(), ups = run.ups.len(), "operation applied");
     Ok(run)
@@ -1676,12 +1683,23 @@ fn plan_operation(work: &OperationWork<'_>, current: &[LedgerEntry]) -> Result<P
         resolved.push((down, rows));
     }
     // An uninstall first: a package with a file that has no down text is refused before the down of any of its files.
-    for (down, rows) in &resolved {
-        if down.sql_only || work.uninstall.contains(&down.package) {
-            let files: Vec<String> = rows.iter().filter(|row| row.down.is_none()).map(|row| row.name.clone()).collect();
-            if !files.is_empty() {
-                return Err(RunError::UninstallNeedsDown { package: down.package.clone(), files });
-            }
+    // It reads the whole ledger of the package, not only the rows that the caller listed.
+    for package in &work.uninstall {
+        let files = files_with_no_down(current, package);
+        if !files.is_empty() {
+            return Err(RunError::UninstallNeedsDown { package: package.clone(), files });
+        }
+    }
+    // A row that no down covers would stay in the ledger, and a later install would skip its file.
+    for package in &work.uninstall {
+        let left: Vec<String> = current
+            .iter()
+            .filter(|row| row.package == package.as_str())
+            .filter(|row| !resolved.iter().any(|(down, rows)| down.package == *package && rows.iter().any(|other| other.name == row.name)))
+            .map(|row| row.name.clone())
+            .collect();
+        if !left.is_empty() {
+            return Err(RunError::UninstallLeftObjects { package: package.clone(), names: left });
         }
     }
     let mut downs = Vec::new();
@@ -1781,16 +1799,17 @@ pub struct Loss {
     pub column: Option<String>,
 }
 
-/// The losses of a stored down section, in text order.
+/// The losses of a stored down section, in text order. A generated down names an item twice (its loss line and its
+/// `DROP`): each loss is reported once, at its first place.
 ///
 /// # Errors
 ///
-/// [`RunError::Parse`] for a section that [`crate::parse_down`] refuses.
-pub fn down_losses(section: &str) -> Result<Vec<Loss>, RunError> {
-    // A bare section has no package and no file: the error names the section.
-    let refused = |source: FileError| RunError::Parse { package: PackageName::core(), file: "the down section".to_string(), source };
-    let lines = down_loss_entries(section).map_err(refused)?;
-    let tokens = lex::tokenize(section).map_err(|source| refused(FileError::Lex { line: 1, source }))?;
+/// The [`FileError`] of a section that [`crate::parse_down`] refuses. The caller knows the package and the file, and
+/// wraps it.
+pub fn down_losses(section: &str) -> Result<Vec<Loss>, FileError> {
+    let lines = down_loss_entries(section)?;
+    // The section was tokenized when `down_loss_entries` parsed it, so no token error is left to report.
+    let tokens = lex::tokenize(section).unwrap_or_default();
     let mut found: Vec<(usize, Loss)> = lines
         .into_iter()
         .map(|(at, entry)| {
@@ -1808,7 +1827,13 @@ pub fn down_losses(section: &str) -> Result<Vec<Loss>, RunError> {
     }
     // Stable: a loss line and the drop that follows it keep the order of the text.
     found.sort_by_key(|(at, _)| *at);
-    Ok(found.into_iter().map(|(_, loss)| loss).collect())
+    let mut losses: Vec<Loss> = Vec::new();
+    for (_, loss) in found {
+        if !losses.contains(&loss) {
+            losses.push(loss);
+        }
+    }
+    Ok(losses)
 }
 
 /// The loss of the statement that starts at `tokens[0]`: `DROP TABLE [IF EXISTS] <table>` or

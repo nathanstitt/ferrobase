@@ -447,10 +447,17 @@ pub fn down_section(text: &str) -> Result<Option<String>, FileError> {
 ///
 /// The refusals of [`parse`]; a line number counts the lines of `section` from 1.
 pub fn parse_down(section: &str) -> Result<(Vec<String>, Vec<FileStep>), FileError> {
-    // The header, `-- up` and `-- down` lines that the function adds before the section.
-    const ADDED_LINES: usize = 3;
-    let parsed = parse(&format!("{HEADER}{FORMAT}\n{UP}\n{DOWN}\n{section}")).map_err(|error| error.before_lines(ADDED_LINES))?;
+    let (parsed, _) = parse_section(section)?;
     Ok((parsed.down.unwrap_or_default(), parsed.down_files))
+}
+
+/// Reads a stored down section as the down of a file: the result and the length of the text that is added in front of
+/// the section (the header, `-- up` and `-- down`). A line number of an error counts the lines of `section`.
+fn parse_section(section: &str) -> Result<(ParsedMigration, usize), FileError> {
+    const ADDED_LINES: usize = 3;
+    let prefix = format!("{HEADER}{FORMAT}\n{UP}\n{DOWN}\n");
+    let parsed = parse(&format!("{prefix}{section}")).map_err(|error| error.before_lines(ADDED_LINES))?;
+    Ok((parsed, prefix.len()))
 }
 
 /// The entries of the loss lines of a stored down section, each with the byte offset of its line in `section`.
@@ -459,10 +466,8 @@ pub fn parse_down(section: &str) -> Result<(Vec<String>, Vec<FileStep>), FileErr
 ///
 /// The refusals of [`parse_down`].
 pub(crate) fn down_loss_entries(section: &str) -> Result<Vec<(usize, String)>, FileError> {
-    const ADDED_LINES: usize = 3;
-    let prefix = format!("{HEADER}{FORMAT}\n{UP}\n{DOWN}\n");
-    let parsed = parse(&format!("{prefix}{section}")).map_err(|error| error.before_lines(ADDED_LINES))?;
-    Ok(parsed.down_loses.into_iter().map(|(at, entry)| (at.saturating_sub(prefix.len()), entry)).collect())
+    let (parsed, added) = parse_section(section)?;
+    Ok(parsed.down_loses.into_iter().map(|(at, entry)| (at.saturating_sub(added), entry)).collect())
 }
 
 impl FileError {
