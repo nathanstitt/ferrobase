@@ -18,7 +18,7 @@ use std::{
 use ferrobase_data::files::{FilesAnswer, FilesOp, NewFile};
 use ferrobase_data::{
     AuthGuard, Authority, CollectionName, Commit, Database, Durability, NextGeneration, Op, OperationError, Options, PackageAccess,
-    PackageName, Peers, Row, Schema, TestClock, User, Value, WriteError, WriterError, database_file, test_id, test_user,
+    PackageName, Peers, Row, Schema, TestClock, User, Value, WriteError, WriterEnd, WriterError, database_file, test_id, test_user,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -489,4 +489,47 @@ fn an_operation_from_the_writer_thread_is_refused() {
         .unwrap();
     assert!(refused);
     assert!(!fx.db.schema().collections.contains_key(&address("demo/tags")));
+}
+
+/// Fix round 1, item 1. The work commits, then the columns of the new schema cannot be read (the work left an
+/// authorizer that refuses `PRAGMA table_info`): the writer must not serve the new tables with the old columns. It
+/// stops, the operation gets `Stopped`, and no swap runs.
+#[test]
+fn a_column_read_that_fails_after_the_commit_stops_the_writer() {
+    let fx = open(notes_schema(), None, NOTES_DDL, false);
+    let swapped = Arc::new(AtomicBool::new(false));
+    let flag = swapped.clone();
+    let ran = fx.db.operation(
+        |conn| {
+            conn.execute_batch(TAGS_DDL).map_err(|error| error.to_string())?;
+            conn.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| match context.action {
+                rusqlite::hooks::AuthAction::Pragma { pragma_name, .. } if pragma_name.eq_ignore_ascii_case("table_info") => {
+                    rusqlite::hooks::Authorization::Deny
+                }
+                _ => rusqlite::hooks::Authorization::Allow,
+            }));
+            Ok(())
+        },
+        NextGeneration { schema: tags_schema(), access: None },
+        move || flag.store(true, Ordering::SeqCst),
+    );
+    assert!(matches!(ran, Err(OperationError::Writer(WriterError::Stopped))), "{ran:?}");
+    assert_eq!(fx.db.wait_for_writer_end(), WriterEnd::Died);
+    assert!(!swapped.load(Ordering::SeqCst), "a writer that stops does not swap");
+    assert!(fx.has_object("demo_tags"), "the work committed");
+}
+
+/// Fix round 1, item 2. A reader takes the schema and the access from one snapshot: after an operation both are new.
+/// They are one value behind one lock, so a reader cannot see the new schema with the old access (by construction).
+#[test]
+fn a_reader_takes_the_schema_and_the_access_together() {
+    let fx = open(items_schema(), Some(access(false)), ITEMS_DDL, false);
+    let (schema, before) = fx.db.served();
+    assert!(schema.collections.contains_key(&address("extra/items")));
+    assert!(before.is_some_and(|access| !access.is_installed("extra")));
+    let ran = fx.db.operation(|_| Ok(()), NextGeneration { schema: tags_schema(), access: Some(access(true)) }, || {});
+    assert!(ran.is_ok(), "{ran:?}");
+    let (schema, after) = fx.db.served();
+    assert!(schema.collections.contains_key(&address("demo/tags")));
+    assert!(after.is_some_and(|access| access.is_installed("extra")));
 }

@@ -455,6 +455,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("server_read::Database::stored_rows", Bound::User),
     ("database::Database::schema", Bound::NoRows),
     ("database::Database::access", Bound::NoRows),
+    ("database::Database::served", Bound::NoRows),
     (
         "database::Database::operation",
         Bound::Unruled(

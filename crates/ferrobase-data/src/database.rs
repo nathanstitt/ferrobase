@@ -1023,25 +1023,23 @@ pub enum OperationError {
     Writer(#[from] WriterError),
 }
 
-/// What the database serves now: the schema and the record layer of the packages. The writer thread replaces both
-/// after an operation and before its next command ([`Database::operation`]); a reader takes each `Arc` once for each call.
+/// The schema and the record layer of the packages, as one value: they change together.
+type Generation = (Arc<Schema>, Option<Arc<PackageAccess>>);
+
+/// What the database serves now: the schema and the record layer of the packages, behind one lock, so that no reader
+/// sees the schema of one operation with the access of another. The writer thread replaces both after an operation and
+/// before its next command ([`Database::operation`]); a reader takes the value once for each call.
 struct Served {
-    schema: RwLock<Arc<Schema>>,
-    access: RwLock<Option<Arc<PackageAccess>>>,
+    current: RwLock<Generation>,
 }
 
 impl Served {
-    fn schema(&self) -> Arc<Schema> {
-        self.schema.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    fn snapshot(&self) -> Generation {
+        self.current.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
-    fn access(&self) -> Option<Arc<PackageAccess>> {
-        self.access.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
-    }
-
-    fn install(&self, schema: Arc<Schema>, access: Option<Arc<PackageAccess>>) {
-        *self.schema.write().unwrap_or_else(std::sync::PoisonError::into_inner) = schema;
-        *self.access.write().unwrap_or_else(std::sync::PoisonError::into_inner) = access;
+    fn install(&self, generation: Generation) {
+        *self.current.write().unwrap_or_else(std::sync::PoisonError::into_inner) = generation;
     }
 }
 
@@ -4113,33 +4111,42 @@ fn writer_loop(
                         died = true;
                         break;
                     }
-                    ClosureEnd::Ran { ran, raised } => {
+                    ClosureEnd::Ran { ran: Ok(true), raised } => {
                         // The work committed its transaction: the database now has the tables of `next`, so each
                         // value that the schema fixes follows it (fact B7), also when the end of the closure failed.
-                        let worked = matches!(ran, Ok(true));
-                        if worked {
-                            let NextGeneration { schema: next_schema, access } = *next;
-                            schema = Arc::new(next_schema);
-                            tables = table_names(&schema);
-                            file_fields = crate::files::refs::file_fields(&schema);
-                            packages = access;
-                            served.install(schema.clone(), packages.clone());
-                        }
-                        let status = closure_status(ran, raised, load_columns(&conn, &schema), &mut columns);
-                        if worked {
-                            // On the writer thread, before the next command: no command sees the old values after it.
-                            match std::panic::catch_unwind(AssertUnwindSafe(swap)) {
-                                Ok(()) => status,
-                                Err(payload) => {
-                                    let message = panic_message(payload);
-                                    tracing::error!(panic = %message, "the swap of an operation panicked");
-                                    status.and(Err(WriterError::Panicked(format!("the swap panicked: {message}"))))
-                                }
+                        let NextGeneration { schema: next_schema, access } = *next;
+                        let next_schema = Arc::new(next_schema);
+                        match load_columns(&conn, &next_schema) {
+                            Ok(fresh) => columns = fresh,
+                            Err(error) => {
+                                // The new tables cannot be mapped to their collections: a writer that served on would
+                                // lose their changes with no error. It stops; the next start reads the columns again.
+                                tracing::error!(error = %error, "the columns of the new schema cannot be read after an operation committed; the writer stops");
+                                let _ = done.send(Err(WriterError::Stopped));
+                                died = true;
+                                break;
                             }
-                        } else {
-                            status
+                        }
+                        schema = next_schema;
+                        tables = table_names(&schema);
+                        file_fields = crate::files::refs::file_fields(&schema);
+                        packages = access;
+                        served.install((schema.clone(), packages.clone()));
+                        // On the writer thread, before the next command: no command sees the old values after it.
+                        match std::panic::catch_unwind(AssertUnwindSafe(swap)) {
+                            Ok(()) => raised,
+                            Err(payload) => {
+                                let message = panic_message(payload);
+                                tracing::error!(panic = %message, "the swap of an operation panicked");
+                                // Both causes go back: the caller must know that the swap did not complete.
+                                let before = raised.err().map(|error| format!("{error}; ")).unwrap_or_default();
+                                Err(WriterError::Panicked(format!("{before}the swap panicked: {message}")))
+                            }
                         }
                     }
+                    // The work gave `Err` (its transaction rolled back) or panicked: nothing is installed and the swap
+                    // does not run.
+                    ClosureEnd::Ran { ran, raised } => closure_status(ran, raised, load_columns(&conn, &schema), &mut columns),
                 };
                 let _ = done.send(status);
             }
@@ -5107,7 +5114,7 @@ impl Database {
         let data_dir = dir.to_path_buf();
         let schema = Arc::new(schema);
         let writer_schema = schema.clone();
-        let served = Arc::new(Served { schema: RwLock::new(schema), access: RwLock::new(options.packages.clone()) });
+        let served = Arc::new(Served { current: RwLock::new((schema, options.packages.clone())) });
         let writer_served = served.clone();
         let (durability, wal_ceiling) = (options.durability, options.wal_ceiling);
         let again = Arc::new(AtomicBool::new(false));
@@ -5491,8 +5498,7 @@ impl Database {
         scope: PackageScope,
         work: impl FnOnce(&rusqlite::Transaction<'_>, bool) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<T, WriteError> {
-        let schema = self.schema();
-        if !schema.collections.contains_key(collection) {
+        if !self.schema().collections.contains_key(collection) {
             return Err(WriteError::UnknownCollection(collection.clone()));
         }
         if !scope.access.can_address(&scope.package, collection.package()) {
@@ -5505,7 +5511,11 @@ impl Database {
         let (env, id) = (env.to_string(), RowId::from(id));
         let package = scope.package.to_string();
         let scope = Arc::new(scope);
+        let served = self.served.clone();
         let (_, value) = self.system_write_job((false, true), None, Vec::new(), move |tx| {
+            // On the writer thread: the schema of the tables that this transaction sees. An operation that ran after the
+            // check above has replaced it before this job.
+            let schema = served.snapshot().0;
             let Some(spec) = schema.collections.get(&name) else {
                 return Err(WriteError::UnknownCollection(name));
             };
@@ -5814,14 +5824,21 @@ impl Database {
     /// and then calls `swap`, both before it takes the next command. When `work` gives `Err` or panics, nothing is
     /// installed and `swap` is not called.
     ///
+    /// The contract of `work`: it gives `Err` (or panics) only when its transaction rolled back, and `Ok` only when it
+    /// committed. A work that commits and then gives `Err` leaves new tables under the old schema, which nothing here
+    /// can see. When the columns of `next` cannot be read after a committed work, the writer stops (as for a connection
+    /// that cannot be restored): nothing is installed, `swap` does not run, and the next start reads the schema again.
+    ///
     /// `swap` runs on the writer thread: it must only replace values in memory, and it must not take a lock that a
     /// caller of the writer can hold while it waits for its answer.
     ///
     /// # Errors
     ///
     /// [`OperationError::Work`] with the error of `work`. [`OperationError::Writer`]: `OnWriterThread` for a call from the
-    /// writer thread, `Stopped`, `Panicked` when `work` or `swap` panicked, and `Columns` or `Storage` when the end of the
-    /// closure failed after a `work` that gave `Ok`: `next` is then installed and `swap` ran, because the commit stands.
+    /// writer thread; `Stopped` when the writer has stopped or stops now; `Panicked` when `work` panicked, or when `swap`
+    /// panicked (its text then also holds an earlier error of the end of the closure); and `Storage` when the end of the
+    /// closure (the horizon, the marker) failed after a `work` that gave `Ok`: `next` is then installed and `swap` ran,
+    /// because the commit stands.
     pub fn operation<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Connection) -> Result<T, String> + Send + 'static,
@@ -7139,13 +7156,20 @@ impl Database {
     /// ([`Database::operation`]). A caller takes it once for each read, so that one read sees one schema.
     #[must_use]
     pub fn schema(&self) -> Arc<Schema> {
-        self.served.schema()
+        self.served.snapshot().0
     }
 
     /// The record layer of the packages now (`Options::packages`, or the access of the last operation).
     #[must_use]
     pub fn access(&self) -> Option<Arc<PackageAccess>> {
-        self.served.access()
+        self.served.snapshot().1
+    }
+
+    /// The schema and the record layer of now, from one snapshot: a caller that needs both takes them here, so that it
+    /// never pairs the schema of one operation with the access of another.
+    #[must_use]
+    pub fn served(&self) -> (Arc<Schema>, Option<Arc<PackageAccess>>) {
+        self.served.snapshot()
     }
 
     /// The sequence number of the last commit.
