@@ -97,6 +97,11 @@ pub(crate) struct Planned {
     /// False for a `SIGHUP` operation that changes no data (no change of the set, no migration): it takes no backup set,
     /// and its swap closes only the stale sockets (a ruling of the controller on Task 13). True for each other operation.
     pub(crate) data_change: bool,
+    /// The request accepts the data that the downs of a downgrade lose (`--allow-data-loss`). Without it the hold counts the
+    /// losses again and refuses any (I2 of the final review).
+    pub(crate) allow_data_loss: bool,
+    /// The migrations of the new set, read by the plan off the async workers: the hold runs them as its ups.
+    pub(crate) migrations: Vec<PackageMigrations>,
 }
 
 impl Planned {
@@ -105,10 +110,12 @@ impl Planned {
         self.removals.iter().map(|removal| removal.package.clone()).collect()
     }
 
-    /// What the hold of the operation needs.
+    /// What the hold of the operation needs. It reads no file.
     pub(crate) fn hold(&self) -> HoldPlan {
-        let hold = HoldPlan::of(&self.rows, &self.ledger, &self.downs, &self.removals, &self.new_app, &self.record_rows);
-        HoldPlan { backup: self.data_change, ..hold }
+        let hold =
+            HoldPlan::of(&self.rows, &self.ledger, &self.downs, &self.removals, &self.new_app, &self.record_rows, self.migrations.clone());
+        let loss_downs = if self.allow_data_loss { Vec::new() } else { self.downs.clone() };
+        HoldPlan { backup: self.data_change, loss_downs, ..hold }
     }
 }
 
@@ -120,17 +127,21 @@ pub(crate) struct HoldPlan {
     downs: Vec<LedgerDown>,
     uninstall: Vec<PackageName>,
     removals: Vec<Cleanup>,
-    /// The migrations of the new set, or the text of the error that read them (the hold fails with it).
-    ups: Result<Vec<PackageMigrations>, String>,
+    /// The migrations of the new set, as the plan read them.
+    ups: Vec<PackageMigrations>,
     schema: Schema,
     private_tables: BTreeSet<String>,
     record_rows: Vec<PackageRow>,
     /// True when the hold makes the backup set of ruling 15 (each operation that changes data).
     backup: bool,
+    /// The downs of a downgrade with no `--allow-data-loss`: the hold counts their losses again, before the backup and the
+    /// first write, and refuses the operation when a row is now lost (I2 of the final review). Empty: no check.
+    loss_downs: Vec<LedgerDown>,
 }
 
 impl HoldPlan {
-    /// The hold of a plan of `app`: the downs of a downgrade first, then the downs of each uninstall.
+    /// The hold of a plan of `app`: the downs of a downgrade first, then the downs of each uninstall. `ups` are the
+    /// migrations of `app` that the plan read (the hold reads no file).
     pub(crate) fn of(
         rows: &[(String, String, String)],
         ledger: &[LedgerEntry],
@@ -138,6 +149,7 @@ impl HoldPlan {
         removals: &[Removal],
         app: &App,
         record_rows: &[PackageRow],
+        ups: Vec<PackageMigrations>,
     ) -> HoldPlan {
         HoldPlan {
             rows: rows.to_vec(),
@@ -148,11 +160,12 @@ impl HoldPlan {
                 .iter()
                 .map(|removal| (removal.package.clone(), removal.collections.clone(), removal.file_fields.clone()))
                 .collect(),
-            ups: backend::migrations_of(app).map_err(|error| format!("{error:#}")),
+            ups,
             schema: app.schema.clone(),
             private_tables: backend::private_tables_of(app),
             record_rows: record_rows.to_vec(),
             backup: true,
+            loss_downs: Vec::new(),
         }
     }
 }
@@ -519,6 +532,26 @@ fn losses_of(conn: &rusqlite::Connection, ledger: &[LedgerEntry], downs: &[Ledge
     Ok(found)
 }
 
+/// The text of each loss of `losses` (the `dataLoss` of a plan) that has rows: `table (n rows)` or `table.column (n rows)`.
+fn lost_texts(losses: &[Value]) -> Vec<String> {
+    losses
+        .iter()
+        .filter(|loss| loss["rows"].as_u64().unwrap_or(0) > 0)
+        .map(|loss| match loss["column"].as_str() {
+            Some(column) => format!("{}.{column} ({} rows)", loss["table"].as_str().unwrap_or_default(), loss["rows"]),
+            None => format!("{} ({} rows)", loss["table"].as_str().unwrap_or_default(), loss["rows"]),
+        })
+        .collect()
+}
+
+/// The losses of `downs` that have rows on `conn` now, as [`lost_texts`] gives them. Reads only.
+fn lost_rows(conn: &rusqlite::Connection, ledger: &[LedgerEntry], downs: &[LedgerDown]) -> Result<Vec<String>, OpRefused> {
+    if downs.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(lost_texts(&losses_of(conn, ledger, downs)?))
+}
+
 /// The migrations of the downgraded package `name` in the new set. There is no fallback: an empty list of files would
 /// reverse every applied file of the package (or of core).
 fn older_migrations(migrations: &[PackageMigrations], name: &str) -> Result<PackageMigrations, OpRefused> {
@@ -584,10 +617,11 @@ pub(crate) async fn plan_step(
     crate::rust_runtime::check_paths(&new_app).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "path_conflict"))?;
     let package_settings = crate::package_settings::resolve_package_settings(&new_app, &dir.layers, &mut dir.registry)
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;
-    let migrations = backend::migrations_of(&new_app).map_err(internal)?;
-
-    // The reads of the database (and the `dbstat` counts, which read each page of a table) block: off the async workers.
-    let (downs, removals, memory_need) = off_the_workers(|| -> Result<(Vec<LedgerDown>, Vec<Removal>, u64), OpRefused> {
+    // The reads of the migration files and of the database (and the `dbstat` counts, which read each page of a table)
+    // block: off the async workers.
+    type Read = (Vec<PackageMigrations>, Vec<LedgerDown>, Vec<Removal>, u64);
+    let (migrations, downs, removals, memory_need) = off_the_workers(|| -> Result<Read, OpRefused> {
+        let migrations = backend::migrations_of(&new_app).map_err(internal)?;
         let conn =
             super::record::read_only(data).map_err(internal)?.ok_or_else(|| OpRefused::new("no_database", "the database is gone"))?;
         let downgraded: Vec<&str> = asked
@@ -600,15 +634,7 @@ pub(crate) async fn plan_step(
             .collect();
         let (downs, removals) = downs_and_removals(&conn, &ledger, &rows, &migrations, &downgraded, &asked.uninstall, &rust)?;
         fill_plan(&conn, &mut plan, &ledger, &migrations, &downs, &removals)?;
-        let lost: Vec<String> = plan
-            .data_loss
-            .iter()
-            .filter(|loss| loss["rows"].as_u64().unwrap_or(0) > 0)
-            .map(|loss| match loss["column"].as_str() {
-                Some(column) => format!("{}.{column} ({} rows)", loss["table"].as_str().unwrap_or_default(), loss["rows"]),
-                None => format!("{} ({} rows)", loss["table"].as_str().unwrap_or_default(), loss["rows"]),
-            })
-            .collect();
+        let lost = lost_texts(&plan.data_loss);
         if !lost.is_empty() && !request.allow_data_loss {
             return Err(OpRefused {
                 code: "data_loss_needs_permission".to_string(),
@@ -628,7 +654,7 @@ pub(crate) async fn plan_step(
         if memory == MemoryCheck::InPlan {
             memory_check(request, need, free)?;
         }
-        Ok((downs, removals, need))
+        Ok((migrations, downs, removals, need))
     })?;
 
     let mut new_rows = asked.rows;
@@ -656,6 +682,8 @@ pub(crate) async fn plan_step(
         secret_keys,
         memory_need,
         data_change: true,
+        allow_data_loss: request.allow_data_loss,
+        migrations,
     })
 }
 
@@ -969,8 +997,19 @@ pub(crate) fn hold_work(
 ) -> impl FnOnce(&mut rusqlite::Connection) -> Result<(), String> + Send + 'static {
     let id = id.to_string();
     let root = data.join("backups").join("pre-migration");
-    let HoldPlan { rows: expected_rows, ledger, downs, uninstall, removals, ups, schema, private_tables, record_rows: new_rows, backup } =
-        hold;
+    let HoldPlan {
+        rows: expected_rows,
+        ledger,
+        downs,
+        uninstall,
+        removals,
+        ups,
+        schema,
+        private_tables,
+        record_rows: new_rows,
+        backup,
+        loss_downs,
+    } = hold;
     let source = FilesBlobSource::of_store(store, tokio::runtime::Handle::current());
     #[cfg(feature = "test-support")]
     let gate = data.join(TEST_GATE);
@@ -980,7 +1019,19 @@ pub(crate) fn hold_work(
         if fault::is(OpFault::HoldGate) {
             hold_gate(&gate).map_err(|error| fail("test_gate", "backup", error.to_string()))?;
         }
-        let ups = ups.map_err(|error| fail("plan_internal_error", "migrate", format!("{error:#}")))?;
+        // The data-loss check of step 1 again, with the counts of the hold: a client can write rows between the plan and
+        // the hold (I2 of the final review). A refusal comes before the backup and before the first write.
+        let lost = lost_rows(conn, &ledger, &loss_downs).map_err(|refused| fail(&refused.code, "migrate", refused.message))?;
+        if !lost.is_empty() {
+            return Err(fail(
+                "data_loss_needs_permission",
+                "migrate",
+                format!(
+                    "rows were written after the plan, and the downs now lose the data of {}; nothing was changed. Give --allow-data-loss to accept it",
+                    lost.join(", ")
+                ),
+            ));
+        }
         let now = now_ms();
         op_set_on(conn, &id, OpState::Running, "backup").map_err(|error| fail(error.code(), "backup", error.to_string()))?;
         #[cfg(feature = "test-support")]

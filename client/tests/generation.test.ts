@@ -149,6 +149,46 @@ describe('protocol 7: generation', () => {
         expect(storage.items.get(RELOADED_KEY)).toBe('b2')
     })
 
+    it('I1 a ready that proves the page current clears the marker, so each later change reloads again', async () => {
+        const reload = vi.fn()
+        const storage = memoryStorage()
+        vi.stubGlobal('location', { reload })
+        vi.stubGlobal('sessionStorage', storage)
+        vi.stubGlobal('__FERROBASE_SCHEMA_VERSION__', SCHEMA)
+        vi.stubGlobal('document', documentWith('b1'))
+
+        // Two changes of the server in one tab session; the page that the reload loads has the same build each time.
+        for (const expected of [1, 2]) {
+            const page = await openedSocket()
+            page.socket(0).receive({ ...readyFor(page.socket(0)), schemaVersion: SCHEMA })
+            expect(storage.items.has(RELOADED_KEY)).toBe(false)
+            page.socket(0).fireClose(4005)
+            expect(reload).toHaveBeenCalledTimes(expected)
+            expect(storage.items.get(RELOADED_KEY)).toBe('b1')
+        }
+
+        // The loop guard: a page from a cache, which the server refuses before `ready`, does not reload again.
+        const cached = await openedSocket()
+        cached.socket(0).fireClose(4005)
+        expect(reload).toHaveBeenCalledTimes(2)
+        expect(cached.connection.status()).toBe('stale')
+    })
+
+    it('I1 twin: a ready of another schema version, or of a page that sent no field, keeps the marker', async () => {
+        const storage = memoryStorage()
+        vi.stubGlobal('location', { reload: vi.fn() })
+        vi.stubGlobal('sessionStorage', storage)
+        storage.setItem(RELOADED_KEY, 'b1')
+        const noFields = await openedSocket()
+        noFields.socket(0).receive(readyFor(noFields.socket(0)))
+        expect(storage.items.get(RELOADED_KEY)).toBe('b1')
+
+        vi.stubGlobal('__FERROBASE_SCHEMA_VERSION__', SCHEMA)
+        const other = await openedSocket()
+        other.socket(0).receive({ ...readyFor(other.socket(0)), schemaVersion: 'o'.repeat(32) })
+        expect(storage.items.get(RELOADED_KEY)).toBe('b1')
+    })
+
     it('G6c a write with no queue that 4005 cut keeps its key across the reload', async () => {
         const storage = memoryStorage()
         vi.stubGlobal('sessionStorage', storage)

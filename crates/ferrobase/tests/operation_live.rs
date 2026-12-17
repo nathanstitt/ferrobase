@@ -620,6 +620,104 @@ async fn a_sighup_reload_closes_only_stale_sockets() {
     closed_4005(&mut client).await;
 }
 
+/// The operation `args` of `fixture` while `serving` runs with the fault `build-gate`: `before` runs while the operation
+/// waits at the gate of step 3 (after the plan of step 1, before the hold).
+async fn op_through_build_gate(fixture: &Arc<Fixture>, serving: &mut Serving, args: &[&str], before: impl AsyncFnOnce()) -> Run {
+    let op = tokio::spawn({
+        let (fixture, args) = (fixture.clone(), args.iter().map(ToString::to_string).collect::<Vec<_>>());
+        async move { fixture.op_async(&args.iter().map(String::as_str).collect::<Vec<_>>()).await }
+    });
+    serving.wait_line(|line| line.contains("operation_build_gate"));
+    before().await;
+    open_gate(fixture.data());
+    op.await.unwrap()
+}
+
+/// I2 of the final review: the data-loss check runs again in the hold of the writer, with the counts of the hold. A
+/// downgrade whose plan found no row to lose is refused with `data_loss_needs_permission` when a client wrote a row after
+/// the plan and before the hold: the row, the column and `_packages` stay. The twin: with `--allow-data-loss` the same
+/// downgrade goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_written_after_the_plan_needs_the_permission_of_data_loss() {
+    let fixture = Arc::new(Fixture::new());
+    let mut serving = fixture.serve(&[("FERROBASE_TEST_OP_FAULT", "build-gate")], &[]);
+    let token = tokio::task::spawn_blocking({
+        let data = fixture.data().to_path_buf();
+        move || token_for(&data, "ann")
+    })
+    .await
+    .unwrap();
+    for args in [vec!["install".to_string(), fixture.spec("extra-1.0.0")], vec!["upgrade".to_string(), fixture.spec("extra-1.1.0")]] {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        op_through_build_gate(&fixture, &mut serving, &args, async || {}).await.done();
+    }
+    let rows = strings(&database(fixture.data()), "SELECT id FROM extra_items", []);
+    assert!(rows.is_empty(), "the plan of the downgrade finds no row to lose: {rows:?}");
+
+    let (item, port) = (test_id("late-item"), serving.port());
+    let downgrade = ["downgrade", &fixture.spec("extra-1.0.0")];
+    let run = op_through_build_gate(&fixture, &mut serving, &downgrade, async || {
+        let (mut client, _) = ready(port, &token, json!({})).await;
+        let row = json!({"id": item, "title": "written after the plan", "pinned": true});
+        let written = client.write("w1", json!([{"op": "insert", "collection": "extra/items", "row": row}])).await;
+        assert_eq!(written["ok"], true, "{written}");
+    })
+    .await;
+    let value = run.json();
+    assert_eq!((run.code, value["state"].as_str()), (Some(1), Some("failed")), "{value}\n{}", run.stderr);
+    assert_eq!(value["error"]["code"], "data_loss_needs_permission", "{value}");
+    assert!(value["error"]["message"].as_str().unwrap_or_default().contains("extra_items"), "{value}");
+    assert_eq!(strings(&database(fixture.data()), "SELECT id FROM extra_items", []), [vec![item.clone()]], "the row stays");
+    assert_eq!(
+        strings(&database(fixture.data()), "SELECT count(*) FROM pragma_table_info('extra_items') WHERE name = 'pinned'", []),
+        [vec!["1".to_string()]]
+    );
+    assert_eq!(packages(fixture.data()).iter().find(|row| row[0] == "extra").map(|row| row[3].clone()), Some("1.1.0".to_string()));
+
+    let allowed = ["downgrade", &fixture.spec("extra-1.0.0"), "--allow-data-loss"];
+    op_through_build_gate(&fixture, &mut serving, &allowed, async || {}).await.done();
+    assert_eq!(packages(fixture.data()).iter().find(|row| row[0] == "extra").map(|row| row[3].clone()), Some("1.0.0".to_string()));
+}
+
+/// I1 of the final review: an operation that keeps the schema version and the client build id (the install of a package
+/// with server code only) closes only the stale and the unproven sockets. A web socket that proved its build and its
+/// schema version stays open, also after a second such operation. The twin: an operation that changes the schema version
+/// closes the same socket with 4005.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_code_only_operation_keeps_a_current_web_socket() {
+    let fixture = Arc::new(Fixture::new());
+    std::fs::create_dir_all(fixture.app().join("app")).unwrap();
+    std::fs::write(fixture.app().join("app/index.tsx"), "export default function Index() {\n    return null\n}\n").unwrap();
+    let serving = fixture.serve(&[], &[]);
+    let token = tokio::task::spawn_blocking({
+        let data = fixture.data().to_path_buf();
+        move || token_for(&data, "ann")
+    })
+    .await
+    .unwrap();
+    let page = String::from_utf8(get(&serving.url("/")).1).unwrap();
+    let marker = "<meta name=\"ferrobase-build\" content=\"";
+    let start = page.find(marker).unwrap_or_else(|| panic!("no build meta tag: {page}")) + marker.len();
+    let build = page[start..].split('"').next().unwrap().to_string();
+    let version = schema_version(serving.port(), &token).await;
+    let current = json!({"platform": "web", "build": build, "schemaVersion": version});
+    let (mut client, _) = ready(serving.port(), &token, current.clone()).await;
+
+    // Two operations of server code only in a row: the install and the uninstall of `withkeys`.
+    let steps: [Vec<String>; 2] = [vec!["install".into(), fixture.spec("withkeys")], vec!["uninstall".into(), "withkeys".into()]];
+    for args in steps {
+        let number = serving.live()["number"].clone();
+        fixture.op_async(&args.iter().map(String::as_str).collect::<Vec<_>>()).await.done();
+        assert_ne!(serving.live()["number"], number, "{args:?}: the operation made a new generation");
+        assert_eq!(schema_version(serving.port(), &token).await, version, "{args:?}: the schema version stays");
+        ping_pong(&mut client).await;
+        ready(serving.port(), &token, current.clone()).await;
+    }
+
+    fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await.done();
+    closed_4005(&mut client).await;
+}
+
 /// S9 (ruling 30): a stream route of the old pool that stays open ends at the drain deadline (`FERROBASE_TEST_DRAIN_MS=0`);
 /// the `pool_retired` line names the old generation, and the old pool has no thread.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -775,6 +873,41 @@ async fn a_done_with_errors_operation_keeps_the_build_that_serves() {
     assert!(fixture.data().join("packages/ops").join(id).is_dir(), "the site of the new generation owns its build output");
     assert_eq!(serving.live()["number"], 1, "the new generation serves");
     assert_eq!(get(&serving.url("/")).0, 200);
+    assert_eq!(get(&serving.url("/api/extra/hello")), (200, b"extra 1.0.0".to_vec()));
+}
+
+/// M1 of the final review: a swap that panics before its first replacement (`swap-panic-early`) leaves the commit and the
+/// old generation: the operation ends `done_with_errors` and asks for a restart, the old generation serves, and the drain
+/// does not retire its pool (the twin is `a_done_with_errors_operation_keeps_the_build_that_serves`, whose swap ran).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_that_did_not_run_keeps_the_served_pool() {
+    let fixture = Arc::new(Fixture::new());
+    let serving = fixture.serve(&[("FERROBASE_TEST_OP_FAULT", "swap-panic-early")], &[]);
+    let run = fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await;
+    let value = run.json();
+    assert_eq!((run.code, value["state"].as_str()), (Some(1), Some("done_with_errors")), "{value}\n{}", run.stderr);
+    assert_eq!((&value["error"]["code"], &value["error"]["step"]), (&json!("swap_failed"), &json!("swap")), "{value}");
+    assert!(value["error"]["message"].as_str().unwrap_or_default().contains("Restart serve"), "{value}");
+    let live = serving.live();
+    assert_eq!(live["number"], 0, "the old generation serves: {live}");
+    let retired = live["retired"].as_array().cloned().unwrap_or_default();
+    assert!(!retired.iter().any(|pool| pool["generation"] == 0), "the served pool is not retired: {live}");
+    let note = json!({"id": test_id("after-swap"), "title": "the served pool answers"});
+    assert_eq!(post_json(&serving.url("/api/demo/note"), &note), Ok(200), "the served pool answers");
+}
+
+/// M2 of the final review: a panic of the task of the operation after the commit (`panic-after-commit`) ends the row
+/// `done_with_errors` with `operation_panicked`: the change is in the database and the new generation serves. The twin
+/// (a panic before the steps ends `failed`) is `a_panicked_sighup_operation_is_failed` of `operation_start.rs`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_panic_after_the_commit_ends_done_with_errors() {
+    let fixture = Arc::new(Fixture::new());
+    let serving = fixture.serve(&[("FERROBASE_TEST_OP_FAULT", "panic-after-commit")], &[]);
+    let run = fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await;
+    let value = run.json();
+    assert_eq!((run.code, value["state"].as_str()), (Some(1), Some("done_with_errors")), "{value}\n{}", run.stderr);
+    assert_eq!(value["error"]["code"], "operation_panicked", "{value}");
+    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "done_with_errors".into(), cli_actor()]]);
     assert_eq!(get(&serving.url("/api/extra/hello")), (200, b"extra 1.0.0".to_vec()));
 }
 

@@ -14,7 +14,7 @@ use ferrobase_data::{
     PackageName, PackageRow,
     package_ops::{OpState, new_op_id, op_begin_on, op_end_on},
 };
-use ferrobase_migrate::{LedgerDown, LedgerEntry};
+use ferrobase_migrate::{LedgerDown, LedgerEntry, PackageMigrations};
 use ferrobase_packages::{
     plan::{Change, ChangeKind, PlanInput},
     version::PackageVersion,
@@ -125,6 +125,8 @@ pub(crate) struct BaseSetPlan {
     new_rows: Vec<PackageRow>,
     record_rows: Vec<PackageRow>,
     operator: Vec<PackageRow>,
+    /// The migrations of the new set, read by the plan: the hold runs them as its ups.
+    migrations: Vec<PackageMigrations>,
     /// The number of changes of the set (installs, upgrades, downgrades, uninstalls).
     changes: usize,
     /// True for a database that has no row of `_packages` (a new one, or one that a start before `_packages` made): it
@@ -155,9 +157,9 @@ impl BaseSetPlan {
         self.plan["dataLoss"].as_array().cloned().unwrap_or_default()
     }
 
-    /// What the hold of the plan needs, with the migrations of `app` as the ups.
+    /// What the hold of the plan needs, with the migrations that the plan read as the ups.
     fn hold(&self, app: &App) -> HoldPlan {
-        HoldPlan::of(&self.rows, &self.ledger, &self.downs, &self.removals, app, &self.record_rows)
+        HoldPlan::of(&self.rows, &self.ledger, &self.downs, &self.removals, app, &self.record_rows, self.migrations.clone())
     }
 
     /// The plan as the live steps of `serve` take it (a `SIGHUP`).
@@ -171,6 +173,10 @@ impl BaseSetPlan {
         let data_change = self.changes_data();
         Planned {
             data_change,
+            // A start downgrades only with `--allow-downgrade`, which accepts the data loss (ruling 9); a `SIGHUP` downgrades
+            // nothing (`package_ahead` refuses it).
+            allow_data_loss: true,
+            migrations: self.migrations,
             plan: self.plan,
             new_app,
             package_config,
@@ -271,6 +277,7 @@ pub(crate) fn plan_base_set(conn: &rusqlite::Connection, app: &App, allow: &Allo
         new_rows,
         record_rows,
         operator,
+        migrations,
         changes: changes.len(),
         fresh,
         downgraded: downgraded.iter().map(ToString::to_string).collect(),

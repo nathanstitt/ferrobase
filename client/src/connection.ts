@@ -34,6 +34,7 @@ import {
 import { type Condition, toWire } from './wire.ts'
 import {
     builtSchemaVersion,
+    clearReloadMarker,
     type InflightWrite,
     loadInflightWrites,
     pageBuild,
@@ -2520,6 +2521,7 @@ export function connect(options: ConnectOptions): Connection {
                 readySeq = message.seq
                 readyTime = message.time
                 readySchema = message.schemaVersion
+                clearReloadMarker(builtSchemaVersion(), build(), message.schemaVersion, storageFailed)
                 socketSeq = message.seq
                 reportRefusal()
                 isReady = true

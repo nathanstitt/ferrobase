@@ -1645,21 +1645,7 @@ async fn start(
     {
         seed_snapshot::seed_at_start(&inputs, data, on, &auth_inputs, &settings.server_code).await?;
     }
-    // The native bundles of `--native` and `--prebuilt-native`: built (or read), imported and released, after the web
-    // build and before the database opens. A failed build stops the start, as a failed web build does; a store that is
-    // damaged does not (`release_at_start`).
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
-    let native = &settings.native;
     let schema_version = backend::schema_version_of(&inputs.app).context("the schema version was not computed")?;
-    let released =
-        ota::release_at_start(&inputs.app.dir, &backend::server_entries_of(&inputs.app), data, native, now, &schema_version).await?;
-    // The update store. One bad OTA file must not stop the web app and sync (review of Task 14, item 2): a store that
-    // does not load, or a line that does not verify, offers no update, with an `ERROR` line.
-    let plain_js = if native.allow_plain_js { ota::PlainJs::Allow } else { ota::PlainJs::Refuse };
-    let ota_service = ota::OtaService::load(data, plain_js);
-    // Final review of 5c, S10: `/ota/v1` is reserved only for a server that serves updates.
-    let ota = ota_reserved(native, &ota_service).then_some(ota_service);
-    let updates = ota.as_ref().map(|service| ready_updates(service, native, &released));
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
     log_server_code_settings(&settings.server_code);
     let pool_settings = inputs.app.pool_settings(settings.server_code.pool(), package_config)?;
@@ -1680,6 +1666,22 @@ async fn start(
         };
         seed_run::off_the_workers(|| operation::base_set::run_at_start(change, &run))?;
     }
+    // The native bundles of `--native` and `--prebuilt-native`: built (or read), imported and released, after the web
+    // build and before the backend opens. After the change of the base set (M6 of the final review of 4c), as an operation
+    // releases inside its hold after the commit: a failed change stops the start before a bundle of its schema is
+    // released, so the update store never holds a bundle of a schema that the database does not have. A failed build
+    // stops the start, as a failed web build does; a store that is damaged does not (`release_at_start`).
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let native = &settings.native;
+    let released =
+        ota::release_at_start(&inputs.app.dir, &backend::server_entries_of(&inputs.app), data, native, now, &schema_version).await?;
+    // The update store. One bad OTA file must not stop the web app and sync (review of Task 14, item 2): a store that
+    // does not load, or a line that does not verify, offers no update, with an `ERROR` line.
+    let plain_js = if native.allow_plain_js { ota::PlainJs::Allow } else { ota::PlainJs::Refuse };
+    let ota_service = ota::OtaService::load(data, plain_js);
+    // Final review of 5c, S10: `/ota/v1` is reserved only for a server that serves updates.
+    let ota = ota_reserved(native, &ota_service).then_some(ota_service);
+    let updates = ota.as_ref().map(|service| ready_updates(service, native, &released));
 
     // The live generation (ruling 16 of plan 4c), before the backend: the job runner and the scheduler read its pool. The
     // facts that the backend gives (the ledger, the Rust packages) come in the full generation after the start. The pool of

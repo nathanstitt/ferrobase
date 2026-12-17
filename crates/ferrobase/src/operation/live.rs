@@ -10,7 +10,10 @@
 //! swap; (7) the load of the update service, the close of the sockets that are now stale, then the drain of the old pool.
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, PoisonError, Weak},
+    sync::{
+        Arc, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -366,7 +369,14 @@ impl Operations {
                 tracing::error!(operation = %id, "operation_panicked: the task of the operation panicked");
                 let error = step_error("operation_panicked", "task", "the task of the operation panicked");
                 let end_id = id.clone();
-                match blocking(move || database.op_end(&end_id, OpState::Failed, Some(&error))).await {
+                // A panic after the commit leaves the change in the database: the row says so (ruling 28; M2 of the final
+                // review), as `end_of_hold` reads it.
+                let end = move || {
+                    let committed = database.op(&end_id).ok().flatten().is_some_and(|row| row.step.as_deref() == Some("committed"));
+                    let state = if committed { OpState::DoneWithErrors } else { OpState::Failed };
+                    database.op_end(&end_id, state, Some(&error))
+                };
+                match blocking(end).await {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => tracing::error!(operation = %id, error = %error, "the end of the operation was not recorded"),
                     Err(error) => tracing::error!(operation = %id, error = %error.message, "the end of the operation was not recorded"),
@@ -713,25 +723,37 @@ impl Operations {
                 return failed("plan_internal_error", "migrate", format!("the next generation was not made: {error}"));
             }
         };
+        // Set by the swap after the live generation serves the new pool: after a writer error, the only record of whether the
+        // swap ran (M1 of the final review). The step `committed` of the row says only that the commit stands.
+        let swapped = Arc::new(AtomicBool::new(false));
+        // An operation that keeps the schema version and the client build id (server code only) leaves each proven client
+        // current: it must not close it (I1 of the final review).
+        let keeps_clients = next_generation.schema_version == old.schema_version && next_generation.client_build_id == old.client_build_id;
         let swap = {
             let (commit, site, live, hub) = (self.parts.commit.clone(), context.site.clone(), context.live.clone(), context.hub.clone());
             let (new_pool, new_site, version, client_build) =
                 (pool.clone(), loaded.site.clone(), next_generation.schema_version.clone(), next_generation.client_build_id.clone());
-            let (id, releases) = (id.to_string(), releases.clone());
+            let (id, releases, swapped) = (id.to_string(), releases.clone(), swapped.clone());
             move || {
+                #[cfg(feature = "test-support")]
+                if fault::is(OpFault::SwapPanicEarly) {
+                    std::panic::panic_any("the swap panicked before its first replacement (test fault)");
+                }
                 // Pointer replacements only (ruling 17): no lock that a writer command can wait for.
                 commit.set(&new_pool);
                 site.replace(new_site);
                 live.replace(next_generation);
+                swapped.store(true, Ordering::SeqCst);
                 hub.set_generation(version, client_build);
                 step_line(&id, "swap", "ok");
                 // A native socket of a platform whose release did not happen stays open: its client would find no update
                 // after a 4005 (I1 of the review of Task 14).
                 let spared = spared_platforms(&releases.lock().unwrap_or_else(PoisonError::into_inner));
-                // An operation that changes data reloads each client one time (ruling 19). One that changes no data (a
-                // `SIGHUP` of a new rule or setting) closes only a socket whose hello names another schema version or
-                // build, as a reload does.
-                if data_change {
+                // An operation that changes data and the generation of the clients reloads each client one time (ruling
+                // 19). One that keeps the schema version and the client build (server code only), or that changes no data
+                // (a `SIGHUP` of a new setting), closes only a socket that is stale or that proved nothing, as a reload
+                // does: a current client has nothing to reload, and a web page would reload into the same build.
+                if data_change && !keeps_clients {
                     hub.close_generation_sparing(&spared);
                 } else {
                     hub.close_stale_sparing(&spared);
@@ -763,15 +785,32 @@ impl Operations {
             }
             Err(ferrobase_data::OperationError::Writer(error)) => {
                 step_line(id, "migrate", "failed");
-                let (database, row_id) = (context.database.clone(), id.to_string());
-                let committed = blocking(move || database.op(&row_id))
-                    .await
-                    .ok()
-                    .and_then(|row| row.ok().flatten())
-                    .is_some_and(|row| row.step.as_deref() == Some("committed"));
+                let swap_ran = swapped.load(Ordering::SeqCst);
+                // The swap runs only after the commit; with no swap, the step `committed` of the row says it (ruling 28).
+                let committed = swap_ran || {
+                    let (database, row_id) = (context.database.clone(), id.to_string());
+                    blocking(move || database.op(&row_id))
+                        .await
+                        .ok()
+                        .and_then(|row| row.ok().flatten())
+                        .is_some_and(|row| row.step.as_deref() == Some("committed"))
+                };
                 if !committed {
                     self.after_failure(context, &pool, &stopped).await;
                     return (OpState::Failed, Some(step_error("writer", "migrate", &error.to_string())));
+                }
+                if !swap_ran {
+                    // The commit stands and the old generation still serves (M1 of the final review): its pool must not
+                    // drain. The new pool goes, the pool of the `after` hooks is the served one again, and the site owns
+                    // the build output (it serves from it when its replacement ran). Only a restart serves the new set.
+                    tracing::error!(operation = %id, error = %error, "operation_swap_failed: the change is in the database and the old generation serves; restart serve");
+                    self.parts.commit.set(&old.pool);
+                    self.after_failure(context, &pool, &stopped).await;
+                    loaded.site.own_dir(ops_dir.to_path_buf());
+                    let message = format!(
+                        "the change is in the database, and the swap did not run: the old generation serves. Restart serve to serve the new set ({error})"
+                    );
+                    return (OpState::DoneWithErrors, Some(step_error("swap_failed", "swap", &message)));
                 }
                 // The change is in the database and the swap ran: the operation is done with errors (ruling 28).
                 Some(step_error("writer", "migrate", &error.to_string()))
@@ -780,6 +819,10 @@ impl Operations {
         loaded.site.own_dir(ops_dir.to_path_buf());
         if let Some(cron) = &context.cron {
             cron.pool_replaced();
+        }
+        #[cfg(feature = "test-support")]
+        if fault::is(OpFault::PanicAfterCommit) {
+            std::panic::panic_any("the task of the operation panicked after the commit (test fault)");
         }
 
         // Step 7: the end of the release (the hold made it), then the drain of the old pool (ruling 30). A stop cuts the

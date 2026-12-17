@@ -42,6 +42,11 @@ pub enum OpFault {
     /// The swap of a live operation panics after its last replacement (`swap-panic`): the commit and the swap stand, and
     /// the writer answers an error, so the operation ends `done_with_errors`.
     SwapPanic,
+    /// The swap of a live operation panics before its first replacement (`swap-panic-early`): the commit stands, and the
+    /// old generation still serves.
+    SwapPanicEarly,
+    /// The task of a live operation panics after the hold committed (`panic-after-commit`).
+    PanicAfterCommit,
     /// The stop of the database of a start-time operation reports a failure (`stop-fail`), after the hold ended.
     StopFail,
     /// The task of a live operation panics before its steps (`task-panic`).
@@ -66,6 +71,8 @@ impl OpFault {
             "stale" => OpFault::Stale,
             "stale_packages" => OpFault::StalePackages,
             "swap-panic" => OpFault::SwapPanic,
+            "swap-panic-early" => OpFault::SwapPanicEarly,
+            "panic-after-commit" => OpFault::PanicAfterCommit,
             "stop-fail" => OpFault::StopFail,
             "task-panic" => OpFault::TaskPanic,
             _ => return None,

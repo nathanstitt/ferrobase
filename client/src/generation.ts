@@ -76,6 +76,26 @@ export function reloadOncePerBuild(build: string | null, onError: (cause: unknow
     location.reload()
 }
 
+/**
+ * After a `ready`: removes the reload marker when the `ready` proves the page current, so that a later change of the
+ * server reloads the page again. The server checks the schema version and the build that `hello` sent, and refuses a
+ * stale page before `ready`, so a page from a cache never comes here and the loop guard holds. A page that sent neither
+ * field proves nothing, and a `ready` of another schema version than the one the page sent is no proof: the marker stays.
+ */
+export function clearReloadMarker(sentSchema: string | null, sentBuild: string | null, readySchema: string, onError: (cause: unknown) => void): void {
+    if ((sentSchema === null && sentBuild === null) || (sentSchema !== null && sentSchema !== readySchema)) {
+        return
+    }
+    const storage = sessionStorageOf()
+    try {
+        if (storage !== null && storage.getItem(RELOADED_FOR_KEY) !== null) {
+            storage.removeItem(RELOADED_FOR_KEY)
+        }
+    } catch (cause) {
+        onError(cause)
+    }
+}
+
 /** A write of a connection with no queue that the server may have run: its key and its operations. */
 export interface InflightWrite {
     key: string

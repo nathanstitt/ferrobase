@@ -121,12 +121,17 @@ impl Fixture {
 
     /// Starts `ferrobase serve` with `env` and the native arguments `native`.
     fn serve_with(&self, env: &[(&str, &str)], native: &[&str]) -> Serving {
+        Serving::start(self.serve_command(env, native))
+    }
+
+    /// The command of `ferrobase serve` with `env` and the native arguments `native`.
+    fn serve_command(&self, env: &[(&str, &str)], native: &[&str]) -> Command {
         let mut command = ferrobase(&["serve", "--app", text(&self.app()), "--data", text(self.data())]);
         command.args(["--port", "0", "--public-url", PUBLIC_URL, "--test-held-limits"]).args(native).env("RUST_LOG", "info");
         for (name, value) in env {
             command.env(name, value);
         }
-        Serving::start(command)
+        command
     }
 
     /// A `build-native --fingerprint` output of the app for Android in `<root>/prebuilt-android` (the fingerprint of the
@@ -486,6 +491,53 @@ async fn a_native_socket_that_joins_before_the_reload_is_closed_after_it() {
     let run = install.await.unwrap();
     assert_eq!((run.code, run.json()["state"].as_str()), (Some(0), Some("done")), "{}\n{}", run.stdout, run.stderr);
     ping_pong(&mut embedded).await;
+}
+
+/// I1 of the final review: an operation of server code only (the install of `withkeys`) keeps the schema version and
+/// gives the native app no new update: the socket of the current update stays open (its client would find no update
+/// after a 4005), and the current release of the line stays. The twin is O1: a change of the schema closes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_code_only_operation_keeps_a_current_native_socket() {
+    let fixture = Arc::new(Fixture::new());
+    fixture.register_ios();
+    let serving = fixture.serve_native(&[]);
+    let (old, fingerprint) = serving.ios_update();
+    let token = fixture.token().await;
+    let version = schema_version(serving.port(), &token).await;
+    let current = json!({"platform": "ios", "build": old, "schemaVersion": version});
+    let mut native = ready(serving.port(), &token, current.clone()).await;
+
+    let run = fixture.op_async(&["install", &fixture.spec("withkeys")]).await;
+    let value = run.json();
+    assert_eq!((run.code, value["state"].as_str()), (Some(0), Some("done")), "{value}\n{}", run.stderr);
+    assert_eq!(schema_version(serving.port(), &token).await, version, "the schema version stays");
+    assert_eq!(fixture.ios_line(&fingerprint)["current"], old.as_str(), "the current update stays");
+    ping_pong(&mut native).await;
+    ready(serving.port(), &token, current).await;
+}
+
+/// M6 of the final review: at start, the native release comes after the `base_set` operation. A start whose operation
+/// fails (the fault `migrate`) stops with the database as it was and releases no bundle of the new set: the update store
+/// holds no bundle of a schema that the database does not have. The twin: the next start with no fault releases it.
+#[test]
+fn a_failed_start_time_operation_releases_no_native_update() {
+    let fixture = Fixture::new();
+    let fingerprint = fixture.register_ios();
+    let serving = fixture.serve_native(&[]);
+    let (old, _) = serving.ios_update();
+    drop(serving);
+    copy_dir(&fixture.root.path().join("more"), &fixture.app().join("packages/more"));
+
+    let output = common::guarded_output(&mut fixture.serve_command(&[("FERROBASE_TEST_OP_FAULT", "migrate")], &["--native", "ios"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the start stops: {stderr}");
+    assert!(stderr.contains("the change of the base set at start failed"), "{stderr}");
+    assert_eq!(fixture.ios_line(&fingerprint)["current"], old.as_str(), "no release of the new set");
+
+    let serving = fixture.serve_native(&[]);
+    let (new, _) = serving.ios_update();
+    assert_ne!(new, old, "the start with no fault releases the new set");
+    assert_eq!(fixture.ios_line(&fingerprint)["current"], new.as_str());
 }
 
 /// I2 of the review: on a `serve` with `--prebuilt-native`, an operation that changes the schema version is refused at
