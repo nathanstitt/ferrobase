@@ -12,6 +12,8 @@ ferrobase-data = { path = "../ferrobase-data" }
 ferrobase-js = { path = "../ferrobase-js" }
 # `RustPackage::router` gives an axum `Router` (`rust_package.rs`).
 axum = { workspace = true }
+# `SeedContext::put` gives its work the transaction of the writer.
+rusqlite = { workspace = true }
 nodejs-semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

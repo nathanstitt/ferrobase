@@ -81,9 +81,10 @@ const KEY_FORMAT: &str = "ferrobase-seed/1";
 /// A future that a make gives. It borrows the inputs of the start, so it is not `'static`.
 pub(crate) type MakeFuture<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
 
-/// True when some package of the app has a seed.
+/// True when some package of the app has a seed: a JS package with `seed.ts`, or an installed Rust package whose decl says
+/// `has_seed`.
 pub(crate) fn has_seed(app: &App) -> bool {
-    app.packages.iter().any(|package| package.manifest.seed.is_some())
+    app.packages.iter().any(|package| package.manifest.seed.is_some() || package.rust().is_some_and(|rust| rust.decl().has_seed))
 }
 
 /// Each table whose rows count as data, with the static statement that tells whether it exists.
@@ -933,6 +934,75 @@ mod tests {
             std::fs::read_dir(root.path()).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, ["k2", "k4", "k5", "k6", "k7", "lock"]);
+    }
+
+    /// A Rust package with no seed: `fbtest` with the parts that a seed does not need taken out and `has_seed` false.
+    const PLAIN: ferrobase_packages::rust::PackageDecl = ferrobase_packages::rust::PackageDecl {
+        name: "plain",
+        schema: None,
+        migrations: &[],
+        private_tables: &[],
+        registries: &[],
+        config: &[],
+        secrets: &[],
+        required: &[],
+        listeners: &[],
+        top_level_paths: &[],
+        has_seed: false,
+        ..ferrobase_pkg_fbtest::DECL
+    };
+
+    struct Plain;
+
+    impl ferrobase_packages::rust_package::RustPackage for Plain {
+        fn decl(&self) -> &'static ferrobase_packages::rust::PackageDecl {
+            &PLAIN
+        }
+
+        fn router(&self, _cx: &Arc<ferrobase_packages::rust_package::PackageContext>) -> axum::Router {
+            axum::Router::new()
+        }
+
+        fn start(
+            &self,
+            _cx: Arc<ferrobase_packages::rust_package::PackageContext>,
+        ) -> ferrobase_packages::rust_package::PackageFuture<
+            'static,
+            Result<ferrobase_packages::rust_package::PackageHandle, ferrobase_packages::rust_package::PackageError>,
+        > {
+            Box::pin(async { Ok(ferrobase_packages::rust_package::PackageHandle::none()) })
+        }
+    }
+
+    /// The inputs of the app in `dir` with the Rust packages `rust` installed by name.
+    async fn inputs_with(dir: &Path, rust: Vec<Arc<dyn ferrobase_packages::rust_package::RustPackage>>) -> BackendInputs {
+        let names: Vec<&str> = rust.iter().map(|package| package.decl().name).collect();
+        std::fs::write(dir.join("package.json"), serde_json::json!({"ferrobase": {"packages": names}}).to_string()).unwrap();
+        BackendInputs::load(dir, &[], RustPackages::new(rust).unwrap(), Arc::default()).await.unwrap()
+    }
+
+    /// U3: the key covers a Rust package and its version, and an installed Rust package whose decl says `has_seed` is a seed.
+    /// The twin is a Rust package that says `false`.
+    #[tokio::test]
+    async fn the_key_covers_the_rust_version() {
+        let without = app();
+        let base = inputs_with(without.path(), vec![]).await;
+        let with = app();
+        let fbtest = inputs_with(with.path(), vec![Arc::new(ferrobase_pkg_fbtest::Fbtest)]).await;
+        let env = SeedEnv::parse("test").unwrap();
+        let key = |inputs: &BackendInputs| snapshot_key(inputs, &env, 1000, "binary-a").unwrap();
+        assert_ne!(key(&base), key(&fbtest), "the Rust package is in the key");
+        let again = app();
+        let same = inputs_with(again.path(), vec![Arc::new(ferrobase_pkg_fbtest::Fbtest)]).await;
+        assert_eq!(key(&fbtest), key(&same), "and it is stable");
+
+        // No JS seed here, so only the Rust decl can make a seed.
+        let empty = tempfile::tempdir().unwrap();
+        let plain = inputs_with(empty.path(), vec![Arc::new(Plain)]).await;
+        assert!(!has_seed(&plain.app), "a Rust package with has_seed false has no seed");
+        let seeded = tempfile::tempdir().unwrap();
+        let rust = inputs_with(seeded.path(), vec![Arc::new(ferrobase_pkg_fbtest::Fbtest)]).await;
+        assert!(has_seed(&rust.app), "a Rust package with has_seed true has a seed");
     }
 
     /// A restore refuses a snapshot that lacks a part or holds a link, and changes nothing of the data directory then. The

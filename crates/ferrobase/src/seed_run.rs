@@ -7,9 +7,11 @@
 //!
 //! A seed run binds no listener and starts no Rust package, so two paths that would deadlock the serial pool cannot
 //! happen here: a job or an `after` run that fetches a route of its own server, and a Rust package that calls a registry
-//! inside a call. A run that starts Rust packages (a later task) must refuse or time-box both.
+//! inside a call. The seed of a Rust package (Task 11) keeps both out: its `SeedContext` holds no pool (a registry call is
+//! not possible), it runs on the tasks of the run and not in a place of the serial pool, and the run starts no service of
+//! the package. The call limit of a seed (`seed.limitMs`) also ends a Rust seed that does not return.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Weak},
     time::Duration,
@@ -24,14 +26,16 @@ use ferrobase_auth::{
     settings::AuthSettings,
 };
 use ferrobase_data::{
-    Database, HookTimer, SystemClock,
+    Database, HookTimer, PackageName, SystemClock,
     files::Files,
+    package_scope::{PackageDb, PackageScope},
     seed::{SeedClock, SeedSource, seed_user_id},
 };
 use ferrobase_js::{
     CallError, Jobs, Pool, PoolSettings, SeedTimers,
     seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed},
 };
+use ferrobase_packages::rust_package::{RustPackage, SeedContext};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -229,9 +233,12 @@ async fn fresh(
         backend::finish_backend(opened, inputs, auth_inputs, &settings.files, &settings.mail, &settings.push, None)
     })
     .map_err(backend::StartFailure::into_error)?;
-    started.pool.attach_seed(Arc::new(AuthSeedServices::new(started.auth.clone(), started.database.clone(), &inputs.app)));
+    let services = Arc::new(AuthSeedServices::new(started.auth.clone(), started.database.clone(), &inputs.app));
+    started.pool.attach_seed(services.clone());
     let drive = Drive {
         app: &inputs.app,
+        source: source.clone(),
+        services,
         database: started.database.clone(),
         auth: started.auth.clone(),
         pool: started.pool.clone(),
@@ -260,7 +267,7 @@ async fn in_place(
 ) -> anyhow::Result<SeedReport> {
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
     let mut pool_settings =
-        inputs.app.pool_settings(seed_pool_settings(server_code.pool(), source, false, limit), inputs.package_config.clone())?;
+        inputs.app.pool_settings(seed_pool_settings(server_code.pool(), source.clone(), false, limit), inputs.package_config.clone())?;
     // The database keeps the clock of the system, so a timer of a seed call waits in system time (ruling 33).
     pool_settings.seed_timers = Some(SeedTimers(Arc::new(SystemClock)));
     let timer = handles.timer.clone();
@@ -268,7 +275,8 @@ async fn in_place(
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
     pool.attach(handles.database.clone());
-    pool.attach_seed(Arc::new(AuthSeedServices::new(handles.auth.clone(), handles.database.clone(), &inputs.app)));
+    let services = Arc::new(AuthSeedServices::new(handles.auth.clone(), handles.database.clone(), &inputs.app));
+    pool.attach_seed(services.clone());
     pool.attach_files(handles.files.clone());
     pool.attach_token_key(Arc::new(MasterTokenKey::of(&handles.auth)));
     pool.attach_mail(handles.mail.clone());
@@ -276,6 +284,8 @@ async fn in_place(
     pool.attach_package_secrets(Arc::new(AuthPackageSecrets::new(&handles.auth, &inputs.app)));
     let drive = Drive {
         app: &inputs.app,
+        source,
+        services,
         database: handles.database.clone(),
         auth: handles.auth.clone(),
         pool: pool.clone(),
@@ -294,6 +304,9 @@ async fn in_place(
 /// The state of one run.
 struct Drive<'a> {
     app: &'a App,
+    /// The seed source and the seed services of the run: the seed of a Rust package gets them in its `SeedContext`.
+    source: Arc<SeedSource>,
+    services: Arc<AuthSeedServices>,
     database: Arc<Database>,
     auth: Arc<Auth>,
     pool: Arc<Pool>,
@@ -369,18 +382,24 @@ impl Drive<'_> {
         let with_seed = self.pool.registrations();
         let mut seeded = Vec::new();
         for package in &self.app.packages {
-            if !with_seed.seeds.contains_key(&package.name) {
+            let info = SeedRunInfo { env: self.env.clone(), run };
+            if let Some(rust) = package.rust() {
+                if !rust.decl().has_seed {
+                    continue;
+                }
+                self.seed_rust(&package.name, rust, info).await?;
+            } else if with_seed.seeds.contains_key(&package.name) {
+                self.pool.run_seed(&package.name, info, self.limit).await.map_err(|error| {
+                    anyhow!(
+                        "seed_failed: the seed of the package {} (packages/{}/seed.ts) failed: {}",
+                        package.name.as_str(),
+                        package.name.as_str(),
+                        call_text(&error)
+                    )
+                })?;
+            } else {
                 continue;
             }
-            let info = SeedRunInfo { env: self.env.clone(), run };
-            self.pool.run_seed(&package.name, info, self.limit).await.map_err(|error| {
-                anyhow!(
-                    "seed_failed: the seed of the package {} (packages/{}/seed.ts) failed: {}",
-                    package.name.as_str(),
-                    package.name.as_str(),
-                    call_text(&error)
-                )
-            })?;
             tracing::info!(event = "seed_ran", package = %package.name.as_str(), env = %self.env.as_str(), "seed_ran");
             seeded.push(package.name.as_str().to_string());
             self.drain().await?;
@@ -389,6 +408,38 @@ impl Drive<'_> {
         }
         let cleaned = self.clean(run).await?;
         Ok((seeded, cleaned))
+    }
+
+    /// The seed of a Rust package (ruling 37), whether the package is active or not: no service of it starts. The seed gets
+    /// the scope of its package on the database, and it holds no pool, so it cannot wait for the serial seed pool. The call
+    /// limit ends a seed that does not return.
+    async fn seed_rust(&self, name: &PackageName, rust: &Arc<dyn RustPackage>, info: SeedRunInfo) -> anyhow::Result<()> {
+        let decl = rust.decl();
+        let access = self.app.access().context("the packages of the app have no access table")?;
+        let scope = PackageScope {
+            package: name.clone(),
+            private_tables: decl.private_tables.iter().map(|table| table.to_ascii_lowercase()).collect::<BTreeSet<_>>(),
+            access: Arc::new(access),
+        };
+        let services: Arc<dyn SeedServices> = self.services.clone();
+        let cx = SeedContext::new(
+            name.clone(),
+            PackageDb::new(self.database.clone(), scope),
+            self.database.clone(),
+            info,
+            self.source.clone(),
+            services,
+        );
+        let Some(seed) = rust.seed(cx) else {
+            bail!("seed_failed: the Rust package {name} says that it has a seed (has_seed) and gives none (seed_missing)");
+        };
+        match tokio::time::timeout(self.limit, seed).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => bail!("seed_failed: the seed of the Rust package {name} failed: {error}"),
+            Err(_) => {
+                bail!("seed_failed: the seed of the Rust package {name} did not end within {} ms (seed.limitMs)", self.limit.as_millis())
+            }
+        }
     }
 
     /// Waits until no call and no `after` run is left. A fresh run also runs the jobs, and moves the seed clock to the next

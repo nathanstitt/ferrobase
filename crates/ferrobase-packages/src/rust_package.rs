@@ -7,7 +7,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ferrobase_data::package_scope::PackageDb;
-use ferrobase_data::{PackageName, User};
+use ferrobase_data::seed::{SeedSource, seed_row_id};
+use ferrobase_data::{CollectionName, Database, PackageName, User, WriteError};
+use ferrobase_js::seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs};
 use ferrobase_js::{PackageSecretError, PackageSecrets, Pool, RegistryAnswer, RegistryError, RegistryValue};
 use zeroize::Zeroizing;
 
@@ -162,6 +164,119 @@ impl PackageContext {
     }
 }
 
+/// What the seed of a Rust package gets (spec 12.2, 15; plan 4d, ruling 37). The seed run starts no Rust package and binds no
+/// listener, and this context holds no pool: a seed cannot call a registry (`PackagePool::call_registry`), so it cannot wait
+/// for a call of the serial seed pool that waits for it.
+///
+/// ```compile_fail
+/// fn pool(cx: &ferrobase_packages::rust_package::SeedContext) {
+///     let _ = cx.pool();
+/// }
+/// ```
+///
+/// The twin: what the context gives compiles.
+///
+/// ```
+/// fn read(cx: &ferrobase_packages::rust_package::SeedContext) -> Option<String> {
+///     let _db = cx.db();
+///     cx.id("item-1")
+/// }
+/// ```
+///
+/// The database calls block the thread: an async seed runs them in `spawn_blocking` with a clone of the context.
+#[derive(Clone)]
+pub struct SeedContext {
+    package: PackageName,
+    db: PackageDb,
+    database: Arc<Database>,
+    run: SeedRunInfo,
+    seed: Arc<SeedSource>,
+    services: Arc<dyn SeedServices>,
+}
+
+impl SeedContext {
+    /// A context of the seed of `package` in the run `run`.
+    #[must_use]
+    pub fn new(
+        package: PackageName,
+        db: PackageDb,
+        database: Arc<Database>,
+        run: SeedRunInfo,
+        seed: Arc<SeedSource>,
+        services: Arc<dyn SeedServices>,
+    ) -> SeedContext {
+        SeedContext { package, db, database, run, seed, services }
+    }
+
+    /// The package.
+    #[must_use]
+    pub fn package(&self) -> &PackageName {
+        &self.package
+    }
+
+    /// The database as the package sees it, for its private tables (the rows of a private table are not in `_seeded`: no user
+    /// can write them, and the seed cleans them itself). A collection row goes through [`SeedContext::put`]. Its calls block.
+    #[must_use]
+    pub fn db(&self) -> &PackageDb {
+        &self.db
+    }
+
+    /// The environment of the run.
+    #[must_use]
+    pub fn env(&self) -> &SeedEnv {
+        &self.run.env
+    }
+
+    /// `ctx.id(key)` of the package (ruling 31): the same id at each run of this package and environment. `None` for a key that
+    /// is empty, above 200 bytes or holds a control character.
+    #[must_use]
+    pub fn id(&self, key: &str) -> Option<String> {
+        seed_row_id(self.package.as_str(), self.run.env.as_str(), key)
+    }
+
+    /// A ULID of the seed source (ruling 34): one tick of the clock, 10 bytes of the stream of this package.
+    #[must_use]
+    pub fn new_id(&self) -> String {
+        self.seed.new_id(self.package.as_str())
+    }
+
+    /// The time of the seed clock in ms; each read adds one tick (ruling 4).
+    #[must_use]
+    pub fn now_ms(&self) -> i64 {
+        self.seed.clock().tick()
+    }
+
+    /// Fills `bytes` from the stream of this package.
+    pub fn fill(&self, bytes: &mut [u8]) {
+        self.seed.fill(self.package.as_str(), bytes);
+    }
+
+    /// The reentrant write of a collection row (ruling 37): in one writer transaction, the owned check of (`collection`, `id`)
+    /// for (package, env), then `work(tx, exists)` in the scope of the package, then the mark. `work` writes with static SQL
+    /// (`INSERT` when `exists` is false, `UPDATE ... WHERE id = ?1` when it is true). Blocking: call it on a blocking thread.
+    ///
+    /// # Errors
+    /// `seed_row_not_seeded` (the row exists and is not owned; rolled back), `unknown_collection`, `collection_not_a_peer`,
+    /// `package_scope`, the `WriteError` of `work`.
+    pub fn put(
+        &self,
+        collection: &str,
+        id: &str,
+        work: impl FnOnce(&rusqlite::Transaction<'_>, bool) -> Result<(), WriteError> + Send + 'static,
+    ) -> Result<(), WriteError> {
+        let name = CollectionName::parse(collection).map_err(|_| WriteError::SeedPut {
+            code: "unknown_collection",
+            message: "the address of a collection is `<package>/<collection>`".to_string(),
+        })?;
+        self.database.seed_put(self.run.env.as_str(), self.run.run, &name, id, self.db.scope(), work)
+    }
+
+    /// Creates the user, or sets a user of this seed back (ruling 12): the same service as `ctx.users.create` of a JS seed.
+    pub fn create_user(&self, args: SeedUserArgs) -> SeedFuture<Result<SeedUser, SeedServiceError>> {
+        self.services.create_user(self.package.clone(), self.run.clone(), args)
+    }
+}
+
 /// Stops the services of a started package. The caller calls `stop`. A handle that drops with no `stop` (a later package
 /// failed to start) must still leave no task: a package ties its tasks to the closure that it gives to `new`, so that
 /// they end when the closure drops (for example with a guard that aborts its task).
@@ -200,6 +315,12 @@ pub trait RustPackage: Send + Sync + 'static {
 
     /// Starts the services of an active package.
     fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>>;
+
+    /// The seed of the package (plan 4d). It runs whether the package is active or inactive, and starts no service of the
+    /// package. A package whose decl has `has_seed` gives `Some`; `None` with `has_seed` is a failed run (`seed_missing`).
+    fn seed(&self, _cx: SeedContext) -> Option<PackageFuture<'static, Result<(), PackageError>>> {
+        None
+    }
 }
 
 /// The Rust packages of a binary (ruling 6), a value of the app object.

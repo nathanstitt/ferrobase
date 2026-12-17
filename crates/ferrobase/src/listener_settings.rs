@@ -338,6 +338,7 @@ mod tests {
         listeners: &[ListenerDecl { name: "greet", port: 7070 }],
         top_level_paths: &[],
         capabilities: CapabilitiesDecl { fetch: &[], sql: false },
+        has_seed: false,
     };
 
     struct Listening;

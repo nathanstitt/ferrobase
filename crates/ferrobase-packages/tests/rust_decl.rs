@@ -44,6 +44,7 @@ const GOOD: PackageDecl = PackageDecl {
     listeners: &[ListenerDecl { name: "greet", port: 7070 }],
     top_level_paths: &["/.well-known/demo"],
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
+    has_seed: false,
 };
 
 fn refused(decl: &PackageDecl) -> ManifestError {

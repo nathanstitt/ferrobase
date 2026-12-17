@@ -30,6 +30,7 @@ use crate::{
     keys::{KeyError, KeyField},
     names::{CollectionName, RowId, UserId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
+    package_scope::PackageScope,
     packages::PackageAccess,
     raw_sql::{RawFailure, SqlCommand, SqlRow, SqlScope, SqlValue, TriggerMap, prepare_raw, run_sql_command},
     rule::{ROW_ALIAS, RowRule},
@@ -780,6 +781,16 @@ pub enum WriteError {
     /// (`crate::package_scope`). Its code is `package_scope`.
     #[error("{0}")]
     PackageScope(String),
+    /// [`Database::seed_put`] refused the write of a seed of a Rust package: `seed_row_not_seeded` (the row exists and
+    /// (package, env) does not own it), `collection_not_a_peer`, or `unknown_collection` for an address that does not parse.
+    /// The text never holds a value of a row.
+    #[error("{message}")]
+    SeedPut {
+        /// The stable code.
+        code: &'static str,
+        /// What is wrong.
+        message: String,
+    },
     /// SQLite failed, or the writer thread stopped; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
@@ -816,6 +827,7 @@ impl WriteError {
             WriteError::Conflict { .. } | WriteError::Referenced { .. } | WriteError::Taken { .. } => "conflict",
             WriteError::NotAPeer(_) => "sql_not_a_peer",
             WriteError::PackageScope(_) => "package_scope",
+            WriteError::SeedPut { code, .. } => code,
             WriteError::Storage(_) => "storage",
             WriteError::KeyReused => "key_reused",
             WriteError::Stored { code, .. } => code,
@@ -5283,6 +5295,59 @@ impl Database {
         let (package, env, collection, id) = (package.to_string(), env.to_string(), collection.to_string(), id.to_string());
         self.system_write(Vec::new(), move |tx| crate::seeded::mark_on(tx, &package, &env, &collection, &id, run).map_err(write_storage))?;
         Ok(())
+    }
+
+    /// The reentrant write of a seed of a Rust package (plan 4d, ruling 37), in one writer transaction outside the auth scope:
+    /// the owned check of the row `collection`/`id` for (the package of `scope`, `env`), then `work(tx, exists)` with the layer
+    /// of `scope` pushed around it, then the mark with the run `run`. A row that exists and that (package, `env`) does not own is
+    /// refused with `seed_row_not_seeded` and the transaction rolls back, so a row that a user made, or that another package or
+    /// environment seeded, is never written; a crash leaves no row with no mark. The check and the mark are static
+    /// statements on `_seeded`. Blocking: call it on a blocking thread.
+    ///
+    /// # Errors
+    ///
+    /// `seed_row_not_seeded`, `unknown_collection`, `collection_not_a_peer` (the package cannot name the collection),
+    /// `package_scope` (the layer refused a statement of `work`), and the error of `work`.
+    pub fn seed_put<T: Send + 'static>(
+        &self,
+        env: &str,
+        run: i64,
+        collection: &CollectionName,
+        id: &str,
+        scope: PackageScope,
+        work: impl FnOnce(&rusqlite::Transaction<'_>, bool) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<T, WriteError> {
+        if !self.schema.collections.contains_key(collection) {
+            return Err(WriteError::UnknownCollection(collection.clone()));
+        }
+        if !scope.access.can_address(&scope.package, collection.package()) {
+            return Err(WriteError::SeedPut {
+                code: "collection_not_a_peer",
+                message: format!("the package {} cannot name the collection {collection}: its package is not a peer", scope.package),
+            });
+        }
+        let (schema, name) = (self.schema.clone(), collection.clone());
+        let (env, id) = (env.to_string(), RowId::from(id));
+        let package = scope.package.to_string();
+        let scope = Arc::new(scope);
+        let (_, value) = self.package_write(move |tx| {
+            let Some(spec) = schema.collections.get(&name) else {
+                return Err(WriteError::UnknownCollection(name));
+            };
+            // The engine's own read of the row; the layer of the scope is not pushed yet, so it judges only `work`.
+            let exists = read_row(tx, &name, spec, &id)?.is_some();
+            let owned = crate::seeded::owned_on(tx, &package, &env, &name.to_string(), id.as_str()).map_err(write_storage)?;
+            if exists && !owned {
+                return Err(WriteError::SeedPut {
+                    code: "seed_row_not_seeded",
+                    message: format!("the row {id} of {name} exists and no seed of {package} in {env} owns it; a seed never changes it"),
+                });
+            }
+            let value = scope.write_in(tx, |tx| work(tx, exists))?;
+            crate::seeded::mark_on(tx, &package, &env, &name.to_string(), id.as_str(), run).map_err(write_storage)?;
+            Ok(value)
+        })?;
+        Ok(value)
     }
 
     /// Removes the mark of one row for (`package`, `env`); `false` when it had none. The caller removes the user of a

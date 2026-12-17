@@ -1201,6 +1201,7 @@ A run on a database that a run of the same environment seeded before is safe:
 - A run on a database is not atomic. Its writes commit as the seed makes them. When a seed throws, the run stops before it deletes anything: the rows that it already put keep their new values, the rows of the earlier run stay, and `_seed_runs` says `failed`. The log says "partly re-seeded; run the seed again". A second run after the fix ends in the state of a run with no failure. Only a fresh run (a new database) is all or nothing: a failure removes it.
 - `seed.limitMs` (the flag `--seed-limit-ms`; default 600,000 ms) is the call limit and the turn limit of a seed.
 - When a package no longer has `seed.ts`, the next run of the environment deletes the rows that it seeded.
+- A Rust package gives a seed with `RustPackage::seed` and `PackageDecl::has_seed`; it writes collection rows with `SeedContext::put`, which checks ownership and marks in one transaction. The seed runs also when the package is inactive, and it starts no service of the package.
 
 ### The snapshot
 

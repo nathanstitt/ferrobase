@@ -509,6 +509,12 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::seeded_owners", Bound::Unruled("reads the record of seeded rows only: no row of a collection")),
     ("database::Database::mark_seeded", Bound::Unruled("writes the record of seeded rows only: no row of a collection")),
     ("database::Database::unmark_seeded", Bound::Unruled("writes the record of seeded rows only: no row of a collection")),
+    (
+        "database::Database::seed_put",
+        Bound::Unruled(
+            "the seed of a Rust package, full authority as a system write outside the auth scope: refuses a row that its (package, env) does not own, and its work runs in the scope layer of the package",
+        ),
+    ),
     ("database::Database::seed_runs", Bound::Unruled("reads the table of the seed runs only: no row of a collection")),
     (
         "database::Database::clean_seeded",

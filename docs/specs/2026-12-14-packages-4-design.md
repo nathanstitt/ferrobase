@@ -956,6 +956,7 @@ Sub-part 4d (seed data) made these decisions. Where one differs from the text ab
 
 **Rust seeds and the shape of the code**
 
+- A Rust package gives a seed with `RustPackage::seed` and `PackageDecl::has_seed`; it writes collection rows with `SeedContext::put`, which checks ownership and marks in one transaction. Its seed runs whether the package is active or not, and the run starts no service of the package. `SeedContext` holds no pool, so a Rust seed cannot call a registry inside the serial seed pool.
 - A Rust seed writes a row with `SeedContext::put(collection, id, work)` (ruling 37): the owned check, the work of the package scope and the mark are one writer transaction, so it has the guarantee of `ctx.put`. Private tables are not in `_seeded`.
 - `Settings::seed` and `Settings::seed_on_start` are public fields (ruling 38). A run in place takes a `LiveHandles` value of owned `Arc`s from `serve` and from `dev` (ruling 39).
 
