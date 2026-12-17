@@ -221,6 +221,7 @@ fn unsupported_specs_name_their_kind() {
         ("./x", "file"),
         ("../x", "file"),
         ("/abs/x", "file"),
+        ("~/dir", "file"),
         ("git+https://h/r.git", "git"),
         ("git://h/r.git", "git"),
         ("ssh://h/r.git", "git"),
@@ -265,8 +266,19 @@ fn tags_are_any_text_that_is_no_range() {
     for text in ["a b", ">>1", "a%b", "a<b"] {
         assert_eq!(DepSpec::parse(text).err().map(|error| error.code), Some("npm_range"), "{text:?}");
     }
-    let long = "a".repeat(65);
+    let at_limit = "a".repeat(128);
+    assert!(matches!(DepSpec::parse(&at_limit), Ok(DepSpec::Tag(_))), "128 bytes pass");
+    let long = "a".repeat(129);
     assert_eq!(DepSpec::parse(&long).err().map(|error| error.code), Some("npm_range"));
+}
+
+#[test]
+fn tilde_ranges_are_ranges_and_not_home_paths() {
+    for text in ["~1.2.3", "~1.2", "~1"] {
+        assert!(matches!(DepSpec::parse(text), Ok(DepSpec::Range(_))), "{text} is a range");
+    }
+    assert!(installs("crm@~1.2", "crm", |request| is_range(request, "~1.2")));
+    assert!(installs("@acme/crm@~1.2.3", "@acme/crm", |request| is_range(request, "~1.2.3")));
 }
 
 #[test]

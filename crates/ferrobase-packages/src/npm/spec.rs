@@ -3,7 +3,7 @@
 use super::{NpmError, NpmName, NpmRange, clip};
 
 /// The longest dist-tag, in bytes.
-const MAX_TAG_BYTES: usize = 64;
+const MAX_TAG_BYTES: usize = 128;
 /// The prefixes of the specs that Ferrobase does not support, with the kind that the message names. A prefix is matched
 /// in any case. `git+`, `git://`, `git@` and `ssh://` come before the paths and the `user/repo` rule.
 const UNSUPPORTED_PREFIXES: [(&str, &str); 17] = [
@@ -118,13 +118,14 @@ fn is_alias_of_alias(rest: &str) -> bool {
     strip_prefix_ci(rest, "npm:").is_some() || rest.to_ascii_lowercase().contains("@npm:")
 }
 
-/// The kind of an unsupported spec, or `None`. A range never holds `/`, so another text with one is `user/repo`.
+/// The kind of an unsupported spec, or `None`. A text that starts with `~/`, `./`, `../` or `/` is a path (kind `file`;
+/// `~1.2` is a range, not a home path). A range never holds `/`, so another text with one is `user/repo` (kind `git`).
 fn unsupported_kind(text: &str) -> Option<&'static str> {
     let by_prefix = UNSUPPORTED_PREFIXES.iter().find(|(prefix, _)| strip_prefix_ci(text, prefix).is_some());
     if let Some((_, kind)) = by_prefix {
         return Some(kind);
     }
-    if text.starts_with(['/', '~']) {
+    if text.starts_with('/') || text.starts_with("~/") {
         return Some("file");
     }
     text.contains('/').then_some("git")
@@ -140,7 +141,7 @@ fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     head.eq_ignore_ascii_case(prefix).then(|| &text[prefix.len()..])
 }
 
-/// A dist-tag is any text that is no range and that a URL holds as it is: 1 to 64 bytes of `[A-Za-z0-9._~!'()*-]`.
+/// A dist-tag is any text that is no range and that a URL holds as it is: 1 to 128 bytes of `[A-Za-z0-9._~!'()*-]`.
 fn is_tag(text: &str) -> bool {
     !text.is_empty() && text.len() <= MAX_TAG_BYTES && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._~!'()*-".contains(&byte))
 }
