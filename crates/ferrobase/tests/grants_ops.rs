@@ -392,6 +392,7 @@ fn a_narrower_upgrade_narrows_the_record() {
     let before = fixture.state();
     let refused = fixture.op(&["downgrade", &fixture.spec("fetcher-1.1.0")]).refused();
     assert_eq!(refused["code"], "grant_missing", "{refused}");
+    assert_eq!(refused["details"], json!(["fetcher:fetch (127.0.0.1, *.example.test)", "fetcher:sql (true)"]), "{refused}");
     assert_eq!(fixture.state(), before, "a refusal writes nothing");
 }
 

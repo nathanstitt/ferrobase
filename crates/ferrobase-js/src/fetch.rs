@@ -3,8 +3,9 @@
 //!
 //! The JS half sends only primitive values (`headers` is one text of `name: value` lines, no array), so that nothing
 //! the app code can reach shapes the request. Rust follows each redirect itself, so that every hop passes the same
-//! checks as the first request: the scheme, the address of an IP literal (here) and each address of a host name (in the
-//! resolver of the client, `egress.rs`).
+//! checks as the first request: the grant `fetch` of the package for the host (before the call permit and at each hop),
+//! the scheme, that the URL has no credentials, the address of an IP literal (here) and each address of a host name (in
+//! the resolver of the client, `egress.rs`).
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -109,6 +110,15 @@ fn check_scheme(url: &Url) -> Result<(), Failure> {
     }
 }
 
+/// The Fetch standard refuses a URL with credentials (reqwest would turn them into an Authorization header). A redirect
+/// target is checked too, so that credentials in a `Location` are never sent to the next hop.
+fn check_credentials(url: &Url) -> Result<(), Failure> {
+    if url.username().is_empty() && url.password().is_none() {
+        return Ok(());
+    }
+    Err(Failure::new("credentials_refused", "fetch does not take a URL with a user name or a password: use a header"))
+}
+
 /// An IP literal in the URL does not reach the resolver of the client, so it is checked here.
 fn check_literal(egress: &Egress, url: &Url) -> Result<(), Failure> {
     let address = match url.host() {
@@ -166,10 +176,7 @@ impl Prepared {
         let method = Method::from_bytes(text("method").ok_or_else(|| invalid("method"))?.as_bytes()).map_err(|_| invalid("method"))?;
         let url = Url::parse(text("url").ok_or_else(|| invalid("url"))?).map_err(|_| invalid("url"))?;
         check_scheme(&url)?;
-        // The Fetch standard refuses a URL with credentials; reqwest would turn them into an Authorization header.
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(Failure::new("credentials_refused", "fetch does not take a URL with a user name or a password: use a header"));
-        }
+        check_credentials(&url)?;
         let headers = parse_headers(text("headers").unwrap_or(""))?;
         let redirect = match text("redirect") {
             Some("follow") => Redirect::Follow,
@@ -266,6 +273,7 @@ async fn exchange(egress: &Egress, grant: &FetchGrant, prepared: Prepared) -> Re
         hops += 1;
         let next = url.join(&location).map_err(|_| Failure::new("invalid_redirect", "the Location of a redirect is not a URL"))?;
         check_scheme(&next)?;
+        check_credentials(&next)?;
         let to_get = match status.as_u16() {
             303 => method != Method::GET && method != Method::HEAD,
             301 | 302 => method == Method::POST,

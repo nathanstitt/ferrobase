@@ -225,11 +225,31 @@ fn a_downgrade_is_checked_as_an_upgrade() {
     assert_eq!(states(&planned, "crm"), [("fetch", GrantState::Kept), ("sql", GrantState::Missing)]);
 }
 
+/// A downgrade to a version that asks for fewer capabilities drops the grants that it does not ask.
+#[test]
+fn a_downgrade_that_asks_for_less_drops_the_extra_grants() {
+    let now = [installed(crm("1.2.0", &["api.example.com"], true), stored(&["api.example.com"], true))];
+    let down = [Change::Downgrade(crm("1.0.0", &["api.example.com"], false), "{}".to_owned())];
+    let planned = run(ChangeKind::Downgrade, &now, &down, true, &[], false).expect("plan");
+    assert_eq!(states(&planned, "crm"), [("fetch", GrantState::Kept)]);
+    assert_eq!(planned.new_grants["crm"], Grants { fetch: hosts(&["api.example.com"]), sql: false, listen: Vec::new() });
+}
+
 #[test]
 fn an_asked_pattern_that_could_never_match_is_refused() {
     // The manifest validator refuses these too; the plan checks again because it also reads stored manifests and the
     // ask is stored as a grant, where a pattern that never matches would sit unused.
-    for bad in ["API.example.com", "api.example.com.", "api.example.com:8443", "api.example.com/path", "*.API.example.com", "**", ""] {
+    for bad in [
+        "API.example.com",
+        "api.example.com.",
+        "api.example.com:8443",
+        "api.example.com/path",
+        "*.API.example.com",
+        "**",
+        "",
+        "*.[::1]",
+        "*.127.0.0.1",
+    ] {
         let refused = run(ChangeKind::Install, &[], &[install(crm("1.0.0", &[bad], false))], true, &[], false).expect_err(bad);
         assert_eq!(refused.code, "manifest_capability", "{bad}");
         assert!(refused.details[0].contains("crm"), "{refused:?}");

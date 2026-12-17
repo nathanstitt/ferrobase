@@ -210,6 +210,9 @@ jobs.define('raw', async () => {
 /// The data step of `OWN`: raw SQL in a migration.
 const STEP: &str = "
 __registerMigrationStep('OWN/0002_step', async ({ sql }) => { await sql`UPDATE OWN_items SET title = 'stepped'` })
+jobs.define('update', async () => {
+    try { await db.sql`UPDATE OWN_items SET title = 'stepped'`; return 1 } catch (error) { return error.code }
+})
 ";
 
 /// The other ways to raw SQL (CS2): a transaction, `ctx.admin.db` of a route, and `ctx.db` of a `before` hook.
@@ -310,7 +313,8 @@ async fn each_way_to_raw_sql_is_checked() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_data_step_runs_sql_with_no_grant() {
     let server = stack(&raw_code("notes"), &raw_code("crm"), grants(false));
-    assert_eq!(server.run("crm", "raw").await["sql"], "capability_missing");
+    // The twin runs the same UPDATE as the step.
+    assert_eq!(server.run("crm", "update").await, "capability_missing");
     let conn = items_table();
     let mut steps = PoolDataSteps { pool: server.pool.clone(), limit: Duration::from_secs(3600) };
     let (conn, result) = tokio::task::spawn_blocking(move || {

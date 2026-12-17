@@ -224,7 +224,15 @@ fn error(code: &'static str, message: impl Into<String>) -> DbError {
 
 /// Refuses `db.sql` of a package with no grant `sql` (spec 16.3; ruling 7).
 fn refuse_ungranted_sql(request: &Request, name: &str, package: &PackageName, grants: &PackageGrants) -> Result<(), DbError> {
-    if !matches!(request, Request::Data(TxRequest::Sql { .. })) || grants.allows_sql(package) {
+    match request {
+        Request::Data(data) => refuse_ungranted(data, name, package, grants),
+        _ => Ok(()),
+    }
+}
+
+/// [`refuse_ungranted_sql`] for a request of data.
+fn refuse_ungranted(request: &TxRequest, name: &str, package: &PackageName, grants: &PackageGrants) -> Result<(), DbError> {
+    if !matches!(request, TxRequest::Sql { .. }) || grants.allows_sql(package) {
         return Ok(());
     }
     Err(error(
@@ -967,13 +975,6 @@ pub(crate) fn hook_request(
     if parsed.key.is_some() {
         return refuse(invalid(name, "only a job run has write keys"));
     }
-    // The global `db` is refused in a hook below, before any grant check; a data step needs no grant (ruling 7).
-    if matches!(scope, CallScope::Hook)
-        && parsed.view != View::Global
-        && let Err(refusal) = refuse_ungranted_sql(&parsed.request, name, who.0, who.2)
-    {
-        return refuse(refusal);
-    }
     match (scope, parsed.view, parsed.request) {
         (_, View::Route | View::Admin, _) => refuse(unavailable(name, "the views route and admin work only in a route call")),
         // `Lease::serve` answers a request of `tokens` or `codes` before it comes here (`secret_in_lease`).
@@ -1009,7 +1010,13 @@ pub(crate) fn hook_request(
         (CallScope::DataStep, _, Request::Begin | Request::Commit | Request::Rollback) => {
             refuse(unavailable(name, "a data step runs in the transaction of the migration: it cannot open or end one"))
         }
-        (CallScope::Hook | CallScope::DataStep, _, Request::Data(request)) => Ok(request),
+        // The views and the shape of the request are checked above, so the grant check comes last; a data step needs no
+        // grant (ruling 7).
+        (CallScope::Hook, _, Request::Data(request)) => match refuse_ungranted(&request, name, who.0, who.2) {
+            Ok(()) => Ok(request),
+            Err(refusal) => refuse(refusal),
+        },
+        (CallScope::DataStep, _, Request::Data(request)) => Ok(request),
         (CallScope::Outside | CallScope::InTransaction { .. }, ..) => refuse(unavailable(name, "the request is not of a guard or a hook")),
     }
 }
@@ -1612,4 +1619,28 @@ fn error_value(refusal: &DbError) -> Value {
 /// The attached database of `pool`, or the refusal of a call of a pool with none.
 pub(crate) fn attached(pool: &Pool) -> Result<Arc<Database>, String> {
     pool.database().ok_or_else(|| error_text(&unavailable("db", "the database is not attached to the pool")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The refusal code of `hook_request` for a raw SQL request of `view` in a hook of a package with no grant.
+    fn hook_code(view: &str) -> String {
+        let package = PackageName::parse("crm").unwrap();
+        let access = Arc::new(PackageAccess::new(Default::default()));
+        let grants = PackageGrants::default();
+        let request = json!({ "view": view, "op": "sql", "text": "SELECT 1", "name": "db.sql" }).to_string();
+        let refusal = hook_request(&CallScope::Hook, &request, None, (&package, &access, &grants)).unwrap_err();
+        serde_json::from_str::<Value>(&refusal).unwrap()["error"]["code"].as_str().unwrap().to_string()
+    }
+
+    /// M5 of the final review: in a hook the view match comes before the grant check, so a request of a view that a hook
+    /// has not is `unavailable_here` (what it is with the grant), and only a request of `ctx` is `capability_missing`.
+    #[test]
+    fn a_hook_view_is_refused_before_the_grant_check() {
+        assert_eq!(hook_code("route"), "unavailable_here");
+        assert_eq!(hook_code("admin"), "unavailable_here");
+        assert_eq!(hook_code("ctx"), "capability_missing");
+    }
 }

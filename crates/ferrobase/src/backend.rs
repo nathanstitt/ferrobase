@@ -337,6 +337,7 @@ impl BackendInputs {
         self.app.compiled == other.app.compiled
             && (&self.bundle.modules, &self.bundle.packages) == (&other.bundle.modules, &other.bundle.packages)
             && self.bundle.step_modules == other.bundle.step_modules
+            && self.bundle.grants == other.bundle.grants
             && migration_files(&self.migrations) == migration_files(&other.migrations)
             && self.mail_files == other.mail_files
             && self.package_config == other.package_config
@@ -1249,7 +1250,8 @@ pub(crate) fn row_grants(package: &Package, stored: Option<&PackageRow>, new_gra
         return Ok(ferrobase_packages::grants::asked_of(&package.manifest).to_json());
     }
     match (stored, new_grants) {
-        (Some(row), _) => Ok(row.grants.clone()),
+        (Some(_), Some(_)) => anyhow::bail!("plan_internal_error: {} is both unchanged and changed by the plan", package.name),
+        (Some(row), None) => Ok(row.grants.clone()),
         (None, Some(grants)) => Ok(grants.to_json()),
         (None, None) => anyhow::bail!("plan_internal_error: the plan has no grants of the changed package {}", package.name),
     }
@@ -2072,6 +2074,8 @@ mod tests {
 
         let stored = r#"{"fetch":[],"sql":true,"listen":[]}"#;
         assert_eq!(row_grants(&operator, Some(&crm_row(stored)), None).unwrap(), stored, "an untouched row keeps its text");
+        let both = row_grants(&operator, Some(&crm_row(stored)), Some(&given)).map_err(|error| format!("{error:#}"));
+        assert!(both.as_ref().is_err_and(|text| text.starts_with("plan_internal_error:")), "a package is changed or not: {both:?}");
 
         let asked = r#"{"fetch":["api.example.test"],"sql":true,"listen":[]}"#;
         assert_eq!(row_grants(&crm(Origin::App), None, None).unwrap(), asked, "an app package gets what it asks");

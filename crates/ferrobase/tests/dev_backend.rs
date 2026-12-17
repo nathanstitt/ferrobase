@@ -281,6 +281,20 @@ async fn equal_inputs_are_unchanged_and_no_socket_closes() {
     assert_eq!(result["ok"], true, "the socket stayed open: {result}");
 }
 
+/// Plan 4f, final review I1: an edit of only `capabilities` in a manifest changes the grant in force at once in `dev`: the
+/// backend restarts when a capability is added and when it is removed.
+#[tokio::test]
+async fn a_capabilities_only_edit_restarts_the_backend() {
+    const MANIFEST: &str = "packages/notes/manifest.ts";
+    const SERVER_LINE: &str = "server: 'server/index.ts',";
+    const WITH: &str = "server: 'server/index.ts',\n    capabilities: { sql: true },";
+    let mut h = start().await;
+    h.send_one(replace(&h, MANIFEST, SERVER_LINE, WITH));
+    assert_eq!(backend(&mut h).await.0, BackendState::Restarted, "a capability added");
+    h.send_one(replace(&h, MANIFEST, WITH, SERVER_LINE));
+    assert_eq!(backend(&mut h).await.0, BackendState::Restarted, "a capability removed");
+}
+
 #[tokio::test]
 async fn after_a_shape_failure_the_sync_path_is_503_and_the_next_batch_recovers() {
     let mut h = start().await;

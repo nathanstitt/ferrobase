@@ -37,6 +37,9 @@ pub(crate) struct Candidate {
     /// The directory of a build of a reload. The reloader gives it to the site (`StaticSite::own_dir`): the drop of
     /// the site deletes it.
     pub(crate) dir: Option<PathBuf>,
+    /// The app of the build, with the manifests of the directories: the live generation keeps it, and the reload records
+    /// the rows of its app packages. `None` for a source that has no app (a test).
+    pub(crate) app: Option<Arc<App>>,
 }
 
 /// Why a reload changed nothing: a stable code and a text.
@@ -389,7 +392,7 @@ impl ServeSource {
             }
         };
         let crate::LoadedBuild { site, build_id, client_build_id, server } = loaded;
-        Ok(Candidate { build_id, client_build_id, schema_version, site, server, dir })
+        Ok(Candidate { build_id, client_build_id, schema_version, site, server, dir, app: Some(Arc::new(app)) })
     }
 }
 
@@ -406,15 +409,42 @@ pub(crate) struct ServeTarget {
     pub(crate) live: Weak<Live>,
     pub(crate) site: Arc<Site>,
     pub(crate) hub: Weak<Hub>,
+    /// The rows of the app packages (their grants) that a reload records.
+    pub(crate) database: Weak<ferrobase_data::Database>,
+}
+
+impl ServeTarget {
+    /// Writes the rows of the app packages that the reload changed (the grants that their manifests ask, plan 4f), as a start
+    /// does. The code serves already, so a failure is shown and does not undo the reload.
+    fn record_app_rows(&self, app: Option<&App>) {
+        let (Some(app), Some(database)) = (app, self.database.upgrade()) else { return };
+        let written = crate::backend::app_rows(app)
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|rows| database.record_packages(rows).map_err(|error| error.to_string()));
+        match written {
+            Ok(changed) if changed.is_empty() => {}
+            Ok(changed) => tracing::info!(packages = %changed.join(", "), "packages_recorded"),
+            Err(error) => {
+                tracing::warn!(event = "reload_record_failed", %error, "reload_record_failed: the rows of the app packages were not written");
+            }
+        }
+    }
 }
 
 impl Target for ServeTarget {
     fn install(&self, candidate: Candidate) -> Result<(), Refusal> {
         let stopping = || Refusal { code: "stopping", detail: "the server is stopping".to_string() };
         let (live, hub) = (self.live.upgrade().ok_or_else(stopping)?, self.hub.upgrade().ok_or_else(stopping)?);
-        let Candidate { site, server, build_id, client_build_id, .. } = candidate;
+        let Candidate { site, server, build_id, client_build_id, app, .. } = candidate;
         let current = live.current();
-        let next = Arc::new(current.reloaded(build_id, client_build_id.clone()));
+        let mut generation = current.reloaded(build_id, client_build_id.clone());
+        // The generation keeps the app and the bundle that the pool serves (the manifests of the directories, so that a
+        // later grant change computes the grant in force from them: M1 of the final review of plan 4f). The seed and the
+        // migrations stay those of the start: `reloaded` still stops a seed run.
+        if let Some(app) = &app {
+            generation.inputs = Arc::new(generation.inputs.with_grants((**app).clone(), server.clone()));
+        }
+        let next = Arc::new(generation);
         // The web files and the generation change in the last step of the swap, under the lock of the current generation of
         // the pool: no new call runs the new code while the old files serve, and the reverse.
         current
@@ -427,6 +457,7 @@ impl Target for ServeTarget {
         // A reload keeps the schema; a socket closes only when a field of its `hello` is stale now (ruling 19 of plan 4c).
         hub.set_generation(current.schema_version.clone(), client_build_id);
         hub.close_stale();
+        self.record_app_rows(app.as_deref());
         Ok(())
     }
 }
@@ -486,6 +517,7 @@ mod tests {
                     site: Arc::new(StaticSite::empty()),
                     server,
                     dir: Some(dir),
+                    app: None,
                 })
             })
         }

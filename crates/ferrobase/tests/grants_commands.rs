@@ -622,6 +622,52 @@ async fn a_seed_run_has_the_revoked_grant() {
     drop(serving);
 }
 
+/// M2 of the final review: a same-version `SIGHUP` that changes the `capabilities` of the manifest of an app package puts
+/// the new grant in the pool and in its row, so `package grants` shows what is in force.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_records_the_grants_of_an_app_package() {
+    let fixture = Arc::new(Fixture::new());
+    drop(start_once(&fixture));
+    let mut serving = fixture.serving(&[]);
+    assert_eq!(get_async(&serving.url(), "/api/plain/sql").await, missing_call());
+    let manifest = fixture.app().join("packages/plain/manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let changed = text.replace("server: 'server/index.ts',", "server: 'server/index.ts',\n    capabilities: { sql: true },");
+    assert_ne!(text, changed, "the manifest of the fixture changed");
+    std::fs::write(&manifest, changed).unwrap();
+    serving.sighup();
+    let line = serving.wait_line(reload_end);
+    assert!(line.contains("event=\"reloaded\""), "{line}");
+    assert_eq!(get_async(&serving.url(), "/api/plain/sql").await, json!({"n": 1}), "the pool");
+    let shown = fixture.grants_op_async(&["grants", "plain"]).await.ok();
+    assert_eq!(shown["capabilities"], json!({"fetch": [], "sql": true, "listen": []}), "{shown}");
+    assert_eq!(shown["grants"], json!({"fetch": [], "sql": true, "listen": []}), "{shown}");
+    assert_eq!(fixture.grants("plain"), r#"{"fetch":[],"sql":true,"listen":[]}"#, "the row");
+}
+
+/// M1 of the final review: the grant that a live change puts in the pool comes from the manifest of the directory, as a
+/// reload has it. `holder` asks for `fetch` and `sql`; its directory is edited to ask for `fetch` only and the server
+/// reloads; a revoke of `fetch` must not give `sql` back to code that no longer asks for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_change_does_not_exceed_the_manifest_of_the_directory() {
+    let fixture = Arc::new(Fixture::new());
+    drop(start_once(&fixture));
+    let mut serving = fixture.serving(&[]);
+    fixture.op_async(&["install", &fixture.spec("holder-1.0.0"), "--grant-all"]).await.done();
+    assert_eq!(get_async(&serving.url(), "/api/holder/sql").await, json!({"n": 1}));
+    let manifest = fixture.root.path().join("holder-1.0.0/manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let narrowed = text.replace("capabilities: { fetch: ['127.0.0.1'], sql: true }", "capabilities: { fetch: ['127.0.0.1'] }");
+    assert_ne!(text, narrowed, "the manifest of the fixture changed");
+    std::fs::write(&manifest, narrowed).unwrap();
+    serving.sighup();
+    let line = serving.wait_line(reload_end);
+    assert!(line.contains("event=\"reloaded\""), "{line}");
+    assert_eq!(get_async(&serving.url(), "/api/holder/sql").await, json!({"n": "capability_missing"}), "the reload");
+    fixture.grants_op_async(&["revoke", "holder:fetch"]).await.ok();
+    assert_eq!(get_async(&serving.url(), "/api/holder/sql").await, json!({"n": "capability_missing"}), "after the revoke");
+}
+
 /// The swap of a revoke takes the bundle that the pool serves, not the one of the start: after a `SIGHUP` with changed code
 /// and then a revoke, the new code still serves, and the grant is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

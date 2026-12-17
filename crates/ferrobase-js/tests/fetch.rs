@@ -1101,7 +1101,40 @@ fn the_host_text_of_a_url() {
     let with_dot = server(&probing(job, &[("$PORT", port)]), EgressSettings { hosts: to_localhost(&["a.example.test."]), ..loopback() });
     assert_eq!(result(&with_dot.job(&runtime, "q1"), "q1 with the dot"), 200);
     let without_dot = server(&probing(job, &[("$PORT", port)]), EgressSettings { hosts: to_localhost(&["a.example.test"]), ..loopback() });
-    assert_ne!(result(&without_dot.job(&runtime, "q1"), "q1 without the dot"), 200);
+    assert_eq!(result(&without_dot.job(&runtime, "q1"), "q1 without the dot"), "network");
+}
+
+/// A redirect to a URL with a user name or a password is refused (the Fetch standard), so that the credentials never go
+/// to the next hop; the first hop is the only request that the site sees.
+#[test]
+fn a_redirect_to_a_url_with_credentials_is_refused() {
+    let runtime = tokio_runtime();
+    let (port, site) = serve(&runtime);
+    let job = "jobs.define('creds', async () => (await failed(() => fetch('http://127.0.0.1:$PORT/redirect/302?to=' + encodeURIComponent('http://user:pass@127.0.0.1:$PORT/hello')))).cause)";
+    let server = server(&code(job, &[("$PORT", port)]), loopback());
+    assert_eq!(result(&server.job(&runtime, "creds"), "creds"), "credentials_refused");
+    assert_eq!(site.requests_for("/redirect/302").len(), 1);
+    assert!(site.requests_for("/hello").is_empty(), "the redirect was followed with credentials");
+}
+
+/// WG3, scheme-relative form: a `Location` of `//host/path` names a host, and the grant is checked for it.
+#[test]
+fn a_scheme_relative_redirect_is_checked_for_its_host() {
+    let runtime = tokio_runtime();
+    let job = "jobs.define('wg3r', () => failed(() => fetch('http://api.example.test:$PORT/redirect/302?to=' + encodeURIComponent('//other.example.test:$PORT/hello'))))";
+    let egress = || EgressSettings { hosts: to_localhost(&["api.example.test", "other.example.test"]), ..loopback() };
+    let (port, site) = serve(&runtime);
+    let refused = server_of(granted(&code(job, &[("$PORT", port)]), fetch_grant(&["api.example.test"])), egress());
+    let got = result(&refused.job(&runtime, "wg3r"), "wg3r refused");
+    assert_eq!(got["cause"], "capability_missing", "{got}");
+    assert!(got["message"].as_str().unwrap().contains("other.example.test"), "{got}");
+    assert!(site.requests_for("/hello").is_empty(), "the redirect was followed to a host with no grant");
+
+    let (port, site) = serve(&runtime);
+    let twin_job = "jobs.define('wg3r', async () => (await fetch('http://api.example.test:$PORT/redirect/302?to=' + encodeURIComponent('//other.example.test:$PORT/hello'))).status)";
+    let twin = server_of(granted(&code(twin_job, &[("$PORT", port)]), fetch_grant(&["*.example.test"])), egress());
+    assert_eq!(result(&twin.job(&runtime, "wg3r"), "wg3r twin"), 200);
+    assert_eq!(site.requests_for("/hello").len(), 1);
 }
 
 /// Q6 (B6). A fetch that the grant refuses gives its permit back: nine refused fetches do not use the eight permits.

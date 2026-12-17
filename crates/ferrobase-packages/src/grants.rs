@@ -96,6 +96,10 @@ fn is_normal_pattern(pattern: &str) -> bool {
         return true;
     }
     let host = pattern.strip_prefix("*.").unwrap_or(pattern);
+    // An IP literal matches only itself or `*`, so `*.` before one never matches.
+    if host != pattern && (host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok()) {
+        return false;
+    }
     let plain = host.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.'));
     (plain || host.starts_with('[')) && UrlHost::parse(host).is_some_and(|parsed| parsed.as_str() == host)
 }
@@ -151,9 +155,12 @@ pub(crate) fn lines_of(input: &PlanInput<'_>, order: &[String]) -> Result<Lines,
     let mut lines = Vec::new();
     let mut new_grants = BTreeMap::new();
     let mut operator_asks = BTreeSet::new();
+    let manifests: BTreeMap<&str, &CompiledManifest> =
+        input.changes.iter().filter_map(new_manifest).map(|manifest| (manifest.name.as_str(), manifest)).collect();
+    let installed: BTreeMap<&str, &Installed> = input.installed.iter().map(|row| (row.name.as_str(), row)).collect();
     for name in order {
-        let Some(manifest) = input.changes.iter().filter_map(new_manifest).find(|manifest| &manifest.name == name) else { continue };
-        let stored = input.installed.iter().find(|row| row.name.as_str() == name);
+        let Some(manifest) = manifests.get(name.as_str()).copied() else { continue };
+        let stored = installed.get(name.as_str()).copied();
         let asked = asked_of(manifest);
         let mut value = Grants::default();
         for capability in Capability::ALL.into_iter().filter(|capability| asked.asks(*capability)) {

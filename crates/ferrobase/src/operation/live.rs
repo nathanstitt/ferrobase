@@ -210,12 +210,17 @@ fn grant_work(live: &Live, database: &Database, spec: &GrantSpec, kind: GrantCha
     // Each refusal of the rules comes before the write.
     let new = grants_change(&old_row, spec.capability, kind)?;
     let old = Grants::parse(&old_row.grants).map_err(|error| failed(&error))?;
-    let effective = crate::grants_command::effective_of_row(&old_row, &new).map_err(|error| failed(&format!("{error:#}")))?;
+    // The grant in force comes from the manifest that the app loaded (the directory), as `App::set_grants` has it, not from
+    // the manifest of the stored row: after an edit of the directory and a reload they differ (M1 of the final review).
+    let current = live.current();
+    let effective = match current.inputs.app.effective_grants(&spec.package, &new) {
+        Some(effective) => effective,
+        None => crate::grants_command::effective_of_row(&old_row, &new).map_err(|error| failed(&format!("{error:#}")))?,
+    };
     let package = PackageName::parse(&spec.package).map_err(|error| failed(&error))?;
     if !database.set_grants(&spec.package, &new).map_err(|error| failed(&error))? {
         return Err(crate::grants_command::not_installed(&spec.package).into());
     }
-    let current = live.current();
     // The pool is the owner of the code that serves: after a `SIGHUP` reload it is newer than `inputs.bundle`.
     let mut bundle = current.pool.current_bundle();
     bundle.grants.set(package, effective);

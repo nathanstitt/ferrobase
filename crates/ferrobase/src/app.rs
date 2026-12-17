@@ -543,6 +543,17 @@ impl App {
         }
     }
 
+    /// The grant that [`App::set_grants`] gives the operator JS package `name` for `stored`, with the manifest that this
+    /// app loaded (the one of the directory): `None` when the app has no such package. One rule gives the pool, the app and
+    /// a later reload.
+    #[must_use]
+    pub fn effective_grants(&self, name: &str, stored: &Grants) -> Option<Grants> {
+        self.packages
+            .iter()
+            .find(|package| package.name.as_str() == name && package.origin == Origin::Operator && package.rust().is_none())
+            .map(|package| Grants::effective(stored, &asked_of(&package.manifest)))
+    }
+
     /// `base` with the catalogue and the package settings of this app (ruling 20).
     ///
     /// # Errors
