@@ -21,7 +21,7 @@ use crate::{
         aggregate_on, apply, begin_batch, finish_batch, log_slow, run_before_commit, store_keyed_refusal, store_unchanged, stored_key,
         transaction_gone, write_storage,
     },
-    names::CollectionName,
+    names::{CollectionName, PackageName, RowId},
     raw_sql::{RawFailure, SqlScope, SqlValue, raw_on_writer},
     scalar::User,
     server_read::{expanded_on, find_on, get_on},
@@ -86,6 +86,9 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             }
             TxRequest::Enqueue(_) => Some(unavailable("jobs.enqueue does not work in a guard: a guard reads only")),
             TxRequest::Kv(_) => Some(unavailable("a guard reads the request; it cannot read or change KV")),
+            TxRequest::SeedOwned { .. } | TxRequest::SeedMark { .. } => {
+                Some(unavailable("a guard cannot read or change the record of seeding"))
+            }
             // Raw SQL needs full authority (spec section 6.5); a guard's handle is the caller's view.
             TxRequest::Sql { .. } => Some(unavailable("a guard cannot run raw SQL: its database handle is the caller's view")),
             TxRequest::Get { authority, .. } | TxRequest::Find { authority, .. } | TxRequest::Aggregate { authority, .. }
@@ -146,6 +149,8 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::Sql { text, params, scope } => self.raw(&text, &params, scope.as_ref()),
             TxRequest::Enqueue(job) => self.enqueue(&job),
             TxRequest::Kv(op) => self.kv(&op),
+            TxRequest::SeedOwned { package, env, collection, id } => self.seed_owned(&package, &env, &collection, &id),
+            TxRequest::SeedMark { package, env, collection, id, run } => self.seed_mark(&package, &env, &collection, &id, run),
             // The explicit transaction handles its own end before it calls `serve`: only a hook comes here.
             TxRequest::Commit { .. } | TxRequest::Rollback => unavailable("a hook cannot commit or roll back the transaction of its write"),
         }
@@ -264,6 +269,40 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             Err(error) if error.code == "storage" => self.fail(WriteError::Storage(error.message)),
             Err(error) => TxReply::Failed(error),
         }
+    }
+
+    /// `seed.owned` (plan 4d, ruling 26): whether (`package`, `env`) has the row in `_seeded`, as the transaction sees it.
+    fn seed_owned(&mut self, package: &PackageName, env: &str, collection: &CollectionName, id: &RowId) -> TxReply {
+        if let Some(refused) = self.seed_refusal(collection) {
+            return refused;
+        }
+        match crate::seeded::owned_on(self.w.conn, package.as_str(), env, &collection.to_string(), id.as_str()) {
+            Ok(owned) => TxReply::Allowed(owned),
+            Err(error) => self.fail(write_storage(error)),
+        }
+    }
+
+    /// `seed.mark`: puts the row in `_seeded` with the run, in the transaction. It counts in `Batch::seeded_written`, so
+    /// the transaction commits for it also when the put changed no field.
+    fn seed_mark(&mut self, package: &PackageName, env: &str, collection: &CollectionName, id: &RowId, run: i64) -> TxReply {
+        if let Some(refused) = self.seed_refusal(collection) {
+            return refused;
+        }
+        match crate::seeded::mark_on(self.w.conn, package.as_str(), env, &collection.to_string(), id.as_str(), run) {
+            Ok(()) => {
+                self.w.batch.seeded_written += 1;
+                TxReply::Done
+            }
+            Err(error) => self.fail(write_storage(error)),
+        }
+    }
+
+    /// The refusal of a seed request about a collection that the schema does not have.
+    fn seed_refusal(&self, collection: &CollectionName) -> Option<TxReply> {
+        if self.w.schema.collections.contains_key(collection) {
+            return None;
+        }
+        Some(TxReply::Failed(DbError::from(&WriteError::UnknownCollection(collection.clone()))))
     }
 
     /// The end of this scope's time: for a hook, its deadline; for an explicit transaction, the end of `db.transaction`.

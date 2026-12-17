@@ -1650,8 +1650,58 @@ function seedUserFields(user) {
 }
 
 /**
- * The call of a seed (plan 4d, ruling 10): `run(ctx)` with `env`, `id`, `db`, `files`, `log`, `newId`, `users` and
- * `assets`. A seed gets no `fetch`, no timer, no mail and no push (`checkNotInSeed`), and its `put` is Task 5's.
+ * A request of `ctx.put` for the record of seeding, in the open transaction of the put: `seed.owned` answers `{ allowed }`
+ * and `seed.mark` `{ done }`. It names the collection and the row only: Rust takes the package, the environment and the run
+ * from the call (a seed request of any other call is `unavailable_here`).
+ */
+function seedRecord(P, op, collection, id) {
+    return askIn(P, { __proto__: null, op, name: 'ctx.put', view: 'tx', as: null, collection, id })
+}
+
+/** The fields of `row` but its `id`, as an object of its own: the values that a put sets on a row that the seed owns. */
+function fieldsOf(row) {
+    const fields = {}
+    const keys = ReflectOwnKeys(row)
+    for (let i = 0; i < keys.length; i++) {
+        if (typeof keys[i] === 'string' && keys[i] !== 'id') defineValue(fields, keys[i], row[keys[i]])
+    }
+    return fields
+}
+
+/**
+ * `ctx.put(collection, row)` (plan 4d, ruling 26): the reentrant write of a seed, in one transaction with full authority
+ * (hooks and validation apply). A row that does not exist is created; a row that the seed owns (the record of seeding has
+ * it for this package, environment and collection) is updated with the fields that `row` gives; any other row is a row of a
+ * user, or of another package or environment, and is `seed_row_not_seeded`, which rolls the transaction back. The row is
+ * marked in the same transaction.
+ */
+async function seedPut(P, collection, row) {
+    if (typeof collection !== 'string') throw typeError('ctx.put', 'the collection must be text')
+    if (!isPlainObject(row) || typeof row.id !== 'string' || row.id === '') {
+        throw new FerrobaseError('invalid_row', 'ctx.put needs a row with a text id: use ctx.id(key) or ctx.newId()')
+    }
+    const id = row.id
+    await P.db.transaction(async (tx) => {
+        const owned = (await seedRecord(P, 'seed.owned', collection, id)).allowed
+        const found = await tx.get(collection, id)
+        if (found === null) {
+            await tx.create(collection, row)
+        } else if (owned) {
+            const fields = fieldsOf(row)
+            if (ReflectOwnKeys(fields).length > 0) await tx.update(collection, id, fields)
+        } else {
+            throw new FerrobaseError(
+                'seed_row_not_seeded',
+                `the row ${id} of ${collection} is not a row that this seed wrote: a seed never changes it`
+            )
+        }
+        await seedRecord(P, 'seed.mark', collection, id)
+    })
+}
+
+/**
+ * The call of a seed (plan 4d, ruling 10): `run(ctx)` with `env`, `id`, `put`, `db`, `files`, `log`, `newId`, `users` and
+ * `assets`. A seed gets no `fetch`, no timer, no mail and no push (`checkNotInSeed`).
  */
 async function runSeed(entry, context) {
     const P = entry.P
@@ -1666,8 +1716,8 @@ async function runSeed(entry, context) {
             }
             return id
         },
-        put() {
-            throw unavailable('ctx.put', 'ctx.put is not ready')
+        put(collection, row) {
+            return seedPut(P, collection, row)
         },
         db: P.db,
         files,

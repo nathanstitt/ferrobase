@@ -39,7 +39,17 @@ export interface SeedContext {
     env: string
     /** A stable id for `key` in this package and environment (ruling 31). A key that is empty, over 200 bytes or has a control character throws `seed_id_key`. */
     id(key: string): string
-    /** The reentrant write (ruling 26): creates the row, or updates a row that this seed owns. */
+    /**
+     * The reentrant write (ruling 26), in one transaction with full authority (hooks and validation apply). `row.id` is
+     * required (use `ctx.id(key)` or `ctx.newId()`); a row with no text id rejects with `invalid_row`.
+     * - A row that does not exist is created.
+     * - A row that this package and environment seeded is updated with each field that `row` gives. A field that `row` does
+     *   not give keeps its value, and `null` clears it.
+     * - Any other row (a user made it, or another package or environment seeded it) rejects with `seed_row_not_seeded`,
+     *   and nothing of the put is kept.
+     *
+     * A write through `ctx.db` is not recorded: it is not reentrant, and a later run does not delete its row.
+     */
     put(collection: string, row: { id: string } & Record<string, unknown>): Promise<void>
     /** The database of the package, with full authority. */
     db: typeof db

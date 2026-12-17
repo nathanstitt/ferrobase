@@ -1612,12 +1612,23 @@ pub(crate) struct Batch {
     pub(crate) jobs_added: usize,
     /// The KV writes (a set or a delete) of the transaction: it commits when it is above 0, as for an enqueue.
     pub(crate) kv_written: usize,
+    /// The marks of the record of seeding that the transaction wrote (`seed.mark`): it commits when it is above 0, as for a
+    /// KV write, because a put that changes no field still sets the run of its row.
+    pub(crate) seeded_written: usize,
 }
 
 impl Batch {
     /// The state of a new transaction whose commit gets the number `seq`.
     pub(crate) fn new(seq: i64) -> Batch {
-        Batch { seq, deleted: Deleted::default(), clock: HookClock::default(), fatal: None, jobs_added: 0, kv_written: 0 }
+        Batch {
+            seq,
+            deleted: Deleted::default(),
+            clock: HookClock::default(),
+            fatal: None,
+            jobs_added: 0,
+            kv_written: 0,
+            seeded_written: 0,
+        }
     }
 }
 
@@ -3374,6 +3385,7 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag) -> Result<Connection, O
     conn.execute_batch(crate::route_codes::ROUTE_CODES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::cron::CRON_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::packages::PACKAGES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::seeded::SEEDED_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::files::FILES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
@@ -5211,6 +5223,74 @@ impl Database {
         let now_ms = self.clock.now_ms();
         let (_, changed) = self.system_write(Vec::new(), move |tx| crate::packages::record_on(tx, &rows, now_ms).map_err(write_storage))?;
         Ok(changed)
+    }
+
+    /// Sets each `running` run of `env` to `failed` (`interrupted`), then starts the run `max(run) + 1` of `env`
+    /// (ruling 57; the one-run lock of the caller makes this safe). Gives the number of the new run.
+    ///
+    /// # Errors
+    /// `WriteError` of the writer.
+    pub fn begin_seed_run(&self, env: &str) -> Result<i64, WriteError> {
+        let (env, now_ms) = (env.to_string(), self.clock.now_ms());
+        let (_, run) = self.system_write(Vec::new(), move |tx| crate::seeded::begin_run_on(tx, &env, now_ms).map_err(write_storage))?;
+        Ok(run)
+    }
+
+    /// Ends the run with `done` (`error` is `None`) or `failed` and the error text.
+    ///
+    /// # Errors
+    /// `WriteError` of the writer.
+    pub fn end_seed_run(&self, env: &str, run: i64, error: Option<&str>) -> Result<(), WriteError> {
+        let (env, error, now_ms) = (env.to_string(), error.map(str::to_string), self.clock.now_ms());
+        self.system_write(Vec::new(), move |tx| crate::seeded::end_run_on(tx, &env, run, error.as_deref(), now_ms).map_err(write_storage))?;
+        Ok(())
+    }
+
+    /// The rows of (`package`, `env`) whose `run` is below `run` (the rows that the run no longer seeds), in id order.
+    ///
+    /// # Errors
+    /// `QueryError` of SQLite.
+    pub fn stale_seeded(&self, package: &str, env: &str, run: i64) -> Result<Vec<crate::seeded::SeededRow>, QueryError> {
+        self.with_reader(|conn| crate::seeded::stale_on(conn, package, env, run).map_err(storage))
+    }
+
+    /// The (package, env) pairs that have the row `id` of `collection` in `_seeded`.
+    ///
+    /// # Errors
+    /// `QueryError` of SQLite.
+    pub fn seeded_owners(&self, collection: &str, id: &str) -> Result<Vec<(String, String)>, QueryError> {
+        self.with_reader(|conn| crate::seeded::owners_on(conn, collection, id).map_err(storage))
+    }
+
+    /// The clean-up of a seed run (rulings 27 and 44): in system writes of at most 500 rows each, `Op::Delete` of each row of
+    /// `rows` that exists, with the delete of its `_seeded` row of `env` in the same transaction. No hook runs; the schema's
+    /// foreign-key actions apply, and the deletes leave tombstones. A delete that the schema refuses (`restrict`) and a
+    /// row of a collection that the schema no longer has keep the row and its mark, and are listed in
+    /// [`crate::seeded::CleanReport::kept`] (the caller logs `seed_clean_kept`); a row that is already gone loses only its
+    /// mark. A row of a core collection (`users`) is left as it is: the caller removes a user through the auth operations.
+    ///
+    /// # Errors
+    /// `WriteError` of the writer, for a failure that is no refusal of a delete.
+    pub fn clean_seeded(&self, env: &str, rows: Vec<crate::seeded::SeededRow>) -> Result<crate::seeded::CleanReport, WriteError> {
+        crate::seeded::clean(self, env, &rows)
+    }
+
+    /// Marks one row.
+    ///
+    /// # Errors
+    /// `WriteError` of the writer.
+    pub fn mark_seeded(&self, package: &str, env: &str, collection: &str, id: &str, run: i64) -> Result<(), WriteError> {
+        let (package, env, collection, id) = (package.to_string(), env.to_string(), collection.to_string(), id.to_string());
+        self.system_write(Vec::new(), move |tx| crate::seeded::mark_on(tx, &package, &env, &collection, &id, run).map_err(write_storage))?;
+        Ok(())
+    }
+
+    /// `_seed_runs` of each environment, newest first.
+    ///
+    /// # Errors
+    /// `QueryError` of SQLite.
+    pub fn seed_runs(&self) -> Result<Vec<crate::seeded::SeedRunRow>, QueryError> {
+        self.with_reader(|conn| crate::seeded::runs_on(conn).map_err(storage))
     }
 
     fn cron_command(&self, op: crate::cron::CronOp) -> Result<crate::cron::CronAnswer, DbError> {

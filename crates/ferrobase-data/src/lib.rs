@@ -32,6 +32,7 @@ pub mod scalar;
 pub mod schema;
 pub mod search;
 pub mod seed;
+pub mod seeded;
 mod server_read;
 mod session;
 mod shifted_clock;
