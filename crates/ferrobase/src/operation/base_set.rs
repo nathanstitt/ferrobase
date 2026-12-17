@@ -16,6 +16,7 @@ use ferrobase_data::{
 };
 use ferrobase_migrate::{LedgerDown, LedgerEntry, PackageMigrations};
 use ferrobase_packages::{
+    grants::GrantInput,
     plan::{Change, ChangeKind, PlanInput},
     version::PackageVersion,
 };
@@ -248,7 +249,15 @@ pub(crate) fn plan_base_set(conn: &rusqlite::Connection, app: &App, allow: &Allo
 
     let installed = steps::installed_of(&rows)?;
     let binary = PackageVersion::parse(env!("CARGO_PKG_VERSION")).map_err(|error| internal(error.to_string()))?;
-    let input = PlanInput { kind: ChangeKind::BaseSet, installed: &installed, changes: &changes, binary: &binary, operator: false };
+    // A base set takes no `--grant`: each app package gets what its manifest asks (rulings 10 and 11 of plan 4f).
+    let input = PlanInput {
+        kind: ChangeKind::BaseSet,
+        installed: &installed,
+        changes: &changes,
+        binary: &binary,
+        operator: false,
+        grants: GrantInput::default(),
+    };
     let mut plan = ferrobase_packages::plan::plan(&input).map_err(|refusal| OpRefused {
         code: refusal.code.to_string(),
         message: refusal.details.join("; "),
