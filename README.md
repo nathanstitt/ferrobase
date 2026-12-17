@@ -1152,7 +1152,7 @@ ferrobase package ops --data /var/lib/ferrobase
 ### The commands
 
 - A spec is a path (it contains `/` or starts with `.`) to a local package directory, or the bare name of a Rust package that the binary has. The source of a local package is stored as its absolute canonical path. A spec with `@` before a range, or an npm name, is `package_source_later`. A version text that does not parse is `invalid_version`. The same package twice in one call is `package_twice`.
-- `install <spec>...`, `upgrade <spec>...`, `downgrade <spec>...` and `uninstall <name>...` take `--data <dir>`, `--app <dir>`, `--dry-run`, `--allow-data-loss`, `--skip-memory-check`, `--json` and `--no-wait`. `uninstall` also takes `--files-gone`.
+- `install <spec>...`, `upgrade <spec>...`, `downgrade <spec>...` and `uninstall <name>...` take `--data <dir>`, `--app <dir>`, `--dry-run`, `--allow-data-loss`, `--skip-memory-check`, `--keep-prebuilt-native`, `--json` and `--no-wait`. `uninstall` also takes `--files-gone`.
 - `upgrade <name>` reads the stored directory again. `downgrade <name>@<version>` needs a stored directory that holds exactly that version (`downgrade_version_mismatch`). `downgrade <path>` uses the directory as it is now.
 - `--dry-run` prints the plan and writes nothing. The plan has the changes, the order, the files that run up and down, the objects that an uninstall removes (with row counts), the data loss, the memory need and warnings. With `--json` it is one JSON document.
 - `--allow-data-loss` accepts the data loss that the plan lists. Without it, a down that drops a column or a table that holds rows is `data_loss_needs_permission`, with the list. A destructive statement that the scan does not see (for example a `DELETE`) is not in the list: the backup holds the data.
@@ -1196,7 +1196,7 @@ An operation runs these steps. Each step writes one `operation_step` log line, a
 4. **Load** the new pool and check the memory.
 5. **Backup and migrate**, in one hold of the writer: the backup, then the downs, the ups and the record of the packages in one transaction.
 6. **Swap.** The server replaces the code and the files together. Sockets get 4005.
-7. **Publish and drain.** Native bundles go to the update store (see "Serve updates to native apps"). The old pool ends its calls, for at most 30 s.
+7. **Drain.** Native bundles were released in step 5 (see "Serve updates to native apps" and "Clients and protocol 7"). The old pool ends its calls, for at most 30 s.
 
 The states are `planned`, `running`, `done`, `done_with_errors`, `failed` and `interrupted`. A failure before the commit changes nothing: the old set serves. A failure after the commit (for example, the publish) is `done_with_errors`: the new set serves, and the error tells what to do. The actor is `cli:<uid>` for an operation through a server (the user id of the caller), `cli` for an operation with no server, `start` for a start and `sighup` for a `SIGHUP`.
 
@@ -1242,7 +1242,12 @@ A start marks an operation that a crash left `planned` or `running`: `done_with_
 
 A socket that gets 4005 is stale. The client stops with the state `stale`, calls `onStale` and does not connect again. On the web the default reloads the page, one time for each build. The server writes the build id into each HTML answer, as `<meta name="ferrobase-build">`. A native app calls `checkUpdates()` (see "The client module"). The client build id covers the client files and the public env only, so a change of server code alone does not make a web client stale.
 
-With `--native`, an operation builds the native bundles and releases them before the drain, so a native client whose update is now old gets 4005 and then fetches the new update. A platform that `--prebuilt-native` covers is not built again (`operation_prebuilt_native_kept`): its clients keep the old bundle. When the release fails, the row is `done_with_errors` with the step `publish`, and the message names `ferrobase ota publish`.
+With `--native`, an operation builds the native bundles in step 3 and imports them into the update store in step 4. In step 5, inside the writer hold and after the commit, it releases them. So the new update exists before a socket gets 4005, and a native client that gets 4005 can fetch it at once.
+
+- When the release of a platform fails, the row is `done_with_errors` with the step `publish`, and the message names `ferrobase ota publish`. The sockets of that platform stay open. A new connection of the old bundle gets 4005 until a bundle of the new set is released.
+- A platform that `--prebuilt-native` covers is not built by an operation. When an operation changes the schema version on a server that has such a platform, the plan is refused with `prebuilt_native_stale` (it names the platforms; `--dry-run` shows it). With `--keep-prebuilt-native` the operation goes on and ends `done_with_errors` (the step `publish`, the code `prebuilt_native_stale`). The clients of those platforms get 4005 and have no sync until a new bundle is published. A `SIGHUP` that changes the set on such a server is refused the same way. It has no flag: use an operation.
+- A release runs in the writer hold and waits for the lock of the update store. A CLI `ota` command that holds the lock delays the hold while it holds it.
+- A CLI `ferrobase ota publish` on a running server is seen by the 4005 check after the next request below `/ota/v1`, or after the next operation.
 
 ## Seed data
 
