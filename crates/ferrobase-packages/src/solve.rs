@@ -222,6 +222,10 @@ impl fmt::Display for Node {
     }
 }
 
+/// The refusals that belong to one version of a dependant: a peer with no source, and a bad peer name, range or
+/// `peerSources` value in that version's manifest.
+const VERSION_REFUSALS: [&str; 4] = ["peer_missing", "manifest_range", "manifest_peers", "manifest_peer_sources"];
+
 /// A set of versions: the union of the candidates that satisfy a range.
 type Set = Ranges<PackageVersion>;
 
@@ -502,8 +506,13 @@ impl<'a, 'b> State<'a, 'b> {
         let Some(manifest) = manifest else {
             return Err(SolveError { code: "no_solution", text: format!("the solve has no source for the package {package}") });
         };
-        let dependencies = self.peers(package, version, &manifest)?;
-        Ok(Dependencies::Available(dependencies.into_iter().collect()))
+        match self.peers(package, version, &manifest) {
+            Ok(dependencies) => Ok(Dependencies::Available(dependencies.into_iter().collect())),
+            // A refusal that belongs to this version makes only this version unavailable, so the solve can take another
+            // one; with no version left, the `no_solution` text holds the reason.
+            Err(error) if VERSION_REFUSALS.contains(&error.code) => Ok(Dependencies::Unavailable(error.to_string())),
+            Err(error) => Err(error),
+        }
     }
 
     /// The manifest of a selected package.

@@ -367,13 +367,37 @@ fn an_optional_peer_applies_when_present() {
     );
 }
 
+/// Fix round 1: a version whose peer has no source is unavailable, and the solve takes an older version.
+#[test]
+fn a_version_with_a_missing_peer_is_skipped() {
+    let mut index = Index::default();
+    index.add("@acme/crm", "1.3.0", manifest("crm", "1.3.0", &Spec { peers: &[("ledger", "^1")], ..Spec::default() })).add(
+        "@acme/crm",
+        "1.2.0",
+        manifest("crm", "1.2.0", &Spec::default()),
+    );
+    let solution = run(&mut index, &[], &[], &[asked("@acme/crm", "^1")], &[]).unwrap();
+    assert_eq!(chosen(&solution), [("crm".to_owned(), "@acme/crm".to_owned(), "1.2.0".to_owned(), ChosenReason::Asked)]);
+
+    // A bad range in one version's manifest also makes only that version unavailable.
+    let mut index = Index::default();
+    index.add("@acme/crm", "1.3.0", manifest("crm", "1.3.0", &Spec { peers: &[("ferrobase", "not a range")], ..Spec::default() })).add(
+        "@acme/crm",
+        "1.2.0",
+        manifest("crm", "1.2.0", &Spec::default()),
+    );
+    let solution = run(&mut index, &[], &[], &[asked("@acme/crm", "^1")], &[]).unwrap();
+    assert_eq!(chosen(&solution), [("crm".to_owned(), "@acme/crm".to_owned(), "1.2.0".to_owned(), ChosenReason::Asked)]);
+}
+
 /// SV6: a peer with no source is `peer_missing`; an available Rust peer is installed (pre-flight F22).
 #[test]
 fn a_peer_with_no_source_and_a_rust_peer() {
     let mut index = Index::default();
     index.add_all("@acme/crm", "crm", &CRM, &Spec { peers: &[("ledger", "^1")], ..Spec::default() });
     let error = run(&mut index, &[], &[], &[asked("@acme/crm", "^1")], &[]).unwrap_err();
-    assert_eq!(error.code, "peer_missing", "{error}");
+    assert_eq!(error.code, "no_solution", "{error}");
+    assert!(error.text.contains("peer_missing"), "{error}");
     assert!(error.text.contains("ledger"), "{error}");
     assert!(error.text.contains("add it to peerSources of crm, or name its npm package in the command"), "{error}");
 
