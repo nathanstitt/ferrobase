@@ -1173,13 +1173,19 @@ greeting = "hello"
 
 Server code reads these keys with `config.get` and `secrets.get` (see `client/README.md`).
 
-**Listeners.** A Rust package can declare listeners: a name and a default port. The key `listeners.bind` (a deployment key, it can repeat, at most 64 values) binds them. It has one form:
+**Listeners.** A Rust package can declare listeners by name. The key `listeners.bind` (a deployment key, at most 64 values) binds them. It comes from a flag, the env or the configuration file, never from `package.json`. Each text is split at commas, in the env and in the file alike, and the flag can repeat. The three forms:
 
 ```
-listeners.bind = fbtest.greet=127.0.0.1:7070/plain
+ferrobase serve --set listeners.bind=fbtest.greet=127.0.0.1:7070/plain
+FERROBASE_LISTENERS_BIND=fbtest.greet=127.0.0.1:7070/plain
 ```
 
-The form is `<package>.<name>=<loopback address>:<port>/plain`. A TLS bind and an address that is not loopback are the error `listener_needs_tls`. Port 0 gives a port of the OS. The server binds each listener of an active package before the ready line, and the ready line has `"listeners": {"fbtest.greet": <port>}`. A bind of an inactive package is not bound; the server writes one `info` line, `listener_not_bound`. The other errors are `listener_unknown` (no installed package declares the name), `listener_port_conflict` (two binds, or a bind and `http.port`, `tls.port` or `tls.httpPort`, on one port) and `listener_bind` (the error of the OS). `ferrobase dev` and `ferrobase test-server` bind as `serve` does. The checks of the binds run before the database opens. A restart closes the listeners: there is no socket hand-off yet.
+```toml
+[listeners]
+bind = ["fbtest.greet=127.0.0.1:7070/plain"]
+```
+
+The form of a value is `<package>.<name>=<loopback address>:<port>/plain`. A TLS bind and an address that is not loopback are the error `listener_needs_tls`. Port 0 gives a port of the OS. The server binds each listener of an active package before the ready line, and the ready line has `"listeners": {"fbtest.greet": <port>}`. A bind of an inactive package is not bound; the server writes one `info` line, `listener_not_bound`. The other errors are `listener_unknown` (no installed package declares the name), `listener_port_conflict` (two binds, or a bind and `http.port`, `tls.port` or `tls.httpPort`, on one port) and `listener_bind` (the error of the OS). `ferrobase dev` and `ferrobase test-server` bind as `serve` does. The checks of the binds run before the database opens. A restart of `serve` closes the listeners: there is no socket hand-off yet. A restart of the backend of `ferrobase dev` keeps them, while the active binds stay the same.
 
 **Top-level paths.** A Rust package can answer at paths outside `/api/<package>/`, for example `/.well-known/caldav`. A path is `/` and 1 to 8 segments of `a-z`, `0-9`, `.`, `_` and `-`, at most 64 bytes, with no `/` at the end. A request belongs to a path when it is equal to the path or is below it. A path cannot use the core prefixes `/api`, `/ws`, `/ota`, `/.well-known/acme-challenge`, `/assets`, `/index.html`, `/manifest.json`, `/status`, `/message`, `/hot`, `/symbolicate`, `/_one` and `/__ferrobase`, the paths that `ferrobase dev` refuses for the native client, or a path of another package. Each such path stops the start with `path_conflict`. A page of the web shell at a declared path is hidden by the package.
 

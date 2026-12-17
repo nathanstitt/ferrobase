@@ -546,7 +546,7 @@ declare module 'ferrobase:server' {
     }
 
     /**
-     * The secrets of this package (`pkg.<package>.<key>`). A secret changes at once: each call reads it again. It works in a
+     * The secrets of this package (`pkg.<package>.<key>`). A stored secret changes at once: each call reads it again. A value from the env hides the stored secret and changes at a restart. It works in a
      * route, a job and an `after` run; not in a guard, a hook or a data step, and not while the module loads
      * (`unavailable_here`).
      */
