@@ -94,6 +94,16 @@ struct Context {
     rust: Arc<RustRunning>,
 }
 
+/// What the task of one operation takes: steps 3 to 7 and the end of its row.
+struct Task {
+    context: Context,
+    planned: Planned,
+    id: String,
+    request: OpRequest,
+    dir: DirSettings,
+    guard: OneRunGuard,
+}
+
 /// The arguments of `package.install|upgrade|downgrade|uninstall` (ruling 25).
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -290,12 +300,35 @@ impl Operations {
             .map_err(|error| AuthError::new(error.code(), 409, error.to_string()))?;
         step_line(&id, "plan", "ok");
         let answer = json!({ "operation": id, "plan": planned.plan, "state": OpState::Planned.as_str() });
-        let this = self.clone();
-        let task = tokio::spawn(async move {
-            this.run_task(context, planned, id, request, dir, guard).await;
-        });
+        let task = self.spawn_task(Task { context, planned, id, request, dir, guard }, None);
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
         Ok(answer)
+    }
+
+    /// Spawns the task of steps 3 to 7 of one operation; `ended` gets a message when the task ended. A panic of the task
+    /// ends the row `failed` with `operation_panicked` (M5 of the review of Task 13): a `package.ops` waiter and a reload
+    /// that waits get a failed operation, not a stop.
+    fn spawn_task(self: &Arc<Self>, task: Task, ended: Option<tokio::sync::oneshot::Sender<()>>) -> tokio::task::JoinHandle<()> {
+        let this = self.clone();
+        let (database, id) = (task.context.database.clone(), task.id.clone());
+        tokio::spawn(async move {
+            let Task { context, planned, id: task_id, request, dir, guard } = task;
+            let run = std::panic::AssertUnwindSafe(this.run_task(context, planned, task_id, request, dir, guard));
+            if futures_util::FutureExt::catch_unwind(run).await.is_err() {
+                tracing::error!(operation = %id, "operation_panicked: the task of the operation panicked");
+                let error = step_error("operation_panicked", "task", "the task of the operation panicked");
+                let end_id = id.clone();
+                match blocking(move || database.op_end(&end_id, OpState::Failed, Some(&error))).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::error!(operation = %id, error = %error, "the end of the operation was not recorded"),
+                    Err(error) => tracing::error!(operation = %id, error = %error.message, "the end of the operation was not recorded"),
+                }
+                this.ends.send_modify(|count| *count += 1);
+            }
+            if let Some(ended) = ended {
+                let _ = ended.send(());
+            }
+        })
     }
 
     /// A `SIGHUP` whose build has another base set or schema (ruling 50): the change of the set as one `base_set`
@@ -361,13 +394,9 @@ impl Operations {
         };
         // The task of the operation is the one that a stop of `serve` waits for (ruling 51); the reload waits for its end.
         let (ended, end) = tokio::sync::oneshot::channel();
-        let this = self.clone();
-        let task_id = id.clone();
-        let task = tokio::spawn(async move {
-            this.run_task(context, planned, task_id, request, dir, guard).await;
-            let _ = ended.send(());
-        });
+        let task = self.spawn_task(Task { context, planned, id: id.clone(), request, dir, guard }, Some(ended));
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
+        // The task sends at its end, also after a panic of the operation; only a runtime that ends drops it unsent.
         end.await.map_err(|_| stopped())?;
         let database = self.parts.database.upgrade().ok_or_else(stopped)?;
         let row_id = id.clone();
@@ -419,6 +448,10 @@ impl Operations {
 
     /// Steps 3 to 7 (ruling 25): the end state and the error JSON.
     async fn steps(&self, context: &Context, planned: Planned, id: &str, request: &OpRequest, dir: &DirSettings, ops_dir: &Path) -> Ended {
+        #[cfg(feature = "test-support")]
+        if fault::is(OpFault::TaskPanic) {
+            std::panic::panic_any("the task of the operation panicked (test fault)");
+        }
         let failed = |code: &str, step: &str, message: String| -> Ended {
             step_line(id, step, "failed");
             (OpState::Failed, Some(step_error(code, step, &message)))
@@ -517,7 +550,7 @@ impl Operations {
             pool.clone(),
             context.files.store().clone(),
         );
-        let Planned { new_app, new_rows, operator, package_config, .. } = planned;
+        let Planned { new_app, new_rows, operator, package_config, data_change, .. } = planned;
         let set = NewSet {
             app: new_app,
             new_rows,
@@ -558,7 +591,14 @@ impl Operations {
                 live.replace(next_generation);
                 hub.set_generation(version, client_build);
                 step_line(&id, "swap", "ok");
-                hub.close_generation();
+                // An operation that changes data reloads each client one time (ruling 19). One that changes no data (a
+                // `SIGHUP` of a new rule or setting) closes only a socket whose hello names another schema version or
+                // build, as a reload does.
+                if data_change {
+                    hub.close_generation();
+                } else {
+                    hub.close_stale();
+                }
                 #[cfg(feature = "test-support")]
                 if fault::is(OpFault::SwapPanic) {
                     std::panic::panic_any("the swap panicked after its last replacement (test fault)");

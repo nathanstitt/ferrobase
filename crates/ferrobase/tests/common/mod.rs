@@ -287,6 +287,24 @@ pub fn exit_output(command: &mut Command) -> Output {
     Output { status, stdout, stderr: stderr.join().unwrap().unwrap() }
 }
 
+/// The output of `command`, a command that ends by itself (a CLI call). Stdout and stderr are read on their own threads,
+/// and the wait for the exit is [`wait_guarded`]: a command that does not end (a check that broke and now waits for
+/// ever) is killed at `HANG_GUARD` and fails the test with a message, and never hangs the run.
+#[allow(dead_code, reason = "only a part of the test binaries run a CLI command under the guard")]
+pub fn guarded_output(command: &mut Command) -> Output {
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let read = |mut pipe: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes).map(|_| bytes)
+        })
+    };
+    let stdout = read(Box::new(child.stdout.take().unwrap()));
+    let stderr = read(Box::new(child.stderr.take().unwrap()));
+    let status = wait_guarded(&mut child).unwrap_or_else(|message| panic!("the command did not end: {message}"));
+    Output { status, stdout: stdout.join().unwrap().unwrap(), stderr: stderr.join().unwrap().unwrap() }
+}
+
 /// Starts `serve` of `app` on `data` and waits for its ready line.
 pub fn start_app(app: &Path, data: &Path) -> Server {
     start_app_with(app, data, &[])

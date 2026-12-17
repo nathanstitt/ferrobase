@@ -94,6 +94,9 @@ pub(crate) struct Planned {
     pub(crate) secret_keys: Vec<String>,
     /// The memory that a loaded idle pool of the new set needs (ruling 23).
     pub(crate) memory_need: u64,
+    /// False for a `SIGHUP` operation that changes no data (no change of the set, no migration): it takes no backup set,
+    /// and its swap closes only the stale sockets (a ruling of the controller on Task 13). True for each other operation.
+    pub(crate) data_change: bool,
 }
 
 impl Planned {
@@ -104,7 +107,8 @@ impl Planned {
 
     /// What the hold of the operation needs.
     pub(crate) fn hold(&self) -> HoldPlan {
-        HoldPlan::of(&self.rows, &self.ledger, &self.downs, &self.removals, &self.new_app, &self.record_rows)
+        let hold = HoldPlan::of(&self.rows, &self.ledger, &self.downs, &self.removals, &self.new_app, &self.record_rows);
+        HoldPlan { backup: self.data_change, ..hold }
     }
 }
 
@@ -121,6 +125,8 @@ pub(crate) struct HoldPlan {
     schema: Schema,
     private_tables: BTreeSet<String>,
     record_rows: Vec<PackageRow>,
+    /// True when the hold makes the backup set of ruling 15 (each operation that changes data).
+    backup: bool,
 }
 
 impl HoldPlan {
@@ -146,6 +152,7 @@ impl HoldPlan {
             schema: app.schema.clone(),
             private_tables: backend::private_tables_of(app),
             record_rows: record_rows.to_vec(),
+            backup: true,
         }
     }
 }
@@ -648,6 +655,7 @@ pub(crate) async fn plan_step(
         operator,
         secret_keys,
         memory_need,
+        data_change: true,
     })
 }
 
@@ -961,7 +969,8 @@ pub(crate) fn hold_work(
 ) -> impl FnOnce(&mut rusqlite::Connection) -> Result<(), String> + Send + 'static {
     let id = id.to_string();
     let root = data.join("backups").join("pre-migration");
-    let HoldPlan { rows: expected_rows, ledger, downs, uninstall, removals, ups, schema, private_tables, record_rows: new_rows } = hold;
+    let HoldPlan { rows: expected_rows, ledger, downs, uninstall, removals, ups, schema, private_tables, record_rows: new_rows, backup } =
+        hold;
     let source = FilesBlobSource::of_store(store, tokio::runtime::Handle::current());
     #[cfg(feature = "test-support")]
     let gate = data.join(TEST_GATE);
@@ -978,10 +987,15 @@ pub(crate) fn hold_work(
         if fault::is(OpFault::Backup) {
             return Err(fail("backup_failed", "backup", "the backup failed (test fault)".to_string()));
         }
-        let set = backup_set(conn, &root, &removals, &source, now)
-            .map_err(|cause| fail("backup_failed", "backup", format!("the backup set failed; no migration ran ({cause})")))?;
-        op_backup_on(conn, &id, &set).map_err(|error| fail(error.code(), "backup", error.to_string()))?;
-        step_line(&id, "backup", "ok");
+        if backup {
+            let set = backup_set(conn, &root, &removals, &source, now)
+                .map_err(|cause| fail("backup_failed", "backup", format!("the backup set failed; no migration ran ({cause})")))?;
+            op_backup_on(conn, &id, &set).map_err(|error| fail(error.code(), "backup", error.to_string()))?;
+            step_line(&id, "backup", "ok");
+        } else {
+            // No change of the set and no migration: the transaction writes only the rows of `_packages`.
+            step_line(&id, "backup", "skipped");
+        }
         op_set_on(conn, &id, OpState::Running, "migrate").map_err(|error| fail(error.code(), "migrate", error.to_string()))?;
 
         let work = OperationWork { downs, uninstall, ups: &ups, expected: ledger };

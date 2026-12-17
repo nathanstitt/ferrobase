@@ -17,7 +17,7 @@ use std::{
     sync::{Arc, mpsc::Receiver},
 };
 
-use common::{Server, copy_dir, exit_output, ferrobase, token_for};
+use common::{Server, copy_dir, ferrobase, token_for};
 use ferrobase_sync::test_support::{Client, HANG_GUARD, test_id};
 use serde_json::{Value, json};
 
@@ -112,8 +112,9 @@ struct Run {
 }
 
 impl Run {
+    /// The end of `command`, under `HANG_GUARD`: a command that waits for ever fails the test.
     fn of(command: &mut Command) -> Run {
-        let output = exit_output(command);
+        let output = common::guarded_output(command);
         Run {
             code: output.status.code(),
             stdout: String::from_utf8(output.stdout).unwrap(),

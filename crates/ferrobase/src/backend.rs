@@ -834,7 +834,14 @@ pub(crate) fn finish_backend(
 ) -> Result<Backend, StartFailure> {
     let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark, commit, source } = opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
-    let started = after_open(inputs, &database, &db_dir, steps, pre_migration, dev_mark).and_then(|(schema_version, ledger, seq)| {
+    // A seed run (fresh or on a database) changes no package; a backend of `dev` names the deletion of its data (M4 of the
+    // review of Task 13).
+    let hint = match (seeded, dev_mark) {
+        (true, _) => base_set::Hint::Seed,
+        (false, true) => base_set::Hint::Dev,
+        (false, false) => base_set::Hint::Serve,
+    };
+    let started = after_open(inputs, &database, &db_dir, steps, pre_migration, hint).and_then(|(schema_version, ledger, seq)| {
         if dev_mark {
             mark_dev(&database).map_err(StartFailure::After)?;
         }
@@ -1108,12 +1115,12 @@ fn after_open(
     db_dir: &Path,
     mut steps: PoolDataSteps,
     pre_migration: Option<&PreMigration>,
-    dev: bool,
+    hint: base_set::Hint,
 ) -> Result<(String, Ledger, u64), StartFailure> {
     let app = &inputs.app;
     // Before the backup set and the migrations: an app that lost an installed package, or that is older than the data,
     // changes nothing.
-    refuse_lost_packages(database, app, dev)?;
+    refuse_lost_packages(database, app, hint)?;
     // No client is connected yet: `with_writer` runs these with change capture off. The migrations run in one
     // transaction: a failure leaves the database as it was. A data step writes with no `_seq` stamp, so a start that ran
     // one gives the database a new id in that same transaction: each client takes new snapshots (ruling 2).
@@ -1177,12 +1184,11 @@ fn after_open(
 
 /// Stops the start when `_packages` names a package that the set of `app` lacks, or a package that is newer than the one
 /// that `app` gives (`operation::base_set::refusals`): `package_unavailable`, `package_removed` and `package_ahead`, each
-/// one listed. `dev` (a development database) names the deletion of the dev data; `serve` names `--allow-uninstall` and
-/// `--allow-downgrade` (its start ran the operation of those flags before the database opened).
-fn refuse_lost_packages(database: &Database, app: &App, dev: bool) -> Result<(), StartFailure> {
+/// one listed, with the hint of the caller: `dev` names the deletion of the dev data, a seed run names no flag, and `serve`
+/// names `--allow-uninstall` and `--allow-downgrade` (its start ran the operation of those flags before the database opened).
+fn refuse_lost_packages(database: &Database, app: &App, hint: base_set::Hint) -> Result<(), StartFailure> {
     let stored =
         database.package_rows().map_err(|error| StartFailure::Unchanged(anyhow::anyhow!("cannot read the installed packages: {error}")))?;
-    let hint = if dev { base_set::Hint::Dev } else { base_set::Hint::Serve };
     let lost = base_set::refusals(&stored, app, &base_set::Allow::default(), hint);
     if lost.is_empty() {
         return Ok(());

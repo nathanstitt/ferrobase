@@ -46,6 +46,9 @@ pub(crate) enum Hint {
     Serve,
     /// `dev`: a base-set change applies at the restart of the backend, and a lost or older package needs new dev data.
     Dev,
+    /// A seed run (`ferrobase seed`, a fresh seed run): it changes no package and has no flag of `serve` (M4 of the review
+    /// of Task 13).
+    Seed,
 }
 
 /// True when the stored version `stored` is above the version `found` of the set. A text that does not parse is never
@@ -85,6 +88,7 @@ pub(crate) fn refusals(rows: &[PackageRow], app: &App, allow: &Allow, hint: Hint
                         format!("give the directory of {name} {} back, or downgrade it with `ferrobase package downgrade`", row.version)
                     }
                     Hint::Dev => "delete the dev data directory to start again".to_string(),
+                    Hint::Seed => format!("give the app {name} {} back; a seed run changes no package", row.version),
                 };
                 lines.push(format!("package_ahead: the package {name} is installed at {} and {giver} {found}; {way}", row.version));
             }
@@ -101,6 +105,7 @@ pub(crate) fn refusals(rows: &[PackageRow], app: &App, allow: &Allow, hint: Hint
                     Hint::Serve if of_app => format!("start with --allow-uninstall {name} to drop its data, or restore it"),
                     Hint::Serve => format!("run `ferrobase package uninstall {name}` with no server, or restore it"),
                     Hint::Dev => "delete the dev data directory to start again, or restore it".to_string(),
+                    Hint::Seed => "restore it; a seed run changes no package".to_string(),
                 };
                 lines.push(format!("package_removed: the package {name} is installed and {gone}; {way}"));
             }
@@ -125,9 +130,20 @@ pub(crate) struct BaseSetPlan {
     /// True for a database that has no row of `_packages` (a new one, or one that a start before `_packages` made): it
     /// has no recorded set, so its start is no change of a set.
     fresh: bool,
+    /// The packages that the plan downgrades and uninstalls: the `--allow-*` flags that the plan uses.
+    downgraded: Vec<String>,
+    uninstalled: Vec<String>,
 }
 
 impl BaseSetPlan {
+    /// True when the plan changes the data: a change of the set, a migration to run up or down. A plan with none (a new
+    /// rule, a new setting of a package) takes no backup set, and its swap closes only the stale sockets (a ruling of the
+    /// controller on Task 13).
+    fn changes_data(&self) -> bool {
+        let filled = |key: &str| self.plan[key].as_array().is_some_and(|items| !items.is_empty());
+        self.changes > 0 || filled("up") || filled("down")
+    }
+
     /// True when a start must run the plan as an operation: the database has a recorded set and the set of the app differs
     /// from it. Otherwise the start runs the pending migrations as before, with the set before a pending migration.
     pub(crate) fn needed_at_start(&self) -> bool {
@@ -152,7 +168,9 @@ impl BaseSetPlan {
         secret_keys: Vec<String>,
         memory_need: u64,
     ) -> Planned {
+        let data_change = self.changes_data();
         Planned {
+            data_change,
             plan: self.plan,
             new_app,
             package_config,
@@ -255,7 +273,30 @@ pub(crate) fn plan_base_set(conn: &rusqlite::Connection, app: &App, allow: &Allo
         operator,
         changes: changes.len(),
         fresh,
+        downgraded: downgraded.iter().map(ToString::to_string).collect(),
+        uninstalled: uninstall.iter().map(ToString::to_string).collect(),
     })
+}
+
+/// One `warn` line `allow_flag_unused` for each name of `--allow-downgrade` and `--allow-uninstall` that the change of the
+/// start does not use (M1 of the review of Task 13): a flag left in a service unit is seen before a later deploy that loses
+/// a directory by mistake turns it into an uninstall.
+fn warn_unused(allow: &Allow, plan: Option<&BaseSetPlan>) {
+    let none = Vec::new();
+    let (downgraded, uninstalled) = match plan.filter(|plan| plan.needed_at_start()) {
+        Some(plan) => (&plan.downgraded, &plan.uninstalled),
+        None => (&none, &none),
+    };
+    for (flag, names, used) in [("--allow-downgrade", &allow.downgrade, downgraded), ("--allow-uninstall", &allow.uninstall, uninstalled)] {
+        for name in names.iter().filter(|name| !used.contains(name)) {
+            tracing::warn!(
+                event = "allow_flag_unused",
+                flag,
+                package = %name,
+                "allow_flag_unused: {flag} {name} has nothing to do at this start; remove it from the command"
+            );
+        }
+    }
 }
 
 /// The first steps of a start of `serve` (rulings 8, 9, 20 and 28), on the data directory that the start holds: the plan of
@@ -270,6 +311,7 @@ pub(crate) fn at_start(data: &Path, app: &App, allow: &Allow) -> anyhow::Result<
         Some(conn) => Some(plan_base_set(&conn, app, allow).map_err(|refused| anyhow::anyhow!("{}", refusal_text(&refused)))?),
         None => None,
     };
+    warn_unused(allow, planned.as_ref());
     // After the refusals and before any other write (ruling 28).
     steps::mark_crashed(data)?;
     clean_ops(data)?;
@@ -347,11 +389,20 @@ pub(crate) fn run_at_start(plan: &BaseSetPlan, run: &StartRun<'_>) -> anyhow::Re
         .map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
     drop(conn);
     step_line(&id, "plan", "ok");
-    let (state, error) = hold_at_start(plan, run, &id);
+    let (state, error, stop_failed) = hold_at_start(plan, run, &id);
     let conn = steps::record_conn(run.data)?;
     op_end_on(&conn, &id, state, error.as_ref(), steps::now_ms()).map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
     let code = error.as_ref().and_then(|error| error["code"].as_str()).unwrap_or_default();
     let message = error.as_ref().and_then(|error| error["message"].as_str()).unwrap_or_default();
+    // The writer of the hold can still live: the start must not open the database a second time in this process (I1 of the
+    // review of Task 13). The row is recorded; the next start begins from a new process.
+    if stop_failed {
+        tracing::error!(operation = %id, code, "operation_done_with_errors: the database of the operation did not stop");
+        anyhow::bail!(
+            "stop_failed: the database of the change of the base set at start did not stop (operation {id}, {}); the start stops, and the next start finds the change: {message}",
+            state.as_str()
+        );
+    }
     match state {
         OpState::Failed => {
             tracing::error!(operation = %id, code, "operation_failed");
@@ -368,8 +419,9 @@ pub(crate) fn run_at_start(plan: &BaseSetPlan, run: &StartRun<'_>) -> anyhow::Re
     }
 }
 
-/// Steps 5 and 6 of the start-time operation `id`: the database with the new schema (ruling 44), and one hold.
-fn hold_at_start(plan: &BaseSetPlan, run: &StartRun<'_>, id: &str) -> (OpState, Option<Value>) {
+/// Steps 5 and 6 of the start-time operation `id`: the database with the new schema (ruling 44), and one hold. The end
+/// state, its error, and true when the database of the hold did not stop.
+fn hold_at_start(plan: &BaseSetPlan, run: &StartRun<'_>, id: &str) -> (OpState, Option<Value>, bool) {
     let app = run.app;
     let opened = (|| {
         let access = backend::access_of(app)?;
@@ -380,21 +432,26 @@ fn hold_at_start(plan: &BaseSetPlan, run: &StartRun<'_>, id: &str) -> (OpState, 
         Ok(opened) => opened,
         Err(error) => {
             step_line(id, "open", "failed");
-            return (OpState::Failed, Some(steps::step_error("open_failed", "open", &format!("{error:#}"))));
+            return (OpState::Failed, Some(steps::step_error("open_failed", "open", &format!("{error:#}"))), false);
         }
     };
     let next = ferrobase_data::NextGeneration { schema: app.schema.clone(), access: Some(Arc::new(access)) };
     let work = steps::hold_work(run.data, run.step_limit, plan.hold(app), id, run.pool.clone(), opened.store.clone());
     let result = opened.database.operation(work, next, || {});
-    let stopped = opened.stop();
+    let stopped = opened.stop().map_err(|stop| stop.to_string());
+    #[cfg(feature = "test-support")]
+    let stopped = match super::fault::is(super::fault::OpFault::StopFail) {
+        true => stopped.and(Err("the stop failed (test fault)".to_string())),
+        false => stopped,
+    };
     let (state, error) = steps::end_of_hold(run.data, id, result);
     match stopped {
-        Ok(()) => (state, error),
-        // The database of the hold did not stop: the start must not open it again in this process.
+        Ok(()) => (state, error, false),
+        // The database of the hold did not stop: the caller stops the start after the end of the row.
         Err(stop) => {
             tracing::error!(operation = %id, error = %stop, "the database of the operation did not stop");
             let failed = if state == OpState::Done { OpState::DoneWithErrors } else { state };
-            (failed, Some(steps::step_error("stop_failed", "migrate", &stop.to_string())))
+            (failed, Some(steps::step_error("stop_failed", "migrate", &stop)), true)
         }
     }
 }

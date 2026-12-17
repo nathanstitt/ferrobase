@@ -139,8 +139,9 @@ struct Run {
 }
 
 impl Run {
+    /// The end of `command`, under `HANG_GUARD`: a command that waits for ever fails the test.
     fn of(command: &mut Command) -> Run {
-        let output = exit_output(command);
+        let output = common::guarded_output(command);
         Run {
             code: output.status.code(),
             stdout: String::from_utf8(output.stdout).unwrap(),
@@ -368,7 +369,11 @@ fn an_older_app_stops_with_package_ahead() {
     assert!(stderr.contains("package_ahead") && stderr.contains("demo") && stderr.contains("--allow-downgrade demo"), "{stderr}");
     assert_eq!(fixture.state(), before, "a refused start writes nothing");
 
-    drop(fixture.serve(&[], &["--allow-downgrade", "demo"]));
+    let mut serving = fixture.serve(&[], &["--allow-downgrade", "demo"]);
+    // Ruling 9: the start prints the loss list in its log (the lines of the start come before the ready line).
+    let loss = serving.wait_line(|line| line.contains("start_data_loss"));
+    assert!(loss.contains("demo_tags") && loss.contains("0003_tags"), "{loss}");
+    drop(serving);
     assert_eq!(ops_rows(fixture.data()), [vec!["base_set".to_string(), "done".into(), "start".into()]]);
     assert!(objects(fixture.data(), "demo_tags").is_empty(), "the down of 0003 ran");
     assert_eq!(packages(fixture.data()).iter().find(|row| row[0] == "demo").map(|row| row[2].clone()), Some("1.0.0".to_string()));
@@ -651,4 +656,126 @@ async fn a_new_page_after_a_sighup_is_not_stale() {
     let new = page_build(&serving);
     assert_ne!(new, old, "the client build changed");
     ready(serving.port(), &token, json!({"platform": "web", "build": new})).await;
+}
+
+/// A `ping` on `client` gets its `pong`: the socket is open (ruling 45; an absence of 4005 shown by an event).
+async fn ping_pong(client: &mut Client) {
+    client.send(json!({"t": "ping"})).await;
+    let answer = client.next().await;
+    assert_eq!(answer["t"], "pong", "{answer}");
+}
+
+/// The number of backup sets of `<data>/backups/pre-migration` (0 when the directory is not there).
+fn backup_sets(data: &Path) -> usize {
+    std::fs::read_dir(data.join("backups/pre-migration/sets")).map_or(0, Iterator::count)
+}
+
+/// I1 of the review of Task 13: when the database of the start-time operation does not stop, the start records the row
+/// and stops; it never opens the database a second time. The next start begins from a new process and finds the change.
+#[test]
+fn a_stop_failure_of_the_start_operation_stops_the_start() {
+    let fixture = Fixture::new().started();
+    fixture.add_package("more", "more");
+    let (status, stderr) = fixture.refused_start(&[("FERROBASE_TEST_OP_FAULT", "stop-fail")], &[]);
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains("stop_failed"), "{stderr}");
+    assert!(!stderr.contains("database open"), "the start opened the database a second time: {stderr}");
+    assert_eq!(ops_rows(fixture.data()), [vec!["base_set".to_string(), "done_with_errors".into(), "start".into()]]);
+    assert_eq!(ops_codes(fixture.data()), ["stop_failed"]);
+    let serving = fixture.serve(&[], &[]);
+    assert_eq!(get(&serving.url("/api/more/hello")), (200, b"more 1.0.0".to_vec()));
+    drop(serving);
+    assert_eq!(ops_rows(fixture.data()).len(), 1, "the change is in: no second operation");
+}
+
+/// M1 of the review of Task 13: an `--allow-uninstall` or `--allow-downgrade` that names a package with nothing to do is
+/// named in one `warn` line, so a flag left in a service unit is seen.
+#[test]
+fn an_unused_allow_flag_is_named_in_a_warn_line() {
+    let fixture = Fixture::new().started();
+    let mut serving = fixture.serve(&[], &["--allow-uninstall", "demo", "--allow-downgrade", "applater"]);
+    let first = serving.wait_line(|line| line.contains("allow_flag_unused"));
+    let second = serving.wait_line(|line| line.contains("allow_flag_unused"));
+    let lines = [first, second];
+    for (flag, package) in [("--allow-uninstall", "demo"), ("--allow-downgrade", "applater")] {
+        let named = lines.iter().filter(|line| line.contains(flag) && line.contains(&format!("package=\"{package}\""))).count();
+        assert_eq!(named, 1, "{flag} {package}: {lines:?}");
+    }
+    drop(serving);
+    assert!(ops_rows(fixture.data()).is_empty(), "{:?}", ops_rows(fixture.data()));
+}
+
+/// M5 of the review of Task 13: a `SIGHUP` operation whose task panics is reported as a failed operation, not as a stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_panicked_sighup_operation_is_failed() {
+    let fixture = Fixture::new();
+    let mut serving = fixture.serve(&[("FERROBASE_TEST_OP_FAULT", "task-panic")], &[]);
+    fixture.add_package("more", "more");
+    serving.sighup();
+    let line = serving.wait_line(reload_end);
+    assert!(line.contains("event=\"reload_operation\"") && line.contains("state=\"failed\""), "{line}");
+    assert_eq!(ops_rows(fixture.data()), [vec!["base_set".to_string(), "failed".into(), "sighup".into()]]);
+    assert_eq!(ops_codes(fixture.data()), ["operation_panicked"]);
+}
+
+/// M6 of the review of Task 13: a `SIGHUP` whose build has another schema version runs one web build (the operation's),
+/// not a second one for the refused candidate. A change of rules only changes no table: the operation takes no backup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sighup_with_new_rules_builds_the_app_once() {
+    let fixture = Fixture::new();
+    let mut serving = fixture.serve(&[], &[]);
+    let token = token(fixture.data()).await;
+    let (_, before) = ready(serving.port(), &token, json!({})).await;
+    let schema = fixture.app().join("packages/applater/schema.ts");
+    let text = std::fs::read_to_string(&schema).unwrap();
+    let changed = text
+        .replace("import { and, collection,", "import { and, collection, eq, user,")
+        .replace("delete: () => and()", "delete: () => eq(user.role, 'admin')");
+    assert_ne!(changed, text);
+    std::fs::write(&schema, changed).unwrap();
+    let sets = backup_sets(fixture.data());
+    serving.sighup();
+    serving.wait_line(|line| line.contains("reload_requested"));
+    let mut builds = 0;
+    let line = loop {
+        let line = serving.wait_line(|line| line.contains("react compiler") || reload_end(line));
+        if !reload_end(&line) {
+            builds += 1;
+            continue;
+        }
+        break line;
+    };
+    assert!(line.contains("event=\"reload_operation\"") && line.contains("state=\"done\""), "{line}");
+    assert_eq!(builds, 1, "one web build for the reload");
+    assert_eq!(backup_sets(fixture.data()), sets, "a change of rules takes no backup");
+    let (_, after) = ready(serving.port(), &token, json!({})).await;
+    assert_ne!(after["schemaVersion"], before["schemaVersion"], "the rules are in the schema version");
+}
+
+/// The ruling of the controller on Task 13: a `SIGHUP` operation that changes neither the data nor the schema version nor
+/// the client build (here: a new setting of a package) takes no backup and closes no socket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sighup_with_no_change_of_the_data_keeps_the_socket_and_takes_no_backup() {
+    let fixture = Fixture::new();
+    let mut serving = fixture.serve(&[], &[]);
+    let token = token(fixture.data()).await;
+    let (_, first) = ready(serving.port(), &token, json!({})).await;
+    let version = first["schemaVersion"].as_str().unwrap().to_string();
+    let (mut client, _) = ready(serving.port(), &token, json!({"schemaVersion": version})).await;
+    let manifest = fixture.app().join("packages/demo/manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let changed = text.replace(
+        "    server: 'server/index.ts',\n",
+        "    server: 'server/index.ts',\n    config: { color: { type: 'string', default: 'blue', description: 'A color' } },\n",
+    );
+    assert_ne!(changed, text);
+    std::fs::write(&manifest, changed).unwrap();
+    let sets = backup_sets(fixture.data());
+    serving.sighup();
+    let line = serving.wait_line(reload_end);
+    assert!(line.contains("event=\"reload_operation\"") && line.contains("state=\"done\""), "{line}");
+    ping_pong(&mut client).await;
+    assert_eq!(backup_sets(fixture.data()), sets, "no backup set");
+    let backup = strings(&database(fixture.data()), "SELECT coalesce(backup, '') FROM _package_ops", []);
+    assert_eq!(backup, [vec![String::new()]], "the row names no backup");
 }

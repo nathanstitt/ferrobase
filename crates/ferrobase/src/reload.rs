@@ -353,6 +353,15 @@ impl ServeSource {
             return Err(Refusal { code: "base_set_changed", detail });
         }
         let schema_version = crate::schema_version::schema_version(&app.compiled, &current.ledger);
+        // Another schema version is refused before the build (M6 of the review of Task 13): with the app source, the
+        // reload then runs the change as an operation, whose step 3 is the one build.
+        if schema_version != current.schema_version {
+            let detail = format!(
+                "the build has the schema version {schema_version}, and the running server has {}: a schema change needs its migrations",
+                current.schema_version
+            );
+            return Err(Refusal { code: "schema_changed", detail });
+        }
         drop(current);
         let (loaded, dir) = match &self.prebuilt {
             Some(dir) => (crate::load_build(dir, &self.auth, &app).await.map_err(|error| Refusal::new("verify", &error))?, None),

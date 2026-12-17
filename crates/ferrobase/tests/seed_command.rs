@@ -387,6 +387,20 @@ fn pending_migrations_are_refused() {
     assert_eq!(std::fs::read(&db).unwrap(), before, "a refusal changes no byte");
 }
 
+/// M4 of the review of Task 13: a seed run on a data directory whose app lost a package is refused with
+/// `package_removed`, and its hint names no flag of `serve` (`ferrobase seed` has none).
+#[test]
+fn a_lost_package_refuses_the_seed_with_a_seed_hint() {
+    let (app, data) = seeded();
+    std::fs::remove_dir_all(app.path().join("packages/extra")).unwrap();
+    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    assert!(!refused.status.success());
+    let stderr = stderr_of(&refused);
+    assert!(stderr.contains("package_removed") && stderr.contains("extra"), "{stderr}");
+    assert!(!stderr.contains("--allow-"), "the hint of a seed run names no flag of serve: {stderr}");
+    assert!(stderr.contains("a seed run changes no package"), "{stderr}");
+}
+
 /// P8: after a reload the op is held; a new start of the same directory gives `done`.
 #[test]
 fn a_reload_holds_the_seed_op() {
