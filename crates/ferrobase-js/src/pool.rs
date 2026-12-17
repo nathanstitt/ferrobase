@@ -23,9 +23,10 @@ use crate::package_config::{PackageConfig, PackageSecrets};
 use crate::push::AppPush;
 use crate::queue::{Changes, Grant, Kind, Queue};
 use crate::registries::Catalogue;
-use crate::shared::{self, ThreadStart, Threads};
+use crate::seed::{SeedRunInfo, SeedServices};
 #[cfg(feature = "test-support")]
-use crate::shared::{CallError, SharedTestCounts, TopCall};
+use crate::shared::SharedTestCounts;
+use crate::shared::{self, CallError, ThreadStart, Threads, TopCall};
 use crate::tokens::TokenKey;
 use crate::watchdog;
 use crate::{Bundle, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings, RuntimeThread, StackMap};
@@ -88,6 +89,29 @@ pub struct PoolSettings {
     pub registries: Catalogue,
     /// The resolved settings of each package (plan 4b, ruling 15). Empty by default.
     pub package_config: Arc<PackageConfig>,
+    /// The seed source of a seed run (plan 4d, ruling 2): when set, `Date`, `newId()`, `Math.random()` and
+    /// `crypto.getRandomValues()` of each call read it. `None` by default: the system is the source.
+    pub seed: Option<Arc<ferrobase_data::seed::SeedSource>>,
+    /// True for the pool of a fresh seed run (plan 4d, ruling 32): the pool gives at most one place at a time over all
+    /// classes, and an `after` run that a commit queues waits in commit order until no call runs. `false` by default.
+    pub serial: bool,
+    /// The turn limit of a seed call (ruling 46); `None` keeps `turn_limit`.
+    pub seed_turn_limit: Option<Duration>,
+    /// Set only for the seed pool of an in-place run, whose database keeps the clock of the system (plan 4d, Task 6): the
+    /// calls of the pool then read the seed time, and a wait of `n` ms of seed time ends after `n` ms of this inner clock
+    /// (the timers of an `after` run or a job of the seed pool end at their time and not at once). `None` by default:
+    /// the calls use the clock of the database, which is the seed clock in a fresh run.
+    pub seed_timers: Option<SeedTimers>,
+}
+
+/// The inner clock of [`PoolSettings::seed_timers`].
+#[derive(Clone)]
+pub struct SeedTimers(pub Arc<dyn ferrobase_data::Clock>);
+
+impl std::fmt::Debug for SeedTimers {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SeedTimers").finish_non_exhaustive()
+    }
 }
 
 impl Default for PoolSettings {
@@ -116,6 +140,10 @@ impl Default for PoolSettings {
             egress: EgressSettings::default(),
             registries: Catalogue::empty(),
             package_config: Arc::new(PackageConfig::default()),
+            seed: None,
+            serial: false,
+            seed_turn_limit: None,
+            seed_timers: None,
         };
         settings.after_calls = settings.half_of_the_places();
         settings.route_calls = settings.half_of_the_places();
@@ -361,6 +389,12 @@ pub(crate) struct Shared {
     runtime: RuntimeSettings,
     /// The settings of the packages: each runtime that restarts reads them (`config.get`).
     pub(crate) package_config: Arc<PackageConfig>,
+    /// The seed source of the pool: each runtime that restarts gets it.
+    pub(crate) seed: Option<Arc<ferrobase_data::seed::SeedSource>>,
+    /// The turn limit of a seed call (`PoolSettings::seed_turn_limit`).
+    pub(crate) seed_turn_limit: Option<Duration>,
+    /// True while the one call of a serial pool waits for time only and its thread is parked (`Pool::stalled`).
+    pub(crate) stalled: tokio::sync::watch::Sender<bool>,
     /// The subscriber of the log of the pool's threads: the one of the thread that started the pool.
     pub(crate) dispatch: tracing::Dispatch,
     /// The client sessions that can wait.
@@ -454,7 +488,7 @@ impl Shared {
                 RuntimeKind::Write,
                 self.timer.clone(),
                 generation.stacks.clone(),
-                self.package_config.clone(),
+                (self.package_config.clone(), self.seed.clone()),
             )
         })?;
         if !same_table(&raw, &generation.table) {
@@ -509,10 +543,10 @@ fn load(
             .iter()
             .map(|(runtime, kind)| {
                 let (bundle, timer, kind, stacks) = (&bundle, timer.clone(), *kind, stacks.clone());
-                let config = settings.package_config.clone();
+                let (config, seed) = (settings.package_config.clone(), settings.seed.clone());
                 scope.spawn(move || {
                     tracing::dispatcher::with_default(dispatch, || {
-                        RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks, config)
+                        RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks, (config, seed))
                     })
                 })
             })
@@ -585,6 +619,8 @@ pub struct Pool {
     mail: Mutex<Option<Arc<dyn AppMail>>>,
     /// The push service of `push` (`attach_push`).
     push: Mutex<Option<Arc<dyn AppPush>>>,
+    /// What the seed calls need from the binary (`attach_seed`).
+    seed_services: Mutex<Option<Arc<dyn SeedServices>>>,
     /// The secrets of the packages (`attach_package_secrets`).
     package_secrets: Mutex<Option<Arc<dyn PackageSecrets>>>,
     /// The scripted bytes of the next codes (`script_code_bytes_for_tests`).
@@ -643,12 +679,16 @@ impl Pool {
                 &generation,
                 settings.places_of_a_thread(),
                 (settings.after_calls, settings.route_calls, settings.stream_route_calls(), settings.registry_calls),
+                settings.serial,
                 shared_start(&settings),
             ),
             generations: Mutex::new(vec![Arc::downgrade(&generation)]),
             current: Mutex::new(generation),
             runtime: settings.runtime,
             package_config: settings.package_config.clone(),
+            seed: settings.seed.clone(),
+            seed_turn_limit: settings.seed_turn_limit,
+            stalled: tokio::sync::watch::Sender::new(false),
             dispatch,
             queue_limit: settings.queue_limit,
             queue_wait: settings.queue_wait,
@@ -673,6 +713,7 @@ impl Pool {
             files: Mutex::new(None),
             mail: Mutex::new(None),
             push: Mutex::new(None),
+            seed_services: Mutex::new(None),
             package_secrets: Mutex::new(None),
             #[cfg(feature = "test-support")]
             code_bytes: Mutex::new(None),
@@ -802,6 +843,12 @@ impl Pool {
     /// Resolves when no `after` run is queued or running.
     pub fn settled(&self) -> impl Future<Output = ()> + Send + 'static {
         self.shared.after.settled()
+    }
+
+    /// True while an `after` run is queued or running.
+    pub(crate) fn after_open(&self) -> bool {
+        let (running, queued) = self.shared.after.counts();
+        running.saturating_add(queued) > 0
     }
 
     /// Waits for a place of `class` on a shared thread. `None` when the pool ends. With no shared thread (the setting
@@ -1177,6 +1224,51 @@ impl Pool {
         *self.push.lock().unwrap_or_else(PoisonError::into_inner) = Some(push);
     }
 
+    /// Gives the pool the services of the seed calls (plan 4d): `ctx.users` and `ctx.assets`. With none attached, a seed
+    /// that uses them gets `unavailable_here`.
+    pub fn attach_seed(&self, services: Arc<dyn SeedServices>) {
+        *self.seed_services.lock().unwrap_or_else(PoisonError::into_inner) = Some(services);
+    }
+
+    /// The attached seed services.
+    pub(crate) fn seed_services(&self) -> Option<Arc<dyn SeedServices>> {
+        self.seed_services.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Runs the seed of `package` as a top-level call on a `Class::Job` place, with the call limit `limit` (the turn limit
+    /// is `PoolSettings::seed_turn_limit` when set, ruling 46).
+    ///
+    /// # Errors
+    ///
+    /// `CallError` of the call; `UnknownJob("seed <package>")` when the package has no seed; `UnknownJob("seed_needs_seed_pool")`
+    /// for a pool with no seed source (`PoolSettings::seed`, ruling 24).
+    pub async fn run_seed(self: &Arc<Self>, package: &PackageName, run: SeedRunInfo, limit: Duration) -> Result<(), CallError> {
+        if self.settings.seed.is_none() {
+            return Err(CallError::UnknownJob("seed_needs_seed_pool".to_string()));
+        }
+        let Some(place) = self.place(Class::Job).await else { return Err(CallError::Recreated("thread_ended")) };
+        let input = serde_json::json!({ "env": run.env.as_str(), "run": run.run }).to_string();
+        let call = TopCall {
+            target: crate::TopTarget::Seed { package: package.clone(), run },
+            input,
+            origin: Origin { request_id: "seed".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None },
+            limit,
+            job: None,
+            route: None,
+        };
+        place.run(call).await.map(drop)
+    }
+
+    /// Resolves when the pool is `serial` and its one running top-level call has only timer requests open (ruling 33): the
+    /// run then moves the seed clock to the earliest time that a wait of the call has.
+    pub fn stalled(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut stalled = self.shared.stalled.subscribe();
+        async move {
+            // A sender that is gone means a pool that is gone: the wait ends with it.
+            let _ = stalled.wait_for(|stalled| *stalled).await;
+        }
+    }
+
     /// Gives the pool the secrets of the packages (plan 4b, ruling 15). With none attached, no package reads a secret.
     pub fn attach_package_secrets(&self, secrets: Arc<dyn PackageSecrets>) {
         *self.package_secrets.lock().unwrap_or_else(PoisonError::into_inner) = Some(secrets);
@@ -1514,6 +1606,15 @@ impl Pool {
     pub(crate) fn database(&self) -> Option<Arc<Database>> {
         self.database.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
+
+    /// The clock that the calls of the pool use for their timers: the clock of the database, or, for the seed pool of an
+    /// in-place run (`PoolSettings::seed_timers`), the seed clock with the waits of the inner clock.
+    pub(crate) fn call_clock(&self) -> Option<Arc<dyn ferrobase_data::Clock>> {
+        if let (Some(source), Some(timers)) = (&self.settings.seed, &self.settings.seed_timers) {
+            return Some(Arc::new(ferrobase_data::seed::SeedRealTimers::new(source.clock(), timers.0.clone())));
+        }
+        self.database().map(|database| database.clock())
+    }
 }
 
 impl Drop for Pool {
@@ -1617,6 +1718,13 @@ impl Pool {
     /// (`HookTimer::held`).
     fn session_now(&self) -> Instant {
         if ferrobase_data::timer_is_held(self.shared.timer.as_ref()) { self.shared.timer.now() } else { Instant::now() }
+    }
+
+    /// The timer of the limits of the pool. A second pool on the same database (the seed pool of an in-place run) takes it,
+    /// so that the limits of its hooks and the limits of the writer are on one clock.
+    #[must_use]
+    pub fn hook_timer(&self) -> Arc<dyn HookTimer> {
+        self.shared.timer.clone()
     }
 
     /// True when the timer of the pool is held (a test): no wait of the pool ends by the wall clock.

@@ -119,6 +119,7 @@ function pushFields(options) {
 
 function pushSend(P, options) {
     // Not an async function: at the load, in a hook and in a transaction `push.send` throws at once, as `fetch` does.
+    checkNotInSeed('push.send')
     checkTimers('push.send')
     return sendPush(P, options)
 }

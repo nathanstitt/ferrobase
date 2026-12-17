@@ -88,6 +88,8 @@ const NAMED_CORE_TABLES: &[&str] = &[
     "_recovery_codes",
     "_route_codes",
     "_secrets",
+    "_seed_runs",
+    "_seeded",
     "_session_seq",
     "_sessions",
     "_settings",

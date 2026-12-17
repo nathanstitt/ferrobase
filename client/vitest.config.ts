@@ -22,6 +22,7 @@ export default defineConfig({
                 'tests/expand-types.test.ts',
                 'tests/search-schema-types.test.ts',
                 'tests/queue-types.test.ts',
+                'tests/seed-types.test.ts',
             ],
         },
     },

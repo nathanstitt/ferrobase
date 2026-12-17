@@ -30,15 +30,17 @@ pub fn write_server(app: &Path, package: &str, relative: &str, text: &str) {
     std::fs::write(file, text).unwrap();
 }
 
-/// The packages of `app` with server code (a `server/index.ts` or a data step), by name.
-fn server_packages(app: &Path) -> Vec<(String, PathBuf, bool)> {
+/// The packages of `app` with server code (a `server/index.ts`, a data step or a `seed.ts`), by name, with whether each
+/// has the entry file and the seed.
+fn server_packages(app: &Path) -> Vec<(String, PathBuf, bool, bool)> {
     let mut found = Vec::new();
     let Ok(entries) = std::fs::read_dir(app.join("packages")) else { return found };
     for entry in entries.map(|entry| entry.unwrap()) {
         let dir = entry.path();
         let index = dir.join("server/index.ts").is_file();
-        if index || ferrobase_build::has_data_steps(&dir) {
-            found.push((entry.file_name().to_string_lossy().into_owned(), dir, index));
+        let seed = dir.join("seed.ts").is_file();
+        if index || seed || ferrobase_build::has_data_steps(&dir) {
+            found.push((entry.file_name().to_string_lossy().into_owned(), dir, index, seed));
         }
     }
     found.sort();
@@ -52,12 +54,13 @@ pub async fn built_bundle(app: &Path) -> Bundle {
     let found = server_packages(app);
     let inputs: Vec<ferrobase_build::ServerPackageInput<'_>> = found
         .iter()
-        .map(|(name, dir, index)| ferrobase_build::ServerPackageInput {
+        .map(|(name, dir, index, seed)| ferrobase_build::ServerPackageInput {
             name,
             dir,
             entry: index.then_some("server/index.ts"),
             version: "1.0.0",
             fields_module: None,
+            seed: seed.then_some("seed.ts"),
         })
         .collect();
     let server = ferrobase_build::build_server_bundle_with_files(app, &inputs, "app").await.0.unwrap_or_else(|error| panic!("{error}"));

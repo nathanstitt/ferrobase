@@ -474,7 +474,9 @@ fn a_signal_during_the_first_build_stops_at_once() {
 
 /// Review 26, items 3 and 4 (ruling): a signal during a batch that does not end cancels the batch and stops in order:
 /// the sync socket closes with 1001, the database closes cleanly, and the exit code is that of the signal. The hook
-/// holds the schema evaluation of the batch for ever (the schema has the mark of the hook).
+/// holds the schema evaluation of the batch for ever (the schema has the mark of the hook). The sync socket opens only
+/// when the batch is held: a socket with no `hello` closes with 4000 (`no_hello`) 10 s after its open (2a spec, section
+/// 10), and the batch can start later than that after the write.
 #[tokio::test]
 async fn a_signal_during_a_held_batch_stops_in_order() {
     use futures_util::StreamExt;
@@ -485,11 +487,11 @@ async fn a_signal_during_a_held_batch_stops_in_order() {
     command.env("FERROBASE_TEST_HOLD_SCHEMA_EVALUATION", "marked");
     let server = start_dev_command(command);
     let port = server.port();
-    let (mut sync, _) = connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
     let schema = app.join("packages/notes/schema.ts");
     let text = std::fs::read_to_string(&schema).unwrap();
     std::fs::write(&schema, format!("globalThis.ferrobase_test_hold = 1\n{text}")).unwrap();
     server.wait_stderr(|line| line.contains("test hook: the schema evaluation is held"));
+    let (mut sync, _) = connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
     signal(&server, "INT");
     let mut code = None;
     while let Ok(Some(Ok(message))) = tokio::time::timeout(HANG_GUARD, sync.next()).await {

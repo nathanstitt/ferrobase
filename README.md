@@ -143,6 +143,8 @@ The dev server has the auth of `serve`: make each user with `ferrobase auth crea
 | `--allow-acl` | As for `serve`. |
 | `--no-fast-refresh` | No React Fast Refresh: a JavaScript change reloads the page. A style change still swaps the stylesheet. |
 | `--watch-poll` | Read the file system at an interval, for a file system that gives no change events. |
+| `--seed` | Seed the database at the start. An empty database gets the snapshot of the environment (made one time in `<app>/.ferrobase/cache/seed`). A database with data gets an in-place run of the seeds (see "Seed data"). A backend restart of the session does not seed again. |
+| `--env <name>` | The environment of `--seed`. Only with `--seed`. The setting `seed.env`, else `dev`, by default. |
 | `--native <ios\|android>` | One native engine for the platform. Give it once for each platform; the same platform two times is a usage error. See "Native dev mode". |
 
 ### Native dev mode
@@ -1134,6 +1136,134 @@ Commands:
 - `ferrobase migrate status` prints the errors of the set, and exits with code 1, when the set fails its check.
 
 At each start the server writes one row of `_packages` for each package. A package that the record holds and that the app no longer has stops the start (`package_removed`). `ferrobase.packages` in `package.json` names the Rust packages that the binary has (see "Rust packages"). A name that has `@` or `/` is a source that is not supported yet and stops the load (`package_source_later`).
+
+## Seed data
+
+A package can give a seed: the file `packages/<name>/seed.ts` (the manifest field `seed` names another path). A seed makes the users and the rows that a developer, a test or a demo needs. A seed runs for one named environment. It gives the same ids and the same dates at each run.
+
+```ts
+import { defineSeed } from '@ferrobase/client/seed'
+
+export default defineSeed(async (ctx) => {
+    const ann = await ctx.users.create({ email: 'ann@example.test', role: 'member', password: 'seed-password' })
+    await ctx.put('notes/notes', { id: ctx.id('first'), title: 'First note', private: false, owner: ann.id })
+})
+```
+
+`defineSeed` returns its argument and gives the types. The default export must be a function. `seed.ts` does no work at its top level. A value that a module reads at its top level (`Date`, `Math.random`) is not from the seed source, so it is not the same at each run.
+
+### The context
+
+| Member | What it does |
+|---|---|
+| `ctx.env` | The name of the environment. |
+| `ctx.id(key)` | A stable id for `key` in this package and this environment. The key is 1 to 200 bytes with no control character (`seed_id_key`). The order of the code does not change the id. |
+| `ctx.newId()` | A new id from the seed stream. It is the same at each run, but it depends on the order of the calls. |
+| `ctx.put(collection, row)` | The reentrant write. `row.id` is required. See "Reentrant seeding". |
+| `ctx.db` | The `db` of the package with full authority. A write through it is not recorded: a later run does not delete its row. |
+| `ctx.users` | `create`, `get`, `list` and `delete`. |
+| `ctx.files` | The `files` of the package. |
+| `ctx.assets.read(path)` | The bytes of a file of `seed-assets/`. |
+| `ctx.log` | The log of the package. |
+
+`ctx.put` and `ctx.db` differ. A `ctx.put` is recorded and a re-run sets it back. A `ctx.db` write is not recorded. A seed that makes a row with `ctx.db.create` and a fixed id makes it again at a re-run (`already_exists`). Use `ctx.db` for a read, and for a delete of rows that a visitor made.
+
+In a seed call `fetch`, the timers, `mail.send` and `push.send` throw `unavailable_here`. A hook that a seed sets off, and a job, are normal calls with each primitive. A job that fetches is not the same at each run. Await each `ctx.put`: puts run one at a time.
+
+`ctx.users.create({ email, role, password, name?, username?, superuser?, id? })` makes an account. Without `id`, the id comes from the email address, so it is the same at each run. A user that a seed made is set back at a re-run: email, name, role, `superuser`, enabled, no MFA. The password is set again only when it changed, and that ends the sessions of the user. A user that a person made is never changed: it is the error `seed_user_not_seeded`, also when the values are equal. `ctx.users.get(email)` gives the user or `null`. `ctx.users.list({ seeded?, after?, limit? })` gives a page of at most 1000 users in id order; `seeded: false` gives the users that no seed made. `ctx.users.delete(email)` deletes an account and gives `false` when there is none. It refuses a user that another package or environment seeded (`seed_user_seeded_by_other`). It also refuses a user that no seed made and that has power (`seed_user_protected`): a superuser (also when other superusers exist), a user with the role `owner` or `admin`, and a user with a role of `auth.managerRoles`. Any seed can delete the account of a person who has no power, so guard a delete with `ctx.env`. The password of a user is never in a log or in an error.
+
+### Environments
+
+The environment is the name that the operator gives: `--env` of `ferrobase seed`, `ferrobase dev --seed` and `ferrobase test-server`, else the setting `seed.env` (the env `FERROBASE_SEED_ENV`, the file section `[seed]`, or `ferrobase.seed.env` in `package.json`), else `dev` (`dev`, `seed`) or `test` (`test-server`). A name matches `^[a-z][a-z0-9-]{0,31}$` (`seed_env_name`). The name is in each `ctx.id`, in the record of each seeded row, and in the snapshot key. Two environments in one database make different ids and delete no row of each other.
+
+### The order
+
+Core has no seed. The packages that have a seed run in dependency order: a package runs after each peer. After each seed, the `after` hooks and the jobs that it set off end before the next seed starts.
+
+### The clock and the ids
+
+In a seed call, each read of `Date.now()`, `new Date()` or `newId()` adds 1 ms to the seed clock. With `seed.clock = fixed` (the default; the env `FERROBASE_SEED_CLOCK`, `[seed] clock`, or `ferrobase.seed.clock`), the clock starts at 2026-01-01T00:00:00.000Z, so each date is the same on each day. With `seed.clock = today`, the clock starts at the UTC midnight of the day of the run, so a seed can write dates relative to today. The time part of an id does not follow the clock: ids stay the same on each day.
+
+`newId()`, `Math.random()` and `crypto.getRandomValues()` read one random stream for each environment and package. The stream is fixed, so the values are the same at each run. Codes, tokens and the keys that the server makes are random from the OS, as they are in `serve`. In a fresh run, a timer of a hook or a job (a debounce) fires at once: the seed clock jumps to it.
+
+### Seed assets
+
+A seed has no file system. Put the files that it needs in `packages/<name>/seed-assets/` and read them with `await ctx.assets.read('logo.png')`, which gives an `ArrayBuffer`. Then store a file with `ctx.files.put(body, { name })`. A path has 1 to 8 segments of `A-Za-z0-9._-` (at most 64 characters each), no segment `.` or `..`, and the file must stay inside `seed-assets/` and be a regular file (`seed_asset_path`). A file over 32 MiB is `seed_asset_too_large`. A missing file is `not_found`.
+
+### Reentrant seeding
+
+A run on a database that a run of the same environment seeded before is safe:
+
+- `ctx.put(collection, row)` makes a row that does not exist. It updates a row that this package and environment seeded, with each field that `row` gives (a field that it does not give keeps its value, and `null` clears it). It never changes any other row: a row that a person made, or that another package or environment seeded, is the error `seed_row_not_seeded`, and nothing of that put is kept. Hooks and validation apply.
+- When a run ends with no failure, it deletes the rows that it no longer puts. The delete runs no hook. The foreign keys of the schema apply, so a cascade can delete a row that a person made under a seeded row.
+- A row that hooks or jobs make when a seed writes is not a seeded row. The record does not hold it, and a re-run does not delete it. A hook that makes a row for each write makes one more row at each re-run. A seed that needs such a row to be reentrant writes it with `ctx.put`.
+- A delete that the schema refuses (a `restrict` foreign key) keeps the row and logs `seed_clean_kept`. The run still ends `done`, and the report counts the row in `kept`. It warns at each run until a person removes the row.
+- A run on a database is not atomic. Its writes commit as the seed makes them. When a seed throws, the run stops before it deletes anything: the rows that it already put keep their new values, the rows of the earlier run stay, and `_seed_runs` says `failed`. The log says "partly re-seeded; run the seed again". A second run after the fix ends in the state of a run with no failure. Only a fresh run (a new database) is all or nothing: a failure removes it.
+- `seed.limitMs` (the flag `--seed-limit-ms`; default 600,000 ms) is the call limit and the turn limit of a seed.
+- When a package no longer has `seed.ts`, the next run of the environment deletes the rows that it seeded.
+- A Rust package gives a seed with `RustPackage::seed` and `PackageDecl::has_seed`; it writes collection rows with `SeedContext::put`, which checks ownership and marks in one transaction. The seed runs also when the package is inactive, and it starts no service of the package. A put must write the row of its id (`seed_put_no_row`). A put with the same values changes only the mark. In a fresh run, the `after` runs and the jobs that the seed sets off wait until the seed ends. When the seed ends, also at `seed.limitMs`, each later put fails with `seed_ended`. The run then waits until the blocking work of the seed drops each clone of `SeedContext`, so stop that work at the first `seed_ended`.
+
+### The snapshot
+
+A run on a new database is kept as a snapshot in `<app>/.ferrobase/cache/seed/<key>/`. Add `.ferrobase/` to the `.gitignore` of the app: the snapshot holds a `secret.key`. `ferrobase dev --seed` and `ferrobase test-server` copy the snapshot into a database that is empty, so a start takes seconds after the first one. A database that has data is never replaced: it gets a run in place.
+
+A database is empty when one of these is true:
+
+- The data directory has no database file, or the file has no table `_meta`.
+- `_meta.seq` is 0, and the database has no user and no row in `_secrets`, `_kv`, `_oauth_providers`, `_tls_certs`, `_acme_accounts` and `_totp`.
+
+A restore replaces the `files/` directory and the `secret.key` of the data directory with those of the snapshot. When the database is empty and the environment or the `.env` file gives the master key (`FERROBASE_SECRET_KEY`), `ferrobase dev --seed` and `ferrobase test-server` refuse to start (`seed_key_from_env`). The reason: the snapshot holds secrets that its own key wraps, and a start with another key cannot open them. Remove the variable for a start that seeds.
+
+The key is the SHA-256 of: the executable, the environment, the start of the clock, the migrations, the schemas, the name, kind and version of each package, the server bundle, and each file of each `seed-assets/`. A change of one of these makes a new snapshot. A change of a file that no seed reads does not. Settings, secrets and the env of the process are not in the key: a seed that reads one of them can get an old snapshot until you remove the cache. The cache keeps the 5 newest snapshots. Two processes that start together make one snapshot: the second waits and reuses it.
+
+### Commands
+
+`ferrobase seed --data <dir> --app <dir> [--env <name>] [--production-seed] [--seed-limit-ms <ms>] [--json]` runs the seeds of the app on a data directory. It uses no snapshot.
+
+- A directory with no database (a new directory) gets the seeded rows, a new key (`secret.key`, unless the environment gives the master key) and its files. A run that fails leaves the directory with no database.
+- A directory with a database and no server gets a run in place.
+- When a server runs on the directory, the command sends the run to it through the control socket (`seed.run`) and waits for its end. Client writes go on during the run, and a connected client sees each change. This is the nightly reset of a demo, and the reset of a running `ferrobase dev`. The server runs the seed code that it started with: after a reload of the server code, the run is refused (`seed_reload_pending`). Restart the server, then run the seed again. One run at a time: a second run is refused (`seed_running`).
+- A database that `ferrobase dev` or a seed run did not mark needs `--production-seed` (`production_seed_needed`). The run then logs one `production_seed` warning, and the directory stays a production directory.
+- A database with a migration that is not applied is refused (`seed_migrations_pending`). Start `ferrobase serve` once, then run the seed again.
+
+There is no `--dry-run`: a re-run of an environment is the check, because it changes only what the seed owns.
+
+Exit 0: done. Exit 1: an error. Exit 2: a usage error. `--json` prints the report (`env`, `run`, `state`, `seeded`, `deleted`, `kept`, `released`, `jobsRun`) as one JSON document. For a run in place, `jobsRun` is 0: the jobs that the rows set off run as normal server work.
+
+`ferrobase dev --seed [--env <name>]` seeds at the start (see "Develop"). `ferrobase test-server --env <name>` starts with the snapshot of the environment (default `test`) when the app has a seed. An app with no seed starts as before and writes no cache. `startServer({ app, env })` of `@ferrobase/client/testing` passes `--env`, and `server.signInAs(email)` gives a session of a seeded user with no password. A native e2e test is not in Node: it signs in with the seed password through the sign-in screen of the app, as a person does.
+
+### A demo that removes the rows of visitors
+
+A re-run never deletes a row that a person made. A demo that must remove them does it in its seed, before it puts. Delete the rows and the accounts first, then put:
+
+```ts
+import { defineSeed } from '@ferrobase/client/seed'
+
+export default defineSeed(async (ctx) => {
+    if (ctx.env === 'demo') {
+        let after: string | undefined
+        for (;;) {
+            const page = await ctx.users.list({ seeded: false, after })
+            // A visitor is a member. A superuser, an owner, an admin or a manager that no seed made is protected (`seed_user_protected`).
+            for (const visitor of page) if (visitor.role === 'member') await ctx.users.delete(visitor.email)
+            if (page.length < 1000) break
+            after = page[page.length - 1].id
+        }
+        // One find gives at most 1000 rows here; the loop ends when a page is not full.
+        for (;;) {
+            const notes = await ctx.db.find('notes/notes', { limit: 1000 })
+            for (const note of notes) await ctx.db.delete('notes/notes', note.id)
+            if (notes.length < 1000) break
+        }
+    }
+    const ann = await ctx.users.create({ email: 'ann@example.test', role: 'member', password: 'seed-password' })
+    await ctx.put('notes/notes', { id: ctx.id('first'), title: 'First note', private: false, owner: ann.id })
+})
+```
+
+A `ctx.db.find` with no `limit` fails with `too_many_rows` when more than 10,000 rows match: it does not give a part of them. Set a `limit` (1 to 10,000) and read in pages, as the example above does. To port a seed that uses dates, set `seed.clock` to `today` and write them with `Date.now()`. To port a seed that uploads files, put the files in `seed-assets/` and call `ctx.files.put`. To port a seed that makes users, call `ctx.users.create` with the same emails.
+
+The example app has a seed in `example/packages/notes/seed.ts`: the user `ann@example.test` and three notes, and ten more in the environment `dev`.
 
 ## Rust packages
 

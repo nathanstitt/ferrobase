@@ -27,6 +27,14 @@ export interface TestServer {
      * and gives its id and an access token. `fetch` is `server.fetch` with `Authorization: Bearer <token>`.
      */
     signIn(options?: { role?: string }): Promise<SignedIn>
+    /**
+     * A session of the user that has `email` (a user that a seed made, or any other user), with no password: the way into a
+     * seeded user in a test that runs in Node. A test of a native app signs in with the password of the seed through the
+     * app's own sign-in screen. `email` is an email, not a user id. The token is an access token of 10 minutes, with no
+     * refresh token (as for `signIn`): a test that runs longer signs in again. Rejects with `not_found` when no user has the
+     * email, and with `invalid_email` when the text is no email.
+     */
+    signInAs(email: string): Promise<SignedIn>
     /** Closes the stdin of the server and waits for its exit. The server removes its data directory at its end. */
     stop(): Promise<void>
 }
@@ -104,6 +112,21 @@ function isUser(answer: unknown): answer is { id: string; token: string } {
     )
 }
 
+/** The user that a control route `path` answered with, as a `SignedIn` of the server at `url`. */
+function signedIn(url: string, path: string, answer: unknown): SignedIn {
+    if (!isUser(answer)) throw new Error(`${path} answered ${JSON.stringify(answer)}`)
+    const { id, token } = answer
+    return {
+        id,
+        token,
+        fetch(path, init) {
+            const headers = new Headers(init?.headers)
+            headers.set('Authorization', `Bearer ${token}`)
+            return fetch(new URL(path, url), { ...init, headers })
+        },
+    }
+}
+
 async function control(url: string, path: string, body: unknown): Promise<unknown> {
     // `Content-Type` and `Host` are what the control routes require (they refuse a form post and a rebound name).
     const response = await fetch(new URL(path, url), {
@@ -116,11 +139,16 @@ async function control(url: string, path: string, body: unknown): Promise<unknow
     return JSON.parse(text)
 }
 
-/** Starts `ferrobase test-server` for `app`; the binary is `FERROBASE_BIN`, else `ferrobase` on the PATH. */
-export async function startServer(options: { app: string; prebuilt?: string }): Promise<TestServer> {
+/**
+ * Starts `ferrobase test-server` for `app`; the binary is `FERROBASE_BIN`, else `ferrobase` on the PATH. `env` is the seed
+ * environment (`--env`; left out: the setting `seed.env`, else `test`): an app that a package seeds starts with the seeded
+ * rows of that environment.
+ */
+export async function startServer(options: { app: string; prebuilt?: string; env?: string }): Promise<TestServer> {
     const binary = process.env.FERROBASE_BIN ?? 'ferrobase'
     const args = ['test-server', '--app', options.app]
     if (options.prebuilt !== undefined) args.push('--prebuilt', options.prebuilt)
+    if (options.env !== undefined) args.push('--env', options.env)
     const { child, url, exited, stderr } = await launch(binary, args)
     return {
         url,
@@ -145,18 +173,10 @@ export async function startServer(options: { app: string; prebuilt?: string }): 
             },
         },
         async signIn(options) {
-            const answer = await control(url, '/_test/user', { role: options?.role ?? 'member' })
-            if (!isUser(answer)) throw new Error(`/_test/user answered ${JSON.stringify(answer)}`)
-            const { id, token } = answer
-            return {
-                id,
-                token,
-                fetch(path, init) {
-                    const headers = new Headers(init?.headers)
-                    headers.set('Authorization', `Bearer ${token}`)
-                    return fetch(new URL(path, url), { ...init, headers })
-                },
-            }
+            return signedIn(url, '/_test/user', await control(url, '/_test/user', { role: options?.role ?? 'member' }))
+        },
+        async signInAs(email) {
+            return signedIn(url, '/_test/session', await control(url, '/_test/session', { email }))
         },
         async stop() {
             child.stdin?.end()

@@ -49,6 +49,7 @@ mod resolver;
 mod route_call;
 mod routes;
 mod runtime;
+pub mod seed;
 mod shared;
 mod side;
 mod stack;
@@ -73,7 +74,7 @@ pub use migration_step::PoolDataSteps;
 pub use package_config::{PackageConfig, PackageSecretError, PackageSecrets};
 #[cfg(feature = "test-support")]
 pub use pool::OutgoingEvent;
-pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, RouteHold, SessionFor, WAIT_GUARD, default_server_sessions};
+pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, RouteHold, SeedTimers, SessionFor, WAIT_GUARD, default_server_sessions};
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
 pub use queue::QUEUE_FULL_LOG_PERIOD;
 pub use registries::{

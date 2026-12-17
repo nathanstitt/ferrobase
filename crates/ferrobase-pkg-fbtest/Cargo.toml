@@ -15,13 +15,14 @@ tokio.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 rusqlite.workspace = true
+# The password of the users that the seed of `fbserialprobe` makes.
+zeroize.workspace = true
 
 [dev-dependencies]
 ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 # The router and the listener of the package run against a real database in `tests/runtime.rs`.
 tempfile.workspace = true
 tower.workspace = true
-zeroize.workspace = true
 
 [lints]
 workspace = true

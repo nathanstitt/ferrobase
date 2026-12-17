@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use ferrobase_data::seed::SeedSource;
 use ferrobase_data::{HookTimer, PackageName, SystemTimer};
 use rquickjs::object::Property;
 use rquickjs::{ArrayBuffer, Ctx, Function, Object, Persistent, Promise, Runtime, Value};
@@ -169,6 +170,8 @@ pub(crate) struct Start {
     pub(crate) stacks: Option<Arc<StackMap>>,
     /// The settings of the packages, for `config.get`.
     pub(crate) package_config: Arc<PackageConfig>,
+    /// The seed source of the pool, for the natives of `Date`, `newId`, `Math.random` and `crypto`.
+    pub(crate) seed: Option<Arc<SeedSource>>,
 }
 
 /// What the owner of a runtime thread and the thread share.
@@ -185,6 +188,10 @@ pub(crate) struct Control {
     /// M5 ruling) and the texts of its requests that are not answered yet (the part-1 ruling; final review of 3a, item
     /// 3): the limit of a call runtime on a shared thread, of the runtime on a write thread.
     answer_limit: usize,
+    /// The messages that the owner sent and the thread did not finish: 0 when the thread is parked, with no JS running
+    /// and no message waiting. A turn sends the requests of its call before its message ends, so a caller that reads 0
+    /// and then finds no event in its channel knows that nothing of the call is in flight (plan 4d, ruling 33).
+    pending: tokio::sync::watch::Sender<usize>,
     state: Mutex<ControlState>,
     /// The reloads of the write runtime that started (feature `test-support`): a test waits for one before it moves
     /// the clock past the load limit, as the end of the load is read at its start.
@@ -275,6 +282,7 @@ impl Control {
             kept: AtomicUsize::new(0),
             loads: AtomicU64::new(0),
             answer_limit,
+            pending: tokio::sync::watch::Sender::new(0),
             state: Mutex::new(ControlState::default()),
             #[cfg(feature = "test-support")]
             reload_starts: ReloadStarts::default(),
@@ -596,7 +604,7 @@ impl RuntimeThread {
         timer: Arc<dyn HookTimer>,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
         let stacks = StackMap::of_bundle(bundle)?.map(Arc::new);
-        RuntimeThread::start_mapped(bundle, settings, kind, timer, stacks, Arc::default())
+        RuntimeThread::start_mapped(bundle, settings, kind, timer, stacks, (Arc::default(), None))
     }
 
     /// As `start_kind`, with the source map that the pool read one time for its generation.
@@ -606,9 +614,9 @@ impl RuntimeThread {
         kind: RuntimeKind,
         timer: Arc<dyn HookTimer>,
         stacks: Option<Arc<StackMap>>,
-        package_config: Arc<PackageConfig>,
+        (package_config, seed): (Arc<PackageConfig>, Option<Arc<SeedSource>>),
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
-        RuntimeThread::spawn(Start { bundle: Arc::new(bundle.clone()), settings: *settings, kind, timer, stacks, package_config })
+        RuntimeThread::spawn(Start { bundle: Arc::new(bundle.clone()), settings: *settings, kind, timer, stacks, package_config, seed })
     }
 
     fn spawn(start: Start) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
@@ -670,7 +678,7 @@ impl RuntimeThread {
     ///
     /// The thread ended.
     pub fn begin(&self, call: CallStart) -> Result<(), ThreadGone> {
-        let CallStart { id, parent, target, input, origin: _, deadline, events, trace, clock, permits } = call;
+        let CallStart { id, parent, target, input, origin: _, deadline, events, trace, clock, permits, turn_limit } = call;
         // The owner holds the channel, so that it disconnects when the thread is abandoned.
         let mut state = self.control.state();
         state.senders.insert(id, events);
@@ -678,7 +686,7 @@ impl RuntimeThread {
             state.call_permits.insert(id, permits);
         }
         drop(state);
-        let sent = self.message(Message::Begin(Begun { id, parent, target, input, deadline, trace, clock }));
+        let sent = self.message(Message::Begin(Begun { id, parent, target, input, deadline, trace, clock, turn_limit }));
         if sent.is_err() {
             self.control.forget(id);
         }
@@ -784,10 +792,19 @@ impl RuntimeThread {
     }
 
     fn message(&self, message: Message) -> Result<(), ThreadGone> {
+        self.control.pending.send_modify(|count| *count += 1);
         match &self.mailbox {
             Some(mailbox) if mailbox.send(message).is_ok() => Ok(()),
-            _ => Err(ThreadGone),
+            _ => {
+                self.control.pending.send_modify(|count| *count = count.saturating_sub(1));
+                Err(ThreadGone)
+            }
         }
+    }
+
+    /// The count of the messages that the thread did not finish; it is 0 while the thread is parked.
+    pub(crate) fn parked(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.control.pending.subscribe()
     }
 
     /// Gives up the thread: it is not joined, nothing is sent to it again, and the events channel of each of its calls
@@ -931,6 +948,7 @@ fn serve(
         // The owner always sends `Stop` before it drops the mailbox.
         let message = inbox.recv().unwrap_or(Message::Stop);
         let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tokio.block_on(engine.handle(message))));
+        control.pending.send_modify(|count| *count = count.saturating_sub(1));
         match served {
             Ok(true) => {}
             Ok(false) => break,
@@ -1018,8 +1036,23 @@ pub(crate) struct State {
     control: Arc<Control>,
     /// The settings of the packages (`config.get`): the pool's, one value for the pool's life.
     package_config: Arc<PackageConfig>,
+    /// The seed source of the pool: one `Arc` for each runtime and each call runtime of a shared thread.
+    seed: Option<Arc<SeedSource>>,
     /// The imports that the resolver of the load refused (the structured source of `ImportRefused`).
     pub(crate) refusals: Arc<crate::resolver::Refusals>,
+}
+
+/// The seed source of a call and the package of the call, whose name is the stream (`core` with no package). It borrows
+/// the package, so a draw makes no `String`.
+struct SeedCall<'a> {
+    source: &'a Arc<SeedSource>,
+    package: std::cell::Ref<'a, Option<PackageName>>,
+}
+
+impl SeedCall<'_> {
+    fn stream(&self) -> &str {
+        self.package.as_ref().map_or("core", PackageName::as_str)
+    }
 }
 
 /// A text field of a registration record, read with a limit on its length before any copy to Rust.
@@ -1088,7 +1121,7 @@ fn field_text(record: &Object<'_>, name: &'static str) -> rquickjs::Result<Strin
 const MAX_FIELD_NAME_BYTES: usize = 16;
 
 impl State {
-    pub(crate) fn new(control: Arc<Control>, package_config: Arc<PackageConfig>) -> State {
+    pub(crate) fn new(control: Arc<Control>, package_config: Arc<PackageConfig>, seed: Option<Arc<SeedSource>>) -> State {
         State {
             open: Cell::new(false),
             raw: RefCell::default(),
@@ -1109,12 +1142,39 @@ impl State {
             keys: RefCell::default(),
             control,
             package_config,
+            seed,
             refusals: Arc::default(),
         }
     }
 
+    /// The seed source and the stream of the call, when a call (not a module load) of a seeded pool runs. The stream
+    /// is the package of the call, and `core` when the call has none (ruling 3 of plan 4d). A load reads the system:
+    /// the number of loads of a run is not fixed.
+    fn seed_of_call(&self) -> Option<SeedCall<'_>> {
+        if self.open.get() {
+            return None;
+        }
+        Some(SeedCall { source: self.seed.as_ref()?, package: self.call_package.borrow() })
+    }
+
+    /// The native `randomBytes(count)`: `count` bytes, at most 65,536, from the seed stream or from the system.
+    fn random_bytes<'js>(&self, ctx: Ctx<'js>, count: usize) -> rquickjs::Result<ArrayBuffer<'js>> {
+        if count > 65536 {
+            return Err(native_error("randomBytes", "more than 65536 bytes"));
+        }
+        let mut bytes = vec![0_u8; count];
+        match self.seed_of_call() {
+            Some(seed) => seed.source.fill(seed.stream(), &mut bytes),
+            None => getrandom::fill(&mut bytes).map_err(|error| native_error("randomBytes", &error.to_string()))?,
+        }
+        ArrayBuffer::new(ctx, bytes)
+    }
+
     /// The native `newId()`: a ULID of the time now; two ids of one runtime go up (spec 6.7).
     fn new_id(&self) -> rquickjs::Result<String> {
+        if let Some(seed) = self.seed_of_call() {
+            return Ok(seed.source.new_id(seed.stream()));
+        }
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
@@ -1496,16 +1556,6 @@ pub(crate) fn native_error(function: &'static str, message: &str) -> rquickjs::E
     rquickjs::Error::new_from_js_message("ferrobase:server", function, message)
 }
 
-/// The native `randomBytes`: `count` random bytes from the operating system, at most 65,536.
-fn random_bytes(ctx: Ctx<'_>, count: usize) -> rquickjs::Result<ArrayBuffer<'_>> {
-    if count > 65536 {
-        return Err(native_error("randomBytes", "more than 65536 bytes"));
-    }
-    let mut bytes = vec![0_u8; count];
-    getrandom::fill(&mut bytes).map_err(|error| native_error("randomBytes", &error.to_string()))?;
-    ArrayBuffer::new(ctx, bytes)
-}
-
 /// Sets the global `__ferrobaseNative`, which the module `ferrobase:server` takes and removes.
 pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<()> {
     let natives = Object::new(ctx.clone())?;
@@ -1527,7 +1577,15 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
             log.log(&level, (&context, &message, &extra), flags.as_int().unwrap_or(0), None)
         })?,
     )?;
-    natives.set("randomBytes", Function::new(ctx.clone(), random_bytes)?)?;
+    let bytes = state.clone();
+    natives.set("randomBytes", Function::new(ctx.clone(), move |ctx: Ctx<'js>, count: usize| bytes.random_bytes(ctx, count))?)?;
+    // `Math.random()`: a number in [0, 1) from the seed stream, or -1 when there is no seed source (or a module loads);
+    // `server_module.js` then calls the original `Math.random`.
+    let random = state.clone();
+    natives.set(
+        "mathRandom",
+        Function::new(ctx.clone(), move || -> f64 { random.seed_of_call().map_or(-1.0, |seed| seed.source.next_f64(seed.stream())) })?,
+    )?;
     let ids = state.clone();
     natives.set("newId", Function::new(ctx.clone(), move || ids.new_id())?)?;
     // The ids of a job run (spec 11.4): the same in each run of the job.
@@ -1544,6 +1602,9 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     natives.set(
         "nowMs",
         Function::new(ctx.clone(), move || -> i64 {
+            if let Some(seed) = times.seed_of_call() {
+                return ferrobase_data::Clock::now_ms(seed.source.clock().as_ref());
+            }
             match times.clock.borrow().as_ref() {
                 Some(clock) => clock.now_ms(),
                 None => ferrobase_data::Clock::now_ms(&ferrobase_data::SystemClock),
@@ -1556,6 +1617,9 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     natives.set(
         "dateNow",
         Function::new(ctx.clone(), move || -> i64 {
+            if let Some(seed) = dates.seed_of_call() {
+                return seed.source.clock().tick();
+            }
             match dates.clock.borrow().as_ref() {
                 Some(clock) if clock.drives_date() => clock.now_ms(),
                 _ => ferrobase_data::Clock::now_ms(&ferrobase_data::SystemClock),
@@ -1641,6 +1705,14 @@ pub(crate) fn set_package_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, packag
         "configGet",
         Property::from(Function::new(ctx.clone(), move |ctx: Ctx<'js>, key: String| -> rquickjs::Result<Value<'js>> {
             settings.config_get(&ctx, &owner, &key)
+        })?),
+    )?;
+    // `ctx.id(key)` of a seed (ruling 31): the package is the one that bound, so a seed cannot name the id of another's row.
+    let owner = package.clone();
+    natives.prop(
+        "seedRowId",
+        Property::from(Function::new(ctx.clone(), move |env: String, key: String| -> Option<String> {
+            ferrobase_data::seed::seed_row_id(owner.as_str(), &env, &key)
         })?),
     )?;
     let with_bytes = state.clone();

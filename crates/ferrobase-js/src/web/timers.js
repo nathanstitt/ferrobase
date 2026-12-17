@@ -40,6 +40,13 @@ function checkTimers(name) {
     if (openTransactions > 0) throw unavailable(name, TIMERS_IN_A_TRANSACTION)
 }
 
+const NOT_IN_A_SEED = 'a seed gives the same rows at each run, so it has no network, no timer, no mail and no push'
+
+/** Throws `unavailable_here` in a seed call (plan 4d, ruling 10): its result must not depend on the world. */
+function checkNotInSeed(name) {
+    if (callKind === 'seed') throw unavailable(name, NOT_IN_A_SEED)
+}
+
 /** The delay in milliseconds: `NaN` and a negative value are 0, a value above 2^31 - 1 is 1, and a fraction is cut. */
 function timerDelay(ms) {
     const delay = NumberConstructor(ms)
@@ -112,6 +119,7 @@ const MAX_TIMERS_IN_FLIGHT = 1024
 const MapSize = getter(Map.prototype, 'size')
 
 function setTimer(name, run, ms, args, repeat) {
+    checkNotInSeed(name)
     checkTimers(name)
     if (typeof run !== 'function') throw typeError(name, 'the callback must be a function')
     if (MapSize(pendingTimers) >= MAX_TIMERS_IN_FLIGHT) {
@@ -141,6 +149,7 @@ async function cancelTimerRequest(handle) {
 }
 
 function clearTimer(name, id) {
+    checkNotInSeed(name)
     checkTimers(name)
     const timer = MapGet(pendingTimers, id)
     if (timer === undefined) return

@@ -10,6 +10,20 @@ use ferrobase_data::{
 };
 use serde_json::json;
 
+/// Server code may leave `nulls` out of an order term (it sorts null first); the wire form of a term, which the `sub` frame
+/// parses, still requires it. A bad term is still `invalid`.
+#[test]
+fn server_code_defaults_nulls_to_first_and_the_wire_form_requires_it() {
+    let terms = ferrobase_data::server_code_order(
+        &json!([{"field": "title", "direction": "desc"}, {"field": "id", "direction": "asc", "nulls": "last"}]),
+    )
+    .unwrap();
+    assert_eq!(terms.iter().map(|term| term.nulls).collect::<Vec<_>>(), [Nulls::First, Nulls::Last]);
+    assert!(serde_json::from_value::<OrderTerm>(json!({"field": "title", "direction": "asc"})).is_err(), "the wire form needs nulls");
+    assert!(ferrobase_data::server_code_order(&json!([{"field": "title"}])).is_err(), "direction stays required");
+    assert!(ferrobase_data::server_code_order(&json!([{"field": "title", "direction": "asc", "nulls": "middle"}])).is_err());
+}
+
 mod support;
 
 /// `items`: one field of each orderable kind, a json field, `secret` (readable by the row's owner: a

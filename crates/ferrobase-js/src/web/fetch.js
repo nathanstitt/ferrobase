@@ -43,6 +43,7 @@ function failBody(state, reason) {
 
 function fetch(input, init) {
     // Not an async function: at the load, in a hook and in a transaction `fetch` throws at once, as the timers do.
+    checkNotInSeed('fetch')
     checkTimers('fetch')
     return fetchRequest(input, init)
 }

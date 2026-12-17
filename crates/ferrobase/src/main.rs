@@ -294,6 +294,10 @@ enum Command {
         /// Serve the web app and load the server bundle from this directory (made by `ferrobase build`), and build none.
         #[arg(long, value_name = "DIR")]
         prebuilt: Option<PathBuf>,
+        /// The seed environment: a name of 1 to 32 characters (a to z, 0 to 9, -), the first one a letter. An app with a
+        /// seed starts with the snapshot of this environment. Default: the setting seed.env, else test.
+        #[arg(long, value_name = "NAME")]
+        env: Option<String>,
         /// The limits of routes and of `fetch`, as for `serve`.
         #[command(flatten)]
         routes: ferrobase::RouteFlags,
@@ -398,6 +402,35 @@ enum Command {
     Push {
         #[command(subcommand)]
         command: PushCli,
+    },
+    /// Run the seeds of the app on a data directory. A directory with no database gets the seeded rows (a failed run leaves
+    /// it with none); a directory with a database gets an in-place run that sets back the rows and the users that a seed
+    /// owns, deletes the seeded rows that no seed writes now, and touches no row that a person made. When a server runs
+    /// on the directory, the run goes through its control socket and the command waits for its end. A database that no
+    /// `ferrobase dev` run marked needs --production-seed. A database with a migration that is not applied is refused:
+    /// start `serve` first. Exit 0: done. Exit 1: an error (a failed in-place run is partly re-seeded: run it again).
+    /// Exit 2: a usage error.
+    Seed {
+        /// The data directory.
+        #[arg(long)]
+        data: PathBuf,
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// The environment: a name of 1 to 32 characters (a to z, 0 to 9, -), the first one a letter. Default: the setting
+        /// seed.env, else dev.
+        #[arg(long, value_name = "NAME")]
+        env: Option<String>,
+        /// Seed a database that `ferrobase dev` did not make. The run logs one `production_seed` warning.
+        #[arg(long)]
+        production_seed: bool,
+        /// The call limit and the turn limit of a seed, in ms (1 to 86,400,000). Default: the setting seed.limitMs, else
+        /// 600,000.
+        #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1..=86_400_000))]
+        seed_limit_ms: Option<u64>,
+        /// Print the report as one JSON document.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -799,6 +832,15 @@ struct DevRunArgs {
     /// The limits of routes and of `fetch`, as for `serve`.
     #[command(flatten)]
     routes: ferrobase::RouteFlags,
+    /// Seed the database at the start. An empty database gets the snapshot of the environment (made one time in
+    /// <app>/.ferrobase/cache/seed); a database with data gets an in-place run of the seeds, which sets back the rows
+    /// that a seed owns and touches no other row. A backend restart of the session does not seed again.
+    #[arg(long)]
+    seed: bool,
+    /// The environment of the seed at the start (it needs the seed flag): a name of 1 to 32 characters (a to z, 0 to 9, -),
+    /// the first one a letter. Default: the setting seed.env, else dev.
+    #[arg(long, value_name = "NAME", requires = "seed")]
+    env: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -1027,6 +1069,7 @@ impl Command {
             Command::Auth { command } => command.json(),
             Command::Logs(args) => args.json,
             Command::Files { command: FilesCommand::MigrateStore { json, .. } } => *json,
+            Command::Seed { json, .. } => *json,
             Command::Backup { command } => match command {
                 BackupCli::Now { json, .. } | BackupCli::List { json, .. } | BackupCli::Restore { json, .. } => *json,
                 BackupCli::NewKey => false,
@@ -1080,6 +1123,7 @@ impl Command {
             | Command::Files { .. }
             | Command::Backup { .. }
             | Command::Push { .. }
+            | Command::Seed { .. }
             | Command::Auth { .. } => "warn",
         }
     }
@@ -1149,7 +1193,7 @@ where
                     // The message of server code is a quoted field, never the bare message of a line (`log_format`).
                     .fmt_fields(ferrobase::log_format::LogFields)
                     .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
-                    .with_filter(capped),
+                    .with_filter(AskEachTime(capped)),
             ),
         ),
         ferrobase::LogFormat::Json => {
@@ -1163,9 +1207,60 @@ where
                 .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
                 .with_writer(writer)
                 .log_internal_errors(false)
-                .with_filter(capped.or(spans));
+                .with_filter(AskEachTime(capped.or(spans)));
             Box::new(registry.with(layer))
         }
+    }
+}
+
+/// A per-layer filter that gives `sometimes` where `F` gives `always`, so that `tracing` asks the subscriber before each
+/// event and each per-layer filter writes its answer for that event.
+///
+/// `tracing-subscriber` keeps the answer of each per-layer filter in a thread-local map between `enabled` and the event.
+/// A question that no event follows (`tracing::enabled!`, a `log` record that the bridge only tests, or the call site
+/// that a second thread reaches while the first registers it, as Rolldown's `enabled!(TRACE)` in its parallel hooks)
+/// leaves a refusal in that map. The next event of an `always` call site on that thread skips `enabled`, reads the old
+/// refusal and is lost with no error: the serve test of a refused cache lost its line `react compiler` so on macOS.
+/// With `sometimes`, `enabled` runs before each event and writes each answer again. A call site that `F` refuses stays
+/// `never`.
+struct AskEachTime<F>(F);
+
+impl<S, F: tracing_subscriber::layer::Filter<S>> tracing_subscriber::layer::Filter<S> for AskEachTime<F> {
+    fn enabled(&self, meta: &tracing::Metadata<'_>, cx: &tracing_subscriber::layer::Context<'_, S>) -> bool {
+        self.0.enabled(meta, cx)
+    }
+
+    fn callsite_enabled(&self, meta: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+        let interest = self.0.callsite_enabled(meta);
+        if interest.is_never() { interest } else { tracing::subscriber::Interest::sometimes() }
+    }
+
+    fn event_enabled(&self, event: &tracing::Event<'_>, cx: &tracing_subscriber::layer::Context<'_, S>) -> bool {
+        self.0.event_enabled(event, cx)
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        self.0.max_level_hint()
+    }
+
+    fn on_new_span(&self, attrs: &tracing::span::Attributes<'_>, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.0.on_new_span(attrs, id, ctx);
+    }
+
+    fn on_record(&self, id: &tracing::span::Id, values: &tracing::span::Record<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.0.on_record(id, values, ctx);
+    }
+
+    fn on_enter(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.0.on_enter(id, ctx);
+    }
+
+    fn on_exit(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.0.on_exit(id, ctx);
+    }
+
+    fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.0.on_close(id, ctx);
     }
 }
 
@@ -1536,6 +1631,8 @@ async fn run(
                 registry: Some(registry),
                 layers: Some(layers),
                 allow_acl,
+                seed: None,
+                seed_on_start: None,
                 #[cfg(feature = "test-support")]
                 test: ferrobase::TestSeams {
                     hold_start: test_hold_start,
@@ -1546,13 +1643,14 @@ async fn run(
                     panic_at_stop: test_panic_at_stop,
                     acme_root: test_acme_root,
                     without_rust: Vec::new(),
+                    hold_seed: false,
                 },
             };
             ferrobase::serve(&app, &data, values.port, values.source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
-        Command::TestServer { app, prebuilt, routes } => {
+        Command::TestServer { app, prebuilt, env, routes } => {
             let server_code = routes.settings()?;
-            ferrobase::test_server::run(ferrobase::test_server::TestServerArgs { app, prebuilt, server_code }).await.map(done)
+            ferrobase::test_server::run(ferrobase::test_server::TestServerArgs { app, prebuilt, env, server_code }).await.map(done)
         }
         Command::Dev { command: Some(DevCommand::Device { app, port, platform, ios_bundle_id, json }), .. } => {
             let args = ferrobase::dev::device::DeviceArgs { app, port, platforms: platform, ios_bundle_id, json };
@@ -1593,6 +1691,8 @@ async fn run(
                 tls,
                 tls_port,
                 routes,
+                seed,
+                env,
                 ..
             } = run;
             let (Some(app), Some(data)) = (app, data) else { bail!("--app and --data are required") };
@@ -1610,6 +1710,7 @@ async fn run(
                 lan,
                 tls: tls.then(|| tls_port.unwrap_or(ferrobase::dev::tls::DEFAULT_TLS_PORT)),
                 settings,
+                seed: seed.then_some(env),
             };
             // A stop in order (a signal) has the exit code of the signal; any other end is an error (spec 5: never 0).
             ferrobase::dev::dev(args).await.map(|stopped| Outcome {
@@ -1639,6 +1740,10 @@ async fn run(
         Command::Config { command } => ferrobase::config_command::run(command, ferrobase::serve_settings::registry()?).await,
         Command::Logs(args) => Ok(ferrobase::logs_command::run(&args)),
         Command::Backup { command } => ferrobase::backup_command::run(command.into_command()).await,
+        Command::Seed { data, app, env, production_seed, seed_limit_ms, json } => {
+            let limit = seed_limit_ms.map(std::time::Duration::from_millis);
+            ferrobase::seed_command::run(ferrobase::seed_command::SeedArgs { data, app, env, production_seed, json, limit }).await
+        }
         Command::Push { command } => {
             let (data, json, command) = command.into_parts();
             ferrobase::push_command::run(&data, json, command).await
@@ -2007,6 +2112,53 @@ mod tests {
         let rows = stored(data.path());
         assert!(!rows.iter().any(|row| row == "host-m4"), "{rows:?}");
         assert!(rows.iter().any(|row| row == "info-m4"), "{rows:?}");
+    }
+
+    /// The environment variable that makes [`a_filter_query_with_no_event_loses_no_line`] run its child part.
+    const QUERY_CHILD: &str = "FERROBASE_TEST_QUERY_CHILD";
+
+    /// A question to the subscriber that no event follows (`tracing::enabled!`, the `log` bridge, or the call site that a
+    /// second thread reaches while the first registers it, as Rolldown's `enabled!(TRACE)` in parallel hooks) does not
+    /// make the stderr layer lose the next line of a call site that both outputs take. The serve test of the refused cache
+    /// lost its line `react compiler` in this way. The child has the subscriber of `init_tracing` as the global default
+    /// and no other dispatcher: a second dispatcher (as `keep_call_sites_open` makes in this process) hides the fault.
+    /// Mutation: the stderr filter of `subscriber_of` gives `always` again → the child writes no `after-the-query`.
+    #[test]
+    fn a_filter_query_with_no_event_loses_no_line() {
+        const NAME: &str = "tests::a_filter_query_with_no_event_loses_no_line";
+        if std::env::var_os(QUERY_CHILD).is_some() {
+            let data = data_dir();
+            let buffer = Buffer::default();
+            let (delivery, parts) = delivery();
+            let subscriber = subscriber_of(
+                tracing_subscriber::EnvFilter::new("info,rolldown=warn"),
+                ferrobase::LogFormat::Text,
+                buffer.writer(),
+                false,
+                Some(parts),
+            );
+            tracing::subscriber::set_global_default(subscriber).expect("the only global default");
+            delivery.open_database(data.path(), database(tracing::level_filters::LevelFilter::INFO)).expect("the log database opens");
+            // The stderr filter refuses it and the delivery takes it: the call site is "sometimes", so `enabled` asks
+            // each filter, and no event follows.
+            assert!(tracing::enabled!(target: "rolldown_plugin", tracing::Level::INFO));
+            tracing::info!("after-the-query");
+            delivery.flush();
+            delivery.stop();
+            println!("CHILD-TEXT {:?}", buffer.text());
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", NAME, "--nocapture", "--test-threads", "1"])
+            .env(QUERY_CHILD, "1")
+            .output()
+            .expect("the child runs");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let report = format!("status {:?}\n{stdout}\n{}", output.status, String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(), "{report}");
+        let text =
+            stdout.lines().find_map(|line| line.split_once("CHILD-TEXT ").map(|(_, text)| text)).unwrap_or_else(|| panic!("{report}"));
+        assert!(text.contains("after-the-query"), "the stderr layer lost the line: {report}");
     }
 
     fn serve_args(extra: &[&str]) -> Result<Cli, clap::Error> {

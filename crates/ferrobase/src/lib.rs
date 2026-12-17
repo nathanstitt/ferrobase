@@ -47,6 +47,10 @@ pub mod rust_packages;
 pub mod rust_runtime;
 mod schema;
 pub mod schema_version;
+pub mod seed_command;
+pub mod seed_run;
+pub mod seed_settings;
+pub mod seed_snapshot;
 pub mod serve_settings;
 mod server_code_settings;
 pub mod server_ops;
@@ -205,6 +209,14 @@ pub struct Settings {
     pub layers: Option<ferrobase_config::Layers>,
     /// Start also when [`acl_paths`] finds an extended ACL (`--allow-acl`); without it such a start is refused.
     pub allow_acl: bool,
+    /// The seed source of a fresh seed run (plan 4d, ruling 38; `pub` because `Settings` is built with
+    /// `..Settings::default()` outside the crate). With it, the database gets the seed source and its clock, the job
+    /// runner runs one job at a time after the `after` runs, and the backend starts no scheduler. `None` for each other
+    /// start.
+    pub seed: Option<Arc<ferrobase_data::seed::SeedSource>>,
+    /// What a start seeds (plan 4d, ruling 38; `pub` as `seed`): an empty database gets the snapshot of the environment,
+    /// and a database with data gets an in-place run on the first backend. `None` seeds nothing.
+    pub seed_on_start: Option<seed_snapshot::SeedOnStart>,
     /// The seams of the tests (feature `test-support`).
     #[cfg(feature = "test-support")]
     pub test: TestSeams,
@@ -576,6 +588,9 @@ pub struct TestSeams {
     /// `--test-without-rust-package <name>`: the binary behaves as if it lacked this Rust package (the test of
     /// `package_unavailable`).
     pub without_rust: Vec<String>,
+    /// `--test-hold-seed`: a seed run of the control op `seed.run` logs `seed_run_held` after it took the lock of the run,
+    /// and waits for a line on stdin (the test of `seed_running`).
+    pub hold_seed: bool,
 }
 
 #[cfg(feature = "test-support")]
@@ -590,6 +605,7 @@ impl std::fmt::Debug for TestSeams {
             .field("panic_at_stop", &self.panic_at_stop)
             .field("acme_root", &self.acme_root)
             .field("without_rust", &self.without_rust)
+            .field("hold_seed", &self.hold_seed)
             .finish()
     }
 }
@@ -1141,7 +1157,7 @@ where
         let running = test_server::Running {
             pool: pool.clone(),
             jobs: Arc::downgrade(&jobs),
-            cron: Arc::downgrade(&cron),
+            cron: cron.as_ref().map(Arc::downgrade),
             clock: harness.clock,
             auth: mail.clone(),
         };
@@ -1325,8 +1341,9 @@ struct Started {
     pool: Arc<Pool>,
     /// The job runner: its drop stops it, before the database closes.
     jobs: Arc<Jobs>,
-    /// The scheduler of the cron: its drop stops it, before the job runner.
-    cron: Arc<Cron>,
+    /// The scheduler of the cron: its drop stops it, before the job runner. `None` for a backend that starts none (a seed
+    /// run); `serve` always has one.
+    cron: Option<Arc<Cron>>,
     hub: Arc<Hub>,
     /// The web files; a reload replaces them.
     site: Arc<static_files::Site>,
@@ -1521,6 +1538,13 @@ async fn start(
             // The build output and the React Compiler cache are inside the data directory, which the lock holds. Only
             // the web build reads and writes `cache`: the database is in `db`.
             let build = data.join("build");
+            // The reload builds of a server that did not stop in order (a kill) stay here: the lock says that no process uses
+            // them, and the build refuses a directory that holds them.
+            match std::fs::remove_dir_all(build.join("reloads")) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("cannot remove the reload builds of an earlier server"),
+            }
             let maps = if source_maps { SourceMaps::Served } else { SourceMaps::None };
             let fields_modules = types_command::fields_modules(&app)?;
             let built = build_web(&app, fields_modules, &build, false, maps, data.join("cache")).await;
@@ -1547,7 +1571,16 @@ async fn start(
     // format quotes and escapes each text field (`log_format.rs`): an escape here again would double each backslash.
     tracing::info!(%build_id, files = site.len(), %source, "web files ready");
     let code_bytes: usize = server.modules.iter().map(|module| module.code.len()).sum();
-    let inputs = BackendInputs::of_build(app, server, templates, package_config.clone())?;
+    // Shared with the op `seed.run`, which seeds with the inputs of this start.
+    let inputs = Arc::new(BackendInputs::of_build(app, server, templates, package_config.clone())?);
+    // `test-server` is the only start that sets `seed_on_start` (ruling 20): an empty data directory gets the snapshot of the
+    // environment before the pool and the backend start. Its directory is one that the harness just made, so the answer for
+    // a directory with data (an in-place run on the first backend) is never `Some` here.
+    if let Some(on) = &settings.seed_on_start
+        && seed_snapshot::has_seed(&inputs.app)
+    {
+        seed_snapshot::seed_at_start(&inputs, data, on, &auth_inputs, &settings.server_code).await?;
+    }
     // The native bundles of `--native` and `--prebuilt-native`: built (or read), imported and released, after the web
     // build and before the database opens. A failed build stops the start, as a failed web build does; a store that is
     // damaged does not (`release_at_start`).
@@ -1671,7 +1704,21 @@ async fn start(
     // (ruling 17) before the pool and the database go.
     let after_packages = async {
         let packages = server_ops::PackageList { database: database.clone(), states: rust_running.states.clone() };
-        server_ops::ServerOps { backup: backup_open.clone(), push: Some(push.clone()), packages: Some(packages) }.install(&auth)?;
+        let setup = server_ops::SeedSetup::new(inputs.clone(), package_layers.clone(), registry.clone(), settings.server_code.clone());
+        #[cfg(feature = "test-support")]
+        let setup = setup.with_hold(settings.test.hold_seed);
+        let handles = seed_run::LiveHandles {
+            database: database.clone(),
+            auth: auth.clone(),
+            files: files.clone(),
+            mail: mailer.clone(),
+            push: push.clone(),
+            jobs: jobs.clone(),
+            timer: pool.hook_timer(),
+        };
+        let live = Arc::new(server_ops::LiveSeed::new(setup, &handles, &pool));
+        server_ops::ServerOps { backup: backup_open.clone(), push: Some(push.clone()), packages: Some(packages), seed: Some(live) }
+            .install(&auth)?;
         let backup = backup_open.map(|service| backup_service::start_schedule(&service, database.clock()));
         let control = backend::start_control(auth.clone(), data).await?;
         let listener =

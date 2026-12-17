@@ -481,10 +481,62 @@ async fn native_bundle_refuses_a_file_of_the_manifest_server_graph() {
         "import { secret } from '../packages/notes/src/lib/secret'\n\nexport default function Srv() { return secret }\n",
     )
     .unwrap();
-    let entries = ferrobase_build::ServerEntries::from([("notes".to_string(), "src/main.ts".to_string())]);
+    let entries =
+        ferrobase_build::ServerEntries::from([("notes".to_string(), ferrobase_build::ServerStart::of(Some("src/main.ts"), None))]);
     let options = NativeOptions { watch: ferrobase_build::CompileWatch::default().with_server_entries(entries), ..options(Platform::Ios) };
     let Err(error) = bundle(&app, &options).await else { panic!("the native bundle built") };
     assert_eq!(error.code(), "server_code_imported", "{error}");
+}
+
+/// The seed of a package is server code in a native bundle too, and a file of the app that is named `seed` is not.
+/// A manifest `seed` at another path is server code in a native bundle too; a twin file of the package builds.
+#[tokio::test]
+async fn native_bundle_refuses_a_seed_at_a_custom_path() {
+    let (_work, app) = app();
+    std::fs::create_dir_all(app.join("packages/notes/lib")).unwrap();
+    std::fs::write(app.join("packages/notes/lib/start-seed.ts"), "export const secret = 'MARKER_SERVER_ONLY'\n").unwrap();
+    std::fs::write(app.join("packages/notes/lib/client.ts"), "export const known = 1\n").unwrap();
+    let starts =
+        ferrobase_build::ServerEntries::from([("notes".to_string(), ferrobase_build::ServerStart::of(None, Some("lib/start-seed.ts")))]);
+    let options = NativeOptions { watch: ferrobase_build::CompileWatch::default().with_server_entries(starts), ..options(Platform::Ios) };
+    std::fs::write(
+        app.join("app/srv.tsx"),
+        "import { secret } from '../packages/notes/lib/start-seed'\n\nexport default function Srv() { return secret }\n",
+    )
+    .unwrap();
+    let Err(error) = bundle(&app, &options).await else { panic!("the native bundle built") };
+    assert_eq!(error.code(), "server_code_imported", "{error}");
+
+    std::fs::write(
+        app.join("app/srv.tsx"),
+        "import { known } from '../packages/notes/lib/client'\n\nexport default function Srv() { return known }\n",
+    )
+    .unwrap();
+    if let Err(error) = bundle(&app, &options).await {
+        panic!("the twin must build: {error}");
+    }
+}
+
+#[tokio::test]
+async fn native_bundle_refuses_the_seed_of_a_package() {
+    let (_work, app) = app();
+    std::fs::create_dir_all(app.join("packages/notes")).unwrap();
+    std::fs::write(app.join("packages/notes/seed.ts"), "export const secret = 'MARKER_SERVER_ONLY'\n").unwrap();
+    std::fs::write(
+        app.join("app/srv.tsx"),
+        "import { secret } from '../packages/notes/seed'\n\nexport default function Srv() { return secret }\n",
+    )
+    .unwrap();
+    let Err(error) = bundle(&app, &options(Platform::Ios)).await else { panic!("the native bundle built") };
+    assert_eq!(error.code(), "server_code_imported", "{error}");
+
+    std::fs::create_dir_all(app.join("lib")).unwrap();
+    std::fs::write(app.join("lib/seed.ts"), "export const known = 1\n").unwrap();
+    std::fs::write(app.join("app/srv.tsx"), "import { known } from '../lib/seed'\n\nexport default function Srv() { return known }\n")
+        .unwrap();
+    if let Err(error) = bundle(&app, &options(Platform::Ios)).await {
+        panic!("the twin must build: {error}");
+    }
 }
 
 #[tokio::test]

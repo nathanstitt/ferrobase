@@ -45,11 +45,63 @@ enum Command {
         /// The binary acts as if it lacked this Rust package (the test of `package_unavailable`); repeat it for more.
         #[arg(long = "test-without-rust-package", value_name = "NAME", hide = true)]
         test_without_rust_package: Vec<String>,
+        /// A seed run of the control op `seed.run` logs `seed_run_held` after it took the lock of the run, and waits for a
+        /// line on stdin.
+        #[arg(long, hide = true)]
+        test_hold_seed: bool,
     },
     /// `ferrobase config`, with the registry of the test keys (`probe.secret`): the shipped binary has none of them.
     Config {
         #[command(subcommand)]
         command: ferrobase::config_command::ConfigCommand,
+    },
+    /// Runs the seeds of the app (plan 4d, Task 6) and prints the report as JSON on stdout. A fresh run makes a new
+    /// database in `--dir`; `--in-place` opens a backend on the database of `--dir` and seeds it.
+    SeedRun {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// The scratch directory of a fresh run, or the data directory of an in-place run.
+        #[arg(long)]
+        dir: PathBuf,
+        /// The name of the environment; the default is `test`.
+        #[arg(long)]
+        env: Option<String>,
+        /// Seeds the database of `--dir`, which holds rows already.
+        #[arg(long)]
+        in_place: bool,
+        /// The time of the system for `seed.clock = today`, in ms.
+        #[arg(long, value_name = "MS")]
+        test_system_now_ms: Option<i64>,
+        /// The limit of a seed call, in ms.
+        #[arg(long, value_name = "MS")]
+        seed_limit_ms: Option<u64>,
+        /// The runtime memory limit of the server code, in MiB (the operator's setting).
+        #[arg(long, value_name = "MB")]
+        test_runtime_memory_mb: Option<usize>,
+    },
+    /// Runs the start path of the seed (plan 4d, Task 7) on a locked data directory: an empty database gets the snapshot
+    /// of its environment, a database with data is left for an in-place run. Prints `{"key","made","inPlace"}` as JSON on
+    /// stdout.
+    SeedSnapshot {
+        /// The app directory; the cache is `<app>/.ferrobase/cache`.
+        #[arg(long)]
+        app: PathBuf,
+        /// The data directory.
+        #[arg(long)]
+        data: PathBuf,
+        /// The name of the environment; the default is `test`.
+        #[arg(long)]
+        env: Option<String>,
+        /// The maker logs `seed_snapshot_lock_held` and waits for a line on stdin after it took the lock.
+        #[arg(long, hide = true)]
+        test_hold_make: bool,
+        /// The start logs `seed_snapshot_restore_held` and waits for a line on stdin after it holds the lock of the restore.
+        #[arg(long, hide = true)]
+        test_hold_restore: bool,
+        /// The runtime memory limit of the server code, in MiB (the operator's setting).
+        #[arg(long, value_name = "MB")]
+        test_runtime_memory_mb: Option<usize>,
     },
 }
 
@@ -73,15 +125,48 @@ fn registry() -> anyhow::Result<ferrobase_config::Registry> {
 }
 
 async fn run(command: Command) -> anyhow::Result<u8> {
-    let (app, data, port, public_url, set, aggregate_interval_ms, test_provider, without_rust) = match command {
-        Command::Serve { app, data, port, public_url, set, aggregate_interval_ms, test_provider, test_without_rust_package } => {
-            (app, data, port, public_url, set, aggregate_interval_ms, test_provider, test_without_rust_package)
-        }
+    let (app, data, port, public_url, set, aggregate_interval_ms, test_provider, without_rust, hold_seed) = match command {
+        Command::Serve {
+            app,
+            data,
+            port,
+            public_url,
+            set,
+            aggregate_interval_ms,
+            test_provider,
+            test_without_rust_package,
+            test_hold_seed,
+        } => (app, data, port, public_url, set, aggregate_interval_ms, test_provider, test_without_rust_package, test_hold_seed),
         Command::Config { command } => {
             let outcome = ferrobase::config_command::run(command, registry()?).await?;
             print!("{}", outcome.stdout);
             eprint!("{}", outcome.stderr);
             return Ok(outcome.code);
+        }
+        Command::SeedRun { app, dir, env, in_place, test_system_now_ms, seed_limit_ms, test_runtime_memory_mb } => {
+            let args = ferrobase::seed_run::SeedForTests {
+                app,
+                dir,
+                env,
+                in_place,
+                system_now_ms: test_system_now_ms,
+                limit_ms: seed_limit_ms,
+                runtime_memory_mb: test_runtime_memory_mb,
+            };
+            println!("{}", ferrobase::seed_run::seed_for_tests(args).await?);
+            return Ok(0);
+        }
+        Command::SeedSnapshot { app, data, env, test_hold_make, test_hold_restore, test_runtime_memory_mb } => {
+            let args = ferrobase::seed_snapshot::SnapshotForTests {
+                app,
+                data,
+                env,
+                hold_make: test_hold_make,
+                hold_restore: test_hold_restore,
+                runtime_memory_mb: test_runtime_memory_mb,
+            };
+            println!("{}", ferrobase::seed_snapshot::snapshot_for_tests(args).await?);
+            return Ok(0);
         }
     };
     // It lives as long as the server: dropping it stops it.
@@ -113,7 +198,7 @@ async fn run(command: Command) -> anyhow::Result<u8> {
             ..Default::default()
         },
         registry: Some(registry()?),
-        test: ferrobase::TestSeams { without_rust, ..ferrobase::TestSeams::default() },
+        test: ferrobase::TestSeams { without_rust, hold_seed, ..ferrobase::TestSeams::default() },
         ..ferrobase::Settings::default()
     };
     ferrobase::serve_for_tests(&app, &data, port, settings, provider.as_ref()).await.map(|()| 0)

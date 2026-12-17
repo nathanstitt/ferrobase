@@ -19,7 +19,7 @@ use std::time::Duration;
 use ferrobase_data::{
     Authority, CollectionName, Database, Durability, NewJob, Options, Origin, PackageName, Schema, TestClock, Value, test_id,
 };
-use ferrobase_js::{JobSettings, Jobs, Pool, PoolSettings};
+use ferrobase_js::{Class, JobSettings, Jobs, Pool, PoolSettings};
 use support::{CALL_MEMORY, Events, HANG_GUARD, TestTimer, bundle, collect_events, seen, wait_for};
 
 const SCHEMA: &str = r#"{
@@ -1127,4 +1127,121 @@ async fn an_update_answer_that_holds_an_id_of_the_run_does_not_make_a_create_an_
     let rows = server.rows_with_ids();
     assert!(rows.iter().any(|row| row.0 == i1 && row.1 == "bob-row"), "bob's row was overwritten: {rows:?}");
     assert!(server.events.named("job_create_as_update").is_empty(), "{:?}", server.events.named("job_create_as_update"));
+}
+
+/// Fix round 1, item 1: in a serial pool the runner can pass its check for `after` runs before a commit queues one, and
+/// get the place after. It must give the place back, so the queued `after` run starts first (ruling 32). The hold stops the
+/// runner with its place, the commit queues the run, and the release lets the runner go on: no timing decides the order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_serial_runner_that_got_the_place_gives_it_to_a_queued_after_run() {
+    let server = server_with(SCHEMA, AFTER_AND_JOB, PoolSettings { serial: true, ..settings() }, |job_settings| JobSettings {
+        wait_for_after: true,
+        ..job_settings
+    });
+    enqueue_with_the_runner_held(&server, "first").await;
+    if tokio::time::timeout(HANG_GUARD, server.jobs.held_places_for_tests(1)).await.is_err() {
+        panic!("the runner did not get the place in {HANG_GUARD:?}");
+    }
+    // The runner holds the one place: the run that this commit queues cannot start yet.
+    bob_insert(&server, "notes/other", &test_id("o1"));
+    server.jobs.release_places_for_tests();
+    seen(&server.pool, "wait:a");
+    assert!(
+        !server.pool.requests_for_tests().iter().any(|request| request == "mark:job_started"),
+        "the job started before the queued after run: {:?}",
+        server.pool.requests_for_tests()
+    );
+    server.pool.open_for_tests("a");
+    server.idle().await;
+    seen(&server.pool, "mark:job_started");
+}
+
+/// Enqueues the job `name` of a serial pool and stops the runner at its next place (`hold_places_for_tests`), before it
+/// claims the job. The runner starts with the server, so its first turn can get the place and pass the hold before the
+/// hold is on. The test takes the one place first: the runner has then given back the place of its first turn (after a
+/// claim before the job was in) or waits for a place, so the place that it gets after the job is in stops at the hold.
+async fn enqueue_with_the_runner_held(server: &Server, name: &str) {
+    let Ok(Some(place)) = tokio::time::timeout(HANG_GUARD, server.pool.place(Class::Job)).await else {
+        panic!("the test did not get the place in {HANG_GUARD:?}");
+    };
+    server.jobs.hold_places_for_tests();
+    server.enqueue(name, "{}");
+    drop(place);
+}
+
+/// `enqueue_with_the_runner_held` in the order that failed in CI (1 run of about 6, when the test turned the hold on and
+/// enqueued, with no place step): the runner's first turn gets the place and passes the hold before the hold is on,
+/// and its claim waits for a blocking thread. A current-thread runtime with one blocking thread, which the test keeps
+/// until its first wait, forces that order. Red with no place step: the claim of the first turn gets the job, and the
+/// job starts before the hold.
+#[test]
+fn the_runner_is_held_before_the_job_also_when_its_first_turn_passed_the_hold() {
+    let runtime = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
+    runtime.block_on(async {
+        let (free, busy) = std::sync::mpsc::channel::<()>();
+        let keeper = tokio::task::spawn_blocking(move || {
+            let _ = busy.recv();
+        });
+        let server = server_with(SCHEMA, AFTER_AND_JOB, PoolSettings { serial: true, ..settings() }, |job_settings| JobSettings {
+            wait_for_after: true,
+            ..job_settings
+        });
+        // The grant is in the runner's task: when the test sees it, that poll has passed the hold and waits for its claim.
+        let placed = async {
+            while !server.pool.requests_for_tests().iter().any(|request| request == "place:Job") {
+                tokio::task::yield_now().await;
+            }
+        };
+        if tokio::time::timeout(HANG_GUARD, placed).await.is_err() {
+            panic!("the runner did not get the place in {HANG_GUARD:?}");
+        }
+        // The task frees the blocking thread at the first wait of the test.
+        let freer = tokio::spawn(async move { free.send(()) });
+        enqueue_with_the_runner_held(&server, "first").await;
+        if tokio::time::timeout(HANG_GUARD, server.jobs.held_places_for_tests(1)).await.is_err() {
+            panic!("the runner did not stop at the hold in {HANG_GUARD:?}");
+        }
+        assert!(matches!(freer.await, Ok(Ok(()))));
+        assert!(keeper.await.is_ok());
+        assert!(
+            !server.pool.requests_for_tests().iter().any(|request| request == "mark:job_started"),
+            "the job started before the hold: {:?}",
+            server.pool.requests_for_tests()
+        );
+    });
+}
+
+/// An `after` hook that waits on the gate `a`, and a job that marks its start.
+const AFTER_AND_JOB: &str = "import { hooks } from 'ferrobase:server'
+hooks.after('notes/other', 'create', async () => { await __test.wait('a') })
+jobs.define('first', async () => { __test.mark('job_started') })
+";
+
+/// S8: with `wait_for_after` the runner takes no place and claims no job while an `after` run is open (plan 4d, ruling
+/// 7); it logs one `debug` event for the wait. The twin: without it, the job starts while the hook waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_runner_waits_for_after() {
+    let server = server_with(SCHEMA, AFTER_AND_JOB, settings(), |job_settings| JobSettings { wait_for_after: true, ..job_settings });
+    bob_insert(&server, "notes/other", &test_id("o1"));
+    seen(&server.pool, "wait:a");
+    server.enqueue("first", "{}");
+    if tokio::time::timeout(HANG_GUARD, server.jobs.waits_for_after_for_tests(1)).await.is_err() {
+        panic!("the runner did not wait for the after run in {HANG_GUARD:?}");
+    }
+    assert_eq!(server.events.named("job_claim_waits_for_after").len(), 1, "{:?}", server.events.all());
+    assert_eq!(server.job_row("first").state, "waiting");
+    assert!(!server.pool.requests_for_tests().iter().any(|request| request == "mark:job_started"), "the job started before the hook ended");
+    server.pool.open_for_tests("a");
+    server.idle().await;
+    seen(&server.pool, "mark:job_started");
+
+    // The twin: the runner does not wait, so the job starts while the hook still waits on `a`.
+    let server = server_with(SCHEMA, AFTER_AND_JOB, settings(), |job_settings| job_settings);
+    bob_insert(&server, "notes/other", &test_id("o1"));
+    seen(&server.pool, "wait:a");
+    server.enqueue("first", "{}");
+    seen(&server.pool, "mark:job_started");
+    assert!(server.events.named("job_claim_waits_for_after").is_empty());
+    server.pool.open_for_tests("a");
+    server.idle().await;
 }

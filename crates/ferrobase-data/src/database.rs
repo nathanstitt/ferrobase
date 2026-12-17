@@ -30,11 +30,13 @@ use crate::{
     keys::{KeyError, KeyField},
     names::{CollectionName, RowId, UserId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
+    package_scope::PackageScope,
     packages::PackageAccess,
     raw_sql::{RawFailure, SqlCommand, SqlRow, SqlScope, SqlValue, TriggerMap, prepare_raw, run_sql_command},
     rule::{ROW_ALIAS, RowRule},
     scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError, index_name},
+    seed::SeedSource,
     session::{
         DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin, TxReply, TxRequest, Written,
         write_error,
@@ -276,6 +278,9 @@ pub struct Options {
     /// cannot read or write the table of a package that the package cannot address (ruling 24 of plan 4a-2). `None`: no
     /// such check (a database with no packages).
     pub packages: Option<Arc<PackageAccess>>,
+    /// The seed source of a fresh seed run (plan 4d): the ids of the jobs and files of the writer come from it. Its
+    /// clock must be `clock`, else `Database::open` fails with `seed_clock_mismatch`. `None`: random ids.
+    pub seed: Option<Arc<SeedSource>>,
 }
 
 /// One row of the changes table of the auth crate: its number, a user, and the kind of the change (`role`,
@@ -397,6 +402,7 @@ impl Default for Options {
             wal_ceiling: DEFAULT_WAL_CEILING,
             on_user_changes: Box::new(|_| {}),
             packages: None,
+            seed: None,
         }
     }
 }
@@ -775,6 +781,16 @@ pub enum WriteError {
     /// (`crate::package_scope`). Its code is `package_scope`.
     #[error("{0}")]
     PackageScope(String),
+    /// [`Database::seed_put`] refused the write of a seed of a Rust package: `seed_row_not_seeded` (the row exists and
+    /// (package, env) does not own it), `collection_not_a_peer`, or `unknown_collection` for an address that does not parse.
+    /// The text never holds a value of a row.
+    #[error("{message}")]
+    SeedPut {
+        /// The stable code.
+        code: &'static str,
+        /// What is wrong.
+        message: String,
+    },
     /// SQLite failed, or the writer thread stopped; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
@@ -811,6 +827,7 @@ impl WriteError {
             WriteError::Conflict { .. } | WriteError::Referenced { .. } | WriteError::Taken { .. } => "conflict",
             WriteError::NotAPeer(_) => "sql_not_a_peer",
             WriteError::PackageScope(_) => "package_scope",
+            WriteError::SeedPut { code, .. } => code,
             WriteError::Storage(_) => "storage",
             WriteError::KeyReused => "key_reused",
             WriteError::Stored { code, .. } => code,
@@ -936,6 +953,9 @@ pub enum OpenError {
         /// Whether the cut restore had `--from pre-migration`.
         pre_migration: bool,
     },
+    /// `Options::seed` is set and `Options::clock` is not the clock of that seed.
+    #[error("seed_clock_mismatch: the clock of the database is not the clock of its seed source")]
+    SeedClockMismatch,
     /// The OS gave no random bytes for the database id.
     #[error("cannot make a database id")]
     Random(#[source] getrandom::Error),
@@ -1604,12 +1624,23 @@ pub(crate) struct Batch {
     pub(crate) jobs_added: usize,
     /// The KV writes (a set or a delete) of the transaction: it commits when it is above 0, as for an enqueue.
     pub(crate) kv_written: usize,
+    /// The marks of the record of seeding that the transaction wrote (`seed.mark`): it commits when it is above 0, as for a
+    /// KV write, because a put that changes no field still sets the run of its row.
+    pub(crate) seeded_written: usize,
 }
 
 impl Batch {
     /// The state of a new transaction whose commit gets the number `seq`.
     pub(crate) fn new(seq: i64) -> Batch {
-        Batch { seq, deleted: Deleted::default(), clock: HookClock::default(), fatal: None, jobs_added: 0, kv_written: 0 }
+        Batch {
+            seq,
+            deleted: Deleted::default(),
+            clock: HookClock::default(),
+            fatal: None,
+            jobs_added: 0,
+            kv_written: 0,
+            seeded_written: 0,
+        }
     }
 }
 
@@ -1757,6 +1788,8 @@ pub(crate) struct Writing<'a, 'f> {
     pub(crate) fault: Option<&'a RequestFault>,
     /// The writer's clock: the time of an enqueue (`run_at`, `created_at`).
     pub(crate) clock: &'a Arc<dyn Clock>,
+    /// The seed source of a fresh seed run: the id of an enqueued job comes from it.
+    pub(crate) seed: Option<&'a SeedSource>,
 }
 
 /// What the writer gives each transaction from its options: the hook limits, the hook timer, the failure point of
@@ -1767,6 +1800,8 @@ pub(crate) struct Tools<'t> {
     pub(crate) timer: &'t Arc<dyn HookTimer>,
     pub(crate) fault: Option<&'t RequestFault>,
     pub(crate) clock: &'t Arc<dyn Clock>,
+    /// The seed source of a fresh seed run (`Options::seed`).
+    pub(crate) seed: Option<&'t SeedSource>,
     /// Goes up by one after each commit that added a job (`Database::job_wake`).
     pub(crate) wake: &'t tokio::sync::watch::Sender<u64>,
     /// Where a commit of server code writes the mark of its origin (`Origin::mark`); `None` with no guard.
@@ -1795,7 +1830,18 @@ impl<'t> Tools<'t> {
     where
         't: 'a,
     {
-        Writing { conn, schema, feed, limits: self.limits, batch, cap, timer: self.timer, fault: self.fault, clock: self.clock }
+        Writing {
+            conn,
+            schema,
+            feed,
+            limits: self.limits,
+            batch,
+            cap,
+            timer: self.timer,
+            fault: self.fault,
+            clock: self.clock,
+            seed: self.seed,
+        }
     }
 }
 
@@ -2708,6 +2754,7 @@ fn system_batch(
     feed: &Feed<'_>,
     tools: Tools<'_>,
     (first, ops, also, at): (Option<AlsoJob>, Vec<Op>, AlsoJob, i64),
+    quiet_unchanged: bool,
 ) -> Result<(u64, bool), WriteError> {
     let (tx, seq) = match begin_batch(conn, None)? {
         Begun::Open(tx, seq) => (tx, seq),
@@ -2730,7 +2777,9 @@ fn system_batch(
     }
     also(&tx)?;
     let number = |seq: i64| u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")));
-    if !had_ops && feed.capture.recorded() == 0 {
+    // A seed put whose row keeps its values (`quiet_unchanged`) commits its mark only, as `ctx.put` does (the T5 ruling of
+    // plan 4d). Its UPDATE touched no `_version` or `_seq`, so the row stays as it was.
+    if !had_ops && (feed.capture.recorded() == 0 || (quiet_unchanged && !has_net_change(feed))) {
         // Only private tables changed: they are not collections, so no new number and no commit event.
         tx.commit().map_err(write_storage)?;
         return Ok((number(seq - 1)?, false));
@@ -3000,6 +3049,9 @@ pub(crate) enum WriterCommand {
     System {
         /// False for the write of a Rust package, which runs outside the auth scope.
         in_scope: bool,
+        /// True for a seed put (`Database::seed_put`): a write with no net change of a collection row commits with no new
+        /// number, as a mark only (the T5 ruling of plan 4d).
+        quiet_unchanged: bool,
         first: Option<AlsoJob>,
         ops: Vec<Op>,
         also: AlsoJob,
@@ -3072,9 +3124,14 @@ fn files_alone(
 }
 
 /// The small write transaction of a schedule change, as `kv_alone` without a claim: no caller waits on a schedule.
-fn cron_alone(conn: &mut Connection, op: &crate::cron::CronOp, now_ms: i64) -> Result<crate::cron::CronAnswer, DbError> {
+fn cron_alone(
+    conn: &mut Connection,
+    op: &crate::cron::CronOp,
+    now_ms: i64,
+    seed: Option<&SeedSource>,
+) -> Result<crate::cron::CronAnswer, DbError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
-    let answer = crate::cron::apply_on(&tx, op, now_ms)?;
+    let answer = crate::cron::apply_on(&tx, op, now_ms, seed)?;
     tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
     Ok(answer)
 }
@@ -3120,13 +3177,14 @@ fn enqueue_alone(
     job: &crate::jobs::NewJob,
     now_ms: i64,
     claim: Option<&WriteClaim>,
+    seed: Option<&SeedSource>,
 ) -> Result<crate::jobs::Enqueued, DbError> {
     if claim.is_some_and(|claim| !claim.begin()) {
         tracing::debug!(request_id = %origin.request_id, "the caller of an enqueue ended before the writer reached it; it does not run");
         return Err(DbError::from(&WriteError::ServerError("the caller ended before the writer reached its enqueue".into())));
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
-    let enqueued = crate::jobs::enqueue_on(&tx, job, origin, now_ms, &crate::jobs::new_job_id(now_ms))?;
+    let enqueued = crate::jobs::enqueue_on(&tx, job, origin, now_ms, &crate::jobs::new_job_id(now_ms, seed))?;
     // The commit step: a call that ended (and could not wait) leaves no job; the drop of `tx` rolls it back.
     claim_commit(claim).map_err(|error| DbError::from(&error))?;
     tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
@@ -3233,6 +3291,8 @@ pub struct Database {
     limits: HookLimits,
     /// The writer's clock (`Options::clock`), also for the job runner.
     clock: Arc<dyn Clock>,
+    /// The seed source of a fresh seed run (`Options::seed`).
+    seed: Option<Arc<SeedSource>>,
     /// The end of the writer thread, when it ended.
     life: Arc<WriterLife>,
     /// The wake of the job runner: the writer raises it (`Tools::wake_jobs`).
@@ -3343,6 +3403,7 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag) -> Result<Connection, O
     conn.execute_batch(crate::route_codes::ROUTE_CODES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::cron::CRON_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::packages::PACKAGES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::seeded::SEEDED_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::files::FILES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
@@ -3556,6 +3617,7 @@ fn writer_loop(
         request_fault,
         on_user_changes,
         packages,
+        seed,
     } = options;
     #[cfg(not(any(test, feature = "test-support")))]
     let (
@@ -3571,6 +3633,7 @@ fn writer_loop(
             hook_timer,
             on_user_changes,
             packages,
+            seed,
         },
         request_fault,
     ) = (options, None::<RequestFault>);
@@ -3583,7 +3646,15 @@ fn writer_loop(
     // True when the loop ends because the writer cannot serve on its connection any more.
     let mut died = false;
     // `marks` is set when the guard comes.
-    let mut tools = Tools { limits: hook_limits, timer: &hook_timer, fault: request_fault.as_ref(), clock: &clock, wake, marks: None };
+    let mut tools = Tools {
+        limits: hook_limits,
+        timer: &hook_timer,
+        fault: request_fault.as_ref(),
+        clock: &clock,
+        seed: seed.as_deref(),
+        wake,
+        marks: None,
+    };
     // The time of the last trim; `None` until the first, so the first write batch trims.
     let mut last_trim: Option<i64> = None;
     let capture = Capture::default();
@@ -3680,7 +3751,7 @@ fn writer_loop(
             WriterCommand::Enqueue { origin, job, claim, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
-                let answer = enqueue_alone(&mut conn, &origin, &job, now, claim.as_deref());
+                let answer = enqueue_alone(&mut conn, &origin, &job, now, claim.as_deref(), seed.as_deref());
                 if answer.as_ref().is_ok_and(|enqueued| enqueued.added) {
                     tools.wake_jobs(1);
                 }
@@ -3716,7 +3787,7 @@ fn writer_loop(
             WriterCommand::Cron { op, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
-                let answer = cron_alone(&mut conn, &op, now);
+                let answer = cron_alone(&mut conn, &op, now, seed.as_deref());
                 if matches!(answer, Ok(crate::cron::CronAnswer::Fired(true))) {
                     tools.wake_jobs(1);
                 }
@@ -3926,7 +3997,7 @@ fn writer_loop(
                 last_trim = Some(now);
                 let _ = reply.send(trim(&mut conn, now, &retention).map_err(WriterError::Storage));
             }
-            WriterCommand::System { in_scope, first, ops, also, span, reply } => {
+            WriterCommand::System { in_scope, quiet_unchanged, first, ops, also, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 capture.clear();
@@ -3943,7 +4014,9 @@ fn writer_loop(
                 let changes_from = changes_before(&conn, auth);
                 let ran = {
                     let _scope = in_scope.then(|| scope.enter());
-                    std::panic::catch_unwind(AssertUnwindSafe(|| system_batch(&mut conn, &schema, &feed, tools, (first, ops, also, now))))
+                    std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        system_batch(&mut conn, &schema, &feed, tools, (first, ops, also, now), quiet_unchanged)
+                    }))
                 };
                 // A statement that the scope let pass must not be found again in the cache outside it.
                 conn.flush_prepared_statement_cache();
@@ -4870,6 +4943,10 @@ impl Database {
     /// An invalid schema, a directory or database file that cannot be opened, or a writer thread that cannot start.
     pub fn open(dir: &Path, mut schema: Schema, options: Options) -> Result<Database, OpenError> {
         schema.validate()?;
+        // Only the data pointers: two pointers to one object can have two vtables.
+        if options.seed.as_ref().is_some_and(|seed| Arc::as_ptr(&seed.clock()).cast::<()>() != Arc::as_ptr(&options.clock).cast::<()>()) {
+            return Err(OpenError::SeedClockMismatch);
+        }
         refuse_cut_restore(dir)?;
         let (ready_tx, ready_rx) = mpsc::channel();
         let (writer, commands) = mpsc::channel();
@@ -4880,6 +4957,7 @@ impl Database {
         let again = Arc::new(AtomicBool::new(false));
         let writer_again = again.clone();
         let (timer, limits, clock) = (options.hook_timer.clone(), options.hook_limits, options.clock.clone());
+        let seed = options.seed.clone();
         let reads = ReadRegistry::default();
         let wal = WalCeiling { path: wal_path(dir), ceiling: wal_ceiling, next_round: 0, reads: reads.clone() };
         let life = Arc::new(WriterLife::default());
@@ -4948,9 +5026,16 @@ impl Database {
             timer,
             limits,
             clock,
+            seed,
             life,
             wake,
         })
+    }
+
+    /// The seed source of a fresh seed run (`Options::seed`); the file service takes the ids of its files from it.
+    #[must_use]
+    pub fn seed(&self) -> Option<Arc<SeedSource>> {
+        self.seed.clone()
     }
 
     /// The clock of the writer (`Options::clock`): the job runner reads the time and waits on it (spec 11.3).
@@ -5160,6 +5245,148 @@ impl Database {
         Ok(changed)
     }
 
+    /// Sets each `running` run of `env` to `failed` (`interrupted`), then starts the run `max(run) + 1` of `env`
+    /// (ruling 57; the one-run lock of the caller makes this safe). Gives the number of the new run.
+    ///
+    /// # Errors
+    /// `WriteError` of the writer.
+    pub fn begin_seed_run(&self, env: &str) -> Result<i64, WriteError> {
+        let (env, now_ms) = (env.to_string(), self.clock.now_ms());
+        let (_, run) = self.system_write(Vec::new(), move |tx| crate::seeded::begin_run_on(tx, &env, now_ms).map_err(write_storage))?;
+        Ok(run)
+    }
+
+    /// Ends the run with `done` (`error` is `None`) or `failed` and the error text.
+    ///
+    /// # Errors
+    /// `WriteError` of the writer.
+    pub fn end_seed_run(&self, env: &str, run: i64, error: Option<&str>) -> Result<(), WriteError> {
+        let (env, error, now_ms) = (env.to_string(), error.map(str::to_string), self.clock.now_ms());
+        self.system_write(Vec::new(), move |tx| crate::seeded::end_run_on(tx, &env, run, error.as_deref(), now_ms).map_err(write_storage))?;
+        Ok(())
+    }
+
+    /// The rows of (`package`, `env`) whose `run` is below `run` (the rows that the run no longer seeds), in id order.
+    ///
+    /// # Errors
+    /// `QueryError` of SQLite.
+    pub fn stale_seeded(&self, package: &str, env: &str, run: i64) -> Result<Vec<crate::seeded::SeededRow>, QueryError> {
+        self.with_reader(|conn| crate::seeded::stale_on(conn, package, env, run).map_err(storage))
+    }
+
+    /// The (package, env) pairs that have the row `id` of `collection` in `_seeded`.
+    ///
+    /// # Errors
+    /// `QueryError` of SQLite.
+    pub fn seeded_owners(&self, collection: &str, id: &str) -> Result<Vec<(String, String)>, QueryError> {
+        self.with_reader(|conn| crate::seeded::owners_on(conn, collection, id).map_err(storage))
+    }
+
+    /// The clean-up of a seed run (rulings 27 and 44): in system writes of at most 500 rows each, `Op::Delete` of each row of
+    /// `rows` that exists, with the delete of its `_seeded` row of `env` in the same transaction. No hook runs; the schema's
+    /// foreign-key actions apply, and the deletes leave tombstones. A delete that the schema refuses (`restrict`) and a
+    /// row of a collection that the schema no longer has keep the row and its mark, and are listed in
+    /// [`crate::seeded::CleanReport::kept`] (the caller logs `seed_clean_kept`); a row that is already gone loses only its
+    /// mark. A row of a core collection (`users`) is left as it is: the caller removes a user through the auth operations.
+    ///
+    /// # Errors
+    /// `WriteError` of the writer, for a failure that is no refusal of a delete.
+    pub fn clean_seeded(&self, env: &str, rows: Vec<crate::seeded::SeededRow>) -> Result<crate::seeded::CleanReport, WriteError> {
+        crate::seeded::clean(self, env, &rows)
+    }
+
+    /// Marks one row.
+    ///
+    /// # Errors
+    /// `WriteError` of the writer.
+    pub fn mark_seeded(&self, package: &str, env: &str, collection: &str, id: &str, run: i64) -> Result<(), WriteError> {
+        let (package, env, collection, id) = (package.to_string(), env.to_string(), collection.to_string(), id.to_string());
+        self.system_write(Vec::new(), move |tx| crate::seeded::mark_on(tx, &package, &env, &collection, &id, run).map_err(write_storage))?;
+        Ok(())
+    }
+
+    /// The reentrant write of a seed of a Rust package (plan 4d, ruling 37), in one writer transaction outside the auth scope:
+    /// the owned check of the row `collection`/`id` for (the package of `scope`, `env`), then `work(tx, exists)` with the layer
+    /// of `scope` pushed around it, then the mark with the run `run`. A row that exists and that (package, `env`) does not own is
+    /// refused with `seed_row_not_seeded` and the transaction rolls back, so a row that a user made, or that another package or
+    /// environment seeded, is never written; a crash leaves no row with no mark. The check and the mark are static
+    /// statements on `_seeded`. After `work`, the row `id` must exist. A put that leaves the values of the row as they
+    /// were changes only the mark: no new version, no new number and no commit event (the T5 ruling, as for `ctx.put`).
+    /// Blocking: call it on a blocking thread.
+    ///
+    /// # Errors
+    ///
+    /// `seed_row_not_seeded`, `seed_put_no_row` (after `work`, no row has the id `id`; rolled back), `unknown_collection`, `collection_not_a_peer` (the package cannot name the collection),
+    /// `package_scope` (the layer refused a statement of `work`), and the error of `work`.
+    pub fn seed_put<T: Send + 'static>(
+        &self,
+        env: &str,
+        run: i64,
+        collection: &CollectionName,
+        id: &str,
+        scope: PackageScope,
+        work: impl FnOnce(&rusqlite::Transaction<'_>, bool) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<T, WriteError> {
+        if !self.schema.collections.contains_key(collection) {
+            return Err(WriteError::UnknownCollection(collection.clone()));
+        }
+        if !scope.access.can_address(&scope.package, collection.package()) {
+            return Err(WriteError::SeedPut {
+                code: "collection_not_a_peer",
+                message: format!("the package {} cannot name the collection {collection}: its package is not a peer", scope.package),
+            });
+        }
+        let (schema, name) = (self.schema.clone(), collection.clone());
+        let (env, id) = (env.to_string(), RowId::from(id));
+        let package = scope.package.to_string();
+        let scope = Arc::new(scope);
+        let (_, value) = self.system_write_job((false, true), None, Vec::new(), move |tx| {
+            let Some(spec) = schema.collections.get(&name) else {
+                return Err(WriteError::UnknownCollection(name));
+            };
+            // The engine's own read of the row; the layer of the scope is not pushed yet, so it judges only `work`.
+            let exists = read_row(tx, &name, spec, &id)?.is_some();
+            let owned = crate::seeded::owned_on(tx, &package, &env, &name.to_string(), id.as_str()).map_err(write_storage)?;
+            if exists && !owned {
+                return Err(WriteError::SeedPut {
+                    code: "seed_row_not_seeded",
+                    message: format!("the row {id} of {name} exists and no seed of {package} in {env} owns it; a seed never changes it"),
+                });
+            }
+            let value = scope.write_in(tx, |tx| work(tx, exists))?;
+            // The mark names the row `id`: a work that left no such row (it wrote another id, or nothing) is refused.
+            if read_row(tx, &name, spec, &id)?.is_none() {
+                return Err(WriteError::SeedPut {
+                    code: "seed_put_no_row",
+                    message: format!("the work of the seed put of {name} wrote no row with the id {id}"),
+                });
+            }
+            crate::seeded::mark_on(tx, &package, &env, &name.to_string(), id.as_str(), run).map_err(write_storage)?;
+            Ok(value)
+        })?;
+        Ok(value)
+    }
+
+    /// Removes the mark of one row for (`package`, `env`); `false` when it had none. The caller removes the user of a
+    /// `users` mark through the auth operations (`clean_seeded` leaves the rows of core collections).
+    ///
+    /// # Errors
+    /// `WriteError` of the writer.
+    pub fn unmark_seeded(&self, package: &str, env: &str, collection: &str, id: &str) -> Result<bool, WriteError> {
+        let (package, env, collection, id) = (package.to_string(), env.to_string(), collection.to_string(), id.to_string());
+        let (_, removed) =
+            self.system_write(Vec::new(), move |tx| crate::seeded::unmark_on(tx, &package, &env, &collection, &id).map_err(write_storage))?;
+        Ok(removed)
+    }
+
+    /// `_seed_runs` of each environment, newest first.
+    ///
+    /// # Errors
+    /// `QueryError` of SQLite.
+    pub fn seed_runs(&self) -> Result<Vec<crate::seeded::SeedRunRow>, QueryError> {
+        self.with_reader(|conn| crate::seeded::runs_on(conn).map_err(storage))
+    }
+
     fn cron_command(&self, op: crate::cron::CronOp) -> Result<crate::cron::CronAnswer, DbError> {
         let (reply, answer) = mpsc::channel();
         let command = WriterCommand::Cron { op, span: crate::TraceContext::capture(), reply };
@@ -5218,6 +5445,16 @@ impl Database {
             crate::jobs::JobAnswer::Recovered(count) => Ok(count),
             other => Err(write_storage(format!("the recovery of the jobs got the answer {other:?}"))),
         }
+    }
+
+    /// The package, the name, the attempts and the error text of each `failed` job (read on a reader connection): a fresh
+    /// seed run reports them (plan 4d, ruling 9).
+    ///
+    /// # Errors
+    ///
+    /// A failure of SQLite; [`QueryError::Stopped`] when a stop round of the writer stopped the read.
+    pub fn failed_jobs(&self) -> Result<Vec<(String, String, u32, String)>, QueryError> {
+        self.with_reader(|conn| crate::jobs::failed_rows(conn).map_err(storage))
     }
 
     /// The `run_at` of the next waiting job, if one waits (read on a reader connection).
@@ -5415,7 +5652,7 @@ impl Database {
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
-        self.system_write_job(true, None, ops, also)
+        self.system_write_job((true, false), None, ops, also)
     }
 
     /// A system write with no op, as the write of a Rust package (`crate::package_scope`): the same transaction and
@@ -5425,7 +5662,7 @@ impl Database {
         &self,
         work: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
-        self.system_write_job(false, None, Vec::new(), work)
+        self.system_write_job((false, false), None, Vec::new(), work)
     }
 
     /// [`Database::system_write`] with the check `first`, which runs in the same transaction before each op: it reads
@@ -5441,13 +5678,13 @@ impl Database {
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
-        self.system_write_job(true, Some(Box::new(first)), ops, also)
+        self.system_write_job((true, false), Some(Box::new(first)), ops, also)
     }
 
-    /// `in_scope` runs the batch in the auth scope.
+    /// `in_scope` runs the batch in the auth scope; `quiet_unchanged` is true for a seed put (`WriterCommand::System`).
     fn system_write_job<T: Send + 'static>(
         &self,
-        in_scope: bool,
+        (in_scope, quiet_unchanged): (bool, bool),
         first: Option<AlsoJob>,
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
@@ -5461,7 +5698,7 @@ impl Database {
         });
         let (reply, answer) = mpsc::channel();
         self.writer
-            .send(WriterCommand::System { in_scope, first, ops, also, span: crate::TraceContext::capture(), reply })
+            .send(WriterCommand::System { in_scope, quiet_unchanged, first, ops, also, span: crate::TraceContext::capture(), reply })
             .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
         let seq = answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))??;
         let value = value_rx.recv().map_err(|_| WriteError::Storage("the system write gave no value".into()))?;

@@ -90,6 +90,15 @@ pub enum TopTarget {
         /// The index of the registration.
         index: usize,
     },
+    /// The seed of a package (plan 4d, ruling 10): each attempt finds it in the table of its own place's generation, or
+    /// fails with `CallError::UnknownJob("seed <package>")`. The run is the one of `_seed_runs`: the attempt serves
+    /// `ctx.users` and `ctx.assets` for this package and this run, and never for a package or a run that the JS names.
+    Seed {
+        /// The package whose seed runs.
+        package: PackageName,
+        /// The environment and the run number.
+        run: crate::seed::SeedRunInfo,
+    },
 }
 
 /// One top-level call for a shared thread.
@@ -247,6 +256,7 @@ struct AttachedServices {
     files: Option<Arc<ferrobase_data::files::Files>>,
     mail: Option<Arc<dyn crate::mail::AppMail>>,
     push: Option<Arc<dyn crate::push::AppPush>>,
+    seed: Option<Arc<dyn crate::seed::SeedServices>>,
 }
 
 /// One slot of a shared thread.
@@ -478,6 +488,8 @@ pub(crate) struct Threads {
     stream_calls: usize,
     /// The places that registry calls take at most.
     registry_calls: usize,
+    /// True for the pool of a fresh seed run (`PoolSettings::serial`): at most one place at a time over all classes.
+    serial: bool,
     /// How a new thread starts.
     start: ThreadStart,
 }
@@ -498,6 +510,7 @@ impl Threads {
         generation: &Arc<Generation>,
         places: usize,
         (after_calls, route_calls, stream_calls, registry_calls): (usize, usize, usize, usize),
+        serial: bool,
         start: ThreadStart,
     ) -> Threads {
         let mut slots = Slots::default();
@@ -531,6 +544,7 @@ impl Threads {
             route_calls,
             stream_calls,
             registry_calls,
+            serial,
             start,
         }
     }
@@ -628,7 +642,17 @@ impl Threads {
 
     /// The slot with a free place and the fewest calls, when the class is under its cap: a slot of the generation
     /// `only` (old or not), or with `None` a slot of the current generation.
+    /// True for the threads of a serial pool (`PoolSettings::serial`).
+    pub(crate) fn is_serial(&self) -> bool {
+        self.serial
+    }
+
     fn choose(&self, state: &State, class: Class, only: Option<u64>) -> Option<usize> {
+        // A serial pool (a fresh seed run) runs one call at a time, of any class: the seed gives the same rows only if no
+        // two calls draw ids or time in an order that the scheduler picks (ruling 32).
+        if self.serial && state.slots.iter().any(|(_, slot)| slot.calls > 0) {
+            return None;
+        }
         if class == Class::After && state.after >= self.after_calls {
             return None;
         }
@@ -774,6 +798,33 @@ impl Drop for Waiting<'_> {
         // A call at the head that took its place lets the others try again.
         self.shared.threads.changed.notify_waiters();
         self.shared.changes.bump();
+    }
+}
+
+/// The stall of the one call of a serial pool: the call waits for time only. The wait that it holds is registered with
+/// the clock, so the clock knows the time that the run moves it to. Anything else that the call does, or its end, ends
+/// the stall.
+struct Stall<'a> {
+    signal: &'a tokio::sync::watch::Sender<bool>,
+    held: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl Stall<'_> {
+    fn engage(&mut self, wait: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>) {
+        self.held = Some(wait);
+        self.signal.send_replace(true);
+    }
+
+    fn release(&mut self) {
+        if self.held.take().is_some() {
+            self.signal.send_replace(false);
+        }
+    }
+}
+
+impl Drop for Stall<'_> {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -1127,7 +1178,7 @@ pub(crate) fn start_shared(shared: &Shared, generation: &Generation) -> Result<R
         shared.threads.start.kind,
         shared.timer.clone(),
         generation.stacks.clone(),
-        shared.package_config.clone(),
+        (shared.package_config.clone(), shared.seed.clone()),
     )?;
     if !same_table(&raw, &generation.table) {
         return Err(LoadError::RegistrationDiffers);
@@ -1294,6 +1345,11 @@ impl Place {
                 }
                 CallTarget::Registry { index: *index }
             }
+            // The seed of the package in the table of this place's generation.
+            TopTarget::Seed { package, .. } => match self.generation.registrations.seeds.get(package) {
+                Some(index) => CallTarget::Seed { index: *index },
+                None => return Attempt::Ended(Err(CallError::UnknownJob(format!("seed {package}")))),
+            },
         };
         // The package of the call is the package of the registration of its target: a request of a global (the shared
         // natives) has no package of its own, and Rust serves it for this one.
@@ -1317,6 +1373,8 @@ impl Place {
             clock: services.clock.clone(),
             // The permits of the fetches, the sends and the files of the call: the thread takes them as the JS asks.
             permits: Some(Arc::new(tokio::sync::Semaphore::new(self.shared.egress.per_call()))),
+            // Only a seed call has a turn limit of its own (ruling 46).
+            turn_limit: if matches!(call.target, TopTarget::Seed { .. }) { self.shared.seed_turn_limit } else { None },
         };
         let begun = match self.thread.runtime().as_ref() {
             Some(runtime) => runtime.begin(start).is_ok(),
@@ -1337,17 +1395,47 @@ impl Place {
         // The side requests of the call that are in flight (ruling 11). Declared after `guard`, so that its drop (the
         // futures in flight) comes before the cut of the call, and no side answer reaches a call after its end.
         let mut side = Side::default();
-        let context = self.side_context(services);
+        let context = self.side_context(services, &call.target);
         // The events that came while a request of the database primitive waited, and that the call serves after it:
         // the database requests of one call keep their order (fact F2).
         let mut later: VecDeque<CallEvent> = VecDeque::new();
+        // A serial pool tells that its one call waits for time only (`Pool::stalled`, ruling 33).
+        let mut stall = Stall { signal: &shared.stalled, held: None };
+        let mut parked = match self.thread.runtime().as_ref() {
+            Some(runtime) if shared.threads.is_serial() => Some(runtime.parked()),
+            _ => None,
+        };
         loop {
             let next = match later.pop_front() {
-                Some(event) => Some(event),
+                Some(event) => {
+                    stall.release();
+                    Some(event)
+                }
                 None => tokio::select! {
-                    event = events.recv() => event,
+                    event = events.recv() => {
+                        stall.release();
+                        event
+                    }
                     Some(answer) = side.next() => {
+                        stall.release();
                         self.answer_side(id, answer);
+                        continue;
+                    }
+                    // The thread is parked, no event waits in the channel, and the call has only timers open: it waits
+                    // for time. The wait is registered with the clock before the pool says so, so the clock knows the
+                    // time that the run has to move it to. The events come first in this select, and a turn sends its
+                    // requests before its message ends, so an event that the turn made is read before the count is 0.
+                    Some(()) = async {
+                        match parked.as_mut() {
+                            Some(parked) => parked.wait_for(|pending| *pending == 0).await.ok().map(|_| ()),
+                            None => None,
+                        }
+                    }, if stall.held.is_none() && side.only_timers_open() => {
+                        if events.is_empty()
+                            && let Some(wait) = side.wait_for_time()
+                        {
+                            stall.engage(wait);
+                        }
                         continue;
                     }
                     () = limit.as_mut() => {
@@ -1496,15 +1584,27 @@ impl Place {
             }
             // The call is over its memory limit and ends `OutOfMemory`: no side request of it starts.
             Some(_) if self.thread.runtime().as_ref().is_some_and(|runtime| runtime.call_over(call)) => {}
+            // A seed gives the same rows at each run: no network, no timer, no mail and no push (ruling 10).
+            Some(kind) if context.seed.is_some() && crate::seed::is_refused_in_a_seed(kind) => {
+                side.answer_now(request, crate::seed::refused_in_a_seed(kind));
+            }
             Some(kind) if in_transaction && kind.waits_on_a_peer() => side.answer_now(request, refused_in_transaction(kind)),
             Some(_) => side.start_taken(request, &text, bytes, context, taken),
             None => self.serve(call, request, &text, bytes),
         }
     }
 
-    /// What the side requests of an attempt of this place use.
-    fn side_context(&self, services: AttachedServices) -> SideContext {
+    /// What the side requests of an attempt of this place use. The seed requests have the package and the run of the
+    /// call, only when the call is a seed (plan 4d, Task 4).
+    fn side_context(&self, services: AttachedServices, target: &TopTarget) -> SideContext {
+        let seed = match target {
+            TopTarget::Seed { package, run } => {
+                Some(crate::seed::SeedAttempt { package: package.clone(), run: run.clone(), services: services.seed.clone() })
+            }
+            _ => None,
+        };
         SideContext {
+            seed,
             clock: services.clock,
             files: services.files,
             mail: services.mail,
@@ -1522,10 +1622,11 @@ impl Place {
     fn attached_services(&self) -> AttachedServices {
         let Some(pool) = self.shared.pool.get().and_then(Weak::upgrade) else { return AttachedServices::default() };
         let services = AttachedServices {
-            clock: pool.database().map(|database| database.clock()),
+            clock: pool.call_clock(),
             files: pool.files(),
             mail: pool.mail(),
             push: pool.push(),
+            seed: pool.seed_services(),
         };
         if Arc::strong_count(&pool) == 1 {
             drop_later(&self.shared, pool);
@@ -1578,7 +1679,12 @@ impl Place {
         let route = call.route.as_ref().map(|route| route.scope());
         let access = self.generation.access.clone();
         let registrations = self.generation.registrations.clone();
-        let outside = Outside { database, pool, origin: call.origin.clone(), ends, claim, job, route, package, access, registrations };
+        let seed = match &call.target {
+            TopTarget::Seed { run, .. } => Some(run.clone()),
+            _ => None,
+        };
+        let outside =
+            Outside { database, pool, origin: call.origin.clone(), ends, claim, job, route, package, access, registrations, seed };
         let answer = serve_outside(scope, &outside, text).await;
         // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread
         // (an `after` run): the drop of the pool joins the threads of the pool, so it goes to a helper thread.

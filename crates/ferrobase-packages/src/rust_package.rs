@@ -4,10 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::TcpListener;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use ferrobase_data::package_scope::PackageDb;
-use ferrobase_data::{PackageName, User};
+use ferrobase_data::seed::{SeedSource, seed_row_id};
+use ferrobase_data::{CollectionName, Database, PackageName, User, WriteError};
+use ferrobase_js::seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs};
 use ferrobase_js::{PackageSecretError, PackageSecrets, Pool, RegistryAnswer, RegistryError, RegistryValue};
 use zeroize::Zeroizing;
 
@@ -162,6 +165,168 @@ impl PackageContext {
     }
 }
 
+/// What the seed of a Rust package gets (spec 12.2, 15; plan 4d, ruling 37). The seed run starts no Rust package and binds no
+/// listener, and this context holds no pool: a seed cannot call a registry (`PackagePool::call_registry`), so it cannot wait
+/// for a call of the serial seed pool that waits for it.
+///
+/// ```compile_fail
+/// fn pool(cx: &ferrobase_packages::rust_package::SeedContext) {
+///     let _ = cx.pool();
+/// }
+/// ```
+///
+/// The twin: what the context gives compiles.
+///
+/// ```
+/// fn read(cx: &ferrobase_packages::rust_package::SeedContext) -> Option<String> {
+///     let _db = cx.db();
+///     cx.id("item-1")
+/// }
+/// ```
+///
+/// The database calls block the thread: an async seed runs them in `spawn_blocking` with a clone of the context. When the
+/// seed ends (it returns, fails or meets `seed.limitMs`), each later [`SeedContext::put`] fails with `seed_ended`, and the run
+/// waits until each clone of the context is dropped before it goes on: a blocking work must stop at that failure (or at
+/// [`SeedContext::is_ended`]) and drop its clone. A clone of `db()` that the work holds apart from the context is not
+/// waited for.
+#[derive(Clone)]
+pub struct SeedContext {
+    package: PackageName,
+    db: PackageDb,
+    database: Arc<Database>,
+    run: SeedRunInfo,
+    seed: Arc<SeedSource>,
+    services: Arc<dyn SeedServices>,
+    /// Set by the run when the seed ends.
+    ended: Arc<AtomicBool>,
+    /// One sender for each clone: the run's [`SeedEnd::stopped`] ends when the last clone drops. It never sends.
+    _live: mpsc::Sender<()>,
+}
+
+/// The run's side of a [`SeedContext`]: it ends the seed and waits for the clones of the context.
+pub struct SeedEnd {
+    ended: Arc<AtomicBool>,
+    live: mpsc::Receiver<()>,
+}
+
+impl SeedEnd {
+    /// Ends the seed: each later put of each clone fails with `seed_ended`.
+    pub fn end(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
+
+    /// Blocks until each clone of the context is dropped. Blocking: call it on a blocking thread.
+    pub fn wait_stopped(self) {
+        // `recv` fails only when each sender (each clone) is gone; no clone sends.
+        while self.live.recv().is_ok() {}
+    }
+}
+
+impl SeedContext {
+    /// A context of the seed of `package` in the run `run`, and the run's end of it.
+    #[must_use]
+    pub fn new(
+        package: PackageName,
+        db: PackageDb,
+        database: Arc<Database>,
+        run: SeedRunInfo,
+        seed: Arc<SeedSource>,
+        services: Arc<dyn SeedServices>,
+    ) -> (SeedContext, SeedEnd) {
+        let ended = Arc::new(AtomicBool::new(false));
+        let (live, receiver) = mpsc::channel();
+        let cx = SeedContext { package, db, database, run, seed, services, ended: ended.clone(), _live: live };
+        (cx, SeedEnd { ended, live: receiver })
+    }
+
+    /// True after the seed ended: a blocking work stops and drops its clone.
+    #[must_use]
+    pub fn is_ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    /// The package.
+    #[must_use]
+    pub fn package(&self) -> &PackageName {
+        &self.package
+    }
+
+    /// The database as the package sees it, for its private tables (the rows of a private table are not in `_seeded`: no user
+    /// can write them, and the seed cleans them itself). A collection row goes through [`SeedContext::put`]. Its calls block.
+    #[must_use]
+    pub fn db(&self) -> &PackageDb {
+        &self.db
+    }
+
+    /// The environment of the run.
+    #[must_use]
+    pub fn env(&self) -> &SeedEnv {
+        &self.run.env
+    }
+
+    /// `ctx.id(key)` of the package (ruling 31): the same id at each run of this package and environment. `None` for a key that
+    /// is empty, above 200 bytes or holds a control character.
+    #[must_use]
+    pub fn id(&self, key: &str) -> Option<String> {
+        seed_row_id(self.package.as_str(), self.run.env.as_str(), key)
+    }
+
+    /// A ULID of the seed source (ruling 34): one tick of the clock, 10 bytes of the stream of this package.
+    #[must_use]
+    pub fn new_id(&self) -> String {
+        self.seed.new_id(self.package.as_str())
+    }
+
+    /// The time of the seed clock in ms; each read adds one tick (ruling 4).
+    #[must_use]
+    pub fn now_ms(&self) -> i64 {
+        self.seed.clock().tick()
+    }
+
+    /// Fills `bytes` from the stream of this package.
+    pub fn fill(&self, bytes: &mut [u8]) {
+        self.seed.fill(self.package.as_str(), bytes);
+    }
+
+    /// The reentrant write of a collection row (ruling 37): in one writer transaction, the owned check of (`collection`, `id`)
+    /// for (package, env), then `work(tx, exists)` in the scope of the package, then the mark. `work` writes with static SQL
+    /// (`INSERT` when `exists` is false, `UPDATE ... WHERE id = ?1` when it is true) the row `id`. A put that leaves the values of
+    /// the row as they were changes only the mark. Blocking: call it on a blocking thread.
+    ///
+    /// # Errors
+    /// `seed_ended` (the seed ended; nothing is written), `seed_row_not_seeded` (the row exists and is not owned; rolled
+    /// back), `seed_put_no_row` (after `work`, no row has the id `id`; rolled back), `unknown_collection`,
+    /// `collection_not_a_peer`, `package_scope`, the `WriteError` of `work`.
+    pub fn put(
+        &self,
+        collection: &str,
+        id: &str,
+        work: impl FnOnce(&rusqlite::Transaction<'_>, bool) -> Result<(), WriteError> + Send + 'static,
+    ) -> Result<(), WriteError> {
+        if self.is_ended() {
+            return Err(WriteError::SeedPut { code: SEED_ENDED, message: format!("the seed of {} ended; stop its work", self.package) });
+        }
+        let name = CollectionName::parse(collection).map_err(|_| WriteError::SeedPut {
+            code: "unknown_collection",
+            message: "the address of a collection is `<package>/<collection>`".to_string(),
+        })?;
+        self.database.seed_put(self.run.env.as_str(), self.run.run, &name, id, self.db.scope(), work)
+    }
+
+    /// Creates the user, or sets a user of this seed back (ruling 12): the same service as `ctx.users.create` of a JS seed.
+    /// After the end of the seed it fails with `seed_ended`.
+    pub fn create_user(&self, args: SeedUserArgs) -> SeedFuture<Result<SeedUser, SeedServiceError>> {
+        if self.is_ended() {
+            let error = SeedServiceError::new(SEED_ENDED, &format!("the seed of {} ended; stop its work", self.package));
+            return Box::pin(async move { Err(error) });
+        }
+        self.services.create_user(self.package.clone(), self.run.clone(), args)
+    }
+}
+
+/// The code of a put or a user call after the end of its seed.
+const SEED_ENDED: &str = "seed_ended";
+
 /// Stops the services of a started package. The caller calls `stop`. A handle that drops with no `stop` (a later package
 /// failed to start) must still leave no task: a package ties its tasks to the closure that it gives to `new`, so that
 /// they end when the closure drops (for example with a guard that aborts its task).
@@ -200,6 +365,12 @@ pub trait RustPackage: Send + Sync + 'static {
 
     /// Starts the services of an active package.
     fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>>;
+
+    /// The seed of the package (plan 4d). It runs whether the package is active or inactive, and starts no service of the
+    /// package. A package whose decl has `has_seed` gives `Some`; `None` with `has_seed` is a failed run (`seed_missing`).
+    fn seed(&self, _cx: SeedContext) -> Option<PackageFuture<'static, Result<(), PackageError>>> {
+        None
+    }
 }
 
 /// The Rust packages of a binary (ruling 6), a value of the app object.

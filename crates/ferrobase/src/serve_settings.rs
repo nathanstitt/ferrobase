@@ -78,6 +78,7 @@ pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registr
         .chain(PushSettings::KEYS)
         .chain(TlsSettings::KEYS)
         .chain(listener_settings::KEYS)
+        .chain(crate::seed_settings::KEYS)
         .copied()
         .chain(AuthSettings::key_specs())
         .chain(extra);
@@ -94,7 +95,10 @@ pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registr
 /// As [`registry`].
 pub fn dev_registry() -> Result<Registry, ConfigError> {
     // `listeners.bind` is a key of `dev` too (plan 4b, ruling 24): `dev` binds the listeners of its active Rust packages.
-    let mut registry = Registry::new(AuthSettings::key_specs().chain(listener_settings::KEYS.iter().copied()))?;
+    // `dev --seed` and `ferrobase seed` read the keys `seed.*` (plan 4d, rulings 13, 18, 46).
+    let mut registry = Registry::new(
+        AuthSettings::key_specs().chain(listener_settings::KEYS.iter().copied()).chain(crate::seed_settings::KEYS.iter().copied()),
+    )?;
     registry.allow_env_family(PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX);
     registry.allow_env_name(BACKUP_KEY_ENV);
     // A shell that is set up for `serve` has these names: `dev` does not read them, and does not stop for them.

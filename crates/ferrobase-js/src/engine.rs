@@ -195,7 +195,7 @@ impl Unit {
         let ends = Arc::new(Mutex::new(Ends::default()));
         let (handler_ends, handler_control, handler_timer) = (ends.clone(), control.clone(), timer.clone());
         runtime.set_interrupt_handler(Some(Box::new(move || interrupt(&handler_ends, &handler_control, handler_timer.as_ref())))).await;
-        let state = Rc::new(State::new(control.clone(), start.package_config.clone()));
+        let state = Rc::new(State::new(control.clone(), start.package_config.clone(), start.seed.clone()));
         runtime.set_host_promise_rejection_tracker(Some(rejection_tracker(&state))).await;
         let context = AsyncContext::full(&runtime).await?;
         Ok(Unit {
@@ -594,6 +594,7 @@ fn canonical(registration: &RawRegistration) -> String {
         RegistrationKind::Cron => "cron",
         RegistrationKind::Route => "route",
         RegistrationKind::MigrationStep => "migrationStep",
+        RegistrationKind::Seed => "seed",
         RegistrationKind::Registry => "registry",
     };
     let text = |text: Option<&str>| text.map_or_else(|| "-".to_string(), |text| format!("{}:{text}", text.len()));
@@ -1012,8 +1013,10 @@ impl Engine {
             return Flow::Go;
         };
         let budget = self.calls.get(&top).map(|call| call.budget).unwrap_or_default();
+        // The turn limit of the call (a seed call's own, ruling 46) replaces the one of the thread.
+        let call_turn_limit = self.calls.get(&top).and_then(|call| call.begun.turn_limit);
         let turn_end = match self.start.kind {
-            RuntimeKind::Shared { turn_limit, .. } => self.start.timer.now().checked_add(turn_limit),
+            RuntimeKind::Shared { turn_limit, .. } => self.start.timer.now().checked_add(call_turn_limit.unwrap_or(turn_limit)),
             RuntimeKind::Write => None,
         };
         let Some(unit) = self.unit_of(id) else {

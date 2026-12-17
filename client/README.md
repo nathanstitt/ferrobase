@@ -130,4 +130,21 @@ const alice = await server.signIn({ role: 'member' })
 const answer = await alice.fetch('/api/notes/notes/n1/title')
 ```
 
+### Seeds
+
+`packages/<name>/seed.ts` makes the users and the rows of a test. It imports `defineSeed` from `@ferrobase/client/seed`, which gives the types of `ctx` (`env`, `id`, `newId`, `put`, `db`, `users`, `files`, `assets`, `log`):
+
+```ts
+import { defineSeed } from '@ferrobase/client/seed'
+
+export default defineSeed(async (ctx) => {
+    const ann = await ctx.users.create({ email: 'ann@example.test', role: 'member', password: 'seed-password' })
+    await ctx.put('notes/notes', { id: ctx.id('first'), title: 'First note', private: false, owner: ann.id })
+})
+```
+
+`startServer({ app, env })` passes `env` as `--env` (without it: the setting `seed.env`, else `test`). An app that has a seed starts with the seeded rows of that environment, which the server restores from a snapshot after the first start. The ids are the same at each run and on each machine, so a test can write them as literals.
+
+`server.signInAs(email)` gives `{ id, token, fetch }` for a user that exists, with no password. It is for tests that run in Node. A native e2e test signs in with the password of the seed through the sign-in screen of the app. See "Seed data" in the main README.
+
 The server has a data directory of its own that it removes at its end. The control routes below `/_test/` answer only a peer on a loopback address. `serve` and `dev` have no control route. The clock moves the jobs, the cron and the timers. It does not move the limits of hooks and calls: a test cannot make a call time out with the clock.

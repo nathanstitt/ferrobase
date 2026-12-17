@@ -19,7 +19,19 @@ pub fn compiled_in() -> Result<RustPackages, ManifestError> {
 fn packages() -> Vec<Arc<dyn RustPackage>> {
     let packages: Vec<Arc<dyn RustPackage>> = Vec::new();
     #[cfg(feature = "pkg-fbtest")]
-    let packages = [packages, vec![Arc::new(ferrobase_pkg_fbtest::Fbtest) as Arc<dyn RustPackage>]].concat();
+    let packages = [
+        packages,
+        vec![
+            Arc::new(ferrobase_pkg_fbtest::Fbtest) as Arc<dyn RustPackage>,
+            // The seed-only packages of the seed tests (plan 4d, U4, U5, the serial place and the end of a Rust seed): an app
+            // installs them by name only.
+            Arc::new(ferrobase_pkg_fbtest::put_probe()),
+            Arc::new(ferrobase_pkg_fbtest::scope_probe()),
+            Arc::new(ferrobase_pkg_fbtest::serial_probe()),
+            Arc::new(ferrobase_pkg_fbtest::stop_probe()),
+        ],
+    ]
+    .concat();
     packages
 }
 
@@ -30,7 +42,7 @@ mod tests {
     #[test]
     fn the_binary_lists_fbtest_with_test_support() {
         let list = compiled_in().expect("each decl passes its check");
-        assert_eq!(list.names().collect::<Vec<_>>(), ["fbtest"]);
+        assert_eq!(list.names().collect::<Vec<_>>(), ["fbtest", "fbputprobe", "fbscopeprobe", "fbserialprobe", "fbstopprobe"]);
         assert!(list.find("fbtest").is_some());
     }
 }

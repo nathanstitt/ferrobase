@@ -439,6 +439,8 @@ fn digest(request: &Value, data: &[u8]) -> Outcome<Reply> {
     Ok(Reply::bytes(hash.digest(data)))
 }
 
+/// Random bytes for a key (`subtle.generateKey`) from the operating system. This holds also in a seeded pool, by design:
+/// the streams of a seed are public, and a key protects data.
 fn random(count: usize) -> Outcome<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(vec![0_u8; count]);
     getrandom::fill(&mut bytes).map_err(|error| Fail { name: "OperationError", message: error.to_string() })?;

@@ -84,6 +84,9 @@ pub struct PackageDecl {
     pub top_level_paths: &'static [&'static str],
     /// For the operator's view (spec 16.4); no grant.
     pub capabilities: CapabilitiesDecl,
+    /// True when `RustPackage::seed` gives a seed (plan 4d, ruling 24). The decl says it because the binary reads it before
+    /// it makes a context: a package that says `true` and gives no seed fails the run with `seed_missing`.
+    pub has_seed: bool,
 }
 
 /// The capabilities of a Rust package, as `&'static` data. Its listener names are the `listeners` of the decl.

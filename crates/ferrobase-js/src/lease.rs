@@ -303,6 +303,7 @@ impl Lease {
             // A hook holds a write runtime: it has no timers.
             clock: None,
             permits: None,
+            turn_limit: None,
         };
         let thread_ended = Some(Outcome { outcome: "recreated", reason: Some("thread_ended") });
         if self.on_thread(|thread| thread.begin(start)).is_err() {

@@ -315,6 +315,13 @@ pub(crate) fn running_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, S
     statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect()
 }
 
+/// The package, the name, the attempts and the error of each `failed` row, in id order.
+pub(crate) fn failed_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, String, u32, String)>> {
+    let mut statement =
+        conn.prepare("SELECT package, name, attempts, coalesce(error, '') FROM _jobs WHERE state = 'failed' ORDER BY id")?;
+    statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect()
+}
+
 /// The `run_at` of the next waiting job.
 pub(crate) fn next_run_at(conn: &Connection) -> rusqlite::Result<Option<i64>> {
     conn.query_row("SELECT min(run_at) FROM _jobs WHERE state = 'waiting'", [], |row| row.get(0))
@@ -344,13 +351,18 @@ fn cut_to(text: &str, limit: usize) -> &str {
 }
 
 /// True when the transaction commits: it has a net change of its records, it added a job (spec 10.4; plan 2, E10), or it
-/// wrote KV (ruling 20).
+/// wrote KV (ruling 20). A mark of a seeded row alone is no commit of this kind: the transaction ends, with its mark kept and no
+/// stamp (`tx.rs`).
 pub(crate) fn commits(feed: &Feed<'_>, batch: &Batch) -> bool {
     crate::capture::has_net_change(feed) || batch.jobs_added > 0 || batch.kv_written > 0
 }
 
-/// The id of a new job: a ULID from the time and 10 random bytes.
-pub(crate) fn new_job_id(now_ms: i64) -> String {
+/// The id of a new job: a ULID from the time and 10 random bytes. A database with a seed takes the id from it, so a
+/// seed run makes the same ids at each run.
+pub(crate) fn new_job_id(now_ms: i64, seed: Option<&crate::seed::SeedSource>) -> String {
+    if let Some(seed) = seed {
+        return seed.writer_id();
+    }
     let mut random = [0_u8; 10];
     // With no random source the id is still unique in the process: the time and a count.
     if getrandom::fill(&mut random).is_err() {

@@ -73,6 +73,9 @@ pub struct ServerPackageInput<'a> {
     /// the schemas that the package can address. When server code of the package imports the module and the file is
     /// absent or has another text, the build fails with `server_fields_stale`. `None`: no check.
     pub fields_module: Option<&'a str>,
+    /// The seed file, relative to `dir`: the `seed` of the manifest (plan 4d). The generated entry of the package registers
+    /// its default export with `__registerSeed`. `None`: the package has no seed.
+    pub seed: Option<&'a str>,
 }
 
 /// One output module: `server/<file>`, its code and its map.
@@ -128,10 +131,27 @@ pub(crate) struct ServerCode {
 /// The extensions that a relative import of server code may leave out, as the server build resolves them.
 const SOURCE_EXTENSIONS: [&str; 5] = [".ts", ".tsx", ".mjs", ".js", ".json"];
 
-/// The `server` of the compiled manifest of each package, by package name, relative to the package. The caller that loads
-/// the manifests gives it in the options of a build (`ferrobase_build` does not evaluate manifests). A package with no
-/// entry here has the default entry `server/index.ts`.
-pub type ServerEntries = BTreeMap<String, String>;
+/// Where the server code of one package starts, as its compiled manifest says, relative to the package.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerStart {
+    /// The `server` of the manifest. `None`: the default entry `server/index.ts`.
+    pub server: Option<String>,
+    /// The `seed` of the manifest. `None`: the default `seed.ts`.
+    pub seed: Option<String>,
+}
+
+impl ServerStart {
+    /// The starts that a manifest names (`None`: the default).
+    #[must_use]
+    pub fn of(server: Option<&str>, seed: Option<&str>) -> Self {
+        ServerStart { server: server.map(String::from), seed: seed.map(String::from) }
+    }
+}
+
+/// The starts of the server code of each package, by package name. The caller that loads the manifests gives it in the
+/// options of a build (`ferrobase_build` does not evaluate manifests). A package with no entry here has the default
+/// starts.
+pub type ServerEntries = BTreeMap<String, ServerStart>;
 
 impl ServerCode {
     /// # Errors
@@ -139,13 +159,14 @@ impl ServerCode {
     /// knows no server code would let it into the bundle.
     pub(crate) fn load(app: &Path, declared: &ServerEntries) -> Result<Self, BuildError> {
         let mut code = Self::default();
+        let default = ServerStart::default();
         for (name, dir) in crate::schema_bundle::package_dirs(app)? {
             let package = dir.canonicalize().map_err(io("read", &dir))?;
             let server = package.join("server");
             if server.is_dir() {
                 code.roots.push(server.canonicalize().map_err(io("read", &server))?);
             }
-            code.graph.extend(server_graph(&package, declared.get(&name).map_or(DEFAULT_ENTRY, String::as_str))?);
+            code.graph.extend(server_graph(&package, declared.get(&name).unwrap_or(&default))?);
         }
         Ok(code)
     }
@@ -161,10 +182,15 @@ impl ServerCode {
 /// The entry of the server code of a package that its manifest does not name.
 const DEFAULT_ENTRY: &str = "server/index.ts";
 
-/// The files that the server code of the package at `package` (canonical) starts from: its entry `entry` (the `server` of
-/// its manifest), and its data steps. A file that does not exist is no start; one that cannot be read is an error.
-fn server_entries(package: &Path, entry: &str) -> Result<Vec<PathBuf>, BuildError> {
-    let mut names = vec![entry.to_string()];
+/// The seed file that a manifest without a `seed` gets.
+const SEED_FILE: &str = "seed.ts";
+
+/// The files that the server code of the package at `package` (canonical) starts from: its entry (the `server` of its
+/// manifest), its data steps and its seed. A file that does not exist is no start; one that cannot be read is an error.
+fn server_entries(package: &Path, start: &ServerStart) -> Result<Vec<PathBuf>, BuildError> {
+    let entry = start.server.as_deref().unwrap_or(DEFAULT_ENTRY);
+    let seed = start.seed.as_deref().unwrap_or(SEED_FILE);
+    let mut names = vec![entry.to_string(), seed.to_string()];
     let migrations = package.join(MIGRATIONS_DIR);
     match std::fs::read_dir(&migrations) {
         Ok(entries) => {
@@ -197,14 +223,14 @@ fn server_entries(package: &Path, entry: &str) -> Result<Vec<PathBuf>, BuildErro
 ///
 /// # Errors
 /// `BuildError::Io` for a file of the graph that cannot be read.
-fn server_graph(package: &Path, entry: &str) -> Result<BTreeSet<PathBuf>, BuildError> {
+fn server_graph(package: &Path, start: &ServerStart) -> Result<BTreeSet<PathBuf>, BuildError> {
     let resolver = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
         extensions: SOURCE_EXTENSIONS.map(String::from).to_vec(),
         // `tsc` maps `./x.js` to `./x.ts`.
         extension_alias: vec![(".js".to_string(), [".ts", ".tsx", ".js"].map(String::from).to_vec())],
         ..oxc_resolver::ResolveOptions::default()
     });
-    let mut pending = server_entries(package, entry)?;
+    let mut pending = server_entries(package, start)?;
     let mut graph = BTreeSet::new();
     while let Some(file) = pending.pop() {
         if !graph.insert(file.clone()) {
@@ -711,6 +737,24 @@ fn data_steps(app: &Path, owner: &Owner) -> Result<Vec<DataStepFile>, BuildError
     Ok(steps)
 }
 
+/// The canonical path of the seed file `relative` of `owner`, read and checked for its shape. `None`: the package has no
+/// seed.
+fn seed_file(app: &Path, owner: &Owner, relative: Option<&str>) -> Result<Option<String>, BuildError> {
+    let Some(relative) = relative else {
+        return Ok(None);
+    };
+    let shown = format!("packages/{}/{relative}", owner.name);
+    let path = check_package_file(app, &owner.dir, &owner.dir.join(relative)).map_err(|refusal| BuildError::FileRefused {
+        importer: shown.clone(),
+        import: shown.clone(),
+        path: refusal.path,
+        reason: refusal.reason,
+    })?;
+    let text = std::fs::read_to_string(&path).map_err(io("read", &path))?;
+    check_seed_shape(&shown, &text)?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
 /// Whether `stem` is `NNNN_<name>`: four digits, `_`, and a name of a-z, 0-9 and `_` (the rule of the migration files).
 fn is_migration_stem(stem: &str) -> bool {
     let Some((digits, name)) = stem.split_at_checked(4) else {
@@ -725,9 +769,9 @@ fn is_migration_stem(stem: &str) -> bool {
 }
 
 /// The text of the entry of a package: its entry file first, so that its registrations come first, then each data step,
-/// then the registration of each step with the hidden function of `ferrobase:server`. A package with neither gets an
-/// entry with no code.
-fn generated_entry(index: Option<&str>, steps: &[DataStepFile]) -> String {
+/// then the registration of each step with the hidden function of `ferrobase:server`, then the registration of the seed
+/// with `__registerSeed`. A package with none of them gets an entry with no code.
+fn generated_entry(index: Option<&str>, steps: &[DataStepFile], seed: Option<&str>) -> String {
     let quoted = |text: &str| serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
     let mut code = String::new();
     if let Some(index) = index {
@@ -743,10 +787,111 @@ fn generated_entry(index: Option<&str>, steps: &[DataStepFile]) -> String {
     for (number, step) in steps.iter().enumerate() {
         code.push_str(&format!("__registerMigrationStep({}, step{number}.default?.up, step{number}.default?.down);\n", quoted(&step.key)));
     }
-    if index.is_none() && steps.is_empty() {
+    if let Some(seed) = seed {
+        code.push_str(&format!("import seed from {};\n", quoted(seed)));
+        code.push_str(&format!("import {{ __registerSeed }} from {};\n", quoted(SERVER_MODULE)));
+        code.push_str("__registerSeed(seed);\n");
+    }
+    if index.is_none() && steps.is_empty() && seed.is_none() {
         code.push_str("export {};\n");
     }
     code
+}
+
+/// What the default export of a seed is, as far as the text tells.
+enum SeedExport {
+    Function,
+    /// A value that is certainly no function.
+    NotAFunction(&'static str),
+    /// Something that the text does not settle (an import, a call of another name): the load checks it.
+    Unknown,
+}
+
+/// The default export `expression` of a seed, through the type wrappers of TypeScript, the const or the function that an
+/// identifier names, and `defineSeed(<function>)`.
+fn seed_export_of<'a>(
+    expression: &'a Expression<'a>,
+    consts: &BTreeMap<&'a str, &'a Expression<'a>>,
+    functions: &BTreeSet<&'a str>,
+    depth: u8,
+) -> SeedExport {
+    match expression.get_inner_expression() {
+        Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_) => SeedExport::Function,
+        Expression::ClassExpression(_) => SeedExport::NotAFunction("the default export is a class"),
+        value if is_no_function(value) => SeedExport::NotAFunction("the default export is not a function"),
+        Expression::Identifier(name) if depth < 8 => {
+            if functions.contains(name.name.as_str()) {
+                SeedExport::Function
+            } else {
+                consts.get(name.name.as_str()).map_or(SeedExport::Unknown, |value| seed_export_of(value, consts, functions, depth + 1))
+            }
+        }
+        Expression::CallExpression(call) => match call.callee.get_inner_expression() {
+            Expression::Identifier(callee) if callee.name == "defineSeed" => match call.arguments.first() {
+                None => SeedExport::NotAFunction("defineSeed has no function"),
+                Some(argument) => {
+                    argument.as_expression().map_or(SeedExport::Unknown, |value| seed_export_of(value, consts, functions, depth + 1))
+                }
+            },
+            _ => SeedExport::Unknown,
+        },
+        _ => SeedExport::Unknown,
+    }
+}
+
+/// The check `seed_shape`: the default export of the seed `name` is a function (a declaration, an arrow, a function
+/// expression, or `defineSeed(<function>)`). It reads the text only: a form that it cannot settle passes, and the load of
+/// the bundle checks it (`__registerSeed`). A file that does not parse is left to the bundler, which reports the error.
+fn check_seed_shape(name: &str, text: &str) -> Result<(), BuildError> {
+    use oxc::ast::ast::{BindingPattern, ExportDefaultDeclarationKind, Statement};
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, text, SourceType::ts()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Ok(());
+    }
+    let shape = |reason: &str| BuildError::SeedShape { file: name.to_string(), reason: reason.to_string() };
+    let mut consts: BTreeMap<&str, &Expression<'_>> = BTreeMap::new();
+    let mut functions: BTreeSet<&str> = BTreeSet::new();
+    let mut default = None;
+    let mut named_default = false;
+    for statement in &parsed.program.body {
+        match statement {
+            Statement::VariableDeclaration(declaration) => {
+                for declarator in &declaration.declarations {
+                    if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&declarator.id, &declarator.init) {
+                        consts.insert(id.name.as_str(), init);
+                    }
+                }
+            }
+            Statement::FunctionDeclaration(function) => {
+                if let Some(id) = &function.id {
+                    functions.insert(id.name.as_str());
+                }
+            }
+            Statement::ExportDefaultDeclaration(export) => default = Some(&export.declaration),
+            // `export { seed as default }`: the text does not settle it.
+            Statement::ExportNamedDeclaration(export) => {
+                named_default |= export.specifiers.iter().any(|specifier| specifier.exported.name() == "default");
+            }
+            _ => {}
+        }
+    }
+    let Some(declaration) = default else {
+        return if named_default { Ok(()) } else { Err(shape("it has no default export, which must be a function")) };
+    };
+    let expression = match declaration {
+        ExportDefaultDeclarationKind::FunctionDeclaration(_) => return Ok(()),
+        ExportDefaultDeclarationKind::ClassDeclaration(_) => return Err(shape("the default export is a class")),
+        ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => return Err(shape("it has no default export")),
+        other => match other.as_expression() {
+            Some(expression) => expression,
+            None => return Ok(()),
+        },
+    };
+    match seed_export_of(expression, &consts, &functions, 0) {
+        SeedExport::NotAFunction(reason) => Err(shape(reason)),
+        SeedExport::Function | SeedExport::Unknown => Ok(()),
+    }
 }
 
 /// What the default export of a data step is, as far as the text tells.
@@ -1051,8 +1196,8 @@ pub fn has_data_steps(dir: &Path) -> bool {
 pub enum ServerEntry {
     /// The entry file, relative to the directory of the package.
     File(String),
-    /// No entry file; the package has data steps.
-    DataStepsOnly,
+    /// No entry file: the entry is generated, because the package has data steps or a seed.
+    Generated,
 }
 
 impl ServerEntry {
@@ -1061,27 +1206,30 @@ impl ServerEntry {
     pub fn file(&self) -> Option<&str> {
         match self {
             ServerEntry::File(file) => Some(file),
-            ServerEntry::DataStepsOnly => None,
+            ServerEntry::Generated => None,
         }
     }
 }
 
 /// The one rule that chooses the packages with server code: `declared` (the `server` of the manifest of the package at
 /// `dir`), else `server/index.ts` when it is a file; with neither, the package has server code only when it has a data
-/// step. `None`: the package has no server code. Each server build of the app uses this rule.
+/// step or a `seed` (relative to `dir`, as the manifest names it). `None`: the package has no server code. Each server build of the app
+/// uses this rule.
 #[must_use]
-pub fn server_entry(dir: &Path, declared: Option<&str>) -> Option<ServerEntry> {
+pub fn server_entry(dir: &Path, declared: Option<&str>, seed: Option<&str>) -> Option<ServerEntry> {
     if let Some(declared) = declared {
         return Some(ServerEntry::File(declared.to_string()));
     }
     if dir.join("server/index.ts").is_file() {
         return Some(ServerEntry::File("server/index.ts".to_string()));
     }
-    has_data_steps(dir).then_some(ServerEntry::DataStepsOnly)
+    // A seed that the manifest names counts also when the file is missing: the build then refuses it (`file_refused`), as it
+    // does for a package with an entry file, and the package does not drop out of the build in silence.
+    (has_data_steps(dir) || seed.is_some()).then_some(ServerEntry::Generated)
 }
 
 /// The server build of the packages that the app holds as directories of `packages/` (no manifest is read, so each entry
-/// is the default one of [`server_entry`]), in the order of the names. The web build uses it when its caller gives no server
+/// is the default one of [`server_entry`], and none has a seed: a seed matters only in the server build), in the order of the names. The web build uses it when its caller gives no server
 /// build. `fields_modules` gives the text of each package by name.
 ///
 /// # Errors
@@ -1096,7 +1244,7 @@ pub(crate) async fn build_directory_packages(
         Err(error) => return (Err(error), Vec::new()),
     };
     let held: Vec<(String, PathBuf, ServerEntry)> =
-        dirs.into_iter().filter_map(|(name, dir)| server_entry(&dir, None).map(|entry| (name, dir, entry))).collect();
+        dirs.into_iter().filter_map(|(name, dir)| server_entry(&dir, None, None).map(|entry| (name, dir, entry))).collect();
     let inputs: Vec<ServerPackageInput<'_>> = held
         .iter()
         .map(|(name, dir, entry)| ServerPackageInput {
@@ -1105,6 +1253,7 @@ pub(crate) async fn build_directory_packages(
             entry: entry.file(),
             version: "",
             fields_module: fields_modules.get(name).map(String::as_str),
+            seed: None,
         })
         .collect();
     build_server_bundle_with_files(app, &inputs, app_argument).await
@@ -1170,7 +1319,8 @@ async fn build_in_span(
             None => None,
         };
         let steps = data_steps(app, owner)?;
-        generated.insert(owner.name.clone(), generated_entry(index.as_deref(), &steps));
+        let seed = seed_file(app, owner, input.seed)?;
+        generated.insert(owner.name.clone(), generated_entry(index.as_deref(), &steps, seed.as_deref()));
     }
     let roots = owners.roots();
     let seen = Arc::new(Mutex::new(Seen::default()));
@@ -1613,7 +1763,7 @@ mod tests {
         let helper = package.join("src/helper.ts").canonicalize().unwrap();
         let decoy = package.join("src/decoy.ts").canonicalize().unwrap();
         assert!(!ServerCode::load(app.path(), &ServerEntries::new()).unwrap().contains(&helper), "no entry is declared");
-        let declared = ServerEntries::from([("notes".to_string(), "src/main.ts".to_string())]);
+        let declared = ServerEntries::from([("notes".to_string(), ServerStart::of(Some("src/main.ts"), None))]);
         let code = ServerCode::load(app.path(), &declared).unwrap();
         assert!(code.contains(&helper));
         assert!(!code.contains(&decoy));

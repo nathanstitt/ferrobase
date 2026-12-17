@@ -1104,7 +1104,8 @@ async fn u3_a_file_of_the_manifest_server_graph_is_refused() {
         "app/srv.tsx",
         "import { secret } from '../packages/notes/src/lib/secret'\nexport default function Page() { return secret }\n",
     );
-    let entries = ferrobase_build::ServerEntries::from([("notes".to_string(), "src/main.ts".to_string())]);
+    let entries =
+        ferrobase_build::ServerEntries::from([("notes".to_string(), ferrobase_build::ServerStart::of(Some("src/main.ts"), None))]);
     let options = DevOptions { watch: ferrobase_build::CompileWatch::default().with_server_entries(entries), ..DevOptions::default() };
     let (dev, first) = DevWeb::start(&app.root, options).await.unwrap();
     output(&first);

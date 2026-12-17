@@ -65,7 +65,9 @@ fn s3_the_registry_holds_each_flag_of_serve_once() {
     assert_eq!(keys.iter().filter(|key| key.starts_with("serverCode.")).count(), 26);
     assert_eq!(keys.iter().filter(|key| key.starts_with("routes.") || key.starts_with("fetch.")).count(), 8);
     assert_eq!(keys.iter().filter(|key| key.starts_with("files.")).count(), 14);
-    assert_eq!(keys.len(), 44 + 26 + 8 + 9 + 5 + 11 + 5 + 9 + 11 + 7 + 10 + 1);
+    assert_eq!(keys.len(), 44 + 26 + 8 + 9 + 5 + 11 + 5 + 9 + 11 + 7 + 10 + 1 + 3);
+    // 4d: seed.clock, seed.env and seed.limitMs.
+    assert_eq!(keys.iter().filter(|key| key.starts_with("seed.")).count(), 3);
     assert_eq!(keys.iter().filter(|key| key.starts_with("tls.")).count(), 10);
     assert_eq!(keys.iter().filter(|key| key.starts_with("listeners.")).count(), 1);
     assert_eq!(keys.iter().filter(|key| key.starts_with("backup.")).count(), 11);

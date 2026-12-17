@@ -7,3 +7,5 @@ dist/
 test-results/
 playwright-report/
 client/.vitest/
+# The seed cache and the master key file of a `dev --seed` run of an app (the example too).
+.ferrobase/

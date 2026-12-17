@@ -234,6 +234,12 @@ impl ServerCodeSettings {
             registries: ferrobase_js::Catalogue::empty(),
             // The binary sets it from the settings of the packages after the app loads (Task 5).
             package_config: Arc::default(),
+            // `serve` and `dev` have no seed source; a seed run sets it on its own pool (plan 4d, Task 6).
+            seed: None,
+            // Only a seed run has a serial pool and a turn limit of its own for the seed call (plan 4d, Task 6).
+            serial: false,
+            seed_turn_limit: None,
+            seed_timers: None,
         };
         pool.registry_calls = pool.quarter_of_the_places();
         pool
@@ -297,6 +303,7 @@ impl ServerCodeSettings {
             retry_base: self.job_retry_base,
             retry_max: self.job_retry_max,
             failed_retention: self.failed_job_retention,
+            wait_for_after: false,
         }
     }
 }

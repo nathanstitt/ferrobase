@@ -152,6 +152,8 @@ pub const RESERVED_PACKAGE_NAMES: &[&str] = &[
     "recovery",
     "route",
     "secrets",
+    "seed",
+    "seeded",
     "session",
     "sessions",
     "settings",

@@ -130,6 +130,7 @@ impl Driver {
             trace: ferrobase_js::TraceContext::capture(),
             clock: None,
             permits: None,
+            turn_limit: None,
         }
     }
 

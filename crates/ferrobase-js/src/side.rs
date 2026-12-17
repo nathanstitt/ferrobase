@@ -44,6 +44,16 @@ pub(crate) enum SideKind {
     MailSend,
     /// `push.send`: one push message to the push service (plan 1e-7).
     PushSend,
+    /// `ctx.users.create` of a seed (plan 4d, ruling 12). Served only in a seed call.
+    SeedUserCreate,
+    /// `ctx.users.get` of a seed. Served only in a seed call.
+    SeedUserGet,
+    /// `ctx.users.list` of a seed (ruling 36). Served only in a seed call.
+    SeedUserList,
+    /// `ctx.users.delete` of a seed (ruling 36). Served only in a seed call.
+    SeedUserDelete,
+    /// `ctx.assets.read` of a seed (ruling 11). Served only in a seed call.
+    SeedAsset,
     /// A request that the test server of the pool answers with the bytes that it got (`__test.echoBytes`). A side kind
     /// only in a build with the feature `test-support`.
     #[cfg(feature = "test-support")]
@@ -80,6 +90,11 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "files.delete" => Some(SideKind::FilesDelete),
         "mail.send" => Some(SideKind::MailSend),
         "push.send" => Some(SideKind::PushSend),
+        "seed.users.create" => Some(SideKind::SeedUserCreate),
+        "seed.users.get" => Some(SideKind::SeedUserGet),
+        "seed.users.list" => Some(SideKind::SeedUserList),
+        "seed.users.delete" => Some(SideKind::SeedUserDelete),
+        "seed.asset" => Some(SideKind::SeedAsset),
         #[cfg(feature = "test-support")]
         "test.echo" => Some(SideKind::TestEcho),
         #[cfg(feature = "test-support")]
@@ -107,6 +122,11 @@ impl SideKind {
             SideKind::FilesDelete => "files.delete",
             SideKind::MailSend => "mail.send",
             SideKind::PushSend => "push.send",
+            SideKind::SeedUserCreate => "seed.users.create",
+            SideKind::SeedUserGet => "seed.users.get",
+            SideKind::SeedUserList => "seed.users.list",
+            SideKind::SeedUserDelete => "seed.users.delete",
+            SideKind::SeedAsset => "seed.asset",
             #[cfg(feature = "test-support")]
             SideKind::TestEcho => "test.echo",
             #[cfg(feature = "test-support")]
@@ -118,11 +138,21 @@ impl SideKind {
 
     /// True for a kind that a global of server code makes (`fetch`, the timers, the body streams, the answer of a route,
     /// and the test kinds): the shared natives carry it. The others (`files`, `mail`, `push`) are primitives of a package
-    /// and go through its own natives.
+    /// and go through its own natives. The seed kinds go through them too: a web global never makes one.
     pub(crate) fn is_global(self) -> bool {
         !matches!(
             self,
-            SideKind::FilesPut | SideKind::FilesGet | SideKind::FilesUrl | SideKind::FilesDelete | SideKind::MailSend | SideKind::PushSend
+            SideKind::FilesPut
+                | SideKind::FilesGet
+                | SideKind::FilesUrl
+                | SideKind::FilesDelete
+                | SideKind::MailSend
+                | SideKind::PushSend
+                | SideKind::SeedUserCreate
+                | SideKind::SeedUserGet
+                | SideKind::SeedUserList
+                | SideKind::SeedUserDelete
+                | SideKind::SeedAsset
         )
     }
 
@@ -145,7 +175,12 @@ impl SideKind {
             | SideKind::FilesUrl
             | SideKind::FilesDelete
             | SideKind::MailSend
-            | SideKind::PushSend => true,
+            | SideKind::PushSend
+            | SideKind::SeedUserCreate
+            | SideKind::SeedUserGet
+            | SideKind::SeedUserList
+            | SideKind::SeedUserDelete
+            | SideKind::SeedAsset => true,
             SideKind::Cancel | SideKind::BodyOutgoing => false,
             #[cfg(feature = "test-support")]
             SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing => false,
@@ -428,6 +463,8 @@ pub(crate) struct SideContext {
     pub(crate) egress: Arc<Egress>,
     /// Where the `respond` of a route call puts the head of its answer.
     pub(crate) head: crate::route_call::HeadSlot,
+    /// What the seed requests need: `Some` only in the attempt of a seed call (plan 4d, Task 4).
+    pub(crate) seed: Option<crate::seed::SeedAttempt>,
     /// The files service that `files.*` use; `None` when none is attached to the pool.
     pub(crate) files: Option<Arc<ferrobase_data::files::Files>>,
     /// The mail service that `mail.send` uses; `None` when none is attached to the pool.
@@ -524,6 +561,19 @@ impl Side {
             },
             Some(SideKind::PushSend) => match crate::push::prepare(text, context, taken) {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+                Err(answer) => self.answer_now(request, answer),
+            },
+            Some(
+                kind @ (SideKind::SeedUserCreate
+                | SideKind::SeedUserGet
+                | SideKind::SeedUserList
+                | SideKind::SeedUserDelete
+                | SideKind::SeedAsset),
+            ) => match crate::seed::prepare(kind, text, context) {
+                Ok(work) => self.running.push(Box::pin(async move {
+                    let (answer, bytes) = work.await;
+                    (request, answer, bytes)
+                })),
                 Err(answer) => self.answer_now(request, answer),
             },
             // The test kinds are served by the test server of the pool, not by `Side`. Listed, so that a new kind
@@ -727,6 +777,23 @@ impl Side {
         }
     }
 
+    /// A wait that is registered with the clock for the earliest timer, when the only requests of the call in flight are
+    /// timers (plan 4d, ruling 33): the call waits for time, and for nothing else. The wait keeps the time known to the
+    /// clock (`SeedClock::earliest_sleep`) for as long as the caller holds it. `None` when other work is open, or no
+    /// timer.
+    pub(crate) fn wait_for_time(&self) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> {
+        if !self.running.is_empty() || !self.ready.is_empty() {
+            return None;
+        }
+        let (&(at, _), _) = self.timers.first_key_value()?;
+        Some(self.clock.clone()?.sleep_until(at))
+    }
+
+    /// True when the only requests in flight are timers.
+    pub(crate) fn only_timers_open(&self) -> bool {
+        self.running.is_empty() && self.ready.is_empty() && !self.timers.is_empty()
+    }
+
     /// Drops each request in flight (at the end of the attempt). A dropped request gets no answer and no event.
     pub(crate) fn clear(&mut self) {
         self.running.clear();
@@ -751,6 +818,7 @@ mod tests {
             streams: StreamTable::default(),
             egress: Arc::new(Egress::new(&crate::EgressSettings::default()).unwrap()),
             head: crate::route_call::HeadSlot::default(),
+            seed: None,
             files: None,
             mail: None,
             push: None,

@@ -464,6 +464,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::end_job", Bound::NoRows),
     ("database::Database::recover_jobs", Bound::NoRows),
     ("database::Database::next_job_at", Bound::NoRows),
+    ("database::Database::failed_jobs", Bound::NoRows),
     ("database::Database::clock", Bound::NoRows),
     ("database::Database::kill_writer_for_tests", Bound::NoRows),
     ("database::Database::stop_unclean_for_tests", Bound::NoRows),
@@ -501,6 +502,26 @@ const ENTRIES: &[(&str, Bound)] = &[
     ),
     ("database::Database::package_rows", Bound::Unruled("reads the table of the installed packages only: no row of a collection")),
     ("database::Database::record_packages", Bound::Unruled("writes the table of the installed packages only: no row of a collection")),
+    // Plan 4d, Task 5: the record of seeding. A seed run is server code with full authority (spec 15.1).
+    ("database::Database::begin_seed_run", Bound::Unruled("writes the table of the seed runs only: no row of a collection")),
+    ("database::Database::end_seed_run", Bound::Unruled("writes the table of the seed runs only: no row of a collection")),
+    ("database::Database::stale_seeded", Bound::Unruled("reads the record of seeded rows only: no row of a collection")),
+    ("database::Database::seeded_owners", Bound::Unruled("reads the record of seeded rows only: no row of a collection")),
+    ("database::Database::mark_seeded", Bound::Unruled("writes the record of seeded rows only: no row of a collection")),
+    ("database::Database::unmark_seeded", Bound::Unruled("writes the record of seeded rows only: no row of a collection")),
+    (
+        "database::Database::seed_put",
+        Bound::Unruled(
+            "the seed of a Rust package, full authority as a system write outside the auth scope: refuses a row that its (package, env) does not own, and its work runs in the scope layer of the package",
+        ),
+    ),
+    ("database::Database::seed_runs", Bound::Unruled("reads the table of the seed runs only: no row of a collection")),
+    (
+        "database::Database::clean_seeded",
+        Bound::Unruled(
+            "deletes rows that a seed run wrote and no longer writes, with full authority and no hook (a system clean-up, ruling 27)",
+        ),
+    ),
     ("database::Database::code_issue", Bound::Unruled("writes the one-time code table of the server only: no row of a collection")),
     ("database::Database::code_redeem", Bound::Unruled("writes the one-time code table of the server only: no row of a collection")),
     // Part 1d (the merge of 2026-12-11): the search reads take the user, as the other reads of a client do.
@@ -509,6 +530,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::search_read::Database::search_window_ids", Bound::User),
     ("database::Database::writer_watch", Bound::NoRows),
     ("database::Database::now_ms", Bound::NoRows),
+    ("database::Database::seed", Bound::NoRows),
     ("database::Database::open_connections", Bound::NoRows),
     ("database::Database::shutdown", Bound::NoRows),
     (

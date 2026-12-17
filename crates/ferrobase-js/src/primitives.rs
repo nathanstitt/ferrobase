@@ -132,6 +132,9 @@ pub(crate) struct Outside {
     pub(crate) access: Arc<PackageAccess>,
     /// The registration table of the generation of the call: the jobs that its code defines.
     pub(crate) registrations: Arc<crate::Registrations>,
+    /// The environment and the run of the call when it is a seed (`TopTarget::Seed`); `None` for each other call. The seed
+    /// requests of `ctx.put` take them from here, never from the text of the request.
+    pub(crate) seed: Option<crate::seed::SeedRunInfo>,
 }
 
 /// True when `text` is a request of the database primitive (a JSON object), not a request of `__test`.
@@ -171,6 +174,16 @@ enum Request {
     PackageSecret {
         /// The short key.
         key: String,
+    },
+    /// `seed.owned` and `seed.mark` (plan 4d, ruling 26) of `ctx.put`: the package is the one of the call, and the environment
+    /// and the run are the ones of the attempt, never the JS text's. Only the open transaction of a seed serves it.
+    Seed {
+        /// True for `seed.mark`, false for `seed.owned`.
+        mark: bool,
+        /// The collection of the row.
+        collection: CollectionName,
+        /// The id of the row.
+        id: RowId,
     },
 }
 
@@ -290,7 +303,9 @@ fn filter_of(value: Option<&Value>, name: &str) -> Result<Option<ferrobase_data:
 fn order_of(value: Option<&Value>, name: &str) -> Result<Vec<OrderTerm>, DbError> {
     match value {
         None | Some(Value::Null) => Ok(Vec::new()),
-        Some(value) => serde_json::from_value(value.clone()).map_err(|cause| error("invalid_order", format!("{name}: orderBy: {cause}"))),
+        Some(value) => {
+            ferrobase_data::server_code_order(value).map_err(|cause| error("invalid_order", format!("{name}: orderBy: {cause}")))
+        }
     }
 }
 
@@ -488,33 +503,40 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
             }
             Request::PackageSecret { key: key.to_string() }
         }
+        // `ctx.put` (plan 4d, ruling 26): the JS half sends the collection and the id only.
+        "seed.owned" | "seed.mark" => Request::Seed {
+            mark: op == "seed.mark",
+            collection: collection_of(&message, &name)?,
+            id: RowId::from(text_of(&message, "id", &name)?),
+        },
         _ => return Err(invalid(&name, "the request names no known operation")),
     };
-    if let Request::Data(data) = &request {
-        let named = match data {
+    let addressed = match &request {
+        Request::Data(
             TxRequest::Get { collection, .. }
             | TxRequest::Find { collection, .. }
             | TxRequest::Aggregate { collection, .. }
-            | TxRequest::Check { collection, .. } => vec![collection],
-            TxRequest::Write { ops, .. } => ops
-                .iter()
-                .map(|op| match op {
-                    Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. } => collection,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        // A package reaches the collections of itself, of its peers and of core: the same rule as a hook of the table. A
-        // collection of a package that is not installed does not exist: `unknown_collection` says that, below.
-        let installed = |collection: &&CollectionName| collection.package().is_some_and(|owner| access.is_installed(owner.as_str()));
-        if let Some(refused) =
-            named.into_iter().find(|collection| installed(collection) && !access.can_address(package, collection.package()))
-        {
-            return Err(error(
-                "collection_not_a_peer",
-                format!("{name}: the package {} cannot name the collection {refused}: its package is not a peer", package.as_str()),
-            ));
-        }
+            | TxRequest::Check { collection, .. },
+        )
+        | Request::Seed { collection, .. } => vec![collection],
+        Request::Data(TxRequest::Write { ops, .. }) => ops
+            .iter()
+            .map(|op| match op {
+                Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. } => collection,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    // A package reaches the collections of itself, of its peers and of core: the same rule as a hook of the table. A
+    // collection of a package that is not installed does not exist: `unknown_collection` says that, below.
+    let installed = |collection: &&CollectionName| collection.package().is_some_and(|owner| access.is_installed(owner.as_str()));
+    if let Some(refused) =
+        addressed.into_iter().find(|collection| installed(collection) && !access.can_address(package, collection.package()))
+    {
+        return Err(error(
+            "collection_not_a_peer",
+            format!("{name}: the package {} cannot name the collection {refused}: its package is not a peer", package.as_str()),
+        ));
     }
     // The own key of a write of a job run (plan 2, Task 2B): the JS half checked it. Only a record write and the begin
     // of a transaction have one.
@@ -770,6 +792,8 @@ async fn code_value(outside: &Outside, name: &str, secret: Secret) -> Result<Val
                 return Err(invalid(name, "a purpose, a subject, a ttl or the digits are out of their limit"));
             }
             let no_bytes = |cause: &dyn std::fmt::Display| error("server_error", format!("{name}: no random bytes: {cause}"));
+            // The digits and the id come from the operating system also in a seeded pool, by design: the streams of a seed
+            // are public, and a code protects an account.
             let code = outside.pool.new_code(digits).map_err(|cause| no_bytes(&cause))?;
             let mut random = [0_u8; 10];
             getrandom::fill(&mut random).map_err(|cause| no_bytes(&cause))?;
@@ -929,6 +953,7 @@ pub(crate) fn hook_request(
         (_, _, Request::PackageSecret { .. }) => {
             refuse(unavailable(name, "a guard, a hook or a data step reads no secret: secrets.get works in a route, a job or an after run"))
         }
+        (_, _, Request::Seed { .. }) => refuse(unavailable(name, "only the transaction of a seed can send a seed request")),
         (CallScope::Guard { .. } | CallScope::Hook, View::Global, _) => {
             refuse(unavailable(name, "db is not available in a guard or a hook: use ctx.db; the call holds the single writer"))
         }
@@ -1027,6 +1052,9 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
     let request = match request {
         Request::Secret(secret) => return Answer::Text(serve_secret(outside, &name, view, in_transaction.is_some(), secret).await),
         Request::PackageSecret { key } => return Answer::Text(serve_package_secret(outside, &name, &key).await),
+        Request::Seed { mark, collection, id } => {
+            return Answer::Reply(serve_seed(outside, &name, view, in_transaction, (mark, collection, id)).await);
+        }
         request => request,
     };
     // The writes of a job run that take a key (plan 2, Task 2B): a record write outside a transaction and the begin of
@@ -1041,6 +1069,7 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
         // Served above: this arm is a defect of this function, and it answers with an error.
         (_, _, Request::Secret(_)) => TxReply::Failed(invalid(&name, "a request of tokens or codes was not served first")),
         (_, _, Request::PackageSecret { .. }) => TxReply::Failed(invalid(&name, "a request of a secret was not served first")),
+        (_, _, Request::Seed { .. }) => TxReply::Failed(invalid(&name, "a seed request was not served first")),
         (Some(tx), View::Transaction, Request::Data(request)) => on_handle(tx, request, outside).await,
         (Some(tx), View::Transaction, Request::Commit) => {
             *scope = CallScope::Outside;
@@ -1072,6 +1101,31 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
         (None, _, Request::Data(request)) => outside_request(outside, request, job_key, generated).await,
     };
     Answer::Reply(reply)
+}
+
+/// `seed.owned` and `seed.mark` of `ctx.put` (plan 4d, ruling 26): served on the open transaction of a seed call, for the
+/// package of the request and the environment and run of the attempt. Any other call, a seed outside its transaction, and
+/// a request that names another view get `unavailable_here`.
+async fn serve_seed(
+    outside: &Outside,
+    name: &str,
+    view: View,
+    in_transaction: Option<Arc<TxHandle>>,
+    (mark, collection, id): (bool, CollectionName, RowId),
+) -> TxReply {
+    let Some(run) = &outside.seed else {
+        return TxReply::Failed(unavailable(name, "only a seed can send a seed request"));
+    };
+    let (Some(tx), View::Transaction) = (in_transaction, view) else {
+        return TxReply::Failed(unavailable(name, "a seed request works only in the db.transaction of a seed"));
+    };
+    let (package, env) = (outside.package.clone(), run.env.as_str().to_string());
+    let request = if mark {
+        TxRequest::SeedMark { package, env, collection, id, run: run.run }
+    } else {
+        TxRequest::SeedOwned { package, env, collection, id }
+    };
+    on_handle(tx, request, outside).await
 }
 
 /// What the key of a `db.transaction` of a job run holds at its begin.
@@ -1281,6 +1335,10 @@ async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobW
             answered
         }
         TxRequest::Commit { .. } | TxRequest::Rollback => Err(error("transaction_closed", "the transaction has ended")),
+        // `parse` makes these only as `Request::Seed`, which `serve_parsed` serves on the handle of a seed's transaction.
+        TxRequest::SeedOwned { .. } | TxRequest::SeedMark { .. } => {
+            Err(unavailable("db", "the seed requests work only in the transaction of ctx.put"))
+        }
     };
     answer.unwrap_or_else(TxReply::Failed)
 }

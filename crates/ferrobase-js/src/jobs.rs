@@ -44,6 +44,9 @@ pub struct JobSettings {
     pub retry_max: Duration,
     /// How long the trim keeps a `failed` job (`Options::failed_job_retention`).
     pub failed_retention: Duration,
+    /// True for the runner of a fresh seed run (plan 4d, ruling 7): before each claim it waits until no `after` run is
+    /// queued or running, so a job starts only when no hook runs. `false` in `for_pool`.
+    pub wait_for_after: bool,
 }
 
 impl JobSettings {
@@ -57,6 +60,7 @@ impl JobSettings {
             retry_base: Duration::from_secs(10),
             retry_max: Duration::from_secs(3600),
             failed_retention: ferrobase_data::DEFAULT_FAILED_JOB_RETENTION,
+            wait_for_after: false,
         }
     }
 
@@ -96,6 +100,8 @@ struct Inner {
     ended: AtomicU64,
     /// The claims that failed.
     claims_failed: AtomicU64,
+    /// The claims that waited for the `after` runs (`JobSettings::wait_for_after`).
+    waits_for_after: AtomicU64,
     /// Goes up at each change that `idle` checks again for: a claim and the end of a run.
     state: watch::Sender<u64>,
     /// Goes up at the end of each run: the runner checks the next due time again (a retry changes it).
@@ -109,6 +115,9 @@ struct Inner {
     /// `test-support`).
     #[cfg(feature = "test-support")]
     ends: ClaimHold,
+    /// The hold of the runner after it got a place, before the check for `after` runs (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    places: ClaimHold,
 }
 
 /// A hold of the runner at one step (after each claim, `Jobs::hold_claims_for_tests`; before the end of the row of each
@@ -144,6 +153,7 @@ impl Jobs {
             running: AtomicUsize::new(0),
             ended: AtomicU64::new(0),
             claims_failed: AtomicU64::new(0),
+            waits_for_after: AtomicU64::new(0),
             state: watch::Sender::new(0),
             run_ends: watch::Sender::new(0),
             dispatch: tracing::dispatcher::get_default(Clone::clone),
@@ -151,6 +161,8 @@ impl Jobs {
             claims: ClaimHold::default(),
             #[cfg(feature = "test-support")]
             ends: ClaimHold::default(),
+            #[cfg(feature = "test-support")]
+            places: ClaimHold::default(),
         });
         let runner = handle.spawn(run_loop(inner.clone()).with_subscriber(inner.dispatch.clone())).abort_handle();
         Ok(Arc::new(Jobs { inner, runner }))
@@ -187,6 +199,12 @@ impl Jobs {
         }
     }
 
+    /// The count of the runs that ended since the runner started (a retry counts again).
+    #[must_use]
+    pub fn ended(&self) -> u64 {
+        self.inner.ended.load(Ordering::SeqCst)
+    }
+
     /// Resolves when at least `count` runs ended (their row was changed after the run).
     #[cfg(feature = "test-support")]
     pub fn ended_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
@@ -197,6 +215,12 @@ impl Jobs {
     #[cfg(feature = "test-support")]
     pub fn claims_failed_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
         self.counted_for_tests(count, |inner| &inner.claims_failed)
+    }
+
+    /// Resolves when at least `count` claims waited for the `after` runs (`JobSettings::wait_for_after`).
+    #[cfg(feature = "test-support")]
+    pub fn waits_for_after_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
+        self.counted_for_tests(count, |inner| &inner.waits_for_after)
     }
 
     /// Makes the runner stop after each claim, before the run takes its place, until `release_claims_for_tests`.
@@ -216,6 +240,25 @@ impl Jobs {
     pub fn release_claims_for_tests(&self) {
         self.inner.claims.on.store(false, Ordering::SeqCst);
         self.inner.claims.released.send_modify(|count| *count += 1);
+    }
+
+    /// Makes the runner stop each time it got a place, before it checks for `after` runs, until `release_places_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn hold_places_for_tests(&self) {
+        self.inner.places.on.store(true, Ordering::SeqCst);
+    }
+
+    /// Resolves when at least `count` places stopped at the hold of `hold_places_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn held_places_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
+        self.counted_for_tests(count, |inner| &inner.places.held)
+    }
+
+    /// Ends the hold of the places: each held runner goes on, and so does each later one.
+    #[cfg(feature = "test-support")]
+    pub fn release_places_for_tests(&self) {
+        self.inner.places.on.store(false, Ordering::SeqCst);
+        self.inner.places.released.send_modify(|count| *count += 1);
     }
 
     /// Makes each run stop after its call ended and its place was given back, before the end of its row, until
@@ -294,7 +337,16 @@ async fn run_loop(inner: Arc<Inner>) {
         // A wake or an end from here on ends the wait below: none is lost between the claim and the wait.
         wake.borrow_and_update();
         ends.borrow_and_update();
+        // Before the place: a runner that holds the only place of a serial pool would keep the `after` runs from theirs.
+        inner.wait_for_after().await;
         let Some(place) = inner.pool.place(Class::Job).await else { return };
+        #[cfg(feature = "test-support")]
+        inner.hold_at(&inner.places).await;
+        // A commit can queue an `after` run between the check above and this place: the run goes first (ruling 32), so the
+        // place goes back, and the next turn of the loop waits for the runs.
+        if inner.settings.wait_for_after && inner.pool.after_open() {
+            continue;
+        }
         let claim = Claim::new(&inner);
         let claimed = blocking({
             let database = inner.database.clone();
@@ -400,6 +452,18 @@ impl Drop for Claim {
 impl Inner {
     fn bump_state(&self) {
         self.state.send_modify(|value| *value += 1);
+    }
+
+    /// With `JobSettings::wait_for_after`: waits until no `after` run is queued or running, and logs one `debug` event
+    /// for a wait that has to wait (plan 4d, ruling 7).
+    async fn wait_for_after(&self) {
+        if !self.settings.wait_for_after || !self.pool.after_open() {
+            return;
+        }
+        tracing::debug!("job_claim_waits_for_after: an after run is open; the runner waits before it takes a place");
+        self.waits_for_after.fetch_add(1, Ordering::SeqCst);
+        self.bump_state();
+        self.pool.settled().await;
     }
 
     /// The hold of `Jobs::hold_claims_for_tests` after a claim.

@@ -23,7 +23,7 @@ use crate::{
     invite::{InviteAnswer, InviteArgs, SendMail},
     manage::{Act, Refusal, allow, check_in},
     names,
-    password::UserNames,
+    password::{UserNames, Verified},
     random,
     secrets::MasterKey,
     service::{Actor, Auth, Request, SessionAnswer, UserView},
@@ -247,7 +247,11 @@ impl Auth {
     }
 
     /// The view of the user `id`.
-    pub(crate) fn user_view(&self, id: &str) -> AuthResult<UserView> {
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, `storage`.
+    pub fn user_view(&self, id: &str) -> AuthResult<UserView> {
         let id = id.to_string();
         let found = self.db.auth_read(move |conn| user_row(conn, &id)).map_err(storage)?;
         found.map(|(view, _)| view).ok_or_else(not_found)
@@ -558,6 +562,160 @@ pub async fn user_create(auth: &Auth, actor: &Actor, args: UserCreate) -> AuthRe
     })
     .await?;
     Ok(UserCreated { user: auth.user_view(&id)?, created: true, invite: None })
+}
+
+/// The values a seed gives a user (plan 4d, ruling 35). Its `Debug` shows no password.
+pub struct SeedUserValues {
+    /// The email address.
+    pub email: String,
+    /// The shown name; `None` keeps the name of the user.
+    pub name: Option<String>,
+    /// The username; `None` keeps the username, and a different one is `conflict`.
+    pub username: Option<String>,
+    /// The role.
+    pub role: String,
+    /// True for a superuser.
+    pub superuser: bool,
+    /// The password; zeroed at its drop.
+    pub password: Zeroizing<String>,
+}
+
+impl fmt::Debug for SeedUserValues {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SeedUserValues")
+            .field("email", &self.email)
+            .field("name", &self.name)
+            .field("username", &self.username)
+            .field("role", &self.role)
+            .field("superuser", &self.superuser)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The answer of [`seed_user_reset`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SeedUserReset {
+    /// The user after the reset.
+    pub user: UserView,
+    /// True when the password was set again, which ended the sessions of the user.
+    pub password_set: bool,
+}
+
+/// Sets the user `id` back to `values` (`Actor::System`): email, name, role, superuser, `disabled: false`, the MFA reset,
+/// and the password only when [`crate::password::Hasher::verify`] does not accept it (that ends the user's sessions). A
+/// different username is `conflict`.
+///
+/// # Errors
+///
+/// `not_found`, `conflict`, `weak_password`, `invalid_email`, `busy`, `storage`.
+pub async fn seed_user_reset(auth: &Auth, id: &str, values: SeedUserValues) -> AuthResult<SeedUserReset> {
+    let email = names::email(&values.email)?;
+    let username = values.username.as_deref().map(names::username).transpose()?;
+    if let Some(name) = &values.name {
+        check_name(name)?;
+    }
+    check_role(&auth.settings, &values.role)?;
+    let old = auth.user_view(id)?;
+    if username.as_ref().is_some_and(|wanted| old.username.as_ref() != Some(wanted)) {
+        return Err(conflict("no operation changes a username: the user has another one"));
+    }
+    let read_id = id.to_string();
+    let (disabled, phc, has_mfa): (bool, Option<String>, bool) = auth
+        .db
+        .auth_read(move |conn| {
+            conn.query_row(
+                "SELECT u.disabled, (SELECT password FROM _credentials WHERE user = u.id), \
+                 EXISTS (SELECT 1 FROM _totp WHERE user = u.id) OR EXISTS (SELECT 1 FROM _recovery_codes WHERE user = u.id) \
+                 FROM users u WHERE u.id = ?1",
+                [read_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+        })
+        .map_err(storage)?
+        .ok_or_else(not_found)?;
+    let name = values.name.clone().unwrap_or_else(|| old.name.clone());
+    let accepted = matches!(auth.hasher.verify(&values.password, phc.as_deref()).await?, Verified::Right { .. });
+    let new_phc = if accepted {
+        None
+    } else {
+        let names = UserNames { email: Some(&email), username: old.username.as_deref(), name: &name };
+        auth.hasher.check_rules(&values.password, &names)?;
+        Some(auth.hasher.hash(&values.password).await?)
+    };
+    let mut set = Row::new();
+    let mut notes: Vec<(&'static str, Value)> = Vec::new();
+    if old.email.as_deref() != Some(email.as_str()) {
+        set.insert("email".into(), DataValue::Text(email.clone()));
+        notes.push(("email.changed", json!({"old": old.email, "new": email})));
+    }
+    if name != old.name {
+        set.insert("name".into(), DataValue::Text(name.clone()));
+        notes.push(("user.renamed", json!({"old": old.name, "new": name})));
+    }
+    if values.role != old.role {
+        set.insert("role".into(), DataValue::Text(values.role.clone()));
+        notes.push(("user.role_changed", json!({"old": old.role, "new": values.role})));
+    }
+    if values.superuser != old.superuser {
+        set.insert("superuser".into(), DataValue::Bool(values.superuser));
+        notes.push(("user.superuser_changed", json!({"old": old.superuser, "new": values.superuser})));
+    }
+    if disabled {
+        set.insert("disabled".into(), DataValue::Bool(false));
+        notes.push(("user.enabled", json!({})));
+    }
+    let password_set = new_phc.is_some();
+    if set.is_empty() && !password_set && !has_mfa {
+        return Ok(SeedUserReset { user: old, password_set: false });
+    }
+    // A change of the address, the role or the flag of a superuser changes the trust in the account: each open mail token goes.
+    let trust_changed = set.contains_key("email") || set.contains_key("role") || set.contains_key("superuser");
+    let ops = if set.is_empty() { Vec::new() } else { vec![Op::Update { collection: users()?, id: id.to_string().into(), set }] };
+    let (service, target, now) = (auth.arc()?, id.to_string(), auth.timer.now_ms());
+    let email_changed = notes.iter().any(|(event, _)| *event == "email.changed");
+    let ended = auth
+        .blocking(move |auth| {
+            auth.admin_write_step();
+            let (_, ended) = auth
+                .db
+                .system_write(ops, move |tx| {
+                    let user = ferrobase_data::UserId::from(target.clone());
+                    let mut ended = Vec::new();
+                    if email_changed {
+                        tx.execute("UPDATE _credentials SET email = ?1 WHERE user = ?2", params![email, target])?;
+                    }
+                    if let Some(phc) = &new_phc {
+                        tx.execute(
+                            "INSERT INTO _credentials (user, email, username, password, password_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+                             ON CONFLICT (user) DO UPDATE SET password = excluded.password, password_at = excluded.password_at",
+                            params![target, email, username, phc, now],
+                        )?;
+                        // As in `user_set_password`: a phone that another person registered must not outlive the reset.
+                        tx.execute("DELETE FROM _push_devices WHERE user = ?1", [&target])?;
+                        ended.extend(service.end_all_in(tx, &user, "password_set", now)?);
+                        note(tx, "password.set", Some(&target), &Actor::System, now, json!({}))?;
+                    }
+                    if has_mfa {
+                        tx.execute("DELETE FROM _totp WHERE user = ?1", [&target])?;
+                        tx.execute("DELETE FROM _recovery_codes WHERE user = ?1", [&target])?;
+                        ended.extend(service.end_all_in(tx, &user, "mfa_reset", now)?);
+                        note(tx, "mfa.reset", Some(&target), &Actor::System, now, json!({}))?;
+                    }
+                    if trust_changed {
+                        crate::mail_tokens::revoke_all(tx, &target)?;
+                    }
+                    for (event, detail) in notes {
+                        note(tx, event, Some(&target), &Actor::System, now, detail)?;
+                    }
+                    Ok(ended)
+                })
+                .map_err(map_guard)?;
+            Ok(ended)
+        })
+        .await?;
+    auth.after_end(ended);
+    Ok(SeedUserReset { user: auth.user_view(id)?, password_set })
 }
 
 /// `user.set_password`: the password rules, a new hash, and the end of each session and pending step of the user, with

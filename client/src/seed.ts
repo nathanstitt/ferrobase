@@ -1,0 +1,90 @@
+// The types of a seed (plan 4d): `packages/<p>/seed.ts` default-exports a function of the `SeedContext`.
+// The imports of `ferrobase:server` are types only, so this module has no import at run time.
+import type { db, files, log } from 'ferrobase:server'
+
+/** The fields of `ctx.users.create`. Another field is refused with `invalid_request`. */
+export interface SeedUserInput {
+    /** The email address, 1 to 320 bytes. */
+    email: string
+    /** The role of the user, 1 to 64 bytes. */
+    role: string
+    /** The password, 1 to 1024 bytes. It is never logged. */
+    password: string
+    /** The display name. */
+    name?: string
+    /** The user name. */
+    username?: string
+    /** True for a superuser. */
+    superuser?: boolean
+    /** The id of the user. Without it the id comes from the email address, so it is the same at each run. */
+    id?: string
+}
+
+/** A user, as `ctx.users` gives it. It has no password. */
+export interface SeedUserRecord {
+    id: string
+    email: string
+    name: string
+    username: string | null
+    role: string
+    superuser: boolean
+}
+
+/**
+ * What a seed gets. A seed gives the same rows at each run, so it has no network, no timer, no mail and no push:
+ * `fetch`, `setTimeout`, `setInterval`, `mail.send` and `push.send` throw `unavailable_here`.
+ */
+export interface SeedContext {
+    /** The name of the environment (ruling 13), such as `test` or `demo`. */
+    env: string
+    /** A stable id for `key` in this package and environment (ruling 31). A key that is empty, over 200 bytes or has a control character throws `seed_id_key`. */
+    id(key: string): string
+    /**
+     * The reentrant write (ruling 26), in one transaction with full authority (hooks and validation apply). `row.id` is
+     * required (use `ctx.id(key)` or `ctx.newId()`); a row with no text id rejects with `invalid_row`.
+     * - A row that does not exist is created.
+     * - A row that this package and environment seeded is updated with each field that `row` gives. A field that `row` does
+     *   not give keeps its value, and `null` clears it.
+     * - Any other row (a user made it, or another package or environment seeded it) rejects with `seed_row_not_seeded`,
+     *   and nothing of the put is kept.
+     * - A put of the values that the row already has changes nothing (no new version, no change for a client); only its run
+     *   is marked.
+     *
+     * Puts run one at a time: `await` each put. A `Promise.all` of puts rejects all but one of them with `unavailable_here`.
+     *
+     * A write through `ctx.db` is not recorded: it is not reentrant, and a later run does not delete its row.
+     */
+    put(collection: string, row: { id: string } & Record<string, unknown>): Promise<void>
+    /** The database of the package, with full authority. */
+    db: typeof db
+    /** The files service of the package. */
+    files: typeof files
+    /** The log of the package. */
+    log: typeof log
+    /** The accounts of the app. Only a seed has them. */
+    users: {
+        /** Creates the account, or sets it back, and marks it as owned by this package and environment. */
+        create(user: SeedUserInput): Promise<SeedUserRecord>
+        /** The account with this email address, or `null`. */
+        get(email: string): Promise<SeedUserRecord | null>
+        /** A page of users in id order (ruling 36); `seeded: false` gives the accounts that no seed owns. `limit` is 1 to 1000 and is 1000 by default. */
+        list(options?: { seeded?: boolean; after?: string; limit?: number }): Promise<(SeedUserRecord & { seeded: boolean })[]>
+        /** Deletes an account (ruling 36); refused for one that another package or environment seeded. It gives `false` when there is no such account. */
+        delete(email: string): Promise<boolean>
+    }
+    /** The files in `packages/<p>/seed-assets/`. Only a seed has them. */
+    assets: {
+        /** The bytes of the file at `path`; it rejects with `not_found` when there is none. */
+        read(path: string): Promise<ArrayBuffer>
+    }
+    /** A new ULID from the seed stream of this package and environment: the same at each run. */
+    newId(): string
+}
+
+/** The function of a seed. Its throw ends the seed. */
+export type Seed = (ctx: SeedContext) => Promise<void>
+
+/** Gives the types of a seed and returns it: the default export of `seed.ts`. */
+export function defineSeed(seed: Seed): Seed {
+    return seed
+}

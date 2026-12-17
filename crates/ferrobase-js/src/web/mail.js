@@ -98,6 +98,7 @@ function mailFields(options) {
 
 function mailSend(P, options) {
     // Not an async function: at the load, in a hook and in a transaction `mail.send` throws at once, as `fetch` does.
+    checkNotInSeed('mail.send')
     checkTimers('mail.send')
     return sendMail(P, options)
 }

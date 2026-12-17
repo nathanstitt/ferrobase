@@ -7,6 +7,8 @@
 //! - `public/hello.txt`: a public file;
 //! - `app/about.tsx`: a second route;
 //! - `lib/env.ts`: a public env value, imported by `app/index.tsx` (which the copy writes again with the import).
+#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses the data dump and the user command")]
+mod common;
 #[path = "common/dev.rs"]
 #[expect(dead_code, reason = "the harness is shared with tests/dev_backend.rs, which uses the hooks of the backend")]
 mod dev;
@@ -1310,4 +1312,107 @@ async fn dev_refuses_a_bad_bind_at_the_start() {
     let error = ferrobase::dev::session::DevSession::start(options, Box::new(source)).await.err().expect("the start fails");
     assert!(format!("{error:#}").contains("listener_unknown"), "{error:#}");
     assert!(!data.join("db/data.sqlite").exists(), "no database opened");
+}
+
+/// The packages `demo` and `extra` of the seed fixture, added to the copy of the dev fixture.
+const SEEDED: [(&str, &str); 8] = [
+    ("packages/demo/manifest.ts", include_str!("fixtures/seed/packages/demo/manifest.ts")),
+    ("packages/demo/schema.ts", include_str!("fixtures/seed/packages/demo/schema.ts")),
+    ("packages/demo/seed.ts", include_str!("fixtures/seed/packages/demo/seed.ts")),
+    ("packages/demo/migrations/0001_init.sql", include_str!("fixtures/seed/packages/demo/migrations/0001_init.sql")),
+    ("packages/demo/server/index.ts", include_str!("fixtures/seed/packages/demo/server/index.ts")),
+    ("packages/demo/seed-assets/seed-titles.txt", include_str!("fixtures/seed/packages/demo/seed-assets/seed-titles.txt")),
+    ("packages/extra/manifest.ts", include_str!("fixtures/seed/packages/extra/manifest.ts")),
+    ("packages/extra/seed.ts", include_str!("fixtures/seed/packages/extra/seed.ts")),
+];
+
+/// N7: `dev --seed` on a new data directory restores the snapshot (the seeded user and its id are there); a second start on
+/// the same directory, after a user was made, runs the seeds in place (the second run of the environment): the seeded user is
+/// set back and the user of the person stays.
+#[tokio::test]
+async fn dev_seed_at_the_start() {
+    use common::seed::{column, db_of, table};
+    use ferrobase_data::seed::seed_user_id;
+
+    let capture = ferrobase_testlog::Capturing::start();
+    let (dir, app, data) = dev::copy_app(&fixture(), &SEEDED);
+    let seeded = |options: &mut ferrobase::dev::session::SessionOptions| options.seed = Some(None);
+    let first = Harness::start_on(&app, &data, vec![dir], seeded).await;
+    let dirs = first.stop().await;
+    let db = db_of(&data);
+    let users = table(&db, "users");
+    assert_eq!(column(&users, "email"), ["ann@example.test"]);
+    assert_eq!(column(&users, "id"), [seed_user_id("ann@example.test")]);
+    assert_eq!(capture.named("seed_snapshot_made").len(), 1, "the first start made the snapshot");
+    assert!(capture.named("seed_none").is_empty());
+
+    let made = common::auth_json(
+        &data,
+        &["create-user", "--email", "zed@example.test", "--role", "member", "--password-stdin"],
+        "a long password of zed\n",
+    );
+    assert_eq!(made["ok"], true, "{made}");
+    let before = capture.named("seed_done").len();
+    let second = Harness::start_on(&app, &data, dirs, seeded).await;
+    let _dirs = second.stop().await;
+    let done = capture.named("seed_done");
+    assert_eq!(done.len(), before + 1, "the second start ran the seeds in place");
+    assert_eq!(done[before].field("run"), Some("2"), "{:?}", done[before]);
+    assert_eq!(capture.named("seed_snapshot_made").len(), 1, "the second start made no snapshot");
+    let emails = column(&table(&db, "users"), "email");
+    assert!(emails.contains(&"zed@example.test".to_string()) && emails.contains(&"ann@example.test".to_string()), "{emails:?}");
+}
+
+/// Fix round 1, item 9: a seed that fails in the in-place run of `dev --seed` fails the start, and the backend stops: the
+/// process holds the lock of the data directory no more. The test counts the holders in this process and never reads the
+/// OS lock (`BackendThreads::lock_holders`): a child that a parallel test starts can hold a copy of the descriptor until its
+/// exec.
+#[tokio::test]
+async fn dev_stops_when_the_in_place_seed_fails() {
+    use common::seed::{column, db_of, table};
+
+    let (dir, app, data) = dev::copy_app(&fixture(), &SEEDED);
+    let seeded = |options: &mut ferrobase::dev::session::SessionOptions| options.seed = Some(None);
+    let _dirs = Harness::start_on(&app, &data, vec![dir], seeded).await.stop().await;
+    std::fs::write(app.join("packages/extra/seed.ts"), "export default async () => { throw new Error('broken seed') }\n").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut options = Harness::options(&app, &data, listener.local_addr().unwrap().port());
+    options.seed = Some(None);
+    let threads = options.threads.clone();
+    let (_sender, source) = ferrobase::dev::change::ChannelSource::new();
+    let error = ferrobase::dev::session::DevSession::start(options, Box::new(source)).await.err().expect("the start fails");
+    drop(listener);
+    assert!(format!("{error:#}").contains("broken seed"), "{error:#}");
+    assert_eq!(threads.lock_holders(), 0, "the process holds the lock of the data directory after the failed start");
+    assert_eq!(column(&table(&db_of(&data), "users"), "email"), ["ann@example.test"]);
+}
+
+/// Fix round 1, item 9: a restart of the backend does not seed again. The log has one snapshot, one restore and one seed run
+/// after the start and after the restart.
+#[tokio::test]
+async fn a_dev_restart_does_not_seed_again() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let (dir, app, data) = dev::copy_app(&fixture(), &SEEDED);
+    let mut h = Harness::start_on(&app, &data, vec![dir], |options| options.seed = Some(None)).await;
+    let counts = |capture: &ferrobase_testlog::Capturing| {
+        (capture.named("seed_snapshot_made").len(), capture.named("seed_snapshot_restored").len(), capture.named("seed_done").len())
+    };
+    let before = counts(&capture);
+    assert_eq!(before.0, 1);
+    let source = std::fs::read_to_string(app.join("packages/demo/server/index.ts")).unwrap();
+    h.send_one(h.write("packages/demo/server/index.ts", &format!("{source}\nhooks.before('demo/logs', 'create', () => {{}})\n")));
+    assert_eq!(backend_state(&mut h).await, BackendState::Restarted);
+    assert_eq!(counts(&capture), before, "the restart seeded nothing");
+    h.stop().await;
+}
+
+/// Task 8, fix round 1, item 9: `dev` has none of the test control routes. `/_test/session` mints a session for any email,
+/// so it must not be there; the answer is the one of `serve` for a route that does not exist (405 and `Allow: GET, HEAD`).
+#[tokio::test]
+async fn dev_has_no_test_session_route() {
+    let h = start().await;
+    let head = format!("POST /_test/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 0", h.port);
+    let (status, headers) = h.raw(&head).await;
+    assert!(matches!(status, 404 | 405), "{status} {headers:?}");
+    h.stop().await;
 }

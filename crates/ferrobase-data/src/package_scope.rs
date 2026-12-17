@@ -178,11 +178,29 @@ impl PackageDb {
     ) -> Result<T, WriteError> {
         let scope = self.scope.clone();
         // The layer is pushed inside the closure, which runs on the writer: the capture of the writer is not judged.
-        let (_, value) = self.database.package_write(move |tx| match scope.run(tx, || work(tx)) {
+        let (_, value) = self.database.package_write(move |tx| scope.write_in(tx, work))?;
+        Ok(value)
+    }
+
+    /// The scope of the package: [`Database::seed_put`] takes it to push the layer around the work of a seed.
+    #[must_use]
+    pub fn scope(&self) -> PackageScope {
+        (*self.scope).clone()
+    }
+}
+
+impl PackageScope {
+    /// Runs `work` in `tx` with the layer of this scope pushed (on the writer thread). A refusal of the layer gives
+    /// `WriteError::PackageScope`, also when `work` ignored the error of the refused statement.
+    pub(crate) fn write_in<T>(
+        self: &Arc<Self>,
+        tx: &rusqlite::Transaction<'_>,
+        work: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError>,
+    ) -> Result<T, WriteError> {
+        match self.run(tx, || work(tx)) {
             Ok(value) => Ok(value),
             Err(Scoped::Refused(message)) => Err(WriteError::PackageScope(refusal_text(message))),
             Err(Scoped::Failed(error)) => Err(error),
-        })?;
-        Ok(value)
+        }
     }
 }

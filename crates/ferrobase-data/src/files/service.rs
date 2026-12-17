@@ -417,16 +417,16 @@ impl Files {
         let Some(temp) = slot.take() else { return Err(PutError::Storage("the file store lost the temp file".to_string())) };
         self.store.put(&hash, temp).await.map_err(|error| io_error(&error))?;
         let now = u64::try_from(self.now_ms()).unwrap_or(0);
-        let mut random = [0_u8; 10];
-        getrandom::fill(&mut random).map_err(|_| PutError::Storage("the file store has no random bytes".to_string()))?;
-        let new = NewFile {
-            id: new_ulid(now, random),
-            hash,
-            size,
-            file_type: sniff(&head, put.claimed_type),
-            name: put.name.to_string(),
-            owner: put.owner.cloned(),
+        let id = match self.database.seed() {
+            Some(seed) => seed.writer_id(),
+            None => {
+                let mut random = [0_u8; 10];
+                getrandom::fill(&mut random).map_err(|_| PutError::Storage("the file store has no random bytes".to_string()))?;
+                new_ulid(now, random)
+            }
         };
+        let new =
+            NewFile { id, hash, size, file_type: sniff(&head, put.claimed_type), name: put.name.to_string(), owner: put.owner.cloned() };
         match self.run(FilesOp::Create(new)).await.map_err(|error| storage_error(&error))? {
             FilesAnswer::Created(record) => Ok(record),
             _ => Err(PutError::Storage("the file store gave a wrong answer".to_string())),

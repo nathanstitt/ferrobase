@@ -14,7 +14,7 @@ use crate::{
     database::{CommitMark, MAX_STORED_MESSAGE, MAX_STORED_NAME, Op, QueryError, WriteError, capped},
     expand::ExpandPlan,
     expr::Expr,
-    names::{CollectionName, RowId},
+    names::{CollectionName, PackageName, RowId},
     order::OrderTerm,
     raw_sql::{SqlRow, SqlScope, SqlValue},
     scalar::{Row, User},
@@ -403,6 +403,32 @@ pub enum TxRequest {
     /// One KV operation (ruling 20): a set or a delete is a row of `_kv` in the transaction, and exists exactly when it
     /// commits. The answer is [`TxReply::Kv`]. A guard gets `unavailable_here`.
     Kv(crate::kv::KvOp),
+    /// `seed.owned` (ruling 26): whether the row is in `_seeded` for (`package`, `env`). The answer is
+    /// [`TxReply::Allowed`]. A guard gets `unavailable_here`.
+    SeedOwned {
+        /// The package of the seed.
+        package: PackageName,
+        /// The environment of the run.
+        env: String,
+        /// The collection of the row.
+        collection: CollectionName,
+        /// The id of the row.
+        id: RowId,
+    },
+    /// `seed.mark` (ruling 26): puts the row in `_seeded` for (`package`, `env`) with the run `run`, in the open
+    /// transaction. The answer is [`TxReply::Done`]. A guard gets `unavailable_here`.
+    SeedMark {
+        /// The package of the seed.
+        package: PackageName,
+        /// The environment of the run.
+        env: String,
+        /// The collection of the row.
+        collection: CollectionName,
+        /// The id of the row.
+        id: RowId,
+        /// The number of the run in `_seed_runs`.
+        run: i64,
+    },
     /// Ends an explicit transaction ([`crate::TxHandle`]) with its commit: the answer is [`TxReply::Committed`] after
     /// the commit and its publish. The commit survives a crash of the process; a power loss can lose it (spec section
     /// 8.10). A hook gets `unavailable_here`: it cannot end the transaction of its write.

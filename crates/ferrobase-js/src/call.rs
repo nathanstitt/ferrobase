@@ -63,6 +63,11 @@ pub enum CallTarget {
         /// The index of the registration.
         index: usize,
     },
+    /// The seed of a package.
+    Seed {
+        /// The index of the registration.
+        index: usize,
+    },
 }
 
 impl CallTarget {
@@ -77,6 +82,7 @@ impl CallTarget {
             CallTarget::Route { index } => ("route", index),
             CallTarget::Registry { index } => ("registry", index),
             CallTarget::MigrationStep { index } => ("migrationStep", index),
+            CallTarget::Seed { index } => ("seed", index),
         }
     }
 }
@@ -108,6 +114,9 @@ pub struct CallStart {
     /// the request, so that the cap does not depend on when the caller serves the request. `None` for a call whose
     /// caller takes the permit when it serves the request.
     pub permits: Option<Arc<tokio::sync::Semaphore>>,
+    /// The turn limit of this call, when it is not the one of the thread (`RuntimeKind::Shared::turn_limit`): the seed
+    /// call of a pool with `PoolSettings::seed_turn_limit` (plan 4d, ruling 46). `None` keeps the one of the thread.
+    pub turn_limit: Option<std::time::Duration>,
 }
 
 impl std::fmt::Debug for CallStart {
@@ -249,6 +258,7 @@ pub(crate) struct Begun {
     pub(crate) deadline: Instant,
     pub(crate) trace: TraceContext,
     pub(crate) clock: Option<Arc<dyn Clock>>,
+    pub(crate) turn_limit: Option<std::time::Duration>,
 }
 
 impl std::fmt::Debug for Begun {

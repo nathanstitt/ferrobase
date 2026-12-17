@@ -137,6 +137,7 @@ function packageContext(natives) {
         configGet: natives.configGet,
         request: natives.request,
         requestBytes: natives.requestBytes,
+        seedRowId: natives.seedRowId,
         log: natives.log,
         jobNames: new MapConstructor(),
         txDb: null,
@@ -267,6 +268,17 @@ function registerMigrationStep(P, key, up, down) {
     }
     register(P, 'migrationStep', 'a data step', null, 'up', key, null, up)
     if (typeof down === 'function') register(P, 'migrationStep', 'a data step', null, 'down', key, null, down)
+}
+
+/**
+ * The hidden registration of the seed of a package (plan 4d, ruling 23): the entry that the build generates calls it with
+ * the default export of `seed.ts`. It is not in `server.d.ts`; a call after the load throws `unavailable_here`.
+ */
+function registerSeed(P, run) {
+    if (typeof run !== 'function') {
+        throw new TypeErrorConstructor('the default export of a seed is not a function')
+    }
+    register(P, 'seed', 'a seed', null, null, null, null, run)
 }
 
 /** The `attempts` option as Rust reads it: null when it is not given, NaN when it cannot be a number of attempts. */
@@ -1620,6 +1632,151 @@ async function runRegistry(entry, context) {
     return { __proto__: null, result: JSONStringify(answer), record: null }
 }
 
+/** The answer text of a seed request; an error is thrown as its `FerrobaseError`. */
+async function seedAsk(P, op, fields) {
+    return askIn(P, sideRequest(op, newSideHandle(), fields))
+}
+
+/** The fields of `ctx.users.create` that the user gave: `id` goes only when it is given. */
+function seedUserFields(user) {
+    if (user === null || typeof user !== 'object') throw new TypeErrorConstructor('ctx.users.create: the user must be an object')
+    const fields = {}
+    const names = ['email', 'role', 'password', 'name', 'username', 'superuser', 'id']
+    for (let i = 0; i < names.length; i++) {
+        const value = user[names[i]]
+        if (value !== undefined) defineValue(fields, names[i], value)
+    }
+    return fields
+}
+
+/**
+ * A request of `ctx.put` for the record of seeding, in the open transaction of the put: `seed.owned` answers `{ allowed }`
+ * and `seed.mark` `{ done }`. It names the collection and the row only: Rust takes the package, the environment and the run
+ * from the call (a seed request of any other call is `unavailable_here`).
+ */
+function seedRecord(P, op, collection, id) {
+    return askIn(P, { __proto__: null, op, name: 'ctx.put', view: 'tx', as: null, collection, id })
+}
+
+/** The fields of `row` but its `id`, as an object of its own: the values that a put sets on a row that the seed owns. */
+function fieldsOf(row) {
+    const fields = {}
+    const keys = ReflectOwnKeys(row)
+    for (let i = 0; i < keys.length; i++) {
+        if (typeof keys[i] === 'string' && keys[i] !== 'id') defineValue(fields, keys[i], row[keys[i]])
+    }
+    return fields
+}
+
+/** Whether the row `found` has each of the values `fields` gives for `names`. A value that is not a primitive is compared as JSON. */
+function sameFields(found, fields, names) {
+    for (let i = 0; i < names.length; i++) {
+        const given = fields[names[i]]
+        const has = found[names[i]]
+        if (given === has) continue
+        if (given === null || has === null || typeof given !== 'object' || typeof has !== 'object') return false
+        if (JSONStringify(given) !== JSONStringify(has)) return false
+    }
+    return true
+}
+
+/**
+ * `ctx.put(collection, row)` (plan 4d, ruling 26): the reentrant write of a seed, in one transaction with full authority
+ * (hooks and validation apply). A row that does not exist is created; a row that the seed owns (the record of seeding has
+ * it for this package, environment and collection) is updated with the fields that `row` gives; any other row is a row of a
+ * user, or of another package or environment, and is `seed_row_not_seeded`, which rolls the transaction back. The row is
+ * marked in the same transaction.
+ */
+async function seedPut(P, collection, row) {
+    if (typeof collection !== 'string') throw typeError('ctx.put', 'the collection must be text')
+    if (!isPlainObject(row)) {
+        throw new FerrobaseError('invalid_row', 'ctx.put needs a row with a text id: use ctx.id(key) or ctx.newId()')
+    }
+    // Each property is read one time, so that an accessor or a Proxy cannot give the row one id and the mark another.
+    const id = row.id
+    if (typeof id !== 'string' || id === '') {
+        throw new FerrobaseError('invalid_row', 'ctx.put needs a row with a text id: use ctx.id(key) or ctx.newId()')
+    }
+    const fields = fieldsOf(row)
+    const created = { id }
+    const names = ReflectOwnKeys(fields)
+    for (let i = 0; i < names.length; i++) defineValue(created, names[i], fields[names[i]])
+    await P.db.transaction(async (tx) => {
+        const owned = (await seedRecord(P, 'seed.owned', collection, id)).allowed
+        const found = await tx.get(collection, id)
+        if (found === null) {
+            await tx.create(collection, created)
+        } else if (owned) {
+            // A put of the values that the row has changes nothing: no `_version`, no sequence number, no change for a client.
+            if (names.length > 0 && !sameFields(found, fields, names)) await tx.update(collection, id, fields)
+        } else {
+            throw new FerrobaseError(
+                'seed_row_not_seeded',
+                `the row ${id} of ${collection} is not a row that this seed wrote: a seed never changes it`
+            )
+        }
+        await seedRecord(P, 'seed.mark', collection, id)
+    })
+}
+
+/**
+ * The call of a seed (plan 4d, ruling 10): `run(ctx)` with `env`, `id`, `put`, `db`, `files`, `log`, `newId`, `users` and
+ * `assets`. A seed gets no `fetch`, no timer, no mail and no push (`checkNotInSeed`).
+ */
+async function runSeed(entry, context) {
+    const P = entry.P
+    const env = context.env
+    const files = filesOf(P)
+    const ctx = ObjectFreeze({
+        env,
+        id(key) {
+            const id = typeof key === 'string' ? P.seedRowId(env, key) : null
+            if (typeof id !== 'string') {
+                throw new FerrobaseError('seed_id_key', 'a key of ctx.id is a text of 1 to 200 bytes with no control character')
+            }
+            return id
+        },
+        put(collection, row) {
+            return seedPut(P, collection, row)
+        },
+        db: P.db,
+        files,
+        log: logOf(P),
+        newId,
+        users: ObjectFreeze({
+            async create(user) {
+                return seedAsk(P, 'seed.users.create', seedUserFields(user))
+            },
+            async get(email) {
+                return (await seedAsk(P, 'seed.users.get', { email })).user
+            },
+            async list(options) {
+                const fields = {}
+                if (options !== undefined && options !== null) {
+                    if (options.seeded !== undefined) defineValue(fields, 'seeded', options.seeded)
+                    if (options.after !== undefined) defineValue(fields, 'after', options.after)
+                    if (options.limit !== undefined) defineValue(fields, 'limit', options.limit)
+                }
+                return (await seedAsk(P, 'seed.users.list', fields)).users
+            },
+            async delete(email) {
+                return (await seedAsk(P, 'seed.users.delete', { email })).deleted
+            },
+        }),
+        assets: ObjectFreeze({
+            async read(path) {
+                const message = sideRequest('seed.asset', newSideHandle(), { path })
+                const pair = await P.requestBytes(JSONStringify(safeCopy(message, 0, null)), undefined)
+                const answer = JSONParse(pair[0])
+                if (answer.error !== undefined) throw new FerrobaseError(answer.error.code, answer.error.message)
+                return pair[1]
+            },
+        }),
+    })
+    await entry.run(ctx)
+    return { __proto__: null, result: 'null', record: null }
+}
+
 /**
  * The entry function of the calls. Rust calls it with the kind and the index of the registration and the context
  * object as JSON text; its promise gives the JSON text of the result (`null` for `undefined`), and for a create or
@@ -1649,6 +1806,7 @@ async function runCall(kind, index, input) {
     // `Response`: `web/route.js`. The module's `db` has no place in it, so `dbFor('route')` gives an object that throws.
     if (kind === 'route') return runRoute(entry, context)
     if (kind === 'registry') return runRegistry(entry, context)
+    if (kind === 'seed') return runSeed(entry, context)
     if (kind === 'migrationStep') {
         // A data step has `sql` only: no record API (it checks the current schema, which the migration does not have yet),
         // no `db`, no `kv`, no `jobs.enqueue`.
@@ -1734,6 +1892,7 @@ export function bind() {
         newId,
         log: logOf(P),
         __registerMigrationStep: (key, up, down) => registerMigrationStep(P, key, up, down),
+        __registerSeed: (run) => registerSeed(P, run),
     })
 }
 
@@ -2003,6 +2162,18 @@ delete globalThis.performance
     })
     ReflectDefineProperty(NativeDate.prototype, 'constructor', { __proto__: null, value: ShiftedDate, writable: true, configurable: true, enumerable: false })
     ReflectDefineProperty(globalThis, 'Date', { __proto__: null, value: ShiftedDate, writable: true, configurable: true, enumerable: false })
+}
+
+// `Math.random()` reads the seed stream of the call (`native.mathRandom`); with no seed source (or while a module loads)
+// the native gives -1 and the original function answers. Taken here, before app code runs.
+{
+    const originalRandom = Math.random
+    const mathRandom = native.mathRandom
+    const random = () => {
+        const value = mathRandom()
+        return value === -1 ? originalRandom() : value
+    }
+    ReflectDefineProperty(Math, 'random', { __proto__: null, value: random, writable: true, configurable: true, enumerable: false })
 }
 
 // The test-only object `__test` (feature `test-support`). Its functions work at a load too.

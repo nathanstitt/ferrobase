@@ -43,6 +43,7 @@ async fn build_with_files(app: &Path, names: &[&str]) -> (Result<ServerBundle, B
             entry: dir.join("server/index.ts").is_file().then_some("server/index.ts"),
             version: "1.2.3",
             fields_module: None,
+            seed: None,
         })
         .collect();
     build_server_bundle_with_files(app, &inputs, "app").await
@@ -252,13 +253,27 @@ async fn a_package_name_that_breaks_the_grammar_is_refused_at_input() {
     let dir = app(&[("packages/notes/server/index.ts", NOTES_INDEX)]);
     let notes = dir.path().join("packages/notes");
     for bad in ["Notes", "no tes", "notes/../x", "app", "core", "", "9notes", "a\"b"] {
-        let input = ServerPackageInput { name: bad, dir: &notes, entry: Some("server/index.ts"), version: "1.0.0", fields_module: None };
+        let input = ServerPackageInput {
+            name: bad,
+            dir: &notes,
+            entry: Some("server/index.ts"),
+            version: "1.0.0",
+            fields_module: None,
+            seed: None,
+        };
         let (result, _) = build_server_bundle_with_files(dir.path(), &[input], "app").await;
         let error = result.expect_err(bad);
         assert!(matches!(&error, BuildError::ServerBundle(diagnostics) if diagnostics.len() == 1), "{bad:?}: {error:?}");
         assert!(error.to_string().contains("package name"), "{bad:?}: {error}");
     }
-    let input = ServerPackageInput { name: "notes", dir: &notes, entry: Some("server/index.ts"), version: "1.0.0", fields_module: None };
+    let input = ServerPackageInput {
+        name: "notes",
+        dir: &notes,
+        entry: Some("server/index.ts"),
+        version: "1.0.0",
+        fields_module: None,
+        seed: None,
+    };
     assert!(build_server_bundle_with_files(dir.path(), &[input], "app").await.0.is_ok());
 }
 
@@ -270,7 +285,8 @@ async fn the_entry_is_the_file_of_the_manifest() {
         ("packages/notes/server/index.ts", "import { hooks } from 'ferrobase:server'\nhooks.use('code-of-the-default-entry')\n"),
     ]);
     let notes = dir.path().join("packages/notes");
-    let input = ServerPackageInput { name: "notes", dir: &notes, entry: Some("src/main.ts"), version: "1.0.0", fields_module: None };
+    let input =
+        ServerPackageInput { name: "notes", dir: &notes, entry: Some("src/main.ts"), version: "1.0.0", fields_module: None, seed: None };
     let bundle = build_server_bundle_with_files(dir.path(), &[input], "app").await.0.unwrap();
     assert!(code_of(&bundle, "server/notes.js").contains("code-of-the-manifest-entry"));
     assert!(!code_of(&bundle, "server/notes.js").contains("code-of-the-default-entry"));
@@ -323,8 +339,16 @@ async fn the_fields_module_is_checked_for_each_package_with_its_own_text() {
                 entry: Some("server/index.ts"),
                 version: "1.0.0",
                 fields_module: Some(notes_text),
+                seed: None,
             },
-            ServerPackageInput { name: "crm", dir: &crm, entry: Some("server/index.ts"), version: "1.0.0", fields_module: Some(crm_text) },
+            ServerPackageInput {
+                name: "crm",
+                dir: &crm,
+                entry: Some("server/index.ts"),
+                version: "1.0.0",
+                fields_module: Some(crm_text),
+                seed: None,
+            },
         ];
         let root = dir.path().to_path_buf();
         async move { build_server_bundle_with_files(&root, &inputs, "my-app").await.0 }
@@ -385,13 +409,13 @@ fn one_rule_chooses_the_server_entry_of_a_package() {
         ("packages/none/manifest.ts", "export default {}\n"),
     ]);
     let at = |name: &str| dir.path().join("packages").join(name);
-    let entry = |name: &str, declared: Option<&str>| ferrobase_build::server_entry(&at(name), declared);
+    let entry = |name: &str, declared: Option<&str>| ferrobase_build::server_entry(&at(name), declared, None);
     assert_eq!(entry("plain", None), Some(ferrobase_build::ServerEntry::File("server/index.ts".to_string())));
     assert_eq!(entry("moved", Some("src/main.ts")), Some(ferrobase_build::ServerEntry::File("src/main.ts".to_string())));
     assert_eq!(entry("moved", None), Some(ferrobase_build::ServerEntry::File("server/index.ts".to_string())));
-    assert_eq!(entry("steps", None), Some(ferrobase_build::ServerEntry::DataStepsOnly));
+    assert_eq!(entry("steps", None), Some(ferrobase_build::ServerEntry::Generated));
     assert_eq!(entry("none", None), None);
-    assert_eq!(ferrobase_build::ServerEntry::DataStepsOnly.file(), None);
+    assert_eq!(ferrobase_build::ServerEntry::Generated.file(), None);
     assert_eq!(ferrobase_build::ServerEntry::File("a.ts".to_string()).file(), Some("a.ts"));
 }
 

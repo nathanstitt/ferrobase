@@ -32,8 +32,13 @@ data-encoding.workspace = true
 # The check of the endpoint in a stored store identity (part 1e-5).
 url.workspace = true
 
+# The seeded streams of a seed run (plan 4d, ruling 3).
+rand_chacha.workspace = true
+
 [dev-dependencies]
 ferrobase-data = { path = ".", features = ["test-support"] }
+# Fact B1 of plan 4d: the stream of a seed is the ChaCha20 keystream.
+chacha20 = "0.10"
 # `trace`: a test counts the statements that a write runs.
 rusqlite = { workspace = true, features = ["trace"] }
 proptest.workspace = true

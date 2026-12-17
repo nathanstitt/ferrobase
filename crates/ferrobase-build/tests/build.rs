@@ -62,6 +62,11 @@ fn write_file(app: &Path, relative: &str, text: &str) {
     std::fs::write(file, text).unwrap();
 }
 
+/// The starts of the package `notes`, with the `server` of its compiled manifest.
+fn notes_starts(server: &str) -> ferrobase_build::ServerEntries {
+    ferrobase_build::ServerEntries::from([("notes".to_string(), ferrobase_build::ServerStart::of(Some(server), None))])
+}
+
 /// The web build of `app` fails with `ServerCodeImported`; gives the importer and the import, and asserts that the
 /// server marker is in no output file.
 async fn refused_web_build(app: &Path) -> (String, String) {
@@ -106,6 +111,52 @@ async fn a_web_module_that_imports_a_file_of_the_server_directory_is_refused() {
         .unwrap();
 }
 
+/// The seed of a package is server code: a web module that imports it, or a file that it imports, is refused.
+#[tokio::test]
+async fn a_web_module_that_imports_the_seed_of_a_package_is_refused() {
+    let app = tiny_web_app("import { secret } from '../packages/notes/seed'\nexport default function Page() { return secret }\n");
+    write_file(app.path(), "packages/notes/seed.ts", "import { secret } from './lib/secret'\nexport { secret }\n");
+    write_file(app.path(), "packages/notes/lib/secret.ts", SERVER_SECRET);
+    assert_eq!(refused_web_build(app.path()).await, ("app/index.tsx".to_string(), "../packages/notes/seed".to_string()));
+
+    let app = tiny_web_app("import { secret } from '../packages/notes/lib/secret'\nexport default function Page() { return secret }\n");
+    write_file(app.path(), "packages/notes/seed.ts", "import { secret } from './lib/secret'\nexport { secret }\n");
+    write_file(app.path(), "packages/notes/lib/secret.ts", SERVER_SECRET);
+    assert_eq!(refused_web_build(app.path()).await, ("app/index.tsx".to_string(), "../packages/notes/lib/secret".to_string()));
+
+    // The twin: a file of the app that is named `seed` and belongs to no package is no server code.
+    let app = tiny_web_app("import { known } from '../lib/seed'\nexport default function Page() { return known }\n");
+    write_file(app.path(), "lib/seed.ts", "export const known = 1\n");
+    let out = tempfile::tempdir().unwrap();
+    ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+        .await
+        .unwrap();
+}
+
+/// A manifest `seed` at another path is server code too, and so is what it imports; the default `seed.ts` is then no seed.
+#[tokio::test]
+async fn a_web_module_that_imports_a_seed_at_a_custom_path_is_refused() {
+    let starts =
+        ferrobase_build::ServerEntries::from([("notes".to_string(), ferrobase_build::ServerStart::of(None, Some("lib/start-seed.ts")))]);
+    for import in ["../packages/notes/lib/start-seed", "../packages/notes/lib/secret"] {
+        let app =
+            tiny_web_app(&format!("import * as server from '{import}'\nexport default function Page() {{ return String(server) }}\n"));
+        write_file(app.path(), "packages/notes/lib/start-seed.ts", "import { secret } from './secret'\nexport default secret\n");
+        write_file(app.path(), "packages/notes/lib/secret.ts", SERVER_SECRET);
+        assert_eq!(refused_web_build_with(app.path(), starts.clone()).await, ("app/index.tsx".to_string(), import.to_string()), "{import}");
+    }
+    // The twin: a file that the seed does not import is client code.
+    let app = tiny_web_app("import { known } from '../packages/notes/lib/client'\nexport default function Page() { return known }\n");
+    write_file(app.path(), "packages/notes/lib/start-seed.ts", "import { secret } from './secret'\nexport default secret\n");
+    write_file(app.path(), "packages/notes/lib/secret.ts", SERVER_SECRET);
+    write_file(app.path(), "packages/notes/lib/client.ts", "export const known = 1\n");
+    let out = tempfile::tempdir().unwrap();
+    let watch = ferrobase_build::CompileWatch::default().with_server_entries(starts);
+    ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, watch, ..Default::default() })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_web_module_that_imports_a_file_of_the_server_directory_through_a_symlink_is_refused() {
     // A link to a file of `server/`, and a link to the directory: the guard judges the canonical path.
@@ -142,7 +193,7 @@ async fn a_web_module_that_imports_a_file_of_the_server_graph_outside_the_server
         write_file(app.path(), "packages/notes/manifest.ts", manifest);
         write_file(app.path(), "packages/notes/src/main.ts", main);
         write_file(app.path(), "packages/notes/src/lib/secret.ts", SERVER_SECRET);
-        let entries = ferrobase_build::ServerEntries::from([("notes".to_string(), "src/main.ts".to_string())]);
+        let entries = notes_starts("src/main.ts");
         assert_eq!(refused_web_build_with(app.path(), entries).await, ("app/index.tsx".to_string(), import.to_string()), "{import}");
     }
     // A file of the package that the server entry does not import is client code.
@@ -152,7 +203,7 @@ async fn a_web_module_that_imports_a_file_of_the_server_graph_outside_the_server
     write_file(app.path(), "packages/notes/src/lib/secret.ts", SERVER_SECRET);
     write_file(app.path(), "packages/notes/src/client.ts", "export const known = 1\n");
     let out = tempfile::tempdir().unwrap();
-    let entries = ferrobase_build::ServerEntries::from([("notes".to_string(), "src/main.ts".to_string())]);
+    let entries = notes_starts("src/main.ts");
     let watch = ferrobase_build::CompileWatch::default().with_server_entries(entries);
     ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, watch, ..Default::default() })
         .await
