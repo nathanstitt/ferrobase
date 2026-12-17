@@ -3,9 +3,10 @@
 //! (ruling 30) and the stop of `serve` during an operation (ruling 51).
 //!
 //! The steps: (1) the plan, with the one-run mutex taken (ruling 2); (2) the record; (3) the build of the web files and
-//! the server bundle into `<data>/packages/ops/<id>/`; (4) the memory check, the load of the new pool, its services and the
-//! secret keys of the new set, then the stop of each uninstalled Rust package (ruling 7); (5) and (6) one hold of the
-//! writer: the backup, the migration transaction and the swap; (7) the drain of the old pool.
+//! the server bundle into `<data>/packages/ops/<id>/`, and of the native bundles of `serve --native` into its `native/`
+//! (Task 14); (4) the memory check, the load of the new pool, its services and the secret keys of the new set, then the
+//! stop of each uninstalled Rust package (ruling 7); (5) and (6) one hold of the writer: the backup, the migration
+//! transaction and the swap; (7) the release of the native bundles to the update store, then the drain of the old pool.
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, PoisonError, Weak},
@@ -64,6 +65,10 @@ pub(crate) struct OperationsParts {
     pub(crate) source_maps: bool,
     /// `serve --prebuilt`: each operation is refused with `needs_app_source` (ruling 27).
     pub(crate) prebuilt: bool,
+    /// The native side of `serve`: step 3 builds the bundles of its platforms, step 7 releases them (Task 14).
+    pub(crate) native: crate::NativeServe,
+    /// The update service of `serve`, which step 7 loads again after a release; none when `serve` serves no update.
+    pub(crate) ota: Option<Arc<crate::ota::OtaService>>,
 }
 
 /// The package operations of one `serve`: the control ops, and the task of the operation that runs.
@@ -480,10 +485,12 @@ impl Operations {
             if fault::is(OpFault::Build) {
                 return Err(failed("build_failed", "build", "the build failed (test fault)".to_string()));
             }
-            self.build(&planned, ops_dir, dir).await.map_err(|message| failed("build_failed", "build", message))
+            let loaded = self.build(&planned, ops_dir, dir).await.map_err(|message| failed("build_failed", "build", message))?;
+            let native = self.build_native(&planned, ops_dir).await.map_err(|message| failed("build_failed", "build", message))?;
+            Ok((loaded, native))
         });
-        let loaded = match built.await {
-            Ok(loaded) => loaded,
+        let (loaded, native) = match built.await {
+            Ok(built) => built,
             Err(ended) => return ended,
         };
         step_line(id, "build", "ok");
@@ -645,15 +652,91 @@ impl Operations {
             cron.pool_replaced();
         }
 
-        // Step 7: the drain of the old pool (ruling 30); a stop cuts it (ruling 51).
-        let drained = self.drain(context, &old).await;
+        // Step 7: the release of the native bundles, then the drain of the old pool (ruling 30). A stop before the release
+        // skips it; a stop cuts the drain (ruling 51).
+        let published = if *self.stop.borrow() && !native.is_empty() {
+            step_line(id, "publish", "failed");
+            Err(step_error("stopped", "publish", "the server stopped before the release of the native bundles"))
+        } else {
+            self.publish(context, id, native).await
+        };
+        self.drain(context, &old).await;
         drop(old);
-        match (committed, drained) {
-            (Some(error), _) => (OpState::DoneWithErrors, Some(error)),
-            // The change is complete: the stop cut only the wait of the drain. (The publish of step 7 is Task 14's; a stop
-            // that cuts it ends the row `done_with_errors`, ruling 51.)
-            (None, Drain::Stopped | Drain::Ended) => (OpState::Done, None),
+        match (committed, published) {
+            (Some(error), _) | (None, Err(error)) => (OpState::DoneWithErrors, Some(error)),
+            // The change is complete and released: a stop cut only the wait of the drain.
+            (None, Ok(())) => (OpState::Done, None),
         }
+    }
+
+    /// Step 3, the native side: builds the bundle of each platform of `serve --native` (not one of a `--prebuilt-native`
+    /// directory) for the new set into `<ops_dir>/native/<platform>`. None with no `--native`.
+    async fn build_native(&self, planned: &Planned, ops_dir: &Path) -> Result<Vec<crate::ota::BuiltNative>, String> {
+        let native = &self.parts.native;
+        let platforms = crate::ota::operation_platforms(native);
+        for platform in native.platforms.iter().filter(|platform| !platforms.contains(platform)) {
+            tracing::warn!(
+                event = "operation_prebuilt_native_kept",
+                %platform,
+                "operation_prebuilt_native_kept: the {platform} bundle of --prebuilt-native is not built again; its clients keep it"
+            );
+        }
+        if platforms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let app = &planned.new_app;
+        let schema_version = backend::schema_version_of(app).map_err(|error| format!("{error:#}"))?;
+        let server_entries = backend::server_entries_of(app);
+        let inputs =
+            crate::ota::NativeBuildInputs { data: &self.parts.data, server_entries: &server_entries, schema_version: &schema_version };
+        crate::ota::build_native_for(&app.dir, &platforms, &ops_dir.join("native"), inputs).await.map_err(|error| format!("{error:#}"))
+    }
+
+    /// Step 7, the release: imports and releases each native bundle of step 3 with the source `serve`, loads the update
+    /// service again, and closes each native socket whose update is now stale (ruling 18). A failure is one `error` line
+    /// `operation_release_failed` and the error `{code, step: "publish", message}`: the new generation serves, and
+    /// `ferrobase ota publish` can release the bundle again.
+    async fn publish(&self, context: &Context, id: &str, native: Vec<crate::ota::BuiltNative>) -> Result<(), Value> {
+        if native.is_empty() {
+            return Ok(());
+        }
+        let failed = |code: &str, message: String| {
+            step_line(id, "publish", "failed");
+            tracing::error!(event = "operation_release_failed", operation = %id, code, "operation_release_failed: {message}");
+            step_error(code, "publish", &message)
+        };
+        let dirs: Vec<String> = native.iter().map(|built| built.dir.display().to_string()).collect();
+        let again = format!("the bundles in {} were not released; `ferrobase ota publish` can release them", dirs.join(", "));
+        #[cfg(feature = "test-support")]
+        if fault::is(OpFault::Publish) {
+            return Err(failed("release_failed", format!("the release failed (test fault): {again}")));
+        }
+        let store = crate::ota::Store::open(&self.parts.data);
+        let channel = self.parts.native.channel.clone().unwrap_or_else(crate::ota::Channel::production);
+        let plain_js = if self.parts.native.allow_plain_js { crate::ota::PlainJs::Allow } else { crate::ota::PlainJs::Refuse };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+        let released = match blocking(move || crate::ota::release_built(&store, &channel, &native, plain_js, now)).await {
+            Ok(Ok(released)) => released,
+            Ok(Err(error)) => return Err(failed(error.code(), format!("{error}: {again}"))),
+            Err(error) => return Err(failed("release_failed", format!("{}: {again}", error.message))),
+        };
+        for (imported, line) in &released {
+            tracing::info!(
+                operation = %id,
+                platform = %imported.platform,
+                fingerprint = %imported.fingerprint,
+                update_id = %imported.update_id,
+                current = %line.current,
+                "operation_released: the native bundle is released"
+            );
+        }
+        if let Some(service) = &self.parts.ota {
+            service.reload().await;
+        }
+        // A native client of the update of before now gets 4005; a client of another update keeps its socket.
+        context.hub.close_stale();
+        step_line(id, "publish", "ok");
+        Ok(())
     }
 
     /// Step 3: builds the web files and the server bundle of the new set into `ops_dir` (ruling 20), and loads them.
@@ -719,7 +802,7 @@ impl Operations {
 
     /// Step 7: waits until the `after` runs and the job runs of the old pool end, or the drain limit, then retires the old
     /// pool on a blocking thread (ruling 30). A stop of `serve` cuts the wait.
-    async fn drain(&self, context: &Context, old: &Arc<Generation>) -> Drain {
+    async fn drain(&self, context: &Context, old: &Arc<Generation>) {
         let old_pool = old.pool.clone();
         let limit = drain_limit();
         let started = std::time::Instant::now();
@@ -737,19 +820,17 @@ impl Operations {
             }
         };
         let mut stop = self.stop.subscribe();
-        let drained = tokio::select! {
+        tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => {
                 tracing::warn!(generation = old.number, "drain_stopped: the server stops; the calls of the old pool are cut");
-                Drain::Stopped
             }
             idle = tokio::time::timeout(limit, quiet) => {
                 if !matches!(idle, Ok(true)) {
                     tracing::warn!(generation = old.number, "drain_limit: calls of the old pool still ran at the drain limit; they are cut");
                 }
-                Drain::Ended
             }
-        };
+        }
         cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         old_pool.wake_waits();
         let retired = old_pool.clone();
@@ -759,7 +840,6 @@ impl Operations {
         tracing::info!(event = "pool_retired", generation = old.number, "pool_retired: the pool of generation {} ended", old.number);
         #[cfg(feature = "test-support")]
         context.live.note_retired(old.number, old_pool);
-        drained
     }
 
     /// `package.ops {id?, wait?}`: the newest rows, or the row of `id`; with `wait`, when the operation ends.
@@ -854,14 +934,6 @@ fn next_generation(
     };
     let next = ferrobase_data::NextGeneration { schema, access: Some(Arc::new(access)) };
     Ok((Arc::new(generation), next))
-}
-
-/// How a drain ended.
-enum Drain {
-    /// The old pool went quiet, or the drain limit came.
-    Ended,
-    /// A stop of `serve` cut the drain.
-    Stopped,
 }
 
 /// The limit of the drain: 30 s; with the feature `test-support`, `FERROBASE_TEST_DRAIN_MS` (read at each operation).

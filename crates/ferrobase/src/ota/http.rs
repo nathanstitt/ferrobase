@@ -111,6 +111,8 @@ struct LineState {
     /// The current release of the index (also of a retired or closed line), for the ready line of `serve`.
     update_id: String,
     bundle_id: String,
+    /// The update id of each release of the line (also of a retired or closed line), for [`ServeBuildCheck`].
+    releases: Vec<String>,
     /// Each file of each verified release of a live line, by asset hash: its path in the store and its size. Empty for
     /// a retired or a closed line.
     assets: Assets,
@@ -250,6 +252,23 @@ impl std::fmt::Debug for OtaService {
     }
 }
 
+/// The [`ferrobase_sync::server::BuildCheck`] of `serve` (ruling 18 of plan 4c): a native `hello` is stale by the loaded
+/// index of the update store ([`OtaService::stale`]). It reads the index in memory only: it never waits for a load or
+/// for the database writer.
+pub struct ServeBuildCheck(pub Arc<OtaService>);
+
+impl ferrobase_sync::server::BuildCheck for ServeBuildCheck {
+    fn stale(&self, platform: ferrobase_sync::protocol::ClientPlatform, build: &str) -> bool {
+        use ferrobase_sync::protocol::ClientPlatform;
+        let platform = match platform {
+            ClientPlatform::Ios => Platform::Ios,
+            ClientPlatform::Android => Platform::Android,
+            ClientPlatform::Web => return false,
+        };
+        self.0.stale(platform, build)
+    }
+}
+
 /// A request that matches the patterns of section 7.
 struct Request<'p> {
     channel: Channel,
@@ -375,6 +394,32 @@ impl OtaService {
         let served = self.inner.shared().served.clone()?;
         let line = served.lines.get(&(channel.as_str().to_string(), platform, fingerprint.to_string()))?;
         Some((line.update_id.clone(), line.bundle_id.clone()))
+    }
+
+    /// Loads the index again when the generation of the store is not the one of the loaded index (a release of an
+    /// operation), as a request does; with no change it loads nothing. A load that fails leaves no index (fail closed).
+    pub async fn reload(&self) {
+        drop(self.index().await);
+    }
+
+    /// Whether the native build `update_id` of `platform` is stale (ruling 18 of plan 4c), by the loaded index: a line
+    /// of the platform holds the id in its releases and its current update is another, and no line of the platform has
+    /// it as its current update. An id that no line holds (the embedded bundle of a store binary, or a pruned update) is
+    /// not stale, nor is each id when no index is loaded.
+    #[must_use]
+    pub fn stale(&self, platform: Platform, update_id: &str) -> bool {
+        let Some(served) = self.inner.shared().served.clone() else { return false };
+        let mut held_as_old = false;
+        for ((_, line_platform, _), line) in &served.lines {
+            if *line_platform != platform {
+                continue;
+            }
+            if line.update_id == update_id {
+                return false;
+            }
+            held_as_old |= line.releases.iter().any(|release| release == update_id);
+        }
+        held_as_old
     }
 
     /// The index generation of the loaded index; none when no index is loaded (a test accessor).
@@ -750,8 +795,14 @@ fn line_state(
     line: &Line,
 ) -> LineState {
     let bundle_id = line.releases.iter().find(|release| release.update_id == line.current).map(|release| release.bundle_id.clone());
-    let state =
-        |kind, assets| LineState { kind, update_id: line.current.clone(), bundle_id: bundle_id.clone().unwrap_or_default(), assets };
+    let releases: Vec<String> = line.releases.iter().map(|release| release.update_id.clone()).collect();
+    let state = |kind, assets| LineState {
+        kind,
+        update_id: line.current.clone(),
+        bundle_id: bundle_id.clone().unwrap_or_default(),
+        releases: releases.clone(),
+        assets,
+    };
     if !line.active {
         return state(LineKind::Retired, HashMap::new());
     }
@@ -882,6 +933,50 @@ mod tests {
         let index = serde_json::json!({"formatVersion": 1, "generation": generation, "nonce": nonce, "channels": {}});
         std::fs::write(root.join("index.json"), serde_json::to_string_pretty(&index).unwrap()).unwrap();
         std::fs::write(root.join("generation"), format!("{generation} {nonce}\n")).unwrap();
+    }
+
+    /// An index of `generation` whose lines (inactive: a load does not verify them) are `(channel, platform, current,
+    /// releases)`, on one fingerprint.
+    fn write_lines(data: &Path, generation: u64, lines: &[(&str, &str, &str, &[&str])]) {
+        let mut channels = serde_json::Map::new();
+        for (channel, platform, current, releases) in lines {
+            let releases: Vec<serde_json::Value> = releases
+                .iter()
+                .map(|id| serde_json::json!({"updateId": id, "bundleId": "0".repeat(20), "releasedAt": "2026-12-07T09:30:00Z", "source": "serve"}))
+                .collect();
+            let line = serde_json::json!({"active": false, "current": current, "releases": releases});
+            channels.insert((*channel).to_string(), serde_json::json!({ *platform: { "1".repeat(20): line } }));
+        }
+        let root = data.join("ota");
+        std::fs::create_dir_all(&root).unwrap();
+        let nonce = format!("{generation:016x}");
+        let index = serde_json::json!({"formatVersion": 1, "generation": generation, "nonce": nonce, "channels": channels});
+        std::fs::write(root.join("index.json"), serde_json::to_string_pretty(&index).unwrap()).unwrap();
+        std::fs::write(root.join("generation"), format!("{generation} {nonce}\n")).unwrap();
+    }
+
+    /// Ruling 18 of plan 4c: an update id is stale when a line of its platform holds it as an older release, and no line
+    /// of the platform has it as its current update; an unknown id, and an id of another platform, are not stale. The
+    /// check reads the loaded index: a release of another process is seen after [`OtaService::reload`].
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_native_build_is_stale_only_when_the_store_holds_it_as_an_older_release() {
+        let (old, new, unknown) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+        let data = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(data.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        write_lines(data.path(), 1, &[("production", "ios", &old, &[&old])]);
+        let service = OtaService::load(data.path(), PlainJs::Refuse);
+        assert!(!service.stale(Platform::Ios, &old), "the current update");
+        write_lines(data.path(), 2, &[("production", "ios", &new, &[&old, &new])]);
+        assert!(!service.stale(Platform::Ios, &old), "the loaded index is the one of before the reload");
+        service.reload().await;
+        assert!(service.stale(Platform::Ios, &old), "an older release of the line");
+        assert!(!service.stale(Platform::Ios, &new), "the current update");
+        assert!(!service.stale(Platform::Ios, &unknown), "an update that the store never had");
+        assert!(!service.stale(Platform::Android, &old), "a platform with no line");
+        // The current update of another line of the platform is not stale.
+        write_lines(data.path(), 3, &[("production", "ios", &new, &[&old, &new]), ("staging", "ios", &old, &[&old])]);
+        service.reload().await;
+        assert!(!service.stale(Platform::Ios, &old), "the current update of the staging line");
     }
 
     /// Review of Task 14, item 5: a load runs on its own, so a request that is dropped while its load runs (a client

@@ -1758,6 +1758,11 @@ async fn start(
     hub.attach_server_code(Arc::new(live::LiveCode(Arc::downgrade(&live))));
     // A web client sends the client build id of its page: the hub refuses a page of another build with 4005.
     hub.set_generation(version.clone(), client_build_id.clone());
+    // A native client sends the update id of its bundle: the hub refuses an update that the store holds on a line whose
+    // current update is another (ruling 18 of plan 4c), by the index that the update service loaded.
+    if let Some(service) = &ota {
+        hub.attach_build_check(Arc::new(ota::ServeBuildCheck(service.clone())));
+    }
     if settings.files.s3_keys_unused {
         tracing::warn!(
             event = "files_s3_keys_unused",
@@ -1906,6 +1911,8 @@ async fn start(
                 rust_packages: rust.clone(),
                 source_maps,
                 prebuilt: prebuilt.is_some(),
+                native: settings.native.clone(),
+                ota: ota.clone(),
             })
         });
         server_ops::ServerOps {
