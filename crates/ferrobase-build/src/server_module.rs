@@ -164,10 +164,14 @@ impl ServerCode {
 /// The entry of the server code of a package that its manifest does not name.
 const DEFAULT_ENTRY: &str = "server/index.ts";
 
+/// The seed file that a manifest without a `seed` gets.
+const SEED_FILE: &str = "seed.ts";
+
 /// The files that the server code of the package at `package` (canonical) starts from: its entry `entry` (the `server` of
-/// its manifest), and its data steps. A file that does not exist is no start; one that cannot be read is an error.
+/// its manifest), its data steps and its seed. A file that does not exist is no start; one that cannot be read is an error.
 fn server_entries(package: &Path, entry: &str) -> Result<Vec<PathBuf>, BuildError> {
-    let mut names = vec![entry.to_string()];
+    // The seed is a start at the default path of the manifest's `seed`: `ServerEntries` carries no other.
+    let mut names = vec![entry.to_string(), SEED_FILE.to_string()];
     let migrations = package.join(MIGRATIONS_DIR);
     match std::fs::read_dir(&migrations) {
         Ok(entries) => {
@@ -1190,7 +1194,7 @@ impl ServerEntry {
 
 /// The one rule that chooses the packages with server code: `declared` (the `server` of the manifest of the package at
 /// `dir`), else `server/index.ts` when it is a file; with neither, the package has server code only when it has a data
-/// step or its `seed` (relative to `dir`) is a file. `None`: the package has no server code. Each server build of the app
+/// step or a `seed` (relative to `dir`, as the manifest names it). `None`: the package has no server code. Each server build of the app
 /// uses this rule.
 #[must_use]
 pub fn server_entry(dir: &Path, declared: Option<&str>, seed: Option<&str>) -> Option<ServerEntry> {
@@ -1200,7 +1204,9 @@ pub fn server_entry(dir: &Path, declared: Option<&str>, seed: Option<&str>) -> O
     if dir.join("server/index.ts").is_file() {
         return Some(ServerEntry::File("server/index.ts".to_string()));
     }
-    (has_data_steps(dir) || seed.is_some_and(|seed| dir.join(seed).is_file())).then_some(ServerEntry::Generated)
+    // A seed that the manifest names counts also when the file is missing: the build then refuses it (`file_refused`), as it
+    // does for a package with an entry file, and the package does not drop out of the build in silence.
+    (has_data_steps(dir) || seed.is_some()).then_some(ServerEntry::Generated)
 }
 
 /// The server build of the packages that the app holds as directories of `packages/` (no manifest is read, so each entry

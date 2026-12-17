@@ -56,6 +56,13 @@ fn a_seed_registers_by_package() {
         other => panic!("a second seed must be refused with seed_twice: {other:?}"),
     }
 
+    // The package of a registration is the one that loads the code: a name that the call gives is not read, and a package
+    // that registers nothing has no seed.
+    let named = format!("{REGISTER}__registerSeed(async () => {{}}, 'extra')\n");
+    let loaded = table(&bundle(&[("demo", &named), ("extra", "export {}\n")])).unwrap_or_else(|error| panic!("the load failed: {error}"));
+    let owners: Vec<&PackageName> = loaded.seeds.keys().collect();
+    assert_eq!(owners, [&name("demo")], "{:?}", loaded.seeds);
+
     let not_a_function = format!("{REGISTER}__registerSeed(3)\n");
     match table(&bundle(&[("demo", &not_a_function)])) {
         Err(error) => assert!(error.to_string().contains("TypeError"), "{error}"),

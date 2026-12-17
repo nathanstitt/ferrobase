@@ -106,6 +106,28 @@ async fn a_web_module_that_imports_a_file_of_the_server_directory_is_refused() {
         .unwrap();
 }
 
+/// The seed of a package is server code: a web module that imports it, or a file that it imports, is refused.
+#[tokio::test]
+async fn a_web_module_that_imports_the_seed_of_a_package_is_refused() {
+    let app = tiny_web_app("import { secret } from '../packages/notes/seed'\nexport default function Page() { return secret }\n");
+    write_file(app.path(), "packages/notes/seed.ts", "import { secret } from './lib/secret'\nexport { secret }\n");
+    write_file(app.path(), "packages/notes/lib/secret.ts", SERVER_SECRET);
+    assert_eq!(refused_web_build(app.path()).await, ("app/index.tsx".to_string(), "../packages/notes/seed".to_string()));
+
+    let app = tiny_web_app("import { secret } from '../packages/notes/lib/secret'\nexport default function Page() { return secret }\n");
+    write_file(app.path(), "packages/notes/seed.ts", "import { secret } from './lib/secret'\nexport { secret }\n");
+    write_file(app.path(), "packages/notes/lib/secret.ts", SERVER_SECRET);
+    assert_eq!(refused_web_build(app.path()).await, ("app/index.tsx".to_string(), "../packages/notes/lib/secret".to_string()));
+
+    // The twin: a file of the app that is named `seed` and belongs to no package is no server code.
+    let app = tiny_web_app("import { known } from '../lib/seed'\nexport default function Page() { return known }\n");
+    write_file(app.path(), "lib/seed.ts", "export const known = 1\n");
+    let out = tempfile::tempdir().unwrap();
+    ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_web_module_that_imports_a_file_of_the_server_directory_through_a_symlink_is_refused() {
     // A link to a file of `server/`, and a link to the directory: the guard judges the canonical path.

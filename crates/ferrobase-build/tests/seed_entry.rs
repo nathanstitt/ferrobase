@@ -53,8 +53,15 @@ async fn a_seed_is_in_the_entry_of_its_package() {
 /// E2: the shapes of the default export, as the build reads them from the text.
 #[tokio::test]
 async fn seed_shapes() {
-    let refused =
-        ["export default { up() {} }\n", "export default 3\n", "export default class {}\n", "export const other = async () => {}\n"];
+    let refused = [
+        "export default { up() {} }\n",
+        "export default 3\n",
+        "export default class {}\n",
+        "export const other = async () => {}\n",
+        "export default defineSeed(3)\n",
+        "export default defineSeed()\n",
+        "const s = { run() {} }\nexport default s\n",
+    ];
     for text in refused {
         let dir = app(&[("packages/demo/seed.ts", text)]);
         match build(dir.path()).await {
@@ -71,6 +78,7 @@ async fn seed_shapes() {
         "export default async function seed(ctx) {}\n",
         "export default function (ctx) {}\n",
         "export default (async (ctx) => {}) as never\n",
+        "const s = async (ctx) => {}\nexport { s as default }\n",
     ];
     for text in accepted {
         let dir = app(&[("packages/demo/seed.ts", text)]);
@@ -80,12 +88,36 @@ async fn seed_shapes() {
     }
 }
 
-/// E3: with no `seed.ts`, the package has no server code.
+/// E3: with no seed in the manifest, the package has no server code.
 #[test]
 fn no_seed_no_registration() {
     let dir = app(&[("packages/demo/manifest.ts", "export default {}\n")]);
-    assert_eq!(server_entry(&dir.path().join("packages/demo"), None, Some("seed.ts")), None);
     assert_eq!(server_entry(&dir.path().join("packages/demo"), None, None), None);
+}
+
+/// A seed that the manifest names and that is no file is one error, with or without other server code.
+#[tokio::test]
+async fn a_missing_seed_file_is_one_error() {
+    let with_entry = app(&[("packages/demo/server/index.ts", "export {}\n")]);
+    let alone = app(&[("packages/demo/manifest.ts", "export default {}\n")]);
+    for (dir, declared) in [(&with_entry, Some("server/index.ts")), (&alone, None)] {
+        let package = dir.path().join("packages/demo");
+        let entry = server_entry(&package, declared, Some("seed.ts"));
+        assert!(entry.is_some(), "{declared:?}: the package has server code");
+        let inputs = [ServerPackageInput {
+            name: "demo",
+            dir: &package,
+            entry: declared,
+            version: "1.0.0",
+            fields_module: None,
+            seed: Some("seed.ts"),
+        }];
+        let Err(error) = build_server_bundle_with_files(dir.path(), &inputs, "app").await.0 else {
+            panic!("{declared:?}: the build must fail")
+        };
+        assert_eq!(error.code(), "file_refused", "{declared:?}: {error}");
+        assert!(error.to_string().contains("packages/demo/seed.ts"), "{declared:?}: {error}");
+    }
 }
 
 /// Q3 (fact B3): the import of `defineSeed` from the client is bundled, so the module has no import of it left.
