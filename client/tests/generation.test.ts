@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect } from '../src/index.ts'
 import { PROTOCOL_VERSION } from '../src/protocol.ts'
-import { type FakeSocket, fakeSockets, fakeToken, readyFor } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, READY_TIME, readyFor } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 const SCHEMA = 's'.repeat(32)
@@ -51,14 +51,14 @@ describe('protocol 7: generation', () => {
         vi.unstubAllGlobals()
     })
 
-    function open(options: { onStale?: () => void; ready?: boolean } = {}) {
+    function open(options: { onStale?: () => void; onProtocolError?: (error: { code: string }) => void } = {}) {
         const fakes = fakeSockets()
         const connection = connect({
             url: 'ws://fake/ws',
             auth: () => fakeToken('alice'),
             webSocketFactory: fakes.factory,
             random: () => 0.5,
-            onProtocolError: () => {},
+            onProtocolError: options.onProtocolError ?? (() => {}),
             ...(options.onStale === undefined ? {} : { onStale: options.onStale }),
         })
         connections.push(connection)
@@ -71,7 +71,7 @@ describe('protocol 7: generation', () => {
         return { connection, socket, count: () => fakes.sockets.length, fakes }
     }
 
-    async function openedSocket(options: { onStale?: () => void } = {}) {
+    async function openedSocket(options: { onStale?: () => void; onProtocolError?: (error: { code: string }) => void } = {}) {
         const made = open(options)
         await vi.advanceTimersByTimeAsync(0)
         made.socket(0).fireOpen()
@@ -197,5 +197,103 @@ describe('protocol 7: generation', () => {
         socket.fireOpen()
         socket.receive(readyFor(socket))
         expect(socket.frames().filter((frame) => frame.t === 'write')).toEqual([])
+    })
+
+    /** A page that sent one write with no queue and was cut by 4005: its storage entry. */
+    async function cutWrite(storage: ReturnType<typeof memoryStorage>) {
+        vi.stubGlobal('sessionStorage', storage)
+        const first = await openedSocket({ onStale: () => {} })
+        first.socket(0).receive(readyFor(first.socket(0)))
+        const result = first.connection.write(insertOps).catch(() => {})
+        const sent = await first.socket(0).sentFrame((frame) => frame.t === 'write')
+        first.socket(0).fireClose(4005)
+        await result
+        return sent
+    }
+
+    it('I1 an entry past the write-key retention is dropped and reported, a fresh one is sent again', async () => {
+        const storage = memoryStorage()
+        const sent = await cutWrite(storage)
+        const stored = JSON.parse(storage.items.get(INFLIGHT_KEY) ?? 'null') as { writes: { key: string; sentUnder: number }[] }
+        expect(stored.writes[0]?.sentUnder).toBe(READY_TIME)
+
+        // Fresh: sent again with the same key.
+        const fresh = await openedSocket({ onStale: () => {} })
+        fresh.socket(0).receive(readyFor(fresh.socket(0), 0, 'a'.repeat(32), false, undefined, READY_TIME + 3_600_000))
+        expect((await fresh.socket(0).sentFrame((frame) => frame.t === 'write')).key).toBe(sent.key)
+
+        // Expired: 8 days later the server no longer knows the key.
+        const errors: string[] = []
+        const old = await openedSocket({ onStale: () => {}, onProtocolError: (error) => errors.push(error.code) })
+        old.socket(0).receive(readyFor(old.socket(0), 0, 'a'.repeat(32), false, undefined, READY_TIME + 8 * 86_400_000))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(old.socket(0).frames().filter((frame) => frame.t === 'write')).toEqual([])
+        expect(errors).toEqual(['unknown_outcome'])
+        expect(JSON.parse(storage.items.get(INFLIGHT_KEY) ?? '{"writes":[]}').writes).toEqual([])
+    })
+
+    it('M1 an adopted write goes out before a write of the new page that was made before ready', async () => {
+        const storage = memoryStorage()
+        const sent = await cutWrite(storage)
+        const second = await openedSocket({ onStale: () => {} })
+        void second.connection.write([{ op: 'insert' as const, collection: 'notes/notes', row: { id: testId('n2') } }]).catch(() => {})
+        second.socket(0).receive(readyFor(second.socket(0)))
+        await vi.advanceTimersByTimeAsync(0)
+        const keys = second.socket(0).frames().filter((frame) => frame.t === 'write').map((frame) => (frame as { key?: string }).key)
+        expect(keys).toHaveLength(2)
+        expect(keys[0]).toBe(sent.key)
+    })
+
+    it('M2 a storage that throws goes to onProtocolError', async () => {
+        const storage = memoryStorage()
+        storage.setItem = () => {
+            throw new Error('quota')
+        }
+        vi.stubGlobal('sessionStorage', storage)
+        const errors: string[] = []
+        const first = await openedSocket({ onStale: () => {}, onProtocolError: (error) => errors.push(error.code) })
+        first.socket(0).receive(readyFor(first.socket(0)))
+        const result = first.connection.write(insertOps).catch(() => {})
+        await first.socket(0).sentFrame((frame) => frame.t === 'write')
+        first.socket(0).fireClose(4005)
+        await result
+        await vi.advanceTimersByTimeAsync(0)
+        expect(errors).toContain('session_storage')
+    })
+
+    it('M3 a build value that is not 128 printable ASCII characters is sent as null', async () => {
+        for (const content of ['x'.repeat(129), 'café', 'a\nb']) {
+            vi.stubGlobal('document', documentWith(content))
+            const { socket } = await openedSocket()
+            expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', build: null })
+        }
+    })
+
+    it('M4 the generation_changed error frame stops the connection as stale, once', async () => {
+        const stale = vi.fn()
+        const { connection, socket, count } = await openedSocket({ onStale: stale })
+        socket(0).receive({ t: 'error', code: 'generation_changed', message: 'stale' })
+        expect(connection.status()).toBe('stale')
+        socket(0).fireClose(4005)
+        await vi.advanceTimersByTimeAsync(3_600_000)
+        expect(stale).toHaveBeenCalledTimes(1)
+        expect(count()).toBe(1)
+    })
+
+    it('M5 with no meta tag the reload marker is the build of the server, so a later build reloads again', async () => {
+        const reload = vi.fn()
+        vi.stubGlobal('location', { reload })
+        vi.stubGlobal('sessionStorage', memoryStorage())
+        const staleUnder = async (schema: string) => {
+            const made = await openedSocket()
+            made.socket(0).receive({ ...readyFor(made.socket(0)), schemaVersion: schema })
+            made.socket(0).fireClose(4005)
+        }
+        await staleUnder('b'.repeat(32))
+        expect(reload).toHaveBeenCalledTimes(1)
+        await staleUnder('b'.repeat(32))
+        expect(reload).toHaveBeenCalledTimes(1)
+        await staleUnder('c'.repeat(32))
+        expect(reload).toHaveBeenCalledTimes(2)
     })
 })

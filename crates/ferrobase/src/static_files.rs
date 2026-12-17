@@ -304,7 +304,10 @@ fn attribute_names(text: &[u8]) -> Vec<&[u8]> {
 /// tag, else at the start. The id is hex, so it needs no escape. A web client reads the tag and sends it in `hello`
 /// (protocol 7); the tag is no script, so the hashes of the policy do not change.
 fn insert_build_tag(html: &[u8], client_build_id: &str) -> Vec<u8> {
-    let tag = format!("<meta name=\"ferrobase-build\" content=\"{client_build_id}\">");
+    // `read_manifest` accepts only hex, so the escape changes nothing for a served build; it keeps the tag safe for any
+    // other caller.
+    let escaped = client_build_id.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+    let tag = format!("<meta name=\"ferrobase-build\" content=\"{escaped}\">");
     let lower = html.to_ascii_lowercase();
     let find = |needle: &[u8]| lower.windows(needle.len()).position(|window| window == needle);
     let at = find(b"</head>").or_else(|| {

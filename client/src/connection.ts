@@ -34,11 +34,13 @@ import {
 import { type Condition, toWire } from './wire.ts'
 import {
     builtSchemaVersion,
+    type InflightWrite,
     loadInflightWrites,
     pageBuild,
     pagePlatform,
     reloadOncePerBuild,
     saveInflightWrites,
+    sendableBuild,
 } from './generation.ts'
 import {
     answerKind,
@@ -728,6 +730,10 @@ export function connect(options: ConnectOptions): Connection {
     // (A queue keeps its own entries, with their keys, in its storage.)
     let inflightBefore = core === null ? loadInflightWrites(options.url) : null
     const inflightKeys = new Set<string>()
+    // The `time` of the `ready` that each write of `inflightKeys` first went out under (the age of its key).
+    const inflightSentUnder = new Map<string, number>()
+    // The schema version of the last `ready`: the identity of the server when the page has no build id of its own.
+    let readySchema: string | null = null
     // The answers of `requestToken`, by the id of the `token` frame.
     const tokenRequests = new Map<string, { resolve(answer: { token: string; expiresAt: number }): void; reject(error: FerrobaseError): void }>()
     // The user and the session of the last `ready`.
@@ -1048,6 +1054,9 @@ export function connect(options: ConnectOptions): Connection {
                 return null
             }
             write.resent = write.firstSentAt !== null
+            if (write.firstSentAt === null && core === null) {
+                inflightSentUnder.set(write.key, readyTime)
+            }
             write.firstSentAt ??= now()
             write.markedUnsent = false
             unanswered.set(wireId, { write })
@@ -2299,7 +2308,12 @@ export function connect(options: ConnectOptions): Connection {
 
     // The web build that this page runs: the option, else the meta tag of the HTML answer.
     function build(): string | null {
-        return options.build === undefined ? pageBuild() : options.build
+        return options.build === undefined ? pageBuild() : sendableBuild(options.build)
+    }
+
+    // A storage of `sessionStorage` that refused: the app learns of it, as the write or the reload that it served is lost.
+    function storageFailed(cause: unknown) {
+        report(new FerrobaseError('session_storage', `The page storage refused a write: ${cause instanceof Error ? cause.message : String(cause)}`))
     }
 
     // Close 4005: the server changed, and this client does not match it. The connection stops with the status `stale`
@@ -2308,20 +2322,27 @@ export function connect(options: ConnectOptions): Connection {
     // `sessionStorage`, so that the next page sends it again with the same key (the server then answers from its record
     // and runs it no second time). A queue keeps such an entry in its own storage.
     function goStale() {
+        // The error frame `generation_changed` and the close 4005 both come here: the first one acts.
+        if (goneStale) {
+            return
+        }
         goneStale = true
         if (core === null && inflightBefore === null) {
             const pending = [...writes.values()].filter((write) => write.ops !== null && write.seq === null && (write.firstSentAt !== null || inflightKeys.has(write.key)))
-            saveInflightWrites({
-                url: options.url,
-                user: boundUser,
-                writes: pending.flatMap((write) => (write.ops === null ? [] : [{ key: write.key, ops: write.ops }])),
-            })
+            saveInflightWrites(
+                {
+                    url: options.url,
+                    user: boundUser,
+                    writes: pending.flatMap((write) => (write.ops === null ? [] : [{ key: write.key, ops: write.ops, sentUnder: inflightSentUnder.get(write.key) ?? readyTime }])),
+                },
+                storageFailed
+            )
         }
         failPermanently(new FerrobaseError('generation_changed', 'The server changed: this client does not match it; reload or update the app'))
         state = 'stale'
         const onStale = options.onStale
         if (onStale === undefined) {
-            reloadOncePerBuild(build())
+            reloadOncePerBuild(build() ?? readySchema, storageFailed)
         } else {
             callHandler(onStale)
         }
@@ -2329,15 +2350,34 @@ export function connect(options: ConnectOptions): Connection {
 
     // The first `ready` of a connection with no queue: the writes that the page before the reload left go out again with
     // their keys, when they are of this user. A write of another user stays in the storage, and is never sent.
-    function adoptInflight(userId: string) {
+    // A write whose key the server no longer keeps is not sent (the server would run it a second time, as for a queue
+    // entry, `refuseExpired`): it leaves the storage and the app gets `unknown_outcome`. The adopted writes go before the
+    // writes that the new page made before this `ready`, so that their order stays.
+    function adoptInflight(userId: string, time: number, retentionSeconds: number) {
         const stored = inflightBefore
         inflightBefore = null
         if (stored === null || stored.user !== userId) {
             return
         }
-        for (const { key, ops } of stored.writes) {
+        const adopted = new Map<string, PendingWrite>()
+        const kept: InflightWrite[] = []
+        for (const { key, ops, sentUnder } of stored.writes) {
+            if (isExpired(sentUnder, time, retentionSeconds)) {
+                report(new FerrobaseError('unknown_outcome', 'The server no longer keeps the key of a write of the page before the reload; the write may or may not be stored'))
+                continue
+            }
+            kept.push({ key, ops, sentUnder })
             inflightKeys.add(key)
-            writes.set(newId('w'), pendingWrite(key, ops, null, () => forgetInflight(key), () => forgetInflight(key)))
+            inflightSentUnder.set(key, sentUnder)
+            adopted.set(newId('w'), pendingWrite(key, ops, null, () => forgetInflight(key), () => forgetInflight(key)))
+        }
+        if (kept.length !== stored.writes.length) {
+            saveInflightWrites({ ...stored, writes: kept }, storageFailed)
+        }
+        const before = [...writes]
+        writes.clear()
+        for (const [wireId, write] of [...adopted, ...before]) {
+            writes.set(wireId, write)
         }
     }
 
@@ -2349,7 +2389,7 @@ export function connect(options: ConnectOptions): Connection {
         }
         const stored = loadInflightWrites(options.url)
         if (stored !== null) {
-            saveInflightWrites({ ...stored, writes: stored.writes.filter((write) => write.key !== key) })
+            saveInflightWrites({ ...stored, writes: stored.writes.filter((write) => write.key !== key) }, storageFailed)
         }
     }
 
@@ -2479,6 +2519,7 @@ export function connect(options: ConnectOptions): Connection {
                 resumed = message.resumed
                 readySeq = message.seq
                 readyTime = message.time
+                readySchema = message.schemaVersion
                 socketSeq = message.seq
                 reportRefusal()
                 isReady = true
@@ -2495,7 +2536,7 @@ export function connect(options: ConnectOptions): Connection {
                 // caller made them: a repeat before a write that was made while the socket was down.
                 // With a queue, `drain` sends them: only stored entries, after their order check.
                 if (core === null) {
-                    adoptInflight(message.user.id)
+                    adoptInflight(message.user.id, message.time, message.limits.writeKeyRetentionSeconds)
                     for (const [wireId, write] of writes) {
                         if (write.seq === null) {
                             sendWrite(wireId, write)
@@ -2782,8 +2823,9 @@ export function connect(options: ConnectOptions): Connection {
             failPermanently(error)
             return
         }
-        // The close 4005 follows this frame at once, and `goStale` handles it.
+        // The close 4005 follows this frame; a proxy may rewrite that close, so the frame stops the connection too.
         if (message.code === 'generation_changed') {
+            goStale()
             return
         }
         const tokenRequest = message.id === undefined ? undefined : tokenRequests.get(message.id)

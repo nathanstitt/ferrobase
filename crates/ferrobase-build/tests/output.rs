@@ -246,7 +246,7 @@ async fn build_json_is_pretty_with_sorted_keys_unix_line_ends_and_a_final_newlin
     }
     sorted(&value, "");
     let keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["buildId", "entry", "files", "formatVersion", "routes", "server", "styles"]);
+    assert_eq!(keys, ["buildId", "clientBuildId", "entry", "files", "formatVersion", "routes", "server", "styles"]);
     let server_keys: Vec<&str> = value["server"].as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(server_keys, ["files", "modules", "packages", "stepModules"]);
     let package_keys: Vec<&str> = value["server"]["packages"][0].as_object().unwrap().keys().map(String::as_str).collect();

@@ -488,8 +488,9 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
         cache: args.cache.clone(),
         watch,
         // No define: the schema version depends on the manager roles, which are a setting of `serve`, so a prebuilt
-        // directory cannot hold the version of the server that will serve it. Its client sends no version and is never
-        // closed for one; `serve` builds its own output with the define.
+        // directory cannot hold the version of the server that will serve it. Its client sends no schema version, so the
+        // server does not close it for one; it still closes it for its build id (a page of another client build id, and
+        // any field-less socket when the generation changes). `serve` builds its own output with the define.
         schema_version: None,
     };
     let mut output = ferrobase_build::build_web_with_report(&app.dir, &args.out, &options).await.map_err(BuildFailure::of)?;

@@ -574,6 +574,13 @@ fn a_directory_that_does_not_verify_stops_the_start_and_names_the_directory_and_
     });
     refused(hostile.path(), &[&name(&hostile), "../x"]);
 
+    // The client build id goes into the HTML and into the `hello` of each web client: only 64 lowercase hex is served.
+    for bad in ["\"><script>alert(1)</script>", &"a".repeat(129), &"A".repeat(64), &"a".repeat(63), ""] {
+        let markup = prebuilt_copy();
+        rewrite_manifest(markup.path(), |m| m["clientBuildId"] = serde_json::json!(bad));
+        refused(markup.path(), &[&name(&markup), "clientBuildId"]);
+    }
+
     refused(Path::new("/no/such/prebuilt"), &["/no/such/prebuilt"]);
 }
 

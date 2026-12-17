@@ -23,11 +23,18 @@ function isReactNative(): boolean {
     return (globalThis as { navigator?: { product?: string } }).navigator?.product === 'ReactNative'
 }
 
+/**
+ * `value` when the server accepts it in `hello` (1 to 128 printable ASCII characters), else null: a bad value must not
+ * make a `hello` that the server refuses, and that the client could never recover from.
+ */
+export function sendableBuild(value: string | null | undefined): string | null {
+    return typeof value === 'string' && /^[\x20-\x7e]{1,128}$/.test(value) ? value : null
+}
+
 /** The web build id: the content of the meta tag `ferrobase-build` that the server writes into each HTML answer, or null. */
 export function pageBuild(): string | null {
     const page = (globalThis as { document?: { querySelector?: (selector: string) => { getAttribute(name: string): string | null } | null } }).document
-    const content = page?.querySelector?.('meta[name="ferrobase-build"]')?.getAttribute('content')
-    return typeof content === 'string' && content !== '' ? content : null
+    return sendableBuild(page?.querySelector?.('meta[name="ferrobase-build"]')?.getAttribute('content'))
 }
 
 /** `web` in a page, null in React Native (the app names its platform) and in a script (the server checks nothing). */
@@ -49,7 +56,7 @@ function sessionStorageOf(): SessionStorageLike | null {
  * is in `sessionStorage`; a second close 4005 for the same build (an HTML answer from a cache) must not make a loop.
  * With no `location` or no `sessionStorage` (React Native, a script) it does nothing: the app passes its own `onStale`.
  */
-export function reloadOncePerBuild(build: string | null): void {
+export function reloadOncePerBuild(build: string | null, onError: (cause: unknown) => void): void {
     const location = (globalThis as { location?: { reload?: () => void } }).location
     const storage = sessionStorageOf()
     if (isReactNative() || typeof location?.reload !== 'function' || storage === null) {
@@ -61,7 +68,9 @@ export function reloadOncePerBuild(build: string | null): void {
             return
         }
         storage.setItem(RELOADED_FOR_KEY, marker)
-    } catch {
+    } catch (cause) {
+        // No reload: without the marker the page could reload for ever.
+        onError(cause)
         return
     }
     location.reload()
@@ -71,6 +80,8 @@ export function reloadOncePerBuild(build: string | null): void {
 export interface InflightWrite {
     key: string
     ops: WriteOp[]
+    /** The `time` of the `ready` that the first send ran under: the age of the key is measured from it. */
+    sentUnder: number
 }
 
 /** The in-flight writes that the page before the reload left, with the connection that left them. */
@@ -102,16 +113,16 @@ export function loadInflightWrites(url: string): InflightWrites | null {
     }
     const writes: InflightWrite[] = []
     for (const entry of found.writes as unknown[]) {
-        const item = entry as { key?: unknown; ops?: unknown } | null
-        if (typeof item?.key === 'string' && Array.isArray(item.ops)) {
-            writes.push({ key: item.key, ops: item.ops as WriteOp[] })
+        const item = entry as { key?: unknown; ops?: unknown; sentUnder?: unknown } | null
+        if (typeof item?.key === 'string' && Array.isArray(item.ops) && typeof item.sentUnder === 'number') {
+            writes.push({ key: item.key, ops: item.ops as WriteOp[], sentUnder: item.sentUnder })
         }
     }
     return { url, user: found.user, writes }
 }
 
-/** Keeps `stored` in `sessionStorage` (removes the item when it has no write). A full or refusing storage loses the entry: the write then has no second send. */
-export function saveInflightWrites(stored: InflightWrites): void {
+/** Keeps `stored` in `sessionStorage` (removes the item when it has no write). A full or refusing storage loses the entry (the write then has no second send): `onError` gets the cause. */
+export function saveInflightWrites(stored: InflightWrites, onError: (cause: unknown) => void): void {
     const storage = sessionStorageOf()
     if (storage === null) {
         return
@@ -122,7 +133,7 @@ export function saveInflightWrites(stored: InflightWrites): void {
         } else {
             storage.setItem(INFLIGHT_WRITES_KEY, JSON.stringify(stored))
         }
-    } catch {
-        // The quota is full: the write has no second send after the reload.
+    } catch (cause) {
+        onError(cause)
     }
 }

@@ -1172,6 +1172,14 @@ fn read_error<'a>(manifest: &'static str, file: &'a str) -> impl FnOnce(std::io:
 pub fn read_manifest(dir: &Path) -> Result<BuildManifest, ManifestError> {
     let reader = ManifestReader { dir, name: MANIFEST_NAME };
     let manifest: BuildManifest = reader.parse(FORMAT_VERSION)?;
+    // The id goes into the HTML of each page and into the `hello` of each web client (at most 128 printable ASCII): the
+    // build writes a SHA-256, and a manifest of another form is not one that a build wrote.
+    if manifest.client_build_id.len() != 64 || !manifest.client_build_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err(ManifestError::Invalid {
+            manifest: MANIFEST_NAME,
+            reason: "clientBuildId is not 64 lowercase hexadecimal characters".into(),
+        });
+    }
     let all: BTreeMap<String, FileEntry> =
         manifest.files.iter().chain(&manifest.server.files).map(|(p, e)| (p.clone(), e.clone())).collect();
     reader.check_files(&all)?;
