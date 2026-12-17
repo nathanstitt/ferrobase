@@ -146,7 +146,7 @@ pub struct RustPackages {
 }
 
 impl RustPackages {
-    /// Checks each decl (`compile_rust`) and that no name is given two times.
+    /// Checks each decl (`compile_rust`), that no name is given two times, and that each peer is in the list.
     ///
     /// # Errors
     /// The first `ManifestError`.
@@ -162,6 +162,19 @@ impl RustPackages {
                     file: format!("rust:{}", decl.crate_name),
                     field: "name".to_string(),
                     message: format!("the binary has two Rust packages named {}", decl.name),
+                });
+            }
+        }
+        // Spec 9.2: a Rust package depends on Rust packages of the binary only.
+        for package in &packages {
+            let decl = package.decl();
+            if let Some((peer, _)) = decl.peer_versions.iter().find(|(peer, _)| !seen.contains(peer)) {
+                return Err(ManifestError {
+                    code: "manifest_peers",
+                    package: decl.name.to_string(),
+                    file: format!("rust:{}", decl.crate_name),
+                    field: format!("peerVersions.{peer}"),
+                    message: format!("the peer {peer} is not a Rust package of the binary; a Rust package needs Rust packages only"),
                 });
             }
         }

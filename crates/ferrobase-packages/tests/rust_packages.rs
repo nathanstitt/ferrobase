@@ -63,6 +63,38 @@ fn the_list_refuses_a_name_twice() {
     assert_eq!(list.names().count(), 1, "without gives a copy");
 }
 
+const NEEDY: PackageDecl = PackageDecl { name: "needy", crate_name: "needy-crate", peer_versions: &[("demo", "*")], ..DEMO };
+
+struct Needy;
+
+impl RustPackage for Needy {
+    fn decl(&self) -> &'static PackageDecl {
+        &NEEDY
+    }
+
+    fn router(&self, _cx: &Arc<PackageContext>) -> axum::Router {
+        axum::Router::new()
+    }
+
+    fn start(&self, _cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+        Box::pin(async { Ok(PackageHandle::none()) })
+    }
+}
+
+/// Spec 9.2: a Rust package depends on Rust packages of the binary only.
+#[test]
+fn a_peer_of_a_rust_package_is_a_rust_package_of_the_list() {
+    let error = RustPackages::new(vec![Arc::new(Needy)]).err().expect("a peer that the list lacks is refused");
+    assert_eq!((error.code, error.field.as_str()), ("manifest_peers", "peerVersions.demo"), "{error}");
+    assert!(error.message.contains("demo"), "{error}");
+
+    // The twin: the peer is in the list, in either order.
+    for list in [vec![demo(), Arc::new(Needy) as Arc<dyn RustPackage>], vec![Arc::new(Needy), demo()]] {
+        let list = RustPackages::new(list).expect("the peer is a Rust package of the list");
+        assert_eq!(list.names().count(), 2);
+    }
+}
+
 struct Secrets;
 
 impl PackageSecrets for Secrets {
