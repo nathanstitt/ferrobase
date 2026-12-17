@@ -3,6 +3,7 @@
 
 pub mod manifest;
 pub mod npm;
+pub mod plan;
 pub mod rust;
 pub mod rust_package;
 pub mod set;
