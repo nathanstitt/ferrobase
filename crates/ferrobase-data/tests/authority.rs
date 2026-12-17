@@ -509,6 +509,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::search_read::Database::search_window_ids", Bound::User),
     ("database::Database::writer_watch", Bound::NoRows),
     ("database::Database::now_ms", Bound::NoRows),
+    ("database::Database::seed", Bound::NoRows),
     ("database::Database::open_connections", Bound::NoRows),
     ("database::Database::shutdown", Bound::NoRows),
     (

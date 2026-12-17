@@ -35,6 +35,7 @@ use crate::{
     rule::{ROW_ALIAS, RowRule},
     scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError, index_name},
+    seed::SeedSource,
     session::{
         DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin, TxReply, TxRequest, Written,
         write_error,
@@ -276,6 +277,9 @@ pub struct Options {
     /// cannot read or write the table of a package that the package cannot address (ruling 24 of plan 4a-2). `None`: no
     /// such check (a database with no packages).
     pub packages: Option<Arc<PackageAccess>>,
+    /// The seed source of a fresh seed run (plan 4d): the ids of the jobs and files of the writer come from it. Its
+    /// clock must be `clock`, else `Database::open` fails with `seed_clock_mismatch`. `None`: random ids.
+    pub seed: Option<Arc<SeedSource>>,
 }
 
 /// One row of the changes table of the auth crate: its number, a user, and the kind of the change (`role`,
@@ -397,6 +401,7 @@ impl Default for Options {
             wal_ceiling: DEFAULT_WAL_CEILING,
             on_user_changes: Box::new(|_| {}),
             packages: None,
+            seed: None,
         }
     }
 }
@@ -936,6 +941,9 @@ pub enum OpenError {
         /// Whether the cut restore had `--from pre-migration`.
         pre_migration: bool,
     },
+    /// `Options::seed` is set and `Options::clock` is not the clock of that seed.
+    #[error("seed_clock_mismatch: the clock of the database is not the clock of its seed source")]
+    SeedClockMismatch,
     /// The OS gave no random bytes for the database id.
     #[error("cannot make a database id")]
     Random(#[source] getrandom::Error),
@@ -1757,6 +1765,8 @@ pub(crate) struct Writing<'a, 'f> {
     pub(crate) fault: Option<&'a RequestFault>,
     /// The writer's clock: the time of an enqueue (`run_at`, `created_at`).
     pub(crate) clock: &'a Arc<dyn Clock>,
+    /// The seed source of a fresh seed run: the id of an enqueued job comes from it.
+    pub(crate) seed: Option<&'a SeedSource>,
 }
 
 /// What the writer gives each transaction from its options: the hook limits, the hook timer, the failure point of
@@ -1767,6 +1777,8 @@ pub(crate) struct Tools<'t> {
     pub(crate) timer: &'t Arc<dyn HookTimer>,
     pub(crate) fault: Option<&'t RequestFault>,
     pub(crate) clock: &'t Arc<dyn Clock>,
+    /// The seed source of a fresh seed run (`Options::seed`).
+    pub(crate) seed: Option<&'t SeedSource>,
     /// Goes up by one after each commit that added a job (`Database::job_wake`).
     pub(crate) wake: &'t tokio::sync::watch::Sender<u64>,
     /// Where a commit of server code writes the mark of its origin (`Origin::mark`); `None` with no guard.
@@ -1795,7 +1807,18 @@ impl<'t> Tools<'t> {
     where
         't: 'a,
     {
-        Writing { conn, schema, feed, limits: self.limits, batch, cap, timer: self.timer, fault: self.fault, clock: self.clock }
+        Writing {
+            conn,
+            schema,
+            feed,
+            limits: self.limits,
+            batch,
+            cap,
+            timer: self.timer,
+            fault: self.fault,
+            clock: self.clock,
+            seed: self.seed,
+        }
     }
 }
 
@@ -3072,9 +3095,14 @@ fn files_alone(
 }
 
 /// The small write transaction of a schedule change, as `kv_alone` without a claim: no caller waits on a schedule.
-fn cron_alone(conn: &mut Connection, op: &crate::cron::CronOp, now_ms: i64) -> Result<crate::cron::CronAnswer, DbError> {
+fn cron_alone(
+    conn: &mut Connection,
+    op: &crate::cron::CronOp,
+    now_ms: i64,
+    seed: Option<&SeedSource>,
+) -> Result<crate::cron::CronAnswer, DbError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
-    let answer = crate::cron::apply_on(&tx, op, now_ms)?;
+    let answer = crate::cron::apply_on(&tx, op, now_ms, seed)?;
     tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
     Ok(answer)
 }
@@ -3120,13 +3148,14 @@ fn enqueue_alone(
     job: &crate::jobs::NewJob,
     now_ms: i64,
     claim: Option<&WriteClaim>,
+    seed: Option<&SeedSource>,
 ) -> Result<crate::jobs::Enqueued, DbError> {
     if claim.is_some_and(|claim| !claim.begin()) {
         tracing::debug!(request_id = %origin.request_id, "the caller of an enqueue ended before the writer reached it; it does not run");
         return Err(DbError::from(&WriteError::ServerError("the caller ended before the writer reached its enqueue".into())));
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
-    let enqueued = crate::jobs::enqueue_on(&tx, job, origin, now_ms, &crate::jobs::new_job_id(now_ms))?;
+    let enqueued = crate::jobs::enqueue_on(&tx, job, origin, now_ms, &crate::jobs::new_job_id(now_ms, seed))?;
     // The commit step: a call that ended (and could not wait) leaves no job; the drop of `tx` rolls it back.
     claim_commit(claim).map_err(|error| DbError::from(&error))?;
     tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
@@ -3233,6 +3262,8 @@ pub struct Database {
     limits: HookLimits,
     /// The writer's clock (`Options::clock`), also for the job runner.
     clock: Arc<dyn Clock>,
+    /// The seed source of a fresh seed run (`Options::seed`).
+    seed: Option<Arc<SeedSource>>,
     /// The end of the writer thread, when it ended.
     life: Arc<WriterLife>,
     /// The wake of the job runner: the writer raises it (`Tools::wake_jobs`).
@@ -3556,6 +3587,7 @@ fn writer_loop(
         request_fault,
         on_user_changes,
         packages,
+        seed,
     } = options;
     #[cfg(not(any(test, feature = "test-support")))]
     let (
@@ -3571,6 +3603,7 @@ fn writer_loop(
             hook_timer,
             on_user_changes,
             packages,
+            seed,
         },
         request_fault,
     ) = (options, None::<RequestFault>);
@@ -3583,7 +3616,15 @@ fn writer_loop(
     // True when the loop ends because the writer cannot serve on its connection any more.
     let mut died = false;
     // `marks` is set when the guard comes.
-    let mut tools = Tools { limits: hook_limits, timer: &hook_timer, fault: request_fault.as_ref(), clock: &clock, wake, marks: None };
+    let mut tools = Tools {
+        limits: hook_limits,
+        timer: &hook_timer,
+        fault: request_fault.as_ref(),
+        clock: &clock,
+        seed: seed.as_deref(),
+        wake,
+        marks: None,
+    };
     // The time of the last trim; `None` until the first, so the first write batch trims.
     let mut last_trim: Option<i64> = None;
     let capture = Capture::default();
@@ -3680,7 +3721,7 @@ fn writer_loop(
             WriterCommand::Enqueue { origin, job, claim, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
-                let answer = enqueue_alone(&mut conn, &origin, &job, now, claim.as_deref());
+                let answer = enqueue_alone(&mut conn, &origin, &job, now, claim.as_deref(), seed.as_deref());
                 if answer.as_ref().is_ok_and(|enqueued| enqueued.added) {
                     tools.wake_jobs(1);
                 }
@@ -3716,7 +3757,7 @@ fn writer_loop(
             WriterCommand::Cron { op, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
-                let answer = cron_alone(&mut conn, &op, now);
+                let answer = cron_alone(&mut conn, &op, now, seed.as_deref());
                 if matches!(answer, Ok(crate::cron::CronAnswer::Fired(true))) {
                     tools.wake_jobs(1);
                 }
@@ -4870,6 +4911,10 @@ impl Database {
     /// An invalid schema, a directory or database file that cannot be opened, or a writer thread that cannot start.
     pub fn open(dir: &Path, mut schema: Schema, options: Options) -> Result<Database, OpenError> {
         schema.validate()?;
+        // Only the data pointers: two pointers to one object can have two vtables.
+        if options.seed.as_ref().is_some_and(|seed| Arc::as_ptr(&seed.clock()).cast::<()>() != Arc::as_ptr(&options.clock).cast::<()>()) {
+            return Err(OpenError::SeedClockMismatch);
+        }
         refuse_cut_restore(dir)?;
         let (ready_tx, ready_rx) = mpsc::channel();
         let (writer, commands) = mpsc::channel();
@@ -4880,6 +4925,7 @@ impl Database {
         let again = Arc::new(AtomicBool::new(false));
         let writer_again = again.clone();
         let (timer, limits, clock) = (options.hook_timer.clone(), options.hook_limits, options.clock.clone());
+        let seed = options.seed.clone();
         let reads = ReadRegistry::default();
         let wal = WalCeiling { path: wal_path(dir), ceiling: wal_ceiling, next_round: 0, reads: reads.clone() };
         let life = Arc::new(WriterLife::default());
@@ -4948,9 +4994,16 @@ impl Database {
             timer,
             limits,
             clock,
+            seed,
             life,
             wake,
         })
+    }
+
+    /// The seed source of a fresh seed run (`Options::seed`); the file service takes the ids of its files from it.
+    #[must_use]
+    pub fn seed(&self) -> Option<Arc<SeedSource>> {
+        self.seed.clone()
     }
 
     /// The clock of the writer (`Options::clock`): the job runner reads the time and waits on it (spec 11.3).

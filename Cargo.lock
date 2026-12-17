@@ -1737,12 +1737,14 @@ name = "ferrobase-data"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "chacha20",
  "data-encoding",
  "ferrobase-data",
  "getrandom 0.3.4",
  "infer",
  "percent-encoding",
  "proptest",
+ "rand_chacha",
  "rusqlite",
  "serde",
  "serde_json",

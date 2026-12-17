@@ -94,6 +94,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # The crates of the Web Crypto globals and of `fetch` (part 3b); the other lines are the lines of part 1c (fact F43).
 aes-gcm = "0.11.1"
 bytes = "1"
+# The seeded random streams of a seed run (plan 4d, ruling 3): ChaCha20, with no default features (no `getrandom`).
+rand_chacha = { version = "0.9", default-features = false }
 http-body-util = "0.1"
 # `zeroize`: a hash state, also the two states of an HMAC key in ferrobase-auth, is erased on drop.
 sha2 = { version = "0.11", features = ["zeroize"] }

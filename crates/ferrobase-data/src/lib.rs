@@ -31,6 +31,7 @@ mod rule_sql;
 pub mod scalar;
 pub mod schema;
 pub mod search;
+pub mod seed;
 mod server_read;
 mod session;
 mod shifted_clock;

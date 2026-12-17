@@ -349,8 +349,12 @@ pub(crate) fn commits(feed: &Feed<'_>, batch: &Batch) -> bool {
     crate::capture::has_net_change(feed) || batch.jobs_added > 0 || batch.kv_written > 0
 }
 
-/// The id of a new job: a ULID from the time and 10 random bytes.
-pub(crate) fn new_job_id(now_ms: i64) -> String {
+/// The id of a new job: a ULID from the time and 10 random bytes. A database with a seed takes the id from it, so a
+/// seed run makes the same ids at each run.
+pub(crate) fn new_job_id(now_ms: i64, seed: Option<&crate::seed::SeedSource>) -> String {
+    if let Some(seed) = seed {
+        return seed.writer_id();
+    }
     let mut random = [0_u8; 10];
     // With no random source the id is still unique in the process: the time and a count.
     if getrandom::fill(&mut random).is_err() {
