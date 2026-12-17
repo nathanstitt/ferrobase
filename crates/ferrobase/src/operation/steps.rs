@@ -12,11 +12,13 @@ use anyhow::Context;
 use ferrobase_backup::{copy::SystemPacer, manifest::Kind, target::LocalTarget};
 use ferrobase_data::{
     CollectionName, FieldType, PackageName, PackageRow, Peers, Schema,
+    grants::Grants,
     package_ops::{OpState, new_op_id, op_backup_on, op_begin_on, op_end_on, op_set_on},
 };
 use ferrobase_js::PoolDataSteps;
 use ferrobase_migrate::{LedgerDown, LedgerEntry, OperationWork, PackageMigrations, RunError};
 use ferrobase_packages::{
+    grants::GrantInput,
     manifest::{CompiledManifest, PackageKind},
     plan::{Change, Installed, Plan, PlanInput},
     rust::compile_rust,
@@ -356,7 +358,10 @@ pub(crate) fn installed_of(rows: &[PackageRow]) -> Result<Vec<Installed>, OpRefu
                 OpRefused::new("plan_internal_error", format!("the stored manifest of {} does not read: {error}", row.name))
             })?;
             let name = PackageName::parse(&row.name).map_err(|error| OpRefused::new("plan_internal_error", error.to_string()))?;
-            Ok(Installed { name, kind: row.kind.clone(), origin: row.origin.clone(), version: row.version.clone(), manifest })
+            let grants = Grants::parse(&row.grants).map_err(|error| {
+                OpRefused::new("plan_internal_error", format!("the stored grants of {} do not read: {error}", row.name))
+            })?;
+            Ok(Installed { name, kind: row.kind.clone(), origin: row.origin.clone(), version: row.version.clone(), manifest, grants })
         })
         .collect()
 }
@@ -597,8 +602,15 @@ pub(crate) async fn plan_step(
     let asked = asked(app_dir, request, &rows, &rust).await?;
     let installed = installed_of(&rows)?;
     let binary = PackageVersion::parse(env!("CARGO_PKG_VERSION")).map_err(|error| internal(anyhow::anyhow!("{error}")))?;
-    let input =
-        PlanInput { kind: request.kind.change_kind(), installed: &installed, changes: &asked.changes, binary: &binary, operator: true };
+    // Task 6 of plan 4f gives the grants of the command; until then an operator package gets none.
+    let input = PlanInput {
+        kind: request.kind.change_kind(),
+        installed: &installed,
+        changes: &asked.changes,
+        binary: &binary,
+        operator: true,
+        grants: GrantInput::default(),
+    };
     let mut plan: Plan = ferrobase_packages::plan::plan(&input).map_err(|refusal| OpRefused {
         code: refusal.code.to_string(),
         message: refusal.details.join("; "),

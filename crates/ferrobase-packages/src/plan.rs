@@ -1,8 +1,12 @@
 //! The plan of an operation (plan 4c, task 7): the pure part. It checks the asked changes against the installed
 //! packages and the binary, and gives the order of the new set. The binary adds the facts of the database.
 
-use ferrobase_data::PackageName;
+use std::collections::BTreeMap;
 
+use ferrobase_data::PackageName;
+use ferrobase_data::grants::Grants;
+
+use crate::grants::{GrantInput, GrantLine, GrantState};
 use crate::manifest::{CompiledManifest, PackageKind};
 use crate::set::{SetCheckFailed, check_set};
 use crate::version::PackageVersion;
@@ -20,6 +24,8 @@ pub struct Installed {
     pub version: String,
     /// The stored manifest.
     pub manifest: CompiledManifest,
+    /// The stored grants of the row.
+    pub grants: Grants,
 }
 
 /// One asked change.
@@ -63,6 +69,8 @@ pub struct PlanInput<'a> {
     pub binary: &'a PackageVersion,
     /// True for an operator command: it cannot change a package of origin `app`, or a Rust version.
     pub operator: bool,
+    /// The grants that the command gives.
+    pub grants: GrantInput<'a>,
 }
 
 /// A refusal of the plan: the code and each failure.
@@ -96,6 +104,31 @@ pub struct Plan {
     pub memory: Option<serde_json::Value>,
     /// The warnings.
     pub warnings: Vec<String>,
+    /// One line for each capability that each changed package asks, in the order of `order`.
+    pub grants: Vec<GrantLine>,
+    /// The stored grants of each changed package that is not uninstalled, after the operation.
+    #[serde(skip)]
+    pub new_grants: BTreeMap<String, Grants>,
+}
+
+impl Plan {
+    /// One line `<package>:<capability> (<asked>)` for each `missing` line, in plan order: the details of `grant_missing`.
+    #[must_use]
+    pub fn missing_grants(&self) -> Vec<String> {
+        self.grants
+            .iter()
+            .filter(|line| line.state == GrantState::Missing)
+            .map(|line| format!("{}:{} ({})", line.package, line.capability, asked_text(&line.asked)))
+            .collect()
+    }
+}
+
+/// The asked list joined with `, `, or `true` for `sql`.
+fn asked_text(asked: &serde_json::Value) -> String {
+    match asked {
+        serde_json::Value::Array(items) => items.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>().join(", "),
+        other => other.to_string(),
+    }
 }
 
 /// The package that a change names.
@@ -255,15 +288,19 @@ pub fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanRefusal> {
     check_required_by(input, &staying)?;
     let manifests: Vec<CompiledManifest> = staying.into_iter().cloned().collect();
     let order = check_set(&manifests, input.binary).map_err(set_refusal)?;
+    let order: Vec<String> = order.iter().map(|name| name.as_str().to_owned()).collect();
+    let grants = crate::grants::lines_of(input, &order)?;
     Ok(Plan {
         kind: input.kind,
         changes: input.changes.iter().map(|change| change_json(change, input.installed)).collect(),
-        order: order.iter().map(|name| name.as_str().to_owned()).collect(),
+        order,
         up: Vec::new(),
         down: Vec::new(),
         removes: Vec::new(),
         data_loss: Vec::new(),
         memory: None,
         warnings: Vec::new(),
+        grants: grants.lines,
+        new_grants: grants.new_grants,
     })
 }
