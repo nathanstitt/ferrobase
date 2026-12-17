@@ -117,8 +117,12 @@ pub fn op_begin_on(conn: &Connection, id: &str, kind: &str, plan: &serde_json::V
 /// Sets the state and the step of the active operation `id`.
 ///
 /// # Errors
+/// `operation_bad_state` for a `state` that is an end state (an end goes only through [`op_end_on`]);
 /// `operation_not_active` for an id that is unknown or ended; `storage` for a failure of SQLite.
 pub fn op_set_on(conn: &Connection, id: &str, state: OpState, step: &str) -> Result<(), WriteError> {
+    if !state.is_active() {
+        return Err(bad_state());
+    }
     let changed = conn
         .execute(
             "UPDATE _package_ops SET state = ?2, step = ?3 WHERE id = ?1 AND state IN ('planned', 'running')",
@@ -139,20 +143,19 @@ pub fn op_backup_on(conn: &Connection, id: &str, backup: &serde_json::Value) -> 
     if changed == 0 { Err(not_active()) } else { Ok(()) }
 }
 
-/// Ends the active operation `id` with an end state (`done`, `done_with_errors`, `failed` or `interrupted`).
+/// Ends the active operation `id` with an end state (`done`, `done_with_errors`, `failed` or `interrupted`) at `now_ms`.
 ///
 /// # Errors
-/// `operation_not_active` for an id that is unknown or ended, or for an end state that is `planned` or `running`;
-/// `storage` for a failure of SQLite.
-pub fn op_end_on(conn: &Connection, id: &str, state: OpState, error: Option<&serde_json::Value>) -> Result<(), WriteError> {
+/// `operation_bad_state` for a `state` that is `planned` or `running`; `operation_not_active` for an id that is unknown
+/// or ended; `storage` for a failure of SQLite.
+pub fn op_end_on(conn: &Connection, id: &str, state: OpState, error: Option<&serde_json::Value>, now_ms: i64) -> Result<(), WriteError> {
     if state.is_active() {
-        return Err(not_active());
+        return Err(bad_state());
     }
     let changed = conn
         .execute(
-            "UPDATE _package_ops SET state = ?2, error = ?3, ended_at = max(started_at, CAST(unixepoch('subsec') * 1000 AS INTEGER)) \
-             WHERE id = ?1 AND state IN ('planned', 'running')",
-            params![id, state.as_str(), error.map(ToString::to_string)],
+            "UPDATE _package_ops SET state = ?2, error = ?3, ended_at = ?4 WHERE id = ?1 AND state IN ('planned', 'running')",
+            params![id, state.as_str(), error.map(ToString::to_string), now_ms],
         )
         .map_err(write_storage)?;
     if changed == 0 { Err(not_active()) } else { Ok(()) }
@@ -162,9 +165,13 @@ fn not_active() -> WriteError {
     refusal("operation_not_active", "no active package operation has this id")
 }
 
+fn bad_state() -> WriteError {
+    refusal("operation_bad_state", "this state does not fit the call: `op_set` takes an active state, `op_end` an end state")
+}
+
 /// Ends each active operation, which a stop left (ruling 28): one at the step `committed` becomes `done_with_errors`
 /// (`interrupted_after_commit`), the others `interrupted` with the step that they reached. Gives the ids.
-fn interrupt_on(conn: &Connection) -> Result<Vec<String>, WriteError> {
+fn interrupt_on(conn: &Connection, now_ms: i64) -> Result<Vec<String>, WriteError> {
     let active: Vec<(String, Option<String>)> = {
         let mut statement = conn
             .prepare("SELECT id, step FROM _package_ops WHERE state IN ('planned', 'running') ORDER BY rowid")
@@ -178,9 +185,9 @@ fn interrupt_on(conn: &Connection) -> Result<Vec<String>, WriteError> {
     let mut ids = Vec::new();
     for (id, step) in active {
         if step.as_deref() == Some(COMMITTED) {
-            op_end_on(conn, &id, OpState::DoneWithErrors, Some(&json!({ "code": "interrupted_after_commit" })))?;
+            op_end_on(conn, &id, OpState::DoneWithErrors, Some(&json!({ "code": "interrupted_after_commit" })), now_ms)?;
         } else {
-            op_end_on(conn, &id, OpState::Interrupted, Some(&json!({ "code": "interrupted", "step": step })))?;
+            op_end_on(conn, &id, OpState::Interrupted, Some(&json!({ "code": "interrupted", "step": step })), now_ms)?;
         }
         ids.push(id);
     }
@@ -251,7 +258,8 @@ impl Database {
     /// `operation_not_active` or `storage`.
     pub fn op_end(&self, id: &str, state: OpState, error: Option<&serde_json::Value>) -> Result<(), WriteError> {
         let (id, error) = (id.to_string(), error.cloned());
-        self.system_write(Vec::new(), move |tx| op_end_on(tx, &id, state, error.as_ref()))?;
+        let now_ms = self.now_ms();
+        self.system_write(Vec::new(), move |tx| op_end_on(tx, &id, state, error.as_ref(), now_ms))?;
         Ok(())
     }
 
@@ -297,7 +305,8 @@ impl Database {
     /// # Errors
     /// `WriteError` of the writer.
     pub fn interrupt_ops(&self) -> Result<Vec<String>, WriteError> {
-        let (_, ids) = self.system_write(Vec::new(), |tx| interrupt_on(tx))?;
+        let now_ms = self.now_ms();
+        let (_, ids) = self.system_write(Vec::new(), move |tx| interrupt_on(tx, now_ms))?;
         Ok(ids)
     }
 }

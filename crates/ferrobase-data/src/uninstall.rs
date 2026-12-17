@@ -45,13 +45,56 @@ pub struct UninstallReport {
     pub files_freed: u64,
 }
 
-/// The core tables that hold rows by the name of the package: the table, the count and the delete.
-const BY_PACKAGE: [(&str, &str, &str); 5] = [
+/// Why a count or a clean-up of a package failed.
+#[derive(Debug, thiserror::Error)]
+pub enum UninstallError {
+    /// A table, a collection or a file field does not belong to the package; nothing was written.
+    #[error("{what} does not belong to the package {package}")]
+    NotOwned {
+        /// The package.
+        package: String,
+        /// What was given: a table, a collection or the collection of a file field.
+        what: String,
+    },
+    /// SQLite failed.
+    #[error("{0}")]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+impl UninstallError {
+    /// The stable code of the error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            UninstallError::NotOwned { .. } => "uninstall_not_owned",
+            UninstallError::Sqlite(_) => "storage",
+        }
+    }
+}
+
+/// Refuses a collection or a file field whose collection is not one of `package`: a clean-up deletes by the address of a
+/// collection, so a wrong one would delete rows of another package or of the core.
+fn check_owned(
+    package: &PackageName,
+    collections: &[CollectionName],
+    file_fields: &[(CollectionName, String)],
+) -> Result<(), UninstallError> {
+    let given = collections.iter().chain(file_fields.iter().map(|(collection, _)| collection));
+    for collection in given {
+        if collection.package() != Some(package) {
+            return Err(UninstallError::NotOwned { package: package.to_string(), what: format!("the collection {collection}") });
+        }
+    }
+    Ok(())
+}
+
+/// The core tables that hold rows by the name of the package: the table, the count and the delete. `_packages` has its
+/// own delete, [`crate::packages::remove_on`].
+const BY_PACKAGE: [(&str, &str, &str); 4] = [
     ("_kv", "SELECT count(*) FROM _kv WHERE package = ?1", "DELETE FROM _kv WHERE package = ?1"),
     ("_cron", "SELECT count(*) FROM _cron WHERE package = ?1", "DELETE FROM _cron WHERE package = ?1"),
     ("_route_codes", "SELECT count(*) FROM _route_codes WHERE package = ?1", "DELETE FROM _route_codes WHERE package = ?1"),
     ("_jobs", "SELECT count(*) FROM _jobs WHERE package = ?1", "DELETE FROM _jobs WHERE package = ?1"),
-    ("_packages", "SELECT count(*) FROM _packages WHERE name = ?1", "DELETE FROM _packages WHERE name = ?1"),
 ];
 
 /// The range of the names that start with `prefix`, which ends with `_`: from the prefix up to, and not with, the prefix
@@ -86,11 +129,13 @@ pub fn owned_names_on(conn: &Connection, package: &PackageName) -> rusqlite::Res
 }
 
 /// What the uninstall of `package` removes (spec 13.4 item 2): [`owned_names_on`], the row counts and the core rows.
-/// `collections` come from the stored schema.
+/// `collections` come from the stored schema. The core tables of the auth schema (`_secrets`) must exist: a real server
+/// has them, as its core migrations run before any operation.
 ///
 /// # Errors
-/// The error of SQLite.
-pub fn owned_on(conn: &Connection, package: &PackageName, collections: &[CollectionName]) -> rusqlite::Result<Owned> {
+/// `NotOwned` for a collection that is not one of `package`; the error of SQLite.
+pub fn owned_on(conn: &Connection, package: &PackageName, collections: &[CollectionName]) -> Result<Owned, UninstallError> {
+    check_owned(package, collections, &[])?;
     let mut owned =
         Owned { package: package.to_string(), tables: Vec::new(), indexes: Vec::new(), triggers: Vec::new(), core_rows: BTreeMap::new() };
     for (kind, name, _) in owned_names_on(conn, package)? {
@@ -108,6 +153,7 @@ pub fn owned_on(conn: &Connection, package: &PackageName, collections: &[Collect
     for (table, count, _) in BY_PACKAGE {
         owned.core_rows.insert(table.to_string(), counted(conn, count, params![by])?);
     }
+    owned.core_rows.insert("_packages".into(), counted(conn, "SELECT count(*) FROM _packages WHERE name = ?1", params![by])?);
     let (low, high) = secret_range(package);
     owned
         .core_rows
@@ -153,36 +199,44 @@ pub fn file_blobs_on(conn: &Connection, file_fields: &[(CollectionName, String)]
 /// package still references. The `_migrations` rows go with the downs. A secret goes by its key range, so the key of
 /// another package whose name starts with this name stays.
 ///
+/// Precondition: the auth tables exist (`_secrets` comes from the auth schema, not from the data open); a real server has
+/// them, as its core migrations run before any operation. Without them the call fails with the error of SQLite.
+///
 /// # Errors
-/// The error of SQLite.
+/// `NotOwned` for a collection or a file field of another package or of the core, before any write; the error of SQLite.
 pub fn uninstall_on(
     conn: &Connection,
     package: &PackageName,
     collections: &[CollectionName],
     file_fields: &[(CollectionName, String)],
     now_ms: i64,
-) -> rusqlite::Result<UninstallReport> {
+) -> Result<UninstallReport, UninstallError> {
+    check_owned(package, collections, file_fields)?;
     let mut report = UninstallReport::default();
-    // The files first: their references are rows that the forget reads.
-    let mut files: Vec<String> = file_blobs_on(conn, file_fields)?.into_iter().map(|(file, _)| file).collect();
+    // The files first: their references are rows that the forget reads. A file id has one reference (`file` is the key),
+    // so the set of ids is the set of references.
+    let mut files: BTreeSet<String> = file_blobs_on(conn, file_fields)?.into_iter().map(|(file, _)| file).collect();
     for collection in collections {
         let mut statement = conn.prepare("SELECT file FROM _file_refs WHERE collection = ?1 ORDER BY file")?;
         let rest = statement.query_map(params![collection.to_string()], |row| row.get::<_, String>(0))?;
         for file in rest {
-            files.push(file?);
+            files.insert(file?);
         }
     }
+    let refs = u64::try_from(files.len()).unwrap_or(u64::MAX);
     for file in files {
         if crate::files::forget(conn, &file, now_ms)? {
             report.files_freed += 1;
         }
     }
-    report.deleted.insert("_file_refs".into(), report.files_freed);
+    report.deleted.insert("_file_refs".into(), refs);
+    report.deleted.insert("_files".into(), report.files_freed);
 
     let by = package.as_str();
     for (table, _, delete) in BY_PACKAGE {
         report.deleted.insert(table.to_string(), deleted(conn, delete, params![by])?);
     }
+    report.deleted.insert("_packages".into(), u64::from(crate::packages::remove_on(conn, by)?));
     let (low, high) = secret_range(package);
     report.deleted.insert("_secrets".into(), deleted(conn, "DELETE FROM _secrets WHERE key >= ?1 AND key < ?2", params![low, high])?);
     let mut seeded = deleted(conn, "DELETE FROM _seeded WHERE package = ?1", params![by])?;
@@ -201,14 +255,14 @@ pub fn uninstall_on(
 /// the name is bound. A virtual table has no pages of its own, so its count is 0.
 ///
 /// # Errors
-/// `InvalidParameterName` for a table that `package` does not own (the name is never counted for another package); the error of
+/// `NotOwned` for a table that `package` does not own (the name is never counted for another package); the error of
 /// SQLite.
-pub fn count_rows_on(conn: &Connection, package: &PackageName, table: &str) -> rusqlite::Result<u64> {
+pub fn count_rows_on(conn: &Connection, package: &PackageName, table: &str) -> Result<u64, UninstallError> {
     let own = BTreeSet::from([package.clone()]);
     if table_owner(table, &own) != Some(package) {
-        return Err(rusqlite::Error::InvalidParameterName(format!("the table {table:?} is not a table of the package {package}")));
+        return Err(UninstallError::NotOwned { package: package.to_string(), what: format!("the table {table:?}") });
     }
-    counted(conn, "SELECT coalesce(sum(ncell), 0) FROM dbstat WHERE name = ?1 AND pagetype = 'leaf'", params![table])
+    Ok(counted(conn, "SELECT coalesce(sum(ncell), 0) FROM dbstat WHERE name = ?1 AND pagetype = 'leaf'", params![table])?)
 }
 
 fn counted(conn: &Connection, sql: &'static str, bound: impl rusqlite::Params) -> rusqlite::Result<u64> {

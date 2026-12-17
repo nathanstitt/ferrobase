@@ -7,7 +7,7 @@ mod support;
 
 use std::sync::Arc;
 
-use ferrobase_data::uninstall::{count_rows_on, file_blobs_on, owned_names_on, owned_on, uninstall_on};
+use ferrobase_data::uninstall::{UninstallError, count_rows_on, file_blobs_on, owned_names_on, owned_on, uninstall_on};
 use ferrobase_data::{
     AuthGuard, CollectionName, Database, Durability, Options, PackageName, PackageRow, Schema, SearchIndex, TestClock, engine,
 };
@@ -154,6 +154,11 @@ fn fill(conn: &Connection) -> rusqlite::Result<()> {
     for (collection, id) in [("extra/items", "gone1"), ("extra/items", "gone2"), ("demo/notes", "gone3")] {
         conn.execute("INSERT INTO _tombstones (collection, id, seq, at, version) VALUES (?1, ?2, 1, 0, 1)", params![collection, id])?;
     }
+    // A reference whose `_files` row is missing (an orphan): the uninstall still deletes it.
+    conn.execute(
+        "INSERT INTO _file_refs (file, collection, record, field) VALUES ('00000000000000000000000F09', 'extra/items', 'i2', 'doc')",
+        [],
+    )?;
     for key in ["pkg.extra.apiKey", "pkg.extras.key", "pkg.demo.key"] {
         conn.execute("INSERT INTO _secrets (key, value, updated_at, updated_by) VALUES (?1, x'00', 0, 'test')", params![key])?;
     }
@@ -261,7 +266,7 @@ fn dbstat_counts_the_rows() {
 fn owned_lists_each_object_and_count() {
     let fx = full();
     let extra = name("extra");
-    let owned = fx.db.read_for_tests(|conn| owned_on(conn, &extra, &collections())).unwrap();
+    let owned = fx.db.read_for_tests(|conn| Ok(owned_on(conn, &extra, &collections()))).unwrap().unwrap();
     assert_eq!(owned.package, "extra");
     let rows = |table: &str| owned.tables.iter().find(|candidate| candidate.name == table).map(|found| found.rows);
     assert_eq!(rows("extra_items"), Some(3), "{:?}", owned.tables);
@@ -300,6 +305,8 @@ fn uninstall_removes_only_the_core_rows_of_the_package() {
         })
         .unwrap();
     assert_eq!(report.files_freed, 1);
+    assert_eq!(report.deleted["_files"], 1, "the files freed have their own key");
+    assert_eq!(report.deleted["_file_refs"], 2, "M4: each ref of the package, the ref of a missing file included");
     assert_eq!(report.deleted["_jobs"], 4);
     fx.db
         .with_writer(move |conn| {
@@ -391,7 +398,53 @@ fn count_rows_refuses_a_foreign_table() {
             Ok((count_rows_on(conn, &ex, "extra_items"), count_rows_on(conn, &ex, "ex_things"), count_rows_on(conn, &extra, "extra_items")))
         })
         .unwrap();
-    assert!(refused.is_err(), "{refused:?}");
+    assert!(matches!(&refused, Err(UninstallError::NotOwned { package, .. }) if package == "ex"), "{refused:?}");
+    assert_eq!(refused.unwrap_err().code(), "uninstall_not_owned");
     assert_eq!(own.unwrap(), 1);
     assert_eq!(twin.unwrap(), 3);
+}
+
+/// I2: a collection or a file field of another package, or of the core, is refused before any write; the twin with the
+/// package's own passes (U2).
+#[test]
+fn a_collection_of_another_package_is_refused() {
+    let fx = full();
+    let extra = name("extra");
+    type Case = (Vec<CollectionName>, Vec<(CollectionName, String)>);
+    let foreign: [Case; 4] = [
+        (vec![address("extra/items"), address("demo/notes")], vec![]),
+        (vec![address("extra/items")], vec![(address("demo/notes"), "doc".to_string())]),
+        (vec![address("users")], vec![]),
+        (vec![], vec![(address("ex/things"), "doc".to_string())]),
+    ];
+    let (schema_before, dump_before) = fx.db.with_writer(|conn| (schema_rows(conn), demo_dump(conn))).unwrap();
+    for (collections, fields) in foreign {
+        let package = extra.clone();
+        let (refused_owned, refused_uninstall) = fx
+            .db
+            .with_writer({
+                let (collections, fields) = (collections.clone(), fields.clone());
+                move |conn| {
+                    let owned = owned_on(conn, &package, &collections).map(drop);
+                    let tx = conn.transaction().unwrap();
+                    let report = uninstall_on(&tx, &package, &collections, &fields, NOW).map(drop);
+                    tx.commit().unwrap();
+                    (owned, report)
+                }
+            })
+            .unwrap();
+        // `owned_on` takes no file fields: it refuses only a collection.
+        let own_collections = collections.iter().all(|collection| collection.package() == Some(&extra));
+        assert_eq!(refused_owned.is_err(), !own_collections, "{collections:?}: {refused_owned:?}");
+        assert!(matches!(refused_uninstall, Err(UninstallError::NotOwned { .. })), "{collections:?} {fields:?}: {refused_uninstall:?}");
+    }
+    fx.db
+        .with_writer(move |conn| {
+            assert_eq!(schema_rows(conn), schema_before);
+            assert_eq!(demo_dump(conn), dump_before, "nothing of `demo` was deleted");
+            assert_eq!(count(conn, "SELECT count(*) FROM _jobs WHERE package = 'extra'"), 4, "nothing of `extra` was deleted");
+            assert_eq!(count(conn, "SELECT count(*) FROM _tombstones WHERE collection = 'extra/items'"), 2);
+            assert_eq!(count(conn, "SELECT count(*) FROM _file_refs"), 4);
+        })
+        .unwrap();
 }

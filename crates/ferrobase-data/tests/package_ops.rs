@@ -4,7 +4,7 @@
 //! Test rules: no sleep, no poll, no time bound, no random input.
 mod support;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use ferrobase_data::package_ops::OpState;
 use ferrobase_data::{Database, Durability, Options, Origin, PackageName, Schema, SqlRow, TestClock};
@@ -25,17 +25,19 @@ const SCHEMA: &str = r#"{
 
 struct Fx {
     db: Database,
+    clock: Arc<TestClock>,
     _dir: tempfile::TempDir,
 }
 
 fn open() -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
-    let options = Options { clock: Arc::new(TestClock::at(NOW)), durability: Durability::Off, ..Options::default() };
+    let clock = Arc::new(TestClock::at(NOW));
+    let options = Options { clock: clock.clone(), durability: Durability::Off, ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema.clone(), options).unwrap();
     let ddl = support::ddl(&schema);
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
-    Fx { db, _dir: dir }
+    Fx { db, clock, _dir: dir }
 }
 
 fn origin() -> Origin {
@@ -64,10 +66,17 @@ fn one_operation_at_a_time() {
     assert_eq!(fx.db.ops(10).unwrap().len(), 1, "the refused one left no row");
 
     fx.db.op_backup(&id, &json!({"set": "S1"})).unwrap();
+    // M2, M3: an end state goes only through `op_end`, an active one only through `op_set`; each has its own code.
+    assert_eq!(fx.db.op_set(&id, OpState::Done, "x").unwrap_err().code(), "operation_bad_state");
+    assert_eq!(fx.db.op_end(&id, OpState::Running, None).unwrap_err().code(), "operation_bad_state");
+    assert_eq!(fx.db.op(&id).unwrap().unwrap().state, OpState::Running, "the refusals changed nothing");
+    assert_eq!(fx.db.op_set("no-such-id", OpState::Running, "x").unwrap_err().code(), "operation_not_active");
+    fx.clock.advance(Duration::from_secs(5));
     fx.db.op_end(&id, OpState::Done, None).unwrap();
     let ended = fx.db.op(&id).unwrap().unwrap();
     assert_eq!((ended.state, ended.backup), (OpState::Done, Some(json!({"set": "S1"}))));
-    assert!(ended.ended_at.is_some());
+    assert_eq!(ended.ended_at, Some(NOW + 5_000), "I1: the end time is the time of the injected clock");
+    assert_eq!(fx.db.op_end(&id, OpState::Done, None).unwrap_err().code(), "operation_not_active", "an ended row");
     let next = begin(&fx.db).expect("a new operation after the end");
     assert_ne!(next, id);
     let listed: Vec<String> = fx.db.ops(10).unwrap().into_iter().map(|row| row.id).collect();
@@ -85,7 +94,7 @@ fn a_start_marks_running_rows_interrupted() {
     let row = fx.db.op(&before).unwrap().unwrap();
     assert_eq!(row.state, OpState::Interrupted);
     assert_eq!(row.error, Some(json!({"code": "interrupted", "step": "backup"})));
-    assert!(row.ended_at.is_some());
+    assert_eq!(row.ended_at, Some(NOW), "I1");
 
     let after = begin(&fx.db).unwrap();
     fx.db.op_set(&after, OpState::Running, "committed").unwrap();
@@ -93,6 +102,12 @@ fn a_start_marks_running_rows_interrupted() {
     let row = fx.db.op(&after).unwrap().unwrap();
     assert_eq!(row.state, OpState::DoneWithErrors);
     assert_eq!(row.error.as_ref().and_then(|error| error["code"].as_str()), Some("interrupted_after_commit"));
+
+    // M8: a `planned` row has no step.
+    let planned = begin(&fx.db).unwrap();
+    assert_eq!(fx.db.interrupt_ops().unwrap(), std::slice::from_ref(&planned));
+    let row = fx.db.op(&planned).unwrap().unwrap();
+    assert_eq!((row.state, row.error), (OpState::Interrupted, Some(json!({"code": "interrupted", "step": null}))));
 
     let done = begin(&fx.db).unwrap();
     fx.db.op_end(&done, OpState::Done, None).unwrap();
