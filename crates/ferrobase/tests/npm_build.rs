@@ -67,6 +67,9 @@ impl Case {
             dependencies: dependencies.to_owned(),
             peers: peers.to_owned(),
             optional: false,
+            os: Vec::new(),
+            cpu: Vec::new(),
+            libc: Vec::new(),
         }
     }
 

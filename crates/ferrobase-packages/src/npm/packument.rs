@@ -50,8 +50,14 @@ impl Platform {
     /// value must be named. With no libc on this platform, the `libc` list is not checked (as npm does off Linux).
     #[must_use]
     pub fn matches(&self, meta: &VersionMeta) -> bool {
-        let libc_fits = self.libc.as_deref().is_none_or(|libc| list_allows(&meta.libc, libc));
-        list_allows(&meta.os, &self.os) && list_allows(&meta.cpu, &self.cpu) && libc_fits
+        self.matches_lists(&meta.os, &meta.cpu, &meta.libc)
+    }
+
+    /// The rule of `matches` for the lists alone (a lock row stores them).
+    #[must_use]
+    pub fn matches_lists(&self, os: &[String], cpu: &[String], libc: &[String]) -> bool {
+        let libc_fits = self.libc.as_deref().is_none_or(|own| list_allows(libc, own));
+        list_allows(os, &self.os) && list_allows(cpu, &self.cpu) && libc_fits
     }
 }
 

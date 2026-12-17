@@ -125,6 +125,9 @@ fn row(name: &str, version: &str, integrity: &str, dependencies: &str, peers: &s
         dependencies: dependencies.to_owned(),
         peers: peers.to_owned(),
         optional: false,
+        os: Vec::new(),
+        cpu: Vec::new(),
+        libc: Vec::new(),
     }
 }
 

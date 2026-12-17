@@ -52,6 +52,9 @@ fn row(name: &str, version: &str, peers: &str) -> LockRow {
         dependencies: "{}".into(),
         peers: peers.into(),
         optional: false,
+        os: Vec::new(),
+        cpu: Vec::new(),
+        libc: Vec::new(),
     }
 }
 
@@ -109,6 +112,25 @@ fn an_alias_edge_is_kept_byte_for_byte() {
     let mut changed = rows;
     changed[0].dependencies = ALIAS.replace("\"to\":\"4.2.3\"", "\"to\":\"4.2.4\"");
     assert_ne!(changed[0].dependencies, ALIAS);
+    assert_eq!(replace(&fx, changed.clone()), LockChange::default(), "an update is neither added nor removed");
+    assert_eq!(read(&fx), changed);
+}
+
+/// LK6: the platform lists of a row (`os`, `cpu`, `libc`) come back as stored, empty lists too; a changed list is an
+/// update.
+#[test]
+fn the_platform_lists_are_kept() {
+    let fx = open();
+    let mut darwin = row("@esb/darwin", "1.0.0", "{}");
+    darwin.os = vec!["darwin".into()];
+    darwin.cpu = vec!["arm64".into(), "!ia32".into()];
+    darwin.libc = vec!["glibc".into()];
+    let rows = vec![darwin.clone(), row("esb", "1.0.0", "{}")];
+    replace(&fx, rows.clone());
+    assert_eq!(read(&fx), rows);
+
+    let mut changed = rows;
+    changed[0].os = vec!["darwin".into(), "linux".into()];
     assert_eq!(replace(&fx, changed.clone()), LockChange::default(), "an update is neither added nor removed");
     assert_eq!(read(&fx), changed);
 }

@@ -72,6 +72,9 @@ fn lock_row(package: Option<&str>, npm: &str, version: &str, dependencies: &str,
         dependencies: dependencies.to_owned(),
         peers: peers.to_owned(),
         optional: false,
+        os: Vec::new(),
+        cpu: Vec::new(),
+        libc: Vec::new(),
     }
 }
 
@@ -172,16 +175,21 @@ fn a_chain_and_a_shared_dependency() {
 
 #[test]
 fn locked_rows_are_kept() {
-    // The packuments are read only for the platform check of a reused row: `ms` 2.1.2 there has no `tiny` edge.
-    let index = || map(vec![packument("ms", &[("2.1.2", ""), ("2.1.3", ""), ("3.0.0", "")]), packument("tiny", &[("1.0.0", "")])]);
+    let packuments = || vec![packument("ms", &[("2.1.2", ""), ("2.1.3", ""), ("3.0.0", "")]), packument("tiny", &[("1.0.0", "")])];
+    let index = || map(packuments());
     let locked_ms = lock_row(None, "ms", "2.1.2", r#"{"tiny":{"range":"^1","to":"1.0.0"}}"#, "{}");
-    let locked_tiny = lock_row(None, "tiny", "1.0.0", "{}", "{}");
+    let mut locked_tiny = lock_row(None, "tiny", "1.0.0", "{}", "{}");
+    locked_tiny.os = vec!["linux".to_owned(), "darwin".to_owned()];
     let stray = lock_row(None, "stray", "1.0.0", "{}", "{}");
 
-    // The locked `ms` 2.1.2 satisfies `^2`: it stays, with its locked edges.
+    // The locked `ms` 2.1.2 satisfies `^2`: it stays, with its locked edges, and the lock's platform lists suffice:
+    // no packument is fetched.
     let mut case = Case::new(vec![root("crm", "@acme/crm", "1.0.0", r#", "dependencies": {"ms": "^2"}"#)]);
     case.locked = vec![locked_ms.clone(), locked_tiny.clone(), stray.clone()];
-    let resolved = case.ok(index());
+    let mut recording = Recording::new(packuments());
+    let resolved = case.run(&mut recording).expect("resolved");
+    assert!(recording.fetched.is_empty(), "{:?}", recording.fetched);
+    assert_eq!(row(&resolved, "tiny", "1.0.0"), &locked_tiny);
     assert_eq!(keys(&resolved), vec![key("@acme/crm", "1.0.0"), key("ms", "2.1.2"), key("tiny", "1.0.0")]);
     assert_eq!(row(&resolved, "ms", "2.1.2"), &locked_ms);
     assert_eq!(row(&resolved, "@acme/crm", "1.0.0").dependencies, r#"{"ms":{"range":"^2","to":"2.1.2"}}"#);
@@ -354,10 +362,17 @@ fn sha1_only_is_refused() {
     assert!(warned(&resolved, "npm_optional_skipped", "old@^1"), "{:?}", resolved.warnings);
 }
 
-/// A `Metadata` that keeps its packuments in a list (in the order given) and records each `prefetch`.
+/// A `Metadata` that keeps its packuments in a list (in the order given) and records each `prefetch` and each fetch.
 struct Recording {
     packuments: Vec<Arc<Packument>>,
     prefetched: Vec<Vec<String>>,
+    fetched: Vec<String>,
+}
+
+impl Recording {
+    fn new(packuments: Vec<Arc<Packument>>) -> Recording {
+        Recording { packuments, prefetched: Vec::new(), fetched: Vec::new() }
+    }
 }
 
 impl Metadata for Recording {
@@ -366,6 +381,7 @@ impl Metadata for Recording {
     }
 
     fn packument(&mut self, name: &NpmName) -> Result<Arc<Packument>, FetchError> {
+        self.fetched.push(name.as_str().to_owned());
         self.packuments
             .iter()
             .find(|packument| &packument.name == name)
@@ -387,12 +403,12 @@ fn the_result_does_not_depend_on_order() {
     ];
     let locked = vec![lock_row(None, "stray", "1.0.0", "{}", "{}"), lock_row(None, "ms", "2.1.2", "{}", "{}")];
 
-    let mut forward = Recording { packuments: packuments.clone(), prefetched: Vec::new() };
+    let mut forward = Recording::new(packuments.clone());
     let mut case = Case::new(roots.clone());
     case.locked = locked.clone();
     let first = case.run(&mut forward).expect("resolved");
 
-    let mut backward = Recording { packuments: packuments.into_iter().rev().collect(), prefetched: Vec::new() };
+    let mut backward = Recording::new(packuments.into_iter().rev().collect());
     let mut case = Case::new(roots.into_iter().rev().collect());
     case.locked = locked.into_iter().rev().collect();
     let second = case.run(&mut backward).expect("resolved");
@@ -409,8 +425,9 @@ fn the_result_does_not_depend_on_order() {
             key("supports-color", "9.4.0")
         ]
     );
-    // The locked `ms` is read for the platform check of the reused row, so its breadth prefetches it.
-    assert_eq!(forward.prefetched, vec![vec!["debug".to_owned(), "ms".to_owned()], vec!["supports-color".to_owned()]]);
+    // The locked `ms` is reused from the lock: no prefetch and no fetch of it.
+    assert_eq!(forward.prefetched, vec![vec!["debug".to_owned()], vec!["supports-color".to_owned()]]);
+    assert!(!forward.fetched.contains(&"ms".to_owned()), "{:?}", forward.fetched);
     assert_eq!(forward.prefetched, backward.prefetched);
     for names in &forward.prefetched {
         let mut sorted = names.clone();
@@ -808,23 +825,32 @@ fn a_reused_row_is_checked_against_the_platform() {
             packument("@esb/linux", &[("1.0.0", r#", "os": ["linux"]"#)]),
         ])
     };
-    // The lock of a darwin server.
+    // The lock of a darwin server: the stored `os` of `@esb/darwin` excludes linux.
     let locked_esb = lock_row(None, "esb", "1.0.0", r#"{"@esb/darwin":{"range":"1.0.0","to":"1.0.0"}}"#, "{}");
     let mut locked_darwin = lock_row(None, "@esb/darwin", "1.0.0", "{}", "{}");
     locked_darwin.optional = true;
+    locked_darwin.os = vec!["darwin".to_owned()];
     let mut case = Case::new(vec![root("crm", "@acme/crm", "1.0.0", r#", "dependencies": {"esb": "^1"}"#)]);
-    case.locked = vec![locked_esb.clone(), locked_darwin];
+    case.locked = vec![locked_esb.clone(), locked_darwin.clone()];
 
     // On linux the row is resolved again, at its locked version.
     let resolved = case.ok(index());
     assert_eq!(keys(&resolved), vec![key("@acme/crm", "1.0.0"), key("@esb/linux", "1.0.0"), key("esb", "1.0.0")]);
     assert_eq!(row(&resolved, "esb", "1.0.0").dependencies, r#"{"@esb/linux":{"range":"1.0.0","to":"1.0.0"}}"#);
+    assert_eq!(row(&resolved, "@esb/linux", "1.0.0").os, vec!["linux".to_owned()], "a new row stores its platform lists");
 
-    // On darwin the locked row is reused unchanged.
+    // The lock decides, not the packument: with no stored `os`, the row is reused on linux too.
+    let mut no_lists = Case::new(vec![root("crm", "@acme/crm", "1.0.0", r#", "dependencies": {"esb": "^1"}"#)]);
+    no_lists.locked = vec![locked_esb.clone(), lock_row(None, "@esb/darwin", "1.0.0", "{}", "{}")];
+    assert_eq!(row(&no_lists.ok(index()), "esb", "1.0.0"), &locked_esb);
+
+    // On darwin the locked rows are reused unchanged, with no fetch.
     case.platform = Platform { os: "darwin".to_owned(), cpu: "arm64".to_owned(), libc: None };
-    let resolved = case.ok(index());
+    let mut recording = Recording::new(index().into_values().collect());
+    let resolved = case.run(&mut recording).expect("resolved");
     assert_eq!(row(&resolved, "esb", "1.0.0"), &locked_esb);
     assert!(versions_of(&resolved, "@esb/linux").is_empty());
+    assert!(recording.fetched.is_empty(), "{:?}", recording.fetched);
 }
 
 #[test]

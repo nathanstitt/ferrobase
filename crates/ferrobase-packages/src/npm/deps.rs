@@ -384,29 +384,27 @@ impl<'a, 'm> Resolver<'a, 'm> {
         }
     }
 
-    /// The names whose packuments an entry will read now: the target when only the packument can answer it, or each
-    /// name of a locked row that it reuses (for the platform check).
-    fn needs_packument(&self, entry: &str, spec: &str) -> Vec<NpmName> {
+    /// The name whose packument an entry will read now: the target when only the packument can answer it. A reused
+    /// locked row reads none; one for another platform is resolved again from its packument.
+    fn needs_packument(&self, entry: &str, spec: &str) -> Option<NpmName> {
         let (Ok(key), Ok(spec)) = (NpmName::parse(entry), DepSpec::parse(spec)) else {
-            return Vec::new();
+            return None;
         };
         let (target, request) = spec.target(&key);
         if self.input.package_npm_names.contains(target) {
-            return Vec::new();
+            return None;
         }
         if let Request::Range(range) = &request {
             if self.pins.get(target).is_some_and(|pin| range.satisfies(pin)) {
-                return Vec::new();
+                return None;
             }
-            if let Some(version) = self.best_locked(target, range) {
-                let closure = self.lock_closure((target.as_str().to_owned(), version));
-                return closure.iter().filter_map(|(name, _)| NpmName::parse(name).ok()).collect();
-            }
-            if self.best_chosen(target, range).is_some() {
-                return Vec::new();
+            let locked = self.best_locked(target, range);
+            let reused = locked.is_some_and(|version| self.locked_fits_platform(&(target.as_str().to_owned(), version)));
+            if reused || self.best_chosen(target, range).is_some() {
+                return None;
             }
         }
-        vec![target.clone()]
+        Some(target.clone())
     }
 
     /// Resolves the regular entries of a fresh row and collects its peer entries. A name in both `dependencies` and
@@ -546,7 +544,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
                 if self.rows.contains_key(&key) {
                     return Ok(Ok(version));
                 }
-                if self.locked_fits_platform(&key)? {
+                if self.locked_fits_platform(&key) {
                     self.add_locked(key)?;
                     return Ok(Ok(version));
                 }
@@ -612,24 +610,12 @@ impl<'a, 'm> Resolver<'a, 'm> {
         seen.into_iter().collect()
     }
 
-    /// False when a row of the locked closure is for another platform (the lock has no `os`, `cpu` or `libc`: the
-    /// packument says). A row whose packument or version cannot be read is not checked.
-    fn locked_fits_platform(&mut self, start: &Key) -> Result<bool, DepsRefusal> {
-        for (name, version) in self.lock_closure(start.clone()) {
-            if self.rows.contains_key(&(name.clone(), version.clone())) {
-                continue;
-            }
-            let Ok(npm) = NpmName::parse(&name) else {
-                continue;
-            };
-            let Ok(packument) = self.read(&npm)? else {
-                continue;
-            };
-            if packument.versions.get(&version).is_some_and(|meta| !self.input.platform.matches(meta)) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+    /// False when a row of the locked closure is for another platform, by the `os`, `cpu` and `libc` lists that the
+    /// lock row stores (no fetch: the lock works offline).
+    fn locked_fits_platform(&self, start: &Key) -> bool {
+        self.lock_closure(start.clone()).iter().filter(|key| !self.rows.contains_key(*key)).all(|key| {
+            self.lock.get(key).is_none_or(|locked| self.input.platform.matches_lists(&locked.row.os, &locked.row.cpu, &locked.row.libc))
+        })
     }
 
     /// One peer entry: an edge to the app, no edge (a Ferrobase package), or a request for the peer decision. The outer
@@ -991,6 +977,9 @@ impl<'a, 'm> Resolver<'a, 'm> {
                     dependencies: edges_json(&plain(dependencies)),
                     peers: edges_json(&plain(peers)),
                     optional,
+                    os: meta.os.clone(),
+                    cpu: meta.cpu.clone(),
+                    libc: meta.libc.clone(),
                 },
                 Node::Locked(locked) => {
                     let Some(locked) = self.lock.get(locked) else {

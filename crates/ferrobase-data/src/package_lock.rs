@@ -1,7 +1,8 @@
 //! The lockfile of the npm packages (plan 4g, ruling 15): the table `_package_lock`. **[hard]**
 //!
 //! The columns `dependencies` and `peers` hold edge JSON that this module stores and compares as text, byte for byte,
-//! and never parses.
+//! and never parses. The columns `os`, `cpu` and `libc` hold the platform lists of the version as JSON arrays of
+//! strings, so a reused row is checked against the platform with no fetch.
 use std::{collections::BTreeMap, fmt};
 
 use rusqlite::{Connection, Transaction, params};
@@ -9,7 +10,20 @@ use rusqlite::{Connection, Transaction, params};
 /// The table of the lockfile.
 pub const PACKAGE_LOCK_DDL: &str = "CREATE TABLE IF NOT EXISTS _package_lock (name TEXT NOT NULL, version TEXT NOT NULL, \
   integrity TEXT NOT NULL, resolved TEXT NOT NULL, package TEXT, dependencies TEXT NOT NULL, peers TEXT NOT NULL, \
-  optional INTEGER NOT NULL CHECK (optional IN (0, 1)), PRIMARY KEY (name, version)) STRICT";
+  optional INTEGER NOT NULL CHECK (optional IN (0, 1)), os TEXT NOT NULL, cpu TEXT NOT NULL, libc TEXT NOT NULL, \
+  PRIMARY KEY (name, version)) STRICT";
+
+/// A platform list as its column text: a JSON array of strings.
+fn list_text(list: &[String]) -> rusqlite::Result<String> {
+    serde_json::to_string(list).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+/// The platform list of a column.
+fn list_of(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Vec<String>> {
+    let text: String = row.get(index)?;
+    serde_json::from_str(&text)
+        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(error)))
+}
 
 /// One row of the lockfile. `resolved` is never printed: a URL query can hold a short-lived secret.
 #[derive(Clone, PartialEq, Eq)]
@@ -30,6 +44,12 @@ pub struct LockRow {
     pub peers: String,
     /// Only optional edges reach the row.
     pub optional: bool,
+    /// The `os` list of the version (npm's names; `!x` excludes), so a reused row is checked with no fetch.
+    pub os: Vec<String>,
+    /// The `cpu` list of the version.
+    pub cpu: Vec<String>,
+    /// The `libc` list of the version.
+    pub libc: Vec<String>,
 }
 
 impl fmt::Debug for LockRow {
@@ -43,6 +63,9 @@ impl fmt::Debug for LockRow {
             .field("dependencies", &self.dependencies)
             .field("peers", &self.peers)
             .field("optional", &self.optional)
+            .field("os", &self.os)
+            .field("cpu", &self.cpu)
+            .field("libc", &self.libc)
             .finish()
     }
 }
@@ -66,6 +89,9 @@ fn row_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<LockRow> {
         dependencies: row.get(5)?,
         peers: row.get(6)?,
         optional: row.get::<_, i64>(7)? != 0,
+        os: list_of(row, 8)?,
+        cpu: list_of(row, 9)?,
+        libc: list_of(row, 10)?,
     })
 }
 
@@ -75,7 +101,8 @@ fn row_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<LockRow> {
 /// The error of SQLite.
 pub fn lock_rows_on(conn: &Connection) -> rusqlite::Result<Vec<LockRow>> {
     let mut statement = conn.prepare(
-        "SELECT name, version, integrity, resolved, package, dependencies, peers, optional FROM _package_lock ORDER BY name, version",
+        "SELECT name, version, integrity, resolved, package, dependencies, peers, optional, os, cpu, libc FROM _package_lock \
+         ORDER BY name, version",
     )?;
     statement.query_map([], row_of)?.collect()
 }
@@ -113,8 +140,8 @@ pub fn replace_lock_on(tx: &Transaction<'_>, rows: &[LockRow]) -> rusqlite::Resu
             Some(have) if have == wanted => {}
             Some(_) => {
                 conn.execute(
-                    "UPDATE _package_lock SET integrity = ?3, resolved = ?4, package = ?5, dependencies = ?6, peers = ?7, optional = ?8
-                     WHERE name = ?1 AND version = ?2",
+                    "UPDATE _package_lock SET integrity = ?3, resolved = ?4, package = ?5, dependencies = ?6, peers = ?7, optional = ?8,
+                     os = ?9, cpu = ?10, libc = ?11 WHERE name = ?1 AND version = ?2",
                     params![
                         wanted.name,
                         wanted.version,
@@ -123,14 +150,17 @@ pub fn replace_lock_on(tx: &Transaction<'_>, rows: &[LockRow]) -> rusqlite::Resu
                         wanted.package,
                         wanted.dependencies,
                         wanted.peers,
-                        i64::from(wanted.optional)
+                        i64::from(wanted.optional),
+                        list_text(&wanted.os)?,
+                        list_text(&wanted.cpu)?,
+                        list_text(&wanted.libc)?
                     ],
                 )?;
             }
             None => {
                 conn.execute(
-                    "INSERT INTO _package_lock (name, version, integrity, resolved, package, dependencies, peers, optional)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    "INSERT INTO _package_lock (name, version, integrity, resolved, package, dependencies, peers, optional, os, cpu, libc)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         wanted.name,
                         wanted.version,
@@ -139,7 +169,10 @@ pub fn replace_lock_on(tx: &Transaction<'_>, rows: &[LockRow]) -> rusqlite::Resu
                         wanted.package,
                         wanted.dependencies,
                         wanted.peers,
-                        i64::from(wanted.optional)
+                        i64::from(wanted.optional),
+                        list_text(&wanted.os)?,
+                        list_text(&wanted.cpu)?,
+                        list_text(&wanted.libc)?
                     ],
                 )?;
                 change.added.push(key);
