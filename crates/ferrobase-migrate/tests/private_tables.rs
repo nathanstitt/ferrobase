@@ -86,22 +86,24 @@ fn a_declared_private_table_is_made() {
 #[test]
 fn an_undeclared_private_table_is_refused() {
     let declared = || Some(tables(&["_demo_state"]));
-    let refused = |table: &str| {
+    let refused = |sql: &str| {
         let mut conn = open();
-        let error = up(&mut conn, &[core(), package("demo", declared(), &format!("CREATE TABLE {table} (id TEXT PRIMARY KEY) STRICT;"))])
-            .expect_err(table);
-        assert!(ledger(&conn).is_empty(), "{table}");
-        assert!(demo_objects(&conn).is_empty(), "{table}");
+        let error = up(&mut conn, &[core(), package("demo", declared(), sql)]).expect_err(sql);
+        assert!(ledger(&conn).is_empty(), "{sql}");
+        assert!(demo_objects(&conn).is_empty(), "{sql}");
         error
     };
-    let error = refused("_demo_other");
+    let error = refused("CREATE TABLE _demo_other (id TEXT PRIMARY KEY) STRICT;");
     assert!(
         matches!(&error, RunError::PrivateTableUndeclared { package, table, .. } if package.as_str() == "demo" && table == "_demo_other"),
         "{error:?}"
     );
     assert!(error.to_string().starts_with("migration_private_table"), "{error}");
-    for other in ["_other_state", "_secrets"] {
-        let error = refused(other);
+    for (other, sql) in [
+        ("_other_state", "CREATE TABLE _other_state (id TEXT PRIMARY KEY) STRICT;"),
+        ("_secrets", "CREATE TABLE _secrets (id TEXT PRIMARY KEY) STRICT;"),
+    ] {
+        let error = refused(sql);
         assert!(matches!(&error, RunError::ObjectNotOwned { object, .. } if object == other), "{other}: {error:?}");
     }
 }

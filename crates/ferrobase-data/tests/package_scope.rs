@@ -108,8 +108,14 @@ impl Fx {
 
     /// The count of the rows of `table`, read on the raw writer (no scope).
     fn count(&self, table: &'static str) -> i64 {
-        let sql = format!("SELECT count(*) FROM \"{table}\"");
-        self.db.with_writer(move |conn| conn.query_row(&sql, [], |row| row.get(0))).expect("writer").expect("count")
+        let sql = match table {
+            "demo_items" => "SELECT count(*) FROM \"demo_items\"",
+            "other_things" => "SELECT count(*) FROM \"other_things\"",
+            "_demo_state" => "SELECT count(*) FROM \"_demo_state\"",
+            "_other_state" => "SELECT count(*) FROM \"_other_state\"",
+            other => panic!("no count statement for {other}"),
+        };
+        self.db.with_writer(move |conn| conn.query_row(sql, [], |row| row.get(0))).expect("writer").expect("count")
     }
 }
 
