@@ -149,6 +149,28 @@ async fn a_server_file_change_restarts_and_a_client_resumes() {
     assert_eq!(frame["build"], build, "{frame}");
 }
 
+/// The value of `_meta('dev')` of the database of `data`, read on a connection of its own.
+fn dev_mark(data: &std::path::Path) -> Option<i64> {
+    let conn = ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap();
+    conn.query_row("SELECT value FROM _meta WHERE key = 'dev'", [], |row| row.get(0)).ok()
+}
+
+/// Ruling 17: each backend start of `dev` writes the mark `_meta('dev', 1)`, so `ferrobase seed` takes the database as a
+/// development database.
+#[tokio::test]
+async fn each_backend_start_of_dev_writes_the_dev_mark() {
+    let mut h = start().await;
+    assert_eq!(dev_mark(&h.data), Some(1), "the first backend start");
+    let conn = ferrobase_data::connection::open(h.data.join("db/data.sqlite")).unwrap();
+    conn.execute("DELETE FROM _meta WHERE key = 'dev'", []).unwrap();
+    drop(conn);
+    assert_eq!(dev_mark(&h.data), None);
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, HOOK_NEW));
+    assert_eq!(built(&mut h).await.1, ferrobase::dev::rules::Action::None);
+    assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
+    assert_eq!(dev_mark(&h.data), Some(1), "the next backend start");
+}
+
 #[tokio::test]
 async fn a_server_file_that_throws_then_its_fix() {
     let mut h = start().await;

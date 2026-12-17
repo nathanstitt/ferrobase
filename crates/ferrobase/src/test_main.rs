@@ -72,6 +72,9 @@ enum Command {
         /// The limit of a seed call, in ms.
         #[arg(long, value_name = "MS")]
         seed_limit_ms: Option<u64>,
+        /// The runtime memory limit of the server code, in MiB (the operator's setting).
+        #[arg(long, value_name = "MB")]
+        test_runtime_memory_mb: Option<usize>,
     },
 }
 
@@ -105,9 +108,16 @@ async fn run(command: Command) -> anyhow::Result<u8> {
             eprint!("{}", outcome.stderr);
             return Ok(outcome.code);
         }
-        Command::SeedRun { app, dir, env, in_place, test_system_now_ms, seed_limit_ms } => {
-            let args =
-                ferrobase::seed_run::SeedForTests { app, dir, env, in_place, system_now_ms: test_system_now_ms, limit_ms: seed_limit_ms };
+        Command::SeedRun { app, dir, env, in_place, test_system_now_ms, seed_limit_ms, test_runtime_memory_mb } => {
+            let args = ferrobase::seed_run::SeedForTests {
+                app,
+                dir,
+                env,
+                in_place,
+                system_now_ms: test_system_now_ms,
+                limit_ms: seed_limit_ms,
+                runtime_memory_mb: test_runtime_memory_mb,
+            };
             println!("{}", ferrobase::seed_run::seed_for_tests(args).await?);
             return Ok(0);
         }

@@ -215,6 +215,7 @@ fn an_in_place_rerun_owns_only_its_rows() {
     );
     assert_eq!(row(&db, "demo_notes", &n1).unwrap()["title"], "first");
     assert!(row(&db, "demo_notes", &n2).is_none(), "n2 is no longer seeded");
+    assert!(table(&db, "_tombstones").iter().any(|tombstone| tombstone["id"] == n2.as_str()), "the delete of n2 is a tombstone");
     assert_eq!(row(&db, "demo_notes", own).unwrap()["title"], "mine", "a note of a user is not changed");
     assert_eq!(row(&db, "users", &ann).unwrap()["name"], "Ann");
     let runs = table(&db, "_seed_runs");
@@ -316,12 +317,16 @@ fn a_seeded_user_comes_back_after_an_email_change() {
     {
         let conn = ferrobase_data::connection::open(&db).unwrap();
         conn.execute("UPDATE users SET email = 'visitor@example.test' WHERE id = ?1", [&ann]).unwrap();
+        // A confirmed enrolment, as `/mfa/enrol/confirm` leaves it (the server flow needs a client; the reset is what is tested).
+        conn.execute("INSERT INTO _totp (user, secret, last_step, confirmed_at) VALUES (?1, x'01', NULL, 1)", [&ann]).unwrap();
     }
+    assert_eq!(table(&db, "_totp").len(), 1);
     let mut command = seed_command(app.path(), dir.path(), "test", &["--in-place"]);
     command.env("RUST_LOG", "debug");
     let output = run(&mut command);
     report_of(&output);
     assert_eq!(row(&db, "users", &ann).unwrap()["email"], "ann@example.test");
+    assert!(table(&db, "_totp").is_empty(), "the MFA of a seeded user is reset");
     assert!(stderr_of(&output).contains("password_set=false"), "the password of the seed did not change: {}", stderr_of(&output));
 }
 
@@ -387,4 +392,190 @@ fn a_seed_lists_and_deletes_users() {
     assert_eq!(lines[3], "nobody:false", "{title}");
     assert!(lines[4].contains("seed_user_seeded_by_other"), "{title}");
     assert_eq!(column(&table(&db, "users"), "email"), ["ann@example.test"]);
+}
+
+/// A person (`ferrobase auth create-user`): the id of the new account.
+fn person(dir: &Path, email: &str, role: &str, superuser: bool) -> String {
+    let mut args = vec!["create-user", "--email", email, "--role", role, "--password-stdin"];
+    if superuser {
+        args.push("--superuser");
+    }
+    let made = common::auth_json(dir, &args, "a long password of a person\n");
+    assert_eq!(made["ok"], true, "{made}");
+    made["result"]["user"]["id"].as_str().unwrap().to_string()
+}
+
+/// The lines of the title of the note `r` that a test seed writes (`out.join('\n')`).
+fn report_lines(db: &Path) -> Vec<String> {
+    let notes = table(db, "demo_notes");
+    let title = notes.iter().map(|note| note["title"].as_str().unwrap()).find(|title| title.contains(':')).unwrap();
+    title.lines().map(str::to_string).collect()
+}
+
+/// The text of a seed that deletes each email of `emails` and records the answer or the code of the refusal.
+fn deleting_seed(emails: &[&str]) -> String {
+    let list = emails.iter().map(|email| format!("'{email}'")).collect::<Vec<_>>().join(", ");
+    format!(
+        "import {{ defineSeed }} from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {{\n\
+            const out: string[] = []\n\
+            for (const email of [{list}]) {{\n\
+                try {{ out.push(email + ':' + (await ctx.users.delete(email))) }} catch (error) {{ out.push(email + ':' + String((error as {{ code?: string }}).code)) }}\n\
+            }}\n\
+            await ctx.users.create({{ email: 'tmp@example.test', role: 'admin', superuser: true, password: 'seed-password' }})\n\
+            try {{ out.push('tmp:' + (await ctx.users.delete('tmp@example.test'))) }} catch (error) {{ out.push('tmp:' + String((error as {{ code?: string }}).code)) }}\n\
+            await ctx.put('demo/notes', {{ id: ctx.id('r'), title: out.join('\\n') }})\n\
+        }})\n"
+    )
+}
+
+/// Ruling 36 (fix round): a seed deletes a visitor's account, and a seeded account, but not the account of a person with
+/// power: a superuser, an owner or an admin that no seed owns (`seed_user_protected`).
+#[test]
+fn a_seed_cannot_delete_the_account_of_a_person_with_power() {
+    let (app, dir) = seeded();
+    let db = db_of(dir.path());
+    let settings = dir.path().join("ferrobase.toml");
+    std::fs::write(&settings, "[auth]\nroles = [\"member\", \"owner\", \"admin\"]\n").unwrap();
+    std::fs::set_permissions(&settings, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    for (email, role, superuser) in [
+        ("root@example.test", "member", true),
+        ("boss@example.test", "owner", false),
+        ("adm@example.test", "admin", false),
+        ("vis@example.test", "member", false),
+    ] {
+        person(dir.path(), email, role, superuser);
+    }
+    let emails = ["root@example.test", "boss@example.test", "adm@example.test", "vis@example.test"];
+    std::fs::write(app.path().join(DEMO_SEED), deleting_seed(&emails)).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(
+        report_lines(&db),
+        [
+            "root@example.test:seed_user_protected",
+            "boss@example.test:seed_user_protected",
+            "adm@example.test:seed_user_protected",
+            "vis@example.test:true",
+            "tmp:true"
+        ]
+    );
+    let left = column(&table(&db, "users"), "email");
+    for email in ["root@example.test", "boss@example.test", "adm@example.test"] {
+        assert!(left.contains(&email.to_string()), "{email} stays: {left:?}");
+    }
+    assert!(!left.contains(&"vis@example.test".to_string()));
+}
+
+/// Ruling 45 (fix round): an in-place report counts the jobs of its own run only, and the jobs of the server's runner are not
+/// its jobs. The run of `demo` makes 4 notes, whose `after` hooks enqueue jobs on the live backend.
+#[test]
+fn an_in_place_report_counts_no_job_of_the_server() {
+    let (app, dir) = seeded();
+    for _ in 0..2 {
+        let report = report_of(&in_place(app.path(), dir.path(), "demo"));
+        assert_eq!(report["jobsRun"], 0, "{report}");
+    }
+}
+
+/// Fix round: a user that the run only lets go (another seed still owns it) is not a deleted user; it has its own count.
+#[test]
+fn a_released_user_is_not_a_deleted_one() {
+    let (app, dir) = seeded();
+    let seed = std::fs::read_to_string(app.path().join(DEMO_SEED)).unwrap();
+    let without_ann = seed
+        .replace("    const ann = await ctx.users.create({ email: 'ann@example.test', role: 'member', name: 'Ann', password: 'seed-password' })\n", "")
+        .replace(", owner: ann.id", "");
+    assert_ne!(seed, without_ann);
+    std::fs::write(app.path().join(DEMO_SEED), without_ann).unwrap();
+    let report = report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!((report["deleted"].as_u64(), report["released"].as_u64(), report["kept"].as_u64()), (Some(0), Some(1), Some(0)), "{report}");
+    assert_eq!(column(&table(&db_of(dir.path()), "users"), "email"), ["ann@example.test"], "extra still owns ann");
+}
+
+/// Ruling 9 (fix round): the check of the jobs is in each drain, so the seeds after the failed job do not run, and the error
+/// names each failed job.
+#[test]
+fn a_failed_job_stops_the_run_before_the_next_seed() {
+    let app = fixture_app();
+    let server = "import { hooks, jobs } from 'ferrobase:server'\n\
+        hooks.after('demo/notes', 'create', async ({ record }) => { await jobs.enqueue('log', { title: record.title }) })\n\
+        jobs.define('log', async () => { throw new Error('job broken') }, { attempts: 1 })\n";
+    std::fs::write(app.path().join(DEMO_SERVER), server).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let output = fresh(app.path(), dir.path(), "test");
+    assert!(!output.status.success());
+    let stderr = stderr_of(&output);
+    let error = &stderr[stderr.find("seed_job_failed").unwrap()..];
+    assert_eq!(error.matches("demo/log (after").count(), 2, "both failed jobs are named: {error}");
+    assert!(seed_ran(&stderr).iter().all(|line| !line.contains("package=extra")), "{stderr}");
+    let ids = column(&table(&db_of(dir.path()), "demo_notes"), "id");
+    assert!(!ids.contains(&seed_row_id("extra", "test", "e1").unwrap()), "the seed of extra did not run");
+}
+
+/// Fix round: the server-code settings of the operator reach the seed pool (here a runtime memory of 1 MiB, which no seed
+/// call fits).
+#[test]
+fn the_server_code_settings_reach_the_seed_pool() {
+    let app = fixture_app();
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(&mut seed_command(app.path(), dir.path(), "test", &["--test-runtime-memory-mb", "1"]));
+    let stderr = stderr_of(&output).to_lowercase();
+    assert!(!output.status.success(), "{stderr}");
+    assert!(!stderr.contains("unexpected argument"), "the flag is a flag of the command: {stderr}");
+    assert!(stderr.contains("failed to load"), "the server code does not fit in 1 MiB: {stderr}");
+}
+
+/// Fix round: the mark is written before the user, so a stop between the two cannot leave a seed user that no seed owns. A
+/// seed whose user is refused leaves the mark (a mark of a user that is not there does no harm).
+#[test]
+fn the_mark_of_a_user_comes_before_the_user() {
+    let app = fixture_app();
+    let seed = std::fs::read_to_string(app.path().join(DEMO_SEED)).unwrap();
+    std::fs::write(app.path().join(DEMO_SEED), seed.replace("seed-password", "password")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let output = fresh(app.path(), dir.path(), "test");
+    assert!(!output.status.success());
+    assert!(stderr_of(&output).contains("weak_password"), "{}", stderr_of(&output));
+    let db = db_of(dir.path());
+    assert!(table(&db, "users").is_empty(), "the user was refused");
+    let ann = seed_user_id("ann@example.test");
+    assert!(
+        table(&db, "_seeded").iter().any(|mark| mark["collection"] == "users" && mark["id"] == ann.as_str()),
+        "the mark of the user is there"
+    );
+    // The next good run works, although the mark is there and the user is not.
+    std::fs::write(app.path().join(DEMO_SEED), seed).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(column(&table(&db, "users"), "id"), [ann]);
+}
+
+/// Fix round: a fresh run refuses a directory that holds a database already.
+#[test]
+fn a_fresh_run_refuses_a_directory_with_a_database() {
+    let app = fixture_app();
+    let dir = tempfile::tempdir().unwrap();
+    report_of(&fresh(app.path(), dir.path(), "test"));
+    let before = dump(&db_of(dir.path()));
+    let output = fresh(app.path(), dir.path(), "test");
+    assert!(!output.status.success());
+    assert!(stderr_of(&output).contains("seed_dir_not_empty"), "{}", stderr_of(&output));
+    assert_eq!(dump(&db_of(dir.path())), before, "the database is not changed");
+}
+
+/// Fix round: an asset that is no regular file (a FIFO) is refused with no open, which would block.
+#[test]
+fn an_asset_that_is_no_regular_file_is_refused() {
+    let app = fixture_app();
+    nix::unistd::mkfifo(&app.path().join("packages/demo/seed-assets/fifo"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let seed = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            let code = 'ok'\n\
+            try { await ctx.assets.read('fifo') } catch (error) { code = String((error as { code?: string }).code) }\n\
+            await ctx.put('demo/notes', { id: ctx.id('r'), title: 'asset:' + code })\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), seed).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    report_of(&fresh(app.path(), dir.path(), "test"));
+    let titles = column(&table(&db_of(dir.path()), "demo_notes"), "title");
+    assert!(titles.contains(&"asset:seed_asset_path".to_string()), "{titles:?}");
 }

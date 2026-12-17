@@ -81,6 +81,8 @@ pub fn table(db: &Path, table: &str) -> Vec<Map<String, Value>> {
     let conn = ferrobase_data::connection::open(db).unwrap();
     let text = match table {
         "users" => "SELECT * FROM users ORDER BY id",
+        "_totp" => "SELECT * FROM _totp ORDER BY user",
+        "_tombstones" => "SELECT * FROM _tombstones ORDER BY seq",
         "_credentials" => "SELECT * FROM _credentials ORDER BY user",
         "demo_notes" => "SELECT * FROM demo_notes ORDER BY id",
         "demo_logs" => "SELECT * FROM demo_logs ORDER BY id",

@@ -49,6 +49,7 @@ use crate::{
     push_service::PushService,
     push_settings::PushSettings,
     routes_http::MasterTokenKey,
+    server_code_settings::ServerCodeSettings,
 };
 
 /// The handles of a running backend that an in-place run uses (ruling 39): owned, so that the run outlives the borrow of
@@ -92,6 +93,9 @@ pub(crate) struct SeedRun<'a> {
     pub env: SeedEnv,
     pub start_ms: i64,
     pub limit: Duration,
+    /// The server-code settings of the operator (memory, call limits, allowed ranges): the seed pool takes them, with only
+    /// the seed overrides of [`seed_pool_settings`] on top.
+    pub server_code: ServerCodeSettings,
 }
 
 /// What a run did.
@@ -102,8 +106,14 @@ pub(crate) struct SeedReport {
     pub run: i64,
     pub state: String,
     pub seeded: Vec<String>,
+    /// The rows and the users that the run deleted.
     pub deleted: usize,
+    /// The rows and the users that the run could not delete (a `restrict` relation, a refusal).
     pub kept: usize,
+    /// The users that the run only let go: another (package, env) still owns them, so they stay.
+    pub released: usize,
+    /// The jobs that the run ran: those of a fresh run. An in-place run has none of its own: the jobs of the rows that it
+    /// writes run on the backend of the server (ruling 45).
     pub jobs_run: u64,
 }
 
@@ -118,15 +128,31 @@ pub(crate) fn seed_pool_settings(base: PoolSettings, seed: Arc<SeedSource>, seri
 ///
 /// `seed_failed`, `seed_job_failed`, the errors of a start; the report of a failed in-place run is in the error text.
 pub(crate) async fn run_seeds(run: SeedRun<'_>) -> anyhow::Result<SeedReport> {
-    let SeedRun { inputs, kind, env, start_ms, limit } = run;
+    let SeedRun { inputs, kind, env, start_ms, limit, server_code } = run;
     match kind {
         RunKind::Fresh(fresh_run) => {
             let FreshRun { dir, auth, env_values, secret_keys, files, mail, push } = *fresh_run;
-            let settings = Settings { files, mail, push, ..Settings::default() };
+            // A fresh run makes the database: a directory that has one already is a caller's mistake, and the seed clock
+            // must not write into a live database.
+            if dir.join("db").exists() {
+                bail!("seed_dir_not_empty: {} holds a database already; a fresh seed run needs an empty directory", dir.display());
+            }
+            let settings = Settings { files, mail, push, server_code, ..Settings::default() };
             let auth_inputs = auth_inputs_of(dir, auth, env_values, secret_keys)?;
             fresh(inputs, dir, &auth_inputs, settings, env, start_ms, limit).await
         }
-        RunKind::InPlace(handles) => in_place(inputs, handles, env, start_ms, limit).await,
+        RunKind::InPlace(handles) => in_place(inputs, handles, server_code, env, start_ms, limit).await,
+    }
+}
+
+/// Runs `work`, which blocks (a start of the backend: migrations, a stop that waits, a pool that joins its threads), so that
+/// no other task waits behind it on this worker. `work` borrows the inputs, so it cannot go to `spawn_blocking`;
+/// `block_in_place` hands the worker's queue to another worker. A current-thread runtime has no other worker: `work` runs
+/// in place, as `serve` runs its own start.
+fn off_the_workers<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(work),
+        _ => work(),
     }
 }
 
@@ -154,9 +180,11 @@ async fn fresh(
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
-    let opened = backend::open_backend(inputs, dir, &settings, pool, timer).map_err(backend::StartFailure::into_error)?;
-    let started = backend::finish_backend(opened, inputs, auth_inputs, &settings.files, &settings.mail, &settings.push, None)
-        .map_err(backend::StartFailure::into_error)?;
+    let started = off_the_workers(|| {
+        let opened = backend::open_backend(inputs, dir, &settings, pool, timer)?;
+        backend::finish_backend(opened, inputs, auth_inputs, &settings.files, &settings.mail, &settings.push, None)
+    })
+    .map_err(backend::StartFailure::into_error)?;
     started.pool.attach_seed(Arc::new(AuthSeedServices::new(started.auth.clone(), started.database.clone(), &inputs.app)));
     let drive = Drive {
         app: &inputs.app,
@@ -181,14 +209,14 @@ async fn fresh(
 async fn in_place(
     inputs: &BackendInputs,
     handles: LiveHandles,
+    server_code: ServerCodeSettings,
     env: SeedEnv,
     start_ms: i64,
     limit: Duration,
 ) -> anyhow::Result<SeedReport> {
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
-    let settings = Settings::default();
     let mut pool_settings =
-        inputs.app.pool_settings(seed_pool_settings(settings.server_code.pool(), source, false, limit), inputs.package_config.clone())?;
+        inputs.app.pool_settings(seed_pool_settings(server_code.pool(), source, false, limit), inputs.package_config.clone())?;
     // The database keeps the clock of the system, so a timer of a seed call waits in system time (ruling 33).
     pool_settings.seed_timers = Some(SeedTimers(Arc::new(SystemClock)));
     let timer: Arc<dyn HookTimer> = Arc::new(SystemTimer);
@@ -241,25 +269,29 @@ impl Drive<'_> {
     async fn run(&self) -> anyhow::Result<SeedReport> {
         let (database, env) = (self.database.clone(), self.env.as_str().to_string());
         let run = blocking(move || database.begin_seed_run(&env)).await?.map_err(|error| anyhow!("the seed run did not start: {error}"))?;
-        let ended_before = self.jobs.ended();
         match self.seed_all(run).await {
-            Ok((seeded, deleted, kept)) => {
+            Ok((seeded, cleaned)) => {
                 self.end(run, None).await?;
+                // The jobs of a fresh run are its own (its runner is the only one on the database); the runner of the server
+                // runs the jobs of an in-place run, and it counts its jobs for others too.
+                let jobs_run = if self.clock.is_some() { self.jobs.ended() } else { 0 };
                 let report = SeedReport {
                     env: self.env.as_str().to_string(),
                     run,
                     state: "done".to_string(),
                     seeded,
-                    deleted,
-                    kept,
-                    jobs_run: self.jobs.ended().saturating_sub(ended_before),
+                    deleted: cleaned.deleted,
+                    kept: cleaned.kept,
+                    released: cleaned.released,
+                    jobs_run,
                 };
                 tracing::info!(
                     event = "seed_done",
                     env = %report.env,
                     run,
-                    deleted,
-                    kept,
+                    deleted = report.deleted,
+                    kept = report.kept,
+                    released = report.released,
                     jobs_run = report.jobs_run,
                     "seed_done: {}",
                     serde_json::to_string(&report).unwrap_or_default()
@@ -289,7 +321,7 @@ impl Drive<'_> {
 
     /// The seeds in the order of the base set, each with its drain; then the clean-up. Gives the packages, the rows deleted
     /// and the rows kept.
-    async fn seed_all(&self, run: i64) -> anyhow::Result<(Vec<String>, usize, usize)> {
+    async fn seed_all(&self, run: i64) -> anyhow::Result<(Vec<String>, Cleaned)> {
         let with_seed = self.pool.registrations();
         let mut seeded = Vec::new();
         for package in &self.app.packages {
@@ -308,10 +340,11 @@ impl Drive<'_> {
             tracing::info!(event = "seed_ran", package = %package.name.as_str(), env = %self.env.as_str(), "seed_ran");
             seeded.push(package.name.as_str().to_string());
             self.drain().await?;
+            // In the drain (ruling 9): a failed job stops the run before the seed of the next package.
+            self.check_jobs().await?;
         }
-        self.check_jobs().await?;
-        let (deleted, kept) = self.clean(run).await?;
-        Ok((seeded, deleted, kept))
+        let cleaned = self.clean(run).await?;
+        Ok((seeded, cleaned))
     }
 
     /// Waits until no call and no `after` run is left. A fresh run also runs the jobs, and moves the seed clock to the next
@@ -353,18 +386,23 @@ impl Drive<'_> {
         }
         let database = self.database.clone();
         let failed = blocking(move || database.failed_jobs()).await?.map_err(|error| anyhow!("the failed jobs were not read: {error}"))?;
-        match failed.first() {
-            Some((package, name, attempts, error)) => {
-                bail!("seed_job_failed: the job {package}/{name} failed after {attempts} attempts: {error}")
-            }
-            None => Ok(()),
+        if failed.is_empty() {
+            return Ok(());
         }
+        let named: Vec<String> = failed
+            .iter()
+            .take(MAX_JOBS_NAMED)
+            .map(|(package, name, attempts, error)| format!("{package}/{name} (after {attempts} attempts: {error})"))
+            .collect();
+        let more = failed.len().saturating_sub(MAX_JOBS_NAMED);
+        let rest = if more > 0 { format!("; and {more} more") } else { String::new() };
+        bail!("seed_job_failed: {} job(s) failed: {}{rest}", failed.len(), named.join("; "))
     }
 
     /// Deletes the rows that this run no longer seeds, the packages in reverse order (rulings 27, 44, 52). A user goes
     /// through the auth operation when no other (package, env) owns it; a row that cannot go keeps its mark and is logged.
-    async fn clean(&self, run: i64) -> anyhow::Result<(usize, usize)> {
-        let (mut deleted, mut kept) = (0, 0);
+    async fn clean(&self, run: i64) -> anyhow::Result<Cleaned> {
+        let mut total = Cleaned::default();
         let env = self.env.as_str().to_string();
         for package in self.app.packages.iter().rev() {
             let name = package.name.as_str().to_string();
@@ -374,12 +412,13 @@ impl Drive<'_> {
                 .await?
                 .map_err(|error| anyhow!("the stale rows were not read: {error}"))?;
             let (users, rows): (Vec<_>, Vec<_>) = stale.into_iter().partition(|row| row.collection == "users");
-            let (mut package_deleted, mut package_kept) = (0, 0);
+            let mut package = Cleaned::default();
             for user in users {
-                if self.clean_user(&name, &env, &user.id).await? {
-                    package_deleted += 1;
-                } else {
-                    package_kept += 1;
+                match self.clean_user(&name, &env, &user.id).await? {
+                    UserFate::Deleted => package.deleted += 1,
+                    UserFate::Released => package.released += 1,
+                    UserFate::Kept => package.kept += 1,
+                    UserFate::Gone => {}
                 }
             }
             if !rows.is_empty() {
@@ -391,33 +430,43 @@ impl Drive<'_> {
                 for (row, reason) in &report.kept {
                     tracing::warn!(event = "seed_clean_kept", package = %name, collection = %row.collection, id = %row.id, "seed_clean_kept: {reason}");
                 }
-                package_deleted += report.deleted;
-                package_kept += report.kept.len();
+                package.deleted += report.deleted;
+                package.kept += report.kept.len();
             }
-            if package_deleted + package_kept > 0 {
-                tracing::info!(event = "seed_cleaned", package = %name, deleted = package_deleted, kept = package_kept, "seed_cleaned");
+            if package != Cleaned::default() {
+                tracing::info!(
+                    event = "seed_cleaned",
+                    package = %name,
+                    deleted = package.deleted,
+                    kept = package.kept,
+                    released = package.released,
+                    "seed_cleaned"
+                );
             }
-            deleted += package_deleted;
-            kept += package_kept;
+            total.deleted += package.deleted;
+            total.kept += package.kept;
+            total.released += package.released;
         }
-        Ok((deleted, kept))
+        Ok(total)
     }
 
-    /// Removes the seeded user `id` of (`package`, `env`): the user goes when no other pair owns it. `true` when the user
-    /// went or was gone already; `false` when it stays.
-    async fn clean_user(&self, package: &str, env: &str, id: &str) -> anyhow::Result<bool> {
+    /// Removes the seeded user `id` of (`package`, `env`): the user goes when no other pair owns it; else only the mark of
+    /// this pair goes.
+    async fn clean_user(&self, package: &str, env: &str, id: &str) -> anyhow::Result<UserFate> {
         let (database, owner_id) = (self.database.clone(), id.to_string());
         let owners = blocking(move || database.seeded_owners("users", &owner_id))
             .await?
             .map_err(|error| anyhow!("the owners were not read: {error}"))?;
         let others = owners.iter().any(|(owner, owner_env)| owner != package || owner_env != env);
+        let mut fate = if others { UserFate::Released } else { UserFate::Deleted };
         if !others {
-            match ops::user_delete(&self.auth, &Actor::System, id) {
+            let (auth, user) = (self.auth.clone(), id.to_string());
+            match blocking(move || ops::user_delete(&auth, &Actor::System, &user)).await? {
                 Ok(()) => {}
-                Err(error) if error.code == "not_found" => {}
+                Err(error) if error.code == "not_found" => fate = UserFate::Gone,
                 Err(error) => {
                     tracing::warn!(event = "seed_clean_kept", package, collection = "users", id, "seed_clean_kept: {}", error.message);
-                    return Ok(false);
+                    return Ok(UserFate::Kept);
                 }
             }
         }
@@ -425,9 +474,32 @@ impl Drive<'_> {
         blocking(move || database.unmark_seeded(&package, &env, "users", &id))
             .await?
             .map_err(|error| anyhow!("the mark was not removed: {error}"))?;
-        Ok(true)
+        Ok(fate)
     }
 }
+
+/// What a clean-up did.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Cleaned {
+    deleted: usize,
+    kept: usize,
+    released: usize,
+}
+
+/// What became of one seeded user that the run no longer seeds.
+enum UserFate {
+    /// The user is deleted.
+    Deleted,
+    /// Another (package, env) owns the user: only the mark of this pair went.
+    Released,
+    /// The delete was refused: the user and its mark stay.
+    Kept,
+    /// The user was not there any more.
+    Gone,
+}
+
+/// The most failed jobs that `seed_job_failed` names (ruling 9).
+const MAX_JOBS_NAMED: usize = 20;
 
 /// The text of a failed top-level call: the code and the message of a thrown value with its stack, never a payload.
 fn call_text(error: &CallError) -> String {
@@ -495,38 +567,74 @@ fn seed_user(view: ferrobase_auth::service::UserView) -> SeedUser {
     }
 }
 
+/// Runs a read of the auth service on a blocking thread.
+async fn auth_blocking<T: Send + 'static>(
+    auth: &Arc<Auth>,
+    work: impl FnOnce(&Auth) -> Result<T, SeedServiceError> + Send + 'static,
+) -> Result<T, SeedServiceError> {
+    let auth = auth.clone();
+    tokio::task::spawn_blocking(move || work(&auth)).await.map_err(|error| storage(&error))?
+}
+
 /// The user `id`, or `None` when there is none.
-fn find_by_id(auth: &Auth, id: &str) -> Result<Option<ferrobase_auth::service::UserView>, SeedServiceError> {
-    match auth.user_view(id) {
+async fn find_by_id(auth: &Arc<Auth>, id: &str) -> Result<Option<ferrobase_auth::service::UserView>, SeedServiceError> {
+    let id = id.to_string();
+    auth_blocking(auth, move |auth| match auth.user_view(&id) {
         Ok(view) => Ok(Some(view)),
         Err(error) if error.code == "not_found" => Ok(None),
         Err(error) => Err(refusal(&error)),
-    }
+    })
+    .await
 }
 
 /// The user with the email address `email`, or `None`.
-fn find_by_email(auth: &Auth, email: &str) -> Result<Option<ferrobase_auth::service::UserView>, SeedServiceError> {
-    match auth.resolve_user(email) {
-        Ok(id) => find_by_id(auth, &id),
+async fn find_by_email(auth: &Arc<Auth>, email: &str) -> Result<Option<ferrobase_auth::service::UserView>, SeedServiceError> {
+    let email = email.to_string();
+    let found = auth_blocking(auth, move |auth| match auth.resolve_user(&email) {
+        Ok(id) => Ok(Some(id)),
         Err(error) if error.code == "not_found" => Ok(None),
         Err(error) => Err(refusal(&error)),
+    })
+    .await?;
+    match found {
+        Some(id) => find_by_id(auth, &id).await,
+        None => Ok(None),
     }
 }
 
+/// Marks the user `id` for (`package`, the environment of `run`) in the run `run.run`.
+async fn mark_user(
+    database: &Arc<Database>,
+    package: &ferrobase_data::PackageName,
+    run: &SeedRunInfo,
+    id: &str,
+) -> Result<(), SeedServiceError> {
+    let (database, package, env, id, number) =
+        (database.clone(), package.as_str().to_string(), run.env.as_str().to_string(), id.to_string(), run.run);
+    tokio::task::spawn_blocking(move || database.mark_seeded(&package, &env, "users", &id, number))
+        .await
+        .map_err(|error| storage(&error))?
+        .map_err(|error| storage(&error))
+}
+
 async fn create_user_of(
-    auth: &Auth,
+    auth: &Arc<Auth>,
     database: &Arc<Database>,
     package: ferrobase_data::PackageName,
     run: SeedRunInfo,
     args: SeedUserArgs,
 ) -> Result<SeedUser, SeedServiceError> {
     let id = args.id.clone().unwrap_or_else(|| seed_user_id(&args.email));
-    let found = match find_by_id(auth, &id)? {
+    let found = match find_by_id(auth, &id).await? {
         Some(view) => Some(view),
-        None => find_by_email(auth, &args.email)?,
+        None => find_by_email(auth, &args.email).await?,
     };
     let view = match found {
         None => {
+            // The mark first: a stop between the two writes then leaves a mark of a user that is not there, which does no
+            // harm, and never a user that no seed owns (the next run would refuse it with `seed_user_not_seeded`).
+            mark_user(database, &package, &run, &id).await?;
+            // `UserCreate` zeroes this copy of the password when it drops.
             let create = UserCreate {
                 id: Some(id.clone()),
                 email: args.email.clone(),
@@ -572,17 +680,13 @@ async fn create_user_of(
             reset.user
         }
     };
-    let (database, package_name, env, user_id) =
-        (database.clone(), package.as_str().to_string(), run.env.as_str().to_string(), view.id.clone());
-    tokio::task::spawn_blocking(move || database.mark_seeded(&package_name, &env, "users", &user_id, run.run))
-        .await
-        .map_err(|error| storage(&error))?
-        .map_err(|error| storage(&error))?;
+    // Again: the mark of a user that existed gets the number of this run.
+    mark_user(database, &package, &run, &view.id).await?;
     Ok(seed_user(view))
 }
 
 async fn users_of(
-    auth: &Auth,
+    auth: &Arc<Auth>,
     database: &Arc<Database>,
     seeded: Option<bool>,
     after: Option<String>,
@@ -592,7 +696,8 @@ async fn users_of(
     let mut cursor = after;
     let mut out: Vec<SeedUserListed> = Vec::new();
     loop {
-        let page = auth.admin_users(cursor.clone(), u32::from(limit)).map_err(|error| refusal(&error))?;
+        let at = cursor.clone();
+        let page = auth_blocking(auth, move |auth| auth.admin_users(at, u32::from(limit)).map_err(|error| refusal(&error))).await?;
         for user in page.users {
             let id = user.id.clone();
             let database = database.clone();
@@ -626,18 +731,18 @@ async fn users_of(
     }
 }
 
+/// The roles of a person with power over the app: a seed never deletes the account of such a person that no seed owns.
+const POWER_ROLES: [&str; 2] = ["owner", "admin"];
+
 async fn delete_user_of(
-    auth: &Auth,
+    auth: &Arc<Auth>,
     database: &Arc<Database>,
     package: ferrobase_data::PackageName,
     run: SeedRunInfo,
     email: String,
 ) -> Result<bool, SeedServiceError> {
-    let id = match auth.resolve_user(&email) {
-        Ok(id) => id,
-        Err(error) if error.code == "not_found" => return Ok(false),
-        Err(error) => return Err(refusal(&error)),
-    };
+    let Some(view) = find_by_email(auth, &email).await? else { return Ok(false) };
+    let id = view.id.clone();
     let (db, owner_id) = (database.clone(), id.clone());
     let owners = tokio::task::spawn_blocking(move || db.seeded_owners("users", &owner_id))
         .await
@@ -647,7 +752,17 @@ async fn delete_user_of(
     if owners.iter().any(|(owner, env)| owner != own_package || env != own_env) {
         return Err(SeedServiceError::new("seed_user_seeded_by_other", "another package or environment seeded this user"));
     }
-    ops::user_delete(auth, &Actor::System, &id).map_err(|error| refusal(&error))?;
+    // A visitor's account may go (ruling 36), the account of a person with power may not: a seed of the wrong environment
+    // would take the access of the operator. A seeded account is the seed's own.
+    let powerful = view.superuser || POWER_ROLES.contains(&view.role.as_str()) || auth.settings().manager_roles.contains(&view.role);
+    if owners.is_empty() && powerful {
+        return Err(SeedServiceError::new(
+            "seed_user_protected",
+            "a seed does not delete a superuser, an owner or an admin that no seed made",
+        ));
+    }
+    let to_delete = id.clone();
+    auth_blocking(auth, move |auth| ops::user_delete(auth, &Actor::System, &to_delete).map_err(|error| refusal(&error))).await?;
     let (db, package_name, env) = (database.clone(), own_package.to_string(), own_env.to_string());
     tokio::task::spawn_blocking(move || db.unmark_seeded(&package_name, &env, "users", &id))
         .await
@@ -696,11 +811,13 @@ fn read_asset(root: Option<&Path>, path: &str) -> Result<Bytes, SeedServiceError
     if !file.starts_with(&root) {
         return Err(SeedServiceError::new("seed_asset_path", "the asset is not inside the seed-assets directory of the package"));
     }
+    // Before the open: the open of a FIFO blocks until a writer comes, and a device read has no end.
+    let on_disk = std::fs::metadata(&file).map_err(|error| storage(&error))?;
+    if !on_disk.is_file() {
+        return Err(SeedServiceError::new("seed_asset_path", "the asset is not a regular file"));
+    }
     let opened = std::fs::File::open(&file).map_err(|error| storage(&error))?;
     let metadata = opened.metadata().map_err(|error| storage(&error))?;
-    if !metadata.is_file() {
-        return Err(not_found());
-    }
     if metadata.len() > MAX_ASSET_BYTES {
         return Err(SeedServiceError::new("seed_asset_too_large", "an asset is at most 32 MiB"));
     }
@@ -725,7 +842,7 @@ impl SeedServices for AuthSeedServices {
 
     fn user(&self, email: String) -> SeedFuture<Result<Option<SeedUser>, SeedServiceError>> {
         let auth = self.auth.clone();
-        Box::pin(async move { Ok(find_by_email(&auth, &email)?.map(seed_user)) })
+        Box::pin(async move { Ok(find_by_email(&auth, &email).await?.map(seed_user)) })
     }
 
     fn users(&self, seeded: Option<bool>, after: Option<String>, limit: u16) -> SeedFuture<Result<Vec<SeedUserListed>, SeedServiceError>> {
@@ -766,6 +883,8 @@ pub struct SeedForTests {
     pub system_now_ms: Option<i64>,
     /// `--seed-limit-ms`.
     pub limit_ms: Option<u64>,
+    /// `--test-runtime-memory-mb`: the operator's runtime memory limit of the server code.
+    pub runtime_memory_mb: Option<usize>,
 }
 
 /// Runs the seeds as the hidden command does, and gives the report as JSON text (feature `test-support`).
@@ -776,7 +895,7 @@ pub struct SeedForTests {
 #[cfg(feature = "test-support")]
 pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     use std::os::unix::fs::PermissionsExt as _;
-    let SeedForTests { app, dir, env, in_place, system_now_ms, limit_ms } = args;
+    let SeedForTests { app, dir, env, in_place, system_now_ms, limit_ms, runtime_memory_mb } = args;
     if !in_place {
         std::fs::create_dir_all(&dir).with_context(|| format!("cannot make {}", dir.display()))?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).context("cannot protect the scratch directory")?;
@@ -784,7 +903,10 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     let mut registry = crate::serve_settings::registry()?;
     let start = crate::AuthStart { flags: vec![("http.publicUrl".to_string(), "http://127.0.0.1:1".to_string())], ..Default::default() };
     let layers = crate::serve_settings::layers(&dir, Some(&app), None, &start)?;
-    let settings = Settings::default();
+    let mut settings = Settings::default();
+    if let Some(memory) = runtime_memory_mb {
+        settings.server_code.runtime_memory_mb = memory;
+    }
     let rust = crate::rust_packages_of(&settings)?;
     let (auth_settings, env_values) = crate::load_auth_settings(layers.clone(), &registry)?;
     let loaded = App::load(&app, &auth_settings.manager_roles, rust.clone()).await?;
@@ -803,7 +925,8 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
         let started = tokio::task::block_in_place(|| backend::start_backend_with(&inputs, &dir, &auth_inputs, &defaults, |_| {}))
             .map_err(backend::StartFailure::into_error)?;
         let handles = started.live_handles();
-        let run = SeedRun { inputs: &inputs, kind: RunKind::InPlace(handles), env, start_ms, limit };
+        let run =
+            SeedRun { inputs: &inputs, kind: RunKind::InPlace(handles), env, start_ms, limit, server_code: settings.server_code.clone() };
         let report = run_seeds(run).await;
         let stopped = started.stop_until(Stop::Final, tokio::time::sleep(STOP_LIMIT)).await;
         let report = report?;
@@ -820,7 +943,7 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
             mail: defaults.mail,
             push: defaults.push,
         }));
-        run_seeds(SeedRun { inputs: &inputs, kind, env, start_ms, limit }).await?
+        run_seeds(SeedRun { inputs: &inputs, kind, env, start_ms, limit, server_code: settings.server_code.clone() }).await?
     };
     Ok(serde_json::to_string(&report)?)
 }
