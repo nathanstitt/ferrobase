@@ -214,23 +214,39 @@ fn get(files: Arc<Files>, json: &Value, context: &SideContext, taken: Taken) -> 
                 return error_message("storage", "the file store failed");
             }
         };
-        let stream = streams.add_incoming(pump(blob, record.size, Permits::new(vec![permit])));
+        let stream = streams.add_incoming(pump(blob, record.size, Permits::new(vec![permit])).await);
         json!({ "file": file_json(&record), "stream": stream }).to_string()
     }))
 }
 
 /// The bytes of a file as a stream of the call. A task reads the blob and keeps the permit until the body ends (the
 /// permit is freed before the stream shows its end) or the stream is dropped (a cancel, the end of the call).
-fn pump(mut blob: BlobStream, size: u64, permits: Arc<Permits>) -> Incoming {
+///
+/// The stream comes back when the task has read the whole blob and freed the permit, or when the buffer is full and the
+/// task waits for the JS. So a file that the buffer holds whole has freed its permit before the answer of `files.get`
+/// goes to the JS, and the next request of the call finds it free, in any order of the threads.
+async fn pump(mut blob: BlobStream, size: u64, permits: Arc<Permits>) -> Incoming {
     let (sender, chunks) = tokio::sync::mpsc::channel(FILE_CHUNKS);
     let held = permits.clone();
+    // The drop of `ready` without a send (the end of the blob, after the release) also ends the wait below.
+    let (ready, waited) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(async move {
+        let mut ready = Some(ready);
         let mut sent = 0_u64;
         let failure = loop {
             match blob.next_chunk().await {
                 Ok(Some(chunk)) => {
                     sent = sent.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-                    if sender.send(Ok(chunk)).await.is_err() {
+                    let chunk = match sender.try_send(Ok(chunk)) {
+                        Ok(()) => continue,
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break None,
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(chunk)) => chunk,
+                    };
+                    // The buffer is full: the rest waits for the JS, which gets its answer now.
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(());
+                    }
+                    if sender.send(chunk).await.is_err() {
                         break None;
                     }
                 }
@@ -241,11 +257,15 @@ fn pump(mut blob: BlobStream, size: u64, permits: Arc<Permits>) -> Incoming {
             }
         };
         held.release();
+        drop(ready);
         if let Some(failure) = failure {
             let _ = sender.send(Err(failure)).await;
         }
     });
-    Incoming::new(chunks, size).pumped_by(task.abort_handle(), permits)
+    let incoming = Incoming::new(chunks, size).pumped_by(task.abort_handle(), permits);
+    // An error is a task that ended (or was aborted) without a send: the permit is free either way.
+    let _ = waited.await;
+    incoming
 }
 
 /// `{ op: 'files.url', h, id, minutes }`: `minutes` is null or an integer from 1 to 10 080 (7 days). A file that a public
@@ -305,4 +325,57 @@ fn delete(files: Arc<Files>, json: &Value) -> Result<Work, String> {
             Err(error) => refusal(&error),
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ::bytes::Bytes;
+    use ferrobase_data::files::BlobStream;
+    use tokio::sync::Semaphore;
+
+    use super::{FILE_CHUNKS, pump};
+    use crate::side::Permits;
+
+    /// A whole blob of `chunks` chunks of 10 bytes, and its size.
+    fn blob(chunks: usize) -> (BlobStream, u64) {
+        let (sender, receiver) = tokio::sync::mpsc::channel(chunks.max(1));
+        for _ in 0..chunks {
+            if sender.try_send(Ok(Bytes::from_static(b"0123456789"))).is_err() {
+                panic!("the channel of the test blob has room for each chunk");
+            }
+        }
+        (BlobStream::from_chunks(receiver, None), u64::try_from(chunks * 10).unwrap_or(u64::MAX))
+    }
+
+    /// The permit of a file that the buffer of its stream holds whole is free when the answer of `files.get` goes to the
+    /// JS, so the next request of the call finds it free in any order of the threads. On a runtime of one thread, the
+    /// task that `pump` spawns runs only when the code waits, and the test does not wait after `pump`.
+    ///
+    /// Mutation: the answer does not wait for the task (the task frees the permit later) → the permit is taken.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_file_that_the_buffer_holds_whole_frees_its_permit_before_the_answer() {
+        let permits = Arc::new(Semaphore::new(1));
+        let Ok(permit) = permits.clone().try_acquire_owned() else { panic!("the one permit is free") };
+        let (blob, size) = blob(FILE_CHUNKS);
+        let incoming = pump(blob, size, Permits::new(vec![permit])).await;
+        assert_eq!(permits.available_permits(), 1, "the permit of a file read whole is free at the answer");
+        drop(incoming);
+    }
+
+    /// The twin: a file larger than the buffer keeps its permit at the answer (the task waits for the JS), and the answer
+    /// does not wait for the JS.
+    ///
+    /// Mutation: the answer waits for the end of the blob → the test hangs (nothing reads the stream).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_file_larger_than_the_buffer_keeps_its_permit_at_the_answer() {
+        let permits = Arc::new(Semaphore::new(1));
+        let Ok(permit) = permits.clone().try_acquire_owned() else { panic!("the one permit is free") };
+        let (blob, size) = blob(FILE_CHUNKS + 2);
+        let incoming = pump(blob, size, Permits::new(vec![permit])).await;
+        assert_eq!(permits.available_permits(), 0, "the permit of a file that is not read whole is taken at the answer");
+        drop(incoming);
+        assert_eq!(permits.available_permits(), 1, "the drop of the stream frees the permit");
+    }
 }
