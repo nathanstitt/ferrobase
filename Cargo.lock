@@ -1878,8 +1878,11 @@ dependencies = [
  "ferrobase-packages",
  "rusqlite",
  "serde_json",
+ "tempfile",
  "tokio",
+ "tower",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

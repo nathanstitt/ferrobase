@@ -1175,9 +1175,11 @@ impl Pool {
         *self.package_secrets.lock().unwrap_or_else(PoisonError::into_inner) = Some(secrets);
     }
 
-    /// The attached secrets of the packages.
+    /// The attached secrets of the packages. Not public: a Rust package holds the pool (`PackageContext::pool`) and must not
+    /// read the secrets of another package. The natives of the package instances read it (Task 6).
     #[must_use]
-    pub fn package_secrets(&self) -> Option<Arc<dyn PackageSecrets>> {
+    #[expect(dead_code, reason = "the natives of the package instances read it in Task 6 of plan 4b")]
+    pub(crate) fn package_secrets(&self) -> Option<Arc<dyn PackageSecrets>> {
         self.package_secrets.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 

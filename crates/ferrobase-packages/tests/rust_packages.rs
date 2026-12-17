@@ -110,3 +110,33 @@ fn a_context_gives_its_parts() {
     assert!(cx.take_listener("greet").is_none(), "the socket is given one time");
     assert!(cx.take_listener("other").is_none());
 }
+
+/// A context of the package `name` over the one store `Secrets`.
+fn context_of(name: &str, dir: &tempfile::TempDir) -> PackageContext {
+    let database = Database::open(&dir.path().join(name), Schema::default(), Options::default()).expect("open");
+    let package = PackageName::parse(name).expect("name");
+    let scope = PackageScope {
+        package: package.clone(),
+        private_tables: Default::default(),
+        access: Arc::new(PackageAccess::new(BTreeMap::new())),
+    };
+    PackageContext::new(
+        package,
+        PackageDb::new(Arc::new(database), scope),
+        Arc::new(|| None),
+        BTreeMap::new(),
+        Arc::new(Secrets),
+        BTreeMap::new(),
+    )
+}
+
+/// A package reads its own secrets only: the context names its own package in each read, and the pool gives no reader of
+/// the secrets of the packages to a package (`Pool::package_secrets` is not public).
+#[test]
+fn a_context_reads_the_secrets_of_its_own_package_only() {
+    let dir = tempfile::tempdir().expect("dir");
+    let demo = context_of("demo", &dir);
+    let other = context_of("other", &dir);
+    assert_eq!(demo.secret("token").expect("secret").as_deref().map(String::as_str), Some("t"));
+    assert!(other.secret("token").expect("secret").is_none(), "the key of demo is not a key of other");
+}

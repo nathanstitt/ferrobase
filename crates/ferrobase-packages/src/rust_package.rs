@@ -99,7 +99,9 @@ impl PackageContext {
     }
 }
 
-/// Stops the services of a started package.
+/// Stops the services of a started package. The caller calls `stop`. A handle that drops with no `stop` (a later package
+/// failed to start) must still leave no task: a package ties its tasks to the closure that it gives to `new`, so that
+/// they end when the closure drops (for example with a guard that aborts its task).
 pub struct PackageHandle {
     stop: Option<Box<dyn FnOnce() -> PackageFuture<'static, ()> + Send>>,
 }

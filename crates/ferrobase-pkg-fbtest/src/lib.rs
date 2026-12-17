@@ -123,15 +123,24 @@ impl RustPackage for Fbtest {
             socket.set_nonblocking(true).map_err(fault)?;
             let listener = tokio::net::TcpListener::from_std(socket).map_err(fault)?;
             let greeting = cx.setting("greeting").and_then(Value::as_str).unwrap_or_default().to_string();
-            let task = tokio::spawn(greet(listener, greeting).instrument(cx.span()));
+            let mut task = AbortOnDrop(tokio::spawn(greet(listener, greeting).instrument(cx.span())));
             Ok(PackageHandle::new(move || {
                 Box::pin(async move {
-                    task.abort();
+                    task.0.abort();
                     // The task ends by the abort; its result is a cancellation.
-                    let _ = task.await;
+                    let _ = (&mut task.0).await;
                 })
             }))
         })
+    }
+}
+
+/// Aborts its task when it drops: a handle that drops with no `stop` (a later package failed to start) leaves no task.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -185,15 +194,17 @@ async fn add_token(State(cx): State<Arc<PackageContext>>, body: String) -> Respo
     }
     let db = cx.db().clone();
     let written = tokio::task::spawn_blocking(move || {
-        db.write(move |tx| {
-            tx.execute("INSERT INTO _fbtest_tokens (id, value) VALUES (?1, ?1)", [&body])
-                .map(|_| ())
-                .map_err(|error| WriteError::Storage(error.to_string()))
+        db.write(move |tx| match tx.execute("INSERT INTO _fbtest_tokens (id, value) VALUES (?1, ?1)", [&body]) {
+            Ok(_) => Ok(true),
+            // A refused row leaves the transaction sound: the statement is the unit that failed.
+            Err(rusqlite::Error::SqliteFailure(error, _)) if error.code == rusqlite::ErrorCode::ConstraintViolation => Ok(false),
+            Err(error) => Err(WriteError::Storage(error.to_string())),
         })
     })
     .await;
     match written {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(false)) => failure(StatusCode::CONFLICT, "fbtest_token_exists", "the token is stored already"),
         Ok(Err(error)) => storage_failure(&error.to_string()),
         Err(error) => storage_failure(&error.to_string()),
     }

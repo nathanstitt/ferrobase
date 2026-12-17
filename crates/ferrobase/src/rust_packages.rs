@@ -14,17 +14,13 @@ pub fn compiled_in() -> Result<RustPackages, ManifestError> {
     RustPackages::new(packages())
 }
 
-/// One line for each package, under its feature. A statement carries the `cfg`: an attribute on an expression is not
-/// stable.
+/// One statement for each package, under its feature (an attribute on an expression is not stable). A statement rebinds
+/// the list, so a build with no package has no `mut` that it does not use.
 fn packages() -> Vec<Arc<dyn RustPackage>> {
+    let packages: Vec<Arc<dyn RustPackage>> = Vec::new();
     #[cfg(feature = "pkg-fbtest")]
-    {
-        vec![Arc::new(ferrobase_pkg_fbtest::Fbtest)]
-    }
-    #[cfg(not(feature = "pkg-fbtest"))]
-    {
-        Vec::new()
-    }
+    let packages = [packages, vec![Arc::new(ferrobase_pkg_fbtest::Fbtest) as Arc<dyn RustPackage>]].concat();
+    packages
 }
 
 #[cfg(test)]
