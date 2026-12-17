@@ -1193,7 +1193,7 @@ where
                     // The message of server code is a quoted field, never the bare message of a line (`log_format`).
                     .fmt_fields(ferrobase::log_format::LogFields)
                     .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
-                    .with_filter(capped),
+                    .with_filter(AskEachTime(capped)),
             ),
         ),
         ferrobase::LogFormat::Json => {
@@ -1207,9 +1207,60 @@ where
                 .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
                 .with_writer(writer)
                 .log_internal_errors(false)
-                .with_filter(capped.or(spans));
+                .with_filter(AskEachTime(capped.or(spans)));
             Box::new(registry.with(layer))
         }
+    }
+}
+
+/// A per-layer filter that gives `sometimes` where `F` gives `always`, so that `tracing` asks the subscriber before each
+/// event and each per-layer filter writes its answer for that event.
+///
+/// `tracing-subscriber` keeps the answer of each per-layer filter in a thread-local map between `enabled` and the event.
+/// A question that no event follows (`tracing::enabled!`, a `log` record that the bridge only tests, or the call site
+/// that a second thread reaches while the first registers it, as Rolldown's `enabled!(TRACE)` in its parallel hooks)
+/// leaves a refusal in that map. The next event of an `always` call site on that thread skips `enabled`, reads the old
+/// refusal and is lost with no error: the serve test of a refused cache lost its line `react compiler` so on macOS.
+/// With `sometimes`, `enabled` runs before each event and writes each answer again. A call site that `F` refuses stays
+/// `never`.
+struct AskEachTime<F>(F);
+
+impl<S, F: tracing_subscriber::layer::Filter<S>> tracing_subscriber::layer::Filter<S> for AskEachTime<F> {
+    fn enabled(&self, meta: &tracing::Metadata<'_>, cx: &tracing_subscriber::layer::Context<'_, S>) -> bool {
+        self.0.enabled(meta, cx)
+    }
+
+    fn callsite_enabled(&self, meta: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+        let interest = self.0.callsite_enabled(meta);
+        if interest.is_never() { interest } else { tracing::subscriber::Interest::sometimes() }
+    }
+
+    fn event_enabled(&self, event: &tracing::Event<'_>, cx: &tracing_subscriber::layer::Context<'_, S>) -> bool {
+        self.0.event_enabled(event, cx)
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        self.0.max_level_hint()
+    }
+
+    fn on_new_span(&self, attrs: &tracing::span::Attributes<'_>, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.0.on_new_span(attrs, id, ctx);
+    }
+
+    fn on_record(&self, id: &tracing::span::Id, values: &tracing::span::Record<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.0.on_record(id, values, ctx);
+    }
+
+    fn on_enter(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.0.on_enter(id, ctx);
+    }
+
+    fn on_exit(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.0.on_exit(id, ctx);
+    }
+
+    fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.0.on_close(id, ctx);
     }
 }
 
@@ -2061,6 +2112,53 @@ mod tests {
         let rows = stored(data.path());
         assert!(!rows.iter().any(|row| row == "host-m4"), "{rows:?}");
         assert!(rows.iter().any(|row| row == "info-m4"), "{rows:?}");
+    }
+
+    /// The environment variable that makes [`a_filter_query_with_no_event_loses_no_line`] run its child part.
+    const QUERY_CHILD: &str = "FERROBASE_TEST_QUERY_CHILD";
+
+    /// A question to the subscriber that no event follows (`tracing::enabled!`, the `log` bridge, or the call site that a
+    /// second thread reaches while the first registers it, as Rolldown's `enabled!(TRACE)` in parallel hooks) does not
+    /// make the stderr layer lose the next line of a call site that both outputs take. The serve test of the refused cache
+    /// lost its line `react compiler` in this way. The child has the subscriber of `init_tracing` as the global default
+    /// and no other dispatcher: a second dispatcher (as `keep_call_sites_open` makes in this process) hides the fault.
+    /// Mutation: the stderr filter of `subscriber_of` gives `always` again → the child writes no `after-the-query`.
+    #[test]
+    fn a_filter_query_with_no_event_loses_no_line() {
+        const NAME: &str = "tests::a_filter_query_with_no_event_loses_no_line";
+        if std::env::var_os(QUERY_CHILD).is_some() {
+            let data = data_dir();
+            let buffer = Buffer::default();
+            let (delivery, parts) = delivery();
+            let subscriber = subscriber_of(
+                tracing_subscriber::EnvFilter::new("info,rolldown=warn"),
+                ferrobase::LogFormat::Text,
+                buffer.writer(),
+                false,
+                Some(parts),
+            );
+            tracing::subscriber::set_global_default(subscriber).expect("the only global default");
+            delivery.open_database(data.path(), database(tracing::level_filters::LevelFilter::INFO)).expect("the log database opens");
+            // The stderr filter refuses it and the delivery takes it: the call site is "sometimes", so `enabled` asks
+            // each filter, and no event follows.
+            assert!(tracing::enabled!(target: "rolldown_plugin", tracing::Level::INFO));
+            tracing::info!("after-the-query");
+            delivery.flush();
+            delivery.stop();
+            println!("CHILD-TEXT {:?}", buffer.text());
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", NAME, "--nocapture", "--test-threads", "1"])
+            .env(QUERY_CHILD, "1")
+            .output()
+            .expect("the child runs");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let report = format!("status {:?}\n{stdout}\n{}", output.status, String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(), "{report}");
+        let text =
+            stdout.lines().find_map(|line| line.split_once("CHILD-TEXT ").map(|(_, text)| text)).unwrap_or_else(|| panic!("{report}"));
+        assert!(text.contains("after-the-query"), "the stderr layer lost the line: {report}");
     }
 
     fn serve_args(extra: &[&str]) -> Result<Cli, clap::Error> {
