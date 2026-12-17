@@ -19,6 +19,7 @@ use crate::after::{self, Backlog};
 use crate::egress::{Egress, EgressSettings};
 use crate::lease::{Lease, NoRuntime};
 use crate::mail::AppMail;
+use crate::package_config::{PackageConfig, PackageSecrets};
 use crate::push::AppPush;
 use crate::queue::{Changes, Grant, Kind, Queue};
 use crate::registries::Catalogue;
@@ -85,6 +86,8 @@ pub struct PoolSettings {
     pub egress: EgressSettings,
     /// The registries that the embedder declares (part 3c-1). Empty by default: the core declares none.
     pub registries: Catalogue,
+    /// The resolved settings of each package (plan 4b, ruling 15). Empty by default.
+    pub package_config: Arc<PackageConfig>,
 }
 
 impl Default for PoolSettings {
@@ -112,6 +115,7 @@ impl Default for PoolSettings {
             guard_limits: HookLimits::default(),
             egress: EgressSettings::default(),
             registries: Catalogue::empty(),
+            package_config: Arc::new(PackageConfig::default()),
         };
         settings.after_calls = settings.half_of_the_places();
         settings.route_calls = settings.half_of_the_places();
@@ -575,6 +579,8 @@ pub struct Pool {
     mail: Mutex<Option<Arc<dyn AppMail>>>,
     /// The push service of `push` (`attach_push`).
     push: Mutex<Option<Arc<dyn AppPush>>>,
+    /// The secrets of the packages (`attach_package_secrets`).
+    package_secrets: Mutex<Option<Arc<dyn PackageSecrets>>>,
     /// The scripted bytes of the next codes (`script_code_bytes_for_tests`).
     #[cfg(feature = "test-support")]
     code_bytes: Mutex<Option<std::collections::VecDeque<u8>>>,
@@ -660,6 +666,7 @@ impl Pool {
             files: Mutex::new(None),
             mail: Mutex::new(None),
             push: Mutex::new(None),
+            package_secrets: Mutex::new(None),
             #[cfg(feature = "test-support")]
             code_bytes: Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -1161,6 +1168,17 @@ impl Pool {
     /// Gives the pool the push service of `push` (plan 1e-7). With none attached, `push.send` throws `unavailable_here`.
     pub fn attach_push(&self, push: Arc<dyn AppPush>) {
         *self.push.lock().unwrap_or_else(PoisonError::into_inner) = Some(push);
+    }
+
+    /// Gives the pool the secrets of the packages (plan 4b, ruling 15). With none attached, no package reads a secret.
+    pub fn attach_package_secrets(&self, secrets: Arc<dyn PackageSecrets>) {
+        *self.package_secrets.lock().unwrap_or_else(PoisonError::into_inner) = Some(secrets);
+    }
+
+    /// The attached secrets of the packages.
+    #[must_use]
+    pub fn package_secrets(&self) -> Option<Arc<dyn PackageSecrets>> {
+        self.package_secrets.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The attached push service.

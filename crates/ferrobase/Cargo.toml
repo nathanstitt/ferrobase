@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+# No product Rust package exists yet: `mail` and `dav` add `pkg-mail` and `pkg-dav` here (plan 4b, ruling 6).
+default = []
+# The test package `fbtest`. Only `test-support` turns it on: a product build never has it.
+pkg-fbtest = ["dep:ferrobase-pkg-fbtest"]
 # The binary `ferrobase-test` of the client tests (plan Task 16, fact B24): the test helpers of auth, and the clock route
 # `POST /api/auth/_test/clock`. Never `ferrobase-auth/test-routes`. `cargo build --release -p ferrobase` builds neither.
 # Also the hidden test flags of `serve` (`--test-hold-start`, `--test-kill-writer`), and the test hooks of the binary,
@@ -17,6 +21,7 @@ test-support = [
     "ferrobase-build/test-support",
     "ferrobase-js/test-support",
     "ferrobase-config/test-support",
+    "pkg-fbtest",
 ]
 
 # The binary `ferrobase` is `src/main.rs`.
@@ -61,6 +66,8 @@ ferrobase-build = { path = "../ferrobase-build" }
 ferrobase-migrate = { path = "../ferrobase-migrate" }
 # `manifest::load_manifest`: the compiled manifest of a package.
 ferrobase-packages = { path = "../ferrobase-packages" }
+# The test package; `rust_packages.rs` is the one file that names it.
+ferrobase-pkg-fbtest = { path = "../ferrobase-pkg-fbtest", optional = true }
 ferrobase-auth = { path = "../ferrobase-auth" }
 # The default templates of the mail of auth, in `AuthParts`.
 ferrobase-mail = { path = "../ferrobase-mail" }

@@ -40,6 +40,7 @@ pub mod push_settings;
 pub mod rate_window;
 mod reload;
 pub mod routes_http;
+pub mod rust_packages;
 mod schema;
 pub mod schema_version;
 pub mod serve_settings;

@@ -1,0 +1,112 @@
+//! The list of Rust packages and the context that the binary gives one (plan 4b, Task 4).
+//!
+//! Test rules: no sleep, no poll, no time bound, no random input.
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use ferrobase_data::package_scope::{PackageDb, PackageScope};
+use ferrobase_data::{Database, Options, PackageAccess, PackageName, Schema};
+use ferrobase_js::{PackageSecretError, PackageSecrets};
+use ferrobase_packages::rust::{CapabilitiesDecl, PackageDecl};
+use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, RustPackages};
+use serde_json::json;
+use zeroize::Zeroizing;
+
+const DEMO: PackageDecl = PackageDecl {
+    name: "demo",
+    version: "1.0.0",
+    crate_name: "demo-crate",
+    description: "A demo package",
+    peer_versions: &[],
+    schema: None,
+    migrations: &[],
+    private_tables: &[],
+    registries: &[],
+    config: &[],
+    secrets: &[],
+    required: &[],
+    listeners: &[],
+    top_level_paths: &[],
+    capabilities: CapabilitiesDecl { fetch: &[], sql: false },
+};
+
+struct Demo;
+
+impl RustPackage for Demo {
+    fn decl(&self) -> &'static PackageDecl {
+        &DEMO
+    }
+
+    fn router(&self, _cx: &Arc<PackageContext>) -> axum::Router {
+        axum::Router::new()
+    }
+
+    fn start(&self, _cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+        Box::pin(async { Ok(PackageHandle::none()) })
+    }
+}
+
+fn demo() -> Arc<dyn RustPackage> {
+    Arc::new(Demo)
+}
+
+#[test]
+fn the_list_refuses_a_name_twice() {
+    let error = RustPackages::new(vec![demo(), demo()]).err().expect("a name two times is refused");
+    assert_eq!(error.code, "manifest_name");
+
+    let list = RustPackages::new(vec![demo()]).expect("one passes");
+    assert!(list.find("demo").is_some());
+    assert!(list.find("other").is_none());
+    assert_eq!(list.names().collect::<Vec<_>>(), ["demo"]);
+    assert_eq!(list.without("demo").names().count(), 0);
+    assert_eq!(list.names().count(), 1, "without gives a copy");
+}
+
+struct Secrets;
+
+impl PackageSecrets for Secrets {
+    fn get(&self, package: &PackageName, key: &str) -> Result<Option<Zeroizing<String>>, PackageSecretError> {
+        match (package.as_str(), key) {
+            ("demo", "token") => Ok(Some(Zeroizing::new("t".to_string()))),
+            ("demo", "gone") => Err(PackageSecretError::Unavailable("the store is closed".to_string())),
+            _ => Ok(None),
+        }
+    }
+}
+
+#[test]
+fn a_context_gives_its_parts() {
+    let dir = tempfile::tempdir().expect("dir");
+    let database = Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open");
+    let package = PackageName::parse("demo").expect("name");
+    let scope = PackageScope {
+        package: package.clone(),
+        private_tables: Default::default(),
+        access: Arc::new(PackageAccess::new(BTreeMap::new())),
+    };
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = socket.local_addr().expect("addr").port();
+    let cx = PackageContext::new(
+        package.clone(),
+        PackageDb::new(Arc::new(database), scope),
+        Arc::new(|| None),
+        BTreeMap::from([("greeting".to_string(), Some(json!("hi"))), ("x".to_string(), None)]),
+        Arc::new(Secrets),
+        BTreeMap::from([("greet".to_string(), socket)]),
+    );
+
+    assert_eq!(cx.package(), &package);
+    assert_eq!(cx.setting("greeting"), Some(&json!("hi")));
+    assert_eq!(cx.setting("x"), None, "a key with no value");
+    assert_eq!(cx.setting("nope"), None, "an unknown key");
+    assert_eq!(cx.secret("token").expect("secret").as_deref().map(String::as_str), Some("t"));
+    assert!(cx.secret("other").expect("secret").is_none());
+    assert_eq!(cx.secret("gone").expect_err("unavailable"), PackageSecretError::Unavailable("the store is closed".to_string()));
+    assert!(cx.pool().is_none());
+
+    let taken = cx.take_listener("greet").expect("the socket the first time");
+    assert_eq!(taken.local_addr().expect("addr").port(), port);
+    assert!(cx.take_listener("greet").is_none(), "the socket is given one time");
+    assert!(cx.take_listener("other").is_none());
+}

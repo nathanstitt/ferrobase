@@ -500,8 +500,10 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         guard_limits,
         egress,
         registries,
+        package_config,
     } = pool;
     assert!(registries.decls().is_empty());
+    assert_eq!(*package_config, ferrobase_js::PackageConfig::default());
     // A quarter of 2 threads of 7 places.
     assert_eq!(registry_calls, 3);
     assert_eq!(registry_wait, Duration::from_secs(5));

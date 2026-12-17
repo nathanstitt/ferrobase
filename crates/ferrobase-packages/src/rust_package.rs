@@ -1,0 +1,185 @@
+//! The trait of a Rust package and what the binary gives it (spec 12.2, ruling 18 of plan 4b).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::net::TcpListener;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ferrobase_data::PackageName;
+use ferrobase_data::package_scope::PackageDb;
+use ferrobase_js::{PackageSecretError, PackageSecrets, Pool};
+use zeroize::Zeroizing;
+
+use crate::manifest::ManifestError;
+use crate::rust::{PackageDecl, compile_rust};
+
+/// A boxed future that is `Send`.
+pub type PackageFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// A failure of a Rust package.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{code}: {message}")]
+pub struct PackageError {
+    /// A stable code.
+    pub code: &'static str,
+    /// What is wrong. It never holds the value of a secret.
+    pub message: String,
+}
+
+/// The pool of the current generation, as a function: `None` while the server starts or stops.
+pub type PoolSource = Arc<dyn Fn() -> Option<Arc<Pool>> + Send + Sync>;
+
+/// What the binary gives a Rust package (ruling 18).
+pub struct PackageContext {
+    package: PackageName,
+    db: PackageDb,
+    pool: PoolSource,
+    settings: BTreeMap<String, Option<serde_json::Value>>,
+    secrets: Arc<dyn PackageSecrets>,
+    listeners: Mutex<BTreeMap<String, TcpListener>>,
+}
+
+impl PackageContext {
+    /// A context of `package`. `listeners` holds the bound sockets by short name.
+    #[must_use]
+    pub fn new(
+        package: PackageName,
+        db: PackageDb,
+        pool: PoolSource,
+        settings: BTreeMap<String, Option<serde_json::Value>>,
+        secrets: Arc<dyn PackageSecrets>,
+        listeners: BTreeMap<String, TcpListener>,
+    ) -> PackageContext {
+        PackageContext { package, db, pool, settings, secrets, listeners: Mutex::new(listeners) }
+    }
+
+    /// The package.
+    #[must_use]
+    pub fn package(&self) -> &PackageName {
+        &self.package
+    }
+
+    /// The database as this package sees it. Its calls block the thread: an async caller runs them in `spawn_blocking`.
+    #[must_use]
+    pub fn db(&self) -> &PackageDb {
+        &self.db
+    }
+
+    /// The pool of the current generation, `None` while the server starts or stops.
+    #[must_use]
+    pub fn pool(&self) -> Option<Arc<Pool>> {
+        (self.pool)()
+    }
+
+    /// A setting by its short key: `None` for an unknown key or no value.
+    #[must_use]
+    pub fn setting(&self, key: &str) -> Option<&serde_json::Value> {
+        self.settings.get(key)?.as_ref()
+    }
+
+    /// A secret by its short key, read at each call. The value is cleared when it drops.
+    ///
+    /// # Errors
+    /// `PackageSecretError`.
+    pub fn secret(&self, key: &str) -> Result<Option<Zeroizing<String>>, PackageSecretError> {
+        self.secrets.get(&self.package, key)
+    }
+
+    /// The bound socket of the listener `name` (the short name), one time.
+    #[must_use]
+    pub fn take_listener(&self, name: &str) -> Option<TcpListener> {
+        self.listeners.lock().unwrap_or_else(PoisonError::into_inner).remove(name)
+    }
+
+    /// A span with the field `package`.
+    #[must_use]
+    pub fn span(&self) -> tracing::Span {
+        tracing::info_span!("package", package = %self.package)
+    }
+}
+
+/// Stops the services of a started package.
+pub struct PackageHandle {
+    stop: Option<Box<dyn FnOnce() -> PackageFuture<'static, ()> + Send>>,
+}
+
+impl PackageHandle {
+    /// A handle that runs `stop` once.
+    #[must_use]
+    pub fn new(stop: impl FnOnce() -> PackageFuture<'static, ()> + Send + 'static) -> PackageHandle {
+        PackageHandle { stop: Some(Box::new(stop)) }
+    }
+
+    /// A package with no service.
+    #[must_use]
+    pub fn none() -> PackageHandle {
+        PackageHandle { stop: None }
+    }
+
+    /// Stops the services and waits for them.
+    pub async fn stop(self) {
+        if let Some(stop) = self.stop {
+            stop().await;
+        }
+    }
+}
+
+/// A Rust package (spec 12.2).
+pub trait RustPackage: Send + Sync + 'static {
+    /// Its declaration.
+    fn decl(&self) -> &'static PackageDecl;
+
+    /// The routes below `/api/<name>/` and the declared top-level paths, with full paths.
+    fn router(&self, cx: &Arc<PackageContext>) -> axum::Router;
+
+    /// Starts the services of an active package.
+    fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>>;
+}
+
+/// The Rust packages of a binary (ruling 6), a value of the app object.
+#[derive(Clone, Default)]
+pub struct RustPackages {
+    packages: Vec<Arc<dyn RustPackage>>,
+}
+
+impl RustPackages {
+    /// Checks each decl (`compile_rust`) and that no name is given two times.
+    ///
+    /// # Errors
+    /// The first `ManifestError`.
+    pub fn new(packages: Vec<Arc<dyn RustPackage>>) -> Result<RustPackages, ManifestError> {
+        let mut seen = BTreeSet::new();
+        for package in &packages {
+            let decl = package.decl();
+            compile_rust(decl)?;
+            if !seen.insert(decl.name) {
+                return Err(ManifestError {
+                    code: "manifest_name",
+                    package: decl.name.to_string(),
+                    file: format!("rust:{}", decl.crate_name),
+                    field: "name".to_string(),
+                    message: format!("the binary has two Rust packages named {}", decl.name),
+                });
+            }
+        }
+        Ok(RustPackages { packages })
+    }
+
+    /// The package `name`.
+    #[must_use]
+    pub fn find(&self, name: &str) -> Option<&Arc<dyn RustPackage>> {
+        self.packages.iter().find(|package| package.decl().name == name)
+    }
+
+    /// The names of the packages, in the order of the list.
+    pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.packages.iter().map(|package| package.decl().name)
+    }
+
+    /// A copy without `name` (for the test seam of Task 5).
+    #[must_use]
+    pub fn without(&self, name: &str) -> RustPackages {
+        RustPackages { packages: self.packages.iter().filter(|package| package.decl().name != name).cloned().collect() }
+    }
+}
