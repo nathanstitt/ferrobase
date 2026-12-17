@@ -17,6 +17,7 @@
             "types": "./src/server.d.ts"
         },
         "./packages": "./src/packages.ts",
+        "./react": "./src/react.ts",
         "./seed": "./src/seed.ts",
         "./sqlite-queue": "./src/sqlite-queue.ts",
         "./testing": "./src/testing.ts",
@@ -38,9 +39,13 @@
     },
     "peerDependencies": {
         "@tanstack/db": "1.0.0-rc.1.6",
+        "react": "19.3.0",
         "react-native-keychain": "11.0.0"
     },
     "peerDependenciesMeta": {
+        "react": {
+            "optional": true
+        },
         "react-native-keychain": {
             "optional": true
         }
@@ -48,7 +53,11 @@
     "devDependencies": {
         "@tanstack/db": "1.0.0-rc.1.6",
         "@types/node": "^26.6.11",
+        "@types/react": "19.3.3",
+        "@types/react-dom": "19.3.0",
         "abort-controller": "3.0.0",
+        "react": "19.3.0",
+        "react-dom": "19.3.0",
         "react-native-keychain": "11.0.0",
         "typescript": "^7.0.2",
         "vitest": "^5.1.2"
