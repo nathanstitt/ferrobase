@@ -9,6 +9,7 @@ mod backend;
 pub mod backup_command;
 pub mod backup_service;
 pub mod backup_settings;
+pub mod blob_source;
 pub mod build_command;
 pub mod build_native_command;
 pub mod config_command;

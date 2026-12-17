@@ -531,12 +531,12 @@ fn shutdown_within(
 pub(crate) struct PreMigration {
     /// `<data>/backups/pre-migration`.
     pub(crate) root: PathBuf,
-    /// The sets that the prune keeps: 3.
+    /// The sets that the prune keeps: 10.
     pub(crate) keep: usize,
 }
 
-/// The sets that the prune keeps in `<data>/backups/pre-migration`.
-pub(crate) const PRE_MIGRATION_KEEP: usize = 3;
+/// The sets that the prune keeps in `<data>/backups/pre-migration` (ruling 15 of part 4c: each operation makes a set).
+pub(crate) const PRE_MIGRATION_KEEP: usize = 10;
 
 /// Why a backend did not start, by what the database is now.
 pub(crate) enum StartFailure {

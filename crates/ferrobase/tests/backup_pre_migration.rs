@@ -1,5 +1,5 @@
 //! The set before a migration (plan 1e-6, Task 9, ruling 11): `serve` makes a database-only set in
-//! `<data>/backups/pre-migration/` before a start runs a pending migration, and keeps the last 3; `dev` makes none.
+//! `<data>/backups/pre-migration/` before a start runs a pending migration, and keeps the last 10; `dev` makes none.
 //! Each test runs the real binary on its own copy of the example app and its own private data directory. The order of
 //! events comes from the stderr lines of the child, read through a channel, never from time.
 #[allow(dead_code, reason = "this binary uses a part of the helpers")]
@@ -212,34 +212,35 @@ fn plant_set(data: &Path, at_ms: i64) {
         .unwrap();
 }
 
-/// P3: the last three sets stay. Three older sets are planted; each of two starts with a pending migration makes one
-/// more, and the prune after it keeps the newest three: the planted sets go oldest first.
+/// P3: the last ten sets stay (ruling 15). Ten older sets, one for each day from 2020-01-01, are planted; each of two starts
+/// with a pending migration makes one more, and the prune after it keeps the newest ten: the planted sets go oldest first.
 #[test]
-fn the_last_three_stay() {
+fn the_last_ten_stay() {
     let app = example_copy();
     let data = private_data();
     start_and_stop(app.path(), data.path());
-    for at_ms in [1_577_836_800_000, 1_609_459_200_000, 1_640_995_200_000] {
-        plant_set(data.path(), at_ms);
+    for day in 0..10_i64 {
+        plant_set(data.path(), 1_577_836_800_000 + day * 86_400_000);
     }
     let stamps = |data: &Path| -> Vec<String> {
-        sealed_sets(data).iter().map(|set| set.file_name().unwrap().to_str().unwrap()[..4].to_string()).collect()
+        sealed_sets(data).iter().map(|set| set.file_name().unwrap().to_str().unwrap()[..8].to_string()).collect()
     };
-    assert_eq!(stamps(data.path()), ["2020", "2021", "2022"], "the planted sets");
+    let planted: Vec<String> = (1..=10).map(|day| format!("202001{day:02}")).collect();
+    assert_eq!(stamps(data.path()), planted, "the planted sets");
 
     add_migration(app.path(), data.path(), "0006_a.sql", "mk_a");
     start_and_stop(app.path(), data.path());
     let after_one = stamps(data.path());
-    assert_eq!((after_one.len(), &after_one[..2]), (3, &["2021".to_string(), "2022".to_string()][..]), "{after_one:?}");
-    assert!(after_one[2].as_str() > "2022", "the set of the start is the newest: {after_one:?}");
+    assert_eq!((after_one.len(), &after_one[..9]), (10, &planted[1..]), "{after_one:?}");
+    assert!(after_one[9].as_str() > "20200110", "the set of the start is the newest: {after_one:?}");
 
     add_migration(app.path(), data.path(), "0007_b.sql", "mk_b");
     start_and_stop(app.path(), data.path());
     let after_two = stamps(data.path());
-    assert_eq!((after_two.len(), after_two[0].as_str()), (3, "2022"), "{after_two:?}");
-    assert!(after_two[1..].iter().all(|stamp| stamp.as_str() > "2022"), "{after_two:?}");
+    assert_eq!((after_two.len(), after_two[0].as_str()), (10, "20200103"), "{after_two:?}");
+    assert!(after_two[8..].iter().all(|stamp| stamp.as_str() > "20200110"), "{after_two:?}");
     // Each set of a start is the database as that start found it: one of them has `mk_a` and not `mk_b`, one has neither.
-    let held: Vec<(bool, bool)> = sealed_sets(data.path())[1..]
+    let held: Vec<(bool, bool)> = sealed_sets(data.path())[8..]
         .iter()
         .map(|set| (has_table(&set.join("db.sqlite"), "mk_a"), has_table(&set.join("db.sqlite"), "mk_b")))
         .collect();
@@ -316,4 +317,94 @@ async fn dev_makes_no_set() {
     let applied: i64 = db.query_row("SELECT count(*) FROM _migrations WHERE name = '0006_probe.sql'", [], |row| row.get(0)).unwrap();
     assert_eq!(applied, 1, "the migration ran");
     assert!(!h.data.join("backups").exists(), "dev makes no set");
+}
+
+/// The blobs of a data directory, read from `files/sha256/` by the hash.
+struct DiskBlobs(PathBuf);
+
+impl ferrobase_backup::target::BlobSource for DiskBlobs {
+    fn read_blob(&self, hash: &str) -> Result<Option<Vec<u8>>, String> {
+        match std::fs::read(self.0.join("files/sha256").join(&hash[0..2]).join(&hash[2..4]).join(hash)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
+/// Each file below `dir`, by path.
+fn files_below(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_below(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// BS3: a set with the hash of a file holds the blob; after the blob is removed from `files/`, `backup restore --from
+/// pre-migration` brings it back with equal bytes. The set has no `secret.key`, and no file of it holds the master key
+/// (ruling 49).
+#[test]
+fn the_restore_brings_the_blobs_back() {
+    let app = example_copy();
+    let data = private_data();
+    let bytes = b"bs3-bytes of a file";
+    let server = common::start_command(&mut serve_command(app.path(), data.path()));
+    let token = common::token_for(data.path(), "bs3");
+    let answer = ureq::post(&format!("{}/api/files", server.url))
+        .set("authorization", &format!("Bearer {token}"))
+        .set("x-file-name", "b.txt")
+        .set("content-type", "text/plain")
+        .send_bytes(bytes)
+        .unwrap();
+    assert_eq!(answer.status(), 200);
+    drop(server);
+
+    let hash = data_encoding::HEXLOWER.encode(&<sha2::Sha256 as sha2::Digest>::digest(bytes));
+    let blob = data.path().join("files/sha256").join(&hash[0..2]).join(&hash[2..4]).join(&hash);
+    assert_eq!(std::fs::read(&blob).unwrap(), bytes, "the upload made the blob");
+
+    let owner = ferrobase_data::ensure_backup_owner_id(&ferrobase_data::connection::open(live_db(data.path())).unwrap()).unwrap();
+    let source = open_read_only(&live_db(data.path()));
+    let target = LocalTarget::open(&data.path().join("backups/pre-migration")).unwrap();
+    let blobs = [hash.clone()];
+    let report = target
+        .write_db_set_with_blobs_blocking(
+            &source,
+            &owner,
+            1_577_836_800_000,
+            Kind::PreMigration,
+            "bs3",
+            &blobs,
+            &DiskBlobs(data.path().to_path_buf()),
+            &AtomicBool::new(false),
+            &SystemPacer,
+        )
+        .unwrap();
+    assert_eq!((report.blobs, report.blobs_copied), (1, 1));
+    drop((source, target));
+
+    let set_dir = sets_dir(data.path()).join(report.set.as_str());
+    let key = std::fs::read(data.path().join("secret.key")).unwrap();
+    let key = key.trim_ascii();
+    assert!(!key.is_empty(), "the data directory has a master key file");
+    let held = files_below(&set_dir);
+    assert!(!held.is_empty());
+    for file in held {
+        assert_ne!(file.file_name().unwrap(), "secret.key");
+        let content = std::fs::read(&file).unwrap();
+        assert!(!content.windows(key.len()).any(|window| window == key), "{} holds the master key", file.display());
+    }
+
+    std::fs::remove_file(&blob).unwrap();
+    let id = report.set.as_str().to_string();
+    let output =
+        exit_output(ferrobase(&["backup", "restore", &id, "--from", "pre-migration", "--replace", "--json", "--data"]).arg(data.path()));
+    assert_eq!(output.status.code(), Some(0), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert_eq!(std::fs::read(&blob).unwrap(), bytes, "the restore brought the blob back");
 }

@@ -632,3 +632,51 @@ fn unused_s3_keys_are_named() {
     let log = stop(server, &stderr);
     assert!(!log.contains("files_s3_keys_unused"), "{log}");
 }
+
+/// BS4: with `files.store = s3`, `FilesBlobSource` gives the bytes of a stored file's hash from the bucket, and `Ok(None)`
+/// for a hash that the bucket does not hold (a lost blob is no read fault).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_s3_store_gives_its_blobs() {
+    use ferrobase::blob_source::FilesBlobSource;
+    use ferrobase_backup::target::BlobSource as _;
+
+    struct Fixed;
+    impl ferrobase_s3::S3Secret for Fixed {
+        fn generation(&self) -> u64 {
+            0
+        }
+
+        fn secret(&self) -> Result<Option<zeroize::Zeroizing<String>>, ferrobase_s3::S3Error> {
+            Ok(Some(zeroize::Zeroizing::new("secret-bs4".to_string())))
+        }
+    }
+    let clock = ferrobase_data::TestClock::at(1_797_206_400_000);
+    let s3 = S3Server::start(Arc::new(clock.clone()), BUCKET, "us-east-1", KEY_ID, "secret-bs4").await;
+    let auth = ferrobase_auth::test_support::TestAuth::start(ferrobase_auth::test_support::SettingsPatch::default()).await;
+    let config = ferrobase_s3::S3Config::new(&s3.endpoint(), "us-east-1", BUCKET, "", true, KEY_ID).unwrap();
+    let store = ferrobase_s3::S3Blobs::new(config, Arc::new(Fixed), Arc::new(clock.clone())).unwrap();
+    let files = Arc::new(
+        ferrobase_data::files::Files::open(
+            &auth.data_dir().join("files"),
+            auth.database().clone(),
+            Arc::new(ferrobase::files_http::MasterFileKey::of(auth.auth())),
+            ferrobase::file_settings::FileSettings::default().limits(),
+            "http://localhost".into(),
+        )
+        .unwrap()
+        .with_store(Arc::new(store)),
+    );
+    let bytes = b"bs4-bytes";
+    let (sender, receiver) = tokio::sync::mpsc::channel(2);
+    sender.try_send(Ok(bytes::Bytes::from_static(bytes))).unwrap();
+    drop(sender);
+    let put = ferrobase_data::files::PutFile { owner: None, name: "a.txt", claimed_type: Some("text/plain") };
+    let record = files.put(put, receiver).await.unwrap();
+    assert_eq!(s3.object(&object_key_of(&s3, bytes)).as_deref(), Some(&bytes[..]), "the bucket holds the bytes");
+
+    let source = FilesBlobSource(files.clone());
+    let (known, unknown) =
+        tokio::task::spawn_blocking(move || (source.read_blob(&record.hash), source.read_blob(&"ab".repeat(32)))).await.unwrap();
+    assert_eq!(known, Ok(Some(bytes.to_vec())));
+    assert_eq!(unknown, Ok(None));
+}
