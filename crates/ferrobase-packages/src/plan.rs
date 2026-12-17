@@ -4,7 +4,7 @@
 use ferrobase_data::PackageName;
 
 use crate::manifest::{CompiledManifest, PackageKind};
-use crate::set::check_set;
+use crate::set::{SetCheckFailed, check_set};
 use crate::version::PackageVersion;
 
 /// One installed package as `_packages` records it.
@@ -110,8 +110,21 @@ fn refuse(code: &'static str, details: Vec<String>) -> Result<(), PlanRefusal> {
     if details.is_empty() { Ok(()) } else { Err(PlanRefusal { code, details }) }
 }
 
-/// The failures of one change against what is installed; the first code that fails is the answer, with each failure of
-/// that code. A text of a version that does not parse is `invalid_version`.
+/// Two changes of one package in one request cannot both hold: the request is refused as a whole.
+fn check_twice(input: &PlanInput<'_>) -> Result<(), PlanRefusal> {
+    let mut seen = std::collections::BTreeSet::new();
+    let details = input
+        .changes
+        .iter()
+        .map(target)
+        .filter(|name| !seen.insert(*name))
+        .map(|name| format!("{name} is changed more than once in this request"))
+        .collect();
+    refuse("package_twice", details)
+}
+
+/// The failures of each change against what is installed. The code is the one of the first failure, and `details` has
+/// each failure of each code, as `code: text`. A text of a version that does not parse is `invalid_version`.
 fn check_changes(input: &PlanInput<'_>) -> Result<(), PlanRefusal> {
     let mut failures: Vec<(&'static str, String)> = Vec::new();
     for change in input.changes {
@@ -126,7 +139,7 @@ fn check_changes(input: &PlanInput<'_>) -> Result<(), PlanRefusal> {
     }
     let first = failures.first().map(|(code, _)| *code);
     match first {
-        Some(code) => refuse(code, failures.into_iter().filter(|(other, _)| *other == code).map(|(_, text)| text).collect()),
+        Some(code) => refuse(code, failures.into_iter().map(|(each, text)| format!("{each}: {text}")).collect()),
         None => Ok(()),
     }
 }
@@ -218,20 +231,30 @@ fn change_json(change: &Change, installed: &[Installed]) -> serde_json::Value {
     })
 }
 
+/// The refusal of a failed set check. The set check never gives an empty list; if it did, the refusal says so in its
+/// own code instead of naming a failure that did not happen.
+fn set_refusal(failed: SetCheckFailed) -> PlanRefusal {
+    let Some(first) = failed.0.first() else {
+        return PlanRefusal { code: "plan_internal_error", details: vec!["the set check failed with no failure".to_owned()] };
+    };
+    PlanRefusal {
+        code: first.code,
+        details: failed.0.iter().map(|failure| format!("{} ({}): {}", failure.code, failure.package, failure.message)).collect(),
+    }
+}
+
 /// Plans the changes of `input`.
 ///
 /// # Errors
 /// The refusal with its code and each failure: the checks of each change, then `package_required_by`, then the set
 /// check (`peer_missing`, `peer_conflict`, `dependency_cycle`, ...), whose code is the one of its first failure.
 pub fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanRefusal> {
+    check_twice(input)?;
     check_changes(input)?;
     let staying = new_set(input);
     check_required_by(input, &staying)?;
     let manifests: Vec<CompiledManifest> = staying.into_iter().cloned().collect();
-    let order = check_set(&manifests, input.binary).map_err(|failed| PlanRefusal {
-        code: failed.0.first().map_or("peer_conflict", |failure| failure.code),
-        details: failed.0.iter().map(|failure| format!("{} ({}): {}", failure.code, failure.package, failure.message)).collect(),
-    })?;
+    let order = check_set(&manifests, input.binary).map_err(set_refusal)?;
     Ok(Plan {
         kind: input.kind,
         changes: input.changes.iter().map(|change| change_json(change, input.installed)).collect(),

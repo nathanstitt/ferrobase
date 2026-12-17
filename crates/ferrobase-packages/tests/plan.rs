@@ -179,6 +179,37 @@ fn operator_rules() {
 }
 
 #[test]
+fn each_failure_of_each_code_is_listed() {
+    let now = [installed(demo("1.0.0"), "operator"), installed(extra("1.0.0", "^1"), "operator")];
+    let changes = [install(demo("1.0.0")), Change::Upgrade(extra("1.0.0", "^1"), "{}".to_owned())];
+    let refused = refusal(run(ChangeKind::Install, &now, &changes, true));
+    assert_eq!(refused.details.len(), 2, "{refused:?}");
+    assert_eq!(refused.code, "package_installed");
+    assert!(mentions(&refused, &["package_installed", "not_an_upgrade"]), "{refused:?}");
+}
+
+#[test]
+fn a_package_changed_twice_is_refused() {
+    let now = [installed(demo("1.0.0"), "operator")];
+    let twice = [Change::Upgrade(demo("1.1.0"), "{}".to_owned()), Change::Upgrade(demo("1.2.0"), "{}".to_owned())];
+    let refused = refusal(run(ChangeKind::Upgrade, &now, &twice, true));
+    assert_eq!(refused.code, "package_twice");
+    assert!(mentions(&refused, &["demo"]), "{refused:?}");
+    assert!(run(ChangeKind::Upgrade, &now, &twice[..1], true).is_ok());
+}
+
+#[test]
+fn the_integrity_codes_do_not_depend_on_operator() {
+    let now = [installed(demo("1.0.0"), "operator")];
+    let up = |version: &str| [Change::Upgrade(demo(version), "{}".to_owned())];
+    let down = |version: &str| [Change::Downgrade(demo(version), "{}".to_owned())];
+    assert_eq!(refusal(run(ChangeKind::BaseSet, &now, &[install(demo("1.0.0"))], false)).code, "package_installed");
+    assert_eq!(refusal(run(ChangeKind::BaseSet, &now, &up("1.0.0"), false)).code, "not_an_upgrade");
+    assert_eq!(refusal(run(ChangeKind::BaseSet, &now, &down("1.1.0"), false)).code, "not_a_downgrade");
+    assert_eq!(refusal(run(ChangeKind::BaseSet, &[], &up("1.1.0"), false)).code, "package_not_installed");
+}
+
+#[test]
 fn the_plan_json_has_its_fields() {
     let now = [installed(demo("1.0.0"), "operator")];
     let planned =
