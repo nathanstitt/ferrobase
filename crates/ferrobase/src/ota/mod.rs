@@ -9,7 +9,8 @@ pub mod patch;
 mod store;
 
 pub use at_start::{
-    BuiltNative, NativeBuildInputs, StartUpdate, build_native_for, compiler_refusal, operation_platforms, release_at_start, release_built,
+    BuiltNative, NativeBuildInputs, StartUpdate, build_native_for, compiler_refusal, import_built, prebuilt_platforms, release_at_start,
+    release_built,
 };
 pub use http::{
     MAX_REFUSAL_LOG, NO_UPDATE_MESSAGE, OtaService, REFUSAL_BODY_LIMIT, ServeBuildCheck, UNAVAILABLE_MESSAGE, UPDATE_APP_MESSAGE,

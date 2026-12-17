@@ -32,6 +32,9 @@ pub enum OpFault {
     /// In step 3, the server logs `operation_build_gate` and waits for one line on the Unix socket `<data>/test-gate.sock`
     /// (`build-gate`); a stop of `serve` cuts the wait.
     BuildGate,
+    /// After the hold of a live operation and before the update service loads again, the server logs
+    /// `operation_publish_gate` and waits for one line on the Unix socket `<data>/test-gate.sock` (`publish-gate`).
+    PublishGate,
     /// A ledger row is added after step 1, so the hold finds another ledger.
     Stale,
     /// A `_packages` row changes its version after step 1, so the hold finds other rows.
@@ -59,6 +62,7 @@ impl OpFault {
             "kill-after-commit" => OpFault::KillAfterCommit,
             "hold-gate" => OpFault::HoldGate,
             "build-gate" => OpFault::BuildGate,
+            "publish-gate" => OpFault::PublishGate,
             "stale" => OpFault::Stale,
             "stale_packages" => OpFault::StalePackages,
             "swap-panic" => OpFault::SwapPanic,
@@ -107,6 +111,19 @@ pub fn hold_gate(path: &std::path::Path) -> std::io::Result<()> {
 /// # Errors
 /// The socket cannot be bound or read.
 pub async fn build_gate(path: &std::path::Path) -> std::io::Result<()> {
+    async_gate(path, "operation_build_gate").await
+}
+
+/// The gate of `publish-gate`, after the hold: as [`build_gate`], with the line `operation_publish_gate`.
+///
+/// # Errors
+/// The socket cannot be bound or read.
+pub async fn publish_gate(path: &std::path::Path) -> std::io::Result<()> {
+    async_gate(path, "operation_publish_gate").await
+}
+
+/// An async gate: binds the socket `path`, logs `event`, and waits until one line comes on one connection.
+async fn async_gate(path: &std::path::Path, event: &'static str) -> std::io::Result<()> {
     use tokio::io::AsyncBufReadExt as _;
     let remove = async || match tokio::fs::remove_file(path).await {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
@@ -114,7 +131,7 @@ pub async fn build_gate(path: &std::path::Path) -> std::io::Result<()> {
     };
     remove().await?;
     let listener = tokio::net::UnixListener::bind(path)?;
-    tracing::info!(event = "operation_build_gate", "operation_build_gate: the build waits for a line on {}", path.display());
+    tracing::info!(event, "{event}: the operation waits for a line on {}", path.display());
     let (stream, _) = listener.accept().await?;
     let mut line = String::new();
     tokio::io::BufReader::new(stream).read_line(&mut line).await?;

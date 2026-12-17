@@ -116,12 +116,40 @@ impl Fixture {
 
     /// Starts `ferrobase serve --native ios` with `env`.
     fn serve_native(&self, env: &[(&str, &str)]) -> Serving {
+        self.serve_with(env, &["--native", "ios"])
+    }
+
+    /// Starts `ferrobase serve` with `env` and the native arguments `native`.
+    fn serve_with(&self, env: &[(&str, &str)], native: &[&str]) -> Serving {
         let mut command = ferrobase(&["serve", "--app", text(&self.app()), "--data", text(self.data())]);
-        command.args(["--port", "0", "--public-url", PUBLIC_URL, "--test-held-limits", "--native", "ios"]).env("RUST_LOG", "info");
+        command.args(["--port", "0", "--public-url", PUBLIC_URL, "--test-held-limits"]).args(native).env("RUST_LOG", "info");
         for (name, value) in env {
             command.env(name, value);
         }
         Serving::start(command)
+    }
+
+    /// A `build-native --fingerprint` output of the app for Android in `<root>/prebuilt-android` (the fingerprint of the
+    /// app's binary), for `--prebuilt-native`.
+    fn prebuilt_android(&self) -> PathBuf {
+        let app = self.app();
+        let fingerprint =
+            ferrobase_build::fingerprint(&app, ferrobase_build::Platform::Android, ferrobase_build::BYTECODE_VERSION).unwrap().value;
+        let out = self.root.path().join("prebuilt-android");
+        run(&["build-native", "--app", text(&app), "--platform", "android", "--fingerprint", &fingerprint, "--out", text(&out)]);
+        out
+    }
+
+    /// The `native.json` of the update `id` of the store.
+    fn update_native(&self, id: &str) -> Value {
+        serde_json::from_slice(&std::fs::read(self.data().join("ota/updates").join(id).join("native.json")).unwrap()).unwrap()
+    }
+
+    /// Lets a gate of a test fault go on: one line on `<data>/test-gate.sock`.
+    fn open_gate(&self) {
+        use std::io::Write as _;
+        let mut stream = std::os::unix::net::UnixStream::connect(self.data().join("test-gate.sock")).unwrap();
+        stream.write_all(b"go\n").unwrap();
     }
 
     /// The token of the test user `ann`, made on a blocking thread.
@@ -137,9 +165,14 @@ impl Fixture {
 
     /// The line `production ios <fingerprint>` of the index of the update store.
     fn ios_line(&self, fingerprint: &str) -> Value {
+        self.line("ios", fingerprint)
+    }
+
+    /// The line `production <platform> <fingerprint>` of the index of the update store.
+    fn line(&self, platform: &str, fingerprint: &str) -> Value {
         let index: Value = serde_json::from_slice(&self.index_bytes()).unwrap();
-        let line = index["channels"]["production"]["ios"][fingerprint].clone();
-        assert!(line.is_object(), "no line production ios {fingerprint}: {index}");
+        let line = index["channels"]["production"][platform][fingerprint].clone();
+        assert!(line.is_object(), "no line production {platform} {fingerprint}: {index}");
         line
     }
 }
@@ -248,53 +281,111 @@ async fn hello(port: u16, token: &str, fields: Value) -> (Client, Value) {
     (client, answer)
 }
 
-/// A native `hello` of iOS with the update id `build` gets `ready`.
-async fn ios_ready(port: u16, token: &str, build: &str) -> Client {
-    let (client, answer) = hello(port, token, json!({"platform": "ios", "build": build})).await;
-    assert_eq!(answer["t"], "ready", "{build}: {answer}");
+/// A `hello` with `fields` gets `ready`.
+async fn ready(port: u16, token: &str, fields: Value) -> Client {
+    let (client, answer) = hello(port, token, fields.clone()).await;
+    assert_eq!(answer["t"], "ready", "{fields}: {answer}");
     client
 }
 
-/// A native `hello` of iOS with the update id `build` is refused with 4005.
-async fn ios_stale(port: u16, token: &str, build: &str) {
-    let (mut client, answer) = hello(port, token, json!({"platform": "ios", "build": build})).await;
-    assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("generation_changed")), "{build}: {answer}");
+/// A `hello` with `fields` is refused with 4005.
+async fn refused_4005(port: u16, token: &str, fields: Value) {
+    let (mut client, answer) = hello(port, token, fields.clone()).await;
+    assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("generation_changed")), "{fields}: {answer}");
+    closed_4005(&mut client).await;
+}
+
+/// The close of `client` is 4005 `generation_changed`.
+async fn closed_4005(client: &mut Client) {
     let close = client.read_close().await;
     assert_eq!(close.as_ref().map(|(code, reason)| (*code, reason.as_str())), Some((4005, "generation_changed")), "{close:?}");
 }
 
+/// A `ping` on `client` gets its `pong`: the socket is open (an absence of 4005 shown by an event).
+async fn ping_pong(client: &mut Client) {
+    client.send(json!({"t": "ping"})).await;
+    let answer = client.next().await;
+    assert_eq!(answer["t"], "pong", "{answer}");
+}
+
+/// The schema version that the server gives now (a `hello` with no field).
+async fn schema_version(port: u16, token: &str) -> String {
+    let (_, answer) = hello(port, token, json!({})).await;
+    answer["schemaVersion"].as_str().unwrap().to_string()
+}
+
+/// The status and the JSON body of a `GET` of `url`, on a blocking thread.
+async fn get_json(url: String) -> (u16, Value) {
+    tokio::task::spawn_blocking(move || {
+        let (status, response) = match ureq::get(&url).call() {
+            Ok(response) => (response.status(), response),
+            Err(ureq::Error::Status(code, response)) => (code, response),
+            Err(error) => panic!("{url}: {error}"),
+        };
+        let body = response.into_string().unwrap();
+        (status, serde_json::from_str(&body).unwrap_or(Value::String(body)))
+    })
+    .await
+    .unwrap()
+}
+
+/// The update id that the OTA manifest of the line `production <platform> <fingerprint>` names now: the first check of
+/// a native client. `bytecode` is the bytecode version of the client's bundle.
+async fn manifest_id(serving: &Serving, platform: &str, fingerprint: &str, bytecode: u64) -> String {
+    let url = format!("{}/ota/v1/production/hbc-{bytecode}/{platform}/{fingerprint}/manifest.json", serving.server.url);
+    let (status, manifest) = get_json(url).await;
+    assert_eq!(status, 200, "{manifest}");
+    manifest["id"].as_str().unwrap().to_string()
+}
+
 /// O1: an install on `serve --native ios` releases a new update of the line. A `hello` with the old update id gets 4005;
 /// the new id gets `ready`, and so does an update id that the store never had (the embedded bundle of a store binary).
+/// I1 of the review: the release is in the store before the 4005. A native client that the swap closes finds the new
+/// update at its first check after the close (the gate `publish-gate` holds the operation after the hold).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_operation_releases_a_new_update() {
     let fixture = Arc::new(Fixture::new());
     let registered = fixture.register_ios();
-    let serving = fixture.serve_native(&[]);
+    let mut serving = fixture.serve_native(&[("FERROBASE_TEST_OP_FAULT", "publish-gate")]);
     let (old, fingerprint) = serving.ios_update();
     assert_eq!(fingerprint, registered, "{}", serving.ready);
     assert_eq!(fixture.ios_line(&fingerprint)["current"], old.as_str());
+    let bytecode = fixture.update_native(&old)["bytecodeVersion"].as_u64().unwrap();
     let token = fixture.token().await;
+    let version = schema_version(serving.port(), &token).await;
     // The twin of the refusal: before the operation the current update id is not stale.
-    ios_ready(serving.port(), &token, &old).await;
+    let mut native = ready(serving.port(), &token, json!({"platform": "ios", "build": old, "schemaVersion": version})).await;
+    assert_eq!(manifest_id(&serving, "ios", &fingerprint, bytecode).await, old);
 
-    let run = fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await;
+    let install = tokio::spawn({
+        let fixture = fixture.clone();
+        async move { fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await }
+    });
+    closed_4005(&mut native).await;
+    serving.wait_line(|line| line.contains("operation_publish_gate"));
+    let checked = manifest_id(&serving, "ios", &fingerprint, bytecode).await;
+    assert_ne!(checked, old, "the first check after the 4005 finds the new update");
+    fixture.open_gate();
+    let run = install.await.unwrap();
     let value = run.json();
     assert_eq!((run.code, value["state"].as_str()), (Some(0), Some("done")), "{value}\n{}", run.stderr);
 
     let line = fixture.ios_line(&fingerprint);
     let new = line["current"].as_str().unwrap().to_string();
-    assert_ne!(new, old, "the operation releases a new update of the line: {line}");
+    assert_eq!(new, checked, "{line}");
     let releases: Vec<&str> = line["releases"].as_array().unwrap().iter().map(|release| release["updateId"].as_str().unwrap()).collect();
     assert_eq!(releases, [old.as_str(), new.as_str()], "{line}");
     assert_eq!(line["releases"][1]["source"], "serve", "{line}");
 
-    ios_stale(serving.port(), &token, &old).await;
-    ios_ready(serving.port(), &token, &new).await;
-    ios_ready(serving.port(), &token, EMBEDDED_UPDATE).await;
+    refused_4005(serving.port(), &token, json!({"platform": "ios", "build": old})).await;
+    ready(serving.port(), &token, json!({"platform": "ios", "build": new})).await;
+    ready(serving.port(), &token, json!({"platform": "ios", "build": EMBEDDED_UPDATE})).await;
 }
 
-/// O2: a release that fails ends the operation `done_with_errors` with the step `publish`; the new generation serves
-/// (a write to `extra/items`), and the update store is the one of before.
+/// O2 (and M1 of the review): a release that fails ends the operation `done_with_errors` with the step `publish`; the
+/// new generation serves (a write to `extra/items`), and the update store is the one of before. The open socket of the
+/// native client stays open (its client would find no update); a new `hello` of the old bundle (its schema version) is
+/// refused with 4005, and the error line says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_release_failure_ends_done_with_errors() {
     let fixture = Arc::new(Fixture::new());
@@ -303,19 +394,143 @@ async fn a_release_failure_ends_done_with_errors() {
     let (old, _) = serving.ios_update();
     let store_before = fixture.index_bytes();
     let token = fixture.token().await;
+    let version = schema_version(serving.port(), &token).await;
+    let old_client = json!({"platform": "ios", "build": old, "schemaVersion": version});
+    let mut native = ready(serving.port(), &token, old_client.clone()).await;
 
     let run = fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await;
     let value = run.json();
     assert_eq!((run.code, value["state"].as_str()), (Some(1), Some("done_with_errors")), "{value}\n{}", run.stderr);
-    assert_eq!(value["error"]["step"], "publish", "{value}");
-    assert!(value["error"]["code"].as_str().is_some_and(|code| !code.is_empty()), "{value}");
-    serving.wait_line(|line| line.contains("operation_release_failed") && line.contains("ERROR"));
+    assert_eq!((&value["error"]["step"], &value["error"]["code"]), (&json!("publish"), &json!("release_failed")), "{value}");
+    let line = serving.wait_line(|line| line.contains("operation_release_failed") && line.contains("ERROR"));
+    assert!(line.contains("refused with 4005"), "{line}");
 
-    let (mut client, answer) = hello(serving.port(), &token, json!({})).await;
-    assert_eq!(answer["t"], "ready", "{answer}");
+    ping_pong(&mut native).await;
+    refused_4005(serving.port(), &token, old_client).await;
+    let mut client = ready(serving.port(), &token, json!({})).await;
     let row = json!({"id": test_id("item"), "title": "after a failed release"});
     let written = client.write("w1", json!([{"op": "insert", "collection": "extra/items", "row": row}])).await;
     assert_eq!(written["ok"], true, "the new generation serves: {written}");
     assert_eq!(fixture.index_bytes(), store_before, "the update store is the one of before");
-    ios_ready(serving.port(), &token, &old).await;
+    ready(serving.port(), &token, json!({"platform": "ios", "build": old})).await;
+}
+
+/// M2 of the review: a release of two platforms where the store refuses one. The update of Android is changed in the
+/// store while the hold gate holds the operation (after the import, before the release), so its release fails with the
+/// code of the store (`ota_store_invalid`); iOS is released. The iOS socket gets 4005; the Android socket stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partial_release_names_the_error_of_the_store() {
+    let fixture = Arc::new(Fixture::new());
+    fixture.register_ios();
+    let mut serving = fixture.serve_with(&[("FERROBASE_TEST_OP_FAULT", "hold-gate")], &["--native", "ios", "--native", "android"]);
+    let (ios_old, ios_fingerprint) = serving.ios_update();
+    let android = &serving.ready["updates"]["android"];
+    let (android_old, android_fingerprint) =
+        (android["updateId"].as_str().unwrap().to_string(), android["fingerprint"].as_str().unwrap().to_string());
+    let token = fixture.token().await;
+    let version = schema_version(serving.port(), &token).await;
+    let mut ios = ready(serving.port(), &token, json!({"platform": "ios", "build": ios_old, "schemaVersion": version})).await;
+    let mut android = ready(serving.port(), &token, json!({"platform": "android", "build": android_old, "schemaVersion": version})).await;
+
+    let install = tokio::spawn({
+        let fixture = fixture.clone();
+        async move { fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await }
+    });
+    serving.wait_line(|line| line.contains("operation_hold_gate"));
+    let updates = fixture.data().join("ota/updates");
+    let mut imported = Vec::new();
+    for entry in std::fs::read_dir(&updates).unwrap() {
+        let id = entry.unwrap().file_name().to_string_lossy().into_owned();
+        if id != android_old && fixture.update_native(&id)["platform"] == "android" {
+            imported.push(id);
+        }
+    }
+    assert_eq!(imported.len(), 1, "one new Android update is imported before the hold: {imported:?}");
+    let launch = fixture.update_native(&imported[0])["launch"].as_str().unwrap().to_string();
+    let file = updates.join(&imported[0]).join(launch);
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes.push(0);
+    std::fs::write(&file, bytes).unwrap();
+    fixture.open_gate();
+
+    let run = install.await.unwrap();
+    let value = run.json();
+    assert_eq!((run.code, value["state"].as_str()), (Some(1), Some("done_with_errors")), "{value}\n{}", run.stderr);
+    assert_eq!((&value["error"]["step"], &value["error"]["code"]), (&json!("publish"), &json!("ota_store_invalid")), "{value}");
+    assert!(value["error"]["message"].as_str().unwrap().contains("android"), "{value}");
+    assert_ne!(fixture.ios_line(&ios_fingerprint)["current"], ios_old.as_str(), "iOS is released");
+    assert_eq!(fixture.line("android", &android_fingerprint)["current"], android_old.as_str(), "Android is not released");
+    closed_4005(&mut ios).await;
+    ping_pong(&mut android).await;
+}
+
+/// M3 of the review: a native socket of the old update with no schema version that joins between the swap and the load
+/// of the update service (the gate `publish-gate`) is not stale by the loaded index; after the load it is closed with
+/// 4005. A socket of an update that the store never had stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_native_socket_that_joins_before_the_reload_is_closed_after_it() {
+    let fixture = Arc::new(Fixture::new());
+    fixture.register_ios();
+    let mut serving = fixture.serve_native(&[("FERROBASE_TEST_OP_FAULT", "publish-gate")]);
+    let (old, _) = serving.ios_update();
+    let token = fixture.token().await;
+    let install = tokio::spawn({
+        let fixture = fixture.clone();
+        async move { fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await }
+    });
+    serving.wait_line(|line| line.contains("operation_publish_gate"));
+    let mut late = ready(serving.port(), &token, json!({"platform": "ios", "build": old})).await;
+    let mut embedded = ready(serving.port(), &token, json!({"platform": "ios", "build": EMBEDDED_UPDATE})).await;
+    fixture.open_gate();
+    closed_4005(&mut late).await;
+    let run = install.await.unwrap();
+    assert_eq!((run.code, run.json()["state"].as_str()), (Some(0), Some("done")), "{}\n{}", run.stdout, run.stderr);
+    ping_pong(&mut embedded).await;
+}
+
+/// I2 of the review: on a `serve` with `--prebuilt-native`, an operation that changes the schema version is refused at
+/// its plan with `prebuilt_native_stale` (also its `--dry-run`), and nothing changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prebuilt_platform_refuses_an_operation_that_changes_the_schema() {
+    let fixture = Arc::new(Fixture::new());
+    let prebuilt = fixture.prebuilt_android();
+    let serving = fixture.serve_with(&[], &["--prebuilt-native", text(&prebuilt)]);
+    let token = fixture.token().await;
+    let version = schema_version(serving.port(), &token).await;
+    let spec = fixture.spec("extra-1.0.0");
+    for args in [vec!["install", spec.as_str(), "--dry-run"], vec!["install", spec.as_str()]] {
+        let run = fixture.op_async(&args).await;
+        let value = run.json();
+        assert_eq!(
+            (run.code, value["status"].as_str(), value["code"].as_str()),
+            (Some(1), Some("error"), Some("prebuilt_native_stale")),
+            "{args:?}: {value}"
+        );
+        assert_eq!(value["details"], json!(["android"]), "{value}");
+    }
+    assert_eq!(schema_version(serving.port(), &token).await, version, "nothing changed");
+    assert_eq!(get_json(format!("{}/api/extra/hello", serving.server.url)).await.0, 404);
+}
+
+/// I2, the twin: with `--keep-prebuilt-native` the plan names the stale platform in its warnings, and the operation goes
+/// on: it ends `done_with_errors` with the step `publish` and the code `prebuilt_native_stale`, one `warn` line says that
+/// the clients get 4005 and have no sync, and the new generation serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keep_prebuilt_native_goes_on_and_ends_done_with_errors() {
+    let fixture = Arc::new(Fixture::new());
+    let prebuilt = fixture.prebuilt_android();
+    let mut serving = fixture.serve_with(&[], &["--prebuilt-native", text(&prebuilt)]);
+    let spec = fixture.spec("extra-1.0.0");
+    let plan = fixture.op_async(&["install", &spec, "--dry-run", "--keep-prebuilt-native"]).await;
+    let warnings = plan.json()["plan"]["warnings"].to_string();
+    assert!(warnings.contains("prebuilt_native_stale") && warnings.contains("android"), "{}", plan.stdout);
+
+    let run = fixture.op_async(&["install", &spec, "--keep-prebuilt-native"]).await;
+    let value = run.json();
+    assert_eq!((run.code, value["state"].as_str()), (Some(1), Some("done_with_errors")), "{value}\n{}", run.stderr);
+    assert_eq!((&value["error"]["step"], &value["error"]["code"]), (&json!("publish"), &json!("prebuilt_native_stale")), "{value}");
+    let line = serving.wait_line(|line| line.contains("prebuilt_native_stale") && line.contains("WARN"));
+    assert!(line.contains("4005") && line.contains("no sync") && line.contains("android"), "{line}");
+    let (status, body) = get_json(format!("{}/api/extra/hello", serving.server.url)).await;
+    assert_eq!(status, 200, "{body}");
 }

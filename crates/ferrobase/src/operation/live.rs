@@ -4,9 +4,10 @@
 //!
 //! The steps: (1) the plan, with the one-run mutex taken (ruling 2); (2) the record; (3) the build of the web files and
 //! the server bundle into `<data>/packages/ops/<id>/`, and of the native bundles of `serve --native` into its `native/`
-//! (Task 14); (4) the memory check, the load of the new pool, its services and the secret keys of the new set, then the
-//! stop of each uninstalled Rust package (ruling 7); (5) and (6) one hold of the writer: the backup, the migration
-//! transaction and the swap; (7) the release of the native bundles to the update store, then the drain of the old pool.
+//! (Task 14); (4) the memory check, the load of the new pool, its services and the secret keys of the new set, the import
+//! of the native bundles into the update store, then the stop of each uninstalled Rust package (ruling 7); (5) and (6)
+//! one hold of the writer: the backup, the migration transaction, the release of the imported native updates and the
+//! swap; (7) the load of the update service, the close of the sockets that are now stale, then the drain of the old pool.
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, PoisonError, Weak},
@@ -14,10 +15,11 @@ use std::{
 };
 
 use ferrobase_auth::{Auth, AuthError};
+use ferrobase_build::Platform;
 use ferrobase_data::{Database, PackageName, files::Files, package_ops::OpState};
 use ferrobase_js::{Cron, Jobs, Pool};
 use ferrobase_packages::rust_package::RustPackages;
-use ferrobase_sync::server::Hub;
+use ferrobase_sync::{protocol::ClientPlatform, server::Hub};
 use serde_json::{Value, json};
 
 #[cfg(feature = "test-support")]
@@ -65,8 +67,10 @@ pub(crate) struct OperationsParts {
     pub(crate) source_maps: bool,
     /// `serve --prebuilt`: each operation is refused with `needs_app_source` (ruling 27).
     pub(crate) prebuilt: bool,
-    /// The native side of `serve`: step 3 builds the bundles of its platforms, step 7 releases them (Task 14).
+    /// The native side of `serve`: step 3 builds the bundles of its platforms, the hold releases them (Task 14).
     pub(crate) native: crate::NativeServe,
+    /// The platforms of the `--prebuilt-native` directories, read at the start: an operation does not build them.
+    pub(crate) prebuilt_platforms: Vec<Platform>,
     /// The update service of `serve`, which step 7 loads again after a release; none when `serve` serves no update.
     pub(crate) ota: Option<Arc<crate::ota::OtaService>>,
 }
@@ -107,6 +111,7 @@ struct Task {
     request: OpRequest,
     dir: DirSettings,
     guard: OneRunGuard,
+    native: NativePlan,
 }
 
 /// The arguments of `package.install|upgrade|downgrade|uninstall` (ruling 25).
@@ -122,6 +127,35 @@ struct OpArguments {
     files_gone: bool,
     #[serde(default)]
     skip_memory_check: bool,
+    #[serde(default)]
+    keep_prebuilt_native: bool,
+}
+
+/// What an operation does with the native bundles (Task 14): the platforms that step 3 builds for the new set, its
+/// schema version (the define of each bundle), and the platforms of `--prebuilt-native` whose bundle the operation makes
+/// stale (another schema version), which `--keep-prebuilt-native` accepted.
+#[derive(Default)]
+struct NativePlan {
+    build: Vec<Platform>,
+    schema_version: String,
+    stale_prebuilt: Vec<Platform>,
+}
+
+/// The release of the native bundle of one platform: its update id, or the code and the text of its failure.
+type PlatformRelease = (Platform, Result<String, (String, String)>);
+
+/// The sync platforms whose native release did not happen: their sockets stay open at the swap.
+fn spared_platforms(releases: &[PlatformRelease]) -> Vec<ClientPlatform> {
+    releases.iter().filter(|(_, release)| release.is_err()).filter_map(|(platform, _)| client_platform(*platform)).collect()
+}
+
+/// The sync platform of a native platform; none for a platform that sync does not name.
+fn client_platform(platform: Platform) -> Option<ClientPlatform> {
+    match platform {
+        Platform::Ios => Some(ClientPlatform::Ios),
+        Platform::Android => Some(ClientPlatform::Android),
+        _ => None,
+    }
 }
 
 /// The arguments of `package.ops`.
@@ -252,7 +286,11 @@ impl Operations {
     async fn start(self: &Arc<Self>, kind: OpKind, args: Value, actor: Actor) -> Result<Value, AuthError> {
         let _starting = self.starting();
         let arguments: OpArguments = serde_json::from_value(args).map_err(|_| {
-            AuthError::new("invalid_request", 400, "the arguments are specs, dryRun, allowDataLoss, filesGone and skipMemoryCheck")
+            AuthError::new(
+                "invalid_request",
+                400,
+                "the arguments are specs, dryRun, allowDataLoss, filesGone, skipMemoryCheck and keepPrebuiltNative",
+            )
         })?;
         if self.parts.prebuilt {
             return Err(AuthError::new(
@@ -275,6 +313,7 @@ impl Operations {
             allow_data_loss: arguments.allow_data_loss,
             files_gone: arguments.files_gone,
             skip_memory_check: arguments.skip_memory_check,
+            keep_prebuilt_native: arguments.keep_prebuilt_native,
             actor,
         };
         if *self.stop.borrow() {
@@ -285,7 +324,12 @@ impl Operations {
         let context = self.context().ok_or_else(stopping)?;
         let mut dir = self.dir();
         let (app_dir, data) = (self.parts.app_dir.clone(), self.parts.data.clone());
-        let planned = match plan_step(&app_dir, &data, &request, &mut dir, self.parts.rust_packages.clone(), MemoryCheck::AtLoad).await {
+        let planned = plan_step(&app_dir, &data, &request, &mut dir, self.parts.rust_packages.clone(), MemoryCheck::AtLoad).await;
+        let planned = match planned {
+            Ok(planned) => self.native_plan(planned, &context, request.keep_prebuilt_native).await,
+            Err(refused) => Err(refused),
+        };
+        let (planned, native) = match planned {
             Ok(planned) => planned,
             Err(refused) => {
                 tracing::error!(code = %refused.code, "operation_refused: {refused}");
@@ -305,7 +349,7 @@ impl Operations {
             .map_err(|error| AuthError::new(error.code(), 409, error.to_string()))?;
         step_line(&id, "plan", "ok");
         let answer = json!({ "operation": id, "plan": planned.plan, "state": OpState::Planned.as_str() });
-        let task = self.spawn_task(Task { context, planned, id, request, dir, guard }, None);
+        let task = self.spawn_task(Task { context, planned, id, request, dir, guard, native }, None);
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
         Ok(answer)
     }
@@ -317,8 +361,7 @@ impl Operations {
         let this = self.clone();
         let (database, id) = (task.context.database.clone(), task.id.clone());
         tokio::spawn(async move {
-            let Task { context, planned, id: task_id, request, dir, guard } = task;
-            let run = std::panic::AssertUnwindSafe(this.run_task(context, planned, task_id, request, dir, guard));
+            let run = std::panic::AssertUnwindSafe(this.run_task(task));
             if futures_util::FutureExt::catch_unwind(run).await.is_err() {
                 tracing::error!(operation = %id, "operation_panicked: the task of the operation panicked");
                 let error = step_error("operation_panicked", "task", "the task of the operation panicked");
@@ -377,6 +420,8 @@ impl Operations {
         .await
         .map_err(|_| OpRefused::new("plan_internal_error", "the plan of the reload stopped"))??;
         let planned = plan.into_planned(app, settings.config, secret_keys, memory_need);
+        // A reload has no `--keep-prebuilt-native`: a change of the schema version of a prebuilt platform is refused.
+        let (planned, native) = self.native_plan(planned, &context, false).await?;
         // A stop that came during the plan: no row is begun (M1).
         if *self.stop.borrow() {
             return Err(stopped());
@@ -395,11 +440,12 @@ impl Operations {
             allow_data_loss: false,
             files_gone: false,
             skip_memory_check: false,
+            keep_prebuilt_native: false,
             actor: Actor::Sighup,
         };
         // The task of the operation is the one that a stop of `serve` waits for (ruling 51); the reload waits for its end.
         let (ended, end) = tokio::sync::oneshot::channel();
-        let task = self.spawn_task(Task { context, planned, id: id.clone(), request, dir, guard }, Some(ended));
+        let task = self.spawn_task(Task { context, planned, id: id.clone(), request, dir, guard, native }, Some(ended));
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
         // The task sends at its end, also after a panic of the operation; only a runtime that ends drops it unsent.
         end.await.map_err(|_| stopped())?;
@@ -413,10 +459,67 @@ impl Operations {
         Ok((id, row.state))
     }
 
+    /// The native part of the plan (Task 14): the schema version of the new set (read on a blocking thread: it reads the
+    /// migration files), the platforms to build, and the prebuilt platforms whose bundle the new schema version makes
+    /// stale. Such a platform is refused with `prebuilt_native_stale` (its clients would get 4005 and find no update)
+    /// unless `keep` (`--keep-prebuilt-native`); with `keep` the plan names it in its warnings.
+    async fn native_plan(&self, mut planned: Planned, context: &Context, keep: bool) -> Result<(Planned, NativePlan), OpRefused> {
+        let native = &self.parts.native;
+        let prebuilt = &self.parts.prebuilt_platforms;
+        if native.platforms.is_empty() && prebuilt.is_empty() {
+            return Ok((planned, NativePlan::default()));
+        }
+        let (planned_back, schema_version) = tokio::task::spawn_blocking(move || {
+            let version = backend::schema_version_of(&planned.new_app);
+            (planned, version)
+        })
+        .await
+        .map_err(|_| OpRefused::new("plan_internal_error", "the schema version of the new set was not computed"))?;
+        planned = planned_back;
+        let schema_version = schema_version.map_err(|error| OpRefused::new("plan_internal_error", format!("{error:#}")))?;
+        let build: Vec<Platform> =
+            native.platforms.iter().copied().filter(|platform| !prebuilt.contains(platform)).fold(Vec::new(), |mut platforms, platform| {
+                if !platforms.contains(&platform) {
+                    platforms.push(platform);
+                }
+                platforms
+            });
+        let stale_prebuilt: Vec<Platform> =
+            if schema_version == context.live.current().schema_version { Vec::new() } else { prebuilt.clone() };
+        if !stale_prebuilt.is_empty() {
+            let names: Vec<String> = stale_prebuilt.iter().map(ToString::to_string).collect();
+            if !keep {
+                let mut refused = OpRefused::new(
+                    "prebuilt_native_stale",
+                    format!(
+                        "the operation changes the schema version, and the bundles of {} come from --prebuilt-native: their clients would get 4005 and find no update. Build and publish new bundles of these platforms, or pass --keep-prebuilt-native to go on (their clients have no sync until a new bundle is published)",
+                        names.join(", ")
+                    ),
+                );
+                refused.details = names;
+                return Err(refused);
+            }
+            let warning = format!(
+                "prebuilt_native_stale: the clients of {} get 4005 and have no sync until a new bundle is published (--keep-prebuilt-native)",
+                names.join(", ")
+            );
+            if let Some(warnings) = planned.plan.get_mut("warnings").and_then(Value::as_array_mut) {
+                warnings.push(Value::String(warning));
+            }
+        }
+        Ok((planned, NativePlan { build, schema_version, stale_prebuilt }))
+    }
+
+    /// The build directory of the operation `id`.
+    fn ops_dir(&self, id: &str) -> PathBuf {
+        self.parts.data.join("packages").join("ops").join(id)
+    }
+
     /// Steps 3 to 7, then the end of the row; the guard of the one-run mutex goes at the end.
-    async fn run_task(&self, context: Context, planned: Planned, id: String, request: OpRequest, dir: DirSettings, guard: OneRunGuard) {
-        let ops_dir = self.parts.data.join("packages").join("ops").join(&id);
-        let (state, error) = self.steps(&context, planned, &id, &request, &dir, &ops_dir).await;
+    async fn run_task(&self, task: Task) {
+        let Task { context, planned, id, request, dir, guard, native } = task;
+        let ops_dir = self.ops_dir(&id);
+        let (state, error) = self.steps(&context, planned, &id, &request, &dir, native).await;
         // Only an operation whose swap did not run (`failed`) leaves its build output unused: after the swap (`done`, and
         // `done_with_errors` after the commit) the live site serves from it and owns it (I2 of the review of Task 12).
         if state == OpState::Failed
@@ -452,7 +555,17 @@ impl Operations {
     }
 
     /// Steps 3 to 7 (ruling 25): the end state and the error JSON.
-    async fn steps(&self, context: &Context, planned: Planned, id: &str, request: &OpRequest, dir: &DirSettings, ops_dir: &Path) -> Ended {
+    async fn steps(
+        &self,
+        context: &Context,
+        planned: Planned,
+        id: &str,
+        request: &OpRequest,
+        dir: &DirSettings,
+        native: NativePlan,
+    ) -> Ended {
+        let ops_dir = self.ops_dir(id);
+        let ops_dir = ops_dir.as_path();
         #[cfg(feature = "test-support")]
         if fault::is(OpFault::TaskPanic) {
             std::panic::panic_any("the task of the operation panicked (test fault)");
@@ -486,10 +599,10 @@ impl Operations {
                 return Err(failed("build_failed", "build", "the build failed (test fault)".to_string()));
             }
             let loaded = self.build(&planned, ops_dir, dir).await.map_err(|message| failed("build_failed", "build", message))?;
-            let native = self.build_native(&planned, ops_dir).await.map_err(|message| failed("build_failed", "build", message))?;
-            Ok((loaded, native))
+            let built = self.build_native(&planned, ops_dir, &native).await.map_err(|message| failed("build_failed", "build", message))?;
+            Ok((loaded, built))
         });
-        let (loaded, native) = match built.await {
+        let (loaded, built) = match built.await {
             Ok(built) => built,
             Err(ended) => return ended,
         };
@@ -528,10 +641,13 @@ impl Operations {
             backend::attach_services(&pool, &services, app);
             // `secret set` and `secrets.get` of the new set know its secret keys (ruling 41).
             context.auth.add_secret_keys(&planned.secret_keys);
-            Ok(pool)
+            // The native bundles go into the update store before the hold (I1 of the review of Task 14): the hold only
+            // moves the current release, so the update exists when a native client gets 4005.
+            let imports = self.import_native(built).await;
+            Ok((pool, imports))
         });
-        let pool = match pool.await {
-            Ok(pool) => pool,
+        let (pool, imports) = match pool.await {
+            Ok(loaded) => loaded,
             Err(ended) => return ended,
         };
         step_line(id, "load", "ok");
@@ -557,6 +673,17 @@ impl Operations {
             pool.clone(),
             context.files.store().clone(),
         );
+        // After the commit, inside the hold, each imported update becomes the current release of its line: before the swap
+        // and its 4005 (I1 of the review of Task 14). The outcome goes to the swap and to step 7 through `releases`.
+        let releases: Arc<std::sync::Mutex<Vec<PlatformRelease>>> = Arc::default();
+        let work = {
+            let (releases, flip) = (releases.clone(), self.release_flip(imports));
+            move |conn: &mut rusqlite::Connection| -> Result<(), String> {
+                work(conn)?;
+                *releases.lock().unwrap_or_else(PoisonError::into_inner) = flip();
+                Ok(())
+            }
+        };
         let Planned { new_app, new_rows, operator, package_config, data_change, .. } = planned;
         let set = NewSet {
             app: new_app,
@@ -590,7 +717,7 @@ impl Operations {
             let (commit, site, live, hub) = (self.parts.commit.clone(), context.site.clone(), context.live.clone(), context.hub.clone());
             let (new_pool, new_site, version, client_build) =
                 (pool.clone(), loaded.site.clone(), next_generation.schema_version.clone(), next_generation.client_build_id.clone());
-            let id = id.to_string();
+            let (id, releases) = (id.to_string(), releases.clone());
             move || {
                 // Pointer replacements only (ruling 17): no lock that a writer command can wait for.
                 commit.set(&new_pool);
@@ -598,13 +725,16 @@ impl Operations {
                 live.replace(next_generation);
                 hub.set_generation(version, client_build);
                 step_line(&id, "swap", "ok");
+                // A native socket of a platform whose release did not happen stays open: its client would find no update
+                // after a 4005 (I1 of the review of Task 14).
+                let spared = spared_platforms(&releases.lock().unwrap_or_else(PoisonError::into_inner));
                 // An operation that changes data reloads each client one time (ruling 19). One that changes no data (a
                 // `SIGHUP` of a new rule or setting) closes only a socket whose hello names another schema version or
                 // build, as a reload does.
                 if data_change {
-                    hub.close_generation();
+                    hub.close_generation_sparing(&spared);
                 } else {
-                    hub.close_stale();
+                    hub.close_stale_sparing(&spared);
                 }
                 #[cfg(feature = "test-support")]
                 if fault::is(OpFault::SwapPanic) {
@@ -652,14 +782,10 @@ impl Operations {
             cron.pool_replaced();
         }
 
-        // Step 7: the release of the native bundles, then the drain of the old pool (ruling 30). A stop before the release
-        // skips it; a stop cuts the drain (ruling 51).
-        let published = if *self.stop.borrow() && !native.is_empty() {
-            step_line(id, "publish", "failed");
-            Err(step_error("stopped", "publish", "the server stopped before the release of the native bundles"))
-        } else {
-            self.publish(context, id, native).await
-        };
+        // Step 7: the end of the release (the hold made it), then the drain of the old pool (ruling 30). A stop cuts the
+        // drain (ruling 51); it cannot skip the release, which the hold ran.
+        let releases = std::mem::take(&mut *releases.lock().unwrap_or_else(PoisonError::into_inner));
+        let published = self.publish(context, id, &native, releases).await;
         self.drain(context, &old).await;
         drop(old);
         match (committed, published) {
@@ -671,72 +797,171 @@ impl Operations {
 
     /// Step 3, the native side: builds the bundle of each platform of `serve --native` (not one of a `--prebuilt-native`
     /// directory) for the new set into `<ops_dir>/native/<platform>`. None with no `--native`.
-    async fn build_native(&self, planned: &Planned, ops_dir: &Path) -> Result<Vec<crate::ota::BuiltNative>, String> {
-        let native = &self.parts.native;
-        let platforms = crate::ota::operation_platforms(native);
-        for platform in native.platforms.iter().filter(|platform| !platforms.contains(platform)) {
-            tracing::warn!(
-                event = "operation_prebuilt_native_kept",
-                %platform,
-                "operation_prebuilt_native_kept: the {platform} bundle of --prebuilt-native is not built again; its clients keep it"
-            );
-        }
-        if platforms.is_empty() {
+    async fn build_native(&self, planned: &Planned, ops_dir: &Path, native: &NativePlan) -> Result<Vec<crate::ota::BuiltNative>, String> {
+        if native.build.is_empty() {
             return Ok(Vec::new());
         }
         let app = &planned.new_app;
-        let schema_version = backend::schema_version_of(app).map_err(|error| format!("{error:#}"))?;
         let server_entries = backend::server_entries_of(app);
-        let inputs =
-            crate::ota::NativeBuildInputs { data: &self.parts.data, server_entries: &server_entries, schema_version: &schema_version };
-        crate::ota::build_native_for(&app.dir, &platforms, &ops_dir.join("native"), inputs).await.map_err(|error| format!("{error:#}"))
+        let inputs = crate::ota::NativeBuildInputs {
+            data: &self.parts.data,
+            server_entries: &server_entries,
+            schema_version: &native.schema_version,
+        };
+        crate::ota::build_native_for(&app.dir, &native.build, &ops_dir.join("native"), inputs).await.map_err(|error| format!("{error:#}"))
     }
 
-    /// Step 7, the release: imports and releases each native bundle of step 3 with the source `serve`, loads the update
-    /// service again, and closes each native socket whose update is now stale (ruling 18). A failure is one `error` line
-    /// `operation_release_failed` and the error `{code, step: "publish", message}`: the new generation serves, and
-    /// `ferrobase ota publish` can release the bundle again.
-    async fn publish(&self, context: &Context, id: &str, native: Vec<crate::ota::BuiltNative>) -> Result<(), Value> {
-        if native.is_empty() {
+    /// Step 4, the native side: imports each bundle of step 3 into the update store, on a blocking thread. An import that
+    /// fails is the failure of the release of its platform (the operation goes on, and ends `done_with_errors`).
+    async fn import_native(&self, built: Vec<crate::ota::BuiltNative>) -> Vec<PlatformRelease> {
+        if built.is_empty() {
+            return Vec::new();
+        }
+        let platforms: Vec<Platform> = built.iter().map(|bundle| bundle.platform).collect();
+        let (data, plain_js) = (self.parts.data.clone(), self.plain_js());
+        let imported = blocking(move || crate::ota::import_built(&crate::ota::Store::open(&data), &built, plain_js)).await;
+        match imported {
+            Ok(imported) => imported
+                .into_iter()
+                .map(|(platform, result)| {
+                    (platform, result.map(|imported| imported.update_id).map_err(|error| (error.code().to_string(), error.to_string())))
+                })
+                .collect(),
+            Err(error) => {
+                platforms.into_iter().map(|platform| (platform, Err(("release_failed".to_string(), error.message.clone())))).collect()
+            }
+        }
+    }
+
+    /// Whether the update store takes plain JavaScript (`--ota-allow-plain-js`, a test setting).
+    fn plain_js(&self) -> crate::ota::PlainJs {
+        if self.parts.native.allow_plain_js { crate::ota::PlainJs::Allow } else { crate::ota::PlainJs::Refuse }
+    }
+
+    /// The release of the imported updates, which runs inside the hold after the commit (I1 of the review of Task 14):
+    /// each update becomes the current release of its line, with the source `serve`. It runs on the writer thread and
+    /// waits only for the lock of the update store. An import that failed stays a failure.
+    fn release_flip(&self, imports: Vec<PlatformRelease>) -> impl FnOnce() -> Vec<PlatformRelease> + Send + 'static {
+        let data = self.parts.data.clone();
+        let channel = self.parts.native.channel.clone().unwrap_or_else(crate::ota::Channel::production);
+        move || {
+            if imports.is_empty() {
+                return Vec::new();
+            }
+            let not_released = |update_id: &str, code: &str, error: &str| {
+                Err((code.to_string(), format!("the update {update_id} is imported and was not released: {error}")))
+            };
+            let ids: Vec<String> = imports.iter().filter_map(|(_, imported)| imported.as_ref().ok().cloned()).collect();
+            #[cfg(feature = "test-support")]
+            let faulted = fault::is(OpFault::Publish);
+            #[cfg(not(feature = "test-support"))]
+            let faulted = false;
+            // One hold of the lock of the store for all the releases: the sweep of one release keeps the others.
+            let store = crate::ota::Store::open(&data);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+            let mut released = if faulted {
+                Err(("release_failed".to_string(), "the release failed (test fault)".to_string()))
+            } else {
+                store
+                    .release_each(&channel, &ids, crate::ota::Source::Serve, now)
+                    .map_err(|error| (error.code().to_string(), error.to_string()))
+            };
+            let mut each = match &mut released {
+                Ok(results) => std::mem::take(results).into_iter(),
+                Err(_) => Vec::new().into_iter(),
+            };
+            imports
+                .into_iter()
+                .map(|(platform, imported)| {
+                    let Ok(update_id) = imported else { return (platform, imported) };
+                    let result = match (&released, each.next()) {
+                        (Err((code, text)), _) => not_released(&update_id, code, text),
+                        (Ok(_), Some(Ok(_))) => Ok(update_id.clone()),
+                        (Ok(_), Some(Err(error))) => not_released(&update_id, error.code(), &error.to_string()),
+                        (Ok(_), None) => not_released(&update_id, "release_failed", "the store gave no result"),
+                    };
+                    (platform, result)
+                })
+                .collect()
+        }
+    }
+
+    /// Step 7, the end of the release that the hold made: loads the update service again and closes each socket that is
+    /// now stale (a native client of the update of before that joined between the swap and this load), except the
+    /// native sockets of a platform whose release did not happen. A failed release is one `error` line
+    /// `operation_release_failed`; a prebuilt bundle that the operation made stale (`--keep-prebuilt-native`) is one `warn`
+    /// line `prebuilt_native_stale`. Each gives the error `{code, step: "publish", message}`: the new generation serves.
+    async fn publish(&self, context: &Context, id: &str, native: &NativePlan, releases: Vec<PlatformRelease>) -> Result<(), Value> {
+        if native.build.is_empty() && native.stale_prebuilt.is_empty() {
             return Ok(());
         }
-        let failed = |code: &str, message: String| {
-            step_line(id, "publish", "failed");
-            tracing::error!(event = "operation_release_failed", operation = %id, code, "operation_release_failed: {message}");
-            step_error(code, "publish", &message)
-        };
-        let dirs: Vec<String> = native.iter().map(|built| built.dir.display().to_string()).collect();
-        let again = format!("the bundles in {} were not released; `ferrobase ota publish` can release them", dirs.join(", "));
         #[cfg(feature = "test-support")]
-        if fault::is(OpFault::Publish) {
-            return Err(failed("release_failed", format!("the release failed (test fault): {again}")));
+        if fault::is(OpFault::PublishGate)
+            && let Err(error) = fault::publish_gate(&self.parts.data.join(TEST_GATE)).await
+        {
+            tracing::error!(error = %error, "the publish gate failed");
         }
-        let store = crate::ota::Store::open(&self.parts.data);
-        let channel = self.parts.native.channel.clone().unwrap_or_else(crate::ota::Channel::production);
-        let plain_js = if self.parts.native.allow_plain_js { crate::ota::PlainJs::Allow } else { crate::ota::PlainJs::Refuse };
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
-        let released = match blocking(move || crate::ota::release_built(&store, &channel, &native, plain_js, now)).await {
-            Ok(Ok(released)) => released,
-            Ok(Err(error)) => return Err(failed(error.code(), format!("{error}: {again}"))),
-            Err(error) => return Err(failed("release_failed", format!("{}: {again}", error.message))),
-        };
-        for (imported, line) in &released {
-            tracing::info!(
-                operation = %id,
-                platform = %imported.platform,
-                fingerprint = %imported.fingerprint,
-                update_id = %imported.update_id,
-                current = %line.current,
-                "operation_released: the native bundle is released"
-            );
+        // A platform that step 3 built and the hold did not release (the hold ended before it).
+        let mut releases = releases;
+        for platform in &native.build {
+            if !releases.iter().any(|(released, _)| released == platform) {
+                releases.push((*platform, Err(("release_failed".to_string(), "the hold ended before the release".to_string()))));
+            }
         }
-        if let Some(service) = &self.parts.ota {
+        if releases.iter().any(|(_, release)| release.is_ok())
+            && let Some(service) = &self.parts.ota
+        {
             service.reload().await;
         }
-        // A native client of the update of before now gets 4005; a client of another update keeps its socket.
-        context.hub.close_stale();
-        step_line(id, "publish", "ok");
-        Ok(())
+        let spared = spared_platforms(&releases);
+        context.hub.close_stale_sparing(&spared);
+        let mut failures = Vec::new();
+        for (platform, release) in &releases {
+            match release {
+                Ok(update_id) => tracing::info!(
+                    operation = %id,
+                    %platform,
+                    update_id = %update_id,
+                    "operation_released: the native bundle of {platform} is the current release"
+                ),
+                Err((code, text)) => {
+                    let bundle = self.ops_dir(id).join("native").join(platform.as_str());
+                    failures.push((code.clone(), format!("{platform}: {text} (the bundle is in {})", bundle.display())));
+                }
+            }
+        }
+        let mut error = None;
+        if let Some((code, _)) = failures.first() {
+            let names: Vec<String> =
+                releases.iter().filter(|(_, release)| release.is_err()).map(|(platform, _)| platform.to_string()).collect();
+            let texts: Vec<&str> = failures.iter().map(|(_, text)| text.as_str()).collect();
+            let message = format!(
+                "the native bundles were not released: {}. The open sockets of the native clients of {} stay open; a new connection of the old bundle is refused with 4005 until `ferrobase ota publish` releases a bundle of the new set (--id with the update id while the store holds it, or --bundle with the directory before the next operation)",
+                texts.join("; "),
+                names.join(", ")
+            );
+            tracing::error!(event = "operation_release_failed", operation = %id, code = %code, "operation_release_failed: {message}");
+            error = Some(step_error(code, "publish", &message));
+        }
+        if !native.stale_prebuilt.is_empty() {
+            let names: Vec<String> = native.stale_prebuilt.iter().map(ToString::to_string).collect();
+            let message = format!(
+                "the schema version changed and the bundles of {} come from --prebuilt-native (--keep-prebuilt-native): their clients get 4005 and have no sync until a new bundle is published with `ferrobase ota publish`",
+                names.join(", ")
+            );
+            tracing::warn!(event = "prebuilt_native_stale", operation = %id, "prebuilt_native_stale: {message}");
+            error = error.or_else(|| Some(step_error("prebuilt_native_stale", "publish", &message)));
+        }
+        match error {
+            Some(error) => {
+                step_line(id, "publish", "failed");
+                Err(error)
+            }
+            None => {
+                step_line(id, "publish", "ok");
+                Ok(())
+            }
+        }
     }
 
     /// Step 3: builds the web files and the server bundle of the new set into `ops_dir` (ruling 20), and loads them.

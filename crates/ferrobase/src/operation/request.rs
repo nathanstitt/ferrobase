@@ -134,6 +134,9 @@ pub struct OpRequest {
     pub files_gone: bool,
     /// `--skip-memory-check`.
     pub skip_memory_check: bool,
+    /// `--keep-prebuilt-native`: on a `serve` with `--prebuilt-native`, an operation that changes the schema version goes
+    /// on and ends `done_with_errors`; without it the plan refuses with `prebuilt_native_stale` (Task 14, I2).
+    pub keep_prebuilt_native: bool,
     /// Who asked.
     pub actor: Actor,
 }

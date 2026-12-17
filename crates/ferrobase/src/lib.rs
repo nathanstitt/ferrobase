@@ -1881,6 +1881,13 @@ async fn start(
             })
         };
         let seed = Arc::new(server_ops::LiveSeed::with_source(setup, &handles, current, one_run.clone()));
+        // The platforms of the `--prebuilt-native` directories (their `native.json`): an operation does not build them.
+        let prebuilt_platforms = {
+            let dirs = settings.native.prebuilt.clone();
+            tokio::task::spawn_blocking(move || ota::prebuilt_platforms(&dirs))
+                .await
+                .context("the platforms of the prebuilt native directories were not read")?
+        };
         // `test-server` runs no package operation (ruling 27 of plan 4c); `serve --prebuilt` refuses each one.
         let operations = settings.harness.is_none().then(|| {
             operation::live::Operations::new(operation::live::OperationsParts {
@@ -1912,6 +1919,7 @@ async fn start(
                 source_maps,
                 prebuilt: prebuilt.is_some(),
                 native: settings.native.clone(),
+                prebuilt_platforms: prebuilt_platforms.clone(),
                 ota: ota.clone(),
             })
         });

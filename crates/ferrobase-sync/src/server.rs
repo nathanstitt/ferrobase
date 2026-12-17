@@ -1037,9 +1037,39 @@ impl Hub {
     /// current generation. A socket with no field that differs, and one with no `hello`, stays. With
     /// `HubConfig::generation_checks` off it closes nothing.
     pub fn close_stale(&self) {
+        self.close_stale_sparing(&[]);
+    }
+
+    /// An operation whose release of the native bundles of `spared` did not happen (plan 4c, Task 14): as
+    /// [`Hub::close_generation`] for each socket that joined with a `hello`, but a socket whose `hello` names a platform
+    /// of `spared` stays open (its client would find no update after a 4005). A socket with no `hello` yet stays: its
+    /// `hello` is checked against the generation of `set_generation`. With `spared` empty it is `close_generation`. It
+    /// takes the lock of the index as [`Hub::close_stale`] does, so the swap of an operation can call it on the writer
+    /// thread.
+    pub fn close_generation_sparing(&self, spared: &[ClientPlatform]) {
+        if spared.is_empty() {
+            self.close_generation();
+            return;
+        }
+        let mut index = locked(&self.connections);
+        let closed: Vec<u64> = index
+            .feeds
+            .iter()
+            .filter(|(_, feed)| !feed.hello.platform.is_some_and(|platform| spared.contains(&platform)))
+            .map(|(id, _)| *id)
+            .collect();
+        index.close(closed, GENERATION_CHANGED);
+    }
+
+    /// [`Hub::close_stale`], but a socket whose `hello` names a platform of `spared` stays open.
+    pub fn close_stale_sparing(&self, spared: &[ClientPlatform]) {
         // The check of the store runs outside the lock of the index, which `on_commit` takes on the writer thread.
-        let hellos: Vec<(u64, HelloFields, Generation)> =
-            locked(&self.connections).feeds.iter().map(|(id, feed)| (*id, feed.hello.clone(), feed.joined.clone())).collect();
+        let hellos: Vec<(u64, HelloFields, Generation)> = locked(&self.connections)
+            .feeds
+            .iter()
+            .filter(|(_, feed)| !feed.hello.platform.is_some_and(|platform| spared.contains(&platform)))
+            .map(|(id, feed)| (*id, feed.hello.clone(), feed.joined.clone()))
+            .collect();
         let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let stale: Vec<u64> = hellos
             .into_iter()

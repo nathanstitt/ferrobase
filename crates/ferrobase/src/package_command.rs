@@ -265,6 +265,8 @@ pub struct OperateArgs {
     pub files_gone: bool,
     /// `--skip-memory-check`.
     pub skip_memory_check: bool,
+    /// `--keep-prebuilt-native`.
+    pub keep_prebuilt_native: bool,
     /// `--json`.
     pub json: bool,
     /// `--no-wait`.
@@ -299,7 +301,7 @@ pub async fn operate(args: OperateArgs) -> anyhow::Result<Outcome> {
         Ok(ferrobase_auth::control::Reach::Socket(stream)) => {
             let request = control_request(
                 &format!("package.{kind}"),
-                json!({"specs": args.specs, "dryRun": args.dry_run, "allowDataLoss": args.allow_data_loss, "filesGone": args.files_gone, "skipMemoryCheck": args.skip_memory_check}),
+                json!({"specs": args.specs, "dryRun": args.dry_run, "allowDataLoss": args.allow_data_loss, "filesGone": args.files_gone, "skipMemoryCheck": args.skip_memory_check, "keepPrebuiltNative": args.keep_prebuilt_native}),
             );
             let started = match server_answer(stream, &request).await? {
                 Ok(started) => started,
@@ -338,6 +340,7 @@ pub async fn operate(args: OperateArgs) -> anyhow::Result<Outcome> {
                 allow_data_loss: args.allow_data_loss,
                 files_gone: args.files_gone,
                 skip_memory_check: args.skip_memory_check,
+                keep_prebuilt_native: args.keep_prebuilt_native,
                 actor: Actor::Cli,
             };
             match crate::operation::run_direct(&args.app, &args.data, request).await {

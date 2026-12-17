@@ -254,7 +254,8 @@ impl std::fmt::Debug for OtaService {
 
 /// The [`ferrobase_sync::server::BuildCheck`] of `serve` (ruling 18 of plan 4c): a native `hello` is stale by the loaded
 /// index of the update store ([`OtaService::stale`]). It reads the index in memory only: it never waits for a load or
-/// for the database writer.
+/// for the database writer. So a release of `ferrobase ota publish` on a running server is seen after the next load:
+/// the next request below `/ota/v1`, or the next operation.
 pub struct ServeBuildCheck(pub Arc<OtaService>);
 
 impl ferrobase_sync::server::BuildCheck for ServeBuildCheck {

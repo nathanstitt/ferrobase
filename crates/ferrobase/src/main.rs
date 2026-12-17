@@ -1111,6 +1111,11 @@ struct OperationFlags {
     /// Do not compare the memory that the operation needs with the free memory (a `warn` line says so).
     #[arg(long)]
     skip_memory_check: bool,
+    /// On a server with --prebuilt-native: go on when the operation changes the schema version. The clients of each
+    /// prebuilt platform then get 4005 and have no sync until a new bundle is published; the operation ends
+    /// done_with_errors.
+    #[arg(long)]
+    keep_prebuilt_native: bool,
     /// Print one JSON document: `{"operation", "plan", "state", "error"}`, or `{"status": "error", "code", ...}`.
     #[arg(long)]
     json: bool,
@@ -1136,6 +1141,7 @@ impl OperationFlags {
             allow_data_loss: self.allow_data_loss,
             files_gone,
             skip_memory_check: self.skip_memory_check,
+            keep_prebuilt_native: self.keep_prebuilt_native,
             json: self.json,
             no_wait: self.no_wait,
         }

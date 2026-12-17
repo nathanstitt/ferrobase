@@ -290,18 +290,25 @@ pub fn release_built(
     built.iter().map(|bundle| store.import_and_release(&bundle.dir, plain_js, channel, Source::Serve, now)).collect()
 }
 
-/// The platforms whose bundles an operation builds: each platform of `--native` that no `--prebuilt-native` directory
-/// covers (the platforms that the start built). A prebuilt bundle is not built again.
+/// The platforms that the `--prebuilt-native` directories `dirs` name, from their `native.json` (a directory that does
+/// not read names none). It reads files: a caller on an async worker runs it on a blocking thread.
 #[must_use]
-pub fn operation_platforms(native: &NativeServe) -> Vec<Platform> {
-    let covered: Vec<Platform> = native.prebuilt.iter().filter_map(|dir| prebuilt_platform(dir)).collect();
+pub fn prebuilt_platforms(dirs: &[PathBuf]) -> Vec<Platform> {
     let mut platforms = Vec::new();
-    for platform in &native.platforms {
-        if !covered.contains(platform) && !platforms.contains(platform) {
-            platforms.push(*platform);
+    for platform in dirs.iter().filter_map(|dir| prebuilt_platform(dir)) {
+        if !platforms.contains(&platform) {
+            platforms.push(platform);
         }
     }
     platforms
+}
+
+/// Imports each bundle of `built` into `store` (each import is one change of the store, and releases nothing). Gives
+/// the result of each bundle: an import that fails does not stop the others. A later release of another process can
+/// sweep an update that is imported and not released: its release by id then fails with `unknown_update`.
+#[must_use]
+pub fn import_built(store: &Store, built: &[BuiltNative], plain_js: PlainJs) -> Vec<(Platform, Result<super::Imported, OtaError>)> {
+    built.iter().map(|bundle| (bundle.platform, store.import(&bundle.dir, plain_js))).collect()
 }
 
 /// One update that `serve` released, or found released, at start.
