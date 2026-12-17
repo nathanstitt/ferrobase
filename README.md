@@ -1170,7 +1170,7 @@ export default defineSeed(async (ctx) => {
 
 In a seed call `fetch`, the timers, `mail.send` and `push.send` throw `unavailable_here`. A hook that a seed sets off, and a job, are normal calls with each primitive. A job that fetches is not the same at each run. Await each `ctx.put`: puts run one at a time.
 
-`ctx.users.create({ email, role, password, name?, username?, superuser?, id? })` makes an account. Without `id`, the id comes from the email address, so it is the same at each run. A user that a seed made is set back at a re-run: email, name, role, `superuser`, enabled, no MFA. The password is set again only when it changed, and that ends the sessions of the user. A user that a person made is never changed: it is the error `seed_user_not_seeded`, also when the values are equal. `ctx.users.get(email)` gives the user or `null`. `ctx.users.list({ seeded?, after?, limit? })` gives a page of at most 1000 users in id order; `seeded: false` gives the users that no seed made. `ctx.users.delete(email)` deletes an account and gives `false` when there is none. It refuses a user that another package or environment seeded (`seed_user_seeded_by_other`), and a superuser, an owner or an admin that no seed made (`seed_user_protected`). Any seed can delete the account of a person who has no power, so guard a delete with `ctx.env`. The password of a user is never in a log or in an error.
+`ctx.users.create({ email, role, password, name?, username?, superuser?, id? })` makes an account. Without `id`, the id comes from the email address, so it is the same at each run. A user that a seed made is set back at a re-run: email, name, role, `superuser`, enabled, no MFA. The password is set again only when it changed, and that ends the sessions of the user. A user that a person made is never changed: it is the error `seed_user_not_seeded`, also when the values are equal. `ctx.users.get(email)` gives the user or `null`. `ctx.users.list({ seeded?, after?, limit? })` gives a page of at most 1000 users in id order; `seeded: false` gives the users that no seed made. `ctx.users.delete(email)` deletes an account and gives `false` when there is none. It refuses a user that another package or environment seeded (`seed_user_seeded_by_other`). It also refuses a user that no seed made and that has power (`seed_user_protected`): a superuser (also when other superusers exist), a user with the role `owner` or `admin`, and a user with a role of `auth.managerRoles`. Any seed can delete the account of a person who has no power, so guard a delete with `ctx.env`. The password of a user is never in a log or in an error.
 
 ### Environments
 
@@ -1201,11 +1201,18 @@ A run on a database that a run of the same environment seeded before is safe:
 - A run on a database is not atomic. Its writes commit as the seed makes them. When a seed throws, the run stops before it deletes anything: the rows that it already put keep their new values, the rows of the earlier run stay, and `_seed_runs` says `failed`. The log says "partly re-seeded; run the seed again". A second run after the fix ends in the state of a run with no failure. Only a fresh run (a new database) is all or nothing: a failure removes it.
 - `seed.limitMs` (the flag `--seed-limit-ms`; default 600,000 ms) is the call limit and the turn limit of a seed.
 - When a package no longer has `seed.ts`, the next run of the environment deletes the rows that it seeded.
-- A Rust package gives a seed with `RustPackage::seed` and `PackageDecl::has_seed`; it writes collection rows with `SeedContext::put`, which checks ownership and marks in one transaction. The seed runs also when the package is inactive, and it starts no service of the package.
+- A Rust package gives a seed with `RustPackage::seed` and `PackageDecl::has_seed`; it writes collection rows with `SeedContext::put`, which checks ownership and marks in one transaction. The seed runs also when the package is inactive, and it starts no service of the package. A put must write the row of its id (`seed_put_no_row`). A put with the same values changes only the mark. In a fresh run, the `after` runs and the jobs that the seed sets off wait until the seed ends. When the seed ends, also at `seed.limitMs`, each later put fails with `seed_ended`. The run then waits until the blocking work of the seed drops each clone of `SeedContext`, so stop that work at the first `seed_ended`.
 
 ### The snapshot
 
 A run on a new database is kept as a snapshot in `<app>/.ferrobase/cache/seed/<key>/`. Add `.ferrobase/` to the `.gitignore` of the app: the snapshot holds a `secret.key`. `ferrobase dev --seed` and `ferrobase test-server` copy the snapshot into a database that is empty, so a start takes seconds after the first one. A database that has data is never replaced: it gets a run in place.
+
+A database is empty when one of these is true:
+
+- The data directory has no database file, or the file has no table `_meta`.
+- `_meta.seq` is 0, and the database has no user and no row in `_secrets`, `_kv`, `_oauth_providers`, `_tls_certs`, `_acme_accounts` and `_totp`.
+
+A restore replaces the `files/` directory and the `secret.key` of the data directory with those of the snapshot. When the database is empty and the environment or the `.env` file gives the master key (`FERROBASE_SECRET_KEY`), `ferrobase dev --seed` and `ferrobase test-server` refuse to start (`seed_key_from_env`). The reason: the snapshot holds secrets that its own key wraps, and a start with another key cannot open them. Remove the variable for a start that seeds.
 
 The key is the SHA-256 of: the executable, the environment, the start of the clock, the migrations, the schemas, the name, kind and version of each package, the server bundle, and each file of each `seed-assets/`. A change of one of these makes a new snapshot. A change of a file that no seed reads does not. Settings, secrets and the env of the process are not in the key: a seed that reads one of them can get an old snapshot until you remove the cache. The cache keeps the 5 newest snapshots. Two processes that start together make one snapshot: the second waits and reuses it.
 
@@ -1237,19 +1244,24 @@ export default defineSeed(async (ctx) => {
         let after: string | undefined
         for (;;) {
             const page = await ctx.users.list({ seeded: false, after })
-            // A visitor is a member. A superuser, an owner or an admin that no seed made is protected (`seed_user_protected`).
+            // A visitor is a member. A superuser, an owner, an admin or a manager that no seed made is protected (`seed_user_protected`).
             for (const visitor of page) if (visitor.role === 'member') await ctx.users.delete(visitor.email)
             if (page.length < 1000) break
             after = page[page.length - 1].id
         }
-        for (const note of await ctx.db.find('notes/notes', {})) await ctx.db.delete('notes/notes', note.id)
+        // One find gives at most 1000 rows here; the loop ends when a page is not full.
+        for (;;) {
+            const notes = await ctx.db.find('notes/notes', { limit: 1000 })
+            for (const note of notes) await ctx.db.delete('notes/notes', note.id)
+            if (notes.length < 1000) break
+        }
     }
     const ann = await ctx.users.create({ email: 'ann@example.test', role: 'member', password: 'seed-password' })
     await ctx.put('notes/notes', { id: ctx.id('first'), title: 'First note', private: false, owner: ann.id })
 })
 ```
 
-One `ctx.db.find` gives at most 10,000 rows. To port a seed that uses dates, set `seed.clock` to `today` and write them with `Date.now()`. To port a seed that uploads files, put the files in `seed-assets/` and call `ctx.files.put`. To port a seed that makes users, call `ctx.users.create` with the same emails.
+A `ctx.db.find` with no `limit` fails with `too_many_rows` when more than 10,000 rows match: it does not give a part of them. Set a `limit` (1 to 10,000) and read in pages, as the example above does. To port a seed that uses dates, set `seed.clock` to `today` and write them with `Date.now()`. To port a seed that uploads files, put the files in `seed-assets/` and call `ctx.files.put`. To port a seed that makes users, call `ctx.users.create` with the same emails.
 
 The example app has a seed in `example/packages/notes/seed.ts`: the user `ann@example.test` and three notes, and ten more in the environment `dev`.
 
