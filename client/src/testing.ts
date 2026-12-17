@@ -30,7 +30,9 @@ export interface TestServer {
     /**
      * A session of the user that has `email` (a user that a seed made, or any other user), with no password: the way into a
      * seeded user in a test that runs in Node. A test of a native app signs in with the password of the seed through the
-     * app's own sign-in screen. Rejects with `not_found` when no user has the email.
+     * app's own sign-in screen. `email` is an email, not a user id. The token is an access token of 10 minutes, with no
+     * refresh token (as for `signIn`): a test that runs longer signs in again. Rejects with `not_found` when no user has the
+     * email, and with `invalid_email` when the text is no email.
      */
     signInAs(email: string): Promise<SignedIn>
     /** Closes the stdin of the server and waits for its exit. The server removes its data directory at its end. */

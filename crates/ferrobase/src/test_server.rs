@@ -289,6 +289,8 @@ async fn session_of(auth: &Arc<Auth>, email: String) -> Result<NewUser, UserRefu
     let refuse = |error: AuthError| refusal_of(error, "/_test/session", "the session was not made");
     let auth = auth.clone();
     let answer = tokio::task::spawn_blocking(move || {
+        // `resolve_user` also takes an id; this route takes an email only (422 `invalid_email` for another text).
+        let email = ferrobase_auth::names::email(&email)?;
         let id = auth.resolve_user(&email)?;
         ops::session_token(&auth, &Actor::System, &id, false)
     })

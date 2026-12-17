@@ -303,7 +303,9 @@ fn filter_of(value: Option<&Value>, name: &str) -> Result<Option<ferrobase_data:
 fn order_of(value: Option<&Value>, name: &str) -> Result<Vec<OrderTerm>, DbError> {
     match value {
         None | Some(Value::Null) => Ok(Vec::new()),
-        Some(value) => serde_json::from_value(value.clone()).map_err(|cause| error("invalid_order", format!("{name}: orderBy: {cause}"))),
+        Some(value) => {
+            ferrobase_data::server_code_order(value).map_err(|cause| error("invalid_order", format!("{name}: orderBy: {cause}")))
+        }
     }
 }
 

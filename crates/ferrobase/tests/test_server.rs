@@ -703,6 +703,20 @@ fn an_environment_of_its_own() {
     assert_eq!(keys, 2, "one snapshot for each environment");
 }
 
+/// `/_test/session` takes an email, not the id of a user: the id of the seeded user is refused (422 `invalid_email`), and the
+/// email of the same user (in another case) is the way in.
+#[test]
+fn the_session_route_takes_an_email_only() {
+    let (app, tmp, logs) = (fixture_app(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut server = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("one.log"));
+    let (status, refused) = session_of(&server, &seed_user_id("ann@example.test"));
+    assert_eq!((status, &refused["error"]["code"]), (422, &json!("invalid_email")), "{refused}");
+    let (status, session) = session_of(&server, "Ann@Example.test");
+    assert_eq!(status, 200, "{session}");
+    assert_eq!(session["id"], seed_user_id("ann@example.test"));
+    server.end_stdin();
+}
+
 /// T4: an app with no seed writes no cache, and `/_test/session` of an email that no user has answers 404 `not_found`.
 #[test]
 fn no_seed_no_cache() {

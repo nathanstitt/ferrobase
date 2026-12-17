@@ -1403,3 +1403,14 @@ async fn a_dev_restart_does_not_seed_again() {
     assert_eq!(counts(&capture), before, "the restart seeded nothing");
     h.stop().await;
 }
+
+/// Task 8, fix round 1, item 9: `dev` has none of the test control routes. `/_test/session` mints a session for any email,
+/// so it must not be there; the answer is the one of `serve` for a route that does not exist (405 and `Allow: GET, HEAD`).
+#[tokio::test]
+async fn dev_has_no_test_session_route() {
+    let h = start().await;
+    let head = format!("POST /_test/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 0", h.port);
+    let (status, headers) = h.raw(&head).await;
+    assert!(matches!(status, 404 | 405), "{status} {headers:?}");
+    h.stop().await;
+}

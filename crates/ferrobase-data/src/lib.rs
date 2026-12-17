@@ -74,7 +74,7 @@ pub use names::{
 };
 pub use order::{
     Direction, Extent, MAX_LIMIT, MAX_ORDER_TERMS, Nulls, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, compare_rows,
-    effective_filter, window_range,
+    effective_filter, server_code_order, window_range,
 };
 pub use packages::{PackageAccess, PackageRow};
 pub use raw_sql::{

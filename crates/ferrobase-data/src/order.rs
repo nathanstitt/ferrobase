@@ -37,6 +37,28 @@ pub struct OrderTerm {
     pub nulls: Nulls,
 }
 
+/// The order terms of the server code (`db.find({ orderBy })`): a term with no `nulls` sorts null first, as the TanStack
+/// default and the examples of the server-code spec do. The wire `sub` frame of the sync protocol keeps `nulls` required
+/// (the serde form of [`OrderTerm`]).
+///
+/// # Errors
+///
+/// A value that is not a list of order terms.
+pub fn server_code_order(value: &serde_json::Value) -> Result<Vec<OrderTerm>, serde_json::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Term {
+        field: String,
+        direction: Direction,
+        nulls: Option<Nulls>,
+    }
+    let terms: Vec<Term> = serde_json::from_value(value.clone())?;
+    Ok(terms
+        .into_iter()
+        .map(|term| OrderTerm { field: term.field, direction: term.direction, nulls: term.nulls.unwrap_or(Nulls::First) })
+        .collect())
+}
+
 /// The direction of an order term.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

@@ -9,7 +9,6 @@ import { afterAll, beforeAll, expect, it } from 'vitest'
 import { connect, ferrobaseCollection } from '../src/index.ts'
 import { startServer } from '../src/testing.ts'
 import schema from './fixtures/seeded/packages/demo/schema.ts'
-import { waitFor } from './helpers.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
 const binary = join(repo, 'target/release/ferrobase')
@@ -48,9 +47,22 @@ it('signInAs signs in as a seeded user, and a sync client of its session reads t
         try {
             const notes = createCollection(ferrobaseCollection({ connection, package: 'demo', collection: schema.notes }))
             const view = createLiveQueryCollection((q) => q.from({ note: notes }))
+            // The wait is on the change event of the live query (with its initial state, so that no change is missed); the
+            // limit is the time-out of the test.
+            const inserted = new Promise<{ title: string }>((resolveInsert) => {
+                const subscription = view.subscribeChanges(
+                    (changes) => {
+                        const change = changes.find((candidate) => candidate.type === 'insert')
+                        if (change === undefined) return
+                        subscription.unsubscribe()
+                        resolveInsert(change.value)
+                    },
+                    { includeInitialState: true }
+                )
+            })
             await view.preload()
-            await waitFor(() => view.toArray.length === 1, 'the seeded note')
-            expect(view.toArray[0]?.title).toBe('seeded-note')
+            expect((await inserted).title).toBe('seeded-note')
+            expect(view.toArray).toHaveLength(1)
         } finally {
             connection.close()
         }
