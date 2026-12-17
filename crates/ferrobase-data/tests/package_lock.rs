@@ -56,7 +56,30 @@ fn row(name: &str, version: &str, peers: &str) -> LockRow {
 }
 
 fn replace(fx: &Fx, rows: Vec<LockRow>) -> LockChange {
-    fx.db.with_writer(move |conn| replace_lock_on(conn, &rows)).unwrap().unwrap()
+    fx.db
+        .with_writer(move |conn| {
+            let tx = conn.transaction()?;
+            let change = replace_lock_on(&tx, &rows)?;
+            tx.commit()?;
+            Ok::<_, rusqlite::Error>(change)
+        })
+        .unwrap()
+        .unwrap()
+}
+
+/// What `replace_lock_on` says about `rows` on a transaction that the test then drops (a rollback): the error code, or
+/// `None` for a success.
+fn failed_code(fx: &Fx, rows: Vec<LockRow>) -> Option<rusqlite::ErrorCode> {
+    fx.db
+        .with_writer(move |conn| {
+            let tx = conn.transaction().unwrap();
+            match replace_lock_on(&tx, &rows) {
+                Err(rusqlite::Error::SqliteFailure(error, _)) => Some(error.code),
+                Err(other) => panic!("{other}"),
+                Ok(_) => None,
+            }
+        })
+        .unwrap()
 }
 
 fn read(fx: &Fx) -> Vec<LockRow> {
@@ -106,6 +129,43 @@ fn replace_gives_the_set() {
     assert!(read(&fx).is_empty());
     assert_eq!(change.removed, vec![pair("b", "1.0.0"), pair("c", "2.0.0")]);
     assert!(change.added.is_empty());
+}
+
+/// Two rows for one `(name, version)` are refused, and the lock stays as it was; the twin with distinct versions passes.
+#[test]
+fn a_duplicate_key_is_refused() {
+    let fx = open();
+    let before = vec![row("a", "1.0.0", "{}")];
+    replace(&fx, before.clone());
+    let mut other = row("b", "1.0.0", "{}");
+    let mut twin = other.clone();
+    twin.integrity = "sha512-other".into();
+    assert_eq!(failed_code(&fx, vec![other.clone(), twin.clone()]), Some(rusqlite::ErrorCode::ConstraintViolation));
+    assert_eq!(read(&fx), before, "nothing was written");
+
+    other.version = "1.0.1".into();
+    assert_eq!(failed_code(&fx, vec![other, twin]), None, "distinct versions are no duplicates");
+}
+
+/// A transaction that is not committed leaves the previous lock: a failure after a write undoes it.
+#[test]
+fn a_failed_replace_leaves_the_previous_lock() {
+    let fx = open();
+    let before = vec![row("a", "1.0.0", "{}"), row("b", "1.0.0", "{}")];
+    replace(&fx, before.clone());
+    let next = vec![row("c", "1.0.0", "{}")];
+    let dup = vec![row("d", "1.0.0", "{}"), row("d", "1.0.0", "{}")];
+    let refused = fx
+        .db
+        .with_writer(move |conn| {
+            let tx = conn.transaction().unwrap();
+            replace_lock_on(&tx, &next).unwrap();
+            // The error ends the operation: the transaction drops with no commit.
+            replace_lock_on(&tx, &dup).is_err()
+        })
+        .unwrap();
+    assert!(refused);
+    assert_eq!(read(&fx), before);
 }
 
 /// LK2: raw SQL of a package cannot touch the table; the same statement on its own collection runs.

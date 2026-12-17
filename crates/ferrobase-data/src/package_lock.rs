@@ -2,12 +2,9 @@
 //!
 //! The columns `dependencies` and `peers` hold edge JSON that this module stores and compares as text, byte for byte,
 //! and never parses.
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
+use std::{collections::BTreeMap, fmt};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, params};
 
 /// The table of the lockfile.
 pub const PACKAGE_LOCK_DDL: &str = "CREATE TABLE IF NOT EXISTS _package_lock (name TEXT NOT NULL, version TEXT NOT NULL, \
@@ -84,26 +81,36 @@ pub fn lock_rows_on(conn: &Connection) -> rusqlite::Result<Vec<LockRow>> {
 }
 
 /// Makes the table hold exactly `rows`: deletes the rows that `rows` lacks, inserts the new ones, updates a row whose
-/// columns differ. The caller holds the write transaction.
+/// columns differ. It takes the caller's transaction, so a failure rolls the whole set back. `LockChange.added` and
+/// `removed` are both in key order (name, then version).
 ///
 /// # Errors
-/// The error of SQLite.
-pub fn replace_lock_on(conn: &Connection, rows: &[LockRow]) -> rusqlite::Result<LockChange> {
-    let mut stored: BTreeMap<(String, String), LockRow> =
-        lock_rows_on(conn)?.into_iter().map(|row| ((row.name.clone(), row.version.clone()), row)).collect();
-    let wanted_keys: BTreeSet<(&str, &str)> = rows.iter().map(|row| (row.name.as_str(), row.version.as_str())).collect();
-    let mut change = LockChange::default();
-    let gone: Vec<(String, String)> =
-        stored.keys().filter(|(name, version)| !wanted_keys.contains(&(name.as_str(), version.as_str()))).cloned().collect();
-    for (name, version) in gone {
-        conn.execute("DELETE FROM _package_lock WHERE name = ?1 AND version = ?2", params![name, version])?;
-        stored.remove(&(name.clone(), version.clone()));
-        change.removed.push((name, version));
+/// A constraint error (`SQLITE_CONSTRAINT_PRIMARYKEY`) before any write when two rows of `rows` have one
+/// `(name, version)`; else the error of SQLite.
+pub fn replace_lock_on(tx: &Transaction<'_>, rows: &[LockRow]) -> rusqlite::Result<LockChange> {
+    let mut wanted_by_key: BTreeMap<(&str, &str), &LockRow> = BTreeMap::new();
+    for row in rows {
+        if wanted_by_key.insert((row.name.as_str(), row.version.as_str()), row).is_some() {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY),
+                Some(format!("two lock rows for {}@{}", row.name, row.version)),
+            ));
+        }
     }
-    for wanted in rows {
-        let key = (wanted.name.clone(), wanted.version.clone());
+    let stored: BTreeMap<(String, String), LockRow> =
+        lock_rows_on(tx)?.into_iter().map(|row| ((row.name.clone(), row.version.clone()), row)).collect();
+    let conn: &Connection = tx;
+    let mut change = LockChange::default();
+    for (name, version) in stored.keys() {
+        if !wanted_by_key.contains_key(&(name.as_str(), version.as_str())) {
+            conn.execute("DELETE FROM _package_lock WHERE name = ?1 AND version = ?2", params![name, version])?;
+            change.removed.push((name.clone(), version.clone()));
+        }
+    }
+    for (&(name, version), &wanted) in &wanted_by_key {
+        let key = (name.to_string(), version.to_string());
         match stored.get(&key) {
-            Some(have) if have == wanted => continue,
+            Some(have) if have == wanted => {}
             Some(_) => {
                 conn.execute(
                     "UPDATE _package_lock SET integrity = ?3, resolved = ?4, package = ?5, dependencies = ?6, peers = ?7, optional = ?8
@@ -135,10 +142,9 @@ pub fn replace_lock_on(conn: &Connection, rows: &[LockRow]) -> rusqlite::Result<
                         i64::from(wanted.optional)
                     ],
                 )?;
-                change.added.push(key.clone());
+                change.added.push(key);
             }
         }
-        stored.insert(key, wanted.clone());
     }
     Ok(change)
 }
