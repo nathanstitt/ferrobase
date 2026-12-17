@@ -1167,7 +1167,7 @@ async fn fbtest_row(data: &std::path::Path) -> Value {
 }
 
 /// `package list` on a running `dev` server gives the states that the server decided, with the dev env file (here the
-/// only source of the secret), not the offline ones. A restart of the backend gives the new states.
+/// only source of the secret), not the offline ones. Each session here is its own start of the backend.
 #[tokio::test]
 async fn package_list_on_dev_gives_the_live_states() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1240,20 +1240,62 @@ async fn dev_binds_the_listener_of_an_active_package() {
     inactive.stop().await;
 }
 
-/// A restart of the backend keeps the socket: the port stays, and the new package instance serves it.
+/// A restart of the backend keeps the socket: the port stays, and the new package instance serves it. The log tells the
+/// instances apart: the restart stops the old package and starts the new one, and the greeting of the same socket then
+/// comes from the new instance.
 #[tokio::test]
 async fn dev_keeps_its_listener_across_a_backend_restart() {
+    let capture = ferrobase_testlog::Capturing::start();
     let dir = tempfile::tempdir().unwrap();
     let v1 = hello_server("v1");
     let added = [("package.json", FBTEST_PACKAGE_JSON), ("packages/notes/server/index.ts", v1.as_str())];
     let mut h = dev_with_greet_bind(&added, dir.path()).await;
     let port = greet_port(&h).expect("the active package has its listener");
     assert_eq!(greeting_on(port).await, "hello\r\n");
+    assert_eq!((capture.named("package_state").len(), capture.named("package_stopped").len()), (1, 0));
 
     h.send_one(h.write("packages/notes/server/index.ts", &hello_server("v2")));
     assert_eq!(backend_state(&mut h).await, BackendState::Restarted);
+    assert_eq!(
+        (capture.named("package_state").len(), capture.named("package_stopped").len()),
+        (2, 1),
+        "the old instance stopped and a new one started"
+    );
     assert_eq!(greet_port(&h), Some(port), "the same binds keep the same socket");
     assert_eq!(greeting_on(port).await, "hello\r\n");
+    h.stop().await;
+}
+
+/// The re-resolve of the package settings at a backend restart logs its warnings (a key of a package that is not
+/// installed), and a change of the secret keys warns one time with its own code: a later batch with the same change does
+/// not warn again.
+#[tokio::test]
+async fn dev_warns_at_a_restart_about_settings_and_new_secret_keys_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let capture = ferrobase_testlog::Capturing::start();
+    let (dir, app, data) = dev::copy_app(&fixture(), &[("package.json", FBTEST_PACKAGE_JSON)]);
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = data.join("ferrobase.toml");
+    std::fs::write(&file, "[pkg.nosuch]\nx = 1\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut h = Harness::start_on(&app, &data, vec![dir], |_| {}).await;
+    assert_eq!(capture.named("unknown_package_setting").len(), 1, "the start warns");
+
+    h.send_one(h.write("packages/notes/server/index.ts", &hello_server("v2")));
+    assert_eq!(backend_state(&mut h).await, BackendState::Restarted);
+    assert_eq!(capture.named("unknown_package_setting").len(), 2, "the re-resolve warns again");
+    assert!(capture.named("secret_keys_changed").is_empty());
+
+    let manifest = "export default { name: 'crm', version: '1.0.0', description: 'Test package crm', peerVersions: { ferrobase: '*' }, secrets: { token: { description: 'A token' } } }\n";
+    h.send_one(h.write("packages/crm/manifest.ts", manifest));
+    assert_eq!(backend_state(&mut h).await, BackendState::Restarted);
+    h.send_one(h.write("packages/notes/server/index.ts", &hello_server("v3")));
+    assert_eq!(backend_state(&mut h).await, BackendState::Restarted);
+    let warned = capture.named("secret_keys_changed");
+    assert_eq!(warned.len(), 1, "one warning for one change: {warned:?}");
+    assert_eq!(warned[0].field("code"), Some("secret_keys_changed"), "{:?}", warned[0]);
     h.stop().await;
 }
 

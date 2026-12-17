@@ -226,7 +226,7 @@ pub(crate) struct ServeSource {
     pub(crate) base_set: Vec<(String, String)>,
     /// The declared settings and secrets of each package at the start ([`setting_keys_of`]). The start resolved the
     /// values and gave auth the secret keys, so a reload cannot take other declarations.
-    pub(crate) setting_keys: Vec<(String, String)>,
+    pub(crate) setting_keys: Vec<(String, DeclaredKeys)>,
     /// The available Rust packages of the running server: the candidate loads with the same value, so that the base sets
     /// compare.
     pub(crate) rust: ferrobase_packages::rust_package::RustPackages,
@@ -242,11 +242,23 @@ pub(crate) fn base_set_of(app: &App) -> Vec<(String, String)> {
     app.packages.iter().map(|package| (package.name.to_string(), package.manifest.version.clone())).collect()
 }
 
-/// The name of each package and the text of its declared `config` and `secrets`, in the order of the base set.
-pub(crate) fn setting_keys_of(app: &App) -> Vec<(String, String)> {
+/// The declared settings (key and type) and secrets (key) of one package. A description or a default is not part of it:
+/// a change of either does not change what auth and `config.get` know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeclaredKeys {
+    config: Vec<(String, ferrobase_packages::manifest::ConfigType)>,
+    secrets: Vec<String>,
+}
+
+/// The name of each package and its declared keys, in the order of the base set.
+pub(crate) fn setting_keys_of(app: &App) -> Vec<(String, DeclaredKeys)> {
     app.packages
         .iter()
-        .map(|package| (package.name.to_string(), format!("{:?}", (&package.manifest.config, &package.manifest.secrets))))
+        .map(|package| {
+            let config = package.manifest.config.iter().map(|(key, declared)| (key.clone(), declared.key_type)).collect();
+            let secrets = package.manifest.secrets.keys().cloned().collect();
+            (package.name.to_string(), DeclaredKeys { config, secrets })
+        })
         .collect()
 }
 

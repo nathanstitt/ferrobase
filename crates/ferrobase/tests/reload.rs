@@ -240,6 +240,35 @@ async fn a_new_setting_key_with_the_same_version_is_refused_with_base_set_change
     assert_eq!(event["fields"]["event"], "reloaded", "{event}");
 }
 
+/// A reload compares the declared keys and their types, not their text: a new description of a key reloads, and a new
+/// type of the same key is refused with `base_set_changed`.
+#[tokio::test]
+async fn a_new_description_reloads_and_a_new_type_is_refused() {
+    let app = example_copy();
+    let manifest = |config: &str| {
+        let text = format!(
+            "export default {{ name: 'crm', version: '1.0.0', description: 'Test package crm', peerVersions: {{ ferrobase: '*' }}, config: {{ syncDays: {config} }} }}\n"
+        );
+        std::fs::create_dir_all(app.path().join("packages/crm")).unwrap();
+        std::fs::write(app.path().join("packages/crm/manifest.ts"), text).unwrap();
+    };
+    manifest("{ type: 'int', default: 30, description: 'Days' }");
+    let data = tempfile::tempdir().unwrap();
+    let (server, lines, _) = serve(app.path(), data.path(), &[]);
+    let events = ["reloaded", "reload_failed", "schema_changed", "base_set_changed"];
+
+    manifest("{ type: 'int', default: 30, description: 'Days between two syncs' }");
+    set_server_code(app.path(), &rejecting("new_description"));
+    sighup(&server);
+    let event = next_event(&lines, &events);
+    assert_eq!(event["fields"]["event"], "reloaded", "{event}");
+
+    manifest("{ type: 'string', default: 'x', description: 'Days' }");
+    sighup(&server);
+    let event = next_event(&lines, &events);
+    assert_eq!(event["fields"]["event"], "base_set_changed", "{event}");
+}
+
 /// A change of the peers of a package, with the same base set and the same schemas, is refused with its own event
 /// `peers_changed` (as `schema_changed` and `base_set_changed` have theirs), and the old build serves.
 #[tokio::test]

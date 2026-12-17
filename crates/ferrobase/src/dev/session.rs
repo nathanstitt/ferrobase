@@ -912,6 +912,8 @@ pub struct DevSession {
     /// The secret keys of the packages that the auth service of the start knows. Auth keeps no later key, so a change of
     /// this set needs a restart of dev.
     package_secrets: std::collections::BTreeSet<String>,
+    /// The set of secret keys that the last warning of a change named, so that one change warns one time.
+    warned_secrets: Mutex<Option<std::collections::BTreeSet<String>>>,
     /// The control socket of the auth service of the backend that runs (1c spec 26.2): the CLI reaches it while dev
     /// runs. It stops before its backend.
     control: Option<Control>,
@@ -1409,6 +1411,7 @@ impl DevSession {
             package_layers,
             listeners: kept_listeners,
             package_secrets,
+            warned_secrets: Mutex::new(None),
             control: Some(control),
             backend_error: None,
             stop_failed: None,
@@ -2176,11 +2179,21 @@ impl DevSession {
     fn resolve_package_settings(&self, app: &crate::app::App) -> anyhow::Result<Arc<ferrobase_js::PackageConfig>> {
         let mut registry = crate::serve_settings::dev_registry()?;
         let resolved = crate::package_settings::resolve_package_settings(app, &self.package_layers, &mut registry)?;
+        for warning in &resolved.warnings {
+            tracing::warn!(code = warning.code, "{}: {}", warning.code, warning.message);
+        }
         let secrets: std::collections::BTreeSet<String> = resolved.secret_keys.iter().cloned().collect();
-        if secrets != self.package_secrets {
+        // One warning for each change: the set that was warned about is kept, so a later batch with the same set is quiet,
+        // and a return to the set of the start clears it.
+        let mut warned = self.warned_secrets.lock().unwrap_or_else(PoisonError::into_inner);
+        if secrets == self.package_secrets {
+            *warned = None;
+        } else if warned.as_ref() != Some(&secrets) {
             tracing::warn!(
-                "the secret keys of the packages changed: restart dev to apply them (the auth service keeps the keys of the start)"
+                code = "secret_keys_changed",
+                "secret_keys_changed: the secret keys of the packages changed: restart dev to apply them (the auth service keeps the keys of the start)"
             );
+            *warned = Some(secrets);
         }
         Ok(resolved.config)
     }
