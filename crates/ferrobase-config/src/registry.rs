@@ -1,6 +1,6 @@
 //! The registry of the keys of a deployment: which keys exist, where each may be set, and the env name of each.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Where a key may be set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +22,36 @@ pub struct KeySpec {
     pub place: Place,
     /// True when the key holds a list that the flag or the env gives one item at a time.
     pub repeat: bool,
+}
+
+/// One key of a package (ruling 12): a setting or a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageKey {
+    /// The short key.
+    pub key: String,
+    /// True for a secret.
+    pub secret: bool,
+}
+
+/// A key of the registry, core or package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyInfo<'a> {
+    /// The dotted name, such as `serverCode.writeRuntimes` or `pkg.crm.syncDays`.
+    pub key: &'a str,
+    /// Where the key may be set.
+    pub place: Place,
+    /// True when the key holds a list that the flag or the env gives one item at a time.
+    pub repeat: bool,
+    /// The package of a key `pkg.<package>.<key>`; `None` for a core key.
+    pub package: Option<&'a str>,
+}
+
+/// What the registry keeps for a key.
+#[derive(Debug, Clone)]
+struct Entry {
+    place: Place,
+    repeat: bool,
+    package: Option<String>,
 }
 
 /// A registry that the rules refuse, or a value that does not fit its key.
@@ -50,8 +80,10 @@ struct Family {
 /// The keys, in key order, with the lookups of their env names and sections.
 #[derive(Debug, Clone)]
 pub struct Registry {
-    keys: BTreeMap<&'static str, KeySpec>,
-    by_env: BTreeMap<String, &'static str>,
+    keys: BTreeMap<String, Entry>,
+    by_env: BTreeMap<String, String>,
+    /// The packages whose keys were added.
+    packages: BTreeSet<String>,
     /// The env prefix of each section, such as `FERROBASE_SERVER_CODE_`.
     section_prefixes: Vec<String>,
     families: Vec<Family>,
@@ -73,6 +105,7 @@ impl Registry {
         let mut registry = Registry {
             keys: BTreeMap::new(),
             by_env: BTreeMap::new(),
+            packages: BTreeSet::new(),
             section_prefixes: Vec::new(),
             families: Vec::new(),
             ignored_env: Vec::new(),
@@ -85,17 +118,17 @@ impl Registry {
                 return Err(refuse(format!("the key {} is given two times", spec.key)));
             }
             if let Some(other) = registry.keys.keys().find(|other| is_below(spec.key, other) || is_below(other, spec.key)) {
-                let (inner, outer) = if is_below(spec.key, other) { (spec.key, *other) } else { (*other, spec.key) };
+                let (inner, outer) = if is_below(spec.key, other) { (spec.key, other.as_str()) } else { (other.as_str(), spec.key) };
                 return Err(refuse(format!("the key {inner} is below the key {outer}, which holds a value")));
             }
             let env = Registry::env_name(spec.key);
             if let Some(other) = registry.by_env.get(&env) {
                 return Err(refuse(format!("the keys {other} and {} have one env name, {env}", spec.key)));
             }
-            registry.by_env.insert(env, spec.key);
+            registry.by_env.insert(env, spec.key.to_string());
             let section = spec.key.split('.').next().unwrap_or(spec.key);
             sections.entry(format!("{}_", Registry::env_name(section))).or_insert(section);
-            registry.keys.insert(spec.key, spec);
+            registry.keys.insert(spec.key.to_string(), Entry { place: spec.place, repeat: spec.repeat, package: None });
         }
         for (prefix, section) in &sections {
             if let Some((_, other)) =
@@ -146,15 +179,63 @@ impl Registry {
         format!("FERROBASE_{}", words.join("_"))
     }
 
+    /// Adds the keys of `package` as `pkg.<package>.<key>`.
+    ///
+    /// # Errors
+    /// A key of a bad form, a key given two times, two keys with one env name, or a package added two times. The
+    /// registry is unchanged after an error.
+    pub fn add_package_keys(&mut self, package: &str, keys: &[PackageKey]) -> Result<(), ConfigError> {
+        if !is_package_text(package) {
+            return Err(refuse(format!(
+                "the package name {} is not a lower-case letter and then lower-case letters or digits",
+                shown_key(package)
+            )));
+        }
+        if self.packages.contains(package) {
+            return Err(refuse(format!("the keys of the package {package} are added two times")));
+        }
+        let mut added: BTreeMap<String, (String, bool)> = BTreeMap::new();
+        for key in keys {
+            let full = format!("pkg.{package}.{}", key.key);
+            if key.key.contains('.') || check_form(&full).is_err() {
+                return Err(refuse(format!(
+                    "the key {} of the package {package} is not a lower-case letter and then letters or digits",
+                    shown_key(&key.key)
+                )));
+            }
+            let env = Registry::env_name(&full);
+            if let Some((other, _)) = added.get(&env) {
+                let message = if *other == full { "is given two times" } else { "has the env name of another key" };
+                return Err(refuse(format!("the key {full} {message}")));
+            }
+            if let Some(other) = self.by_env.get(&env) {
+                return Err(refuse(format!("the keys {other} and {full} have one env name, {env}")));
+            }
+            added.insert(env, (full, key.secret));
+        }
+        for (env, (full, secret)) in added {
+            let place = if secret { Place::Secret } else { Place::Start };
+            self.keys.insert(full.clone(), Entry { place, repeat: false, package: Some(package.to_string()) });
+            self.by_env.insert(env, full);
+        }
+        self.packages.insert(package.to_string());
+        Ok(())
+    }
+
+    /// The packages whose keys were added, by name.
+    pub fn package_names(&self) -> impl Iterator<Item = &str> + '_ {
+        self.packages.iter().map(String::as_str)
+    }
+
     /// The spec of `key`.
     #[must_use]
-    pub fn spec(&self, key: &str) -> Option<KeySpec> {
-        self.keys.get(key).copied()
+    pub fn spec(&self, key: &str) -> Option<KeyInfo<'_>> {
+        self.keys.get_key_value(key).map(|(key, entry)| info(key, entry))
     }
 
     /// The spec of the key whose env name is `name`.
     #[must_use]
-    pub fn by_env_name(&self, name: &str) -> Option<KeySpec> {
+    pub fn by_env_name(&self, name: &str) -> Option<KeyInfo<'_>> {
         self.by_env.get(name).and_then(|key| self.spec(key))
     }
 
@@ -173,14 +254,18 @@ impl Registry {
     }
 
     /// Each key, in key order.
-    pub fn keys(&self) -> impl Iterator<Item = KeySpec> + '_ {
-        self.keys.values().copied()
+    pub fn keys(&self) -> impl Iterator<Item = KeyInfo<'_>> + '_ {
+        self.keys.iter().map(|(key, entry)| info(key, entry))
     }
 
     /// Each secret key, in key order.
-    pub fn secret_keys(&self) -> impl Iterator<Item = &'static str> + '_ {
+    pub fn secret_keys(&self) -> impl Iterator<Item = &str> + '_ {
         self.keys().filter(|spec| spec.place == Place::Secret).map(|spec| spec.key)
     }
+}
+
+fn info<'a>(key: &'a str, entry: &'a Entry) -> KeyInfo<'a> {
+    KeyInfo { key, place: entry.place, repeat: entry.repeat, package: entry.package.as_deref() }
 }
 
 /// The error of a refused registry.
@@ -206,6 +291,12 @@ pub(crate) fn is_key_text(key: &str) -> bool {
 #[must_use]
 pub fn shown_key(key: &str) -> &str {
     if is_key_text(key) { key } else { "<a name that is not of the form of a key>" }
+}
+
+/// True when `text` is `[a-z][a-z0-9]*`: the form of a package name (no underscore, so an env name gives one package).
+fn is_package_text(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    matches!(bytes.next(), Some(b'a'..=b'z')) && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9'))
 }
 
 /// A key has two parts at least, and each part is `[a-z][A-Za-z0-9]*`.

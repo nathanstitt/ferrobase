@@ -586,7 +586,7 @@ pub(crate) struct DirectInputs {
     /// The configuration file.
     pub config: Option<PathBuf>,
     /// The secret keys of `registry`.
-    pub secret_keys: Vec<&'static str>,
+    pub secret_keys: Vec<String>,
     registry: Registry,
 }
 
@@ -603,7 +603,7 @@ impl DirectInputs {
             public_url: public_url.clone(),
             env_file: env_file.clone(),
             config: config.clone(),
-            secret_keys: registry.secret_keys().collect(),
+            secret_keys: registry.secret_keys().map(String::from).collect(),
             registry,
         }
     }
@@ -918,6 +918,7 @@ fn open_direct_parts(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Resul
         templates: Arc::new(ferrobase_mail::templates::Templates::load(None, ferrobase_auth::mail::AUTH_TEMPLATES)?),
         sockets: Arc::new(NoSockets),
         secret_keys,
+        restart_keys: std::collections::BTreeSet::new(),
         env,
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;

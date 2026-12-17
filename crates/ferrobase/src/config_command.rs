@@ -11,7 +11,7 @@ use std::{
 };
 
 use ferrobase_auth::settings::{AuthSettings, SettingKind};
-use ferrobase_config::{KeySpec, Layers, Place, Raw, Registry, Source};
+use ferrobase_config::{KeyInfo, Layers, PackageKey, Place, Raw, Registry, Source};
 use ferrobase_mail::smtp::Security;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -170,7 +170,27 @@ async fn secret(command: SecretCommand, registry: Registry) -> Outcome {
     Outcome { code: 0, stdout: secret_text(&command, &answer["result"]), stderr: String::new() }
 }
 
+/// Adds the settings and secrets of each package of the app (`--app`, else the current directory) to `registry`, so that
+/// a command names a secret as `pkg.<package>.<key>`. A package that `registry` has already is skipped.
+async fn with_package_keys(common: &ConfigCommon, mut registry: Registry) -> anyhow::Result<Registry> {
+    let dir = common.app.clone().unwrap_or_else(|| PathBuf::from("."));
+    for package in crate::app::base_set(&dir, &mut BTreeSet::new()).await? {
+        let name = package.name.as_str();
+        if registry.package_names().any(|added| added == name) {
+            continue;
+        }
+        let settings = package.manifest.config.keys().map(|key| PackageKey { key: key.clone(), secret: false });
+        let secrets = package.manifest.secrets.keys().map(|key| PackageKey { key: key.clone(), secret: true });
+        registry.add_package_keys(name, &settings.chain(secrets).collect::<Vec<_>>())?;
+    }
+    Ok(registry)
+}
+
 async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry: Registry, wrote: bool) -> Value {
+    let registry = match with_package_keys(common, registry).await {
+        Ok(registry) => registry,
+        Err(error) => return answer_failure("invalid_request", &format!("{error:#}")),
+    };
     let inputs = DirectInputs::new(&common.app, &common.public_url, &common.env_file, &common.config, registry);
     // A refusal that the CLI can decide makes nothing: not the data directory, not the lock, not a key file.
     if let Some(refusal) = refuse_before_send(command, &common.data, &inputs.secret_keys) {
@@ -193,9 +213,9 @@ async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry:
 /// The refusal of a `set` of a key that this binary does not read, and of a `set` or `remove` on a data directory that
 /// does not exist (a typo in `--data` must not make a deployment). The first is also a refusal of the server; the CLI
 /// says it first so that nothing is made.
-fn refuse_before_send(command: &SecretCommand, data: &Path, keys: &[&str]) -> Option<Value> {
+fn refuse_before_send(command: &SecretCommand, data: &Path, keys: &[String]) -> Option<Value> {
     let (SecretCommand::Set { key, .. } | SecretCommand::Remove { key, .. }) = command else { return None };
-    if matches!(command, SecretCommand::Set { .. }) && !keys.contains(&key.as_str()) {
+    if matches!(command, SecretCommand::Set { .. }) && !keys.contains(key) {
         let message =
             format!("{} is not a secret key of this server; the secret keys are: {}", ferrobase_config::shown_key(key), keys.join(", "));
         return Some(answer_failure("invalid_request", &message));
@@ -237,7 +257,10 @@ fn warn_if_shared(path: &Path) {
 /// The text of a successful secret command.
 fn secret_text(command: &SecretCommand, result: &Value) -> String {
     match command {
-        SecretCommand::Set { key, .. } => format!("stored the secret {}{}\n", printable_lines(key), secret_notes(result)),
+        SecretCommand::Set { key, .. } => {
+            let restart = if result["restartNeeded"] == true { "; restart the server to apply it" } else { "" };
+            format!("stored the secret {}{restart}{}\n", printable_lines(key), secret_notes(result))
+        }
         SecretCommand::Remove { key, .. } if result["removed"] == true => format!("removed the secret {}\n", printable_lines(key)),
         SecretCommand::Remove { key, .. } => format!("no stored value for {}\n", printable_lines(key)),
         SecretCommand::List { .. } => {
@@ -396,7 +419,7 @@ fn entries(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Vec<Ent
     Ok(entries)
 }
 
-fn entry(spec: KeySpec, layers: &Layers, registry: &Registry, defaults: &Defaults) -> Entry {
+fn entry(spec: KeyInfo<'_>, layers: &Layers, registry: &Registry, defaults: &Defaults) -> Entry {
     let key = spec.key.to_string();
     if spec.place == Place::Secret {
         let source = layers.secret_source(registry, spec.key).map(|source| source.describe(spec.key));

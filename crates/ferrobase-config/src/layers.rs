@@ -7,7 +7,7 @@
 use std::{collections::BTreeMap, fmt, path::PathBuf};
 
 use crate::{
-    ConfigError, ConfigFile, EnvSource, EnvValues, FileValue, KeySpec, Place, Registry,
+    ConfigError, ConfigFile, EnvSource, EnvValues, FileValue, KeyInfo, Place, Registry,
     registry::{is_below, shown_key as shown},
 };
 
@@ -93,6 +93,52 @@ impl fmt::Debug for Layers {
     }
 }
 
+/// A warning of the check of the keys of packages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigWarning {
+    /// `unknown_package_setting`.
+    pub code: &'static str,
+    /// The text: the key (shown by `shown_key`) and its source.
+    pub message: String,
+}
+
+/// The env prefix of the section `pkg`.
+const PKG_ENV_PREFIX: &str = "FERROBASE_PKG_";
+
+/// True for the key `pkg`, or a key below it: the keys of the section `pkg` are judged by `check_packages`.
+fn is_pkg_key(key: &str) -> bool {
+    key == "pkg" || key.starts_with("pkg.")
+}
+
+/// The package of the env name `FERROBASE_PKG_<P>_<REST>`: the first word after `PKG`, in lower case.
+fn env_package(name: &str) -> Option<String> {
+    let word = name.strip_prefix(PKG_ENV_PREFIX)?.split('_').next()?;
+    (!word.is_empty()).then(|| word.to_ascii_lowercase())
+}
+
+fn unknown_package_key(shown_name: &str) -> ConfigWarning {
+    ConfigWarning {
+        code: "unknown_package_setting",
+        message: format!("{shown_name} is not a key of an added package: the package is not installed, or its name is wrong"),
+    }
+}
+
+/// Judges the key `key` of the section `pkg` from `source`: an error for an undeclared key of an added package or a
+/// secret in a place that must not hold it, a warning for a key of a package that was not added.
+fn judge_key(registry: &Registry, key: &str, source: &Source, warnings: &mut Vec<ConfigWarning>) -> Result<(), ConfigError> {
+    let package = key.strip_prefix("pkg.").and_then(|rest| rest.split('.').next());
+    let Some(package) = package.filter(|package| registry.package_names().any(|added| added == *package)) else {
+        let described = format!("the key {} in {}", shown(key), source.describe(key));
+        warnings.push(unknown_package_key(&described));
+        return Ok(());
+    };
+    match registry.spec(key) {
+        Some(info) if info.place == Place::Secret => Err(secret_refusal(key, source)),
+        Some(_) => Ok(()),
+        None => Err(refuse(format!("the key {} in {} is not a key of the package {package}", shown(key), source.describe(key)))),
+    }
+}
+
 fn refuse(message: String) -> ConfigError {
     ConfigError { message }
 }
@@ -120,6 +166,102 @@ impl Layers {
         self.check_env(registry)?;
         self.check_file(registry)?;
         self.check_package(registry)
+    }
+
+    /// Checks each key and env name of the section `pkg` against the package keys of `registry`. A key of an added
+    /// package that the package does not declare is an error; a key of another package is a warning.
+    ///
+    /// # Errors
+    /// The first undeclared key of an added package, with its source.
+    pub fn check_packages(&self, registry: &Registry) -> Result<Vec<ConfigWarning>, ConfigError> {
+        let mut warnings = Vec::new();
+        self.check_package_flags(registry, &mut warnings)?;
+        self.check_package_env(registry, &mut warnings)?;
+        self.check_package_file(registry, &mut warnings)?;
+        self.check_package_json(registry, &mut warnings)?;
+        Ok(warnings)
+    }
+
+    fn check_package_flags(&self, registry: &Registry, warnings: &mut Vec<ConfigWarning>) -> Result<(), ConfigError> {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        let named = self.flags.iter().map(|(key, _)| (key, false));
+        let set = self.set_flags.iter().map(|(key, _)| (key, true));
+        for (key, is_set) in named.chain(set).filter(|(key, _)| is_pkg_key(key)) {
+            let source = self.flag_source(key, is_set);
+            judge_key(registry, key, &source, warnings)?;
+            let count = counts.entry(key).or_default();
+            *count += 1;
+            if *count > 1 {
+                return Err(refuse(format!(
+                    "the key {} is given more than one time on the command line ({})",
+                    shown(key),
+                    source.describe(key)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_package_env(&self, registry: &Registry, warnings: &mut Vec<ConfigWarning>) -> Result<(), ConfigError> {
+        for (name, from) in self.env.names().filter(|(name, _)| name.starts_with(PKG_ENV_PREFIX)) {
+            let source = Source::Env(name.to_string(), from);
+            let package = env_package(name);
+            let added = package.as_ref().is_some_and(|package| registry.package_names().any(|added| added == package));
+            if !added {
+                warnings.push(unknown_package_key(&source.describe("")));
+                continue;
+            }
+            if registry.by_env_name(name).is_none() {
+                let package = package.unwrap_or_default();
+                return Err(refuse(format!("{} is not the env name of a key of the package {package}", source.describe(""))));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_package_file(&self, registry: &Registry, warnings: &mut Vec<ConfigWarning>) -> Result<(), ConfigError> {
+        let Some(file) = &self.file else { return Ok(()) };
+        let source = Source::File(file.path().to_path_buf());
+        // A secret is refused first, as `check_file` does for a core secret.
+        for key in file.entries().keys().filter(|key| is_pkg_key(key)) {
+            let secret = registry
+                .keys()
+                .find(|spec| spec.place == Place::Secret && spec.package.is_some() && (spec.key == key || is_below(key, spec.key)));
+            if let Some(secret) = secret {
+                return Err(secret_refusal(secret.key, &source));
+            }
+        }
+        for (key, value) in file.entries().iter().filter(|(key, _)| is_pkg_key(key)) {
+            if *value == FileValue::Table {
+                // A table is a path to the keys, whose leaves are judged; a declared key must not be a table.
+                if registry.spec(key).is_some() {
+                    return Err(one_json_string(key, &source));
+                }
+                continue;
+            }
+            judge_key(registry, key, &source, warnings)?;
+        }
+        Ok(())
+    }
+
+    fn check_package_json(&self, registry: &Registry, warnings: &mut Vec<ConfigWarning>) -> Result<(), ConfigError> {
+        let Some(section) = self.package_json.get("ferrobase").and_then(|ferrobase| ferrobase.get("pkg")).filter(|value| !value.is_null())
+        else {
+            return Ok(());
+        };
+        let Some(packages) = section.as_object() else {
+            return Err(refuse("ferrobase.pkg in package.json must be an object of packages".to_string()));
+        };
+        for (package, value) in packages.iter().filter(|(_, value)| !value.is_null()) {
+            let Some(keys) = value.as_object() else {
+                judge_key(registry, &format!("pkg.{package}"), &Source::Package, warnings)?;
+                continue;
+            };
+            for key in keys.iter().filter(|(_, value)| !value.is_null()).map(|(key, _)| format!("pkg.{package}.{key}")) {
+                judge_key(registry, &key, &Source::Package, warnings)?;
+            }
+        }
+        Ok(())
     }
 
     /// The value of `key` and its source: the first layer that has it. A secret key has none.
@@ -169,7 +311,7 @@ impl Layers {
         Source::Flag(named.unwrap_or_else(|| format!("--set {}", shown(key))))
     }
 
-    fn flag_value(&self, spec: KeySpec) -> Option<(Raw, Source)> {
+    fn flag_value(&self, spec: KeyInfo<'_>) -> Option<(Raw, Source)> {
         let given = |flags: &[(String, String)]| -> Vec<String> {
             flags.iter().filter(|(key, _)| key == spec.key).map(|(_, value)| value.clone()).collect()
         };
@@ -203,6 +345,9 @@ impl Layers {
         let named = self.flags.iter().map(|(key, _)| (key, false));
         let set = self.set_flags.iter().map(|(key, _)| (key, true));
         for (key, is_set) in named.chain(set) {
+            if is_pkg_key(key) {
+                continue;
+            }
             let source = self.flag_source(key, is_set);
             let Some(spec) = registry.spec(key) else {
                 return Err(refuse(format!("{} names the key {}, which does not exist", source.describe(key), shown(key))));
@@ -222,6 +367,7 @@ impl Layers {
     fn check_env(&self, registry: &Registry) -> Result<(), ConfigError> {
         for (name, from) in self.env.names() {
             if registry.by_env_name(name).is_none()
+                && !name.starts_with(PKG_ENV_PREFIX)
                 && registry.is_section_env_name(name)
                 && !registry.is_family_env_name(name)
                 && !registry.is_ignored_env_name(name)
@@ -241,14 +387,14 @@ impl Layers {
         let Some(file) = &self.file else { return Ok(()) };
         let source = Source::File(file.path().to_path_buf());
         // A secret is refused first: the other refusals would hide it until the next run.
-        for key in file.entries().keys() {
+        for key in file.entries().keys().filter(|key| !is_pkg_key(key)) {
             let secret = registry.spec(key).filter(|spec| spec.place == Place::Secret).map(|spec| spec.key);
             let below = registry.keys().find(|spec| spec.place == Place::Secret && is_below(key, spec.key)).map(|spec| spec.key);
             if let Some(secret) = secret.or(below) {
                 return Err(secret_refusal(secret, &source));
             }
         }
-        for (key, value) in file.entries() {
+        for (key, value) in file.entries().iter().filter(|(key, _)| !is_pkg_key(key)) {
             if let Some(spec) = registry.spec(key) {
                 if spec.place == Place::Secret {
                     return Err(secret_refusal(key, &source));
@@ -274,7 +420,7 @@ impl Layers {
     }
 
     fn check_package(&self, registry: &Registry) -> Result<(), ConfigError> {
-        for spec in registry.keys() {
+        for spec in registry.keys().filter(|spec| spec.package.is_none()) {
             if self.package_value(spec.key).is_none() {
                 continue;
             }

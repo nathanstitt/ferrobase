@@ -357,3 +357,23 @@ async fn s11_a_stale_row_is_listed_and_removed() {
     assert_eq!(secrets.remove(auth.auth(), &cli(), "old.key").expect_err("no row, no key").code, "invalid_request");
     assert!(secrets.list(auth.auth()).expect("a list").iter().all(|view| view.key != "old.key"));
 }
+
+/// K7: a key of a `required` list needs a restart after a set; the read of it needs none.
+#[tokio::test]
+async fn k7_restart_needed_for_a_required_key() {
+    let auth = TestAuth::start(SettingsPatch::default().secret_key("pkg.fbtest.token", true).secret_key("pkg.crm.apiKey", false)).await;
+    let secrets = auth.auth().secrets();
+    let required = secrets.set(auth.auth(), &cli(), "pkg.fbtest.token", value(STORED)).expect("a set");
+    assert!(required.restart_needed);
+    assert_eq!(serde_json::to_value(&required).expect("JSON")["restartNeeded"], true);
+    let (plain, source) = secrets.get(auth.auth(), "pkg.fbtest.token").expect("a read").expect("the value at once");
+    assert_eq!((plain.as_str(), source), (STORED, SecretSource::Database));
+    let other = secrets.set(auth.auth(), &cli(), "pkg.crm.apiKey", value(STORED)).expect("a set");
+    assert!(!other.restart_needed);
+    assert_eq!(serde_json::to_value(&other).expect("JSON")["restartNeeded"], false);
+    let listed = secrets.list(auth.auth()).expect("a list");
+    let flags: Vec<_> = listed.iter().map(|view| (view.key.as_str(), view.restart_needed)).collect();
+    assert_eq!(flags, [("pkg.crm.apiKey", false), ("pkg.fbtest.token", true), (KEY, false)]);
+    // The twin: a core secret, set the same way, needs no restart.
+    assert!(!secrets.set(auth.auth(), &cli(), KEY, value(STORED)).expect("a set").restart_needed);
+}

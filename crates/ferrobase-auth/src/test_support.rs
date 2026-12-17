@@ -83,9 +83,19 @@ pub struct SettingsPatch {
     pub app_schema: Option<String>,
     /// The directory of the mail templates of the app (`<app>/mail/`), over the defaults.
     pub mail_dir: Option<std::path::PathBuf>,
+    /// The secret keys of a package, with true for a key that a `required` list names (the secrets of the test registry
+    /// are in each server).
+    pub secret_keys: Vec<(String, bool)>,
 }
 
 impl SettingsPatch {
+    /// The patch with one more secret key of a package; `restart` is true when a `required` list names the key.
+    #[must_use]
+    pub fn secret_key(mut self, key: &str, restart: bool) -> SettingsPatch {
+        self.secret_keys.push((key.to_string(), restart));
+        self
+    }
+
     /// The patch with `dir` as the directory of the mail templates of the app.
     #[must_use]
     pub fn mail_dir(mut self, dir: &std::path::Path) -> SettingsPatch {
@@ -465,8 +475,10 @@ impl TestAuth {
             secret_keys: ferrobase_config::test_keys()
                 .into_iter()
                 .filter(|spec| spec.place == ferrobase_config::Place::Secret)
-                .map(|spec| spec.key)
+                .map(|spec| spec.key.to_string())
+                .chain(patch.secret_keys.iter().map(|(key, _)| key.clone()))
                 .collect(),
+            restart_keys: patch.secret_keys.iter().filter(|(_, restart)| *restart).map(|(key, _)| key.clone()).collect(),
             env: EnvValues::new(patch.env.iter().cloned().collect(), Default::default()),
         });
         let auth = match opened {

@@ -196,6 +196,35 @@ fn an_unknown_key() {
     assert_eq!(answer(&rows)["result"]["secrets"], json!([]), "no row was written");
 }
 
+/// Task 3 of 4b: a secret that a package of the app declares is a key `pkg.<package>.<key>` of the command; the same
+/// command on an app whose package declares none refuses it.
+#[test]
+fn a_secret_of_a_package_of_the_app_is_stored() {
+    let app = common::example_copy();
+    let manifest = app.path().join("packages/notes/manifest.ts");
+    let text_before = std::fs::read_to_string(&manifest).expect("the manifest");
+    let data = tempfile::tempdir().expect("data");
+    let set = |app: &Path| {
+        let mut command = ferrobase_test(&["config", "secret", "set", "pkg.notes.token"]);
+        command.args(["--data", data.path().to_str().expect("path"), "--public-url", URL, "--json", "--value-stdin"]);
+        command.args(["--app", app.to_str().expect("path")]);
+        run(command, &format!("{MARKER}\n"))
+    };
+    let refused = set(app.path());
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert_eq!(answer(&refused)["error"]["code"], "invalid_request");
+    let declared = text_before.replace(
+        "server: 'server/index.ts',",
+        "server: 'server/index.ts',\n    secrets: { token: { description: 'The token of the notes' } },",
+    );
+    assert_ne!(declared, text_before, "the manifest changed");
+    std::fs::write(&manifest, declared).expect("write the manifest");
+    let stored_now = set(app.path());
+    assert_eq!(stored_now.status.code(), Some(0), "{}", text(&stored_now));
+    assert_eq!(answer(&stored_now)["result"]["key"], "pkg.notes.token");
+    assert_eq!(ferrobase_auth::config_secrets::stored_value_for_tests(data.path(), "pkg.notes.token").as_str(), MARKER);
+}
+
 /// Final review M3, M6: a key of no key form is not echoed (the text can be a secret typed in its place), and `list`
 /// prints the time as `show` does.
 #[test]

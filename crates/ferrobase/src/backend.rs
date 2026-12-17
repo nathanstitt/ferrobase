@@ -51,7 +51,7 @@ pub(crate) struct AuthInputs {
     pub settings: AuthSettings,
     env: EnvValues,
     /// The secret keys of the registry of the start: the auth service keeps the env values of these keys only.
-    secret_keys: Vec<&'static str>,
+    secret_keys: Vec<String>,
     /// The master key that the start loaded: the first backend takes it; a later one (a restart of `dev`) loads it again.
     first: std::sync::Mutex<Option<(MasterKey, KeySource)>>,
     pub timer: Arc<dyn Timer>,
@@ -63,7 +63,7 @@ impl AuthInputs {
         data: &Path,
         settings: AuthSettings,
         env: EnvValues,
-        secret_keys: Vec<&'static str>,
+        secret_keys: Vec<String>,
         master: (MasterKey, KeySource),
         timer: Arc<dyn Timer>,
     ) -> AuthInputs {
@@ -708,6 +708,7 @@ fn open_auth(
         templates: mail.templates().clone(),
         sockets: hub.sockets(),
         secret_keys: inputs.secret_keys.clone(),
+        restart_keys: std::collections::BTreeSet::new(),
         env: inputs.env.clone(),
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
@@ -1194,7 +1195,7 @@ mod tests {
         };
         let settings = AuthSettings::load(&layers, &AuthSettings::test_registry()).unwrap();
         let master = MasterKey::load(data, &env).unwrap();
-        let secret_keys = AuthSettings::test_registry().secret_keys().collect();
+        let secret_keys = AuthSettings::test_registry().secret_keys().map(String::from).collect();
         AuthInputs::new(data, settings, env, secret_keys, master, Arc::new(ferrobase_sync::time::SystemTimer))
     }
 

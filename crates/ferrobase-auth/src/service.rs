@@ -3,7 +3,7 @@
 //! ended-session set from `_sessions` (spec 9.4) before the server listens. It starts the three timers of a session
 //! (spec 8, 10): the trim, the write of `last_used_at`, and the reload of the keys.
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fmt,
     net::IpAddr,
     path::PathBuf,
@@ -60,7 +60,10 @@ pub struct AuthParts {
     /// How an end reaches the sockets.
     pub sockets: Arc<dyn Sockets>,
     /// The keys of the secrets that this server reads (the secret keys of its registry).
-    pub secret_keys: Vec<&'static str>,
+    pub secret_keys: Vec<String>,
+    /// The full keys of the `required` lists of the installed Rust packages: a new value of one takes effect at the next
+    /// start only.
+    pub restart_keys: BTreeSet<String>,
     /// The `FERROBASE_` values: the service keeps those of `secret_keys` only.
     pub env: EnvValues,
 }
@@ -400,8 +403,8 @@ impl Auth {
     /// `storage` when the master key does not fit the database, a signing key cannot be loaded or made, the hasher
     /// cannot be made, or the database cannot be read.
     pub fn open(parts: AuthParts) -> AuthResult<Arc<Auth>> {
-        let AuthParts { db, data, settings, master, timer, mailer, templates, sockets, secret_keys, env } = parts;
-        let secrets = Secrets::new(secret_keys, &env);
+        let AuthParts { db, data, settings, master, timer, mailer, templates, sockets, secret_keys, restart_keys, env } = parts;
+        let secrets = Secrets::new(secret_keys, restart_keys, &env);
         drop(env);
         master.check(&db)?;
         let clock: Arc<dyn Clock> = timer.clone();

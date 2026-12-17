@@ -66,31 +66,37 @@ pub struct SecretView {
     /// True when the value in use is an env value with no text: the start takes it as set, so it hides the stored value
     /// and a service that reads it gets an empty secret.
     pub empty: bool,
+    /// True when the key is in a `required` list of an installed Rust package: the package reads its secrets at the
+    /// start, so a new value takes effect after a restart.
+    pub restart_needed: bool,
 }
 
 /// The stored configuration secrets, and the env values of the same keys.
 pub struct Secrets {
-    keys: BTreeSet<&'static str>,
+    keys: BTreeSet<String>,
+    /// The keys whose change needs a restart.
+    restart: BTreeSet<String>,
     /// The env values of the secret keys only (`FERROBASE_SECRET_KEY` is not kept), with where each came from.
-    env: BTreeMap<&'static str, (Zeroizing<String>, SecretSource)>,
+    env: BTreeMap<String, (Zeroizing<String>, SecretSource)>,
     /// A number that grows at each change of a stored value. It holds no value.
     generation: watch::Sender<u64>,
 }
 
 impl Secrets {
     /// The service for `keys` (the secret keys of the registry of the server): it keeps the values of `env` whose names
-    /// are the env names of these keys.
+    /// are the env names of these keys. `restart` holds the keys whose change needs a restart (the full keys of the
+    /// `required` lists of the installed Rust packages).
     #[must_use]
-    pub fn new(keys: Vec<&'static str>, env: &EnvValues) -> Secrets {
+    pub fn new(keys: Vec<String>, restart: BTreeSet<String>, env: &EnvValues) -> Secrets {
         let kept = keys
             .iter()
             .filter_map(|key| {
                 let (value, from) = env.get(&Registry::env_name(key))?;
                 let source = if from == EnvSource::Process { SecretSource::Env } else { SecretSource::EnvFile };
-                Some((*key, (Zeroizing::new(value.to_string()), source)))
+                Some((key.clone(), (Zeroizing::new(value.to_string()), source)))
             })
             .collect();
-        Secrets { keys: keys.into_iter().collect(), env: kept, generation: watch::channel(0).0 }
+        Secrets { keys: keys.into_iter().collect(), restart, env: kept, generation: watch::channel(0).0 }
     }
 
     /// The value in use of `key` and where it comes from: the env value, then the `.env` value, then the stored value.
@@ -222,7 +228,7 @@ impl Secrets {
                     .collect()
             })
             .map_err(|error| AuthError::storage(format!("the stored secrets cannot be read: {error}")))?;
-        let mut views: Vec<SecretView> = self.keys.iter().map(|key| self.view(key, rows.get(*key))).collect();
+        let mut views: Vec<SecretView> = self.keys.iter().map(|key| self.view(key, rows.get(key))).collect();
         views.extend(rows.iter().filter(|(key, _)| !self.keys.contains(key.as_str())).map(|(key, row)| SecretView {
             key: key.clone(),
             source: Some(SecretSource::Database),
@@ -231,6 +237,7 @@ impl Secrets {
             hidden_by: None,
             unknown: true,
             empty: false,
+            restart_needed: false,
         }));
         views.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(views)
@@ -253,6 +260,7 @@ impl Secrets {
             hidden_by: row.and(env),
             unknown: false,
             empty: self.env.get(key).is_some_and(|(value, _)| value.is_empty()),
+            restart_needed: self.restart.contains(key),
         }
     }
 
@@ -260,7 +268,7 @@ impl Secrets {
         if self.keys.contains(key) {
             return Ok(());
         }
-        let keys: Vec<&str> = self.keys.iter().copied().collect();
+        let keys: Vec<&str> = self.keys.iter().map(String::as_str).collect();
         // A text that is not of the form of a key can be a secret that was typed in the place of a key: it is not echoed.
         Err(invalid(format!(
             "{} is not a secret key of this server; the secret keys are: {}",
@@ -282,10 +290,10 @@ impl fmt::Debug for Secrets {
 /// # Errors
 ///
 /// As [`list_offline`].
-pub fn list_offline_for(data: &Path, keys: &[&str]) -> AuthResult<Vec<SecretView>> {
+pub fn list_offline_for(data: &Path, keys: &[impl AsRef<str>]) -> AuthResult<Vec<SecretView>> {
     let mut views = list_offline(data)?;
     for view in &mut views {
-        view.unknown = !keys.contains(&view.key.as_str());
+        view.unknown = !keys.iter().any(|key| key.as_ref() == view.key);
     }
     Ok(views)
 }
@@ -346,6 +354,7 @@ pub fn list_offline(data: &Path) -> AuthResult<Vec<SecretView>> {
                         hidden_by: None,
                         unknown: false,
                         empty: false,
+                        restart_needed: false,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()
