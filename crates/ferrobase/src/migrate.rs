@@ -123,11 +123,16 @@ pub struct GenerateArgs {
 /// The package of the app with this name. Core is refused: its migrations are embedded in the binary.
 fn find_package<'a>(packages: &'a [Package], app: &Path, name: &str) -> anyhow::Result<&'a Package> {
     refuse_core(name)?;
-    let package = packages.iter().find(|package| package.name.as_str() == name).ok_or_else(|| no_such_package(app, name))?;
-    if package.rust().is_some() {
+    packages.iter().find(|package| package.name.as_str() == name).ok_or_else(|| no_such_package(app, name))
+}
+
+/// The commands that change migrations (`generate`, `down`) refuse a Rust package: its migrations run from the binary.
+/// `check` only reads them, so it does not call this.
+fn refuse_rust(name: &str, rust: &ferrobase_packages::rust_package::RustPackages) -> anyhow::Result<()> {
+    if rust.find(name).is_some() {
         bail!("the migrations of the Rust package {name} are embedded in the ferrobase binary and cannot be changed with this command");
     }
-    Ok(package)
+    Ok(())
 }
 
 fn refuse_core(name: &str) -> anyhow::Result<()> {
@@ -266,6 +271,8 @@ pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
     }
     let decisions = args.flags.decisions()?;
     let rust = crate::rust_packages::compiled_in()?;
+    refuse_core(&args.package)?;
+    refuse_rust(&args.package, &rust)?;
     let packages = base_set(&args.app, &mut BTreeSet::new(), &rust).await?;
     let package = find_package(&packages, &args.app, &args.package)?;
     let schema = crate::schema::compiled_schemas(&args.app, &packages, &[]).await?.0;
@@ -648,6 +655,8 @@ async fn refuse_while_required(app: &Path, conn: &Connection, package: &Package)
 /// server holds, a target that is not applied, a migration with no down section, and a down step
 /// that fails (then nothing is changed).
 pub async fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) -> anyhow::Result<Outcome> {
+    refuse_core(package)?;
+    refuse_rust(package, &crate::rust_packages::compiled_in()?)?;
     // The dependants of the package go first (spec ruling 10).
     let package = find_one_package(app, package).await?;
     let file = database_file(data)?;

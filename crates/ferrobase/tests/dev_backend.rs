@@ -307,6 +307,42 @@ async fn a_package_directory_that_is_added_restarts_and_reloads() {
     assert_eq!(frame["build"], build, "{frame}");
 }
 
+/// A manifest of `crm` that declares the int setting `syncDays` (no schema: the package has settings only).
+fn crm_with_setting(h: &Harness) -> FileChange {
+    h.write(
+        "packages/crm/manifest.ts",
+        "export default { name: 'crm', version: '1.0.0', description: 'Test package crm', peerVersions: { ferrobase: '*' }, config: { syncDays: { type: 'int', default: 30, description: 'Days' } } }\n",
+    )
+}
+
+/// The settings of a package are resolved again at each backend start: a package that the session adds has its layers
+/// checked against its declared keys (review of Task 5, finding 1). The value was given at the start, when no package
+/// declared the key.
+#[tokio::test]
+async fn a_package_added_in_a_session_gets_its_settings_checked() {
+    let mut h = Harness::start(&example(), &[], |options| {
+        options.settings.auth.set.push(("pkg.crm.syncDays".to_string(), "abc".to_string()));
+    })
+    .await;
+    h.send_one(crm_with_setting(&h));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    let text = message.unwrap_or_default();
+    assert!(text.contains("package_setting_invalid") && text.contains("pkg.crm.syncDays") && !text.contains("abc"), "{text}");
+}
+
+/// The twin: a value of the right type restarts the backend, since the settings of the pool changed.
+#[tokio::test]
+async fn a_package_added_in_a_session_with_a_good_value_restarts_the_backend() {
+    let mut h = Harness::start(&example(), &[], |options| {
+        options.settings.auth.set.push(("pkg.crm.syncDays".to_string(), "9".to_string()));
+    })
+    .await;
+    h.send_one(crm_with_setting(&h));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+}
+
 /// Review of Task 19: a failed load, then a batch with only the Create of the file that it did not find.
 async fn a_missing_file_then_its_create(import: &str, tsconfig_alias: bool, missing: &str) {
     let mut h = start().await;

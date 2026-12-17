@@ -270,6 +270,7 @@ impl BackendInputs {
             && migration_files(&self.migrations) == migration_files(&other.migrations)
             && self.mail_files == other.mail_files
     }
+            && self.package_config == other.package_config
 
     /// True when both have the same migration files by (package, name): no migration file is new or gone (the bytes
     /// can differ).

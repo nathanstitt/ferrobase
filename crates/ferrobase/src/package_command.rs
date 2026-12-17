@@ -84,7 +84,11 @@ pub async fn check(app: &Path, json: bool) -> anyhow::Result<Outcome> {
             } else if order.is_empty() {
                 "order: (no packages)\n".to_string()
             } else {
-                format!("order: {}\n", order.join(", "))
+                let mut text = format!("order: {}\n", order.join(", "));
+                for package in &packages {
+                    text.push_str(&format!("{}  {}  {}\n", package.name, manifest_kind(package), source_of(package)));
+                }
+                text
             };
             Ok(Outcome { code: 0, stdout, stderr: String::new() })
         }

@@ -192,7 +192,9 @@ impl RustPackages {
         self.packages.iter().map(|package| package.decl().name)
     }
 
-    /// A copy without `name` (for the test seam of Task 5).
+    /// A copy without `name` (for the test seam of Task 5). It does not run the check of [`RustPackages::new`] (a peer
+    /// that is a Rust package of the list): a package that needs `name` stays in the copy, and the set check of the app
+    /// then reports `peer_missing`.
     #[must_use]
     pub fn without(&self, name: &str) -> RustPackages {
         RustPackages { packages: self.packages.iter().filter(|package| package.decl().name != name).cloned().collect() }

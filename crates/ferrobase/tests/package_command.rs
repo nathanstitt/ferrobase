@@ -160,10 +160,14 @@ fn check_prints_the_order() {
     let fbtest =
         value["packages"].as_array().unwrap().iter().find(|package| package["name"] == "fbtest").unwrap_or_else(|| panic!("{value}"));
     assert_eq!((fbtest["kind"].clone(), fbtest["source"].clone()), (json!("rust"), json!({"builtin": "ferrobase-pkg-fbtest"})));
+    // The plain text has the kind and the source of each package too.
+    let plain_rust = run(&["package", "check", "--app", text(app.path())]);
+    plain_rust.assert_code(0);
+    assert!(plain_rust.stdout.contains(r#"fbtest  rust  {"builtin":"ferrobase-pkg-fbtest"}"#), "{}", plain_rust.stdout);
     std::fs::write(app.path().join("package.json"), "{}").unwrap();
     let plain = run(&["package", "check", "--app", text(app.path())]);
     plain.assert_code(0);
-    assert_eq!(plain.stdout, "order: notes, crm\n");
+    assert_eq!(plain.stdout, "order: notes, crm\nnotes  js  {\"local\":\"packages/notes\"}\ncrm  js  {\"local\":\"packages/crm\"}\n");
 
     write_manifest(app.path(), "crm", &[("mail", "^1")]);
     let failed = run(&["package", "check", "--app", text(app.path()), "--json"]);

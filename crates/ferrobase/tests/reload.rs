@@ -209,6 +209,37 @@ async fn a_new_package_directory_is_refused_with_base_set_changed() {
     assert_eq!(rejected_reason(&write_note(&server, data.path(), "n2", "a note").await), Some("new_package"));
 }
 
+/// The settings and the secrets of the packages are resolved at the start, and auth keeps the secret keys of the start
+/// (review of Task 5, finding 1). A reload that finds other declared keys with the same name and version is refused
+/// with `base_set_changed`, as a new package is: both need a start. A warning would leave the new code with a key that
+/// `config.get` does not know.
+#[tokio::test]
+async fn a_new_setting_key_with_the_same_version_is_refused_with_base_set_changed() {
+    let app = example_copy();
+    let manifest = |config: &str| {
+        let text = format!(
+            "export default {{ name: 'crm', version: '1.0.0', description: 'Test package crm', peerVersions: {{ ferrobase: '*' }}{config} }}\n"
+        );
+        std::fs::create_dir_all(app.path().join("packages/crm")).unwrap();
+        std::fs::write(app.path().join("packages/crm/manifest.ts"), text).unwrap();
+    };
+    manifest("");
+    let data = tempfile::tempdir().unwrap();
+    let (server, lines, _) = serve(app.path(), data.path(), &[]);
+    manifest(", config: { syncDays: { type: 'int', default: 30, description: 'Days' } }");
+    set_server_code(app.path(), &rejecting("new_key"));
+    sighup(&server);
+    let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed", "base_set_changed"]);
+    assert_eq!(event["fields"]["event"], "base_set_changed", "{event}");
+    assert_eq!(rejected_reason(&write_note(&server, data.path(), "n1", " ").await), Some("title_required"), "the old code serves");
+
+    // The twin: with the key gone, the same code reloads.
+    manifest("");
+    sighup(&server);
+    let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed", "base_set_changed"]);
+    assert_eq!(event["fields"]["event"], "reloaded", "{event}");
+}
+
 /// A change of the peers of a package, with the same base set and the same schemas, is refused with its own event
 /// `peers_changed` (as `schema_changed` and `base_set_changed` have theirs), and the old build serves.
 #[tokio::test]

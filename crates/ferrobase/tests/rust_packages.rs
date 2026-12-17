@@ -114,7 +114,16 @@ fn rows(data: &Path, sql: &str) -> Vec<Vec<String>> {
 }
 
 fn has_table(data: &Path, name: &str) -> bool {
-    !rows(data, &format!("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = '{name}'")).is_empty()
+    let count: i64 = database(data)
+        .query_row("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?1", [name], |row| row.get(0))
+        .unwrap();
+    count == 1
+}
+
+/// Runs `sql` (a static text) on the database of `data` with write access, after the server stopped.
+fn write_database(data: &Path, sql: &str) {
+    let db = ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    db.execute_batch(sql).unwrap();
 }
 
 fn ledger(data: &Path) -> Vec<Vec<String>> {
@@ -365,4 +374,36 @@ fn bad_package_settings() {
     let warned: Vec<&str> = log.lines().filter(|line| line.contains("unknown_package_setting")).collect();
     assert_eq!(warned.len(), 1, "{log}");
     assert!(warned[0].contains("WARN") && warned[0].contains("pkg.nosuch.x"), "{}", warned[0]);
+}
+
+/// The shape check skips the triggers on the declared private tables of a Rust package (`private_tables_of`): a trigger
+/// that a package migration made on `_fbtest_tokens` is no difference. The twin: the same trigger on a table of a
+/// schema, which no migration of the package made, stops the start.
+#[test]
+fn a_trigger_on_a_private_table_is_not_a_shape_difference() {
+    let app = app_naming(&["fbtest"]);
+    let data = private_dir();
+    drop(start(app.path(), data.path(), &[], &[]).stop());
+    write_database(data.path(), "CREATE TRIGGER fbtest_tokens_note AFTER INSERT ON _fbtest_tokens BEGIN SELECT 1; END");
+    let log = start(app.path(), data.path(), &[], &[]).stop();
+    assert!(!log.contains("ERROR"), "{log}");
+
+    let twin = private_dir();
+    drop(start(app.path(), twin.path(), &[], &[]).stop());
+    write_database(twin.path(), "CREATE TRIGGER fbtest_items_note AFTER INSERT ON fbtest_items BEGIN SELECT 1; END");
+    let (code, stderr) = refused(app.path(), twin.path(), &[], &[]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("fbtest_items_note"), "{stderr}");
+}
+
+/// A package that needs a Rust package which the binary lacks is refused with `peer_missing`, which names the Rust
+/// package. The twin: with the package in the binary, the same app starts.
+#[test]
+fn a_required_rust_peer_that_the_binary_lacks_is_peer_missing() {
+    let app = app_naming(&[]);
+    write_package(app.path(), "crm", &["fbtest"], "", PEER_ROUTE);
+    let (code, stderr) = refused(app.path(), private_dir().path(), &[], &["--test-without-rust-package", "fbtest"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("peer_missing") && stderr.contains("fbtest") && stderr.contains("crm"), "{stderr}");
+    drop(start(app.path(), private_dir().path(), &[], &[]).stop());
 }

@@ -889,6 +889,12 @@ pub struct DevSession {
     /// The settings of each start of a backend, and the inputs of its auth service (part 1c).
     settings: Settings,
     auth: Arc<AuthInputs>,
+    /// The layers of the start (the flags, the env, the file): each backend start resolves the settings of the packages
+    /// from them again, so a package or a setting key that the session adds gets its value and its checks.
+    package_layers: ferrobase_config::Layers,
+    /// The secret keys of the packages that the auth service of the start knows. Auth keeps no later key, so a change of
+    /// this set needs a restart of dev.
+    package_secrets: std::collections::BTreeSet<String>,
     /// The control socket of the auth service of the backend that runs (1c spec 26.2): the CLI reaches it while dev
     /// runs. It stops before its backend.
     control: Option<Control>,
@@ -1210,12 +1216,11 @@ impl DevSession {
         let mut auth_inputs = crate::auth_start(&data, layers, &registry, timer, &mut settings.sync.allowed_origins)?;
         let rust = crate::rust_packages_of(&settings)?;
         let mut loaded = BackendInputs::load(&app, &auth_inputs.settings.manager_roles, rust, Arc::default()).await?;
-        // The settings of the packages are those of the start: a later reload of the app keeps them (they change at a
-        // restart only, ruling 16).
         let package_settings = crate::package_settings::resolve_package_settings(&loaded.app, &package_layers, &mut registry)?;
         for warning in &package_settings.warnings {
             tracing::warn!(code = warning.code, "{}: {}", warning.code, warning.message);
         }
+        let package_secrets = package_settings.secret_keys.iter().cloned().collect();
         auth_inputs.add_package_keys(package_settings.secret_keys, package_settings.restart_keys);
         loaded.package_config = package_settings.config;
         let auth = Arc::new(auth_inputs);
@@ -1339,6 +1344,8 @@ impl DevSession {
             inputs,
             settings,
             auth,
+            package_layers,
+            package_secrets,
             control: Some(control),
             backend_error: None,
             stop_failed: None,
@@ -2083,6 +2090,20 @@ impl DevSession {
     /// Steps 1 to 3 of the backend procedure of spec 15 for a batch with a Server path: the new inputs when the backend
     /// must start again with them (steps 4 to 7, [`DevSession::restart`]), else `None`, with the `backend` event and the
     /// frames `error` and `clear` of the kinds `backend` and `schema` made.
+    /// The settings of the packages of `app`, from the layers of the start. A secret key that the start did not know
+    /// cannot reach auth now, so it is a warning.
+    fn resolve_package_settings(&self, app: &crate::app::App) -> anyhow::Result<Arc<ferrobase_js::PackageConfig>> {
+        let mut registry = crate::serve_settings::dev_registry()?;
+        let resolved = crate::package_settings::resolve_package_settings(app, &self.package_layers, &mut registry)?;
+        let secrets: std::collections::BTreeSet<String> = resolved.secret_keys.iter().cloned().collect();
+        if secrets != self.package_secrets {
+            tracing::warn!(
+                "the secret keys of the packages changed: restart dev to apply them (the auth service keeps the keys of the start)"
+            );
+        }
+        Ok(resolved.config)
+    }
+
     async fn backend_procedure(&mut self) -> Option<Arc<BackendInputs>> {
         if let Some(message) = self.stop_failed.clone() {
             self.backend_failed_with(message);
@@ -2092,6 +2113,10 @@ impl DevSession {
         let mut read = BTreeSet::new();
         let (rust, config) = (self.inputs.app.rust.clone(), self.inputs.package_config.clone());
         let loaded = BackendInputs::load_reading(&self.app, &mut read, &self.auth.settings.manager_roles, rust, config).await;
+        let loaded = loaded.and_then(|mut new| {
+            new.package_config = self.resolve_package_settings(&new.app)?;
+            Ok(new)
+        });
         let new = match loaded {
             Ok(new) => new,
             Err(error) => {

@@ -224,6 +224,9 @@ pub(crate) struct ServeSource {
     /// The name and the version of each package of the base set at the start ([`base_set_of`]): a reload does not load
     /// another base set (4c makes that an operation).
     pub(crate) base_set: Vec<(String, String)>,
+    /// The declared settings and secrets of each package at the start ([`setting_keys_of`]). The start resolved the
+    /// values and gave auth the secret keys, so a reload cannot take other declarations.
+    pub(crate) setting_keys: Vec<(String, String)>,
     /// The available Rust packages of the running server: the candidate loads with the same value, so that the base sets
     /// compare.
     pub(crate) rust: ferrobase_packages::rust_package::RustPackages,
@@ -239,6 +242,14 @@ pub(crate) fn base_set_of(app: &App) -> Vec<(String, String)> {
     app.packages.iter().map(|package| (package.name.to_string(), package.manifest.version.clone())).collect()
 }
 
+/// The name of each package and the text of its declared `config` and `secrets`, in the order of the base set.
+pub(crate) fn setting_keys_of(app: &App) -> Vec<(String, String)> {
+    app.packages
+        .iter()
+        .map(|package| (package.name.to_string(), format!("{:?}", (&package.manifest.config, &package.manifest.secrets))))
+        .collect()
+}
+
 impl ServeSource {
     async fn candidate(&self) -> Result<Candidate, Refusal> {
         let app =
@@ -249,6 +260,10 @@ impl ServeSource {
                 "the base set of the build is {base_set:?}, and the running server has {:?}: a change of the packages or of their versions needs a start",
                 self.base_set
             );
+            return Err(Refusal { code: "base_set_changed", detail });
+        }
+        if setting_keys_of(&app) != self.setting_keys {
+            let detail = "a package declares other settings or secrets than at the start: a change of them needs a start".to_string();
             return Err(Refusal { code: "base_set_changed", detail });
         }
         let schema_version = crate::schema_version::schema_version(&app.compiled, &self.ledger);

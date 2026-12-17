@@ -1469,6 +1469,7 @@ async fn start(
     let app = App::load(app_dir, &auth_inputs.settings.manager_roles, rust.clone()).await?;
     let base_set = reload::base_set_of(&app);
     let package_settings = package_settings::resolve_package_settings(&app, &package_layers, &mut registry)?;
+    let setting_keys = reload::setting_keys_of(&app);
     for warning in &package_settings.warnings {
         tracing::warn!(code = warning.code, "{}: {}", warning.code, warning.message);
     }
@@ -1623,6 +1624,7 @@ async fn start(
     });
     let target = Arc::new(reload::ServeTarget { pool: pool.clone(), site: site.clone() });
     let reloader = Arc::new(reload::Reloader::new(Box::new(source), target, version));
+        setting_keys,
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
