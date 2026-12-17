@@ -6,9 +6,10 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use ferrobase_data::{PackageName, PackageRow, Schema};
+use ferrobase_data::{PackageGrants, PackageName, PackageRow, Schema, grants::Grants};
 use ferrobase_js::{Catalogue, CatalogueError, PoolSettings};
 use ferrobase_packages::{
+    grants::asked_of,
     manifest::{CompiledManifest, ManifestError},
     rust::compile_rust,
     rust_package::{RustPackage, RustPackages},
@@ -58,6 +59,9 @@ pub struct Package {
     pub manifest: CompiledManifest,
     /// Who installed it.
     pub origin: Origin,
+    /// The grants in force (ruling 10 of plan 4f): what the manifest asks for a package of the app and for a Rust
+    /// package; the stored grant that the ask covers for an operator package.
+    pub grants: Grants,
 }
 
 impl Package {
@@ -271,8 +275,15 @@ async fn operator_packages(app: &Path, rows: &[PackageRow], rust: &RustPackages)
         if row.kind == "rust" {
             let Some(package) = rust.find(&row.name) else { continue };
             let manifest = compile_rust(package.decl())?;
+            let grants = asked_of(&manifest);
             found.push((
-                Package { name, source: PackageSource::Rust(package.clone()), manifest: manifest.clone(), origin: Origin::Operator },
+                Package {
+                    name,
+                    source: PackageSource::Rust(package.clone()),
+                    manifest: manifest.clone(),
+                    origin: Origin::Operator,
+                    grants,
+                },
                 manifest,
             ));
             continue;
@@ -290,8 +301,13 @@ async fn operator_packages(app: &Path, rows: &[PackageRow], rust: &RustPackages)
         if manifest.name != row.name {
             return Err(source_gone(&row.name, path, &format!("that directory holds the package {} now", manifest.name)));
         }
-        found
-            .push((Package { name, source: PackageSource::Local { dir }, manifest: manifest.clone(), origin: Origin::Operator }, manifest));
+        let stored = Grants::parse(&row.grants)
+            .map_err(|error| anyhow::anyhow!("the column grants of the package {} is not valid: {error}", row.name))?;
+        let grants = Grants::effective(&stored, &asked_of(&manifest));
+        found.push((
+            Package { name, source: PackageSource::Local { dir }, manifest: manifest.clone(), origin: Origin::Operator, grants },
+            manifest,
+        ));
     }
     Ok(found)
 }
@@ -341,15 +357,18 @@ pub(crate) async fn installed_set(
     let order = check_set(&all, &binary)?;
     let mut by_name: BTreeMap<String, Package> = BTreeMap::new();
     for (entry, manifest) in loaded.into_iter().zip(manifests) {
+        let grants = asked_of(&manifest);
         by_name.insert(
             manifest.name.clone(),
-            Package { name: entry.name, source: PackageSource::Local { dir: entry.dir }, manifest, origin: Origin::App },
+            Package { name: entry.name, source: PackageSource::Local { dir: entry.dir }, manifest, origin: Origin::App, grants },
         );
     }
     for (package, manifest) in installed {
         let name = PackageName::parse(package.decl().name)
             .with_context(|| format!("the Rust package {} has no valid name", package.decl().name))?;
-        by_name.insert(manifest.name.clone(), Package { name, source: PackageSource::Rust(package), manifest, origin: Origin::App });
+        let grants = asked_of(&manifest);
+        by_name
+            .insert(manifest.name.clone(), Package { name, source: PackageSource::Rust(package), manifest, origin: Origin::App, grants });
     }
     for (package, _) in operators {
         by_name.insert(package.manifest.name.clone(), package);
@@ -494,6 +513,31 @@ impl App {
             packages.insert(package.name.clone(), crate::schema::peers_of(package)?);
         }
         Ok(ferrobase_data::PackageAccess::new(packages).with_relations_of(&self.schema))
+    }
+
+    /// The grants in force of each JS package (ruling 10 of plan 4f; operator packages: ruling 4).
+    #[must_use]
+    pub fn grants(&self) -> PackageGrants {
+        PackageGrants::new(
+            self.packages
+                .iter()
+                .filter(|package| package.rust().is_none())
+                .map(|package| (package.name.clone(), package.grants.clone()))
+                .collect(),
+        )
+    }
+
+    /// Sets the stored grants of the operator JS packages named in `stored`: each becomes `Grants::effective(stored,
+    /// asked)`. A name that is not an operator JS package of the set is left alone.
+    pub fn set_grants(&mut self, stored: &BTreeMap<String, Grants>) {
+        for package in &mut self.packages {
+            if package.origin != Origin::Operator || package.rust().is_some() {
+                continue;
+            }
+            if let Some(stored) = stored.get(package.name.as_str()) {
+                package.grants = Grants::effective(stored, &asked_of(&package.manifest));
+            }
+        }
     }
 
     /// `base` with the catalogue and the package settings of this app (ruling 20).

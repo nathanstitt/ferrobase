@@ -1215,7 +1215,7 @@ pub(crate) fn app_rows(app: &App) -> Result<Vec<PackageRow>, serde_json::Error> 
                 source: package.source_json().to_string(),
                 manifest: package.manifest.to_json()?,
                 schema: app.compiled.iter().find(|(owner, _)| owner == name).map(|(_, json)| json.clone()),
-                grants: "{}".to_string(),
+                grants: ferrobase_packages::grants::asked_of(&package.manifest).to_json(),
                 installed_at: 0,
                 updated_at: 0,
             })
@@ -1361,9 +1361,7 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
         packages.push(ferrobase_js::BundlePackage { package, entry: built.entry.clone() });
     }
     let step_modules = server.step_modules.iter().map(|step| (step.key.clone(), step.code.clone())).collect();
-    // Task 5 of plan 4f replaces it: until then each package of the app gets each capability.
-    let grants = ferrobase_data::PackageGrants::app_code(packages.iter().map(|entry| entry.package.clone()));
-    Ok(Bundle { modules, packages, access: access_of(app)?, grants, build_id: build_id.to_string(), step_modules })
+    Ok(Bundle { modules, packages, access: access_of(app)?, grants: app.grants(), build_id: build_id.to_string(), step_modules })
 }
 
 /// Loads `bundle` in a scratch pool and drops it: a throw at load, a registration for a collection that the schema

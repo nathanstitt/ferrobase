@@ -782,6 +782,7 @@ fn read_server_bundle(
     manifest: &ferrobase_build::BuildManifest,
     expected: &[(String, String)],
     access: ferrobase_data::PackageAccess,
+    grants: ferrobase_data::PackageGrants,
 ) -> anyhow::Result<Bundle> {
     let built: Vec<(String, String)> =
         manifest.server.packages.iter().map(|package| (package.name.clone(), package.version.clone())).collect();
@@ -817,8 +818,6 @@ fn read_server_bundle(
     for step in &manifest.server.step_modules {
         step_modules.insert(step.key.clone(), read_server_file(dir, &step.file, &manifest.server.files)?);
     }
-    // Task 5 of plan 4f replaces it: until then each package of the app gets each capability.
-    let grants = ferrobase_data::PackageGrants::app_code(packages.iter().map(|entry| entry.package.clone()));
     Ok(Bundle { modules, packages, access, grants, build_id: manifest.build_id.clone(), step_modules })
 }
 
@@ -830,13 +829,14 @@ async fn load_build(dir: &Path, settings: &AuthSettings, app: &App) -> anyhow::R
     let settings = settings.clone();
     let expected = backend::server_package_versions(app);
     let access = backend::access_of(app)?;
+    let grants = app.grants();
     tokio::task::spawn_blocking(move || {
         let refused = || format!("the build in {} cannot be served", dir.display());
         let manifest = ferrobase_build::read_manifest(&dir).with_context(refused)?;
         let mut site = StaticSite::load(&dir, &manifest).with_context(refused)?;
         let headers = static_files::html_headers(&settings, site.script_hashes()).map_err(|error| anyhow::anyhow!(error.message))?;
         site.set_html_headers(headers);
-        let server = read_server_bundle(&dir, &manifest, &expected, access).with_context(refused)?;
+        let server = read_server_bundle(&dir, &manifest, &expected, access, grants).with_context(refused)?;
         Ok(LoadedBuild { site: Arc::new(site), build_id: manifest.build_id, client_build_id: manifest.client_build_id, server })
     })
     .await

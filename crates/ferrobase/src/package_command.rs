@@ -102,6 +102,7 @@ pub fn rows_json(rows: &[PackageRow], states: &[PackageState], source: &str) -> 
             serde_json::from_str::<Value>(text).with_context(|| format!("the column {column} of the package {} is not JSON", row.name))
         };
         let state = states.iter().find(|state| state.package == row.name);
+        let manifest = parse("manifest", &row.manifest)?;
         packages.push(json!({
             "name": row.name,
             "kind": row.kind,
@@ -109,6 +110,7 @@ pub fn rows_json(rows: &[PackageRow], states: &[PackageState], source: &str) -> 
             "version": row.version,
             "source": parse("source", &row.source)?,
             "grants": parse("grants", &row.grants)?,
+            "capabilities": manifest["capabilities"],
             "state": state.map(|state| state.state),
             "missing": state.map_or_else(Vec::new, |state| state.missing.clone()),
             "stateSource": source,

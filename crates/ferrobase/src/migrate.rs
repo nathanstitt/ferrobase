@@ -158,7 +158,8 @@ async fn find_one_package(app: &Path, name: &str) -> anyhow::Result<Package> {
         return Err(no_such_package(app, name));
     };
     let manifest = crate::manifest::load_manifest(app, name, &mut BTreeSet::new()).await?;
-    Ok(Package { name: package, source: crate::app::PackageSource::Local { dir }, manifest, origin: crate::app::Origin::App })
+    let grants = ferrobase_packages::grants::asked_of(&manifest);
+    Ok(Package { name: package, source: crate::app::PackageSource::Local { dir }, manifest, origin: crate::app::Origin::App, grants })
 }
 
 /// The migrations of a package: its directory, or for a Rust package the files of its decl.

@@ -316,7 +316,8 @@ routes.get('/read', answer((db) => db.sql`SELECT count(*) AS n FROM _fbtest_toke
 routes.get('/delete', answer((db) => db.sql`DELETE FROM _fbtest_tokens`), { public: true })
 routes.get('/items', answer((db) => db.sql`SELECT count(*) AS n FROM fbtest_items`), { public: true })
 ";
-    write_package(app.path(), "crm", &["fbtest"], "", code);
+    // The routes call `db.sql`, so the package asks for it (ruling 10 of plan 4f).
+    write_package(app.path(), "crm", &["fbtest"], ", capabilities: { sql: true }", code);
     let data = private_dir();
     let logged = start(app.path(), data.path(), &[], &[]);
     for path in ["/api/crm/read", "/api/crm/delete"] {

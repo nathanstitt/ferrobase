@@ -238,8 +238,9 @@ async fn local_manifest(app_dir: &Path, path: &Path) -> Result<(CompiledManifest
     Ok((manifest, dir))
 }
 
-/// The row of `_packages` of a new or changed operator package.
-fn operator_row(manifest: &CompiledManifest, source: String) -> Result<PackageRow, OpRefused> {
+/// The row of `_packages` of a new or changed operator package. Its grants are those of the old row (none for a new
+/// package) until the grants of the plan replace them (ruling 34 of plan 4f).
+fn operator_row(manifest: &CompiledManifest, source: String, old: Option<&PackageRow>) -> Result<PackageRow, OpRefused> {
     let kind = if manifest.kind == PackageKind::Rust { "rust" } else { "js" };
     Ok(PackageRow {
         name: manifest.name.clone(),
@@ -249,7 +250,7 @@ fn operator_row(manifest: &CompiledManifest, source: String) -> Result<PackageRo
         source,
         manifest: manifest.to_json().map_err(|error| OpRefused::new("plan_internal_error", error.to_string()))?,
         schema: None,
-        grants: "{}".to_string(),
+        grants: old.map_or_else(|| "{}".to_string(), |row| row.grants.clone()),
         installed_at: 0,
         updated_at: 0,
     })
@@ -299,7 +300,7 @@ async fn asked(app_dir: &Path, request: &OpRequest, rows: &[PackageRow], rust: &
                     .map_err(|error| OpRefused::new(error.code, error.message))?
                     .ok_or_else(|| OpRefused::new("package_unavailable", format!("{name} is not a Rust package of this binary")))?;
                 let source = json!({ "builtin": decl.map(|decl| decl.crate_name) }).to_string();
-                asked.rows.push(operator_row(&manifest, source.clone())?);
+                asked.rows.push(operator_row(&manifest, source.clone(), installed(&manifest.name))?);
                 asked.changes.push(match request.kind {
                     OpKind::Install => Change::Install(manifest, source),
                     OpKind::Downgrade => Change::Downgrade(manifest, source),
@@ -338,7 +339,7 @@ async fn asked(app_dir: &Path, request: &OpRequest, rows: &[PackageRow], rust: &
                     ));
                 }
                 let source = local_source(&dir);
-                asked.rows.push(operator_row(&manifest, source.clone())?);
+                asked.rows.push(operator_row(&manifest, source.clone(), installed(&manifest.name))?);
                 asked.changes.push(match kind {
                     OpKind::Install => Change::Install(manifest, source),
                     OpKind::Downgrade => Change::Downgrade(manifest, source),
