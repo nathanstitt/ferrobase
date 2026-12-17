@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/grants");
 /// The operator directories of the fixture.
-const OPERATOR_DIRS: [&str; 2] = ["fetcher-1.0.0", "sqluser-1.0.0"];
+const OPERATOR_DIRS: [&str; 4] = ["fetcher-1.0.0", "holder-1.0.0", "seeder-1.0.0", "sqluser-1.0.0"];
 /// The stored grants of `sqluser` after its grant.
 const SQLUSER_GRANTED: &str = r#"{"fetch":[],"sql":true,"listen":[]}"#;
 /// The same, after a revoke of `sql`.
@@ -301,9 +301,9 @@ fn get_json(url: &str, path: &str) -> Value {
 }
 
 /// [`get_json`] on a blocking thread.
-async fn get_async(url: &str, path: &'static str) -> Value {
-    let url = url.to_string();
-    tokio::task::spawn_blocking(move || get_json(&url, path)).await.unwrap()
+async fn get_async(url: &str, path: &str) -> Value {
+    let (url, path) = (url.to_string(), path.to_string());
+    tokio::task::spawn_blocking(move || get_json(&url, &path)).await.unwrap()
 }
 
 fn database(data: &Path) -> rusqlite::Connection {
@@ -342,9 +342,12 @@ async fn a_grant_swap_keeps_the_access() {
     assert_eq!(fixture.grants_op_async(&["revoke", "sqluser:sql"]).await.ok(), revoke_answer());
     assert_eq!(get_async(&serving.url(), "/api/sqluser/sql").await, missing_call());
     let lines = serving.exit();
-    let swap = lines.iter().position(|line| line.contains("operation_step") && line.contains("step=\"swap\"")).unwrap();
-    let after: Vec<&String> = lines[swap..].iter().filter(|line| line.contains("server_code_swapped")).collect();
-    assert_eq!(after.len(), 1, "one swap after the install: {lines:#?}");
+    // The install builds a new pool (no `server_code_swapped` line), so the one swap line is the swap of the revoke, and it
+    // is before the `grant_changed` line of the revoke.
+    let swaps: Vec<usize> = (0..lines.len()).filter(|&at| lines[at].contains("server_code_swapped")).collect();
+    let changed = lines.iter().position(|line| line.contains("event=\"grant_changed\"")).unwrap();
+    assert_eq!(swaps.len(), 1, "one swap, the swap of the revoke: {lines:#?}");
+    assert!(swaps[0] < changed, "the swap of the revoke is before the end of the change: {lines:#?}");
     assert!(!lines.iter().any(|line| line.contains("peers_changed") || line.contains("grant_swap_failed")), "{lines:#?}");
 }
 
@@ -521,6 +524,147 @@ async fn a_failed_swap_keeps_the_grant() {
 }
 
 /// GC7 (ruling 40): a `ferrobase dev` session has no `revoke` and `grant` ops; `package grants` answers beside it.
+/// One request on the control socket of the server on `data`.
+async fn control_call(data: &Path, op: &str, args: Value) -> Value {
+    let path = ferrobase_auth::control::socket_path_with(data, &ferrobase_auth::test_support::process_home().short_dirs())
+        .unwrap()
+        .expect("a control socket");
+    let stream = std::os::unix::net::UnixStream::connect(path).unwrap();
+    ferrobase_auth::control::call(stream, &json!({"v": 1, "op": op, "args": args})).await.unwrap()
+}
+
+/// A listener on the loopback address that takes one connection, reads its request, tells the test (`arrived`) and
+/// answers `200` when the test sends on `release`: a fetch of the package waits on it.
+fn held_listener() -> (u16, Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (arrived, arrived_rx) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 1024];
+        let _ = std::io::Read::read(&mut stream, &mut request).unwrap();
+        arrived.send(()).unwrap();
+        release_rx.recv().unwrap();
+        stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok").unwrap();
+    });
+    (port, arrived_rx, release)
+}
+
+/// Ruling 20: a call that runs when a grant is revoked keeps the old grant until it ends, and the next call has the new
+/// one. The call of `holder` runs `sql`, waits on a fetch that the test holds, and runs `sql` again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_in_flight_keeps_the_old_grant() {
+    let fixture = Arc::new(Fixture::new());
+    drop(start_once(&fixture));
+    let serving = fixture.serving(&[]);
+    fixture.op_async(&["install", &fixture.spec("holder-1.0.0"), "--grant-all"]).await.done();
+    assert_eq!(get_async(&serving.url(), "/api/holder/sql").await, json!({"n": 1}));
+    let (port, arrived, release) = held_listener();
+    let held = tokio::task::spawn_blocking({
+        let url = serving.url();
+        move || get_json(&url, &format!("/api/holder/held?port={port}"))
+    });
+    tokio::task::spawn_blocking(move || arrived.recv_timeout(HANG_GUARD)).await.unwrap().expect("the call reached its fetch");
+    fixture.grants_op_async(&["revoke", "holder:sql"]).await.ok();
+    assert_eq!(get_async(&serving.url(), "/api/holder/sql").await, json!({"n": "capability_missing"}), "the next call");
+    release.send(()).unwrap();
+    assert_eq!(held.await.unwrap(), json!({"first": 1, "status": 200, "second": 1}), "the call in flight");
+    drop(serving);
+}
+
+/// A revoke of `fetch` on a running server is seen by the next call (`Place::side_context` reads the generation that the
+/// swap made), and a grant gives it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_fetch_revoke_is_seen_by_the_next_call() {
+    let fixture = Arc::new(Fixture::new());
+    drop(start_once(&fixture));
+    let serving = fixture.serving(&[]);
+    fixture.op_async(&["install", &fixture.spec("fetcher-1.0.0"), "--grant-all"]).await.done();
+    let (port, arrived, release) = held_listener();
+    release.send(()).unwrap();
+    let path = format!("/api/fetcher/fetch?port={port}");
+    let first = tokio::task::spawn_blocking({
+        let (url, path) = (serving.url(), path.clone());
+        move || get_json(&url, &path)
+    });
+    tokio::task::spawn_blocking(move || arrived.recv_timeout(HANG_GUARD)).await.unwrap().expect("the fetch arrived");
+    assert_eq!(first.await.unwrap(), json!({"status": 200}));
+    fixture.grants_op_async(&["revoke", "fetcher:fetch"]).await.ok();
+    assert_eq!(get_async(&serving.url(), &path).await, json!({"code": "capability_missing"}));
+    drop(serving);
+}
+
+/// GC2, seed part (F3): the seed pool of a running server has the revoked grant. The seed of `seeder` runs `sql`: it
+/// fails after a revoke, and it ends when the grant is given again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seed_run_has_the_revoked_grant() {
+    let fixture = Arc::new(Fixture::new());
+    drop(start_once(&fixture));
+    let serving = fixture.serving(&[]);
+    fixture.op_async(&["install", &fixture.spec("seeder-1.0.0"), "--grant-all"]).await.done();
+    fixture.grants_op_async(&["revoke", "seeder:sql"]).await.ok();
+    let run_seed = |fixture: &Arc<Fixture>| {
+        let fixture = fixture.clone();
+        tokio::task::spawn_blocking(move || fixture.seed())
+    };
+    let refused = run_seed(&fixture).await.unwrap();
+    assert_ne!(refused.code, Some(0), "the seed ran with no grant: {}\n{}", refused.stdout, refused.stderr);
+    assert!(
+        refused.stdout.contains("capability_missing") || refused.stderr.contains("capability_missing"),
+        "{}\n{}",
+        refused.stdout,
+        refused.stderr
+    );
+    fixture.grants_op_async(&["grant", "seeder:sql"]).await.ok();
+    let seeded = run_seed(&fixture).await.unwrap();
+    assert_eq!(seeded.code, Some(0), "{}\n{}", seeded.stdout, seeded.stderr);
+    drop(serving);
+}
+
+/// The swap of a revoke takes the bundle that the pool serves, not the one of the start: after a `SIGHUP` with changed code
+/// and then a revoke, the new code still serves, and the grant is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoke_after_a_reload_keeps_the_new_code() {
+    let fixture = Arc::new(Fixture::new());
+    drop(start_once(&fixture));
+    let mut serving = fixture.serving(&[]);
+    fixture.op_async(&["install", &fixture.spec("sqluser-1.0.0"), "--grant-all"]).await.done();
+    let route = fixture.app().join("packages/demo/server/index.ts");
+    let mut code = std::fs::read_to_string(&route).unwrap();
+    code.push_str("\nroutes.get('/changed', async () => Response.json({ v: 2 }), { public: true })\n");
+    std::fs::write(&route, code).unwrap();
+    serving.sighup();
+    let line = serving.wait_line(reload_end);
+    assert!(line.contains("event=\"reloaded\""), "{line}");
+    assert_eq!(get_async(&serving.url(), "/api/demo/changed").await, json!({"v": 2}), "the reload took the new code");
+    fixture.grants_op_async(&["revoke", "sqluser:sql"]).await.ok();
+    assert_eq!(get_async(&serving.url(), "/api/demo/changed").await, json!({"v": 2}), "the new code serves after the revoke");
+    assert_eq!(get_async(&serving.url(), "/api/sqluser/sql").await, missing_call());
+    // A later reload keeps both.
+    serving.sighup();
+    let line = serving.wait_line(reload_end);
+    assert!(line.contains("event=\"reloaded\""), "{line}");
+    assert_eq!(get_async(&serving.url(), "/api/demo/changed").await, json!({"v": 2}));
+    assert_eq!(get_async(&serving.url(), "/api/sqluser/sql").await, missing_call());
+}
+
+/// The op on the server refuses a grant text that is not `<package>:<capability>` with `invalid_grant`, and writes nothing
+/// (the CLI refuses it first, so this call goes to the control socket).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_server_op_refuses_a_bad_grant_text() {
+    let fixture = Arc::new(Fixture::with_sqluser(false));
+    let serving = fixture.serving(&[]);
+    let before = fixture.rows();
+    for text in ["sqluser:net", "sqluser", ":sql"] {
+        let answer = control_call(fixture.data(), "package.revoke", json!({"grant": text})).await;
+        assert_eq!(answer["ok"], true, "{text}: {answer}");
+        assert_eq!(answer["result"]["refused"]["code"], "invalid_grant", "{text}: {answer}");
+        assert_eq!(fixture.rows(), before, "{text}: a refusal writes nothing");
+    }
+    drop(serving);
+}
+
 #[test]
 fn dev_has_no_grant_ops() {
     let (dir, app, data) = dev_server::dev_copy();

@@ -230,8 +230,14 @@ fn grant_work(live: &Live, database: &Database, spec: &GrantSpec, kind: GrantCha
     if let Err(cause) = swapped {
         let capability = spec.capability.name();
         tracing::error!(event = "grant_swap_failed", package = %spec.package, capability, %cause, "grant_swap_failed: the swap of the pool generation failed; the old grant is written back");
-        if let Err(error) = database.set_grants(&spec.package, &old) {
-            tracing::error!(event = "grant_record_differs", package = %spec.package, capability, %error, "grant_record_differs: the old grant could not be written back; the record differs from the grant in force");
+        match database.set_grants(&spec.package, &old) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::error!(event = "grant_record_differs", package = %spec.package, capability, "grant_record_differs: the row is gone, so the old grant was not written back");
+            }
+            Err(error) => {
+                tracing::error!(event = "grant_record_differs", package = %spec.package, capability, %error, "grant_record_differs: the old grant could not be written back; the record differs from the grant in force");
+            }
         }
         return Err(GrantFailure::Failed(AuthError::new(
             "grant_swap_failed",
@@ -239,9 +245,9 @@ fn grant_work(live: &Live, database: &Database, spec: &GrantSpec, kind: GrantCha
             format!("the swap of the pool generation for {}:{capability} failed, so the grant is as it was: {cause}", spec.package),
         )));
     }
-    // The row as the database has it now (its time of change): the generation keeps it.
-    let new_row = read(&spec.package)?.ok_or_else(|| failed(&"the row of the package is gone after the change"))?;
-    live.replace_grants(bundle, new_row);
+    // Nothing after the swap can fail: a later reload then cannot bring the old grant back. The row is the old one with the
+    // new grants (the stored time of change is not read by any consumer of the generation).
+    live.replace_grants(bundle, ferrobase_data::PackageRow { grants: new.to_json(), ..old_row }, &new);
     tracing::info!(event = "grant_changed", package = %spec.package, capability = spec.capability.name(), "grant_changed: the grant is in force for new calls");
     crate::grants_command::answer(spec, &new).map_err(|error| failed(&format!("{error:#}")))
 }

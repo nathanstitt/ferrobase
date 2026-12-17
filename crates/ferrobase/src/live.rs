@@ -147,14 +147,10 @@ impl Live {
     /// with the new grants) in the inputs, the operator row `row` in `operator`, and a clone of `inputs.app` with
     /// `App::set_grants` of the new grant. Each other field is kept. A consumer of the inputs (a seed run) and a reload
     /// (which loads the operator rows) then give the new grant, not the old one. The caller holds the one-run mutex.
-    pub(crate) fn replace_grants(&self, bundle: Bundle, row: PackageRow) {
+    pub(crate) fn replace_grants(&self, bundle: Bundle, row: PackageRow, stored: &Grants) {
         let current = self.current();
         let mut app = current.inputs.app.clone();
-        match Grants::parse(&row.grants) {
-            Ok(stored) => app.set_grants(&BTreeMap::from([(row.name.clone(), stored)])),
-            // The caller wrote this text a moment ago; a row that does not read is a fault to show, not to hide.
-            Err(error) => tracing::error!(event = "grant_state_unreadable", package = %row.name, %error, "grant_state_unreadable"),
-        }
+        app.set_grants(&BTreeMap::from([(row.name.clone(), stored.clone())]));
         let inputs = Arc::new(current.inputs.with_grants(app, bundle));
         let mut operator = current.operator.clone();
         match operator.iter_mut().find(|stored| stored.name == row.name) {
