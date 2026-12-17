@@ -461,6 +461,55 @@ pub enum BuildError {
         /// The path of the file in the package, with `/`.
         file: String,
     },
+    /// A help file of a package that the build refuses: a wrong id, front matter that is not valid (the reason names the
+    /// line), a file over 256 KiB, or a link out of the package (ruling 11).
+    #[error("help_topic_invalid: {file}: {reason}")]
+    HelpTopic {
+        /// The help file, relative to the app.
+        file: String,
+        /// What is wrong with it: the text after the file name in the message.
+        reason: String,
+    },
+    /// A `help://<package>:<topic>` link of a topic that names no topic of the set (ruling 22).
+    #[error("help_link_unknown: {file} links to {link}, which is no help topic of the packages of this app")]
+    HelpLink {
+        /// The topic file, relative to the app.
+        file: String,
+        /// The link as written.
+        link: String,
+    },
+    /// A relative image link of a topic that climbs out of the help directory or names no image file (ruling 24).
+    #[error("help_image_invalid: {file}: the image {image} is not an image file below the help directory of its package")]
+    HelpImage {
+        /// The topic file (or the image file, when the file is refused by the read rule), relative to the app.
+        file: String,
+        /// The image as written.
+        image: String,
+    },
+    /// A `{{token}}` of a topic that is not `server-host` and that no package of the set declares (ruling 23).
+    #[error("help_token_unknown: {file} uses the token {{{{{token}}}}}, which is not server-host and which no package declares")]
+    HelpToken {
+        /// The topic file, relative to the app.
+        file: String,
+        /// The token name.
+        token: String,
+    },
+    /// Two packages of the set declare one help token (ruling 23).
+    #[error("help_token_taken: the help token {token} is declared by the packages {}; a token belongs to one package", .packages.join(", "))]
+    HelpTokenTaken {
+        /// The token name.
+        token: String,
+        /// The packages that declare it, sorted.
+        packages: Vec<String>,
+    },
+    /// A `hiddenWhen` of a topic that is no `bool` setting of the package of the topic (rulings 29 and 34).
+    #[error("help_condition_unknown: {file} has hiddenWhen {setting}, which is no bool setting of its own package")]
+    HelpCondition {
+        /// The topic file, relative to the app.
+        file: String,
+        /// The `hiddenWhen` as written.
+        setting: String,
+    },
     /// A package's `manifest.ts` does not exist, does not parse, or imports a name or a file that is not there.
     #[error("the manifest {file} cannot be built: {}", reasons.join("; "))]
     ManifestBundle {
@@ -672,6 +721,12 @@ impl BuildError {
             BuildError::ManifestImport { .. } => "manifest_import",
             BuildError::ManifestBundle { .. } => "manifest_bundle_failed",
             BuildError::PackageFileOutside { .. } => "package_file_outside",
+            BuildError::HelpTopic { .. } => "help_topic_invalid",
+            BuildError::HelpLink { .. } => "help_link_unknown",
+            BuildError::HelpImage { .. } => "help_image_invalid",
+            BuildError::HelpToken { .. } => "help_token_unknown",
+            BuildError::HelpTokenTaken { .. } => "help_token_taken",
+            BuildError::HelpCondition { .. } => "help_condition_unknown",
             BuildError::Native(_) => "native_build_failed",
             BuildError::NativeTransform { .. } => "native_transform",
             BuildError::StalePatch { .. } => "stale_patch",
@@ -741,6 +796,11 @@ impl BuildError {
             | BuildError::PatchPackage { file, .. }
             | BuildError::NativeAsset { file, .. }
             | BuildError::ReactCompilerOtherReact { file, .. }
+            | BuildError::HelpTopic { file, .. }
+            | BuildError::HelpLink { file, .. }
+            | BuildError::HelpImage { file, .. }
+            | BuildError::HelpToken { file, .. }
+            | BuildError::HelpCondition { file, .. }
             | BuildError::IosLinkSetInvalid { file, .. } => vec![whole(Some(file))],
             BuildError::PackageFileOutside { package, file } => vec![whole(Some(&format!("packages/{package}/{file}")))],
             BuildError::ServerNodeBuiltin { chain, .. }
@@ -775,6 +835,7 @@ impl BuildError {
             | BuildError::IosLinkSetMissing
             | BuildError::FingerprintMismatch { .. }
             | BuildError::Update(_)
+            | BuildError::HelpTokenTaken { .. }
             | BuildError::BuildScript { .. }
             | BuildError::OutputNotABuild { .. }
             | BuildError::OutputOlderFormat { .. }
@@ -915,6 +976,12 @@ mod tests {
             BuildError::ManifestImport { file: text(), import: text() },
             BuildError::ManifestBundle { file: text(), reasons: vec![] },
             BuildError::PackageFileOutside { package: text(), file: text() },
+            BuildError::HelpTopic { file: text(), reason: text() },
+            BuildError::HelpLink { file: text(), link: text() },
+            BuildError::HelpImage { file: text(), image: text() },
+            BuildError::HelpToken { file: text(), token: text() },
+            BuildError::HelpTokenTaken { token: text(), packages: vec![] },
+            BuildError::HelpCondition { file: text(), setting: text() },
             BuildError::Native(vec![]),
             BuildError::NativeTransform { step: "flow-strip", file: text(), reason: text() },
             BuildError::StalePatch { patch: "x", file: text() },
@@ -984,6 +1051,12 @@ mod tests {
                 | BuildError::ManifestImport { .. }
                 | BuildError::ManifestBundle { .. }
                 | BuildError::PackageFileOutside { .. }
+                | BuildError::HelpTopic { .. }
+                | BuildError::HelpLink { .. }
+                | BuildError::HelpImage { .. }
+                | BuildError::HelpToken { .. }
+                | BuildError::HelpTokenTaken { .. }
+                | BuildError::HelpCondition { .. }
                 | BuildError::Native(_)
                 | BuildError::NativeTransform { .. }
                 | BuildError::StalePatch { .. }
