@@ -407,3 +407,54 @@ fn a_required_rust_peer_that_the_binary_lacks_is_peer_missing() {
     assert!(stderr.contains("peer_missing") && stderr.contains("fbtest") && stderr.contains("crm"), "{stderr}");
     drop(start(app.path(), private_dir().path(), &[], &[]).stop());
 }
+
+const CRM_READS: &str = "import { routes, config, secrets } from 'ferrobase:server'
+routes.get('/read', async () => Response.json({ days: config.get('syncDays'), key: await secrets.get('apiKey') }), { public: true })
+routes.get('/token', async () => {
+    try { await secrets.get('token') } catch (error) { return Response.json({ error: error.code }) }
+    return Response.json({ error: null })
+}, { public: true })
+";
+
+/// `ferrobase-test config secret set pkg.crm.apiKey --value-stdin` against the running server of `data`.
+fn set_api_key(app: &Path, data: &Path, value: &str) {
+    use std::io::Write as _;
+    let mut command = ferrobase_test(&["config", "secret", "set", "pkg.crm.apiKey", "--value-stdin", "--json"]);
+    command.args(["--data", data.to_str().unwrap(), "--public-url", PUBLIC_URL, "--app", app.to_str().unwrap()]);
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(format!("{value}\n").as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stdout));
+}
+
+/// S6: a package reads the settings and the secrets that it declares, and no key of another package, of either kind.
+/// A secret that the command stores on the running server is read by the next call with no restart. (An env value hides
+/// a stored one, so the second server has no env value for the key.)
+#[test]
+fn both_kinds_read_their_own() {
+    let app = app_naming(&["fbtest"]);
+    write_package(
+        app.path(),
+        "crm",
+        &[],
+        ", config: { syncDays: { type: 'int', default: 30, description: 'Days' } }, secrets: { apiKey: { description: 'The key' } }",
+        CRM_READS,
+    );
+    let data = private_dir();
+    config_file(data.path(), "[pkg.crm]\nsyncDays = 7\n");
+    let env = [("FERROBASE_PKG_FBTEST_TOKEN", "fb-token-one"), ("FERROBASE_PKG_CRM_API_KEY", "fb-key-one")];
+    let logged = start(app.path(), data.path(), &env, &[]);
+    assert_eq!(get(&logged.server, "/api/crm/read"), (200, r#"{"days":7,"key":"fb-key-one"}"#.to_string()));
+    assert_eq!(get(&logged.server, "/api/crm/token"), (200, r#"{"error":"secret_unknown_key"}"#.to_string()));
+    let log = logged.stop();
+    assert!(!log.contains("fb-key-one") && !log.contains("fb-token-one"), "{log}");
+
+    let logged = start(app.path(), data.path(), &env[..1], &[]);
+    assert_eq!(get(&logged.server, "/api/crm/read"), (200, r#"{"days":7,"key":null}"#.to_string()));
+    set_api_key(app.path(), data.path(), "fb-key-two");
+    assert_eq!(get(&logged.server, "/api/crm/read"), (200, r#"{"days":7,"key":"fb-key-two"}"#.to_string()));
+    set_api_key(app.path(), data.path(), "fb-key-three");
+    assert_eq!(get(&logged.server, "/api/crm/read"), (200, r#"{"days":7,"key":"fb-key-three"}"#.to_string()));
+    let log = logged.stop();
+    assert!(!log.contains("fb-key-two") && !log.contains("fb-key-three"), "{log}");
+}

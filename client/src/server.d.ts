@@ -536,6 +536,25 @@ declare module 'ferrobase:server' {
         send(options: PushSendOptions): Promise<PushSent>
     }
 
+    /** The settings of this package (`pkg.<package>.<key>`, spec 7.3). They change at a restart. */
+    export const config: {
+        /**
+         * The value of the setting `key` of this package: a text, an integer, a boolean, or a duration in ms. `undefined`
+         * when it has no value and no default. Throws `config_unknown_key` for a key that the manifest does not declare.
+         */
+        get(key: string): string | number | boolean | undefined
+    }
+
+    /**
+     * The secrets of this package (`pkg.<package>.<key>`). A secret changes at once: each call reads it again. It works in a
+     * route, a job and an `after` run; not in a guard, a hook or a data step, and not while the module loads
+     * (`unavailable_here`).
+     */
+    export const secrets: {
+        /** The secret `key` of this package, or `null`. Rejects with `secret_unknown_key` for a key that the manifest does not declare. */
+        get(key: string): Promise<string | null>
+    }
+
     /**
      * Signed tokens for public routes: stateless (no table), so a token cannot be revoked before its end; a use that must be
      * revocable is a code (`codes`). The token is HMAC-SHA-256 signed with a key that the server holds and that server code

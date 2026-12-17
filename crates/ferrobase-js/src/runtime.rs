@@ -21,6 +21,7 @@ use rquickjs::{ArrayBuffer, Ctx, Function, Object, Persistent, Promise, Runtime,
 use crate::call::{Begun, CallEnd, CallEvent, CallStart, EventSink, RuntimeKind, ThreadGone};
 use crate::engine::{Engine, Fired};
 use crate::error::{Thrown, cut, escape_control};
+use crate::package_config::PackageConfig;
 use crate::routes::MAX_ROUTE_PATH_BYTES;
 use crate::side::Taken;
 use crate::table::{
@@ -166,6 +167,8 @@ pub(crate) struct Start {
     pub(crate) timer: Arc<dyn HookTimer>,
     /// The source map of the bundle, for the stack of a load that fails on the thread; `None` with no map.
     pub(crate) stacks: Option<Arc<StackMap>>,
+    /// The settings of the packages, for `config.get`.
+    pub(crate) package_config: Arc<PackageConfig>,
 }
 
 /// What the owner of a runtime thread and the thread share.
@@ -593,7 +596,7 @@ impl RuntimeThread {
         timer: Arc<dyn HookTimer>,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
         let stacks = StackMap::of_bundle(bundle)?.map(Arc::new);
-        RuntimeThread::start_mapped(bundle, settings, kind, timer, stacks)
+        RuntimeThread::start_mapped(bundle, settings, kind, timer, stacks, Arc::default())
     }
 
     /// As `start_kind`, with the source map that the pool read one time for its generation.
@@ -603,8 +606,9 @@ impl RuntimeThread {
         kind: RuntimeKind,
         timer: Arc<dyn HookTimer>,
         stacks: Option<Arc<StackMap>>,
+        package_config: Arc<PackageConfig>,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
-        RuntimeThread::spawn(Start { bundle: Arc::new(bundle.clone()), settings: *settings, kind, timer, stacks })
+        RuntimeThread::spawn(Start { bundle: Arc::new(bundle.clone()), settings: *settings, kind, timer, stacks, package_config })
     }
 
     fn spawn(start: Start) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
@@ -1012,6 +1016,8 @@ pub(crate) struct State {
     /// The `CryptoKey`s of `crypto.subtle`. The key bytes stay here; it is dropped with the runtime.
     keys: RefCell<crate::web_crypto::KeyTable>,
     control: Arc<Control>,
+    /// The settings of the packages (`config.get`): the pool's, one value for the pool's life.
+    package_config: Arc<PackageConfig>,
     /// The imports that the resolver of the load refused (the structured source of `ImportRefused`).
     pub(crate) refusals: Arc<crate::resolver::Refusals>,
 }
@@ -1082,7 +1088,7 @@ fn field_text(record: &Object<'_>, name: &'static str) -> rquickjs::Result<Strin
 const MAX_FIELD_NAME_BYTES: usize = 16;
 
 impl State {
-    pub(crate) fn new(control: Arc<Control>) -> State {
+    pub(crate) fn new(control: Arc<Control>, package_config: Arc<PackageConfig>) -> State {
         State {
             open: Cell::new(false),
             raw: RefCell::default(),
@@ -1102,6 +1108,7 @@ impl State {
             ids: RefCell::default(),
             keys: RefCell::default(),
             control,
+            package_config,
             refusals: Arc::default(),
         }
     }
@@ -1120,6 +1127,29 @@ impl State {
         match failed {
             Some(error) => Err(native_error("newId", &format!("no random bytes: {error}"))),
             None => Ok(id),
+        }
+    }
+
+    /// The native `configGet` of the package `package`.
+    ///
+    /// A key that the package does not declare throws an `Error` whose message starts `config_unknown_key:` (the JS half
+    /// gives it its `code`). A declared key with no value is `undefined`.
+    fn config_get<'js>(&self, ctx: &Ctx<'js>, package: &PackageName, key: &str) -> rquickjs::Result<Value<'js>> {
+        use rquickjs::IntoJs;
+        let thrown = |message: String| rquickjs::Exception::throw_message(ctx, &message);
+        match self.package_config.get(package, key) {
+            None => Err(thrown(format!("config_unknown_key: the package {} declares no setting {key}", package.as_str()))),
+            Some(None | Some(serde_json::Value::Null)) => Ok(Value::new_undefined(ctx.clone())),
+            Some(Some(serde_json::Value::String(text))) => text.as_str().into_js(ctx),
+            Some(Some(serde_json::Value::Bool(flag))) => flag.into_js(ctx),
+            Some(Some(serde_json::Value::Number(number))) => match (number.as_i64(), number.as_f64()) {
+                (Some(whole), _) => whole.into_js(ctx),
+                (None, Some(real)) => real.into_js(ctx),
+                (None, None) => Err(thrown(format!("config_invalid_value: the setting {key} is a number that JS cannot hold"))),
+            },
+            Some(Some(serde_json::Value::Array(_) | serde_json::Value::Object(_))) => {
+                Err(thrown(format!("config_invalid_value: the setting {key} is not a text, a number or a boolean")))
+            }
         }
     }
 
@@ -1602,6 +1632,15 @@ pub(crate) fn set_package_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, packag
         "request",
         Property::from(Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<Promise<'js>> {
             requests.request(&ctx, text, Asker::Package(owner.clone()))
+        })?),
+    )?;
+    // `config.get` (ruling 15): the settings are the pool's and do not change in the life of the runtime, so the read is sync.
+    let settings = state.clone();
+    let owner = package.clone();
+    natives.prop(
+        "configGet",
+        Property::from(Function::new(ctx.clone(), move |ctx: Ctx<'js>, key: String| -> rquickjs::Result<Value<'js>> {
+            settings.config_get(&ctx, &owner, &key)
         })?),
     )?;
     let with_bytes = state.clone();

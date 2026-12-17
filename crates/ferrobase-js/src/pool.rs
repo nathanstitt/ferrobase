@@ -359,6 +359,8 @@ pub(crate) struct Shared {
     generations: Mutex<Vec<Weak<Generation>>>,
     /// The limits of a write runtime.
     runtime: RuntimeSettings,
+    /// The settings of the packages: each runtime that restarts reads them (`config.get`).
+    pub(crate) package_config: Arc<PackageConfig>,
     /// The subscriber of the log of the pool's threads: the one of the thread that started the pool.
     pub(crate) dispatch: tracing::Dispatch,
     /// The client sessions that can wait.
@@ -452,6 +454,7 @@ impl Shared {
                 RuntimeKind::Write,
                 self.timer.clone(),
                 generation.stacks.clone(),
+                self.package_config.clone(),
             )
         })?;
         if !same_table(&raw, &generation.table) {
@@ -506,8 +509,11 @@ fn load(
             .iter()
             .map(|(runtime, kind)| {
                 let (bundle, timer, kind, stacks) = (&bundle, timer.clone(), *kind, stacks.clone());
+                let config = settings.package_config.clone();
                 scope.spawn(move || {
-                    tracing::dispatcher::with_default(dispatch, || RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks))
+                    tracing::dispatcher::with_default(dispatch, || {
+                        RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks, config)
+                    })
                 })
             })
             .collect();
@@ -642,6 +648,7 @@ impl Pool {
             generations: Mutex::new(vec![Arc::downgrade(&generation)]),
             current: Mutex::new(generation),
             runtime: settings.runtime,
+            package_config: settings.package_config.clone(),
             dispatch,
             queue_limit: settings.queue_limit,
             queue_wait: settings.queue_wait,
@@ -1178,7 +1185,6 @@ impl Pool {
     /// The attached secrets of the packages. Not public: a Rust package holds the pool (`PackageContext::pool`) and must not
     /// read the secrets of another package. The natives of the package instances read it (Task 6).
     #[must_use]
-    #[expect(dead_code, reason = "the natives of the package instances read it in Task 6 of plan 4b")]
     pub(crate) fn package_secrets(&self) -> Option<Arc<dyn PackageSecrets>> {
         self.package_secrets.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }

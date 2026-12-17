@@ -6,9 +6,9 @@ use std::net::TcpListener;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ferrobase_data::PackageName;
 use ferrobase_data::package_scope::PackageDb;
-use ferrobase_js::{PackageSecretError, PackageSecrets, Pool};
+use ferrobase_data::{PackageName, User};
+use ferrobase_js::{PackageSecretError, PackageSecrets, Pool, RegistryAnswer, RegistryError, RegistryValue};
 use zeroize::Zeroizing;
 
 use crate::manifest::ManifestError;
@@ -29,6 +29,68 @@ pub struct PackageError {
 
 /// The pool of the current generation, as a function: `None` while the server starts or stops.
 pub type PoolSource = Arc<dyn Fn() -> Option<Arc<Pool>> + Send + Sync>;
+
+/// What a Rust package can reach of the pool: the registrations and the packages. The pool has `attach_*` functions that
+/// replace its stores (the secrets of the packages, the token key, files, mail, push); this handle has none of them, and it
+/// does not give the `Pool` back. The secrets of a package are `PackageContext::secret`, which reads its own keys only.
+///
+/// ```compile_fail
+/// fn replace(pool: ferrobase_packages::rust_package::PackagePool, secrets: std::sync::Arc<dyn ferrobase_js::PackageSecrets>) {
+///     pool.attach_package_secrets(secrets);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn replace(pool: ferrobase_packages::rust_package::PackagePool) -> std::sync::Arc<ferrobase_js::Pool> {
+///     pool.0
+/// }
+/// ```
+///
+/// The twin: what the handle gives compiles.
+///
+/// ```
+/// fn read(pool: &ferrobase_packages::rust_package::PackagePool) -> u64 {
+///     let _packages = pool.access();
+///     pool.generation()
+/// }
+/// ```
+#[derive(Clone)]
+pub struct PackagePool(Arc<Pool>);
+
+impl PackagePool {
+    /// The installed packages and the peers of each.
+    #[must_use]
+    pub fn access(&self) -> Arc<ferrobase_data::PackageAccess> {
+        self.0.access()
+    }
+
+    /// The number of the generation of the server code that the pool serves.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.0.generation().0
+    }
+
+    /// The values that the packages provide to the data registry `name`.
+    ///
+    /// # Errors
+    /// `RegistryError::Unknown` when the catalogue has no `name`; `RegistryError::Form` for a function registry.
+    pub fn registry_data(&self, name: &str) -> Result<Vec<RegistryValue>, RegistryError> {
+        self.0.registry_data(name)
+    }
+
+    /// Calls the entries of the function registry `name`.
+    ///
+    /// # Errors
+    /// `RegistryError::Unknown` when the catalogue has no `name`; `RegistryError::Form` for a data registry.
+    pub async fn call_registry(
+        &self,
+        name: &str,
+        input: &serde_json::Value,
+        caller: Option<&User>,
+    ) -> Result<Vec<RegistryAnswer>, RegistryError> {
+        self.0.call_registry(name, input, caller).await
+    }
+}
 
 /// What the binary gives a Rust package (ruling 18).
 pub struct PackageContext {
@@ -66,10 +128,11 @@ impl PackageContext {
         &self.db
     }
 
-    /// The pool of the current generation, `None` while the server starts or stops.
+    /// The pool of the current generation, `None` while the server starts or stops. The handle reads only: a package cannot
+    /// attach or replace a service of the pool.
     #[must_use]
-    pub fn pool(&self) -> Option<Arc<Pool>> {
-        (self.pool)()
+    pub fn pool(&self) -> Option<PackagePool> {
+        (self.pool)().map(PackagePool)
     }
 
     /// A setting by its short key: `None` for an unknown key or no value.

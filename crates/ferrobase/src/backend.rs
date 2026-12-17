@@ -36,6 +36,7 @@ use crate::{
     files_http::MasterFileKey,
     mail_service::{AuthCredentials, MailService, PASSWORD_KEY},
     mail_settings::MailSettings,
+    package_secrets::AuthPackageSecrets,
     push_service::PushService,
     push_settings::PushSettings,
     routes_http::MasterTokenKey,
@@ -665,6 +666,8 @@ pub(crate) fn finish_backend(
         // one `Pusher` of the backend is made here, and the routes and the pool share it.
         let push = PushService::open(push_settings, &auth.data, &service, database.clock()).map_err(StartFailure::After)?;
         pool.attach_push(push.clone());
+        // `secrets.get` of server code and `PackageContext::secret` of a Rust package read the stored secrets at each call.
+        pool.attach_package_secrets(Arc::new(AuthPackageSecrets::new(&service, &inputs.app)));
         // The keys of `tokens` and `codes` are sub-keys of the master key of the service (plan 3b, ruling 23): there is no
         // key file of their own. A route that runs before this point cannot, because the hub takes no connection yet.
         pool.attach_token_key(Arc::new(MasterTokenKey::of(&service)));
