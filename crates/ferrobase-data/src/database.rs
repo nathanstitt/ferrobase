@@ -2995,7 +2995,8 @@ pub(crate) enum WriterCommand {
     /// Panics on the writer thread: the writer dies (`WriterEnd::Died`).
     #[cfg(any(test, feature = "test-support"))]
     PanicForTests,
-    /// A system write of the auth crate (part 1c, spec 5.4): in the auth scope, with full authority and no session.
+    /// A system write of the auth crate (part 1c, spec 5.4): in the auth scope, with full authority and no session. It
+    /// also carries the write of a Rust package (`package_write`), which runs outside the auth scope.
     System {
         /// False for the write of a Rust package, which runs outside the auth scope.
         in_scope: bool,

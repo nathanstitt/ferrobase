@@ -259,13 +259,78 @@ fn ddl_is_refused() {
     }
     let error = db.read(|conn| conn.execute_batch("CREATE TEMP TABLE t (a)")).expect_err("a read has no DDL");
     assert_eq!(error.code(), "package_scope", "{error:?}");
-    let objects: i64 = fx
-        .db
-        .with_writer(|conn| count(conn, "SELECT count(*) FROM sqlite_schema WHERE name IN ('_demo_x') OR sql LIKE '%writable%'"))
-        .expect("writer")
-        .expect("count");
-    assert_eq!(objects, 0);
-    fx.count("_demo_state");
+    let made: i64 =
+        fx.db.with_writer(|conn| count(conn, "SELECT count(*) FROM sqlite_schema WHERE name = '_demo_x'")).expect("writer").expect("count");
+    assert_eq!(made, 0, "the refused CREATE TABLE made nothing");
+    let columns: i64 =
+        fx.db.with_writer(|conn| count(conn, "SELECT count(*) FROM pragma_table_info('_demo_state')")).expect("writer").expect("columns");
+    assert_eq!(columns, 2, "the refused DROP and ALTER left the table as it was");
+    assert_eq!(fx.count("_demo_state"), 0);
+}
+
+/// The value of `_meta.seq`, read on the raw writer.
+fn seq(fx: &Fx) -> i64 {
+    fx.db.with_writer(|conn| count(conn, "SELECT value FROM _meta WHERE key = 'seq'")).expect("writer").expect("seq")
+}
+
+/// A package cannot end, restart or nest the transaction of the writer: each statement is refused.
+#[test]
+fn a_transaction_statement_is_refused() {
+    let fx = open();
+    let db = fx.demo();
+    for sql in ["COMMIT", "ROLLBACK", "BEGIN", "SAVEPOINT s", "RELEASE s"] {
+        let error = refused_write(&db, sql);
+        assert_eq!(error.code(), "package_scope", "{sql}: {error:?}");
+    }
+    let error = db.read(|conn| conn.execute_batch("BEGIN")).expect_err("a read cannot begin");
+    assert_eq!(error.code(), "package_scope", "{error:?}");
+}
+
+/// A `COMMIT` of a package, then a write, then a failure: nothing is committed, and the sequence number stays.
+#[test]
+fn a_commit_inside_a_write_commits_nothing() {
+    let fx = open();
+    let db = fx.demo();
+    let before = seq(&fx);
+    let error = db
+        .write(|tx| {
+            let _ignored = tx.execute_batch("COMMIT");
+            tx.execute("INSERT INTO _demo_state (id) VALUES ('kept?')", []).map_err(storage)?;
+            Err::<(), _>(WriteError::Storage("the package failed".into()))
+        })
+        .expect_err("fails");
+    assert_eq!(error.code(), "package_scope", "{error:?}");
+    assert_eq!(fx.count("_demo_state"), 0);
+    let error = db
+        .write(|tx| {
+            let _ignored = tx.execute_batch("COMMIT");
+            tx.execute("INSERT INTO demo_items (id, title) VALUES ('i1', 'a')", []).map_err(storage)?;
+            Ok(())
+        })
+        .expect_err("fails");
+    assert_eq!(error.code(), "package_scope", "{error:?}");
+    assert_eq!((fx.count("demo_items"), seq(&fx)), (0, before));
+    let error = db
+        .write(|tx| {
+            tx.execute("INSERT INTO _demo_state (id) VALUES ('early')", []).map_err(storage)?;
+            let _ignored = tx.execute_batch("ROLLBACK; BEGIN");
+            Ok(())
+        })
+        .expect_err("fails");
+    assert_eq!(error.code(), "package_scope", "{error:?}");
+    assert_eq!(fx.count("_demo_state"), 0);
+}
+
+/// A statement that one package prepared and cached on a pooled reader is not run again for another package unjudged.
+#[test]
+fn a_cached_statement_of_one_package_is_judged_again_for_another() {
+    let fx = open();
+    let sql = "SELECT count(*) FROM _other_state";
+    let cached = |db: &PackageDb| db.read(move |conn| conn.prepare_cached(sql)?.query_row([], |row| row.get::<_, i64>(0)));
+    let owner = fx.package_db("other", &["_other_state"], &[]);
+    assert_eq!(cached(&owner).expect("the owner reads it"), 0);
+    let error = cached(&fx.demo()).expect_err("another package is refused");
+    assert_eq!(error.code(), "package_scope", "{error:?}");
 }
 
 /// D3: `PackageDb` runs outside the auth scope: no guarded column of `users` is writable (the guard of the auth crate

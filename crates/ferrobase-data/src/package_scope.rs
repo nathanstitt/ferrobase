@@ -80,6 +80,10 @@ impl PackageScope {
             | AuthAction::Detach { .. } => {
                 Err(format!("{CODE}: the package {} cannot change the schema; it changes its tables in its migrations", self.package))
             }
+            // The writer owns the transaction: a package that ends it commits a part of the batch with no sequence number.
+            AuthAction::Transaction { .. } | AuthAction::Savepoint { .. } => {
+                Err(format!("{CODE}: the package {} cannot begin, end or nest a transaction", self.package))
+            }
             _ => Ok(()),
         }
     }
