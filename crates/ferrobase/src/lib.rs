@@ -43,6 +43,7 @@ pub mod rate_window;
 mod reload;
 pub mod routes_http;
 pub mod rust_packages;
+pub mod rust_runtime;
 mod schema;
 pub mod schema_version;
 pub mod serve_settings;
@@ -1045,6 +1046,7 @@ where
         backup,
         control,
         tls,
+        rust,
     } = tokio::select! {
         started = start => started?,
         signal = &mut stop => {
@@ -1140,6 +1142,10 @@ where
         };
         test_server::control_router(Arc::new(running), listener_port)
     });
+    // The routes of the Rust packages: a value of this start, so a restart of the process (the one way a state changes) is
+    // the one way that they change.
+    let rust_routes = rust.routes.clone();
+    let rust_source: rust_runtime::RoutesSource = Arc::new(move || rust_routes.clone());
     // The caller of a route is the identity of 1c's authenticator, and `request.url` has the public origin.
     let route_service = routes_http::RouteService::new(
         Box::new({
@@ -1151,7 +1157,9 @@ where
         mail.settings().public_origin(),
         Arc::new(ferrobase_data::SystemClock),
     )
-    .with_plain_http(plain_http.clone());
+    .with_plain_http(plain_http.clone())
+    .with_rust(rust_source.clone());
+    let top_level = rust_runtime::TopLevel::new(rust_source, Arc::new(routes_http::AuthRouteCaller::of(&mail)), plain_http.clone());
     let routes = routes_http::router(Arc::new(route_service));
     let redirect = matches!(file_settings.store, file_settings::StoreChoice::S3(ref keys) if keys.redirect);
     let file_routes = files_http::router(Arc::new(
@@ -1178,7 +1186,7 @@ where
     };
     // The auth guard and the throttle of routes read the peer address (`ConnectInfo`).
     let port80_rule = plain_http.clone();
-    let app = http::app_router(hub.clone(), plain_http, api(auth_http), routes, site, ota);
+    let app = http::app_router(hub.clone(), plain_http, api(auth_http), routes, site, ota, top_level);
     // With TLS on, each answer carries HSTS (ruling 10), also the loopback one. An answer that hyper makes before the
     // router sees the request (a head that does not parse, a head over the limit) cannot carry it: no layer is below hyper.
     let (loopback_app, tls_handle, tls_guard, mut servers) = match tls {
@@ -1248,6 +1256,10 @@ where
     if tokio::time::timeout(backend::STOP_LIMIT, hub.close_all(ferrobase_sync::server::CLOSE_GOING_AWAY, "the server stops")).await.is_err()
     {
         tracing::warn!(event = "sockets_not_closed", "the sync sockets did not close in time; the database closes now");
+    }
+    // The services of the Rust packages use the database and the pool: they end before both.
+    if tokio::time::timeout(backend::STOP_LIMIT, rust.stop()).await.is_err() {
+        tracing::warn!(event = "packages_not_stopped", "the services of a Rust package did not end in time; the database closes now");
     }
     // Each mail that still waits for a worker is logged as dropped (1c review 22, item 4).
     mail.close_mail();
@@ -1337,6 +1349,8 @@ struct Started {
     control: backend::Control,
     /// The TLS service and its listeners, when `tls.mode` is on (plan 1e-8).
     tls: Option<tls_service::TlsStarted>,
+    /// The Rust packages that run: their routers, and their services, which end before the pool, the jobs and the database.
+    rust: rust_runtime::RustRunning,
 }
 
 /// The `SIGHUP` signals that the first step of `main` catches (`catch_hangups`), for `serve_until` or for
@@ -1468,6 +1482,8 @@ async fn start(
     }
     // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
     let app = App::load(app_dir, &auth_inputs.settings.manager_roles, rust.clone()).await?;
+    // Before the database opens: two paths that overlap are a fault of the set of packages, not of the data.
+    rust_runtime::check_paths(&app)?;
     let base_set = reload::base_set_of(&app);
     let setting_keys = reload::setting_keys_of(&app);
     let package_settings = package_settings::resolve_package_settings(&app, &package_layers, &mut registry)?;
@@ -1563,9 +1579,22 @@ async fn start(
     // is not used here, so a test server never sends a push out of the machine.
     let capture_only = push_settings::PushSettings::default();
     let push_settings = if settings.harness.is_some() { &capture_only } else { &settings.push };
-    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files, mail: mailer, push } =
-        backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, push_settings, pre_migration.as_ref())
-            .map_err(StartFailure::into_error)?;
+    let backend::Backend {
+        hub,
+        database,
+        pool,
+        jobs,
+        cron,
+        schema_version: version,
+        ledger,
+        seq,
+        auth,
+        files,
+        mail: mailer,
+        push,
+        rust: _,
+    } = backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, push_settings, pre_migration.as_ref())
+        .map_err(StartFailure::into_error)?;
     if settings.files.s3_keys_unused {
         tracing::warn!(
             event = "files_s3_keys_unused",
@@ -1607,7 +1636,23 @@ async fn start(
         )?),
         false => None,
     };
-    server_ops::ServerOps { backup: backup_open.clone(), push: Some(push.clone()) }.install(&auth)?;
+    // The Rust packages start after the backend and before the ops: the op `package.list` has their states when it is set.
+    // A package that is active and does not start stops the start of the server (`package_start_failed`).
+    let weak_pool = Arc::downgrade(&pool);
+    let rust_running = rust_runtime::start_rust_packages(rust_runtime::RustStart {
+        app: &inputs.app,
+        layers: &package_layers,
+        registry: &registry,
+        auth: &auth,
+        database: &database,
+        pool: Arc::new(move || weak_pool.upgrade()),
+        config: &inputs.package_config,
+        secrets: Arc::new(package_secrets::AuthPackageSecrets::new(&auth, &inputs.app)),
+        listeners: std::collections::BTreeMap::new(),
+    })
+    .await?;
+    let packages = server_ops::PackageList { database: database.clone(), states: rust_running.states.clone() };
+    server_ops::ServerOps { backup: backup_open.clone(), push: Some(push.clone()), packages: Some(packages) }.install(&auth)?;
     let backup = backup_open.map(|service| backup_service::start_schedule(&service, database.clock()));
     let control = backend::start_control(auth.clone(), data).await?;
 
@@ -1658,6 +1703,7 @@ async fn start(
         backup,
         control,
         tls,
+        rust: rust_running,
     })
 }
 

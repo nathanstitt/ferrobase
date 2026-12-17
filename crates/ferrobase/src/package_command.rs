@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::{
     app::{Package, PackageLoadFailed, base_set},
     migrate::{Outcome, database_file},
+    rust_runtime::PackageState,
 };
 
 /// One line of the failures of a check: what a script reads as `{code, package, message}`.
@@ -19,40 +20,88 @@ struct Failure {
     message: String,
 }
 
-/// `ferrobase package list --data <dir> [--json]`: the rows of `_packages`. It opens the database read-only and takes no
-/// lock, so it runs beside a server; it never creates the database.
+/// `ferrobase package list --data <dir> [--json]`: the rows of `_packages`, with the state of each Rust package (ruling 23).
+/// A server that runs on `data` gives the rows and the state that it decided (`stateSource` is `server`); with no server
+/// the command opens the database read-only, takes no lock and computes the state from the env, the `.env` file, the
+/// configuration file and the stored secrets (`stateSource` is `offline`). It never creates the database.
 ///
 /// # Errors
-/// A data directory with no database, and a database that cannot be read.
-pub fn list(data: &Path, json: bool) -> anyhow::Result<Outcome> {
+/// A data directory with no database, a database that cannot be read, and an answer of the server that is not a list.
+pub async fn list(data: &Path, json: bool) -> anyhow::Result<Outcome> {
+    let packages = match from_server(data).await? {
+        Some(packages) => packages,
+        None => offline_rows(data)?,
+    };
+    let stdout = if json { document(&json!({ "packages": packages })) } else { list_text(&packages) };
+    Ok(Outcome { code: 0, stdout, stderr: String::new() })
+}
+
+/// The rows that the server on `data` answers, or `None` when no server runs or the server has no `package.list` (a `dev`
+/// server starts its Rust packages after it sets its ops).
+async fn from_server(data: &Path) -> anyhow::Result<Option<Vec<Value>>> {
+    let Some(stream) = ferrobase_auth::control::reach_socket(data).map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?
+    else {
+        return Ok(None);
+    };
+    let request = json!({"v": ferrobase_auth::control::VERSION, "op": "package.list", "args": {}});
+    let answer =
+        ferrobase_auth::control::call(stream, &request).await.map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
+    if answer["ok"] == true {
+        let packages = answer["result"]["packages"].as_array().context("the server did not answer a list of packages")?;
+        return Ok(Some(packages.clone()));
+    }
+    if answer["error"]["code"] == "unknown_op" {
+        return Ok(None);
+    }
+    anyhow::bail!("the server refused package.list: {}", answer["error"]["message"].as_str().unwrap_or("no message"))
+}
+
+/// The rows of the database of `data`, read with no lock, and the state of each Rust row computed here.
+fn offline_rows(data: &Path) -> anyhow::Result<Vec<Value>> {
     let file = database_file(data)?;
     let conn = connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("cannot open {} to read", file.display()))?;
     let rows = rows_on(&conn).with_context(|| format!("cannot read the installed packages of {}", file.display()))?;
-    let stdout = if json { document(&list_json(&rows)?) } else { list_text(&rows) };
-    Ok(Outcome { code: 0, stdout, stderr: String::new() })
+    let rust: Vec<&str> = rows.iter().filter(|row| row.kind == "rust").map(|row| row.name.as_str()).collect();
+    let states = crate::rust_runtime::offline_states(data, &rust)?;
+    rows_json(&rows, &states, "offline")
 }
 
-/// One line for each row: `name  kind  origin  version  source`.
-fn list_text(rows: &[PackageRow]) -> String {
-    if rows.is_empty() {
+/// One line for each row: `name  kind  origin  version  source`, and for a Rust package its state and the keys that it
+/// misses.
+fn list_text(packages: &[Value]) -> String {
+    if packages.is_empty() {
         return "no packages recorded\n".to_string();
     }
     let mut text = String::new();
-    for row in rows {
-        let line = format!("{}  {}  {}  {}  {}", row.name, row.kind, row.origin, row.version, row.source);
+    for package in packages {
+        let field = |name: &str| package[name].as_str().unwrap_or_default().to_owned();
+        let mut line = format!("{}  {}  {}  {}  {}", field("name"), field("kind"), field("origin"), field("version"), package["source"]);
+        if let Some(state) = package["state"].as_str() {
+            line.push_str(&format!("  {state}"));
+            let missing: Vec<&str> = package["missing"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if !missing.is_empty() {
+                line.push_str(&format!("  (no value for {})", missing.join(", ")));
+            }
+        }
         text.push_str(&ferrobase_build::printable(&line));
         text.push('\n');
     }
     text
 }
 
-fn list_json(rows: &[PackageRow]) -> anyhow::Result<Value> {
+/// The JSON of each row of `_packages`, with the `state` of a Rust package in `states` (`null` for another row), its
+/// `missing` keys, and `stateSource`: `server` or `offline`.
+///
+/// # Errors
+/// A column that is not JSON.
+pub fn rows_json(rows: &[PackageRow], states: &[PackageState], source: &str) -> anyhow::Result<Vec<Value>> {
     let mut packages = Vec::with_capacity(rows.len());
     for row in rows {
         let parse = |column: &str, text: &str| {
             serde_json::from_str::<Value>(text).with_context(|| format!("the column {column} of the package {} is not JSON", row.name))
         };
+        let state = states.iter().find(|state| state.package == row.name);
         packages.push(json!({
             "name": row.name,
             "kind": row.kind,
@@ -60,9 +109,12 @@ fn list_json(rows: &[PackageRow]) -> anyhow::Result<Value> {
             "version": row.version,
             "source": parse("source", &row.source)?,
             "grants": parse("grants", &row.grants)?,
+            "state": state.map(|state| state.state),
+            "missing": state.map_or_else(Vec::new, |state| state.missing.clone()),
+            "stateSource": source,
         }));
     }
-    Ok(json!({ "packages": packages }))
+    Ok(packages)
 }
 
 /// `ferrobase package check --app <dir> [--json]`: the base set (manifests, set check, order) with no database. Exit 0

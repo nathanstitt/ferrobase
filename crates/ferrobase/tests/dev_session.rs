@@ -1123,3 +1123,32 @@ async fn a_native_only_file_does_not_fail_the_web_build() {
     built(h.event().await);
     h.stop().await;
 }
+
+/// The `package.json` of the fixture with `fbtest` named in `ferrobase.packages`.
+const FBTEST_PACKAGE_JSON: &str =
+    r#"{ "name": "fixture-dev", "private": true, "version": "0.0.0", "type": "module", "ferrobase": { "packages": ["fbtest"] } }"#;
+
+/// R6: `ferrobase dev` of an app that names `fbtest` serves its route through the dev router when the secret has a value
+/// (here from an env file, with mode 0600). The twin: with no value the package is inactive, and the same route is 503.
+#[tokio::test]
+async fn dev_serves_a_rust_package() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let env_file = dir.path().join("token.env");
+    std::fs::write(&env_file, "FERROBASE_PKG_FBTEST_TOKEN=t1\n").unwrap();
+    std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let added = [("package.json", FBTEST_PACKAGE_JSON)];
+    let active = Harness::start(&fixture(), &added, |options| options.settings.auth.env_file = Some(env_file.clone())).await;
+    let (status, body) = active.get("/api/fbtest/state").await;
+    assert_eq!((status, serde_json::from_str::<Value>(&body).ok()), (200, Some(json!({"greeting": "hello", "tokens": 0}))), "{body}");
+    active.stop().await;
+
+    let inactive = Harness::start(&fixture(), &added, |_| {}).await;
+    let (status, body) = inactive.get("/api/fbtest/state").await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("package_inactive") && body.contains("pkg.fbtest.token"), "{body}");
+    inactive.stop().await;
+}

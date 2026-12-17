@@ -40,6 +40,7 @@ use crate::{
     push_service::PushService,
     push_settings::PushSettings,
     routes_http::MasterTokenKey,
+    rust_runtime::RustRunning,
     schema_version,
     store_service::{START_SWEEP_LIMIT, StoreStart, open_store, start_store, sweep_at_start},
     types_command,
@@ -128,7 +129,9 @@ impl Control {
 ///
 /// The hook of the ops is set already, or the socket did not start.
 pub(crate) async fn start_backend_control(backend: &Backend, data: &Path) -> anyhow::Result<Control> {
-    crate::server_ops::ServerOps { backup: None, push: Some(backend.push.clone()) }.install(&backend.auth)?;
+    // `dev` starts its Rust packages after this call, so the op `package.list` has no states here: `package list` reads the
+    // state offline from a `dev` server.
+    crate::server_ops::ServerOps { backup: None, push: Some(backend.push.clone()), packages: None }.install(&backend.auth)?;
     start_control(backend.auth.clone(), data).await
 }
 
@@ -334,6 +337,9 @@ pub(crate) struct Backend {
     pub mail: Arc<MailService>,
     /// The push of the backend: the one `Pusher` of the process, the devices of auth and the rate.
     pub push: Arc<PushService>,
+    /// The Rust packages that run on this backend. `None` from [`finish_backend`]: `dev` starts them after the backend
+    /// (they start asynchronously), and its stop ends them before the pool, the jobs and the database. `serve` keeps its own.
+    pub rust: Option<RustRunning>,
 }
 
 /// The longest time that the stop of a backend ([`Backend::stop_until`]) waits for the sync sockets and the database.
@@ -352,6 +358,9 @@ pub(crate) enum StopError {
     /// The writer thread of the database, or the thread that stopped it, panicked.
     #[error("the database did not stop cleanly: a thread of it panicked")]
     Panicked,
+    /// The services of a Rust package did not end in the limit.
+    #[error("the services of a Rust package did not stop in {} s", STOP_LIMIT.as_secs())]
+    Packages,
 }
 
 /// Why a backend stops: the close code and reason that its sync sockets get.
@@ -384,11 +393,19 @@ impl Backend {
     pub(crate) async fn stop_until(self, stop: Stop, limit: impl Future<Output = ()>) -> Result<(), StopError> {
         tokio::pin!(limit);
         let (code, reason) = stop.close();
-        let Backend { hub, database, pool, jobs, cron, auth, files, mail, push, .. } = self;
+        let Backend { hub, database, pool, jobs, cron, auth, files, mail, push, rust, .. } = self;
         tokio::select! {
             biased;
             () = hub.close_all(code, reason) => {}
             () = &mut limit => return Err(StopError::Sockets),
+        }
+        // The services of the Rust packages use the database and the pool: they end before both.
+        if let Some(rust) = rust {
+            tokio::select! {
+                biased;
+                () = rust.stop() => {}
+                () = &mut limit => return Err(StopError::Packages),
+            }
         }
         // Each mail that still waits for a worker is logged as dropped (1c review 22, item 4); the service holds the
         // database, so it goes before the stop of the database. Other holders of the service (the hub's authenticator, a
@@ -684,7 +701,7 @@ pub(crate) fn finish_backend(
     });
     match started {
         Ok((schema_version, ledger, seq, jobs, cron, auth, files, mail, push)) => {
-            Ok(Backend { hub, database, pool, jobs, cron, schema_version, ledger, seq, auth, files, mail, push })
+            Ok(Backend { hub, database, pool, jobs, cron, schema_version, ledger, seq, auth, files, mail, push, rust: None })
         }
         Err(failure) => {
             // The hub can hold the pool, and the pool the database: neither is used again.

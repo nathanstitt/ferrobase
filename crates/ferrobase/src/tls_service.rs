@@ -279,7 +279,8 @@ mod tests {
     /// The app of `serve` with the plain HTTP rule of a deployment with no trusted proxy, and no file.
     fn app() -> Router {
         let rule = PlainHttpPeers::LoopbackAndProxies(Vec::new());
-        crate::http::app_router(Hub::new(), rule, Router::new(), Router::new(), Arc::new(Site::new(Arc::new(StaticSite::empty()))), None)
+        let site = Arc::new(Site::new(Arc::new(StaticSite::empty())));
+        crate::http::app_router(Hub::new(), rule, Router::new(), Router::new(), site, None, crate::rust_runtime::TopLevel::none())
     }
 
     fn rule() -> PlainHttpPeers {

@@ -25,7 +25,7 @@ use anyhow::Context;
 use axum::{
     Router,
     extract::{ConnectInfo, Query, RawQuery, Request, WebSocketUpgrade},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, get},
@@ -65,6 +65,7 @@ use crate::{
     Settings,
     build_command::{printable, printable_lines},
     files_http, lock_data_dir, push_http, routes_http,
+    rust_runtime::{RoutesSource, RustRoutes, TopLevel},
 };
 use ferrobase_data::files::Files;
 /// What a dev session is made from.
@@ -756,6 +757,10 @@ struct Shared {
     /// The files service of the backend that runs, for the file routes; `None` while no backend runs (no file is found).
     /// It changes with the pool, at the same places.
     files: Arc<RwLock<Option<Arc<Files>>>>,
+    /// The routes of the Rust packages of the backend that runs: empty while no backend runs. A getter reads it at each
+    /// request, as the pool, so that a restart of the backend does not leave the routers of the old database in service.
+    /// It is a field of this session, not a static.
+    rust: Arc<RwLock<RustRoutes>>,
     /// The router of `/api/` of the auth service of the backend that runs (part 1c); `None` while no backend runs
     /// (`/api/` is 503).
     api: Arc<tokio::sync::RwLock<Option<Router>>>,
@@ -779,6 +784,16 @@ impl Shared {
 
     fn set_files(&self, files: Option<Arc<Files>>) {
         *self.files.write().unwrap_or_else(PoisonError::into_inner) = files;
+    }
+
+    fn set_rust(&self, routes: RustRoutes) {
+        *self.rust.write().unwrap_or_else(PoisonError::into_inner) = routes;
+    }
+
+    /// The routes of the Rust packages of the backend that runs now.
+    fn rust_source(&self) -> RoutesSource {
+        let rust = self.rust.clone();
+        Arc::new(move || rust.read().unwrap_or_else(PoisonError::into_inner).clone())
     }
 }
 
@@ -1040,6 +1055,33 @@ fn api_router(backend: &Backend, plain_http: &ferrobase_auth::http::PlainHttpPee
     ferrobase_auth::http::api(state.with_plain_http(plain_http.clone()))
 }
 
+/// Starts the Rust packages of `inputs` on `backend`: the backend start is synchronous and a package starts with an `async`
+/// call, so `dev` does it after the backend start. The settings come from the layers of this start of the backend, as the
+/// pool's (the keys are known after the app loads). The routers hold this backend's database, and `Backend::stop_until`
+/// ends the services before it.
+///
+/// # Errors
+/// The layers do not resolve, or `package_start_failed`.
+async fn start_rust(inputs: &BackendInputs, backend: &mut Backend, layers: &ferrobase_config::Layers) -> anyhow::Result<()> {
+    let mut registry = crate::serve_settings::dev_registry()?;
+    crate::package_settings::resolve_package_settings(&inputs.app, layers, &mut registry)?;
+    let pool = Arc::downgrade(&backend.pool);
+    let running = crate::rust_runtime::start_rust_packages(crate::rust_runtime::RustStart {
+        app: &inputs.app,
+        layers,
+        registry: &registry,
+        auth: &backend.auth,
+        database: &backend.database,
+        pool: Arc::new(move || pool.upgrade()),
+        config: &inputs.package_config,
+        secrets: Arc::new(crate::package_secrets::AuthPackageSecrets::new(&backend.auth, &inputs.app)),
+        listeners: BTreeMap::new(),
+    })
+    .await?;
+    backend.rust = Some(running);
+    Ok(())
+}
+
 /// The handler of each `/api/` path: the request goes to the router of the auth service of the backend that runs, with
 /// its extensions (the peer address of `ConnectInfo`); 503 while no backend runs.
 fn api_answer(
@@ -1216,6 +1258,7 @@ impl DevSession {
         let mut auth_inputs = crate::auth_start(&data, layers, &registry, timer, &mut settings.sync.allowed_origins)?;
         let rust = crate::rust_packages_of(&settings)?;
         let mut loaded = BackendInputs::load(&app, &auth_inputs.settings.manager_roles, rust, Arc::default()).await?;
+        crate::rust_runtime::check_paths(&loaded.app)?;
         let package_settings = crate::package_settings::resolve_package_settings(&loaded.app, &package_layers, &mut registry)?;
         for warning in &package_settings.warnings {
             tracing::warn!(code = warning.code, "{}: {}", warning.code, warning.message);
@@ -1250,7 +1293,7 @@ impl DevSession {
         settings.sync.local_origins = false;
         // A caller that drops this future during the start waits for the start's thread with `threads` (ruling 1 after
         // Task 29): the thread keeps the lock.
-        let backend = spawn_start(inputs.clone(), &data, &auth, &settings, &threads, &lock).await.map_err(StartFailure::into_error)?;
+        let mut backend = spawn_start(inputs.clone(), &data, &auth, &settings, &threads, &lock).await.map_err(StartFailure::into_error)?;
         // While no superuser exists: the setup token of this start (1c spec 16.2), on stderr directly and never through the
         // logger.
         if let Ok(Some(line)) = backend.auth.setup_token_line() {
@@ -1264,6 +1307,11 @@ impl DevSession {
                 return Err(error);
             }
         };
+        if let Err(error) = start_rust(&inputs, &mut backend, &package_layers).await {
+            control.stop().await;
+            let _ = backend.stop_until(Stop::Final, Limit::default().start()).await;
+            return Err(error);
+        }
         let stop_limit = Limit::default();
         let secret = Arc::new(secret);
         let (clients, client_events) = Clients::new(session.clone(), secret.clone());
@@ -1309,6 +1357,7 @@ impl DevSession {
             hub: Arc::new(tokio::sync::RwLock::new(Some(backend.hub.clone()))),
             pool: Arc::new(RwLock::new(Some(backend.pool.clone()))),
             files: Arc::new(RwLock::new(Some(backend.files.clone()))),
+            rust: Arc::new(RwLock::new(backend.rust.as_ref().map(|running| running.routes.clone()).unwrap_or_default())),
             api: Arc::new(tokio::sync::RwLock::new(Some(api_router(&backend, &plain_http)))),
             callers: {
                 let callers = DevCallers::default();
@@ -1520,8 +1569,11 @@ impl DevSession {
                 format!("http://127.0.0.1:{port}"),
                 Arc::new(ferrobase_data::SystemClock),
             )
-            .with_plain_http(shared.plain_http.clone()),
+            .with_plain_http(shared.plain_http.clone())
+            .with_rust(shared.rust_source()),
         ));
+        // The top-level paths of the Rust packages: the same throttle and rule of plain HTTP as their routes.
+        let top_level = TopLevel::new(shared.rust_source(), shared.callers.clone(), shared.plain_http.clone());
         // The rule of plain HTTP of `/api/auth` holds for the file routes too.
         let file_routes = files_http::router(Arc::new(
             files_http::FileService::new(
@@ -1637,11 +1689,18 @@ impl DevSession {
                 let secret = shared.secret.clone();
                 let native = shared.native.clone();
                 let phones_only = lists.phones_only;
-                move |ConnectInfo(peer): ConnectInfo<SocketAddr>, method: Method, uri: Uri, headers: HeaderMap| {
+                move |ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request| {
                     let site = site.clone();
                     let secret = secret.clone();
                     let native = native.clone();
+                    let top_level = top_level.clone();
                     async move {
+                        // A declared top-level path of a Rust package is not a path of the web app or of a native engine.
+                        let request = match top_level.dispatch(request).await {
+                            Ok(response) => return response,
+                            Err(request) => request,
+                        };
+                        let (method, uri, headers) = (request.method().clone(), request.uri().clone(), request.headers().clone());
                         if phones_only && read_site(&site).is_web_payload(uri.path()) {
                             return StatusCode::FORBIDDEN.into_response();
                         }
@@ -1838,6 +1897,7 @@ impl DevSession {
         *self.shared.hub.write().await = None;
         self.shared.set_pool(None);
         self.shared.set_files(None);
+        self.shared.set_rust(RustRoutes::default());
         self.close_auth().await;
         let stopped = match self.backend.take() {
             Some(backend) => self.stop_backend(backend, Stop::Final).await,
@@ -2114,6 +2174,7 @@ impl DevSession {
         let (rust, config) = (self.inputs.app.rust.clone(), self.inputs.package_config.clone());
         let loaded = BackendInputs::load_reading(&self.app, &mut read, &self.auth.settings.manager_roles, rust, config).await;
         let loaded = loaded.and_then(|mut new| {
+            crate::rust_runtime::check_paths(&new.app)?;
             new.package_config = self.resolve_package_settings(&new.app)?;
             Ok(new)
         });
@@ -2216,6 +2277,7 @@ impl DevSession {
             *self.shared.hub.write().await = None;
             self.shared.set_pool(None);
             self.shared.set_files(None);
+            self.shared.set_rust(RustRoutes::default());
             self.close_auth().await;
             self.hooks_after_batch();
             // The stop runs in a task of its own: when the stop of the session cancels this turn, the stop goes on and
@@ -2244,7 +2306,10 @@ impl DevSession {
                 // Compared with the last backend that ran, also when none runs now (after a failure of step 6).
                 let schema_changed = backend.schema_version != self.last_version;
                 let schema_version = backend.schema_version.clone();
-                self.run_backend(new, backend).await;
+                if let Err(message) = self.run_backend(new, backend).await {
+                    self.backend_failed_with(message);
+                    return false;
+                }
                 self.clear_backend_error();
                 self.backend_event = Some(Event::Backend { state: BackendState::Restarted, schema_version, message: None });
                 return schema_changed;
@@ -2257,10 +2322,10 @@ impl DevSession {
             StartFailure::Unchanged(error) => {
                 let message = format!("{error:#}");
                 match self.start_with(self.inputs.clone()).await {
-                    Ok(backend) => {
-                        self.run_backend(self.inputs.clone(), backend).await;
-                        self.backend_failed_with(message);
-                    }
+                    Ok(backend) => match self.run_backend(self.inputs.clone(), backend).await {
+                        Ok(()) => self.backend_failed_with(message),
+                        Err(again) => self.backend_failed_with(format!("{message}; the last backend did not start again: {again}")),
+                    },
                     // The slot stays `None` (no backend runs); the message has both errors (review of Task 24).
                     Err(again) => {
                         // A database that opened and did not stop, or a start that panicked, must not open again in the
@@ -2303,10 +2368,23 @@ impl DevSession {
 
     /// Puts `backend` (started with `inputs`) into the slot of the router, with its `/api/` routes and its control socket
     /// (part 1c). A control socket that does not start is a warning: the CLI then works on a stopped server only.
-    async fn run_backend(&mut self, inputs: Arc<BackendInputs>, backend: Backend) {
+    ///
+    /// The Rust packages start first: when one that is active does not start, the backend stops in order, the slot stays
+    /// `None`, and the text of the failure is the error.
+    async fn run_backend(&mut self, inputs: Arc<BackendInputs>, mut backend: Backend) -> Result<(), String> {
+        if let Err(error) = start_rust(&inputs, &mut backend, &self.package_layers).await {
+            let message = format!("{error:#}");
+            if let Err(stop) = backend.stop_until(Stop::Restart, self.limit()).await {
+                let message = format!("{message}; the backend did not stop: {stop}");
+                self.stop_failed = Some(message.clone());
+                return Err(message);
+            }
+            return Err(message);
+        }
         *self.shared.hub.write().await = Some(backend.hub.clone());
         self.shared.set_pool(Some(backend.pool.clone()));
         self.shared.set_files(Some(backend.files.clone()));
+        self.shared.set_rust(backend.rust.as_ref().map(|running| running.routes.clone()).unwrap_or_default());
         self.trim = Some(begin_trim(&self.threads, &backend.files));
         *self.shared.api.write().await = Some(api_router(&backend, &self.shared.plain_http));
         self.shared.callers.set(Some(&backend.auth));
@@ -2318,6 +2396,7 @@ impl DevSession {
         self.last_version.clone_from(&backend.schema_version);
         self.running_database.set(Some(&backend.database));
         self.backend = Some(backend);
+        Ok(())
     }
 
     /// Takes the `/api/` routes of the running backend out of the router (503 from now on) and stops its control socket,
