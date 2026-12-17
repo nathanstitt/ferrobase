@@ -27,6 +27,11 @@ const TOKEN_ENV: (&str, &str) = ("FERROBASE_PKG_FBTEST_TOKEN", "t1");
 /// The free bind of the listener `fbtest.greet` (a port that the OS gives; the ready line names it).
 const BIND_FREE: &str = "listeners.bind=fbtest.greet=127.0.0.1:0/plain";
 
+/// The actor of an operation through the control socket: the CLI and the uid of its peer (M5 of the review of Task 12).
+fn cli_actor() -> String {
+    format!("cli:{}", ferrobase_auth::control::own_uid())
+}
+
 /// A directory with mode 0700.
 fn private_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -674,7 +679,7 @@ async fn a_sighup_after_an_operation_keeps_the_operator_package() {
         serving.wait_line(|line| ["reloaded", "schema_changed", "base_set_changed", "reload_failed"].iter().any(|w| line.contains(w)));
     assert!(line.contains("reloaded") && !line.contains("reload_failed"), "{line}");
     assert!(packages(fixture.data()).iter().any(|row| row[0] == "extra"), "{:?}", packages(fixture.data()));
-    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "done".into(), "cli".into()]]);
+    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "done".into(), cli_actor()]]);
     assert_eq!(get(&serving.url("/api/extra/hello")), (200, b"extra 1.0.0".to_vec()));
 }
 
@@ -734,7 +739,7 @@ async fn a_stop_during_an_operation() {
     let (status, _) = serving.exit();
     assert!(status.success(), "{status}");
     drop(install.await.unwrap());
-    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "done".into(), "cli".into()]]);
+    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "done".into(), cli_actor()]]);
     assert!(!objects(fixture.data(), "extra_").is_empty(), "the hold was not cut");
 
     let fixture = Arc::new(Fixture::new());
@@ -748,11 +753,82 @@ async fn a_stop_during_an_operation() {
     let (status, _) = serving.exit();
     assert!(status.success(), "{status}");
     drop(install.await.unwrap());
-    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "failed".into(), "cli".into()]]);
+    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "failed".into(), cli_actor()]]);
     let error = strings(&database(fixture.data()), "SELECT error FROM _package_ops", []);
     let error: Value = serde_json::from_str(&error[0][0]).unwrap();
     assert_eq!(error["code"], "stopped", "{error}");
     assert!(objects(fixture.data(), "extra_").is_empty());
+}
+
+/// I2 of the review of Task 12: an operation that ends `done_with_errors` after its swap (the swap panics after its last
+/// replacement: the commit and the swap stand) keeps the build output that the live site owns and serves from; the new
+/// generation serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_done_with_errors_operation_keeps_the_build_that_serves() {
+    let fixture = Arc::new(Fixture::new());
+    let serving = fixture.serve(&[("FERROBASE_TEST_OP_FAULT", "swap-panic")], &[]);
+    let run = fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await;
+    let value = run.json();
+    assert_eq!((run.code, value["state"].as_str()), (Some(1), Some("done_with_errors")), "{value}\n{}", run.stderr);
+    let id = value["operation"].as_str().unwrap();
+    assert!(fixture.data().join("packages/ops").join(id).is_dir(), "the site of the new generation owns its build output");
+    assert_eq!(serving.live()["number"], 1, "the new generation serves");
+    assert_eq!(get(&serving.url("/")).0, 200);
+    assert_eq!(get(&serving.url("/api/extra/hello")), (200, b"extra 1.0.0".to_vec()));
+}
+
+/// M8 of the review of Task 12 (ruling 27): `serve --prebuilt` refuses each operation with `needs_app_source`, and writes
+/// nothing. The twin is S1 (a server of the app source installs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prebuilt_server_refuses_an_operation() {
+    let fixture = Arc::new(Fixture::new());
+    let out = private_dir();
+    let web = out.path().join("web");
+    let built = ferrobase(&["build", "--app", fixture.app().to_str().unwrap(), "--out", web.to_str().unwrap()]).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let _serving = fixture.serve(&[], &["--prebuilt", web.to_str().unwrap()]);
+    let before = dump(fixture.data());
+    assert_eq!(fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await.refused(), "needs_app_source");
+    assert_eq!(dump(fixture.data()), before, "a refusal writes nothing");
+    assert!(ops_rows(fixture.data()).is_empty());
+}
+
+/// M8 of the review of Task 12 (ruling 27): `ferrobase dev` runs no package operation: the op is `unknown_op`, which the
+/// CLI shows as `operations_need_serve`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dev_runs_no_operation() {
+    let fixture = Arc::new(Fixture::new());
+    let (app, data) = (fixture.app(), fixture.data().to_str().unwrap().to_string());
+    let dev = Serving::start(ferrobase(&["dev", "--app", app.to_str().unwrap(), "--data", &data, "--port", "0"]));
+    assert_eq!(fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await.refused(), "operations_need_serve");
+    drop(dev);
+}
+
+/// M8 of the review of Task 12 (ruling 7): a live uninstall that fails after it stopped an active Rust package leaves the
+/// package stopped and inactive with `restartNeeded` until a restart, with the line `package_stopped_by_failed_operation`;
+/// `package list` names it inactive (M2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_uninstall_leaves_the_rust_package_stopped() {
+    let fixture = Arc::new(Fixture::new());
+    let serving = fixture.serve(&[TOKEN_ENV], &[]);
+    fixture.op_async(&["install", "fbtest"]).await.done();
+    drop(serving);
+    let mut serving = fixture.serve(&[TOKEN_ENV, ("FERROBASE_TEST_OP_FAULT", "migrate")], &[]);
+    assert_eq!(get_json(&serving.url("/api/fbtest/state")).0, 200, "active before the uninstall");
+    let run = fixture.op_async(&["uninstall", "fbtest"]).await;
+    assert_eq!(run.json()["state"], "failed", "{}", run.stdout);
+    serving.wait_line(|line| line.contains("package_stopped_by_failed_operation") && line.contains("fbtest"));
+    let (status, body) = get_json(&serving.url("/api/fbtest/state"));
+    assert_eq!(
+        (status, &body["error"]["code"], &body["error"]["restartNeeded"]),
+        (503, &json!("package_inactive"), &json!(true)),
+        "{body}"
+    );
+    let listed = ferrobase(&["package", "list", "--data", fixture.data().to_str().unwrap(), "--json"]).output().unwrap();
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let row = listed["packages"].as_array().unwrap().iter().find(|row| row["name"] == "fbtest").cloned().unwrap_or(Value::Null);
+    assert_eq!((&row["state"], &row["stateSource"]), (&json!("inactive"), &json!("server")), "{listed}");
+    assert!(!objects(fixture.data(), "fbtest_").is_empty(), "the failed uninstall dropped nothing");
 }
 
 /// The job runner with a pool source, in this process (fact B8, Q8).
@@ -829,7 +905,7 @@ CREATE INDEX \"ix_notes_results:_seq\" ON \"notes_results\" (\"_seq\");";
     /// old pool until it ends (the drain waits for that count). No restart of the runner and no recovery of jobs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn jobs_follow_the_current_pool() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = super::private_dir();
         let options = Options { durability: Durability::Off, clock: Arc::new(TestClock::at(1_767_225_600_000)), ..Options::default() };
         let db = Arc::new(Database::open(&dir.path().join("data"), schema(), options).unwrap());
         db.with_writer(|conn| conn.execute_batch(DDL)).unwrap().unwrap();
@@ -840,6 +916,8 @@ jobs.define('b', async () => { await db.create('notes/results', { name: 'b-old' 
             "old",
         );
         old.attach(db.clone());
+        // The ids of the pools, as `serve` gives them: the number of the generation of each.
+        old.set_id(1);
         let current = Arc::new(RwLock::new(old.clone()));
         let source: Arc<dyn Fn() -> Arc<Pool> + Send + Sync> = {
             let current = current.clone();
@@ -858,6 +936,7 @@ jobs.define('b', async () => { await db.create('notes/results', { name: 'b-new' 
             "new",
         );
         new.attach(db.clone());
+        new.set_id(2);
         *current.write().unwrap() = new.clone();
         enqueue(&db, "b");
         let ended = jobs.ended_for_tests(1);

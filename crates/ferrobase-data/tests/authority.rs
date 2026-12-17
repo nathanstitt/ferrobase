@@ -401,6 +401,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     // Part 1c (the merge of 2026-12-12): a write with the impersonation mark takes its authority as `write_keyed_with`
     // does; the user of `write_keyed_marked` has the rules of that user.
     ("database::Database::write_keyed_marked_with", Bound::Authority),
+    ("database::Database::write_keyed_marked_stamped", Bound::Authority),
     ("database::Database::write_keyed_marked", Bound::User),
     (
         "database::Database::system_write",
@@ -456,6 +457,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::schema", Bound::NoRows),
     ("database::Database::access", Bound::NoRows),
     ("database::Database::served", Bound::NoRows),
+    ("database::Database::write_generation", Bound::NoRows),
     (
         "database::Database::operation",
         Bound::Unruled(

@@ -71,6 +71,8 @@ pub(crate) struct Operations {
     parts: OperationsParts,
     /// True from the stop of `serve` on (ruling 51).
     stop: tokio::sync::watch::Sender<bool>,
+    /// The starts that are in their plan or their record (M1 of the review of Task 12): the stop waits for them.
+    starting: tokio::sync::watch::Sender<usize>,
     /// The task of the operation that runs, or that ran last.
     task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Goes up at the end of each operation: `package.ops` with `wait` reads the row again.
@@ -134,6 +136,15 @@ fn refusal(refused: &OpRefused) -> Value {
     json!({ "refused": { "code": refused.code, "message": refused.message, "details": refused.details } })
 }
 
+/// The count of one start of an operation (`Operations::starting`): its drop counts the end.
+struct Starting<'a>(&'a tokio::sync::watch::Sender<usize>);
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
 /// Runs `work` on a blocking thread.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, AuthError> {
     tokio::task::spawn_blocking(work).await.map_err(|_| AuthError::storage("a blocking step of the operation stopped"))
@@ -144,13 +155,14 @@ impl Operations {
         Arc::new(Operations {
             parts,
             stop: tokio::sync::watch::Sender::new(false),
+            starting: tokio::sync::watch::Sender::new(0),
             task: std::sync::Mutex::new(None),
             ends: tokio::sync::watch::Sender::new(0),
         })
     }
 
-    /// A control op `package.*`.
-    pub(crate) async fn run(self: &Arc<Self>, op: &str, args: Value) -> Result<Value, AuthError> {
+    /// A control op `package.*` of `actor` (the peer of the control socket).
+    pub(crate) async fn run(self: &Arc<Self>, actor: &ferrobase_auth::Actor, op: &str, args: Value) -> Result<Value, AuthError> {
         let kind = match op {
             "package.ops" => return self.ops(args).await,
             "package.install" => OpKind::Install,
@@ -159,17 +171,32 @@ impl Operations {
             "package.uninstall" => OpKind::Uninstall,
             _ => return Err(AuthError::new("unknown_op", 400, "this server has no such op")),
         };
-        self.start(kind, args).await
+        // The row names the uid of the peer of the socket (M5 of the review of Task 12).
+        let actor = match actor {
+            ferrobase_auth::Actor::Cli { uid } => Actor::CliPeer(*uid),
+            ferrobase_auth::Actor::User { .. } | ferrobase_auth::Actor::System => Actor::Cli,
+        };
+        self.start(kind, args, actor).await
     }
 
     /// The stop of `serve` (ruling 51): an operation before its hold is cancelled (`failed`, `stopped`), the hold is waited
-    /// for, and the drain is cut. Resolves when the task of the operation ended.
+    /// for, and the drain is cut. It waits first for each start that is still in its plan or its record (M1 of the review
+    /// of Task 12): such a start sees the stop and spawns no task, or spawns its task before this wait ends. Resolves when
+    /// the task of the operation ended.
     pub(crate) async fn stop(&self) {
         self.stop.send_replace(true);
+        let mut starting = self.starting.subscribe();
+        let _ = starting.wait_for(|count| *count == 0).await;
         let task = self.task.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(task) = task {
             let _ = task.await;
         }
+    }
+
+    /// Counts a start until its drop (`stop` waits for it).
+    fn starting(&self) -> Starting<'_> {
+        self.starting.send_modify(|count| *count += 1);
+        Starting(&self.starting)
     }
 
     fn context(&self) -> Option<Context> {
@@ -207,7 +234,8 @@ impl Operations {
     }
 
     /// Steps 1 and 2 of `package.<kind>`, and the task of the other steps; the answer comes at once (ruling 25).
-    async fn start(self: &Arc<Self>, kind: OpKind, args: Value) -> Result<Value, AuthError> {
+    async fn start(self: &Arc<Self>, kind: OpKind, args: Value, actor: Actor) -> Result<Value, AuthError> {
+        let _starting = self.starting();
         let arguments: OpArguments = serde_json::from_value(args).map_err(|_| {
             AuthError::new("invalid_request", 400, "the arguments are specs, dryRun, allowDataLoss, filesGone and skipMemoryCheck")
         })?;
@@ -232,7 +260,7 @@ impl Operations {
             allow_data_loss: arguments.allow_data_loss,
             files_gone: arguments.files_gone,
             skip_memory_check: arguments.skip_memory_check,
-            actor: Actor::Cli,
+            actor,
         };
         if *self.stop.borrow() {
             return Err(stopping());
@@ -252,8 +280,12 @@ impl Operations {
         if request.dry_run {
             return Ok(json!({ "operation": Value::Null, "plan": planned.plan, "state": OpState::Planned.as_str() }));
         }
-        let (database, plan, kind_text) = (context.database.clone(), planned.plan.clone(), request.kind.as_str());
-        let id = blocking(move || database.op_begin(kind_text, &plan, Actor::Cli.as_str()))
+        // A stop that came during the plan: no row is begun (M1).
+        if *self.stop.borrow() {
+            return Err(stopping());
+        }
+        let (database, plan, kind_text, actor_text) = (context.database.clone(), planned.plan.clone(), request.kind.as_str(), actor.text());
+        let id = blocking(move || database.op_begin(kind_text, &plan, &actor_text))
             .await?
             .map_err(|error| AuthError::new(error.code(), 409, error.to_string()))?;
         step_line(&id, "plan", "ok");
@@ -275,6 +307,7 @@ impl Operations {
     /// # Errors
     /// The refusal of the plan (nothing was written), or a stop of `serve`.
     pub(crate) async fn base_set(self: &Arc<Self>, guard: OneRunGuard) -> Result<(String, OpState), OpRefused> {
+        let _starting = self.starting();
         let stopped = || OpRefused::new("stopping", "the server is stopping");
         if *self.stop.borrow() {
             return Err(stopped());
@@ -306,9 +339,13 @@ impl Operations {
         .await
         .map_err(|_| OpRefused::new("plan_internal_error", "the plan of the reload stopped"))??;
         let planned = plan.into_planned(app, settings.config, secret_keys, memory_need);
+        // A stop that came during the plan: no row is begun (M1).
+        if *self.stop.borrow() {
+            return Err(stopped());
+        }
 
         let (database, plan_json) = (context.database.clone(), planned.plan.clone());
-        let id = blocking(move || database.op_begin(OpKind::BaseSet.as_str(), &plan_json, Actor::Sighup.as_str()))
+        let id = blocking(move || database.op_begin(OpKind::BaseSet.as_str(), &plan_json, &Actor::Sighup.text()))
             .await
             .map_err(|error| OpRefused::new(error.code, error.message))?
             .map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
@@ -346,7 +383,9 @@ impl Operations {
     async fn run_task(&self, context: Context, planned: Planned, id: String, request: OpRequest, dir: DirSettings, guard: OneRunGuard) {
         let ops_dir = self.parts.data.join("packages").join("ops").join(&id);
         let (state, error) = self.steps(&context, planned, &id, &request, &dir, &ops_dir).await;
-        if state != OpState::Done
+        // Only an operation whose swap did not run (`failed`) leaves its build output unused: after the swap (`done`, and
+        // `done_with_errors` after the commit) the live site serves from it and owns it (I2 of the review of Task 12).
+        if state == OpState::Failed
             && let Err(error) = tokio::fs::remove_dir_all(&ops_dir).await
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -420,8 +459,11 @@ impl Operations {
         // packages (ruling 7), the last step before the hold.
         let pool = self.until_stop("load", async {
             record("load").await.map_err(|message| failed("storage", "load", message))?;
-            memory_check(request, planned.memory_need, free_memory())
-                .map_err(|refused| failed(&refused.code, "memory", refused.message))?;
+            // The free memory comes from files of `/proc` and of the cgroup: read on a blocking thread.
+            let free = tokio::task::spawn_blocking(free_memory)
+                .await
+                .map_err(|error| failed("memory_read_failed", "memory", format!("the free memory was not read: {error}")))?;
+            memory_check(request, planned.memory_need, free).map_err(|refused| failed(&refused.code, "memory", refused.message))?;
             #[cfg(feature = "test-support")]
             if fault::is(OpFault::Load) {
                 return Err(failed("load_failed", "load", "the load failed (test fault)".to_string()));
@@ -433,6 +475,9 @@ impl Operations {
             let pool = backend::start_pool(loaded.server.clone(), app.schema.clone(), settings, dir.timer.clone())
                 .await
                 .map_err(|error| failed("load_failed", "load", format!("{error:#}")))?;
+            // The id of the pool is the number of the generation that it will serve: no other pool of the process has it
+            // (M6 of the review of Task 12).
+            pool.set_id(context.live.current().number + 1);
             let services = Services {
                 database: context.database.clone(),
                 auth: context.auth.clone(),
@@ -473,12 +518,32 @@ impl Operations {
             context.files.store().clone(),
         );
         let Planned { new_app, new_rows, operator, package_config, .. } = planned;
-        let set = NewSet { app: new_app, new_rows, operator, package_config, uninstalled };
-        let (next_generation, next) = match self.next_generation(&old, set, &loaded, &pool) {
-            Ok(next) => next,
-            Err(message) => {
+        let set = NewSet {
+            app: new_app,
+            new_rows,
+            operator,
+            package_config,
+            uninstalled,
+            server: loaded.server.clone(),
+            build_id: loaded.build_id.clone(),
+            client_build_id: loaded.client_build_id.clone(),
+            // One more than the generation of the writer: the hold installs it (no other operation runs meanwhile).
+            write_stamp: context.database.write_generation() + 1,
+        };
+        // It reads the migration files and the mail templates of the new set: on a blocking thread.
+        let next = {
+            let (rust_packages, old, pool) = (self.parts.rust_packages.clone(), old.clone(), pool.clone());
+            tokio::task::spawn_blocking(move || next_generation(&rust_packages, &old, set, &pool)).await
+        };
+        let (next_generation, next) = match next {
+            Ok(Ok(next)) => next,
+            Ok(Err(message)) => {
                 self.after_failure(context, &pool, &stopped).await;
                 return failed("plan_internal_error", "migrate", message);
+            }
+            Err(error) => {
+                self.after_failure(context, &pool, &stopped).await;
+                return failed("plan_internal_error", "migrate", format!("the next generation was not made: {error}"));
             }
         };
         let swap = {
@@ -494,6 +559,10 @@ impl Operations {
                 hub.set_generation(version, client_build);
                 step_line(&id, "swap", "ok");
                 hub.close_generation();
+                #[cfg(feature = "test-support")]
+                if fault::is(OpFault::SwapPanic) {
+                    std::panic::panic_any("the swap panicked after its last replacement (test fault)");
+                }
             }
         };
         let database = context.database.clone();
@@ -575,62 +644,6 @@ impl Operations {
         crate::load_build(ops_dir, &dir.auth, app).await.map_err(|error| format!("{error:#}"))
     }
 
-    /// The generation of the new set and the schema and access of the writer (ruling 16).
-    fn next_generation(
-        &self,
-        old: &Arc<Generation>,
-        set: NewSet,
-        loaded: &crate::LoadedBuild,
-        pool: &Arc<Pool>,
-    ) -> Result<(Arc<Generation>, ferrobase_data::NextGeneration), String> {
-        let NewSet { app, new_rows, operator, package_config, uninstalled } = set;
-        let migrations = backend::migrations_of(&app).map_err(|error| format!("{error:#}"))?;
-        let ledger: backend::Ledger = backend::migration_files(&migrations)
-            .into_iter()
-            .map(|(package, name, checksum)| (package, name.to_string(), checksum))
-            .collect();
-        let schema_version = crate::schema_version::schema_version(&app.compiled, &ledger);
-        let access = backend::access_of(&app).map_err(|error| format!("{error:#}"))?;
-        let templates = backend::load_templates(&app).map_err(|error| format!("{error:#}"))?;
-        let (base_set, setting_keys, schema) = (crate::reload::base_set_of(&app), crate::reload::setting_keys_of(&app), app.schema.clone());
-        let inputs = backend::BackendInputs::of_build(app, loaded.server.clone(), templates, package_config)
-            .map_err(|error| format!("{error:#}"))?;
-        // A Rust package installed on the running server is inactive until the next start (ruling 7).
-        let removed: Vec<String> = uninstalled.iter().map(ToString::to_string).collect();
-        let installed: Vec<(String, Vec<String>)> = new_rows
-            .iter()
-            .filter(|row| row.kind == "rust" && old.rust_routes.package(&row.name).is_none())
-            .map(|row| {
-                let paths = self.parts.rust_packages.find(&row.name).map(|package| package.decl().top_level_paths).unwrap_or_default();
-                (row.name.clone(), paths.iter().map(|path| (*path).to_string()).collect())
-            })
-            .collect();
-        let mut states: Vec<PackageState> = old.states.iter().filter(|state| !removed.contains(&state.package)).cloned().collect();
-        states.extend(installed.iter().map(|(name, _)| PackageState {
-            package: name.clone(),
-            state: Activity::Inactive,
-            missing: Vec::new(),
-        }));
-        let generation = Generation {
-            pool: pool.clone(),
-            inputs: Arc::new(inputs),
-            rust_routes: old.rust_routes.after_operation(&installed, &removed),
-            states,
-            schema_version,
-            build_id: loaded.build_id.clone(),
-            client_build_id: loaded.client_build_id.clone(),
-            ledger,
-            base_set,
-            setting_keys,
-            operator,
-            number: old.number + 1,
-            reloaded: false,
-            handle: old.handle.clone(),
-        };
-        let next = ferrobase_data::NextGeneration { schema, access: Some(Arc::new(access)) };
-        Ok((Arc::new(generation), next))
-    }
-
     /// After a failure that left the old generation: the new pool ends on a blocking thread, and a Rust package that the
     /// operation stopped stays stopped and inactive with `restart_needed` until a restart (ruling 7).
     async fn after_failure(&self, context: &Context, pool: &Arc<Pool>, stopped: &[PackageName]) {
@@ -655,6 +668,12 @@ impl Operations {
         generation.number = current.number;
         generation.reloaded = current.reloaded;
         generation.rust_routes = routes;
+        // `package.list` reads the states: a stopped package is inactive (M2 of the review of Task 12).
+        for state in &mut generation.states {
+            if stopped.iter().any(|package| package.as_str() == state.package) {
+                state.state = Activity::Inactive;
+            }
+        }
         context.live.replace(Arc::new(generation));
     }
 
@@ -733,13 +752,68 @@ impl Operations {
     }
 }
 
-/// What the generation of the new set takes of the plan.
+/// What the generation of the new set takes of the plan and of the build.
 struct NewSet {
     app: crate::app::App,
     new_rows: Vec<ferrobase_data::PackageRow>,
     operator: Vec<ferrobase_data::PackageRow>,
     package_config: Arc<ferrobase_js::PackageConfig>,
     uninstalled: Vec<PackageName>,
+    server: ferrobase_js::Bundle,
+    build_id: String,
+    client_build_id: String,
+    /// The generation of the writer that the hold installs.
+    write_stamp: u64,
+}
+
+/// The generation of the new set and the schema and access of the writer (ruling 16). It reads the migration files and
+/// the mail templates of the set: the caller runs it on a blocking thread.
+fn next_generation(
+    rust_packages: &RustPackages,
+    old: &Arc<Generation>,
+    set: NewSet,
+    pool: &Arc<Pool>,
+) -> Result<(Arc<Generation>, ferrobase_data::NextGeneration), String> {
+    let NewSet { app, new_rows, operator, package_config, uninstalled, server, build_id, client_build_id, write_stamp } = set;
+    let migrations = backend::migrations_of(&app).map_err(|error| format!("{error:#}"))?;
+    let ledger: backend::Ledger =
+        backend::migration_files(&migrations).into_iter().map(|(package, name, checksum)| (package, name.to_string(), checksum)).collect();
+    let schema_version = crate::schema_version::schema_version(&app.compiled, &ledger);
+    let access = backend::access_of(&app).map_err(|error| format!("{error:#}"))?;
+    let templates = backend::load_templates(&app).map_err(|error| format!("{error:#}"))?;
+    let (base_set, setting_keys, schema) = (crate::reload::base_set_of(&app), crate::reload::setting_keys_of(&app), app.schema.clone());
+    let inputs = backend::BackendInputs::of_build(app, server, templates, package_config).map_err(|error| format!("{error:#}"))?;
+    // A Rust package installed on the running server is inactive until the next start (ruling 7).
+    let removed: Vec<String> = uninstalled.iter().map(ToString::to_string).collect();
+    let installed: Vec<(String, Vec<String>)> = new_rows
+        .iter()
+        .filter(|row| row.kind == "rust" && old.rust_routes.package(&row.name).is_none())
+        .map(|row| {
+            let paths = rust_packages.find(&row.name).map(|package| package.decl().top_level_paths).unwrap_or_default();
+            (row.name.clone(), paths.iter().map(|path| (*path).to_string()).collect())
+        })
+        .collect();
+    let mut states: Vec<PackageState> = old.states.iter().filter(|state| !removed.contains(&state.package)).cloned().collect();
+    states.extend(installed.iter().map(|(name, _)| PackageState { package: name.clone(), state: Activity::Inactive, missing: Vec::new() }));
+    let generation = Generation {
+        pool: pool.clone(),
+        inputs: Arc::new(inputs),
+        rust_routes: old.rust_routes.after_operation(&installed, &removed),
+        states,
+        schema_version,
+        build_id,
+        client_build_id,
+        ledger,
+        base_set,
+        setting_keys,
+        operator,
+        number: old.number + 1,
+        reloaded: false,
+        write_stamp,
+        handle: old.handle.clone(),
+    };
+    let next = ferrobase_data::NextGeneration { schema, access: Some(Arc::new(access)) };
+    Ok((Arc::new(generation), next))
 }
 
 /// How a drain ended.

@@ -36,6 +36,9 @@ pub enum OpFault {
     Stale,
     /// A `_packages` row changes its version after step 1, so the hold finds other rows.
     StalePackages,
+    /// The swap of a live operation panics after its last replacement (`swap-panic`): the commit and the swap stand, and
+    /// the writer answers an error, so the operation ends `done_with_errors`.
+    SwapPanic,
 }
 
 impl OpFault {
@@ -54,6 +57,7 @@ impl OpFault {
             "build-gate" => OpFault::BuildGate,
             "stale" => OpFault::Stale,
             "stale_packages" => OpFault::StalePackages,
+            "swap-panic" => OpFault::SwapPanic,
             _ => return None,
         })
     }

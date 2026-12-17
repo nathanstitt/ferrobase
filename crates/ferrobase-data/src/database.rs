@@ -1031,6 +1031,10 @@ type Generation = (Arc<Schema>, Option<Arc<PackageAccess>>);
 /// before its next command ([`Database::operation`]); a reader takes the value once for each call.
 struct Served {
     current: RwLock<Generation>,
+    /// The number of the generation of the writer: 0 at the open, one more at each operation that installed its next
+    /// generation (I1 of the review of Task 12 of plan 4c). A sync write carries the number under which the hub decided
+    /// its guards; the writer refuses one of an older number.
+    stamp: std::sync::atomic::AtomicU64,
 }
 
 impl Served {
@@ -2963,6 +2967,9 @@ pub(crate) struct WriteCommand {
     claim: Option<Arc<WriteClaim>>,
     /// The mark of a write of an impersonation session (part 1c, spec 21).
     mark: Option<CommitMark>,
+    /// The generation of the writer under which the sync hub decided the guards of the write (`Served::stamp`); `None`
+    /// for a write that no guard decision of the hub precedes.
+    decided: Option<u64>,
     span: crate::TraceContext,
     reply: Sender<Result<Written, WriteError>>,
 }
@@ -3827,6 +3834,8 @@ fn writer_loop(
     // its swap. The capture's hook sees every table; `tables` and `columns` map its changes to collections.
     let mut tables = table_names(&schema);
     let mut file_fields = crate::files::refs::file_fields(&schema);
+    // The number of the generation of the writer (`Served::stamp`).
+    let mut stamp = served.stamp.load(std::sync::atomic::Ordering::SeqCst);
     while let Ok(command) = commands.recv() {
         match command {
             // An empty batch with a key runs the path below: its key must hold its answer (spec 2a section 9).
@@ -3834,8 +3843,17 @@ fn writer_loop(
                 let _ = write.reply.send(read_seq(&conn).map(|seq| Written { seq, records: Vec::new() }).map_err(write_storage));
             }
             WriterCommand::Write(write) => {
-                let WriteCommand { authority, origin, ops, key, mut session, records, claim, mark, span, reply } = *write;
+                let WriteCommand { authority, origin, ops, key, mut session, records, claim, mark, decided, span, reply } = *write;
                 let _entered = span.enter();
+                // The hub decided its guards under another generation (an operation swapped the server code since): the
+                // write is not run and not stored; the client sends it again under the new generation (I1 of the review
+                // of Task 12 of plan 4c).
+                if decided.is_some_and(|decided| decided != stamp) {
+                    drop(session);
+                    tracing::debug!(request_id = %origin.request_id, "a write decided under an older generation is refused as busy");
+                    let _ = reply.send(Err(WriteError::Busy));
+                    continue;
+                }
                 let mark = match mark_row(authority.user(), (mark.as_ref(), origin.mark.as_ref()), guard.as_ref(), &scope) {
                     Ok(mark) => mark,
                     Err(error) => {
@@ -4132,6 +4150,8 @@ fn writer_loop(
                         file_fields = crate::files::refs::file_fields(&schema);
                         packages = access;
                         served.install((schema.clone(), packages.clone()));
+                        // A write that the hub decided before this point carries an older number: it is refused below.
+                        stamp = served.stamp.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                         // On the writer thread, before the next command: no command sees the old values after it.
                         match std::panic::catch_unwind(AssertUnwindSafe(swap)) {
                             Ok(()) => raised,
@@ -5114,7 +5134,8 @@ impl Database {
         let data_dir = dir.to_path_buf();
         let schema = Arc::new(schema);
         let writer_schema = schema.clone();
-        let served = Arc::new(Served { current: RwLock::new((schema, options.packages.clone())) });
+        let served =
+            Arc::new(Served { current: RwLock::new((schema, options.packages.clone())), stamp: std::sync::atomic::AtomicU64::new(0) });
         let writer_served = served.clone();
         let (durability, wal_ceiling) = (options.durability, options.wal_ceiling);
         let again = Arc::new(AtomicBool::new(false));
@@ -6841,6 +6862,37 @@ impl Database {
         session: Option<Box<dyn HookSession>>,
         mark: Option<CommitMark>,
     ) -> Result<Written, WriteError> {
+        self.write_keyed_marked_stamped(authority, origin, key, ops, session, mark, None)
+    }
+
+    /// The number of the generation of the writer: 0 at the open, one more at each [`Database::operation`] that installed
+    /// its next generation. The sync hub reads it with the server code whose guards it runs (I1 of the review of Task 12
+    /// of plan 4c).
+    #[must_use]
+    pub fn write_generation(&self) -> u64 {
+        self.served.stamp.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// [`Database::write_keyed_marked_with`] for a write whose guards the sync hub decided under the generation `decided`
+    /// of the writer ([`Database::write_generation`]). When the writer reaches the write and its generation is another one
+    /// (an operation installed a new schema and new server code since the decision), the write is refused with
+    /// `server_busy`: it is not run and not stored under its key, and the client sends it again under the new generation.
+    /// With `None` there is no check.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::write_keyed_with`], and `server_busy` for a write decided under another generation.
+    #[expect(clippy::too_many_arguments, reason = "the arguments of `write_keyed_marked_with` and the generation of the decision")]
+    pub fn write_keyed_marked_stamped(
+        &self,
+        authority: &Authority,
+        origin: Origin,
+        key: Option<&WriteKey>,
+        ops: Vec<Op>,
+        session: Option<Box<dyn HookSession>>,
+        mark: Option<CommitMark>,
+        decided: Option<u64>,
+    ) -> Result<Written, WriteError> {
         // A caller's defect: server code has no write key (spec section 10.4). A release build refuses the write.
         debug_assert!(key.is_none() || authority.user().is_some(), "write_keyed_with: a write key needs Authority::User");
         let keyed = match (key, authority) {
@@ -6854,7 +6906,7 @@ impl Database {
             Some(mark) => Origin { mark: Some(mark.clone()), ..origin },
             None => origin,
         };
-        let answer = self.enqueue_write(authority.clone(), origin, ops, keyed, session, (true, mark))?;
+        let answer = self.enqueue_decided(authority.clone(), origin, ops, keyed, session, (true, mark, decided))?;
         answer.recv().map_err(|_| writer_gone())?
     }
 
@@ -6899,6 +6951,7 @@ impl Database {
             records: true,
             claim: Some(claim),
             mark: None,
+            decided: None,
             span: crate::TraceContext::capture(),
             reply,
         })?;
@@ -6935,6 +6988,7 @@ impl Database {
             records: true,
             claim: Some(claim),
             mark: None,
+            decided: None,
             span: crate::TraceContext::capture(),
             reply,
         })?;
@@ -7037,6 +7091,19 @@ impl Database {
         session: Option<Box<dyn HookSession>>,
         (records, mark): (bool, Option<CommitMark>),
     ) -> Result<mpsc::Receiver<Result<Written, WriteError>>, WriteError> {
+        self.enqueue_decided(authority, origin, ops, key, session, (records, mark, None))
+    }
+
+    /// [`Database::enqueue_write`] with the generation under which the sync hub decided the guards of the write.
+    fn enqueue_decided(
+        &self,
+        authority: Authority,
+        origin: Origin,
+        ops: Vec<Op>,
+        key: Option<Keyed>,
+        session: Option<Box<dyn HookSession>>,
+        (records, mark, decided): (bool, Option<CommitMark>, Option<u64>),
+    ) -> Result<mpsc::Receiver<Result<Written, WriteError>>, WriteError> {
         self.enqueue(|reply| WriteCommand {
             authority,
             origin,
@@ -7046,6 +7113,7 @@ impl Database {
             records,
             claim: None,
             mark,
+            decided,
             span: crate::TraceContext::capture(),
             reply,
         })

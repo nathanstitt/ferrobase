@@ -343,7 +343,7 @@ pub(crate) fn run_at_start(plan: &BaseSetPlan, run: &StartRun<'_>) -> anyhow::Re
     let now = steps::now_ms();
     let id = new_op_id(now);
     let conn = steps::record_conn(run.data)?;
-    op_begin_on(&conn, &id, OpKind::BaseSet.as_str(), &plan.plan, Actor::Start.as_str(), now)
+    op_begin_on(&conn, &id, OpKind::BaseSet.as_str(), &plan.plan, &Actor::Start.text(), now)
         .map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
     drop(conn);
     step_line(&id, "plan", "ok");

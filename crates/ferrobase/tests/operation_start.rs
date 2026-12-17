@@ -449,10 +449,10 @@ async fn a_kill_in_the_hold_is_interrupted_at_the_next_start() {
     let status = tokio::task::spawn_blocking(move || serving.exit()).await.unwrap();
     assert!(!status.success(), "the process aborted: {status}");
     drop(install.await.unwrap());
-    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "running".into(), "cli".into()]]);
+    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "running".into(), cli_actor()]]);
 
     drop(fixture.serve(&[], &[]));
-    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "interrupted".into(), "cli".into()]]);
+    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "interrupted".into(), cli_actor()]]);
     assert_eq!(ops_codes(fixture.data()), ["interrupted"]);
     assert!(objects(fixture.data(), "extra_").is_empty(), "{:?}", objects(fixture.data(), "extra_"));
     assert!(!packages(fixture.data()).iter().any(|row| row[0] == "extra"), "{:?}", packages(fixture.data()));
@@ -488,10 +488,15 @@ async fn a_kill_after_the_commit_is_done_with_errors() {
     drop(install.await.unwrap());
 
     let serving = fixture.serve(&[], &[]);
-    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "done_with_errors".into(), "cli".into()]]);
+    assert_eq!(ops_rows(fixture.data()), [vec!["install".to_string(), "done_with_errors".into(), cli_actor()]]);
     assert_eq!(ops_codes(fixture.data()), ["interrupted_after_commit"]);
     assert!(packages(fixture.data()).iter().any(|row| row[0] == "extra" && row[1] == "operator"), "{:?}", packages(fixture.data()));
     assert_eq!(get(&serving.url("/api/extra/hello")), (200, b"extra 1.0.0".to_vec()));
+}
+
+/// The actor of an operation through the control socket: the CLI and the uid of its peer (M5 of the review of Task 12).
+fn cli_actor() -> String {
+    format!("cli:{}", ferrobase_auth::control::own_uid())
 }
 
 /// T4c (row 46): a refused start does not mark a `running` row (no byte changes); the next good start marks it.
@@ -575,7 +580,7 @@ async fn a_sighup_waits_for_an_operation_and_keeps_operator_packages() {
     assert!(line.contains("event=\"reload_operation\""), "{line}");
     assert_eq!(
         ops_rows(fixture.data()),
-        [vec!["base_set".to_string(), "done".into(), "sighup".into()], vec!["install".to_string(), "done".into(), "cli".into()]]
+        [vec!["base_set".to_string(), "done".into(), "sighup".into()], vec!["install".to_string(), "done".into(), cli_actor()]]
     );
     let rows = packages(fixture.data());
     assert!(rows.iter().any(|row| row[0] == "more" && row[1] == "app"), "{rows:?}");

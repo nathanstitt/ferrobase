@@ -302,3 +302,49 @@ async fn a_ready_after_an_overtaking_set_generation_names_the_new_schema_version
     let ready = client.next().await;
     assert_eq!((ready["t"].as_str(), ready["schemaVersion"].as_str()), (Some("ready"), Some(version("d").as_str())), "{ready}");
 }
+
+/// Server code that names the generation of the writer under which its guards decide (`ServerCode::pinned`), with no guard.
+struct Pinned(u64);
+
+impl ferrobase_data::ServerCode for Pinned {
+    fn session(&self, _ops: &[Op]) -> Result<Option<Box<dyn ferrobase_data::HookSession>>, ferrobase_data::Busy> {
+        Ok(None)
+    }
+
+    fn guard(
+        &self,
+        _session: &mut dyn ferrobase_data::HookSession,
+        _user: &ferrobase_data::User,
+        _request_id: &str,
+        _ops: &[Op],
+        _old: &[Option<ferrobase_data::Row>],
+    ) -> Result<(), ferrobase_data::WriteError> {
+        Ok(())
+    }
+
+    fn pinned(&self) -> Option<(Arc<dyn ferrobase_data::ServerCode>, u64)> {
+        Some((Arc::new(Pinned(self.0)), self.0))
+    }
+}
+
+/// I1 of the review of Task 12 of plan 4c: the hub sends a write with the generation of the writer under which its server
+/// code decided the guards, and the writer refuses a write of another generation with `server_busy` (not committed). The
+/// twin: the generation of the writer now commits.
+#[tokio::test]
+async fn a_write_decided_under_another_generation_is_busy() {
+    for (stamp, committed) in [(0, true), (1, false)] {
+        let server = ferrobase_sync::test_support::start_with_server_code(SCHEMA, Arc::new(Pinned(stamp))).await;
+        assert_eq!(server.database.write_generation(), 0);
+        let mut client = ready_socket(&server, json!({})).await;
+        let ops = json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id("n1"), "title": "decided"}}]);
+        let answer = client.write("w1", ops).await;
+        if committed {
+            assert_eq!(answer["ok"], true, "{answer}");
+        } else {
+            assert_eq!((answer["ok"].as_bool(), answer["error"]["code"].as_str()), (Some(false), Some("server_busy")), "{answer}");
+        }
+        let rows: i64 =
+            server.database.with_writer(|conn| conn.query_row("SELECT count(*) FROM notes_notes", [], |row| row.get(0))).unwrap().unwrap();
+        assert_eq!(rows, i64::from(committed), "stamp {stamp}");
+    }
+}

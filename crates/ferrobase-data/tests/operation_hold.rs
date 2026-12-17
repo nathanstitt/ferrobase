@@ -335,6 +335,53 @@ fn a_failed_work_installs_nothing() {
     assert_eq!(written.map_err(|error| error.code()), Err("unknown_collection"));
 }
 
+/// A keyed write of a member that the sync hub decided under the generation `stamp` of the writer.
+fn stamped_write(db: &Database, key: &str, ops: Vec<Op>, stamp: u64) -> Result<u64, WriteError> {
+    let origin = ferrobase_data::Origin { request_id: "stamped".into(), caller: Some(member()), depth: 0, chain: Vec::new(), mark: None };
+    let key = ferrobase_data::WriteKey::parse(key).unwrap();
+    db.write_keyed_marked_stamped(&Authority::User(member()), origin, Some(&key), ops, None, None, Some(stamp)).map(|written| written.seq)
+}
+
+/// I1 of the review of Task 12 (controller ruling): a write that the hub decided under an older generation of the writer
+/// (its guards ran on the old pool) and that waited behind the hold is refused with `server_busy` after the swap. It is
+/// not committed and not stored under its key: the same key, decided again under the new generation, commits.
+#[test]
+fn a_write_decided_before_the_swap_is_refused_after_it() {
+    let fx = open(notes_schema(), None, NOTES_DDL, false);
+    let decided = fx.db.write_generation();
+    let (entered, release, op) = held(&fx, || {});
+    entered.recv_timeout(HANG_GUARD).expect("the work of the operation runs");
+    let db = fx.db.clone();
+    let write = std::thread::spawn(move || stamped_write(&db, "0123456789abcde1", vec![insert_tag("t1")], decided));
+    release.send(()).unwrap();
+    assert!(matches!(op.join().unwrap(), Ok(7)));
+    assert_eq!(write.join().unwrap().map_err(|error| error.code()), Err("server_busy"));
+    assert_eq!(fx.tags(), 0, "the refused write is not committed");
+    let now = fx.db.write_generation();
+    assert_eq!(now, decided + 1, "the operation installed the next generation");
+    let again = stamped_write(&fx.db, "0123456789abcde1", vec![insert_tag("t1")], now);
+    assert!(again.is_ok(), "the key held no answer: {again:?}");
+    assert_eq!(fx.tags(), 1);
+}
+
+/// The twin: with no swap (the work fails and installs nothing), the write decided before it commits.
+#[test]
+fn a_write_decided_before_a_failed_operation_commits() {
+    let fx = open(notes_schema(), None, NOTES_DDL, false);
+    let decided = fx.db.write_generation();
+    let ran = fx.db.operation(
+        |_conn| -> Result<(), String> { Err("boom".into()) },
+        NextGeneration { schema: tags_schema(), access: None },
+        || {},
+    );
+    assert!(matches!(ran, Err(OperationError::Work(_))), "{ran:?}");
+    assert_eq!(fx.db.write_generation(), decided);
+    let note = Op::Insert { collection: address("demo/notes"), row: row("n1", &[("title", Value::Text("kept".into()))]) };
+    let written = stamped_write(&fx.db, "0123456789abcde2", vec![note], decided);
+    assert!(written.is_ok(), "{written:?}");
+    assert_eq!(fx.notes(), 1);
+}
+
 /// H2 twin. A work that succeeds installs the next generation and calls the swap.
 #[test]
 fn a_work_that_succeeds_installs_the_next_generation() {

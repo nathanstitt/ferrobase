@@ -42,6 +42,10 @@ pub(crate) struct Generation {
     /// True for the generation of a `SIGHUP` reload: the code serves from a newer build than `inputs`, so a seed run, which
     /// seeds with `inputs`, waits for a restart (ruling 43 of 4d).
     pub reloaded: bool,
+    /// The generation of the writer that this generation serves (`Database::write_generation`): a sync write that the hub
+    /// decided with the pool of this generation carries it, and the writer refuses it after another operation (I1 of the
+    /// review of Task 12). A reload keeps it: it changes no schema.
+    pub write_stamp: u64,
     /// The runtime of the start: the drop of the last holder of the pool sends its retire there.
     pub handle: tokio::runtime::Handle,
 }
@@ -64,6 +68,7 @@ impl Generation {
             operator: self.operator.clone(),
             number: self.number + 1,
             reloaded: true,
+            write_stamp: self.write_stamp,
             handle: self.handle.clone(),
         }
     }
@@ -130,17 +135,20 @@ impl Live {
 /// `on_commit`), and the pool holds the database, so a strong hold would make a cycle that keeps both open.
 pub(crate) struct CommitCell {
     pool: RwLock<Weak<Pool>>,
+    /// True after the first [`CommitCell::set`]: a pool that is gone from then on is a lost `after` run, which is logged.
+    was_set: std::sync::atomic::AtomicBool,
 }
 
 impl CommitCell {
     /// A cell with no pool: a commit runs no `after` hook until [`CommitCell::set`].
     pub(crate) fn new() -> Arc<CommitCell> {
-        Arc::new(CommitCell { pool: RwLock::new(Weak::new()) })
+        Arc::new(CommitCell { pool: RwLock::new(Weak::new()), was_set: std::sync::atomic::AtomicBool::new(false) })
     }
 
     /// The pool of the next commits.
     pub(crate) fn set(&self, pool: &Arc<Pool>) {
         *self.pool.write().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(pool);
+        self.was_set.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The pool now, when one is set and runs.
@@ -154,6 +162,14 @@ impl CommitCell {
         move |commit: Arc<Commit>| {
             if let Some(pool) = cell.pool() {
                 (pool.after_listener())(commit);
+            } else if cell.was_set.load(std::sync::atomic::Ordering::SeqCst) {
+                // The generation holds the pool while it serves, so this is a stop or a defect: the `after` runs of the
+                // commit are lost, and the log says so.
+                tracing::warn!(
+                    event = "after_hooks_lost",
+                    seq = commit.seq,
+                    "after_hooks_lost: the pool of the commits is gone; no after hook runs for this commit"
+                );
             }
         }
     }
@@ -184,6 +200,15 @@ impl ServerCode for LiveCode {
             Some(live) => live.current().pool.guard(session, user, request_id, ops, old),
             None => Err(WriteError::Busy),
         }
+    }
+
+    /// The pool of the current generation and its generation of the writer, read one time for a sync write (I1 of the
+    /// review of Task 12): the session and the guards run on that pool, and the writer refuses the write when an operation
+    /// installed another generation before it reaches the write.
+    fn pinned(&self) -> Option<(Arc<dyn ServerCode>, u64)> {
+        let current = self.0.upgrade()?.current();
+        let pool: Arc<dyn ServerCode> = current.pool.clone();
+        Some((pool, current.write_stamp))
     }
 }
 

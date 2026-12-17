@@ -126,6 +126,12 @@ impl OneRun {
                 Some(HOLDER_SEED) | None => {
                     AuthError::new("seed_running", 409, "a seed run is in progress on this server: wait for it to end")
                 }
+                // M4 of the review of Task 12: the text names the reload when a reload holds the mutex.
+                Some(HOLDER_RELOAD) => AuthError::new(
+                    "operation_running",
+                    409,
+                    "a reload of the server code (SIGHUP) is in progress on this server: wait for it to end",
+                ),
                 Some(_) => {
                     AuthError::new("operation_running", 409, "a package operation is in progress on this server: wait for it to end")
                 }
@@ -443,7 +449,7 @@ impl ExtraOps for ServerOps {
                 return self.package_list(args).await;
             }
             if op.starts_with("package.") {
-                return self.operations.as_ref().ok_or_else(unknown_op)?.run(op, args).await;
+                return self.operations.as_ref().ok_or_else(unknown_op)?.run(actor, op, args).await;
             }
             if op == "seed.run" {
                 return self.seed.as_ref().ok_or_else(unknown_op)?.run(args).await;
@@ -516,4 +522,32 @@ impl Arguments {
 
 fn invalid(op: &str, message: &str) -> AuthError {
     AuthError::new("invalid_request", 400, format!("the op {op}: {message}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The refusal of the one-run mutex names its holder (ruling 2; M4 of the review of Task 12 of plan 4c).
+    #[test]
+    fn a_refusal_names_the_holder() {
+        let one_run = OneRun::new();
+        let refusal = |label| {
+            one_run
+                .try_take(HOLDER_OPERATION)
+                .err()
+                .map(|error| (error.code, error.message))
+                .map(|(code, text)| (code, text.contains(label)))
+        };
+        for (holder, code, label) in [
+            (HOLDER_RELOAD, "operation_running", "reload"),
+            (HOLDER_OPERATION, "operation_running", "package operation"),
+            (HOLDER_SEED, "seed_running", "seed run"),
+        ] {
+            let guard = one_run.try_take(holder).unwrap();
+            assert_eq!(refusal(label), Some((code, true)), "{holder}");
+            drop(guard);
+        }
+        assert!(one_run.try_take(HOLDER_OPERATION).is_ok(), "the twin: a free mutex is taken");
+    }
 }

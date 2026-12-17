@@ -2146,6 +2146,14 @@ fn write_batch(
     if let Some(answer) = database.stored_answer(user, key, &ops).map_err(read_failure)? {
         return answer;
     }
+    // The server code of this write is read one time: its session and its guards are of one generation, and the writer
+    // refuses the write when an operation installed another generation before the write reaches it (I1 of the review of
+    // Task 12 of plan 4c).
+    let pinned = code.pinned();
+    let (code, decided): (&dyn ServerCode, Option<u64>) = match &pinned {
+        Some((pinned, generation)) => (pinned.as_ref(), Some(*generation)),
+        None => (code, None),
+    };
     // A twin of the write can commit the key while this one waits for a write runtime.
     let Ok(mut session) = code.session(&ops) else {
         return database.store_refusal_for(user, key, &ops, &WriteError::Busy);
@@ -2162,7 +2170,7 @@ fn write_batch(
         }
     }
     let origin = Origin { request_id, caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
-    database.write_keyed_marked_with(&Authority::User(user.clone()), origin, Some(key), ops, session, mark)
+    database.write_keyed_marked_stamped(&Authority::User(user.clone()), origin, Some(key), ops, session, mark, decided)
 }
 
 /// The message that a client gets for a write that failed on the server (`storage`, `server_error`): a fixed text for

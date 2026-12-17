@@ -321,6 +321,14 @@ fn the_test_server_has_the_push_ops() {
     assert_eq!(backup.status.code(), Some(1), "{}", String::from_utf8_lossy(&backup.stdout));
     let answer: Value = serde_json::from_slice(&backup.stdout).unwrap();
     assert_eq!(answer["error"]["code"], "unknown_op", "{answer}");
+
+    // M8 of the review of Task 12 of plan 4c (ruling 27): `test-server` runs no package operation; the CLI shows its
+    // `unknown_op` as `operations_need_serve`.
+    let app = harness.app.to_str().unwrap();
+    let install = ferrobase(&["package", "install", "./nothing", "--app", app, "--data", data, "--json"]).output().unwrap();
+    assert_eq!(install.status.code(), Some(1), "{}", String::from_utf8_lossy(&install.stderr));
+    let answer: Value = serde_json::from_slice(&install.stdout).unwrap();
+    assert_eq!(answer["code"], "operations_need_serve", "{answer}");
     server.end_stdin();
 }
 

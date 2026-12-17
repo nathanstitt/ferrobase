@@ -95,8 +95,11 @@ impl OpKind {
 /// Who asked for an operation (ruling 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Actor {
-    /// A command of the operator.
+    /// A command of the operator with no server (the process holds the data directory).
     Cli,
+    /// A command of the operator through the control socket of a running server, with the uid of the peer of the socket
+    /// (M5 of the review of Task 12).
+    CliPeer(u32),
     /// A start of `serve`.
     Start,
     /// A `SIGHUP` of `serve`.
@@ -104,13 +107,14 @@ pub enum Actor {
 }
 
 impl Actor {
-    /// The text of `_package_ops.actor`.
+    /// The text of `_package_ops.actor`: `cli`, `cli:<uid>`, `start` or `sighup`.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub fn text(self) -> String {
         match self {
-            Actor::Cli => "cli",
-            Actor::Start => "start",
-            Actor::Sighup => "sighup",
+            Actor::Cli => "cli".to_string(),
+            Actor::CliPeer(uid) => format!("cli:{uid}"),
+            Actor::Start => "start".to_string(),
+            Actor::Sighup => "sighup".to_string(),
         }
     }
 }

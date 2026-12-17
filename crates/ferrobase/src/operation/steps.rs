@@ -1097,7 +1097,7 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
     let id = new_op_id(now_ms());
     off_the_workers(|| -> anyhow::Result<()> {
         let conn = record_conn(data)?;
-        op_begin_on(&conn, &id, request.kind.as_str(), &planned.plan, request.actor.as_str(), now_ms())
+        op_begin_on(&conn, &id, request.kind.as_str(), &planned.plan, &request.actor.text(), now_ms())
             .map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
         step_line(&id, "plan", "ok");
         #[cfg(feature = "test-support")]

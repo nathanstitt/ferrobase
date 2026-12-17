@@ -36,8 +36,8 @@ struct Inner {
     /// Goes up when the source gives another pool (`Cron::pool_replaced`): the task syncs again and follows the swaps of
     /// that pool.
     replaced: watch::Sender<u64>,
-    /// The address of the pool of the last sync (`Arc::as_ptr`), with `synced`: a sync of another pool is another sync.
-    synced_pool: AtomicUsize,
+    /// The key of the pool of the last sync (`Pool::key`), with `synced`: a sync of another pool is another sync.
+    synced_pool: Mutex<Option<crate::PoolKey>>,
     database: Arc<Database>,
     clock: Arc<dyn Clock>,
     /// Goes up at each pass of the task, so that `idle` checks again.
@@ -84,7 +84,7 @@ impl Cron {
             clock: database.clock(),
             source,
             replaced: watch::Sender::new(0),
-            synced_pool: AtomicUsize::new(0),
+            synced_pool: Mutex::new(None),
             database,
             state: watch::Sender::new(0),
             planned: Mutex::new(Vec::new()),
@@ -179,7 +179,7 @@ impl Inner {
         let pool = self.pool();
         self.firing.load(Ordering::SeqCst) == 0
             && self.synced.load(Ordering::SeqCst) == pool.generation().0
-            && self.synced_pool.load(Ordering::SeqCst) == Arc::as_ptr(&pool) as usize
+            && *self.synced_pool.lock().unwrap_or_else(PoisonError::into_inner) == Some(pool.key())
             && self.planned.lock().unwrap_or_else(PoisonError::into_inner).iter().all(|(_, _, at)| *at > now)
     }
 
@@ -195,7 +195,7 @@ impl Inner {
         let pool = self.pool();
         let generation = pool.generation().0;
         let (registrations, access) = pool.schedules_snapshot();
-        let address = Arc::as_ptr(&pool) as usize;
+        let key = pool.key();
         drop(pool);
         let now = self.clock.now_ms();
         let mut rows = Vec::new();
@@ -224,7 +224,7 @@ impl Inner {
         }
         self.set_planned(&rows);
         self.synced.store(generation, Ordering::SeqCst);
-        self.synced_pool.store(address, Ordering::SeqCst);
+        *self.synced_pool.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);
         self.bump();
         Ok(())
     }

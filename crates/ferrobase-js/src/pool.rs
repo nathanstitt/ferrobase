@@ -604,6 +604,15 @@ fn sessions_refusal(settings: &PoolSettings, registrations: &Registrations) -> O
 /// The build id of the bundle of a stored step module (`Pool::run_stored_step`).
 const STORED_STEP_BUILD: &str = "stored-step";
 
+/// The key of a pool ([`Pool::key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolKey {
+    /// The id that its owner gave it.
+    Id(u64),
+    /// The address of a pool with no id.
+    Address(usize),
+}
+
 /// The server code of an app: its registration table and its runtimes.
 pub struct Pool {
     shared: Arc<Shared>,
@@ -637,6 +646,9 @@ pub struct Pool {
     /// The limits of registries that a test set (`set_registry_limit_for_tests`).
     #[cfg(feature = "test-support")]
     registry_limits: Mutex<std::collections::BTreeMap<String, Duration>>,
+    /// The id that its owner gave the pool (`Pool::set_id`): `serve` gives the number of the live generation that made
+    /// it, so two pools of one process never share one (M6 of the review of Task 12 of plan 4c).
+    id: OnceLock<u64>,
 }
 
 impl Pool {
@@ -726,6 +738,7 @@ impl Pool {
             drop_thread: Mutex::new(None),
             #[cfg(feature = "test-support")]
             registry_limits: Mutex::new(std::collections::BTreeMap::new()),
+            id: OnceLock::new(),
         });
         // Set one time, here: a new `OnceLock` has no value.
         let _ = pool.shared.pool.set(Arc::downgrade(&pool));
@@ -1723,6 +1736,22 @@ impl Pool {
     /// Wakes each [`Pool::wait_idle`], which reads its `cancel` again.
     pub fn wake_waits(&self) {
         self.shared.changes.bump();
+    }
+
+    /// Gives the pool the id `id` (the first call wins; a later one changes nothing). The job runner and the scheduler key
+    /// the pool by it ([`Pool::key`]).
+    pub fn set_id(&self, id: u64) {
+        let _ = self.id.set(id);
+    }
+
+    /// The key of the pool for the job runner and the scheduler: its id, or, with none, its address (a pool with no id is
+    /// the one pool of its runner, so no other pool can take its address while the runner counts it).
+    #[must_use]
+    pub fn key(self: &Arc<Self>) -> PoolKey {
+        match self.id.get() {
+            Some(id) => PoolKey::Id(*id),
+            None => PoolKey::Address(Arc::as_ptr(self) as usize),
+        }
     }
 
     /// True after [`Pool::retire`] or the start of the drop: the pool takes no new call.

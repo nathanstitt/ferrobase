@@ -20,7 +20,7 @@ use tracing::Instrument;
 use tracing::instrument::WithSubscriber;
 
 use crate::trace::{Outcome, record_end};
-use crate::{CallError, Class, Place, Pool, PoolSettings, Registrations, TopCall, TopTarget};
+use crate::{CallError, Class, Place, Pool, PoolKey, PoolSettings, Registrations, TopCall, TopTarget};
 
 /// The job permits of each shared thread by default (spec 11.3).
 const PERMITS_PER_THREAD: usize = 4;
@@ -94,9 +94,9 @@ pub type JobsPoolSource = Arc<dyn Fn() -> Arc<Pool> + Send + Sync>;
 struct Inner {
     /// The pool of the next claim: read at each claim, never kept by the runner across a claim.
     source: JobsPoolSource,
-    /// The runs that hold a claim, by the address of the pool that runs them (`Arc::as_ptr`): the drain of an old pool
-    /// waits for its count. An address is not a hold: the runs keep no `Arc` of their pool.
-    on_pools: std::sync::Mutex<Vec<(usize, usize)>>,
+    /// The runs that hold a claim, by the key of the pool that runs them (`Pool::key`): the drain of an old pool waits for
+    /// its count. A key is not a hold: the runs keep no `Arc` of their pool.
+    on_pools: std::sync::Mutex<Vec<(PoolKey, usize)>>,
     database: Arc<Database>,
     clock: Arc<dyn Clock>,
     settings: JobSettings,
@@ -198,14 +198,12 @@ impl Jobs {
     /// The runs that hold a claim and run on `pool` (the drain of an old pool waits until it is 0).
     #[must_use]
     pub fn running_on(&self, pool: &Arc<Pool>) -> usize {
-        let key = Arc::as_ptr(pool) as usize;
-        let on_pools = self.inner.on_pools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        on_pools.iter().find(|(address, _)| *address == key).map_or(0, |(_, count)| *count)
+        self.inner.count_on(pool.key())
     }
 
     /// Resolves when no run of a job runs on `pool`. It checks again at the end of each run.
     pub fn ended_on(&self, pool: &Arc<Pool>) -> impl Future<Output = ()> + Send + 'static {
-        let (inner, key) = (self.inner.clone(), Arc::as_ptr(pool) as usize);
+        let (inner, key) = (self.inner.clone(), pool.key());
         async move {
             let mut state = inner.state.subscribe();
             loop {
@@ -423,7 +421,7 @@ async fn run_loop(inner: Arc<Inner>) {
                 let (mut place, mut key) = (place, key);
                 loop {
                     let pool = inner.pool();
-                    if Arc::as_ptr(&pool) as usize == key && place.generation().number == pool.current_generation() {
+                    if pool.key() == key && place.generation().number == pool.current_generation() {
                         break;
                     }
                     drop((place, pool));
@@ -485,13 +483,13 @@ async fn run_loop(inner: Arc<Inner>) {
     }
 }
 
-/// A place of a job of the pool that the source gives, and the address of that pool. When the pool ends before it gives a
+/// A place of a job of the pool that the source gives, and the key of that pool. When the pool ends before it gives a
 /// place (an old pool that a drain retired), the source is read again; `None` when the pool of the source itself ended
 /// (the stop of the server).
-async fn place_of(inner: &Inner) -> Option<(Place, usize)> {
+async fn place_of(inner: &Inner) -> Option<(Place, PoolKey)> {
     loop {
         let pool = inner.pool();
-        let key = Arc::as_ptr(&pool) as usize;
+        let key = pool.key();
         if let Some(place) = pool.place(Class::Job).await {
             return Some((place, key));
         }
@@ -504,11 +502,11 @@ async fn place_of(inner: &Inner) -> Option<(Place, usize)> {
 /// A run of a job on one pool: counted in `Inner::on_pools` from before the run to after the end of its row.
 struct PoolRun {
     inner: Arc<Inner>,
-    key: usize,
+    key: PoolKey,
 }
 
 impl PoolRun {
-    fn new(inner: &Arc<Inner>, key: usize) -> PoolRun {
+    fn new(inner: &Arc<Inner>, key: PoolKey) -> PoolRun {
         let mut on_pools = inner.on_pools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match on_pools.iter_mut().find(|(address, _)| *address == key) {
             Some((_, count)) => *count += 1,
@@ -562,8 +560,8 @@ impl Inner {
         (self.source)()
     }
 
-    /// The runs on the pool at the address `key`.
-    fn count_on(&self, key: usize) -> usize {
+    /// The runs on the pool of the key `key`.
+    fn count_on(&self, key: PoolKey) -> usize {
         let on_pools = self.on_pools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         on_pools.iter().find(|(address, _)| *address == key).map_or(0, |(_, count)| *count)
     }

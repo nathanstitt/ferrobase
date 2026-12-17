@@ -1682,7 +1682,9 @@ async fn start(
     }
 
     // The live generation (ruling 16 of plan 4c), before the backend: the job runner and the scheduler read its pool. The
-    // facts that the backend gives (the ledger, the Rust packages) come in the full generation after the start.
+    // facts that the backend gives (the ledger, the Rust packages) come in the full generation after the start. The pool of
+    // the start serves generation 0: its id (the pool of an operation gets the number of its generation).
+    pool.set_id(0);
     let live = live::Live::new(live::Generation {
         pool: pool.clone(),
         inputs: inputs.clone(),
@@ -1697,6 +1699,8 @@ async fn start(
         operator: operator.clone(),
         number: 0,
         reloaded: false,
+        // The database is not open yet: the full generation below reads the generation of its writer.
+        write_stamp: 0,
         handle: tokio::runtime::Handle::current(),
     });
     let operation_timer = timer.clone();
@@ -1840,6 +1844,8 @@ async fn start(
         operator,
         number: 0,
         reloaded: false,
+        // An operation of the start (a `base_set` change) can have installed a generation of the writer already.
+        write_stamp: database.write_generation(),
         handle: tokio::runtime::Handle::current(),
     }));
     let site = Arc::new(static_files::Site::new(site));
