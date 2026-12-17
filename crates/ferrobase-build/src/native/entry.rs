@@ -1,7 +1,7 @@
 //! One's native entry (`virtual:one-entry-native`): React Native's environment, the native WebSocket,
 //! and `createApp` with the route table of the platform.
 use super::NativeMode;
-use crate::routes::Route;
+use crate::routes::{Route, route_table_entries};
 
 /// The specifier of the entry, and its resolved id.
 pub(crate) const ENTRY: &str = "virtual:one-entry-native";
@@ -30,17 +30,16 @@ pub(crate) fn entry_module(routes: &[Route], mode: NativeMode) -> String {
             (if fast_refresh { super::dev_stubs::preamble_import() } else { "" }, super::dev_stubs::shell_import())
         }
     };
-    let path = |file: &std::path::Path| file.to_string_lossy().replace('\\', "/");
-    let mut table: Vec<(String, String)> = Vec::new();
-    for route in routes {
-        let file = path(&route.file);
-        table.push((file.clone(), format!("() => import({})", json_string(&format!("./{file}")))));
-        if let Some(fallback) = &route.fallback {
-            table.push((path(fallback), "() => Promise.resolve({})".to_string()));
-        }
-    }
-    table.sort();
-    let table: String = table.iter().map(|(file, load)| format!("  {}: {load},\n", json_string(&format!("/{file}")))).collect();
+    let table: String = route_table_entries(routes)
+        .iter()
+        .map(|(key, file)| {
+            let load = match file {
+                Some(file) => format!("() => import({})", json_string(&format!("./{file}"))),
+                None => "() => Promise.resolve({})".to_string(),
+            };
+            format!("  {}: {load},\n", json_string(&format!("/{key}")))
+        })
+        .collect();
     format!(
         "{first}import * as ReactNativeEnvironment from 'react-native/setup-env';\n\
          {shell}import NativeWebSocket from 'react-native/Libraries/WebSocket/WebSocket';\n\
@@ -64,9 +63,11 @@ mod tests {
         Route {
             pattern: String::new(),
             route: String::new(),
+            key: file.to_string(),
             file: PathBuf::from(file),
             kind: RouteKind::Page,
             layouts: Vec::new(),
+            fallback_key: fallback.map(ToString::to_string),
             fallback: fallback.map(PathBuf::from),
         }
     }

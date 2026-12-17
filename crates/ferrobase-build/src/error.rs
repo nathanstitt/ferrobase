@@ -80,6 +80,17 @@ pub enum BuildError {
         /// The second file, relative to the app.
         second: String,
     },
+    /// A route of the shell at the mount of a package that mounts routes (ruling 6), or a package whose name a path of
+    /// the core already holds (ruling 58).
+    #[error("route_conflict_package: {file} {reason}")]
+    RouteConflictPackage {
+        /// The package.
+        package: String,
+        /// The route file of the shell, or the routes directory of the package (ruling 58), relative to the app.
+        file: String,
+        /// What is wrong with the file: the text after the file name in the message.
+        reason: String,
+    },
     /// A file under `app/` that One's router refuses, for example `+name.tsx` or `(group).tsx`.
     #[error("the route file {file} is not valid: {reason}")]
     InvalidRouteFile {
@@ -625,6 +636,7 @@ impl BuildError {
             BuildError::ServerExternalImport { .. } => "server_external_import",
             BuildError::ServerRequire { .. } => "server_require",
             BuildError::RouteConflict { .. } => "route_conflict",
+            BuildError::RouteConflictPackage { .. } => "route_conflict_package",
             BuildError::InvalidRouteFile { .. } => "invalid_route_file",
             BuildError::MissingPlatformFallback { .. } => "missing_platform_fallback",
             BuildError::ServerCodeImported { .. } => "server_code_imported",
@@ -706,6 +718,7 @@ impl BuildError {
             }
             BuildError::RouteConflict { first, .. } => vec![whole(Some(first))],
             BuildError::InvalidRouteFile { file, .. }
+            | BuildError::RouteConflictPackage { file, .. }
             | BuildError::MigrationStepShape { file, .. }
             | BuildError::SeedShape { file, .. }
             | BuildError::MissingPlatformFallback { file, .. }
@@ -860,6 +873,7 @@ mod tests {
             BuildError::ServerExternalImport { import: text(), chain: vec![] },
             BuildError::ServerRequire { call: text(), chain: vec![] },
             BuildError::RouteConflict { pattern: text(), first: text(), second: text() },
+            BuildError::RouteConflictPackage { package: text(), file: text(), reason: text() },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
             BuildError::MissingPlatformFallback { file: text(), fallback: text() },
             BuildError::ServerCodeImported { importer: text(), import: text() },
@@ -927,6 +941,7 @@ mod tests {
                 | BuildError::ServerExternalImport { .. }
                 | BuildError::ServerRequire { .. }
                 | BuildError::RouteConflict { .. }
+                | BuildError::RouteConflictPackage { .. }
                 | BuildError::InvalidRouteFile { .. }
                 | BuildError::MissingPlatformFallback { .. }
                 | BuildError::ServerCodeImported { .. }
