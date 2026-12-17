@@ -133,7 +133,8 @@ async fn token_fetches() {
     let mut crm = package("@acme/crm", &["1.0.0"]);
     crm.tarball_base = Some(second.url());
     let first = FakeRegistry::start(vec![crm]).await;
-    let registry = client(settings_for(&first.url()));
+    // The second fake is another origin on the loopback host: only `fetch.allowCidr` opens it.
+    let registry = client(settings_for(&first.url()).with_allow(vec!["127.0.0.0/8".parse().unwrap()]));
     let crm = name("@acme/crm");
     let bytes = tgz(&files("@acme/crm", "1.0.0"));
 
@@ -261,6 +262,37 @@ async fn tls_and_the_guard() {
         assert!(open.check_hop_for_tests(&crm, url).await.is_ok(), "{url}");
     }
     assert_eq!(paths(&fake), ["/@acme%2fcrm"]);
+
+    // Only the origin of a registry is open, not its host: another port of the loopback host is refused, directly and
+    // by a redirect of the registry, and gets no request.
+    let loopback_registry = client(settings_for(&fake.url()));
+    let other = FakeRegistry::start(vec![package("@acme/crm", &["1.0.0"])]).await;
+    let to = format!("{}-/t/@acme/crm/1.0.0.tgz", other.url());
+    assert_not_public(loopback_registry.tarball(&crm, &to).await.map(|_| ()));
+    assert_not_public(loopback_registry.tarball(&crm, &redirect_url(&fake, &to)).await.map(|_| ()));
+    assert!(other.requests().is_empty());
+    // The twin: the registry's own origin passes.
+    let own = format!("{}-/t/@acme/crm/1.0.0.tgz", fake.url());
+    assert_eq!(loopback_registry.tarball(&crm, &own).await.unwrap(), tgz(&files("@acme/crm", "1.0.0")));
+    assert_eq!(paths(&fake), ["/@acme%2fcrm", "/-/redirect", "/-/t/@acme/crm/1.0.0.tgz"]);
+
+    // A third-party scoped registry on a private address: its origin is open; another port of its host, or a metadata
+    // address, is not (the hops of a redirect).
+    let vendor_address: IpAddr = "10.0.0.5".parse().unwrap();
+    let vendor = client(
+        RegistrySettings::new("https://registry.example.test/", None, LIMIT)
+            .unwrap()
+            .with_scope("@vendor", "https://npm.vendor.test/")
+            .unwrap()
+            .with_test_hosts(vec![("npm.vendor.test".to_string(), vendor_address)]),
+    );
+    let tool = name("@vendor/tool");
+    for url in ["https://npm.vendor.test/x.tgz", "https://npm.vendor.test:443/x.tgz"] {
+        assert!(vendor.check_hop_for_tests(&tool, url).await.is_ok(), "{url}");
+    }
+    for url in ["https://npm.vendor.test:8443/x.tgz", "https://169.254.169.254/latest", "https://10.0.0.5:22/x"] {
+        assert_not_public(vendor.check_hop_for_tests(&tool, url).await);
+    }
 }
 
 /// The fetches of RG6: a scope with its own registry and token.
@@ -372,6 +404,16 @@ fn scope_settings_are_checked() {
     let ported = base().with_host_token("npm.acme.test:8443", token("t")).unwrap();
     assert_eq!(ported.token_for(&target), None);
     assert_eq!(ported.token_for(&url::Url::parse("https://npm.acme.test:8443/x").unwrap()).map(|token| token.as_str()), Some("t"));
+    // An explicit default port matches the URL with and with no port; it keeps its port for another scheme.
+    let explicit = base().with_host_token("npm.acme.test:443", token("t")).unwrap();
+    for url in ["https://npm.acme.test/x", "https://npm.acme.test:443/x"] {
+        assert_eq!(explicit.token_for(&url::Url::parse(url).unwrap()).map(|token| token.as_str()), Some("t"), "{url}");
+    }
+    let http_443 = base().with_host_token("127.0.0.1:443", token("t")).unwrap();
+    assert_eq!(http_443.token_for(&url::Url::parse("http://127.0.0.1:443/x").unwrap()).map(|token| token.as_str()), Some("t"));
+    assert_eq!(http_443.token_for(&url::Url::parse("http://127.0.0.1/x").unwrap()), None);
+    let twice = base().with_host_token("127.0.0.1", token("a")).unwrap().with_host_token("127.0.0.1:80", token("b"));
+    assert_eq!(twice.unwrap_err().code, "invalid_config");
     let six = base().with_host_token("[::1]:4873", token("t")).unwrap();
     assert_eq!(six.token_for(&url::Url::parse("http://[::1]:4873/x").unwrap()).map(|token| token.as_str()), Some("t"));
     assert_eq!(six.token_for(&url::Url::parse("http://[::1]:4874/x").unwrap()), None);

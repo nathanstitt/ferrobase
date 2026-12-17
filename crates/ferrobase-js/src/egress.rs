@@ -134,10 +134,18 @@ pub(crate) fn keep_allowed(allow: &[IpNet], found: Vec<SocketAddr>) -> Vec<Socke
 }
 
 /// The error of the resolver for a host name with no address that server code may reach. It names the host, never an
-/// address. `fetch.rs` finds it in the chain of the errors of the client.
+/// address. `fetch.rs` and the npm client find it in the chain of the errors of their client.
 #[derive(Debug)]
-pub(crate) struct EgressRefused {
+pub struct EgressRefused {
     pub(crate) host: String,
+}
+
+impl EgressRefused {
+    /// The host that has no allowed address.
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.host
+    }
 }
 
 impl std::fmt::Display for EgressRefused {
@@ -167,7 +175,9 @@ pub enum EgressLookupError {
 
 /// The DNS guard of 3b for an owned HTTP client (plan 4g, pre-flight F3): a lookup keeps only the public addresses and
 /// those of `allow` (`fetch.allowCidr`), and fails when none is left; the names of `open_hosts` keep each address (the
-/// configured npm registries, which may be on a private network). The client connects to the addresses that it gives
+/// configured npm registries, which may be on a private network). The resolver does not see a port, so a guard with
+/// open hosts belongs to a client that is used only for the origins (scheme, host, port) of those hosts; every other
+/// URL goes through a client whose guard has no open host. The client connects to the addresses that it gives
 /// (no second lookup). A client that uses it checks an IP literal of a URL with [`EgressGuard::allows`] before the
 /// request, because the resolver does not see a literal (fact F49 of 3b).
 #[derive(Clone)]

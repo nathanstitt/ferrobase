@@ -2,17 +2,18 @@
 //! client that reads packuments and tarballs from them.
 //!
 //! Each hop of a request (the first request and each redirect) has one rule: `https`, or `http` only on a loopback host
-//! and only when the registry of the name is loopback. A host that is not the host of a configured registry goes
-//! through the DNS guard of 3b (`ferrobase_js::EgressGuard`): an address that is not public is refused, so a registry
-//! or a package author cannot make the server probe its own network. The token of each hop is chosen again by the URL
-//! of that hop, so a hop to another host never carries the token of the first host.
+//! and only when the registry of the name is loopback. A hop that is not to the origin (scheme, host, port) of a
+//! configured registry goes through the DNS guard of 3b (`ferrobase_js::EgressGuard`) with no open host: an address
+//! that is not public is refused, so a registry or a package author cannot make the server probe its own network (also
+//! not another port of a registry host). The token of each hop is chosen again by the URL of that hop, so a hop to
+//! another host never carries the token of the first host.
 
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "test-support")]
 use std::net::IpAddr;
 use std::time::Duration;
 
-use ferrobase_js::{EgressGuard, EgressLookupError};
+use ferrobase_js::{EgressGuard, EgressLookupError, EgressRefused};
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use ipnet::IpNet;
@@ -100,16 +101,23 @@ impl RegistrySettings {
         Ok(self)
     }
 
-    /// Adds the token of `host[:port]` (ruling 14's normalization: the host in lower case, an IPv6 host in brackets, the
-    /// port 443 the same as no port).
+    /// Adds the token of `host[:port]` (ruling 14's normalization: the host in lower case, an IPv6 host in brackets). An
+    /// item with no port matches the default port of the URL's scheme; an item with a port matches that port only. An
+    /// item with no port and an item of the same host with a default port (443, 80) are the same host.
     ///
     /// # Errors
     /// `invalid_config` (a host given twice, a host that is not a host).
     pub fn with_host_token(mut self, host: &str, token: Zeroizing<String>) -> Result<RegistrySettings, NpmError> {
-        let Some(key) = host_key(host) else {
+        let Some((name, port)) = host_item(host) else {
             return Err(NpmError::new("invalid_config", format!("\"{}\" in packages.npmTokens is not a host or a host:port", clip(host))));
         };
-        if self.host_tokens.contains_key(&key) {
+        let key = host_key(&name, port);
+        let twins: Vec<String> = match port {
+            Some(port) if DEFAULT_PORTS.contains(&port) => vec![key.clone(), name.clone()],
+            Some(_) => vec![key.clone()],
+            None => std::iter::once(key.clone()).chain(DEFAULT_PORTS.iter().map(|port| host_key(&name, Some(*port)))).collect(),
+        };
+        if twins.iter().any(|twin| self.host_tokens.contains_key(twin)) {
             return Err(NpmError::new("invalid_config", format!("the host {} is given twice in packages.npmTokens", clip(&key))));
         }
         self.host_tokens.insert(key, token);
@@ -152,16 +160,22 @@ impl RegistrySettings {
         {
             return Some(token);
         }
-        let default = &self.default;
-        let same_origin = url.scheme() == default.scheme()
-            && url.host_str().map(str::to_ascii_lowercase) == default.host_str().map(str::to_ascii_lowercase)
-            && url.port_or_known_default() == default.port_or_known_default();
-        if same_origin { self.default_token.as_ref() } else { None }
+        if same_origin(url, &self.default) { self.default_token.as_ref() } else { None }
     }
 
-    /// The hosts of the configured registries: the open hosts of the guard.
+    /// The URLs of the configured registries.
+    fn registries(&self) -> impl Iterator<Item = &Url> {
+        std::iter::once(&self.default).chain(self.scopes.values())
+    }
+
+    /// The hosts of the configured registries: the open hosts of the guard of the registry client.
     fn registry_hosts(&self) -> BTreeSet<String> {
-        std::iter::once(&self.default).chain(self.scopes.values()).filter_map(|url| url.host_str().map(str::to_ascii_lowercase)).collect()
+        self.registries().filter_map(|url| url.host_str().map(str::to_ascii_lowercase)).collect()
+    }
+
+    /// True when `url` has the origin (scheme, host, port) of a configured registry.
+    fn is_registry_origin(&self, url: &Url) -> bool {
+        self.registries().any(|registry| same_origin(url, registry))
     }
 }
 
@@ -201,18 +215,37 @@ fn is_loopback(url: &Url) -> bool {
     }
 }
 
-/// The key of a `packages.npmTokens` item: the lower-case host (an IPv6 host in brackets) and `:<port>` when the port
-/// is not 443. `None` when `item` is not `host[:port]`.
-fn host_key(item: &str) -> Option<String> {
+/// The lower-case host (an IPv6 host in brackets) and the explicit port of a `packages.npmTokens` item. `None` when
+/// `item` is not `host[:port]`.
+fn host_item(item: &str) -> Option<(String, Option<u16>)> {
     if item.is_empty() || item.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?' | '#')) {
         return None;
     }
-    let url = Url::parse(&format!("https://{item}/")).ok()?;
+    // A scheme with no default port, so that an explicit `:443` or `:80` stays.
+    let url = Url::parse(&format!("ferrobase-host://{item}/")).ok()?;
     let host = url.host_str()?.to_ascii_lowercase();
-    Some(match url.port() {
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, url.port()))
+}
+
+/// The key of `host_tokens`: `host` for an item with no port, else `host:port`.
+fn host_key(host: &str, port: Option<u16>) -> String {
+    match port {
         Some(port) => format!("{host}:{port}"),
-        None => host,
-    })
+        None => host.to_string(),
+    }
+}
+
+/// The default ports of the schemes of a request: an item with no port matches each of them.
+const DEFAULT_PORTS: [u16; 2] = [443, 80];
+
+/// True when `a` and `b` have the same scheme, the same host (in lower case) and the same port.
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str().map(str::to_ascii_lowercase) == b.host_str().map(str::to_ascii_lowercase)
+        && a.port_or_known_default() == b.port_or_known_default()
 }
 
 /// A failed fetch: the code (ruling 13) and a message with no token, no body and no query.
@@ -256,8 +289,15 @@ impl Kind {
 }
 
 /// The HTTP registry (ruling 13): 8 packument permits, 2 tarball permits (per instance).
+///
+/// It has two clients. The resolver does not see a port, so the client whose guard opens the registry hosts is used only
+/// for a hop to the origin (scheme, host, port) of a configured registry; each other hop (a tarball host, a redirect, a
+/// registry host on another port) uses the client whose guard opens no host.
 pub struct HttpRegistry {
+    /// The client of every hop that is not a registry origin: no open host.
     client: reqwest::Client,
+    /// The client of the registry origins: the registry hosts are open.
+    registry_client: reqwest::Client,
     settings: RegistrySettings,
     guard: EgressGuard,
     packument_permits: Semaphore,
@@ -271,30 +311,22 @@ impl std::fmt::Debug for HttpRegistry {
 }
 
 impl HttpRegistry {
-    /// The client of `settings`. It reads no proxy from the environment, speaks HTTP/1.1 only, follows no redirect of
-    /// its own (each hop is checked here), and resolves names through the DNS guard.
+    /// The clients of `settings`. Each reads no proxy from the environment, speaks HTTP/1.1 only, follows no redirect
+    /// of its own (each hop is checked here), and resolves names through a DNS guard.
     ///
     /// # Errors
-    /// `npm_fetch_failed` when the client does not start.
+    /// `npm_fetch_failed` when a client does not start.
     pub fn new(settings: RegistrySettings) -> Result<HttpRegistry, NpmError> {
-        let guard = EgressGuard::new(settings.allow.clone(), settings.registry_hosts());
+        let guard = EgressGuard::new(settings.allow.clone(), BTreeSet::new());
+        let registry_guard = EgressGuard::new(settings.allow.clone(), settings.registry_hosts());
         #[cfg(feature = "test-support")]
-        let guard = guard.with_hosts(settings.test_hosts.clone());
-        let builder = reqwest::Client::builder()
-            .no_proxy()
-            .http1_only()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .dns_resolver(std::sync::Arc::new(guard.clone()));
-        let failed =
-            |error: &dyn std::fmt::Display| NpmError::new("npm_fetch_failed", format!("the npm HTTP client did not start: {error}"));
-        let client = ferrobase_client_tls::ring_tls(builder, &ferrobase_client_tls::Roots::System, ferrobase_client_tls::Alpn::Http1)
-            .map_err(|error| failed(&error))?
-            .build()
-            .map_err(|error| failed(&error))?;
+        let (guard, registry_guard) =
+            (guard.with_hosts(settings.test_hosts.clone()), registry_guard.with_hosts(settings.test_hosts.clone()));
+        let client = http_client(guard.clone())?;
+        let registry_client = http_client(registry_guard)?;
         Ok(HttpRegistry {
             client,
+            registry_client,
             settings,
             guard,
             packument_permits: Semaphore::new(PACKUMENT_PERMITS),
@@ -331,6 +363,10 @@ impl HttpRegistry {
                 ),
             ));
         }
+        // A configured registry origin may be on a private network; `fetch` sends it through the registry client.
+        if self.settings.is_registry_origin(url) {
+            return Ok(());
+        }
         let host_text = url.host_str().unwrap_or_default();
         // The resolver does not see an IP literal: it is checked here (fact F49 of 3b).
         let literal = match host {
@@ -343,9 +379,13 @@ impl HttpRegistry {
                 Err(FetchError::new("npm_fetch_failed", format!("{what}: the address of {} is not public", clip(host_text))))
             }
             Some(_) => Ok(()),
-            None if self.guard.is_open(host_text) => Ok(()),
             None => self.guard.lookup(host_text).await.map(|_| ()).map_err(|error| lookup_refusal(&what, &error)),
         }
+    }
+
+    /// The client of a hop to `url`: the registry client only for a registry origin.
+    fn client_for(&self, url: &Url) -> &reqwest::Client {
+        if self.settings.is_registry_origin(url) { &self.registry_client } else { &self.client }
     }
 
     /// Reads `start` and its redirects for `name`, each hop checked and with its own token.
@@ -355,7 +395,7 @@ impl HttpRegistry {
         let mut redirects = 0;
         loop {
             self.check_hop(name, &url).await?;
-            let mut request = self.client.get(url.clone());
+            let mut request = self.client_for(&url).get(url.clone());
             if kind == Kind::Packument {
                 request = request.header(ACCEPT, PACKUMENT_ACCEPT);
             }
@@ -410,8 +450,32 @@ fn host_of(url: &Url) -> String {
     }
 }
 
-/// The error of a request that did not get an answer: a reason with no URL.
+/// A client with `guard` as its resolver.
+fn http_client(guard: EgressGuard) -> Result<reqwest::Client, NpmError> {
+    let builder = reqwest::Client::builder()
+        .no_proxy()
+        .http1_only()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .dns_resolver(std::sync::Arc::new(guard));
+    let failed = |error: &dyn std::fmt::Display| NpmError::new("npm_fetch_failed", format!("the npm HTTP client did not start: {error}"));
+    ferrobase_client_tls::ring_tls(builder, &ferrobase_client_tls::Roots::System, ferrobase_client_tls::Alpn::Http1)
+        .map_err(|error| failed(&error))?
+        .build()
+        .map_err(|error| failed(&error))
+}
+
+/// The error of a request that did not get an answer: a reason with no URL. A refusal of the guard in the client's
+/// resolver (an address that turned private after `check_hop`) names the host.
 fn transport(what: &str, error: &reqwest::Error) -> FetchError {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(cause) = source {
+        if let Some(refused) = cause.downcast_ref::<EgressRefused>() {
+            return FetchError::new("npm_fetch_failed", format!("{what}: the address of {} is not public", clip(refused.host())));
+        }
+        source = cause.source();
+    }
     let reason = if error.is_timeout() {
         "the request timed out"
     } else if error.is_connect() {
@@ -428,12 +492,28 @@ async fn read_body(response: reqwest::Response, limit: u64, what: &str) -> Resul
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| transport(what, &error))?;
-        if (body.len() as u64).saturating_add(chunk.len() as u64) > limit {
+        if append_capped(&mut body, &chunk, limit).is_err() {
             return Err(FetchError::new("npm_too_large", format!("{what}: the body is larger than {limit} bytes")));
         }
-        body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// Appends `chunk` to `body`; `Err` when the result would be more than `limit` bytes. The capacity grows by doubling, but
+/// never past `limit`.
+fn append_capped(body: &mut Vec<u8>, chunk: &[u8], limit: u64) -> Result<(), ()> {
+    let needed = (body.len() as u64).saturating_add(chunk.len() as u64);
+    if needed > limit {
+        return Err(());
+    }
+    if needed > body.capacity() as u64 {
+        let target = needed.max((body.capacity() as u64).saturating_mul(2)).min(limit);
+        // `target` is at most `limit`, and `needed <= target`, so it fits in `usize` (it is at least `body.len()`).
+        let extra = usize::try_from(target).unwrap_or(usize::MAX).saturating_sub(body.len());
+        body.reserve_exact(extra);
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
 }
 
 impl Registry for HttpRegistry {
@@ -462,4 +542,38 @@ impl Registry for HttpRegistry {
 /// The message of a refused lookup.
 fn lookup_refusal(what: &str, error: &EgressLookupError) -> FetchError {
     FetchError::new("npm_fetch_failed", format!("{what}: {}", clip(&error.to_string())))
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+
+    /// A refusal of the client's resolver (a host that turned private after `check_hop`, DNS rebinding) says "not
+    /// public". The resolver refuses before any connection.
+    #[tokio::test]
+    async fn a_refusal_of_the_resolver_says_not_public() {
+        let private: IpAddr = "10.0.0.1".parse().unwrap();
+        let settings = RegistrySettings::new("https://registry.example.test/", None, 1)
+            .unwrap()
+            .with_test_hosts(vec![("private.example.test".to_string(), private)]);
+        let registry = HttpRegistry::new(settings).unwrap();
+        let error = registry.client.get("https://private.example.test/x.tgz").send().await.unwrap_err();
+        let refusal = transport("the tarball of x", &error);
+        assert_eq!(refusal.code, "npm_fetch_failed");
+        assert!(refusal.message.contains("private.example.test is not public"), "{refusal}");
+    }
+
+    /// A body never reserves more than its limit.
+    #[test]
+    fn a_body_reserves_at_most_the_limit() {
+        let mut body = Vec::new();
+        for _ in 0..3 {
+            assert!(append_capped(&mut body, &[7; 300], 1000).is_ok());
+        }
+        assert!(body.capacity() <= 1000, "{}", body.capacity());
+        assert!(append_capped(&mut body, &[7; 100], 1000).is_ok());
+        assert_eq!(body.len(), 1000);
+        assert!(body.capacity() <= 1000, "{}", body.capacity());
+        assert!(append_capped(&mut body, &[7; 1], 1000).is_err());
+    }
 }
