@@ -93,6 +93,8 @@ impl Store {
         }
         let entry = self.entry_dir(integrity);
         if self.contains(integrity) {
+            // A stop between the rename and the last mode change of an earlier put left the top writable.
+            seal_top(&entry).map_err(|error| io_error(&error))?;
             return Ok(entry);
         }
         let tmp = self.new_tmp(integrity).map_err(|error| io_error(&error))?;
@@ -117,11 +119,18 @@ impl Store {
             remove_tmp(&tmp);
             // Another put of the same bytes renamed its copy first: that entry is the same.
             if self.contains(integrity) {
+                seal_top(&entry).map_err(|error| io_error(&error))?;
                 return Ok(entry);
             }
             return Err(io_error(&error));
         }
-        fs::set_permissions(&entry, Permissions::from_mode(0o555)).map_err(|error| io_error(&error))?;
+        if let Err(error) = seal_top(&entry) {
+            // A writable entry is never left in place: a later put unpacks it again.
+            if let Err(remove_error) = remove_any(&entry) {
+                tracing::warn!(path = %entry.display(), error = %remove_error, "cannot delete an npm store entry that is not read-only");
+            }
+            return Err(io_error(&error));
+        }
         Ok(entry)
     }
 
@@ -217,6 +226,18 @@ fn remove_any(path: &Path) -> io::Result<()> {
 fn remove_tmp(tmp: &Path) {
     if let Err(error) = remove_any(tmp) {
         tracing::warn!(path = %tmp.display(), error = %error, "cannot delete a directory of the npm store tmp");
+    }
+}
+
+/// Sets the top directory of an entry to 0555 and reads the mode back.
+fn seal_top(entry: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(entry)?.permissions().mode() & 0o7777 != 0o555 {
+        fs::set_permissions(entry, Permissions::from_mode(0o555))?;
+    }
+    if fs::symlink_metadata(entry)?.permissions().mode() & 0o7777 == 0o555 {
+        Ok(())
+    } else {
+        Err(io::Error::other("the store entry is not read-only after its mode change"))
     }
 }
 

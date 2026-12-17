@@ -15,7 +15,7 @@ pub use name::{NpmName, parse_scope};
 pub use semver::{NpmRange, NpmVersion};
 pub use spec::{DepSpec, InstallSpec, Request};
 pub use store::{Store, StoreError, TrimReport};
-pub use tarball::{TarballError, UnpackLimits, UnpackReport, unpack};
+pub use tarball::{TarballError, UnpackLimits, UnpackReport};
 
 /// The longest piece of input that an error message holds, in characters.
 const CLIP_CHARS: usize = 120;

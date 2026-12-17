@@ -220,8 +220,11 @@ fn integrity_reads_sha512_and_refuses_sha1_only() {
 #[test]
 fn a_tarball_unpacks_without_its_first_part() {
     let data = Data::new();
+    // The directory entries that tools other than `npm pack` write; the one of the first part is the entry itself.
     let tgz = raw_tgz(&[
+        RawEntry::Dir(b("package/")),
         package_json(),
+        RawEntry::Dir(b("package/lib/")),
         RawEntry::File(b("package/lib/a.js"), b("export const a = 1\n")),
         RawEntry::Symlink(b("package/lib/link.js"), b("a.js")),
     ]);
@@ -398,6 +401,64 @@ fn a_link_chain_is_refused() {
     let twin = raw_tgz(&[package_json(), RawEntry::File(b("package/x"), b("x")), RawEntry::Symlink(b("package/r/p"), b("../x"))]);
     let entry = put(&data, &twin, &LIMITS).expect("a link to a file of the entry");
     assert_eq!(fs::read_link(entry.join("r/p")).expect("link"), Path::new("../x"));
+
+    // A file system that ignores normalization (APFS) makes the NFD `é` of the second target the NFC link `é`: the
+    // chain would leave the entry. A link with a non-ASCII byte in its path or its target is refused.
+    let unicode_chains: [(Vec<RawEntry>, &str); 2] = [
+        (
+            vec![
+                package_json(),
+                RawEntry::Symlink(b("package/a/\u{e9}"), b("..")),
+                RawEntry::Symlink(b("package/a/p"), b("e\u{301}/../..")),
+            ],
+            "package/a/\u{e9}",
+        ),
+        (vec![package_json(), RawEntry::Symlink(b("package/a/p"), b("e\u{301}/../.."))], "package/a/p"),
+    ];
+    for (entries, named) in unicode_chains {
+        let data = Data::new();
+        let error = tarball_error(put(&data, &raw_tgz(&entries), &LIMITS));
+        assert_eq!(error.code, "tarball_entry", "{error}");
+        assert!(error.entry.clone().unwrap_or_default().contains(named), "{error}");
+        assert!(error.reason.contains("non-ASCII"), "{error}");
+        assert_nothing_written(&data);
+    }
+    let data = Data::new();
+    let ascii_twin = raw_tgz(&[
+        package_json(),
+        RawEntry::File(b("package/\u{e9}t\u{e9}.txt"), b("a non-ASCII file is accepted")),
+        RawEntry::File(b("package/x"), b("x")),
+        RawEntry::Symlink(b("package/a/e"), b("../x")),
+    ]);
+    let entry = put(&data, &ascii_twin, &LIMITS).expect("an ASCII link beside a non-ASCII file");
+    assert_eq!(fs::read_link(entry.join("a/e")).expect("link"), Path::new("../x"));
+    assert_eq!(fs::read_to_string(entry.join("a/e")).expect("through the link"), "x");
+}
+
+#[test]
+fn a_v7_directory_is_a_directory() {
+    let data = Data::new();
+    let tgz = raw_tgz(&[package_json(), RawEntry::File(b("package/lib/"), b("")), RawEntry::File(b("package/lib/x.js"), b("x"))]);
+    let entry = put(&data, &tgz, &LIMITS).expect("a v7 directory entry");
+    assert!(fs::symlink_metadata(entry.join("lib")).expect("lib").is_dir());
+    assert_eq!(mode_of(&entry.join("lib")), 0o555);
+    assert_eq!(fs::read_to_string(entry.join("lib/x.js")).expect("x.js"), "x");
+}
+
+#[test]
+fn a_found_entry_is_read_only_again() {
+    // A stop between the rename and the last mode change leaves a writable top; a later put makes it read-only.
+    let data = Data::new();
+    let tgz = tgz(&[("package.json".to_owned(), b("{}"))]);
+    let integrity = Integrity::of_bytes(&tgz);
+    let store = data.store();
+    let entry = store.put(&integrity, &tgz, &LIMITS).expect("put");
+    fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).expect("writable top");
+    let inode = fs::metadata(entry.join("package.json")).expect("metadata").ino();
+    let again = store.put(&integrity, &tgz, &LIMITS).expect("put again");
+    assert_eq!(again, entry);
+    assert_eq!(mode_of(&entry), 0o555);
+    assert_eq!(fs::metadata(entry.join("package.json")).expect("metadata").ino(), inode);
 }
 
 #[test]

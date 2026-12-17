@@ -46,7 +46,8 @@ pub struct UnpackReport {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{code}: {entry:?}: {reason}")]
 pub struct TarballError {
-    /// `tarball_entry`, `tarball_too_large` or `tarball_format`; `store_write` when a write to the disk failed.
+    /// `tarball_entry`, `tarball_too_large` or `tarball_format`. (Inside this crate also `store_write`, which
+    /// `Store::put` makes an I/O error.)
     pub code: &'static str,
     /// The path of the entry as the tarball gives it, clipped and escaped.
     pub entry: Option<String>,
@@ -106,7 +107,7 @@ fn key_of(parts: &[String]) -> String {
 ///
 /// # Errors
 /// `tarball_entry`, `tarball_too_large`, `tarball_format`; `store_write` when a write to the disk failed.
-pub fn unpack(tgz: &[u8], into: &Path, limits: &UnpackLimits) -> Result<UnpackReport, TarballError> {
+pub(crate) fn unpack(tgz: &[u8], into: &Path, limits: &UnpackLimits) -> Result<UnpackReport, TarballError> {
     let plan = read_plan(tgz, limits)?;
     check_plan(&plan)?;
     write_plan(tgz, into, limits, &plan)
@@ -216,6 +217,8 @@ fn read_plan(tgz: &[u8], limits: &UnpackLimits) -> Result<Vec<Option<Planned>>, 
         let shown = String::from_utf8_lossy(&raw_path).into_owned();
         let kind = entry.header().entry_type().as_byte();
         let allowed = match type_rule(kind) {
+            // An old (v7) tarball marks a directory with a regular type and a path that ends in `/`.
+            TypeRule::Write(Allowed::File) if raw_path.ends_with(b"/") => Allowed::Dir,
             TypeRule::Write(allowed) => allowed,
             TypeRule::Skip => {
                 plan.push(None);
@@ -253,6 +256,12 @@ fn read_plan(tgz: &[u8], limits: &UnpackLimits) -> Result<Vec<Option<Planned>>, 
             Allowed::Dir => Kind::Dir,
             Allowed::Link => {
                 let raw_target = entry.link_name_bytes().unwrap_or_default();
+                // A file system that ignores normalization or folds case by its own table (APFS) could make a
+                // non-ASCII part the twin of a link of the tarball, which the check of the link set cannot see. For
+                // ASCII the lower case of `key_of` is the fold of each such file system.
+                if !raw_path.is_ascii() || !raw_target.is_ascii() {
+                    return Err(TarballError::entry(&shown, "a link with a non-ASCII byte in its path or its target"));
+                }
                 if raw_target.is_empty() {
                     return Err(TarballError::entry(&shown, "the link has no target"));
                 }
