@@ -531,6 +531,8 @@ The master spec says that after an upgrade the server refuses an old client. Par
 
 ## 15. Seed data
 
+Changed by plan 4d, see section 26.
+
 ### 15.1 The seed entry
 
 ```ts
@@ -699,6 +701,8 @@ These places assume the one package `app` or one server directory today. Each ch
 Built in 4a (plans 4a-1 and 4a-2): every row of 4a above.
 
 Built in 4b: the catalogue row.
+
+Built in 4d: no row.
 
 ## 21. Sequence of a typical install
 
@@ -898,3 +902,64 @@ Sub-part 4b (Rust packages) made these decisions. Where one differs from the tex
 - The catalogue is `Catalogue::new` over the registries of each installed Rust package, in dependency order, also for an inactive package. Each place that makes the settings of a pool passes through `App::pool_settings`.
 - `package list` has the field `state` and, for an inactive package, `missing`. With no server it computes the state from env, `.env`, the file and the stored secrets, and marks it `"stateSource": "offline"`. Capabilities of a Rust package in the list are a gap for 4f.
 - Package boundaries are hygiene, not a security boundary (owner decision).
+
+Sub-part 4c (installs and uninstall) takes this note from sub-part 4d (ruling 52 of the plan of 4d): an uninstall deletes the `_seeded` rows of the package and the rows whose collection belongs to the package.
+
+Sub-part 4d (seed data) made these decisions. Where one differs from the text above, this section decides. The plan is `docs/plans/2026-12-16-packages-4d.md`; "ruling n" is a ruling of that plan.
+
+**Clock, ids and random source**
+
+- The seed clock (ruling 4): one counter `ticks`. A read of `Date.now()`, `new Date()` or `newId()` by a seed call adds 1 ms. `seed.clock` is `fixed` (the default: the start is `2026-01-01T00:00:00.000Z`) or `today` (the start is the UTC midnight of the day of the run). The time part of an id does not follow the clock, so ids are the same on each day. A read by the writer or the job runner adds nothing.
+- Ids (ruling 5): `newId()` has the time `2026-01-01T00:00:00.000Z` plus the tick and 10 bytes of the random stream. The id of a user from `ctx.users.create` without `id` comes from the email address only.
+- The random stream (rulings 3 and 34): one ChaCha20 generator for each environment and package, from the SHA-256 of `ferrobase-seed/1/<env>/<package>`. A value at the load of a module is not from the seed source. Codes, tokens and the keys that the server makes stay random from the OS.
+- `ctx.id(key)` (ruling 31) is a stable id from the package, the environment and a key of the seed. The order of the code does not change it.
+- A timer of a fresh run (ruling 33): the seed clock jumps to the earliest timer, so a debounce in an app hook ends at once.
+
+**Runs**
+
+- Two kinds of run (rulings 6 and 30). A fresh run (a new database) is all or nothing: a failure removes it. A run in place is reentrant, and it is not atomic: its writes commit as the seeds make them. A failure keeps the rows that the run put and the rows of the earlier run, records `failed`, and a second run converges. The statement of section 15.2 "a half-seeded database is never kept" holds for a fresh run only.
+- The seed pool (rulings 7, 32 and 46): serial, one top-level call at a time in a fresh run. `seed.limitMs` is the call limit and the turn limit of a seed (default 600,000 ms).
+- The drain (rulings 9 and 45): a fresh run waits for the hooks and the jobs of each seed, and a failed job stops the run (`seed_job_failed`). A run in place waits only for the calls of the seed pool; the jobs of the rows run as normal server work.
+- The order (ruling 8): the packages of the app in dependency order that have a seed, with the drain after each.
+- A seed is a top-level call with its own context (ruling 10) and does not run in the pool of `serve` or `dev` (ruling 24). Its file is the class Server only (rulings 22 and 56). The module of a seed stays in each bundle (ruling 54), so `seed.ts` does no work at its top level.
+- The shape of the file (ruling 23): the default export is a function. `seed_shape` and `seed_twice` are the errors.
+
+**Environments and settings**
+
+- `ctx.env` replaces `ctx.mode` (ruling 13). The environment is a name that the operator gives (`--env`, else `seed.env`), else `dev` (`dev`, `seed`) or `test` (`test-server`). It matches `^[a-z][a-z0-9-]{0,31}$`.
+- `seed.clock`, `seed.env` and `seed.limitMs` are start settings (rulings 13, 18 and 46).
+
+**The context**
+
+- `ctx.assets.read(path)` (ruling 11) reads a file of `packages/<p>/seed-assets/`; the files are part of the snapshot key.
+- `ctx.put(collection, row)` (ruling 26) is the reentrant write. A row that a person made is `seed_row_not_seeded`. A write through `ctx.db` is not recorded.
+- `ctx.users.create` (rulings 12 and 35) sets a seeded user back (one auth op, `seed_user_reset`). A user that no seed made is `seed_user_not_seeded`.
+- `ctx.users.list` and `ctx.users.delete` (ruling 36) are for seeds only. A delete of a user that another package or environment seeded is `seed_user_seeded_by_other`. A delete of a superuser, an owner or an admin that no seed made is `seed_user_protected`.
+- A demo seed deletes the rows and the accounts of its visitors first, then puts (ruling 53). There is no option to take over a row.
+
+**The record and the clean-up**
+
+- The tables `_seeded` and `_seed_runs` (ruling 25) are made at open and are closed to server code. The transaction requests of a seed (ruling 57) are the only writers.
+- The clean-up (ruling 27) deletes the rows that a run no longer puts, with no hook, in chunks of 500 rows (ruling 44). A row that the schema refuses to delete stays, with one `seed_clean_kept` warning, and the run ends `done`.
+- Rows that hooks and jobs make are not seeded rows (ruling 28).
+- Removing `seed.ts` from a package deletes its seeded rows at the next run of the environment (ruling 52).
+
+**Snapshot and commands**
+
+- The snapshot key (rulings 14 and 41) also covers the schemas, the packages, the start of the clock, the environment, the seed assets and the hash of the executable. Settings and secrets are not in it.
+- The cache (rulings 15 and 41): a make takes an exclusive lock and a restore a shared lock of `<cache>/seed/lock`.
+- A snapshot is restored only into an empty database (rulings 16, 17 and 40). A database that has data gets a run in place. `ferrobase seed` no longer refuses a database that is not empty (`database_not_empty` is gone). A dev mark `_meta('dev', 1)` decides `production_seed_needed`.
+- `ferrobase seed` (rulings 19, 29, 42, 43 and 47) runs in place on a database, through the control op `seed.run` when a server holds the directory (the nightly demo reset, the reset of a running `dev`), else it holds the lock itself. It uses no snapshot. `seed_migrations_pending`, `seed_reload_pending` and `seed_running` are its refusals.
+- `ferrobase dev --seed` (ruling 21) restores the snapshot into an empty dev database, and runs in place on a database that has data. A later restart of the backend does not seed again.
+- `test-server` (ruling 20) restores the snapshot of its environment when the app has a seed. `/_test/session` and `signInAs` give a session of a seeded user. A native e2e test signs in with the seed password through the sign-in screen (ruling 51).
+- `.ferrobase/` is in the `.gitignore` of the repository (ruling 58).
+
+**Rust seeds and the shape of the code**
+
+- A Rust seed writes a row with `SeedContext::put(collection, id, work)` (ruling 37): the owned check, the work of the package scope and the mark are one writer transaction, so it has the guarantee of `ctx.put`. Private tables are not in `_seeded`.
+- `Settings::seed` and `Settings::seed_on_start` are public fields (ruling 38). A run in place takes a `LiveHandles` value of owned `Arc`s from `serve` and from `dev` (ruling 39).
+
+**Exceptions to section 17.1**
+
+- `ferrobase seed` has no `--dry-run` (ruling 48): a re-run of an environment is the check, because it changes only what the seed owns.
+- The control op `seed.run` holds its connection until the run ends (ruling 49): a nightly job waits for the answer, and one run goes at a time.

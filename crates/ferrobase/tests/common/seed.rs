@@ -86,6 +86,7 @@ pub fn table(db: &Path, table: &str) -> Vec<Map<String, Value>> {
         "_credentials" => "SELECT * FROM _credentials ORDER BY user",
         "demo_notes" => "SELECT * FROM demo_notes ORDER BY id",
         "demo_logs" => "SELECT * FROM demo_logs ORDER BY id",
+        "notes_notes" => "SELECT * FROM notes_notes ORDER BY id",
         "_files" => "SELECT * FROM _files ORDER BY id",
         "_jobs" => "SELECT * FROM _jobs ORDER BY id",
         "_seeded" => "SELECT * FROM _seeded ORDER BY id, package, env",
