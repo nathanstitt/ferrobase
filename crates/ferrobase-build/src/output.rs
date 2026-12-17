@@ -58,12 +58,14 @@ use crate::{
 /// the output for the same input must change this number.
 ///
 /// 3: the server bundle has one entry module for each package, and the chunks of the files of one package are named for it.
-pub const PIPELINE_VERSION: u32 = 3;
+/// 4: the server bundle has a standalone module for each data step with a `down` (`server/steps/`).
+pub const PIPELINE_VERSION: u32 = 4;
 
 /// The `formatVersion` that this crate writes and reads. Version 2 has the key `server` (spec 5.4) with one `entry` and its
-/// `map`; version 3 has one entry module for each package, with its version, and the chunks (plan 4a-2, ruling 8). A
-/// build of format 1 or 2 is refused.
-pub const FORMAT_VERSION: u32 = 3;
+/// `map`; version 3 has one entry module for each package, with its version, and the chunks (plan 4a-2, ruling 8); version
+/// 4 adds `server.stepModules`, the stored module of each data step with a `down` (plan 4c). A build of format 1, 2 or 3
+/// is refused.
+pub const FORMAT_VERSION: u32 = 4;
 
 /// The directory of the output that holds the server bundle. The static handler serves only `files`, and no path
 /// of `files` is under it.
@@ -297,9 +299,22 @@ impl ServerFiles {
     }
 
     /// The listed packages and chunks of `bundle`, with no file digest yet.
-    pub(crate) fn of_bundle(bundle: &crate::ServerBundle) -> ServerFiles {
+    ///
+    /// # Errors
+    /// A step module that has no file name in `server/steps/` (`server_bundle_failed`).
+    pub(crate) fn of_bundle(bundle: &crate::ServerBundle) -> Result<ServerFiles, BuildError> {
         let entries: Vec<&str> = bundle.packages.iter().map(|package| package.entry.as_str()).collect();
-        ServerFiles {
+        let mut step_modules = Vec::new();
+        for module in &bundle.step_modules {
+            let Some(file) = module.file() else {
+                return Err(BuildError::ServerBundle(vec![crate::Diagnostic::new(
+                    "server_bundle_failed",
+                    format!("the data step {:?} of the package {:?} has no file name in server/steps/", module.key, module.package),
+                )]));
+            };
+            step_modules.push(ServerStepFile { file, key: module.key.clone(), package: module.package.clone() });
+        }
+        Ok(ServerFiles {
             files: BTreeMap::new(),
             modules: bundle
                 .modules
@@ -317,14 +332,8 @@ impl ServerFiles {
                     version: package.version.clone(),
                 })
                 .collect(),
-            step_modules: bundle
-                .step_modules
-                .iter()
-                .filter_map(|module| {
-                    Some(ServerStepFile { file: module.file()?, key: module.key.clone(), package: module.package.clone() })
-                })
-                .collect(),
-        }
+            step_modules,
+        })
     }
 
     /// Each file that the entries, the chunks and the step modules name, with the map of each entry and chunk: the files
@@ -1345,6 +1354,45 @@ fn verify_file(manifest: &'static str, dir: &Path, path: &str, entry: &FileEntry
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn step_listing(file: &str) -> ServerFiles {
+        let entry = FileEntry { sha256: "0".repeat(64), bytes: 1 };
+        ServerFiles {
+            files: BTreeMap::from([(file.to_string(), entry)]),
+            step_modules: vec![ServerStepFile { file: file.to_string(), key: "notes/0002_titles".into(), package: "notes".into() }],
+            ..Default::default()
+        }
+    }
+
+    /// A step module with no file name is an error of the listing, not a step module that is left out.
+    #[test]
+    fn a_step_module_with_no_file_name_is_refused_by_the_listing() {
+        let step = |key: &str| crate::ServerBundle {
+            packages: Vec::new(),
+            modules: Vec::new(),
+            step_modules: vec![crate::StepModule { key: key.into(), package: "notes".into(), code: String::new() }],
+            warnings: Vec::new(),
+        };
+        let ok = ServerFiles::of_bundle(&step("notes/0002_titles")).unwrap();
+        assert_eq!(ok.step_modules.len(), 1);
+        for key in ["other/0002_titles", "notes/", "notes/a.b", "notes"] {
+            assert!(ServerFiles::of_bundle(&step(key)).is_err(), "{key}");
+        }
+    }
+
+    /// The listing of a step module must be the module of its step: a file elsewhere under `server/` is refused.
+    #[test]
+    fn a_step_module_listed_at_another_path_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = ManifestReader { dir: dir.path(), name: MANIFEST_NAME };
+        check_server_listing(&reader, &step_listing("server/steps/notes/0002_titles.js")).unwrap();
+        for file in
+            ["server/steps/notes/0003_other.js", "server/steps/other/0002_titles.js", "server/notes.js", "server/steps/0002_titles.js"]
+        {
+            let error = check_server_listing(&reader, &step_listing(file)).unwrap_err();
+            assert!(matches!(error, ManifestError::BadPath { .. }), "{file}: {error}");
+        }
+    }
 
     #[test]
     fn fold_case_removes_ascii_and_unicode_case_and_nothing_else() {

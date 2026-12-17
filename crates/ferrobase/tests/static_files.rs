@@ -477,7 +477,7 @@ fn a_directory_that_does_not_verify_stops_the_start_and_names_the_directory_and_
     let empty = tempfile::tempdir().unwrap();
     refused(empty.path(), &[&name(&empty), "build.json"]);
 
-    for value in [4, 1] {
+    for value in [5, 1] {
         let version = prebuilt_copy();
         rewrite_manifest(version.path(), |m| m["formatVersion"] = serde_json::json!(value));
         refused(version.path(), &[&name(&version), "formatVersion"]);
@@ -779,7 +779,7 @@ fn example_with_a_second_server_package() -> tempfile::TempDir {
     app
 }
 
-/// Plan 4a-2, B6: `build` of an app with two packages that have server code writes format 3 with one entry module for
+/// Plan 4a-2, B6: `build` of an app with two packages that have server code writes format 4 with one entry module for
 /// each package (in the list `server.packages`), and `serve --prebuilt` of that output loads both: the hook of each package
 /// runs on its own collection.
 #[tokio::test]
@@ -790,7 +790,7 @@ async fn a_prebuilt_output_of_two_packages_loads_both() {
     let built = exit_output(&mut ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", target.to_str().unwrap()]));
     assert_eq!(built.status.code(), Some(0), "{}", String::from_utf8_lossy(&built.stderr));
     let manifest = manifest_of(&target);
-    assert_eq!(manifest.format_version, 3);
+    assert_eq!(manifest.format_version, 4);
     let packages: Vec<(&str, &str)> = manifest.server.packages.iter().map(|p| (p.name.as_str(), p.entry.as_str())).collect();
     assert_eq!(packages, [("crm", "server/crm.js"), ("notes", "server/notes.js")]);
     for (_, entry) in &packages {

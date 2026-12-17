@@ -1331,9 +1331,21 @@ impl Pool {
         self.shared.current().bundle.step_modules.get(key).map(|code| Arc::from(code.as_str()))
     }
 
+    /// The stored module of `key` when the step registers a `down`, from one snapshot of the current generation: a swap
+    /// cannot pair the registration of one generation with the module of another.
+    #[must_use]
+    pub fn step_down_module(&self, key: &str) -> Option<Arc<str>> {
+        let generation = self.shared.current();
+        let has_down = generation.registrations.migration_steps.get(key).is_some_and(|(_, down)| down.is_some());
+        if !has_down {
+            return None;
+        }
+        generation.bundle.step_modules.get(key).map(|code| Arc::from(code.as_str()))
+    }
+
     /// Runs the `down` of the stored step module `code` of `key` (`<package>/<file stem>`) in one new runtime, against the
     /// transaction of `conn` (as `PoolDataSteps` does), within `limit`. The module loads as the entry of its package, so the
-    /// `sql` of the step carries the package. The runtime lives in a pool of one write runtime that loads only this module,
+    /// `sql` of the step carries the package. The runtime lives in a pool (2 write runtimes and a server session, as `migrate down`) that loads only this module,
     /// with the settings and the clock of this pool, and ends with the call.
     ///
     /// # Errors
@@ -1344,12 +1356,19 @@ impl Pool {
             return Err(format!("the data step {key} is not a step of the package {package}"));
         };
         let mut settings = self.settings.clone();
-        settings.write_runtimes = 1;
-        settings.server_sessions = 0;
+        // As `steps_pool` of `migrate down`: a module inlines the top-level code of what it imports, which can register a
+        // job or an `after` hook, and the pool refuses such a bundle with no server session. The memory is the one of a
+        // write runtime, the one that runs the same step from the file.
+        settings.write_runtimes = 2;
+        settings.server_sessions = 1;
         settings.shared_threads = 0;
         settings.serial = false;
-        settings.runtime.memory_bytes = settings.shared_call_memory_bytes;
-        let bundle = Bundle::single(package.clone(), code, None, STORED_STEP_BUILD);
+        let mut bundle = Bundle::single(package.clone(), code, None, STORED_STEP_BUILD);
+        // The step gets the access that the same step has from the file: its package with its peers.
+        let access = self.access();
+        if access.is_installed(package.as_str()) {
+            bundle.access = (*access).clone();
+        }
         let stored = Pool::start_with_timer(bundle, self.schema.clone(), settings, self.shared.timer.clone())
             .map_err(|error| format!("the stored module of the data step {key} does not load: {error}"))?;
         let Some(index) = stored.registrations().migration_steps.get(key).and_then(|&(_, down)| down) else {

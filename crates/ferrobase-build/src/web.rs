@@ -1392,7 +1392,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         None => crate::server_module::build_directory_packages(app, server_fields_modules, app_argument).await.0?,
     };
     write_server_bundle(out, &server)?;
-    let server_files = ServerFiles::of_bundle(&server);
+    let server_files = ServerFiles::of_bundle(&server)?;
     collected.warnings.extend(server.warnings);
     let public_env = public.pairs();
     let manifest = write_manifest(

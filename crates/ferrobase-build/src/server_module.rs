@@ -948,7 +948,11 @@ fn export_of<'a>(expression: &'a Expression<'a>, consts: &BTreeMap<&'a str, &'a 
                         let named = match &property.key {
                             PropertyKey::StaticIdentifier(name) => Some(name.name.as_str()),
                             PropertyKey::StringLiteral(text) => text.value.as_str(),
-                            _ => None,
+                            // A computed key that is no literal can name `down`: unknown means keep the module.
+                            _ => {
+                                down = true;
+                                None
+                            }
                         };
                         if named == Some("up") {
                             up = Some(&property.value);
@@ -1369,17 +1373,23 @@ async fn step_modules(
             StepBuild::Step(key),
         )
         .await?;
-        if bundle.modules.len() != 1 {
-            let files: Vec<&str> = bundle.modules.iter().map(|module| module.file.as_str()).collect();
-            return Err(BuildError::ServerBundle(vec![Diagnostic::new(
-                "step_module_chunks",
-                format!("the data step {key} builds to {} modules ({}); a stored step module is one module", files.len(), files.join(", ")),
-            )]));
-        }
-        let module = bundle.modules.remove(0);
+        let module = one_module(key, &mut bundle.modules)?;
         made.push(StepModule { key: key.clone(), package: input.name.to_string(), code: module.code });
     }
     Ok(made)
+}
+
+/// The one module of the build of the step `key`. A second module (a chunk) would be an import that the stored module
+/// cannot resolve, so it is an error.
+fn one_module(key: &str, modules: &mut Vec<OutputModule>) -> Result<OutputModule, BuildError> {
+    if modules.len() != 1 {
+        let files: Vec<&str> = modules.iter().map(|module| module.file.as_str()).collect();
+        return Err(BuildError::ServerBundle(vec![Diagnostic::new(
+            "step_module_chunks",
+            format!("the data step {key} builds to {} modules ({}); a stored step module is one module", files.len(), files.join(", ")),
+        )]));
+    }
+    Ok(modules.remove(0))
 }
 
 /// The build of `build_server_bundle_with_files` for the canonical `app`. The plugin records what it read in `reads`,
@@ -1841,6 +1851,21 @@ fn npm_checks(owners: &Owners, roots: &[String], seen: &Seen, bundled: &BTreeSet
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A build of one step that gives no module or a chunk beside the module is refused with `step_module_chunks`.
+    #[test]
+    fn a_step_build_with_a_chunk_is_refused() {
+        let module = |file: &str| OutputModule { file: file.to_string(), code: String::new(), map: String::new() };
+        let mut one = vec![module("server/notes.js")];
+        assert_eq!(one_module("notes/0002_titles", &mut one).unwrap().file, "server/notes.js");
+        for mut modules in [vec![], vec![module("server/notes.js"), module("server/chunk-a.js")]] {
+            let Err(BuildError::ServerBundle(diagnostics)) = one_module("notes/0002_titles", &mut modules) else {
+                panic!("{} modules must be refused", modules.len())
+            };
+            assert_eq!(diagnostics[0].code, "step_module_chunks");
+            assert!(diagnostics[0].message.contains("notes/0002_titles"), "{}", diagnostics[0].message);
+        }
+    }
 
     /// A server file that cannot be read is an error, not a guard with no server code. The file here is a directory: the
     /// read fails for each user, also for the one that can read everything.

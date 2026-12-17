@@ -124,3 +124,50 @@ __registerMigrationStep('notes/0002_tags', async () => {}, async ({ sql }) => { 
     steps.run_stored(&conn, &notes, "0002_tags", &code).unwrap();
     assert_eq!(count(&conn), 0);
 }
+
+/// A module that registers a job beside its step, as an inlined helper would: it loads and its `down` runs.
+#[test]
+fn a_stored_module_that_registers_a_job_loads_and_runs() {
+    let module = format!("import {{ jobs }} from 'ferrobase:server/demo'\njobs.define('helper-job', async () => {{}})\n{MODULE}");
+    let pool = empty_pool();
+    let conn = database();
+    pool.run_stored_step(&conn, &demo(), KEY, &module, LIMIT).unwrap();
+    assert_eq!(count(&conn), 0);
+}
+
+/// A `down` that writes a table of an installed package that is no peer of its own is refused from the ledger, as it is
+/// from the file: the module gets the access of the pool, not an access with no other package.
+#[test]
+fn a_stored_down_cannot_write_the_table_of_a_package_that_is_no_peer() {
+    let notes = PackageName::parse("notes").unwrap();
+    let access =
+        ferrobase_data::PackageAccess::new([(demo(), ferrobase_data::Peers::default()), (notes, ferrobase_data::Peers::default())].into());
+    let mut empty = ferrobase_js::Bundle::empty();
+    empty.access = access;
+    let pool = pool_of(empty);
+    let conn = ferrobase_data::connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE notes_items (id TEXT PRIMARY KEY) STRICT; INSERT INTO notes_items VALUES ('a');").unwrap();
+    let module = MODULE.replace("DELETE FROM demo_tags", "DELETE FROM notes_items");
+    let error = pool.run_stored_step(&conn, &demo(), KEY, &module, LIMIT).unwrap_err();
+    assert!(error.contains("sql_not_a_peer") || error.contains("peer"), "{error}");
+    let left: i64 = conn.query_row("SELECT count(*) FROM notes_items", [], |row| row.get(0)).unwrap();
+    assert_eq!(left, 1);
+}
+
+/// A `down` that writes a table of a peer package runs from the ledger as it runs from the file: the module gets the access
+/// of the pool, with the peers of its package.
+#[test]
+fn a_stored_down_gets_the_peers_of_its_package() {
+    let notes = PackageName::parse("notes").unwrap();
+    let peers = ferrobase_data::Peers { required: [notes.clone()].into(), ..Default::default() };
+    let access = ferrobase_data::PackageAccess::new([(demo(), peers), (notes, ferrobase_data::Peers::default())].into());
+    let mut empty = ferrobase_js::Bundle::empty();
+    empty.access = access;
+    let pool = pool_of(empty);
+    let conn = ferrobase_data::connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE notes_items (id TEXT PRIMARY KEY) STRICT; INSERT INTO notes_items VALUES ('a');").unwrap();
+    let module = MODULE.replace("DELETE FROM demo_tags", "DELETE FROM notes_items");
+    pool.run_stored_step(&conn, &demo(), KEY, &module, LIMIT).unwrap();
+    let left: i64 = conn.query_row("SELECT count(*) FROM notes_items", [], |row| row.get(0)).unwrap();
+    assert_eq!(left, 0, "the down deleted the rows of the peer table");
+}

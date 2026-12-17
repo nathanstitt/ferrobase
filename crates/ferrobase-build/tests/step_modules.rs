@@ -99,6 +99,15 @@ async fn a_step_that_the_text_does_not_settle_gets_a_module() {
     assert_eq!(bundle.step_modules.len(), 1);
 }
 
+/// A computed key that is no literal can name `down`: the step gets a module (unknown means keep it).
+#[tokio::test]
+async fn a_computed_key_that_is_no_literal_gets_a_module() {
+    let step = "const name = 'down'\nexport default { up: async () => {}, [name]: async () => {} }\n";
+    let dir = app(&[("packages/demo/migrations/0002_tags.data.ts", step)]);
+    let bundle = build(dir.path()).await.unwrap_or_else(|error| panic!("the build failed: {error}"));
+    assert_eq!(bundle.step_modules.len(), 1);
+}
+
 /// Q2: the module of one step loads in a runtime as the entry of its package, and registers the step under its key.
 #[tokio::test]
 async fn one_step_builds_to_one_module() {

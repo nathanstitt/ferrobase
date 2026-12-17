@@ -120,7 +120,7 @@ fn json_success_has_the_manifest_the_out_path_the_times_and_the_warnings() {
     for key in ["buildId", "entry", "styles", "routes", "files", "formatVersion", "server"] {
         assert_eq!(result[key], manifest[key], "{key}");
     }
-    assert_eq!(result["formatVersion"], 3);
+    assert_eq!(result["formatVersion"], 4);
     assert_eq!(result["server"]["packages"][0]["entry"], "server/notes.js");
     assert!(target.join("server/notes.js").is_file() && target.join("server/notes.js.map").is_file());
     assert_eq!(result["out"], target.to_str().unwrap());

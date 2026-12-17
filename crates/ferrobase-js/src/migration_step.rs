@@ -55,10 +55,7 @@ impl DataStep for PoolDataSteps {
     /// bundle has no module for it (the runner then fails the `up` of the file: it must not store a `down` that it cannot
     /// run).
     fn down_code(&self, package: &ferrobase_data::PackageName, migration: &str) -> Option<String> {
-        if !self.has_down(package, migration) {
-            return None;
-        }
-        self.pool.step_module(&key_of(package, migration)).map(|code| code.to_string())
+        self.pool.step_down_module(&key_of(package, migration)).map(|code| code.to_string())
     }
 
     fn run_stored(&mut self, conn: &Connection, package: &ferrobase_data::PackageName, migration: &str, code: &str) -> Result<(), String> {
