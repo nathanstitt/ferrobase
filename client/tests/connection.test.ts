@@ -1272,11 +1272,11 @@ describe('aggregate on a fake socket', () => {
 })
 
 describe('hello', () => {
-    it('hello_carries_the_bundle_id', () => {
+    it('hello_carries_the_build', () => {
         const hellos: Record<string, unknown>[] = []
-        for (const bundleId of ['abc', undefined]) {
+        for (const build of ['abc', undefined]) {
             const fakes = fakeSockets()
-            const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, bundleId })
+            const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, build, platform: 'ios' })
             const socket = fakes.sockets[0]
             if (!socket) throw new Error('no socket')
             socket.fireOpen()
@@ -1285,8 +1285,8 @@ describe('hello', () => {
             if (!first) throw new Error('no frame after open')
             hellos.push(first)
         }
-        expect(hellos[0]).toMatchObject({ t: 'hello', bundleId: 'abc' })
-        expect(hellos[1]?.t).toBe('hello')
+        expect(hellos[0]).toMatchObject({ t: 'hello', build: 'abc', platform: 'ios' })
+        expect(hellos[1]).toMatchObject({ t: 'hello', build: null, platform: 'ios' })
         expect(hellos[1]).not.toHaveProperty('bundleId')
     })
 })

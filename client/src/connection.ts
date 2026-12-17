@@ -4,6 +4,7 @@ import {
     type ReadyUser,
     checkWriteOps,
     type ClientMessage,
+    type ClientPlatform,
     type ErrorLimit,
     type ExpandedNode,
     type Expr,
@@ -31,6 +32,14 @@ import {
     shareKeyProbe,
 } from './key-subscriptions.ts'
 import { type Condition, toWire } from './wire.ts'
+import {
+    builtSchemaVersion,
+    loadInflightWrites,
+    pageBuild,
+    pagePlatform,
+    reloadOncePerBuild,
+    saveInflightWrites,
+} from './generation.ts'
 import {
     answerKind,
     createQueue,
@@ -166,7 +175,8 @@ export interface AggregateHandlers {
     onError?(error: FerrobaseError): void
 }
 
-export type ConnectionStatus = 'connecting' | 'open' | 'closed'
+/** `stale`: the server closed the connection with 4005 (the app must be reloaded or updated); it does not reconnect. */
+export type ConnectionStatus = 'connecting' | 'open' | 'closed' | 'stale'
 
 export interface WriteOptions {
     /** The fields of the written collection that are `json` fields: only they take an array or an object. None when left out. */
@@ -347,10 +357,24 @@ export type ConnectOptions = ConnectBase & {
 export interface ConnectBase {
     url: string
     /**
-     * The id of the bundle that the app runs, sent in `hello` (the server logs it). A native app gives
-     * `running.updateId` of `@ferrobase/client/updates`. Left out: `hello` has no `bundleId`.
+     * The build that the app runs, sent in `hello`. On the web, leave it out: the client reads the meta tag
+     * `ferrobase-build` that the server writes into each HTML answer. A native app gives `running.updateId` of
+     * `@ferrobase/client/updates` (and `platform`). `null`: no build is known, and the server checks none.
      */
-    bundleId?: string
+    build?: string | null
+    /**
+     * The platform, sent in `hello`. Left out: `web` in a page, null in React Native and in a script. A native app
+     * gives `ios` or `android`, so that the server checks its update id.
+     */
+    platform?: ClientPlatform | null
+    /**
+     * Called one time when the server closes the connection with 4005: the server changed (a package operation, or a
+     * new build) and this client does not match it. The connection stops with the status `stale` and does not
+     * reconnect. Left out, a page reloads itself, one time for each build (`sessionStorage['ferrobase:reloaded-for']`),
+     * and React Native does nothing: a native app passes a function that calls `checkUpdates()` of
+     * `@ferrobase/client/updates`.
+     */
+    onStale?: () => void
     /** How long a write waits for the reconnect ({@link MAX_WRITE_WAIT_MS}). A test seam. */
     maxWriteWaitMs?: number
     /**
@@ -697,6 +721,13 @@ export function connect(options: ConnectOptions): Connection {
     // The offline write queue (sync 2c), when `options.queue` is given.
     const core: QueueCore | null =
         options.queue === undefined || scope === null ? null : createQueue({ storage: options.queue, scope, owner: newWriteKey(), now, report })
+    // The server closed the connection with 4005: the writes with no answer stay in `sessionStorage` for the next page.
+    let goneStale = false
+    // The writes of a page before the reload that a connection with no queue may have sent (`generation.ts`): they go out
+    // again with their key at the first `ready` of the same user. The key is in `sessionStorage` until the write ends.
+    // (A queue keeps its own entries, with their keys, in its storage.)
+    let inflightBefore = core === null ? loadInflightWrites(options.url) : null
+    const inflightKeys = new Set<string>()
     // The answers of `requestToken`, by the id of the `token` frame.
     const tokenRequests = new Map<string, { resolve(answer: { token: string; expiresAt: number }): void; reject(error: FerrobaseError): void }>()
     // The user and the session of the last `ready`.
@@ -2121,7 +2152,9 @@ export function connect(options: ConnectOptions): Connection {
                     t: 'hello',
                     protocol: PROTOCOL_VERSION,
                     token,
-                    ...(options.bundleId === undefined ? {} : { bundleId: options.bundleId }),
+                    schemaVersion: builtSchemaVersion(),
+                    build: build(),
+                    platform: options.platform === undefined ? pagePlatform() : options.platform,
                     ...(lastSession === null ? {} : { resume: lastSession }),
                 })
             }
@@ -2202,6 +2235,10 @@ export function connect(options: ConnectOptions): Connection {
             failPermanently(new FerrobaseError('unsupported_protocol', 'The server closed the connection: it does not serve this protocol version'))
             return
         }
+        if (code === 4005) {
+            goStale()
+            return
+        }
         if (code === 4002 && refusedOnce) {
             const why = refusal === null ? '' : ` (${refusal.code})`
             stopSignedOut(new FerrobaseError('signed_out', `The server refused the token of the connection two times in sequence${why}`))
@@ -2258,6 +2295,62 @@ export function connect(options: ConnectOptions): Connection {
             return
         }
         retryLater(code === 4004 ? Math.round(SESSION_CHANGED_JITTER_MS * random()) : undefined)
+    }
+
+    // The web build that this page runs: the option, else the meta tag of the HTML answer.
+    function build(): string | null {
+        return options.build === undefined ? pageBuild() : options.build
+    }
+
+    // Close 4005: the server changed, and this client does not match it. The connection stops with the status `stale`
+    // and never reconnects; `onStale` decides what the app does (a page reloads, a native app checks for an update).
+    // A write with no queue that was sent and has no answer may have run: its key and operations stay in
+    // `sessionStorage`, so that the next page sends it again with the same key (the server then answers from its record
+    // and runs it no second time). A queue keeps such an entry in its own storage.
+    function goStale() {
+        goneStale = true
+        if (core === null && inflightBefore === null) {
+            const pending = [...writes.values()].filter((write) => write.ops !== null && write.seq === null && (write.firstSentAt !== null || inflightKeys.has(write.key)))
+            saveInflightWrites({
+                url: options.url,
+                user: boundUser,
+                writes: pending.flatMap((write) => (write.ops === null ? [] : [{ key: write.key, ops: write.ops }])),
+            })
+        }
+        failPermanently(new FerrobaseError('generation_changed', 'The server changed: this client does not match it; reload or update the app'))
+        state = 'stale'
+        const onStale = options.onStale
+        if (onStale === undefined) {
+            reloadOncePerBuild(build())
+        } else {
+            callHandler(onStale)
+        }
+    }
+
+    // The first `ready` of a connection with no queue: the writes that the page before the reload left go out again with
+    // their keys, when they are of this user. A write of another user stays in the storage, and is never sent.
+    function adoptInflight(userId: string) {
+        const stored = inflightBefore
+        inflightBefore = null
+        if (stored === null || stored.user !== userId) {
+            return
+        }
+        for (const { key, ops } of stored.writes) {
+            inflightKeys.add(key)
+            writes.set(newId('w'), pendingWrite(key, ops, null, () => forgetInflight(key), () => forgetInflight(key)))
+        }
+    }
+
+    // The write of `key` ended (answered or refused): it leaves the storage. After a close 4005 the writes end because the
+    // connection stopped, and they stay.
+    function forgetInflight(key: string) {
+        if (goneStale || !inflightKeys.delete(key)) {
+            return
+        }
+        const stored = loadInflightWrites(options.url)
+        if (stored !== null) {
+            saveInflightWrites({ ...stored, writes: stored.writes.filter((write) => write.key !== key) })
+        }
     }
 
     // The next attempt to connect after `delay` ms; by default the next wait of the back-off.
@@ -2402,6 +2495,7 @@ export function connect(options: ConnectOptions): Connection {
                 // caller made them: a repeat before a write that was made while the socket was down.
                 // With a queue, `drain` sends them: only stored entries, after their order check.
                 if (core === null) {
+                    adoptInflight(message.user.id)
                     for (const [wireId, write] of writes) {
                         if (write.seq === null) {
                             sendWrite(wireId, write)
@@ -2651,7 +2745,10 @@ export function connect(options: ConnectOptions): Connection {
                 callHandler(() => onError(error))
             }
         }
-        report(error)
+        // A close 4005 is not a fault of the protocol: the app learns of it through `onStale` and the status `stale`.
+        if (error.code !== 'generation_changed') {
+            report(error)
+        }
         ws?.close()
     }
 
@@ -2683,6 +2780,10 @@ export function connect(options: ConnectOptions): Connection {
         const error = new FerrobaseError(message.code, message.message, message.limit)
         if (message.code === 'unsupported_protocol') {
             failPermanently(error)
+            return
+        }
+        // The close 4005 follows this frame at once, and `goStale` handles it.
+        if (message.code === 'generation_changed') {
             return
         }
         const tokenRequest = message.id === undefined ? undefined : tokenRequests.get(message.id)

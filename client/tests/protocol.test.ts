@@ -153,7 +153,7 @@ describe('parseServerMessage', () => {
             expect(parseServerMessage(JSON.stringify(without)), key).toBeNull()
         }
         const request: ClientMessage = { t: 'token', id: 't1' }
-        const hello: ClientMessage = { t: 'hello', protocol: PROTOCOL_VERSION, token: 'eyJ.a.b' }
+        const hello: ClientMessage = { t: 'hello', protocol: PROTOCOL_VERSION, token: 'eyJ.a.b', schemaVersion: null, build: null, platform: null }
         const codes: ServerErrorCode[] = ['invalid_token', 'token_expired', 'session_ended', 'user_disabled', 'not_allowed', 'insufficient_scope']
         expect([request.t, hello.t, codes.length]).toEqual(['token', 'hello', 6])
     })
@@ -287,8 +287,8 @@ describe('ready (protocol 6)', () => {
 describe('frames of protocol 6: search', () => {
     const snapshot = { t: 'snapshot', sub: 's7', rows: [{ id: testId('n1'), title: 'The quick fox', _version: 3 }], seq: 91 }
 
-    it('speaks protocol 6', () => {
-        expect(PROTOCOL_VERSION).toBe(6)
+    it('speaks protocol 7', () => {
+        expect(PROTOCOL_VERSION).toBe(7)
     })
 
     it('has a sub with search (the JSON of 1d spec section 8.1) and the code invalid_search', () => {
@@ -500,11 +500,11 @@ describe('the filter of each frame that leaves the client', () => {
 
     const flush = () => vi.advanceTimersByTimeAsync(0)
 
-    it('hello sends protocol 6', async () => {
+    it('hello sends protocol 7', async () => {
         const { socket } = openFake()
         socket(0).fireOpen()
         await flush()
-        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 6 })
+        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 7 })
     })
 
     it('a live query sends its where in the JSON form: _and, _eq and _is_null', async () => {
