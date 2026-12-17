@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use ferrobase_data::seed::SeedSource;
 use ferrobase_data::{HookTimer, PackageName, SystemTimer};
 use rquickjs::object::Property;
 use rquickjs::{ArrayBuffer, Ctx, Function, Object, Persistent, Promise, Runtime, Value};
@@ -169,6 +170,8 @@ pub(crate) struct Start {
     pub(crate) stacks: Option<Arc<StackMap>>,
     /// The settings of the packages, for `config.get`.
     pub(crate) package_config: Arc<PackageConfig>,
+    /// The seed source of the pool, for the natives of `Date`, `newId`, `Math.random` and `crypto`.
+    pub(crate) seed: Option<Arc<SeedSource>>,
 }
 
 /// What the owner of a runtime thread and the thread share.
@@ -596,7 +599,7 @@ impl RuntimeThread {
         timer: Arc<dyn HookTimer>,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
         let stacks = StackMap::of_bundle(bundle)?.map(Arc::new);
-        RuntimeThread::start_mapped(bundle, settings, kind, timer, stacks, Arc::default())
+        RuntimeThread::start_mapped(bundle, settings, kind, timer, stacks, (Arc::default(), None))
     }
 
     /// As `start_kind`, with the source map that the pool read one time for its generation.
@@ -606,9 +609,9 @@ impl RuntimeThread {
         kind: RuntimeKind,
         timer: Arc<dyn HookTimer>,
         stacks: Option<Arc<StackMap>>,
-        package_config: Arc<PackageConfig>,
+        (package_config, seed): (Arc<PackageConfig>, Option<Arc<SeedSource>>),
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
-        RuntimeThread::spawn(Start { bundle: Arc::new(bundle.clone()), settings: *settings, kind, timer, stacks, package_config })
+        RuntimeThread::spawn(Start { bundle: Arc::new(bundle.clone()), settings: *settings, kind, timer, stacks, package_config, seed })
     }
 
     fn spawn(start: Start) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
@@ -1018,6 +1021,8 @@ pub(crate) struct State {
     control: Arc<Control>,
     /// The settings of the packages (`config.get`): the pool's, one value for the pool's life.
     package_config: Arc<PackageConfig>,
+    /// The seed source of the pool: one `Arc` for each runtime and each call runtime of a shared thread.
+    seed: Option<Arc<SeedSource>>,
     /// The imports that the resolver of the load refused (the structured source of `ImportRefused`).
     pub(crate) refusals: Arc<crate::resolver::Refusals>,
 }
@@ -1088,7 +1093,7 @@ fn field_text(record: &Object<'_>, name: &'static str) -> rquickjs::Result<Strin
 const MAX_FIELD_NAME_BYTES: usize = 16;
 
 impl State {
-    pub(crate) fn new(control: Arc<Control>, package_config: Arc<PackageConfig>) -> State {
+    pub(crate) fn new(control: Arc<Control>, package_config: Arc<PackageConfig>, seed: Option<Arc<SeedSource>>) -> State {
         State {
             open: Cell::new(false),
             raw: RefCell::default(),
@@ -1109,12 +1114,41 @@ impl State {
             keys: RefCell::default(),
             control,
             package_config,
+            seed,
             refusals: Arc::default(),
         }
     }
 
+    /// The seed source and the stream of the call, when a call (not a module load) of a seeded pool runs. The stream
+    /// is the package of the call, and `core` when the call has none (ruling 3 of plan 4d). A load reads the system:
+    /// the number of loads of a run is not fixed.
+    fn seed_of_call(&self) -> Option<(&Arc<SeedSource>, String)> {
+        if self.open.get() {
+            return None;
+        }
+        let source = self.seed.as_ref()?;
+        let stream = self.call_package.borrow().as_ref().map_or_else(|| "core".to_string(), |package| package.as_str().to_string());
+        Some((source, stream))
+    }
+
+    /// The native `randomBytes(count)`: `count` bytes, at most 65,536, from the seed stream or from the system.
+    fn random_bytes<'js>(&self, ctx: Ctx<'js>, count: usize) -> rquickjs::Result<ArrayBuffer<'js>> {
+        if count > 65536 {
+            return Err(native_error("randomBytes", "more than 65536 bytes"));
+        }
+        let mut bytes = vec![0_u8; count];
+        match self.seed_of_call() {
+            Some((source, stream)) => source.fill(&stream, &mut bytes),
+            None => getrandom::fill(&mut bytes).map_err(|error| native_error("randomBytes", &error.to_string()))?,
+        }
+        ArrayBuffer::new(ctx, bytes)
+    }
+
     /// The native `newId()`: a ULID of the time now; two ids of one runtime go up (spec 6.7).
     fn new_id(&self) -> rquickjs::Result<String> {
+        if let Some((source, stream)) = self.seed_of_call() {
+            return Ok(source.new_id(&stream));
+        }
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
@@ -1496,16 +1530,6 @@ pub(crate) fn native_error(function: &'static str, message: &str) -> rquickjs::E
     rquickjs::Error::new_from_js_message("ferrobase:server", function, message)
 }
 
-/// The native `randomBytes`: `count` random bytes from the operating system, at most 65,536.
-fn random_bytes(ctx: Ctx<'_>, count: usize) -> rquickjs::Result<ArrayBuffer<'_>> {
-    if count > 65536 {
-        return Err(native_error("randomBytes", "more than 65536 bytes"));
-    }
-    let mut bytes = vec![0_u8; count];
-    getrandom::fill(&mut bytes).map_err(|error| native_error("randomBytes", &error.to_string()))?;
-    ArrayBuffer::new(ctx, bytes)
-}
-
 /// Sets the global `__ferrobaseNative`, which the module `ferrobase:server` takes and removes.
 pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<()> {
     let natives = Object::new(ctx.clone())?;
@@ -1527,7 +1551,15 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
             log.log(&level, (&context, &message, &extra), flags.as_int().unwrap_or(0), None)
         })?,
     )?;
-    natives.set("randomBytes", Function::new(ctx.clone(), random_bytes)?)?;
+    let bytes = state.clone();
+    natives.set("randomBytes", Function::new(ctx.clone(), move |ctx: Ctx<'js>, count: usize| bytes.random_bytes(ctx, count))?)?;
+    // `Math.random()`: a number in [0, 1) from the seed stream, or -1 when there is no seed source (or a module loads);
+    // `server_module.js` then calls the original `Math.random`.
+    let random = state.clone();
+    natives.set(
+        "mathRandom",
+        Function::new(ctx.clone(), move || -> f64 { random.seed_of_call().map_or(-1.0, |(source, stream)| source.next_f64(&stream)) })?,
+    )?;
     let ids = state.clone();
     natives.set("newId", Function::new(ctx.clone(), move || ids.new_id())?)?;
     // The ids of a job run (spec 11.4): the same in each run of the job.
@@ -1544,6 +1576,9 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     natives.set(
         "nowMs",
         Function::new(ctx.clone(), move || -> i64 {
+            if let Some((source, _)) = times.seed_of_call() {
+                return ferrobase_data::Clock::now_ms(source.clock().as_ref());
+            }
             match times.clock.borrow().as_ref() {
                 Some(clock) => clock.now_ms(),
                 None => ferrobase_data::Clock::now_ms(&ferrobase_data::SystemClock),
@@ -1556,6 +1591,9 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     natives.set(
         "dateNow",
         Function::new(ctx.clone(), move || -> i64 {
+            if let Some((source, _)) = dates.seed_of_call() {
+                return source.clock().tick();
+            }
             match dates.clock.borrow().as_ref() {
                 Some(clock) if clock.drives_date() => clock.now_ms(),
                 _ => ferrobase_data::Clock::now_ms(&ferrobase_data::SystemClock),

@@ -2005,6 +2005,18 @@ delete globalThis.performance
     ReflectDefineProperty(globalThis, 'Date', { __proto__: null, value: ShiftedDate, writable: true, configurable: true, enumerable: false })
 }
 
+// `Math.random()` reads the seed stream of the call (`native.mathRandom`); with no seed source (or while a module loads)
+// the native gives -1 and the original function answers. Taken here, before app code runs.
+{
+    const originalRandom = Math.random
+    const mathRandom = native.mathRandom
+    const random = () => {
+        const value = mathRandom()
+        return value === -1 ? originalRandom() : value
+    }
+    ReflectDefineProperty(Math, 'random', { __proto__: null, value: random, writable: true, configurable: true, enumerable: false })
+}
+
 // The test-only object `__test` (feature `test-support`). Its functions work at a load too.
 // - wait(name): a request with the text `wait:<name>` that the test answers; a promise of the answer.
 // - mark(name): the event `Request` with the text `mark:<name>`; nothing awaits an answer, and no request stays open.

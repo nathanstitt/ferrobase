@@ -195,7 +195,7 @@ impl Unit {
         let ends = Arc::new(Mutex::new(Ends::default()));
         let (handler_ends, handler_control, handler_timer) = (ends.clone(), control.clone(), timer.clone());
         runtime.set_interrupt_handler(Some(Box::new(move || interrupt(&handler_ends, &handler_control, handler_timer.as_ref())))).await;
-        let state = Rc::new(State::new(control.clone(), start.package_config.clone()));
+        let state = Rc::new(State::new(control.clone(), start.package_config.clone(), start.seed.clone()));
         runtime.set_host_promise_rejection_tracker(Some(rejection_tracker(&state))).await;
         let context = AsyncContext::full(&runtime).await?;
         Ok(Unit {

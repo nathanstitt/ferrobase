@@ -234,6 +234,8 @@ impl ServerCodeSettings {
             registries: ferrobase_js::Catalogue::empty(),
             // The binary sets it from the settings of the packages after the app loads (Task 5).
             package_config: Arc::default(),
+            // `serve` and `dev` have no seed source; a seed run sets it on its own pool (plan 4d, Task 6).
+            seed: None,
         };
         pool.registry_calls = pool.quarter_of_the_places();
         pool

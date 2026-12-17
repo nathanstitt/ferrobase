@@ -88,6 +88,9 @@ pub struct PoolSettings {
     pub registries: Catalogue,
     /// The resolved settings of each package (plan 4b, ruling 15). Empty by default.
     pub package_config: Arc<PackageConfig>,
+    /// The seed source of a seed run (plan 4d, ruling 2): when set, `Date`, `newId()`, `Math.random()` and
+    /// `crypto.getRandomValues()` of each call read it. `None` by default: the system is the source.
+    pub seed: Option<Arc<ferrobase_data::seed::SeedSource>>,
 }
 
 impl Default for PoolSettings {
@@ -116,6 +119,7 @@ impl Default for PoolSettings {
             egress: EgressSettings::default(),
             registries: Catalogue::empty(),
             package_config: Arc::new(PackageConfig::default()),
+            seed: None,
         };
         settings.after_calls = settings.half_of_the_places();
         settings.route_calls = settings.half_of_the_places();
@@ -361,6 +365,8 @@ pub(crate) struct Shared {
     runtime: RuntimeSettings,
     /// The settings of the packages: each runtime that restarts reads them (`config.get`).
     pub(crate) package_config: Arc<PackageConfig>,
+    /// The seed source of the pool: each runtime that restarts gets it.
+    pub(crate) seed: Option<Arc<ferrobase_data::seed::SeedSource>>,
     /// The subscriber of the log of the pool's threads: the one of the thread that started the pool.
     pub(crate) dispatch: tracing::Dispatch,
     /// The client sessions that can wait.
@@ -454,7 +460,7 @@ impl Shared {
                 RuntimeKind::Write,
                 self.timer.clone(),
                 generation.stacks.clone(),
-                self.package_config.clone(),
+                (self.package_config.clone(), self.seed.clone()),
             )
         })?;
         if !same_table(&raw, &generation.table) {
@@ -509,10 +515,10 @@ fn load(
             .iter()
             .map(|(runtime, kind)| {
                 let (bundle, timer, kind, stacks) = (&bundle, timer.clone(), *kind, stacks.clone());
-                let config = settings.package_config.clone();
+                let (config, seed) = (settings.package_config.clone(), settings.seed.clone());
                 scope.spawn(move || {
                     tracing::dispatcher::with_default(dispatch, || {
-                        RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks, config)
+                        RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks, (config, seed))
                     })
                 })
             })
@@ -649,6 +655,7 @@ impl Pool {
             current: Mutex::new(generation),
             runtime: settings.runtime,
             package_config: settings.package_config.clone(),
+            seed: settings.seed.clone(),
             dispatch,
             queue_limit: settings.queue_limit,
             queue_wait: settings.queue_wait,

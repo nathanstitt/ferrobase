@@ -501,7 +501,9 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         egress,
         registries,
         package_config,
+        seed,
     } = pool;
+    assert!(seed.is_none());
     assert!(registries.decls().is_empty());
     assert_eq!(*package_config, ferrobase_js::PackageConfig::default());
     // A quarter of 2 threads of 7 places.
