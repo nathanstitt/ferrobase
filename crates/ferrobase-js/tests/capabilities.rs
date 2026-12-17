@@ -18,8 +18,8 @@ use ferrobase_data::{
     Value,
 };
 use ferrobase_js::{
-    Bundle, BundleModule, BundlePackage, Pool, PoolDataSteps, PoolSettings, RouteLimits, RouteLookup, RouteRequest, RouteResponse,
-    RouteResponseBody,
+    Bundle, BundleModule, BundlePackage, EgressSettings, Pool, PoolDataSteps, PoolSettings, RouteLimits, RouteLookup, RouteRequest,
+    RouteResponse, RouteResponseBody,
 };
 use ferrobase_migrate::{DataStep, Direction};
 use support::{CALL_MEMORY, HANG_GUARD, TestTimer};
@@ -74,6 +74,11 @@ fn settings() -> PoolSettings {
         shared_threads: 1,
         shared_call_memory_bytes: CALL_MEMORY,
         shared_thread_memory_bytes: 8 * CALL_MEMORY,
+        // `inside.example` resolves to a closed range: no name is looked up and no request leaves.
+        egress: EgressSettings {
+            hosts: vec![("inside.example".to_string(), std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))],
+            ..EgressSettings::default()
+        },
         ..PoolSettings::default()
     }
 }
@@ -333,6 +338,28 @@ async fn a_swap_changes_the_grants() {
     assert!(server.run("crm", "raw").await["sql"].is_number());
     swap(grants(false)).await.unwrap();
     assert_eq!(server.run("crm", "raw").await["sql"], "capability_missing");
+}
+
+/// The job `out` and the public route of `OWN` fetch `inside.example`, whose range the egress rules close (so no request
+/// leaves, and a granted fetch ends in `egress_refused`).
+const FETCHER: &str = "
+const causeOf = async () => {
+    try { await fetch('http://inside.example/'); return 'fetched' } catch (error) { return error.cause && error.cause.code }
+}
+jobs.define('out', causeOf)
+routes.get('/OWN-fetch', async () => Response.json({ code: await causeOf() }), { public: true })
+";
+
+/// CF1. `fetch` uses the grant of the package of the call: `notes` has `*`, `crm` none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fetch_uses_the_grant_of_the_package_of_the_call() {
+    let mut grants = PackageGrants::default();
+    grants.set(name("notes"), Grants { fetch: vec!["*".to_string()], ..Grants::default() });
+    let server = stack(&code_for("notes", FETCHER), &code_for("crm", FETCHER), grants);
+    assert_eq!(server.run("notes", "out").await, "egress_refused");
+    assert_eq!(server.run("crm", "out").await, "capability_missing");
+    assert_eq!(server.route_json("crm", "/crm-fetch").await, serde_json::json!({ "code": "capability_missing" }));
+    assert_eq!(server.route_json("notes", "/notes-fetch").await, serde_json::json!({ "code": "egress_refused" }));
 }
 
 /// CS5. `Bundle::single` gives its package the app grant, and `Bundle::empty` gives none.

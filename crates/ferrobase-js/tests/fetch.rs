@@ -25,9 +25,10 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderValue, Request, Response};
 use ferrobase_data::{
-    Authority, CollectionName, Database, Durability, Op, Options, Origin, PackageName, Schema, ServerCode, Value, test_id,
+    Authority, CollectionName, Database, Durability, Grants, Op, Options, Origin, PackageGrants, PackageName, Schema, ServerCode, Value,
+    test_id,
 };
-use ferrobase_js::{CallError, EgressSettings, Pool, PoolSettings};
+use ferrobase_js::{Bundle, CallError, EgressSettings, Pool, PoolSettings};
 use support::{CALL_MEMORY, HANG_GUARD, TestTimer, bundle, in_child, tokio_runtime, within_guard};
 
 const SCHEMA: &str = r#"{
@@ -78,6 +79,16 @@ struct Server {
 }
 
 fn server(body: &str, egress: EgressSettings) -> Server {
+    server_of(bundle(&format!("{PRELUDE}{body}")), egress)
+}
+
+/// The bundle of `body` whose package `notes` has the grants `grants`.
+fn granted(body: &str, grants: Grants) -> Bundle {
+    let notes = PackageName::parse("notes").unwrap();
+    Bundle { grants: PackageGrants::new([(notes, grants)].into()), ..bundle(&format!("{PRELUDE}{body}")) }
+}
+
+fn server_of(bundle: Bundle, egress: EgressSettings) -> Server {
     events::start();
     let timer = TestTimer::held();
     let settings = PoolSettings {
@@ -90,7 +101,7 @@ fn server(body: &str, egress: EgressSettings) -> Server {
         egress,
         ..PoolSettings::default()
     };
-    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{body}")), Arc::new(schema()), settings, timer.clone()) {
+    let pool = match Pool::start_with_timer(bundle, Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
@@ -1051,4 +1062,198 @@ fn a_tojson_of_the_app_cannot_change_a_request() {
     assert_eq!(result(&server.job(&runtime, "tojson"), "tojson"), serde_json::json!([200, "abc", "xyz"]));
     let seen = &site.requests_for("/echo")[0];
     assert_eq!((seen.method.as_str(), seen.header("x-one"), seen.header("x-two")), ("POST", Some("a"), Some("b")));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Plan 4f, Task 3: the grant `fetch` of the package of the call.
+
+/// A fetch of `url` that gives the status, or the code of the cause of the failure.
+const PROBE: &str = "const probe = async (url) => {
+    try {
+        const res = await fetch(url)
+        await res.text()
+        return res.status
+    } catch (error) {
+        return error.cause ? error.cause.code : error.name
+    }
+}
+";
+
+/// `PROBE` and the job code `template` with the ports.
+fn probing(template: &str, ports: &[(&str, u16)]) -> String {
+    format!("{PROBE}{}", code(template, ports))
+}
+
+fn fetch_grant(patterns: &[&str]) -> Grants {
+    Grants { fetch: patterns.iter().map(ToString::to_string).collect(), ..Grants::default() }
+}
+
+fn to_localhost(names: &[&str]) -> Vec<(String, IpAddr)> {
+    names.iter().map(|name| ((*name).to_string(), IpAddr::V4(Ipv4Addr::LOCALHOST))).collect()
+}
+
+/// Q1 (B1). The host text of a URL keeps one trailing `.`, and the test resolver looks a name up by its exact text.
+#[test]
+fn the_host_text_of_a_url() {
+    let runtime = tokio_runtime();
+    let (port, _site) = serve(&runtime);
+    let job = "jobs.define('q1', () => probe('http://A.EXAMPLE.TEST.:$PORT/hello'))";
+    let with_dot = server(&probing(job, &[("$PORT", port)]), EgressSettings { hosts: to_localhost(&["a.example.test."]), ..loopback() });
+    assert_eq!(result(&with_dot.job(&runtime, "q1"), "q1 with the dot"), 200);
+    let without_dot = server(&probing(job, &[("$PORT", port)]), EgressSettings { hosts: to_localhost(&["a.example.test"]), ..loopback() });
+    assert_ne!(result(&without_dot.job(&runtime, "q1"), "q1 without the dot"), 200);
+}
+
+/// Q6 (B6). A fetch that the grant refuses gives its permit back: nine refused fetches do not use the eight permits.
+#[test]
+fn refused_fetches_take_no_permit() {
+    let runtime = tokio_runtime();
+    let (port, _site) = serve(&runtime);
+    let body = probing(
+        "jobs.define('q6', async () => {
+    const refused = []
+    for (let i = 0; i < 9; i++) refused.push(await probe('http://other.example.test:$PORT/hello'))
+    return { refused, allowed: await probe('http://api.example.test:$PORT/hello') }
+})",
+        &[("$PORT", port)],
+    );
+    let egress = EgressSettings { hosts: to_localhost(&["api.example.test", "other.example.test"]), ..loopback() };
+    let server = server_of(granted(&body, fetch_grant(&["api.example.test"])), egress);
+    let got = result(&server.job(&runtime, "q6"), "q6");
+    assert_eq!(got["refused"], serde_json::json!(vec!["capability_missing"; 9]), "{got}");
+    assert_eq!(got["allowed"], 200, "{got}");
+}
+
+/// WG1. A fetch needs a grant for its host; the message names the package and the host, never the path or the query.
+#[test]
+fn a_fetch_needs_a_grant_for_its_host() {
+    let runtime = tokio_runtime();
+    let body = "jobs.define('wg1', () => failed(() => fetch('http://api.example.test:$PORT/hello?token=secret')))";
+    let egress = || EgressSettings { hosts: to_localhost(&["api.example.test"]), ..loopback() };
+
+    let (port, site) = serve(&runtime);
+    let allowed = server_of(
+        granted(
+            &code(
+                "jobs.define('wg1', async () => (await fetch('http://api.example.test:$PORT/hello?token=secret')).status)",
+                &[("$PORT", port)],
+            ),
+            fetch_grant(&["api.example.test"]),
+        ),
+        egress(),
+    );
+    assert_eq!(result(&allowed.job(&runtime, "wg1"), "wg1 granted"), 200);
+    assert_eq!(site.requests_for("/hello").len(), 1);
+
+    let (port, site) = serve(&runtime);
+    let refused = server_of(granted(&code(body, &[("$PORT", port)]), Grants::default()), egress());
+    let got = result(&refused.job(&runtime, "wg1"), "wg1 refused");
+    assert_eq!((got["name"].as_str(), got["cause"].as_str()), (Some("TypeError"), Some("capability_missing")), "{got}");
+    let message = got["message"].as_str().unwrap();
+    assert!(message.contains("notes") && message.contains("api.example.test"), "{message}");
+    assert!(!message.contains("/hello") && !message.contains("secret"), "the message has the path or the query: {message}");
+    assert!(site.requests_for("/hello").is_empty(), "a refused fetch reached the site");
+}
+
+/// WG2. The patterns of a grant: `*.s` matches a name below `s`, a trailing dot and the case are not a way round it.
+#[test]
+fn the_host_patterns_of_a_grant() {
+    let runtime = tokio_runtime();
+    let (port, _site) = serve(&runtime);
+    let body = probing(
+        "jobs.define('wg2', async () => {
+    const urls = [
+        'http://a.example.test:$PORT/hello', 'http://a.example.test.:$PORT/hello', 'http://b.a.example.test:$PORT/hello',
+        'http://example.test:$PORT/hello', 'http://evil-example.test:$PORT/hello', 'http://example.test.evil.test:$PORT/hello',
+        'http://A.EXAMPLE.TEST:$PORT/hello',
+    ]
+    const out = []
+    for (const url of urls) out.push(await probe(url))
+    return out
+})",
+        &[("$PORT", port)],
+    );
+    let names = ["a.example.test", "a.example.test.", "b.a.example.test", "example.test", "evil-example.test", "example.test.evil.test"];
+    let egress = EgressSettings { hosts: to_localhost(&names), ..loopback() };
+    let server = server_of(granted(&body, fetch_grant(&["*.example.test"])), egress);
+    let missing = "capability_missing";
+    assert_eq!(result(&server.job(&runtime, "wg2"), "wg2"), serde_json::json!([200, 200, 200, missing, missing, missing, 200]));
+}
+
+/// WG3. A redirect to a host with no grant is refused before its connection; the twin has the grant.
+#[test]
+fn a_redirect_to_a_host_with_no_grant_is_refused() {
+    let runtime = tokio_runtime();
+    let job = "jobs.define('wg3', () => failed(() => fetch('http://api.example.test:$PORT/redirect/302?to=' + encodeURIComponent('http://other.example.test:$PORT/hello'))))";
+    let egress = || EgressSettings { hosts: to_localhost(&["api.example.test", "other.example.test"]), ..loopback() };
+
+    let (port, site) = serve(&runtime);
+    let refused = server_of(granted(&code(job, &[("$PORT", port)]), fetch_grant(&["api.example.test"])), egress());
+    let got = result(&refused.job(&runtime, "wg3"), "wg3 refused");
+    assert_eq!(got["cause"], "capability_missing", "{got}");
+    assert!(got["message"].as_str().unwrap().contains("other.example.test"), "{got}");
+    assert_eq!(site.requests_for("/redirect/302").len(), 1);
+    assert!(site.requests_for("/hello").is_empty(), "the redirect was followed to a host with no grant");
+
+    let (port, site) = serve(&runtime);
+    let twin = server_of(
+        granted(
+            &code(
+                "jobs.define('wg3', async () => (await fetch('http://api.example.test:$PORT/redirect/302?to=' + encodeURIComponent('http://other.example.test:$PORT/hello'))).status)",
+                &[("$PORT", port)],
+            ),
+            fetch_grant(&["*.example.test"]),
+        ),
+        egress(),
+    );
+    assert_eq!(result(&twin.job(&runtime, "wg3"), "wg3 twin"), 200);
+    assert_eq!(site.requests_for("/hello").len(), 1);
+}
+
+/// WG4. An IP literal matches only itself or `*`.
+#[test]
+fn an_ip_literal_matches_only_itself() {
+    let runtime = tokio_runtime();
+    let (port, _site) = serve(&runtime);
+    let status_with = |patterns: &[&str]| {
+        let body = probing("jobs.define('wg4', () => probe('http://127.0.0.1:$PORT/hello'))", &[("$PORT", port)]);
+        let server = server_of(granted(&body, fetch_grant(patterns)), loopback());
+        result(&server.job(&runtime, "wg4"), "wg4")
+    };
+    assert_eq!(status_with(&["127.0.0.1"]), 200);
+    assert_eq!(status_with(&["*.0.0.1"]), "capability_missing");
+    assert_eq!(status_with(&["*"]), 200);
+
+    let (watch, v6_port) = Watch::on("[::1]:0");
+    let body = probing("jobs.define('wg4', () => probe('http://[::1]:$V6/'))", &[("$V6", v6_port)]);
+    let server = server_of(granted(&body, fetch_grant(&["127.0.0.1"])), loopback());
+    assert_eq!(result(&server.job(&runtime, "wg4"), "wg4 v6"), "capability_missing");
+    assert_eq!(watch.connections(), 0);
+}
+
+/// WG5. The grant is checked before the egress rules: with no grant a closed range is `capability_missing` and gets no
+/// connection; the twin has the grant, and the egress rule refuses.
+#[test]
+fn the_grant_is_checked_before_the_egress_rules() {
+    let runtime = tokio_runtime();
+    let (watch, port) = Watch::on("127.0.0.1:0");
+    let body = probing("jobs.define('wg5', () => probe('http://inside.example:$PORT/'))", &[("$PORT", port)]);
+    let closed = || EgressSettings { hosts: to_localhost(&["inside.example"]), ..EgressSettings::default() };
+    let refused = server_of(granted(&body, Grants::default()), closed());
+    assert_eq!(result(&refused.job(&runtime, "wg5"), "wg5 no grant"), "capability_missing");
+    assert_eq!(watch.connections(), 0);
+    let passed = server_of(granted(&body, fetch_grant(&["inside.example"])), closed());
+    assert_eq!(result(&passed.job(&runtime, "wg5"), "wg5 grant"), "egress_refused");
+    assert_eq!(watch.connections(), 0);
+
+    // A redirect hop has the same order: the literal `10.0.0.1` is in a closed range, and no grant covers it.
+    let (port, site) = serve(&runtime);
+    let hop = probing(
+        "jobs.define('wg5', () => probe('http://api.example.test:$PORT/redirect/302?to=' + encodeURIComponent('http://10.0.0.1/')))",
+        &[("$PORT", port)],
+    );
+    let egress = EgressSettings { hosts: to_localhost(&["api.example.test"]), ..loopback() };
+    let hop_server = server_of(granted(&hop, fetch_grant(&["api.example.test"])), egress);
+    assert_eq!(result(&hop_server.job(&runtime, "wg5"), "wg5 hop"), "capability_missing");
+    assert_eq!(site.requests_for("/redirect/302").len(), 1);
 }
