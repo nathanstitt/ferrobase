@@ -698,6 +698,8 @@ These places assume the one package `app` or one server directory today. Each ch
 
 Built in 4a (plans 4a-1 and 4a-2): every row of 4a above.
 
+Built in 4b: the catalogue row.
+
 ## 21. Sequence of a typical install
 
 A typical install of a package `crm` from npm on a running server, with `mail` (Rust) as its peer:
@@ -861,3 +863,38 @@ Sub-part 4a-2 (server code for each package) made these decisions. Where one dif
 - A write is checked against the package whose code makes it. A foreign-key action (for example `onDelete: 'cascade'`) is allowed across packages: it is part of the schema and not a call of server code.
 - A reload on `SIGHUP` refuses a base set whose names or versions differ from the running one (`base_set_changed`) and a change of the peers (`peers_changed`). The web guard follows the server entries of the manifests, so a package cannot share a helper file between its server and web code.
 - Packages in one app trust each other (section 16.1): the boundaries stop mistakes and are not a sandbox, and the globals are shared.
+
+Sub-part 4b (Rust packages) made these decisions. Where one differs from the text above, this section decides. The plan is `docs/plans/2026-12-15-packages-4b.md`.
+
+**Install and build**
+
+- The Cargo feature of a Rust package is off by default (`default = []`). Spec 12.1 says "on by default": a product build adds `pkg-mail` and `pkg-dav` to `default` when those packages exist. The feature `test-support` turns on `pkg-fbtest`. The list of Rust packages is a function of the binary (`compiled_in()`), not a global value.
+- A required peer that is an available Rust package and is not installed is installed at start with origin `app`, with no line in `package.json`. The server writes one `info` line, `rust_package_added_as_peer`. An optional peer installs nothing. This is a decision of the owner.
+- The peer of a Rust package must be a Rust package (`manifest_peers`).
+- A decl has two fields that spec 12.2 does not name: `crate_name` (the value of `source` in `_packages`) and `listeners`. The method `seed` is not in the trait of 4b: 4d adds it with `SeedContext`.
+- A manifest of kind `rust` has no `schema`, `migrations`, `server` or `seed` path. The fields that only a Rust package has (`private_tables`, `registries`, `required`, `listeners`, `top_level_paths`) are not in the stored manifest: the binary reads them from the compiled-in decl.
+- A row of `_packages` of kind `rust` whose package is not in the binary stops the start with `package_unavailable`, before any migration runs.
+- `ferrobase types` writes no types for a Rust peer. It writes one `info` line, `types_rust_peer_later`. The published `@ferrobase/<name>-schema` comes with the first product Rust package.
+- One rule for a listener name, `^[a-z][a-z0-9-]{0,31}$`, applies to both kinds. This widens `capabilities.listen` of a JS package to allow `-`.
+- `PackageContext` has the package name, the database handle, a narrow pool handle, `setting`, `secret`, `take_listener` and a span. The change stream, the TLS certificates and the file store are added by the first package that needs them.
+
+**Data and settings**
+
+- A private table of a Rust package is `_<package>_<name>`. Its migrations can create, change and drop it (`migration_private_table` for an undeclared name). JS server code cannot read or write it.
+- A Rust package can read the columns of `users`, because no read guard exists and the package is compiled, trusted code. A write of a guarded column is refused. This lets a Rust package read password hashes: decide again when a third-party Rust package exists.
+- A Rust package gets a narrow pool handle (`PackagePool`): it has no `Pool` and no `attach_*`, so it cannot replace the stores of the pool.
+- Known gap: the migration check does not judge the body of a trigger on a private table, so such a trigger can write any table. A JS package has the same gap (4a-2).
+- The keys of a package are `pkg.<package>.<key>`. A setting has no flag. A key of an installed package that the package does not declare is an error. A key of a package that is not installed gives the warning `unknown_package_setting`, also for an available Rust package that is not installed: an operator can set a key before the install, and a typo then is only a warning. The names `app.*` are released.
+- A `duration` setting is a text with one unit (`250ms`, `30s`, `5m`, `2h`, `7d`) and `config.get` gives milliseconds. A default of type `duration` follows the same rule. This is a decision of the owner.
+- `config.get` is synchronous and reads the settings that the start resolved. `secrets.get` reads the stored value at each call, so a stored secret changes at once. `secrets.get` is refused in a guard, a hook and a data step, because those run inside a write; a hook that needs a secret must use a job or a route. A secret is never in a log line, a trace field or an error message.
+- A `SIGHUP` reload refuses a change of the declared config keys or secret keys of a package (`base_set_changed`). `ferrobase dev` resolves the settings of packages again at each restart and warns when the secret keys change.
+
+**Run time**
+
+- A Rust package is active when each key of `required` has a value, else inactive. The server writes one `info` line, `package_state`, for each package. An inactive package keeps its tables, registries and collections; its routes and top-level paths answer 503 `package_inactive`; it binds no listener and does not start. The state changes only at a restart. `secret.set` gives `restartNeeded: true` for a required key.
+- An active package whose `start` fails stops the server start with `package_start_failed`, and the packages that started are stopped. This is a decision of the owner.
+- A top-level path has 1 to 8 segments and cannot use the core prefixes: `/api`, `/ws`, `/ota`, `/.well-known/acme-challenge`, `/assets`, `/index.html`, `/manifest.json`, `/status`, `/message`, `/hot`, `/symbolicate`, `/_one`, `/__ferrobase`, and the paths that `ferrobase dev` refuses for the native client. A conflict is `path_conflict`. The fallback of the router dispatches the paths, after `/ota/v1` and before the static site. A page of the web shell at a declared path is hidden.
+- `listeners.bind` is a new deployment key with one form, `<package>.<name>=<loopback address>:<port>/plain`. A TLS bind or an address that is not loopback is `listener_needs_tls`. The errors are `listener_unknown`, `listener_port_conflict` and `listener_bind`. The ready line has a `listeners` map. `dev` and `test-server` bind as `serve` does. The checks of the binds run before the database opens. The socket hand-off of section 12.6 is not built.
+- The catalogue is `Catalogue::new` over the registries of each installed Rust package, in dependency order, also for an inactive package. Each place that makes the settings of a pool passes through `App::pool_settings`.
+- `package list` has the field `state` and, for an inactive package, `missing`. With no server it computes the state from env, `.env`, the file and the stored secrets, and marks it `"stateSource": "offline"`. Capabilities of a Rust package in the list are a gap for 4f.
+- Package boundaries are hygiene, not a security boundary (owner decision).

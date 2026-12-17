@@ -1133,7 +1133,61 @@ Commands:
 - `ferrobase package list --data <dir>` prints the installed packages that the database holds: name, kind, origin, version and source. It reads the database and does not lock it. `--json` prints one JSON document.
 - `ferrobase migrate status` prints the errors of the set, and exits with code 1, when the set fails its check.
 
-At each start the server writes one row of `_packages` for each package. A package that the record holds and that the app no longer has stops the start (`package_removed`). `ferrobase.packages` in `package.json` must be an empty list for now: a name in it stops the load (`package_source_later`).
+At each start the server writes one row of `_packages` for each package. A package that the record holds and that the app no longer has stops the start (`package_removed`). `ferrobase.packages` in `package.json` names the Rust packages that the binary has (see "Rust packages"). A name that has `@` or `/` is a source that is not supported yet and stops the load (`package_source_later`).
+
+## Rust packages
+
+A Rust package is compiled into the binary. A Cargo feature `pkg-<name>` adds it. The product builds add the features of their packages. A build with no such feature has no Rust package.
+
+**Install.** Put the bare name of the package in `ferrobase.packages` in `package.json`:
+
+```json
+{ "ferrobase": { "packages": ["fbtest"] } }
+```
+
+- A name that the binary does not have stops the start with `package_unavailable`.
+- A required peer of an installed package that is a Rust package of the binary is installed at start, with no line in `package.json`. The server writes one `info` line, `rust_package_added_as_peer`. An optional peer installs nothing.
+- A directory `packages/<name>` with the name of a Rust package of the binary is the error `package_name_reserved_by_binary`.
+- The peer of a Rust package must be a Rust package (`manifest_peers`).
+- A Rust package whose row is in the database and that is no longer installed stops the start with `package_removed`.
+
+**Active and inactive.** A Rust package can declare keys that it requires. At each start the server gives each installed Rust package the state `active` or `inactive`, and writes one `info` line, `package_state`, with the keys that have no value. An inactive package keeps its tables, its collections and its registries. Its routes and its top-level paths answer 503 `package_inactive`, with the keys that are missing. It binds no listener, and the server does not call its `start`. The state changes only at a restart. The answer of `config secret set` for a required key says that a restart is needed.
+
+An active package that fails to start stops the server with `package_start_failed`. The server stops the packages that already started.
+
+**`package list`.** `ferrobase package list` shows the field `state` (`active`, `inactive`, or `null` for a JS package) and, for an inactive package, the keys in `missing`. With a server that runs, the state is the state of that server. With no server, the command computes it from the env, the `.env` file, the configuration file and the stored secrets, and the JSON has `"stateSource": "offline"`. An offline state can differ from the next start when the start has a flag that sets a key.
+
+**Keys of a package.** A package declares its settings and secrets. The key is `pkg.<package>.<key>`. The sources of a key are in "Configuration", with these differences:
+
+- The env name is `FERROBASE_PKG_<PACKAGE>_<KEY>`.
+- The section of the configuration file is `[pkg.<package>]`.
+- A setting of a package has no flag. A secret comes from the env, from `.env` or from the stored secrets.
+- A key of an installed package that the package does not declare stops the start. A key of a package that is not installed gives the warning `unknown_package_setting`. An operator can set a key before the install.
+- A key of type `duration` is a text of 1 to 12 digits and one unit: `ms`, `s`, `m`, `h` or `d` (`250ms`, `30s`, `5m`, `2h`, `7d`). `config.get` gives it in milliseconds.
+- A `SIGHUP` reload refuses a change of the declared config keys or secret keys of a package (`base_set_changed`). `ferrobase dev` reads the settings of packages again at each restart, and warns when the secret keys change.
+
+```toml
+[pkg.fbtest]
+greeting = "hello"
+```
+
+Server code reads these keys with `config.get` and `secrets.get` (see `client/README.md`).
+
+**Listeners.** A Rust package can declare listeners: a name and a default port. The key `listeners.bind` (a deployment key, it can repeat, at most 64 values) binds them. It has one form:
+
+```
+listeners.bind = fbtest.greet=127.0.0.1:7070/plain
+```
+
+The form is `<package>.<name>=<loopback address>:<port>/plain`. A TLS bind and an address that is not loopback are the error `listener_needs_tls`. Port 0 gives a port of the OS. The server binds each listener of an active package before the ready line, and the ready line has `"listeners": {"fbtest.greet": <port>}`. A bind of an inactive package is not bound; the server writes one `info` line, `listener_not_bound`. The other errors are `listener_unknown` (no installed package declares the name), `listener_port_conflict` (two binds, or a bind and `http.port`, `tls.port` or `tls.httpPort`, on one port) and `listener_bind` (the error of the OS). `ferrobase dev` and `ferrobase test-server` bind as `serve` does. The checks of the binds run before the database opens. A restart closes the listeners: there is no socket hand-off yet.
+
+**Top-level paths.** A Rust package can answer at paths outside `/api/<package>/`, for example `/.well-known/caldav`. A path is `/` and 1 to 8 segments of `a-z`, `0-9`, `.`, `_` and `-`, at most 64 bytes, with no `/` at the end. A request belongs to a path when it is equal to the path or is below it. A path cannot use the core prefixes `/api`, `/ws`, `/ota`, `/.well-known/acme-challenge`, `/assets`, `/index.html`, `/manifest.json`, `/status`, `/message`, `/hot`, `/symbolicate`, `/_one` and `/__ferrobase`, the paths that `ferrobase dev` refuses for the native client, or a path of another package. Each such path stops the start with `path_conflict`. A page of the web shell at a declared path is hidden by the package.
+
+**Private tables.** A Rust package can make private tables, with names `_<package>_<name>`. Its migrations can create, change and drop them. Server code in JS cannot read or write them. The SQL of a Rust package runs through a handle that refuses each other table that starts with `_`, and each collection table of a package that it cannot address. The handle can read the columns of `users`. It cannot write the guarded columns of `users`, such as the role and the password. A trigger on a private table is part of the schema, and the check does not judge what its body writes. This is a known gap.
+
+A Rust package gets a narrow handle to the server pool. The handle cannot replace the stores of the pool.
+
+Package boundaries stop mistakes. They are not a security boundary against code that you install.
 
 A data directory made before this version has a `_jobs` table with no package: delete it.
 
