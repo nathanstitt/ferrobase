@@ -1364,24 +1364,26 @@ async fn dev_seed_at_the_start() {
 }
 
 /// Fix round 1, item 9: a seed that fails in the in-place run of `dev --seed` fails the start, and the backend stops: the
-/// data directory is free for the next start.
+/// process holds the lock of the data directory no more. The test counts the holders in this process and never reads the
+/// OS lock (`BackendThreads::lock_holders`): a child that a parallel test starts can hold a copy of the descriptor until its
+/// exec.
 #[tokio::test]
 async fn dev_stops_when_the_in_place_seed_fails() {
     use common::seed::{column, db_of, table};
 
     let (dir, app, data) = dev::copy_app(&fixture(), &SEEDED);
     let seeded = |options: &mut ferrobase::dev::session::SessionOptions| options.seed = Some(None);
-    let dirs = Harness::start_on(&app, &data, vec![dir], seeded).await.stop().await;
+    let _dirs = Harness::start_on(&app, &data, vec![dir], seeded).await.stop().await;
     std::fs::write(app.join("packages/extra/seed.ts"), "export default async () => { throw new Error('broken seed') }\n").unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut options = Harness::options(&app, &data, listener.local_addr().unwrap().port());
     options.seed = Some(None);
+    let threads = options.threads.clone();
     let (_sender, source) = ferrobase::dev::change::ChannelSource::new();
     let error = ferrobase::dev::session::DevSession::start(options, Box::new(source)).await.err().expect("the start fails");
     drop(listener);
     assert!(format!("{error:#}").contains("broken seed"), "{error:#}");
-    let again = Harness::start_on(&app, &data, dirs, |_| {}).await;
-    let _dirs = again.stop().await;
+    assert_eq!(threads.lock_holders(), 0, "the process holds the lock of the data directory after the failed start");
     assert_eq!(column(&table(&db_of(&data), "users"), "email"), ["ann@example.test"]);
 }
 
