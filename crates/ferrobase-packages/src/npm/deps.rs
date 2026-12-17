@@ -107,21 +107,54 @@ impl DepsRefusal {
 /// `npm_integrity_missing`, `npm_case_conflict`, `npm_too_large` (a budget), and a `FetchError` code of a required
 /// dependency.
 pub fn resolve_deps(input: &DepsInput<'_>, meta: &mut dyn Metadata) -> Result<Resolved, DepsRefusal> {
-    let mut resolver = Resolver::new(input, meta);
-    resolver.add_kept()?;
-    resolver.add_roots()?;
+    let mut retry = Retry::default();
+    // Each pass that ends in `Again` adds an optional edge to drop or a peer name to pick again, so the passes end.
     loop {
-        resolver.walk()?;
-        if !resolver.decide_peers(false)? {
-            break;
+        let mut resolver = Resolver::new(input, &mut *meta, retry);
+        resolver.add_kept()?;
+        resolver.add_roots()?;
+        loop {
+            resolver.walk()?;
+            if !resolver.decide_peers(false)? {
+                break;
+            }
+        }
+        resolver.decide_peers(true)?;
+        match resolver.finish()? {
+            Pass::Done(resolved) => return Ok(resolved),
+            Pass::Again(next) => retry = next,
         }
     }
-    resolver.decide_peers(true)?;
-    resolver.finish()
 }
 
 /// A row key: the npm name and the version text.
 type Key = (String, String);
+
+/// What a pass carries to the next pass of one resolve.
+#[derive(Default)]
+struct Retry {
+    /// The optional edges `(row, entry)` that a failure below them dropped.
+    excluded: BTreeSet<(Key, String)>,
+    /// One `npm_optional_skipped` warning for each dropped edge.
+    dropped: BTreeSet<String>,
+    /// For a peer name picked again, every constraint that the earlier pass collected for it.
+    hints: BTreeMap<NpmName, Vec<Constraint>>,
+    /// The packuments read (the name budget counts them over all passes).
+    cache: BTreeMap<NpmName, Arc<Packument>>,
+}
+
+/// The end of one pass.
+enum Pass {
+    Done(Resolved),
+    Again(Retry),
+}
+
+/// A failed required edge and the row that has it.
+struct Failure {
+    code: &'static str,
+    detail: String,
+    from: Key,
+}
 
 /// Why one edge failed: a public code and a reason.
 struct Fail {
@@ -181,6 +214,7 @@ struct PeerRequest {
 type GroupConstraints = Result<Vec<Constraint>, Vec<(usize, Fail)>>;
 
 /// What one peer entry asks of a version.
+#[derive(Clone)]
 enum Constraint {
     Range(NpmRange),
     Exact(NpmVersion),
@@ -201,7 +235,9 @@ struct Resolver<'a, 'm> {
     pins: BTreeMap<NpmName, NpmVersion>,
     lock: BTreeMap<Key, LockedRow>,
     lock_versions: BTreeMap<String, Vec<NpmVersion>>,
-    cache: BTreeMap<NpmName, Arc<Packument>>,
+    retry: Retry,
+    /// A peer name must be picked again: the pass ends with `Again`.
+    again: bool,
     rows: BTreeMap<Key, Node>,
     chosen: BTreeMap<String, Vec<NpmVersion>>,
     frontier: Vec<Key>,
@@ -209,12 +245,12 @@ struct Resolver<'a, 'm> {
     decided: BTreeMap<NpmName, String>,
     /// The peer versions that kept and reused locked rows point to, by name.
     forced: BTreeMap<String, BTreeSet<String>>,
-    failures: Vec<(&'static str, String)>,
+    failures: Vec<Failure>,
     warnings: BTreeSet<String>,
 }
 
 impl<'a, 'm> Resolver<'a, 'm> {
-    fn new(input: &'a DepsInput<'a>, meta: &'m mut dyn Metadata) -> Resolver<'a, 'm> {
+    fn new(input: &'a DepsInput<'a>, meta: &'m mut dyn Metadata, retry: Retry) -> Resolver<'a, 'm> {
         let pins = input.pins.iter().map(|pin| (pin.name.clone(), pin.version.clone())).collect();
         let lock = sound_lock(input.locked);
         let mut lock_versions: BTreeMap<String, Vec<NpmVersion>> = BTreeMap::new();
@@ -230,7 +266,8 @@ impl<'a, 'm> Resolver<'a, 'm> {
             pins,
             lock,
             lock_versions,
-            cache: BTreeMap::new(),
+            retry,
+            again: false,
             rows: BTreeMap::new(),
             chosen: BTreeMap::new(),
             frontier: Vec::new(),
@@ -267,16 +304,20 @@ impl<'a, 'm> Resolver<'a, 'm> {
         let mut roots: Vec<&DepsRoot> = self.input.roots.iter().collect();
         roots.sort_by(|left, right| (&left.npm, &left.meta.version).cmp(&(&right.npm, &right.meta.version)));
         for root in roots {
-            let label = format!("{}@{}", root.npm.as_str(), root.meta.version.as_str());
-            if self.rows.contains_key(&(root.npm.as_str().to_owned(), root.meta.version.as_str().to_owned())) {
+            let key = (root.npm.as_str().to_owned(), root.meta.version.as_str().to_owned());
+            if self.rows.contains_key(&key) {
                 continue;
             }
             match self.checked(&root.npm, &root.meta) {
                 Ok(integrity) => self.add_fresh(&root.npm, root.meta.clone(), integrity, Some(root.package.as_str().to_owned()))?,
-                Err(fail) => self.failures.push((fail.code, format!("{label}: {}", fail.reason))),
+                Err(fail) => {
+                    let detail = format!("{}@{}: {}", key.0, key.1, fail.reason);
+                    self.failures.push(Failure { code: fail.code, detail, from: key });
+                }
             }
         }
-        self.refuse_on_failures()
+        let failures = mem::take(&mut self.failures);
+        refuse(failures)
     }
 
     /// The platform rule and the integrity of a version that is not yet a row.
@@ -301,9 +342,10 @@ impl<'a, 'm> Resolver<'a, 'm> {
         Ok(meta.integrity(name)?.to_sri())
     }
 
-    /// Walks breadth by breadth until no row waits.
+    /// Walks breadth by breadth until no row waits. A failed edge does not stop the walk: only the whole graph says
+    /// whether it is under an optional edge.
     fn walk(&mut self) -> Result<(), DepsRefusal> {
-        while !self.frontier.is_empty() {
+        while !self.frontier.is_empty() && !self.again {
             let mut breadth = mem::take(&mut self.frontier);
             breadth.sort();
             breadth.dedup();
@@ -311,7 +353,6 @@ impl<'a, 'm> Resolver<'a, 'm> {
             for key in &breadth {
                 self.expand(key)?;
             }
-            self.refuse_on_failures()?;
         }
         Ok(())
     }
@@ -333,7 +374,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
     }
 
     fn prefetch(&mut self, names: BTreeSet<NpmName>) {
-        let names: Vec<NpmName> = names.into_iter().filter(|name| !self.cache.contains_key(name)).collect();
+        let names: Vec<NpmName> = names.into_iter().filter(|name| !self.retry.cache.contains_key(name)).collect();
         if !names.is_empty() {
             self.meta.prefetch(&names);
         }
@@ -365,22 +406,28 @@ impl<'a, 'm> Resolver<'a, 'm> {
         let label = format!("{}@{}", key.0, key.1);
         let mut dependencies = Edges::new();
         for (entry, (spec, optional)) in regular_entries(&meta) {
+            if self.retry.excluded.contains(&(key.clone(), entry.to_owned())) {
+                continue;
+            }
             match self.resolve_edge(&label, entry, spec)? {
                 Ok(edge) => {
                     dependencies.insert(entry.to_owned(), (edge, optional));
                 }
-                Err(fail) => self.edge_failed(&label, entry, spec, optional, fail),
+                Err(fail) => self.edge_failed(key, entry, spec, optional, fail),
             }
         }
         let mut peers = Edges::new();
         for (entry, spec) in &meta.peer_dependencies {
+            if self.retry.excluded.contains(&(key.clone(), entry.clone())) {
+                continue;
+            }
             let optional = meta.optional_peers.contains(entry);
             match self.peer_entry(key, &label, entry, spec, optional) {
                 Ok(Some(edge)) => {
                     peers.insert(entry.clone(), (edge, optional));
                 }
                 Ok(None) => {}
-                Err(fail) => self.edge_failed(&label, entry, spec, optional, fail),
+                Err(fail) => self.edge_failed(key, entry, spec, optional, fail),
             }
         }
         if let Some(Node::Fresh { dependencies: stored, peers: stored_peers, walked, .. }) = self.rows.get_mut(key) {
@@ -392,12 +439,12 @@ impl<'a, 'm> Resolver<'a, 'm> {
     }
 
     /// A failed edge: a refusal detail, or the warning of a skipped optional entry.
-    fn edge_failed(&mut self, label: &str, entry: &str, spec: &str, optional: bool, fail: Fail) {
-        let text = format!("{label} → {}@{}: {}", clip(entry), clip(spec), fail.reason);
+    fn edge_failed(&mut self, from: &Key, entry: &str, spec: &str, optional: bool, fail: Fail) {
+        let text = format!("{}@{} → {}@{}: {}", from.0, from.1, clip(entry), clip(spec), fail.reason);
         if optional {
             self.warnings.insert(format!("npm_optional_skipped: {text}"));
         } else {
-            self.failures.push((fail.code, text));
+            self.failures.push(Failure { code: fail.code, detail: text, from: from.clone() });
         }
     }
 
@@ -516,6 +563,9 @@ impl<'a, 'm> Resolver<'a, 'm> {
     /// Decides the peer version of each name that a required peer entry asks (and, when `last`, of each name that
     /// only optional entries ask, from the rows of the set only). True when a new row waits for the walk.
     fn decide_peers(&mut self, last: bool) -> Result<bool, DepsRefusal> {
+        if self.again {
+            return Ok(false);
+        }
         let mut groups: BTreeMap<NpmName, Vec<usize>> = BTreeMap::new();
         for (index, request) in self.requests.iter().enumerate() {
             groups.entry(request.target.clone()).or_default().push(index);
@@ -537,7 +587,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
             if !self.decided.contains_key(&name) && !required && !last {
                 continue;
             }
-            let constraints = match self.constraints(&members)? {
+            let mut constraints = match self.constraints(&members)? {
                 Ok(constraints) => constraints,
                 Err(fails) => {
                     for (index, fail) in fails {
@@ -546,11 +596,23 @@ impl<'a, 'm> Resolver<'a, 'm> {
                     continue;
                 }
             };
+            let hinted = self.retry.hints.get(&name).cloned();
+            if let Some(hint) = &hinted {
+                constraints.extend(hint.iter().cloned());
+            }
             let fits_all = |version: &NpmVersion| constraints.iter().all(|constraint| constraint.fits(version));
             if let Some(version) = self.decided.get(&name) {
                 let fits = NpmVersion::parse(version).is_ok_and(|version| fits_all(&version));
-                if !fits {
+                if fits {
+                    continue;
+                }
+                // A locked peer version stays; any other name is picked again once, in a new pass, with every range.
+                if hinted.is_some() || self.forced.contains_key(name.as_str()) {
                     self.conflict(&name, &members);
+                } else {
+                    self.retry.hints.insert(name, constraints);
+                    self.again = true;
+                    return Ok(false);
                 }
                 continue;
             }
@@ -590,7 +652,6 @@ impl<'a, 'm> Resolver<'a, 'm> {
                 }
             }
         }
-        self.refuse_on_failures()?;
         Ok(added)
     }
 
@@ -646,15 +707,15 @@ impl<'a, 'm> Resolver<'a, 'm> {
             let reason = format!("no one version of {} satisfies every peer range of the set", name.as_str());
             let request = &self.requests[*index];
             let text = format!("{}@{} → {}@{}: {reason}", request.from.0, request.from.1, clip(&request.key), clip(&request.spec));
-            self.failures.push(("npm_peer_conflict", text));
+            let from = request.from.clone();
+            self.failures.push(Failure { code: "npm_peer_conflict", detail: text, from });
         }
     }
 
     fn request_failed(&mut self, index: usize, fail: Fail) {
         let request = &self.requests[index];
-        let label = format!("{}@{}", request.from.0, request.from.1);
-        let (key, spec, optional) = (request.key.clone(), request.spec.clone(), request.optional);
-        self.edge_failed(&label, &key, &spec, optional, fail);
+        let (from, key, spec, optional) = (request.from.clone(), request.key.clone(), request.spec.clone(), request.optional);
+        self.edge_failed(&from, &key, &spec, optional, fail);
     }
 
     /// The highest locked version of `name` in `range`.
@@ -671,10 +732,10 @@ impl<'a, 'm> Resolver<'a, 'm> {
 
     /// The packument of `name`, read once in a resolve; the outer error is the name budget.
     fn read(&mut self, name: &NpmName) -> Result<Result<Arc<Packument>, Fail>, DepsRefusal> {
-        if let Some(packument) = self.cache.get(name) {
+        if let Some(packument) = self.retry.cache.get(name) {
             return Ok(Ok(Arc::clone(packument)));
         }
-        if self.cache.len() >= MAX_NAMES {
+        if self.retry.cache.len() >= MAX_NAMES {
             return Err(DepsRefusal::one(
                 "npm_too_large",
                 format!("the resolve reads more than {MAX_NAMES} npm names (the name budget of one resolve)"),
@@ -682,7 +743,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
         }
         match self.meta.packument(name) {
             Ok(packument) => {
-                self.cache.insert(name.clone(), Arc::clone(&packument));
+                self.retry.cache.insert(name.clone(), Arc::clone(&packument));
                 Ok(Ok(packument))
             }
             Err(error) => Ok(Err(error.into())),
@@ -744,19 +805,12 @@ impl<'a, 'm> Resolver<'a, 'm> {
         Ok(())
     }
 
-    fn refuse_on_failures(&mut self) -> Result<(), DepsRefusal> {
-        if self.failures.is_empty() {
-            return Ok(());
+    /// The rows: peer edges from the decisions, then the failures (dropped optional branches, or the refusal), then
+    /// `optional` from what reaches each row and the directory check.
+    fn finish(mut self) -> Result<Pass, DepsRefusal> {
+        if self.again {
+            return Ok(Pass::Again(self.retry));
         }
-        let mut failures = mem::take(&mut self.failures);
-        failures.sort_by(|left, right| left.1.cmp(&right.1));
-        failures.dedup_by(|left, right| left.1 == right.1);
-        let code = failures.first().map_or("npm_metadata", |(code, _)| *code);
-        Err(DepsRefusal { code, details: failures.into_iter().map(|(_, detail)| detail).collect() })
-    }
-
-    /// The rows: peer edges from the decisions, `optional` from what reaches each row, the directory check.
-    fn finish(mut self) -> Result<Resolved, DepsRefusal> {
         let requests = mem::take(&mut self.requests);
         for request in requests {
             let Some(version) = self.decided.get(&request.target) else {
@@ -767,6 +821,9 @@ impl<'a, 'm> Resolver<'a, 'm> {
             if let Some(Node::Fresh { peers, .. }) = self.rows.get_mut(&request.from) {
                 peers.insert(request.key, (edge, request.optional));
             }
+        }
+        if !self.failures.is_empty() {
+            return self.drop_or_refuse();
         }
         let required = self.required();
         let mut rows = Vec::new();
@@ -792,78 +849,170 @@ impl<'a, 'm> Resolver<'a, 'm> {
             };
             rows.push(row);
         }
-        self.check_case(&rows);
-        self.refuse_on_failures()?;
-        Ok(Resolved { rows, warnings: self.warnings.into_iter().collect() })
+        check_case(&rows)?;
+        let mut warnings = self.warnings;
+        warnings.extend(self.retry.dropped);
+        Ok(Pass::Done(Resolved { rows, warnings: warnings.into_iter().collect() }))
     }
 
-    /// The rows that a required edge reaches from a root. Below a locked row, a row that the lock marks optional stays
-    /// optional (the lock does not say which of its edges were optional).
-    fn required(&self) -> BTreeSet<Key> {
-        let mut required = BTreeSet::new();
-        let mut stack: Vec<Key> = self
-            .rows
-            .iter()
-            .filter(|(_, node)| match node {
-                Node::Fresh { package, .. } => package.is_some(),
-                Node::Locked(key) => self.lock.get(key).is_some_and(|locked| locked.row.package.is_some()),
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        while let Some(key) = stack.pop() {
-            if !required.insert(key.clone()) {
+    /// npm's rule for a failure: a failed edge that a root reaches through required edges alone refuses the resolve;
+    /// any other failure drops each nearest optional edge above it (one warning each), and the resolve runs again.
+    fn drop_or_refuse(mut self) -> Result<Pass, DepsRefusal> {
+        let mut parents: BTreeMap<Key, Vec<(Key, String, EdgeKind)>> = BTreeMap::new();
+        for key in self.rows.keys() {
+            for (entry, child, kind) in self.out_edges(key) {
+                parents.entry(child).or_default().push((key.clone(), entry, kind));
+            }
+        }
+        let mut failures = mem::take(&mut self.failures);
+        failures.sort_by(|left, right| left.detail.cmp(&right.detail));
+        let mut hard = Vec::new();
+        let mut drops: BTreeMap<(Key, String), String> = BTreeMap::new();
+        for failure in failures {
+            // Each row from which the failed row is reached through required edges only.
+            let mut above = BTreeSet::new();
+            let mut stack = vec![failure.from.clone()];
+            while let Some(key) = stack.pop() {
+                if above.insert(key.clone()) {
+                    let required_parents = parents.get(&key).into_iter().flatten().filter(|(_, _, kind)| *kind == EdgeKind::Required);
+                    stack.extend(required_parents.map(|(parent, _, _)| parent.clone()));
+                }
+            }
+            let new_drops: Vec<(Key, String)> = above
+                .iter()
+                .flat_map(|key| parents.get(key).into_iter().flatten())
+                .filter(|(parent, entry, kind)| {
+                    *kind == EdgeKind::Optional && !self.retry.excluded.contains(&(parent.clone(), entry.clone()))
+                })
+                .map(|(parent, entry, _)| (parent.clone(), entry.clone()))
+                .collect();
+            // A root above it: a required path, refused now (a later pass would find the same failure again).
+            if above.iter().any(|key| self.is_root(key)) || new_drops.is_empty() {
+                hard.push(failure);
                 continue;
             }
-            match self.rows.get(&key) {
-                Some(Node::Fresh { dependencies, peers, .. }) => {
-                    for (edge_key, (edge, optional)) in dependencies.iter().chain(peers) {
-                        if let (false, EdgeTarget::Version(version)) = (optional, &edge.to) {
-                            stack.push((edge.target(edge_key).to_owned(), version.clone()));
+            for (parent, entry) in new_drops {
+                let spec = self.edge_spec(&parent, &entry);
+                let warning =
+                    format!("npm_optional_skipped: {}@{} → {}@{}: {}", parent.0, parent.1, clip(&entry), clip(&spec), failure.detail);
+                drops.entry((parent, entry)).or_insert(warning);
+            }
+        }
+        refuse(hard)?;
+        for (edge, warning) in drops {
+            self.retry.excluded.insert(edge);
+            self.retry.dropped.insert(warning);
+        }
+        Ok(Pass::Again(self.retry))
+    }
+
+    /// The spec text of an edge of a fresh row.
+    fn edge_spec(&self, key: &Key, entry: &str) -> String {
+        match self.rows.get(key) {
+            Some(Node::Fresh { dependencies, peers, .. }) => {
+                dependencies.get(entry).or_else(|| peers.get(entry)).map(|(edge, _)| edge.range.clone()).unwrap_or_default()
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// True for the row of a Ferrobase package (a root, or a kept package's locked root).
+    fn is_root(&self, key: &Key) -> bool {
+        match self.rows.get(key) {
+            Some(Node::Fresh { package, .. }) => package.is_some(),
+            Some(Node::Locked(locked)) => self.lock.get(locked).is_some_and(|locked| locked.row.package.is_some()),
+            None => false,
+        }
+    }
+
+    /// The edges of a row to rows: the entry, the row reached, and the kind. Below a locked row, an edge to a row that
+    /// the lock marks optional is `Locked` (the lock does not say which of its edges were optional).
+    fn out_edges(&self, key: &Key) -> Vec<(String, Key, EdgeKind)> {
+        let mut edges = Vec::new();
+        match self.rows.get(key) {
+            Some(Node::Fresh { dependencies, peers, .. }) => {
+                for (entry, (edge, optional)) in dependencies.iter().chain(peers) {
+                    if let EdgeTarget::Version(version) = &edge.to {
+                        let kind = if *optional { EdgeKind::Optional } else { EdgeKind::Required };
+                        edges.push((entry.clone(), (edge.target(entry).to_owned(), version.clone()), kind));
+                    }
+                }
+            }
+            Some(Node::Locked(locked)) => {
+                if let Some(locked) = self.lock.get(locked) {
+                    for (entry, edge) in locked.dependencies.iter().chain(&locked.peers) {
+                        if let EdgeTarget::Version(version) = &edge.to {
+                            let child = (edge.target(entry).to_owned(), version.clone());
+                            let optional = self.lock.get(&child).is_some_and(|child| child.row.optional);
+                            edges.push((entry.clone(), child, if optional { EdgeKind::Locked } else { EdgeKind::Required }));
                         }
                     }
                 }
-                Some(Node::Locked(locked)) => {
-                    let Some(locked) = self.lock.get(locked) else {
-                        continue;
-                    };
-                    for (edge_key, edge) in locked.dependencies.iter().chain(&locked.peers) {
-                        let EdgeTarget::Version(version) = &edge.to else {
-                            continue;
-                        };
-                        let child = (edge.target(edge_key).to_owned(), version.clone());
-                        let optional_child = self.lock.get(&child).is_some_and(|child| child.row.optional);
-                        if !optional_child {
-                            stack.push(child);
-                        }
-                    }
-                }
-                None => {}
+            }
+            None => {}
+        }
+        edges
+    }
+
+    /// The rows that a required edge reaches from a root.
+    fn required(&self) -> BTreeSet<Key> {
+        let mut required = BTreeSet::new();
+        let mut stack: Vec<Key> = self.rows.keys().filter(|key| self.is_root(key)).cloned().collect();
+        while let Some(key) = stack.pop() {
+            if required.insert(key.clone()) {
+                let children = self.out_edges(&key).into_iter().filter(|(_, _, kind)| *kind == EdgeKind::Required);
+                stack.extend(children.map(|(_, child, _)| child));
             }
         }
         required
     }
+}
 
-    /// `npm_case_conflict` for two rows whose module directory is one on a case-insensitive file system.
-    fn check_case(&mut self, rows: &[LockRow]) {
-        let mut seen: BTreeMap<String, &LockRow> = BTreeMap::new();
-        for row in rows {
-            let folded = format!("{}@{}", row.name.replace('/', "+"), row.version).to_ascii_lowercase();
-            match seen.get(&folded) {
-                Some(first) if first.name != row.name || first.version != row.version => {
-                    self.failures.push((
-                        "npm_case_conflict",
-                        format!(
-                            "{}@{} and {}@{} share one directory on a case-insensitive file system",
-                            first.name, first.version, row.name, row.version
-                        ),
-                    ));
-                }
-                _ => {
-                    seen.insert(folded, row);
-                }
+/// The kind of an edge for the optional rule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgeKind {
+    /// A required entry.
+    Required,
+    /// An optional entry of a row of this resolve: a failure below it can drop it.
+    Optional,
+    /// An edge of a locked row to a row that the lock marks optional: not required, and not dropped.
+    Locked,
+}
+
+/// The refusal of `failures`: each detail sorted once; the code of the first. `Ok` when there is none.
+fn refuse(mut failures: Vec<Failure>) -> Result<(), DepsRefusal> {
+    if failures.is_empty() {
+        return Ok(());
+    }
+    failures.sort_by(|left, right| left.detail.cmp(&right.detail));
+    failures.dedup_by(|left, right| left.detail == right.detail);
+    let code = failures.first().map_or("npm_metadata", |failure| failure.code);
+    Err(DepsRefusal { code, details: failures.into_iter().map(|failure| failure.detail).collect() })
+}
+
+/// `npm_case_conflict` for two rows whose module directory is one on a case-insensitive file system.
+fn check_case(rows: &[LockRow]) -> Result<(), DepsRefusal> {
+    let mut seen: BTreeMap<String, &LockRow> = BTreeMap::new();
+    let mut details = Vec::new();
+    for row in rows {
+        let folded = format!("{}@{}", row.name.replace('/', "+"), row.version).to_ascii_lowercase();
+        match seen.get(&folded) {
+            Some(first) if first.name != row.name || first.version != row.version => {
+                details.push(format!(
+                    "{}@{} and {}@{} share one directory on a case-insensitive file system",
+                    first.name, first.version, row.name, row.version
+                ));
+            }
+            _ => {
+                seen.insert(folded, row);
             }
         }
     }
+    if details.is_empty() {
+        return Ok(());
+    }
+    details.sort();
+    Err(DepsRefusal { code: "npm_case_conflict", details })
 }
 
 /// The `dependencies` and `optionalDependencies` entries of a version, less the bundled names (pre-flight F29), with

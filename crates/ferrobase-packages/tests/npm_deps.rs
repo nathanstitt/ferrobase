@@ -575,3 +575,90 @@ fn two_names_of_one_directory_are_refused() {
     let resolved = crm(r#", "dependencies": {"JSONStream": "^1", "jsonstream": "^2"}"#).ok(index());
     assert_eq!(resolved.rows.len(), 3);
 }
+
+#[test]
+fn an_optional_branch_that_fails_is_dropped() {
+    let index = || {
+        map(vec![
+            packument("opt", &[("1.0.0", r#", "dependencies": {"missing": "^1", "shared": "^1"}"#)]),
+            packument("missing", &[("2.0.0", "")]),
+            packument("shared", &[("1.0.0", "")]),
+            packument("watch", &[("1.0.0", r#", "dependencies": {"fsevents": "^2"}"#)]),
+            packument("fsevents", &[("2.3.3", r#", "os": ["darwin"]"#)]),
+            packument("needs-opt", &[("1.0.0", r#", "dependencies": {"opt": "^1"}"#)]),
+        ])
+    };
+    let crm = |body: &str| Case::new(vec![root("crm", "@acme/crm", "1.0.0", body)]);
+
+    // A required dependency of an optional dependency has no version: the optional branch is dropped.
+    let resolved = crm(r#", "dependencies": {"shared": "^1"}, "optionalDependencies": {"opt": "^1"}"#).ok(index());
+    assert_eq!(keys(&resolved), vec![key("@acme/crm", "1.0.0"), key("shared", "1.0.0")]);
+    assert_eq!(row(&resolved, "@acme/crm", "1.0.0").dependencies, r#"{"shared":{"range":"^1","to":"1.0.0"}}"#);
+    assert!(warned(&resolved, "npm_optional_skipped", "@acme/crm@1.0.0 → opt@^1"), "{:?}", resolved.warnings);
+    assert!(warned(&resolved, "npm_optional_skipped", "missing@^1"), "{:?}", resolved.warnings);
+    assert_eq!(resolved.warnings.len(), 1, "{:?}", resolved.warnings);
+
+    // A platform-only package below an optional dependency (fsevents on linux): the branch is dropped.
+    let resolved = crm(r#", "optionalDependencies": {"watch": "^1"}"#).ok(index());
+    assert_eq!(keys(&resolved), vec![key("@acme/crm", "1.0.0")]);
+    assert!(warned(&resolved, "npm_optional_skipped", "watch@^1"), "{:?}", resolved.warnings);
+
+    // The same failures on a required path are refused.
+    let refusal = crm(r#", "dependencies": {"opt": "^1"}"#).refused(index());
+    assert_eq!(refusal.code, "npm_no_version");
+    assert!(detail_has(&refusal, "opt@1.0.0 → missing@^1: "), "{refusal:?}");
+    let refusal = crm(r#", "dependencies": {"watch": "^1"}"#).refused(index());
+    assert_eq!(refusal.code, "npm_platform");
+    // Optional from one dependant, required from another: refused.
+    let refusal = crm(r#", "dependencies": {"needs-opt": "^1"}, "optionalDependencies": {"opt": "^1"}"#).refused(index());
+    assert_eq!(refusal.code, "npm_no_version");
+}
+
+#[test]
+fn a_peer_is_picked_again_with_every_range() {
+    let index = |q_peer: &str| {
+        map(vec![
+            packument("a", &[("1.0.0", r#", "peerDependencies": {"p": "^1", "q": "^1"}"#)]),
+            packument("q", &[("1.0.0", &format!(r#", "peerDependencies": {{"p": "{q_peer}"}}"#))]),
+            packument("p", &[("1.0.0", ""), ("1.5.0", ""), ("1.9.0", ""), ("2.0.0", "")]),
+        ])
+    };
+    let case = Case::new(vec![root("crm", "@acme/crm", "1.0.0", r#", "dependencies": {"a": "^1"}"#)]);
+
+    // `q`, a peer row of the first round, asks `p@<1.9`: the first pick 1.9.0 does not fit; 1.5.0 fits both.
+    let resolved = case.ok(index("<1.9"));
+    assert_eq!(versions_of(&resolved, "p"), vec!["1.5.0"]);
+    assert_eq!(row(&resolved, "a", "1.0.0").peers, r#"{"p":{"range":"^1","to":"1.5.0"},"q":{"range":"^1","to":"1.0.0"}}"#);
+    assert_eq!(row(&resolved, "q", "1.0.0").peers, r#"{"p":{"range":"<1.9","to":"1.5.0"}}"#);
+
+    // No common version: a conflict that names both entries.
+    let refusal = case.refused(index("^2"));
+    assert_eq!(refusal.code, "npm_peer_conflict");
+    assert!(detail_has(&refusal, "a@1.0.0 → p@^1: "), "{refusal:?}");
+    assert!(detail_has(&refusal, "q@1.0.0 → p@^2: "), "{refusal:?}");
+}
+
+#[test]
+fn the_row_budget() {
+    // `names` packages of six versions each, and one root that reaches each version through an alias.
+    let case_of = |names: usize| {
+        let mut packuments = Vec::new();
+        let mut entries = Vec::new();
+        for index in 1..=names {
+            let texts: Vec<String> = (1..=6).map(|major| format!("{major}.0.0")).collect();
+            let versions: Vec<(&str, &str)> = texts.iter().map(|version| (version.as_str(), "")).collect();
+            packuments.push(packument(&format!("n{index}"), &versions));
+            for major in 1..=6 {
+                entries.push(format!(r#""k{index}-{major}": "npm:n{index}@{major}.0.0""#));
+            }
+        }
+        let body = format!(r#", "dependencies": {{{}}}"#, entries.join(","));
+        (Case::new(vec![root("crm", "@acme/crm", "1.0.0", &body)]), map(packuments))
+    };
+    let (case, index) = case_of(1_666);
+    assert_eq!(case.ok(index).rows.len(), 9_997);
+    let (case, index) = case_of(1_700);
+    let refusal = case.refused(index);
+    assert_eq!(refusal.code, "npm_too_large");
+    assert!(detail_has(&refusal, "10000 rows"), "{refusal:?}");
+}
