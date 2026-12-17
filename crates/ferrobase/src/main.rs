@@ -799,6 +799,15 @@ struct DevRunArgs {
     /// The limits of routes and of `fetch`, as for `serve`.
     #[command(flatten)]
     routes: ferrobase::RouteFlags,
+    /// Seed the database at the start. An empty database gets the snapshot of the environment (made one time in
+    /// <app>/.ferrobase/cache/seed); a database with data gets an in-place run of the seeds, which sets back the rows
+    /// that a seed owns and touches no other row. A backend restart of the session does not seed again.
+    #[arg(long)]
+    seed: bool,
+    /// The environment of --seed: a name of 1 to 32 characters (a to z, 0 to 9, -), the first one a letter. Default:
+    /// the setting seed.env, else dev.
+    #[arg(long, value_name = "NAME", requires = "seed")]
+    env: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -1537,6 +1546,7 @@ async fn run(
                 layers: Some(layers),
                 allow_acl,
                 seed: None,
+                seed_on_start: None,
                 #[cfg(feature = "test-support")]
                 test: ferrobase::TestSeams {
                     hold_start: test_hold_start,
@@ -1594,6 +1604,8 @@ async fn run(
                 tls,
                 tls_port,
                 routes,
+                seed,
+                env,
                 ..
             } = run;
             let (Some(app), Some(data)) = (app, data) else { bail!("--app and --data are required") };
@@ -1611,6 +1623,7 @@ async fn run(
                 lan,
                 tls: tls.then(|| tls_port.unwrap_or(ferrobase::dev::tls::DEFAULT_TLS_PORT)),
                 settings,
+                seed: seed.then_some(env),
             };
             // A stop in order (a signal) has the exit code of the signal; any other end is an error (spec 5: never 0).
             ferrobase::dev::dev(args).await.map(|stopped| Outcome {

@@ -184,7 +184,7 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
 fn is_ignored(parts: &[&str]) -> bool {
     let name = fold(parts[parts.len() - 1]);
     let hidden = name.starts_with('.') && Path::new(&name).extension().is_none() && !(parts.len() == 1 && name.starts_with(".env"));
-    is_editor_temporary(&name) || hidden || parts.iter().any(|part| matches!(fold(part).as_str(), "node_modules" | ".git"))
+    is_editor_temporary(&name) || hidden || parts.iter().any(|part| matches!(fold(part).as_str(), "node_modules" | ".git" | ".ferrobase"))
 }
 
 /// A file that an editor writes beside the file that it edits:
@@ -311,6 +311,8 @@ mod tests {
             ("lib/4913", Update, ""),
             ("lib/.hidden.ts", Update, "web style"),
             (".git/HEAD", Update, ""),
+            // The seed snapshots of `dev --seed` (plan 4d, ruling 15) are no code of the app.
+            (".ferrobase/cache/seed/k/db", Create, ""),
             ("node_modules/a/index.js", Update, ""),
             ("/elsewhere/x.ts", Update, ""),
         ];

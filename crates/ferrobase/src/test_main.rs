@@ -76,6 +76,26 @@ enum Command {
         #[arg(long, value_name = "MB")]
         test_runtime_memory_mb: Option<usize>,
     },
+    /// Runs the start path of the seed (plan 4d, Task 7) on a locked data directory: an empty database gets the snapshot
+    /// of its environment, a database with data is left for an in-place run. Prints `{"key","made","inPlace"}` as JSON on
+    /// stdout.
+    SeedSnapshot {
+        /// The app directory; the cache is `<app>/.ferrobase/cache`.
+        #[arg(long)]
+        app: PathBuf,
+        /// The data directory.
+        #[arg(long)]
+        data: PathBuf,
+        /// The name of the environment; the default is `test`.
+        #[arg(long)]
+        env: Option<String>,
+        /// The maker logs `seed_snapshot_lock_held` and waits for a line on stdin after it took the lock.
+        #[arg(long, hide = true)]
+        test_hold_make: bool,
+        /// The runtime memory limit of the server code, in MiB (the operator's setting).
+        #[arg(long, value_name = "MB")]
+        test_runtime_memory_mb: Option<usize>,
+    },
 }
 
 /// One `--set KEY=VALUE`.
@@ -119,6 +139,17 @@ async fn run(command: Command) -> anyhow::Result<u8> {
                 runtime_memory_mb: test_runtime_memory_mb,
             };
             println!("{}", ferrobase::seed_run::seed_for_tests(args).await?);
+            return Ok(0);
+        }
+        Command::SeedSnapshot { app, data, env, test_hold_make, test_runtime_memory_mb } => {
+            let args = ferrobase::seed_snapshot::SnapshotForTests {
+                app,
+                data,
+                env,
+                hold_make: test_hold_make,
+                runtime_memory_mb: test_runtime_memory_mb,
+            };
+            println!("{}", ferrobase::seed_snapshot::snapshot_for_tests(args).await?);
             return Ok(0);
         }
     };

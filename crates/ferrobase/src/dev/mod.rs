@@ -65,6 +65,9 @@ pub struct DevArgs {
     pub tls: Option<u16>,
     /// The settings of the backend.
     pub settings: Settings,
+    /// `--seed`: `Some(env)` seeds at the start with the environment that `--env` names (`Some(None)`: the setting
+    /// `seed.env`, else `dev`; plan 4d, ruling 21).
+    pub seed: Option<Option<String>>,
 }
 
 /// Reads a file from the disk for an answer of the dev server: the only read site of the dev server for a request (a
@@ -271,7 +274,7 @@ async fn print_events(mut events: broadcast::Receiver<Event>) {
 /// use, a locked data directory, a backend that does not start), a server that stops, a watcher that ends, or a backend
 /// that does not stop at the end of the loop.
 pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
-    let DevArgs { app, data, port, fast_refresh, watch_poll, native, lan, tls, settings } = args;
+    let DevArgs { app, data, port, fast_refresh, watch_poll, native, lan, tls, settings, seed } = args;
     tracing::warn!("ferrobase dev is for development only: it serves the source text of the app");
     let mut interrupt = Interrupt::listen().context("cannot catch SIGINT and SIGTERM")?;
     let database = Arc::new(OnceLock::new());
@@ -307,6 +310,7 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
         data,
         fast_refresh,
         settings,
+        seed,
         port,
         threads: threads.clone(),
         native,

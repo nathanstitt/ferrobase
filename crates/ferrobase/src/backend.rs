@@ -99,6 +99,11 @@ impl AuthInputs {
         &self.env
     }
 
+    /// The secret keys of the registry of the start, with those of the installed packages.
+    pub(crate) fn secret_keys(&self) -> &[String] {
+        &self.secret_keys
+    }
+
     /// Loads the master key again, as the data directory and the environment give it now, and keeps it for the next backend
     /// (plan 4d, ruling 16): a restore of a snapshot puts a new `secret.key` in the data directory after the start loaded
     /// the key.
@@ -106,7 +111,6 @@ impl AuthInputs {
     /// # Errors
     ///
     /// The key source is wrong (the message of `MasterKey::load`).
-    #[expect(dead_code, reason = "the snapshot restore of task 7 loads the key again")]
     pub(crate) fn reload_master(&self) -> anyhow::Result<()> {
         let loaded = MasterKey::load(&self.data, &self.env).map_err(|error| anyhow::anyhow!(error.message))?;
         *self.first.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(loaded);
@@ -315,7 +319,7 @@ pub(crate) fn load_templates(app: &App) -> anyhow::Result<Arc<Templates>> {
 }
 
 /// Each migration file as (package, name, checksum), sorted. The checksum covers the data step of the file too.
-fn migration_files(migrations: &[PackageMigrations]) -> Vec<(String, &str, String)> {
+pub(crate) fn migration_files(migrations: &[PackageMigrations]) -> Vec<(String, &str, String)> {
     let mut files: Vec<(String, &str, String)> = migrations
         .iter()
         .flat_map(|package| package.files.iter().map(|file| (package.package.to_string(), file.name.as_str(), file_checksum(file))))
@@ -403,10 +407,6 @@ impl Stop {
 
 impl Backend {
     /// The handles that an in-place seed run uses (ruling 39): owned, so that the run outlives the borrow of the backend.
-    #[cfg_attr(
-        not(feature = "test-support"),
-        expect(dead_code, reason = "`dev --seed` (task 7) and `ferrobase seed` (task 9) make the handles")
-    )]
     pub(crate) fn live_handles(&self) -> crate::seed_run::LiveHandles {
         crate::seed_run::LiveHandles {
             database: self.database.clone(),

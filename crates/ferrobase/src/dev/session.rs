@@ -94,6 +94,8 @@ pub struct SessionOptions {
     pub lan_port: Option<u16>,
     /// The HTTPS listeners of `--tls` (spec 14 of 5e), or none. The caller binds them before the start.
     pub tls: Option<SessionTls>,
+    /// `--seed`: `Some(env)` seeds at the start; the name is the one that `--env` gave, if any (plan 4d, ruling 21).
+    pub seed: Option<Option<String>>,
 }
 
 /// The HTTPS listeners of a session (`--tls`): one beside each HTTP listener, on one port.
@@ -1122,6 +1124,23 @@ fn read_site(site: &RwLock<DevSite>) -> std::sync::RwLockReadGuard<'_, DevSite> 
     site.read().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What `--seed` seeds (plan 4d, ruling 21): the environment from `--env`, else `seed.env`, else `dev`. An app that no
+/// package seeds gets one `warn` line and no seeding.
+fn seed_on_start(
+    flag: Option<&Option<String>>,
+    loaded: &crate::app::App,
+    app: &std::path::Path,
+    layers: &ferrobase_config::Layers,
+    registry: &ferrobase_config::Registry,
+) -> anyhow::Result<Option<crate::seed_snapshot::SeedOnStart>> {
+    let Some(name) = flag else { return Ok(None) };
+    if !crate::seed_snapshot::has_seed(loaded) {
+        tracing::warn!(event = "seed_none", "seed_none: no package of the app has a seed; nothing is seeded");
+        return Ok(None);
+    }
+    crate::seed_snapshot::on_start_of(name.as_deref(), app, layers, registry, "dev").map(Some)
+}
+
 /// A random session id: 16 bytes as hex.
 fn session_id() -> anyhow::Result<String> {
     let mut bytes = [0u8; 16];
@@ -1241,6 +1260,7 @@ impl DevSession {
             #[cfg(feature = "test-support")]
             lan_port,
             tls,
+            seed,
         } = options;
         #[cfg(feature = "test-support")]
         let lan_listen_port = lan_port.unwrap_or(port);
@@ -1281,6 +1301,7 @@ impl DevSession {
         let package_secrets = package_settings.secret_keys.iter().cloned().collect();
         auth_inputs.add_package_keys(package_settings.secret_keys, package_settings.restart_keys);
         loaded.package_config = package_settings.config;
+        settings.seed_on_start = seed_on_start(seed.as_ref(), &loaded.app, &app, &package_layers, &registry)?;
         let auth = Arc::new(auth_inputs);
         let inputs = Arc::new(loaded);
         // Each step that can fail comes before the backend start, so an error here leaves no backend that has no stop
@@ -1308,6 +1329,12 @@ impl DevSession {
         settings.sync.local_origins = false;
         // A caller that drops this future during the start waits for the start's thread with `threads` (ruling 1 after
         // Task 29): the thread keeps the lock.
+        // `--seed`: an empty database gets the snapshot now; a database with data gets an in-place run after the packages
+        // start (plan 4d, ruling 21).
+        let in_place_env = match &settings.seed_on_start {
+            Some(on) => crate::seed_snapshot::seed_at_start(&inputs, &data, on, &auth, &settings.server_code).await?,
+            None => None,
+        };
         let mut backend = spawn_start(inputs.clone(), &data, &auth, &settings, &threads, &lock).await.map_err(StartFailure::into_error)?;
         // While no superuser exists: the setup token of this start (1c spec 16.2), on stderr directly and never through the
         // logger.
@@ -1318,6 +1345,23 @@ impl DevSession {
         if let Err(error) = start_rust(&inputs, &mut backend, &package_layers, &kept_listeners).await {
             let _ = backend.stop_until(Stop::Final, Limit::default().start()).await;
             return Err(error);
+        }
+        // The seeds run on the live database, before the ready line: a failure stops the backend (and its packages first) and
+        // the start.
+        if let (Some(env), Some(on)) = (in_place_env, &settings.seed_on_start) {
+            let kind = crate::seed_run::RunKind::InPlace(backend.live_handles());
+            let run = crate::seed_run::SeedRun {
+                inputs: &inputs,
+                kind,
+                env,
+                start_ms: on.start_ms,
+                limit: on.limit,
+                server_code: settings.server_code.clone(),
+            };
+            if let Err(error) = crate::seed_run::run_seeds(run).await {
+                let _ = backend.stop_until(Stop::Final, Limit::default().start()).await;
+                return Err(error);
+            }
         }
         let control = match start_backend_control(&backend, &data).await {
             Ok(control) => control,

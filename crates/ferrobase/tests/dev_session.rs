@@ -7,6 +7,8 @@
 //! - `public/hello.txt`: a public file;
 //! - `app/about.tsx`: a second route;
 //! - `lib/env.ts`: a public env value, imported by `app/index.tsx` (which the copy writes again with the import).
+#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses the data dump and the user command")]
+mod common;
 #[path = "common/dev.rs"]
 #[expect(dead_code, reason = "the harness is shared with tests/dev_backend.rs, which uses the hooks of the backend")]
 mod dev;
@@ -1310,4 +1312,53 @@ async fn dev_refuses_a_bad_bind_at_the_start() {
     let error = ferrobase::dev::session::DevSession::start(options, Box::new(source)).await.err().expect("the start fails");
     assert!(format!("{error:#}").contains("listener_unknown"), "{error:#}");
     assert!(!data.join("db/data.sqlite").exists(), "no database opened");
+}
+
+/// The packages `demo` and `extra` of the seed fixture, added to the copy of the dev fixture.
+const SEEDED: [(&str, &str); 8] = [
+    ("packages/demo/manifest.ts", include_str!("fixtures/seed/packages/demo/manifest.ts")),
+    ("packages/demo/schema.ts", include_str!("fixtures/seed/packages/demo/schema.ts")),
+    ("packages/demo/seed.ts", include_str!("fixtures/seed/packages/demo/seed.ts")),
+    ("packages/demo/migrations/0001_init.sql", include_str!("fixtures/seed/packages/demo/migrations/0001_init.sql")),
+    ("packages/demo/server/index.ts", include_str!("fixtures/seed/packages/demo/server/index.ts")),
+    ("packages/demo/seed-assets/seed-titles.txt", include_str!("fixtures/seed/packages/demo/seed-assets/seed-titles.txt")),
+    ("packages/extra/manifest.ts", include_str!("fixtures/seed/packages/extra/manifest.ts")),
+    ("packages/extra/seed.ts", include_str!("fixtures/seed/packages/extra/seed.ts")),
+];
+
+/// N7: `dev --seed` on a new data directory restores the snapshot (the seeded user and its id are there); a second start on
+/// the same directory, after a user was made, runs the seeds in place (the second run of the environment): the seeded user is
+/// set back and the user of the person stays.
+#[tokio::test]
+async fn dev_seed_at_the_start() {
+    use common::seed::{column, db_of, table};
+    use ferrobase_data::seed::seed_user_id;
+
+    let capture = ferrobase_testlog::Capturing::start();
+    let (dir, app, data) = dev::copy_app(&fixture(), &SEEDED);
+    let seeded = |options: &mut ferrobase::dev::session::SessionOptions| options.seed = Some(None);
+    let first = Harness::start_on(&app, &data, vec![dir], seeded).await;
+    let dirs = first.stop().await;
+    let db = db_of(&data);
+    let users = table(&db, "users");
+    assert_eq!(column(&users, "email"), ["ann@example.test"]);
+    assert_eq!(column(&users, "id"), [seed_user_id("ann@example.test")]);
+    assert_eq!(capture.named("seed_snapshot_made").len(), 1, "the first start made the snapshot");
+    assert!(capture.named("seed_none").is_empty());
+
+    let made = common::auth_json(
+        &data,
+        &["create-user", "--email", "zed@example.test", "--role", "member", "--password-stdin"],
+        "a long password of zed\n",
+    );
+    assert_eq!(made["ok"], true, "{made}");
+    let before = capture.named("seed_done").len();
+    let second = Harness::start_on(&app, &data, dirs, seeded).await;
+    let _dirs = second.stop().await;
+    let done = capture.named("seed_done");
+    assert_eq!(done.len(), before + 1, "the second start ran the seeds in place");
+    assert_eq!(done[before].field("run"), Some("2"), "{:?}", done[before]);
+    assert_eq!(capture.named("seed_snapshot_made").len(), 1, "the second start made no snapshot");
+    let emails = column(&table(&db, "users"), "email");
+    assert!(emails.contains(&"zed@example.test".to_string()) && emails.contains(&"ann@example.test".to_string()), "{emails:?}");
 }

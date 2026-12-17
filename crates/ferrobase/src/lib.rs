@@ -49,6 +49,7 @@ mod schema;
 pub mod schema_version;
 pub mod seed_run;
 pub mod seed_settings;
+pub mod seed_snapshot;
 pub mod serve_settings;
 mod server_code_settings;
 pub mod server_ops;
@@ -212,6 +213,9 @@ pub struct Settings {
     /// runner runs one job at a time after the `after` runs, and the backend starts no scheduler. `None` for each other
     /// start.
     pub seed: Option<Arc<ferrobase_data::seed::SeedSource>>,
+    /// What a start seeds (plan 4d, ruling 38; `pub` as `seed`): an empty database gets the snapshot of the environment,
+    /// and a database with data gets an in-place run on the first backend. `None` seeds nothing.
+    pub seed_on_start: Option<seed_snapshot::SeedOnStart>,
     /// The seams of the tests (feature `test-support`).
     #[cfg(feature = "test-support")]
     pub test: TestSeams,

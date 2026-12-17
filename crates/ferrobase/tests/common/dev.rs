@@ -366,6 +366,7 @@ impl Harness {
             lan: None,
             lan_port: None,
             tls: None,
+            seed: None,
         }
     }
 

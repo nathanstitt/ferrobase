@@ -81,8 +81,9 @@ const POLL_INTERVAL_MS: u64 = 100;
 /// The file that marks a cache directory (<https://bford.info/cachedir/>).
 const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
 
-/// The names of the directories that are never watched, wherever they are.
-const NEVER_WATCHED: [&str; 2] = ["node_modules", ".git"];
+/// The names of the directories that are never watched, wherever they are. `.ferrobase` holds the seed snapshots
+/// (plan 4d): `dev --seed` writes them during its own start.
+const NEVER_WATCHED: [&str; 3] = ["node_modules", ".git", ".ferrobase"];
 
 /// The file watcher as a change source.
 pub struct WatcherSource {
