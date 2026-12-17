@@ -49,6 +49,7 @@ mod resolver;
 mod route_call;
 mod routes;
 mod runtime;
+pub mod seed;
 mod shared;
 mod side;
 mod stack;

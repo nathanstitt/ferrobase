@@ -502,8 +502,14 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         registries,
         package_config,
         seed,
+        serial,
+        seed_turn_limit,
     } = pool;
     assert!(seed.is_none());
+    // The `serve` pool is not a seed run's: it runs many calls at once and gives no seed call a limit of its own.
+    assert!(!serial);
+    assert_eq!(seed_turn_limit, None);
+    assert!(!settings.jobs().wait_for_after);
     assert!(registries.decls().is_empty());
     assert_eq!(*package_config, ferrobase_js::PackageConfig::default());
     // A quarter of 2 threads of 7 places.

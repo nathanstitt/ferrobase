@@ -1128,3 +1128,38 @@ async fn an_update_answer_that_holds_an_id_of_the_run_does_not_make_a_create_an_
     assert!(rows.iter().any(|row| row.0 == i1 && row.1 == "bob-row"), "bob's row was overwritten: {rows:?}");
     assert!(server.events.named("job_create_as_update").is_empty(), "{:?}", server.events.named("job_create_as_update"));
 }
+
+/// An `after` hook that waits on the gate `a`, and a job that marks its start.
+const AFTER_AND_JOB: &str = "import { hooks } from 'ferrobase:server'
+hooks.after('notes/other', 'create', async () => { await __test.wait('a') })
+jobs.define('first', async () => { __test.mark('job_started') })
+";
+
+/// S8: with `wait_for_after` the runner takes no place and claims no job while an `after` run is open (plan 4d, ruling
+/// 7); it logs one `debug` event for the wait. The twin: without it, the job starts while the hook waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_runner_waits_for_after() {
+    let server = server_with(SCHEMA, AFTER_AND_JOB, settings(), |job_settings| JobSettings { wait_for_after: true, ..job_settings });
+    bob_insert(&server, "notes/other", &test_id("o1"));
+    seen(&server.pool, "wait:a");
+    server.enqueue("first", "{}");
+    if tokio::time::timeout(HANG_GUARD, server.jobs.waits_for_after_for_tests(1)).await.is_err() {
+        panic!("the runner did not wait for the after run in {HANG_GUARD:?}");
+    }
+    assert_eq!(server.events.named("job_claim_waits_for_after").len(), 1, "{:?}", server.events.all());
+    assert_eq!(server.job_row("first").state, "waiting");
+    assert!(!server.pool.requests_for_tests().iter().any(|request| request == "mark:job_started"), "the job started before the hook ended");
+    server.pool.open_for_tests("a");
+    server.idle().await;
+    seen(&server.pool, "mark:job_started");
+
+    // The twin: the runner does not wait, so the job starts while the hook still waits on `a`.
+    let server = server_with(SCHEMA, AFTER_AND_JOB, settings(), |job_settings| job_settings);
+    bob_insert(&server, "notes/other", &test_id("o1"));
+    seen(&server.pool, "wait:a");
+    server.enqueue("first", "{}");
+    seen(&server.pool, "mark:job_started");
+    assert!(server.events.named("job_claim_waits_for_after").is_empty());
+    server.pool.open_for_tests("a");
+    server.idle().await;
+}

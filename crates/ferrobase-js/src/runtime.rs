@@ -188,6 +188,10 @@ pub(crate) struct Control {
     /// M5 ruling) and the texts of its requests that are not answered yet (the part-1 ruling; final review of 3a, item
     /// 3): the limit of a call runtime on a shared thread, of the runtime on a write thread.
     answer_limit: usize,
+    /// The messages that the owner sent and the thread did not finish: 0 when the thread is parked, with no JS running
+    /// and no message waiting. A turn sends the requests of its call before its message ends, so a caller that reads 0
+    /// and then finds no event in its channel knows that nothing of the call is in flight (plan 4d, ruling 33).
+    pending: tokio::sync::watch::Sender<usize>,
     state: Mutex<ControlState>,
     /// The reloads of the write runtime that started (feature `test-support`): a test waits for one before it moves
     /// the clock past the load limit, as the end of the load is read at its start.
@@ -278,6 +282,7 @@ impl Control {
             kept: AtomicUsize::new(0),
             loads: AtomicU64::new(0),
             answer_limit,
+            pending: tokio::sync::watch::Sender::new(0),
             state: Mutex::new(ControlState::default()),
             #[cfg(feature = "test-support")]
             reload_starts: ReloadStarts::default(),
@@ -673,7 +678,7 @@ impl RuntimeThread {
     ///
     /// The thread ended.
     pub fn begin(&self, call: CallStart) -> Result<(), ThreadGone> {
-        let CallStart { id, parent, target, input, origin: _, deadline, events, trace, clock, permits } = call;
+        let CallStart { id, parent, target, input, origin: _, deadline, events, trace, clock, permits, turn_limit } = call;
         // The owner holds the channel, so that it disconnects when the thread is abandoned.
         let mut state = self.control.state();
         state.senders.insert(id, events);
@@ -681,7 +686,7 @@ impl RuntimeThread {
             state.call_permits.insert(id, permits);
         }
         drop(state);
-        let sent = self.message(Message::Begin(Begun { id, parent, target, input, deadline, trace, clock }));
+        let sent = self.message(Message::Begin(Begun { id, parent, target, input, deadline, trace, clock, turn_limit }));
         if sent.is_err() {
             self.control.forget(id);
         }
@@ -787,10 +792,19 @@ impl RuntimeThread {
     }
 
     fn message(&self, message: Message) -> Result<(), ThreadGone> {
+        self.control.pending.send_modify(|count| *count += 1);
         match &self.mailbox {
             Some(mailbox) if mailbox.send(message).is_ok() => Ok(()),
-            _ => Err(ThreadGone),
+            _ => {
+                self.control.pending.send_modify(|count| *count = count.saturating_sub(1));
+                Err(ThreadGone)
+            }
         }
+    }
+
+    /// The count of the messages that the thread did not finish; it is 0 while the thread is parked.
+    pub(crate) fn parked(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.control.pending.subscribe()
     }
 
     /// Gives up the thread: it is not joined, nothing is sent to it again, and the events channel of each of its calls
@@ -934,6 +948,7 @@ fn serve(
         // The owner always sends `Stop` before it drops the mailbox.
         let message = inbox.recv().unwrap_or(Message::Stop);
         let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tokio.block_on(engine.handle(message))));
+        control.pending.send_modify(|count| *count = count.saturating_sub(1));
         match served {
             Ok(true) => {}
             Ok(false) => break,
@@ -1690,6 +1705,14 @@ pub(crate) fn set_package_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, packag
         "configGet",
         Property::from(Function::new(ctx.clone(), move |ctx: Ctx<'js>, key: String| -> rquickjs::Result<Value<'js>> {
             settings.config_get(&ctx, &owner, &key)
+        })?),
+    )?;
+    // `ctx.id(key)` of a seed (ruling 31): the package is the one that bound, so a seed cannot name the id of another's row.
+    let owner = package.clone();
+    natives.prop(
+        "seedRowId",
+        Property::from(Function::new(ctx.clone(), move |env: String, key: String| -> Option<String> {
+            ferrobase_data::seed::seed_row_id(owner.as_str(), &env, &key)
         })?),
     )?;
     let with_bytes = state.clone();

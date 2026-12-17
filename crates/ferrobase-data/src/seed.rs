@@ -9,7 +9,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
 };
 
@@ -65,13 +65,23 @@ pub struct SeedClock {
     ticks: AtomicI64,
     /// The ticks again, sent at each move: it wakes the waiters of `sleep_until`.
     moved: tokio::sync::watch::Sender<i64>,
+    /// The waits of `sleep_until` that did not end (ruling 33). A field of the clock: two runs share none.
+    sleeps: Sleeps,
+    /// The number of the next wait.
+    next_sleep: AtomicU64,
 }
 
 impl SeedClock {
     /// A clock whose `Date` starts at `start_ms`.
     #[must_use]
     pub fn new(start_ms: i64) -> SeedClock {
-        SeedClock { start: start_ms, ticks: AtomicI64::new(0), moved: tokio::sync::watch::Sender::new(0) }
+        SeedClock {
+            start: start_ms,
+            ticks: AtomicI64::new(0),
+            moved: tokio::sync::watch::Sender::new(0),
+            sleeps: Sleeps::default(),
+            next_sleep: AtomicU64::new(0),
+        }
     }
 
     /// One read by code: `ticks += 1`, gives `start + ticks`.
@@ -95,6 +105,14 @@ impl SeedClock {
     #[must_use]
     pub fn start_ms(&self) -> i64 {
         self.start
+    }
+
+    /// The smallest time that a pending `sleep_until` still has to reach, or `None` (ruling 33): the time that the run
+    /// jumps to when its pool is stalled.
+    #[must_use]
+    pub fn earliest_sleep(&self) -> Option<i64> {
+        let now = Clock::now_ms(self);
+        self.sleeps.lock().unwrap_or_else(PoisonError::into_inner).values().copied().filter(|at| *at > now).min()
     }
 
     /// Adds one to `ticks` and gives the new count.
@@ -126,16 +144,41 @@ impl Clock for SeedClock {
         true
     }
 
-    /// Ends at once when the time has come. It never reads the clock of the system.
+    /// Ends at once when the time has come. It never reads the clock of the system. The wait is known to
+    /// [`SeedClock::earliest_sleep`] from this call (not from its first poll) until it ends or is dropped.
     fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let mut moved = self.moved.subscribe();
         let start = self.start;
+        let registered = Registered::new(&self.sleeps, self.next_sleep.fetch_add(1, Ordering::SeqCst), at_ms);
         Box::pin(async move {
+            let _registered = registered;
             // The sender lives as long as the clock; a clock that is gone never reaches the time.
             if moved.wait_for(|ticks| start.saturating_add(*ticks) >= at_ms).await.is_err() {
                 std::future::pending::<()>().await;
             }
         })
+    }
+}
+
+/// The pending waits of one clock, by the number of each: the time that it waits for.
+type Sleeps = Arc<Mutex<BTreeMap<u64, i64>>>;
+
+/// One entry of the pending waits of a clock. Its drop removes it, so a wait that ends or is dropped is gone.
+struct Registered {
+    sleeps: Sleeps,
+    number: u64,
+}
+
+impl Registered {
+    fn new(sleeps: &Sleeps, number: u64, at_ms: i64) -> Registered {
+        sleeps.lock().unwrap_or_else(PoisonError::into_inner).insert(number, at_ms);
+        Registered { sleeps: sleeps.clone(), number }
+    }
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        self.sleeps.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.number);
     }
 }
 

@@ -14,6 +14,8 @@ tracing.workspace = true
 thiserror.workspace = true
 rquickjs.workspace = true
 serde_json.workspace = true
+# The answers of the seed requests (`seed.rs`) derive `Serialize`.
+serde.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
 # The data step of a migration (`migration_step.rs`) implements `ferrobase_migrate::DataStep` on the migration connection.
 ferrobase-migrate = { path = "../ferrobase-migrate" }

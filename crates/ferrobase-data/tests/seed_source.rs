@@ -255,3 +255,20 @@ async fn a_tick_ends_the_sleeps_that_it_reaches() {
     tokio::time::timeout(HANG_GUARD, near).await.expect("the tick ends the sleep that it reaches");
     assert!(pending(&mut far), "the tick did not reach the later sleep");
 }
+
+/// Ruling 33 (plan 4d, Task 4): the clock knows the times of its pending waits. A wait counts from the call of
+/// `sleep_until`, not from its first poll, and leaves when it ends or is dropped; a time that has come is no pending wait.
+#[tokio::test]
+async fn the_clock_knows_its_earliest_sleep() {
+    let clock = SeedClock::new(SEED_EPOCH_MS);
+    assert_eq!(clock.earliest_sleep(), None, "no wait yet");
+    let far = clock.sleep_until(SEED_EPOCH_MS + 9000);
+    let near = clock.sleep_until(SEED_EPOCH_MS + 4000);
+    assert_eq!(clock.earliest_sleep(), Some(SEED_EPOCH_MS + 4000), "the wait counts before its first poll");
+    clock.jump_to(SEED_EPOCH_MS + 4000);
+    assert_eq!(clock.earliest_sleep(), Some(SEED_EPOCH_MS + 9000), "a time that has come is no pending wait");
+    tokio::time::timeout(HANG_GUARD, near).await.expect("the jump ends the sleep that it reaches");
+    assert_eq!(clock.earliest_sleep(), Some(SEED_EPOCH_MS + 9000), "the later wait stays");
+    drop(far);
+    assert_eq!(clock.earliest_sleep(), None, "a dropped wait is gone");
+}

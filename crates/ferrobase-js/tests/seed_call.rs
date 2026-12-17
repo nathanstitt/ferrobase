@@ -5,8 +5,21 @@
 #[allow(dead_code, reason = "each test binary uses a part of the support module")]
 mod support;
 
-use ferrobase_data::{PackageAccess, PackageName, Schema};
-use ferrobase_js::{Bundle, BundleModule, BundlePackage, LoadError, Registrations, RuntimeSettings, RuntimeThread};
+#[path = "../../ferrobase-data/tests/support/mod.rs"]
+#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
+mod data_support;
+
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ferrobase_data::seed::{SEED_EPOCH_MS, SeedSource, seed_row_id};
+use ferrobase_data::{Authority, CollectionName, Database, Durability, Options, PackageAccess, PackageName, RowId, Schema, Value};
+use ferrobase_js::seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed};
+use ferrobase_js::{
+    Bundle, BundleModule, BundlePackage, CallError, LoadError, Pool, PoolSettings, Registrations, RuntimeSettings, RuntimeThread, TimeoutOf,
+};
+use support::{Events, HANG_GUARD, TestTimer, collect_events, shared_settings, tokio_runtime_with};
 
 fn name(text: &str) -> PackageName {
     PackageName::parse(text).unwrap()
@@ -68,4 +81,460 @@ fn a_seed_registers_by_package() {
         Err(error) => assert!(error.to_string().contains("TypeError"), "{error}"),
         Ok(table) => panic!("a seed that is no function must fail the load: {:?}", table.seeds),
     }
+}
+
+const SCHEMA: &str = r#"{
+    "formatVersion": 6,
+    "collections": {
+        "notes": {
+            "fields": { "title": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
+
+const PRELUDE: &str = "import { jobs, hooks, db, kv, __registerSeed } from 'ferrobase:server'
+// A job that sends one request as the test names it, and gives the code of the refusal.
+jobs.define('side', async ({ payload }) => {
+    const answer = JSON.parse(await __test.request(JSON.stringify({ op: payload.op, h: 1, ...payload.fields })))
+    return answer.error?.code ?? 'answered'
+})
+jobs.define('shared', async ({ payload }) => {
+    try { await __test.sharedRequest(JSON.stringify(payload)) } catch (error) { return String(error) }
+    return 'answered'
+})
+jobs.define('timer', async () => { await new Promise((resolve) => setTimeout(resolve, 0)); return 'timed' })
+hooks.after('demo/notes', 'create', async ({ record }) => { __test.mark('after:' + record.title) })
+jobs.define('writes', async () => {
+    await db.create('demo/notes', { title: 'r1' })
+    await db.create('demo/notes', { title: 'r2' })
+    __test.mark('job_done')
+})
+jobs.define('held', async () => {
+    await db.create('demo/notes', { title: 'r1' })
+    await __test.wait('g')
+})
+jobs.define('t', async () => {
+    Date.now()
+    await new Promise((resolve) => setTimeout(resolve, 5000))
+    return Date.now()
+})
+";
+
+/// What `ctx.users` and `ctx.assets` did: the calls of the seed, in order. `weak` makes `create_user` refuse.
+#[derive(Default)]
+struct Recording {
+    weak: bool,
+    created: Mutex<Vec<(PackageName, String, String)>>,
+    deleted: Mutex<Vec<(PackageName, String, String)>>,
+    assets: Mutex<Vec<(PackageName, String)>>,
+}
+
+fn user(email: &str) -> SeedUser {
+    SeedUser {
+        id: "01KDVDNA00TEST0000000000AA".to_string(),
+        email: email.to_string(),
+        name: String::new(),
+        username: None,
+        role: "member".to_string(),
+        superuser: false,
+    }
+}
+
+impl SeedServices for Recording {
+    fn create_user(&self, package: PackageName, run: SeedRunInfo, args: SeedUserArgs) -> SeedFuture<Result<SeedUser, SeedServiceError>> {
+        self.created.lock().unwrap_or_else(PoisonError::into_inner).push((package, run.env.as_str().to_string(), format!("{args:?}")));
+        let result = if self.weak {
+            Err(SeedServiceError::new("weak_password", "the password is too weak"))
+        } else if args.id.is_some() {
+            Ok(SeedUser { id: args.id.unwrap_or_default(), ..user(&args.email) })
+        } else {
+            Ok(user(&args.email))
+        };
+        Box::pin(async move { result })
+    }
+
+    fn user(&self, email: String) -> SeedFuture<Result<Option<SeedUser>, SeedServiceError>> {
+        let found = (email == "ann@example.test").then(|| user(&email));
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn users(
+        &self,
+        seeded: Option<bool>,
+        _after: Option<String>,
+        _limit: u16,
+    ) -> SeedFuture<Result<Vec<SeedUserListed>, SeedServiceError>> {
+        let listed = |email: &str, seeded: bool| SeedUserListed { user: user(email), seeded };
+        let all = vec![listed("ann@example.test", true), listed("visitor@example.test", false)];
+        let page = all.into_iter().filter(|each| seeded.is_none_or(|wanted| wanted == each.seeded)).collect();
+        Box::pin(async move { Ok(page) })
+    }
+
+    fn delete_user(&self, package: PackageName, run: SeedRunInfo, email: String) -> SeedFuture<Result<bool, SeedServiceError>> {
+        self.deleted.lock().unwrap_or_else(PoisonError::into_inner).push((package, run.env.as_str().to_string(), email));
+        Box::pin(async { Ok(true) })
+    }
+
+    fn asset(&self, package: PackageName, path: String) -> SeedFuture<Result<Bytes, SeedServiceError>> {
+        self.assets.lock().unwrap_or_else(PoisonError::into_inner).push((package, path.clone()));
+        let answer =
+            if path == "a.txt" { Ok(Bytes::from_static(b"hello")) } else { Err(SeedServiceError::new("not_found", "no such asset")) };
+        Box::pin(async move { answer })
+    }
+}
+
+/// A seed pool of the package `demo` on a database whose clock is the clock of the seed source of the environment `test`.
+struct Seeded {
+    _dir: tempfile::TempDir,
+    runtime: tokio::runtime::Runtime,
+    db: Arc<Database>,
+    pool: Arc<Pool>,
+    source: Arc<SeedSource>,
+    services: Arc<Recording>,
+    events: Events,
+    timer: Arc<TestTimer>,
+}
+
+fn seeded(seed_body: &str, services: Recording, change: impl FnOnce(&mut PoolSettings)) -> Seeded {
+    let events = collect_events();
+    let timer = TestTimer::held();
+    let source = Arc::new(SeedSource::new(SEED_EPOCH_MS, "test"));
+    let mut settings = PoolSettings { seed: Some(source.clone()), ..shared_settings(1, 4) };
+    change(&mut settings);
+    let schema = Schema::from_compiled(&name("demo"), SCHEMA).unwrap();
+    let code = format!("{PRELUDE}{seed_body}");
+    // The map names `seed.ts` as the source of each line of the module, so a stack names it.
+    let mut with_map = bundle(&[("demo", &code)]);
+    let mappings = vec!["AACA"; code.lines().count()].join(";");
+    with_map.modules[0].map = Some(format!(r#"{{"version":3,"sources":["seed.ts"],"names":[],"mappings":"{mappings}"}}"#));
+    let pool = match Pool::start_with_timer(with_map, Arc::new(schema.clone()), settings, timer.clone()) {
+        Ok(pool) => pool,
+        Err(error) => panic!("the pool did not start: {error}"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let options = Options {
+        durability: Durability::Off,
+        hook_timer: timer.clone(),
+        clock: source.clock(),
+        seed: Some(source.clone()),
+        on_commit: Box::new(pool.after_listener()),
+        ..Options::default()
+    };
+    let db = Database::open(&dir.path().join("data"), schema.clone(), options).unwrap();
+    let ddl = data_support::ddl(&schema);
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let db = Arc::new(db);
+    pool.attach(db.clone());
+    let services = Arc::new(services);
+    pool.attach_seed(services.clone());
+    let runtime = tokio_runtime_with(&events);
+    Seeded { _dir: dir, runtime, db, pool, source, services, events, timer }
+}
+
+fn run_info() -> SeedRunInfo {
+    SeedRunInfo { env: SeedEnv::parse("test").unwrap(), run: 1 }
+}
+
+impl Seeded {
+    /// The result of the seed of `demo`; a wait past `HANG_GUARD` fails the test.
+    fn run(&self) -> Result<(), CallError> {
+        let package = name("demo");
+        let call = self.pool.run_seed(&package, run_info(), Duration::from_secs(3600));
+        match self.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await }) {
+            Ok(result) => result,
+            Err(_) => panic!("the seed did not end in {HANG_GUARD:?}; counts {:?}", self.pool.counts()),
+        }
+    }
+
+    /// The text that the job `job` of `demo` gives for `payload`.
+    fn job(&self, job: &str, payload: &str) -> String {
+        let package = name("demo");
+        let call = self.pool.run_package_for_tests(&package, job, payload);
+        match self.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await }) {
+            Ok(Ok(text)) => text,
+            Ok(Err(error)) => panic!("the job {job} failed: {error:?}"),
+            Err(_) => panic!("the job {job} did not end in {HANG_GUARD:?}"),
+        }
+    }
+
+    fn title(&self, id: &str) -> Option<Value> {
+        let collection = CollectionName::parse("demo/notes").unwrap();
+        let row = self.db.get_record(&Authority::Full, &collection, &RowId::from(id.to_string())).unwrap();
+        row.and_then(|row| row.get("title").cloned())
+    }
+
+    fn logged(&self, text: &str) -> bool {
+        self.events.all().iter().any(|event| event.message.contains(text))
+    }
+}
+
+/// The seed that S1 and S3 use: a user, a row with a stable id, and an asset in the log.
+const FULL_SEED: &str = "__registerSeed(async (ctx) => {
+    const u = await ctx.users.create({ email: 'ann@example.test', role: 'member', password: 'seed-password' })
+    await ctx.db.create('demo/notes', { id: ctx.id('first'), title: ctx.env + ':' + u.id })
+    ctx.log.info('seed', new TextDecoder().decode(await ctx.assets.read('a.txt')))
+})
+";
+
+/// S1: a seed runs with its context.
+#[test]
+fn a_seed_runs_with_its_context() {
+    let server = seeded(FULL_SEED, Recording::default(), |_| {});
+    server.run().unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
+    let id = seed_row_id("demo", "test", "first").unwrap();
+    assert_eq!(server.title(&id), Some(Value::Text("test:01KDVDNA00TEST0000000000AA".to_string())));
+    let created = server.services.created.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!(created.len(), 1, "{created:?}");
+    assert_eq!((&created[0].0, created[0].1.as_str()), (&name("demo"), "test"));
+    assert!(created[0].2.contains("id: None"), "{}", created[0].2);
+    let assets = server.services.assets.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!(assets, [(name("demo"), "a.txt".to_string())]);
+    assert!(server.logged("hello"), "{:?}", server.events.all());
+}
+
+/// S2: `users.get`, `users.list` and `users.delete`; a job gets `unavailable_here` for the list and the delete.
+#[test]
+fn users_get_list_and_delete() {
+    let body = "__registerSeed(async (ctx) => {
+    ctx.log.info('got', JSON.stringify(await ctx.users.get('ann@example.test')))
+    ctx.log.info('nobody', JSON.stringify(await ctx.users.get('nobody@example.test')))
+    ctx.log.info('listed', JSON.stringify((await ctx.users.list({ seeded: false })).map((u) => u.email)))
+    ctx.log.info('deleted', JSON.stringify(await ctx.users.delete('visitor@example.test')))
+})
+";
+    let server = seeded(body, Recording::default(), |_| {});
+    server.run().unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
+    assert!(server.logged(r#"{"id":"01KDVDNA00TEST0000000000AA","email":"ann@example.test""#), "{:?}", server.events.all());
+    assert!(server.logged("null"), "the answer for an unknown email is null");
+    assert!(server.logged(r#"["visitor@example.test"]"#), "{:?}", server.events.all());
+    assert!(server.logged("true"), "the delete answers true");
+    let deleted = server.services.deleted.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!(deleted, [(name("demo"), "test".to_string(), "visitor@example.test".to_string())]);
+    for op in ["seed.users.list", "seed.users.delete"] {
+        let answer = server.job("side", &format!(r#"{{"op":"{op}","fields":{{"email":"visitor@example.test"}}}}"#));
+        assert_eq!(answer, r#""unavailable_here""#, "{op}");
+    }
+}
+
+/// S3: only a seed has `ctx.users` and `ctx.assets`: a job and a request of a web global are refused.
+#[test]
+fn only_a_seed_has_users_and_assets() {
+    let server = seeded(FULL_SEED, Recording::default(), |_| {});
+    let create = r#"{"op":"seed.users.create","fields":{"email":"x@example.test","role":"member","password":"a-password"}}"#;
+    assert_eq!(server.job("side", create), r#""unavailable_here""#);
+    assert_eq!(server.job("side", r#"{"op":"seed.asset","fields":{"path":"a.txt"}}"#), r#""unavailable_here""#);
+    let shared = server.job("shared", r#"{"op":"seed.users.get","h":1,"email":"ann@example.test"}"#);
+    assert!(shared.contains("glue"), "a request of a web global must be refused: {shared}");
+    assert!(server.services.created.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
+    // The twin: the seed has them (S1).
+    server.run().unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
+    assert_eq!(server.services.created.lock().unwrap_or_else(PoisonError::into_inner).len(), 1);
+
+    // A pool with no seed source cannot run a seed.
+    let timer = TestTimer::held();
+    let schema = Schema::from_compiled(&name("demo"), SCHEMA).unwrap();
+    let code = format!("{PRELUDE}{FULL_SEED}");
+    let pool = Pool::start_with_timer(bundle(&[("demo", &code)]), Arc::new(schema), shared_settings(1, 2), timer).unwrap();
+    let package = name("demo");
+    let result = server.runtime.block_on(pool.run_seed(&package, run_info(), Duration::from_secs(60)));
+    assert_eq!(result, Err(CallError::UnknownJob("seed_needs_seed_pool".to_string())));
+}
+
+/// S4: no password in the log, and none in the `Debug` of the arguments.
+#[test]
+fn no_password_in_the_log() {
+    let body = "__registerSeed(async (ctx) => {
+    await ctx.users.create({ email: 'ann@example.test', role: 'member', password: 'Secret-Seed-1!' })
+})
+";
+    let server = seeded(body, Recording { weak: true, ..Recording::default() }, |_| {});
+    match server.run() {
+        Err(CallError::Thrown { code, .. }) => assert_eq!(code.as_deref(), Some("weak_password")),
+        other => panic!("the seed must reject with weak_password: {other:?}"),
+    }
+    let created = server.services.created.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!(created.len(), 1);
+    assert!(!created[0].2.contains("Secret-Seed-1!"), "{}", created[0].2);
+    assert!(!server.logged("Secret-Seed-1!"), "the password is in the log: {:?}", server.events.all());
+}
+
+/// S5: a throw ends the seed, with the stack.
+#[test]
+fn a_throw_ends_the_seed() {
+    let body = "__registerSeed(async (ctx) => {
+    await ctx.db.create('demo/notes', { id: ctx.id('one'), title: 'one' })
+    throw new Error('broken seed')
+})
+";
+    let server = seeded(body, Recording::default(), |_| {});
+    match server.run() {
+        Err(CallError::Thrown { message, stack, .. }) => {
+            assert!(message.contains("broken seed"), "{message}");
+            assert!(stack.contains("seed.ts"), "{stack}");
+        }
+        other => panic!("the seed must throw: {other:?}"),
+    }
+}
+
+/// S6: a seed has no network and no timer; the twin: a job awaits a timer.
+#[test]
+fn fetch_and_timers_are_refused_in_a_seed() {
+    // A port that nothing listens on: the listener is bound on port 0 and closed.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    drop(listener);
+    let body = format!(
+        "__registerSeed(async (ctx) => {{
+    const codes = []
+    const attempt = async (run) => {{ try {{ await run(); codes.push('answered') }} catch (error) {{ codes.push(error.code) }} }}
+    await attempt(() => fetch('{url}'))
+    await attempt(() => setTimeout(() => {{}}, 1))
+    await attempt(() => __test.side('timer', {{ at: 0 }}))
+    ctx.log.info('codes', codes.join(','))
+}})
+"
+    );
+    let server = seeded(&body, Recording::default(), |_| {});
+    server.run().unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
+    assert!(server.logged("unavailable_here,unavailable_here,unavailable_here"), "{:?}", server.events.all());
+    assert_eq!(server.job("timer", "null"), r#""timed""#);
+}
+
+/// The seed of S11: a synchronous loop that ends when the test sets the flag `flag`.
+fn looping_seed(flag: &str) -> String {
+    format!("__registerSeed(async () => {{ __test.mark('{flag}'); for (;;) {{ if (__test.flag('{flag}')) break }} }})\n")
+}
+
+impl Seeded {
+    /// Starts the seed on the runtime of the test; the result comes on the channel.
+    fn start(&self) -> std::sync::mpsc::Receiver<Result<(), CallError>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (pool, package) = (self.pool.clone(), name("demo"));
+        self.runtime.spawn(async move {
+            let result = pool.run_seed(&package, run_info(), Duration::from_secs(3600)).await;
+            // A test that failed first has dropped the receiver.
+            let _ = sender.send(result);
+        });
+        receiver
+    }
+}
+
+/// S11: a seed has its own turn limit (ruling 46): 1.5 s on the held timer ends a turn of a pool whose limit is 1 s only
+/// when the seed has no limit of its own.
+#[test]
+fn a_seed_has_its_turn_limit() {
+    let settings = |seed_turn_limit: Option<Duration>| {
+        move |settings: &mut PoolSettings| {
+            settings.turn_limit = Duration::from_secs(1);
+            settings.seed_turn_limit = seed_turn_limit;
+        }
+    };
+
+    let server = seeded(&looping_seed("seed_turn_own"), Recording::default(), settings(Some(Duration::from_secs(2))));
+    let ended = server.start();
+    support::seen(&server.pool, "mark:seed_turn_own");
+    server.timer.advance(Duration::from_millis(1500));
+    server.pool.set_flag_for_tests("seed_turn_own", true);
+    assert_eq!(support::within_guard(&ended, "the seed with its own turn limit"), Ok(()));
+
+    // The twin: no limit of its own, so the limit of the pool (1 s) ends the turn.
+    let server = seeded(&looping_seed("seed_turn_pool"), Recording::default(), settings(None));
+    let ended = server.start();
+    support::seen(&server.pool, "mark:seed_turn_pool");
+    server.timer.advance(Duration::from_millis(1500));
+    let result = support::within_guard(&ended, "the seed with the limit of the pool");
+    assert_eq!(result, Err(CallError::Timeout(TimeoutOf::Turn)));
+}
+
+impl Seeded {
+    /// Starts the job `job` of `demo` on the runtime of the test; its text comes on the channel.
+    fn start_job(&self, job: &str) -> std::sync::mpsc::Receiver<Result<String, CallError>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (pool, package, job) = (self.pool.clone(), name("demo"), job.to_string());
+        self.runtime.spawn(async move {
+            let result = pool.run_package_for_tests(&package, &job, "null").await;
+            // A test that failed first has dropped the receiver.
+            let _ = sender.send(result);
+        });
+        receiver
+    }
+
+    /// True when `stalled()` is ready now: polled once with a waker that does nothing.
+    fn is_stalled(&self) -> bool {
+        let mut stalled = std::pin::pin!(self.pool.stalled());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        stalled.as_mut().poll(&mut context).is_ready()
+    }
+}
+
+/// The text of the timer request of the job `t`: its first `Date.now()` is the first tick of the run, and the timer
+/// waits 5 s after that.
+fn timer_request() -> String {
+    format!(r#"{{"op":"timer","h":1,"at":{}}}"#, SEED_EPOCH_MS + 1 + 5000)
+}
+
+/// S9: a serial pool says when its one call waits for time only, and the run moves the clock to the wait. The twin: a
+/// pool that is not serial never says it.
+#[test]
+fn serial_pool_and_timers() {
+    let server = seeded("", Recording::default(), |settings| settings.serial = true);
+    let ended = server.start_job("t");
+    server
+        .runtime
+        .block_on(async { tokio::time::timeout(HANG_GUARD, server.pool.stalled()).await })
+        .unwrap_or_else(|_| panic!("the pool did not stall"));
+    let clock = server.source.clock();
+    let at = clock.earliest_sleep().unwrap_or_else(|| panic!("a stalled pool has a wait that the clock knows"));
+    assert_eq!(at, SEED_EPOCH_MS + 1 + 5000);
+    clock.jump_to(at);
+    let value = support::within_guard(&ended, "the job with the timer").unwrap_or_else(|error| panic!("the job failed: {error:?}"));
+    let now: i64 = value.parse().unwrap();
+    assert!(now >= SEED_EPOCH_MS + 5000, "{now}");
+    assert!(!server.is_stalled(), "the call ended: nothing waits for time");
+
+    let server = seeded("", Recording::default(), |_| {});
+    let ended = server.start_job("t");
+    support::seen(&server.pool, &timer_request());
+    assert!(!server.is_stalled(), "a pool that is not serial never says that it stalled");
+    server.source.clock().jump_to(SEED_EPOCH_MS + 5001);
+    support::within_guard(&ended, "the job of the twin").unwrap_or_else(|error| panic!("the job failed: {error:?}"));
+}
+
+/// S10: a serial pool starts the `after` runs of a call's writes only when the call has ended, in the order of the commits.
+/// The twin: a pool that is not serial starts one while the call waits.
+#[test]
+fn serial_holds_after_runs() {
+    let server = seeded("", Recording::default(), |settings| settings.serial = true);
+    let ended = server.start_job("writes");
+    support::seen(&server.pool, "mark:after:r2");
+    support::within_guard(&ended, "the job with two writes").unwrap_or_else(|error| panic!("the job failed: {error:?}"));
+    let requests = server.pool.requests_for_tests();
+    let at = |text: &str| requests.iter().position(|request| request == text).unwrap_or_else(|| panic!("no request {text}: {requests:?}"));
+    assert!(at("mark:job_done") < at("mark:after:r1"), "{requests:?}");
+    assert!(at("mark:after:r1") < at("mark:after:r2"), "{requests:?}");
+
+    let server = seeded("", Recording::default(), |_| {});
+    let ended = server.start_job("held");
+    // The call still waits on the gate `g`: an `after` run that starts now does not wait for it.
+    support::seen(&server.pool, "wait:g");
+    support::seen(&server.pool, "mark:after:r1");
+    server.pool.open_for_tests("g");
+    support::within_guard(&ended, "the job of the twin").unwrap_or_else(|error| panic!("the job failed: {error:?}"));
+}
+
+/// S7: a bad key, and an asset that is not there.
+#[test]
+fn bad_keys_and_assets() {
+    let body = "__registerSeed(async (ctx) => {
+    const codes = []
+    try { ctx.id('') } catch (error) { codes.push(error.code) }
+    try { await ctx.assets.read('b.txt') } catch (error) { codes.push(error.code) }
+    ctx.log.info('codes', codes.join(','))
+})
+";
+    let server = seeded(body, Recording::default(), |_| {});
+    server.run().unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
+    assert!(server.logged("seed_id_key,not_found"), "{:?}", server.events.all());
 }

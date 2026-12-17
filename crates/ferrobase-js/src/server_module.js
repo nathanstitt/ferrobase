@@ -137,6 +137,7 @@ function packageContext(natives) {
         configGet: natives.configGet,
         request: natives.request,
         requestBytes: natives.requestBytes,
+        seedRowId: natives.seedRowId,
         log: natives.log,
         jobNames: new MapConstructor(),
         txDb: null,
@@ -1631,6 +1632,81 @@ async function runRegistry(entry, context) {
     return { __proto__: null, result: JSONStringify(answer), record: null }
 }
 
+/** The answer text of a seed request; an error is thrown as its `FerrobaseError`. */
+async function seedAsk(P, op, fields) {
+    return askIn(P, sideRequest(op, newSideHandle(), fields))
+}
+
+/** The fields of `ctx.users.create` that the user gave: `id` goes only when it is given. */
+function seedUserFields(user) {
+    if (user === null || typeof user !== 'object') throw new TypeErrorConstructor('ctx.users.create: the user must be an object')
+    const fields = {}
+    const names = ['email', 'role', 'password', 'name', 'username', 'superuser', 'id']
+    for (let i = 0; i < names.length; i++) {
+        const value = user[names[i]]
+        if (value !== undefined) defineValue(fields, names[i], value)
+    }
+    return fields
+}
+
+/**
+ * The call of a seed (plan 4d, ruling 10): `run(ctx)` with `env`, `id`, `db`, `files`, `log`, `newId`, `users` and
+ * `assets`. A seed gets no `fetch`, no timer, no mail and no push (`checkNotInSeed`), and its `put` is Task 5's.
+ */
+async function runSeed(entry, context) {
+    const P = entry.P
+    const env = context.env
+    const files = filesOf(P)
+    const ctx = ObjectFreeze({
+        env,
+        id(key) {
+            const id = typeof key === 'string' ? P.seedRowId(env, key) : null
+            if (typeof id !== 'string') {
+                throw new FerrobaseError('seed_id_key', 'a key of ctx.id is a text of 1 to 200 bytes with no control character')
+            }
+            return id
+        },
+        put() {
+            throw unavailable('ctx.put', 'ctx.put is not ready')
+        },
+        db: P.db,
+        files,
+        log: logOf(P),
+        newId,
+        users: ObjectFreeze({
+            async create(user) {
+                return seedAsk(P, 'seed.users.create', seedUserFields(user))
+            },
+            async get(email) {
+                return (await seedAsk(P, 'seed.users.get', { email })).user
+            },
+            async list(options) {
+                const fields = {}
+                if (options !== undefined && options !== null) {
+                    if (options.seeded !== undefined) defineValue(fields, 'seeded', options.seeded)
+                    if (options.after !== undefined) defineValue(fields, 'after', options.after)
+                    if (options.limit !== undefined) defineValue(fields, 'limit', options.limit)
+                }
+                return (await seedAsk(P, 'seed.users.list', fields)).users
+            },
+            async delete(email) {
+                return (await seedAsk(P, 'seed.users.delete', { email })).deleted
+            },
+        }),
+        assets: ObjectFreeze({
+            async read(path) {
+                const message = sideRequest('seed.asset', newSideHandle(), { path })
+                const pair = await P.requestBytes(JSONStringify(safeCopy(message, 0, null)), undefined)
+                const answer = JSONParse(pair[0])
+                if (answer.error !== undefined) throw new FerrobaseError(answer.error.code, answer.error.message)
+                return pair[1]
+            },
+        }),
+    })
+    await entry.run(ctx)
+    return { __proto__: null, result: 'null', record: null }
+}
+
 /**
  * The entry function of the calls. Rust calls it with the kind and the index of the registration and the context
  * object as JSON text; its promise gives the JSON text of the result (`null` for `undefined`), and for a create or
@@ -1660,6 +1736,7 @@ async function runCall(kind, index, input) {
     // `Response`: `web/route.js`. The module's `db` has no place in it, so `dbFor('route')` gives an object that throws.
     if (kind === 'route') return runRoute(entry, context)
     if (kind === 'registry') return runRegistry(entry, context)
+    if (kind === 'seed') return runSeed(entry, context)
     if (kind === 'migrationStep') {
         // A data step has `sql` only: no record API (it checks the current schema, which the migration does not have yet),
         // no `db`, no `kv`, no `jobs.enqueue`.
