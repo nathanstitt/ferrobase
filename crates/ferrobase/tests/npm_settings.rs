@@ -1,0 +1,154 @@
+//! The npm settings (plan 4g, Task 11, ruling 14): the keys, their checks, the scopes and the tokens of each host. No
+//! network, no sleep, no process env: the env layer is given as a map.
+use std::{collections::BTreeMap, os::unix::fs::PermissionsExt as _};
+
+use ferrobase::{
+    AuthStart,
+    npm_settings::{DEFAULT_MAX_UNPACKED_MB, DEFAULT_REGISTRY, NpmSecrets, NpmSettings},
+    serve_settings,
+};
+use ferrobase_config::{EnvValues, Layers, Registry};
+use ferrobase_packages::npm::NpmName;
+use zeroize::Zeroizing;
+
+/// The layers of a start with `env` as its env and `toml` as `ferrobase.toml` (no file when it is empty).
+fn layers(env: &[(&str, &str)], toml: &str, package_json: serde_json::Value) -> Layers {
+    let dir = tempfile::tempdir().expect("tempdir");
+    if !toml.is_empty() {
+        let path = dir.path().join("ferrobase.toml");
+        std::fs::write(&path, toml).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("mode");
+    }
+    let start = AuthStart { flags: vec![("http.publicUrl".into(), "https://a.example".into())], ..AuthStart::default() };
+    let mut layers = serve_settings::layers(dir.path(), None, None, &start).expect("layers");
+    let map: BTreeMap<String, String> = env.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect();
+    layers.env = EnvValues::new(map, BTreeMap::new());
+    layers.package_json = package_json;
+    layers
+}
+
+fn registry() -> Registry {
+    serve_settings::registry().expect("registry")
+}
+
+fn secrets(default_token: Option<&str>, hosts: &[&str]) -> NpmSecrets {
+    NpmSecrets {
+        default_token: default_token.map(|token| Zeroizing::new(token.to_string())),
+        host_tokens: hosts.iter().map(|item| Zeroizing::new((*item).to_string())).collect(),
+    }
+}
+
+fn resolve(layers: &Layers, secrets: NpmSecrets) -> anyhow::Result<NpmSettings> {
+    NpmSettings::resolve(layers, &registry(), secrets, Vec::new())
+}
+
+fn message(result: anyhow::Result<NpmSettings>) -> String {
+    format!("{:#}", result.err().expect("a refusal"))
+}
+
+fn url(text: &str) -> url::Url {
+    url::Url::parse(text).expect("url")
+}
+
+/// Q4: the keys of `packages` leave the list of the base set in `package.json` alone.
+#[test]
+fn the_packages_keys_leave_the_list_alone() {
+    let layers = layers(&[], "", serde_json::json!({"ferrobase": {"packages": ["@acme/crm"]}}));
+    serve_settings::check(&layers, &registry()).expect("the list is not a key");
+    let settings = resolve(&layers, secrets(None, &[])).expect("resolves");
+    assert_eq!(settings.registry.registry_of(&NpmName::parse("left-pad").expect("name")).as_str(), DEFAULT_REGISTRY);
+}
+
+/// BS3
+#[test]
+fn the_settings_resolve() {
+    let none = layers(&[], "", serde_json::Value::Null);
+    let settings = resolve(&none, secrets(None, &[])).expect("defaults");
+    let name = NpmName::parse("left-pad").expect("name");
+    assert_eq!(settings.registry.registry_of(&name).as_str(), "https://registry.npmjs.org/");
+    assert_eq!(DEFAULT_MAX_UNPACKED_MB, 256);
+    assert_eq!(settings.limits.max_bytes, 256 * 1024 * 1024);
+    assert_eq!(settings.limits.max_entries, 100_000);
+
+    let env = layers(&[("FERROBASE_PACKAGES_NPM_REGISTRY", "https://npm.mirror.test")], "", serde_json::Value::Null);
+    let settings = resolve(&env, secrets(None, &[])).expect("a mirror");
+    assert_eq!(settings.registry.registry_of(&name).as_str(), "https://npm.mirror.test/");
+
+    let plain = layers(&[("FERROBASE_PACKAGES_NPM_REGISTRY", "http://example.test/")], "", serde_json::Value::Null);
+    let text = message(resolve(&plain, secrets(None, &[])));
+    assert!(text.contains("npm_registry_not_tls") && text.contains("packages.npmRegistry"), "{text}");
+    // The twin: http on a loopback host is allowed.
+    let loopback = layers(&[("FERROBASE_PACKAGES_NPM_REGISTRY", "http://127.0.0.1:9/")], "", serde_json::Value::Null);
+    assert!(resolve(&loopback, secrets(None, &[])).is_ok());
+
+    for bad in ["0", "4097", "\"many\""] {
+        let file = layers(&[], &format!("[packages]\nmaxUnpackedMb = {bad}\n"), serde_json::Value::Null);
+        let text = message(resolve(&file, secrets(None, &[])));
+        assert!(text.contains("invalid_config") && text.contains("packages.maxUnpackedMb"), "{bad}: {text}");
+    }
+    let top = layers(&[], "[packages]\nmaxUnpackedMb = 4096\n", serde_json::Value::Null);
+    assert_eq!(resolve(&top, secrets(None, &[])).expect("the largest").limits.max_bytes, 4096 * 1024 * 1024);
+
+    // The tokens are secrets: the file refuses them.
+    for key in ["npmToken", "npmTokens"] {
+        let file = layers(&[], &format!("[packages]\n{key} = \"t0k\"\n"), serde_json::Value::Null);
+        let text = format!("{:#}", serve_settings::check(&file, &registry()).err().expect("a secret in the file"));
+        assert!(text.contains(&format!("packages.{key}")) && text.contains("is a secret") && !text.contains("t0k"), "{text}");
+    }
+
+    // A deployment key is not a `package.json` key (B4).
+    let package = layers(&[], "", serde_json::json!({"ferrobase": {"packages": {"npmRegistry": "https://x.test/"}}}));
+    assert!(serve_settings::check(&package, &registry()).is_err());
+}
+
+/// BS5
+#[test]
+fn scopes_and_host_tokens_resolve() {
+    let scopes = "@acme=https://npm.acme.test/,@corp=http://127.0.0.1:9/";
+    let layers_of = |scopes: &str| layers(&[("FERROBASE_PACKAGES_NPM_SCOPES", scopes)], "", serde_json::Value::Null);
+    let settings = resolve(&layers_of(scopes), secrets(Some("root"), &["npm.acme.test=t1", "127.0.0.1:9=t2"])).expect("resolves");
+    let registry_of = |text: &str| settings.registry.registry_of(&NpmName::parse(text).expect("name")).to_string();
+    assert_eq!(registry_of("@acme/x"), "https://npm.acme.test/");
+    assert_eq!(registry_of("@corp/y"), "http://127.0.0.1:9/");
+    assert_eq!(registry_of("plain"), DEFAULT_REGISTRY);
+    let token = |text: &str| settings.registry.token_for(&url(text)).map(|token| token.as_str().to_string());
+    assert_eq!(token("https://npm.acme.test/x"), Some("t1".to_string()));
+    assert_eq!(token("https://NPM.acme.test:443/x"), Some("t1".to_string()));
+    assert_eq!(token("http://127.0.0.1:9/y"), Some("t2".to_string()));
+    assert_eq!(token("https://registry.npmjs.org/x"), Some("root".to_string()));
+    assert_eq!(token("https://other.test/x"), None);
+    // The twin: with no default token, the default registry has none.
+    let bare = resolve(&layers_of(scopes), secrets(None, &["npm.acme.test=t1"])).expect("resolves");
+    assert!(bare.registry.token_for(&url("https://registry.npmjs.org/x")).is_none());
+
+    let text = message(resolve(&layers_of("@acme=http://npm.acme.test/"), secrets(None, &[])));
+    assert!(text.contains("npm_registry_not_tls"), "{text}");
+    let text = message(resolve(&layers_of("@acme=https://a.test/,@acme=https://b.test/"), secrets(None, &[])));
+    assert!(text.contains("invalid_config") && text.contains("acme"), "{text}");
+    for bad in ["acme=https://a.test/", "@acme", "@=https://a.test/", "@Bad Scope=https://a.test/"] {
+        let text = message(resolve(&layers_of(bad), secrets(None, &[])));
+        assert!(text.contains("packages.npmScopes"), "{bad}: {text}");
+    }
+
+    let text = message(resolve(&layers_of(scopes), secrets(None, &["npm.acme.test=t1", "NPM.acme.test:443=t9"])));
+    assert!(text.contains("invalid_config") && text.contains("npm.acme.test") && !text.contains("t1") && !text.contains("t9"), "{text}");
+    // An item with no `=` can be a bare token: it is never printed.
+    let text = message(resolve(&layers_of(scopes), secrets(None, &["bare-token-value"])));
+    assert!(text.contains("invalid_config") && text.contains("packages.npmTokens") && !text.contains("bare-token"), "{text}");
+    let text = message(resolve(&layers_of(scopes), secrets(None, &["npm.acme.test="])));
+    assert!(text.contains("invalid_config") && text.contains("npm.acme.test"), "{text}");
+
+    // The file refuses a scope list that is not a list of items, and takes a list of items.
+    let file = layers(&[], "[packages]\nnpmScopes = [\"@acme=https://npm.acme.test/\"]\n", serde_json::Value::Null);
+    let settings = resolve(&file, secrets(None, &[])).expect("a list in the file");
+    assert_eq!(settings.registry.registry_of(&NpmName::parse("@acme/x").expect("name")).as_str(), "https://npm.acme.test/");
+}
+
+/// A token never shows in the `Debug` text of the settings or the secrets.
+#[test]
+fn a_token_never_shows_in_debug() {
+    let given = secrets(Some("root-token-value"), &["npm.acme.test=host-token-value"]);
+    assert!(!format!("{given:?}").contains("token-value"));
+    let settings = resolve(&layers(&[], "", serde_json::Value::Null), given).expect("resolves");
+    assert!(!format!("{settings:?}").contains("token-value"));
+}

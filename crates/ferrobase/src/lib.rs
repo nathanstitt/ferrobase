@@ -31,6 +31,7 @@ pub mod mail_settings;
 pub mod manifest;
 pub mod memory;
 pub mod migrate;
+pub mod npm_settings;
 pub mod ota;
 pub mod ota_command;
 pub mod package_command;

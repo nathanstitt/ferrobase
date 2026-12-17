@@ -65,7 +65,9 @@ fn s3_the_registry_holds_each_flag_of_serve_once() {
     assert_eq!(keys.iter().filter(|key| key.starts_with("serverCode.")).count(), 26);
     assert_eq!(keys.iter().filter(|key| key.starts_with("routes.") || key.starts_with("fetch.")).count(), 8);
     assert_eq!(keys.iter().filter(|key| key.starts_with("files.")).count(), 14);
-    assert_eq!(keys.len(), 44 + 26 + 8 + 9 + 5 + 11 + 5 + 9 + 11 + 7 + 10 + 1 + 3);
+    assert_eq!(keys.len(), 44 + 26 + 8 + 9 + 5 + 11 + 5 + 9 + 11 + 7 + 10 + 1 + 3 + 5);
+    // 4g: packages.npmRegistry, npmScopes, maxUnpackedMb, and the secrets npmToken and npmTokens.
+    assert_eq!(keys.iter().filter(|key| key.starts_with("packages.")).count(), 5);
     // 4d: seed.clock, seed.env and seed.limitMs.
     assert_eq!(keys.iter().filter(|key| key.starts_with("seed.")).count(), 3);
     assert_eq!(keys.iter().filter(|key| key.starts_with("tls.")).count(), 10);
@@ -82,10 +84,12 @@ fn s3_the_registry_holds_each_flag_of_serve_once() {
             "files.s3.secretAccessKey",
             "log.sentry.dsn",
             "mail.smtp.password",
+            "packages.npmToken",
+            "packages.npmTokens",
             "push.apns.key",
             "push.fcm.serviceAccount"
         ],
-        "the shipped registry has the secret keys of the backups, of files, of the log, of mail and of push"
+        "the shipped registry has the secret keys of the backups, of files, of the log, of mail, of npm and of push"
     );
 }
 
