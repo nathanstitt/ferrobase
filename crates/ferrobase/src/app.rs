@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use ferrobase_data::{PackageName, Schema};
+use ferrobase_data::{PackageName, PackageRow, Schema};
 use ferrobase_js::{Catalogue, CatalogueError, PoolSettings};
 use ferrobase_packages::{
     manifest::{CompiledManifest, ManifestError},
@@ -27,17 +27,52 @@ pub enum PackageSource {
     Rust(Arc<dyn RustPackage>),
 }
 
-/// One package of the base set.
+/// Who installed a package (ruling 42 of plan 4c): the app (its base set, `packages/` and `ferrobase.packages`), or an
+/// operator command (`ferrobase package install`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// A package of the base set of the app.
+    App,
+    /// A package that an operator installed; its row of `_packages` is the record of it.
+    Operator,
+}
+
+impl Origin {
+    /// The text of `_packages.origin`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Origin::App => "app",
+            Origin::Operator => "operator",
+        }
+    }
+}
+
+/// One package of the installed set: the base set of the app and the operator packages.
 pub struct Package {
-    /// The name of the package; for a local package it is the name of its directory.
+    /// The name of the package; for a local package of the app it is the name of its directory.
     pub name: PackageName,
     /// Where its code comes from.
     pub source: PackageSource,
     /// The compiled manifest.
     pub manifest: CompiledManifest,
+    /// Who installed it.
+    pub origin: Origin,
 }
 
 impl Package {
+    /// The source as `_packages.source` stores it: `{"builtin": <crate>}` for a Rust package, `{"local":
+    /// "packages/<name>"}` for a local package of the app and `{"local": <absolute canonical path>}` for a local operator
+    /// package (rulings 4 and 42 of plan 4c).
+    #[must_use]
+    pub fn source_json(&self) -> serde_json::Value {
+        match (&self.source, self.origin) {
+            (PackageSource::Rust(rust), _) => serde_json::json!({ "builtin": rust.decl().crate_name }),
+            (PackageSource::Local { .. }, Origin::App) => serde_json::json!({ "local": format!("packages/{}", self.name) }),
+            (PackageSource::Local { dir }, Origin::Operator) => serde_json::json!({ "local": dir.to_string_lossy() }),
+        }
+    }
+
     /// The directory of a local package; `None` for a Rust package.
     #[must_use]
     pub fn local_dir(&self) -> Option<&Path> {
@@ -217,6 +252,61 @@ type Installed = (Arc<dyn RustPackage>, CompiledManifest);
 /// others), in the order of the names; the failures of `check_set` (a `SetCheckFailed` in the chain, one line for each,
 /// with its code); an error that is not a `ManifestError` (a thread that panicked, a file that cannot be read) at once.
 pub(crate) async fn base_set(dir: &Path, read: &mut BTreeSet<PathBuf>, rust: &RustPackages) -> anyhow::Result<Vec<Package>> {
+    installed_set(dir, read, rust, &[]).await
+}
+
+/// The error of a local operator package whose directory is gone or holds another package (ruling 4 of plan 4c).
+fn source_gone(name: &str, path: &str, why: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "package_source_gone: the operator package {name} was installed from {path}, and {why}; put the directory back, or run `ferrobase package uninstall {name} --files-gone` with no server"
+    )
+}
+
+/// The packages that the operator rows of `_packages` name, with their manifests (rulings 4 and 36 of plan 4c). A Rust
+/// row whose package the binary lacks gives no package: the start refuses it with `package_unavailable` by the row.
+async fn operator_packages(app: &Path, rows: &[PackageRow], rust: &RustPackages) -> anyhow::Result<Vec<(Package, CompiledManifest)>> {
+    let mut found = Vec::new();
+    for row in rows.iter().filter(|row| row.origin == Origin::Operator.as_str()) {
+        let name = PackageName::parse(&row.name).with_context(|| format!("_packages names {:?}, which is not a package name", row.name))?;
+        if row.kind == "rust" {
+            let Some(package) = rust.find(&row.name) else { continue };
+            let manifest = compile_rust(package.decl())?;
+            found.push((
+                Package { name, source: PackageSource::Rust(package.clone()), manifest: manifest.clone(), origin: Origin::Operator },
+                manifest,
+            ));
+            continue;
+        }
+        let source: serde_json::Value =
+            serde_json::from_str(&row.source).with_context(|| format!("the source of the package {} is not JSON", row.name))?;
+        let Some(path) = source.get("local").and_then(serde_json::Value::as_str) else {
+            bail!("the operator package {} has the source {}, which this version cannot load", row.name, row.source);
+        };
+        let dir = PathBuf::from(path);
+        if !dir.join("manifest.ts").is_file() {
+            return Err(source_gone(&row.name, path, "that directory has no manifest.ts now"));
+        }
+        let manifest = crate::manifest::load_manifest_at(app, &dir).await?;
+        if manifest.name != row.name {
+            return Err(source_gone(&row.name, path, &format!("that directory holds the package {} now", manifest.name)));
+        }
+        found
+            .push((Package { name, source: PackageSource::Local { dir }, manifest: manifest.clone(), origin: Origin::Operator }, manifest));
+    }
+    Ok(found)
+}
+
+/// The installed set: the base set of the app in `dir` ([`base_set`]) and the operator packages that `operator` (the rows
+/// of `_packages`) names, checked as one set, in dependency order.
+///
+/// # Errors
+/// Those of [`base_set`], and `package_source_gone` for a local operator package whose directory is gone.
+pub(crate) async fn installed_set(
+    dir: &Path,
+    read: &mut BTreeSet<PathBuf>,
+    rust: &RustPackages,
+    operator: &[PackageRow],
+) -> anyhow::Result<Vec<Package>> {
     let Scan { listed, mut failed } = scan(dir)?;
     let named = check_package_sources(dir, rust)?;
     // A name of the binary is not a directory name (spec 6.1): one namespace.
@@ -242,19 +332,27 @@ pub(crate) async fn base_set(dir: &Path, read: &mut BTreeSet<PathBuf>, rust: &Ru
         return Err(PackageLoadFailed(failed).into());
     }
     let installed = install_rust(&named, &manifests, rust)?;
+    let operators = operator_packages(dir, operator, rust).await?;
     let mut all = manifests.clone();
     all.extend(installed.iter().map(|(_, manifest)| manifest.clone()));
+    all.extend(operators.iter().map(|(_, manifest)| manifest.clone()));
     let binary =
         PackageVersion::parse(env!("CARGO_PKG_VERSION")).context("the version of the ferrobase binary is not a package version")?;
     let order = check_set(&all, &binary)?;
     let mut by_name: BTreeMap<String, Package> = BTreeMap::new();
     for (entry, manifest) in loaded.into_iter().zip(manifests) {
-        by_name.insert(manifest.name.clone(), Package { name: entry.name, source: PackageSource::Local { dir: entry.dir }, manifest });
+        by_name.insert(
+            manifest.name.clone(),
+            Package { name: entry.name, source: PackageSource::Local { dir: entry.dir }, manifest, origin: Origin::App },
+        );
     }
     for (package, manifest) in installed {
         let name = PackageName::parse(package.decl().name)
             .with_context(|| format!("the Rust package {} has no valid name", package.decl().name))?;
-        by_name.insert(manifest.name.clone(), Package { name, source: PackageSource::Rust(package), manifest });
+        by_name.insert(manifest.name.clone(), Package { name, source: PackageSource::Rust(package), manifest, origin: Origin::App });
+    }
+    for (package, _) in operators {
+        by_name.insert(package.manifest.name.clone(), package);
     }
     Ok(order.iter().filter_map(|name| by_name.remove(name.as_str())).collect())
 }
@@ -350,8 +448,11 @@ impl App {
     /// # Errors
     /// An app directory that is not there; each error of `base_set`; a schema that does not build, is not valid or cannot
     /// be merged (the error names the file).
-    pub async fn load(dir: &Path, manager_roles: &[String], rust: RustPackages) -> anyhow::Result<App> {
-        App::load_with_files(dir, &mut BTreeSet::new(), manager_roles, rust).await
+    ///
+    /// `operator` is the rows of `_packages` of the data directory (rulings 4 and 36 of plan 4c): each row of origin
+    /// `operator` adds its package to the set. A caller with no data directory passes `&[]`.
+    pub async fn load(dir: &Path, manager_roles: &[String], rust: RustPackages, operator: &[PackageRow]) -> anyhow::Result<App> {
+        App::load_with_files(dir, &mut BTreeSet::new(), manager_roles, rust, operator).await
     }
 
     /// As `load`; `read` gets each file that the schema bundles read (canonical), also when the load fails: the dev
@@ -364,8 +465,9 @@ impl App {
         read: &mut BTreeSet<PathBuf>,
         manager_roles: &[String],
         rust: RustPackages,
+        operator: &[PackageRow],
     ) -> anyhow::Result<App> {
-        let packages = base_set(dir, read, &rust).await?;
+        let packages = installed_set(dir, read, &rust, operator).await?;
         let (schema, texts) = crate::schema::compiled_schemas_with_files(dir, &packages, read, manager_roles).await?;
         let compiled = texts.into_iter().map(|(name, json)| (name.to_string(), json)).collect();
         Ok(App { dir: dir.to_path_buf(), schema, packages, compiled, rust })
@@ -424,9 +526,10 @@ mod tests {
     async fn the_schema_version_has_the_manager_roles() {
         let dir = tempfile::tempdir().expect("dir");
         let managers = vec!["owner".to_string(), "admin".to_string()];
-        let none = App::load(dir.path(), &[], RustPackages::default()).await.expect("app");
-        let owners = App::load(dir.path(), &managers, RustPackages::default()).await.expect("app");
-        let again = App::load(dir.path(), &managers, RustPackages::default()).await.expect("app");
+        // No data directory: no operator rows.
+        let none = App::load(dir.path(), &[], RustPackages::default(), &[]).await.expect("app");
+        let owners = App::load(dir.path(), &managers, RustPackages::default(), &[]).await.expect("app");
+        let again = App::load(dir.path(), &managers, RustPackages::default(), &[]).await.expect("app");
         let version = |app: &App| schema_version(&app.compiled, &[]);
         assert_ne!(version(&none), version(&owners));
         assert_eq!(version(&owners), version(&again));
@@ -457,7 +560,8 @@ mod tests {
         .unwrap();
         std::fs::write(app.join("packages/notes/h2.ts"), "export const x = ;\n").unwrap();
         let mut read = BTreeSet::new();
-        assert!(App::load_with_files(&app, &mut read, &[], RustPackages::default()).await.is_err());
+        // No data directory: no operator rows.
+        assert!(App::load_with_files(&app, &mut read, &[], RustPackages::default(), &[]).await.is_err());
         assert!(read.contains(&app.join("packages/notes/schema.ts")), "{read:#?}");
         assert!(read.contains(&app.join("packages/notes/h2.ts")), "{read:#?}");
     }

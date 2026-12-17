@@ -18,18 +18,21 @@ fn app_dir() -> tempfile::TempDir {
     dir
 }
 
+/// The operator rows of these tests: they load an app with no data directory, so there are none.
+const NO_DATA: &[ferrobase_data::PackageRow] = &[];
+
 /// The Rust packages of this binary: `fbtest` (the test binary has the feature).
 fn rust() -> ferrobase_packages::rust_package::RustPackages {
     ferrobase::rust_packages::compiled_in().unwrap()
 }
 
 async fn names_of(app: &Path) -> Vec<String> {
-    let app = App::load(app, &[], rust()).await.unwrap();
+    let app = App::load(app, &[], rust(), NO_DATA).await.unwrap();
     app.packages.iter().map(|package| package.name.to_string()).collect()
 }
 
 async fn error_of(app: &Path) -> String {
-    match App::load(app, &[], rust()).await {
+    match App::load(app, &[], rust(), NO_DATA).await {
         Ok(app) => panic!("the app loaded with {} packages", app.packages.len()),
         Err(error) => format!("{error:#}"),
     }
@@ -156,7 +159,7 @@ async fn load_failures_are_listed_in_name_order() {
     for name in ["my_c", "my_a", "my_b", "notes"] {
         std::fs::create_dir_all(app.path().join("packages").join(name)).unwrap();
     }
-    let error = App::load(app.path(), &[], rust()).await.err().unwrap();
+    let error = App::load(app.path(), &[], rust(), NO_DATA).await.err().unwrap();
     let failed = error.downcast_ref::<PackageLoadFailed>().unwrap_or_else(|| panic!("no PackageLoadFailed in {error:#}"));
     let listed: Vec<(&str, &str)> = failed.0.iter().map(|failure| (failure.package.as_str(), failure.code)).collect();
     assert_eq!(listed, [("my_a", "manifest_name"), ("my_b", "manifest_name"), ("my_c", "manifest_name"), ("notes", "manifest_missing")]);
@@ -174,7 +177,7 @@ async fn ferrobase_packages_names_the_binary_or_a_later_source() {
     std::fs::write(app.path().join("package.json"), r#"{"ferrobase": {"packages": ["@acme/mail"]}}"#).unwrap();
     let message = error_of(app.path()).await;
     assert!(message.contains("package_source_later"), "{message}");
-    let error = App::load(app.path(), &[], rust()).await.err().unwrap();
+    let error = App::load(app.path(), &[], rust(), NO_DATA).await.err().unwrap();
     let typed =
         error.chain().find_map(|cause| cause.downcast_ref::<ManifestError>()).unwrap_or_else(|| panic!("no ManifestError in {error:#}"));
     assert_eq!((typed.code, typed.file.as_str(), typed.field.as_str()), ("package_source_later", "package.json", "ferrobase.packages"));
@@ -203,7 +206,7 @@ async fn each_failure_of_the_set_is_in_the_message() {
 #[tokio::test]
 async fn the_example_loads() {
     let app = common::example_copy();
-    let loaded = App::load(app.path(), &[], rust()).await.unwrap();
+    let loaded = App::load(app.path(), &[], rust(), NO_DATA).await.unwrap();
     assert_eq!(loaded.packages.len(), 1);
     assert_eq!(loaded.packages[0].name.as_str(), "notes");
     assert_eq!(loaded.packages[0].manifest.version, "1.0.0");

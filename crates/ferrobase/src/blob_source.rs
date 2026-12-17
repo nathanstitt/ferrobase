@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use ferrobase_backup::target::BlobSource;
-use ferrobase_data::files::Files;
+use ferrobase_data::files::{BlobStore, Files};
 use std::io::ErrorKind;
 use std::sync::Arc;
 use tokio::runtime::Handle;
@@ -24,24 +24,31 @@ enum Message {
 /// never from a thread of a runtime: such a call would stop that runtime thread, and on a `current_thread` runtime it would
 /// never end.
 pub struct FilesBlobSource {
-    files: Arc<Files>,
+    store: Arc<dyn BlobStore>,
     handle: Handle,
 }
 
 impl FilesBlobSource {
-    /// A source over `files` that reads on the runtime of `handle`.
+    /// A source over the store of `files` that reads on the runtime of `handle`.
     #[must_use]
     pub fn new(files: Arc<Files>, handle: Handle) -> FilesBlobSource {
-        FilesBlobSource { files, handle }
+        FilesBlobSource { store: files.store().clone(), handle }
+    }
+
+    /// A source over `store`, the store that the files service of the data directory uses, that reads on the runtime of
+    /// `handle`: the operation with no server (plan 4c, Task 11) opens the store and no files service.
+    #[must_use]
+    pub fn of_store(store: Arc<dyn BlobStore>, handle: Handle) -> FilesBlobSource {
+        FilesBlobSource { store, handle }
     }
 }
 
 impl BlobSource for FilesBlobSource {
     fn read_blob(&self, hash: &str, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<bool, String> {
-        let (files, hash) = (self.files.clone(), hash.to_string());
+        let (store, hash) = (self.store.clone(), hash.to_string());
         // Two chunks in flight: the task reads ahead by one chunk, not by the blob.
         let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
-        self.handle.spawn(async move { pump(&files, &hash, &sender).await });
+        self.handle.spawn(async move { pump(store.as_ref(), &hash, &sender).await });
         loop {
             match receiver.blocking_recv() {
                 Some(Message::Chunk(chunk)) => sink(&chunk)?,
@@ -56,8 +63,8 @@ impl BlobSource for FilesBlobSource {
 
 /// Reads the blob of `hash` and sends its chunks. The task ends when the caller drops its end. The text of an error is the
 /// kind of the error: the store can name a place or a bucket in its own text.
-async fn pump(files: &Files, hash: &str, sender: &Sender<Message>) {
-    let mut stream = match files.store().open(hash, None).await {
+async fn pump(store: &dyn BlobStore, hash: &str, sender: &Sender<Message>) {
+    let mut stream = match store.open(hash, None).await {
         Ok(stream) => stream,
         Err(error) => {
             // The caller is gone when the send fails: no one needs the answer.

@@ -84,6 +84,45 @@ pub async fn load_manifest(app: &Path, directory: &str, read: &mut BTreeSet<Path
     Ok(compile_js(&package_dir, directory, &json)?)
 }
 
+/// Bundles, evaluates and validates the `manifest.ts` of the package directory `package_dir`, which can be outside the app
+/// (a local operator package, ruling 4 of plan 4c). The name of the package is the `name` of the manifest, not the name of
+/// the directory; `@ferrobase/client/manifest` is resolved through the `node_modules` of `app`.
+///
+/// # Errors
+/// `manifest_missing` when the directory has no `manifest.ts`; `manifest_bundle_failed` when it does not build;
+/// `manifest_eval` when it throws; `manifest_name` when its `name` is not a package name; the errors of `compile_js`.
+pub async fn load_manifest_at(app: &Path, package_dir: &Path) -> anyhow::Result<CompiledManifest> {
+    let label = package_dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let label: String = label.chars().take(40).flat_map(char::escape_debug).collect();
+    let file = format!("{}/manifest.ts", package_dir.display());
+    let error = |code: &'static str, message: String| {
+        anyhow::Error::new(ManifestError {
+            code,
+            package: label.clone(),
+            file: file.clone(),
+            field: String::new(),
+            message: clip(&message),
+        })
+    };
+    if !package_dir.join("manifest.ts").is_file() {
+        return Err(error("manifest_missing", "the package has no manifest.ts".into()));
+    }
+    let bundle = ferrobase_build::build_manifest_bundle_in(app, &label, package_dir)
+        .await
+        .map_err(|failure| error("manifest_bundle_failed", failure.to_string()))?;
+    let evaluated = tokio::task::spawn_blocking(move || ferrobase_js::evaluate_pure(&bundle, ferrobase_js::LOAD_LIMIT))
+        .await
+        .context("the manifest evaluation thread panicked")?;
+    let json =
+        evaluated.map_err(|failure| error("manifest_eval", failure.to_string().replace("a schema must be", "a manifest must be")))?;
+    let name = serde_json::from_str::<serde_json::Value>(&json)
+        .ok()
+        .and_then(|value| value.get("name").and_then(serde_json::Value::as_str).map(str::to_string))
+        .filter(|name| ferrobase_build::is_package_directory(name))
+        .ok_or_else(|| error("manifest_name", "the manifest has no name of the form ^[a-z][a-z0-9]{0,31}$".into()))?;
+    Ok(compile_js(package_dir, &name, &json)?)
+}
+
 /// A build error that has no code of its own (the app directory, a file operation, the bundler options): the manifest did
 /// not build.
 fn other_build_error(directory: &str, file: &str, error: &BuildError) -> ManifestError {

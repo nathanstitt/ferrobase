@@ -752,10 +752,12 @@ pub async fn snapshot_for_tests(args: SnapshotForTests) -> anyhow::Result<String
     if seeds_empty {
         refuse_key_from_env(&env_values)?;
     }
-    let loaded = App::load(&app, &auth_settings.manager_roles, rust.clone()).await?;
+    // The operator packages of the data directory are in the set (ruling 36 of plan 4c).
+    let operator = crate::operation::record::operator_rows(&data)?;
+    let loaded = App::load(&app, &auth_settings.manager_roles, rust.clone(), &operator).await?;
     let package_settings = crate::package_settings::resolve_package_settings(&loaded, &layers, &mut registry)?;
     let secret_keys: Vec<String> = registry.secret_keys().map(String::from).collect();
-    let inputs = BackendInputs::load(&app, &auth_settings.manager_roles, rust, package_settings.config).await?;
+    let inputs = BackendInputs::load(&app, &auth_settings.manager_roles, rust, package_settings.config, &operator).await?;
     let auth = crate::seed_run::auth_inputs_of(&data, auth_settings, env_values, secret_keys)?;
     let on = on_start_of(env.as_deref(), &app, &layers, &registry, "test")?;
     let started = start_seed(&inputs, &data, &on, &auth, &settings.server_code, &Seams { hold_make, hold_restore }).await?;
@@ -767,6 +769,9 @@ mod tests {
     use std::sync::Arc;
 
     use ferrobase_packages::rust_package::RustPackages;
+
+    /// The operator rows of these tests: they load an app with no data directory, so there are none.
+    const NO_DATA: &[ferrobase_data::PackageRow] = &[];
 
     use super::*;
 
@@ -796,7 +801,7 @@ mod tests {
 
     /// The key of the app in `dir` for the environment `env`, the start `start` and the executable text `binary`.
     async fn key_of(dir: &Path, env: &str, start: i64, binary: &str) -> String {
-        let inputs = BackendInputs::load(dir, &[], RustPackages::default(), Arc::default()).await.unwrap();
+        let inputs = BackendInputs::load(dir, &[], RustPackages::default(), Arc::default(), NO_DATA).await.unwrap();
         snapshot_key(&inputs, &SeedEnv::parse(env).unwrap(), start, binary).unwrap()
     }
 
@@ -913,14 +918,14 @@ mod tests {
         let cycle = app();
         let assets = cycle.path().join("packages/demo/seed-assets");
         std::os::unix::fs::symlink(&assets, assets.join("again")).unwrap();
-        let inputs = BackendInputs::load(cycle.path(), &[], RustPackages::default(), Arc::default()).await.unwrap();
+        let inputs = BackendInputs::load(cycle.path(), &[], RustPackages::default(), Arc::default(), NO_DATA).await.unwrap();
         assert!(snapshot_key(&inputs, &SeedEnv::parse("test").unwrap(), 1, "b").is_ok(), "a cycle is no error");
 
         let out = app();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("secret.txt"), b"x").unwrap();
         std::os::unix::fs::symlink(outside.path().join("secret.txt"), out.path().join("packages/demo/seed-assets/leak.txt")).unwrap();
-        let inputs = BackendInputs::load(out.path(), &[], RustPackages::default(), Arc::default()).await.unwrap();
+        let inputs = BackendInputs::load(out.path(), &[], RustPackages::default(), Arc::default(), NO_DATA).await.unwrap();
         let error = snapshot_key(&inputs, &SeedEnv::parse("test").unwrap(), 1, "b").unwrap_err();
         assert!(error.to_string().contains("leak.txt"), "{error:#}");
     }
@@ -994,7 +999,7 @@ mod tests {
     async fn inputs_with(dir: &Path, rust: Vec<Arc<dyn ferrobase_packages::rust_package::RustPackage>>) -> BackendInputs {
         let names: Vec<&str> = rust.iter().map(|package| package.decl().name).collect();
         std::fs::write(dir.join("package.json"), serde_json::json!({"ferrobase": {"packages": names}}).to_string()).unwrap();
-        BackendInputs::load(dir, &[], RustPackages::new(rust).unwrap(), Arc::default()).await.unwrap()
+        BackendInputs::load(dir, &[], RustPackages::new(rust).unwrap(), Arc::default(), NO_DATA).await.unwrap()
     }
 
     /// U3: the key covers a Rust package and its version, and an installed Rust package whose decl says `has_seed` is a seed.

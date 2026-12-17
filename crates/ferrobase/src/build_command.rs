@@ -459,7 +459,8 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
     tracing::info!("loading the app");
     // A build checks the schemas and writes no schema version; the manager roles are a setting of `serve`.
     let rust = crate::rust_packages::compiled_in().map_err(|e| failure_of(&anyhow::Error::new(e), "app_invalid"))?;
-    let app = App::load(&args.app, &[], rust).await.map_err(|e| failure_of(&e, "app_invalid"))?;
+    // A build has no data directory, so no operator rows: an operator package is built at the start that loads it.
+    let app = App::load(&args.app, &[], rust, &[]).await.map_err(|e| failure_of(&e, "app_invalid"))?;
     // The build writes nothing in the app: it checks the generated files of `ferrobase types` (spec 6.9). A stale
     // declaration file is a warning (only `tsc` reads it); a stale field module that server code imports is an error
     // of the server module build (it is code of the bundle).

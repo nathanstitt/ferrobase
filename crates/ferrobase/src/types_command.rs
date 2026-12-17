@@ -446,7 +446,8 @@ pub(crate) fn write_types_for_serve(app: &App) -> ServeTypes {
 /// An app that does not load (`App::load`), or a write that fails (see [`write_types`]).
 pub async fn run(app_dir: &Path) -> anyhow::Result<Outcome> {
     // The types follow the fields; the manager roles change only rules (1c spec 5.1).
-    let app = App::load(app_dir, &[], crate::rust_packages::compiled_in()?).await?;
+    // `ferrobase types` has no data directory, so no operator rows: it writes the files of the packages of the app.
+    let app = App::load(app_dir, &[], crate::rust_packages::compiled_in()?, &[]).await?;
     let written = write_types(&app)?;
     let stdout: String = written.iter().map(|path| format!("{}\n", path.display())).collect();
     Ok(Outcome { code: 0, stdout, stderr: String::new() })

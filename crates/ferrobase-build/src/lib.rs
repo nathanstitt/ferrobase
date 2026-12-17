@@ -41,7 +41,7 @@ pub use fingerprint::{
     FINGERPRINT_MAX_DEPTH, FINGERPRINT_MAX_FILES, Fingerprint, InstalledPackage, NativePackage, debug_fingerprint, fingerprint,
     installed_package, update_fingerprint,
 };
-pub use manifest_bundle::build_manifest_bundle_with_files;
+pub use manifest_bundle::{build_manifest_bundle_in, build_manifest_bundle_with_files};
 pub use output::{
     BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, ServerFiles,
     ServerModuleFile, ServerPackageFile, ServerStepFile, SourceMaps, no_duplicate_keys, read_manifest,

@@ -33,6 +33,7 @@ pub mod manifest;
 pub mod memory;
 pub mod migrate;
 pub mod npm_settings;
+pub mod operation;
 pub mod ota;
 pub mod ota_command;
 pub mod package_command;
@@ -1511,8 +1512,11 @@ async fn start(
     if settings.mail.transport == mail_settings::MailTransport::Smtp {
         settings.mail.smtp_config(&public_host)?;
     }
+    // The operator packages that `_packages` names (a read-only open, before any write) load with the base set (rulings 4
+    // and 36 of plan 4c): a local operator directory that is gone stops the start with `package_source_gone`.
+    let operator = operation::record::operator_rows(data)?;
     // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
-    let app = App::load(app_dir, &auth_inputs.settings.manager_roles, rust.clone()).await?;
+    let app = App::load(app_dir, &auth_inputs.settings.manager_roles, rust.clone(), &operator).await?;
     // Before the database opens: two paths that overlap are a fault of the set of packages, not of the data.
     rust_runtime::check_paths(&app)?;
     // The checks of the binds run here, before the database opens and before a migration runs; the sockets bind after the
@@ -1757,6 +1761,7 @@ async fn start(
         base_set,
         setting_keys,
         rust,
+        operator,
         builds: std::sync::atomic::AtomicU64::new(0),
         auth: reload_settings,
     });
@@ -1962,7 +1967,8 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let log = crate::test_log::Capture::start();
         let _bounds = ferrobase_build::compiler_bounds::zero_bounds();
-        let loaded = crate::app::App::load(app.path(), &[], Default::default()).await.unwrap();
+        // A build of a fresh app: no data directory, so no operator rows.
+        let loaded = crate::app::App::load(app.path(), &[], Default::default(), &[]).await.unwrap();
         super::build_web(
             &loaded,
             Default::default(),

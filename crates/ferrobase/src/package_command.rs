@@ -158,10 +158,7 @@ fn manifest_kind(package: &Package) -> &'static str {
 
 /// Where the code of the package comes from, as `_packages.source` has it.
 fn source_of(package: &Package) -> Value {
-    match package.rust() {
-        Some(rust) => json!({ "builtin": rust.decl().crate_name }),
-        None => json!({ "local": format!("packages/{}", package.name) }),
-    }
+    package.source_json()
 }
 
 /// The failures that the typed errors of `base_set` hold, in their order; `None` for any other error.
@@ -201,4 +198,200 @@ fn failed(failures: &[Failure], json: bool) -> Outcome {
 
 fn document(value: &Value) -> String {
     format!("{value}\n")
+}
+
+/// The text of one control request.
+fn control_request(op: &str, args: Value) -> Value {
+    json!({"v": ferrobase_auth::control::VERSION, "op": op, "args": args})
+}
+
+/// One request to the server on `data`: its result, or the error `code: message`. `unknown_op` (a `dev` session, which runs
+/// no operation) is `operations_need_serve` (ruling 27).
+async fn call_server(stream: std::os::unix::net::UnixStream, request: &Value) -> anyhow::Result<Value> {
+    let answer =
+        ferrobase_auth::control::call(stream, request).await.map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
+    if answer["ok"] == true {
+        return Ok(answer["result"].clone());
+    }
+    let code = answer["error"]["code"].as_str().unwrap_or("operation_failed");
+    let message = answer["error"]["message"].as_str().unwrap_or("no message");
+    if code == "unknown_op" {
+        anyhow::bail!(
+            "operations_need_serve: the server on this data directory runs no package operation (a `ferrobase dev` session); stop it, or run the operation on `ferrobase serve`"
+        );
+    }
+    anyhow::bail!("{code}: {message}")
+}
+
+/// What the operator asked, as the command line gave it.
+pub struct OperateArgs {
+    /// `--app`.
+    pub app: std::path::PathBuf,
+    /// `--data`.
+    pub data: std::path::PathBuf,
+    /// The kind of the operation.
+    pub kind: crate::operation::OpKind,
+    /// The packages, as the operator wrote them.
+    pub specs: Vec<String>,
+    /// `--dry-run`.
+    pub dry_run: bool,
+    /// `--allow-data-loss`.
+    pub allow_data_loss: bool,
+    /// `--files-gone`.
+    pub files_gone: bool,
+    /// `--skip-memory-check`.
+    pub skip_memory_check: bool,
+    /// `--json`.
+    pub json: bool,
+    /// `--no-wait`.
+    pub no_wait: bool,
+}
+
+/// `ferrobase package install|upgrade|downgrade|uninstall` (spec 17.1, ruling 25): through the server that holds the data
+/// directory (the control op, then `package.ops` with `wait` unless `--no-wait`), or with no server the steps here, under
+/// the lock of the directory. Exit 0 for a plan or an operation that is `done`; exit 1 for a refusal or an operation that
+/// did not end `done`.
+///
+/// # Errors
+/// A spec that does not read, a server that does not answer, or a record that cannot be written.
+pub async fn operate(args: OperateArgs) -> anyhow::Result<Outcome> {
+    use crate::operation::{Actor, OpRefused, OpRequest, Spec};
+    let refused = |refusal: &OpRefused, json: bool| {
+        if json {
+            let value = json!({"status": "error", "code": refusal.code, "message": refusal.message, "details": refusal.details});
+            return Outcome { code: 1, stdout: document(&value), stderr: String::new() };
+        }
+        Outcome { code: 1, stdout: String::new(), stderr: format!("error: {}\n", ferrobase_build::printable(&refusal.to_string())) }
+    };
+    let mut specs = Vec::with_capacity(args.specs.len());
+    for text in &args.specs {
+        match Spec::parse(text) {
+            Ok(spec) => specs.push(spec),
+            Err(text) => return Ok(refused(&OpRefused::of_text(&text, "invalid_spec"), args.json)),
+        }
+    }
+    let kind = args.kind.as_str();
+    let outcome = match ferrobase_auth::control::reach(&args.data) {
+        Ok(ferrobase_auth::control::Reach::Socket(stream)) => {
+            let request = control_request(
+                &format!("package.{kind}"),
+                json!({"specs": args.specs, "dryRun": args.dry_run, "allowDataLoss": args.allow_data_loss, "filesGone": args.files_gone, "skipMemoryCheck": args.skip_memory_check}),
+            );
+            let started = call_server(stream, &request).await?;
+            let id = started["operation"].as_str().map(str::to_string);
+            match id {
+                Some(id) if !args.no_wait => {
+                    let stream = ferrobase_auth::control::reach_socket(&args.data)
+                        .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?
+                        .context("the server stopped while the operation ran")?;
+                    let row = call_server(stream, &control_request("package.ops", json!({"id": id, "wait": true}))).await?;
+                    crate::operation::OpOutcome {
+                        operation: Some(id),
+                        plan: row["plan"].clone(),
+                        state: row["state"].as_str().unwrap_or_default().to_string(),
+                        error: row.get("error").cloned().filter(|error| !error.is_null()),
+                    }
+                }
+                _ => crate::operation::OpOutcome {
+                    operation: id,
+                    plan: started["plan"].clone(),
+                    state: started["state"].as_str().unwrap_or("planned").to_string(),
+                    error: None,
+                },
+            }
+        }
+        Ok(ferrobase_auth::control::Reach::Direct(plain)) => {
+            // The lock of every other command: the plain lock goes first, as a second lock of the same file from this
+            // process would not be granted.
+            drop(plain);
+            let request = OpRequest {
+                kind: args.kind,
+                specs,
+                dry_run: args.dry_run,
+                allow_data_loss: args.allow_data_loss,
+                files_gone: args.files_gone,
+                skip_memory_check: args.skip_memory_check,
+                actor: Actor::Cli,
+            };
+            match crate::operation::run_direct(&args.app, &args.data, request).await {
+                Ok(outcome) => outcome,
+                Err(error) => match error.downcast_ref::<OpRefused>() {
+                    Some(refusal) => return Ok(refused(refusal, args.json)),
+                    None => return Err(error),
+                },
+            }
+        }
+        Ok(ferrobase_auth::control::Reach::Unreachable { cause }) => {
+            let cause = cause.map(|text| format!(": {text}")).unwrap_or_default();
+            anyhow::bail!("server_unreachable: a server holds the data directory and its control socket does not answer{cause}")
+        }
+        Err(error) => anyhow::bail!("{}: {}", error.code, error.message),
+    };
+    let good = matches!(outcome.state.as_str(), "done" | "planned");
+    let code = if good { 0 } else { 1 };
+    if args.json {
+        return Ok(Outcome { code, stdout: document(&serde_json::to_value(&outcome)?), stderr: String::new() });
+    }
+    let id = outcome.operation.as_deref().unwrap_or("(dry run)");
+    let stdout = if outcome.operation.is_none() {
+        format!("{}\n", serde_json::to_string_pretty(&outcome.plan)?)
+    } else {
+        format!("operation {id} {}\n", outcome.state)
+    };
+    let stderr = match &outcome.error {
+        Some(error) => format!(
+            "error: {} (step {}): {}\n",
+            error["code"].as_str().unwrap_or_default(),
+            error["step"].as_str().unwrap_or_default(),
+            ferrobase_build::printable(error["message"].as_str().unwrap_or_default())
+        ),
+        None => String::new(),
+    };
+    Ok(Outcome { code, stdout, stderr })
+}
+
+/// `ferrobase package ops [id] --data <dir> [--json]`: the record of the operations, through the server or read-only
+/// with no server. With an id: that row with its plan; else the newest rows, newest first.
+///
+/// # Errors
+/// A data directory with no database, an unknown id, or an answer of the server that is not a row.
+pub async fn ops(data: &Path, id: Option<&str>, json: bool) -> anyhow::Result<Outcome> {
+    let limit = crate::operation::steps::OPS_LIST_LIMIT;
+    let rows: Vec<Value> =
+        match ferrobase_auth::control::reach_socket(data).map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))? {
+            Some(stream) => {
+                let answer = call_server(stream, &control_request("package.ops", json!({"id": id}))).await?;
+                match id {
+                    Some(_) => vec![answer],
+                    None => answer["ops"].as_array().cloned().context("the server did not answer a list of operations")?,
+                }
+            }
+            None => {
+                let rows = crate::operation::record::ops_offline(data, id, limit)?;
+                rows.iter().map(serde_json::to_value).collect::<Result<_, _>>()?
+            }
+        };
+    if let Some(id) = id
+        && rows.is_empty()
+    {
+        anyhow::bail!("operation_unknown: no operation has the id {id}");
+    }
+    if json {
+        let value = match id {
+            Some(_) => rows.first().cloned().unwrap_or(Value::Null),
+            None => json!({ "ops": rows }),
+        };
+        return Ok(Outcome { code: 0, stdout: document(&value), stderr: String::new() });
+    }
+    if rows.is_empty() {
+        return Ok(Outcome { code: 0, stdout: "no operations recorded\n".to_string(), stderr: String::new() });
+    }
+    let mut text = String::new();
+    for row in &rows {
+        let field = |name: &str| row[name].as_str().unwrap_or_default().to_owned();
+        let line = format!("{}  {}  {}  {}  {}", field("id"), field("kind"), field("state"), field("actor"), field("step"));
+        text.push_str(&ferrobase_build::printable(&line));
+        text.push('\n');
+    }
+    Ok(Outcome { code: 0, stdout: text, stderr: String::new() })
 }

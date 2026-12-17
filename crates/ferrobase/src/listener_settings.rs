@@ -367,7 +367,9 @@ mod tests {
     async fn kept_sockets_stay_until_the_active_binds_change() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("package.json"), serde_json::json!({"ferrobase": {"packages": ["listening"]}}).to_string()).unwrap();
-        let app = App::load(dir.path(), &[], RustPackages::new(vec![Arc::new(Listening) as Arc<dyn RustPackage>]).unwrap()).await.unwrap();
+        // No data directory: no operator rows.
+        let rust = RustPackages::new(vec![Arc::new(Listening) as Arc<dyn RustPackage>]).unwrap();
+        let app = App::load(dir.path(), &[], rust, &[]).await.unwrap();
         let binds = parse_binds(&values(&["listening.greet=127.0.0.1:0/plain"])).unwrap();
         let mut kept = KeptListeners::new(binds, 0);
         kept.check(&app).unwrap();

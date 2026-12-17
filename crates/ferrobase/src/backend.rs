@@ -265,12 +265,14 @@ impl BackendInputs {
         manager_roles: &[String],
         rust: RustPackages,
         package_config: Arc<PackageConfig>,
+        operator: &[PackageRow],
     ) -> anyhow::Result<BackendInputs> {
-        BackendInputs::load_reading(app_dir, &mut BTreeSet::new(), manager_roles, rust, package_config).await
+        BackendInputs::load_reading(app_dir, &mut BTreeSet::new(), manager_roles, rust, package_config, operator).await
     }
 
     /// As [`BackendInputs::load`]; `read` gets each file that the bundles read, also when the load fails (the dev
     /// session watches them, so that their fix loads the backend again). `manager_roles` go into the core rules (1c).
+    /// `operator` is the rows of `_packages` of the data directory (ruling 36 of plan 4c), or `&[]` with no data directory.
     ///
     /// # Errors
     ///
@@ -281,11 +283,12 @@ impl BackendInputs {
         manager_roles: &[String],
         rust: RustPackages,
         package_config: Arc<PackageConfig>,
+        operator: &[PackageRow],
     ) -> anyhow::Result<BackendInputs> {
         // Watched also when a later step fails, so that the fix of a template loads the backend again.
         let (watched, mail_files) = mail_files(app_dir);
         read.extend(watched);
-        let app = App::load_with_files(app_dir, read, manager_roles, rust).await?;
+        let app = App::load_with_files(app_dir, read, manager_roles, rust, operator).await?;
         let bundle = build_server(&app, read).await?;
         let migrations = migrations_of(&app)?;
         let templates = load_templates(&app)?;
@@ -884,6 +887,80 @@ fn open_auth(
     Ok(auth)
 }
 
+/// The database and the services that an operation with no server needs (plan 4c, Task 11): the database opened with the
+/// schema and the access of the new set (ruling 44: no client is connected), the private tables and the guard of auth, the
+/// auth service (the S3 store reads its secret there), and the store of the files (the backup of an uninstall reads its
+/// blobs). No migration runs, no row is swept and no job or schedule starts.
+pub(crate) struct OperationBackend {
+    /// The database.
+    pub(crate) database: Arc<Database>,
+    /// The store of the files of the data directory.
+    pub(crate) store: Arc<dyn ferrobase_data::files::BlobStore>,
+    /// Kept for the life of the operation: the auth service holds the hub's sockets.
+    _hub: Arc<Hub>,
+    _auth: Arc<Auth>,
+}
+
+impl OperationBackend {
+    /// Stops the database (with [`STOP_LIMIT`]).
+    ///
+    /// # Errors
+    /// The database did not stop.
+    pub(crate) fn stop(self) -> Result<(), StopError> {
+        let OperationBackend { database, store, _hub, _auth } = self;
+        drop((store, _auth, _hub));
+        shutdown_within(database, |end| end.recv_timeout(STOP_LIMIT))
+    }
+}
+
+/// Opens [`OperationBackend`] on `data` for the set of `app`. It blocks (the writer, the auth service).
+///
+/// # Errors
+/// The database does not open, the auth tables cannot be made, or the auth service or the store does not open.
+pub(crate) fn open_for_operation(
+    app: &App,
+    data: &Path,
+    auth: &AuthInputs,
+    files: &FileSettings,
+    templates: Arc<Templates>,
+) -> anyhow::Result<OperationBackend> {
+    let hub = Hub::with_config(HubConfig::default());
+    let user_changes = UserChanges::new();
+    let options = Options {
+        packages: Some(Arc::new(access_of(app)?)),
+        on_user_changes: user_changes.callback(),
+        durability: Durability::Normal,
+        ..Options::default()
+    };
+    let db_dir = data.join("db");
+    let database = Arc::new(
+        Database::open(&db_dir, app.schema.clone(), options)
+            .with_context(|| format!("cannot open the database in {}", db_dir.display()))?,
+    );
+    let opened = (|| {
+        ferrobase_auth::schema::install(&database).map_err(|error| anyhow::anyhow!(error.message))?;
+        // The mail of an operation is captured: the service needs a sender, and an operation sends no mail.
+        let mail = MailService::open(
+            &MailSettings::default(),
+            &auth.data,
+            templates,
+            "localhost",
+            AuthCredentials::new(PASSWORD_KEY),
+            database.clock(),
+        )?;
+        let service = open_auth(&database, &hub, auth, &user_changes, &mail)?;
+        let store = start_store(&files.store, &database, &service, &data.join("files"))?;
+        anyhow::Ok((service, store))
+    })();
+    match opened {
+        Ok((service, store)) => Ok(OperationBackend { database, store, _hub: hub, _auth: service }),
+        Err(error) => match shutdown_within(database, |end| end.recv_timeout(STOP_LIMIT)) {
+            Ok(()) => Err(error),
+            Err(stop) => Err(error.context(stop.to_string())),
+        },
+    }
+}
+
 /// The database-only set before a pending migration (ruling 11), then the prune of the sets of this root. A new
 /// database (no migration applied yet) has nothing to keep, and a start with no pending migration needs no set.
 /// The target belongs to the backup owner id of this deployment (`claim_owner` of the set), which this step makes on the
@@ -1046,23 +1123,22 @@ fn refuse_lost_packages(database: &Database, app: &App) -> Result<(), StartFailu
 }
 
 /// Writes one row of `_packages` for each package of the base set (ruling 19 of plan 4a-1): a package that is new or
-/// whose version, manifest, schema or source changed. A start with no change writes no row.
+/// whose version, manifest, schema or source changed. A start with no change writes no row. Only the packages of origin
+/// `app` are written: an operator row keeps its origin and its absolute source (ruling 42 of plan 4c).
 fn record_base_set(database: &Database, app: &App) -> Result<(), StartFailure> {
     let rows = app
         .packages
         .iter()
+        .filter(|package| package.origin == crate::app::Origin::App)
         .map(|package| {
             let name = package.name.as_str();
-            let (kind, source) = match package.rust() {
-                Some(rust) => ("rust", serde_json::json!({ "builtin": rust.decl().crate_name })),
-                None => ("js", serde_json::json!({ "local": format!("packages/{name}") })),
-            };
+            let kind = if package.rust().is_some() { "rust" } else { "js" };
             Ok(PackageRow {
                 name: name.to_string(),
                 kind: kind.to_string(),
-                origin: "app".to_string(),
+                origin: crate::app::Origin::App.as_str().to_string(),
                 version: package.manifest.version.clone(),
-                source: source.to_string(),
+                source: package.source_json().to_string(),
                 manifest: package.manifest.to_json()?,
                 schema: app.compiled.iter().find(|(owner, _)| owner == name).map(|(_, json)| json.clone()),
                 grants: "{}".to_string(),
@@ -1228,7 +1304,7 @@ pub(crate) async fn check_load(app: &App, bundle: Bundle) -> anyhow::Result<()> 
 
 /// The migrations of core and of each package of the app, in the dependency order of `app.packages`: the runner keeps
 /// this order, so a package runs after each of its peers.
-fn migrations_of(app: &App) -> anyhow::Result<Vec<PackageMigrations>> {
+pub(crate) fn migrations_of(app: &App) -> anyhow::Result<Vec<PackageMigrations>> {
     let mut all = vec![core_package::migrations()];
     for package in &app.packages {
         all.push(package_migrations(package)?);
@@ -1396,12 +1472,14 @@ mod tests {
     /// `ferrobase types` on the copy: the load writes nothing in the app, and the server code of the example imports
     /// the field module, so a change of the fields of a schema needs it.
     async fn write_types(app: &Path) {
-        crate::types_command::write_types(&App::load(app, &[], RustPackages::default()).await.unwrap()).unwrap();
+        // No data directory: no operator rows.
+        crate::types_command::write_types(&App::load(app, &[], RustPackages::default(), &[]).await.unwrap()).unwrap();
     }
 
-    /// The inputs of [`BackendInputs::load`] with no manager roles.
+    /// The inputs of [`BackendInputs::load`] with no manager roles. These tests make their data directories fresh, so
+    /// they hold no operator rows.
     async fn load(app: &Path) -> anyhow::Result<BackendInputs> {
-        BackendInputs::load(app, &[], RustPackages::default(), Arc::default()).await
+        BackendInputs::load(app, &[], RustPackages::default(), Arc::default(), &[]).await
     }
 
     /// The auth inputs of a backend on `data`: a public URL on localhost and a master key from the environment, so that

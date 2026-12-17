@@ -194,6 +194,36 @@ fn interrupt_on(conn: &Connection, now_ms: i64) -> Result<Vec<String>, WriteErro
     Ok(ids)
 }
 
+/// The id of a new operation: a ULID of `now_ms` and 10 random bytes.
+#[must_use]
+pub fn new_op_id(now_ms: i64) -> String {
+    crate::jobs::new_job_id(now_ms, None)
+}
+
+/// One operation on a connection (a read-only one included), or `None` for an unknown id.
+///
+/// # Errors
+/// The error of SQLite.
+pub fn op_on(conn: &Connection, id: &str) -> rusqlite::Result<Option<OpRow>> {
+    conn.query_row(
+        "SELECT id, kind, plan, state, error, backup, started_at, ended_at, actor, step FROM _package_ops WHERE id = ?1",
+        [id],
+        row_of,
+    )
+    .optional()
+}
+
+/// The newest `limit` operations on a connection (a read-only one included), newest first.
+///
+/// # Errors
+/// The error of SQLite.
+pub fn ops_on(conn: &Connection, limit: u32) -> rusqlite::Result<Vec<OpRow>> {
+    let mut statement = conn.prepare(
+        "SELECT id, kind, plan, state, error, backup, started_at, ended_at, actor, step FROM _package_ops ORDER BY rowid DESC LIMIT ?1",
+    )?;
+    statement.query_map([limit], row_of)?.collect()
+}
+
 fn conversion(index: usize, cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, cause.into())
 }

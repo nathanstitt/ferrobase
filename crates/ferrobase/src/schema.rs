@@ -8,7 +8,7 @@ use std::{
 use anyhow::Context;
 use ferrobase_data::{PackageName, Peers, Schema};
 
-use crate::app::{Package, base_set};
+use crate::app::{Origin, Package, base_set};
 
 /// The merged and validated schema of the app in `app`: the core schema (`users`) first, then each package's `packages/<package>/schema.ts` in dependency order. A package with no
 /// `schema.ts` has no collections. A relation or an `exists` can name a collection of a required peer.
@@ -90,9 +90,16 @@ pub(crate) fn peers_of(package: &Package) -> anyhow::Result<Peers> {
 /// Builds and evaluates one package's `schema.ts`; the result is the compiled schema's JSON text. `read` gets the
 /// files that the bundle read, also when it fails.
 async fn evaluate(app: &Path, package: &Package, file: &str, read: &mut BTreeSet<PathBuf>) -> anyhow::Result<String> {
-    let (bundle, files) = ferrobase_build::build_schema_bundle_with_files(app, package.name.as_str()).await;
-    read.extend(files);
-    let bundle = bundle?;
+    let bundle = match (package.origin, package.local_dir()) {
+        // An operator package is outside `packages/`: its schema builds from its own directory, with the builder of the
+        // app (ruling 4 of plan 4c).
+        (Origin::Operator, Some(dir)) => ferrobase_build::build_schema_bundle_at(&dir.join("schema.ts"), app).await?,
+        _ => {
+            let (bundle, files) = ferrobase_build::build_schema_bundle_with_files(app, package.name.as_str()).await;
+            read.extend(files);
+            bundle?
+        }
+    };
     let span = tracing::info_span!(
         "schema_evaluation",
         package = %package.name,

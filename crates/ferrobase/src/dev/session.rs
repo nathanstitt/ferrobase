@@ -1298,7 +1298,9 @@ impl DevSession {
         let package_layers = layers.clone();
         let mut auth_inputs = crate::auth_start(&data, layers, &registry, timer, &mut settings.sync.allowed_origins)?;
         let rust = crate::rust_packages_of(&settings)?;
-        let mut loaded = BackendInputs::load(&app, &auth_inputs.settings.manager_roles, rust, Arc::default()).await?;
+        // The operator packages of the data directory are in the set (ruling 36 of plan 4c).
+        let operator = crate::operation::record::operator_rows(&data)?;
+        let mut loaded = BackendInputs::load(&app, &auth_inputs.settings.manager_roles, rust, Arc::default(), &operator).await?;
         crate::rust_runtime::check_paths(&loaded.app)?;
         let binds = crate::listener_settings::resolve(&package_layers, &registry)?;
         let kept_listeners = Arc::new(Mutex::new(crate::listener_settings::KeptListeners::new(binds, port)));
@@ -2261,7 +2263,14 @@ impl DevSession {
         // Step 1: the schemas, the server bundle (built and loaded once), the migration files.
         let mut read = BTreeSet::new();
         let (rust, config) = (self.inputs.app.rust.clone(), self.inputs.package_config.clone());
-        let loaded = BackendInputs::load_reading(&self.app, &mut read, &self.auth.settings.manager_roles, rust, config).await;
+        // The operator packages of the data directory are in the set (ruling 36 of plan 4c); `dev` runs no operation, so
+        // the rows change only when an operator ran one with no server.
+        let loaded = match crate::operation::record::operator_rows(&self.data) {
+            Ok(operator) => {
+                BackendInputs::load_reading(&self.app, &mut read, &self.auth.settings.manager_roles, rust, config, &operator).await
+            }
+            Err(error) => Err(error),
+        };
         let loaded = loaded.and_then(|mut new| {
             crate::rust_runtime::check_paths(&new.app)?;
             self.listeners.lock().unwrap_or_else(PoisonError::into_inner).check(&new.app)?;

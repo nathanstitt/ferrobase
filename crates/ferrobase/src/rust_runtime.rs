@@ -492,7 +492,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let names: Vec<&str> = packages.iter().map(|package| package.decl().name).collect();
         std::fs::write(dir.path().join("package.json"), json!({"ferrobase": {"packages": names}}).to_string()).unwrap();
-        let app = App::load(dir.path(), &[], RustPackages::new(packages).unwrap()).await.unwrap();
+        // No data directory: no operator rows.
+        let app = App::load(dir.path(), &[], RustPackages::new(packages).unwrap(), &[]).await.unwrap();
         (dir, app)
     }
 

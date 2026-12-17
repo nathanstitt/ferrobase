@@ -139,6 +139,25 @@ pub async fn build_manifest_bundle_with_files(app: &Path, directory: &str) -> (R
     (result, files)
 }
 
+/// As [`build_manifest_bundle_with_files`], for the package in `package_dir`, which can be outside the app (an operator
+/// package of plan 4c, ruling 4). `label` names the package in the errors. `@ferrobase/client/manifest` is resolved
+/// through the `node_modules` of `app`, and the file can import only files of `package_dir`.
+///
+/// # Errors
+/// As [`build_manifest_bundle_with_files`]; `BuildError::AppDir` when `app` or `package_dir` cannot be read.
+pub async fn build_manifest_bundle_in(app: &Path, label: &str, package_dir: &Path) -> Result<String, BuildError> {
+    let span = tracing::info_span!("manifest_bundle", package = label);
+    async {
+        let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
+        let package = package_dir.canonicalize().map_err(|source| BuildError::AppDir { path: package_dir.to_path_buf(), source })?;
+        let file = package.join("manifest.ts");
+        let reads = Arc::new(Reads::default());
+        bundle_file(&app, label, &package, &file, &reads, &mut Vec::new()).await
+    }
+    .instrument(span)
+    .await
+}
+
 async fn build_in_span(app: &Path, directory: &str) -> (Result<String, BuildError>, Vec<PathBuf>) {
     let app = match app.canonicalize() {
         Ok(app) => app,
