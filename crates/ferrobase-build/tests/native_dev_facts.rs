@@ -696,7 +696,8 @@ fn insert_line(app: &App, file: &str, after: &str, line: &str) -> u32 {
 /// The guard of the native dev build follows the `server` of the compiled manifest that the options carry in the watch.
 #[tokio::test]
 async fn n2_a_file_of_the_manifest_server_graph_is_refused() {
-    let entries = ferrobase_build::ServerEntries::from([("notes".to_string(), "src/main.ts".to_string())]);
+    let entries =
+        ferrobase_build::ServerEntries::from([("notes".to_string(), ferrobase_build::ServerStart::of(Some("src/main.ts"), None))]);
     for platform in PLATFORMS {
         let app = App::new();
         app.write("packages/notes/src/main.ts", "import './lib/secret'\n");

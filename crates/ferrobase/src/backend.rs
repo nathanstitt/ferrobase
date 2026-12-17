@@ -1051,9 +1051,21 @@ pub(crate) async fn build_server_bundle(
     ferrobase_build::build_server_bundle_with_files(&app.dir, &inputs, app_argument).await
 }
 
-/// The `server` of the compiled manifest of each package that names one: where the guard of a web build starts.
+/// The `server` and the `seed` of the compiled manifest of each package that names one: where the guard of a web build
+/// starts.
 pub(crate) fn server_entries_of(app: &App) -> ferrobase_build::ServerEntries {
-    app.packages.iter().filter_map(|package| Some((package.name.as_str().to_string(), package.manifest.server.clone()?))).collect()
+    starts_of(&app.packages)
+}
+
+fn starts_of(packages: &[crate::app::Package]) -> ferrobase_build::ServerEntries {
+    packages
+        .iter()
+        .filter(|package| package.manifest.server.is_some() || package.manifest.seed.is_some())
+        .map(|package| {
+            let start = ferrobase_build::ServerStart::of(package.manifest.server.as_deref(), package.manifest.seed.as_deref());
+            (package.name.as_str().to_string(), start)
+        })
+        .collect()
 }
 
 /// As [`server_entries_of`], for the app in `dir`: loads the manifests of its packages.
@@ -1063,7 +1075,7 @@ pub(crate) fn server_entries_of(app: &App) -> ferrobase_build::ServerEntries {
 pub(crate) async fn server_entries_at(dir: &std::path::Path) -> anyhow::Result<ferrobase_build::ServerEntries> {
     let rust = crate::rust_packages::compiled_in()?;
     let packages = crate::app::base_set(dir, &mut std::collections::BTreeSet::new(), &rust).await?;
-    Ok(packages.iter().filter_map(|package| Some((package.name.as_str().to_string(), package.manifest.server.clone()?))).collect())
+    Ok(starts_of(&packages))
 }
 
 /// The packages that the code of a package may address: every package of the base set, with its peers.

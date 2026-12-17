@@ -131,10 +131,27 @@ pub(crate) struct ServerCode {
 /// The extensions that a relative import of server code may leave out, as the server build resolves them.
 const SOURCE_EXTENSIONS: [&str; 5] = [".ts", ".tsx", ".mjs", ".js", ".json"];
 
-/// The `server` of the compiled manifest of each package, by package name, relative to the package. The caller that loads
-/// the manifests gives it in the options of a build (`ferrobase_build` does not evaluate manifests). A package with no
-/// entry here has the default entry `server/index.ts`.
-pub type ServerEntries = BTreeMap<String, String>;
+/// Where the server code of one package starts, as its compiled manifest says, relative to the package.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerStart {
+    /// The `server` of the manifest. `None`: the default entry `server/index.ts`.
+    pub server: Option<String>,
+    /// The `seed` of the manifest. `None`: the default `seed.ts`.
+    pub seed: Option<String>,
+}
+
+impl ServerStart {
+    /// The starts that a manifest names (`None`: the default).
+    #[must_use]
+    pub fn of(server: Option<&str>, seed: Option<&str>) -> Self {
+        ServerStart { server: server.map(String::from), seed: seed.map(String::from) }
+    }
+}
+
+/// The starts of the server code of each package, by package name. The caller that loads the manifests gives it in the
+/// options of a build (`ferrobase_build` does not evaluate manifests). A package with no entry here has the default
+/// starts.
+pub type ServerEntries = BTreeMap<String, ServerStart>;
 
 impl ServerCode {
     /// # Errors
@@ -142,13 +159,14 @@ impl ServerCode {
     /// knows no server code would let it into the bundle.
     pub(crate) fn load(app: &Path, declared: &ServerEntries) -> Result<Self, BuildError> {
         let mut code = Self::default();
+        let default = ServerStart::default();
         for (name, dir) in crate::schema_bundle::package_dirs(app)? {
             let package = dir.canonicalize().map_err(io("read", &dir))?;
             let server = package.join("server");
             if server.is_dir() {
                 code.roots.push(server.canonicalize().map_err(io("read", &server))?);
             }
-            code.graph.extend(server_graph(&package, declared.get(&name).map_or(DEFAULT_ENTRY, String::as_str))?);
+            code.graph.extend(server_graph(&package, declared.get(&name).unwrap_or(&default))?);
         }
         Ok(code)
     }
@@ -167,11 +185,12 @@ const DEFAULT_ENTRY: &str = "server/index.ts";
 /// The seed file that a manifest without a `seed` gets.
 const SEED_FILE: &str = "seed.ts";
 
-/// The files that the server code of the package at `package` (canonical) starts from: its entry `entry` (the `server` of
-/// its manifest), its data steps and its seed. A file that does not exist is no start; one that cannot be read is an error.
-fn server_entries(package: &Path, entry: &str) -> Result<Vec<PathBuf>, BuildError> {
-    // The seed is a start at the default path of the manifest's `seed`: `ServerEntries` carries no other.
-    let mut names = vec![entry.to_string(), SEED_FILE.to_string()];
+/// The files that the server code of the package at `package` (canonical) starts from: its entry (the `server` of its
+/// manifest), its data steps and its seed. A file that does not exist is no start; one that cannot be read is an error.
+fn server_entries(package: &Path, start: &ServerStart) -> Result<Vec<PathBuf>, BuildError> {
+    let entry = start.server.as_deref().unwrap_or(DEFAULT_ENTRY);
+    let seed = start.seed.as_deref().unwrap_or(SEED_FILE);
+    let mut names = vec![entry.to_string(), seed.to_string()];
     let migrations = package.join(MIGRATIONS_DIR);
     match std::fs::read_dir(&migrations) {
         Ok(entries) => {
@@ -204,14 +223,14 @@ fn server_entries(package: &Path, entry: &str) -> Result<Vec<PathBuf>, BuildErro
 ///
 /// # Errors
 /// `BuildError::Io` for a file of the graph that cannot be read.
-fn server_graph(package: &Path, entry: &str) -> Result<BTreeSet<PathBuf>, BuildError> {
+fn server_graph(package: &Path, start: &ServerStart) -> Result<BTreeSet<PathBuf>, BuildError> {
     let resolver = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
         extensions: SOURCE_EXTENSIONS.map(String::from).to_vec(),
         // `tsc` maps `./x.js` to `./x.ts`.
         extension_alias: vec![(".js".to_string(), [".ts", ".tsx", ".js"].map(String::from).to_vec())],
         ..oxc_resolver::ResolveOptions::default()
     });
-    let mut pending = server_entries(package, entry)?;
+    let mut pending = server_entries(package, start)?;
     let mut graph = BTreeSet::new();
     while let Some(file) = pending.pop() {
         if !graph.insert(file.clone()) {
@@ -1744,7 +1763,7 @@ mod tests {
         let helper = package.join("src/helper.ts").canonicalize().unwrap();
         let decoy = package.join("src/decoy.ts").canonicalize().unwrap();
         assert!(!ServerCode::load(app.path(), &ServerEntries::new()).unwrap().contains(&helper), "no entry is declared");
-        let declared = ServerEntries::from([("notes".to_string(), "src/main.ts".to_string())]);
+        let declared = ServerEntries::from([("notes".to_string(), ServerStart::of(Some("src/main.ts"), None))]);
         let code = ServerCode::load(app.path(), &declared).unwrap();
         assert!(code.contains(&helper));
         assert!(!code.contains(&decoy));
