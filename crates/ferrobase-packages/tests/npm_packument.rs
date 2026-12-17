@@ -186,11 +186,7 @@ fn a_wrong_name_is_metadata() {
     assert_eq!(code(br#"{"versions": {}}"#), "npm_metadata");
     assert_eq!(code(b"not json"), "npm_metadata");
     assert_eq!(code(br#"{"name": "crm", "versions": []}"#), "npm_metadata");
-    assert_eq!(
-        code(br#"{"name": "crm", "versions": {"1.0.0": {"version": "1.0.0", "dependencies": ["a"], "dist": {"tarball": "t"}}}}"#),
-        "npm_metadata"
-    );
-    assert_eq!(code(br#"{"name": "crm", "versions": {"1.0.0": {"version": "1.0.0", "dist": {}}}}"#), "npm_metadata");
+    assert_eq!(code(br#"{"name": "crm", "dist-tags": []}"#), "npm_metadata");
 }
 
 #[test]
@@ -264,4 +260,71 @@ fn sha1_only_names_the_package() {
     let packument = parse(&FIELDS.replace("INTEGRITY", INTEGRITY));
     let integrity = packument.versions.get("1.1.0").expect("1.1.0").integrity(&crm()).expect("integrity");
     assert_eq!(integrity.to_sri(), INTEGRITY);
+}
+
+#[test]
+fn a_bad_entry_is_skipped_and_the_rest_works() {
+    let packument = parse(
+        r#"{"name": "crm", "dist-tags": {"latest": "1.1.0"}, "versions": {
+            "0.1.0": {"version": "0.1.0", "dependencies": ["a"], "dist": {"tarball": "t"}},
+            "0.2.0": {"version": "0.2.0", "dist": {}},
+            "0.3.0": {"version": "0.3.0"},
+            "0.4.0": {"version": "0.4.0", "deprecated": {"x": 1}, "dist": {"tarball": "t"}},
+            "0.5.0": "text",
+            "1.0.0": {"version": "1.0.0", "dist": {"tarball": "t"}},
+            "1.1.0": {"version": "1.1.0", "dist": {"tarball": "t"}}}}"#,
+    );
+    assert_eq!(packument.versions.keys().map(String::as_str).collect::<Vec<_>>(), ["1.0.0", "1.1.0"]);
+    assert_eq!(picked(&packument, &range("<1")), None);
+    assert_eq!(picked(&packument, &range("^1")).as_deref(), Some("1.1.0"));
+}
+
+#[test]
+fn any_matches_every_platform() {
+    let any_os = meta_with("os", r#"["any"]"#);
+    let any_cpu = meta_with("cpu", r#"["any"]"#);
+    assert!(platform("linux", "x64", Some("musl")).matches(&any_os));
+    assert!(platform("darwin", "arm64", None).matches(&any_cpu));
+}
+
+#[test]
+fn the_platform_names_that_match() {
+    let darwin = platform("darwin", "arm64", None);
+    assert!(darwin.matches(&meta_with("os", r#"["darwin"]"#)));
+    assert!(darwin.matches(&meta_with("cpu", r#"["arm64"]"#)));
+    assert!(platform("linux", "x64", Some("musl")).matches(&meta_with("libc", r#"["musl"]"#)));
+    assert!(platform("linux", "x64", None).matches(&meta_with("libc", r#"["musl"]"#)));
+}
+
+#[test]
+fn star_takes_a_pre_release_latest() {
+    let packument = with_versions(&["1.0.0", "2.0.0-beta.1"], "2.0.0-beta.1");
+    for text in ["*", "", "x"] {
+        assert_eq!(picked(&packument, &range(text)).as_deref(), Some("2.0.0-beta.1"), "{text:?}");
+    }
+    assert_eq!(picked(&packument, &range("^1")).as_deref(), Some("1.0.0"));
+    let only_pre = with_versions(&["2.0.0-beta.1"], "2.0.0-beta.1");
+    assert_eq!(picked(&only_pre, &range("*")).as_deref(), Some("2.0.0-beta.1"));
+    assert_eq!(only_pre.candidates(None).len(), 1);
+}
+
+#[test]
+fn a_deprecated_latest_that_fits_is_picked() {
+    let packument = with_versions(&["1.0.0", "1.1.0 deprecated"], "1.1.0");
+    assert_eq!(picked(&packument, &range("^1")).as_deref(), Some("1.1.0"));
+}
+
+#[test]
+fn only_an_unsupported_hash_is_missing() {
+    let sha256 = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let text = format!(
+        r#"{{"name": "crm", "versions": {{
+            "1.0.0": {{"version": "1.0.0", "dist": {{"tarball": "t", "integrity": "{sha256}"}}}},
+            "1.1.0": {{"version": "1.1.0", "dist": {{"tarball": "t", "integrity": "sha1-AAAA {INTEGRITY}"}}}}}}}}"#
+    );
+    let packument = parse(&text);
+    let error = packument.versions.get("1.0.0").expect("1.0.0").integrity(&crm()).expect_err("refused");
+    assert_eq!(error.code, "npm_integrity_missing");
+    let both = packument.versions.get("1.1.0").expect("1.1.0").integrity(&crm()).expect("integrity");
+    assert_eq!(both.to_sri(), INTEGRITY);
 }

@@ -55,8 +55,12 @@ impl Platform {
     }
 }
 
-/// True when `value` passes `list`: no listed `!value`, and either no value is named or `value` is named.
+/// True when `value` passes `list`: no listed `!value`, and either no value is named or `value` is named. A list of
+/// the one item `any` matches all (old packages write it).
 fn list_allows(list: &[String], value: &str) -> bool {
+    if matches!(list, [only] if only == "any") {
+        return true;
+    }
     let excluded = list.iter().any(|item| item.strip_prefix('!') == Some(value));
     let mut named = list.iter().filter(|item| !item.starts_with('!')).peekable();
     let named_value = named.peek().is_none() || named.any(|item| item == value);
@@ -155,9 +159,15 @@ impl Packument {
         }
         let mut kept = BTreeMap::new();
         for (key, entry) in versions {
-            let read = read_version(key, entry).map_err(|reason| metadata(expected, format!("version {}: {reason}", clip(key))))?;
-            if let Some(meta) = read {
-                kept.insert(key.clone(), meta);
+            // npm tolerates an old entry that is malformed; it is not pickable, and the rest of the packument works.
+            match read_version(key, entry) {
+                Ok(Some(meta)) => {
+                    kept.insert(key.clone(), meta);
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    tracing::warn!(package = expected.as_str(), version = %clip(key), %reason, "skipped a malformed version entry");
+                }
             }
         }
         Ok(Packument { name: expected.clone(), dist_tags, versions: kept })
@@ -179,7 +189,9 @@ impl Packument {
     #[must_use]
     pub fn candidates(&self, range: Option<&NpmRange>) -> Vec<&VersionMeta> {
         let fits = |meta: &&VersionMeta| range.map_or_else(|| meta.is_release(), |range| range.satisfies(&meta.version));
-        let latest = self.dist_tags.get("latest").and_then(|version| self.versions.get(version)).filter(fits);
+        // As npm-pick-manifest does, the range `*` takes `latest` even when it is a pre-release.
+        let star = range.is_none_or(|range| matches!(range.as_str().trim(), "" | "*" | "x" | "X"));
+        let latest = self.dist_tags.get("latest").and_then(|version| self.versions.get(version)).filter(|meta| star || fits(meta));
         let mut rest: Vec<&VersionMeta> =
             self.versions.values().filter(fits).filter(|meta| latest.is_none_or(|latest| !std::ptr::eq(*meta, latest))).collect();
         rest.sort_by(|left, right| right.version.cmp(&left.version));
