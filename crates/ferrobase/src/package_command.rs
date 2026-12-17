@@ -8,7 +8,7 @@ use rusqlite::OpenFlags;
 use serde_json::{Value, json};
 
 use crate::{
-    app::{PackageLoadFailed, base_set},
+    app::{Package, PackageLoadFailed, base_set},
     migrate::{Outcome, database_file},
 };
 
@@ -71,11 +71,16 @@ fn list_json(rows: &[PackageRow]) -> anyhow::Result<Value> {
 /// # Errors
 /// An app directory that is not there, and a failure that is not a failure of the set (a file that cannot be read).
 pub async fn check(app: &Path, json: bool) -> anyhow::Result<Outcome> {
-    match base_set(app, &mut BTreeSet::new()).await {
+    let rust = crate::rust_packages::compiled_in()?;
+    match base_set(app, &mut BTreeSet::new(), &rust).await {
         Ok(packages) => {
             let order: Vec<&str> = packages.iter().map(|package| package.name.as_str()).collect();
+            let kinds: Vec<Value> = packages
+                .iter()
+                .map(|package| json!({ "name": package.name.as_str(), "kind": manifest_kind(package), "source": source_of(package) }))
+                .collect();
             let stdout = if json {
-                document(&json!({ "status": "ok", "order": order }))
+                document(&json!({ "status": "ok", "order": order, "packages": kinds }))
             } else if order.is_empty() {
                 "order: (no packages)\n".to_string()
             } else {
@@ -87,6 +92,19 @@ pub async fn check(app: &Path, json: bool) -> anyhow::Result<Outcome> {
             let Some(failures) = failures_of(&error) else { return Err(error) };
             Ok(failed(&failures, json))
         }
+    }
+}
+
+/// `js` or `rust`.
+fn manifest_kind(package: &Package) -> &'static str {
+    if package.rust().is_some() { "rust" } else { "js" }
+}
+
+/// Where the code of the package comes from, as `_packages.source` has it.
+fn source_of(package: &Package) -> Value {
+    match package.rust() {
+        Some(rust) => json!({ "builtin": rust.decl().crate_name }),
+        None => json!({ "local": format!("packages/{}", package.name) }),
     }
 }
 

@@ -22,7 +22,8 @@ use crate::app::{Package, base_set};
 /// `schema.ts` that does not build, throws, is not pure or gives a compiled schema that is not valid
 /// (the error names the file relative to the app); or a merged schema that is not valid.
 pub async fn load_schema(app: &Path) -> anyhow::Result<Schema> {
-    Ok(compiled_schemas(app, &base_set(app, &mut BTreeSet::new()).await?, &[]).await?.0)
+    let rust = crate::rust_packages::compiled_in()?;
+    Ok(compiled_schemas(app, &base_set(app, &mut BTreeSet::new(), &rust).await?, &[]).await?.0)
 }
 
 /// As `load_schema` with `manager_roles` in the core rules, and also the compiled schema (JSON text) of core,
@@ -49,14 +50,24 @@ pub(crate) async fn compiled_schemas_with_files(
     let mut schema = Schema::from_compiled(&PackageName::core(), &core).context(invalid)?;
     let mut texts = vec![(PackageName::core(), core)];
     for package in packages {
-        let file = format!("packages/{}/schema.ts", package.name);
-        if !package.dir.join("schema.ts").is_file() {
-            continue;
-        }
-        let compiled = evaluate(app, package, &file, read).await?;
+        let (compiled, file) = match (package.local_dir(), package.rust()) {
+            (Some(dir), _) => {
+                if !dir.join("schema.ts").is_file() {
+                    continue;
+                }
+                let file = format!("packages/{}/schema.ts", package.name);
+                (evaluate(app, package, &file, read).await?, format!("the schema {file}"))
+            }
+            // The schema of a Rust package is compiled into the binary (ruling 4).
+            (None, Some(rust)) => match rust.decl().schema {
+                Some(json) => (json.to_string(), format!("the schema of the Rust package {}", package.name)),
+                None => continue,
+            },
+            (None, None) => continue,
+        };
         let part = Schema::from_compiled_with_peers(&package.name, &compiled, &peers_of(package)?)
-            .with_context(|| format!("the schema {file} is not valid"))?;
-        schema.merge(part).with_context(|| format!("the schema {file} cannot be merged with the schemas before it"))?;
+            .with_context(|| format!("{file} is not valid"))?;
+        schema.merge(part).with_context(|| format!("{file} cannot be merged with the schemas before it"))?;
         texts.push((package.name.clone(), compiled));
     }
     schema.validate().context("the schema of the app is not valid")?;

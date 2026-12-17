@@ -2,24 +2,59 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, bail};
 use ferrobase_data::{PackageName, Schema};
+use ferrobase_js::{Catalogue, CatalogueError, PoolSettings};
 use ferrobase_packages::{
     manifest::{CompiledManifest, ManifestError},
+    rust::compile_rust,
+    rust_package::{RustPackage, RustPackages},
     set::check_set,
     version::PackageVersion,
 };
 
+/// Where the code of a package comes from.
+pub enum PackageSource {
+    /// A directory of the app.
+    Local {
+        /// The directory `packages/<name>` of the app.
+        dir: PathBuf,
+    },
+    /// A Rust package of the binary.
+    Rust(Arc<dyn RustPackage>),
+}
+
 /// One package of the base set.
 pub struct Package {
-    /// The name of the package; it is the name of its directory.
+    /// The name of the package; for a local package it is the name of its directory.
     pub name: PackageName,
-    /// The directory `packages/<name>` of the app.
-    pub dir: PathBuf,
+    /// Where its code comes from.
+    pub source: PackageSource,
     /// The compiled manifest.
     pub manifest: CompiledManifest,
+}
+
+impl Package {
+    /// The directory of a local package; `None` for a Rust package.
+    #[must_use]
+    pub fn local_dir(&self) -> Option<&Path> {
+        match &self.source {
+            PackageSource::Local { dir } => Some(dir),
+            PackageSource::Rust(_) => None,
+        }
+    }
+
+    /// The Rust package; `None` for a JS package.
+    #[must_use]
+    pub fn rust(&self) -> Option<&Arc<dyn RustPackage>> {
+        match &self.source {
+            PackageSource::Local { .. } => None,
+            PackageSource::Rust(package) => Some(package),
+        }
+    }
 }
 
 /// Every failure of the directories and manifests of `packages/`, in the order of the package names. A caller that gets
@@ -58,6 +93,8 @@ pub struct App {
     /// The compiled schema JSON of core (with the manager roles filled in) and of each package that has a
     /// `schema.ts`, as (package, JSON), core first. The schema version hashes them.
     pub compiled: Vec<(String, String)>,
+    /// The available Rust packages (ruling 7); the base set holds the installed ones.
+    pub rust: RustPackages,
 }
 
 /// What a scan of `packages/` found: the directories that can be packages, and the entries that cannot.
@@ -166,18 +203,29 @@ pub(crate) fn packages(dir: &Path) -> anyhow::Result<Vec<PackageDir>> {
     Ok(scan.listed)
 }
 
-/// The base set of the app in `dir`: each directory of `packages/` with its manifest, checked as a set, in dependency
-/// order. `read` gets each file that the manifest bundles read.
+/// An installed Rust package and its compiled manifest.
+type Installed = (Arc<dyn RustPackage>, CompiledManifest);
+
+/// The base set of the app in `dir`: each directory of `packages/` with its manifest, and each installed Rust package
+/// of `rust` (ruling 8), checked as a set, in dependency order. `read` gets each file that the manifest bundles read.
 ///
 /// # Errors
-/// `package_source_later` (a `ManifestError`) for a name in `package.json` at `ferrobase.packages`; a
-/// [`PackageLoadFailed`] with each directory that is not a package directory (`manifest_name`, `manifest_path`) and each
-/// error of `load_manifest` of a manifest (`manifest_missing` and the others), in the order of the names; the failures of
-/// `check_set` (a `SetCheckFailed` in the chain, one line for each, with its code); an error that is not a `ManifestError`
-/// (a thread that panicked, a file that cannot be read) at once.
-pub(crate) async fn base_set(dir: &Path, read: &mut BTreeSet<PathBuf>) -> anyhow::Result<Vec<Package>> {
+/// `package_unavailable` (a `ManifestError`) for a bare name in `package.json` at `ferrobase.packages` that `rust` lacks;
+/// `package_source_later` for a name of a source that is not built; a [`PackageLoadFailed`] with each directory that is not
+/// a package directory (`manifest_name`, `manifest_path`), each directory that has the name of a package of the binary
+/// (`package_name_reserved_by_binary`) and each error of `load_manifest` of a manifest (`manifest_missing` and the
+/// others), in the order of the names; the failures of `check_set` (a `SetCheckFailed` in the chain, one line for each,
+/// with its code); an error that is not a `ManifestError` (a thread that panicked, a file that cannot be read) at once.
+pub(crate) async fn base_set(dir: &Path, read: &mut BTreeSet<PathBuf>, rust: &RustPackages) -> anyhow::Result<Vec<Package>> {
     let Scan { listed, mut failed } = scan(dir)?;
-    check_package_sources(dir)?;
+    let named = check_package_sources(dir, rust)?;
+    // A name of the binary is not a directory name (spec 6.1): one namespace.
+    let (reserved, listed): (Vec<_>, Vec<_>) = listed.into_iter().partition(|entry| rust.find(entry.name.as_str()).is_some());
+    for entry in reserved {
+        let name = entry.name.as_str();
+        let message = format!("the package name {name} is a Rust package of the binary: rename the directory packages/{name}");
+        failed.push(directory_failure("package_name_reserved_by_binary", name, message));
+    }
     let mut manifests = Vec::with_capacity(listed.len());
     let mut loaded = Vec::with_capacity(listed.len());
     for entry in listed {
@@ -193,43 +241,105 @@ pub(crate) async fn base_set(dir: &Path, read: &mut BTreeSet<PathBuf>) -> anyhow
         failed.sort_by(|a, b| a.package.cmp(&b.package));
         return Err(PackageLoadFailed(failed).into());
     }
-    let listed = loaded;
+    let installed = install_rust(&named, &manifests, rust)?;
+    let mut all = manifests.clone();
+    all.extend(installed.iter().map(|(_, manifest)| manifest.clone()));
     let binary =
         PackageVersion::parse(env!("CARGO_PKG_VERSION")).context("the version of the ferrobase binary is not a package version")?;
-    let order = check_set(&manifests, &binary)?;
-    let mut by_name: BTreeMap<String, Package> = listed
-        .into_iter()
-        .zip(manifests)
-        .map(|(entry, manifest)| (manifest.name.clone(), Package { name: entry.name, dir: entry.dir, manifest }))
-        .collect();
+    let order = check_set(&all, &binary)?;
+    let mut by_name: BTreeMap<String, Package> = BTreeMap::new();
+    for (entry, manifest) in loaded.into_iter().zip(manifests) {
+        by_name.insert(manifest.name.clone(), Package { name: entry.name, source: PackageSource::Local { dir: entry.dir }, manifest });
+    }
+    for (package, manifest) in installed {
+        let name = PackageName::parse(package.decl().name)
+            .with_context(|| format!("the Rust package {} has no valid name", package.decl().name))?;
+        by_name.insert(manifest.name.clone(), Package { name, source: PackageSource::Rust(package), manifest });
+    }
     Ok(order.iter().filter_map(|name| by_name.remove(name.as_str())).collect())
 }
 
+/// The Rust packages that the app installs (ruling 8): each package that `named` gives, and each required peer, also of a
+/// Rust package, that is an available Rust package and is not installed yet. An optional peer installs nothing.
+fn install_rust(named: &[String], js: &[CompiledManifest], rust: &RustPackages) -> anyhow::Result<Vec<Installed>> {
+    let mut installed: Vec<Installed> = Vec::new();
+    let mut wanted: std::collections::VecDeque<(String, String)> = js
+        .iter()
+        .flat_map(|manifest| manifest.required_peers().into_iter().map(|peer| (manifest.name.clone(), peer.to_string())))
+        .collect();
+    let mut add = |package: &Arc<dyn RustPackage>, wanted: &mut std::collections::VecDeque<(String, String)>| -> anyhow::Result<()> {
+        let manifest = compile_rust(package.decl())?;
+        wanted.extend(manifest.required_peers().into_iter().map(|peer| (manifest.name.clone(), peer.to_string())));
+        installed.push((package.clone(), manifest));
+        Ok(())
+    };
+    let mut seen = BTreeSet::new();
+    for name in named {
+        // A name that `check_package_sources` passed is an available package.
+        if let Some(package) = rust.find(name).filter(|_| seen.insert(name.clone())) {
+            add(package, &mut wanted)?;
+        }
+    }
+    while let Some((needer, peer)) = wanted.pop_front() {
+        let Some(package) = rust.find(&peer).filter(|_| seen.insert(peer.clone())) else { continue };
+        tracing::info!(
+            package = %peer,
+            needed_by = %needer,
+            "rust_package_added_as_peer: the package {peer} is installed because the package {needer} needs it"
+        );
+        add(package, &mut wanted)?;
+    }
+    Ok(installed)
+}
+
 /// `ferrobase.packages` of `package.json` names packages that come from a source (ruling 12 of plan 4a-1): a bare name is
-/// a Rust package and a name with `@` or `/` is an npm package. This version has neither source; an empty list is fine.
-fn check_package_sources(dir: &Path) -> anyhow::Result<()> {
+/// a Rust package of the binary and a name with `@` or `/` is an npm package, which no version builds yet. The result is
+/// the bare names; an empty list is fine.
+fn check_package_sources(dir: &Path, rust: &RustPackages) -> anyhow::Result<Vec<String>> {
     let file = dir.join("package.json");
     let text = match std::fs::read_to_string(&file) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error).with_context(|| format!("cannot read {}", file.display())),
     };
     let json: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("{} is not JSON", file.display()))?;
     let Some(packages) = json.get("ferrobase").and_then(|ferrobase| ferrobase.get("packages")) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
-    if packages.as_array().is_some_and(Vec::is_empty) {
-        return Ok(());
-    }
-    Err(anyhow::Error::new(ManifestError {
-        code: "package_source_later",
-        package: String::new(),
-        file: "package.json".to_string(),
-        field: "ferrobase.packages".to_string(),
-        message:
-            "ferrobase.packages names packages from a source, which this version cannot load; make each package a directory of packages/"
+    let refuse = |code: &'static str, package: &str, message: String| {
+        anyhow::Error::new(ManifestError {
+            code,
+            package: package.to_string(),
+            file: "package.json".to_string(),
+            field: "ferrobase.packages".to_string(),
+            message,
+        })
+    };
+    let later = |package: &str| {
+        refuse(
+            "package_source_later",
+            package,
+            "ferrobase.packages names a package from a source, which this version cannot load; name a package of the binary, or make the package a directory of packages/"
                 .to_string(),
-    }))
+        )
+    };
+    let Some(list) = packages.as_array() else {
+        return Err(later(""));
+    };
+    let mut names = Vec::with_capacity(list.len());
+    for item in list {
+        let Some(name) = item.as_str() else { return Err(later("")) };
+        let shown: String = name.chars().take(40).flat_map(char::escape_debug).collect();
+        if name.contains('@') || name.contains('/') {
+            return Err(later(&shown));
+        }
+        if rust.find(name).is_none() {
+            let message = format!("ferrobase.packages names {shown}, which is not a Rust package of this binary");
+            return Err(refuse("package_unavailable", &shown, message));
+        }
+        names.push(name.to_string());
+    }
+    Ok(names)
 }
 
 impl App {
@@ -240,8 +350,8 @@ impl App {
     /// # Errors
     /// An app directory that is not there; each error of `base_set`; a schema that does not build, is not valid or cannot
     /// be merged (the error names the file).
-    pub async fn load(dir: &Path, manager_roles: &[String]) -> anyhow::Result<App> {
-        App::load_with_files(dir, &mut BTreeSet::new(), manager_roles).await
+    pub async fn load(dir: &Path, manager_roles: &[String], rust: RustPackages) -> anyhow::Result<App> {
+        App::load_with_files(dir, &mut BTreeSet::new(), manager_roles, rust).await
     }
 
     /// As `load`; `read` gets each file that the schema bundles read (canonical), also when the load fails: the dev
@@ -249,17 +359,59 @@ impl App {
     ///
     /// # Errors
     /// As `load`.
-    pub async fn load_with_files(dir: &Path, read: &mut BTreeSet<PathBuf>, manager_roles: &[String]) -> anyhow::Result<App> {
-        let packages = base_set(dir, read).await?;
+    pub async fn load_with_files(
+        dir: &Path,
+        read: &mut BTreeSet<PathBuf>,
+        manager_roles: &[String],
+        rust: RustPackages,
+    ) -> anyhow::Result<App> {
+        let packages = base_set(dir, read, &rust).await?;
         let (schema, texts) = crate::schema::compiled_schemas_with_files(dir, &packages, read, manager_roles).await?;
         let compiled = texts.into_iter().map(|(name, json)| (name.to_string(), json)).collect();
-        Ok(App { dir: dir.to_path_buf(), schema, packages, compiled })
+        Ok(App { dir: dir.to_path_buf(), schema, packages, compiled, rust })
+    }
+
+    /// The registries of the installed Rust packages, in dependency order (ruling 20). The core declares none, and an
+    /// inactive package keeps its registries.
+    ///
+    /// # Errors
+    /// Two registries with one name: each decl is checked alone, so this is a bug of the binary.
+    pub fn catalogue(&self) -> Result<Catalogue, CatalogueError> {
+        let decls: Vec<_> =
+            self.packages.iter().filter_map(Package::rust).flat_map(|package| package.decl().registries.iter().copied()).collect();
+        Catalogue::new(&decls)
+    }
+
+    /// The installed packages and their peers (ruling 21): the packages that the code of a package may address.
+    ///
+    /// # Errors
+    /// A peer name that is not a package name: the manifest check refuses it before.
+    pub fn access(&self) -> anyhow::Result<ferrobase_data::PackageAccess> {
+        let mut packages = BTreeMap::new();
+        for package in &self.packages {
+            packages.insert(package.name.clone(), crate::schema::peers_of(package)?);
+        }
+        Ok(ferrobase_data::PackageAccess::new(packages).with_relations_of(&self.schema))
+    }
+
+    /// `base` with the catalogue and the package settings of this app (ruling 20).
+    ///
+    /// # Errors
+    /// The catalogue does not build (see [`App::catalogue`]).
+    pub fn pool_settings(&self, base: PoolSettings, config: Arc<ferrobase_js::PackageConfig>) -> anyhow::Result<PoolSettings> {
+        Ok(PoolSettings {
+            registries: self.catalogue().context("the registries of the Rust packages are not valid")?,
+            package_config: config,
+            ..base
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{collections::BTreeSet, path::Path};
+
+    use ferrobase_packages::rust_package::RustPackages;
 
     use super::App;
     use crate::{
@@ -272,9 +424,9 @@ mod tests {
     async fn the_schema_version_has_the_manager_roles() {
         let dir = tempfile::tempdir().expect("dir");
         let managers = vec!["owner".to_string(), "admin".to_string()];
-        let none = App::load(dir.path(), &[]).await.expect("app");
-        let owners = App::load(dir.path(), &managers).await.expect("app");
-        let again = App::load(dir.path(), &managers).await.expect("app");
+        let none = App::load(dir.path(), &[], RustPackages::default()).await.expect("app");
+        let owners = App::load(dir.path(), &managers, RustPackages::default()).await.expect("app");
+        let again = App::load(dir.path(), &managers, RustPackages::default()).await.expect("app");
         let version = |app: &App| schema_version(&app.compiled, &[]);
         assert_ne!(version(&none), version(&owners));
         assert_eq!(version(&owners), version(&again));
@@ -305,7 +457,7 @@ mod tests {
         .unwrap();
         std::fs::write(app.join("packages/notes/h2.ts"), "export const x = ;\n").unwrap();
         let mut read = BTreeSet::new();
-        assert!(App::load_with_files(&app, &mut read, &[]).await.is_err());
+        assert!(App::load_with_files(&app, &mut read, &[], RustPackages::default()).await.is_err());
         assert!(read.contains(&app.join("packages/notes/schema.ts")), "{read:#?}");
         assert!(read.contains(&app.join("packages/notes/h2.ts")), "{read:#?}");
     }

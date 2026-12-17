@@ -123,7 +123,11 @@ pub struct GenerateArgs {
 /// The package of the app with this name. Core is refused: its migrations are embedded in the binary.
 fn find_package<'a>(packages: &'a [Package], app: &Path, name: &str) -> anyhow::Result<&'a Package> {
     refuse_core(name)?;
-    packages.iter().find(|package| package.name.as_str() == name).ok_or_else(|| no_such_package(app, name))
+    let package = packages.iter().find(|package| package.name.as_str() == name).ok_or_else(|| no_such_package(app, name))?;
+    if package.rust().is_some() {
+        bail!("the migrations of the Rust package {name} are embedded in the ferrobase binary and cannot be changed with this command");
+    }
+    Ok(package)
 }
 
 fn refuse_core(name: &str) -> anyhow::Result<()> {
@@ -149,11 +153,12 @@ async fn find_one_package(app: &Path, name: &str) -> anyhow::Result<Package> {
         return Err(no_such_package(app, name));
     };
     let manifest = crate::manifest::load_manifest(app, name, &mut BTreeSet::new()).await?;
-    Ok(Package { name: package, dir, manifest })
+    Ok(Package { name: package, source: crate::app::PackageSource::Local { dir }, manifest })
 }
 
+/// The migrations of a package: its directory, or for a Rust package the files of its decl.
 fn migrations_of(package: &Package) -> anyhow::Result<PackageMigrations> {
-    Ok(PackageMigrations::from_dir(package.name.clone(), &package.dir.join("migrations"))?)
+    crate::backend::package_migrations(package)
 }
 
 /// The migrations of every package of the app, in dependency order. `generate` and `check` run all of them, as `serve`
@@ -260,7 +265,8 @@ pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
         bail!("--name must be one or more of a-z, 0-9 and _ ([a-z0-9_]+); {:?} is not", args.name);
     }
     let decisions = args.flags.decisions()?;
-    let packages = base_set(&args.app, &mut BTreeSet::new()).await?;
+    let rust = crate::rust_packages::compiled_in()?;
+    let packages = base_set(&args.app, &mut BTreeSet::new(), &rust).await?;
     let package = find_package(&packages, &args.app, &args.package)?;
     let schema = crate::schema::compiled_schemas(&args.app, &packages, &[]).await?.0;
     let all = all_migrations(&packages)?;
@@ -305,7 +311,8 @@ pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
             text
         }
     } else {
-        write_new(&package.dir.join("migrations"), &file_name, &text)?;
+        let dir = package.local_dir().with_context(|| format!("the package {} has no directory", package.name))?;
+        write_new(&dir.join("migrations"), &file_name, &text)?;
         if args.json { document(&written_json(&migration, &path, "written")) } else { format!("{path}\n") }
     };
     let stderr = if args.json { String::new() } else { warnings(&migration, &path) };
@@ -439,7 +446,8 @@ fn needs_decision(args: &GenerateArgs, needed: &[Needed]) -> Outcome {
 /// A package that is not there, a schema that does not load, and migration files that the runner
 /// refuses (a bad name, a gap, a duplicate, a file that does not parse or whose SQL fails).
 pub async fn check(app: &Path, package: Option<&str>, json: bool) -> anyhow::Result<Outcome> {
-    let packages = base_set(app, &mut BTreeSet::new()).await?;
+    let rust = crate::rust_packages::compiled_in()?;
+    let packages = base_set(app, &mut BTreeSet::new(), &rust).await?;
     let listed: Vec<&Package> = match package {
         Some(name) => vec![find_package(&packages, app, name)?],
         None => packages.iter().collect(),
@@ -507,7 +515,8 @@ pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outco
     let file = database_file(data)?;
     let mut all = vec![core_package::migrations()];
     // A set that fails its check still has migrations to list: the errors are shown, and the packages are in name order.
-    let (order, errors) = match base_set(app, &mut BTreeSet::new()).await {
+    let rust = crate::rust_packages::compiled_in()?;
+    let (order, errors) = match base_set(app, &mut BTreeSet::new(), &rust).await {
         Ok(packages) => {
             for package in &packages {
                 all.push(migrations_of(package)?);
@@ -588,10 +597,12 @@ pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outco
 /// no database. It has two write runtimes and a server session, because the pool refuses a bundle with jobs or `after`
 /// hooks when it has none (as `backend::check_load`).
 async fn steps_pool(app: &Path) -> anyhow::Result<std::sync::Arc<ferrobase_js::Pool>> {
-    let app = crate::app::App::load(app, &[]).await?;
+    let app = crate::app::App::load(app, &[], crate::rust_packages::compiled_in()?).await?;
     let mut read = BTreeSet::new();
     let bundle = crate::backend::build_server(&app, &mut read).await?;
     let settings = ferrobase_js::PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..Default::default() };
+    // The catalogue only: a data step loads against it; the settings of the packages are not needed.
+    let settings = app.pool_settings(settings, Default::default())?;
     crate::backend::start_pool(bundle, app.schema.clone(), settings, std::sync::Arc::new(ferrobase_data::SystemTimer)).await
 }
 
@@ -687,8 +698,10 @@ pub async fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) 
 /// A package that is not there or has no `schema.ts`, and a schema that does not load (the error names
 /// the file and the reason).
 pub async fn print_schema(app: &Path, package: &str, pretty: bool) -> anyhow::Result<Outcome> {
-    let packages = base_set(app, &mut BTreeSet::new()).await?;
-    let package = find_package(&packages, app, package)?;
+    let rust = crate::rust_packages::compiled_in()?;
+    let packages = base_set(app, &mut BTreeSet::new(), &rust).await?;
+    refuse_core(package)?;
+    let package = packages.iter().find(|candidate| candidate.name.as_str() == package).ok_or_else(|| no_such_package(app, package))?;
     // The package texts do not depend on the manager roles; only core's text has them.
     let (_, texts) = crate::schema::compiled_schemas(app, &packages, &[]).await?;
     let Some((_, text)) = texts.into_iter().find(|(name, _)| *name == package.name) else {

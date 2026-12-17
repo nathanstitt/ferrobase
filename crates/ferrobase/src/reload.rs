@@ -224,6 +224,9 @@ pub(crate) struct ServeSource {
     /// The name and the version of each package of the base set at the start ([`base_set_of`]): a reload does not load
     /// another base set (4c makes that an operation).
     pub(crate) base_set: Vec<(String, String)>,
+    /// The available Rust packages of the running server: the candidate loads with the same value, so that the base sets
+    /// compare.
+    pub(crate) rust: ferrobase_packages::rust_package::RustPackages,
     /// The number of the last reload build.
     pub(crate) builds: AtomicU64,
     /// The start-time settings of auth (1c): the manager roles of the core rules, and the policy of the HTML answers of
@@ -238,7 +241,8 @@ pub(crate) fn base_set_of(app: &App) -> Vec<(String, String)> {
 
 impl ServeSource {
     async fn candidate(&self) -> Result<Candidate, Refusal> {
-        let app = App::load(&self.app_dir, &self.auth.manager_roles).await.map_err(|error| Refusal::new("app", &error))?;
+        let app =
+            App::load(&self.app_dir, &self.auth.manager_roles, self.rust.clone()).await.map_err(|error| Refusal::new("app", &error))?;
         let base_set = base_set_of(&app);
         if base_set != self.base_set {
             let detail = format!(

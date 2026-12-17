@@ -1,0 +1,368 @@
+//! A Rust package in the app (plan 4b, Task 5): the test package `fbtest` is installed by name or by a peer, its records,
+//! migrations and schema are in the database, its private tables are closed to server code, and its settings are
+//! checked. The servers are `ferrobase-test serve` (it has the hidden flag `--test-without-rust-package`).
+//!
+//! Test rules: no sleep, no poll, no time bound, no random input. A test waits on the ready line and on the exit of the
+//! process; the log is read after the process ended.
+#[allow(dead_code, reason = "this binary uses a part of the helpers")]
+mod common;
+
+use std::{io::Read as _, os::unix::fs::PermissionsExt as _, path::Path, process::Stdio, thread::JoinHandle};
+
+use common::{PUBLIC_URL, Server, example_copy, exit_output, ferrobase, ferrobase_test, start_command};
+use serde_json::{Value, json};
+
+/// The app of the example, with `ferrobase.packages` of its `package.json` set to `names`.
+fn app_naming(names: &[&str]) -> tempfile::TempDir {
+    let app = example_copy();
+    name_packages(app.path(), names);
+    app
+}
+
+fn name_packages(app: &Path, names: &[&str]) {
+    let file = app.join("package.json");
+    let mut package: Value = match std::fs::read_to_string(&file) {
+        Ok(text) => serde_json::from_str(&text).unwrap(),
+        Err(_) => json!({}),
+    };
+    package["ferrobase"]["packages"] = json!(names);
+    std::fs::write(file, package.to_string()).unwrap();
+}
+
+fn private_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+/// The manifest of a JS package with server code, with the peers `peers` and the extra manifest text `extra`.
+fn write_package(app: &Path, name: &str, peers: &[&str], extra: &str, code: &str) {
+    let dir = app.join("packages").join(name);
+    std::fs::create_dir_all(dir.join("server")).unwrap();
+    let mut versions = vec!["ferrobase: '*'".to_string()];
+    versions.extend(peers.iter().map(|peer| format!("{peer}: '*'")));
+    let text = format!(
+        "export default {{ name: '{name}', version: '1.0.0', description: 'Test package {name}', peerVersions: {{ {} }}, server: 'server/index.ts'{extra} }}\n",
+        versions.join(", ")
+    );
+    std::fs::write(dir.join("manifest.ts"), text).unwrap();
+    std::fs::write(dir.join("server/index.ts"), code).unwrap();
+}
+
+/// A server of `ferrobase-test serve`, and its log (stderr) that a thread drains.
+struct Logged {
+    server: Server,
+    log: JoinHandle<String>,
+}
+
+impl Logged {
+    /// Stops the server in order, and gives its whole log.
+    fn stop(self) -> String {
+        drop(self.server);
+        self.log.join().unwrap()
+    }
+}
+
+fn serve_args(app: &Path, data: &Path) -> Vec<String> {
+    ["serve", "--app", app.to_str().unwrap(), "--data", data.to_str().unwrap(), "--port", "0", "--public-url", PUBLIC_URL]
+        .map(String::from)
+        .to_vec()
+}
+
+fn serve_command(app: &Path, data: &Path, env: &[(&str, &str)], more: &[&str]) -> std::process::Command {
+    let args = serve_args(app, data);
+    let mut command = ferrobase_test(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    command.args(more).env("RUST_LOG", "ferrobase=info");
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command
+}
+
+/// Starts the server and waits for its ready line.
+fn start(app: &Path, data: &Path, env: &[(&str, &str)], more: &[&str]) -> Logged {
+    let mut command = serve_command(app, data, env, more);
+    let mut server = start_command(command.stderr(Stdio::piped()));
+    let mut stderr = server.child.stderr.take().unwrap();
+    let log = std::thread::spawn(move || {
+        let mut text = String::new();
+        stderr.read_to_string(&mut text).unwrap();
+        text
+    });
+    Logged { server, log }
+}
+
+/// A start that must stop: its exit code and its stderr.
+fn refused(app: &Path, data: &Path, env: &[(&str, &str)], more: &[&str]) -> (Option<i32>, String) {
+    let output = exit_output(&mut serve_command(app, data, env, more));
+    (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+fn database(data: &Path) -> rusqlite::Connection {
+    ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+}
+
+fn rows(data: &Path, sql: &str) -> Vec<Vec<String>> {
+    let db = database(data);
+    let mut statement = db.prepare(sql).unwrap();
+    let columns = statement.column_count();
+    statement
+        .query_map([], |row| (0..columns).map(|index| row.get::<_, String>(index)).collect::<Result<Vec<_>, _>>())
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn has_table(data: &Path, name: &str) -> bool {
+    !rows(data, &format!("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = '{name}'")).is_empty()
+}
+
+fn ledger(data: &Path) -> Vec<Vec<String>> {
+    rows(data, "SELECT package, name, checksum FROM _migrations ORDER BY package, name")
+}
+
+fn get(server: &Server, path: &str) -> (u16, String) {
+    match ureq::get(&format!("{}{path}", server.url)).call() {
+        Ok(response) => (response.status(), response.into_string().unwrap()),
+        Err(ureq::Error::Status(code, response)) => (code, response.into_string().unwrap()),
+        Err(error) => panic!("{path}: {error}"),
+    }
+}
+
+/// P1: a package named in `package.json` is installed: its row, its migrations and its tables. The twin names none.
+#[test]
+fn a_named_rust_package_is_installed() {
+    let app = app_naming(&["fbtest"]);
+    let data = private_dir();
+    // The ready line is asserted by `start_command`.
+    let logged = start(app.path(), data.path(), &[("FERROBASE_PKG_FBTEST_TOKEN", "t1")], &[]);
+    drop(logged.stop());
+
+    let packages = rows(data.path(), "SELECT name, kind, origin, source, version FROM _packages WHERE name = 'fbtest'");
+    assert_eq!(
+        packages,
+        [["fbtest", "rust", "app", r#"{"builtin":"ferrobase-pkg-fbtest"}"#, env!("CARGO_PKG_VERSION")].map(String::from).to_vec()]
+    );
+    assert_eq!(
+        rows(data.path(), "SELECT package, name FROM _migrations WHERE package = 'fbtest' ORDER BY name"),
+        [["fbtest", "0001_items.sql"], ["fbtest", "0002_tokens.sql"]].map(|row| row.map(String::from).to_vec())
+    );
+    assert!(has_table(data.path(), "fbtest_items") && has_table(data.path(), "_fbtest_tokens"));
+
+    let twin = app_naming(&[]);
+    let twin_data = private_dir();
+    drop(start(twin.path(), twin_data.path(), &[], &[]).stop());
+    assert!(rows(twin_data.path(), "SELECT name FROM _packages WHERE name = 'fbtest'").is_empty());
+    assert!(!has_table(twin_data.path(), "_fbtest_tokens") && !has_table(twin_data.path(), "fbtest_items"));
+}
+
+/// P2: a binary that lacks an installed Rust package stops before any migration. The stored row of an app that does not
+/// name the package is judged by the row alone.
+#[test]
+fn an_installed_rust_package_that_the_binary_lacks_stops() {
+    let app = app_naming(&["fbtest"]);
+    let data = private_dir();
+    drop(start(app.path(), data.path(), &[], &[]).stop());
+    let before = ledger(data.path());
+    assert!(before.iter().any(|row| row[0] == "fbtest"), "{before:?}");
+
+    // The name is in `package.json`: the base set refuses it first.
+    let (code, stderr) = refused(app.path(), data.path(), &[], &["--test-without-rust-package", "fbtest"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("package_unavailable") && stderr.contains("fbtest"), "{stderr}");
+    assert_eq!(ledger(data.path()), before);
+
+    // The app does not name it: the stored row of kind `rust` is the only witness. A new migration would show a run.
+    let bare = app_naming(&[]);
+    std::fs::write(
+        bare.path().join("packages/notes/migrations/0006_probe.sql"),
+        "-- ferrobase migration, format 1\n-- up\nUPDATE \"notes_notes\" SET \"title\" = \"title\";\n-- down\nSELECT 1;\n",
+    )
+    .unwrap();
+    let (code, stderr) = refused(bare.path(), data.path(), &[], &["--test-without-rust-package", "fbtest"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("package_unavailable") && stderr.contains("fbtest"), "{stderr}");
+    assert!(!stderr.contains("package_removed"), "{stderr}");
+    assert_eq!(ledger(data.path()), before, "no migration ran");
+
+    // The twin with the package in the binary: the row is a Rust package that the app no longer installs.
+    let (code, stderr) = refused(bare.path(), data.path(), &[], &[]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("package_removed") && stderr.contains("fbtest"), "{stderr}");
+    assert!(!stderr.contains("packages/fbtest"), "a Rust package has no directory: {stderr}");
+    assert_eq!(ledger(data.path()), before, "no migration ran");
+
+    // The twin start with the package named passes.
+    drop(start(app.path(), data.path(), &[], &[]).stop());
+}
+
+/// The failures of `ferrobase package check --app <dir> --json`: (code, package).
+fn check_failures(app: &Path) -> (Option<i32>, Value) {
+    let output = ferrobase(&["package", "check", "--app", app.to_str().unwrap(), "--json"]).output().unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+    (output.status.code(), value)
+}
+
+fn codes(value: &Value) -> Vec<String> {
+    value["failures"].as_array().unwrap().iter().map(|failure| failure["code"].as_str().unwrap().to_string()).collect()
+}
+
+/// P3: the names of the binary are not directory names; a bare name that the binary lacks, and a name of a source that
+/// is not built, are refused with their codes.
+#[test]
+fn names_of_the_binary() {
+    let app = private_dir();
+    let manifest = |name: &str| {
+        let dir = app.path().join("packages").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.ts"),
+            format!("export default {{ name: '{name}', version: '1.0.0', description: 'Test package {name}', peerVersions: {{ ferrobase: '*' }} }}\n"),
+        )
+        .unwrap();
+    };
+    manifest("fbtest");
+    let (code, value) = check_failures(app.path());
+    assert_eq!(code, Some(1), "{value}");
+    assert_eq!(codes(&value), ["package_name_reserved_by_binary"], "{value}");
+    assert_eq!(value["failures"][0]["package"], "fbtest");
+    std::fs::remove_dir_all(app.path().join("packages/fbtest")).unwrap();
+
+    name_packages(app.path(), &["nosuch"]);
+    let (code, value) = check_failures(app.path());
+    assert_eq!((code, codes(&value)), (Some(1), vec!["package_unavailable".to_string()]), "{value}");
+    name_packages(app.path(), &["@acme/x"]);
+    let (code, value) = check_failures(app.path());
+    assert_eq!((code, codes(&value)), (Some(1), vec!["package_source_later".to_string()]), "{value}");
+
+    // The twin: the name of a package of the binary passes, and it is in the order.
+    name_packages(app.path(), &["fbtest"]);
+    let (code, value) = check_failures(app.path());
+    assert_eq!(code, Some(0), "{value}");
+    assert_eq!(value["order"], json!(["fbtest"]));
+}
+
+const PEER_ROUTE: &str = "import { registries, routes } from 'ferrobase:server'
+registries.provide('fbtest.labels', 'from-crm')
+routes.get('/peer', async (request, ctx) => new Response(String((await ctx.admin.db.find('fbtest/items', {})).length)), { public: true })
+";
+
+/// A route that runs `db.find` of the collection of `fbtest` and answers its error code.
+const FIND_ROUTE: &str = "import { routes } from 'ferrobase:server'
+routes.get('/peer', async (request, ctx) => {
+    try { return new Response(String((await ctx.admin.db.find('fbtest/items', {})).length)) }
+    catch (error) { return Response.json({ error: error.code }) }
+}, { public: true })
+";
+
+/// P4: a JS package that needs `fbtest` as a peer gets it installed, with one `info` line, and its code reaches the
+/// registry and the collection. A package with no peer reaches neither.
+#[test]
+fn a_peer_reaches_a_rust_package() {
+    let app = app_naming(&[]);
+    write_package(app.path(), "crm", &["fbtest"], "", PEER_ROUTE);
+    let data = private_dir();
+    let logged = start(app.path(), data.path(), &[], &[]);
+    assert_eq!(get(&logged.server, "/api/crm/peer"), (200, "0".to_string()));
+    let log = logged.stop();
+    let added: Vec<&str> = log.lines().filter(|line| line.contains("rust_package_added_as_peer")).collect();
+    assert_eq!(added.len(), 1, "{log}");
+    assert!(added[0].contains("fbtest") && added[0].contains("crm"), "{}", added[0]);
+    assert_eq!(rows(data.path(), "SELECT kind, origin FROM _packages WHERE name = 'fbtest'"), [["rust", "app"].map(String::from).to_vec()]);
+
+    // The twins: `fbtest` is named, and `solo` has no peer.
+    let solo = app_naming(&["fbtest"]);
+    write_package(
+        solo.path(),
+        "solo",
+        &[],
+        "",
+        "import { registries } from 'ferrobase:server'\nregistries.provide('fbtest.labels', 'x')\n",
+    );
+    let (code, stderr) = refused(solo.path(), private_dir().path(), &[], &[]);
+    assert_eq!(code, Some(1), "{stderr}");
+    // The load error has the text of the refusal `registry_not_a_peer`, not its code.
+    assert!(stderr.contains("fbtest.labels") && stderr.contains("is not a peer of solo"), "{stderr}");
+
+    let solo2 = app_naming(&["fbtest"]);
+    write_package(solo2.path(), "solo2", &[], "", FIND_ROUTE);
+    write_package(solo2.path(), "crm", &["fbtest"], "", FIND_ROUTE);
+    let solo2_data = private_dir();
+    let logged = start(solo2.path(), solo2_data.path(), &[], &[]);
+    assert_eq!(get(&logged.server, "/api/solo2/peer"), (200, r#"{"error":"collection_not_a_peer"}"#.to_string()));
+    assert_eq!(get(&logged.server, "/api/crm/peer"), (200, "0".to_string()));
+    let log = logged.stop();
+    assert!(!log.contains("rust_package_added_as_peer"), "a named package is not added as a peer: {log}");
+}
+
+/// P5: server code cannot read or write a private table; the collection table of a peer is open.
+#[test]
+fn server_code_cannot_reach_a_private_table() {
+    let app = app_naming(&[]);
+    let code = "import { routes } from 'ferrobase:server'
+const answer = (run: (db: any) => Promise<unknown>) => async (request: unknown, ctx: any) => {
+    try { return Response.json({ rows: await run(ctx.admin.db) }) } catch (error: any) { return Response.json({ error: error.code }) }
+}
+routes.get('/read', answer((db) => db.sql`SELECT count(*) AS n FROM _fbtest_tokens`), { public: true })
+routes.get('/delete', answer((db) => db.sql`DELETE FROM _fbtest_tokens`), { public: true })
+routes.get('/items', answer((db) => db.sql`SELECT count(*) AS n FROM fbtest_items`), { public: true })
+";
+    write_package(app.path(), "crm", &["fbtest"], "", code);
+    let data = private_dir();
+    let logged = start(app.path(), data.path(), &[], &[]);
+    for path in ["/api/crm/read", "/api/crm/delete"] {
+        assert_eq!(get(&logged.server, path), (200, r#"{"error":"forbidden_sql"}"#.to_string()), "{path}");
+    }
+    let (status, body) = get(&logged.server, "/api/crm/items");
+    assert_eq!((status, serde_json::from_str::<Value>(&body).unwrap()), (200, json!({ "rows": [{ "n": 0 }] })));
+    drop(logged.stop());
+}
+
+const CRM_SETTINGS: &str = ", config: { syncDays: { type: 'int', default: 30, description: 'Days' } }";
+
+fn settings_app() -> tempfile::TempDir {
+    let app = app_naming(&["fbtest"]);
+    write_package(app.path(), "crm", &[], CRM_SETTINGS, "export {}\n");
+    app
+}
+
+fn config_file(data: &Path, text: &str) {
+    let file = data.join("ferrobase.toml");
+    std::fs::write(&file, text).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// P6: the keys of both kinds are known: a file with a key of each package gives no warning.
+#[test]
+fn settings_of_both_kinds() {
+    let app = settings_app();
+    let data = private_dir();
+    config_file(data.path(), "[pkg.crm]\nsyncDays = 7\n[pkg.fbtest]\ngreeting = \"hi\"\n");
+    let log = start(app.path(), data.path(), &[], &[]).stop();
+    assert!(!log.contains("unknown_package_setting"), "{log}");
+}
+
+/// P7: a typo in the env, a value of the wrong type, and a package that is not installed.
+#[test]
+fn bad_package_settings() {
+    let app = settings_app();
+    let (code, stderr) = refused(app.path(), private_dir().path(), &[("FERROBASE_PKG_FBTEST_GREETNG", "x")], &[]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("FERROBASE_PKG_FBTEST_GREETNG"), "{stderr}");
+
+    let (code, stderr) = refused(app.path(), private_dir().path(), &[("FERROBASE_PKG_CRM_SYNC_DAYS", "seven")], &[]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("package_setting_invalid") && stderr.contains("pkg.crm.syncDays"), "{stderr}");
+    assert!(!stderr.contains("seven"), "the text has no value: {stderr}");
+
+    // The twin: a good value starts.
+    drop(start(app.path(), private_dir().path(), &[("FERROBASE_PKG_CRM_SYNC_DAYS", "7")], &[]).stop());
+
+    // A package that is not installed is a warning only.
+    let data = private_dir();
+    config_file(data.path(), "[pkg.nosuch]\nx = 1\n");
+    let log = start(app.path(), data.path(), &[], &[]).stop();
+    let warned: Vec<&str> = log.lines().filter(|line| line.contains("unknown_package_setting")).collect();
+    assert_eq!(warned.len(), 1, "{log}");
+    assert!(warned[0].contains("WARN") && warned[0].contains("pkg.nosuch.x"), "{}", warned[0]);
+}

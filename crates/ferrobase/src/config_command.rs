@@ -175,7 +175,8 @@ async fn secret(command: SecretCommand, registry: Registry) -> Outcome {
 async fn with_package_keys(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Registry> {
     let mut registry = registry.clone();
     let dir = common.app.clone().unwrap_or_else(|| PathBuf::from("."));
-    for package in crate::app::base_set(&dir, &mut BTreeSet::new()).await? {
+    let rust = crate::rust_packages::compiled_in()?;
+    for package in crate::app::base_set(&dir, &mut BTreeSet::new(), &rust).await? {
         let name = package.name.as_str();
         let settings = package.manifest.config.keys().map(|key| PackageKey { key: key.clone(), secret: false });
         let secrets = package.manifest.secrets.keys().map(|key| PackageKey { key: key.clone(), secret: true });

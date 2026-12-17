@@ -33,6 +33,7 @@ pub mod migrate;
 pub mod ota;
 pub mod ota_command;
 pub mod package_command;
+pub mod package_settings;
 pub mod push_command;
 pub mod push_http;
 pub mod push_service;
@@ -569,6 +570,9 @@ pub struct TestSeams {
     pub panic_at_stop: bool,
     /// `--test-acme-root <path>`: the PEM roots of the ACME client, in place of the system roots (plan 1e-8, ruling 27).
     pub acme_root: Option<PathBuf>,
+    /// `--test-without-rust-package <name>`: the binary behaves as if it lacked this Rust package (the test of
+    /// `package_unavailable`).
+    pub without_rust: Vec<String>,
 }
 
 #[cfg(feature = "test-support")]
@@ -582,6 +586,7 @@ impl std::fmt::Debug for TestSeams {
             .field("hold_job_ends", &self.hold_job_ends)
             .field("panic_at_stop", &self.panic_at_stop)
             .field("acme_root", &self.acme_root)
+            .field("without_rust", &self.without_rust)
             .finish()
     }
 }
@@ -1401,6 +1406,19 @@ pub(crate) fn hook_timer(settings: &Settings) -> Arc<dyn HookTimer> {
     Arc::new(SystemTimer)
 }
 
+/// The Rust packages that this binary holds, for a start of `serve` or `dev`: with the feature `test-support`, without the
+/// packages that the seam `--test-without-rust-package` names.
+#[cfg_attr(not(feature = "test-support"), expect(unused_variables, reason = "only the test seams read the settings"))]
+pub(crate) fn rust_packages_of(settings: &Settings) -> anyhow::Result<ferrobase_packages::rust_package::RustPackages> {
+    #[cfg_attr(not(feature = "test-support"), expect(unused_mut, reason = "only the test seams remove a package"))]
+    let mut rust = rust_packages::compiled_in()?;
+    #[cfg(feature = "test-support")]
+    for name in &settings.test.without_rust {
+        rust = rust.without(name);
+    }
+    Ok(rust)
+}
+
 /// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users.
 async fn start(
     app_dir: &Path,
@@ -1416,13 +1434,16 @@ async fn start(
     // First, before anything reads or writes the data directory; held until the process ends.
     let lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
-    let registry = settings.registry_or_default()?;
+    let mut registry = settings.registry_or_default()?;
+    let rust = rust_packages_of(&settings)?;
     // The caller's layers (`serve` read them to check its own keys), else the start reads them now.
     let layers = match settings.layers.take() {
         Some(layers) => layers,
         None => serve_settings::layers(data, Some(app_dir), prebuilt, &settings.auth)?,
     };
-    let auth_inputs = auth_start(data, layers, &registry, auth_timer, &mut settings.sync.allowed_origins)?;
+    // Auth takes the layers; the settings of the packages are read after the app loads (ruling 12).
+    let package_layers = layers.clone();
+    let mut auth_inputs = auth_start(data, layers, &registry, auth_timer, &mut settings.sync.allowed_origins)?;
     // A bad backup key, or an S3 target with a schedule and no key, stops the start before the long steps. `test-server`
     // has no backup service.
     if settings.harness.is_none() {
@@ -1445,8 +1466,14 @@ async fn start(
         settings.mail.smtp_config(&public_host)?;
     }
     // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
-    let app = App::load(app_dir, &auth_inputs.settings.manager_roles).await?;
+    let app = App::load(app_dir, &auth_inputs.settings.manager_roles, rust.clone()).await?;
     let base_set = reload::base_set_of(&app);
+    let package_settings = package_settings::resolve_package_settings(&app, &package_layers, &mut registry)?;
+    for warning in &package_settings.warnings {
+        tracing::warn!(code = warning.code, "{}: {}", warning.code, warning.message);
+    }
+    auth_inputs.add_package_keys(package_settings.secret_keys, package_settings.restart_keys);
+    let package_config = package_settings.config;
     // A directory that does not verify stops the start before anything is built: no fallback to a build. It loads after
     // the app: the bundle of the build must have the packages of the app (plan 4a-2, ruling 14).
     let prebuilt_build = match prebuilt {
@@ -1490,7 +1517,7 @@ async fn start(
     // format quotes and escapes each text field (`log_format.rs`): an escape here again would double each backslash.
     tracing::info!(%build_id, files = site.len(), %source, "web files ready");
     let code_bytes: usize = server.modules.iter().map(|module| module.code.len()).sum();
-    let inputs = BackendInputs::of_build(app, server, templates)?;
+    let inputs = BackendInputs::of_build(app, server, templates, package_config.clone())?;
     // The native bundles of `--native` and `--prebuilt-native`: built (or read), imported and released, after the web
     // build and before the database opens. A failed build stops the start, as a failed web build does; a store that is
     // damaged does not (`release_at_start`).
@@ -1506,7 +1533,8 @@ async fn start(
     let updates = ota.as_ref().map(|service| ready_updates(service, native, &released));
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
     log_server_code_settings(&settings.server_code);
-    let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), settings.server_code.pool(), timer.clone())
+    let pool_settings = inputs.app.pool_settings(settings.server_code.pool(), package_config)?;
+    let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
     tracing::info!(%build_id, code_bytes, "server code loaded");
@@ -1589,6 +1617,7 @@ async fn start(
         source_maps,
         ledger,
         base_set,
+        rust,
         builds: std::sync::atomic::AtomicU64::new(0),
         auth: reload_settings,
     });
@@ -1802,7 +1831,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let log = crate::test_log::Capture::start();
         let _bounds = ferrobase_build::compiler_bounds::zero_bounds();
-        let loaded = crate::app::App::load(app.path(), &[]).await.unwrap();
+        let loaded = crate::app::App::load(app.path(), &[], Default::default()).await.unwrap();
         super::build_web(
             &loaded,
             Default::default(),

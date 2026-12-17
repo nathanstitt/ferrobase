@@ -1543,6 +1543,7 @@ async fn run(
                     hold_job_ends: test_hold_job_ends,
                     panic_at_stop: test_panic_at_stop,
                     acme_root: test_acme_root,
+                    without_rust: Vec::new(),
                 },
             };
             ferrobase::serve(&app, &data, values.port, values.source_maps, prebuilt.as_deref(), settings).await.map(done)

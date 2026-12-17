@@ -145,7 +145,22 @@ fn check_prints_the_order() {
     write_manifest(app.path(), "crm", &[("notes", "*")]);
     let ok = run(&["package", "check", "--app", text(app.path()), "--json"]);
     ok.assert_code(0);
-    assert_eq!(ok.json(), json!({"status": "ok", "order": ["notes", "crm"]}));
+    assert_eq!(
+        ok.json(),
+        json!({"status": "ok", "order": ["notes", "crm"], "packages": [
+            {"name": "notes", "kind": "js", "source": {"local": "packages/notes"}},
+            {"name": "crm", "kind": "js", "source": {"local": "packages/crm"}},
+        ]})
+    );
+    // A Rust package of the binary has the kind `rust` and its crate as the source.
+    std::fs::write(app.path().join("package.json"), r#"{"ferrobase": {"packages": ["fbtest"]}}"#).unwrap();
+    let rust = run(&["package", "check", "--app", text(app.path()), "--json"]);
+    rust.assert_code(0);
+    let value = rust.json();
+    let fbtest =
+        value["packages"].as_array().unwrap().iter().find(|package| package["name"] == "fbtest").unwrap_or_else(|| panic!("{value}"));
+    assert_eq!((fbtest["kind"].clone(), fbtest["source"].clone()), (json!("rust"), json!({"builtin": "ferrobase-pkg-fbtest"})));
+    std::fs::write(app.path().join("package.json"), "{}").unwrap();
     let plain = run(&["package", "check", "--app", text(app.path())]);
     plain.assert_code(0);
     assert_eq!(plain.stdout, "order: notes, crm\n");
@@ -178,8 +193,10 @@ fn check_gives_the_load_failures_and_the_later_source_with_their_codes() {
     assert_eq!(codes, [("manifest_missing", "crm"), ("manifest_name", "my_b")]);
 
     let later = example_copy();
-    std::fs::write(later.path().join("package.json"), r#"{"ferrobase": {"packages": ["mail"]}}"#).unwrap();
-    let failed = run(&["package", "check", "--app", text(later.path()), "--json"]);
-    failed.assert_code(1);
-    assert_eq!(failed.json()["failures"][0]["code"], "package_source_later");
+    for (name, code) in [("@acme/mail", "package_source_later"), ("mail", "package_unavailable")] {
+        std::fs::write(later.path().join("package.json"), format!(r#"{{"ferrobase": {{"packages": ["{name}"]}}}}"#)).unwrap();
+        let failed = run(&["package", "check", "--app", text(later.path()), "--json"]);
+        failed.assert_code(1);
+        assert_eq!(failed.json()["failures"][0]["code"], code, "{name}");
+    }
 }

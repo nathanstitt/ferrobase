@@ -1204,10 +1204,22 @@ impl DevSession {
             settings.auth.flags.push(("http.publicUrl".to_string(), url));
         }
         let timer: Arc<dyn ferrobase_sync::time::Timer> = Arc::new(ferrobase_sync::time::SystemTimer);
-        let registry = crate::serve_settings::dev_registry()?;
+        let mut registry = crate::serve_settings::dev_registry()?;
         let layers = crate::serve_settings::layers(&data, Some(&app), None, &settings.auth)?;
-        let auth = Arc::new(crate::auth_start(&data, layers, &registry, timer, &mut settings.sync.allowed_origins)?);
-        let inputs = Arc::new(BackendInputs::load(&app, &auth.settings.manager_roles).await?);
+        let package_layers = layers.clone();
+        let mut auth_inputs = crate::auth_start(&data, layers, &registry, timer, &mut settings.sync.allowed_origins)?;
+        let rust = crate::rust_packages_of(&settings)?;
+        let mut loaded = BackendInputs::load(&app, &auth_inputs.settings.manager_roles, rust, Arc::default()).await?;
+        // The settings of the packages are those of the start: a later reload of the app keeps them (they change at a
+        // restart only, ruling 16).
+        let package_settings = crate::package_settings::resolve_package_settings(&loaded.app, &package_layers, &mut registry)?;
+        for warning in &package_settings.warnings {
+            tracing::warn!(code = warning.code, "{}: {}", warning.code, warning.message);
+        }
+        auth_inputs.add_package_keys(package_settings.secret_keys, package_settings.restart_keys);
+        loaded.package_config = package_settings.config;
+        let auth = Arc::new(auth_inputs);
+        let inputs = Arc::new(loaded);
         // Each step that can fail comes before the backend start, so an error here leaves no backend that has no stop
         // (review 30).
         let session = session_id()?;
@@ -2078,7 +2090,8 @@ impl DevSession {
         }
         // Step 1: the schemas, the server bundle (built and loaded once), the migration files.
         let mut read = BTreeSet::new();
-        let loaded = BackendInputs::load_reading(&self.app, &mut read, &self.auth.settings.manager_roles).await;
+        let (rust, config) = (self.inputs.app.rust.clone(), self.inputs.package_config.clone());
+        let loaded = BackendInputs::load_reading(&self.app, &mut read, &self.auth.settings.manager_roles, rust, config).await;
         let new = match loaded {
             Ok(new) => new,
             Err(error) => {
