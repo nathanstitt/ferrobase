@@ -1,12 +1,21 @@
-//! The npm source of packages: names, versions, ranges and specs.
+//! The npm source of packages: names, versions, ranges and specs; the integrity of a tarball, its safe unpack and the
+//! store of unpacked tarballs.
 
+mod integrity;
 mod name;
+#[cfg(feature = "test-support")]
+pub mod rawtar;
 mod semver;
 mod spec;
+pub mod store;
+mod tarball;
 
+pub use integrity::Integrity;
 pub use name::{NpmName, parse_scope};
 pub use semver::{NpmRange, NpmVersion};
 pub use spec::{DepSpec, InstallSpec, Request};
+pub use store::{Store, StoreError, TrimReport};
+pub use tarball::{TarballError, UnpackLimits, UnpackReport, unpack};
 
 /// The longest piece of input that an error message holds, in characters.
 const CLIP_CHARS: usize = 120;

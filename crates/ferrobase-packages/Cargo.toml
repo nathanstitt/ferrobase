@@ -23,8 +23,20 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 # A secret of a package is cleared when it drops.
 zeroize = { workspace = true }
+# The npm tarballs (plan 4g, ruling 12): a gzip stream of tar entries, read entry by entry.
+tar = { workspace = true }
+flate2 = { workspace = true }
+# The `sha512` integrity of a tarball (ruling 11): the hash, its base64 text and a constant-time compare.
+sha2 = { workspace = true }
+data-encoding = { workspace = true }
+subtle = { workspace = true }
+
+[features]
+# `npm::rawtar` and `npm::store::make_writable_for_tests`, for the tests of this crate and of the crates that use it.
+test-support = []
 
 [dev-dependencies]
+ferrobase-packages = { path = ".", features = ["test-support"] }
 proptest.workspace = true
 tempfile = { workspace = true }
 
