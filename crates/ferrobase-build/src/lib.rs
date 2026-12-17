@@ -91,6 +91,24 @@ pub fn one_members_resolves_for_tests(shared: &std::path::Path) -> impl Fn(&[Str
     move |path| members.resolves(path)
 }
 
+/// The file that the resolver of the web build (its extensions, conditions, main fields and `browser` field) gives for
+/// an import of `specifier` from the directory `dir`, for the tests of the module tree (plan 4g, fact B8).
+///
+/// # Errors
+/// The text of the resolve error.
+#[doc(hidden)]
+pub fn web_resolve_for_tests(dir: &std::path::Path, specifier: &str) -> Result<std::path::PathBuf, String> {
+    let texts = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<String>>();
+    let resolver = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
+        extensions: texts(resolve::WEB_EXTENSIONS),
+        condition_names: texts(resolve::WEB_CONDITIONS),
+        main_fields: texts(resolve::WEB_MAIN_FIELDS),
+        alias_fields: vec![vec!["browser".to_string()]],
+        ..oxc_resolver::ResolveOptions::default()
+    });
+    resolver.resolve(dir, specifier).map(oxc_resolver::Resolution::into_path_buf).map_err(|error| error.to_string())
+}
+
 /// The Tailwind version that uniwind's native path of `app` compiles as (the dependency of uniwind's own
 /// `@tailwindcss/node`), for the tests of the crate; `None` when the app does not list uniwind.
 ///
