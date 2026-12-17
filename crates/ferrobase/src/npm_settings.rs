@@ -99,10 +99,7 @@ impl NpmSettings {
                 .with_host_token(host.trim(), Zeroizing::new(token.to_string()))
                 .map_err(|error| anyhow!("{}: the setting packages.npmTokens: {}", error.code, error.message))?;
         }
-        Ok(NpmSettings {
-            registry: settings.with_allow(allow),
-            limits: UnpackLimits { max_bytes, max_entries: MAX_TARBALL_ENTRIES },
-        })
+        Ok(NpmSettings { registry: settings.with_allow(allow), limits: UnpackLimits { max_bytes, max_entries: MAX_TARBALL_ENTRIES } })
     }
 }
 

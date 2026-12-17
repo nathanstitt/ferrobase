@@ -58,6 +58,8 @@ pub(crate) struct AuthInputs {
     secret_keys: Vec<String>,
     /// The keys of `secret_keys` that need a restart to apply (the `required` secrets of the installed Rust packages).
     restart_keys: BTreeSet<String>,
+    /// The keys of `secret_keys` that hold a list of items (`packages.npmTokens`).
+    repeat_keys: BTreeSet<String>,
     /// The master key that the start loaded: the first backend takes it; a later one (a restart of `dev`) loads it again.
     first: std::sync::Mutex<Option<(MasterKey, KeySource)>>,
     pub timer: Arc<dyn Timer>,
@@ -79,9 +81,17 @@ impl AuthInputs {
             env,
             secret_keys,
             restart_keys: BTreeSet::new(),
+            repeat_keys: BTreeSet::new(),
             first: std::sync::Mutex::new(Some(master)),
             timer,
         }
+    }
+
+    /// Names the keys of `secret_keys` that hold a list of items: the env gives their items as one value split on `,`,
+    /// and each `config secret set` stores one item.
+    pub(crate) fn with_repeat_keys(mut self, repeat_keys: impl IntoIterator<Item = String>) -> AuthInputs {
+        self.repeat_keys.extend(repeat_keys);
+        self
     }
 
     /// Adds the secret keys of the installed packages, and the keys among them that need a restart: the app loads after
@@ -863,6 +873,7 @@ fn open_auth(
         sockets: hub.sockets(),
         secret_keys: inputs.secret_keys.clone(),
         restart_keys: inputs.restart_keys.clone(),
+        repeat_keys: inputs.repeat_keys.clone(),
         env: inputs.env.clone(),
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;

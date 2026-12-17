@@ -265,6 +265,12 @@ impl Registry {
     pub fn secret_keys(&self) -> impl Iterator<Item = &str> + '_ {
         self.keys().filter(|spec| spec.place == Place::Secret).map(|spec| spec.key)
     }
+
+    /// Each secret key that holds a list of items (`repeat`), in key order: a stored item is one `set` call, and the env
+    /// gives all of them as one value split on `,`.
+    pub fn repeat_secret_keys(&self) -> impl Iterator<Item = &str> + '_ {
+        self.keys().filter(|spec| spec.place == Place::Secret && spec.repeat).map(|spec| spec.key)
+    }
 }
 
 fn info<'a>(key: &'a str, entry: &'a Entry) -> KeyInfo<'a> {

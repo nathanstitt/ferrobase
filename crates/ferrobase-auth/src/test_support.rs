@@ -86,6 +86,8 @@ pub struct SettingsPatch {
     /// The secret keys of a package, with true for a key that a `required` list names (the secrets of the test registry
     /// are in each server).
     pub secret_keys: Vec<(String, bool)>,
+    /// The secret keys that hold a list of items (a stored item is one `set`; the env gives all as one value).
+    pub repeat_secret_keys: Vec<String>,
 }
 
 impl SettingsPatch {
@@ -93,6 +95,13 @@ impl SettingsPatch {
     #[must_use]
     pub fn secret_key(mut self, key: &str, restart: bool) -> SettingsPatch {
         self.secret_keys.push((key.to_string(), restart));
+        self
+    }
+
+    /// The patch with one more secret key that holds a list of items.
+    #[must_use]
+    pub fn repeat_secret_key(mut self, key: &str) -> SettingsPatch {
+        self.repeat_secret_keys.push(key.to_string());
         self
     }
 
@@ -477,8 +486,10 @@ impl TestAuth {
                 .filter(|spec| spec.place == ferrobase_config::Place::Secret)
                 .map(|spec| spec.key.to_string())
                 .chain(patch.secret_keys.iter().map(|(key, _)| key.clone()))
+                .chain(patch.repeat_secret_keys.iter().cloned())
                 .collect(),
             restart_keys: patch.secret_keys.iter().filter(|(_, restart)| *restart).map(|(key, _)| key.clone()).collect(),
+            repeat_keys: patch.repeat_secret_keys.iter().cloned().collect(),
             env: EnvValues::new(patch.env.iter().cloned().collect(), Default::default()),
         });
         let auth = match opened {

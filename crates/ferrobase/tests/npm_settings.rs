@@ -1,6 +1,15 @@
 //! The npm settings (plan 4g, Task 11, ruling 14): the keys, their checks, the scopes and the tokens of each host. No
 //! network, no sleep, no process env: the env layer is given as a map.
-use std::{collections::BTreeMap, os::unix::fs::PermissionsExt as _};
+use std::{
+    collections::BTreeMap,
+    io::Write as _,
+    os::unix::fs::PermissionsExt as _,
+    path::Path,
+    process::{Output, Stdio},
+};
+
+#[allow(dead_code, reason = "this binary uses a part of the helpers")]
+mod common;
 
 use ferrobase::{
     AuthStart,
@@ -43,7 +52,7 @@ fn resolve(layers: &Layers, secrets: NpmSecrets) -> anyhow::Result<NpmSettings> 
 }
 
 fn message(result: anyhow::Result<NpmSettings>) -> String {
-    format!("{:#}", result.err().expect("a refusal"))
+    format!("{:#}", result.expect_err("a refusal"))
 }
 
 fn url(text: &str) -> url::Url {
@@ -92,7 +101,7 @@ fn the_settings_resolve() {
     // The tokens are secrets: the file refuses them.
     for key in ["npmToken", "npmTokens"] {
         let file = layers(&[], &format!("[packages]\n{key} = \"t0k\"\n"), serde_json::Value::Null);
-        let text = format!("{:#}", serve_settings::check(&file, &registry()).err().expect("a secret in the file"));
+        let text = format!("{:#}", serve_settings::check(&file, &registry()).expect_err("a secret in the file"));
         assert!(text.contains(&format!("packages.{key}")) && text.contains("is a secret") && !text.contains("t0k"), "{text}");
     }
 
@@ -151,4 +160,66 @@ fn a_token_never_shows_in_debug() {
     assert!(!format!("{given:?}").contains("token-value"));
     let settings = resolve(&layers(&[], "", serde_json::Value::Null), given).expect("resolves");
     assert!(!format!("{settings:?}").contains("token-value"));
+}
+
+/// `ferrobase config secret <args>` on `data` with `stdin` as its input.
+fn secret(data: &Path, args: &[&str], stdin: &str) -> Output {
+    let mut command = common::ferrobase(&["config", "secret"]);
+    command.args(args).args(["--public-url", "https://a.example", "--json", "--data", data.to_str().expect("path")]);
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn");
+    child.stdin.take().expect("stdin").write_all(stdin.as_bytes()).expect("write");
+    child.wait_with_output().expect("output")
+}
+
+fn stored_items(data: &Path) -> Vec<String> {
+    let text = ferrobase_auth::config_secrets::stored_value_for_tests(data, "packages.npmTokens");
+    text.split('\n').map(str::to_string).collect()
+}
+
+/// Q10: a repeated secret key holds items: `config secret set` stores one item for each call, `remove <key> <host>`
+/// takes one, and the stored items resolve as the tokens of the hosts.
+#[test]
+fn a_repeated_secret_key_holds_items() {
+    let data = tempfile::tempdir().expect("data");
+    for item in ["npm.acme.test=t1\n", "127.0.0.1:9=t2\n"] {
+        let set = secret(data.path(), &["set", "packages.npmTokens", "--value-stdin"], item);
+        assert_eq!(set.status.code(), Some(0), "{}", String::from_utf8_lossy(&set.stdout));
+    }
+    assert_eq!(stored_items(data.path()), ["npm.acme.test=t1", "127.0.0.1:9=t2"]);
+    let replaced = secret(data.path(), &["set", "packages.npmTokens", "--value-stdin"], "NPM.acme.test=t3\n");
+    assert_eq!(replaced.status.code(), Some(0));
+    let items = stored_items(data.path());
+    assert_eq!(items, ["NPM.acme.test=t3", "127.0.0.1:9=t2"]);
+
+    // The stored items are the tokens of their hosts.
+    let layers = layers(&[("FERROBASE_PACKAGES_NPM_SCOPES", "@acme=https://npm.acme.test/")], "", serde_json::Value::Null);
+    let given = NpmSecrets { default_token: None, host_tokens: items.into_iter().map(Zeroizing::new).collect() };
+    let settings = resolve(&layers, given).expect("resolves");
+    assert_eq!(
+        settings.registry.token_for(&url("https://npm.acme.test/x")).map(|token| token.as_str().to_string()),
+        Some("t3".to_string())
+    );
+
+    let listed = secret(data.path(), &["list"], "");
+    let entries = serde_json::from_slice::<serde_json::Value>(&listed.stdout).expect("JSON")["result"]["secrets"].clone();
+    let one = entries.as_array().expect("a list").iter().filter(|entry| entry["key"] == "packages.npmTokens").count();
+    assert_eq!(one, 1, "{entries}");
+    assert!(!String::from_utf8_lossy(&listed.stdout).contains("t3"));
+
+    let removed = secret(data.path(), &["remove", "packages.npmTokens", "npm.acme.test"], "");
+    assert_eq!(removed.status.code(), Some(0));
+    assert_eq!(stored_items(data.path()), ["127.0.0.1:9=t2"]);
+    // The twin: a host with no item removes nothing, and no host removes the whole list.
+    let none = secret(data.path(), &["remove", "packages.npmTokens", "other.test"], "");
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&none.stdout).expect("JSON")["result"]["removed"], false);
+    assert_eq!(stored_items(data.path()), ["127.0.0.1:9=t2"]);
+    let all = secret(data.path(), &["remove", "packages.npmTokens"], "");
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&all.stdout).expect("JSON")["result"]["removed"], true);
+
+    // A bare token is refused, and a plain key takes no host.
+    let bare = secret(data.path(), &["set", "packages.npmTokens", "--value-stdin"], "bare-token-q10\n");
+    assert_eq!(bare.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&bare.stdout).contains("bare-token-q10"));
+    let plain = secret(data.path(), &["remove", "packages.npmToken", "a.test"], "");
+    assert_eq!(plain.status.code(), Some(1));
 }

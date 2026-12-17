@@ -140,6 +140,80 @@ async fn s5_value_limits() {
     assert_eq!(secrets.get(auth.auth(), KEY).expect("a read").expect("a value").0.len(), MAX_SECRET_BYTES);
 }
 
+const LIST: &str = "probe.secrets";
+
+fn list_patch() -> SettingsPatch {
+    SettingsPatch::default().repeat_secret_key(LIST)
+}
+
+fn items_of(auth: &TestAuth) -> Option<(Vec<String>, SecretSource)> {
+    let (items, source) = auth.auth().secrets().items(auth.auth(), LIST).expect("a read")?;
+    Some((items.iter().map(|item| item.to_string()).collect(), source))
+}
+
+/// L1: each `set` of a list key stores one item; an item of the same host (in any case) replaces the old one in its
+/// place; the row goes with the last item; the events name the key only.
+#[tokio::test]
+async fn l1_a_list_key_holds_one_item_for_each_set() {
+    let auth = TestAuth::start(list_patch()).await;
+    let secrets = auth.auth().secrets();
+    assert!(items_of(&auth).is_none());
+    secrets.set(auth.auth(), &cli(), LIST, value("a.test=t1")).expect("the first item");
+    secrets.set(auth.auth(), &cli(), LIST, value("B.test:8443=t2")).expect("the second item");
+    assert_eq!(items_of(&auth), Some((vec!["a.test=t1".into(), "B.test:8443=t2".into()], SecretSource::Database)));
+    assert_eq!(rows(&auth), 1);
+    secrets.set(auth.auth(), &cli(), LIST, value("A.TEST=t3")).expect("a replacement");
+    assert_eq!(items_of(&auth).expect("items").0, ["A.TEST=t3", "B.test:8443=t2"]);
+    let listed = secrets.list(auth.auth()).expect("a list");
+    assert_eq!(listed.iter().filter(|view| view.key == LIST).count(), 1);
+    assert!(!secrets.remove_item(auth.auth(), &cli(), LIST, "nowhere.test").expect("an unknown host"));
+    assert!(secrets.remove_item(auth.auth(), &cli(), LIST, "a.TEST").expect("a removal"));
+    assert_eq!(items_of(&auth).expect("items").0, ["B.test:8443=t2"]);
+    assert!(!secrets.remove_item(auth.auth(), &cli(), LIST, "a.test").expect("a second removal"));
+    assert!(secrets.remove_item(auth.auth(), &cli(), LIST, "b.test:8443").expect("the last"));
+    assert_eq!((items_of(&auth), rows(&auth)), (None, 0));
+    let named = |count: usize| vec![json!({"key": LIST}); count];
+    assert_eq!(event_details(&auth, "secret.set"), named(3));
+    assert_eq!(event_details(&auth, "secret.removed"), named(2));
+    // The twin: `remove` with no host takes the whole list.
+    secrets.set(auth.auth(), &cli(), LIST, value("c.test=t4")).expect("an item");
+    secrets.set(auth.auth(), &cli(), LIST, value("d.test=t5")).expect("an item");
+    assert!(secrets.remove(auth.auth(), &cli(), LIST).expect("the whole list"));
+    assert_eq!(rows(&auth), 0);
+}
+
+/// L2: the env gives all the items as one value split on `,`, and hides the stored items.
+#[tokio::test]
+async fn l2_the_env_gives_items_split_on_commas() {
+    let auth = TestAuth::start(list_patch().env("FERROBASE_PROBE_SECRETS", "x.test=1, y.test=2 ,,")).await;
+    assert_eq!(items_of(&auth), Some((vec!["x.test=1".into(), "y.test=2".into()], SecretSource::Env)));
+    auth.auth().secrets().set(auth.auth(), &cli(), LIST, value("z.test=3")).expect("a stored item");
+    assert_eq!(items_of(&auth).expect("items").1, SecretSource::Env, "the env hides the stored items");
+    // The twin: a key that is not a list gives its value as one item, commas and all.
+    let plain = TestAuth::start(SettingsPatch::default().env("FERROBASE_PROBE_SECRET", "p,q")).await;
+    let (items, source) = plain.auth().secrets().items(plain.auth(), KEY).expect("a read").expect("the env value");
+    assert_eq!((items.iter().map(|item| item.to_string()).collect::<Vec<_>>(), source), (vec!["p,q".to_string()], SecretSource::Env));
+}
+
+/// L3: a bad item is refused with no row, and the message never holds the token.
+#[tokio::test]
+async fn l3_a_bad_item_is_refused() {
+    let auth = TestAuth::start(list_patch()).await;
+    let secrets = auth.auth().secrets();
+    for (name, bad) in
+        [("no =", "tokenonlyvalue"), ("no token", "a.test="), ("no host", "=tokenonlyvalue"), ("a line break", "a.test=t\nb.test=u")]
+    {
+        let refused = secrets.set(auth.auth(), &cli(), LIST, value(bad)).expect_err(name);
+        assert_eq!(refused.code, "invalid_request", "{name}");
+        assert!(!refused.message.contains("tokenonlyvalue") && !refused.message.contains("b.test"), "{name}: {}", refused.message);
+    }
+    assert_eq!(rows(&auth), 0);
+    let refused = secrets.remove_item(auth.auth(), &cli(), KEY, "a.test").expect_err("not a list");
+    assert_eq!(refused.code, "invalid_request");
+    let plain = secrets.set(auth.auth(), &cli(), KEY, value("not=an item list")).expect("a plain key keeps any text");
+    assert_eq!(plain.key, KEY);
+}
+
 /// The log lines of the process.
 #[derive(Clone, Default)]
 struct Lines(Arc<Mutex<Vec<u8>>>);

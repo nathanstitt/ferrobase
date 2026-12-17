@@ -469,6 +469,9 @@ struct SecretSetArgs {
 #[serde(deny_unknown_fields)]
 struct SecretRemoveArgs {
     key: String,
+    /// The host of one item of a list key; no host removes the whole key.
+    #[serde(default)]
+    item: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -648,8 +651,13 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
             serde_json::to_value(view).map_err(|error| AuthError::storage(format!("an answer does not serialize: {error}")))
         }
         "secret.remove" => {
-            let SecretRemoveArgs { key } = args(&op, given)?;
-            let removed = auth.blocking(move |auth| auth.secrets().remove(auth, &actor, &key)).await?;
+            let SecretRemoveArgs { key, item } = args(&op, given)?;
+            let removed = auth
+                .blocking(move |auth| match item {
+                    Some(host) => auth.secrets().remove_item(auth, &actor, &key, &host),
+                    None => auth.secrets().remove(auth, &actor, &key),
+                })
+                .await?;
             Ok(json!({"removed": removed}))
         }
         "secret.list" => {

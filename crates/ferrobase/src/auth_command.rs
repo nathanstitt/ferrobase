@@ -919,6 +919,7 @@ fn open_direct_parts(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Resul
         sockets: Arc::new(NoSockets),
         secret_keys,
         restart_keys: std::collections::BTreeSet::new(),
+        repeat_keys: inputs.registry.repeat_secret_keys().map(String::from).collect(),
         env,
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;

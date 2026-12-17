@@ -76,6 +76,8 @@ pub struct Secrets {
     keys: BTreeSet<String>,
     /// The keys whose change needs a restart.
     restart: BTreeSet<String>,
+    /// The keys that hold a list of items.
+    repeat: BTreeSet<String>,
     /// The env values of the secret keys only (`FERROBASE_SECRET_KEY` is not kept), with where each came from.
     env: BTreeMap<String, (Zeroizing<String>, SecretSource)>,
     /// A number that grows at each change of a stored value. It holds no value.
@@ -87,7 +89,7 @@ impl Secrets {
     /// are the env names of these keys. `restart` holds the keys whose change needs a restart (the full keys of the
     /// `required` lists of the installed Rust packages).
     #[must_use]
-    pub fn new(keys: Vec<String>, restart: BTreeSet<String>, env: &EnvValues) -> Secrets {
+    pub fn new(keys: Vec<String>, restart: BTreeSet<String>, repeat: BTreeSet<String>, env: &EnvValues) -> Secrets {
         let kept = keys
             .iter()
             .filter_map(|key| {
@@ -96,7 +98,71 @@ impl Secrets {
                 Some((key.clone(), (Zeroizing::new(value.to_string()), source)))
             })
             .collect();
-        Secrets { keys: keys.into_iter().collect(), restart, env: kept, generation: watch::channel(0).0 }
+        Secrets { keys: keys.into_iter().collect(), restart, repeat, env: kept, generation: watch::channel(0).0 }
+    }
+
+    /// The items in use of `key` and where they come from. A key that holds a list gives each item: the env value split
+    /// on `,`, else the stored items. Any other key gives its value as the one item.
+    ///
+    /// # Errors
+    ///
+    /// As [`Secrets::get`].
+    pub fn items(&self, auth: &Auth, key: &str) -> AuthResult<Option<(Vec<Zeroizing<String>>, SecretSource)>> {
+        let Some((value, source)) = self.get(auth, key)? else { return Ok(None) };
+        if !self.repeat.contains(key) {
+            return Ok(Some((vec![value], source)));
+        }
+        let separator = if source == SecretSource::Database { '\n' } else { ',' };
+        let items = value.split(separator).map(str::trim).filter(|item| !item.is_empty()).map(|item| Zeroizing::new(item.to_string()));
+        Ok(Some((items.collect(), source)))
+    }
+
+    /// Removes the stored item of `host` from the list `key`; the row goes with its last item, and the event
+    /// `secret.removed` (the key only) is written for each removal. True when an item went.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` for a key that does not hold a list; `forbidden` for a user who is not a superuser; `storage`.
+    pub fn remove_item(&self, auth: &Auth, actor: &Actor, key: &str, host: &str) -> AuthResult<bool> {
+        self.check_key(key)?;
+        if !self.repeat.contains(key) {
+            return Err(invalid(format!("{key} holds one value, not a list of items: remove the key")));
+        }
+        superuser_only(actor)?;
+        let service = auth.arc()?;
+        let refusal = Refusal::default();
+        let kept = refusal.clone();
+        let (name, host, actor, now) = (key.to_string(), host_text(host), actor.clone(), auth.timer.now_ms());
+        let written = auth.db.system_write(Vec::new(), move |tx| {
+            let actor = actor_in(tx, &actor, now).map_err(|error| kept.refuse(error))?;
+            superuser_only(&actor).map_err(|error| kept.refuse(error))?;
+            let master = service.master();
+            let Some(current) = stored_in(tx, &master, &name).map_err(|error| kept.refuse(error))? else { return Ok(false) };
+            let Some(rest) = without_host(&current, &host) else { return Ok(false) };
+            if rest.is_empty() {
+                tx.execute("DELETE FROM _secrets WHERE key = ?1", [&name])?;
+            } else {
+                let sealed = master
+                    .wrap_key(WrapLabel::ConfigSecret)
+                    .seal(TABLE, name.as_bytes(), rest.as_bytes())
+                    .map_err(|error| kept.refuse(error))?;
+                master.binding().write(tx).map_err(|error| WriteError::Storage(error.to_string()))?;
+                tx.execute(
+                    "UPDATE _secrets SET value = ?2, updated_at = ?3, updated_by = ?4 WHERE key = ?1",
+                    params![name, sealed, now, updated_by(&actor)],
+                )?;
+            }
+            note_from(tx, "secret.removed", None, &actor, now, json!({"key": name}), &Source::default())?;
+            Ok(true)
+        });
+        let (_, gone) = written.map_err(|error| {
+            refusal.or(error, |error| AuthError::storage(format!("an item of the secret {key} cannot be removed: {error}")))
+        })?;
+        if gone {
+            self.generation.send_modify(|generation| *generation += 1);
+            tracing::info!(key, "an item of a stored configuration secret was removed");
+        }
+        Ok(gone)
     }
 
     /// The value in use of `key` and where it comes from: the env value, then the `.env` value, then the stored value.
@@ -141,6 +207,10 @@ impl Secrets {
     pub fn set(&self, auth: &Auth, actor: &Actor, key: &str, value: Zeroizing<String>) -> AuthResult<SecretView> {
         self.check_key(key)?;
         check_value(&value)?;
+        let repeat = self.repeat.contains(key);
+        if repeat {
+            check_item(&value)?;
+        }
         superuser_only(actor)?;
         let service = auth.arc()?;
         let refusal = Refusal::default();
@@ -151,9 +221,19 @@ impl Secrets {
             superuser_only(&actor).map_err(|error| kept.refuse(error))?;
             // Sealed on the writer with the key of this moment: a rotation cannot commit between the seal and the write.
             let master = service.master();
+            // A list key stores one item for each call: the item joins the items of the row, in the place of the item of
+            // its host.
+            let to_seal = if repeat {
+                let current = stored_in(tx, &master, &name).map_err(|error| kept.refuse(error))?;
+                let merged = merge_item(current.as_ref().map(|text| text.as_str()), &value);
+                check_value(&merged).map_err(|error| kept.refuse(error))?;
+                merged
+            } else {
+                value
+            };
             let sealed = master
                 .wrap_key(WrapLabel::ConfigSecret)
-                .seal(TABLE, name.as_bytes(), value.as_bytes())
+                .seal(TABLE, name.as_bytes(), to_seal.as_bytes())
                 .map_err(|error| kept.refuse(error))?;
             master.binding().write(tx).map_err(|error| WriteError::Storage(error.to_string()))?;
             let by = updated_by(&actor);
@@ -373,6 +453,50 @@ fn check_value(value: &str) -> AuthResult<()> {
         return Err(invalid(format!("a secret value is 1 to {MAX_SECRET_BYTES} bytes and has no NUL character")));
     }
     Ok(())
+}
+
+/// An item of a list key: `<host>=<token>` with a host, a token and no line break. The message never holds the item.
+fn check_item(item: &str) -> AuthResult<()> {
+    let well_formed =
+        item.split_once('=').is_some_and(|(host, token)| !host.trim().is_empty() && !token.is_empty()) && !item.contains(['\n', '\r']);
+    if well_formed {
+        return Ok(());
+    }
+    Err(invalid("a list secret takes one item <host>=<token>, with a host, a token and no line break".to_string()))
+}
+
+/// The host of an item (the text before its first `=`), as it is compared: trimmed, in lower case.
+fn host_text(item: &str) -> String {
+    item.split('=').next().unwrap_or_default().trim().to_ascii_lowercase()
+}
+
+/// The stored items with `item` in the place of the item of its host, or at the end. The items are lines.
+fn merge_item(current: Option<&str>, item: &str) -> Zeroizing<String> {
+    let host = host_text(item);
+    let mut lines: Vec<&str> = current.map(|text| text.split('\n').collect()).unwrap_or_default();
+    match lines.iter().position(|line| host_text(line) == host) {
+        Some(at) => lines[at] = item,
+        None => lines.push(item),
+    }
+    Zeroizing::new(lines.join("\n"))
+}
+
+/// The stored items without the item of `host` (as [`host_text`] gives it); `None` when no item has that host.
+fn without_host(current: &str, host: &str) -> Option<Zeroizing<String>> {
+    let lines: Vec<&str> = current.split('\n').collect();
+    let kept: Vec<&str> = lines.iter().copied().filter(|line| host_text(line) != host).collect();
+    (kept.len() < lines.len()).then(|| Zeroizing::new(kept.join("\n")))
+}
+
+/// The opened stored value of `key`, read inside the write that changes it.
+fn stored_in(tx: &rusqlite::Connection, master: &crate::secrets::MasterKey, key: &str) -> AuthResult<Option<Zeroizing<String>>> {
+    let sealed: Option<Vec<u8>> = tx
+        .query_row("SELECT value FROM _secrets WHERE key = ?1", [key], |row| row.get(0))
+        .optional()
+        .map_err(|error| AuthError::storage(format!("the stored secrets cannot be read: {error}")))?;
+    let Some(sealed) = sealed else { return Ok(None) };
+    let plain = master.wrap_key(WrapLabel::ConfigSecret).open(TABLE, key.as_bytes(), &sealed).map_err(|_| does_not_open(key))?;
+    text_of(plain, key).map(Some)
 }
 
 fn superuser_only(actor: &Actor) -> AuthResult<()> {
