@@ -213,6 +213,80 @@ fn two_makes_at_one_time_run_one_seed() {
     assert_eq!(a, b);
 }
 
+/// Fix round 1, item 1: the lock holds from the reuse check to the end of the copy. The start that reuses the oldest of six
+/// snapshots stops after the check; a start of a seventh environment must wait, or its prune would remove the snapshot that
+/// the first one is about to copy.
+#[test]
+fn a_prune_cannot_remove_a_snapshot_that_a_start_reuses() {
+    let app = fixture_app();
+    let mut keys = Vec::new();
+    for env in ["e1", "e2", "e3", "e4", "e5"] {
+        let data = tempfile::tempdir().unwrap();
+        keys.push(report_of(&run(&mut snapshot_command(app.path(), data.path(), env, &[])))["key"].as_str().unwrap().to_string());
+    }
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut reuser = Process::spawn(snapshot_command(app.path(), one.path(), "e1", &["--test-hold-restore"]));
+    reuser.wait_for("seed_snapshot_restore_held");
+    let mut maker = Process::spawn(snapshot_command(app.path(), two.path(), "e6", &[]));
+    maker.wait_for("seed_snapshot_lock_wait");
+    reuser.send_line();
+    let (reused, reused_log) = reuser.finish();
+    assert_eq!(reused["key"], keys[0].as_str(), "{reused}");
+    assert!(!reused_log.contains("seed_snapshot_broken"), "{reused_log}");
+    let (made, _) = maker.finish();
+    assert_eq!(made["made"], true, "{made}");
+    assert!(!names(&cache_of(app.path())).contains(&keys[0]), "the next make pruned the oldest snapshot");
+    assert!(!table(&db_of(one.path()), "users").is_empty(), "the reused snapshot was copied");
+}
+
+/// Fix round 1, item 9: the lock of a restore is shared. While one start holds it, a second start of the same key restores
+/// with no wait. The twin is the wait of a make in the test before.
+#[test]
+fn two_restores_share_the_lock() {
+    let app = fixture_app();
+    let (one, two, three) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    run(&mut snapshot_command(app.path(), one.path(), "test", &[]));
+    let mut holder = Process::spawn(snapshot_command(app.path(), two.path(), "test", &["--test-hold-restore"]));
+    holder.wait_for("seed_snapshot_restore_held");
+    let other = run(&mut snapshot_command(app.path(), three.path(), "test", &[]));
+    assert!(other.status.success(), "{}", stderr_of(&other));
+    assert!(!stderr_of(&other).contains("seed_snapshot_lock_wait"), "{}", stderr_of(&other));
+    holder.send_line();
+    holder.finish();
+}
+
+/// Fix round 1, item 2: a restore that fails inside `files/` leaves the data directory with no database (no keyed database
+/// without its master key), and no temporary directory.
+#[test]
+fn a_failed_restore_leaves_no_database() {
+    let app = fixture_app();
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let key = report_of(&run(&mut snapshot_command(app.path(), one.path(), "test", &[])))["key"].as_str().unwrap().to_string();
+    std::os::unix::fs::symlink(one.path(), cache_of(app.path()).join(&key).join("files/link")).unwrap();
+    let output = run(&mut snapshot_command(app.path(), two.path(), "test", &[]));
+    assert!(!output.status.success());
+    assert!(stderr_of(&output).contains("seed_snapshot_broken"), "{}", stderr_of(&output));
+    assert!(!two.path().join("db").exists(), "no database without its key");
+    let temp: Vec<String> = names(two.path()).into_iter().filter(|name| name.starts_with("restore-")).collect();
+    assert!(temp.is_empty(), "{temp:?}");
+}
+
+/// Fix round 1, item 6: a prune that fails after a good make logs a warning, and the start goes on. A scratch directory that
+/// cannot be emptied makes the prune fail.
+#[test]
+fn a_failed_prune_does_not_fail_the_start() {
+    let app = fixture_app();
+    let stuck = cache_of(app.path()).join("tmp-stuck");
+    std::fs::create_dir_all(stuck.join("inner")).unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let output = run(&mut snapshot_command(app.path(), data.path(), "test", &[]));
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("seed_snapshot_prune_failed"), "{}", stderr_of(&output));
+    assert!(!table(&db_of(data.path()), "users").is_empty());
+}
+
 /// N5: a seed that throws leaves no snapshot, no run directory and no database in the data directory.
 #[test]
 fn a_failed_make_leaves_nothing() {

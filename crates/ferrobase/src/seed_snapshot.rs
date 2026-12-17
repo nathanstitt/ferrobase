@@ -87,30 +87,48 @@ pub(crate) fn has_seed(app: &App) -> bool {
 }
 
 /// Each table whose rows count as data, with the static statement that tells whether it exists.
-const DATA_TABLES: [(&str, &str); 3] = [
+const DATA_TABLES: [(&str, &str); 7] = [
     ("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'users')", "SELECT EXISTS (SELECT 1 FROM users)"),
     ("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_secrets')", "SELECT EXISTS (SELECT 1 FROM _secrets)"),
     ("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_kv')", "SELECT EXISTS (SELECT 1 FROM _kv)"),
+    (
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_oauth_providers')",
+        "SELECT EXISTS (SELECT 1 FROM _oauth_providers)",
+    ),
+    (
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_tls_certs')",
+        "SELECT EXISTS (SELECT 1 FROM _tls_certs)",
+    ),
+    (
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_acme_accounts')",
+        "SELECT EXISTS (SELECT 1 FROM _acme_accounts)",
+    ),
+    ("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_totp')", "SELECT EXISTS (SELECT 1 FROM _totp)"),
 ];
 
-/// True when the data directory holds no data (rulings 17, 40): no `db/data.sqlite`, a file with no `_meta` table, or
-/// `_meta('seq') = 0` and no row in `users`, `_secrets` and `_kv`. A read with static SQL; nothing is written.
+/// True when the data directory holds no data (rulings 17, 40; fix round 1, item 5): no `db/data.sqlite`, a file with no
+/// `_meta` table, or `_meta('seq') = 0` and no row in `users`, `_secrets`, `_kv`, `_oauth_providers`, `_tls_certs`,
+/// `_acme_accounts` and `_totp`. A restore deletes the keyed rows that the master key wraps, so a database that has one of
+/// them is not empty. A read with static SQL; nothing is written.
 ///
 /// # Errors
 ///
-/// The database file cannot be read.
+/// The database file cannot be read, or it is a link.
 pub(crate) fn is_empty(data: &Path) -> anyhow::Result<bool> {
+    // The directory is resolved one time (it can sit behind a link, as `/var` does on macOS), so the open can refuse a link
+    // in the rest of the path.
+    let data = match std::fs::canonicalize(data) {
+        Ok(found) => found,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", data.display())),
+    };
     let file = data.join("db").join("data.sqlite");
     match std::fs::symlink_metadata(&file) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
         Err(error) => return Err(error).with_context(|| format!("cannot read {}", file.display())),
     }
-    // The data directory can sit behind a link (`/var` on macOS), so the open does not refuse links; the file itself is not one.
-    if std::fs::symlink_metadata(&file).is_ok_and(|kind| kind.file_type().is_symlink()) {
-        bail!("the database file {} is a link", file.display());
-    }
-    let conn = ferrobase_data::connection::open_unchanged(&file, false).with_context(|| format!("cannot open {}", file.display()))?;
+    let conn = ferrobase_data::connection::open_unchanged(&file, true).with_context(|| format!("cannot open {}", file.display()))?;
     let has_meta: bool = conn
         .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_meta')", [], |row| row.get(0))
         .with_context(|| format!("cannot read {}", file.display()))?;
@@ -166,14 +184,28 @@ fn seed_assets(app: &App) -> anyhow::Result<Vec<(String, String, String)>> {
         if !root.is_dir() {
             continue;
         }
-        for entry in walkdir::WalkDir::new(&root).follow_links(true).sort_by_file_name() {
+        let canonical = std::fs::canonicalize(&root).with_context(|| format!("cannot read {}", root.display()))?;
+        // The walk follows no link (so a cycle ends); a link is read as the run reads it: a link that leads out of the
+        // directory is refused, a link to a file counts as that file, and a link to a directory adds nothing (the files
+        // under it have their own paths).
+        for entry in walkdir::WalkDir::new(&root).follow_links(false).sort_by_file_name() {
             let entry = entry.with_context(|| format!("cannot read {}", root.display()))?;
-            if !entry.file_type().is_file() {
+            let file = if entry.file_type().is_symlink() {
+                let target =
+                    std::fs::canonicalize(entry.path()).with_context(|| format!("cannot read the link {}", entry.path().display()))?;
+                if !target.starts_with(&canonical) {
+                    bail!("seed_asset_path: the link {} leads out of the seed-assets directory of the package", entry.path().display());
+                }
+                target
+            } else {
+                entry.path().to_path_buf()
+            };
+            if !std::fs::metadata(&file).with_context(|| format!("cannot read {}", file.display()))?.is_file() {
                 continue;
             }
             let relative = entry.path().strip_prefix(&root).with_context(|| format!("cannot name {}", entry.path().display()))?;
             let path: Vec<String> = relative.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect();
-            found.push((package.name.as_str().to_string(), path.join("/"), hash_file(entry.path())?));
+            found.push((package.name.as_str().to_string(), path.join("/"), hash_file(&file)?));
         }
     }
     found.sort();
@@ -248,50 +280,85 @@ impl SeedCache {
     }
 
     /// The snapshot of `key`, made by `make` under the lock when it is missing. `make` gets the path that the snapshot
-    /// must have, and makes it whole (a rename of a finished directory). Gives the path and `true` when this call made it.
-    /// The make and the prune after it hold the lock exclusive (ruling 41).
+    /// must have, and makes it whole (a rename of a finished directory). The result holds the lock: shared for a snapshot
+    /// that was there, exclusive for one that this call made (the make and the prune after it, ruling 41). The caller keeps
+    /// it until its copy ends, so no prune can remove the snapshot in between (fix round 1, item 1).
     ///
     /// # Errors
     ///
     /// The lock or the directory cannot be used, or `make` failed.
-    pub(crate) async fn ensure<'a, F>(&self, key: &str, make: F) -> anyhow::Result<(PathBuf, bool)>
+    pub(crate) async fn ensure<'a, F>(&self, key: &str, make: F) -> anyhow::Result<Held>
     where
         F: FnOnce(PathBuf) -> MakeFuture<'a>,
     {
-        let lock = self.lock_exclusive().await?;
         let path = self.root.join(key);
-        if std::fs::symlink_metadata(&path).is_ok_and(|kind| kind.is_dir()) {
+        let exists = || std::fs::symlink_metadata(&path).is_ok_and(|kind| kind.is_dir());
+        let shared = self.lock(false).await?;
+        if exists() {
             tracing::info!(event = "seed_snapshot_reused", key, "seed_snapshot_reused: {key}");
-            return Ok((path, false));
+            return Ok(Held { path, made: false, _lock: shared });
+        }
+        // A lock cannot go from shared to exclusive with no gap, so another start can make the snapshot in between.
+        drop(shared);
+        let lock = self.lock(true).await?;
+        if exists() {
+            tracing::info!(event = "seed_snapshot_reused", key, "seed_snapshot_reused: {key}");
+            return Ok(Held { path, made: false, _lock: lock });
         }
         make(path.clone()).await?;
         let (root, current) = (self.root.clone(), key.to_string());
-        let removed = tokio::task::spawn_blocking(move || prune(&root, KEEP, &current))
-            .await
-            .context("the prune of the seed cache did not end")?
-            .with_context(|| format!("cannot prune {}", self.root.display()))?;
+        let pruned =
+            tokio::task::spawn_blocking(move || prune(&root, KEEP, &current)).await.context("the prune of the seed cache did not end")?;
+        // The snapshot is there and good; a prune that fails leaves old ones for the next make.
+        let removed = pruned.unwrap_or_else(|error| {
+            tracing::warn!(
+                event = "seed_snapshot_prune_failed",
+                "seed_snapshot_prune_failed: cannot prune {}: {error}",
+                self.root.display()
+            );
+            Vec::new()
+        });
         tracing::info!(event = "seed_snapshot_made", key, removed = removed.len(), "seed_snapshot_made: {key}");
-        drop(lock);
-        Ok((path, true))
+        Ok(Held { path, made: true, _lock: lock })
     }
 
-    /// Takes the lock of the cache exclusive; a wait is logged first (ruling 41).
-    async fn lock_exclusive(&self) -> anyhow::Result<std::fs::File> {
+    /// Takes the lock of the cache, exclusive or shared; a wait is logged first (ruling 41).
+    async fn lock(&self, exclusive: bool) -> anyhow::Result<std::fs::File> {
         let file = open_lock(&self.root)?;
-        match file.try_lock() {
+        let tried = if exclusive { file.try_lock() } else { file.try_lock_shared() };
+        match tried {
             Ok(()) => Ok(file),
             Err(std::fs::TryLockError::WouldBlock) => {
                 tracing::info!(
                     event = "seed_snapshot_lock_wait",
-                    "seed_snapshot_lock_wait: another start makes a snapshot; waiting for it"
+                    "seed_snapshot_lock_wait: another start holds the lock of the seed cache (it makes a snapshot or copies one); \
+                     waiting for it"
                 );
-                tokio::task::spawn_blocking(move || file.lock().map(|()| file))
+                tokio::task::spawn_blocking(move || if exclusive { file.lock() } else { file.lock_shared() }.map(|()| file))
                     .await
                     .context("the wait for the lock of the seed cache did not end")?
                     .context("cannot take the lock of the seed cache")
             }
             Err(std::fs::TryLockError::Error(error)) => Err(error).context("cannot take the lock of the seed cache"),
         }
+    }
+}
+
+/// A snapshot of the cache and the lock that protects it; the lock ends when this value drops.
+pub(crate) struct Held {
+    /// The directory of the snapshot.
+    pub path: PathBuf,
+    /// True when this call made the snapshot.
+    pub made: bool,
+    _lock: std::fs::File,
+}
+
+/// Removes the scratch directory `path`; a failure is logged (the next prune removes what is left).
+fn remove_scratch(path: &Path) {
+    if let Err(error) = std::fs::remove_dir_all(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(event = "seed_snapshot_scratch_left", "seed_snapshot_scratch_left: cannot remove {}: {error}", path.display());
     }
 }
 
@@ -391,29 +458,31 @@ fn check_part(snapshot: &Path, name: &str, directory: bool) -> anyhow::Result<()
 }
 
 /// Copies the snapshot into the empty data directory `data` (rulings 16, 40, 41): `db/`, `files/` and `secret.key` are
-/// replaced, and the database gets a new id. It holds the lock of the cache shared while it copies.
+/// replaced, and the database gets a new id. The caller holds the lock of the cache ([`Held`]) while this runs.
+///
+/// The parts are built in `<data>/restore-*` first, so a failure while it builds leaves the data directory as it was. The
+/// moves into place come last, with the database after the files and the master key, so no failure leaves a database that
+/// has no key (fix round 1, item 2).
 ///
 /// # Errors
 ///
 /// `seed_snapshot_broken` for a snapshot with no `db`, `files/` or `secret.key`, or with a link in it; the errors of the
 /// copy.
 pub(crate) fn restore(snapshot: &Path, data: &Path) -> anyhow::Result<()> {
-    let root = snapshot.parent().ok_or_else(|| anyhow!("the snapshot {} has no cache directory", snapshot.display()))?;
-    let lock = open_lock(root)?;
-    lock.lock_shared().context("cannot take the lock of the seed cache")?;
     check_part(snapshot, "db", false)?;
     check_part(snapshot, "files", true)?;
     check_part(snapshot, "secret.key", false)?;
-    for name in ["db", "files", "secret.key"] {
-        let path = data.join(name);
-        match std::fs::symlink_metadata(&path) {
-            Ok(kind) => remove_entry(&path, &kind.file_type()).with_context(|| format!("cannot remove {}", path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
-        }
-    }
+    let staging = data.join(format!("restore-{}", random_hex()?));
+    std::fs::DirBuilder::new().mode(0o700).create(&staging).with_context(|| format!("cannot make {}", staging.display()))?;
+    let done = build_restore(snapshot, &staging).and_then(|()| place_restore(&staging, data));
+    remove_scratch(&staging);
+    done
+}
+
+/// Builds the copy of the snapshot in the empty directory `staging`.
+fn build_restore(snapshot: &Path, staging: &Path) -> anyhow::Result<()> {
     // The directory is private before the database file is made, so that the WAL files take the mode of the file.
-    let db_dir = data.join("db");
+    let db_dir = staging.join("db");
     std::fs::DirBuilder::new().mode(0o700).create(&db_dir).with_context(|| format!("cannot make {}", db_dir.display()))?;
     let target = db_dir.join("data.sqlite");
     let source = open_source(&snapshot.join("db")).with_context(|| format!("cannot read the database of {}", snapshot.display()))?;
@@ -424,8 +493,25 @@ pub(crate) fn restore(snapshot: &Path, data: &Path) -> anyhow::Result<()> {
     ferrobase_data::replace_database_id(&mut conn).map_err(|error| anyhow!("cannot give the copy a new database id: {error}"))?;
     conn.close().map_err(|(_, error)| anyhow!("cannot close {}: {error}", target.display()))?;
     let broken = |error: std::io::Error| anyhow!("seed_snapshot_broken: {}: {error}", snapshot.display());
-    copy_tree(&snapshot.join("files"), &data.join("files")).map_err(broken)?;
-    copy_file(&snapshot.join("secret.key"), &data.join("secret.key")).map_err(broken)?;
+    copy_tree(&snapshot.join("files"), &staging.join("files")).map_err(broken)?;
+    copy_file(&snapshot.join("secret.key"), &staging.join("secret.key")).map_err(broken)
+}
+
+/// Replaces `db/`, `files/` and `secret.key` of `data` by the parts in `staging`. The old database goes first and the new
+/// one comes last: a failure in between leaves a directory with no database, which counts as empty at the next start.
+fn place_restore(staging: &Path, data: &Path) -> anyhow::Result<()> {
+    for name in ["db", "files", "secret.key"] {
+        let path = data.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(kind) => remove_entry(&path, &kind.file_type()).with_context(|| format!("cannot remove {}", path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
+        }
+    }
+    for name in ["files", "secret.key", "db"] {
+        let to = data.join(name);
+        std::fs::rename(staging.join(name), &to).with_context(|| format!("cannot move the copy to {}", to.display()))?;
+    }
     Ok(())
 }
 
@@ -446,6 +532,9 @@ pub(crate) struct Seams {
     /// The maker waits for a line on stdin after it took the lock (`--test-hold-make`).
     #[cfg(feature = "test-support")]
     pub hold_make: bool,
+    /// The start waits for a line on stdin after it holds the lock of the restore (`--test-hold-restore`).
+    #[cfg(feature = "test-support")]
+    pub hold_restore: bool,
 }
 
 /// A snapshot would hold secrets that the master key wraps; a key from the environment is not in the data directory, so
@@ -503,17 +592,24 @@ pub(crate) async fn start_seed(
     let binary = tokio::task::spawn_blocking(binary_id).await.context("the hash of the executable did not end")??;
     let key = snapshot_key(inputs, &on.env, on.start_ms, &binary)?;
     let cache = SeedCache::new(&on.cache);
-    let (snapshot, made) = cache.ensure(&key, |path| Box::pin(make_snapshot(inputs, on, auth, server_code, path, seams))).await?;
+    // The lock stays until the copy ends: a prune of another start cannot remove the snapshot before.
+    let held = cache.ensure(&key, |path| Box::pin(make_snapshot(inputs, on, auth, server_code, path, seams))).await?;
+    let (snapshot, made) = (held.path.clone(), held.made);
+    #[cfg(feature = "test-support")]
+    if seams.hold_restore {
+        hold_line("seed_snapshot_restore_held").await?;
+    }
     let target = data.to_path_buf();
     tokio::task::spawn_blocking(move || restore(&snapshot, &target)).await.context("the restore did not end")??;
+    drop(held);
     auth.reload_master()?;
     Ok(Started { key: Some(key), made, in_place: None })
 }
 
-/// Waits for a line on stdin (the seam of `--test-hold-make`), after it logs that it holds the lock.
+/// Waits for a line on stdin (the seams of `--test-hold-make` and `--test-hold-restore`), after it logs `event`.
 #[cfg(feature = "test-support")]
-async fn hold_make() -> anyhow::Result<()> {
-    tracing::info!(event = "seed_snapshot_lock_held", "seed_snapshot_lock_held");
+async fn hold_line(event: &'static str) -> anyhow::Result<()> {
+    tracing::info!(event, "{event}");
     tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()))
         .await
         .context("the hold of the make did not end")?
@@ -532,7 +628,7 @@ async fn make_snapshot(
 ) -> anyhow::Result<()> {
     #[cfg(feature = "test-support")]
     if seams.hold_make {
-        hold_make().await?;
+        hold_line("seed_snapshot_lock_held").await?;
     }
     #[cfg(not(feature = "test-support"))]
     let _ = seams;
@@ -566,7 +662,7 @@ async fn make_snapshot(
         }
         Err(error) => Err(error),
     };
-    let _ = std::fs::remove_dir_all(&run);
+    remove_scratch(&run);
     result
 }
 
@@ -594,7 +690,7 @@ fn copy_out(run: &Path, path: &Path) -> anyhow::Result<()> {
         std::fs::rename(&tmp, path).with_context(|| format!("cannot move the snapshot to {}", path.display()))
     })();
     if made.is_err() {
-        let _ = std::fs::remove_dir_all(&tmp);
+        remove_scratch(&tmp);
     }
     made
 }
@@ -617,6 +713,8 @@ pub struct SnapshotForTests {
     pub env: Option<String>,
     /// The maker waits for a line on stdin after it took the lock (`--test-hold-make`).
     pub hold_make: bool,
+    /// The start waits for a line on stdin after it holds the lock of the restore (`--test-hold-restore`).
+    pub hold_restore: bool,
     /// `--test-runtime-memory-mb`: the operator's runtime memory limit of the server code.
     pub runtime_memory_mb: Option<usize>,
 }
@@ -629,7 +727,7 @@ pub struct SnapshotForTests {
 /// The errors of the settings, of the load of the app and of [`start_seed`].
 #[cfg(feature = "test-support")]
 pub async fn snapshot_for_tests(args: SnapshotForTests) -> anyhow::Result<String> {
-    let SnapshotForTests { app, data, env, hold_make, runtime_memory_mb } = args;
+    let SnapshotForTests { app, data, env, hold_make, hold_restore, runtime_memory_mb } = args;
     let _lock = crate::lock_data_dir(&data)?;
     let mut registry = crate::serve_settings::registry()?;
     let start = crate::AuthStart { flags: vec![("http.publicUrl".to_string(), "http://127.0.0.1:1".to_string())], ..Default::default() };
@@ -651,7 +749,7 @@ pub async fn snapshot_for_tests(args: SnapshotForTests) -> anyhow::Result<String
     let inputs = BackendInputs::load(&app, &auth_settings.manager_roles, rust, package_settings.config).await?;
     let auth = crate::seed_run::auth_inputs_of(&data, auth_settings, env_values, secret_keys)?;
     let on = on_start_of(env.as_deref(), &app, &layers, &registry, "test")?;
-    let started = start_seed(&inputs, &data, &on, &auth, &settings.server_code, &Seams { hold_make }).await?;
+    let started = start_seed(&inputs, &data, &on, &auth, &settings.server_code, &Seams { hold_make, hold_restore }).await?;
     Ok(serde_json::json!({ "key": started.key, "made": started.made, "inPlace": started.in_place.is_some() }).to_string())
 }
 
@@ -739,7 +837,11 @@ mod tests {
         INSERT INTO _meta (key, value) VALUES ('seq', 0);
         CREATE TABLE users (id TEXT PRIMARY KEY);
         CREATE TABLE _secrets (id TEXT PRIMARY KEY);
-        CREATE TABLE _kv (id TEXT PRIMARY KEY);";
+        CREATE TABLE _kv (id TEXT PRIMARY KEY);
+        CREATE TABLE _oauth_providers (id TEXT PRIMARY KEY);
+        CREATE TABLE _tls_certs (id TEXT PRIMARY KEY);
+        CREATE TABLE _acme_accounts (id TEXT PRIMARY KEY);
+        CREATE TABLE _totp (id TEXT PRIMARY KEY);";
 
     /// A data directory whose database has the tables of `TABLES` and then runs `more`.
     fn data_with(more: &str) -> tempfile::TempDir {
@@ -767,6 +869,46 @@ mod tests {
         assert!(!is_empty(data_with("INSERT INTO _secrets (id) VALUES ('s')").path()).unwrap(), "a secret");
         assert!(!is_empty(data_with("INSERT INTO _kv (id) VALUES ('k')").path()).unwrap(), "a key-value row");
         assert!(!is_empty(data_with("UPDATE _meta SET value = 1 WHERE key = 'seq'").path()).unwrap(), "a write");
+        // Fix round 1, item 5: a restore deletes the keyed rows, so a database with one of them is not empty.
+        for table in ["_oauth_providers", "_tls_certs", "_acme_accounts", "_totp"] {
+            let more = format!("INSERT INTO {table} (id) VALUES ('x')");
+            assert!(!is_empty(data_with(&more).path()).unwrap(), "a row of {table}");
+        }
+    }
+
+    /// Fix round 1, item 3: a data directory that sits behind a link is read; a link in place of the database file is refused.
+    #[test]
+    fn is_empty_reads_through_a_linked_directory_and_refuses_a_linked_file() {
+        let real = data_with("INSERT INTO users (id) VALUES ('u')");
+        let outer = tempfile::tempdir().unwrap();
+        let linked = outer.path().join("data");
+        std::os::unix::fs::symlink(real.path(), &linked).unwrap();
+        assert!(!is_empty(&linked).unwrap(), "the data directory is a link");
+
+        let target = data_with("");
+        let holder = tempfile::tempdir().unwrap();
+        std::fs::create_dir(holder.path().join("db")).unwrap();
+        std::os::unix::fs::symlink(target.path().join("db/data.sqlite"), holder.path().join("db/data.sqlite")).unwrap();
+        assert!(is_empty(holder.path()).is_err(), "the database file is a link");
+    }
+
+    /// Fix round 1, item 4: the key walk follows no link. A link out of `seed-assets` is refused as the run refuses it; a link
+    /// to a directory in a cycle neither hangs nor fails the key.
+    #[tokio::test]
+    async fn the_key_walk_follows_no_link() {
+        let cycle = app();
+        let assets = cycle.path().join("packages/demo/seed-assets");
+        std::os::unix::fs::symlink(&assets, assets.join("again")).unwrap();
+        let inputs = BackendInputs::load(cycle.path(), &[], RustPackages::default(), Arc::default()).await.unwrap();
+        assert!(snapshot_key(&inputs, &SeedEnv::parse("test").unwrap(), 1, "b").is_ok(), "a cycle is no error");
+
+        let out = app();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret.txt"), out.path().join("packages/demo/seed-assets/leak.txt")).unwrap();
+        let inputs = BackendInputs::load(out.path(), &[], RustPackages::default(), Arc::default()).await.unwrap();
+        let error = snapshot_key(&inputs, &SeedEnv::parse("test").unwrap(), 1, "b").unwrap_err();
+        assert!(error.to_string().contains("leak.txt"), "{error:#}");
     }
 
     /// N3: a prune keeps the current snapshot and the newest ones up to `keep`, and removes each scratch directory.

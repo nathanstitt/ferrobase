@@ -1362,3 +1362,44 @@ async fn dev_seed_at_the_start() {
     let emails = column(&table(&db, "users"), "email");
     assert!(emails.contains(&"zed@example.test".to_string()) && emails.contains(&"ann@example.test".to_string()), "{emails:?}");
 }
+
+/// Fix round 1, item 9: a seed that fails in the in-place run of `dev --seed` fails the start, and the backend stops: the
+/// data directory is free for the next start.
+#[tokio::test]
+async fn dev_stops_when_the_in_place_seed_fails() {
+    use common::seed::{column, db_of, table};
+
+    let (dir, app, data) = dev::copy_app(&fixture(), &SEEDED);
+    let seeded = |options: &mut ferrobase::dev::session::SessionOptions| options.seed = Some(None);
+    let dirs = Harness::start_on(&app, &data, vec![dir], seeded).await.stop().await;
+    std::fs::write(app.join("packages/extra/seed.ts"), "export default async () => { throw new Error('broken seed') }\n").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut options = Harness::options(&app, &data, listener.local_addr().unwrap().port());
+    options.seed = Some(None);
+    let (_sender, source) = ferrobase::dev::change::ChannelSource::new();
+    let error = ferrobase::dev::session::DevSession::start(options, Box::new(source)).await.err().expect("the start fails");
+    drop(listener);
+    assert!(format!("{error:#}").contains("broken seed"), "{error:#}");
+    let again = Harness::start_on(&app, &data, dirs, |_| {}).await;
+    let _dirs = again.stop().await;
+    assert_eq!(column(&table(&db_of(&data), "users"), "email"), ["ann@example.test"]);
+}
+
+/// Fix round 1, item 9: a restart of the backend does not seed again. The log has one snapshot, one restore and one seed run
+/// after the start and after the restart.
+#[tokio::test]
+async fn a_dev_restart_does_not_seed_again() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let (dir, app, data) = dev::copy_app(&fixture(), &SEEDED);
+    let mut h = Harness::start_on(&app, &data, vec![dir], |options| options.seed = Some(None)).await;
+    let counts = |capture: &ferrobase_testlog::Capturing| {
+        (capture.named("seed_snapshot_made").len(), capture.named("seed_snapshot_restored").len(), capture.named("seed_done").len())
+    };
+    let before = counts(&capture);
+    assert_eq!(before.0, 1);
+    let source = std::fs::read_to_string(app.join("packages/demo/server/index.ts")).unwrap();
+    h.send_one(h.write("packages/demo/server/index.ts", &format!("{source}\nhooks.before('demo/logs', 'create', () => {{}})\n")));
+    assert_eq!(backend_state(&mut h).await, BackendState::Restarted);
+    assert_eq!(counts(&capture), before, "the restart seeded nothing");
+    h.stop().await;
+}

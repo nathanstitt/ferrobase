@@ -1301,7 +1301,8 @@ impl DevSession {
         let package_secrets = package_settings.secret_keys.iter().cloned().collect();
         auth_inputs.add_package_keys(package_settings.secret_keys, package_settings.restart_keys);
         loaded.package_config = package_settings.config;
-        settings.seed_on_start = seed_on_start(seed.as_ref(), &loaded.app, &app, &package_layers, &registry)?;
+        // A local of this start, not a setting: the backend restarts of the session do not seed again.
+        let seed_on = seed_on_start(seed.as_ref(), &loaded.app, &app, &package_layers, &registry)?;
         let auth = Arc::new(auth_inputs);
         let inputs = Arc::new(loaded);
         // Each step that can fail comes before the backend start, so an error here leaves no backend that has no stop
@@ -1331,7 +1332,7 @@ impl DevSession {
         // Task 29): the thread keeps the lock.
         // `--seed`: an empty database gets the snapshot now; a database with data gets an in-place run after the packages
         // start (plan 4d, ruling 21).
-        let in_place_env = match &settings.seed_on_start {
+        let in_place_env = match &seed_on {
             Some(on) => crate::seed_snapshot::seed_at_start(&inputs, &data, on, &auth, &settings.server_code).await?,
             None => None,
         };
@@ -1348,7 +1349,7 @@ impl DevSession {
         }
         // The seeds run on the live database, before the ready line: a failure stops the backend (and its packages first) and
         // the start.
-        if let (Some(env), Some(on)) = (in_place_env, &settings.seed_on_start) {
+        if let (Some(env), Some(on)) = (in_place_env, &seed_on) {
             let kind = crate::seed_run::RunKind::InPlace(backend.live_handles());
             let run = crate::seed_run::SeedRun {
                 inputs: &inputs,
