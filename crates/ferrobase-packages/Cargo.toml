@@ -30,13 +30,24 @@ flate2 = { workspace = true }
 sha2 = { workspace = true }
 data-encoding = { workspace = true }
 subtle = { workspace = true }
+# The npm registry client (ruling 13): HTTP/1.1 with the TLS of the workspace, the DNS guard of `ferrobase-js`, a
+# body read as a stream, and the permits of one client.
+reqwest = { workspace = true }
+ferrobase-client-tls = { path = "../ferrobase-client-tls" }
+url = { workspace = true }
+ipnet = { workspace = true }
+tokio = { workspace = true }
+futures-util = { workspace = true }
 
 [features]
-# `npm::rawtar` and `npm::store::make_writable_for_tests`, for the tests of this crate and of the crates that use it.
-test-support = []
+# `npm::rawtar`, `npm::fake` (the fake registry), `npm::store::make_writable_for_tests` and the test host map of the
+# registry client, for the tests of this crate and of the crates that use it.
+test-support = ["ferrobase-js/test-support"]
 
 [dev-dependencies]
 ferrobase-packages = { path = ".", features = ["test-support"] }
+# RG5: the capture of the log events of the fetches.
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 proptest.workspace = true
 tempfile = { workspace = true }
 

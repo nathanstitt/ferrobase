@@ -1858,12 +1858,17 @@ version = "0.0.1"
 dependencies = [
  "axum",
  "data-encoding",
+ "ferrobase-client-tls",
  "ferrobase-data",
  "ferrobase-js",
  "ferrobase-packages",
+ "ferrobase-testlog",
  "flate2",
+ "futures-util",
+ "ipnet",
  "nodejs-semver",
  "proptest",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1873,7 +1878,9 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror",
+ "tokio",
  "tracing",
+ "url",
  "zeroize",
 ]
 

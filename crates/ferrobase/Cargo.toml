@@ -21,6 +21,7 @@ test-support = [
     "ferrobase-build/test-support",
     "ferrobase-js/test-support",
     "ferrobase-config/test-support",
+    "ferrobase-packages/test-support",
     "pkg-fbtest",
 ]
 
@@ -171,6 +172,8 @@ ferrobase-log = { path = "../ferrobase-log", features = ["test-support"] }
 ferrobase = { path = ".", features = ["test-support"] }
 # `tests/tls_serve.rs`: the test ACME server in the process of the test.
 ferrobase-tls = { path = "../ferrobase-tls", features = ["test-support"] }
+# The fake npm registry (`npm::fake`) of the npm tests (plan 4g, ruling 26), so that they compile with no feature.
+ferrobase-packages = { path = "../ferrobase-packages", features = ["test-support"] }
 # The tests of the development CA verify a chain with the CA as the only trust anchor.
 rustls-webpki.workspace = true
 # The paused clock of tokio: the test of the handshake limit of the TLS listener, and the unit tests of the body limits

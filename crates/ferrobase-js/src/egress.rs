@@ -3,6 +3,7 @@
 //! One function decides an address: [`Egress::allowed`]. The resolver of the client keeps only the addresses that it
 //! allows, and the client connects to those addresses (no second lookup); `fetch.rs` checks an IP literal of a URL with
 //! the same function before the request, because the resolver does not see a literal (fact F49).
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 
@@ -147,34 +148,121 @@ impl std::fmt::Display for EgressRefused {
 
 impl std::error::Error for EgressRefused {}
 
-/// The resolver of the client: it looks the name up, drops each address that the limits refuse, and fails when none is
-/// left. The client connects to the addresses that it gives (no second lookup).
-struct Guard {
+/// The failure of an [`EgressGuard`] lookup.
+#[derive(Debug, thiserror::Error)]
+pub enum EgressLookupError {
+    /// The host has no address that the guard allows. The text names the host, never an address.
+    #[error("the address of {0} is not public")]
+    NotPublic(String),
+    /// The lookup of the host failed.
+    #[error("the host {host} was not found")]
+    Lookup {
+        /// The host.
+        host: String,
+        /// The error of the lookup.
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// The DNS guard of 3b for an owned HTTP client (plan 4g, pre-flight F3): a lookup keeps only the public addresses and
+/// those of `allow` (`fetch.allowCidr`), and fails when none is left; the names of `open_hosts` keep each address (the
+/// configured npm registries, which may be on a private network). The client connects to the addresses that it gives
+/// (no second lookup). A client that uses it checks an IP literal of a URL with [`EgressGuard::allows`] before the
+/// request, because the resolver does not see a literal (fact F49 of 3b).
+#[derive(Clone)]
+pub struct EgressGuard {
     allow: Arc<[IpNet]>,
+    open_hosts: Arc<BTreeSet<String>>,
     #[cfg(feature = "test-support")]
     hosts: Vec<(String, IpAddr)>,
 }
 
-impl Resolve for Guard {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_string();
-        let allow = self.allow.clone();
+impl std::fmt::Debug for EgressGuard {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("EgressGuard").field("allow", &self.allow).field("open_hosts", &self.open_hosts).finish_non_exhaustive()
+    }
+}
+
+impl EgressGuard {
+    /// A guard that allows the public addresses and those of `allow`, and each address of the names of `open_hosts`
+    /// (compared in lower case).
+    #[must_use]
+    pub fn new(allow: Vec<IpNet>, open_hosts: BTreeSet<String>) -> EgressGuard {
+        EgressGuard {
+            allow: allow.into(),
+            open_hosts: Arc::new(open_hosts.into_iter().map(|host| host.to_ascii_lowercase()).collect()),
+            #[cfg(feature = "test-support")]
+            hosts: Vec::new(),
+        }
+    }
+
+    /// Host names that the guard answers with an address, with no lookup (the test map, as `EgressSettings.hosts`).
+    /// The address still goes through the filter. Feature `test-support`.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_hosts(mut self, hosts: Vec<(String, IpAddr)>) -> EgressGuard {
+        self.hosts = hosts;
+        self
+    }
+
+    /// True when `host` is one of the open hosts.
+    #[must_use]
+    pub fn is_open(&self, host: &str) -> bool {
+        self.open_hosts.contains(&host.to_ascii_lowercase())
+    }
+
+    /// True when `ip`, the address of `host`, may be reached: `host` is open, or `ip` is public or in `allow`.
+    #[must_use]
+    pub fn allows(&self, host: &str, ip: IpAddr) -> bool {
+        self.is_open(host) || allows(&self.allow, ip)
+    }
+
+    /// The addresses of `host` that the guard allows.
+    ///
+    /// # Errors
+    ///
+    /// The lookup fails, or no address is left.
+    pub async fn lookup(&self, host: &str) -> Result<Vec<SocketAddr>, EgressLookupError> {
         // A test host has its address with no lookup; the filter below still decides it.
         #[cfg(feature = "test-support")]
         let fixed = self.hosts.iter().find(|(known, _)| *known == host).map(|(_, address)| *address);
         #[cfg(not(feature = "test-support"))]
         let fixed: Option<IpAddr> = None;
+        let found: Vec<SocketAddr> = match fixed {
+            Some(address) => vec![SocketAddr::new(address, 0)],
+            None => tokio::net::lookup_host((host, 0))
+                .await
+                .map_err(|source| EgressLookupError::Lookup { host: host.to_string(), source })?
+                .collect(),
+        };
+        if self.is_open(host) {
+            return Ok(found);
+        }
+        let kept = keep_allowed(&self.allow, found);
+        if kept.is_empty() {
+            return Err(EgressLookupError::NotPublic(host.to_string()));
+        }
+        Ok(kept)
+    }
+}
+
+impl Resolve for EgressGuard {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let guard = self.clone();
         Box::pin(async move {
-            let found: Vec<SocketAddr> = match fixed {
-                Some(address) => vec![SocketAddr::new(address, 0)],
-                None => tokio::net::lookup_host((host.as_str(), 0)).await?.collect(),
-            };
-            let kept = keep_allowed(&allow, found);
-            if kept.is_empty() {
-                return Err(Box::new(EgressRefused { host }) as Box<dyn std::error::Error + Send + Sync>);
+            match guard.lookup(&host).await {
+                Ok(kept) => {
+                    let addresses: Addrs = Box::new(kept.into_iter());
+                    Ok(addresses)
+                }
+                // `fetch.rs` finds `EgressRefused` in the chain of the errors of the client.
+                Err(EgressLookupError::NotPublic(host)) => {
+                    Err(Box::new(EgressRefused { host }) as Box<dyn std::error::Error + Send + Sync>)
+                }
+                Err(EgressLookupError::Lookup { source, .. }) => Err(Box::new(source) as Box<dyn std::error::Error + Send + Sync>),
             }
-            let addresses: Addrs = Box::new(kept.into_iter());
-            Ok(addresses)
         })
     }
 }
@@ -197,11 +285,10 @@ impl Egress {
     /// The client does not start.
     pub(crate) fn new(settings: &EgressSettings) -> Result<Egress, PoolError> {
         let allow: Arc<[IpNet]> = settings.allow.clone().into();
-        let guard = Guard {
-            allow: allow.clone(),
-            #[cfg(feature = "test-support")]
-            hosts: settings.hosts.clone(),
-        };
+        // Server code has no open host: each name goes through the filter.
+        let guard = EgressGuard::new(settings.allow.clone(), BTreeSet::new());
+        #[cfg(feature = "test-support")]
+        let guard = guard.with_hosts(settings.hosts.clone());
         let builder = reqwest::Client::builder()
             .no_proxy()
             // HTTP/1.1 only: the workspace turns on `http2` for push (1e-7 ruling 2).
