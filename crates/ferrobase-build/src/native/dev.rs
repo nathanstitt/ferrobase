@@ -28,6 +28,7 @@ use super::{
     Bytecode, Findings, NativeInputs, NativeMode, NativeOptions, Platform, assets::NativeAsset, bundler_options, dev_stubs,
     entry::NativeEntry, maps, native_app_name, notice, plugin, swc, worklets_version,
 };
+use crate::client_packages::ClientOwners;
 use crate::dev::{
     ChangeKind, ClientUpdate, EngineCore, EngineGraph, FileChange, Kind, OBSERVER, PageChange, Patch, dedup, exports, fast_refresh_state,
     joined, lock, page_change, sort_warning, with_delivery,
@@ -859,7 +860,8 @@ impl Core {
         let app = self.app.as_path();
         let (shims, rolldown_warnings): (Vec<BuildDiagnostic>, Vec<BuildDiagnostic>) =
             rolldown_warnings.into_iter().partition(|w| w.kind().to_string() == "SHIMMED_EXPORT");
-        let explained = self.explain(&shims);
+        let owners = lock(&self.entry).owners.clone();
+        let explained = self.explain(&shims, &owners);
         let (missing, undefined): (Vec<BuildDiagnostic>, Vec<BuildDiagnostic>) =
             explained.found.into_iter().partition(|d| d.kind().to_string() == "MISSING_EXPORT");
         let library_shims: Vec<Diagnostic> = explained
@@ -870,7 +872,7 @@ impl Core {
             })
             .map(|shim| Diagnostic { code: "missing_export".into(), ..Diagnostic::from_rolldown(shim, app) })
             .collect();
-        let app_fails = !explained.unexplained.is_empty() || missing.iter().any(|d| !is_dependency_missing_export(d, app));
+        let app_fails = !explained.unexplained.is_empty() || missing.iter().any(|d| !is_dependency_missing_export(d, app, &owners));
         if app_fails {
             errors.extend(missing.iter().map(|d| Diagnostic::from_rolldown(d, app)));
             errors.extend(explained.unexplained);
@@ -882,7 +884,7 @@ impl Core {
         warnings.extend(library_shims);
         let undefined = if first_run_failed { Vec::new() } else { undefined };
         for warning in undefined.into_iter().chain(rolldown_warnings) {
-            match sort_warning(&warning, app) {
+            match sort_warning(&warning, app, &owners) {
                 Kind::Dropped => {}
                 Kind::Error => errors.push(Diagnostic::from_rolldown(&warning, app)),
                 Kind::Warning => warnings.push(Diagnostic::from_rolldown(&warning, app)),
@@ -891,13 +893,13 @@ impl Core {
     }
 
     /// The importers of the missing exports that `shims` (Rolldown's `SHIMMED_EXPORT` warnings) name.
-    fn explain(&self, shims: &[BuildDiagnostic]) -> exports::Explained {
+    fn explain(&self, shims: &[BuildDiagnostic], owners: &ClientOwners) -> exports::Explained {
         let shims: Vec<(String, String)> = shims.iter().filter_map(|shim| shim.exporter().zip(shim.binding())).collect();
         if shims.is_empty() {
             return exports::Explained::default();
         }
         let graph = EngineGraph { engine: &self.engine, resolved: &self.findings.resolved };
-        exports::explain(&shims, &graph, &self.app, &mut lock(&self.exports))
+        exports::explain(&shims, &graph, &self.app, owners, &mut lock(&self.exports))
     }
 
     /// Takes the asset modules that the plugin loaded in this task and keeps the bytes of each of their files

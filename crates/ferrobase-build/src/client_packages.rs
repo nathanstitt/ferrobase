@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     error::{BuildError, CrossPackageImport, io},
-    sources::{Refusal, check_package_file, in_package_source, path_from},
+    sources::{Refusal, check_package_file, display, in_installed_package, in_package_source, path_from},
 };
 
 /// One navigation entry of a package (spec 5.2 `client.nav`).
@@ -155,16 +155,45 @@ impl ClientOwners {
                 name.clone()
             }
             None if self.in_app(canonical) => THE_APP.to_string(),
-            // An npm file: the read rule of the app judges it.
-            None => return Ok(()),
+            // A file of an installed npm package: the read rule of the app judges it.
+            None if in_installed_package(&self.app, canonical) => return Ok(()),
+            // Any other file (a file of the workspace around a linked package, a hidden directory) is no file that a
+            // package may read: the app's rule would take it for a file of the package's own root.
+            None => {
+                return Err(BuildError::FileRefused {
+                    importer: self.label(from, importer),
+                    import: self.import_text(specifier),
+                    path: display(&self.app, canonical),
+                    reason: "is outside the package; a client file of a package may import its own files, npm modules and the schema of a required peer"
+                        .to_string(),
+                });
+            }
         };
-        let import = if Path::new(specifier).is_absolute() { path_from(&self.app, Path::new(specifier)) } else { specifier.to_string() };
+        let import = self.import_text(specifier);
         Err(BuildError::ClientCrossPackageImport(Box::new(CrossPackageImport {
             importer: self.label(from, importer),
             import,
             package: self.packages[from].0.clone(),
             other,
         })))
+    }
+
+    /// The name of `file` in an error when it is a file of a package that lives outside the app: `packages/<name>/<path>`,
+    /// so that the error has no path of this machine. `None` for any other file.
+    pub(crate) fn name_outside_app(&self, file: &Path) -> Option<String> {
+        let canonical = file.canonicalize().ok()?;
+        let index = self.owner_of(&canonical).filter(|_| !self.in_app(&canonical))?;
+        Some(self.label(index, &canonical))
+    }
+
+    /// The import as an error shows it: no absolute path of this machine.
+    fn import_text(&self, specifier: &str) -> String {
+        if Path::new(specifier).is_absolute() { path_from(&self.app, Path::new(specifier)) } else { specifier.to_string() }
+    }
+
+    /// Whether `id` is a file of a package (not under a `node_modules` below the package).
+    pub(crate) fn owns(&self, id: &str) -> bool {
+        self.owner_of(Path::new(crate::web::split_query(id).0)).is_some()
     }
 
     /// Whether `canonical` is a file of the app with no `node_modules` part below the app.
@@ -181,10 +210,17 @@ impl ClientOwners {
     /// [`ClientRefusal`].
     pub(crate) fn judge(&self, importer: &str, specifier: &str, resolved: &str) -> Result<Option<PathBuf>, ClientRefusal> {
         let Ok(importer) = Path::new(crate::web::split_query(importer).0).canonicalize() else { return Ok(None) };
-        let Some(from) = self.owner_of(&importer) else { return Ok(None) };
         let Ok(target) = Path::new(crate::web::split_query(resolved).0).canonicalize() else { return Ok(None) };
-        self.may_read(from, &importer, specifier, &target)
-            .map_err(|error| ClientRefusal::Cross { key: format!("{}\0{specifier}", self.label(from, &importer)), error })?;
+        let Some(from) = self.owner_of(&importer) else {
+            // The shell may import any file of the app, and the files of a package are the app's, also when the app links
+            // the package from outside it (ruling 7).
+            let Some(to) = self.owner_of(&target).filter(|_| self.in_app(&importer)) else { return Ok(None) };
+            return check_package_file(&self.app, &self.packages[to].1, &target).map(Some).map_err(ClientRefusal::File);
+        };
+        self.may_read(from, &importer, specifier, &target).map_err(|error| match error {
+            BuildError::FileRefused { path, reason, .. } => ClientRefusal::File(Refusal { path, reason }),
+            error => ClientRefusal::Cross { key: format!("{}\0{specifier}", self.label(from, &importer)), error },
+        })?;
         let Some(to) = self.owner_of(&target) else { return Ok(None) };
         check_package_file(&self.app, &self.packages[to].1, &target).map(Some).map_err(ClientRefusal::File)
     }

@@ -281,7 +281,7 @@ pub(crate) fn is_hidden_without_extension(file: &Path) -> bool {
 /// or, for a package that the app links (its real path is outside any `node_modules`), below the nearest
 /// directory with such a `package.json` when the app's `node_modules` finds a package of that name
 /// whose real root is that directory.
-fn in_installed_package(app: &Path, canonical: &Path) -> bool {
+pub(crate) fn in_installed_package(app: &Path, canonical: &Path) -> bool {
     let parts: Vec<Component<'_>> = canonical.components().collect();
     if let Some(at) = parts.iter().rposition(|c| c.as_os_str() == "node_modules") {
         let first = parts.get(at + 1).map(|c| c.as_os_str().to_string_lossy().into_owned());

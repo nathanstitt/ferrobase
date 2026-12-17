@@ -367,7 +367,11 @@ impl OneEntryPlugin {
     fn client_rule(&self, importer: &str, specifier: &str, resolved: &str) -> Result<Option<PathBuf>, anyhow::Error> {
         let judged = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owners.judge(importer, specifier, resolved);
         judged.map_err(|refusal| match refusal {
-            ClientRefusal::File(refusal) => self.refused_file(importer, specifier, refusal),
+            ClientRefusal::File(refusal) => {
+                let named =
+                    self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owners.name_outside_app(Path::new(importer));
+                self.refused_file_as(named.unwrap_or_else(|| display_name(&self.app, Path::new(importer))), specifier, refusal)
+            }
             ClientRefusal::Cross { key, error } => {
                 let message = error.to_string();
                 self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, error));
@@ -576,7 +580,9 @@ impl Plugin for OneEntryPlugin {
             Err(_) if !app_code => Ok(None),
             Err(_) => {
                 let message = explain_unresolved(&self.app, self.tsconfig.as_ref(), Path::new(importer), args.specifier);
-                let file = crate::resolve::relative(&self.app, Path::new(importer));
+                let named =
+                    self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owners.name_outside_app(Path::new(importer));
+                let file = named.unwrap_or_else(|| crate::resolve::relative(&self.app, Path::new(importer)));
                 let mut found = Diagnostic::new("unresolved_import", message.clone()).in_file(file.clone());
                 // Rolldown's own diagnostic has no place for an import that this plugin refused, so the place
                 // is the first quoted use of the specifier in the importer's text.
@@ -942,8 +948,9 @@ pub(crate) fn is_app_code(app: &Path, id: &str) -> bool {
 
 /// A missing export whose importer is library code: third-party packages import names behind
 /// platform checks that a web build does not take. One in app code is a mistake.
-pub(crate) fn is_dependency_missing_export(diagnostic: &BuildDiagnostic, app: &Path) -> bool {
-    diagnostic.kind().to_string() == "MISSING_EXPORT" && diagnostic.id().is_some_and(|id| !is_app_code(app, &id))
+/// A file of a package is app code (ruling 7), also when the app links the package from outside it.
+pub(crate) fn is_dependency_missing_export(diagnostic: &BuildDiagnostic, app: &Path, owners: &ClientOwners) -> bool {
+    diagnostic.kind().to_string() == "MISSING_EXPORT" && diagnostic.id().is_some_and(|id| !is_app_code(app, &id) && !owners.owns(&id))
 }
 
 fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
@@ -954,9 +961,10 @@ fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
 /// an unresolved import is an error, the others go to the warnings of `collected`.
 async fn bundle_web(inputs: &BuildInputs<'_>, collected: &mut Collected) -> Result<Bundled, BuildError> {
     let app = inputs.app;
+    let owners = ClientOwners::new(app, inputs.client)?;
     let bundled = match bundle(inputs, false, collected).await? {
         Ok(bundled) => bundled,
-        Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
+        Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app, &owners)) => {
             collected.warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
             bundle(inputs, true, collected).await?.map_err(|errors| failure(&errors, app))?
         }

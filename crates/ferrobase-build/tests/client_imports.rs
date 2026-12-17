@@ -1,6 +1,8 @@
 //! The read rule of the client code of packages (plan 4e, Task 5, rulings 7, 8 and 33): a client file of a package may
 //! import its own files, npm modules and the schema graph of a required peer. Each test runs on web and on native
-//! (iOS, plain JavaScript); the cross-package and guard tests run in dev too.
+//! (iOS, plain JavaScript) and in dev. The tests make links, so the file is for a Unix system.
+#![cfg(unix)]
+
 #[path = "support/native_app.rs"]
 #[expect(dead_code, reason = "these tests write their files with their own helper and read none")]
 mod native_app;
@@ -22,7 +24,6 @@ enum Mode {
     DevNative,
 }
 
-const ALL: [Mode; 2] = [Mode::Web, Mode::Native];
 const WITH_DEV: [Mode; 4] = [Mode::Web, Mode::Native, Mode::DevWeb, Mode::DevNative];
 
 /// The app of a test: its canonical root, and what keeps its directory.
@@ -49,6 +50,7 @@ fn app(mode: Mode) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     write(&root, "package.json", "{\"name\": \"tiny\"}");
+    write(&root, "tsconfig.json", "{\"compilerOptions\": {\"baseUrl\": \".\", \"paths\": {\"~/*\": [\"./*\"]}}}");
     write(&root, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
     write(&root, "node_modules/one/index.js", "export function createApp() {}\nexport function registerPreloadedRoute() {}\n");
     write(
@@ -118,20 +120,25 @@ fn native_options(watch: CompileWatch) -> NativeOptions {
 /// A build of `root` for `mode` with `packages`: its text (all the output of a web build, the bundle of a native build,
 /// the bundle of a dev native build, empty for a dev web build), or the diagnostics of its error. A web or native build
 /// is made over a good build of the same app with no package, so a `marker` in the output of a failed build would come
-/// from that build.
+/// from that build. An empty `marker` makes no good build first (the app's own files need the packages).
 async fn run(mode: Mode, root: &Path, packages: Vec<ClientPackage>, marker: &str) -> Result<String, Vec<Diagnostic>> {
     let watch = CompileWatch::default().with_client_packages(packages);
     match mode {
         Mode::Web => {
             let out = tempfile::tempdir().unwrap();
-            build_web(root, out.path(), &BuildOptions { minify: false, ..Default::default() }).await.unwrap();
-            assert!(!texts(out.path()).is_empty());
+            if !marker.is_empty() {
+                build_web(root, out.path(), &BuildOptions { minify: false, ..Default::default() }).await.unwrap();
+                assert!(!texts(out.path()).is_empty());
+            }
             let result = build_web(root, out.path(), &BuildOptions { minify: false, watch, ..Default::default() }).await;
             match result {
                 Ok(_) => Ok(texts(out.path())),
                 Err(error) => {
                     let errors = error.diagnostics();
-                    assert!(!texts(out.path()).contains(marker), "web: a failed build left {marker} in its output: {errors:#?}");
+                    assert!(
+                        marker.is_empty() || !texts(out.path()).contains(marker),
+                        "web: a failed build left {marker} in its output: {errors:#?}"
+                    );
                     Err(errors)
                 }
             }
@@ -139,13 +146,18 @@ async fn run(mode: Mode, root: &Path, packages: Vec<ClientPackage>, marker: &str
         Mode::Native => {
             let out = tempfile::tempdir().unwrap();
             let dir = out.path().join("native");
-            build_native(root, &dir, &native_options(CompileWatch::default())).await.unwrap();
-            assert!(!texts(&dir).is_empty());
+            if !marker.is_empty() {
+                build_native(root, &dir, &native_options(CompileWatch::default())).await.unwrap();
+                assert!(!texts(&dir).is_empty());
+            }
             match build_native(root, &dir, &native_options(watch)).await {
                 Ok(_) => Ok(std::fs::read_to_string(dir.join("bundle.js")).unwrap()),
                 Err(error) => {
                     let errors = error.diagnostics();
-                    assert!(!texts(&dir).contains(marker), "native: a failed build left {marker} in its output: {errors:#?}");
+                    assert!(
+                        marker.is_empty() || !texts(&dir).contains(marker),
+                        "native: a failed build left {marker} in its output: {errors:#?}"
+                    );
                     Err(errors)
                 }
             }
@@ -195,7 +207,7 @@ async fn refused(mode: Mode, root: &Path, packages: Vec<ClientPackage>, marker: 
 
 /// A build that must pass, with its text.
 async fn built(mode: Mode, root: &Path, packages: Vec<ClientPackage>) -> String {
-    run(mode, root, packages, "MARKER_NONE").await.unwrap_or_else(|errors| panic!("{mode:?}: {errors:#?}"))
+    run(mode, root, packages, "").await.unwrap_or_else(|errors| panic!("{mode:?}: {errors:#?}"))
 }
 
 /// The first diagnostic, which must have `code` and say each of `says`.
@@ -220,7 +232,7 @@ fn link(root: &Path, name: &str, keep: &Path) -> PathBuf {
 /// relative path has the real path, and its bare imports do not resolve with no help (ruling 8).
 #[tokio::test]
 async fn a_linked_package_resolves_its_imports() {
-    for mode in ALL {
+    for mode in WITH_DEV {
         let fixture = app(mode);
         let outside = tempfile::tempdir().unwrap();
         let notes = link(&fixture.root, "notes", &outside.path().canonicalize().unwrap());
@@ -308,7 +320,7 @@ async fn the_server_code_of_another_package_is_refused_as_server_code() {
 /// X2: a package cannot import a file of the app outside `packages/`.
 #[tokio::test]
 async fn a_package_file_cannot_import_the_app() {
-    for mode in ALL {
+    for mode in WITH_DEV {
         let fixture = app(mode);
         let root = &fixture.root;
         write(root, "lib/db.ts", "export const db = 'MARKER_REFUSED_DB'\n");
@@ -330,7 +342,7 @@ async fn a_package_file_cannot_import_the_app() {
 /// X2, twin: the shell may import a file of a package.
 #[tokio::test]
 async fn the_shell_can_import_a_package_file() {
-    for mode in ALL {
+    for mode in WITH_DEV {
         let fixture = app(mode);
         let root = &fixture.root;
         write(root, "packages/notes/schema.ts", "export default { name: 'MARKER_NOTES_SCHEMA' }\n");
@@ -348,7 +360,7 @@ async fn the_shell_can_import_a_package_file() {
 /// X3: the schema of an optional peer is refused: only a required peer's graph may be read.
 #[tokio::test]
 async fn the_schema_of_an_optional_peer_is_refused() {
-    for mode in ALL {
+    for mode in WITH_DEV {
         let fixture = app(mode);
         let root = &fixture.root;
         let body = "import schema from '../../notes/schema'\nexport default function E() { return schema.name }\n";
@@ -407,7 +419,7 @@ fn is_app_code_error(diagnostic: &Diagnostic) -> bool {
 /// `unresolved_import`, not a library warning, in a route file and in a file that it imports.
 #[tokio::test]
 async fn a_linked_package_is_app_code() {
-    for mode in ALL {
+    for mode in WITH_DEV {
         let fixture = app(mode);
         let outside = tempfile::tempdir().unwrap();
         let notes = link(&fixture.root, "notes", &outside.path().canonicalize().unwrap());
@@ -423,8 +435,79 @@ async fn a_linked_package_is_app_code() {
         write(&notes, "lib/helper.ts", "import './missing'\nexport const helper = 1\n");
         let errors = refused(mode, &fixture.root, vec![package(&fixture.root, "notes", false, &[])], "MARKER_NONE").await;
         assert!(
-            errors.iter().any(|d| is_app_code_error(d) && d.file.as_deref().is_some_and(|f| f.ends_with("notes/lib/helper.ts"))),
+            errors.iter().any(|d| is_app_code_error(d) && d.file.as_deref() == Some("packages/notes/lib/helper.ts")),
             "{mode:?}: {errors:#?}"
         );
+        // The name has no path of this machine.
+        let machine = outside.path().canonicalize().unwrap().display().to_string();
+        assert!(!format!("{errors:?}").contains(&machine), "{mode:?}: {errors:#?}");
+    }
+}
+
+/// X2, twin for a linked package: the shell imports a file of a package that is a link to a directory outside the app,
+/// by a relative path and by a tsconfig alias, as it does for a package that is a real directory.
+#[tokio::test]
+async fn the_shell_can_import_a_linked_package_file() {
+    for mode in WITH_DEV {
+        for import in ["../packages/notes/schema", "~/packages/notes/schema"] {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            let outside = tempfile::tempdir().unwrap();
+            let notes = link(root, "notes", &outside.path().canonicalize().unwrap());
+            write(&notes, "schema.ts", "export default { name: 'MARKER_NOTES_SCHEMA' }\n");
+            write(&notes, "routes/index.tsx", "export default function Index() { return 'MARKER_NOTES_INDEX' }\n");
+            write(
+                root,
+                "app/index.tsx",
+                &format!("import schema from '{import}'\nexport default function Page() {{ return schema.name }}\n"),
+            );
+            let text = built(mode, root, vec![package(root, "notes", true, &[])]).await;
+            assert!(text.contains("MARKER_NOTES_SCHEMA"), "{mode:?} {import}");
+        }
+    }
+}
+
+/// A linked package with no `package.json` of its own, in a directory whose root has one, reads only its own files, npm
+/// files and a required peer's schema: not the files around it, hidden directories included.
+#[tokio::test]
+async fn a_linked_package_cannot_read_the_workspace_around_it() {
+    for mode in WITH_DEV {
+        for (file, import) in [(".config/keys.json", "../../.config/keys.json"), ("shared/data.ts", "../../shared/data")] {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            let workspace = tempfile::tempdir().unwrap();
+            let workspace = workspace.path().canonicalize().unwrap();
+            write(&workspace, "package.json", "{\"name\": \"workspace\"}");
+            write(&workspace, file, "{\"key\": \"MARKER_REFUSED\"}\n");
+            let notes = link(root, "notes", &workspace);
+            // The route file has the path through the link; the helper has the real path, where `../..` is the workspace.
+            write(
+                &notes,
+                "routes/index.tsx",
+                "import { data } from '../lib/helper'\nexport default function Index() { return String(data) }\n",
+            );
+            write(&notes, "lib/helper.ts", &format!("import data from '{import}'\nexport {{ data }}\n"));
+            let errors = refused(mode, root, vec![package(root, "notes", false, &[])], "MARKER_REFUSED").await;
+            assert_first(mode, &errors, "file_refused", &["packages/notes/lib/helper.ts", import, "is outside the package"]);
+            assert!(!format!("{errors:?}").contains(&workspace.display().to_string()), "{mode:?}: {errors:#?}");
+        }
+    }
+}
+
+/// A missing export of a file of a linked package is an error, as for a package that is a real directory: the file is app
+/// code, not a library whose missing exports are shimmed.
+#[tokio::test]
+async fn a_missing_export_of_a_linked_package_is_an_error() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        let outside = tempfile::tempdir().unwrap();
+        let notes = link(root, "notes", &outside.path().canonicalize().unwrap());
+        // The importer of the missing name must have the real path, outside the app (the route file has the link path).
+        write(&notes, "lib/helper.ts", "export const other = 'MARKER_NONE'\n");
+        write(&notes, "lib/entry.ts", "import { nope } from './helper'\nexport const x = nope\n");
+        write(&notes, "routes/index.tsx", "import { x } from '../lib/entry'\nexport default function Index() { return String(x) }\n");
+        let errors = refused(mode, root, vec![package(root, "notes", false, &[])], "MARKER_NONE_X").await;
+        assert!(errors.iter().any(|d| d.code == "missing_export"), "{mode:?}: {errors:#?}");
     }
 }

@@ -388,6 +388,11 @@ impl NativePlugin {
     fn refused_file(&self, importer: &str, specifier: &str, refusal: Refusal) -> anyhow::Error {
         let import = if Path::new(specifier).is_absolute() { path_from(&self.app, Path::new(specifier)) } else { specifier.to_string() };
         let importer = display(&self.app, Path::new(importer));
+        self.refused_file_as(importer, import, specifier, refusal)
+    }
+
+    /// As `refused_file`, for an importer that has a name already.
+    fn refused_file_as(&self, importer: String, import: String, specifier: &str, refusal: Refusal) -> anyhow::Error {
         let key = format!("{importer}\0{specifier}");
         self.fail(key, BuildError::FileRefused { importer, import, path: refusal.path, reason: refusal.reason })
     }
@@ -468,7 +473,13 @@ impl NativePlugin {
         match judged {
             Ok(Some(_)) => return Ok(()),
             Ok(None) => {}
-            Err(ClientRefusal::File(refusal)) => return Err(self.refused_file(importer, specifier, refusal)),
+            Err(ClientRefusal::File(refusal)) => {
+                let named = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.name_outside_app(Path::new(importer));
+                let name = named.unwrap_or_else(|| display(&self.app, Path::new(importer)));
+                let import =
+                    if Path::new(specifier).is_absolute() { path_from(&self.app, Path::new(specifier)) } else { specifier.to_string() };
+                return Err(self.refused_file_as(name, import, specifier, refusal));
+            }
             Err(ClientRefusal::Cross { key, error }) => return Err(self.fail(key, error)),
         }
         let (importer_file, _) = split_query(importer);
@@ -649,7 +660,8 @@ impl Plugin for NativePlugin {
             Err(_) if !self.is_client_code(importer) => Ok(None),
             Err(_) => {
                 let message = explain_unresolved(&self.app, self.tsconfig.as_ref(), Path::new(importer), args.specifier);
-                let file = crate::resolve::relative(&self.app, Path::new(importer));
+                let named = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.name_outside_app(Path::new(importer));
+                let file = named.unwrap_or_else(|| crate::resolve::relative(&self.app, Path::new(importer)));
                 let mut found = Diagnostic::new("unresolved_import", message.clone()).in_file(file.clone());
                 if let Some((line, column)) =
                     std::fs::read_to_string(importer).ok().and_then(|source| locate_specifier(&source, args.specifier))
@@ -1372,9 +1384,10 @@ pub(crate) async fn bundle_native(
         maps: false,
         link_files: link_files.as_ref(),
     };
+    let owners = entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.clone();
     let bundled = match run(&inputs, false, collected).await? {
         Ok(bundled) => bundled,
-        Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
+        Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app, &owners)) => {
             collected.warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
             run(&inputs, true, collected).await?.map_err(|errors| failure(&errors, app))?
         }

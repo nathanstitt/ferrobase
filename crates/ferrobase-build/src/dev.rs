@@ -28,6 +28,7 @@ use rolldown_error::BuildDiagnostic;
 use rolldown_utils::indexmap::FxIndexMap;
 
 use crate::assets::AssetSink;
+use crate::client_packages::ClientOwners;
 use crate::diagnostic::Diagnostic;
 use crate::env::{BuildEnv, ClientTarget, EnvMode, PublicEnv, client_defines};
 use crate::error::BuildError;
@@ -1170,7 +1171,8 @@ impl Core {
                 }
                 let (shims, rolldown_warnings): (Vec<BuildDiagnostic>, Vec<BuildDiagnostic>) =
                     rolldown_warnings.into_iter().partition(|w| w.kind().to_string() == "SHIMMED_EXPORT");
-                let explained = self.explain(&shims);
+                let owners = lock(&self.state.routes).owners.clone();
+                let explained = self.explain(&shims, &owners);
                 if let Some(error) = plugin_error {
                     return Task {
                         build: Err(error.diagnostics()),
@@ -1195,7 +1197,7 @@ impl Core {
                     })
                     .map(|shim| Diagnostic { code: "missing_export".into(), ..Diagnostic::from_rolldown(shim, app) })
                     .collect();
-                let app_fails = !explained.unexplained.is_empty() || missing.iter().any(|d| !is_dependency_missing_export(d, app));
+                let app_fails = !explained.unexplained.is_empty() || missing.iter().any(|d| !is_dependency_missing_export(d, app, &owners));
                 if app_fails {
                     errors.extend(missing.iter().map(|d| Diagnostic::from_rolldown(d, app)));
                     errors.extend(explained.unexplained);
@@ -1214,7 +1216,7 @@ impl Core {
                 warnings.extend(library_shims);
                 let undefined = if first_run_failed { Vec::new() } else { undefined };
                 for warning in undefined.into_iter().chain(rolldown_warnings) {
-                    match sort_warning(&warning, app) {
+                    match sort_warning(&warning, app, &owners) {
                         Kind::Dropped => {}
                         Kind::Error => errors.push(Diagnostic::from_rolldown(&warning, app)),
                         Kind::Warning => warnings.push(Diagnostic::from_rolldown(&warning, app)),
@@ -1255,13 +1257,13 @@ impl Core {
     }
 
     /// The importers of the missing exports that `shims` (Rolldown's `SHIMMED_EXPORT` warnings) name: see `exports`.
-    fn explain(&self, shims: &[BuildDiagnostic]) -> exports::Explained {
+    fn explain(&self, shims: &[BuildDiagnostic], owners: &ClientOwners) -> exports::Explained {
         let shims: Vec<(String, String)> = shims.iter().filter_map(|shim| shim.exporter().zip(shim.binding())).collect();
         if shims.is_empty() {
             return exports::Explained::default();
         }
         let graph = EngineGraph { engine: &self.engine, resolved: &self.state.resolved };
-        exports::explain(&shims, &graph, &self.app, &mut lock(&self.exports))
+        exports::explain(&shims, &graph, &self.app, owners, &mut lock(&self.exports))
     }
 
     /// The files of `assets` and of the asset sink, by `assets/<name>`. The sink first drops the assets of the modules
@@ -1313,11 +1315,11 @@ pub(crate) enum Kind {
 /// The rules of the production build (`build_web_in_span`): a directive and a broken map are dropped; an unresolved
 /// import is an error; a missing export (found by `exports`) is a warning when its importer is library code and an
 /// error when it is app code.
-pub(crate) fn sort_warning(warning: &BuildDiagnostic, app: &Path) -> Kind {
+pub(crate) fn sort_warning(warning: &BuildDiagnostic, app: &Path, owners: &ClientOwners) -> Kind {
     match warning.kind().to_string().as_str() {
         "MODULE_LEVEL_DIRECTIVE" | "SOURCEMAP_BROKEN" => Kind::Dropped,
         "UNRESOLVED_IMPORT" => Kind::Error,
-        "MISSING_EXPORT" if is_dependency_missing_export(warning, app) => Kind::Warning,
+        "MISSING_EXPORT" if is_dependency_missing_export(warning, app, owners) => Kind::Warning,
         "MISSING_EXPORT" => Kind::Error,
         _ => Kind::Warning,
     }
