@@ -832,6 +832,40 @@ async fn serve_secret(outside: &Outside, name: &str, view: View, in_transaction:
 /// The longest short key of a secret, in bytes (the same limit as a key of a setting).
 const MAX_SECRET_KEY_BYTES: usize = 48;
 
+/// `{"value": <text or null>}`, written into one `Zeroizing` buffer. `json!` and `to_string` would make two copies that
+/// nothing wipes. The buffer has room for the worst escape (6 bytes for 1), so it never moves to a new allocation.
+fn secret_answer(value: Option<&str>) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(value.map_or(0, |text| text.len() * 6) + 16));
+    out.push_str("{\"value\":");
+    match value {
+        None => out.push_str("null"),
+        Some(text) => {
+            out.push('"');
+            for ch in text.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\u{8}' => out.push_str("\\b"),
+                    '\u{c}' => out.push_str("\\f"),
+                    control if control < ' ' => {
+                        out.push_str("\\u00");
+                        for nibble in [u32::from(control) >> 4, u32::from(control) & 0xf] {
+                            out.push(char::from_digit(nibble, 16).unwrap_or('0'));
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            out.push('"');
+        }
+    }
+    out.push('}');
+    out
+}
+
 /// The answer text to `secrets.get`: `{"value": <text or null>}`. The text of the value is in no log line and in no error:
 /// a refusal has the code of the failure and no more.
 async fn serve_package_secret(outside: &Outside, name: &str, key: &str) -> String {
@@ -842,7 +876,8 @@ async fn serve_package_secret(outside: &Outside, name: &str, key: &str) -> Strin
     // The store of secrets reads the database, so the read leaves the thread of the call.
     let read = blocking(move || Ok(secrets.get(&package, &text_key))).await;
     let answer = match read {
-        Ok(Ok(value)) => return json!({ "value": value.as_deref().map(String::as_str) }).to_string(),
+        // The buffer holds the one copy of the answer, and it is wiped on a drop. `std::mem::take` moves it out with no copy.
+        Ok(Ok(value)) => return std::mem::take(&mut *secret_answer(value.as_deref().map(String::as_str))),
         Ok(Err(PackageSecretError::Unknown { .. })) => {
             error("secret_unknown_key", format!("{name}: the package {} declares no secret {key}", outside.package.as_str()))
         }

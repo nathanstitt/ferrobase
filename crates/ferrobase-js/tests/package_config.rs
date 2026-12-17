@@ -58,11 +58,17 @@ fn config() -> Arc<PackageConfig> {
     Arc::new(PackageConfig::new(BTreeMap::from([(name("notes"), notes), (name("crm"), crm)])))
 }
 
+/// A secret value that needs each kind of JSON escape: a quote, a backslash, a newline, a control byte, and non-ASCII text.
+const TRICKY: &str = "a\"b\\c\nd\u{1}e\u{7f}\u{e9}\u{1F600}</script>";
+
 /// `(notes, key) -> n-secret` and `(crm, key) -> c-secret`; only `key` is declared for each.
 struct Secrets;
 
 impl PackageSecrets for Secrets {
     fn get(&self, package: &PackageName, key: &str) -> Result<Option<Zeroizing<String>>, PackageSecretError> {
+        if key == "tricky" {
+            return Ok(Some(Zeroizing::new(TRICKY.to_string())));
+        }
         if key != "key" {
             return Err(PackageSecretError::Unknown { package: package.as_str().to_string(), key: key.to_string() });
         }
@@ -86,12 +92,14 @@ fn bundle_of(entries: &[(&str, &str)]) -> Bundle {
     }
 }
 
-const PRELUDE: &str = "import { jobs, routes, log, config, secrets } from 'ferrobase:server'\n";
+const PRELUDE: &str = "import { jobs, routes, log, config, secrets, db } from 'ferrobase:server'\n";
 
 const NOTES: &str = "
 routes.get('/pair', async () => Response.json([config.get('color'), config.get('size')]), { public: true })
 routes.get('/size-type', async () => Response.json({ type: typeof config.get('size') }), { public: true })
 routes.get('/secret', async () => Response.json(await secrets.get('key')), { public: true })
+routes.get('/tricky', async () => Response.json(await secrets.get('tricky')), { public: true })
+jobs.define('read-in-tx', async () => await db.transaction(async () => await secrets.get('key')))
 routes.get('/other-secret', async () => {
     try { await secrets.get('other') } catch (error) { return Response.json({ code: error.code }) }
     return Response.json({ code: 'none' })
@@ -242,6 +250,22 @@ async fn secrets_by_package() {
     assert_eq!(server.route("notes", "/secret").await, json!("n-secret"));
     assert_eq!(server.route("crm", "/secret").await, json!("c-secret"));
     assert_eq!(server.route("notes", "/other-secret").await, json!({ "code": "secret_unknown_key" }));
+}
+
+/// The answer to `secrets.get` is JSON text that the server builds by hand (one zeroized buffer): a value with each kind
+/// of escape comes back as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_with_escapes_arrives_whole() {
+    let server = stack();
+    assert_eq!(server.route("notes", "/tricky").await, json!(TRICKY));
+}
+
+/// `secrets.get` works inside `db.transaction` of a job run, which holds the single writer (the read has its own
+/// connection, so it does not wait on the writer). A public route has no `ctx.db`, so the job is the transaction here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secrets_get_works_in_a_transaction() {
+    let server = stack();
+    assert_eq!(server.job("notes", "read-in-tx").await, json!("n-secret"));
 }
 
 /// S4. No log line holds a secret: a route that logs the length, a route that fails, and a job that reads the secret.
