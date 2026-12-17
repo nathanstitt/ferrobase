@@ -38,7 +38,11 @@ fn x1_show_prints_each_key_with_its_source() {
     assert!(stdout.contains("http.publicUrl = \"https://a.example\"  # the flag --public-url"), "{stdout}");
     assert!(stdout.contains("http.port = 8080  # the default"), "{stdout}");
     assert!(stdout.contains("serverCode.writeRuntimes = <derived: "), "{stdout}");
-    assert_eq!(stdout.lines().filter(|line| line.contains(" = ")).count(), 140);
+    // 4d added seed.clock, seed.env and seed.limitMs.
+    assert_eq!(stdout.lines().filter(|line| line.contains(" = ")).count(), 143);
+    for key in ["seed.clock", "seed.env", "seed.limitMs"] {
+        assert!(stdout.lines().any(|line| line.starts_with(&format!("{key} = "))), "{key}: {stdout}");
+    }
     assert!(stdout.lines().any(|line| line == "tls.port = 443  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "listeners.bind = []  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "push.apns.key: not set"), "{stdout}");
