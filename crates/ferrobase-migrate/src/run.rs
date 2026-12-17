@@ -5,8 +5,10 @@
 //!   name of `[a-z0-9_]+`. [`PackageMigrations::from_dir`] ignores a file that does not end in `.sql`
 //!   and refuses a `.sql` file with another name, so that a typo is never skipped.
 //! - The `_migrations` ledger holds, for each applied file, its package, its file name, the lower-case
-//!   hex SHA-256 of its bytes and the time in milliseconds since the epoch. The runner creates it in
-//!   the transaction of the first `up`.
+//!   hex SHA-256 of its bytes and the time in milliseconds since the epoch, the exact text of its
+//!   `-- down` section and the stored module of the `down` of its data step. The runner creates it in
+//!   the transaction of the first `up`. [`ledger`] reads it; a ledger with no `down` column is
+//!   [`RunError::LedgerOldFormat`].
 //! - Before anything runs, every package is checked: a bad name, a gap or a duplicate number, an
 //!   applied file that changed or is gone, a pending file that sorts before an applied one, and a file
 //!   that [`crate::parse`] refuses. Each error names the package and the file.
@@ -43,13 +45,13 @@ use sha2::{Digest, Sha256};
 use crate::{
     compare::{Difference, compare},
     ddl::wanted_shape,
-    file::{FileError, parse},
+    file::{FileError, down_section, parse},
     file_steps::FileStep,
     read::{ShapeError, read_shape},
     shape::ObjectKind,
 };
 
-const LEDGER: &str = "CREATE TABLE IF NOT EXISTS _migrations (package TEXT NOT NULL, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL, PRIMARY KEY (package, name)) STRICT";
+const LEDGER: &str = "CREATE TABLE IF NOT EXISTS _migrations (package TEXT NOT NULL, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL, down TEXT, down_step TEXT, data_step INTEGER NOT NULL CHECK (data_step IN (0, 1)), PRIMARY KEY (package, name)) STRICT";
 
 /// The most foreign-key violations that an error lists.
 const MAX_VIOLATIONS: usize = 10;
@@ -147,6 +149,22 @@ pub trait DataStep {
     fn has_down(&self, _package: &PackageName, _migration: &str) -> bool {
         true
     }
+
+    /// The module that the ledger stores for the `down` of the step of `package`/`migration`: the standalone code that
+    /// [`DataStep::run_stored`] runs when the files of the migration are gone. `None` when the step has no `down`, or
+    /// when the runner has no such module.
+    fn down_code(&self, _package: &PackageName, _migration: &str) -> Option<String> {
+        None
+    }
+
+    /// Runs the stored `down` module `code` of `package`/`migration` on `conn`, inside the open migration transaction.
+    ///
+    /// # Errors
+    ///
+    /// The message of the failure of the step. The default runner has no stored step: `stored_step_unavailable`.
+    fn run_stored(&mut self, _conn: &Connection, _package: &PackageName, _migration: &str, _code: &str) -> Result<(), String> {
+        Err("stored_step_unavailable".into())
+    }
 }
 
 /// A runner that runs no step: for the paths that read only the tables that the SQL of the migrations makes (the shape
@@ -157,6 +175,11 @@ pub struct SkipDataSteps;
 impl DataStep for SkipDataSteps {
     fn run(&mut self, _conn: &Connection, _package: &PackageName, _migration: &str, _direction: Direction) -> Result<(), String> {
         Ok(())
+    }
+
+    /// False: the runner never runs a step, so it has no `down` module to store (a scratch ledger needs none).
+    fn has_down(&self, _package: &PackageName, _migration: &str) -> bool {
+        false
     }
 }
 
@@ -620,6 +643,62 @@ pub enum RunError {
         /// True when the link leads to nothing.
         dangling: bool,
     },
+    /// The ledger `_migrations` has no `down` column: it is the ledger of an older Ferrobase.
+    #[error(
+        "the migration ledger _migrations has no down column: it is the ledger of an older Ferrobase, which this version cannot read; nothing was changed"
+    )]
+    LedgerOldFormat,
+    /// An applied migration has no down text in the ledger, so it cannot be reversed.
+    #[error("package {package}: the applied migration {name} has no down section, so it cannot be reversed; nothing was changed")]
+    Irreversible {
+        /// The package.
+        package: PackageName,
+        /// The file name.
+        name: String,
+    },
+}
+
+impl RunError {
+    /// The code of the error: a short, stable text in snake case, one for each variant.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            RunError::BadName { .. } => "bad_name",
+            RunError::Duplicate { .. } => "duplicate",
+            RunError::Gap { .. } => "gap",
+            RunError::ChangedChecksum { .. } => "changed_checksum",
+            RunError::AppliedMissing { .. } => "applied_missing",
+            RunError::OutOfOrder { .. } => "out_of_order",
+            RunError::NotUtf8 { .. } => "not_utf8",
+            RunError::Parse { .. } => "parse",
+            RunError::NoDown { .. } => "no_down",
+            RunError::NeedsDataStep { .. } => "needs_data_step",
+            RunError::NoDataDown { .. } => "no_data_down",
+            RunError::DataStep { .. } => "data_step",
+            RunError::UnknownTarget { .. } => "unknown_target",
+            RunError::Sql { .. } => "sql",
+            RunError::CoreTableChanged { .. } => "core_table_changed",
+            RunError::ForeignTableChanged { .. } => "foreign_table_changed",
+            RunError::ObjectNotOwned { .. } => "object_not_owned",
+            RunError::PrivateTableUndeclared { .. } => "private_table_undeclared",
+            RunError::TempObject { .. } => "temp_object",
+            RunError::FileStep { .. } => "file_step",
+            RunError::StepShape(_) => "step_shape",
+            RunError::CoreShape(_) => "core_shape",
+            RunError::Statement { .. } => "statement",
+            RunError::ForeignKeys { .. } => "foreign_keys",
+            RunError::TransactionOpen => "transaction_open",
+            RunError::ForeignKeysNotOff { .. } => "foreign_keys_not_off",
+            RunError::ConnectionUnusable { .. } => "connection_unusable",
+            RunError::Step { .. } => "step",
+            RunError::DatabaseId(_) => "database_id",
+            RunError::ReadDir { .. } => "read_dir",
+            RunError::ReadFile { .. } => "read_file",
+            RunError::LinkOutside { .. } => "link_outside",
+            RunError::LedgerOldFormat => "ledger_old_format",
+            RunError::Irreversible { .. } => "irreversible_migration",
+        }
+    }
 }
 
 fn step(step: &'static str) -> impl Fn(rusqlite::Error) -> RunError {
@@ -643,6 +722,63 @@ fn number_of(file: &str) -> Option<u32> {
     if valid { digits.parse().ok() } else { None }
 }
 
+/// One applied row of the ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerEntry {
+    /// The package.
+    pub package: String,
+    /// The file name, such as `0001_init.sql`.
+    pub name: String,
+    /// The checksum of the file (see [`file_checksum`]).
+    pub checksum: String,
+    /// The time of the apply, in milliseconds since the epoch.
+    pub applied_at: i64,
+    /// The exact text of the `-- down` section of the file, or `None` when the file had none.
+    pub down: Option<String>,
+    /// The stored module of the `down` of the data step, or `None` when the step has no `down` (or the file no step).
+    pub down_step: Option<String>,
+    /// True when the migration has a data step.
+    pub data_step: bool,
+}
+
+/// Each row of the ledger, ordered by package and name. No ledger table gives an empty list.
+///
+/// # Errors
+///
+/// [`RunError::LedgerOldFormat`] for a ledger with no `down` column, and [`RunError::Step`].
+pub fn ledger(conn: &Connection) -> Result<Vec<LedgerEntry>, RunError> {
+    let exists: bool = conn
+        .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_migrations')", [], |r| r.get(0))
+        .map_err(step("read the migration ledger"))?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    // A ledger of an older Ferrobase has no `down` column: its rows cannot be reversed, so no path may run on it.
+    let current: bool = conn
+        .query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('_migrations') WHERE name = 'down')", [], |r| r.get(0))
+        .map_err(step("read the columns of the migration ledger"))?;
+    if !current {
+        return Err(RunError::LedgerOldFormat);
+    }
+    conn.prepare("SELECT package, name, checksum, applied_at, down, down_step, data_step FROM _migrations ORDER BY package, name")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |r| {
+                    Ok(LedgerEntry {
+                        package: r.get(0)?,
+                        name: r.get(1)?,
+                        checksum: r.get(2)?,
+                        applied_at: r.get(3)?,
+                        down: r.get(4)?,
+                        down_step: r.get(5)?,
+                        data_step: r.get::<_, i64>(6)? != 0,
+                    })
+                })?
+                .collect()
+        })
+        .map_err(step("read the migration ledger _migrations"))
+}
+
 /// One row of the ledger.
 struct LedgerRow {
     name: String,
@@ -652,25 +788,15 @@ struct LedgerRow {
 
 /// The ledger rows by package. No ledger table means nothing is applied.
 fn read_ledger(conn: &Connection) -> Result<BTreeMap<String, Vec<LedgerRow>>, RunError> {
-    let exists: bool = conn
-        .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_migrations')", [], |r| r.get(0))
-        .map_err(step("read the migration ledger"))?;
-    let mut ledger: BTreeMap<String, Vec<LedgerRow>> = BTreeMap::new();
-    if !exists {
-        return Ok(ledger);
+    let mut by_package: BTreeMap<String, Vec<LedgerRow>> = BTreeMap::new();
+    for entry in ledger(conn)? {
+        by_package.entry(entry.package).or_default().push(LedgerRow {
+            name: entry.name,
+            checksum: entry.checksum,
+            applied_at: entry.applied_at,
+        });
     }
-    let rows: Vec<(String, LedgerRow)> = conn
-        .prepare("SELECT package, name, checksum, applied_at FROM _migrations ORDER BY package, name")
-        .and_then(|mut statement| {
-            statement
-                .query_map([], |r| Ok((r.get(0)?, LedgerRow { name: r.get(1)?, checksum: r.get(2)?, applied_at: r.get(3)? })))?
-                .collect()
-        })
-        .map_err(step("read the migration ledger _migrations (a data directory of an older Ferrobase has another ledger)"))?;
-    for (package, row) in rows {
-        ledger.entry(package).or_default().push(row);
-    }
-    Ok(ledger)
+    Ok(by_package)
 }
 
 /// A file of a package that passed the checks of [`plan`].
@@ -729,6 +855,12 @@ fn parsed(package: &PackageName, file: &MigrationFile) -> Result<crate::ParsedMi
     parse(text).map_err(|source| RunError::Parse { package: package.clone(), file: file.name.clone(), source })
 }
 
+/// The text of the `-- down` section of a file, as the ledger keeps it.
+fn stored_down(package: &PackageName, file: &MigrationFile) -> Result<Option<String>, RunError> {
+    let text = std::str::from_utf8(&file.bytes).map_err(|_| RunError::NotUtf8 { package: package.clone(), file: file.name.clone() })?;
+    down_section(text).map_err(|source| RunError::Parse { package: package.clone(), file: file.name.clone(), source })
+}
+
 /// Core first, then the packages in the order that the caller gives: a stable partition, no sort. The order is the
 /// caller's, because only the caller knows the dependencies of the packages.
 fn ordered(packages: &[PackageMigrations]) -> Vec<&PackageMigrations> {
@@ -751,6 +883,8 @@ struct Work {
     file_steps: Vec<FileStep>,
     /// The file name of the data step of the migration, when it has one.
     data_step: Option<String>,
+    /// The text of the `-- down` section of the file, which the ledger keeps (`None` for a file with none, and for a down).
+    down: Option<String>,
     /// The private tables of the package (see [`PackageMigrations::private_tables`]).
     private_tables: Option<BTreeSet<String>>,
 }
@@ -763,6 +897,23 @@ impl Work {
     /// The name of the migration for a data step: the file name without `.sql`.
     fn stem(&self) -> &str {
         self.name.strip_suffix(".sql").unwrap_or(&self.name)
+    }
+
+    /// The stored module of the `down` of the data step, for the ledger. `None` when the migration has no step, or its
+    /// step has no `down`. A step that has a `down` must give its module: a ledger row with no module could not be
+    /// reversed once the files are gone.
+    fn stored_step(&self, steps: &dyn DataStep) -> Result<Option<String>, RunError> {
+        let Some(file) = &self.data_step else {
+            return Ok(None);
+        };
+        if !steps.has_down(&self.package, self.stem()) {
+            return Ok(None);
+        }
+        steps.down_code(&self.package, self.stem()).map(Some).ok_or_else(|| RunError::DataStep {
+            package: self.package.clone(),
+            file: file.clone(),
+            message: "the step has a down and no stored module".to_string(),
+        })
     }
 
     /// Runs the data step in `direction`, and maps its failure to the error that names the package and the file.
@@ -1112,9 +1263,18 @@ fn run_files(
                 let guard = held.then(|| WriteGuard::install(&item.package, run, true));
                 item.run_step(conn, steps, Direction::Up, guard.as_ref())?;
                 drop(guard);
+                let down_step = item.stored_step(steps)?;
                 conn.execute(
-                    "INSERT INTO _migrations (package, name, checksum, applied_at) VALUES (?1, ?2, ?3, ?4)",
-                    rusqlite::params![item.package.as_str(), item.name, item.checksum, applied_at],
+                    "INSERT INTO _migrations (package, name, checksum, applied_at, down, down_step, data_step) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![
+                        item.package.as_str(),
+                        item.name,
+                        item.checksum,
+                        applied_at,
+                        item.down,
+                        down_step,
+                        item.data_step.is_some()
+                    ],
                 )
                 .map_err(step("record the migration in the ledger"))?;
             } else {
@@ -1180,6 +1340,7 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
     for migrations in ordered(packages) {
         for checked in plan(migrations, &ledger)?.into_iter().filter(|checked| !checked.applied) {
             let parsed = parsed(&migrations.package, checked.file)?;
+            let down = stored_down(&migrations.package, checked.file)?;
             work.push(Work {
                 package: migrations.package.clone(),
                 name: checked.file.name.clone(),
@@ -1187,6 +1348,7 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
                 statements: parsed.up,
                 file_steps: parsed.up_files,
                 data_step: checked.file.data.as_ref().map(|_| checked.file.data_name()),
+                down,
                 private_tables: migrations.private_tables.clone(),
             });
         }
@@ -1312,6 +1474,7 @@ fn down_inner(
             statements,
             file_steps,
             data_step,
+            down: None,
             private_tables: package.private_tables.clone(),
         });
     }

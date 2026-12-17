@@ -325,6 +325,11 @@ impl DataStep for Swap {
             None => Ok(()),
         }
     }
+
+    /// The step has only an `up`: the ledger then asks for no stored module.
+    fn has_down(&self, _package: &PackageName, _migration: &str) -> bool {
+        false
+    }
 }
 
 fn crm_with_step() -> PackageMigrations {

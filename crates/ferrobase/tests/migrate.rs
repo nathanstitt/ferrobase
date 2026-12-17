@@ -407,6 +407,22 @@ fn check_passes_on_the_example_and_needs_no_data_directory() {
     migrate("check", Path::new(EXAMPLE), &["--package", "notes"]).assert_code(0);
 }
 
+/// Ruling 31: `check` runs the migrations on a scratch database with a runner that runs no step, so it never asks a step
+/// for its stored `down` module: a package whose data step has an `up` and a `down` passes.
+#[test]
+fn migrate_check_passes_with_a_reversible_data_step() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/data-step");
+    let app = tempfile::tempdir().unwrap();
+    common::copy_dir(&fixture, app.path());
+    let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
+    std::os::unix::fs::symlink(modules, app.path().join("node_modules")).unwrap();
+    let step = std::fs::read_to_string(app.path().join(MIGRATIONS).join("0002_titles.data.ts")).unwrap();
+    assert!(step.contains("async up(") && step.contains("async down("), "the fixture step has an up and a down");
+    let checked = migrate("check", app.path(), &[]);
+    checked.assert_code(0);
+    assert_eq!(checked.stderr, "");
+}
+
 #[test]
 fn check_prints_the_differences_and_the_generate_command_and_writes_nothing() {
     let app = example_copy();

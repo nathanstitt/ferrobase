@@ -29,13 +29,13 @@ pub use ddl::{
     index_statement, search_statements, seq_index_name, wanted_shape,
 };
 pub use decisions::{Alternative, Decisions, FlagError, Needed, Path};
-pub use file::{FORMAT, FileError, ParsedMigration, parse, render};
+pub use file::{FORMAT, FileError, ParsedMigration, down_section, parse, parse_down, render};
 pub use file_steps::{FileField, FileStep};
 pub use generate::{Down, GenerateError, Migration, generate, generate_part};
 pub use read::{ShapeError, read_shape};
 pub use run::{
-    Applied, AppliedStatus, DataStep, Direction, MigrationFile, Mismatch, PackageMigrations, PackageStatus, RunError, ShapeCheckError,
-    ShapeMismatch, SkipDataSteps, Violation, check_shape, checksum, down, down_in, down_with, file_checksum, run_statements, status, up,
-    up_with,
+    Applied, AppliedStatus, DataStep, Direction, LedgerEntry, MigrationFile, Mismatch, PackageMigrations, PackageStatus, RunError,
+    ShapeCheckError, ShapeMismatch, SkipDataSteps, Violation, check_shape, checksum, down, down_in, down_with, file_checksum, ledger,
+    run_statements, status, up, up_with,
 };
 pub use shape::{Check, Clause, Column, ConstraintKind, IndexShape, ObjectKind, Reference, SchemaObject, SearchObject, Shape, Table};

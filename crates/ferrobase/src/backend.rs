@@ -1304,10 +1304,9 @@ fn mismatch_message(mismatch: &ShapeMismatch, db_dir: &Path) -> String {
 }
 
 /// The rows of the migration ledger as (package, file name, checksum), in order of package and file name.
-fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
-    conn.prepare("SELECT package, name, checksum FROM _migrations ORDER BY package, name")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect()
+fn read_ledger(conn: &mut rusqlite::Connection) -> Result<Vec<(String, String, String)>, ferrobase_migrate::RunError> {
+    let rows = ferrobase_migrate::ledger(conn)?;
+    Ok(rows.into_iter().map(|entry| (entry.package, entry.name, entry.checksum)).collect())
 }
 
 #[cfg(test)]

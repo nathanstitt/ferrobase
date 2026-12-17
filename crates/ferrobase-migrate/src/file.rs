@@ -418,3 +418,26 @@ pub fn parse(text: &str) -> Result<ParsedMigration, FileError> {
     let texts = |spans: Vec<(usize, usize)>| spans.into_iter().map(|(start, end)| text[start..end].to_string()).collect::<Vec<_>>();
     Ok(ParsedMigration { up: texts(up_spans), down: down_spans.map(texts), up_files, down_files })
 }
+
+/// The exact text of the `-- down` section of a file (after the marker line, to the end), or `None` when the file has no
+/// such section. The ledger keeps this text, so that a migration can be reversed when its file is gone.
+///
+/// # Errors
+///
+/// The refusals of [`parse`]: a text that is no migration file has no section to give.
+pub fn down_section(text: &str) -> Result<Option<String>, FileError> {
+    parse(text)?;
+    let body = (text.find('\n').unwrap_or(text.len()) + 1).min(text.len());
+    let (found, _) = markers(text, body)?;
+    Ok(found.iter().find(|(marker, ..)| *marker == DOWN).map(|(_, _, after)| text[*after..].to_string()))
+}
+
+/// Reads a stored down section with the rules of [`parse`]: the statements and the file steps of the section.
+///
+/// # Errors
+///
+/// The refusals of [`parse`].
+pub fn parse_down(section: &str) -> Result<(Vec<String>, Vec<FileStep>), FileError> {
+    let parsed = parse(&format!("{HEADER}{FORMAT}\n{UP}\n{DOWN}\n{section}"))?;
+    Ok((parsed.down.unwrap_or_default(), parsed.down_files))
+}

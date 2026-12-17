@@ -62,6 +62,12 @@ impl DataStep for PoolDataSteps {
     fn has_down(&self, package: &ferrobase_data::PackageName, migration: &str) -> bool {
         self.pool.registrations().migration_steps.get(&key_of(package, migration)).is_some_and(|(_, down)| down.is_some())
     }
+
+    /// An empty module for a step that has a `down`: the build does not make the standalone module of a step yet, so the
+    /// ledger records that a `down` exists and keeps no code. Nothing runs a stored `down` from this text.
+    fn down_code(&self, package: &ferrobase_data::PackageName, migration: &str) -> Option<String> {
+        self.has_down(package, migration).then(String::new)
+    }
 }
 
 /// The message of a failed step: the mapped throw, or the limit that ended it.
