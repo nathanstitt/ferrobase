@@ -421,7 +421,6 @@ impl<'a, 'm> Resolver<'a, 'm> {
             .iter()
             .filter(|(entry, _)| !regular.contains_key(entry.as_str()) && !meta.bundled.contains(*entry))
             .collect();
-        self.check_entry_case(key, regular.keys().copied().chain(peer_entries.iter().map(|(entry, _)| entry.as_str())));
         let mut dependencies = Edges::new();
         for (entry, (spec, optional)) in regular {
             if self.retry.excluded.contains(&(key.clone(), entry.to_owned())) {
@@ -454,27 +453,6 @@ impl<'a, 'm> Resolver<'a, 'm> {
             *walked = true;
         }
         Ok(())
-    }
-
-    /// `npm_case_conflict` for two entry keys of one row that name one directory under its `node_modules` on a
-    /// case-insensitive file system.
-    fn check_entry_case<'k>(&mut self, key: &Key, entries: impl Iterator<Item = &'k str>) {
-        let mut seen: BTreeMap<String, &str> = BTreeMap::new();
-        for entry in entries {
-            let Ok(name) = NpmName::parse(entry) else {
-                continue;
-            };
-            if let Some(first) = seen.insert(name.case_key(), entry) {
-                let detail = format!(
-                    "{}@{}: the entries {} and {} name one directory on a case-insensitive file system",
-                    key.0,
-                    key.1,
-                    clip(first),
-                    clip(entry)
-                );
-                self.failures.push(Failure { code: "npm_case_conflict", detail, from: key.clone(), group: None });
-            }
-        }
     }
 
     /// A failed edge: a refusal detail, or the warning of a skipped optional entry.
@@ -1138,30 +1116,16 @@ fn refuse(mut failures: Vec<Failure>) -> Result<(), DepsRefusal> {
     Err(DepsRefusal { code, details: failures.into_iter().map(|failure| failure.detail).collect() })
 }
 
-/// `npm_case_conflict` for two rows whose module directory is one on a case-insensitive file system.
+/// `npm_case_conflict` for two siblings of one directory of the module tree with one lower-case form: the rule of
+/// `modules::case_conflicts`, which the build calls on the same rows.
 fn check_case(rows: &[LockRow]) -> Result<(), DepsRefusal> {
-    let mut seen: BTreeMap<String, &LockRow> = BTreeMap::new();
-    let mut details = Vec::new();
-    for row in rows {
-        // The module directory rule of Task 1 (`NpmName::case_key`); each row name was read as an npm name.
-        let case_key = NpmName::parse(&row.name).map_or_else(|_| row.name.to_ascii_lowercase(), |name| name.case_key());
-        let folded = format!("{case_key}@{}", row.version.to_ascii_lowercase());
-        match seen.get(&folded) {
-            Some(first) if first.name != row.name || first.version != row.version => {
-                details.push(format!(
-                    "{}@{} and {}@{} share one directory on a case-insensitive file system",
-                    first.name, first.version, row.name, row.version
-                ));
-            }
-            _ => {
-                seen.insert(folded, row);
-            }
-        }
-    }
+    let details: Vec<String> = super::modules::case_conflicts(rows)
+        .into_iter()
+        .map(|(first, second)| format!("{} and {} share one directory on a case-insensitive file system", clip(&first), clip(&second)))
+        .collect();
     if details.is_empty() {
         return Ok(());
     }
-    details.sort();
     Err(DepsRefusal { code: "npm_case_conflict", details })
 }
 

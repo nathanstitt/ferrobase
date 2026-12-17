@@ -217,6 +217,31 @@ fn integrity_reads_sha512_and_refuses_sha1_only() {
     assert_eq!(format!("{abc:?}"), "sha512-ddaf35a19361…");
 }
 
+/// An SRI text with two `sha512` values passes when any one matches (the SRI rule); the store files the entry by the
+/// value that matched, and finds it by the whole text.
+#[test]
+fn integrity_matches_any_sha512_value() {
+    let tgz = raw_tgz(&[package_json()]);
+    let other = Integrity::of_bytes(b"other bytes");
+    let actual = Integrity::of_bytes(&tgz);
+    let both = Integrity::parse(&format!("{} {}", other.to_sri(), actual.to_sri())).expect("two values");
+    assert!(both.matches(&tgz), "the second value matches");
+    assert!(both.matches(b"other bytes"), "the first value matches");
+    assert!(!both.matches(b"neither"));
+    assert_eq!(Integrity::parse(&both.to_sri()).expect("round trip"), both, "the SRI text keeps both values");
+
+    let data = Data::new();
+    let store = data.store();
+    assert!(!store.contains(&both));
+    let entry = store.put(&both, &tgz, &LIMITS).expect("put with the second value");
+    assert_eq!(entry, store.entry_dir(&actual), "filed by the value that matched");
+    assert!(store.contains(&both) && store.contains(&actual));
+    assert_eq!(store.entry_dir(&both), entry);
+    // The twin: a text whose values all differ is refused.
+    let neither = Integrity::parse(&format!("{} {}", other.to_sri(), Integrity::of_bytes(b"x").to_sri())).expect("two values");
+    assert!(matches!(store.put(&neither, &tgz, &LIMITS), Err(StoreError::Mismatch)));
+}
+
 #[test]
 fn a_tarball_unpacks_without_its_first_part() {
     let data = Data::new();

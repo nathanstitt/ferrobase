@@ -799,6 +799,42 @@ fn two_keys_of_one_row_that_differ_in_case_are_refused() {
     assert_eq!(versions_of(&resolved, "x"), vec!["1.0.0"]);
 }
 
+/// The case rule of the layout, the one rule that the module tree also calls (`npm_modules.rs`
+/// `the_case_rule_is_the_layout_of_the_tree`): siblings of one directory conflict, other directories do not.
+#[test]
+fn the_case_rule_is_the_layout_of_the_tree() {
+    let crm = |body: &str| Case::new(vec![root("crm", "@acme/crm", "1.0.0", body)]);
+    let pair = || {
+        map(vec![
+            packument("a", &[("1.0.0", r#", "dependencies": {"JSONStream": "^1"}"#)]),
+            packument("b", &[("1.0.0", r#", "dependencies": {"jsonstream": "^2"}"#)]),
+            packument("JSONStream", &[("1.0.0", "")]),
+            packument("jsonstream", &[("2.0.0", "")]),
+        ])
+    };
+    // The pair as siblings of one entry: refused.
+    let refusal = crm(r#", "dependencies": {"JSONStream": "^1", "jsonstream": "^2"}"#).refused(pair());
+    assert_eq!(refusal.code, "npm_case_conflict");
+    assert!(detail_has(&refusal, "JSONStream") && detail_has(&refusal, "jsonstream"), "{refusal:?}");
+    // The pair in two directories (two rows at two versions, two dependants): accepted.
+    let resolved = crm(r#", "dependencies": {"a": "^1", "b": "^1"}"#).ok(pair());
+    assert_eq!(versions_of(&resolved, "JSONStream"), vec!["1.0.0"]);
+    assert_eq!(versions_of(&resolved, "jsonstream"), vec!["2.0.0"]);
+
+    let foo = |body: &str| map(vec![packument("foo", &[("1.0.0", ""), ("2.0.0", body)])]);
+    // A dependency key `Foo` in the package `foo`.
+    let refusal = crm(r#", "dependencies": {"foo": "^2"}"#).refused(foo(r#", "dependencies": {"Foo": "npm:foo@^1"}"#));
+    assert_eq!(refusal.code, "npm_case_conflict");
+    assert!(detail_has(&refusal, "foo@2.0.0/node_modules/Foo"), "{refusal:?}");
+    // A package that depends on another version of itself.
+    let refusal = crm(r#", "dependencies": {"foo": "^2"}"#).refused(foo(r#", "dependencies": {"foo": "^1"}"#));
+    assert_eq!(refusal.code, "npm_case_conflict");
+    assert!(detail_has(&refusal, "foo@2.0.0/node_modules/foo"), "{refusal:?}");
+    // The twin: another key passes.
+    let resolved = crm(r#", "dependencies": {"foo": "^2"}"#).ok(foo(r#", "dependencies": {"bar": "npm:foo@^1"}"#));
+    assert_eq!(versions_of(&resolved, "foo"), vec!["1.0.0", "2.0.0"]);
+}
+
 #[test]
 fn a_tag_peer_with_a_pin_checks_the_tag() {
     let index = |tag: &str| {

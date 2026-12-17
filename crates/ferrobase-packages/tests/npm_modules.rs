@@ -336,9 +336,6 @@ fn refusals() {
 /// entry that equals its row.
 #[test]
 fn a_hard_link_that_fails_is_a_copy() {
-    fn cross_device(_from: &Path, _to: &Path) -> std::io::Result<()> {
-        Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
-    }
     let case = Case::new();
     let rows = [stored(&case, "ms", "2.0.0", "{}", "{}")];
     let modules = Modules::open_with_link_for_tests(&case.data(), cross_device).expect("open");
@@ -486,4 +483,62 @@ fn names_that_differ_only_in_case_are_refused() {
 
     let twin = [stored(&case, "JSONStream", "1.0.0", "{}", "{}"), stored(&case, "JSONStream", "2.0.0", "{}", "{}")];
     assert_eq!(case.made(&twin).made, strings(&["JSONStream@1.0.0", "JSONStream@2.0.0"]));
+}
+
+fn case_refused(case: &Case, rows: &[LockRow], parts: &[&str]) {
+    match case.materialize(rows) {
+        Err(error @ ModulesError::Case(..)) => {
+            let text = error.to_string();
+            assert!(parts.iter().all(|part| text.contains(part)), "{text}");
+        }
+        other => panic!("expected npm_case_conflict naming {parts:?}, got {other:?}"),
+    }
+}
+
+/// MD9: the case rule of the layout (the resolver calls the same rule, `npm_deps.rs`
+/// `the_case_rule_is_the_layout_of_the_tree`): two names conflict only when they are siblings in one directory.
+#[test]
+fn the_case_rule_is_the_layout_of_the_tree() {
+    let case = Case::new();
+    // Two names of one case key at other versions are other directories of `modules/`: accepted.
+    let apart = [stored(&case, "JSONStream", "1.0.0", "{}", "{}"), stored(&case, "jsonstream", "2.0.0", "{}", "{}")];
+    assert_eq!(case.made(&apart).made, strings(&["JSONStream@1.0.0", "jsonstream@2.0.0"]));
+
+    // The same pair as two links of one entry: siblings in its `node_modules/`.
+    let siblings =
+        stored(&case, "a", "1.0.0", r#"{"JSONStream":{"range":"^1","to":"1.0.0"},"jsonstream":{"range":"^2","to":"2.0.0"}}"#, "{}");
+    case_refused(&case, &[siblings, apart[0].clone(), apart[1].clone()], &["a@1.0.0", "JSONStream", "jsonstream"]);
+
+    // A dependency key `Foo` of the package `foo`: the link and the package itself are siblings.
+    let foo_one = stored(&case, "foo", "1.0.0", "{}", "{}");
+    let foo_key = stored(&case, "foo", "2.0.0", r#"{"Foo":{"range":"npm:foo@^1","name":"foo","to":"1.0.0"}}"#, "{}");
+    case_refused(&case, &[foo_key, foo_one.clone()], &["foo@2.0.0", "Foo"]);
+
+    // A package that depends on another version of itself: the link would be the package's own directory.
+    let foo_self = stored(&case, "foo", "2.0.0", r#"{"foo":{"range":"^1","to":"1.0.0"}}"#, "{}");
+    case_refused(&case, &[foo_self, foo_one.clone()], &["foo@2.0.0/node_modules/foo"]);
+
+    // The twin: `foo` with another dependency key passes.
+    let foo_bar = stored(&case, "foo", "2.0.0", r#"{"bar":{"range":"npm:foo@^1","name":"foo","to":"1.0.0"}}"#, "{}");
+    assert_eq!(case.made(&[foo_bar, foo_one]).made, strings(&["foo@1.0.0", "foo@2.0.0"]));
+}
+
+/// MD10: an entry records the integrity of its row; one whose row has another integrity at the same name and version is
+/// made again, also when its `package.json` bytes are equal (copies have no shared inode to tell them apart).
+#[test]
+fn an_entry_of_another_integrity_is_made_again() {
+    let case = Case::new();
+    let modules = Modules::open_with_link_for_tests(&case.data(), cross_device).expect("open");
+    let first = [stored_with(&case, "ms", "2.0.0", "{}", "{}", &[RawEntry::File(b("package/lib.js"), b("first\n"))])];
+    let second = [stored_with(&case, "ms", "2.0.0", "{}", "{}", &[RawEntry::File(b("package/lib.js"), b("second\n"))])];
+    assert_ne!(first[0].integrity, second[0].integrity);
+    assert_eq!(modules.materialize(&case.store(), &first, &case.app()).expect("first").made, strings(&["ms@2.0.0"]));
+    assert_eq!(modules.materialize(&case.store(), &first, &case.app()).expect("again").kept, strings(&["ms@2.0.0"]));
+    let report = modules.materialize(&case.store(), &second, &case.app()).expect("second");
+    assert_eq!(report.made, strings(&["ms@2.0.0"]), "{report:?}");
+    assert_eq!(fs::read_to_string(case.package_dir("ms", "2.0.0").join("lib.js")).expect("lib.js"), "second\n");
+}
+
+fn cross_device(_from: &Path, _to: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
 }

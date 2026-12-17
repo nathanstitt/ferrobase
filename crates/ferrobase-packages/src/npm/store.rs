@@ -69,17 +69,24 @@ impl Store {
         Ok(Store { root, ids: Mutex::new(UlidMaker::default()) })
     }
 
-    /// The directory of the entry of `integrity`.
+    /// The directory of the entry of `integrity`: of the first of its values that has an entry, else of its first value.
+    /// (`put` files an entry by the value that the bytes matched.)
     #[must_use]
     pub fn entry_dir(&self, integrity: &Integrity) -> PathBuf {
-        let hex = integrity.hex();
-        self.root.join("sha512").join(hex.get(0..2).unwrap_or_default()).join(hex.get(2..4).unwrap_or_default()).join(&hex)
+        let dirs: Vec<PathBuf> = integrity.hexes().iter().map(|hex| self.dir_of(hex)).collect();
+        let found = dirs.iter().find(|dir| is_dir(dir)).or_else(|| dirs.first());
+        found.cloned().unwrap_or_else(|| self.dir_of(""))
     }
 
-    /// True when the entry of `integrity` exists.
+    /// True when the entry of one value of `integrity` exists.
     #[must_use]
     pub fn contains(&self, integrity: &Integrity) -> bool {
-        fs::symlink_metadata(self.entry_dir(integrity)).is_ok_and(|metadata| metadata.file_type().is_dir())
+        integrity.hexes().iter().any(|hex| is_dir(&self.dir_of(hex)))
+    }
+
+    /// `sha512/<aa>/<bb>/<hex>`.
+    fn dir_of(&self, hex: &str) -> PathBuf {
+        self.root.join("sha512").join(hex.get(0..2).unwrap_or_default()).join(hex.get(2..4).unwrap_or_default()).join(hex)
     }
 
     /// Checks `tgz` against `integrity`, unpacks it into `tmp/<ulid>/`, renames it into place, makes it read-only.
@@ -91,6 +98,8 @@ impl Store {
         if !integrity.matches(tgz) {
             return Err(StoreError::Mismatch);
         }
+        // The entry is filed by the value that the bytes matched (one of the values of `integrity`).
+        let integrity = &Integrity::of_bytes(tgz);
         let entry = self.entry_dir(integrity);
         if self.contains(integrity) {
             // A stop between the rename and the last mode change of an earlier put left the top writable.
@@ -191,6 +200,11 @@ impl Store {
         }
         Err(last_error.unwrap_or_else(|| io::Error::other("no free name in store/tmp")))
     }
+}
+
+/// True when `path` is a directory (a link is not followed).
+fn is_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
 }
 
 /// The directories directly below `dir` (links not followed).

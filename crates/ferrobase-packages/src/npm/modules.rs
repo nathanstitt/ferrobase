@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, Permissions};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -102,6 +102,56 @@ struct Planned {
     store: PathBuf,
     /// The path parts of each edge key below `node_modules/`, and the target of its link.
     links: BTreeMap<Vec<String>, PathBuf>,
+    /// The hex of the integrity of the row, written in the entry's stamp file.
+    stamp: String,
+}
+
+/// The file of an entry (`modules/<dir>@<version>/.integrity`) that holds the integrity hex of the store entry it was
+/// made from: an entry whose row has another integrity at the same name and version differs, also when its files are
+/// copies with equal bytes.
+const STAMP: &str = ".integrity";
+
+/// The one rule of `npm_case_conflict`, from the layout of the module tree; the resolver (`deps.rs`) and
+/// [`Modules::materialize`] both call it, so a plan never accepts a set that the build refuses. Two names conflict when
+/// they are different and equal after lower case, and are siblings in one directory:
+///
+/// - in `modules/`: the entry `<dir>@<version>` of each row (one name at two versions is two directories);
+/// - in `modules/<dir>@<version>/node_modules/`: the row's own name and the key of each edge (a key equal to the own
+///   name, a dependency on another version of itself, is one path too).
+///
+/// Returns each pair as the paths that would be one, sorted. A name, a key or an edge JSON that does not parse is
+/// skipped: the parse of each refuses it.
+pub(crate) fn case_conflicts(rows: &[LockRow]) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let mut entries: BTreeMap<String, String> = BTreeMap::new();
+    for row in rows {
+        let Ok(name) = NpmName::parse(&row.name) else { continue };
+        let label = format!("{}@{}", row.name, row.version);
+        let folded = format!("{}@{}", name.case_key(), row.version.to_ascii_lowercase());
+        match entries.get(&folded) {
+            Some(first) if *first != label => found.push((first.clone(), label.clone())),
+            Some(_) => {}
+            None => {
+                entries.insert(folded, label.clone());
+            }
+        }
+        let mut keys = BTreeSet::new();
+        for text in [&row.dependencies, &row.peers] {
+            if let Ok(edges) = parse_edges(text) {
+                keys.extend(edges.into_keys());
+            }
+        }
+        let mut names: BTreeMap<String, String> = BTreeMap::from([(name.case_key(), row.name.clone())]);
+        for key in keys {
+            let Ok(key_name) = NpmName::parse(&key) else { continue };
+            if let Some(first) = names.insert(key_name.case_key(), key.clone()) {
+                found.push((format!("{label}/node_modules/{first}"), format!("{label}/node_modules/{key}")));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
 }
 
 fn io_error(error: &io::Error) -> ModulesError {
@@ -264,31 +314,28 @@ impl Modules {
     /// each edge; `app` edges to `<app>/node_modules/<name>`), keeps each entry that equals its row, replaces by rename
     /// one that differs. Each row is checked before any entry is written.
     ///
-    /// An entry equals its row when its `node_modules/<name>/package.json` is the store's, and its links are exactly the
-    /// edges of the row, each with its target.
+    /// An entry equals its row when its stamp file `.integrity` names the row's store entry, its
+    /// `node_modules/<name>/package.json` is the store's, and its links are exactly the edges of the row, each with its
+    /// target.
     ///
     /// The caller holds the one-run mutex, or the data-directory lock with no server: a trim at the same time deletes
     /// `modules/tmp/*` of this call, and two calls at once can replace one entry twice.
     ///
     /// # Errors
     /// [`ModulesError`]: `Name` for a name, a version, an integrity or an edge JSON that the npm layer refuses; `Case`
-    /// for two rows with different names and one `NpmName::case_key` (or two links of one entry); `Duplicate` for two
+    /// for two siblings of one directory with one lower-case form (`case_conflicts`, the rule of the resolver too);
+    /// `Duplicate` for two
     /// rows with one name and version; `EdgeMissing` for an edge to a version that no row has; `StoreMissing` for a row
     /// whose store entry is not there; `NotAPackage` for a store entry whose `package.json` is not a regular file;
     /// `PinMissing` for an `app` edge whose `<app>/node_modules/<name>` is not there; `Io` for a failed write.
     pub fn materialize(&self, store: &Store, rows: &[LockRow], app: &Path) -> Result<MaterializeReport, ModulesError> {
+        if let Some((first, second)) = case_conflicts(rows).into_iter().next() {
+            return Err(ModulesError::Case(first, second));
+        }
         let mut planned: BTreeMap<String, Planned> = BTreeMap::new();
-        let mut case_keys: BTreeMap<String, String> = BTreeMap::new();
         let keys: BTreeSet<(&str, &str)> = rows.iter().map(|row| (row.name.as_str(), row.version.as_str())).collect();
         for row in rows {
             let next = Self::plan(store, row, app, &keys)?;
-            let name = &next.npm;
-            match case_keys.get(&name.case_key()) {
-                Some(other) if other != name.as_str() => return Err(ModulesError::Case(other.clone(), name.as_str().to_owned())),
-                _ => {
-                    case_keys.insert(name.case_key(), name.as_str().to_owned());
-                }
-            }
             if planned.contains_key(&next.label) {
                 return Err(ModulesError::Duplicate(next.label));
             }
@@ -316,14 +363,10 @@ impl Modules {
         for (key, edge) in checked_edges(&row.peers)? {
             edges.entry(key).or_insert(edge);
         }
-        // Each link and the package itself are names below one `node_modules/`.
-        let mut names: BTreeMap<String, String> = BTreeMap::from([(name.case_key(), name.as_str().to_owned())]);
+        // `case_conflicts` (in `materialize`) made sure that each link and the package itself are other paths.
         let mut links = BTreeMap::new();
         for (key, edge) in &edges {
             let key_name = NpmName::parse(key).map_err(ModulesError::Name)?;
-            if let Some(other) = names.insert(key_name.case_key(), key.clone()) {
-                return Err(ModulesError::Case(other, key.clone()));
-            }
             let target_name = NpmName::parse(edge.target(key)).map_err(ModulesError::Name)?;
             let target_parts = owned_parts(&target_name);
             let target = match &edge.to {
@@ -357,21 +400,28 @@ impl Modules {
         if !fs::symlink_metadata(&manifest).is_ok_and(|metadata| metadata.file_type().is_file()) {
             return Err(ModulesError::NotAPackage(name.as_str().to_owned(), version.as_str().to_owned()));
         }
+        let entry = store.entry_dir(&integrity);
         Ok(Planned {
             label: format!("{}@{}", name.as_str(), version.as_str()),
             version: version.as_str().to_owned(),
             dir: format!("{}@{}", name.dir_part(), version.as_str()),
             parts: owned_parts(&name),
-            store: store.entry_dir(&integrity),
+            stamp: entry.file_name().map(|hex| hex.to_string_lossy().into_owned()).unwrap_or_default(),
+            store: entry,
             links,
             npm: name,
         })
     }
 
-    /// True when the entry of `planned` is there and equals its row.
+    /// True when the entry of `planned` is there and equals its row: the stamp names its store entry, its
+    /// `package.json` is the store's, and its links are the row's edges.
     fn is_complete(&self, planned: &Planned) -> bool {
         let modules = self.root.join(&planned.dir).join("node_modules");
         let package = join_parts(&modules, &planned.parts);
+        let stamp = self.root.join(&planned.dir).join(STAMP);
+        if !fs::read_to_string(stamp).is_ok_and(|text| text == planned.stamp) {
+            return false;
+        }
         if !same_file(&package.join("package.json"), &planned.store.join("package.json")) {
             return false;
         }
@@ -448,8 +498,9 @@ impl Modules {
         Ok(())
     }
 
-    /// Writes the files and the links of `planned` into `tmp`.
+    /// Writes the stamp, the files and the links of `planned` into `tmp`.
     fn fill(tmp: &Path, planned: &Planned, link: LinkFn) -> io::Result<()> {
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp.join(STAMP))?.write_all(planned.stamp.as_bytes())?;
         let modules = tmp.join("node_modules");
         let package = join_parts(&modules, &planned.parts);
         private_dirs().create(&package)?;
