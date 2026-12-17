@@ -1178,7 +1178,7 @@ The plan refuses before it writes. A refusal lists each failure as `code: text`.
 | `no_down`, `irreversible_migration` | A file to reverse has no `down` section, or has a data step with no `down` |
 | `uninstall_needs_down` | An uninstall needs a `down` section in each applied file. It names each file that has none |
 | `uninstall_left_objects` | After the downs, an object named `<package>_...` or `_<package>_...` is still there. The transaction rolls back |
-| `data_loss_needs_permission` | Give `--allow-data-loss` |
+| `data_loss_needs_permission` | Give `--allow-data-loss`. The hold counts the rows again: a row that a client wrote after the plan also needs it (the operation ends `failed`, and nothing changes) |
 | `not_enough_memory` | The free memory is lower than the need of the new pool (see below) |
 | `operation_running`, `seed_running` | One operation, or one seed run, goes at a time |
 | `package_source_gone` | The directory of a local operator package is gone |
@@ -1195,15 +1195,15 @@ An operation runs these steps. Each step writes one `operation_step` log line, a
 3. **Build** into `<data>/packages/ops/<id>/`. A native app gets its bundles built here (with `--native`).
 4. **Load** the new pool and check the memory.
 5. **Backup and migrate**, in one hold of the writer: the backup, then the downs, the ups and the record of the packages in one transaction.
-6. **Swap.** The server replaces the code and the files together. Sockets get 4005.
+6. **Swap.** The server replaces the code and the files together. Sockets get 4005 when the schema version or the client build changes. An operation of server code only closes only the stale sockets and the sockets that sent no schema version and no build.
 7. **Drain.** Native bundles were released in step 5 (see "Serve updates to native apps" and "Clients and protocol 7"). The old pool ends its calls, for at most 30 s.
 
-The states are `planned`, `running`, `done`, `done_with_errors`, `failed` and `interrupted`. A failure before the commit changes nothing: the old set serves. A failure after the commit (for example, the publish) is `done_with_errors`: the new set serves, and the error tells what to do. The actor is `cli:<uid>` for an operation through a server (the user id of the caller), `cli` for an operation with no server, `start` for a start and `sighup` for a `SIGHUP`.
+The states are `planned`, `running`, `done`, `done_with_errors`, `failed` and `interrupted`. A failure before the commit changes nothing: the old set serves. A failure after the commit (for example, the publish) is `done_with_errors`: the new set serves, and the error tells what to do. When the swap itself fails (`swap_failed`), the change is in the database and the old set still serves: restart `serve`. The actor is `cli:<uid>` for an operation through a server (the user id of the caller), `cli` for an operation with no server, `start` for a start and `sighup` for a `SIGHUP`.
 
 - **The memory check.** Before step 4, the server compares the need of the new pool with the free memory. The need is the write runtimes and the shared call places of the new settings, as one idle pool. The free memory is `MemAvailable` of `/proc/meminfo`, or less when a cgroup v2 limit applies. On a system that has no such file (macOS) the check writes `memory_check_skipped`. The old pool lives until it drains, so two pools exist at one time.
 - **One operation at a time.** An operation takes the one-run lock that a seed run and a `SIGHUP` reload also take. A second call gets `operation_running`. A `SIGHUP` waits for a running operation.
 - **The hold.** Client writes wait while the writer holds the backup copy and the migrations. A large database makes clients wait for the copy: read the row counts of the plan first. A write that a client sent before the swap and that the writer takes after it gets `server_busy`, and the client sends it again.
-- **A stop** during an operation cancels steps 1 to 4, waits for step 5, and cuts the drain. The row ends `failed` (`stopped`) before step 5, and `done_with_errors` (`stopped`) when the stop came before the publish of native bundles. A stop that cuts the drain after the publish ends `done`.
+- **A stop** during an operation cancels steps 1 to 4, waits for step 5, and cuts the drain. The row ends `failed` (`stopped`) before step 5. A stop that cuts the drain ends `done`.
 - **A Rust package** that is installed on a running server is inactive with the reason `restart_needed` until the next start: its routes answer 503 `package_inactive` with `restartNeeded`. A Rust package that is uninstalled has its services stopped before step 5. When a later step fails, it stays stopped and inactive until a restart (`package_stopped_by_failed_operation`).
 - **Settings and secrets** of an installed package: `secret set` knows its keys at once. A key of the configuration file needs a restart. The keys of a failed install stay known by name until a restart.
 - **A grant is consent, not a sandbox.** An operator package is code that the operator chose. The grants of packages are a later part (4f): this part checks none.
@@ -1230,13 +1230,13 @@ A start whose base set differs from `_packages` runs the change as one `base_set
 
 - `package_removed`: a package of the app is no longer there. Start with `serve --allow-uninstall <name>` to drop its data, or restore the directory.
 - `package_ahead`: the data holds a newer version than the files. Start with `serve --allow-downgrade <name>` to run the downgrade from the stored down text. The flag also accepts the data loss of that package. The start logs the loss list (`start_data_loss`).
-- `package_unavailable`: a Rust package whose feature is off. Run `ferrobase package uninstall <name> --files-gone` with no server.
+- `package_unavailable`: a Rust package that the binary does not have (its feature is off). For an operator package, run `ferrobase package uninstall <name> --files-gone` with no server. For a package of the app, `--files-gone` does not apply (`package_origin_app`): start the binary that has the package once with the package removed from the app and `serve --allow-uninstall <name>`, then start the new binary. Or use the binary that has the package.
 
 A flag with nothing to do gives one `allow_flag_unused` line. `dev` and `test-server` have no such flags: the refusal of `dev` names the deletion of the dev data. An operator package that is ahead is always `package_ahead`, and a flag does not change that: use `ferrobase package downgrade`.
 
 A start marks an operation that a crash left `planned` or `running`: `done_with_errors` (`interrupted_after_commit`) when its step was `committed`, else `interrupted`. A start also removes the leftover directories of `packages/ops/`.
 
-`kill -HUP` runs a changed base set as a `base_set` operation (actor `sighup`). It never changes an operator package. A `SIGHUP` that changes only a setting, or nothing, takes no backup and closes only the stale sockets: a socket whose web build, native update or schema version is not the current one. A change of the rules changes the schema version, so a socket that sent its `schemaVersion` still gets 4005. A change of one setting closes no socket. Each operation that changes data closes every socket.
+`kill -HUP` runs a changed base set as a `base_set` operation (actor `sighup`). It never changes an operator package. A `SIGHUP` that changes only a setting, or nothing, takes no backup and closes only the stale sockets: a socket whose web build, native update or schema version is not the current one. A change of the rules changes the schema version, so a socket that sent its `schemaVersion` still gets 4005. A change of one setting closes no socket. An operation that changes data and the schema version or the client build closes every socket. An operation of server code only (the schema version and the client build stay) closes only the stale sockets and those that sent neither field.
 
 ### Clients and protocol 7
 

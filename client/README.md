@@ -42,7 +42,7 @@ The server changes when an operator installs, upgrades, downgrades or uninstalls
 
 A write with no queue that was sent and has no answer may have run. The client keeps its key and operations in `sessionStorage`, and the next page sends it again with the same key: the server answers from its record and does not run it twice. A queue keeps such a write in its own storage.
 
-**Web.** With no `onStale`, the page reloads one time for each build. The key `ferrobase:reloaded-for` of `sessionStorage` holds the build, so an HTML answer from a cache cannot make a loop. The build id is the content of `<meta name="ferrobase-build">`, which the server writes into each HTML answer.
+**Web.** With no `onStale`, the page reloads one time for each build. The key `ferrobase:reloaded-for` of `sessionStorage` holds the build, so an HTML answer from a cache cannot make a loop. A `ready` that proves the page current (the page sent its build or its schema version, and the server accepted it) removes the key, so a later change of the server reloads the page again. The build id is the content of `<meta name="ferrobase-build">`, which the server writes into each HTML answer.
 
 **Native.** Pass `build: running.updateId` and `platform` to `connect`, and an `onStale` that checks for an update. The server releases a new update with the operation, so `checkUpdates()` finds it and reloads the app:
 
