@@ -2025,6 +2025,7 @@ mod tests {
             description: "a test package".to_string(),
             peer_versions: [("ferrobase".to_string(), "*".to_string())].into(),
             optional_peers: Vec::new(),
+            peer_sources: std::collections::BTreeMap::new(),
             schema: None,
             migrations: None,
             server: None,

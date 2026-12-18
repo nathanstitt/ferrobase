@@ -19,6 +19,7 @@ fn manifest(name: &str, version: &str, kind: PackageKind, capabilities: Capabili
         description: "a test package".to_owned(),
         peer_versions: BTreeMap::from([("ferrobase".to_owned(), "*".to_owned())]),
         optional_peers: Vec::new(),
+        peer_sources: BTreeMap::new(),
         schema: None,
         migrations: None,
         server: None,

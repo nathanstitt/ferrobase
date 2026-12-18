@@ -95,6 +95,8 @@ impl Generation {
             operator,
             number: self.number + 1,
             reloaded: self.reloaded,
+            // A grant change installs no schema, so the writer keeps its generation.
+            write_stamp: self.write_stamp,
             handle: self.handle.clone(),
         }
     }
