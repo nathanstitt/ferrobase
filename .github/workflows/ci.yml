@@ -8,12 +8,12 @@ on:
 concurrency:
     group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
     cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-# Independent parts run at the same time: the Rust tests in three parts, the release build, and the build numbers. The
+# Independent parts run at the same time: the Rust tests in five parts, the release build, and the build numbers. The
 # client and browser tests take the release binary of their platform from the `release` job (an artifact), so that it
 # is built once for each platform.
 #
-# The jobs that build the ferrobase binary (the Rust tests of the part `rest`, `release` and `build-numbers`) and the
-# tests of ferrobase-build (part `build`, its native tests run the compiler) first get the Hermes compiler that the
+# The jobs that build the ferrobase binary (the Rust tests of the parts `server-1`, `server-2` and `rest`, `release` and
+# `build-numbers`) and the tests of ferrobase-build (part `build`, its native tests run the compiler) first get the Hermes compiler that the
 # binary embeds (tools/build-hermesc.sh), with the stamp that
 # crates/ferrobase/build.rs watches, and the Hermes VM that the tests of the native dev bundle run (the binary does not
 # embed it). The compiler and the VM are cached for each platform. The key holds the hash of the
@@ -31,8 +31,10 @@ jobs:
             matrix:
                 os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
                 # The tests of ferrobase-sync (its property tests run for minutes), the tests of ferrobase-build (its
-                # web and native bundle tests run for minutes), and the tests of every other crate.
-                part: [sync, build, rest]
+                # web and native bundle tests run for minutes), the tests of the ferrobase crate in two parts
+                # (tools/test-server-part.sh), and the tests of every other crate. Each part must also end in the time
+                # limit when its cache is empty: a cancelled job saves no cache, so the next run also starts empty.
+                part: [sync, build, server-1, server-2, rest]
         runs-on: ${{ matrix.os }}
         timeout-minutes: 60
         env:
@@ -116,7 +118,7 @@ jobs:
             - run: pnpm install --frozen-lockfile
               if: matrix.part != 'sync'
               working-directory: e2e-native/fixture
-            # Part `rest` on the three targets runs the native dev tests of part 5e with the feature `test-support` (the
+            # Parts `server-1` and `server-2` on the three targets run the native dev tests of part 5e with the feature `test-support` (the
             # dev-dependency of the crate on itself turns it on): `dev_lan`, `dev_tls`, `dev_symbolicate`,
             # `dev_native_socket`, `dev_native`, `dev_command` and the unit tests of `dev::`. No test changes the trust
             # settings of the runner: the host install of `ferrobase dev trust` is on the checklist of
@@ -126,7 +128,7 @@ jobs:
             # gives one: a dummy interface on Linux and an alias of `lo0` on macOS. (The tests are `cfg(unix)`: there is
             # no Windows job, and S10 is not built on Windows.)
             - name: A private address for the LAN listener test
-              if: matrix.part == 'rest'
+              if: startsWith(matrix.part, 'server-')
               run: |
                   if [ "$RUNNER_OS" = "Linux" ]; then
                       sudo ip link add dummy0 type dummy
@@ -139,7 +141,7 @@ jobs:
             # crates/ferrobase/tests/boards.rs build it). The other fixtures of crates/ferrobase/tests/fixtures/ have no
             # package.json: they read the node_modules of example/.
             - run: pnpm install --frozen-lockfile
-              if: matrix.part == 'rest'
+              if: matrix.part == 'rest' || startsWith(matrix.part, 'server-')
               working-directory: crates/ferrobase-js/tests/fixtures/boards
             # The output of the tests also goes to a log, for the __eh_frame check. One step for all parts: an unknown
             # part fails, so no part can pass with no tests.
@@ -148,13 +150,17 @@ jobs:
                   PART: ${{ matrix.part }}
               run: |
                   set -o pipefail
-                  case "$PART" in
-                      sync) packages="-p ferrobase-sync" ;;
-                      build) packages="-p ferrobase-build" ;;
-                      rest) packages="--workspace --exclude ferrobase-sync --exclude ferrobase-build" ;;
-                      *) echo "error: no packages for the part $PART" >&2; exit 1 ;;
-                  esac
-                  cargo test $packages 2>&1 | tee cargo-test.log
+                  run_part() {
+                      case "$PART" in
+                          sync) cargo test -p ferrobase-sync ;;
+                          build) cargo test -p ferrobase-build ;;
+                          server-1) tools/test-server-part.sh 1 ;;
+                          server-2) tools/test-server-part.sh 2 ;;
+                          rest) cargo test --workspace --exclude ferrobase-sync --exclude ferrobase-build --exclude ferrobase ;;
+                          *) echo "error: no packages for the part $PART" >&2; return 1 ;;
+                      esac
+                  }
+                  run_part 2>&1 | tee cargo-test.log
             # The patched watcher copy of third-party/ is no member of the workspace (`--workspace` leaves it out); the
             # tests of its patch (third-party/rolldown_fs_watcher/PATCHED.md).
             - run: cargo test -p rolldown_fs_watcher --lib
