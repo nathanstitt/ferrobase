@@ -8,12 +8,13 @@ on:
 concurrency:
     group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
     cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-# Independent parts run at the same time: the Rust tests in five parts, the release build, and the build numbers. The
+# Independent parts run at the same time: the Rust tests in five parts, the release build, the build numbers, and the
+# numbers of `ferrobase dev` in two parts. The
 # client and browser tests take the release binary of their platform from the `release` job (an artifact), so that it
 # is built once for each platform.
 #
 # The jobs that build the ferrobase binary (the Rust tests of the parts `server-1`, `server-2` and `rest`, `release` and
-# `build-numbers`) and the tests of ferrobase-build (part `build`, its native tests run the compiler) first get the Hermes compiler that the
+# `build-numbers`, the part `session` of `dev-numbers`) and the tests of ferrobase-build (part `build`, its native tests run the compiler) first get the Hermes compiler that the
 # binary embeds (tools/build-hermesc.sh), with the stamp that
 # crates/ferrobase/build.rs watches, and the Hermes VM that the tests of the native dev bundle run (the binary does not
 # embed it). The compiler and the VM are cached for each platform. The key holds the hash of the
@@ -348,12 +349,69 @@ jobs:
               with:
                   name: fixture-ids-${{ matrix.os }}
                   path: fixture-ids.txt
-            # The numbers of `ferrobase dev` (docs/specs/2026-12-07-build-5d-web-dev-design.md, facts U5 and U8): the size
-            # and the time of a patch, and the resident size after many changes. They print; they fail on an error, never
-            # on a number.
+    # The numbers of `ferrobase dev` (docs/specs/2026-12-07-build-5d-web-dev-design.md, facts U5 and U8): the size and the
+    # time of a patch, and the resident size after many changes. They print; they fail on an error, never on a number.
+    # They are not in the job build-numbers: on macOS with no cache (a release build of about 40 minutes) that job ran
+    # past its time limit, and a cancelled job saves no cache, so each later run also started with no cache. Each part
+    # must end in the time limit when the cache is empty. The part `build` is the tests of ferrobase-build (their
+    # dev-dependencies change the features of oxc, so most of its build is its own); the part `session` is the tests of
+    # the ferrobase crate, with the Hermes compiler that the binary embeds.
+    dev-numbers:
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+                part: [build, session]
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 60
+        steps:
+            - uses: actions/checkout@v4
+            - name: Install the pinned Rust toolchain
+              run: rustup show
+            # The cache of build-numbers; this job does not save it.
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  shared-key: release
+                  save-if: false
+            - uses: actions/cache@v4
+              if: matrix.part == 'session'
+              id: hermesc-cache
+              with:
+                  path: |
+                      target/hermesc/hermesc
+                      target/hermesc/hermes
+                      target/hermesc/hermesc.stamp
+                  key: hermesc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-hermesc.sh') }}
+            - name: Build the Hermes compiler
+              if: matrix.part == 'session'
+              env:
+                  CACHE_HIT: ${{ steps.hermesc-cache.outputs.cache-hit }}
+              run: |
+                  if [ "$CACHE_HIT" != "true" ]; then
+                      if [ "$RUNNER_OS" = "Linux" ]; then
+                          sudo apt-get update && sudo apt-get install -y cmake ninja-build
+                      else
+                          brew install ninja
+                      fi
+                  fi
+                  tools/build-hermesc.sh
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 12
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+            - run: pnpm install --frozen-lockfile
+              working-directory: example
+            # The generated app of the part `build` takes uniwind from this fixture.
+            - run: pnpm install --frozen-lockfile
+              if: matrix.part == 'build'
+              working-directory: crates/ferrobase-build/tests/fixture-uniwind
             - name: dev-build-numbers
+              if: matrix.part == 'build'
               run: cargo test --release -p ferrobase-build --test dev_numbers -- --ignored --nocapture
             - name: dev-session-numbers
+              if: matrix.part == 'session'
               run: cargo test --release -p ferrobase --test dev_numbers -- --ignored --nocapture
     client:
         needs: release
