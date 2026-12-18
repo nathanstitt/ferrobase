@@ -83,7 +83,11 @@ pub const DECL: PackageDecl = PackageDecl {
         description: "The secret that makes the package active",
     }],
     required: &["token"],
-    listeners: &[ListenerDecl { name: "greet", port: 7070, tls: ListenerTls::None }],
+    // `secure` has no serving code until Task 8 of mail-1a: its socket is bound and held, and nothing accepts on it.
+    listeners: &[
+        ListenerDecl { name: "greet", port: 7070, tls: ListenerTls::None },
+        ListenerDecl { name: "secure", port: 7071, tls: ListenerTls::StartTls },
+    ],
     top_level_paths: &["/.well-known/fbtest"],
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
     has_seed: true,

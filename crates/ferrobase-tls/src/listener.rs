@@ -7,7 +7,7 @@ use std::time::Duration;
 use ferrobase_sync::head_timeout::{HEAD_TIMEOUT, HeadTimeoutIo};
 use rustls::ServerConfig;
 use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 #[cfg(feature = "test-support")]
 use tokio::sync::watch;
@@ -81,16 +81,56 @@ fn ipv6_unavailable(_: &std::io::Error) -> bool {
     false
 }
 
-/// One listening socket. An IPv6 socket gets `IPV6_V6ONLY` before the bind, so `0.0.0.0` and `::` coexist on one port.
-fn bind_one(address: SocketAddr) -> std::io::Result<TcpListener> {
-    let socket = if address.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
-    #[cfg(unix)]
+/// One listening socket for `listeners.bind` (ruling 20): an IPv6 socket gets `IPV6_V6ONLY` before the bind, so `0.0.0.0`
+/// and `::` coexist on one port; `SO_REUSEADDR`, a backlog of 1024, non-blocking. It needs no runtime, so the start can
+/// bind before the runtime of a package takes the socket.
+///
+/// # Errors
+/// The error of the OS for the socket, an option, the bind or the listen.
+#[cfg(unix)]
+pub fn bind_std(address: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    use nix::sys::socket::{
+        AddressFamily, Backlog, SockFlag, SockType, SockaddrIn, SockaddrIn6, bind, listen, setsockopt, socket, sockopt,
+    };
+    use std::os::fd::AsRawFd as _;
+
+    let family = if address.is_ipv4() { AddressFamily::Inet } else { AddressFamily::Inet6 };
+    // `SOCK_CLOEXEC` exists on Linux only; elsewhere a child process of the server can inherit the socket.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = SockFlag::SOCK_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = SockFlag::empty();
+    let fd = socket(family, SockType::Stream, flags, None).map_err(std::io::Error::from)?;
     if address.is_ipv6() {
-        nix::sys::socket::setsockopt(&socket, nix::sys::socket::sockopt::Ipv6V6Only, &true).map_err(std::io::Error::from)?;
+        setsockopt(&fd, sockopt::Ipv6V6Only, &true).map_err(std::io::Error::from)?;
     }
-    socket.set_reuseaddr(true)?;
-    socket.bind(address)?;
-    socket.listen(1024)
+    setsockopt(&fd, sockopt::ReuseAddr, &true).map_err(std::io::Error::from)?;
+    match address {
+        SocketAddr::V4(address) => bind(fd.as_raw_fd(), &SockaddrIn::from(address)),
+        SocketAddr::V6(address) => bind(fd.as_raw_fd(), &SockaddrIn6::from(address)),
+    }
+    .map_err(std::io::Error::from)?;
+    // A host whose `SOMAXCONN` is below 1024 (macOS: 128) refuses the number, so the largest backlog that it takes is used.
+    listen(&fd, Backlog::new(1024).unwrap_or(Backlog::MAXCONN)).map_err(std::io::Error::from)?;
+    let socket = std::net::TcpListener::from(fd);
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+/// A host that is not Unix has no `IPV6_V6ONLY` call here: a plain bind (no `SO_REUSEADDR`, the std backlog).
+///
+/// # Errors
+/// The error of the OS.
+#[cfg(not(unix))]
+pub fn bind_std(address: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    let socket = std::net::TcpListener::bind(address)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+/// One listening socket for the runtime of the caller.
+fn bind_one(address: SocketAddr) -> std::io::Result<TcpListener> {
+    TcpListener::from_std(bind_std(address)?)
 }
 
 /// Binds each address on `port` (an IPv6 address with `IPV6_V6ONLY`; ruling 7). `default_bind` is true when the list

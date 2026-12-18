@@ -17,10 +17,11 @@ use ferrobase_data::files::Files;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{Busy, Database, HookSession, Op, PackageName, Row, ServerCode, User, WriteError};
 use ferrobase_js::{PackageConfig, PackageSecrets};
+use ferrobase_listen::{ConnThrottle, TlsMode};
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_data::{CodeSource, DataParts, EntryOwner, EntryReader, EntrySource, EntryValues, decl_values};
-use ferrobase_packages::rust::{PackageDecl, full_key};
-use ferrobase_packages::rust_package::{PackageContext, PackageHandle, PoolSource};
+use ferrobase_packages::rust::{ListenerTls, PackageDecl, full_key};
+use ferrobase_packages::rust_package::{BoundListener, PackageContext, PackageHandle, PoolSource};
 use serde_json::json;
 use tower::ServiceExt as _;
 
@@ -28,6 +29,7 @@ use crate::app::App;
 use crate::dev::native::{is_bundle_path, is_refused_path};
 use crate::files_http;
 use crate::http::CORE_PATH_PREFIXES;
+use crate::listener_settings::Sockets;
 use crate::routes_http::{self, NoCallers, RouteCaller};
 
 /// The route of one installed Rust package.
@@ -334,8 +336,8 @@ pub struct RustStart<'a> {
     pub config: &'a PackageConfig,
     /// The secrets of the packages.
     pub secrets: Arc<dyn PackageSecrets>,
-    /// The bound sockets of the listeners of each package, by package and short name.
-    pub listeners: BTreeMap<PackageName, BTreeMap<String, TcpListener>>,
+    /// The bound sockets of the listeners of each package, by package and short name, with the mode of each.
+    pub listeners: Sockets,
     /// The server code of the data handles of the packages, read at each write (plan dav-1b, ruling 4). In `serve` it is
     /// [`pinned_code`] of the live generation, so that a write names the generation of its code.
     pub code: CodeSource,
@@ -393,6 +395,40 @@ fn entry_source(pool: PoolSource, decl: &'static PackageDecl) -> EntrySource {
         let values: EntryReader = Arc::new(move || decl_values(decl.registries, |name| pool.registry_data(name)));
         Some(EntryValues { owner, generation, access, values })
     })
+}
+
+/// The stand-in throttle of mail-1a Task 7: it admits each connection. No production path reaches it yet: a listener with
+/// a TLS mode has no `MailTls` and no serving code before Task 8, which gives each `BoundListener` the throttle of class L
+/// (`listen_throttle.rs`) and takes this type away.
+struct AdmitAll;
+
+impl ConnThrottle for AdmitAll {
+    fn admit(&self, _peer: SocketAddr) -> bool {
+        true
+    }
+}
+
+/// The two kinds of listener that a context holds: a listener with no TLS mode gives its one socket (`take_listener`); a
+/// listener with a TLS mode gives a [`BoundListener`] (`take_bound`) in every form, the `/plain` form too (mode `Plain`, no
+/// `MailTls`). The decl decides, not the form of the bind.
+type Split = (BTreeMap<String, TcpListener>, BTreeMap<String, BoundListener>);
+
+fn split_listeners(decl: &PackageDecl, sockets: BTreeMap<String, (Vec<TcpListener>, TlsMode)>) -> anyhow::Result<Split> {
+    let (mut plain, mut bound) = (BTreeMap::new(), BTreeMap::new());
+    for (name, (mut owned, mode)) in sockets {
+        let Some(listener) = decl.listeners.iter().find(|listener| listener.name == name) else {
+            bail!("listener_unknown: the package {} declares no listener {name}", decl.name);
+        };
+        if listener.tls == ListenerTls::None {
+            let (Some(socket), true, TlsMode::Plain) = (owned.pop(), owned.is_empty(), mode) else {
+                bail!("listener_bind: the listener {}.{name} has no TLS mode: it takes one plain socket", decl.name);
+            };
+            plain.insert(name, socket);
+        } else {
+            bound.insert(name, BoundListener { sockets: owned, mode, tls: None, throttle: Arc::new(AdmitAll) });
+        }
+    }
+    Ok((plain, bound))
 }
 
 /// The full keys of the required keys of `decl` that have no value now.
@@ -456,6 +492,13 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
             };
             let settings =
                 decl.config.iter().map(|key| (key.key.to_owned(), config.get(&package.name, key.key).flatten().cloned())).collect();
+            let (plain, bound) = match split_listeners(decl, listeners.remove(&package.name).unwrap_or_default()) {
+                Ok(split) => split,
+                Err(error) => {
+                    RustRunning { states: Vec::new(), routes: RustRoutes::default(), handles: Mutex::new(handles) }.stop().await;
+                    return Err(error);
+                }
+            };
             let cx = Arc::new(
                 PackageContext::new(
                     package.name.clone(),
@@ -463,7 +506,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                     pool.clone(),
                     settings,
                     secrets.clone(),
-                    listeners.remove(&package.name).unwrap_or_default(),
+                    plain,
                 )
                 .with_auth(PackageAuth::new(auth.clone()))
                 .with_data(DataParts {
@@ -472,7 +515,8 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                     code: code.clone(),
                     entries: entry_source(pool.clone(), decl),
                     files: files.clone(),
-                }),
+                })
+                .with_bound(bound),
             );
             let router = rust.router(&cx);
             match rust.start(cx).await {
