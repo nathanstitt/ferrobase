@@ -808,3 +808,96 @@ async fn the_handshake_refuses_a_bad_key_with_400_and_a_wrong_version_with_426_a
         assert!(head.to_ascii_lowercase().contains("sec-websocket-version: 13"), "{head}");
     }
 }
+
+// ---- the `call` frame (protocol 8): the refusals before dispatch, each with a twin that passes ----
+
+fn call(id: &str) -> Value {
+    json!({"t": "call", "id": id, "name": "notes.nothing", "args": null})
+}
+
+/// The `unknown_function` answer that a valid call gets until a function table exists.
+fn assert_unknown_function(answer: &Value, id: &str) {
+    assert_eq!(
+        (answer["t"].as_str(), answer["id"].as_str(), answer["ok"].as_bool(), answer["error"]["code"].as_str()),
+        (Some("callResult"), Some(id), Some(false), Some("unknown_function")),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn a_call_after_hello_gets_an_unknown_function_call_result_with_its_id() {
+    let server = serve(Limits::default()).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    client.send(call("c1")).await;
+    assert_unknown_function(&client.next().await, "c1");
+}
+
+#[tokio::test]
+async fn a_call_before_hello_gets_not_ready_with_its_id() {
+    let server = serve(Limits::default()).await;
+    let mut raw = Client::connect_raw(server.port).await;
+    raw.send(call("c1")).await;
+    assert_eq!(raw.next().await, json!({"t": "error", "code": "not_ready", "message": "send hello first", "id": "c1"}));
+    // The twin: after hello the same frame is dispatched.
+    raw.send(json!({"t": "hello", "protocol": 8, "token": token("alice")})).await;
+    assert_eq!(raw.next().await["t"], "ready");
+    raw.send(call("c1")).await;
+    assert_unknown_function(&raw.next().await, "c1");
+}
+
+#[tokio::test]
+async fn a_call_id_over_128_bytes_is_invalid_message_and_is_not_echoed() {
+    let server = serve(Limits::default()).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    client.send(call(&"x".repeat(MAX_ID_BYTES + 1))).await;
+    let answer = client.next().await;
+    assert_eq!(
+        (answer["t"].as_str(), answer["code"].as_str(), answer.get("id")),
+        (Some("error"), Some("invalid_message"), None),
+        "{answer}"
+    );
+    // The twin: an id of exactly 128 bytes passes.
+    let fits = "y".repeat(MAX_ID_BYTES);
+    client.send(call(&fits)).await;
+    assert_unknown_function(&client.next().await, &fits);
+}
+
+#[tokio::test]
+async fn a_call_id_with_a_control_character_is_invalid_message_and_is_not_echoed() {
+    let server = serve(Limits::default()).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    for bad in ["c\n1", "c\u{1b}[31m", "c\u{2028}1", "c\u{2029}1"] {
+        client.send(call(bad)).await;
+        let answer = client.next().await;
+        assert_eq!((answer["code"].as_str(), answer.get("id")), (Some("invalid_message"), None), "{bad:?}: {answer}");
+    }
+    client.send(call("c1")).await;
+    assert_unknown_function(&client.next().await, "c1");
+}
+
+#[tokio::test]
+async fn a_rate_limited_call_and_a_call_that_does_not_parse_get_an_error_with_the_call_id() {
+    // `hello` takes one token of 4. The bucket never refills.
+    let server = serve(Limits { rate_per_second: 0, rate_burst: 4, ..Limits::default() }).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    // A call with no `args` does not parse: an `error` with its id, not a `callResult`.
+    client.send(json!({"t": "call", "id": "c0", "name": "notes.nothing"})).await;
+    let unparsed = client.next().await;
+    assert_eq!(
+        (unparsed["t"].as_str(), unparsed["code"].as_str(), unparsed["id"].as_str()),
+        (Some("error"), Some("invalid_message"), Some("c0")),
+        "{unparsed}"
+    );
+    // The twin: valid calls pass while the bucket has tokens.
+    client.send(call("c1")).await;
+    assert_unknown_function(&client.next().await, "c1");
+    client.send(call("c2")).await;
+    assert_unknown_function(&client.next().await, "c2");
+    client.send(call("c3")).await;
+    let limited = client.next().await;
+    assert_eq!(
+        (limited["t"].as_str(), limited["code"].as_str(), limited["id"].as_str()),
+        (Some("error"), Some("rate_limited"), Some("c3")),
+        "{limited}"
+    );
+}
