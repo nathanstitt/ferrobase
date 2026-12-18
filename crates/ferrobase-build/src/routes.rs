@@ -214,7 +214,8 @@ fn candidate(target: ClientTarget, key: String, file: String, warnings: &mut Vec
         warnings.push(format!("{file}: middleware is not supported; the file is ignored"));
         return Ok(None);
     }
-    let platform = bare.split('.').nth(1).filter(|p| PLATFORMS.contains(p));
+    // The last dot part: a catch-all segment has dots of its own (`[...slug].web`).
+    let platform = bare.rsplit_once('.').map(|(_, p)| p).filter(|p| PLATFORMS.contains(p));
     let specificity = match platform {
         None => 0,
         Some(p) => match specificity(target, p) {
@@ -232,6 +233,9 @@ fn candidate(target: ClientTarget, key: String, file: String, warnings: &mut Vec
         });
     }
     let stem = platform.map_or(bare, |p| bare.strip_suffix(&format!(".{p}")).unwrap_or(bare));
+    // A render mode before the platform suffix is still on the stem (`[id]+spa.web` → `[id]+spa`): the route
+    // and the reserved-name check use the name without it, as for `[id].web+spa`.
+    let stem = render_mode(stem).map_or(stem, |(rest, _)| rest);
     let mut route: Vec<&str> = dirs.iter().map(|d| render_mode(d).map_or(*d, |(rest, _)| rest)).collect();
     if let Some(name) = route.iter().chain([&stem]).find_map(|segment| reserved_param(segment)) {
         return Err(BuildError::InvalidRouteFile {
@@ -966,6 +970,11 @@ mod tests {
                 for (file, packages) in [
                     (format!("app/{form}.tsx"), false),
                     (format!("app/a/{form}/index.tsx"), false),
+                    (format!("app/a/{form}+ssg/index.tsx"), false),
+                    // A render mode and a platform suffix, in both orders.
+                    (format!("app/{form}+spa.web.tsx"), false),
+                    (format!("app/{form}.web+spa.tsx"), false),
+                    (format!("packages/notes/routes/{form}+ssr.web.tsx"), true),
                     (format!("packages/notes/routes/{form}.tsx"), true),
                     (format!("packages/notes/routes/{form}/edit.tsx"), true),
                 ] {
@@ -978,9 +987,18 @@ mod tests {
                 }
             }
         }
-        let app = app_with(&["app/index.tsx", "app/[screenId].tsx", "app/[paths]/x.tsx", "packages/notes/routes/[stateful].tsx"]);
+        let app = app_with(&[
+            "app/index.tsx",
+            "app/[screenId].tsx",
+            "app/[paths]/x.tsx",
+            "app/[initials]+spa.web.tsx",
+            "app/[initials]+spa.tsx",
+            "packages/notes/routes/[stateful].tsx",
+        ]);
         let scan = scan_routes_with(app.path(), ClientTarget::Web, &[package(app.path(), "notes", Some("routes"))]).unwrap();
-        assert_eq!(scan.routes.len(), 4, "{:?}", files_of(&scan));
+        // `[initials]+spa.web.tsx` and its plain file are one route; the web build takes the `.web` file.
+        assert_eq!(scan.routes.len(), 5, "{:?}", files_of(&scan));
+        assert!(files_of(&scan).iter().any(|(_, file)| *file == "app/[initials]+spa.web.tsx"), "{:?}", files_of(&scan));
     }
 
     /// R1.
