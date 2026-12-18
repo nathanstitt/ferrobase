@@ -459,7 +459,8 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
     tracing::info!("loading the app");
     // A build checks the schemas and writes no schema version; the manager roles are a setting of `serve`.
     let rust = crate::rust_packages::compiled_in().map_err(|e| failure_of(&anyhow::Error::new(e), "app_invalid"))?;
-    let app = App::load(&args.app, &[], rust).await.map_err(|e| failure_of(&e, "app_invalid"))?;
+    // A build has no data directory, so no operator rows: an operator package is built at the start that loads it.
+    let app = App::load(&args.app, &[], rust, &[]).await.map_err(|e| failure_of(&e, "app_invalid"))?;
     // The build writes nothing in the app: it checks the generated files of `ferrobase types` (spec 6.9). A stale
     // declaration file is a warning (only `tsc` reads it); a stale field module that server code imports is an error
     // of the server module build (it is code of the bundle).
@@ -486,6 +487,11 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
         react_compiler: react_compiler_option(args.react_compiler),
         cache: args.cache.clone(),
         watch,
+        // No define: the schema version depends on the manager roles, which are a setting of `serve`, so a prebuilt
+        // directory cannot hold the version of the server that will serve it. Its client sends no schema version, so the
+        // server does not close it for one; it still closes it for its build id (a page of another client build id, and
+        // any field-less socket when the generation changes). `serve` builds its own output with the define.
+        schema_version: None,
     };
     let mut output = ferrobase_build::build_web_with_report(&app.dir, &args.out, &options).await.map_err(BuildFailure::of)?;
     output.warnings.extend(stale_types);

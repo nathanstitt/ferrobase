@@ -940,6 +940,10 @@ impl ferrobase_migrate::DataStep for SqlStep {
     fn run(&mut self, conn: &Connection, _: &PackageName, _: &str, _: ferrobase_migrate::Direction) -> Result<(), String> {
         self.0.map_or(Ok(()), |sql| conn.execute_batch(sql).map_err(|error| error.to_string()))
     }
+
+    fn down_code(&self, _: &PackageName, _: &str) -> Option<String> {
+        Some("export default {}".to_string())
+    }
 }
 
 fn database_id(conn: &Connection) -> i64 {

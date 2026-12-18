@@ -322,12 +322,13 @@ pub fn seal_text(manifest_bytes: &[u8]) -> String {
     format!("sha256:{}\n", HEXLOWER.encode(&Sha256::digest(manifest_bytes)))
 }
 
-/// Whether a part name has a permitted form: `db.sqlite`, `blobs.txt`, or `parts/<name>` (ruling 12).
+/// Whether a part name has a permitted form: `db.sqlite`, `blobs.txt`, `missing.txt` (the blobs that a set with blobs could
+/// not read, task 5 of part 4c), or `parts/<name>` (ruling 12).
 #[must_use]
 pub fn part_name_is_valid(name: &str) -> bool {
     match name.strip_prefix("parts/") {
         Some(short) => short_part_name_is_valid(short),
-        None => name == "db.sqlite" || name == "blobs.txt",
+        None => name == "db.sqlite" || name == "blobs.txt" || name == "missing.txt",
     }
 }
 

@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use rusqlite::Connection;
+
 use ferrobase_data::files::Files;
 use ferrobase_data::{
     Authority, Busy, Commit, Database, DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, HookTimer,
@@ -599,6 +601,18 @@ fn sessions_refusal(settings: &PoolSettings, registrations: &Registrations) -> O
     })
 }
 
+/// The build id of the bundle of a stored step module (`Pool::run_stored_step`).
+const STORED_STEP_BUILD: &str = "stored-step";
+
+/// The key of a pool ([`Pool::key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolKey {
+    /// The id that its owner gave it.
+    Id(u64),
+    /// The address of a pool with no id.
+    Address(usize),
+}
+
 /// The server code of an app: its registration table and its runtimes.
 pub struct Pool {
     shared: Arc<Shared>,
@@ -632,6 +646,9 @@ pub struct Pool {
     /// The limits of registries that a test set (`set_registry_limit_for_tests`).
     #[cfg(feature = "test-support")]
     registry_limits: Mutex<std::collections::BTreeMap<String, Duration>>,
+    /// The id that its owner gave the pool (`Pool::set_id`): `serve` gives the number of the live generation that made
+    /// it, so two pools of one process never share one (M6 of the review of Task 12 of plan 4c).
+    id: OnceLock<u64>,
 }
 
 impl Pool {
@@ -721,6 +738,7 @@ impl Pool {
             drop_thread: Mutex::new(None),
             #[cfg(feature = "test-support")]
             registry_limits: Mutex::new(std::collections::BTreeMap::new()),
+            id: OnceLock::new(),
         });
         // Set one time, here: a new `OnceLock` has no value.
         let _ = pool.shared.pool.set(Arc::downgrade(&pool));
@@ -814,6 +832,14 @@ impl Pool {
         let live = generations.iter().filter(|weak| weak.strong_count() > 0).count();
         drop(generations);
         (live, self.shared.queue.slots_for_tests(), self.shared.threads.slots_for_tests())
+    }
+
+    /// The write runtimes and the shared threads that have a thread now: (write, shared). Both are 0 after
+    /// [`Pool::retire`].
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn threads_for_tests(&self) -> (usize, usize) {
+        (self.shared.queue.threads_for_tests(), self.shared.threads.threads_for_tests())
     }
 
     /// The number of the current generation.
@@ -1319,6 +1345,59 @@ impl Pool {
         self.shared.current().registrations.clone()
     }
 
+    /// The stored step module of `key` (`<package>/<file stem>`) of the current generation (plan 4c, ruling 32): each
+    /// generation keeps the modules of its own bundle.
+    #[must_use]
+    pub fn step_module(&self, key: &str) -> Option<Arc<str>> {
+        self.shared.current().bundle.step_modules.get(key).map(|code| Arc::from(code.as_str()))
+    }
+
+    /// The stored module of `key` when the step registers a `down`, from one snapshot of the current generation: a swap
+    /// cannot pair the registration of one generation with the module of another.
+    #[must_use]
+    pub fn step_down_module(&self, key: &str) -> Option<Arc<str>> {
+        let generation = self.shared.current();
+        let has_down = generation.registrations.migration_steps.get(key).is_some_and(|(_, down)| down.is_some());
+        if !has_down {
+            return None;
+        }
+        generation.bundle.step_modules.get(key).map(|code| Arc::from(code.as_str()))
+    }
+
+    /// Runs the `down` of the stored step module `code` of `key` (`<package>/<file stem>`) in one new runtime, against the
+    /// transaction of `conn` (as `PoolDataSteps` does), within `limit`. The module loads as the entry of its package, so the
+    /// `sql` of the step carries the package. The runtime lives in a pool (2 write runtimes and a server session, as `migrate down`) that loads only this module,
+    /// with the settings and the clock of this pool, and ends with the call.
+    ///
+    /// # Errors
+    /// The message of the failure of the step: the module does not load, it registers no `down` for `key`, or the `down`
+    /// throws or runs past `limit`.
+    pub fn run_stored_step(&self, conn: &Connection, package: &PackageName, key: &str, code: &str, limit: Duration) -> Result<(), String> {
+        let Some(migration) = key.strip_prefix(package.as_str()).and_then(|rest| rest.strip_prefix('/')) else {
+            return Err(format!("the data step {key} is not a step of the package {package}"));
+        };
+        let mut settings = self.settings.clone();
+        // As `steps_pool` of `migrate down`: a module inlines the top-level code of what it imports, which can register a
+        // job or an `after` hook, and the pool refuses such a bundle with no server session. The memory is the one of a
+        // write runtime, the one that runs the same step from the file.
+        settings.write_runtimes = 2;
+        settings.server_sessions = 1;
+        settings.shared_threads = 0;
+        settings.serial = false;
+        let mut bundle = Bundle::single(package.clone(), code, None, STORED_STEP_BUILD);
+        // The step gets the access that the same step has from the file: its package with its peers.
+        let access = self.access();
+        if access.is_installed(package.as_str()) {
+            bundle.access = (*access).clone();
+        }
+        let stored = Pool::start_with_timer(bundle, self.schema.clone(), settings, self.shared.timer.clone())
+            .map_err(|error| format!("the stored module of the data step {key} does not load: {error}"))?;
+        let Some(index) = stored.registrations().migration_steps.get(key).and_then(|&(_, down)| down) else {
+            return Err(format!("the stored module of the data step {key} registers no `down` function for it"));
+        };
+        crate::migration_step::call_step(&stored, conn, package, migration, index, limit)
+    }
+
     /// The installed packages and the peers of each, in the current generation.
     #[must_use]
     pub fn access(&self) -> Arc<PackageAccess> {
@@ -1617,17 +1696,16 @@ impl Pool {
     }
 }
 
-impl Drop for Pool {
-    /// Drops each thread of the pool: the stop flag of a thread stops a call that runs before the join. A lease that
-    /// still exists keeps its place in the queue until its own drop, and its calls fail. The `after` runs that wait in
-    /// the backlog are lost (spec 9.4), each with the `error` event `after_hook_lost`; the dispatcher ends, and with it
-    /// each run that runs.
-    fn drop(&mut self) {
-        #[cfg(feature = "test-support")]
-        if let Some(sender) = self.drop_thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            let _ = sender.send(std::thread::current().name().unwrap_or("").to_string());
+impl Pool {
+    /// Stops the pool while other holders keep its `Arc` (ruling 30 of plan 4c): the work of the drop. The stop flag is
+    /// set, the queues close, the threads are joined, and each new call is refused (a route call with `pool_retired`, a
+    /// session or a place with no runtime). The `after` runs that wait are lost, each with `after_hook_lost`. A second
+    /// call, and the drop after it, do nothing more. It joins threads: call it on a blocking thread, never on an async
+    /// worker.
+    pub fn retire(&self) {
+        if self.shared.stopped.swap(true, Ordering::SeqCst) {
+            return;
         }
-        self.shared.stopped.store(true, Ordering::SeqCst);
         self.shared.watch.notify_one();
         let lost = self.shared.after.close();
         tracing::dispatcher::with_default(&self.shared.dispatch, || {
@@ -1640,6 +1718,60 @@ impl Drop for Pool {
         drop(write);
         drop(shared);
         self.shared.changes.bump();
+    }
+
+    /// Blocks until no call of the pool runs (no place of a shared thread is held, no session or lease of a write runtime
+    /// is held or waited for, and no `after` run is queued or running), until `limit`, or until `cancel` is true: true when
+    /// the pool is idle. The caller that sets `cancel` calls [`Pool::wake_waits`]. The drain of an old pool (ruling 30 of
+    /// plan 4c) runs it on a blocking thread before it retires the pool.
+    pub fn wait_idle(&self, limit: Duration, cancel: &AtomicBool) -> bool {
+        let idle = || {
+            let threads = self.shared.threads.counts();
+            let (after_running, after_queued) = self.shared.after.counts();
+            threads.calls == 0 && threads.waiting == 0 && after_running == 0 && after_queued == 0 && self.shared.queue.all_free()
+        };
+        self.shared.changes.wait_until(|| cancel.load(Ordering::SeqCst) || idle(), limit) && idle()
+    }
+
+    /// Wakes each [`Pool::wait_idle`], which reads its `cancel` again.
+    pub fn wake_waits(&self) {
+        self.shared.changes.bump();
+    }
+
+    /// Gives the pool the id `id` (the first call wins; a later one changes nothing). The job runner and the scheduler key
+    /// the pool by it ([`Pool::key`]).
+    pub fn set_id(&self, id: u64) {
+        let _ = self.id.set(id);
+    }
+
+    /// The key of the pool for the job runner and the scheduler: its id, or, with none, its address (a pool with no id is
+    /// the one pool of its runner, so no other pool can take its address while the runner counts it).
+    #[must_use]
+    pub fn key(self: &Arc<Self>) -> PoolKey {
+        match self.id.get() {
+            Some(id) => PoolKey::Id(*id),
+            None => PoolKey::Address(Arc::as_ptr(self) as usize),
+        }
+    }
+
+    /// True after [`Pool::retire`] or the start of the drop: the pool takes no new call.
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        self.shared.stopped.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Pool {
+    /// Drops each thread of the pool ([`Pool::retire`], when no retire ran before): the stop flag of a thread stops a call
+    /// that runs before the join. A lease that still exists keeps its place in the queue until its own drop, and its
+    /// calls fail. The `after` runs that wait in the backlog are lost (spec 9.4), each with the `error` event
+    /// `after_hook_lost`; the dispatcher ends, and with it each run that runs.
+    fn drop(&mut self) {
+        #[cfg(feature = "test-support")]
+        if let Some(sender) = self.drop_thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = sender.send(std::thread::current().name().unwrap_or("").to_string());
+        }
+        self.retire();
     }
 }
 
@@ -1667,6 +1799,11 @@ fn collection_of(op: &Op) -> &ferrobase_data::CollectionName {
 
 impl ServerCode for Pool {
     fn session(&self, ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        // A retired pool takes no new call (ruling 30 of plan 4c): the write is refused as busy, and its client sends it
+        // again to the current generation.
+        if self.is_retired() {
+            return Err(Busy);
+        }
         if !needs_session(&self.shared.current().registrations.hooks, ops) {
             return Ok(None);
         }

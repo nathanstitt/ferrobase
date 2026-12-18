@@ -82,8 +82,10 @@ fn sqlite_reads(text: &str) -> Option<u64> {
     CONN.with(|conn| conn.as_ref()?.query_row(&format!("SELECT {text}"), [], |r| r.get::<_, f64>(0)).ok().map(f64::to_bits))
 }
 
-/// How far from the correctly rounded significand the search goes, in units of its last digit.
-const SEARCH_STEPS: i128 = 40;
+/// How far from the correctly rounded significand the search goes, in units of its last digit. SQLite reads a subnormal
+/// several units of its last place too low: the real `f64::from_bits(13176248375856879)` has no text within 40 units
+/// (its first exact texts are 51 units below at 18 digits and 251 below at 19), so the window is wide.
+const SEARCH_STEPS: i128 = 700;
 
 /// The first decimal text `d.ddde<exp>` that the bundled SQLite reads as exactly `real`: for each count
 /// of significant digits from the shortest form's count up to 19 (SQLite uses at most 19), the

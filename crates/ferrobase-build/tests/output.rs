@@ -184,7 +184,7 @@ async fn build_json_lists_every_file_the_entry_the_styles_and_the_routes_of_one(
     let out = root.path().join("out");
     let result = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Served)).await.unwrap();
     let manifest = &result.manifest;
-    assert_eq!(manifest.format_version, 3);
+    assert_eq!(manifest.format_version, 4);
     assert_eq!(manifest.build_id.len(), 64);
     assert!(manifest.build_id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
     assert!(manifest.entry.starts_with("assets/entry-") && manifest.entry.ends_with(".js"), "{}", manifest.entry);
@@ -246,9 +246,9 @@ async fn build_json_is_pretty_with_sorted_keys_unix_line_ends_and_a_final_newlin
     }
     sorted(&value, "");
     let keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["buildId", "entry", "files", "formatVersion", "routes", "server", "styles"]);
+    assert_eq!(keys, ["buildId", "clientBuildId", "entry", "files", "formatVersion", "routes", "server", "styles"]);
     let server_keys: Vec<&str> = value["server"].as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(server_keys, ["files", "modules", "packages"]);
+    assert_eq!(server_keys, ["files", "modules", "packages", "stepModules"]);
     let package_keys: Vec<&str> = value["server"]["packages"][0].as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(package_keys, ["entry", "map", "name", "version"]);
 }
@@ -256,15 +256,15 @@ async fn build_json_is_pretty_with_sorted_keys_unix_line_ends_and_a_final_newlin
 // The server bundle in the output (spec 5.4).
 
 #[tokio::test]
-async fn the_manifest_has_format_version_3_and_lists_the_server_files_apart() {
+async fn the_manifest_has_format_version_4_and_lists_the_server_files_apart() {
     let root = tempfile::tempdir().unwrap();
     let app = root.path().join("app");
     server_app(&app);
     let out = root.path().join("out");
     let result = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Served)).await.unwrap();
     let manifest = &result.manifest;
-    assert_eq!(manifest.format_version, 3);
-    assert_eq!(ferrobase_build::FORMAT_VERSION, 3);
+    assert_eq!(manifest.format_version, 4);
+    assert_eq!(ferrobase_build::FORMAT_VERSION, 4);
     assert!(!manifest.files.is_empty());
     let served_server: Vec<&String> = manifest.files.keys().filter(|n| n.to_ascii_lowercase().starts_with("server/")).collect();
     assert!(served_server.is_empty(), "the list of served files holds {served_server:?}");
@@ -302,6 +302,7 @@ async fn a_server_module_given_in_the_options_is_written_and_not_built_again() {
             entry: "server/notes.js".to_string(),
             version: "1.0.0".to_string(),
         }],
+        step_modules: Vec::new(),
         warnings: Vec::new(),
     };
     let options = BuildOptions { server_bundle: Some(given.clone()), ..options(true, SourceMaps::None) };
@@ -312,6 +313,51 @@ async fn a_server_module_given_in_the_options_is_written_and_not_built_again() {
     }
     let chunks: Vec<&str> = result.manifest.server.modules.iter().map(|chunk| chunk.file.as_str()).collect();
     assert_eq!(chunks, ["server/chunk-abc.js"]);
+}
+
+/// The stored module of a data step is written under `server/steps/`, listed in `build.json`, and part of the build id:
+/// a build that differs only in the text of the module has another id, and a changed file fails the verification.
+#[tokio::test]
+async fn a_stored_step_module_is_listed_and_part_of_the_build_id() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    tiny_app(&app, &[("app/index.tsx", PAGE)]);
+    let given = |step_code: &str| ferrobase_build::ServerBundle {
+        modules: vec![ferrobase_build::OutputModule {
+            file: "server/notes.js".to_string(),
+            code: "export {}\n".to_string(),
+            map: r#"{"version":3,"sources":[],"names":[],"mappings":""}"#.to_string(),
+        }],
+        packages: vec![ferrobase_build::ServerBundlePackage {
+            name: "notes".to_string(),
+            entry: "server/notes.js".to_string(),
+            version: "1.0.0".to_string(),
+        }],
+        step_modules: vec![ferrobase_build::StepModule {
+            key: "notes/0002_titles".to_string(),
+            package: "notes".to_string(),
+            code: step_code.to_string(),
+        }],
+        warnings: Vec::new(),
+    };
+    let build = |name: &str, step_code: &str| {
+        let out = root.path().join(name);
+        let options = BuildOptions { server_bundle: Some(given(step_code)), ..options(true, SourceMaps::None) };
+        let app = app.clone();
+        async move { (ferrobase_build::build_web(&app, &out, &options).await.unwrap(), out) }
+    };
+    let (first, out) = build("one", "export const first = 1\n").await;
+    let (second, _) = build("two", "export const second = 2\n").await;
+    let file = "server/steps/notes/0002_titles.js";
+    assert_eq!(std::fs::read_to_string(out.join(file)).unwrap(), "export const first = 1\n");
+    assert!(first.manifest.server.files.contains_key(file), "{:?}", first.manifest.server.files.keys().collect::<Vec<_>>());
+    let listed: Vec<(&str, &str)> = first.manifest.server.step_modules.iter().map(|step| (step.key.as_str(), step.file.as_str())).collect();
+    assert_eq!(listed, [("notes/0002_titles", file)]);
+    assert_ne!(first.manifest.build_id, second.manifest.build_id, "the module is part of the build id");
+    assert_eq!(first.manifest.files, second.manifest.files, "only the module differs");
+    read_manifest(&out).unwrap();
+    std::fs::write(out.join(file), "export const changed = 3\n").unwrap();
+    assert!(read_manifest(&out).is_err(), "a changed step module must fail the verification");
 }
 
 /// The README tells the user that `server/` holds the server code, not minified, and that its map holds no source
@@ -432,8 +478,41 @@ async fn a_version_2_manifest_is_refused() {
         m["server"] = serde_json::json!({ "entry": "server/notes.js", "files": files, "map": "server/notes.js.map" });
     });
     let error = read_manifest(&dir).unwrap_err();
-    assert!(matches!(&error, ManifestError::UnsupportedVersion { found, supported: 3, .. } if found == "2"), "{error}");
+    assert!(matches!(&error, ManifestError::UnsupportedVersion { found, supported: 4, .. } if found == "2"), "{error}");
     assert!(error.to_string().contains("formatVersion 2"), "{error}");
+}
+
+/// The manifest of format 3 has no `stepModules`: it is refused as an unsupported version, not as a manifest with a
+/// missing field.
+#[tokio::test]
+async fn a_version_3_manifest_is_refused_as_an_older_version() {
+    let (_root, dir, _) = built_copy().await;
+    rewrite_manifest(&dir, |m| {
+        m["formatVersion"] = serde_json::json!(3);
+        m["server"].as_object_mut().unwrap().remove("stepModules");
+    });
+    let error = read_manifest(&dir).unwrap_err();
+    assert!(matches!(&error, ManifestError::UnsupportedVersion { found, supported: 4, .. } if found == "3"), "{error}");
+}
+
+/// A build into the output of format 3 is refused as an older format of this tool, not as a directory of another tool.
+#[tokio::test]
+async fn a_build_into_an_output_of_format_3_is_refused_as_an_older_format() {
+    let (root, dir, _) = built_copy().await;
+    rewrite_manifest(&dir, |m| {
+        m["formatVersion"] = serde_json::json!(3);
+        m["server"].as_object_mut().unwrap().remove("stepModules");
+    });
+    let app = root.path().join("app");
+    let error = ferrobase_build::build_web(&app, &dir, &options(true, SourceMaps::Served)).await.unwrap_err();
+    assert!(matches!(error, BuildError::OutputOlderFormat { found: 3, current: 4, .. }), "{error}");
+}
+
+/// The build id covers `PIPELINE_VERSION`, and the output has new files for the same input since the step modules: the
+/// pipeline number is 4.
+#[test]
+fn the_pipeline_version_is_4() {
+    assert_eq!(ferrobase_build::PIPELINE_VERSION, 4);
 }
 
 #[tokio::test]
@@ -444,7 +523,7 @@ async fn a_version_1_manifest_is_refused() {
         m.as_object_mut().unwrap().remove("server");
     });
     let error = read_manifest(&dir).unwrap_err();
-    assert!(matches!(&error, ManifestError::UnsupportedVersion { found, supported: 3, .. } if found == "1"), "{error}");
+    assert!(matches!(&error, ManifestError::UnsupportedVersion { found, supported: 4, .. } if found == "1"), "{error}");
 }
 
 #[tokio::test]
@@ -1570,14 +1649,14 @@ async fn read_manifest_refuses_an_unknown_key_and_an_unknown_format_version() {
     rewrite_manifest(&dir, |m| m["extra"] = serde_json::json!(1));
     let error = read_manifest(&dir).unwrap_err();
     assert!(matches!(&error, ManifestError::Invalid { reason, .. } if reason.contains("extra")), "{error}");
-    for version in [serde_json::json!(4), serde_json::json!(1), serde_json::json!(0), serde_json::json!("2"), serde_json::json!(null)] {
+    for version in [serde_json::json!(5), serde_json::json!(1), serde_json::json!(0), serde_json::json!("2"), serde_json::json!(null)] {
         let (_root, dir, _) = built_copy().await;
         rewrite_manifest(&dir, |m| m["formatVersion"] = version.clone());
         let error = read_manifest(&dir).unwrap_err();
         assert!(matches!(error, ManifestError::UnsupportedVersion { .. } | ManifestError::Invalid { .. }), "{version}: {error}");
         assert!(error.to_string().contains("formatVersion"), "{error}");
-        if version == serde_json::json!(4) {
-            assert!(error.to_string().contains("supports formatVersion 3"), "{error}");
+        if version == serde_json::json!(5) {
+            assert!(error.to_string().contains("supports formatVersion 4"), "{error}");
         }
     }
     // A missing key, and a hash that is no hash.

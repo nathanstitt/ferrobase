@@ -704,6 +704,8 @@ Built in 4b: the catalogue row.
 
 Built in 4d: no row.
 
+Built in 4c: the rows `crates/ferrobase-migrate/src/run.rs` (the down text in the ledger, `LedgerDown`), `crates/ferrobase/src/reload.rs` (`SIGHUP` runs a base set change as an operation) and `crates/ferrobase-sync` (`hello`, protocol 7, close 4005).
+
 ## 21. Sequence of a typical install
 
 A typical install of a package `crm` from npm on a running server, with `mail` (Rust) as its peer:
@@ -965,3 +967,48 @@ Sub-part 4d (seed data) made these decisions. Where one differs from the text ab
 
 - `ferrobase seed` has no `--dry-run` (ruling 48): a re-run of an environment is the check, because it changes only what the seed owns.
 - The control op `seed.run` holds its connection until the run ends (ruling 49): a nightly job waits for the answer, and one run goes at a time.
+
+Sub-part 4c (operations) made these decisions. Where one differs from the text above, this section decides.
+
+**Sources and kinds**
+
+- A local operator source is the absolute canonical path of its directory (`{"local": "<path>"}`), not a path in the app. A directory that is gone stops the start with `package_source_gone` (ruling 4). Origin `operator` rows are never changed by a start or a `SIGHUP` (rulings 42, 50).
+- The kinds are `install`, `upgrade`, `downgrade`, `uninstall` and `base_set`. The actor is `cli:<uid>` through a server, `cli` with no server, `start` or `sighup` (ruling 3, changed in task 12).
+- An operator command on a package of the app is `package_origin_app`. The codes `package_installed`, `package_not_installed`, `not_an_upgrade`, `not_a_downgrade`, `package_twice`, `invalid_version` and `plan_internal_error` are planner codes (rulings 5 to 7).
+- A live install of a Rust package is inactive with `restart_needed` until a restart. A live uninstall stops the package before step 5, and a failed later step leaves it stopped (ruling 7).
+
+**Start**
+
+- A package of the app that the base set lost stops the start with `package_removed`, unless `serve --allow-uninstall <name>`. A package that is ahead stops it with `package_ahead`, unless `serve --allow-downgrade <name>`, which also accepts the data loss and logs it (rulings 8, 9). A Rust package whose feature is off stays `package_unavailable`. An operator package of that kind goes with `package uninstall --files-gone` with no server. A package of origin `app` cannot (`package_origin_app`): the binary that has it starts once with the package removed from the app and `--allow-uninstall <name>` (final review of 4c, M4).
+- The start-time `base_set` operation also runs with `serve --prebuilt`: it uses the loaded pool of the prebuilt build (a ruling of the controller on Task 13). The native release of the start comes after that operation, so a failed change releases no bundle of the new schema (final review of 4c, M6).
+- A start marks an operation that a crash left (`planned` or `running`) after the refusal checks: `done_with_errors` when the step was `committed`, else `interrupted` (ruling 28). A start removes the leftover directories of `packages/ops/` (ruling 20).
+
+**The ledger and the downs**
+
+- `_migrations` has the columns `down`, `down_step` and `data_step`. An old ledger gives `ledger_old_format` (ruling 10). A data step with a `down` is a standalone module in the server build (ruling 11).
+- A downgrade needs the older files to be a prefix of the applied rows (`downgrade_diverged`), a `down` in each file (`no_down`, `irreversible_migration`) and `--allow-data-loss` for a listed loss (ruling 12). The hold counts the losses again before the backup and the first write; a row that a client wrote after the plan is refused with `data_loss_needs_permission`, and the operation ends `failed` (final review of 4c, I2).
+- **An uninstall runs the stored down SQL of each applied file, newest first, with no data step.** `uninstall_needs_down` refuses a package that has a file with no `down`. `uninstall_left_objects` rolls back an uninstall that leaves an object of the package. This changes section 13.4 and section 7 of the master spec, which said "no down steps" (rulings 13, 47).
+- The loss check and the row counts use bound SQL. A row count is `dbstat` with a bound name (ruling 14). A column loss reports the row count of its table.
+- The uninstall forgets the files of the package (`_files` rows and refs go, the hash goes to `_file_trash`) and deletes its rows of `_kv`, `_cron`, `_route_codes`, `_jobs`, `_tombstones`, `_seeded`, `_secrets` and `_packages`. `_package_lock` does not exist in 4c (rulings 13, 20).
+
+**The backup and the hold**
+
+- Each operation that changes data writes one `pre-migration` set inside the hold, before the migrations. The keep of that root is 10. An uninstall adds the blobs of the files that it forgets; a blob that the store lacks is listed in `missing.txt` (ruling 15).
+- A restore of an operation's set needs a stopped server. The restored `_package_ops` row is `running`, and the next start marks it. An operator package of the restored database needs its source directory. The set holds no `secret.key` (ruling 49).
+- The memory check compares the need of one loaded idle pool with the free memory (ruling 23). The plan JSON is a public shape (ruling 24).
+- One operation goes at a time, with the one-run mutex of 4d. A `SIGHUP` waits for it (rulings 2, 50). A stop cancels steps 1 to 4, waits for step 5 and cuts the drain (ruling 51).
+- A write that the hub decided under one generation and that the writer takes under another gets `server_busy` and is not committed.
+
+**Clients and protocol 7**
+
+- `hello` has `schemaVersion`, `build` and `platform`. `bundleId` is gone. The close code is 4005 (`generation_changed`). A field that is `null` is not checked (rulings 18, 19). The refusal of a bad frame uses the existing code `invalid_message`.
+- The **client build id** covers the client files and the public env. A server-only change keeps it. An operation that changes the schema version or the client build closes each socket. An operation of server code only (both stay) closes only the stale sockets and those that sent neither field, so a current client keeps its socket (final review of 4c, I1; this narrows ruling 28). A `SIGHUP` closes only the stale sockets, and a `SIGHUP` that changes no data takes no backup. A change of the rules changes the schema version, so it closes the sockets that sent the old one (rulings 19, 21).
+- A web client reloads one time for each build. A `ready` that proves the page current removes the reload marker, so a later change reloads the page again; a page from a cache is refused before `ready` and keeps the marker. A native client passes `onStale` and calls `checkUpdates()` (ruling 21).
+- A swap that fails before the live generation takes the new pool ends `done_with_errors` with `swap_failed`: the change is in the database, the old generation serves and its pool is not retired, and a restart serves the new set. A panic of the task of an operation after the commit ends `done_with_errors` (final review of 4c, M1, M2).
+- A native operation builds the native bundles (step 3), imports them (step 4) and releases them inside the writer hold, after the commit and before the swap, so the new update exists before the 4005 close. A failed release ends `done_with_errors` with the step `publish`, and the sockets of that platform are spared. The release waits for the lock of the update store, so a CLI `ota` command can delay the hold.
+- An operation that changes the schema version on a server with `--prebuilt-native` platforms is refused with `prebuilt_native_stale` (also in `--dry-run`), unless `--keep-prebuilt-native`: then it ends `done_with_errors`, and those clients get 4005 and have no sync until a new bundle is published. A `SIGHUP` `base_set` is refused the same way (no flag). A CLI `ota publish` on a running server is seen after the next `/ota/v1` request or the next operation. A native build is stale when a line of its platform holds it as an older release and no line has it as current (task 14).
+
+**Not in 4c**
+
+- The native modules check (`native_modules_changed`) and the grants (`grant_missing`) are for 4e and 4f (ruling 26).
+- `serve --prebuilt` refuses an operator operation (`needs_app_source`), and `dev` runs none (`operations_need_serve`) (ruling 27). The start-time `base_set` operation is not refused (see "Start").

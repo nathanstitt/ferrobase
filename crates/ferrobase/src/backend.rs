@@ -34,8 +34,10 @@ use crate::{
     core_package,
     file_settings::{FileSettings, StoreChoice},
     files_http::MasterFileKey,
+    live::CommitCell,
     mail_service::{AuthCredentials, MailService, PASSWORD_KEY},
     mail_settings::MailSettings,
+    operation::base_set,
     package_secrets::AuthPackageSecrets,
     push_service::PushService,
     push_settings::PushSettings,
@@ -167,13 +169,16 @@ impl Control {
 pub(crate) async fn start_backend_control(backend: &Backend, data: &Path, seed: SeedSetup) -> anyhow::Result<Control> {
     // `dev` starts its Rust packages before this call, so the op `package.list` answers the states that this backend
     // decided (with the app layer and the env file of `dev`), not the offline ones.
-    let packages = backend
-        .rust
-        .as_ref()
-        .map(|running| crate::server_ops::PackageList { database: backend.database.clone(), states: running.states.clone() });
+    let packages = backend.rust.as_ref().map(|running| crate::server_ops::PackageList {
+        database: backend.database.clone(),
+        states: running.states.clone(),
+        live: None,
+    });
     let live = Arc::new(LiveSeed::new(seed, &backend.live_handles(), &backend.pool));
     let one_run = live.one_run();
-    crate::server_ops::ServerOps { backup: None, push: Some(backend.push.clone()), packages, seed: Some(live) }.install(&backend.auth)?;
+    // `dev` runs no package operation (ruling 27 of plan 4c): its `package.*` ops are `unknown_op`.
+    crate::server_ops::ServerOps { backup: None, push: Some(backend.push.clone()), packages, seed: Some(live), operations: None }
+        .install(&backend.auth)?;
     let mut control = start_control(backend.auth.clone(), data).await?;
     control.one_run = Some(one_run);
     Ok(control)
@@ -265,12 +270,14 @@ impl BackendInputs {
         manager_roles: &[String],
         rust: RustPackages,
         package_config: Arc<PackageConfig>,
+        operator: &[PackageRow],
     ) -> anyhow::Result<BackendInputs> {
-        BackendInputs::load_reading(app_dir, &mut BTreeSet::new(), manager_roles, rust, package_config).await
+        BackendInputs::load_reading(app_dir, &mut BTreeSet::new(), manager_roles, rust, package_config, operator).await
     }
 
     /// As [`BackendInputs::load`]; `read` gets each file that the bundles read, also when the load fails (the dev
     /// session watches them, so that their fix loads the backend again). `manager_roles` go into the core rules (1c).
+    /// `operator` is the rows of `_packages` of the data directory (ruling 36 of plan 4c), or `&[]` with no data directory.
     ///
     /// # Errors
     ///
@@ -281,11 +288,12 @@ impl BackendInputs {
         manager_roles: &[String],
         rust: RustPackages,
         package_config: Arc<PackageConfig>,
+        operator: &[PackageRow],
     ) -> anyhow::Result<BackendInputs> {
         // Watched also when a later step fails, so that the fix of a template loads the backend again.
         let (watched, mail_files) = mail_files(app_dir);
         read.extend(watched);
-        let app = App::load_with_files(app_dir, read, manager_roles, rust).await?;
+        let app = App::load_with_files(app_dir, read, manager_roles, rust, operator).await?;
         let bundle = build_server(&app, read).await?;
         let migrations = migrations_of(&app)?;
         let templates = load_templates(&app)?;
@@ -309,12 +317,13 @@ impl BackendInputs {
         Ok(BackendInputs { app, bundle, migrations, read: BTreeSet::new(), templates, mail_files: Vec::new(), package_config })
     }
 
-    /// True when the compiled schemas, the server module (its code and its map) and the list of migration files
+    /// True when the compiled schemas, the server module (its code and its map), the stored step modules and the list of migration files
     /// (package, name, text) are equal, and so are the files of `<app>/mail/` that the loader reads (their names and
     /// bytes: a changed, new or removed template is a change).
     pub(crate) fn same_as(&self, other: &BackendInputs) -> bool {
         self.app.compiled == other.app.compiled
             && (&self.bundle.modules, &self.bundle.packages) == (&other.bundle.modules, &other.bundle.packages)
+            && self.bundle.step_modules == other.bundle.step_modules
             && migration_files(&self.migrations) == migration_files(&other.migrations)
             && self.mail_files == other.mail_files
             && self.package_config == other.package_config
@@ -348,6 +357,20 @@ pub(crate) fn migration_files(migrations: &[PackageMigrations]) -> Vec<(String, 
         .collect();
     files.sort_unstable();
     files
+}
+
+/// The schema version that a server of `app` has after its migrations. The ledger then holds exactly the migration files
+/// of the set, so the version is that of `app.compiled` and these files; the builds define it for the client before the
+/// database opens (the test `the_build_knows_the_schema_version` holds that it equals the version of `ready`).
+///
+/// # Errors
+///
+/// A migration directory that cannot be read.
+pub(crate) fn schema_version_of(app: &App) -> anyhow::Result<String> {
+    let migrations = migrations_of(app)?;
+    let ledger: Ledger =
+        migration_files(&migrations).into_iter().map(|(package, name, checksum)| (package, name.to_string(), checksum)).collect();
+    Ok(schema_version::schema_version(&app.compiled, &ledger))
 }
 
 /// The rows of the migration ledger as (package, file name, checksum), in order of package and file name.
@@ -385,6 +408,8 @@ pub(crate) struct Backend {
     /// The Rust packages that run on this backend. `None` from [`finish_backend`]: `dev` starts them after the backend
     /// (they start asynchronously), and its stop ends them before the pool, the jobs and the database. `serve` keeps its own.
     pub rust: Option<RustRunning>,
+    /// The cell whose pool gets each commit: the swap of an operation of `serve` replaces its pool.
+    pub commit: Arc<CommitCell>,
 }
 
 /// The longest time that the stop of a backend ([`Backend::stop_until`]) waits for the sync sockets and the database.
@@ -530,12 +555,12 @@ fn shutdown_within(
 pub(crate) struct PreMigration {
     /// `<data>/backups/pre-migration`.
     pub(crate) root: PathBuf,
-    /// The sets that the prune keeps: 3.
+    /// The sets that the prune keeps: 10.
     pub(crate) keep: usize,
 }
 
-/// The sets that the prune keeps in `<data>/backups/pre-migration`.
-pub(crate) const PRE_MIGRATION_KEEP: usize = 3;
+/// The sets that the prune keeps in `<data>/backups/pre-migration` (ruling 15 of part 4c: each operation makes a set).
+pub(crate) const PRE_MIGRATION_KEEP: usize = 10;
 
 /// Why a backend did not start, by what the database is now.
 pub(crate) enum StartFailure {
@@ -625,6 +650,39 @@ pub(crate) struct OpenedBackend {
     /// True when `finish_backend` writes the mark `_meta('dev', 1)` after the migrations: a fresh seed run and each backend
     /// start of `dev` (ruling 17).
     pub(crate) dev_mark: bool,
+    /// The cell whose pool gets each commit (`on_commit`, ruling 16 of plan 4c): the pool of the open, until the swap of an
+    /// operation of `serve` replaces it.
+    pub(crate) commit: Arc<CommitCell>,
+    /// The pool source of the job runner and the scheduler: `serve` sets the source of its live generation; with none, they
+    /// run on the pool of this backend.
+    pub(crate) source: Option<ferrobase_js::JobsPoolSource>,
+}
+
+/// The services of a backend that a pool gets (ruling 41 of plan 4c): the start attaches them to its pool, and a live
+/// operation to the pool of the new set.
+pub(crate) struct Services {
+    pub(crate) database: Arc<Database>,
+    pub(crate) auth: Arc<Auth>,
+    pub(crate) files: Arc<Files>,
+    pub(crate) mail: Arc<MailService>,
+    pub(crate) push: Arc<PushService>,
+}
+
+/// Gives `pool` the services of the backend (ruling 41 of plan 4c): the database, push, the secrets of the packages of
+/// `app`, the key of tokens and codes, files and mail. `finish_backend` and step 4 of a live operation call it. The hub's
+/// server code is not set here: `serve` gives the hub the pool of its live generation (`LiveCode`), so the pool of an
+/// operation reaches the hub only at the swap.
+pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) {
+    pool.attach(services.database.clone());
+    pool.attach_push(services.push.clone());
+    // `secrets.get` of server code and `PackageContext::secret` of a Rust package read the stored secrets at each call.
+    pool.attach_package_secrets(Arc::new(AuthPackageSecrets::new(&services.auth, app)));
+    // The keys of `tokens` and `codes` are sub-keys of the master key of the service (plan 3b, ruling 23): there is no key
+    // file of their own. A route that runs before this point cannot, because the hub takes no connection yet.
+    pool.attach_token_key(Arc::new(MasterTokenKey::of(&services.auth)));
+    pool.attach_files(services.files.clone());
+    // The pool holds the mail of server code; the sender ends when the pool and the backend both let it go.
+    pool.attach_mail(services.mail.clone());
 }
 
 /// Starts the pool of the server code `bundle` with `settings` and the timer of its limits, on the blocking pool: each
@@ -660,6 +718,23 @@ pub(crate) fn open_backend(
     pool: Arc<Pool>,
     timer: Arc<dyn HookTimer>,
 ) -> Result<OpenedBackend, StartFailure> {
+    open_backend_checking(inputs, data, settings, pool, timer, false)
+}
+
+/// [`open_backend`], with the checks of the generation of the hub on or off (`HubConfig::generation_checks`, ruling 19 of
+/// plan 4c): `serve` has them; `dev`, `test-server` and a seed run have none (spec 18).
+///
+/// # Errors
+///
+/// As [`open_backend`].
+pub(crate) fn open_backend_checking(
+    inputs: &BackendInputs,
+    data: &Path,
+    settings: &Settings,
+    pool: Arc<Pool>,
+    timer: Arc<dyn HookTimer>,
+    generation_checks: bool,
+) -> Result<OpenedBackend, StartFailure> {
     // The native side is `serve`'s, before the backend starts (`ota::release_at_start`); the test seams are `serve`'s.
     let Settings { retention, sync, storage, server_code, harness, seed, .. } = settings;
     let limits = Limits {
@@ -676,14 +751,18 @@ pub(crate) fn open_backend(
         allowed_origins: sync.allowed_origins.clone(),
         local_origins: sync.local_origins,
         write_key_retention: retention.write_keys,
+        generation_checks,
     });
     // A fresh seed run (ruling 7): one job at a time, and a job starts only when no `after` run is queued or running.
     let jobs = match seed {
         Some(_) => ferrobase_js::JobSettings { concurrency: 1, wait_for_after: true, ..server_code.jobs() },
         None => server_code.jobs(),
     };
-    // Each commit goes to the hub first, then to the `after` listener of the pool. Neither waits (spec 9.4 of part 3).
-    let (to_hub, after) = (hub.on_commit(), pool.after_listener());
+    // Each commit goes to the hub first, then to the `after` listener of the pool of the cell (the pool of this open, until
+    // the swap of an operation of `serve` replaces it). Neither waits (spec 9.4 of part 3).
+    let commit = CommitCell::new();
+    commit.set(&pool);
+    let (to_hub, after) = (hub.on_commit(), commit.listener());
     // Each `users` change, by any path, reaches the auth service (rulings R-c and R-f of 1c). The database opens before
     // the service, so the cell keeps the changes until `attach`.
     let user_changes = UserChanges::new();
@@ -731,6 +810,8 @@ pub(crate) fn open_backend(
         user_changes,
         seeded: seed.is_some(),
         dev_mark: seed.is_some(),
+        commit,
+        source: None,
     })
 }
 
@@ -751,9 +832,16 @@ pub(crate) fn finish_backend(
     push_settings: &PushSettings,
     pre_migration: Option<&PreMigration>,
 ) -> Result<Backend, StartFailure> {
-    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark } = opened;
+    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark, commit, source } = opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
-    let started = after_open(inputs, &database, &db_dir, steps, pre_migration).and_then(|(schema_version, ledger, seq)| {
+    // A seed run (fresh or on a database) changes no package; a backend of `dev` names the deletion of its data (M4 of the
+    // review of Task 13).
+    let hint = match (seeded, dev_mark) {
+        (true, _) => base_set::Hint::Seed,
+        (false, true) => base_set::Hint::Dev,
+        (false, false) => base_set::Hint::Serve,
+    };
+    let started = after_open(inputs, &database, &db_dir, steps, pre_migration, hint).and_then(|(schema_version, ledger, seq)| {
         if dev_mark {
             mark_dev(&database).map_err(StartFailure::After)?;
         }
@@ -771,17 +859,20 @@ pub(crate) fn finish_backend(
         // Synchronous, under the lock of the data directory: it needs the service for the devices and the secrets. The
         // one `Pusher` of the backend is made here, and the routes and the pool share it.
         let push = PushService::open(push_settings, &auth.data, &service, database.clock()).map_err(StartFailure::After)?;
-        pool.attach_push(push.clone());
-        // `secrets.get` of server code and `PackageContext::secret` of a Rust package read the stored secrets at each call.
-        pool.attach_package_secrets(Arc::new(AuthPackageSecrets::new(&service, &inputs.app)));
-        // The keys of `tokens` and `codes` are sub-keys of the master key of the service (plan 3b, ruling 23): there is no
-        // key file of their own. A route that runs before this point cannot, because the hub takes no connection yet.
-        pool.attach_token_key(Arc::new(MasterTokenKey::of(&service)));
         let files = open_files(&database, &service, auth, file_settings).map_err(StartFailure::After)?;
-        pool.attach_files(files.clone());
-        // The pool holds the mail of server code; the sender ends when the pool and the backend both let it go.
-        pool.attach_mail(mail.clone());
-        let jobs = Jobs::start(pool.clone(), database.clone(), jobs)
+        let services =
+            Services { database: database.clone(), auth: service.clone(), files: files.clone(), mail: mail.clone(), push: push.clone() };
+        attach_services(&pool, &services, &inputs.app);
+        // The pool of the jobs and the schedules: the pool of this backend, or the pool source of `serve`, which an
+        // operation replaces (ruling 16 of plan 4c).
+        let source: ferrobase_js::JobsPoolSource = match source {
+            Some(source) => source,
+            None => {
+                let pool = pool.clone();
+                Arc::new(move || pool.clone())
+            }
+        };
+        let jobs = Jobs::start_with_source(source.clone(), database.clone(), jobs)
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the job runner did not start: {error}")))?;
         // After the job runner (ruling 22): a run that the stop missed is enqueued one time, and the runner wakes for it.
         // A seed run starts none: a fire of a schedule is a time of the system, and a snapshot must not hold it.
@@ -789,7 +880,7 @@ pub(crate) fn finish_backend(
             None
         } else {
             Some(
-                Cron::start(pool.clone(), database.clone())
+                Cron::start_with_source(source, database.clone())
                     .map_err(|error| StartFailure::After(anyhow::anyhow!("the scheduler did not start: {}", error.message)))?,
             )
         };
@@ -797,7 +888,7 @@ pub(crate) fn finish_backend(
     });
     match started {
         Ok((schema_version, ledger, seq, jobs, cron, auth, files, mail, push)) => {
-            Ok(Backend { hub, database, pool, jobs, cron, schema_version, ledger, seq, auth, files, mail, push, rust: None })
+            Ok(Backend { hub, database, pool, jobs, cron, schema_version, ledger, seq, auth, files, mail, push, rust: None, commit })
         }
         Err(failure) => {
             // The hub can hold the pool, and the pool the database: neither is used again.
@@ -883,6 +974,85 @@ fn open_auth(
     Ok(auth)
 }
 
+/// The database and the services that an operation with no server needs (plan 4c, Task 11): the database opened with the
+/// schema and the access of the new set (ruling 44: no client is connected), the private tables and the guard of auth, the
+/// auth service (the S3 store reads its secret there), and the store of the files (the backup of an uninstall reads its
+/// blobs). No migration runs, no row is swept and no job or schedule starts.
+pub(crate) struct OperationBackend {
+    /// The database.
+    pub(crate) database: Arc<Database>,
+    /// The store of the files of the data directory.
+    pub(crate) store: Arc<dyn ferrobase_data::files::BlobStore>,
+    /// Kept for the life of the operation: the auth service holds the hub's sockets.
+    _hub: Arc<Hub>,
+    _auth: Arc<Auth>,
+}
+
+impl OperationBackend {
+    /// Stops the database (with [`STOP_LIMIT`]).
+    ///
+    /// # Errors
+    /// The database did not stop.
+    pub(crate) fn stop(self) -> Result<(), StopError> {
+        let OperationBackend { database, store, _hub, _auth } = self;
+        drop((store, _auth, _hub));
+        shutdown_within(database, |end| end.recv_timeout(STOP_LIMIT))
+    }
+}
+
+/// Opens [`OperationBackend`] on `data` for the set of `app`. It blocks (the writer, the auth service).
+///
+/// # Errors
+/// The database does not open, the auth tables cannot be made, or the auth service or the store does not open.
+pub(crate) fn open_for_operation(
+    app: &App,
+    data: &Path,
+    auth: &AuthInputs,
+    files: &FileSettings,
+    templates: Arc<Templates>,
+) -> anyhow::Result<OperationBackend> {
+    let hub = Hub::with_config(HubConfig::default());
+    let user_changes = UserChanges::new();
+    let options = Options {
+        packages: Some(Arc::new(access_of(app)?)),
+        on_user_changes: user_changes.callback(),
+        durability: Durability::Normal,
+        ..Options::default()
+    };
+    let db_dir = data.join("db");
+    let database = Arc::new(
+        Database::open(&db_dir, app.schema.clone(), options)
+            .with_context(|| format!("cannot open the database in {}", db_dir.display()))?,
+    );
+    let opened = (|| {
+        ferrobase_auth::schema::install(&database).map_err(|error| anyhow::anyhow!(error.message))?;
+        // The mail of an operation is captured: the service needs a sender, and an operation sends no mail.
+        let mail = MailService::open(
+            &MailSettings::default(),
+            &auth.data,
+            templates,
+            "localhost",
+            AuthCredentials::new(PASSWORD_KEY),
+            database.clock(),
+        )?;
+        // These writes come before the backup set of the operation, and that is safe: `schema::install` makes only the auth
+        // tables and triggers that a started server has already; `master.settle` in `open_auth` finishes a key rotation
+        // that a stop cut, and `user_changes.attach` ends the sessions of user changes. They are the bookkeeping of auth
+        // that each start of `serve` does, they change no row of a package and no row that the operation reads or writes,
+        // and the backup set then holds their result.
+        let service = open_auth(&database, &hub, auth, &user_changes, &mail)?;
+        let store = start_store(&files.store, &database, &service, &data.join("files"))?;
+        anyhow::Ok((service, store))
+    })();
+    match opened {
+        Ok((service, store)) => Ok(OperationBackend { database, store, _hub: hub, _auth: service }),
+        Err(error) => match shutdown_within(database, |end| end.recv_timeout(STOP_LIMIT)) {
+            Ok(()) => Err(error),
+            Err(stop) => Err(error.context(stop.to_string())),
+        },
+    }
+}
+
 /// The database-only set before a pending migration (ruling 11), then the prune of the sets of this root. A new
 /// database (no migration applied yet) has nothing to keep, and a start with no pending migration needs no set.
 /// The target belongs to the backup owner id of this deployment (`claim_owner` of the set), which this step makes on the
@@ -945,10 +1115,12 @@ fn after_open(
     db_dir: &Path,
     mut steps: PoolDataSteps,
     pre_migration: Option<&PreMigration>,
+    hint: base_set::Hint,
 ) -> Result<(String, Ledger, u64), StartFailure> {
     let app = &inputs.app;
-    // Before the backup set and the migrations: an app that lost an installed package changes nothing.
-    refuse_lost_packages(database, app)?;
+    // Before the backup set and the migrations: an app that lost an installed package, or that is older than the data,
+    // changes nothing.
+    refuse_lost_packages(database, app, hint)?;
     // No client is connected yet: `with_writer` runs these with change capture off. The migrations run in one
     // transaction: a failure leaves the database as it was. A data step writes with no `_seq` stamp, so a start that ran
     // one gives the database a new id in that same transaction: each client takes new snapshots (ruling 2).
@@ -1010,58 +1182,37 @@ fn after_open(
     Ok((version, ledger, seq))
 }
 
-/// Stops the start when `_packages` names a package that the base set of `app` lacks (ruling 19 of plan 4a-1): its
-/// uninstall comes with sub-part 4c, and a start with no package would find its tables unowned. A row of kind `rust` whose
-/// package the binary lacks is `package_unavailable` (spec 9.4, ruling 9); the other rows are `package_removed`.
-fn refuse_lost_packages(database: &Database, app: &App) -> Result<(), StartFailure> {
+/// Stops the start when `_packages` names a package that the set of `app` lacks, or a package that is newer than the one
+/// that `app` gives (`operation::base_set::refusals`): `package_unavailable`, `package_removed` and `package_ahead`, each
+/// one listed, with the hint of the caller: `dev` names the deletion of the dev data, a seed run names no flag, and `serve`
+/// names `--allow-uninstall` and `--allow-downgrade` (its start ran the operation of those flags before the database opened).
+fn refuse_lost_packages(database: &Database, app: &App, hint: base_set::Hint) -> Result<(), StartFailure> {
     let stored =
         database.package_rows().map_err(|error| StartFailure::Unchanged(anyhow::anyhow!("cannot read the installed packages: {error}")))?;
-    let lost: Vec<String> = stored
-        .iter()
-        .filter_map(|row| {
-            let name = &row.name;
-            if row.kind == "rust" && app.rust.find(name).is_none() {
-                return Some(format!(
-                    "package_unavailable: the package {name} is installed, and this binary does not have it; use the binary that has it, or a new data directory"
-                ));
-            }
-            if app.packages.iter().any(|package| package.name.as_str() == row.name) {
-                return None;
-            }
-            let gone = if row.kind == "rust" {
-                "the app no longer names it in ferrobase.packages and no package needs it".to_string()
-            } else {
-                format!("the app no longer has packages/{name}")
-            };
-            Some(format!(
-                "package_removed: the package {name} is installed and {gone}; its uninstall comes with a later version (sub-part 4c); restore it or use a new data directory"
-            ))
-        })
-        .collect();
+    let lost = base_set::refusals(&stored, app, &base_set::Allow::default(), hint);
     if lost.is_empty() {
         return Ok(());
     }
     Err(StartFailure::Unchanged(anyhow::anyhow!("{}", lost.join("\n"))))
 }
 
-/// Writes one row of `_packages` for each package of the base set (ruling 19 of plan 4a-1): a package that is new or
-/// whose version, manifest, schema or source changed. A start with no change writes no row.
-fn record_base_set(database: &Database, app: &App) -> Result<(), StartFailure> {
-    let rows = app
-        .packages
+/// The row of `_packages` of each package of origin `app` of `app` (ruling 42 of plan 4c: an operator row is not one).
+///
+/// # Errors
+/// A manifest that cannot be written as JSON.
+pub(crate) fn app_rows(app: &App) -> Result<Vec<PackageRow>, serde_json::Error> {
+    app.packages
         .iter()
+        .filter(|package| package.origin == crate::app::Origin::App)
         .map(|package| {
             let name = package.name.as_str();
-            let (kind, source) = match package.rust() {
-                Some(rust) => ("rust", serde_json::json!({ "builtin": rust.decl().crate_name })),
-                None => ("js", serde_json::json!({ "local": format!("packages/{name}") })),
-            };
+            let kind = if package.rust().is_some() { "rust" } else { "js" };
             Ok(PackageRow {
                 name: name.to_string(),
                 kind: kind.to_string(),
-                origin: "app".to_string(),
+                origin: crate::app::Origin::App.as_str().to_string(),
                 version: package.manifest.version.clone(),
-                source: source.to_string(),
+                source: package.source_json().to_string(),
                 manifest: package.manifest.to_json()?,
                 schema: app.compiled.iter().find(|(owner, _)| owner == name).map(|(_, json)| json.clone()),
                 grants: "{}".to_string(),
@@ -1069,8 +1220,14 @@ fn record_base_set(database: &Database, app: &App) -> Result<(), StartFailure> {
                 updated_at: 0,
             })
         })
-        .collect::<Result<Vec<_>, serde_json::Error>>()
-        .map_err(|error| StartFailure::After(anyhow::anyhow!("cannot write the manifest of a package: {error}")))?;
+        .collect()
+}
+
+/// Writes one row of `_packages` for each package of the base set (ruling 19 of plan 4a-1): a package that is new or
+/// whose version, manifest, schema or source changed. A start with no change writes no row. Only the packages of origin
+/// `app` are written: an operator row keeps its origin and its absolute source (ruling 42 of plan 4c).
+fn record_base_set(database: &Database, app: &App) -> Result<(), StartFailure> {
+    let rows = app_rows(app).map_err(|error| StartFailure::After(anyhow::anyhow!("cannot write the manifest of a package: {error}")))?;
     let changed = database
         .record_packages(rows)
         .map_err(|error| StartFailure::After(anyhow::anyhow!("cannot record the installed packages: {error}")))?;
@@ -1203,7 +1360,8 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
         let package = ferrobase_data::PackageName::parse(name).with_context(|| format!("\"{name}\" is not a package name"))?;
         packages.push(ferrobase_js::BundlePackage { package, entry: built.entry.clone() });
     }
-    Ok(Bundle { modules, packages, access: access_of(app)?, build_id: build_id.to_string() })
+    let step_modules = server.step_modules.iter().map(|step| (step.key.clone(), step.code.clone())).collect();
+    Ok(Bundle { modules, packages, access: access_of(app)?, build_id: build_id.to_string(), step_modules })
 }
 
 /// Loads `bundle` in a scratch pool and drops it: a throw at load, a registration for a collection that the schema
@@ -1226,7 +1384,7 @@ pub(crate) async fn check_load(app: &App, bundle: Bundle) -> anyhow::Result<()> 
 
 /// The migrations of core and of each package of the app, in the dependency order of `app.packages`: the runner keeps
 /// this order, so a package runs after each of its peers.
-fn migrations_of(app: &App) -> anyhow::Result<Vec<PackageMigrations>> {
+pub(crate) fn migrations_of(app: &App) -> anyhow::Result<Vec<PackageMigrations>> {
     let mut all = vec![core_package::migrations()];
     for package in &app.packages {
         all.push(package_migrations(package)?);
@@ -1304,10 +1462,9 @@ fn mismatch_message(mismatch: &ShapeMismatch, db_dir: &Path) -> String {
 }
 
 /// The rows of the migration ledger as (package, file name, checksum), in order of package and file name.
-fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
-    conn.prepare("SELECT package, name, checksum FROM _migrations ORDER BY package, name")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect()
+fn read_ledger(conn: &mut rusqlite::Connection) -> Result<Vec<(String, String, String)>, ferrobase_migrate::RunError> {
+    let rows = ferrobase_migrate::ledger(conn)?;
+    Ok(rows.into_iter().map(|entry| (entry.package, entry.name, entry.checksum)).collect())
 }
 
 #[cfg(test)]
@@ -1395,12 +1552,14 @@ mod tests {
     /// `ferrobase types` on the copy: the load writes nothing in the app, and the server code of the example imports
     /// the field module, so a change of the fields of a schema needs it.
     async fn write_types(app: &Path) {
-        crate::types_command::write_types(&App::load(app, &[], RustPackages::default()).await.unwrap()).unwrap();
+        // No data directory: no operator rows.
+        crate::types_command::write_types(&App::load(app, &[], RustPackages::default(), &[]).await.unwrap()).unwrap();
     }
 
-    /// The inputs of [`BackendInputs::load`] with no manager roles.
+    /// The inputs of [`BackendInputs::load`] with no manager roles. These tests make their data directories fresh, so
+    /// they hold no operator rows.
     async fn load(app: &Path) -> anyhow::Result<BackendInputs> {
-        BackendInputs::load(app, &[], RustPackages::default(), Arc::default()).await
+        BackendInputs::load(app, &[], RustPackages::default(), Arc::default(), &[]).await
     }
 
     /// The auth inputs of a backend on `data`: a public URL on localhost and a master key from the environment, so that

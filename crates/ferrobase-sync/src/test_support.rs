@@ -1428,7 +1428,7 @@ impl TestServer {
         let reopen = self.reopen.as_ref().expect("restart a server of start, not of serve_again");
         self.hub.close_all(CLOSE_SERVICE_RESTART, "backend_restart").await;
         self.database.shutdown().expect("the writer thread of the test server panicked");
-        let schema_version = self.hub.schema_version.get().cloned().expect("the hub of a test server has a schema version");
+        let schema_version = self.hub.schema_version().expect("the hub of a test server has a schema version");
         let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
         let options = Options {
             on_commit: hub.on_commit(),
@@ -1893,8 +1893,10 @@ impl Client {
     /// reason (`None` when the socket ends with no close frame). Panics when nothing comes within `HANG_GUARD`.
     pub async fn read_close(&mut self) -> Option<(u16, String)> {
         self.backlog.clear();
+        // One deadline for the whole read: the pings of the server must not restart it.
+        let end = tokio::time::Instant::now() + HANG_GUARD;
         loop {
-            match tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("no close frame within the hang guard") {
+            match tokio::time::timeout_at(end, self.socket.next()).await.expect("no close frame within the hang guard") {
                 None | Some(Err(_)) => return None,
                 Some(Ok(Message::Close(frame))) => {
                     self.answer_close().await;

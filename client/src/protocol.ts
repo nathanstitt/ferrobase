@@ -20,8 +20,14 @@ import type { Condition } from './wire.ts'
  *   slice's hooks is gone;
  * - 1c, auth (1c spec section 9): `hello.token`, `ready.user` and `ready.auth`, the `token` frame, and the close codes
  *   4002 to 4004.
+ * Version 7 adds the generation: `hello.schemaVersion`, `hello.build` and `hello.platform` (they replace `bundleId`), the
+ * error `generation_changed` and the close code 4005, with which the server closes a socket whose schema version or
+ * build is not the one that it serves now.
  */
-export const PROTOCOL_VERSION = 6
+export const PROTOCOL_VERSION = 7
+
+/** The platform that a client names in `hello`. The server checks a `web` build against the web build id, and a native one against its update store. */
+export type ClientPlatform = 'web' | 'ios' | 'android'
 
 export type Scalar = string | number | boolean | null
 /** The value of a `json` field: any value that JSON can carry. */
@@ -135,8 +141,12 @@ export type ClientMessage =
           protocol: number
           /** An access token or an API token (1c spec section 9.2). Required. */
           token: string
-          bundleId?: string | null
-          schemaVersion?: string | null
+          /** The schema version of the build (the define `__FERROBASE_SCHEMA_VERSION__`); null when the build has none. */
+          schemaVersion: string | null
+          /** The web build id (the meta tag `ferrobase-build`), or the native update id; null when none is known. */
+          build: string | null
+          /** Null: the server checks neither the build nor the update id (a script). */
+          platform: ClientPlatform | null
           /** The `session` of the last `ready`: the server then says whether it is the same session. */
           resume?: string
       }
@@ -360,6 +370,8 @@ export type ServerErrorCode =
     | 'rate_limited'
     | 'server_busy'
     | 'unsupported_protocol'
+    // The schema version or the build of this client is not the one that the server serves now; the close 4005 follows.
+    | 'generation_changed'
     // 1c spec section 9.3: the refusals of a `hello` token (close 4002 or 4003), and of a frame that the session cannot send.
     | 'invalid_token'
     | 'token_expired'

@@ -201,7 +201,7 @@
                 "rust: export function useDb(): Db {",
                 "babel: export function useDb() {"
             ],
-            "rust_hash": "e1b4a1e217616edb"
+            "rust_hash": "71003979efd13699"
         }
     },
     "crates/ferrobase-react-compiler/tests/corpus/custom-hook.ts": {

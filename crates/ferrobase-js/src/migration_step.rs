@@ -44,23 +44,47 @@ impl DataStep for PoolDataSteps {
             Direction::Up => up,
             Direction::Down => down.ok_or_else(|| format!("the data step {key} has no `down` function"))?,
         };
-        let mut lease = self.pool.lease().map_err(|busy| format!("no runtime of server code is free for the data step: {busy:?}"))?;
-        let input = serde_json::json!({ "package": package.as_str(), "migration": migration }).to_string();
-        let deadline = lease.deadline_after(self.limit);
-        let mut server = StepServer { conn, deadline, timer: lease.timer(), timed_out: false, triggers: TriggerMap::default() };
-        let result = lease.call_target(CallTarget::MigrationStep { index }, input, &mut server, deadline);
-        // A statement that the limit stopped fails the step even when the step caught the error and went on.
-        if server.timed_out {
-            return Err(failure_text(&HookError::Timeout, self.limit));
-        }
-        match result {
-            Ok(_) => Ok(()),
-            Err(error) => Err(failure_text(&error, self.limit)),
-        }
+        call_step(&self.pool, conn, package, migration, index, self.limit)
     }
 
     fn has_down(&self, package: &ferrobase_data::PackageName, migration: &str) -> bool {
         self.pool.registrations().migration_steps.get(&key_of(package, migration)).is_some_and(|(_, down)| down.is_some())
+    }
+
+    /// The stored module of the step, from the bundle of the pool: `None` when the step has no `down`, and also when the
+    /// bundle has no module for it (the runner then fails the `up` of the file: it must not store a `down` that it cannot
+    /// run).
+    fn down_code(&self, package: &ferrobase_data::PackageName, migration: &str) -> Option<String> {
+        self.pool.step_down_module(&key_of(package, migration)).map(|code| code.to_string())
+    }
+
+    fn run_stored(&mut self, conn: &Connection, package: &ferrobase_data::PackageName, migration: &str, code: &str) -> Result<(), String> {
+        self.pool.run_stored_step(conn, package, &key_of(package, migration), code, self.limit)
+    }
+}
+
+/// Calls the function `index` of the step `migration` of `package` in one runtime that `pool` leases, with the statements of
+/// the step served on `conn`, within `limit`.
+pub(crate) fn call_step(
+    pool: &Arc<Pool>,
+    conn: &Connection,
+    package: &ferrobase_data::PackageName,
+    migration: &str,
+    index: usize,
+    limit: Duration,
+) -> Result<(), String> {
+    let mut lease = pool.lease().map_err(|busy| format!("no runtime of server code is free for the data step: {busy:?}"))?;
+    let input = serde_json::json!({ "package": package.as_str(), "migration": migration }).to_string();
+    let deadline = lease.deadline_after(limit);
+    let mut server = StepServer { conn, deadline, timer: lease.timer(), timed_out: false, triggers: TriggerMap::default() };
+    let result = lease.call_target(CallTarget::MigrationStep { index }, input, &mut server, deadline);
+    // A statement that the limit stopped fails the step even when the step caught the error and went on.
+    if server.timed_out {
+        return Err(failure_text(&HookError::Timeout, limit));
+    }
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) => Err(failure_text(&error, limit)),
     }
 }
 

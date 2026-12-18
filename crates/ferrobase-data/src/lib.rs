@@ -22,6 +22,7 @@ mod kv;
 pub mod names;
 pub mod order;
 pub mod package_lock;
+pub mod package_ops;
 pub mod package_scope;
 pub mod packages;
 mod raw_sql;
@@ -40,6 +41,7 @@ mod shifted_clock;
 mod stamp;
 mod trace;
 mod tx;
+pub mod uninstall;
 mod wire;
 mod write_key;
 
@@ -51,10 +53,11 @@ pub use authority::{Authority, CheckOperation};
 pub use cron::CronRow;
 pub use database::{
     BackupOwnerError, Change, Clock, Commit, CommitMark, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING,
-    DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta, Durability, HookTimer, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, OldRow, Op,
-    OpenError, Options, QueryError, RequestFault, Resume, ResumeRefusal, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL, TrimReport,
-    UserChange, WriteClaim, WriteError, WriterEnd, WriterError, WriterPanicked, WriterWatch, backup_owner_id_of, database_file,
-    ensure_backup_owner_id, replace_backup_owner_id, replace_database_id, replace_database_id_in, timer_is_held,
+    DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta, Durability, HookTimer, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS,
+    NextGeneration, OldRow, Op, OpenError, OperationError, Options, QueryError, RequestFault, Resume, ResumeRefusal, Snapshot, SystemClock,
+    SystemTimer, TRIM_INTERVAL, TrimReport, UserChange, WriteClaim, WriteError, WriterEnd, WriterError, WriterPanicked, WriterWatch,
+    backup_owner_id_of, database_file, ensure_backup_owner_id, replace_backup_owner_id, replace_database_id, replace_database_id_in,
+    timer_is_held,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use database::{FrozenTimer, TestClock};

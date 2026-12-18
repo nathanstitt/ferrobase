@@ -100,6 +100,32 @@ pub struct ServerBundlePackage {
     pub version: String,
 }
 
+/// The standalone module of one data step whose module exports a `down` (plan 4c, ruling 11). The migration ledger keeps
+/// its code, so that a downgrade can run the `down` after the `.data.ts` file is gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepModule {
+    /// `<package>/<file stem>`: the key under which the step registers.
+    pub key: String,
+    /// The package of the step.
+    pub package: String,
+    /// The module text. Its only import is `ferrobase:server/<package>`.
+    pub code: String,
+}
+
+impl StepModule {
+    /// The file of the module in the output: `server/steps/<package>/<stem>.js`. `None` when the key is not
+    /// `<package>/<stem>`, or the names do not fit the form of a file of the server bundle.
+    #[must_use]
+    pub fn file(&self) -> Option<String> {
+        let stem = self.key.strip_prefix(self.package.as_str())?.strip_prefix('/')?;
+        let name = format!("{stem}.js");
+        (file_name_ok(&format!("{}.js", self.package)) && file_name_ok(&name)).then(|| format!("{STEPS_DIR}/{}/{name}", self.package))
+    }
+}
+
+/// The directory of the stored step modules, relative to the output.
+pub(crate) const STEPS_DIR: &str = "server/steps";
+
 /// The server build of an app (ruling 7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerBundle {
@@ -108,6 +134,8 @@ pub struct ServerBundle {
     /// The entry module of each package (in the order of `packages`), then the chunks that the packages share (in the
     /// order of their names).
     pub modules: Vec<OutputModule>,
+    /// The standalone module of each data step that has a `down`, in the order of the packages and then of the file names.
+    pub step_modules: Vec<StepModule>,
     /// `server_install_script` and other warnings.
     pub warnings: Vec<Diagnostic>,
 }
@@ -698,6 +726,8 @@ struct DataStepFile {
     key: String,
     /// The canonical path of the file.
     path: PathBuf,
+    /// Whether the step can have a `down` (see `check_step_shape`): it then gets a stored module.
+    may_have_down: bool,
 }
 
 /// The data steps of the package `owner`, in file order, each read and checked for its shape.
@@ -731,8 +761,8 @@ fn data_steps(app: &Path, owner: &Owner) -> Result<Vec<DataStepFile>, BuildError
             reason: refusal.reason,
         })?;
         let text = std::fs::read_to_string(&path).map_err(io("read", &path))?;
-        check_step_shape(&shown, &text)?;
-        steps.push(DataStepFile { key: format!("{}/{stem}", owner.name), path });
+        let may_have_down = check_step_shape(&shown, &text)?;
+        steps.push(DataStepFile { key: format!("{}/{stem}", owner.name), path, may_have_down });
     }
     Ok(steps)
 }
@@ -896,8 +926,8 @@ fn check_seed_shape(name: &str, text: &str) -> Result<(), BuildError> {
 
 /// What the default export of a data step is, as far as the text tells.
 enum Export<'a> {
-    /// An object with this `up` property (`None`: no `up`, and no spread that could bring one).
-    Object(Option<&'a Expression<'a>>),
+    /// An object with this `up` property (`None`: no `up`, and no spread that could bring one), and whether it names a `down`.
+    Object(Option<&'a Expression<'a>>, bool),
     /// A value that is not an object (a literal, a function, a class).
     NotAnObject(&'static str),
     /// Something that the text does not settle (a call, an import, a spread): the load checks it.
@@ -910,6 +940,7 @@ fn export_of<'a>(expression: &'a Expression<'a>, consts: &BTreeMap<&'a str, &'a 
     match expression.get_inner_expression() {
         Expression::ObjectExpression(object) => {
             let mut up = None;
+            let mut down = false;
             for property in &object.properties {
                 match property {
                     ObjectPropertyKind::SpreadProperty(_) => return Export::Unknown,
@@ -917,15 +948,20 @@ fn export_of<'a>(expression: &'a Expression<'a>, consts: &BTreeMap<&'a str, &'a 
                         let named = match &property.key {
                             PropertyKey::StaticIdentifier(name) => Some(name.name.as_str()),
                             PropertyKey::StringLiteral(text) => text.value.as_str(),
-                            _ => None,
+                            // A computed key that is no literal can name `down`: unknown means keep the module.
+                            _ => {
+                                down = true;
+                                None
+                            }
                         };
                         if named == Some("up") {
                             up = Some(&property.value);
                         }
+                        down |= named == Some("down");
                     }
                 }
             }
-            Export::Object(up)
+            Export::Object(up, down)
         }
         Expression::Identifier(name) if depth < 8 => match consts.get(name.name.as_str()) {
             Some(value) => export_of(value, consts, depth + 1),
@@ -963,12 +999,16 @@ fn is_no_function(value: &Expression<'_>) -> bool {
 /// The check `migration_step_shape`: the default export of the data step `name` is an object with a function `up`. It
 /// reads the text only: a form that it cannot settle (an import, a call) passes, and the load of the bundle checks it
 /// (`__registerMigrationStep`). A file that does not parse is left to the bundler, which reports the error.
-fn check_step_shape(name: &str, text: &str) -> Result<(), BuildError> {
+///
+/// The answer is whether the step can have a `down`: false only when the text shows an object with no `down`. A form that
+/// the text does not settle can have one, and it gets a stored module (the ledger keeps the module only of a step that
+/// registers a `down`).
+fn check_step_shape(name: &str, text: &str) -> Result<bool, BuildError> {
     use oxc::ast::ast::{BindingPattern, ExportDefaultDeclarationKind, Statement};
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, text, SourceType::ts()).parse();
     if !parsed.diagnostics.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let shape = |reason: &str| BuildError::MigrationStepShape { file: name.to_string(), reason: reason.to_string() };
     let mut consts: BTreeMap<&str, &Expression<'_>> = BTreeMap::new();
@@ -996,14 +1036,15 @@ fn check_step_shape(name: &str, text: &str) -> Result<(), BuildError> {
         ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => return Err(shape("it has no default export")),
         other => match other.as_expression() {
             Some(expression) => expression,
-            None => return Ok(()),
+            None => return Ok(true),
         },
     };
     match export_of(expression, &consts, 0) {
-        Export::Object(Some(up)) if is_no_function(up) => Err(shape("the `up` of the default export is not a function")),
-        Export::Object(None) => Err(shape("the default export has no function `up`")),
+        Export::Object(Some(up), _) if is_no_function(up) => Err(shape("the `up` of the default export is not a function")),
+        Export::Object(None, _) => Err(shape("the default export has no function `up`")),
         Export::NotAnObject(reason) => Err(shape(reason)),
-        Export::Object(Some(_)) | Export::Unknown => Ok(()),
+        Export::Object(Some(_), down) => Ok(down),
+        Export::Unknown => Ok(true),
     }
 }
 
@@ -1165,7 +1206,17 @@ pub async fn build_server_bundle_with_files(
     };
     let reads = Arc::new(Reads::default());
     let mut watched = Vec::new();
-    let result = build_in_span(&app, packages, app_argument, &reads, &mut watched).instrument(span.clone()).await;
+    let mut down_keys = Vec::new();
+    let mut result = build_in_span(&app, packages, app_argument, &reads, &mut watched, StepBuild::Packages(&mut down_keys))
+        .instrument(span.clone())
+        .await;
+    // The modules come after the whole build has passed, so that an error of the whole build is the one that the caller sees.
+    if let Ok(bundle) = &mut result {
+        match step_modules(&app, packages, app_argument, &down_keys).instrument(span.clone()).await {
+            Ok(modules) => bundle.step_modules = modules,
+            Err(error) => result = Err(error),
+        }
+    }
     span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     if let Ok(bundle) = &result {
         span.record("warnings", bundle.warnings.len());
@@ -1288,6 +1339,59 @@ fn failed(message: String) -> BuildError {
     BuildError::ServerBundle(vec![Diagnostic::new("server_bundle_failed", message)])
 }
 
+/// What one run of `build_in_span` builds.
+enum StepBuild<'a> {
+    /// The packages of the app. The run adds the key of each data step that can have a `down` to the list.
+    Packages(&'a mut Vec<String>),
+    /// The stored module of the data step with this key: one entry with this step only, in one output module.
+    Step(&'a str),
+}
+
+/// The stored module of each data step of `keys` (`<package>/<stem>`): one build of the step alone, with every import
+/// inlined except `ferrobase:server/<package>`.
+///
+/// # Errors
+/// A build error of the step; a step whose module is more than one module (`step_module_chunks`).
+async fn step_modules(
+    app: &Path,
+    packages: &[ServerPackageInput<'_>],
+    app_argument: &str,
+    keys: &[String],
+) -> Result<Vec<StepModule>, BuildError> {
+    let mut made = Vec::new();
+    for key in keys {
+        let input = key.split_once('/').and_then(|(package, _)| packages.iter().find(|input| input.name == package));
+        let Some(input) = input else {
+            return Err(failed(format!("the data step {key} belongs to no package of the build")));
+        };
+        let mut bundle = build_in_span(
+            app,
+            std::slice::from_ref(input),
+            app_argument,
+            &Arc::new(Reads::default()),
+            &mut Vec::new(),
+            StepBuild::Step(key),
+        )
+        .await?;
+        let module = one_module(key, &mut bundle.modules)?;
+        made.push(StepModule { key: key.clone(), package: input.name.to_string(), code: module.code });
+    }
+    Ok(made)
+}
+
+/// The one module of the build of the step `key`. A second module (a chunk) would be an import that the stored module
+/// cannot resolve, so it is an error.
+fn one_module(key: &str, modules: &mut Vec<OutputModule>) -> Result<OutputModule, BuildError> {
+    if modules.len() != 1 {
+        let files: Vec<&str> = modules.iter().map(|module| module.file.as_str()).collect();
+        return Err(BuildError::ServerBundle(vec![Diagnostic::new(
+            "step_module_chunks",
+            format!("the data step {key} builds to {} modules ({}); a stored step module is one module", files.len(), files.join(", ")),
+        )]));
+    }
+    Ok(modules.remove(0))
+}
+
 /// The build of `build_server_bundle_with_files` for the canonical `app`. The plugin records what it read in `reads`,
 /// and `watched` gets the files that Rolldown watches for the build, also when it fails.
 async fn build_in_span(
@@ -1296,18 +1400,26 @@ async fn build_in_span(
     app_argument: &str,
     reads: &Arc<Reads>,
     watched: &mut Vec<String>,
+    mut build: StepBuild<'_>,
 ) -> Result<ServerBundle, BuildError> {
     if app.join("server").is_dir() {
         return Err(BuildError::ServerDirRemoved);
     }
     let owners = Arc::new(Owners::new(app, inputs)?);
     if inputs.is_empty() {
-        return Ok(ServerBundle { packages: Vec::new(), modules: Vec::new(), warnings: Vec::new() });
+        return Ok(ServerBundle { packages: Vec::new(), modules: Vec::new(), step_modules: Vec::new(), warnings: Vec::new() });
     }
     // Each package has an entry that imports its entry file, then each data step; its imports are the roots of the import
     // chains.
     let mut generated = BTreeMap::new();
     for (input, owner) in inputs.iter().zip(&owners.packages) {
+        if let StepBuild::Step(key) = build {
+            // The entry of a stored module holds this one step: no entry file, no seed and no other step.
+            let mut steps = data_steps(app, owner)?;
+            steps.retain(|step| step.key == key);
+            generated.insert(owner.name.clone(), generated_entry(None, &steps, None));
+            continue;
+        }
         let index = match input.entry {
             Some(relative) => {
                 let shown = format!("packages/{}/{relative}", owner.name);
@@ -1319,6 +1431,9 @@ async fn build_in_span(
             None => None,
         };
         let steps = data_steps(app, owner)?;
+        if let StepBuild::Packages(down_keys) = &mut build {
+            down_keys.extend(steps.iter().filter(|step| step.may_have_down).map(|step| step.key.clone()));
+        }
         let seed = seed_file(app, owner, input.seed)?;
         generated.insert(owner.name.clone(), generated_entry(index.as_deref(), &steps, seed.as_deref()));
     }
@@ -1353,7 +1468,8 @@ async fn build_in_span(
         // its package. A chunk of files of one package (a lazy `import()`) is `<package>_<hash>.js`: the runtime gives it the
         // instance of that package. Any other chunk is `chunk-<hash>.js`. No package name has a `-` or a `_`, so no chunk is
         // named as an entry, and no shared chunk is named for a package.
-        code_splitting: Some(rolldown::CodeSplittingMode::Bool(true)),
+        // A stored step module is one module: a dynamic import of the step is inlined, not split into a chunk.
+        code_splitting: Some(rolldown::CodeSplittingMode::Bool(!matches!(build, StepBuild::Step(_)))),
         entry_filenames: Some("[name].js".to_string().into()),
         chunk_filenames: Some(chunk_filenames(owners.clone())),
         minify: Some(RawMinifyOptions::Bool(false)),
@@ -1490,7 +1606,7 @@ async fn build_in_span(
     let mut all: Vec<Diagnostic> = other.iter().map(|w| Diagnostic::from_rolldown(w, app)).collect();
     all.extend(warnings);
     all.extend(require_warnings);
-    Ok(ServerBundle { packages: entries, modules, warnings: all })
+    Ok(ServerBundle { packages: entries, modules, step_modules: Vec::new(), warnings: all })
 }
 
 /// A call of `require` that stays in the output: Rolldown writes `__require(…)` for a `require` of CommonJS code that
@@ -1735,6 +1851,21 @@ fn npm_checks(owners: &Owners, roots: &[String], seen: &Seen, bundled: &BTreeSet
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A build of one step that gives no module or a chunk beside the module is refused with `step_module_chunks`.
+    #[test]
+    fn a_step_build_with_a_chunk_is_refused() {
+        let module = |file: &str| OutputModule { file: file.to_string(), code: String::new(), map: String::new() };
+        let mut one = vec![module("server/notes.js")];
+        assert_eq!(one_module("notes/0002_titles", &mut one).unwrap().file, "server/notes.js");
+        for mut modules in [vec![], vec![module("server/notes.js"), module("server/chunk-a.js")]] {
+            let Err(BuildError::ServerBundle(diagnostics)) = one_module("notes/0002_titles", &mut modules) else {
+                panic!("{} modules must be refused", modules.len())
+            };
+            assert_eq!(diagnostics[0].code, "step_module_chunks");
+            assert!(diagnostics[0].message.contains("notes/0002_titles"), "{}", diagnostics[0].message);
+        }
+    }
 
     /// A server file that cannot be read is an error, not a guard with no server code. The file here is a directory: the
     /// read fails for each user, also for the one that can read everything.

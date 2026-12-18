@@ -158,7 +158,7 @@ async fn find_one_package(app: &Path, name: &str) -> anyhow::Result<Package> {
         return Err(no_such_package(app, name));
     };
     let manifest = crate::manifest::load_manifest(app, name, &mut BTreeSet::new()).await?;
-    Ok(Package { name: package, source: crate::app::PackageSource::Local { dir }, manifest })
+    Ok(Package { name: package, source: crate::app::PackageSource::Local { dir }, manifest, origin: crate::app::Origin::App })
 }
 
 /// The migrations of a package: its directory, or for a Rust package the files of its decl.
@@ -603,8 +603,10 @@ pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outco
 /// The pool of the data steps of `migrate down`: the server code of the app, built and loaded as `serve` loads it, with
 /// no database. It has two write runtimes and a server session, because the pool refuses a bundle with jobs or `after`
 /// hooks when it has none (as `backend::check_load`).
-async fn steps_pool(app: &Path) -> anyhow::Result<std::sync::Arc<ferrobase_js::Pool>> {
-    let app = crate::app::App::load(app, &[], crate::rust_packages::compiled_in()?).await?;
+async fn steps_pool(app: &Path, data: &Path) -> anyhow::Result<std::sync::Arc<ferrobase_js::Pool>> {
+    // The operator packages of the data directory are in the set, as `serve` loads it (ruling 36 of plan 4c).
+    let operator = crate::operation::record::operator_rows(data)?;
+    let app = crate::app::App::load(app, &[], crate::rust_packages::compiled_in()?, &operator).await?;
     let mut read = BTreeSet::new();
     let bundle = crate::backend::build_server(&app, &mut read).await?;
     let settings = ferrobase_js::PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..Default::default() };
@@ -632,13 +634,13 @@ async fn refuse_while_required(app: &Path, conn: &Connection, package: &Package)
             Ok(other) => other,
             // It may require this package, and its tables may reference the tables of this one: it is not skipped.
             Err(error) => bail!(
-                "the package {name} has applied migrations and its manifest cannot be read ({error:#}), so ferrobase cannot tell that it does not require {}: fix {name} or reverse it first",
+                "package_required_by: the package {name} has applied migrations and its manifest cannot be read ({error:#}), so ferrobase cannot tell that it does not require {}: fix {name} or reverse it first",
                 package.name
             ),
         };
         if other.manifest.required_peers().contains(&package.name.as_str()) {
             bail!(
-                "the package {name} requires {}, and it has applied migrations: reverse {name} first (`ferrobase migrate down --package {name} --to none`)",
+                "package_required_by: the package {name} requires {}, and it has applied migrations: reverse {name} first (`ferrobase migrate down --package {name} --to none`)",
                 package.name
             );
         }
@@ -669,7 +671,7 @@ pub async fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) 
     // recursive triggers on (test: `the_connection_of_down_has_recursive_triggers_on`).
     let target = if to == "none" { None } else { Some(to.to_string()) };
     let reversed = if migrations.files.iter().any(|file| file.data.is_some()) {
-        let pool = steps_pool(app).await?;
+        let pool = steps_pool(app, data).await?;
         let limit = ServerCodeSettings::default().migration_step_limit;
         // The runner waits for the lease of a runtime: it runs on a blocking thread, and so does the drop of the pool.
         tokio::task::spawn_blocking(move || {

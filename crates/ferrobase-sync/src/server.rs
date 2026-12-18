@@ -83,11 +83,51 @@ use crate::{
     limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
     matching::{change_id, changed_ids, diff, event_for, event_with, fingerprint, id_of},
     protocol::{
-        ClientMessage, ErrorBody, Event, HelloProtocol, KeySpec, Limit, MAX_ID_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ReadyAuth,
-        ReadyUser, ServerMessage, Supported, UntilValue, WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
+        ClientMessage, ClientPlatform, ErrorBody, Event, HelloProtocol, KeySpec, Limit, MAX_ID_BYTES, MIN_PROTOCOL_VERSION,
+        PROTOCOL_VERSION, ReadyAuth, ReadyUser, ServerMessage, Supported, UntilValue, WireLimits, collection_name, hello_protocol,
+        parse_failure, rate_limited,
     },
     time::Timer,
 };
+
+/// The close code of a connection whose schema version or build is not the current one (ruling 18 of plan 4c), with the
+/// reason `generation_changed`. A package operation closes each socket with it, and a `hello` of a stale client gets it.
+/// The client does not reconnect: it reloads (web) or checks for an update (native).
+pub const CLOSE_GENERATION_CHANGED: u16 = 4005;
+
+/// Says whether a native build is stale (ruling 18): `true` only when `build` is an update id that the OTA store knows
+/// on a line of `platform` whose current update id differs. An unknown id gives `false`: the embedded bundle of a store
+/// binary has no update id that the store knows.
+///
+/// The hub calls it on a connection task and on the thread that calls [`Hub::close_stale`], so it must not wait for the
+/// database writer.
+pub trait BuildCheck: Send + Sync {
+    /// See the trait.
+    fn stale(&self, platform: ClientPlatform, build: &str) -> bool;
+}
+
+/// True for a `build` or a `schemaVersion` that the hub may keep for the life of a socket: absent, or at most
+/// `MAX_ID_BYTES` bytes of printable ASCII. The text of a client is bounded before the hub stores it or hands it to a
+/// `BuildCheck`.
+fn hello_field_ok(field: Option<&str>) -> bool {
+    field.is_none_or(|text| text.len() <= MAX_ID_BYTES && text.bytes().all(|byte| (0x20..=0x7e).contains(&byte)))
+}
+
+/// What a `hello` said about the build of its client; the hub keeps it for each socket, for [`Hub::close_stale`].
+#[derive(Debug, Clone, Default)]
+struct HelloFields {
+    schema_version: Option<String>,
+    build: Option<String>,
+    platform: Option<ClientPlatform>,
+}
+
+/// The generation that a client must have: the schema version of the server and the client build id of its web files.
+#[derive(Clone, PartialEq, Eq)]
+struct Generation {
+    schema_version: Option<String>,
+    /// Empty when the server knows no web build: then no web client is stale by its build.
+    web_build: String,
+}
 
 /// The close code that follows the `unsupported_protocol` error: the `hello`'s protocol version is
 /// outside the range that the server serves. A client does not reconnect after it.
@@ -361,6 +401,9 @@ const END: HubClose = HubClose { code: CLOSE_SESSION_ENDED, reason: "session_end
 /// The close of a changed role or MFA state: the client connects again.
 const REFRESH: HubClose = HubClose { code: CLOSE_SESSION_CHANGED, reason: "session_changed" };
 
+/// The close of a client whose build is not the current generation.
+const GENERATION_CHANGED: HubClose = HubClose { code: CLOSE_GENERATION_CHANGED, reason: "generation_changed" };
+
 /// What the hub keeps for one connection.
 struct Feed {
     commits: mpsc::Sender<Arc<Commit>>,
@@ -373,6 +416,11 @@ struct Feed {
     user: UserId,
     /// The session or the API token of the connection.
     binding: Binding,
+    /// What the `hello` of the connection said about its build, for `Hub::close_stale`.
+    hello: HelloFields,
+    /// The generation at the join. A `hello` with no `build` and no `schemaVersion` cannot prove that it is current, so
+    /// `Hub::close_stale` closes it when the generation is no longer this one.
+    joined: Generation,
 }
 
 /// The receiving ends of a connection's `Feed`.
@@ -476,8 +524,15 @@ pub struct Hub {
     write_key_retention: std::time::Duration,
     next_id: AtomicU64,
     pub(crate) database: OnceLock<Arc<Database>>,
-    /// The schema version of the attached database; set with `database`.
-    pub(crate) schema_version: OnceLock<String>,
+    /// The generation that a client must have (`set_generation`); first set by `attach`. Held for a read or a swap of
+    /// the value only, never across a wait, because `set_generation` runs on the writer thread (ruling 17).
+    generation: RwLock<Generation>,
+    /// `HubConfig::generation_checks`.
+    generation_checks: bool,
+    /// The check of native builds, set by `attach_build_check`.
+    build_check: RwLock<Option<Arc<dyn BuildCheck>>>,
+    /// One more at each `close_generation`. Each connection task watches it, also one with no `hello` yet.
+    generation_closes: watch::Sender<u64>,
     pub(crate) counters: Arc<Counters>,
     slots: Arc<Slots>,
     /// The permits of the change-feed queries: `FEED_QUERY_PERMITS`, or the count given to `with_limits`.
@@ -679,7 +734,7 @@ impl Hub {
     /// When `commit_buffer` is 0, at the first `hello`. When `feed_queries`, `sub_queries` or
     /// `aggregate_queries` is 0, no query of that kind ever runs: give at least 1.
     pub fn with_config(config: HubConfig) -> Arc<Hub> {
-        let HubConfig { limits, allowed_origins, local_origins, write_key_retention } = config;
+        let HubConfig { limits, allowed_origins, local_origins, write_key_retention, generation_checks } = config;
         Arc::new(Hub {
             connections: Connections::default(),
             feed_permits: Arc::new(Semaphore::new(limits.feed_queries)),
@@ -692,7 +747,10 @@ impl Hub {
             write_key_retention,
             next_id: AtomicU64::new(1),
             database: OnceLock::new(),
-            schema_version: OnceLock::new(),
+            generation: RwLock::new(Generation { schema_version: None, web_build: String::new() }),
+            generation_checks,
+            build_check: RwLock::new(None),
+            generation_closes: watch::Sender::new(0),
             counters: Arc::default(),
             slots: Arc::default(),
             authenticator: OnceLock::new(),
@@ -943,8 +1001,115 @@ impl Hub {
     /// When the hub has a database already.
     pub fn attach(self: &Arc<Self>, database: Arc<Database>, schema_version: String) {
         assert!(self.database.set(database).is_ok(), "a hub takes one database");
-        // `set` of the database succeeded, so this is the first call: the cell is empty.
-        let _ = self.schema_version.set(schema_version);
+        self.set_generation(schema_version, String::new());
+    }
+
+    /// The schema version that `ready` reports now, or `None` before `attach`.
+    #[must_use]
+    pub fn schema_version(&self) -> Option<String> {
+        self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).schema_version.clone()
+    }
+
+    /// Sets the current generation: the schema version, and the client build id of the web files (ruling 21; empty for
+    /// none). A `hello` after it is checked against it, and answered with the new schema version. It closes nothing:
+    /// [`Hub::close_generation`] and [`Hub::close_stale`] do. It takes no lock but its own, so the swap of an operation
+    /// can call it on the writer thread.
+    pub fn set_generation(&self, schema_version: String, web_client_build: String) {
+        let generation = Generation { schema_version: Some(schema_version), web_build: web_client_build };
+        *self.generation.write().unwrap_or_else(std::sync::PoisonError::into_inner) = generation;
+    }
+
+    /// Gives the hub the check of native builds (ruling 18). A `hello` that began before the call keeps the check that it
+    /// had.
+    pub fn attach_build_check(&self, check: Arc<dyn BuildCheck>) {
+        *self.build_check.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(check);
+    }
+
+    /// An operation: closes each socket, with and with no `hello`, with 4005 and `generation_changed`. The hub goes on
+    /// serving: the next `hello` is answered in the generation of `set_generation`. It sends on channels and takes no lock
+    /// that a writer command can hold, so the swap of an operation can call it on the writer thread (ruling 17).
+    pub fn close_generation(&self) {
+        // `send_modify` takes the value's own lock for the increment only, and works with no receiver.
+        self.generation_closes.send_modify(|closes| *closes += 1);
+    }
+
+    /// A `SIGHUP` reload (ruling 19): closes with 4005 only each socket whose `hello` has a field that differs from the
+    /// current generation. A socket with no field that differs, and one with no `hello`, stays. With
+    /// `HubConfig::generation_checks` off it closes nothing.
+    pub fn close_stale(&self) {
+        self.close_stale_sparing(&[]);
+    }
+
+    /// An operation whose release of the native bundles of `spared` did not happen (plan 4c, Task 14): as
+    /// [`Hub::close_generation`] for each socket that joined with a `hello`, but a socket whose `hello` names a platform
+    /// of `spared` stays open (its client would find no update after a 4005). A socket with no `hello` yet stays: its
+    /// `hello` is checked against the generation of `set_generation`. With `spared` empty it is `close_generation`. It
+    /// takes the lock of the index as [`Hub::close_stale`] does, so the swap of an operation can call it on the writer
+    /// thread.
+    pub fn close_generation_sparing(&self, spared: &[ClientPlatform]) {
+        if spared.is_empty() {
+            self.close_generation();
+            return;
+        }
+        let mut index = locked(&self.connections);
+        let closed: Vec<u64> = index
+            .feeds
+            .iter()
+            .filter(|(_, feed)| !feed.hello.platform.is_some_and(|platform| spared.contains(&platform)))
+            .map(|(id, _)| *id)
+            .collect();
+        index.close(closed, GENERATION_CHANGED);
+    }
+
+    /// [`Hub::close_stale`], but a socket whose `hello` names a platform of `spared` stays open.
+    pub fn close_stale_sparing(&self, spared: &[ClientPlatform]) {
+        // The check of the store runs outside the lock of the index, which `on_commit` takes on the writer thread.
+        let hellos: Vec<(u64, HelloFields, Generation)> = locked(&self.connections)
+            .feeds
+            .iter()
+            .filter(|(_, feed)| !feed.hello.platform.is_some_and(|platform| spared.contains(&platform)))
+            .map(|(id, feed)| (*id, feed.hello.clone(), feed.joined.clone()))
+            .collect();
+        let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let stale: Vec<u64> = hellos
+            .into_iter()
+            .filter(|(_, hello, joined)| {
+                let unproven = self.generation_checks && hello.schema_version.is_none() && hello.build.is_none() && *joined != current;
+                unproven || self.is_stale(hello)
+            })
+            .map(|(id, _, _)| id)
+            .collect();
+        if !stale.is_empty() {
+            tracing::debug!(connections = stale.len(), code = CLOSE_GENERATION_CHANGED, "closing the connections of a stale build");
+        }
+        // A connection that left the index meanwhile is gone already: `Index::close` skips it.
+        locked(&self.connections).close(stale, GENERATION_CHANGED);
+    }
+
+    /// True when `hello` names a schema version or a build that is not the current generation. A field that the hello
+    /// does not have is not checked, and with `HubConfig::generation_checks` off nothing is stale.
+    fn is_stale(&self, hello: &HelloFields) -> bool {
+        if !self.generation_checks {
+            return false;
+        }
+        let (schema_version, web_build) = {
+            let generation = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (generation.schema_version.clone(), generation.web_build.clone())
+        };
+        if let (Some(sent), Some(current)) = (&hello.schema_version, &schema_version)
+            && sent != current
+        {
+            return true;
+        }
+        match (hello.platform, hello.build.as_deref()) {
+            // A server that knows no web build (`web_build` empty) cannot say that a web client is stale.
+            (Some(ClientPlatform::Web), Some(build)) => !web_build.is_empty() && build != web_build,
+            (Some(platform @ (ClientPlatform::Ios | ClientPlatform::Android)), Some(build)) => {
+                let check = self.build_check.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                check.is_some_and(|check| check.stale(platform, build))
+            }
+            _ => false,
+        }
     }
 
     /// Gives the hub the authenticator of `hello` tokens and `token` frames (1c spec section 9). The server calls it
@@ -1046,6 +1211,7 @@ impl Hub {
         id: u64,
         user: &UserId,
         binding: &Binding,
+        hello: &HelloFields,
     ) -> Result<(Registration, FeedReceiver, u64), (u16, &'static str)> {
         let (commits, commits_receiver) = mpsc::channel(self.limits.commit_buffer);
         let (closer, closed) = oneshot::channel();
@@ -1053,7 +1219,8 @@ impl Hub {
         if let Some(stopped) = self.stopped() {
             return Err(stopped);
         }
-        index.insert(id, Feed { commits, closer, user: user.clone(), binding: binding.clone() });
+        let joined = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        index.insert(id, Feed { commits, closer, user: user.clone(), binding: binding.clone(), hello: hello.clone(), joined });
         let revokes = index.revokes;
         drop(index);
         Ok((Registration { connections: self.connections.clone(), id }, FeedReceiver { commits: commits_receiver, closed }, revokes))
@@ -1245,16 +1412,20 @@ pub async fn upgrade_on(hub: Arc<Hub>, mut request: Request) -> Response {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let id = hub.next_connection_id();
-    let span = tracing::debug_span!("connection", id, user.id = Empty, protocol = Empty, bundle.id = Empty, client.schema_version = Empty);
+    let span =
+        tracing::debug_span!("connection", id, user.id = Empty, protocol = Empty, client.build = Empty, client.schema_version = Empty);
     let max = hub.limits.max_frame_bytes;
     let config = WebSocketConfig::default().max_message_size(Some(max)).max_frame_size(Some(max));
+    // Before the answer goes out: a `close_generation` after the client has its answer must reach this socket, also when
+    // the task has not started yet.
+    let generation_closes = hub.generation_closes.subscribe();
     let task = {
         let hub = hub.clone();
         async move {
             match on_upgrade.await {
                 Ok(upgraded) => {
                     let socket = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
-                    serve(socket, hub, id, slot).await;
+                    serve(socket, hub, id, slot, generation_closes).await;
                 }
                 Err(failure) => tracing::debug!(error = %failure, "the upgrade failed"),
             }
@@ -2005,6 +2176,14 @@ fn write_batch(
     if let Some(answer) = database.stored_answer(user, key, &ops).map_err(read_failure)? {
         return answer;
     }
+    // The server code of this write is read one time: its session and its guards are of one generation, and the writer
+    // refuses the write when an operation installed another generation before the write reaches it (I1 of the review of
+    // Task 12 of plan 4c).
+    let pinned = code.pinned();
+    let (code, decided): (&dyn ServerCode, Option<u64>) = match &pinned {
+        Some((pinned, generation)) => (pinned.as_ref(), Some(*generation)),
+        None => (code, None),
+    };
     // A twin of the write can commit the key while this one waits for a write runtime.
     let Ok(mut session) = code.session(&ops) else {
         return database.store_refusal_for(user, key, &ops, &WriteError::Busy);
@@ -2021,7 +2200,7 @@ fn write_batch(
         }
     }
     let origin = Origin { request_id, caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
-    database.write_keyed_marked_with(&Authority::User(user.clone()), origin, Some(key), ops, session, mark)
+    database.write_keyed_marked_stamped(&Authority::User(user.clone()), origin, Some(key), ops, session, mark, decided)
 }
 
 /// The message that a client gets for a write that failed on the server (`storage`, `server_error`): a fixed text for
@@ -2337,17 +2516,17 @@ impl Connection {
             return refusal;
         }
         match message {
-            ClientMessage::Hello { protocol, token, bundle_id, schema_version, resume } => {
+            ClientMessage::Hello { protocol, token, schema_version, build, platform, resume } => {
                 let span = Span::current();
                 span.record("protocol", protocol);
                 // For the log only; a client's text is cut and cleaned, as a user id is.
-                if let Some(bundle_id) = &bundle_id {
-                    span.record("bundle.id", shown(bundle_id));
+                if let Some(build) = &build {
+                    span.record("client.build", shown(build));
                 }
                 if let Some(schema_version) = &schema_version {
                     span.record("client.schema_version", shown(schema_version));
                 }
-                self.hello(protocol, token, resume).await
+                self.hello(protocol, token, resume, HelloFields { schema_version, build, platform }).await
             }
             // The token is never logged.
             ClientMessage::Token { id } => self.token(id).instrument(tracing::debug_span!("token", code = Empty)).await,
@@ -2449,7 +2628,7 @@ impl Connection {
     /// The protocol version is checked first, before the user: a client that this server cannot serve
     /// learns that, and the server reads nothing for it. Then the authenticator checks the token (1c spec section 9.3);
     /// the socket closes after its refusal.
-    async fn hello(&mut self, protocol: u32, token: String, resume: Option<String>) -> Vec<ServerMessage> {
+    async fn hello(&mut self, protocol: u32, token: String, resume: Option<String>, fields: HelloFields) -> Vec<ServerMessage> {
         if self.session.is_some() {
             return vec![error("invalid_message", "hello was sent already", None)];
         }
@@ -2460,9 +2639,19 @@ impl Connection {
             Ok(database) => database,
             Err(message) => return vec![*message],
         };
-        let Some(schema_version) = self.hub.schema_version.get().cloned() else {
+        let Some(schema_version) = self.hub.schema_version() else {
             return vec![error("storage", "the server has no schema version", None)];
         };
+        if !hello_field_ok(fields.build.as_deref()) || !hello_field_ok(fields.schema_version.as_deref()) {
+            return vec![error(
+                "invalid_message",
+                format!("build and schemaVersion are at most {MAX_ID_BYTES} printable ASCII characters"),
+                None,
+            )];
+        }
+        if let Some(refusal) = self.generation_refusal(&fields) {
+            return refusal;
+        }
         // A revoke between the read of the session and the join of the index finds no connection: the count of revokes,
         // read before the session and again at the join, shows it (1c spec section 9.4).
         let revokes = self.hub.revokes();
@@ -2478,7 +2667,7 @@ impl Connection {
         };
         #[cfg(feature = "test-support")]
         wait_at_join(&self.hub).await;
-        let (registration, commits, joined_at) = match self.hub.register(self.id, &user.id, &binding) {
+        let (registration, commits, joined_at) = match self.hub.register(self.id, &user.id, &binding, &fields) {
             Ok(registered) => registered,
             // The hub closes all its sockets (`Hub::close_all`): this one gets no `ready`, and the same close.
             Err(stopped) => {
@@ -2487,6 +2676,14 @@ impl Connection {
                 return Vec::new();
             }
         };
+        // A `set_generation` between the first check and the join: `close_stale` may have run before this connection was
+        // in the index and so missed it. The check after the join sees the new generation. The registration and the
+        // user's place go with this return.
+        if let Some(refusal) = self.generation_refusal(&fields) {
+            return refusal;
+        }
+        // `ready` and the session fingerprint name the generation of this check, not the one of the first read.
+        let schema_version = self.hub.schema_version().unwrap_or(schema_version);
         // A revoke came between: read the session again. A revoke after the join finds the connection in the index.
         if joined_at != revokes {
             match self.identity_of(token).await {
@@ -2679,6 +2876,17 @@ impl Connection {
         self.refuse_auth(&refusal, Some(id))
     }
 
+    /// The refusal of a `hello` whose schema version or build is not the current generation: the error frame, then the
+    /// close [`CLOSE_GENERATION_CHANGED`], in the order of `refuse_protocol`. `None` when the `hello` is current.
+    fn generation_refusal(&mut self, fields: &HelloFields) -> Option<Vec<ServerMessage>> {
+        if !self.hub.is_stale(fields) {
+            return None;
+        }
+        tracing::debug!(code = "generation_changed", "refused");
+        self.close_with = Some((CLOSE_GENERATION_CHANGED, GENERATION_CHANGED.reason));
+        Some(vec![error("generation_changed", "the client is not the current build of this server; load the current build", None)])
+    }
+
     /// The refusal of a `hello` whose protocol this server does not serve; the socket closes after it
     /// with [`CLOSE_UNSUPPORTED_PROTOCOL`]. `sent` says what the client sent, and holds no text of the client.
     fn refuse_protocol(&mut self, sent: String) -> Vec<ServerMessage> {
@@ -2763,7 +2971,9 @@ impl Connection {
             Ok(collection) => collection,
             Err(failure) => return unknown(failure.to_string()),
         };
-        let Some(definition) = database.schema().collections.get(&collection) else {
+        // One schema for the whole request: an operation can replace the schema of the database meanwhile.
+        let schema = database.schema();
+        let Some(definition) = schema.collections.get(&collection) else {
             return unknown(format!("unknown collection \"{collection}\""));
         };
         let search = match search {
@@ -2803,7 +3013,7 @@ impl Connection {
             }
         };
         // The plan depends on the schema and the paths alone, never on a user or a row.
-        let plan = match expand.map(|paths| database.schema().expand_plan(&collection, &paths)).transpose() {
+        let plan = match expand.map(|paths| schema.expand_plan(&collection, &paths)).transpose() {
             Ok(plan) => plan,
             Err(failure) => {
                 let failure = QueryError::InvalidExpand(failure);
@@ -2817,7 +3027,7 @@ impl Connection {
         if let Some(plan) = &plan {
             span.record("nodes", plan.nodes().len());
         }
-        let dependent = database.schema().is_dependent(&collection);
+        let dependent = schema.is_dependent(&collection);
         let definition = definition.clone();
         let user = session.user.clone();
         // `since` is a claim of the client: it is used only on a resumed connection or when it is at or above
@@ -3077,7 +3287,8 @@ impl Connection {
             Ok(collection) => collection,
             Err(failure) => return unknown(failure.to_string()),
         };
-        let Some(definition) = database.schema().collections.get(&collection) else {
+        let schema = database.schema();
+        let Some(definition) = schema.collections.get(&collection) else {
             return unknown(format!("unknown collection \"{collection}\""));
         };
         let filter = match filter.as_ref().map(read_condition).transpose() {
@@ -3436,6 +3647,9 @@ impl Connection {
         let mut out = Vec::new();
         let mut reads = Vec::new();
         let mut ended = Vec::new();
+        // One schema for the commit. The swap of an operation closes each session of the old schema (ruling 17 of plan
+        // 4c); a collection that the schema no longer has gives no frame here.
+        let schema = database.schema();
         for (id, subscription) in subscriptions.iter_mut() {
             if commit.seq <= subscription.synced_seq {
                 if matches!(subscription.tracking, Tracking::Queried { .. }) {
@@ -3443,8 +3657,7 @@ impl Connection {
                 }
                 continue;
             }
-            // The schema does not change while the server runs, and `subscribe` found the collection in it.
-            let Some(definition) = database.schema().collections.get(&subscription.collection) else { continue };
+            let Some(definition) = schema.collections.get(&subscription.collection) else { continue };
             // The subscription's own frames of this commit.
             let mut own = Vec::new();
             match &mut subscription.tracking {
@@ -3528,7 +3741,8 @@ impl Connection {
 fn commit_scope<'c>(database: &Database, commit: &'c Commit, dependents: bool) -> (BTreeSet<&'c CollectionName>, BTreeSet<CollectionName>) {
     let touched: BTreeSet<&CollectionName> = commit.changes.iter().map(|change| &change.collection).collect();
     let affected = if dependents {
-        touched.iter().flat_map(|collection| database.schema().dependents_of(collection)).collect()
+        let schema = database.schema();
+        touched.iter().flat_map(|collection| schema.dependents_of(collection)).collect()
     } else {
         BTreeSet::new()
     };
@@ -3850,7 +4064,8 @@ async fn follow(
     }
     let rows = snapshot.rows.len();
     let mut frames = Vec::new();
-    let Some(definition) = query.database.schema().collections.get(query.collection) else {
+    let schema = query.database.schema();
+    let Some(definition) = schema.collections.get(query.collection) else {
         return Err(end_with(query.collection, kind, "unknown_collection", format!("unknown collection \"{}\"", query.collection), None));
     };
     let counts = diff(definition, sub, seq, sent, snapshot.rows, scope.as_ref(), &mut frames);
@@ -3926,6 +4141,15 @@ async fn hub_stopped(stop: &mut watch::Receiver<Option<(u16, &'static str)>>) ->
         Ok(Some(stopped)) => stopped,
         // The hub lives as long as this task (the task holds it), so its sender is never dropped first.
         Ok(None) | Err(_) => std::future::pending().await,
+    }
+}
+
+/// Ends when the hub closed each socket for a new generation (`Hub::close_generation`) after this task's socket was
+/// accepted. It sees a call that came before the wait began too.
+async fn generation_closed(closes: &mut watch::Receiver<u64>) {
+    // The hub lives as long as this task (the task holds it), so its sender is never dropped first.
+    if closes.changed().await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -4056,7 +4280,7 @@ fn frame_too_large(failure: &tokio_tungstenite::tungstenite::Error) -> bool {
     matches!(failure, tokio_tungstenite::tungstenite::Error::Capacity(_))
 }
 
-async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
+async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut generation_closes: watch::Receiver<u64>) {
     #[cfg(feature = "test-support")]
     let task = LiveTask::start(hub.slots.clone());
     tracing::debug!("connection opened");
@@ -4139,6 +4363,10 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
             biased;
             (code, reason) = hub_stopped(&mut stop) => {
                 close(&mut socket, &mut connection, code, reason).await;
+                break;
+            }
+            () = generation_closed(&mut generation_closes) => {
+                close(&mut socket, &mut connection, GENERATION_CHANGED.code, GENERATION_CHANGED.reason).await;
                 break;
             }
             revoke = dropped_by_hub(&mut closed) => {
@@ -4252,6 +4480,10 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
             sent = send_all(&mut socket, outgoing, limits.idle_timeout) => sent,
             (code, reason) = hub_stopped(&mut stop) => {
                 close(&mut socket, &mut connection, code, reason).await;
+                break;
+            }
+            () = generation_closed(&mut generation_closes) => {
+                close(&mut socket, &mut connection, GENERATION_CHANGED.code, GENERATION_CHANGED.reason).await;
                 break;
             }
             revoke = dropped_by_hub(&mut closed) => {

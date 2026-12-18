@@ -1809,6 +1809,12 @@ impl Threads {
         self.state().slots.len()
     }
 
+    /// The slots that have a thread now.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn threads_for_tests(&self) -> usize {
+        self.state().slots.values().filter(|slot| slot.thread.is_some()).count()
+    }
+
     /// The test counts now.
     pub(crate) fn test_counts(&self) -> SharedTestCounts {
         let state = self.state();

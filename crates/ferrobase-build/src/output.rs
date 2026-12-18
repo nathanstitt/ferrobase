@@ -51,18 +51,21 @@ use crate::{
     env::BuildEnv,
     error::{BuildError, io},
     react_compiler::CompileWatch,
+    server_module::STEPS_DIR,
 };
 
 /// The version of the build pipeline. It is part of the build id: a change of the pipeline that changes
 /// the output for the same input must change this number.
 ///
 /// 3: the server bundle has one entry module for each package, and the chunks of the files of one package are named for it.
-pub const PIPELINE_VERSION: u32 = 3;
+/// 4: the server bundle has a standalone module for each data step with a `down` (`server/steps/`).
+pub const PIPELINE_VERSION: u32 = 4;
 
 /// The `formatVersion` that this crate writes and reads. Version 2 has the key `server` (spec 5.4) with one `entry` and its
-/// `map`; version 3 has one entry module for each package, with its version, and the chunks (plan 4a-2, ruling 8). A
-/// build of format 1 or 2 is refused.
-pub const FORMAT_VERSION: u32 = 3;
+/// `map`; version 3 has one entry module for each package, with its version, and the chunks (plan 4a-2, ruling 8); version
+/// 4 adds `server.stepModules`, the stored module of each data step with a `down`, and `clientBuildId` (plan 4c). A build
+/// of format 1, 2 or 3 is refused.
+pub const FORMAT_VERSION: u32 = 4;
 
 /// The directory of the output that holds the server bundle. The static handler serves only `files`, and no path
 /// of `files` is under it.
@@ -213,6 +216,10 @@ pub struct BuildOptions {
     /// files when it stops the build. A compile that runs longer than the watch's threshold gives one log line at
     /// `warn`. The default watch has the threshold [`crate::SLOW_COMPILE`].
     pub watch: CompileWatch,
+    /// The schema version of the server that the build is made for (the binary computes it from the compiled schemas and
+    /// the migration files). The build defines the global `__FERROBASE_SCHEMA_VERSION__` as this text for the client code,
+    /// and the build ids cover it. `None`: no define, and the client sends no schema version.
+    pub schema_version: Option<String>,
 }
 
 /// Whether the build runs React Compiler.
@@ -261,11 +268,23 @@ pub struct ServerModuleFile {
     pub map: String,
 }
 
+/// The stored module of one data step with a `down`, in the output (plan 4c, ruling 11). It has no source map.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerStepFile {
+    /// The module, relative to the output: `server/steps/<package>/<stem>.js`.
+    pub file: String,
+    /// `<package>/<file stem>`: the key of the step.
+    pub key: String,
+    /// The package of the step.
+    pub package: String,
+}
+
 /// The server bundle of an output directory (spec 5.4, plan 4a-2): the entry module of each package, the chunks that
 /// they share, and their source maps, under `server/`. These files are never served: the static handler serves only
 /// [`BuildManifest::files`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ServerFiles {
     /// Every file under `server/`, by relative path with `/`: the modules and their maps.
     pub files: BTreeMap<String, FileEntry>,
@@ -273,6 +292,8 @@ pub struct ServerFiles {
     pub modules: Vec<ServerModuleFile>,
     /// The entry module of each package, in dependency order: the load order.
     pub packages: Vec<ServerPackageFile>,
+    /// The stored module of each data step that has a `down`, in the order of the bundle.
+    pub step_modules: Vec<ServerStepFile>,
 }
 
 impl ServerFiles {
@@ -282,9 +303,22 @@ impl ServerFiles {
     }
 
     /// The listed packages and chunks of `bundle`, with no file digest yet.
-    pub(crate) fn of_bundle(bundle: &crate::ServerBundle) -> ServerFiles {
+    ///
+    /// # Errors
+    /// A step module that has no file name in `server/steps/` (`server_bundle_failed`).
+    pub(crate) fn of_bundle(bundle: &crate::ServerBundle) -> Result<ServerFiles, BuildError> {
         let entries: Vec<&str> = bundle.packages.iter().map(|package| package.entry.as_str()).collect();
-        ServerFiles {
+        let mut step_modules = Vec::new();
+        for module in &bundle.step_modules {
+            let Some(file) = module.file() else {
+                return Err(BuildError::ServerBundle(vec![crate::Diagnostic::new(
+                    "server_bundle_failed",
+                    format!("the data step {:?} of the package {:?} has no file name in server/steps/", module.key, module.package),
+                )]));
+            };
+            step_modules.push(ServerStepFile { file, key: module.key.clone(), package: module.package.clone() });
+        }
+        Ok(ServerFiles {
             files: BTreeMap::new(),
             modules: bundle
                 .modules
@@ -302,13 +336,16 @@ impl ServerFiles {
                     version: package.version.clone(),
                 })
                 .collect(),
-        }
+            step_modules,
+        })
     }
 
-    /// Each file that the entries and the chunks name, with its map: the files that `files` must list, in order.
+    /// Each file that the entries, the chunks and the step modules name, with the map of each entry and chunk: the files
+    /// that `files` must list, in order.
     pub(crate) fn listed(&self) -> Vec<&str> {
         let mut all: Vec<&str> = self.packages.iter().flat_map(|p| [p.entry.as_str(), p.map.as_str()]).collect();
         all.extend(self.modules.iter().flat_map(|m| [m.file.as_str(), m.map.as_str()]));
+        all.extend(self.step_modules.iter().map(|step| step.file.as_str()));
         all.sort_unstable();
         all
     }
@@ -321,6 +358,10 @@ impl ServerFiles {
 pub struct BuildManifest {
     /// A hash of the build pipeline, the options and the content of the output, the server bundle included.
     pub build_id: String,
+    /// A hash of the client files, the public env and the schema version, with no part of the server bundle: a change of
+    /// server code only keeps it. A web client reads it from the page (`<meta name="ferrobase-build">`) and sends it in
+    /// `hello`, so a server-only swap does not close a web client.
+    pub client_build_id: String,
     /// The entry chunk, relative to the output.
     pub entry: String,
     /// Every file of the output that a client can get, by relative path with `/`: all files except
@@ -381,12 +422,12 @@ pub(crate) fn put(hasher: &mut Sha256, field: &str) {
     hasher.update(field.as_bytes());
 }
 
-/// The build id: see the module documentation. The files of `files` come first, then the text `server`, then the
-/// files of `server`: one id names the client code and the server code that go together.
-fn build_id(parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>, server: &BTreeMap<String, FileEntry>) -> String {
-    let ManifestParts { options, public_env, react_compiler, .. } = *parts;
+/// Starts a hash with everything that the client part of a build depends on: the pipeline, the options, the public env,
+/// the schema version and the client files. The two ids of a build start with it, under their own tag.
+fn client_hasher(tag: &str, parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>) -> Sha256 {
+    let ManifestParts { options, public_env, react_compiler, schema_version, .. } = *parts;
     let mut hasher = Sha256::new();
-    put(&mut hasher, "ferrobase build id");
+    put(&mut hasher, tag);
     put(&mut hasher, &PIPELINE_VERSION.to_string());
     put(&mut hasher, env!("CARGO_PKG_VERSION"));
     put(&mut hasher, if options.minify { "minify" } else { "no minify" });
@@ -404,11 +445,33 @@ fn build_id(parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>, serv
         put(&mut hasher, name);
         put(&mut hasher, value);
     }
+    // The schema version is a define of the client code, so the files hold it; it is also a field of its own, so that the
+    // ids name it also where a build leaves no trace of it in the files.
+    match schema_version {
+        Some(version) => {
+            put(&mut hasher, "schema version");
+            put(&mut hasher, version);
+        }
+        None => put(&mut hasher, "no schema version"),
+    }
     put(&mut hasher, &files.len().to_string());
     for (path, entry) in files {
         put(&mut hasher, path);
         put(&mut hasher, &entry.sha256);
     }
+    hasher
+}
+
+/// The client build id: the client files and the public env, and no part of the server bundle. A web client reads it
+/// from the page and sends it in `hello`; a change of server code only keeps it.
+fn client_build_id(parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>) -> String {
+    hex(&client_hasher("ferrobase client build id", parts, files).finalize())
+}
+
+/// The build id: see the module documentation. The files of `files` come first, then the text `server`, then the
+/// files of `server`: one id names the client code and the server code that go together.
+fn build_id(parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>, server: &BTreeMap<String, FileEntry>) -> String {
+    let mut hasher = client_hasher("ferrobase build id", parts, files);
     put(&mut hasher, SERVER_DIR);
     put(&mut hasher, &server.len().to_string());
     for (path, entry) in server {
@@ -436,6 +499,8 @@ pub(crate) struct ManifestParts<'a> {
     pub(crate) server: ServerFiles,
     /// The React Compiler field of the id (`ReactCompilerReport::id_text`).
     pub(crate) react_compiler: &'a str,
+    /// The schema version that the client code was defined with (`BuildOptions::schema_version`).
+    pub(crate) schema_version: Option<&'a str>,
 }
 
 /// Hashes every file under `dir`, makes the manifest and writes `build.json` into `dir`, last. The files under
@@ -444,6 +509,7 @@ pub(crate) fn write_manifest(dir: &Path, parts: ManifestParts<'_>) -> Result<Bui
     let (server, files): (BTreeMap<_, _>, BTreeMap<_, _>) = digest_tree(dir)?.into_iter().partition(|(path, _)| is_server_path(path));
     let manifest = BuildManifest {
         build_id: build_id(&parts, &files, &server),
+        client_build_id: client_build_id(&parts, &files),
         entry: parts.entry,
         files,
         format_version: FORMAT_VERSION,
@@ -1106,6 +1172,14 @@ fn read_error<'a>(manifest: &'static str, file: &'a str) -> impl FnOnce(std::io:
 pub fn read_manifest(dir: &Path) -> Result<BuildManifest, ManifestError> {
     let reader = ManifestReader { dir, name: MANIFEST_NAME };
     let manifest: BuildManifest = reader.parse(FORMAT_VERSION)?;
+    // The id goes into the HTML of each page and into the `hello` of each web client (at most 128 printable ASCII): the
+    // build writes a SHA-256, and a manifest of another form is not one that a build wrote.
+    if manifest.client_build_id.len() != 64 || !manifest.client_build_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err(ManifestError::Invalid {
+            manifest: MANIFEST_NAME,
+            reason: "clientBuildId is not 64 lowercase hexadecimal characters".into(),
+        });
+    }
     let all: BTreeMap<String, FileEntry> =
         manifest.files.iter().chain(&manifest.server.files).map(|(p, e)| (p.clone(), e.clone())).collect();
     reader.check_files(&all)?;
@@ -1150,6 +1224,12 @@ fn check_server_listing(reader: &ManifestReader<'_>, server: &ServerFiles) -> Re
         reader.listed(&server.files, &chunk.map, "a server chunk map")?;
         if chunk.map != format!("{}.map", chunk.file) {
             return Err(bad(&chunk.file, "the map of a chunk is the file with .map"));
+        }
+    }
+    for step in &server.step_modules {
+        reader.listed(&server.files, &step.file, "a server step module")?;
+        if step.file != format!("{STEPS_DIR}/{}/{}.js", step.package, step.key.strip_prefix(&format!("{}/", step.package)).unwrap_or("")) {
+            return Err(bad(&step.file, "it is not the module of its step: the file is server/steps/<package>/<stem>.js"));
         }
     }
     let listed = server.listed();
@@ -1315,6 +1395,45 @@ fn verify_file(manifest: &'static str, dir: &Path, path: &str, entry: &FileEntry
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn step_listing(file: &str) -> ServerFiles {
+        let entry = FileEntry { sha256: "0".repeat(64), bytes: 1 };
+        ServerFiles {
+            files: BTreeMap::from([(file.to_string(), entry)]),
+            step_modules: vec![ServerStepFile { file: file.to_string(), key: "notes/0002_titles".into(), package: "notes".into() }],
+            ..Default::default()
+        }
+    }
+
+    /// A step module with no file name is an error of the listing, not a step module that is left out.
+    #[test]
+    fn a_step_module_with_no_file_name_is_refused_by_the_listing() {
+        let step = |key: &str| crate::ServerBundle {
+            packages: Vec::new(),
+            modules: Vec::new(),
+            step_modules: vec![crate::StepModule { key: key.into(), package: "notes".into(), code: String::new() }],
+            warnings: Vec::new(),
+        };
+        let ok = ServerFiles::of_bundle(&step("notes/0002_titles")).unwrap();
+        assert_eq!(ok.step_modules.len(), 1);
+        for key in ["other/0002_titles", "notes/", "notes/a.b", "notes"] {
+            assert!(ServerFiles::of_bundle(&step(key)).is_err(), "{key}");
+        }
+    }
+
+    /// The listing of a step module must be the module of its step: a file elsewhere under `server/` is refused.
+    #[test]
+    fn a_step_module_listed_at_another_path_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = ManifestReader { dir: dir.path(), name: MANIFEST_NAME };
+        check_server_listing(&reader, &step_listing("server/steps/notes/0002_titles.js")).unwrap();
+        for file in
+            ["server/steps/notes/0003_other.js", "server/steps/other/0002_titles.js", "server/notes.js", "server/steps/0002_titles.js"]
+        {
+            let error = check_server_listing(&reader, &step_listing(file)).unwrap_err();
+            assert!(matches!(error, ManifestError::BadPath { .. }), "{file}: {error}");
+        }
+    }
 
     #[test]
     fn fold_case_removes_ascii_and_unicode_case_and_nothing_else() {

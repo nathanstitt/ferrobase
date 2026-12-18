@@ -529,6 +529,14 @@ pub trait ServerCode: Send + Sync {
         ops: &[Op],
         old: &[Option<Row>],
     ) -> Result<(), WriteError>;
+
+    /// The server code of one write and the generation of the writer that it belongs to
+    /// ([`crate::Database::write_generation`]), read one time for the write (I1 of the review of Task 12 of plan 4c): the
+    /// hub runs the session and the guards of the write on it, and the writer refuses the write with `server_busy` when
+    /// its generation changed since. `None` (the default): this value is the server code, and the write has no check.
+    fn pinned(&self) -> Option<(std::sync::Arc<dyn ServerCode>, u64)> {
+        None
+    }
 }
 
 /// No server code: no session, no guard.

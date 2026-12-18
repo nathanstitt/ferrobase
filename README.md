@@ -406,7 +406,7 @@ The build does not use Rolldown's module cache. `--cache` is only for the output
 
 ### What `build.json` holds
 
-`build.json` is the manifest of the output. Its fields, in this order: `buildId`, `entry` (the entry chunk), `files` (every file that a client can get: all files except `build.json` and the server bundle, with `bytes` and `sha256`), `formatVersion` (3), `routes` (One's route key to the chunk of that route), `server` and `styles` (the stylesheets, in link order). `server` is `{ "files": { ... }, "modules": [ { "file": "server/chunk-<hash>.js", "map": "server/chunk-<hash>.js.map" } ], "packages": [ { "entry": "server/<package>.js", "map": "server/<package>.js.map", "name": "<package>", "version": "<version>" } ] }`; `packages` has one entry module for each package that has server code, with the version of the package, in dependency order (the load order), `modules` has the chunks that are no entry, and `files` lists every file of the server bundle with `bytes` and `sha256`. `serve --prebuilt` refuses an output whose `packages` are not the packages of the app that have server code, at the same versions and in the same order. The `buildId` is a hash of the output (the files of `files` and of `server.files`, and the list of packages), of the options that change the output and of the public env values. Thus one `buildId` names the client code and the server code that go together, and a change of server code alone changes it. The same app, options and public values give the same bytes and the same `buildId`, on any machine. A `build.json` of `formatVersion` 1 or 2 is refused: `serve --prebuilt` does not start, and `build` does not write into that directory (`output_older_format`). Delete the directory and build again.
+`build.json` is the manifest of the output. Its fields, in this order: `buildId`, `entry` (the entry chunk), `files` (every file that a client can get: all files except `build.json` and the server bundle, with `bytes` and `sha256`), `formatVersion` (4), `routes` (One's route key to the chunk of that route), `server` and `styles` (the stylesheets, in link order). `server` is `{ "files": { ... }, "modules": [ { "file": "server/chunk-<hash>.js", "map": "server/chunk-<hash>.js.map" } ], "packages": [ { "entry": "server/<package>.js", "map": "server/<package>.js.map", "name": "<package>", "version": "<version>" } ], "stepModules": [ { "file": "server/steps/<package>/<stem>.js", "key": "<package>/<stem>", "package": "<package>" } ] }`; `packages` has one entry module for each package that has server code, with the version of the package, in dependency order (the load order), `modules` has the chunks that are no entry, `stepModules` has the stored module of each data step that can have a `down` (one module with no chunk, and no source map), and `files` lists every file of the server bundle with `bytes` and `sha256`. `serve --prebuilt` refuses an output whose `packages` are not the packages of the app that have server code, at the same versions and in the same order. The `buildId` is a hash of the output (the files of `files` and of `server.files`, and the list of packages), of the options that change the output and of the public env values. Thus one `buildId` names the client code and the server code that go together, and a change of server code alone changes it. The same app, options and public values give the same bytes and the same `buildId`, on any machine. A `build.json` of `formatVersion` 1, 2 or 3 is refused: `serve --prebuilt` does not start, and `build` does not write into that directory (`output_older_format`). Delete the directory and build again.
 
 ### Env values
 
@@ -916,7 +916,7 @@ An app with OTA updates must use `react-native-worklets` 0.14 or later (and so `
 - At run time, `watchForeground()` checks again when the app comes to the foreground and the last check is older than 15 minutes (a failed check: 60 seconds). A new update is fetched and `staged`; the module never reloads a running app by itself.
 - When the sync connection stops with `unsupported_protocol`, call `checkUpdates()` at once; it reloads when an update was fetched.
 - A change of server: delete the session and the local data of the old server first, then call `connectUpdates({ server, channel })`. A link gives only a pending request: `connectUpdates(confirmConnect(request))` after the user agreed (see "A change of the update server"). `confirmConnect` is a rule for the app's own code, not a security boundary.
-- Give `bundleId: running.updateId` to `connect` of `@ferrobase/client`: the server logs the bundle that each client runs.
+- Give `build: running.updateId` and `platform` (`'ios'` or `'android'`) to `connect` of `@ferrobase/client`. The server compares the update id with the OTA store: a client whose update is older than the current release of its platform gets 4005. See "Packages: operations" and `onStale` in `client/README.md`.
 
 ### Limits
 
@@ -1136,6 +1136,118 @@ Commands:
 - `ferrobase migrate status` prints the errors of the set, and exits with code 1, when the set fails its check.
 
 At each start the server writes one row of `_packages` for each package. A package that the record holds and that the app no longer has stops the start (`package_removed`). `ferrobase.packages` in `package.json` names the Rust packages that the binary has (see "Rust packages"). A name that has `@` or `/` is a source that is not supported yet and stops the load (`package_source_later`).
+
+## Packages: operations
+
+An operator installs, upgrades, downgrades and uninstalls packages with `ferrobase package`. A package of the app (a directory of `packages/`) changes only with a deploy: the start, or `SIGHUP`, finds the new base set and runs the change (see "At start and `SIGHUP`"). A package of origin `operator` changes only with these commands.
+
+```bash
+ferrobase package install ../crm-pkg --data /var/lib/ferrobase
+ferrobase package upgrade crm --data /var/lib/ferrobase --dry-run
+ferrobase package downgrade crm --allow-data-loss --data /var/lib/ferrobase
+ferrobase package uninstall crm --data /var/lib/ferrobase
+ferrobase package ops --data /var/lib/ferrobase
+```
+
+### The commands
+
+- A spec is a path (it contains `/` or starts with `.`) to a local package directory, or the bare name of a Rust package that the binary has. The source of a local package is stored as its absolute canonical path. A spec with `@` before a range, or an npm name, is `package_source_later`. A version text that does not parse is `invalid_version`. The same package twice in one call is `package_twice`.
+- `install <spec>...`, `upgrade <spec>...`, `downgrade <spec>...` and `uninstall <name>...` take `--data <dir>`, `--app <dir>`, `--dry-run`, `--allow-data-loss`, `--skip-memory-check`, `--keep-prebuilt-native`, `--json` and `--no-wait`. `uninstall` also takes `--files-gone`.
+- `upgrade <name>` reads the stored directory again. `downgrade <name>@<version>` needs a stored directory that holds exactly that version (`downgrade_version_mismatch`). `downgrade <path>` uses the directory as it is now.
+- `--dry-run` prints the plan and writes nothing. The plan has the changes, the order, the files that run up and down, the objects that an uninstall removes (with row counts), the data loss, the memory need and warnings. With `--json` it is one JSON document.
+- `--allow-data-loss` accepts the data loss that the plan lists. Without it, a down that drops a column or a table that holds rows is `data_loss_needs_permission`, with the list. A destructive statement that the scan does not see (for example a `DELETE`) is not in the list: the backup holds the data.
+- `--files-gone` is for an operator package whose source directory is gone. It uninstalls from the stored down text only.
+- `--skip-memory-check` skips the memory check (a `warn` line says so).
+- `ops [id]` shows the record of the operations, newest first, or one row with its plan. It works with and without a server.
+- Exit 0: the plan, or an operation that ended `done`. Exit 1: a refusal, or an operation that did not end `done`.
+- With a server on `<data>`, the command asks the server to run the operation. It waits for the end, unless `--no-wait`. With no server, the command runs steps 1 to 6 itself under the lock of the data directory, with no swap: the next start builds and serves the new set. `serve --prebuilt` refuses an operation (`needs_app_source`). `dev` and `test-server` run no operation: the CLI prints `operations_need_serve`.
+
+### What an operation checks
+
+The plan refuses before it writes. A refusal lists each failure as `code: text`. The codes:
+
+| Code | Meaning |
+|---|---|
+| `package_origin_app` | The package is of the app. Change it with a deploy |
+| `package_installed`, `package_not_installed` | An install of a name that is there, or another kind of operation on a name that is not |
+| `not_an_upgrade`, `not_a_downgrade` | The new version is not higher (upgrade) or not lower (downgrade) |
+| `rust_version_fixed` | A Rust package has one version in the binary: install and uninstall only |
+| `package_required_by` | An installed package needs this one |
+| `peer_missing`, `peer_conflict`, `dependency_cycle` | The new set fails its check |
+| `downgrade_diverged` | The files of the older version are not a prefix of the applied files (same names, same checksums). It names the first file that differs |
+| `no_down`, `irreversible_migration` | A file to reverse has no `down` section, or has a data step with no `down` |
+| `uninstall_needs_down` | An uninstall needs a `down` section in each applied file. It names each file that has none |
+| `uninstall_left_objects` | After the downs, an object named `<package>_...` or `_<package>_...` is still there. The transaction rolls back |
+| `data_loss_needs_permission` | Give `--allow-data-loss`. The hold counts the rows again: a row that a client wrote after the plan also needs it (the operation ends `failed`, and nothing changes) |
+| `not_enough_memory` | The free memory is lower than the need of the new pool (see below) |
+| `operation_running`, `seed_running` | One operation, or one seed run, goes at a time |
+| `package_source_gone` | The directory of a local operator package is gone |
+| `plan_stale` | A package row changed between the plan and the hold |
+| `operation_bad_state` | An operation row is not in a state that allows the change |
+| `plan_internal_error` | The planner found a fault with no code. Report it |
+
+### Steps and the record
+
+An operation runs these steps. Each step writes one `operation_step` log line, and a failure writes one `operation_failed` line with its code.
+
+1. **Plan** (read only). A refusal writes no row.
+2. **Row.** `_package_ops` gets a row: the id, the kind (`install`, `upgrade`, `downgrade`, `uninstall` or `base_set`), the actor, the state, the plan, the step, the backup and the error `{code, step, message}`. Only one row is `planned` or `running`.
+3. **Build** into `<data>/packages/ops/<id>/`. A native app gets its bundles built here (with `--native`).
+4. **Load** the new pool and check the memory.
+5. **Backup and migrate**, in one hold of the writer: the backup, then the downs, the ups and the record of the packages in one transaction.
+6. **Swap.** The server replaces the code and the files together. Sockets get 4005 when the schema version or the client build changes. An operation of server code only closes only the stale sockets and the sockets that sent no schema version and no build.
+7. **Drain.** Native bundles were released in step 5 (see "Serve updates to native apps" and "Clients and protocol 7"). The old pool ends its calls, for at most 30 s.
+
+The states are `planned`, `running`, `done`, `done_with_errors`, `failed` and `interrupted`. A failure before the commit changes nothing: the old set serves. A failure after the commit (for example, the publish) is `done_with_errors`: the new set serves, and the error tells what to do. When the swap itself fails (`swap_failed`), the change is in the database and the old set still serves: restart `serve`. The actor is `cli:<uid>` for an operation through a server (the user id of the caller), `cli` for an operation with no server, `start` for a start and `sighup` for a `SIGHUP`.
+
+- **The memory check.** Before step 4, the server compares the need of the new pool with the free memory. The need is the write runtimes and the shared call places of the new settings, as one idle pool. The free memory is `MemAvailable` of `/proc/meminfo`, or less when a cgroup v2 limit applies. On a system that has no such file (macOS) the check writes `memory_check_skipped`. The old pool lives until it drains, so two pools exist at one time.
+- **One operation at a time.** An operation takes the one-run lock that a seed run and a `SIGHUP` reload also take. A second call gets `operation_running`. A `SIGHUP` waits for a running operation.
+- **The hold.** Client writes wait while the writer holds the backup copy and the migrations. A large database makes clients wait for the copy: read the row counts of the plan first. A write that a client sent before the swap and that the writer takes after it gets `server_busy`, and the client sends it again.
+- **A stop** during an operation cancels steps 1 to 4, waits for step 5, and cuts the drain. The row ends `failed` (`stopped`) before step 5. A stop that cuts the drain ends `done`.
+- **A Rust package** that is installed on a running server is inactive with the reason `restart_needed` until the next start: its routes answer 503 `package_inactive` with `restartNeeded`. A Rust package that is uninstalled has its services stopped before step 5. When a later step fails, it stays stopped and inactive until a restart (`package_stopped_by_failed_operation`).
+- **Settings and secrets** of an installed package: `secret set` knows its keys at once. A key of the configuration file needs a restart. The keys of a failed install stay known by name until a restart.
+- **A grant is consent, not a sandbox.** An operator package is code that the operator chose. The grants of packages are a later part (4f): this part checks none.
+
+### Uninstall
+
+An uninstall runs the stored `down` text of each applied file of the package, newest first, in one transaction. It runs no data step. After the downs, a check looks for each table, index or trigger that is still named `<package>_...` or `_<package>_...`. Such an object is `uninstall_left_objects`, and the transaction rolls back. The uninstall then deletes the rows of the package from `_kv`, `_cron`, `_jobs`, `_route_codes`, `_tombstones`, `_seeded`, `_secrets` and `_packages`, and forgets each file that its collections reference (the blob goes to the trash that the next trim empties). The backup holds those blobs.
+
+An uninstall needs a `down` section in each applied file (`uninstall_needs_down`). A package that has none cannot be uninstalled: restore a backup, or fix the database by hand outside Ferrobase.
+
+### Backup and restore of an operation
+
+An operation that changes data writes one database set of kind `pre-migration` in the hold, before the migrations. The set is in `<data>/backups/pre-migration/` (the last 10 stay). Its id is in the `backup` column of the row. An uninstall also puts into the set the blob of each file that it forgets. A blob that the store does not have is in `missing.txt`, and a `backup_blob_missing` line names it. The set holds no `secret.key` and no master key.
+
+To go back, run `ferrobase backup restore <set> --from pre-migration --replace` (see "Restore"). Also:
+
+- The server must be stopped.
+- The restored `_package_ops` row is `running`. The next start marks it (`interrupted`, or `done_with_errors` when the change was committed).
+- An operator package of the restored database needs its source directory, or the start stops with `package_source_gone`.
+
+### At start and `SIGHUP`
+
+A start whose base set differs from `_packages` runs the change as one `base_set` operation (actor `start`), with its backup. Without a flag, a start refuses these cases before it writes:
+
+- `package_removed`: a package of the app is no longer there. Start with `serve --allow-uninstall <name>` to drop its data, or restore the directory.
+- `package_ahead`: the data holds a newer version than the files. Start with `serve --allow-downgrade <name>` to run the downgrade from the stored down text. The flag also accepts the data loss of that package. The start logs the loss list (`start_data_loss`).
+- `package_unavailable`: a Rust package that the binary does not have (its feature is off). For an operator package, run `ferrobase package uninstall <name> --files-gone` with no server. For a package of the app, `--files-gone` does not apply (`package_origin_app`): start the binary that has the package once with the package removed from the app and `serve --allow-uninstall <name>`, then start the new binary. Or use the binary that has the package.
+
+A flag with nothing to do gives one `allow_flag_unused` line. `dev` and `test-server` have no such flags: the refusal of `dev` names the deletion of the dev data. An operator package that is ahead is always `package_ahead`, and a flag does not change that: use `ferrobase package downgrade`.
+
+A start marks an operation that a crash left `planned` or `running`: `done_with_errors` (`interrupted_after_commit`) when its step was `committed`, else `interrupted`. A start also removes the leftover directories of `packages/ops/`.
+
+`kill -HUP` runs a changed base set as a `base_set` operation (actor `sighup`). It never changes an operator package. A `SIGHUP` that changes only a setting, or nothing, takes no backup and closes only the stale sockets: a socket whose web build, native update or schema version is not the current one. A change of the rules changes the schema version, so a socket that sent its `schemaVersion` still gets 4005. A change of one setting closes no socket. An operation that changes data and the schema version or the client build closes every socket. An operation of server code only (the schema version and the client build stay) closes only the stale sockets and those that sent neither field.
+
+### Clients and protocol 7
+
+A socket that gets 4005 is stale. The client stops with the state `stale`, calls `onStale` and does not connect again. On the web the default reloads the page, one time for each build. The server writes the build id into each HTML answer, as `<meta name="ferrobase-build">`. A native app calls `checkUpdates()` (see "The client module"). The client build id covers the client files and the public env only, so a change of server code alone does not make a web client stale.
+
+With `--native`, an operation builds the native bundles in step 3 and imports them into the update store in step 4. In step 5, inside the writer hold and after the commit, it releases them. So the new update exists before a socket gets 4005, and a native client that gets 4005 can fetch it at once.
+
+- When the release of a platform fails, the row is `done_with_errors` with the step `publish`, and the message names `ferrobase ota publish`. The sockets of that platform stay open. A new connection of the old bundle gets 4005 until a bundle of the new set is released.
+- A platform that `--prebuilt-native` covers is not built by an operation. When an operation changes the schema version on a server that has such a platform, the plan is refused with `prebuilt_native_stale` (it names the platforms; `--dry-run` shows it). With `--keep-prebuilt-native` the operation goes on and ends `done_with_errors` (the step `publish`, the code `prebuilt_native_stale`). The clients of those platforms get 4005 and have no sync until a new bundle is published. A `SIGHUP` that changes the set on such a server is refused the same way. It has no flag: use an operation.
+- A release runs in the writer hold and waits for the lock of the update store. A CLI `ota` command that holds the lock delays the hold while it holds it.
+- A CLI `ferrobase ota publish` on a running server is seen by the 4005 check after the next request below `/ota/v1`, or after the next operation.
 
 ## Seed data
 
@@ -1805,7 +1917,7 @@ A browser can delete the store under storage pressure, Safari after 7 days with 
 
 An aggregate is a live count, sum, average, minimum or maximum of one collection. The server computes it in SQL and sends a small collection: one row for each group. Use it for a number that a list cannot give, such as the count of all public notes when the list holds only some of them.
 
-This client and server speak protocol 6 (see "Sync protocol").
+This client and server speak protocol 7 (see "Sync protocol").
 
 ```ts
 import { connect, ferrobaseAggregate } from '@ferrobase/client'
@@ -2734,7 +2846,7 @@ The text output is one line for each row: `<at> <LEVEL> <target>: <message> <nam
 
 | Kind | When | Where | Kept |
 |---|---|---|---|
-| `pre-migration` | `serve` makes it before a start that runs a pending migration. It holds the database only | `<data>/backups/pre-migration/` | The last 3 |
+| `pre-migration` | `serve` makes it before a start that runs a pending migration, and each package operation that changes data makes it (see "Packages: operations"). It holds the database only; an operation that uninstalls a package also holds the blobs of the files that it forgets | `<data>/backups/pre-migration/` | The last 10 |
 | `scheduled` | The cron text `backup.schedule` (UTC) | `backup.target` | `backup.keep` sets |
 | `manual` | `ferrobase backup now` | `backup.target` | The same prune as `scheduled` |
 
@@ -3049,7 +3161,7 @@ The tests do not order from the real Let's Encrypt, validate from the internet (
 
 The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol). Spec 2a shows `where` in the old form; [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format) gives the form of version 3.
 
-The protocol version is 6. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. In version 4 `expand` is a prefetch: `delta`, `keyed` and `change` can carry `expanded`, the frame `cap` and the field `change.path` are gone, and the client keeps related rows live (see "Related rows"). Version 5 reads each `where` with three values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null (see "Rules and null"). Version 6 adds full-text search: the `search` of `sub`, the key `_snippets` of a row, the `ignored` of `snapshot`, the code `invalid_search` and the limit `search` of `too_many_rows`. Version 6 also adds `ready.time`, the server's clock in milliseconds (the offline queue reads it). The server refuses a `hello` with protocol 1, 2, 3, 4 or 5: it sends `unsupported_protocol` ("this server speaks protocol 6 to 6; the client sent protocol 5") and closes the socket with 4001. Upgrade the server and the clients together.
+The protocol version is 7. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. In version 4 `expand` is a prefetch: `delta`, `keyed` and `change` can carry `expanded`, the frame `cap` and the field `change.path` are gone, and the client keeps related rows live (see "Related rows"). Version 5 reads each `where` with three values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null (see "Rules and null"). Version 6 adds full-text search: the `search` of `sub`, the key `_snippets` of a row, the `ignored` of `snapshot`, the code `invalid_search` and the limit `search` of `too_many_rows`. Version 6 also adds `ready.time`, the server's clock in milliseconds (the offline queue reads it). Version 7 adds three fields to `hello`: `schemaVersion` (the schema version that the client was built for), `build` (the web build id, or the native update id) and `platform` (`web`, `ios` or `android`). It removes `bundleId`. The server closes a socket with 4005 (`generation_changed`) when a given `schemaVersion` or `build` is not the current one (see "Packages: operations"). The server refuses a `hello` with protocol 1 to 6: it sends `unsupported_protocol` ("this server speaks protocol 7 to 7; the client sent protocol 6") and closes the socket with 4001. Upgrade the server and the clients together.
 
 Upgrade notes for a wrapper of a client `Connection`:
 
@@ -3060,7 +3172,7 @@ The compiled schema has `formatVersion` 6. Format 6 adds the field type `file` (
 
 | Client to server | What it does |
 |---|---|
-| `hello` | Starts the connection: `protocol` (6), `userId`, and `resume` (the session of an earlier `ready`) |
+| `hello` | Starts the connection: `protocol` (7), `userId`, `resume` (the session of an earlier `ready`), and `schemaVersion`, `build` and `platform` (each can be `null`) |
 | `sub` | Subscribes: `id`, `collection`, `where` (a condition, or `null`) or `keys` (`field` and `values`: the rows whose field is one of the values); for a window `orderBy` and `limit` or `until`; `since` (after a reconnect, or for values that a prefetch brought); `expand`, the paths of the related rows to prefetch; `search` (`text`, and optional `prefix`, `fields`, `snippets`), with `where`, `orderBy` and `limit` and with no `keys`, `expand` or `until` |
 | `keys` | Changes the set of a key subscription: `sub`, `n` (larger for each `keys`), `add` and `remove` (values), `since` (for `add`) |
 | `unsub` | Ends a subscription or an aggregate |
@@ -3301,7 +3413,7 @@ A function entry that fails does not stop the other entries of its registry. The
 
 ### `SIGHUP`
 
-`kill -HUP <pid>` reloads the server code. With `--prebuilt` the server reads the directory again; without it, it builds again. It checks the new build, loads it, and then replaces the web files and the server code together. A call that runs ends on the old code. The server refuses a reload in three cases, and each case has its own `error` event: a build with another schema version (`schema_changed`), a build with another set of packages or other package versions (`base_set_changed`), and a build with other peers for a package (`peers_changed`). The running build serves, and you must restart the server. The events `reload_requested`, `reloaded` and `reload_failed` tell the other results.
+`kill -HUP <pid>` reloads the server code. With `--prebuilt` the server reads the directory again; without it, it builds again. It checks the new build, loads it, and then replaces the web files and the server code together. A call that runs ends on the old code. A build with another schema version or another base set (other packages or versions) runs as a package operation, with a backup (see "Packages: operations"). A `SIGHUP` that changes no data takes no backup and closes only the stale sockets. The server refuses a reload with `base_set_refused` when the change is not allowed (for example `package_removed`), and with `peers_changed` when a package gets other peers. The running build serves, and you must restart the server. The events `reload_requested`, `reloaded`, `reload_operation`, `reload_failed` and `base_set_refused` tell the results.
 
 ### Authority and raw SQL
 
@@ -3375,7 +3487,7 @@ A long read can keep the WAL file growing. The flag `--wal-ceiling-mb` (256 by d
 | Image for a thumbnail | 64 MiB source, 50 megapixels, 256 MiB of memory | `415 thumb_unsupported`, recorded |
 | Sets at one time | 1 in the process (a scheduled time during a set is skipped with one warning) | `backup now` gives `backup_running` (see "Backups") |
 | Step of a database copy | 1 000 pages; 4 restarts of the copy, then one step of the rest; 3 000 busy tries in a row at 10 ms | `busy` (the set fails; the next run tries again) |
-| Sets that stay | `backup.keep` 1 to 1 000 (7 by default); 3 for `pre-migration` | The prune deletes the older sets, then each blob that no kept set names |
+| Sets that stay | `backup.keep` 1 to 1 000 (7 by default); 10 for `pre-migration` | The prune deletes the older sets, then each blob that no kept set names |
 | Parts of a set | at most 64 files in a manifest; a blob at most 100 GiB | The set or the restore is refused |
 | Encryption chunk | 64 KiB of plain bytes for each chunk, 2 chunks in memory | A chunk that does not open fails the read |
 | Requests of a backup to S3 | The limits of "The S3 store" (16 requests at one time, the same time limits) | The set fails and is not sealed |
@@ -3390,7 +3502,7 @@ The two connection limits count a socket from its upgrade (and for its user from
 
 A socket that still sends its close frame (at most 500 ms) or reads and drops the rest of a frame over the limit (at most 2 s) holds only the socket, and takes one place of the closing budget (`--max-closing-sockets`). So the server holds at most `--max-connections` + `--max-closing-sockets` WebSockets (10 000 + 1024 by default). Ferrobase does not bound the TCP connections before the upgrade; put a proxy in front, or use the file limit of the operating system, to bound them.
 
-Close codes: 1009 frame too large; 1013 try again later (`too_many_connections` or `fell_behind`); 4000 idle or no `hello`; 4001 unsupported protocol; 4002 unknown user, or a user id that is no ULID. The client connects again after every close except 4001 and 4002.
+Close codes: 1009 frame too large; 1013 try again later (`too_many_connections` or `fell_behind`); 4000 idle or no `hello`; 4001 unsupported protocol; 4002 unknown user, or a user id that is no ULID; 4005 the client is stale (`generation_changed`: an operation or a `SIGHUP` changed the server, and the client build or schema is not the current one). The client connects again after every close except 4001, 4002 and 4005. After 4005 its state is `stale` (see `onStale` in `client/README.md`).
 
 Flags of `serve`:
 

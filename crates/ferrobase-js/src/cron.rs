@@ -31,7 +31,13 @@ pub struct Cron {
 }
 
 struct Inner {
-    pool: Arc<Pool>,
+    /// The pool whose schedules the table holds, as a function (ruling 16 of plan 4c): read at each sync and each fire.
+    source: crate::JobsPoolSource,
+    /// Goes up when the source gives another pool (`Cron::pool_replaced`): the task syncs again and follows the swaps of
+    /// that pool.
+    replaced: watch::Sender<u64>,
+    /// The key of the pool of the last sync (`Pool::key`), with `synced`: a sync of another pool is another sync.
+    synced_pool: Mutex<Option<crate::PoolKey>>,
     database: Arc<Database>,
     clock: Arc<dyn Clock>,
     /// Goes up at each pass of the task, so that `idle` checks again.
@@ -57,16 +63,28 @@ impl Cron {
     ///
     /// The sync failed (`storage`, `server_busy`); `server_error` when no tokio runtime runs.
     pub fn start(pool: Arc<Pool>, database: Arc<Database>) -> Result<Arc<Cron>, DbError> {
+        Cron::start_with_source(Arc::new(move || pool.clone()), database)
+    }
+
+    /// As [`Cron::start`], with the pool `source()`, read at each sync and fire (ruling 16 of plan 4c). The caller calls
+    /// [`Cron::pool_replaced`] when the source gives another pool: the table is synced with it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Cron::start`].
+    pub fn start_with_source(source: crate::JobsPoolSource, database: Arc<Database>) -> Result<Arc<Cron>, DbError> {
         let handle = tokio::runtime::Handle::try_current().map_err(|error| DbError {
             code: "server_error",
             message: format!("the scheduler needs a tokio runtime: {error}"),
             field: None,
             reason: None,
         })?;
-        let swaps = pool.swapped();
+        let swaps = source().swapped();
         let inner = Arc::new(Inner {
             clock: database.clock(),
-            pool,
+            source,
+            replaced: watch::Sender::new(0),
+            synced_pool: Mutex::new(None),
             database,
             state: watch::Sender::new(0),
             planned: Mutex::new(Vec::new()),
@@ -79,6 +97,12 @@ impl Cron {
         inner.sync()?;
         let task = handle.spawn(run_loop(inner.clone(), swaps).with_subscriber(inner.dispatch.clone())).abort_handle();
         Ok(Arc::new(Cron { inner, task }))
+    }
+
+    /// The source gives another pool now: the task syncs the table with its schedules and follows its swaps. It only
+    /// sends on a channel.
+    pub fn pool_replaced(&self) {
+        self.inner.replaced.send_modify(|count| *count += 1);
     }
 
     /// The name and the `next_at` of each schedule, for tests. Two packages can have a schedule of one name: it is then
@@ -145,10 +169,17 @@ impl Inner {
         self.state.send_modify(|value| *value += 1);
     }
 
+    /// The pool of the source now.
+    fn pool(&self) -> Arc<Pool> {
+        (self.source)()
+    }
+
     fn quiet(&self) -> bool {
         let now = self.clock.now_ms();
+        let pool = self.pool();
         self.firing.load(Ordering::SeqCst) == 0
-            && self.synced.load(Ordering::SeqCst) == self.pool.generation().0
+            && self.synced.load(Ordering::SeqCst) == pool.generation().0
+            && *self.synced_pool.lock().unwrap_or_else(PoisonError::into_inner) == Some(pool.key())
             && self.planned.lock().unwrap_or_else(PoisonError::into_inner).iter().all(|(_, _, at)| *at > now)
     }
 
@@ -161,8 +192,11 @@ impl Inner {
     /// schedule gets an empty list, which deletes its old rows. The generation number is read before the table: a swap in
     /// between leaves a number that is old, so the next sync (the swap woke the task) is not skipped.
     fn sync(&self) -> Result<(), DbError> {
-        let generation = self.pool.generation().0;
-        let (registrations, access) = self.pool.schedules_snapshot();
+        let pool = self.pool();
+        let generation = pool.generation().0;
+        let (registrations, access) = pool.schedules_snapshot();
+        let key = pool.key();
+        drop(pool);
         let now = self.clock.now_ms();
         let mut rows = Vec::new();
         for package in access.installed() {
@@ -190,6 +224,7 @@ impl Inner {
         }
         self.set_planned(&rows);
         self.synced.store(generation, Ordering::SeqCst);
+        *self.synced_pool.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);
         self.bump();
         Ok(())
     }
@@ -208,7 +243,7 @@ impl Inner {
     /// Fires each schedule that is due. Gives true when a write failed.
     async fn fire_due(self: &Arc<Self>) -> bool {
         let now = self.clock.now_ms();
-        let registrations = self.pool.registrations();
+        let registrations = self.pool().registrations();
         let due: Vec<(String, String, i64)> =
             self.planned.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(_, _, at)| *at <= now).cloned().collect();
         let mut failed = false;
@@ -253,7 +288,7 @@ impl Inner {
 
     /// Reads the rows of the table again, for each installed package. Gives true when the read failed.
     async fn reread(self: &Arc<Self>) -> bool {
-        let (_, access) = self.pool.schedules_snapshot();
+        let (_, access) = self.pool().schedules_snapshot();
         let rows = blocking({
             let database = self.database.clone();
             move || {
@@ -317,7 +352,13 @@ async fn run_loop(inner: Arc<Inner>, mut swaps: watch::Receiver<u64>) {
     // True from a swap until a sync of the table succeeds. A swap that happens while a pass runs is seen by the check at
     // the top (`has_changed`); one that ends a wait is seen by the arm of `changed`.
     let mut needs_sync = false;
+    let mut replaced = inner.replaced.subscribe();
     loop {
+        if replaced.has_changed().unwrap_or(false) {
+            replaced.borrow_and_update();
+            swaps = inner.pool().swapped();
+            needs_sync = true;
+        }
         if swaps.has_changed().unwrap_or(false) {
             swaps.borrow_and_update();
             needs_sync = true;
@@ -357,9 +398,18 @@ async fn run_loop(inner: Arc<Inner>, mut swaps: watch::Receiver<u64>) {
         tokio::select! {
             changed = swaps.changed() => {
                 if changed.is_err() {
-                    // The pool is gone: no schedule can run.
-                    return;
+                    // The pool is gone. When the source gives another pool, the task follows it; else no schedule can run.
+                    let pool = inner.pool();
+                    let fresh = pool.swapped();
+                    if fresh.has_changed().is_err() {
+                        return;
+                    }
+                    swaps = fresh;
                 }
+                needs_sync = true;
+            }
+            _ = replaced.changed() => {
+                swaps = inner.pool().swapped();
                 needs_sync = true;
             }
             () = wait => {}

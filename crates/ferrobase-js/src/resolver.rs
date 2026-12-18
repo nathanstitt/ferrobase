@@ -191,6 +191,7 @@ mod tests {
             packages: vec![entry("notes"), entry("crm")],
             access: PackageAccess::new([(name("notes"), Default::default()), (name("crm"), Default::default())].into()),
             build_id: String::new(),
+            step_modules: Default::default(),
         })
     }
 

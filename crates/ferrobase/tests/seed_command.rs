@@ -387,6 +387,20 @@ fn pending_migrations_are_refused() {
     assert_eq!(std::fs::read(&db).unwrap(), before, "a refusal changes no byte");
 }
 
+/// M4 of the review of Task 13: a seed run on a data directory whose app lost a package is refused with
+/// `package_removed`, and its hint names no flag of `serve` (`ferrobase seed` has none).
+#[test]
+fn a_lost_package_refuses_the_seed_with_a_seed_hint() {
+    let (app, data) = seeded();
+    std::fs::remove_dir_all(app.path().join("packages/extra")).unwrap();
+    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    assert!(!refused.status.success());
+    let stderr = stderr_of(&refused);
+    assert!(stderr.contains("package_removed") && stderr.contains("extra"), "{stderr}");
+    assert!(!stderr.contains("--allow-"), "the hint of a seed run names no flag of serve: {stderr}");
+    assert!(stderr.contains("a seed run changes no package"), "{stderr}");
+}
+
 /// P8: after a reload the op is held; a new start of the same directory gives `done`.
 #[test]
 fn a_reload_holds_the_seed_op() {
@@ -510,26 +524,30 @@ fn the_op_refuses_another_app() {
     assert_eq!(dump(&db_of(data.path())), before, "a refusal seeds nothing");
 }
 
-/// A reload while a run waits: the run does not go on with the old code. It ends with `seed_reload_pending`, and the rows
-/// stay as they were.
+/// A reload while a run holds the one-run mutex (ruling 50 of plan 4c): the reload waits for the run, so the run goes on
+/// with the code of its start and ends `done` (a reload in the middle of it would end it with `seed_reload_pending`). The
+/// reload runs after it, and the next run is refused with `seed_reload_pending`: the code now serves from a newer build
+/// than the inputs of a seed.
 #[test]
-fn a_reload_during_a_run_refuses_the_run() {
+fn a_reload_during_a_run_waits_for_the_run() {
     let (app, data) = seeded();
     let (server, mut stdin, lines) = start_test_server(app.path(), data.path(), &["--test-hold-seed"]);
     let mut first = seed_cli(app.path(), data.path(), "test", &[]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     wait_line(&lines, "seed_run_held");
-    let before = dump(&db_of(data.path()));
     let path = app.path().join(DEMO_SERVER);
     let code = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, format!("{code}\n// a change during the run\n")).unwrap();
     let pid = nix::unistd::Pid::from_raw(i32::try_from(server.child.id()).unwrap());
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
-    wait_line(&lines, "reloaded");
+    wait_line(&lines, "reload_requested");
     stdin.write_all(b"\n").unwrap();
     stdin.flush().unwrap();
     first.stdin.take();
     let output = first.wait_with_output().unwrap();
-    assert!(!output.status.success());
-    assert!(stderr_of(&output).contains("seed_reload_pending"), "{}", stderr_of(&output));
-    assert_eq!(dump(&db_of(data.path())), before, "the run wrote nothing");
+    let report = report_of(&output);
+    assert_eq!(report["state"], "done", "the reload waited for the run: {report}");
+    wait_line(&lines, "reloaded");
+    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    assert!(!refused.status.success());
+    assert!(stderr_of(&refused).contains("seed_reload_pending"), "{}", stderr_of(&refused));
 }

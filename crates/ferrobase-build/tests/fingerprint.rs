@@ -1962,6 +1962,7 @@ async fn the_binary_and_its_bundle_have_one_fingerprint() {
         cache: None,
         watch: ferrobase_build::CompileWatch::default(),
         known_bytecode: Vec::new(),
+        schema_version: None,
     };
     let output = build_native(&fixture, &out.path().join("native"), &options).await.unwrap();
     let set = output.manifest.ios_link_set.expect("an iOS build records its link set");
@@ -1987,6 +1988,7 @@ async fn the_fingerprint_of_the_app_is_computed_after_the_bundle() {
         cache: None,
         watch: ferrobase_build::CompileWatch::default(),
         known_bytecode: Vec::new(),
+        schema_version: None,
     };
     for platform in [Platform::Ios, Platform::Android] {
         let computed = build_native(&fixture, &out.path().join("computed"), &options(platform, NativeFingerprint::OfApp)).await.unwrap();

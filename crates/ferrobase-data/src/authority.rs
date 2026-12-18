@@ -249,7 +249,7 @@ impl Database {
     ) -> Result<bool, WriteError> {
         let schema = self.schema();
         let answer = self.with_watched_reader(|conn, stopped| {
-            match check_on(conn, schema, user, operation, collection, record, set) {
+            match check_on(conn, &schema, user, operation, collection, record, set) {
                 // A statement that the round interrupted: the rules turn the SQLite error into `storage`.
                 Err(WriteError::Storage(_)) if stopped.load(std::sync::atomic::Ordering::SeqCst) => Err(QueryError::Stopped),
                 checked => Ok(checked),

@@ -38,6 +38,7 @@ fn bundle(entries: &[(&str, &str)]) -> Bundle {
             .collect(),
         access: PackageAccess::new(entries.iter().map(|(package, _)| (name(package), ferrobase_data::Peers::default())).collect()),
         build_id: "seed".to_string(),
+        step_modules: Default::default(),
     }
 }
 

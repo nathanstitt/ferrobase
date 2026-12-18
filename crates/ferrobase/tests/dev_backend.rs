@@ -353,6 +353,48 @@ async fn a_package_added_in_a_session_gets_its_settings_checked() {
     assert!(text.contains("package_setting_invalid") && text.contains("pkg.crm.syncDays") && !text.contains("abc"), "{text}");
 }
 
+/// Task 13 of plan 4c (spec 18): `dev` has no `--allow-uninstall`; a package that the session recorded and then lost
+/// stops the dev backend with `package_removed` and the hint to delete the dev data.
+#[tokio::test]
+async fn a_lost_package_stops_the_dev_backend_with_the_dev_hint() {
+    let mut h = start().await;
+    h.send_one(h.write(
+        "packages/crm/manifest.ts",
+        "export default { name: 'crm', version: '1.0.0', description: 'Test package crm', peerVersions: { ferrobase: '*' } }\n",
+    ));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    let manifest = h.path("packages/crm/manifest.ts");
+    std::fs::remove_dir_all(h.path("packages/crm")).unwrap();
+    h.send_one(FileChange { path: manifest, kind: ChangeKind::Delete });
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    let text = message.unwrap_or_default();
+    assert!(text.contains("package_removed") && text.contains("crm") && text.contains("delete the dev data directory"), "{text}");
+}
+
+/// M3 of the review of Task 13 (spec 18): `dev` has no `--allow-downgrade`; a package that the session recorded at a newer
+/// version than the app now has stops the dev backend with `package_ahead` and the hint to delete the dev data.
+#[tokio::test]
+async fn an_older_package_stops_the_dev_backend_with_the_dev_hint() {
+    let mut h = start().await;
+    let manifest = |version: &str| {
+        format!(
+            "export default {{ name: 'crm', version: '{version}', description: 'Test package crm', peerVersions: {{ ferrobase: '*' }} }}\n"
+        )
+    };
+    h.send_one(h.write("packages/crm/manifest.ts", &manifest("1.0.1")));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    // A version alone changes no input of the backend: a change of the server code makes it start again.
+    let older = h.write("packages/crm/manifest.ts", &manifest("1.0.0"));
+    h.send(vec![vec![older, replace(&h, SERVER, HOOK_RETURN, HOOK_NEW)]]);
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    let text = message.unwrap_or_default();
+    assert!(text.contains("package_ahead") && text.contains("crm") && text.contains("delete the dev data directory"), "{text}");
+}
+
 /// The twin: a value of the right type restarts the backend, since the settings of the pool changed.
 #[tokio::test]
 async fn a_package_added_in_a_session_with_a_good_value_restarts_the_backend() {

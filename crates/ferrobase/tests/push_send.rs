@@ -500,7 +500,7 @@ async fn the_operator_ops_leave_a_line_and_a_fixed_error() {
     ferrobase_testlog::keep_call_sites_open();
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let (service, _dir) = capture_service(&auth, 600);
-    let ops = ServerOps { backup: None, push: Some(service), packages: None, seed: None };
+    let ops = ServerOps::without_operations(None, Some(service), None, None);
     let actor = ferrobase_auth::Actor::Cli { uid: ferrobase_auth::control::own_uid() };
     let user = member(&auth).await;
     let id = register(&auth, &user, "android", "tok-ops-secret-1");

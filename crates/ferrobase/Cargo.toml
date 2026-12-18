@@ -36,6 +36,11 @@ required-features = ["test-support"]
 name = "config_secret_cli"
 required-features = ["test-support"]
 
+# It runs `ferrobase-test serve` and the fault seam of an operation (`FERROBASE_TEST_OP_FAULT`).
+[[test]]
+name = "operation_direct"
+required-features = ["test-support"]
+
 [dependencies]
 tracing.workspace = true
 # `json`: `serve --log-format json` (spec 12.2 item 7).

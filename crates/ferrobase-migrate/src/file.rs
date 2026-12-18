@@ -58,6 +58,9 @@ pub struct ParsedMigration {
     pub up_files: Vec<FileStep>,
     /// The file steps of the down section, in file order.
     pub down_files: Vec<FileStep>,
+    /// The entries of the loss lines of the down section, in file order: the byte offset of the line, and `table` or
+    /// `table.column`.
+    pub down_loses: Vec<(usize, String)>,
 }
 
 /// Why a migration file was refused. A line number counts from 1.
@@ -233,8 +236,9 @@ fn near_marker(line: &str) -> Option<&'static str> {
 /// A section marker: (marker, offset of the line, offset after the line).
 type Marker = (&'static str, usize, usize);
 
-/// What [`markers`] finds: the section markers, and the file steps as (offset of the line, step).
-type Found = (Vec<Marker>, Vec<(usize, FileStep)>);
+/// What [`markers`] finds: the section markers, the file steps as (offset of the line, step), and the entries of the
+/// loss lines as (offset of the line, `table` or `table.column`).
+type Found = (Vec<Marker>, Vec<(usize, FileStep)>, Vec<(usize, String)>);
 
 /// The section markers of the text after the header: each `-- up` or `-- down` that is a whole line
 /// at the top level; and the file steps, each a whole line at the top level.
@@ -242,12 +246,16 @@ fn markers(text: &str, from: usize) -> Result<Found, FileError> {
     let bytes = text.as_bytes();
     let mut found = Vec::new();
     let mut steps = Vec::new();
+    let mut loses = Vec::new();
     let mut i = from;
     let mut line_start = true;
     while i < bytes.len() {
         if line_start {
             let end = text[i..].find('\n').map_or(text.len(), |offset| i + offset);
             let line = text[i..end].trim_end();
+            if let Some(entries) = line.strip_prefix(LOSES) {
+                loses.extend(entries.split(',').map(str::trim).filter(|entry| !entry.is_empty()).map(|entry| (i, entry.to_string())));
+            }
             if line == UP || line == DOWN {
                 found.push((if line == UP { UP } else { DOWN }, i, (end + 1).min(text.len())));
                 i = end + 1;
@@ -295,7 +303,7 @@ fn markers(text: &str, from: usize) -> Result<Found, FileError> {
             _ => i += 1,
         }
     }
-    Ok((found, steps))
+    Ok((found, steps, loses))
 }
 
 /// The statements that a migration cannot contain, and why.
@@ -380,7 +388,7 @@ pub fn parse(text: &str) -> Result<ParsedMigration, FileError> {
         }
     }
     let body = (header_end + 1).min(text.len());
-    let (found, steps) = markers(text, body)?;
+    let (found, steps, loses) = markers(text, body)?;
     let mut up: Option<(usize, usize)> = None;
     let mut down: Option<(usize, usize)> = None;
     for (marker, line, after) in &found {
@@ -416,5 +424,69 @@ pub fn parse(text: &str) -> Result<ParsedMigration, FileError> {
         }
     }
     let texts = |spans: Vec<(usize, usize)>| spans.into_iter().map(|(start, end)| text[start..end].to_string()).collect::<Vec<_>>();
-    Ok(ParsedMigration { up: texts(up_spans), down: down_spans.map(texts), up_files, down_files })
+    let down_loses = down.map_or_else(Vec::new, |(_, down_after)| loses.into_iter().filter(|(at, _)| *at >= down_after).collect());
+    Ok(ParsedMigration { up: texts(up_spans), down: down_spans.map(texts), up_files, down_files, down_loses })
+}
+
+/// The exact text of the `-- down` section of a file (after the marker line, to the end), or `None` when the file has no
+/// such section. The ledger keeps this text, so that a migration can be reversed when its file is gone.
+///
+/// # Errors
+///
+/// The refusals of [`parse`]: a text that is no migration file has no section to give.
+pub fn down_section(text: &str) -> Result<Option<String>, FileError> {
+    parse(text)?;
+    let body = (text.find('\n').unwrap_or(text.len()) + 1).min(text.len());
+    let (found, ..) = markers(text, body)?;
+    Ok(found.iter().find(|(marker, ..)| *marker == DOWN).map(|(_, _, after)| text[*after..].to_string()))
+}
+
+/// Reads a stored down section with the rules of [`parse`]: the statements and the file steps of the section.
+///
+/// # Errors
+///
+/// The refusals of [`parse`]; a line number counts the lines of `section` from 1.
+pub fn parse_down(section: &str) -> Result<(Vec<String>, Vec<FileStep>), FileError> {
+    let (parsed, _) = parse_section(section)?;
+    Ok((parsed.down.unwrap_or_default(), parsed.down_files))
+}
+
+/// Reads a stored down section as the down of a file: the result and the length of the text that is added in front of
+/// the section (the header, `-- up` and `-- down`). A line number of an error counts the lines of `section`.
+fn parse_section(section: &str) -> Result<(ParsedMigration, usize), FileError> {
+    const ADDED_LINES: usize = 3;
+    let prefix = format!("{HEADER}{FORMAT}\n{UP}\n{DOWN}\n");
+    let parsed = parse(&format!("{prefix}{section}")).map_err(|error| error.before_lines(ADDED_LINES))?;
+    Ok((parsed, prefix.len()))
+}
+
+/// The entries of the loss lines of a stored down section, each with the byte offset of its line in `section`.
+///
+/// # Errors
+///
+/// The refusals of [`parse_down`].
+pub(crate) fn down_loss_entries(section: &str) -> Result<Vec<(usize, String)>, FileError> {
+    let (parsed, added) = parse_section(section)?;
+    Ok(parsed.down_loses.into_iter().map(|(at, entry)| (at.saturating_sub(added), entry)).collect())
+}
+
+impl FileError {
+    /// The error with each line number moved up by `count` lines, for a text that was read with `count` lines added.
+    fn before_lines(mut self, count: usize) -> FileError {
+        match &mut self {
+            FileError::TextBeforeUp { line }
+            | FileError::DownBeforeUp { line }
+            | FileError::SecondMarker { line, .. }
+            | FileError::NearMarker { line, .. }
+            | FileError::Unterminated { line, .. }
+            | FileError::NoSemicolon { line }
+            | FileError::Forbidden { line, .. }
+            | FileError::BadFileStep { line, .. }
+            | FileError::NearFileStep { line, .. }
+            | FileError::FileStepInStatement { line }
+            | FileError::Lex { line, .. } => *line = line.saturating_sub(count),
+            _ => {}
+        }
+        self
+    }
 }

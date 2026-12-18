@@ -1001,7 +1001,8 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> +
 /// After a divergence of the job run, each answer says so (`diverged: true`): the JS half then makes the ids of the
 /// rest of the run random (spec 11.4).
 pub(crate) async fn serve_outside(scope: &mut CallScope, outside: &Outside, request: &str) -> String {
-    let ruled = match parse(request, Some(outside.database.schema()), &outside.package, &outside.access) {
+    let schema = outside.database.schema();
+    let ruled = match parse(request, Some(&schema), &outside.package, &outside.access) {
         Ok(mut parsed) => match fresh_caller(outside, &parsed).await {
             Ok(fresh) => route_rules(scope, outside, &mut parsed, fresh.as_ref()).map(|()| parsed),
             Err(refusal) => Err(refusal),

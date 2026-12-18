@@ -191,6 +191,16 @@ enum Command {
         /// build goes to <data>/build.
         #[arg(long, value_name = "DIR")]
         prebuilt: Option<PathBuf>,
+        /// Run the downgrade of this package at start when the data directory has a newer version of it than the app (or
+        /// this binary, for a Rust package) gives: the downs come from the migration ledger, after a backup, and the data
+        /// that they drop is lost (the log lists it). Without it such a start stops with package_ahead. Any number of
+        /// times.
+        #[arg(long = "allow-downgrade", value_name = "NAME")]
+        allow_downgrade: Vec<String>,
+        /// Uninstall this package at start when the app no longer has it: its tables and its rows go, after a backup.
+        /// Without it such a start stops with package_removed. Any number of times.
+        #[arg(long = "allow-uninstall", value_name = "NAME")]
+        allow_uninstall: Vec<String>,
         /// Keep the record of a deleted row this many days (at least 1). A client that was offline longer
         /// gets full snapshots when it reconnects, not only the changes.
         #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..))]
@@ -1032,6 +1042,110 @@ enum PackageCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Install operator packages: a path of a local package directory outside `packages/`, or the name of a Rust package
+    /// of the binary. A running `serve` runs the operation live; with no server the command runs it here, and the next
+    /// start serves the package. Exit 1 for a refusal or an operation that did not end `done`.
+    Install {
+        /// The packages: a path (`./crm`, `/srv/crm`) or a name of a Rust package.
+        #[arg(required = true)]
+        specs: Vec<String>,
+        #[command(flatten)]
+        op: OperationFlags,
+    },
+    /// Upgrade operator packages to a higher version: the path of the directory that holds it, or the name (the stored
+    /// directory is read again).
+    Upgrade {
+        /// The packages: a path or a name.
+        #[arg(required = true)]
+        specs: Vec<String>,
+        #[command(flatten)]
+        op: OperationFlags,
+    },
+    /// Downgrade operator packages to a lower version: the path of the directory that holds it, or `<name>@<version>`.
+    /// The newer migrations run down from the text that the ledger keeps.
+    Downgrade {
+        /// The packages: a path or `<name>@<version>`.
+        #[arg(required = true)]
+        specs: Vec<String>,
+        #[command(flatten)]
+        op: OperationFlags,
+    },
+    /// Uninstall operator packages: each object of the package, its rows of the core tables, its files and its secrets
+    /// go, after a backup set. A package with an applied migration that has no down section cannot be uninstalled.
+    Uninstall {
+        /// The names of the packages.
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// The files of the package are gone (a local directory that is gone, or a Rust package that this binary lacks):
+        /// use only the stored record and the ledger.
+        #[arg(long)]
+        files_gone: bool,
+        #[command(flatten)]
+        op: OperationFlags,
+    },
+    /// Print the record of the package operations, newest first, or the one operation with its plan.
+    Ops {
+        /// The id of one operation.
+        id: Option<String>,
+        #[arg(long)]
+        data: PathBuf,
+        /// Print one JSON document: the row of the id, or `{"ops": [rows]}`.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// The flags of each package operation.
+#[derive(clap::Args)]
+struct OperationFlags {
+    #[arg(long)]
+    data: PathBuf,
+    #[arg(long, default_value = ".")]
+    app: PathBuf,
+    /// Print the plan and change nothing.
+    #[arg(long)]
+    dry_run: bool,
+    /// Accept the data that a down loses (the backup set keeps it).
+    #[arg(long)]
+    allow_data_loss: bool,
+    /// Do not compare the memory that the operation needs with the free memory (a `warn` line says so).
+    #[arg(long)]
+    skip_memory_check: bool,
+    /// On a server with --prebuilt-native: go on when the operation changes the schema version. The clients of each
+    /// prebuilt platform then get 4005 and have no sync until a new bundle is published; the operation ends
+    /// done_with_errors.
+    #[arg(long)]
+    keep_prebuilt_native: bool,
+    /// Print one JSON document: `{"operation", "plan", "state", "error"}`, or `{"status": "error", "code", ...}`.
+    #[arg(long)]
+    json: bool,
+    /// With a server: answer when the operation starts, not when it ends.
+    #[arg(long)]
+    no_wait: bool,
+}
+
+impl OperationFlags {
+    /// The arguments of `package_command::operate`.
+    fn into_args(
+        self,
+        kind: ferrobase::operation::OpKind,
+        specs: Vec<String>,
+        files_gone: bool,
+    ) -> ferrobase::package_command::OperateArgs {
+        ferrobase::package_command::OperateArgs {
+            app: self.app,
+            data: self.data,
+            kind,
+            specs,
+            dry_run: self.dry_run,
+            allow_data_loss: self.allow_data_loss,
+            files_gone,
+            skip_memory_check: self.skip_memory_check,
+            keep_prebuilt_native: self.keep_prebuilt_native,
+            json: self.json,
+            no_wait: self.no_wait,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -1062,7 +1176,11 @@ impl Command {
                 | MigrateCommand::Down { json, .. } => *json,
             },
             Command::Package { command } => match command {
-                PackageCommand::List { json, .. } | PackageCommand::Check { json, .. } => *json,
+                PackageCommand::List { json, .. } | PackageCommand::Check { json, .. } | PackageCommand::Ops { json, .. } => *json,
+                PackageCommand::Install { op, .. }
+                | PackageCommand::Upgrade { op, .. }
+                | PackageCommand::Downgrade { op, .. }
+                | PackageCommand::Uninstall { op, .. } => op.json,
             },
             Command::Data { command: DataCommand::NewId { json, .. } | DataCommand::Reindex { json, .. } } => *json,
             Command::Dev { command: Some(DevCommand::Device { json, .. } | DevCommand::Trust { json, .. }), .. } => *json,
@@ -1533,6 +1651,8 @@ async fn run(
             allow_acl,
             source_maps,
             prebuilt,
+            allow_downgrade,
+            allow_uninstall,
             tombstone_retention_days,
             write_key_retention_days,
             allow_origin,
@@ -1633,6 +1753,8 @@ async fn run(
                 allow_acl,
                 seed: None,
                 seed_on_start: None,
+                allow_downgrade,
+                allow_uninstall,
                 #[cfg(feature = "test-support")]
                 test: ferrobase::TestSeams {
                     hold_start: test_hold_start,
@@ -1731,6 +1853,19 @@ async fn run(
         Command::Package { command } => match command {
             PackageCommand::List { data, json } => ferrobase::package_command::list(&data, json).await,
             PackageCommand::Check { app, json } => ferrobase::package_command::check(&app, json).await,
+            PackageCommand::Install { specs, op } => {
+                ferrobase::package_command::operate(op.into_args(ferrobase::operation::OpKind::Install, specs, false)).await
+            }
+            PackageCommand::Upgrade { specs, op } => {
+                ferrobase::package_command::operate(op.into_args(ferrobase::operation::OpKind::Upgrade, specs, false)).await
+            }
+            PackageCommand::Downgrade { specs, op } => {
+                ferrobase::package_command::operate(op.into_args(ferrobase::operation::OpKind::Downgrade, specs, false)).await
+            }
+            PackageCommand::Uninstall { names, files_gone, op } => {
+                ferrobase::package_command::operate(op.into_args(ferrobase::operation::OpKind::Uninstall, names, files_gone)).await
+            }
+            PackageCommand::Ops { id, data, json } => ferrobase::package_command::ops(&data, id.as_deref(), json).await,
         },
         Command::Data { command: DataCommand::NewId { data, json } } => ferrobase::data_command::new_id(&data, json),
         Command::Data { command: DataCommand::Reindex { app, data, collection, check, json } } => {

@@ -401,6 +401,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     // Part 1c (the merge of 2026-12-12): a write with the impersonation mark takes its authority as `write_keyed_with`
     // does; the user of `write_keyed_marked` has the rules of that user.
     ("database::Database::write_keyed_marked_with", Bound::Authority),
+    ("database::Database::write_keyed_marked_stamped", Bound::Authority),
     ("database::Database::write_keyed_marked", Bound::User),
     (
         "database::Database::system_write",
@@ -454,6 +455,15 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("server_read::Database::expand_records", Bound::Authority),
     ("server_read::Database::stored_rows", Bound::User),
     ("database::Database::schema", Bound::NoRows),
+    ("database::Database::access", Bound::NoRows),
+    ("database::Database::served", Bound::NoRows),
+    ("database::Database::write_generation", Bound::NoRows),
+    (
+        "database::Database::operation",
+        Bound::Unruled(
+            "a package operation (plan 4c, ruling 17): the raw writer connection in the system scope, with capture off; not for serving clients",
+        ),
+    ),
     ("database::Database::close", Bound::NoRows),
     ("database::Database::wait_for_writer_end", Bound::NoRows),
     // `_jobs` holds no record of a collection: an enqueue is server code's own, with full authority by design.
@@ -507,6 +517,49 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("package_lock::replace_lock_on", Bound::Unruled("writes the lockfile table only: no row of a collection")),
     ("database::Database::lock_rows", Bound::Unruled("reads the lockfile table only: no row of a collection")),
     ("database::Database::package_rows", Bound::Unruled("reads the table of the installed packages only: no row of a collection")),
+    // Plan 4c, Task 4: the record of package operations and the clean-up of an uninstall. Each reads or writes a table of the
+    // server only, on the connection that it is given or through the writer; none reaches a row of a collection.
+    (
+        "packages::record_on",
+        Bound::Unruled("writes the table of the installed packages only, in the transaction of the caller: no row of a collection"),
+    ),
+    (
+        "packages::remove_on",
+        Bound::Unruled("deletes one row of the table of the installed packages only, in the transaction of the caller"),
+    ),
+    ("package_ops::op_begin_on", Bound::Unruled("writes the record of package operations only: no row of a collection")),
+    ("package_ops::op_set_on", Bound::Unruled("writes the record of package operations only: no row of a collection")),
+    ("package_ops::op_backup_on", Bound::Unruled("writes the record of package operations only: no row of a collection")),
+    ("package_ops::op_end_on", Bound::Unruled("writes the record of package operations only: no row of a collection")),
+    ("package_ops::Database::op_begin", Bound::Unruled("writes the record of package operations only: no row of a collection")),
+    ("package_ops::Database::op_set", Bound::Unruled("writes the record of package operations only: no row of a collection")),
+    ("package_ops::Database::op_backup", Bound::Unruled("writes the record of package operations only: no row of a collection")),
+    ("package_ops::Database::op_end", Bound::Unruled("writes the record of package operations only: no row of a collection")),
+    ("package_ops::Database::op", Bound::Unruled("reads the record of package operations only: no row of a collection")),
+    ("package_ops::Database::ops", Bound::Unruled("reads the record of package operations only: no row of a collection")),
+    ("package_ops::Database::interrupt_ops", Bound::Unruled("writes the record of package operations only: no row of a collection")),
+    ("package_ops::interrupt_ops_on", Bound::Unruled("writes the record of package operations only: no row of a collection")),
+    ("package_ops::op_on", Bound::Unruled("reads the record of package operations only: no row of a collection")),
+    ("package_ops::ops_on", Bound::Unruled("reads the record of package operations only: no row of a collection")),
+    (
+        "uninstall::owned_names_on",
+        Bound::Unruled("reads `sqlite_schema` only, on the connection that it is given: it names objects and reads no row"),
+    ),
+    (
+        "uninstall::owned_on",
+        Bound::Unruled("counts the objects and the core rows of one package on the connection that it is given: it returns no row"),
+    ),
+    (
+        "uninstall::file_blobs_on",
+        Bound::Unruled("reads the references of files only, on the connection that it is given: no row of a collection"),
+    ),
+    (
+        "uninstall::uninstall_on",
+        Bound::Unruled(
+            "deletes the core rows of one package (not a row of a collection) in the migration transaction of an uninstall, in the system scope; its downs drop the tables",
+        ),
+    ),
+    ("uninstall::count_rows_on", Bound::Unruled("counts the cells of a table that the package owns by `dbstat`: it returns no row")),
     ("database::Database::record_packages", Bound::Unruled("writes the table of the installed packages only: no row of a collection")),
     // Plan 4d, Task 5: the record of seeding. A seed run is server code with full authority (spec 15.1).
     ("database::Database::begin_seed_run", Bound::Unruled("writes the table of the seed runs only: no row of a collection")),

@@ -176,6 +176,7 @@ fn bundle_of(entries: &[(&str, String)]) -> Bundle {
             .collect(),
         access: access(),
         build_id: "primitives".to_string(),
+        step_modules: Default::default(),
     }
 }
 

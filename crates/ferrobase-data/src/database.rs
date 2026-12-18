@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Sender},
     },
@@ -1001,6 +1001,50 @@ pub enum WriterError {
     /// that only it can give.
     #[error("the database writer was called from the writer thread; the call would wait for itself")]
     OnWriterThread,
+}
+
+/// What the database serves after an operation commits ([`Database::operation`]): the schema and the record layer of
+/// the packages.
+pub struct NextGeneration {
+    /// The schema of the set after the operation.
+    pub schema: Schema,
+    /// The installed packages and their peers after the operation (`Options::packages`).
+    pub access: Option<Arc<PackageAccess>>,
+}
+
+/// The failure of an operation ([`Database::operation`]): the error of its work, or the error of the writer.
+#[derive(Debug, thiserror::Error)]
+pub enum OperationError {
+    /// The work gave this error: nothing was installed and the swap did not run.
+    #[error("{0}")]
+    Work(String),
+    /// The writer failed before, during or after the work (see [`Database::operation`]).
+    #[error(transparent)]
+    Writer(#[from] WriterError),
+}
+
+/// The schema and the record layer of the packages, as one value: they change together.
+type Generation = (Arc<Schema>, Option<Arc<PackageAccess>>);
+
+/// What the database serves now: the schema and the record layer of the packages, behind one lock, so that no reader
+/// sees the schema of one operation with the access of another. The writer thread replaces both after an operation and
+/// before its next command ([`Database::operation`]); a reader takes the value once for each call.
+struct Served {
+    current: RwLock<Generation>,
+    /// The number of the generation of the writer: 0 at the open, one more at each operation that installed its next
+    /// generation (I1 of the review of Task 12 of plan 4c). A sync write carries the number under which the hub decided
+    /// its guards; the writer refuses one of an older number.
+    stamp: std::sync::atomic::AtomicU64,
+}
+
+impl Served {
+    fn snapshot(&self) -> Generation {
+        self.current.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    fn install(&self, generation: Generation) {
+        *self.current.write().unwrap_or_else(std::sync::PoisonError::into_inner) = generation;
+    }
 }
 
 /// How the writer thread ended (`Database::wait_for_writer_end`).
@@ -2923,6 +2967,9 @@ pub(crate) struct WriteCommand {
     claim: Option<Arc<WriteClaim>>,
     /// The mark of a write of an impersonation session (part 1c, spec 21).
     mark: Option<CommitMark>,
+    /// The generation of the writer under which the sync hub decided the guards of the write (`Served::stamp`); `None`
+    /// for a write that no guard decision of the hub precedes.
+    decided: Option<u64>,
     span: crate::TraceContext,
     reply: Sender<Result<Written, WriteError>>,
 }
@@ -3011,6 +3058,16 @@ pub(crate) enum WriterCommand {
     Sql(Box<SqlCommand>),
     Run {
         job: Box<dyn FnOnce(&mut Connection) + Send>,
+        span: crate::TraceContext,
+        done: Sender<Result<(), WriterError>>,
+    },
+    /// A package operation (`Database::operation`, ruling 17 of plan 4c): `job` runs on the closure path of `Run`, in
+    /// the auth scope. When it gives true (its work succeeded), the writer installs `next` and calls `swap` before it
+    /// takes the next command.
+    Operation {
+        job: Box<dyn FnOnce(&mut Connection) -> bool + Send>,
+        next: Box<NextGeneration>,
+        swap: Box<dyn FnOnce() + Send>,
         span: crate::TraceContext,
         done: Sender<Result<(), WriterError>>,
     },
@@ -3269,7 +3326,9 @@ impl WalCeiling {
 /// every reader.
 pub struct Database {
     dir: PathBuf,
-    schema: Arc<Schema>,
+    /// The schema and the record layer of now; the writer thread holds the same cell and replaces both after an
+    /// operation.
+    served: Arc<Served>,
     pub(crate) writer: Sender<WriterCommand>,
     /// Taken by the first `shutdown`.
     writer_thread: Mutex<Option<JoinHandle<()>>>,
@@ -3404,6 +3463,7 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag) -> Result<Connection, O
     conn.execute_batch(crate::cron::CRON_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::packages::PACKAGES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::package_lock::PACKAGE_LOCK_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::package_ops::PACKAGE_OPS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::seeded::SEEDED_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::files::FILES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
@@ -3536,6 +3596,113 @@ fn restore_writer(conn: &Connection) -> Result<(), String> {
     }
 }
 
+/// The parts of the writer that the closure path of `with_writer` and of `operation` uses.
+struct ClosureSide<'a> {
+    capture: &'a Capture,
+    guard: Option<AuthGuard>,
+    scope: &'a ScopeFlag,
+    again: &'a AtomicBool,
+    on_user_changes: &'a (dyn Fn(Vec<UserChange>) + Send),
+}
+
+/// How the closure path ended.
+enum ClosureEnd<R> {
+    /// The marker could not be set: the closure did not run.
+    NotRun(WriterError),
+    /// The connection cannot be restored: the writer stops.
+    Died,
+    /// The closure ran: its result (or its panic), and the end of the closure (the horizon and the marker).
+    Ran { ran: std::thread::Result<R>, raised: Result<(), WriterError> },
+}
+
+/// The closure path of the writer (`Database::with_writer`, `Database::operation`): `job` runs with change capture off,
+/// between the marker of a closure and its end. `in_scope` runs `job` in the auth scope (an operation). After `job`, also
+/// when it panicked, the connection is restored (`restore_writer`), the horizon rises when `job` changed a row, the chain
+/// of the authorizer is set again, and the changes of `users` that `job` wrote go out. The caller reads the columns.
+fn closure_path<R>(conn: &mut Connection, side: &ClosureSide<'_>, in_scope: bool, job: impl FnOnce(&mut Connection) -> R) -> ClosureEnd<R> {
+    let ClosureSide { capture, guard, scope, again, on_user_changes } = *side;
+    let auth = Auth { guard: guard.as_ref(), scope, again };
+    // The closure's writes are not changes of clients: capture is off while it runs, and
+    // anything recorded before it is dropped.
+    capture.clear();
+    capture.set_enabled(false);
+    capture.take_unrecorded();
+    // The marker, in its own transaction before the closure: a crash before `end_closure`
+    // leaves it, and the next open raises the horizon.
+    if let Err(error) = conn.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES (?1, 1)", [DIRTY]) {
+        tracing::error!(error = %error, "the marker of a closure cannot be set; the closure does not run");
+        capture.set_enabled(true);
+        return ClosureEnd::NotRun(WriterError::Storage(error));
+    }
+    // The last change row before the closure: after it, the rows that its raw SQL added are given.
+    let mark = changes_before(conn, auth);
+    let ran = {
+        let _scope = in_scope.then(|| scope.enter());
+        std::panic::catch_unwind(AssertUnwindSafe(|| job(conn)))
+    };
+    if in_scope {
+        // A statement that the scope let pass must not be found again in the cache outside it.
+        conn.flush_prepared_statement_cache();
+    }
+    // In the scope: the guard refuses a pragma that sets a value, and the restore may set one.
+    let restored = {
+        let _scope = scope.enter();
+        restore_writer(conn)
+    };
+    if let Err(problem) = restored {
+        // Serving clients on this connection would lose cascades or keep a transaction
+        // open, so the writer stops: every later call gets its "stopped" error.
+        tracing::error!(problem = %problem, "the writer connection cannot be restored after a closure; the writer stops");
+        return ClosureEnd::Died;
+    }
+    capture.set_enabled(true);
+    capture.clear();
+    // The closure's row changes have no `_seq` and no tombstone: no delta may start below
+    // them, so the horizon rises here, also when the closure panicked after a change.
+    // This runs on the writer thread right after the closure and before any other
+    // command, so no batch commits in between. The raise and the clear of the marker are
+    // one transaction; a crash before it leaves the marker, and the next open raises the
+    // horizon (`open_writer_connection`).
+    let changed = capture.take_unrecorded() > 0;
+    let raised = end_closure(conn, changed).map_err(|error| {
+        tracing::error!(error = %error, changed, "the closure's marker was not cleared");
+        WriterError::Storage(error)
+    });
+    // The closure may have set another authorizer, or none: once the auth crate gave the guard, the chain is
+    // set again with the guard as its layer (spec 5.5 of 1c; the chain of 3a). With no guard the chain stays
+    // as the closures left it: a layer that a closure installed stays for later statements.
+    if guard.is_some() {
+        crate::guard::install_chain(conn, guard, scope);
+    }
+    // Raw SQL makes no commit, so the changes of `users` that its triggers wrote go now (ruling R-f).
+    changes_after(conn, auth, mark, on_user_changes);
+    ClosureEnd::Ran { ran, raised }
+}
+
+/// The status of a closure after its columns were read: a panic, the error of the columns, or the end of the closure.
+fn closure_status<R>(
+    ran: std::thread::Result<R>,
+    raised: Result<(), WriterError>,
+    columns_read: rusqlite::Result<BTreeMap<CollectionName, Vec<String>>>,
+    columns: &mut BTreeMap<CollectionName, Vec<String>>,
+) -> Result<(), WriterError> {
+    match (ran, columns_read) {
+        (Err(payload), fresh) => {
+            if let Ok(fresh) = fresh {
+                *columns = fresh;
+            }
+            let message = panic_message(payload);
+            tracing::error!(panic = %message, "a closure on the writer thread panicked");
+            Err(WriterError::Panicked(message))
+        }
+        (Ok(_), Ok(fresh)) => {
+            *columns = fresh;
+            raised
+        }
+        (Ok(_), Err(error)) => Err(WriterError::Columns(error)),
+    }
+}
+
 /// What the trim keeps, and for how long (`Options`).
 struct Retention {
     tombstones: Duration,
@@ -3592,18 +3759,20 @@ struct WriterSide {
     wal: WalCeiling,
     scope: ScopeFlag,
     again: Arc<AtomicBool>,
+    /// The cell of `Database::served`: an operation replaces its values before the swap.
+    served: Arc<Served>,
 }
 
 fn writer_loop(
     mut conn: Connection,
-    schema: Arc<Schema>,
+    mut schema: Arc<Schema>,
     mut columns: BTreeMap<CollectionName, Vec<String>>,
     commands: mpsc::Receiver<WriterCommand>,
     options: Options,
     wake: &tokio::sync::watch::Sender<u64>,
     side: WriterSide,
 ) -> WriterEnd {
-    let WriterSide { mut wal, scope, again } = side;
+    let WriterSide { mut wal, scope, again, served } = side;
     #[cfg(any(test, feature = "test-support"))]
     let Options {
         on_commit,
@@ -3617,7 +3786,7 @@ fn writer_loop(
         hook_timer,
         request_fault,
         on_user_changes,
-        packages,
+        mut packages,
         seed,
     } = options;
     #[cfg(not(any(test, feature = "test-support")))]
@@ -3633,7 +3802,7 @@ fn writer_loop(
             hook_limits,
             hook_timer,
             on_user_changes,
-            packages,
+            mut packages,
             seed,
         },
         request_fault,
@@ -3661,8 +3830,12 @@ fn writer_loop(
     let capture = Capture::default();
     capture.install(&conn);
     let triggers = TriggerMap::default();
-    let tables = table_names(&schema);
-    let file_fields = crate::files::refs::file_fields(&schema);
+    // The values that the schema fixes (fact B7 of plan 4c): an operation replaces each of them, and `columns`, before
+    // its swap. The capture's hook sees every table; `tables` and `columns` map its changes to collections.
+    let mut tables = table_names(&schema);
+    let mut file_fields = crate::files::refs::file_fields(&schema);
+    // The number of the generation of the writer (`Served::stamp`).
+    let mut stamp = served.stamp.load(std::sync::atomic::Ordering::SeqCst);
     while let Ok(command) = commands.recv() {
         match command {
             // An empty batch with a key runs the path below: its key must hold its answer (spec 2a section 9).
@@ -3670,8 +3843,17 @@ fn writer_loop(
                 let _ = write.reply.send(read_seq(&conn).map(|seq| Written { seq, records: Vec::new() }).map_err(write_storage));
             }
             WriterCommand::Write(write) => {
-                let WriteCommand { authority, origin, ops, key, mut session, records, claim, mark, span, reply } = *write;
+                let WriteCommand { authority, origin, ops, key, mut session, records, claim, mark, decided, span, reply } = *write;
                 let _entered = span.enter();
+                // The hub decided its guards under another generation (an operation swapped the server code since): the
+                // write is not run and not stored; the client sends it again under the new generation (I1 of the review
+                // of Task 12 of plan 4c).
+                if decided.is_some_and(|decided| decided != stamp) {
+                    drop(session);
+                    tracing::debug!(request_id = %origin.request_id, "a write decided under an older generation is refused as busy");
+                    let _ = reply.send(Err(WriteError::Busy));
+                    continue;
+                }
                 let mark = match mark_row(authority.user(), (mark.as_ref(), origin.mark.as_ref()), guard.as_ref(), &scope) {
                     Ok(mark) => mark,
                     Err(error) => {
@@ -3923,73 +4105,69 @@ fn writer_loop(
             }
             WriterCommand::Run { job, span, done } => {
                 let _entered = span.enter();
-                // The closure's writes are not changes of clients: capture is off while it runs, and
-                // anything recorded before it is dropped.
-                capture.clear();
-                capture.set_enabled(false);
-                capture.take_unrecorded();
-                // The marker, in its own transaction before the closure: a crash before `end_closure`
-                // leaves it, and the next open raises the horizon.
-                if let Err(error) = conn.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES (?1, 1)", [DIRTY]) {
-                    tracing::error!(error = %error, "the marker of a closure cannot be set; the closure does not run");
-                    capture.set_enabled(true);
-                    let _ = done.send(Err(WriterError::Storage(error)));
-                    continue;
-                }
-                // The last change row before the closure: after it, the rows that its raw SQL added are given.
-                let mark = changes_before(&conn, Auth { guard: guard.as_ref(), scope: &scope, again: &again });
-                let ran = std::panic::catch_unwind(AssertUnwindSafe(|| job(&mut conn)));
-                // In the scope: the guard refuses a pragma that sets a value, and the restore may set one.
-                let restored = {
-                    let _scope = scope.enter();
-                    restore_writer(&conn)
+                let side = ClosureSide { capture: &capture, guard, scope: &scope, again: &again, on_user_changes: &*on_user_changes };
+                let status = match closure_path(&mut conn, &side, false, job) {
+                    ClosureEnd::NotRun(error) => Err(error),
+                    ClosureEnd::Died => {
+                        let _ = done.send(Err(WriterError::Stopped));
+                        died = true;
+                        break;
+                    }
+                    // The closure may have made or changed tables, also when it panicked after that.
+                    ClosureEnd::Ran { ran, raised } => closure_status(ran, raised, load_columns(&conn, &schema), &mut columns),
                 };
-                if let Err(problem) = restored {
-                    // Serving clients on this connection would lose cascades or keep a transaction
-                    // open, so the writer stops: every later call gets its "stopped" error.
-                    tracing::error!(problem = %problem, "the writer connection cannot be restored after a closure; the writer stops");
-                    let _ = done.send(Err(WriterError::Stopped));
-                    died = true;
-                    break;
-                }
-                capture.set_enabled(true);
-                capture.clear();
-                // The closure's row changes have no `_seq` and no tombstone: no delta may start below
-                // them, so the horizon rises here, also when the closure panicked after a change.
-                // This runs on the writer thread right after the closure and before any other
-                // command, so no batch commits in between. The raise and the clear of the marker are
-                // one transaction; a crash before it leaves the marker, and the next open raises the
-                // horizon (`open_writer_connection`).
-                let changed = capture.take_unrecorded() > 0;
-                let raised = end_closure(&mut conn, changed).map_err(|error| {
-                    tracing::error!(error = %error, changed, "the closure's marker was not cleared");
-                    WriterError::Storage(error)
-                });
-                // The closure may have made or changed tables, also when it panicked after that.
-                let columns_read = load_columns(&conn, &schema);
-                let status = match (ran, columns_read) {
-                    (Err(payload), fresh) => {
-                        if let Ok(fresh) = fresh {
-                            columns = fresh;
+                let _ = done.send(status);
+            }
+            WriterCommand::Operation { job, next, swap, span, done } => {
+                let _entered = span.enter();
+                let side = ClosureSide { capture: &capture, guard, scope: &scope, again: &again, on_user_changes: &*on_user_changes };
+                let status = match closure_path(&mut conn, &side, true, job) {
+                    ClosureEnd::NotRun(error) => Err(error),
+                    ClosureEnd::Died => {
+                        // The writer stops; nothing is installed and the swap does not run.
+                        let _ = done.send(Err(WriterError::Stopped));
+                        died = true;
+                        break;
+                    }
+                    ClosureEnd::Ran { ran: Ok(true), raised } => {
+                        // The work committed its transaction: the database now has the tables of `next`, so each
+                        // value that the schema fixes follows it (fact B7), also when the end of the closure failed.
+                        let NextGeneration { schema: next_schema, access } = *next;
+                        let next_schema = Arc::new(next_schema);
+                        match load_columns(&conn, &next_schema) {
+                            Ok(fresh) => columns = fresh,
+                            Err(error) => {
+                                // The new tables cannot be mapped to their collections: a writer that served on would
+                                // lose their changes with no error. It stops; the next start reads the columns again.
+                                tracing::error!(error = %error, "the columns of the new schema cannot be read after an operation committed; the writer stops");
+                                let _ = done.send(Err(WriterError::Stopped));
+                                died = true;
+                                break;
+                            }
                         }
-                        let message = panic_message(payload);
-                        tracing::error!(panic = %message, "a closure on the writer thread panicked");
-                        Err(WriterError::Panicked(message))
+                        schema = next_schema;
+                        tables = table_names(&schema);
+                        file_fields = crate::files::refs::file_fields(&schema);
+                        packages = access;
+                        served.install((schema.clone(), packages.clone()));
+                        // A write that the hub decided before this point carries an older number: it is refused below.
+                        stamp = served.stamp.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        // On the writer thread, before the next command: no command sees the old values after it.
+                        match std::panic::catch_unwind(AssertUnwindSafe(swap)) {
+                            Ok(()) => raised,
+                            Err(payload) => {
+                                let message = panic_message(payload);
+                                tracing::error!(panic = %message, "the swap of an operation panicked");
+                                // Both causes go back: the caller must know that the swap did not complete.
+                                let before = raised.err().map(|error| format!("{error}; ")).unwrap_or_default();
+                                Err(WriterError::Panicked(format!("{before}the swap panicked: {message}")))
+                            }
+                        }
                     }
-                    (Ok(()), Ok(fresh)) => {
-                        columns = fresh;
-                        raised
-                    }
-                    (Ok(()), Err(error)) => Err(WriterError::Columns(error)),
+                    // The work gave `Err` (its transaction rolled back) or panicked: nothing is installed and the swap
+                    // does not run.
+                    ClosureEnd::Ran { ran, raised } => closure_status(ran, raised, load_columns(&conn, &schema), &mut columns),
                 };
-                // The closure may have set another authorizer, or none: once the auth crate gave the guard, the chain is
-                // set again with the guard as its layer (spec 5.5 of 1c; the chain of 3a). With no guard the chain stays
-                // as the closures left it: a layer that a closure installed stays for later statements.
-                if guard.is_some() {
-                    crate::guard::install_chain(&conn, guard, &scope);
-                }
-                // Raw SQL makes no commit, so the changes of `users` that its triggers wrote go now (ruling R-f).
-                changes_after(&conn, Auth { guard: guard.as_ref(), scope: &scope, again: &again }, mark, &*on_user_changes);
                 let _ = done.send(status);
             }
             WriterCommand::Trim { span, reply } => {
@@ -4564,6 +4742,8 @@ pub(crate) fn aggregate_on(
 /// What the checks of an ordered query give (`Database::ordered_read`), for its read in a transaction
 /// (`Database::read_window`).
 struct OrderedRead<'a> {
+    /// The schema of the read: the one that the caller took for it.
+    schema: &'a Schema,
     definition: &'a Collection,
     filter: Option<&'a Expr>,
     order: CheckedOrder<'a>,
@@ -4954,6 +5134,9 @@ impl Database {
         let data_dir = dir.to_path_buf();
         let schema = Arc::new(schema);
         let writer_schema = schema.clone();
+        let served =
+            Arc::new(Served { current: RwLock::new((schema, options.packages.clone())), stamp: std::sync::atomic::AtomicU64::new(0) });
+        let writer_served = served.clone();
         let (durability, wal_ceiling) = (options.durability, options.wal_ceiling);
         let again = Arc::new(AtomicBool::new(false));
         let writer_again = again.clone();
@@ -4986,7 +5169,7 @@ impl Database {
                     Ok((conn, columns)) => {
                         let _ = ready_tx.send(Ok(()));
                         let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            let side = WriterSide { wal, scope, again: writer_again };
+                            let side = WriterSide { wal, scope, again: writer_again, served: writer_served };
                             writer_loop(conn, writer_schema, columns, commands, options, &writer_wake, side)
                         }));
                         let end = match run {
@@ -5014,7 +5197,7 @@ impl Database {
         let readers = (0..READERS).map(|_| open_reader(dir)).collect::<Result<Vec<_>, _>>()?;
         Ok(Database {
             dir: dir.to_path_buf(),
-            schema,
+            served,
             writer,
             writer_thread_id,
             writer_thread: Mutex::new(Some(writer_thread)),
@@ -5336,7 +5519,7 @@ impl Database {
         scope: PackageScope,
         work: impl FnOnce(&rusqlite::Transaction<'_>, bool) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<T, WriteError> {
-        if !self.schema.collections.contains_key(collection) {
+        if !self.schema().collections.contains_key(collection) {
             return Err(WriteError::UnknownCollection(collection.clone()));
         }
         if !scope.access.can_address(&scope.package, collection.package()) {
@@ -5345,11 +5528,15 @@ impl Database {
                 message: format!("the package {} cannot name the collection {collection}: its package is not a peer", scope.package),
             });
         }
-        let (schema, name) = (self.schema.clone(), collection.clone());
+        let name = collection.clone();
         let (env, id) = (env.to_string(), RowId::from(id));
         let package = scope.package.to_string();
         let scope = Arc::new(scope);
+        let served = self.served.clone();
         let (_, value) = self.system_write_job((false, true), None, Vec::new(), move |tx| {
+            // On the writer thread: the schema of the tables that this transaction sees. An operation that ran after the
+            // check above has replaced it before this job.
+            let schema = served.snapshot().0;
             let Some(spec) = schema.collections.get(&name) else {
                 return Err(WriteError::UnknownCollection(name));
             };
@@ -5646,6 +5833,60 @@ impl Database {
         answer.recv().map_err(|_| WriterError::Stopped)
     }
 
+    /// One writer command for a package operation (ruling 17 of plan 4c): the client writes that come after it wait in
+    /// the writer's queue until it ends, and then meet the new schema.
+    ///
+    /// On the writer thread, `work` runs in the system scope (the auth scope, so a migration can turn the foreign keys
+    /// off and change a private table after the guard) with change capture off, on the closure path of
+    /// [`Database::with_writer`]: afterwards the writer rolls back a transaction that `work` left open, restores the
+    /// pragmas and the defensive setting, raises the horizon when `work` changed a row, and sets the authorizer chain
+    /// again. When `work` gives `Ok` (it committed), the writer installs `next` (the schema of the writer and of the
+    /// readers, the tables of the change capture, the file fields, the record layer of the packages, and the columns)
+    /// and then calls `swap`, both before it takes the next command. When `work` gives `Err` or panics, nothing is
+    /// installed and `swap` is not called.
+    ///
+    /// The contract of `work`: it gives `Err` (or panics) only when its transaction rolled back, and `Ok` only when it
+    /// committed. A work that commits and then gives `Err` leaves new tables under the old schema, which nothing here
+    /// can see. When the columns of `next` cannot be read after a committed work, the writer stops (as for a connection
+    /// that cannot be restored): nothing is installed, `swap` does not run, and the next start reads the schema again.
+    ///
+    /// `swap` runs on the writer thread: it must only replace values in memory, and it must not take a lock that a
+    /// caller of the writer can hold while it waits for its answer.
+    ///
+    /// # Errors
+    ///
+    /// [`OperationError::Work`] with the error of `work`. [`OperationError::Writer`]: `OnWriterThread` for a call from the
+    /// writer thread; `Stopped` when the writer has stopped or stops now; `Panicked` when `work` panicked, or when `swap`
+    /// panicked (its text then also holds an earlier error of the end of the closure); and `Storage` when the end of the
+    /// closure (the horizon, the marker) failed after a `work` that gave `Ok`: `next` is then installed and `swap` ran,
+    /// because the commit stands.
+    pub fn operation<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> Result<T, String> + Send + 'static,
+        next: NextGeneration,
+        swap: impl FnOnce() + Send + 'static,
+    ) -> Result<T, OperationError> {
+        self.not_on_writer()?;
+        let (reply, answer) = mpsc::channel();
+        let job: Box<dyn FnOnce(&mut Connection) -> bool + Send> = Box::new(move |conn| {
+            let result = work(conn);
+            let worked = result.is_ok();
+            let _ = reply.send(result);
+            worked
+        });
+        let (done, status) = mpsc::channel();
+        let command =
+            WriterCommand::Operation { job, next: Box::new(next), swap: Box::new(swap), span: crate::TraceContext::capture(), done };
+        self.writer.send(command).map_err(|_| WriterError::Stopped)?;
+        let status = status.recv().map_err(|_| WriterError::Stopped)?;
+        // The job sent its result before `done`, or it did not run (or panicked) and sent nothing: the receive does not wait.
+        match answer.recv() {
+            Ok(Err(message)) => Err(OperationError::Work(message)),
+            Ok(Ok(value)) => status.map(|()| value).map_err(OperationError::from),
+            Err(_) => Err(OperationError::Writer(status.err().unwrap_or(WriterError::Stopped))),
+        }
+    }
+
     /// A write batch of the server (part 1c, spec 5.4): no row rule, no field write rule and no hook run (the ops have
     /// full authority and no session, see `system_batch`); the type and required-field checks run, and the change capture
     /// is on, as for [`Database::write`]. `also` runs on
@@ -5910,8 +6151,8 @@ impl Database {
     }
 
     /// The collection's definition, or `UnknownCollection`.
-    pub(crate) fn definition(&self, collection: &CollectionName) -> Result<&Collection, QueryError> {
-        self.schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.clone()))
+    pub(crate) fn definition<'s>(schema: &'s Schema, collection: &CollectionName) -> Result<&'s Collection, QueryError> {
+        schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.clone()))
     }
 
     /// The source (what follows `FROM`, aliased [`ROW_ALIAS`]), the read rule and the filter as one
@@ -5931,33 +6172,33 @@ impl Database {
     /// query functions that only the sync server calls take a `&User` and pass `Authority::User` (decision
     /// D4 of the plan of part 3a), so that their signatures and their about 75 call sites do not change.
     pub(crate) fn condition<'a>(
-        &self,
+        schema: &Schema,
         definition: &'a Collection,
         authority: &Authority,
         collection: &CollectionName,
         filter: Option<&Expr>,
         order: CheckedOrder<'_>,
     ) -> Result<Condition<'a>, QueryError> {
-        condition_in(&self.schema, definition, authority, collection, filter, order)
+        condition_in(schema, definition, authority, collection, filter, order)
     }
 
     /// `condition` for a client filter, in id order, after `Collection::check_filter`. With a window,
     /// the condition is the filter AND the window's range (`effective_filter`): the range is built here
     /// from the window's order and end, which `Collection::check_order` checks, and it does not go
     /// through `check_filter`, whose operator rules are for client filters.
-    fn checked_condition(
-        &self,
+    fn checked_condition<'s>(
+        schema: &'s Schema,
         authority: &Authority,
         collection: &CollectionName,
         filter: Option<&Expr>,
         window: Option<&Window>,
-    ) -> Result<Condition<'_>, QueryError> {
-        let definition = self.definition(collection)?;
+    ) -> Result<Condition<'s>, QueryError> {
+        let definition = Self::definition(schema, collection)?;
         if let Some(filter) = filter {
             definition.check_filter_for(filter, authority).map_err(QueryError::InvalidExpression)?;
         }
         let Some(window) = window else {
-            return self.condition(definition, authority, collection, filter, CheckedOrder::ID);
+            return Self::condition(schema, definition, authority, collection, filter, CheckedOrder::ID);
         };
         definition.checked_order(&window.order, &window.extent(), authority).map_err(QueryError::InvalidOrder)?;
         let combined = effective_filter(filter, &window.order, &window.end);
@@ -5965,7 +6206,7 @@ impl Database {
         if combined.as_ref().is_some_and(|tree| tree.node_count() > MAX_NODES) {
             return Err(QueryError::InvalidExpression(ExprError::TooLarge));
         }
-        self.condition(definition, authority, collection, combined.as_ref(), CheckedOrder::ID)
+        Self::condition(schema, definition, authority, collection, combined.as_ref(), CheckedOrder::ID)
     }
 
     /// The rows of `collection` that the read rule lets `user` see and that match `filter`, with the
@@ -6014,8 +6255,9 @@ impl Database {
         filter: Option<&Expr>,
         window: Option<&Window>,
     ) -> Result<Snapshot, QueryError> {
-        let condition = self.checked_condition(authority, collection, filter, window)?;
-        let dependent = self.schema.is_dependent(collection);
+        let schema = self.schema();
+        let condition = Self::checked_condition(&schema, authority, collection, filter, window)?;
+        let dependent = schema.is_dependent(collection);
         let snapshot = self.with_reader(|conn| {
             // The first read of the transaction fixes its snapshot; the rows come from the same one.
             let seq = read_seq(conn)?;
@@ -6058,14 +6300,15 @@ impl Database {
         extent: &Extent,
     ) -> Result<OrderedSnapshot, QueryError> {
         let authority = &Authority::User(user.clone());
-        let read = self.ordered_read(authority, collection, filter, order, extent)?;
+        let schema = self.schema();
+        let read = Self::ordered_read(&schema, authority, collection, filter, order, extent)?;
         let snapshot = self.with_reader(|conn| {
             // The first read of the transaction fixes its snapshot; both statements read the same one.
             let seq = read_seq(conn)?;
-            let (rows, end) = self.read_window(conn, authority, collection, &read)?;
+            let (rows, end) = Self::read_window(conn, authority, collection, &read)?;
             Ok(OrderedSnapshot { rows, seq, end })
         })?;
-        let dependent = self.schema.is_dependent(collection);
+        let dependent = schema.is_dependent(collection);
         let open = snapshot.end == WindowEnd::Open;
         if snapshot.rows.len() > MAX_SNAPSHOT_ROWS {
             tracing::debug!(collection = %collection, dependent, open, limit = MAX_SNAPSHOT_ROWS, "an ordered query has too many rows");
@@ -6077,14 +6320,14 @@ impl Database {
 
     /// The checks of `query_ordered`, before its read transaction.
     fn ordered_read<'a>(
-        &'a self,
+        schema: &'a Schema,
         authority: &Authority,
         collection: &CollectionName,
         filter: Option<&'a Expr>,
         order: &'a [OrderTerm],
         extent: &'a Extent,
     ) -> Result<OrderedRead<'a>, QueryError> {
-        let definition = self.definition(collection)?;
+        let definition = Self::definition(schema, collection)?;
         if let Some(filter) = filter {
             definition.check_filter_for(filter, authority).map_err(QueryError::InvalidExpression)?;
         }
@@ -6097,29 +6340,28 @@ impl Database {
             if widest.as_ref().is_some_and(|tree| tree.node_count() > MAX_NODES) {
                 return Err(QueryError::InvalidExpression(ExprError::TooLarge));
             }
-            self.condition(definition, authority, collection, widest.as_ref(), order)?;
+            Self::condition(schema, definition, authority, collection, widest.as_ref(), order)?;
         }
-        let base = self.condition(definition, authority, collection, filter, order)?;
-        Ok(OrderedRead { definition, filter, order, extent, base })
+        let base = Self::condition(schema, definition, authority, collection, filter, order)?;
+        Ok(OrderedRead { schema, definition, filter, order, extent, base })
     }
 
     /// The rows of the window of `read` and its end, in the read transaction of `conn`: the end value,
     /// then at most [`MAX_SNAPSHOT_ROWS`] + 1 rows, projected for `authority`.
     fn read_window(
-        &self,
         conn: &Connection,
         authority: &Authority,
         collection: &CollectionName,
         read: &OrderedRead<'_>,
     ) -> Result<(Vec<Row>, WindowEnd), QueryError> {
-        let OrderedRead { definition, filter, order, extent, base } = read;
+        let OrderedRead { schema, definition, filter, order, extent, base } = read;
         let end = match extent {
             Extent::All => WindowEnd::Open,
             Extent::Until(value) => WindowEnd::Until(value.clone()),
             Extent::Limit(limit) => end_value(conn, base, *order, *limit)?,
         };
         let window = effective_filter(*filter, order.terms(), &end);
-        let condition = self.condition(definition, authority, collection, window.as_ref(), *order)?;
+        let condition = Self::condition(schema, definition, authority, collection, window.as_ref(), *order)?;
         let rows = select_rows(conn, collection, &condition, Some(MAX_SNAPSHOT_ROWS + 1))?;
         Ok((projected(definition, authority, rows), end))
     }
@@ -6155,7 +6397,8 @@ impl Database {
         query: &AggregateQuery,
     ) -> Result<AggregateSnapshot, QueryError> {
         let authority = Authority::User(user.clone());
-        self.with_reader(|conn| aggregate_on(conn, &self.schema, &authority, collection, filter, query))
+        let schema = self.schema();
+        self.with_reader(|conn| aggregate_on(conn, &schema, &authority, collection, filter, query))
     }
 
     /// The rows among `ids` that the read rule lets `user` see and that match `filter`, with the
@@ -6202,7 +6445,8 @@ impl Database {
         window: Option<&Window>,
         ids: &[RowId],
     ) -> Result<Snapshot, QueryError> {
-        let condition = self.checked_condition(authority, collection, filter, window)?;
+        let schema = self.schema();
+        let condition = Self::checked_condition(&schema, authority, collection, filter, window)?;
         // Sorted by bytes, as the rows are: the chunks' rows then follow each other in id order.
         let unique: Vec<&RowId> = ids.iter().collect::<BTreeSet<_>>().into_iter().collect();
         let snapshot = self.with_reader(|conn| {
@@ -6211,7 +6455,7 @@ impl Database {
             let rows = rows_by_ids(conn, collection, &condition, authority, &unique, |_| Ok(()))?;
             Ok(Snapshot { rows, seq })
         })?;
-        let dependent = self.schema.is_dependent(collection);
+        let dependent = schema.is_dependent(collection);
         tracing::debug!(collection = %collection, dependent, ids = unique.len(), rows = snapshot.rows.len(), seq = snapshot.seq, "id query");
         Ok(snapshot)
     }
@@ -6239,18 +6483,19 @@ impl Database {
         limits: ExpandLimits,
     ) -> Result<ExpandedSnapshot, QueryError> {
         let authority = &Authority::User(user.clone());
+        let schema = self.schema();
         let root = match order {
-            None => RootRead::Plain(self.checked_condition(authority, collection, filter, None)?),
-            Some((terms, extent)) => RootRead::Ordered(self.ordered_read(authority, collection, filter, terms, extent)?),
+            None => RootRead::Plain(Self::checked_condition(&schema, authority, collection, filter, None)?),
+            Some((terms, extent)) => RootRead::Ordered(Self::ordered_read(&schema, authority, collection, filter, terms, extent)?),
         };
-        let expander = self.expander(authority, collection, plan, None, limits)?;
+        let expander = expander_in(&schema, authority, collection, plan, None, limits)?;
         let answer = self.with_reader(|conn| {
             // The first read of the transaction fixes its snapshot; the root and every node read the same one.
             let seq = read_seq(conn)?;
             let (rows, end) = match &root {
                 RootRead::Plain(condition) => (limited_rows(conn, collection, condition, authority)?, None),
                 RootRead::Ordered(read) => {
-                    let (rows, end) = self.read_window(conn, authority, collection, read)?;
+                    let (rows, end) = Self::read_window(conn, authority, collection, read)?;
                     if rows.len() > MAX_SNAPSHOT_ROWS {
                         return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
                     }
@@ -6260,7 +6505,7 @@ impl Database {
             let nodes = expander.read(conn, authority, &rows)?;
             Ok(ExpandedSnapshot { rows, end, nodes, seq })
         });
-        let dependent = self.schema.is_dependent(collection);
+        let dependent = schema.is_dependent(collection);
         match &answer {
             Ok(answer) => {
                 let (node_rows, capped) = node_counts(&answer.nodes);
@@ -6303,33 +6548,22 @@ impl Database {
         limits: ExpandLimits,
     ) -> Result<Vec<NodeRows>, QueryError> {
         let authority = &Authority::User(user.clone());
-        let expander = self.expander(authority, collection, plan, only, limits)?;
+        let schema = self.schema();
+        let expander = expander_in(&schema, authority, collection, plan, only, limits)?;
         let nodes = self.with_reader(|conn| expander.read(conn, authority, rows))?;
         let (node_rows, capped) = node_counts(&nodes);
         tracing::debug!(collection = %collection, rows = rows.len(), nodes = nodes.len(), left_out = plan.nodes.len() - nodes.len(), node_rows, capped, "expanded rows");
         Ok(nodes)
     }
 
-    /// The checked plan and the condition of each node for `user`, for `Expander::read`. A node of a
-    /// dependent collection gets no condition: it is left out.
-    fn expander<'a>(
-        &'a self,
-        authority: &Authority,
-        root: &CollectionName,
-        plan: &'a ExpandPlan,
-        only: Option<&'a BTreeSet<String>>,
-        limits: ExpandLimits,
-    ) -> Result<Expander<'a>, QueryError> {
-        expander_in(&self.schema, authority, root, plan, only, limits)
-    }
-
     /// The condition of a key read (spec section 9.1): the read rule of the key's collection AND
     /// `r."<field>" IN (SELECT value FROM json_each(?))`, with `values` bound as one JSON array, in id
-    /// order. The key is checked again against this database's schema, so the field in the SQL text is
+    /// order. The key is checked again against the schema of the read, so the field in the SQL text is
     /// a name of it.
-    fn key_condition(&self, authority: &Authority, key: &KeyField, values: &[RowId]) -> Result<Condition<'_>, QueryError> {
-        let key = self.schema.key_field(key.collection(), key.field()).map_err(QueryError::InvalidKey)?;
-        let mut condition = self.condition(self.definition(key.collection())?, authority, key.collection(), None, CheckedOrder::ID)?;
+    fn key_condition<'s>(schema: &'s Schema, authority: &Authority, key: &KeyField, values: &[RowId]) -> Result<Condition<'s>, QueryError> {
+        let key = schema.key_field(key.collection(), key.field()).map_err(QueryError::InvalidKey)?;
+        let definition = Self::definition(schema, key.collection())?;
+        let mut condition = Self::condition(schema, definition, authority, key.collection(), None, CheckedOrder::ID)?;
         // The field is a name of the schema (`key_field`), so it is safe as a quoted identifier.
         condition.sql = format!("({}) AND ({ROW_ALIAS}.\"{}\" IN (SELECT value FROM json_each(?)))", condition.sql, key.field());
         let list = serde_json::to_string(values).map_err(|error| QueryError::Internal(format!("a key list as JSON: {error}")))?;
@@ -6349,7 +6583,8 @@ impl Database {
     /// more than [`MAX_SNAPSHOT_ROWS`] rows (`QueryError::TooManyRows`), or a SQLite failure.
     pub fn query_keys(&self, user: &User, key: &KeyField, values: &[RowId]) -> Result<Snapshot, QueryError> {
         let authority = &Authority::User(user.clone());
-        let condition = self.key_condition(authority, key, values)?;
+        let schema = self.schema();
+        let condition = Self::key_condition(&schema, authority, key, values)?;
         let snapshot = self.with_reader(|conn| {
             let seq = read_seq(conn)?;
             Ok(Snapshot { rows: limited_rows(conn, key.collection(), &condition, authority)?, seq })
@@ -6375,8 +6610,9 @@ impl Database {
         limits: ExpandLimits,
     ) -> Result<ExpandedSnapshot, QueryError> {
         let authority = &Authority::User(user.clone());
-        let condition = self.key_condition(authority, key, values)?;
-        let expander = self.expander(authority, key.collection(), plan, None, limits)?;
+        let schema = self.schema();
+        let condition = Self::key_condition(&schema, authority, key, values)?;
+        let expander = expander_in(&schema, authority, key.collection(), plan, None, limits)?;
         let answer = self.with_reader(|conn| {
             let seq = read_seq(conn)?;
             let rows = limited_rows(conn, key.collection(), &condition, authority)?;
@@ -6431,8 +6667,9 @@ impl Database {
         window: Option<&Window>,
         since: u64,
     ) -> Result<Resume, QueryError> {
-        let condition = self.checked_condition(authority, collection, filter, window)?;
-        self.delta(authority, collection, &condition, since, None)
+        let schema = self.schema();
+        let condition = Self::checked_condition(&schema, authority, collection, filter, window)?;
+        self.delta(&schema, authority, collection, &condition, since, None)
     }
 
     /// `query_delta` (no `window`) or `query_window_delta` (with a `window`), and the nodes of `plan` for
@@ -6456,9 +6693,10 @@ impl Database {
         (plan, limits): (&ExpandPlan, ExpandLimits),
     ) -> Result<Resume, QueryError> {
         let authority = &Authority::User(user.clone());
-        let condition = self.checked_condition(authority, collection, filter, window)?;
-        let expander = self.expander(authority, collection, plan, None, limits)?;
-        self.delta(authority, collection, &condition, since, Some(&expander))
+        let schema = self.schema();
+        let condition = Self::checked_condition(&schema, authority, collection, filter, window)?;
+        let expander = expander_in(&schema, authority, collection, plan, None, limits)?;
+        self.delta(&schema, authority, collection, &condition, since, Some(&expander))
     }
 
     /// What changed for a key subscription after `since` (spec sections 9.4 and 12): 2a's two statements
@@ -6475,8 +6713,9 @@ impl Database {
     /// [`Resume::Refused`].
     pub fn query_keys_delta(&self, user: &User, key: &KeyField, values: &[RowId], since: u64) -> Result<Resume, QueryError> {
         let authority = &Authority::User(user.clone());
-        let condition = self.key_condition(authority, key, values)?;
-        self.delta(authority, key.collection(), &condition, since, None)
+        let schema = self.schema();
+        let condition = Self::key_condition(&schema, authority, key, values)?;
+        self.delta(&schema, authority, key.collection(), &condition, since, None)
     }
 
     /// `query_keys_delta` and the nodes of `plan` for the delta's `rows`, in one read transaction
@@ -6496,22 +6735,24 @@ impl Database {
         limits: ExpandLimits,
     ) -> Result<Resume, QueryError> {
         let authority = &Authority::User(user.clone());
-        let condition = self.key_condition(authority, key, values)?;
-        let expander = self.expander(authority, key.collection(), plan, None, limits)?;
-        self.delta(authority, key.collection(), &condition, since, Some(&expander))
+        let schema = self.schema();
+        let condition = Self::key_condition(&schema, authority, key, values)?;
+        let expander = expander_in(&schema, authority, key.collection(), plan, None, limits)?;
+        self.delta(&schema, authority, key.collection(), &condition, since, Some(&expander))
     }
 
     /// The delta of `condition` over `collection` after `since`, and the nodes of its rows when an
-    /// expander is given: the body of every delta read.
+    /// expander is given: the body of every delta read. `schema` is the schema that the caller took for the read.
     fn delta(
         &self,
+        schema: &Schema,
         authority: &Authority,
         collection: &CollectionName,
         condition: &Condition<'_>,
         since: u64,
         expander: Option<&Expander<'_>>,
     ) -> Result<Resume, QueryError> {
-        if self.schema.is_dependent(collection) {
+        if schema.is_dependent(collection) {
             tracing::debug!(collection = %collection, since, reason = ResumeRefusal::Dependent.reason(), "no delta");
             return Ok(Resume::Refused(ResumeRefusal::Dependent));
         }
@@ -6621,6 +6862,37 @@ impl Database {
         session: Option<Box<dyn HookSession>>,
         mark: Option<CommitMark>,
     ) -> Result<Written, WriteError> {
+        self.write_keyed_marked_stamped(authority, origin, key, ops, session, mark, None)
+    }
+
+    /// The number of the generation of the writer: 0 at the open, one more at each [`Database::operation`] that installed
+    /// its next generation. The sync hub reads it with the server code whose guards it runs (I1 of the review of Task 12
+    /// of plan 4c).
+    #[must_use]
+    pub fn write_generation(&self) -> u64 {
+        self.served.stamp.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// [`Database::write_keyed_marked_with`] for a write whose guards the sync hub decided under the generation `decided`
+    /// of the writer ([`Database::write_generation`]). When the writer reaches the write and its generation is another one
+    /// (an operation installed a new schema and new server code since the decision), the write is refused with
+    /// `server_busy`: it is not run and not stored under its key, and the client sends it again under the new generation.
+    /// With `None` there is no check.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::write_keyed_with`], and `server_busy` for a write decided under another generation.
+    #[expect(clippy::too_many_arguments, reason = "the arguments of `write_keyed_marked_with` and the generation of the decision")]
+    pub fn write_keyed_marked_stamped(
+        &self,
+        authority: &Authority,
+        origin: Origin,
+        key: Option<&WriteKey>,
+        ops: Vec<Op>,
+        session: Option<Box<dyn HookSession>>,
+        mark: Option<CommitMark>,
+        decided: Option<u64>,
+    ) -> Result<Written, WriteError> {
         // A caller's defect: server code has no write key (spec section 10.4). A release build refuses the write.
         debug_assert!(key.is_none() || authority.user().is_some(), "write_keyed_with: a write key needs Authority::User");
         let keyed = match (key, authority) {
@@ -6634,7 +6906,7 @@ impl Database {
             Some(mark) => Origin { mark: Some(mark.clone()), ..origin },
             None => origin,
         };
-        let answer = self.enqueue_write(authority.clone(), origin, ops, keyed, session, (true, mark))?;
+        let answer = self.enqueue_decided(authority.clone(), origin, ops, keyed, session, (true, mark, decided))?;
         answer.recv().map_err(|_| writer_gone())?
     }
 
@@ -6679,6 +6951,7 @@ impl Database {
             records: true,
             claim: Some(claim),
             mark: None,
+            decided: None,
             span: crate::TraceContext::capture(),
             reply,
         })?;
@@ -6715,6 +6988,7 @@ impl Database {
             records: true,
             claim: Some(claim),
             mark: None,
+            decided: None,
             span: crate::TraceContext::capture(),
             reply,
         })?;
@@ -6817,6 +7091,19 @@ impl Database {
         session: Option<Box<dyn HookSession>>,
         (records, mark): (bool, Option<CommitMark>),
     ) -> Result<mpsc::Receiver<Result<Written, WriteError>>, WriteError> {
+        self.enqueue_decided(authority, origin, ops, key, session, (records, mark, None))
+    }
+
+    /// [`Database::enqueue_write`] with the generation under which the sync hub decided the guards of the write.
+    fn enqueue_decided(
+        &self,
+        authority: Authority,
+        origin: Origin,
+        ops: Vec<Op>,
+        key: Option<Keyed>,
+        session: Option<Box<dyn HookSession>>,
+        (records, mark, decided): (bool, Option<CommitMark>, Option<u64>),
+    ) -> Result<mpsc::Receiver<Result<Written, WriteError>>, WriteError> {
         self.enqueue(|reply| WriteCommand {
             authority,
             origin,
@@ -6826,6 +7113,7 @@ impl Database {
             records,
             claim: None,
             mark,
+            decided,
             span: crate::TraceContext::capture(),
             reply,
         })
@@ -6932,9 +7220,24 @@ impl Database {
         answer.recv().map_err(|_| writer_gone())?
     }
 
-    /// The schema that the database was opened with.
-    pub fn schema(&self) -> &Schema {
-        &self.schema
+    /// The schema that the database serves now: the schema of the open, or of the last operation
+    /// ([`Database::operation`]). A caller takes it once for each read, so that one read sees one schema.
+    #[must_use]
+    pub fn schema(&self) -> Arc<Schema> {
+        self.served.snapshot().0
+    }
+
+    /// The record layer of the packages now (`Options::packages`, or the access of the last operation).
+    #[must_use]
+    pub fn access(&self) -> Option<Arc<PackageAccess>> {
+        self.served.snapshot().1
+    }
+
+    /// The schema and the record layer of now, from one snapshot: a caller that needs both takes them here, so that it
+    /// never pairs the schema of one operation with the access of another.
+    #[must_use]
+    pub fn served(&self) -> (Arc<Schema>, Option<Arc<PackageAccess>>) {
+        self.served.snapshot()
     }
 
     /// The sequence number of the last commit.
@@ -7373,7 +7676,8 @@ mod tests {
         let db = Database::open(dir.path(), window_schema(), Options::default()).unwrap();
         db.with_writer(|conn| conn.execute_batch(WINDOW_DDL)).unwrap().unwrap();
         let name = CollectionName::parse("demo/items").unwrap();
-        let definition = db.definition(&name).unwrap();
+        let schema = db.schema();
+        let definition = Database::definition(&schema, &name).unwrap();
         let explain = |text: &str, params: &[Scalar]| -> Vec<String> {
             db.with_reader(|conn| {
                 let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {text}")).map_err(storage)?;
@@ -7385,11 +7689,11 @@ mod tests {
         let plans = |field: &str, value: Scalar| {
             let terms = [asc_last(field)];
             let order = definition.checked_order(&terms, &Extent::Limit(5), &as_member()).unwrap();
-            let base = db.condition(definition, &as_member(), &name, None, order).unwrap();
+            let base = Database::condition(&schema, definition, &as_member(), &name, None, order).unwrap();
             let (text, params) = end_value_statement(&base, order, 5).unwrap();
             let end = explain(&text, &params);
             let range = effective_filter(None, order.terms(), &WindowEnd::Until(value));
-            let window = db.condition(definition, &as_member(), &name, range.as_ref(), order).unwrap();
+            let window = Database::condition(&schema, definition, &as_member(), &name, range.as_ref(), order).unwrap();
             let (text, params) = select_statement(&window, Some(MAX_SNAPSHOT_ROWS + 1)).unwrap();
             (end, explain(&text, &params))
         };
@@ -7451,10 +7755,11 @@ mod tests {
             })
             .unwrap()
         };
+        let schema = db.schema();
         let condition = |short: &str| {
             let name = CollectionName::parse(&format!("demo/{short}")).unwrap();
-            let definition = db.definition(&name).unwrap();
-            db.condition(definition, &as_member(), &name, None, CheckedOrder::ID).unwrap()
+            let definition = Database::definition(&schema, &name).unwrap();
+            Database::condition(&schema, definition, &as_member(), &name, None, CheckedOrder::ID).unwrap()
         };
         let keys = [crate::test_id("a1"), crate::test_id("a2"), crate::test_id("a3")].map(|id| RowId::from(id.as_str()));
         let keys: Vec<&RowId> = keys.iter().collect();
@@ -7517,8 +7822,9 @@ mod tests {
                 ("id", "SEARCH r USING INDEX sqlite_autoindex_demo_comments_1 (id=?)"),
                 ("note", "SEARCH r USING INDEX ix_demo_comments:note (note=?)"),
             ] {
-                let key = db.schema().key_field(&comments, field).unwrap();
-                let condition = db.key_condition(&as_member(), &key, &values).unwrap();
+                let schema = db.schema();
+                let key = schema.key_field(&comments, field).unwrap();
+                let condition = Database::key_condition(&schema, &as_member(), &key, &values).unwrap();
                 let (text, params) = select_statement(&condition, Some(MAX_SNAPSHOT_ROWS + 1)).unwrap();
                 let suffix =
                     format!(r#" AND (r."{field}" IN (SELECT value FROM json_each(?))) ORDER BY r."id" COLLATE BINARY ASC LIMIT ?"#);
@@ -7570,8 +7876,9 @@ mod tests {
                 ("id", "SEARCH r USING INDEX sqlite_autoindex_dep_tasks_1 (id=?)"),
                 ("note", "SEARCH r USING INDEX ix_dep_tasks:note (note=?)"),
             ] {
-                let key = db.schema().key_field(&tasks, field).unwrap();
-                let condition = db.key_condition(&as_member(), &key, &values).unwrap();
+                let schema = db.schema();
+                let key = schema.key_field(&tasks, field).unwrap();
+                let condition = Database::key_condition(&schema, &as_member(), &key, &values).unwrap();
                 let (text, params) = select_statement(&condition, Some(MAX_SNAPSHOT_ROWS + 1)).unwrap();
                 let plan = explain(&text, &params);
                 assert_eq!(plan.first().map(String::as_str), Some(search), "{field}, {count} values: {plan:?}");
@@ -7606,8 +7913,9 @@ mod tests {
         };
         let masked: Expr = serde_json::from_str(r#"{"secret": {"_neq": 1}}"#).unwrap();
         let window = Window { order: vec![asc_last("title")], end: WindowEnd::Until(Scalar::Text("m".into())) };
+        let schema = db.schema();
         for (filter, window) in [(None, None), (Some(&masked), None), (None, Some(&window)), (Some(&masked), Some(&window))] {
-            let condition = db.checked_condition(&as_member(), &name, filter, window).unwrap();
+            let condition = Database::checked_condition(&schema, &as_member(), &name, filter, window).unwrap();
             let (text, params) = delta_statement(&condition, 3, MAX_DELTA_ENTRIES + 1).unwrap();
             let plan = explain(&text, &params);
             // The derived table of a masked field is flattened: SQLite reads its inner alias.

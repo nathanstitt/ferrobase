@@ -1,0 +1,257 @@
+//! The live generation of `serve` (plan 4c, ruling 16): one value that holds the current pool, the routes of the Rust
+//! packages, the inputs, the schema version and the facts of the set that a reload compares, which each request reads
+//! once. A package operation replaces it in the swap under the hold of the writer; a `SIGHUP` reload replaces it with
+//! the same pool after the swap of the code.
+//!
+//! No `static` holds any of it: `Live` is a value of the start of `serve` (the owner rule of 2026-12-15).
+use std::sync::{Arc, PoisonError, RwLock, Weak};
+
+use ferrobase_data::{Busy, Commit, HookSession, Op, PackageRow, Row, ServerCode, User, WriteError};
+use ferrobase_js::Pool;
+
+use crate::backend::{BackendInputs, Ledger};
+use crate::reload::DeclaredKeys;
+use crate::rust_runtime::{PackageState, RustRoutes};
+
+/// One generation of `serve` (ruling 16).
+pub(crate) struct Generation {
+    /// The pool of the server code.
+    pub pool: Arc<Pool>,
+    /// The inputs of the set (the app, the bundle, the migrations, the templates, the settings of the packages).
+    pub inputs: Arc<BackendInputs>,
+    /// The routes of the Rust packages.
+    pub rust_routes: RustRoutes,
+    /// The state of each installed Rust package.
+    pub states: Vec<PackageState>,
+    /// The schema version that the hub gives its clients.
+    pub schema_version: String,
+    /// The build id of the web files and the server bundle.
+    pub build_id: String,
+    /// The client build id of the web files (ruling 21): the hub compares it with the `build` of a web `hello`.
+    pub client_build_id: String,
+    /// The migration ledger after the last change: a reload computes the schema version of its build with it.
+    pub ledger: Ledger,
+    /// The name and the version of each package of the set: a reload refuses another one.
+    pub base_set: Vec<(String, String)>,
+    /// The declared settings and secrets of each package: a reload refuses other ones.
+    pub setting_keys: Vec<(String, DeclaredKeys)>,
+    /// The rows of `_packages` of origin `operator`: a reload loads the same operator packages (ruling 50).
+    pub operator: Vec<PackageRow>,
+    /// The number of the generation: 0 at the start, one more at each operation and each reload.
+    pub number: u64,
+    /// True for the generation of a `SIGHUP` reload: the code serves from a newer build than `inputs`, so a seed run, which
+    /// seeds with `inputs`, waits for a restart (ruling 43 of 4d).
+    pub reloaded: bool,
+    /// The generation of the writer that this generation serves (`Database::write_generation`): a sync write that the hub
+    /// decided with the pool of this generation carries it, and the writer refuses it after another operation (I1 of the
+    /// review of Task 12). A reload keeps it: it changes no schema.
+    pub write_stamp: u64,
+    /// The runtime of the start: the drop of the last holder of the pool sends its retire there.
+    pub handle: tokio::runtime::Handle,
+}
+
+impl Generation {
+    /// The same generation with the code of a `SIGHUP` reload: the same pool (its swap changed its code), the build ids of
+    /// the reload, and the next number.
+    pub(crate) fn reloaded(&self, build_id: String, client_build_id: String) -> Generation {
+        Generation {
+            pool: self.pool.clone(),
+            inputs: self.inputs.clone(),
+            rust_routes: self.rust_routes.clone(),
+            states: self.states.clone(),
+            schema_version: self.schema_version.clone(),
+            build_id,
+            client_build_id,
+            ledger: self.ledger.clone(),
+            base_set: self.base_set.clone(),
+            setting_keys: self.setting_keys.clone(),
+            operator: self.operator.clone(),
+            number: self.number + 1,
+            reloaded: true,
+            write_stamp: self.write_stamp,
+            handle: self.handle.clone(),
+        }
+    }
+}
+
+impl Drop for Generation {
+    /// The last holder of a pool that runs sends its retire to a blocking thread (ruling 30): no async worker joins the
+    /// threads of a pool. A pool that a generation shares with another one (a reload) is not retired here, and neither is
+    /// one that an operation retired already.
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.pool) == 1 && !self.pool.is_retired() {
+            let pool = self.pool.clone();
+            drop(self.handle.spawn_blocking(move || pool.retire()));
+        }
+    }
+}
+
+/// The current generation of one `serve` (a value of the start).
+pub(crate) struct Live {
+    current: RwLock<Arc<Generation>>,
+    /// The pools that operations retired, by the number of their generation (feature `test-support`: the test route shows
+    /// their counts).
+    #[cfg(feature = "test-support")]
+    retired: std::sync::Mutex<Vec<(u64, Arc<Pool>)>>,
+}
+
+impl Live {
+    /// The live value of a start, with its first generation.
+    pub(crate) fn new(first: Generation) -> Arc<Live> {
+        Arc::new(Live {
+            current: RwLock::new(Arc::new(first)),
+            #[cfg(feature = "test-support")]
+            retired: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The current generation. A request reads it once.
+    pub(crate) fn current(&self) -> Arc<Generation> {
+        self.current.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Replaces the generation (the `swap` of `Database::operation`: no I/O). The old one is dropped after the lock: its
+    /// drop, when it is the last, sends its pool to a blocking thread.
+    pub(crate) fn replace(&self, next: Arc<Generation>) {
+        let old = std::mem::replace(&mut *self.current.write().unwrap_or_else(PoisonError::into_inner), next);
+        drop(old);
+    }
+
+    /// The pool source of `Jobs`, `Cron` and the Rust packages: the current pool (ruling 16).
+    pub(crate) fn pool_source(self: &Arc<Self>) -> Arc<dyn Fn() -> Arc<Pool> + Send + Sync> {
+        let live = self.clone();
+        Arc::new(move || live.current().pool.clone())
+    }
+
+    /// Keeps a pool that an operation retired, for the test route (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pub(crate) fn note_retired(&self, number: u64, pool: Arc<Pool>) {
+        self.retired.lock().unwrap_or_else(PoisonError::into_inner).push((number, pool));
+    }
+}
+
+/// The per-instance cell that `on_commit` reads at each commit (ruling 16, row 74): the pool whose `after` listener gets
+/// the commit. The swap of an operation replaces it. It holds the pool weakly: the database holds this cell (through its
+/// `on_commit`), and the pool holds the database, so a strong hold would make a cycle that keeps both open.
+pub(crate) struct CommitCell {
+    pool: RwLock<Weak<Pool>>,
+    /// True after the first [`CommitCell::set`]: a pool that is gone from then on is a lost `after` run, which is logged.
+    was_set: std::sync::atomic::AtomicBool,
+}
+
+impl CommitCell {
+    /// A cell with no pool: a commit runs no `after` hook until [`CommitCell::set`].
+    pub(crate) fn new() -> Arc<CommitCell> {
+        Arc::new(CommitCell { pool: RwLock::new(Weak::new()), was_set: std::sync::atomic::AtomicBool::new(false) })
+    }
+
+    /// The pool of the next commits.
+    pub(crate) fn set(&self, pool: &Arc<Pool>) {
+        *self.pool.write().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(pool);
+        self.was_set.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The pool now, when one is set and runs.
+    pub(crate) fn pool(&self) -> Option<Arc<Pool>> {
+        self.pool.read().unwrap_or_else(PoisonError::into_inner).upgrade()
+    }
+
+    /// The listener of `Options::on_commit`: the `after` listener of the pool of the cell at each commit. It never waits.
+    pub(crate) fn listener(self: &Arc<Self>) -> impl Fn(Arc<Commit>) + Send + 'static {
+        let cell = self.clone();
+        move |commit: Arc<Commit>| {
+            if let Some(pool) = cell.pool() {
+                (pool.after_listener())(commit);
+            } else if cell.was_set.load(std::sync::atomic::Ordering::SeqCst) {
+                // The generation holds the pool while it serves, so this is a stop or a defect: the `after` runs of the
+                // commit are lost, and the log says so.
+                tracing::warn!(
+                    event = "after_hooks_lost",
+                    seq = commit.seq,
+                    "after_hooks_lost: the pool of the commits is gone; no after hook runs for this commit"
+                );
+            }
+        }
+    }
+}
+
+/// The server code of the hub (fact C30, `hub.attach_server_code`): the pool of the current generation at each write.
+/// It holds the live value weakly: the hub is held by the start, and the live value holds the pool, which holds the
+/// database whose commits reach the hub.
+pub(crate) struct LiveCode(pub(crate) Weak<Live>);
+
+impl ServerCode for LiveCode {
+    fn session(&self, ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        match self.0.upgrade() {
+            Some(live) => live.current().pool.session(ops),
+            None => Err(Busy),
+        }
+    }
+
+    fn guard(
+        &self,
+        session: &mut dyn HookSession,
+        user: &User,
+        request_id: &str,
+        ops: &[Op],
+        old: &[Option<Row>],
+    ) -> Result<(), WriteError> {
+        match self.0.upgrade() {
+            Some(live) => live.current().pool.guard(session, user, request_id, ops, old),
+            None => Err(WriteError::Busy),
+        }
+    }
+
+    /// The pool of the current generation and its generation of the writer, read one time for a sync write (I1 of the
+    /// review of Task 12): the session and the guards run on that pool, and the writer refuses the write when an operation
+    /// installed another generation before it reaches the write.
+    fn pinned(&self) -> Option<(Arc<dyn ServerCode>, u64)> {
+        let current = self.0.upgrade()?.current();
+        let pool: Arc<dyn ServerCode> = current.pool.clone();
+        Some((pool, current.write_stamp))
+    }
+}
+
+/// The test route `GET /_test/live` (feature `test-support`): the number, the build ids and the schema version of the
+/// current generation, the generation of its pool, and the counts of each pool that an operation retired.
+#[cfg(feature = "test-support")]
+pub(crate) fn test_router(live: Weak<Live>) -> axum::Router {
+    let state = move || -> serde_json::Value {
+        let Some(live) = live.upgrade() else { return serde_json::json!({ "error": "the server stops" }) };
+        let current = live.current();
+        let retired: Vec<serde_json::Value> = live
+            .retired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(number, pool)| {
+                let counts = pool.counts();
+                let (write_threads, shared_threads) = pool.threads_for_tests();
+                serde_json::json!({
+                    "generation": number,
+                    "retired": pool.is_retired(),
+                    "writeThreads": write_threads,
+                    "sharedThreads": shared_threads,
+                    "sharedCalls": counts.shared_calls,
+                    "serverSessions": counts.server_sessions,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "number": current.number,
+            "buildId": current.build_id,
+            "clientBuildId": current.client_build_id,
+            "schemaVersion": current.schema_version,
+            "pool": current.pool.generation(),
+            "retired": retired,
+        })
+    };
+    let state = Arc::new(state);
+    axum::Router::new().route(
+        "/_test/live",
+        axum::routing::get(move || {
+            let state = state.clone();
+            async move { axum::Json(state()) }
+        }),
+    )
+}

@@ -159,8 +159,13 @@ async fn a_build_that_fails_keeps_the_old_build() {
     assert_eq!(rejected_reason(&write_note(&server, data.path(), "n1", " ").await), Some("title_required"), "the old hook does not run");
 }
 
+/// The last events of a reload: it reloaded, it ran the change as an operation (Task 13 of plan 4c), or it was refused.
+const RELOAD_ENDS: [&str; 6] = ["reloaded", "reload_failed", "schema_changed", "base_set_changed", "reload_operation", "base_set_refused"];
+
+/// Task 13 of plan 4c: a changed schema of the app source runs as a `base_set` operation of actor `sighup` (it was
+/// refused with `schema_changed` before), and the code of the new build serves.
 #[tokio::test]
-async fn a_changed_schema_is_refused_with_schema_changed() {
+async fn a_changed_schema_runs_as_an_operation() {
     let app = example_copy();
     let data = tempfile::tempdir().unwrap();
     let (server, lines, _) = serve(app.path(), data.path(), &[]);
@@ -171,50 +176,47 @@ async fn a_changed_schema_is_refused_with_schema_changed() {
     std::fs::write(&schema, changed).unwrap();
     set_server_code(app.path(), &rejecting("new_schema"));
     sighup(&server);
-    let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed"]);
-    assert_eq!(event["fields"]["event"], "schema_changed", "{event}");
-    assert_eq!(event["level"], "ERROR", "{event}");
-    assert_eq!(
-        rejected_reason(&write_note(&server, data.path(), "n1", " ").await),
-        Some("title_required"),
-        "the code of the refused build serves"
-    );
+    let event = next_event(&lines, &RELOAD_ENDS);
+    assert_eq!((&event["fields"]["event"], &event["fields"]["state"]), (&json!("reload_operation"), &json!("done")), "{event}");
+    assert_eq!(rejected_reason(&write_note(&server, data.path(), "n1", " ").await), Some("new_schema"), "the code of the new build serves");
 }
 
-/// T4 (plan 4a-2, ruling 16): a package directory that comes after the start changes the base set, and a reload does not
-/// load a new base set (4c does): the reload is refused with `base_set_changed`, and the old build serves. The new
-/// package has no schema, so the schema version is the same and only the base set differs.
+/// T4 (plan 4a-2, ruling 16) and Task 13 of plan 4c: a package directory that comes after the start changes the base set,
+/// and the reload installs it as a `base_set` operation; the new build serves. The twin: a reload of the app with the
+/// directory gone again is refused with `package_removed` (a reload uninstalls nothing), and the build of the operation
+/// serves.
 #[tokio::test]
-async fn a_new_package_directory_is_refused_with_base_set_changed() {
+async fn a_new_package_directory_runs_as_an_operation() {
     let app = example_copy();
     let data = tempfile::tempdir().unwrap();
     let (server, lines, _) = serve(app.path(), data.path(), &[]);
     common::manifest::write_manifest(app.path(), "crm", &[]);
     set_server_code(app.path(), &rejecting("new_package"));
     sighup(&server);
-    let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed", "base_set_changed"]);
-    assert_eq!(event["fields"]["event"], "base_set_changed", "{event}");
-    assert_eq!(event["level"], "ERROR", "{event}");
-    assert_eq!(
-        rejected_reason(&write_note(&server, data.path(), "n1", " ").await),
-        Some("title_required"),
-        "the code of the refused build serves"
-    );
+    let event = next_event(&lines, &RELOAD_ENDS);
+    assert_eq!((&event["fields"]["event"], &event["fields"]["state"]), (&json!("reload_operation"), &json!("done")), "{event}");
+    assert_eq!(rejected_reason(&write_note(&server, data.path(), "n1", " ").await), Some("new_package"), "the new build serves");
 
-    // The twin: with the directory gone, the same code reloads.
     std::fs::remove_dir_all(app.path().join("packages/crm")).unwrap();
+    set_server_code(app.path(), &rejecting("crm_gone"));
     sighup(&server);
-    let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed", "base_set_changed"]);
-    assert_eq!(event["fields"]["event"], "reloaded", "{event}");
-    assert_eq!(rejected_reason(&write_note(&server, data.path(), "n2", "a note").await), Some("new_package"));
+    let event = next_event(&lines, &RELOAD_ENDS);
+    assert_eq!(event["fields"]["event"], "base_set_refused", "{event}");
+    assert_eq!(event["level"], "ERROR", "{event}");
+    assert!(event["fields"]["detail"].as_str().is_some_and(|detail| detail.contains("package_removed")), "{event}");
+    assert_eq!(
+        rejected_reason(&write_note(&server, data.path(), "n2", "a note").await),
+        Some("new_package"),
+        "the refused build does not serve"
+    );
 }
 
 /// The settings and the secrets of the packages are resolved at the start, and auth keeps the secret keys of the start
-/// (review of Task 5, finding 1). A reload that finds other declared keys with the same name and version is refused
-/// with `base_set_changed`, as a new package is: both need a start. A warning would leave the new code with a key that
-/// `config.get` does not know.
+/// (review of Task 5, finding 1). A reload that finds other declared keys with the same name and version runs as a
+/// `base_set` operation (Task 13 of plan 4c), which resolves them and gives auth the new secret keys; so does a reload
+/// that takes the key away again.
 #[tokio::test]
-async fn a_new_setting_key_with_the_same_version_is_refused_with_base_set_changed() {
+async fn a_new_setting_key_with_the_same_version_runs_as_an_operation() {
     let app = example_copy();
     let manifest = |config: &str| {
         let text = format!(
@@ -229,21 +231,20 @@ async fn a_new_setting_key_with_the_same_version_is_refused_with_base_set_change
     manifest(", config: { syncDays: { type: 'int', default: 30, description: 'Days' } }");
     set_server_code(app.path(), &rejecting("new_key"));
     sighup(&server);
-    let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed", "base_set_changed"]);
-    assert_eq!(event["fields"]["event"], "base_set_changed", "{event}");
-    assert_eq!(rejected_reason(&write_note(&server, data.path(), "n1", " ").await), Some("title_required"), "the old code serves");
+    let event = next_event(&lines, &RELOAD_ENDS);
+    assert_eq!((&event["fields"]["event"], &event["fields"]["state"]), (&json!("reload_operation"), &json!("done")), "{event}");
+    assert_eq!(rejected_reason(&write_note(&server, data.path(), "n1", " ").await), Some("new_key"), "the new code serves");
 
-    // The twin: with the key gone, the same code reloads.
     manifest("");
     sighup(&server);
-    let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed", "base_set_changed"]);
-    assert_eq!(event["fields"]["event"], "reloaded", "{event}");
+    let event = next_event(&lines, &RELOAD_ENDS);
+    assert_eq!((&event["fields"]["event"], &event["fields"]["state"]), (&json!("reload_operation"), &json!("done")), "{event}");
 }
 
 /// A reload compares the declared keys and their types, not their text: a new description of a key reloads, and a new
-/// type of the same key is refused with `base_set_changed`.
+/// type of the same key runs as a `base_set` operation (Task 13 of plan 4c).
 #[tokio::test]
-async fn a_new_description_reloads_and_a_new_type_is_refused() {
+async fn a_new_description_reloads_and_a_new_type_runs_as_an_operation() {
     let app = example_copy();
     let manifest = |config: &str| {
         let text = format!(
@@ -255,18 +256,17 @@ async fn a_new_description_reloads_and_a_new_type_is_refused() {
     manifest("{ type: 'int', default: 30, description: 'Days' }");
     let data = tempfile::tempdir().unwrap();
     let (server, lines, _) = serve(app.path(), data.path(), &[]);
-    let events = ["reloaded", "reload_failed", "schema_changed", "base_set_changed"];
 
     manifest("{ type: 'int', default: 30, description: 'Days between two syncs' }");
     set_server_code(app.path(), &rejecting("new_description"));
     sighup(&server);
-    let event = next_event(&lines, &events);
+    let event = next_event(&lines, &RELOAD_ENDS);
     assert_eq!(event["fields"]["event"], "reloaded", "{event}");
 
     manifest("{ type: 'string', default: 'x', description: 'Days' }");
     sighup(&server);
-    let event = next_event(&lines, &events);
-    assert_eq!(event["fields"]["event"], "base_set_changed", "{event}");
+    let event = next_event(&lines, &RELOAD_ENDS);
+    assert_eq!((&event["fields"]["event"], &event["fields"]["state"]), (&json!("reload_operation"), &json!("done")), "{event}");
 }
 
 /// A change of the peers of a package, with the same base set and the same schemas, is refused with its own event

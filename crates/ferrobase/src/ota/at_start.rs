@@ -1,6 +1,7 @@
 //! The release of `serve` at start (spec section 9, steps 1 to 4): build the native bundle of each platform of
 //! `--native` (or take the `--prebuilt-native` directory of the platform), import it into the update store and release
-//! it, with the source `serve`, in one change of the store.
+//! it, with the source `serve`, in one change of the store. A package operation of `serve` (plan 4c, Task 14) uses the
+//! two halves: [`build_native_for`] in its step 3 and [`release_built`] in its step 7.
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -82,8 +83,9 @@ fn link_set_file_differs(app: &Path, dir: &Path, bundle_fingerprint: &str) -> Op
 /// binary embeds (installed in `<data>/hermes`), the fingerprint that the build computes after the bundle (for iOS with
 /// the bundle's own link set, so the app needs no `ios/one-link-set.json`), the environment of the process, the React
 /// Compiler cache `<data>/cache`, and the bytecode of the store's updates of the platform (a bundle id that the store
-/// has runs no Hermes step). Each warning of a build is one `warn` line. Then each bundle goes through
-/// [`Store::import_and_release`], which checks an iOS update against the link-set record of its fingerprint. A store
+/// has runs no Hermes step): [`build_native_for`]. Each warning of a build is one `warn` line. Then each bundle goes
+/// through [`release_built`] ([`Store::import_and_release`]), which checks an iOS update against the link-set record of
+/// its fingerprint. A store
 /// that is damaged (`ota_store_invalid`) is one `ERROR` line for the bundle, which is not released, and the start goes
 /// on (review of Task 14, item 2); the result then has no entry for that platform.
 ///
@@ -94,13 +96,15 @@ fn link_set_file_differs(app: &Path, dir: &Path, bundle_fingerprint: &str) -> Op
 /// the import or the release (`ios_link_set_missing`, `ios_group_not_linked`, `plain_js_refused`, …).
 ///
 /// `server_entries`: the manifest `server` entries of the app's packages, which the caller loaded already; the guard of
-/// each build uses them.
+/// each build uses them. `schema_version` is the schema version of this server: each bundle that this start builds
+/// defines it for its client (a prebuilt directory has what its builder gave).
 pub async fn release_at_start(
     app: &Path,
     server_entries: &ferrobase_build::ServerEntries,
     data: &Path,
     native: &NativeServe,
     now: u64,
+    schema_version: &str,
 ) -> anyhow::Result<Vec<StartUpdate>> {
     let channel = native.channel.clone().unwrap_or_else(Channel::production);
     let plain_js = if native.allow_plain_js { PlainJs::Allow } else { PlainJs::Refuse };
@@ -130,34 +134,16 @@ pub async fn release_at_start(
             to_build.push(*platform);
         }
     }
-    if !to_build.is_empty() {
-        let compiler = hermesc::install(data)
-            .context("cannot install the embedded Hermes compiler")?
-            .ok_or_else(|| anyhow::anyhow!("{NO_COMPILER}"))?;
-        for platform in to_build {
-            let known_bytecode = store.known_bytecode(platform).map_err(|error| start_error("the update store cannot be read", &error))?;
-            let options = NativeOptions {
-                platform,
-                minify: true,
-                bytecode: Bytecode::Hermes(compiler.clone()),
-                fingerprint: Some(NativeFingerprint::OfApp),
-                env: ferrobase_build::process_environment(),
-                cancel: Cancel::new(),
-                react_compiler: ReactCompiler::FromApp,
-                cache: Some(data.join("cache")),
-                watch: CompileWatch::default().with_server_entries(server_entries.clone()),
-                known_bytecode,
-            };
-            let out = data.join("native").join(platform.as_str());
-            build(app, &out, options).await?;
-            bundles.push((platform, out));
-        }
-    }
+    let inputs = NativeBuildInputs { data, server_entries, schema_version };
+    let built = build_native_for(app, &to_build, &data.join("native"), inputs).await?;
+    bundles.extend(built.into_iter().map(|bundle| (bundle.platform, bundle.dir)));
     let mut released = Vec::new();
     for (platform, dir) in bundles {
         let what = format!("the {platform} bundle in {} was not released", dir.display());
-        let imported = match store.import_and_release(&dir, plain_js, &channel, Source::Serve, now) {
-            Ok((imported, _)) => imported,
+        let one = [BuiltNative { platform, dir: dir.clone() }];
+        let imported = match release_built(&store, &channel, &one, plain_js, now).map(|mut released| released.pop()) {
+            Ok(Some((imported, _))) => imported,
+            Ok(None) => bail!("{what}: the release gave no update"),
             // A damaged store (a release that names a damaged update) does not stop the start (review of Task 14, item
             // 2: one bad OTA file must not stop the web app and sync). The store's load closes what is damaged.
             Err(error @ OtaError::StoreInvalid { .. }) => {
@@ -212,6 +198,117 @@ async fn build(app: &Path, out: &Path, mut options: NativeOptions) -> anyhow::Re
         "native bundle ready"
     );
     Ok(())
+}
+
+/// What a native build of `serve` takes besides the app and the platforms.
+#[derive(Debug, Clone, Copy)]
+pub struct NativeBuildInputs<'a> {
+    /// The data directory: the embedded compiler is installed in `<data>/hermes`, the React Compiler cache is
+    /// `<data>/cache`, and the update store gives the bytecode of its updates.
+    pub data: &'a Path,
+    /// The manifest `server` entries of the app's packages, for the guard of each build.
+    pub server_entries: &'a ferrobase_build::ServerEntries,
+    /// The schema version of the set that the bundles are for: each bundle defines it for its client.
+    pub schema_version: &'a str,
+}
+
+/// One native bundle that [`build_native_for`] built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltNative {
+    /// The platform of the bundle.
+    pub platform: Platform,
+    /// The directory of the build output (`native.json` and its files).
+    pub dir: PathBuf,
+}
+
+/// Builds the native bundle of each platform of `platforms` (once each, in order) into `<out_dir>/<platform>`, with the
+/// compiler that the binary embeds, the fingerprint of the app, the environment of the process, the React Compiler
+/// cache and the bytecode of the store's updates of the platform. Each warning of a build is one `warn` line.
+///
+/// # Errors
+///
+/// A binary with no compiler, a store that cannot be read, or a failed build (its code and message).
+pub async fn build_native_for(
+    app: &Path,
+    platforms: &[Platform],
+    out_dir: &Path,
+    inputs: NativeBuildInputs<'_>,
+) -> anyhow::Result<Vec<BuiltNative>> {
+    let mut built: Vec<BuiltNative> = Vec::new();
+    if platforms.is_empty() {
+        return Ok(built);
+    }
+    let data = inputs.data.to_path_buf();
+    let compiler = tokio::task::spawn_blocking(move || hermesc::install(&data))
+        .await
+        .context("the install of the embedded Hermes compiler stopped")?
+        .context("cannot install the embedded Hermes compiler")?
+        .ok_or_else(|| anyhow::anyhow!("{NO_COMPILER}"))?;
+    for platform in platforms {
+        if built.iter().any(|done| done.platform == *platform) {
+            continue;
+        }
+        let (data, platform_now) = (inputs.data.to_path_buf(), *platform);
+        let known_bytecode = tokio::task::spawn_blocking(move || Store::open(&data).known_bytecode(platform_now))
+            .await
+            .context("the read of the update store stopped")?
+            .map_err(|error| start_error("the update store cannot be read", &error))?;
+        let options = NativeOptions {
+            platform: *platform,
+            minify: true,
+            bytecode: Bytecode::Hermes(compiler.clone()),
+            fingerprint: Some(NativeFingerprint::OfApp),
+            env: ferrobase_build::process_environment(),
+            cancel: Cancel::new(),
+            react_compiler: ReactCompiler::FromApp,
+            cache: Some(inputs.data.join("cache")),
+            watch: CompileWatch::default().with_server_entries(inputs.server_entries.clone()),
+            known_bytecode,
+            schema_version: Some(inputs.schema_version.to_string()),
+        };
+        let out = out_dir.join(platform.as_str());
+        build(app, &out, options).await?;
+        built.push(BuiltNative { platform: *platform, dir: out });
+    }
+    Ok(built)
+}
+
+/// Imports each bundle of `built` into `store` and releases it to `channel` with the source `serve`, in order; each import
+/// and its release are one change of the store. Gives, for each bundle, the update that the store holds and the line
+/// after the release.
+///
+/// # Errors
+///
+/// The first error of an import or a release; the bundles before it stay released.
+pub fn release_built(
+    store: &Store,
+    channel: &Channel,
+    built: &[BuiltNative],
+    plain_js: PlainJs,
+    now: u64,
+) -> Result<Vec<(super::Imported, super::Released)>, OtaError> {
+    built.iter().map(|bundle| store.import_and_release(&bundle.dir, plain_js, channel, Source::Serve, now)).collect()
+}
+
+/// The platforms that the `--prebuilt-native` directories `dirs` name, from their `native.json` (a directory that does
+/// not read names none). It reads files: a caller on an async worker runs it on a blocking thread.
+#[must_use]
+pub fn prebuilt_platforms(dirs: &[PathBuf]) -> Vec<Platform> {
+    let mut platforms = Vec::new();
+    for platform in dirs.iter().filter_map(|dir| prebuilt_platform(dir)) {
+        if !platforms.contains(&platform) {
+            platforms.push(platform);
+        }
+    }
+    platforms
+}
+
+/// Imports each bundle of `built` into `store` (each import is one change of the store, and releases nothing). Gives
+/// the result of each bundle: an import that fails does not stop the others. A later release of another process can
+/// sweep an update that is imported and not released: its release by id then fails with `unknown_update`.
+#[must_use]
+pub fn import_built(store: &Store, built: &[BuiltNative], plain_js: PlainJs) -> Vec<(Platform, Result<super::Imported, OtaError>)> {
+    built.iter().map(|bundle| (bundle.platform, store.import(&bundle.dir, plain_js))).collect()
 }
 
 /// One update that `serve` released, or found released, at start.

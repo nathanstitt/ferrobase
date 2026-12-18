@@ -780,7 +780,7 @@ impl Store {
         let prepared = prepare(bundle, plain_js)?;
         let _lock = self.lock()?;
         let imported = self.copy_locked(bundle, prepared)?;
-        let released = self.release_locked(channel, &imported.update_id, source, now)?;
+        let released = self.release_locked(channel, &imported.update_id, source, now, &[])?;
         Ok((imported, released))
     }
 }
@@ -1201,11 +1201,33 @@ impl Store {
     /// [`MAX_CHANNELS`]; [`OtaError::StoreInvalid`] when the index or the update does not verify; [`OtaError::Io`].
     pub fn release(&self, channel: &Channel, update_id: &str, source: Source, now: u64) -> Result<Released, OtaError> {
         let _lock = self.lock()?;
-        self.release_locked(channel, update_id, source, now)
+        self.release_locked(channel, update_id, source, now, &[])
     }
 
-    /// [`Store::release`] for a caller that holds the lock.
-    fn release_locked(&self, channel: &Channel, update_id: &str, source: Source, now: u64) -> Result<Released, OtaError> {
+    /// [`Store::release`] of each update of `update_ids`, in order, under one hold of the lock. The sweep of a release
+    /// keeps each update of the list that is still to be released (a release sweeps each update that no list names, so
+    /// two imported updates released one at a time would lose the second). Gives the result of each release.
+    ///
+    /// # Errors
+    ///
+    /// The lock cannot be taken; the error of each release is in its own result.
+    pub fn release_each(
+        &self,
+        channel: &Channel,
+        update_ids: &[String],
+        source: Source,
+        now: u64,
+    ) -> Result<Vec<Result<Released, OtaError>>, OtaError> {
+        let _lock = self.lock()?;
+        Ok(update_ids
+            .iter()
+            .enumerate()
+            .map(|(at, update_id)| self.release_locked(channel, update_id, source, now, &update_ids[at + 1..]))
+            .collect())
+    }
+
+    /// [`Store::release`] for a caller that holds the lock; the sweep keeps the updates of `keep`.
+    fn release_locked(&self, channel: &Channel, update_id: &str, source: Source, now: u64, keep: &[String]) -> Result<Released, OtaError> {
         let (mut index, damaged) = self.read_index_unlocked(Strict::No)?;
         let (native, _) = self.verify_update(update_id)?;
         let dir = self.update_dir(update_id);
@@ -1300,7 +1322,7 @@ impl Store {
                 // default level of the command the line is written once (review 17, item 8).
                 tracing::info!("{}", retired_text(channel.as_str(), platform, &fingerprint, &retired));
             }
-            self.sweep(&index);
+            self.sweep_keeping(&index, keep);
         } else {
             self.repair_generation(&index)?;
         }
@@ -1716,7 +1738,13 @@ impl Store {
     /// file of the store. The caller holds the lock, and an import holds it from its first write to its rename, so no
     /// entry of a running change is deleted. An entry that cannot be deleted is logged; the next change tries again.
     fn sweep(&self, index: &Index) {
-        let named = index.named();
+        self.sweep_keeping(index, &[]);
+    }
+
+    /// [`Store::sweep`], which also keeps the updates of `keep`.
+    fn sweep_keeping(&self, index: &Index, keep: &[String]) {
+        let mut named = index.named();
+        named.extend(keep.iter().map(String::as_str));
         let index_tmp = format!("{INDEX}.tmp-");
         let mut errors = Vec::new();
         let updates = self.root.join("updates");

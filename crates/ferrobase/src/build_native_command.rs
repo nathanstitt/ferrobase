@@ -109,6 +109,9 @@ async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>, inte
         watch: watch.clone(),
         // Only `serve` gives earlier bytecode (Task 15).
         known_bytecode: Vec::new(),
+        // The standalone command has no database: its bundle has no schema version, and its client sends none (the server
+        // checks only a field that the client sends).
+        schema_version: None,
     };
     let (app, out) = (args.app.clone(), args.out.clone());
     // The manifests are read inside the task, so the time limit and SIGINT cover the read. A missing app directory is the

@@ -156,9 +156,21 @@ pub fn rows_on(conn: &Connection) -> rusqlite::Result<Vec<PackageRow>> {
     statement.query_map([], row_of)?.collect()
 }
 
+/// Deletes the row of the package `name` and gives whether there was one. The uninstall calls it inside the migration
+/// transaction.
+///
+/// # Errors
+/// The error of SQLite.
+pub fn remove_on(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    Ok(conn.execute("DELETE FROM _packages WHERE name = ?1", params![name])? > 0)
+}
+
 /// Writes `rows` (see `Database::record_packages`) and gives the names that it inserted or updated. The caller holds the
-/// write transaction.
-pub(crate) fn record_on(conn: &Connection, rows: &[PackageRow], now_ms: i64) -> rusqlite::Result<Vec<String>> {
+/// write transaction (inside the migration transaction of an operation, in the system scope).
+///
+/// # Errors
+/// The error of SQLite.
+pub fn record_on(conn: &Connection, rows: &[PackageRow], now_ms: i64) -> rusqlite::Result<Vec<String>> {
     let mut changed = Vec::new();
     for wanted in rows {
         let stored: Option<(String, String, Option<String>, String)> = conn

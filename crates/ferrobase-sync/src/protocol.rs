@@ -18,14 +18,31 @@ use serde::{Deserialize, Serialize};
 ///   and the refusal code of the thin slice's hooks is gone;
 /// - 1c, auth (1c spec section 9, ruling R-a): `hello.token`, `ready.user` and `ready.auth`, the `token` frame, and
 ///   the close codes 4002 to 4004.
-pub const PROTOCOL_VERSION: u32 = 6;
+///
+/// Version 7 (4c, package operations): `hello.build` and `hello.platform` replace `hello.bundleId`, the server
+/// checks `hello.schemaVersion` and the build, and the close code 4005 (`generation_changed`) tells a client that
+/// its build or the schema of the server is not the current one.
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// The lowest protocol version that this server still serves. A `hello` below it, or above
 /// `PROTOCOL_VERSION`, gets `unsupported_protocol`. Versions 1 and 2 spelled a filter in the old form,
 /// which this server does not read; in version 3 a `sub` could leave out `where`. Version 4 used two
 /// values for null. Version 5 has no search, no `field` or `reason` in the error of a write, and a client of
-/// version 5 cannot read `ready.time`, which its write queue needs.
-pub const MIN_PROTOCOL_VERSION: u32 = 6;
+/// version 5 cannot read `ready.time`, which its write queue needs. Version 6 sends no `build` and no `platform`,
+/// so the server could not tell it that its build is stale.
+pub const MIN_PROTOCOL_VERSION: u32 = 7;
+
+/// The platform of a client, as its `hello` names it. The server uses it to choose how it checks the `build`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientPlatform {
+    /// A browser: `build` is the client build id of the web files.
+    Web,
+    /// An iOS app: `build` is the id of its OTA update.
+    Ios,
+    /// An Android app: `build` is the id of its OTA update.
+    Android,
+}
 
 /// A frame from a client. A key that a message does not have makes the frame fail to parse (`invalid_message`):
 /// a misspelt key must not pass as a missing one.
@@ -42,12 +59,18 @@ pub enum ClientMessage {
         /// The access token or the API token (1c spec section 9.2). Required: a `hello` with no token, a null token,
         /// or the removed `userId` fails the strict parse (`invalid_message`).
         token: String,
-        /// The id of the client's bundle. The server only logs it.
-        #[serde(default)]
-        bundle_id: Option<String>,
-        /// The schema version that the client was built for. The server only logs it.
+        /// The schema version that the client was built for. When it is given and it differs from the current one,
+        /// the hello gets `generation_changed` and the close 4005.
         #[serde(default)]
         schema_version: Option<String>,
+        /// The build of the client: the client build id of the web files, or the id of the OTA update of a native
+        /// app. It is checked by `platform`.
+        #[serde(default)]
+        build: Option<String>,
+        /// The platform of the client. Another value than `web`, `ios` and `android` fails the parse
+        /// (`invalid_message`).
+        #[serde(default)]
+        platform: Option<ClientPlatform>,
         /// The `session` of the client's last `ready`. When it equals the new `session`, `ready` has
         /// `resumed: true`.
         #[serde(default)]
@@ -861,10 +884,10 @@ mod tests {
     #[test]
     fn client_messages_parse_from_the_documented_json() {
         let alice = test_id("alice");
-        let user_id = serde_json::from_str::<ClientMessage>(&format!(r#"{{"t":"hello","protocol":6,"userId":"{alice}"}}"#));
+        let user_id = serde_json::from_str::<ClientMessage>(&format!(r#"{{"t":"hello","protocol":7,"userId":"{alice}"}}"#));
         assert!(user_id.is_err(), "a hello with userId does not parse");
-        let hello: ClientMessage = serde_json::from_str(r#"{"t":"hello","protocol":6,"token":"a.b.c"}"#).unwrap();
-        assert!(matches!(hello, ClientMessage::Hello { protocol: 6, token, .. } if token == "a.b.c"));
+        let hello: ClientMessage = serde_json::from_str(r#"{"t":"hello","protocol":7,"token":"a.b.c"}"#).unwrap();
+        assert!(matches!(hello, ClientMessage::Hello { protocol: 7, token, .. } if token == "a.b.c"));
         let token: ClientMessage = serde_json::from_str(r#"{"t":"token","id":"t1"}"#).unwrap();
         assert!(matches!(token, ClientMessage::Token { id } if id == "t1"));
         let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes/notes","where":null}"#).unwrap();

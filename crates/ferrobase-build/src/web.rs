@@ -1284,6 +1284,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         react_compiler,
         cache,
         watch,
+        schema_version,
     } = options;
     let minify = *minify;
     let app_argument = app_argument.as_str();
@@ -1306,7 +1307,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
     let cache = Cache::open(react_compiler, cache.as_deref(), &outputs, app)?;
     let scan = scan_routes(app)?;
     let tsconfig = Tsconfig::load(app)?;
-    let public = PublicEnv::load(app, env, EnvMode::Production)?;
+    let public = PublicEnv::load(app, env, EnvMode::Production)?.with_schema_version(schema_version.as_deref());
     tracing::debug!(routes = scan.routes.len(), files = route_table_files(&scan.routes).len(), "routes");
     collected.warnings.extend(scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
     collected.warnings.extend(vite_config_warning(app));
@@ -1392,7 +1393,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         None => crate::server_module::build_directory_packages(app, server_fields_modules, app_argument).await.0?,
     };
     write_server_bundle(out, &server)?;
-    let server_files = ServerFiles::of_bundle(&server);
+    let server_files = ServerFiles::of_bundle(&server)?;
     collected.warnings.extend(server.warnings);
     let public_env = public.pairs();
     let manifest = write_manifest(
@@ -1405,6 +1406,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
             routes,
             server: server_files,
             react_compiler: &bundled.react_compiler.id_text(Build::Web),
+            schema_version: schema_version.as_deref(),
         },
     )?;
     let mut files: Vec<String> = manifest.files.keys().chain(manifest.server.files.keys()).cloned().collect();
@@ -1423,7 +1425,8 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
     Ok(WebOutput { files, stylesheets, public_files, warnings, public_env, manifest, react_compiler: bundled.react_compiler })
 }
 
-/// Writes each module of the server bundle and its source map (`server/<file>` and `server/<file>.map`) below `out`.
+/// Writes each module of the server bundle and its source map (`server/<file>` and `server/<file>.map`) below `out`, and
+/// each stored step module (`server/steps/<package>/<stem>.js`, with no map).
 fn write_server_bundle(out: &Path, server: &crate::ServerBundle) -> Result<(), BuildError> {
     for module in &server.modules {
         if !crate::server_module::output_file_ok(&module.file) {
@@ -1439,6 +1442,19 @@ fn write_server_bundle(out: &Path, server: &crate::ServerBundle) -> Result<(), B
             }
             std::fs::write(&path, text).map_err(io("write", path))?;
         }
+    }
+    for step in &server.step_modules {
+        let Some(file) = step.file() else {
+            return Err(BuildError::ServerBundle(vec![Diagnostic::new(
+                "server_bundle_failed",
+                format!("the data step {:?} of the package {:?} has no file name in server/steps/", step.key, step.package),
+            )]));
+        };
+        let path = out.join(&file);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(io("create", dir))?;
+        }
+        std::fs::write(&path, &step.code).map_err(io("write", path))?;
     }
     Ok(())
 }

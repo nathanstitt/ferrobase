@@ -32,6 +32,37 @@ try {
 
 The client sends a write again, with its key, after `server_busy` and after `hook_timeout`: up to 5 times in a row, with a wait that doubles from 1 s. After that the app gets the error. It does not send a write again after `server_error` or `rejected`: the same write would give the same answer.
 
+## A stale client: `onStale`
+
+The server changes when an operator installs, upgrades, downgrades or uninstalls a package, and at a `SIGHUP` that changes the app. The client sends `schemaVersion`, `build` and `platform` in `hello`. When they are not the current ones, the server closes the socket with 4005. The client then:
+
+- Fails each pending request with `generation_changed`.
+- Gets the connection status `stale`. It does not connect again.
+- Calls `options.onStale` one time.
+
+A write with no queue that was sent and has no answer may have run. The client keeps its key and operations in `sessionStorage`, and the next page sends it again with the same key: the server answers from its record and does not run it twice. A queue keeps such a write in its own storage.
+
+**Web.** With no `onStale`, the page reloads one time for each build. The key `ferrobase:reloaded-for` of `sessionStorage` holds the build, so an HTML answer from a cache cannot make a loop. A `ready` that proves the page current (the page sent its build or its schema version, and the server accepted it) removes the key, so a later change of the server reloads the page again. The build id is the content of `<meta name="ferrobase-build">`, which the server writes into each HTML answer.
+
+**Native.** Pass `build: running.updateId` and `platform` to `connect`, and an `onStale` that checks for an update. The server releases a new update with the operation, so `checkUpdates()` finds it and reloads the app:
+
+```ts
+import { connect } from '@ferrobase/client'
+import { checkUpdates, running } from '@ferrobase/client/updates'
+
+const connection = connect({
+    url,
+    userId,
+    build: running.updateId,
+    platform: Platform.OS === 'ios' ? 'ios' : 'android',
+    onStale: () => {
+        void checkUpdates()
+    },
+})
+```
+
+An update id that the store does not know (the embedded bundle of a store binary) is not stale.
+
 ## Server code: routes, globals, KV, cron, tests
 
 The module `ferrobase:server` has more than hooks and jobs. This part lists routes, the web globals, `fetch`, the key-value store, cron and the test harness. The limits are flags of `ferrobase serve`, `ferrobase dev` and `ferrobase test-server` (the main README, "Limits and their flags").

@@ -1,7 +1,7 @@
 //! The server bundle of a pool: one ES module for each package with server code, and the chunks that they share (plan
 //! 4a-2, ruling 2). The names of the modules and of the instances of `ferrobase:server` are made here, from a
 //! [`PackageName`], by two fixed functions: no text of server code and no request holds a package name.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ferrobase_data::{PackageAccess, PackageName};
 
@@ -47,13 +47,23 @@ pub struct Bundle {
     pub access: PackageAccess,
     /// The build id of the build that holds the bundle.
     pub build_id: String,
+    /// The standalone module of each data step that has a `down`, by the key of the step (`<package>/<file stem>`; plan 4c,
+    /// ruling 32). A pool keeps them with the generation; the migration ledger stores them. The runtimes of the bundle do
+    /// not load them.
+    pub step_modules: BTreeMap<String, String>,
 }
 
 impl Bundle {
     /// The bundle of an app with no server code.
     #[must_use]
     pub fn empty() -> Bundle {
-        Bundle { modules: Vec::new(), packages: Vec::new(), access: PackageAccess::default(), build_id: String::new() }
+        Bundle {
+            modules: Vec::new(),
+            packages: Vec::new(),
+            access: PackageAccess::default(),
+            build_id: String::new(),
+            step_modules: BTreeMap::new(),
+        }
     }
 
     /// One package `package` whose entry is `code`, with no peers.
@@ -65,6 +75,7 @@ impl Bundle {
             packages: vec![BundlePackage { package: package.clone(), entry }],
             access: PackageAccess::single(package),
             build_id: build_id.into(),
+            step_modules: BTreeMap::new(),
         }
     }
 
@@ -162,6 +173,7 @@ mod tests {
             ],
             access: PackageAccess::new([(name("notes"), Default::default()), (name("crm"), Default::default())].into()),
             build_id: "b".to_string(),
+            step_modules: Default::default(),
         }
     }
 

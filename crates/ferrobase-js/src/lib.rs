@@ -68,13 +68,15 @@ pub use cron::Cron;
 pub use cron_spec::{CronError, CronSpec};
 pub use egress::{EgressGuard, EgressLookupError, EgressRefused, EgressSettings};
 pub use error::{LoadError, RegistryRefusal};
-pub use jobs::{JobSettings, Jobs};
+pub use jobs::{JobSettings, Jobs, JobsPoolSource};
 pub use lease::Lease;
 pub use migration_step::PoolDataSteps;
 pub use package_config::{PackageConfig, PackageSecretError, PackageSecrets};
 #[cfg(feature = "test-support")]
 pub use pool::OutgoingEvent;
-pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, RouteHold, SeedTimers, SessionFor, WAIT_GUARD, default_server_sessions};
+pub use pool::{
+    Pool, PoolCounts, PoolError, PoolKey, PoolSettings, RouteHold, SeedTimers, SessionFor, WAIT_GUARD, default_server_sessions,
+};
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
 pub use queue::QUEUE_FULL_LOG_PERIOD;
 pub use registries::{

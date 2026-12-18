@@ -20,7 +20,7 @@ use tracing::Instrument;
 use tracing::instrument::WithSubscriber;
 
 use crate::trace::{Outcome, record_end};
-use crate::{CallError, Class, Place, Pool, PoolSettings, Registrations, TopCall, TopTarget};
+use crate::{CallError, Class, Place, Pool, PoolKey, PoolSettings, Registrations, TopCall, TopTarget};
 
 /// The job permits of each shared thread by default (spec 11.3).
 const PERMITS_PER_THREAD: usize = 4;
@@ -86,9 +86,17 @@ pub struct Jobs {
     runner: tokio::task::AbortHandle,
 }
 
+/// The pool of the runner, as a function: a fixed pool, or the current pool of a `serve` whose operations replace it
+/// (ruling 16 of plan 4c).
+pub type JobsPoolSource = Arc<dyn Fn() -> Arc<Pool> + Send + Sync>;
+
 /// What the runner, its runs and `idle` share.
 struct Inner {
-    pool: Arc<Pool>,
+    /// The pool of the next claim: read at each claim, never kept by the runner across a claim.
+    source: JobsPoolSource,
+    /// The runs that hold a claim, by the key of the pool that runs them (`Pool::key`): the drain of an old pool waits for
+    /// its count. A key is not a hold: the runs keep no `Arc` of their pool.
+    on_pools: std::sync::Mutex<Vec<(PoolKey, usize)>>,
     database: Arc<Database>,
     clock: Arc<dyn Clock>,
     settings: JobSettings,
@@ -137,16 +145,29 @@ impl Jobs {
     ///
     /// The recovery failed; `server_error` when no tokio runtime runs.
     pub fn start(pool: Arc<Pool>, database: Arc<Database>, settings: JobSettings) -> Result<Arc<Jobs>, WriteError> {
+        Jobs::start_with_source(Arc::new(move || pool.clone()), database, settings)
+    }
+
+    /// As [`Jobs::start`], with the pool `source()`, read at each claim (ruling 16 of plan 4c): a run of a job that a claim
+    /// takes after the source changed runs on the new pool, and a run on the old pool ends there (its count is
+    /// [`Jobs::running_on`]). The recovery of the `running` rows runs here, once: a later change of the pool recovers
+    /// nothing, so a run that still runs on an old pool is never claimed a second time (fact B8).
+    ///
+    /// # Errors
+    ///
+    /// As [`Jobs::start`].
+    pub fn start_with_source(source: JobsPoolSource, database: Arc<Database>, settings: JobSettings) -> Result<Arc<Jobs>, WriteError> {
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|error| WriteError::ServerError(format!("the job runner needs a tokio runtime: {error}")))?;
-        let registrations = pool.registrations();
+        let registrations = source().registrations();
         let recovered = database.recover_jobs(&|package, name| attempts_limit(&registrations, &settings, package, name))?;
         if recovered > 0 {
             tracing::info!(recovered, "the runs that a stop cut go back to waiting");
         }
         let inner = Arc::new(Inner {
             clock: database.clock(),
-            pool,
+            source,
+            on_pools: std::sync::Mutex::new(Vec::new()),
             database,
             settings,
             permits: Arc::new(Semaphore::new(settings.concurrency.max(1))),
@@ -166,6 +187,32 @@ impl Jobs {
         });
         let runner = handle.spawn(run_loop(inner.clone()).with_subscriber(inner.dispatch.clone())).abort_handle();
         Ok(Arc::new(Jobs { inner, runner }))
+    }
+
+    /// The runs that hold a claim now.
+    #[must_use]
+    pub fn running(&self) -> usize {
+        self.inner.running.load(Ordering::SeqCst)
+    }
+
+    /// The runs that hold a claim and run on `pool` (the drain of an old pool waits until it is 0).
+    #[must_use]
+    pub fn running_on(&self, pool: &Arc<Pool>) -> usize {
+        self.inner.count_on(pool.key())
+    }
+
+    /// Resolves when no run of a job runs on `pool`. It checks again at the end of each run.
+    pub fn ended_on(&self, pool: &Arc<Pool>) -> impl Future<Output = ()> + Send + 'static {
+        let (inner, key) = (self.inner.clone(), pool.key());
+        async move {
+            let mut state = inner.state.subscribe();
+            loop {
+                state.borrow_and_update();
+                if inner.count_on(key) == 0 || state.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
     }
 
     /// Resolves when no job runs and no waiting job is due at the clock's time. It checks again after each claim, each
@@ -339,15 +386,15 @@ async fn run_loop(inner: Arc<Inner>) {
         ends.borrow_and_update();
         // Before the place: a runner that holds the only place of a serial pool would keep the `after` runs from theirs.
         inner.wait_for_after().await;
-        let Some(place) = inner.pool.place(Class::Job).await else { return };
+        let Some((place, key)) = place_of(&inner).await else { return };
         #[cfg(feature = "test-support")]
         inner.hold_at(&inner.places).await;
         // A commit can queue an `after` run between the check above and this place: the run goes first (ruling 32), so the
         // place goes back, and the next turn of the loop waits for the runs.
-        if inner.settings.wait_for_after && inner.pool.after_open() {
+        if inner.settings.wait_for_after && inner.pool().after_open() {
             continue;
         }
-        let claim = Claim::new(&inner);
+        let mut claim = Claim::new(&inner);
         let claimed = blocking({
             let database = inner.database.clone();
             move || Ok(database.claim_job())
@@ -369,13 +416,19 @@ async fn run_loop(inner: Arc<Inner>) {
                 inner.hold_claim().await;
                 // The job takes its generation after its claim (review 7 of 3a, item 2): a place that a swap made old
                 // while the claim ran is given back for a place of the current generation. A place held through the
-                // claim keeps the job within the job concurrency.
-                let mut place = place;
-                while place.generation().number != inner.pool.current_generation() {
-                    drop(place);
-                    let Some(next) = inner.pool.place(Class::Job).await else { return };
-                    place = next;
+                // claim keeps the job within the job concurrency. A place of a pool that the source no longer gives goes
+                // back too: the run takes a place of the current pool (ruling 16 of plan 4c).
+                let (mut place, mut key) = (place, key);
+                loop {
+                    let pool = inner.pool();
+                    if pool.key() == key && place.generation().number == pool.current_generation() {
+                        break;
+                    }
+                    drop((place, pool));
+                    let Some((next, next_key)) = place_of(&inner).await else { return };
+                    (place, key) = (next, next_key);
                 }
+                claim.on_pool(key);
                 runs.spawn(run_job(inner.clone(), job, place, permit, claim).with_subscriber(inner.dispatch.clone()));
                 continue;
             }
@@ -430,20 +483,59 @@ async fn run_loop(inner: Arc<Inner>) {
     }
 }
 
-/// A claim of the runner: counted as running from before the claim; its drop counts the end.
+/// A place of a job of the pool that the source gives, and the key of that pool. When the pool ends before it gives a
+/// place (an old pool that a drain retired), the source is read again; `None` when the pool of the source itself ended
+/// (the stop of the server).
+async fn place_of(inner: &Inner) -> Option<(Place, PoolKey)> {
+    loop {
+        let pool = inner.pool();
+        let key = pool.key();
+        if let Some(place) = pool.place(Class::Job).await {
+            return Some((place, key));
+        }
+        if Arc::ptr_eq(&inner.pool(), &pool) {
+            return None;
+        }
+    }
+}
+
+/// A claim of the runner: counted as running from before the claim; its drop counts the end. After `on_pool`, the run is
+/// counted in `Inner::on_pools` too, from before the run to after the end of its row.
 struct Claim {
     inner: Arc<Inner>,
+    pool: Option<PoolKey>,
 }
 
 impl Claim {
     fn new(inner: &Arc<Inner>) -> Claim {
         inner.running.fetch_add(1, Ordering::SeqCst);
-        Claim { inner: inner.clone() }
+        Claim { inner: inner.clone(), pool: None }
+    }
+
+    /// Counts the run on the pool of the key `key`.
+    fn on_pool(&mut self, key: PoolKey) {
+        let mut on_pools = self.inner.on_pools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match on_pools.iter_mut().find(|(address, _)| *address == key) {
+            Some((_, count)) => *count += 1,
+            None => on_pools.push((key, 1)),
+        }
+        drop(on_pools);
+        self.pool = Some(key);
     }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
+        // The count of the pool goes first: `idle` sees `running` at 0 only after the count of each pool is 0 too.
+        if let Some(key) = self.pool {
+            let mut on_pools = self.inner.on_pools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(index) = on_pools.iter().position(|(address, _)| *address == key) {
+                on_pools[index].1 = on_pools[index].1.saturating_sub(1);
+                if on_pools[index].1 == 0 {
+                    on_pools.swap_remove(index);
+                }
+            }
+        }
         self.inner.running.fetch_sub(1, Ordering::SeqCst);
         self.inner.bump_state();
     }
@@ -454,16 +546,30 @@ impl Inner {
         self.state.send_modify(|value| *value += 1);
     }
 
+    /// The pool of the source now.
+    fn pool(&self) -> Arc<Pool> {
+        (self.source)()
+    }
+
+    /// The runs on the pool of the key `key`.
+    fn count_on(&self, key: PoolKey) -> usize {
+        let on_pools = self.on_pools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        on_pools.iter().find(|(address, _)| *address == key).map_or(0, |(_, count)| *count)
+    }
+
     /// With `JobSettings::wait_for_after`: waits until no `after` run is queued or running, and logs one `debug` event
     /// for a wait that has to wait (plan 4d, ruling 7).
     async fn wait_for_after(&self) {
-        if !self.settings.wait_for_after || !self.pool.after_open() {
+        let pool = self.pool();
+        if !self.settings.wait_for_after || !pool.after_open() {
             return;
         }
         tracing::debug!("job_claim_waits_for_after: an after run is open; the runner waits before it takes a place");
         self.waits_for_after.fetch_add(1, Ordering::SeqCst);
         self.bump_state();
-        self.pool.settled().await;
+        let settled = pool.settled();
+        drop(pool);
+        settled.await;
     }
 
     /// The hold of `Jobs::hold_claims_for_tests` after a claim.
@@ -492,7 +598,8 @@ impl Inner {
     }
 }
 
-/// One run of a claimed job on `place`, then the end of its row. The permit and the claim go at the end.
+/// One run of a claimed job on `place`, then the end of its row. The permit and the claim (with the count of its pool) go
+/// at the end.
 async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: OwnedSemaphorePermit, claim: Claim) {
     let request_id = request_id(inner.clock.now_ms());
     // The generation of the place runs the job (spec 11.5): its build id, and its table below.
@@ -567,7 +674,7 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
         // The run's writes carry the impersonation mark of the write that enqueued the job; a job that the system
         // enqueued has none (ruling 3 of the merge of 3a into 1c).
         origin: Origin { request_id, caller: None, depth: 0, chain: Vec::new(), mark: job.mark.clone() },
-        limit: inner.pool.call_limit(),
+        limit: inner.pool().call_limit(),
         job: Some(job.id.clone()),
         route: None,
     };

@@ -457,7 +457,7 @@ async fn an_older_client_gets_unsupported_protocol() {
     client.send(json!({"t": "hello", "protocol": 5, "token": TestAuthenticator::token(&test_id("alice"))})).await;
     let error = client.next().await;
     assert_eq!(error["code"], "unsupported_protocol", "{error}");
-    assert_eq!(error["supported"], json!({"min": 6, "max": 6}), "{error}");
+    assert_eq!(error["supported"], json!({"min": 7, "max": 7}), "{error}");
 }
 
 #[tokio::test]

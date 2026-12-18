@@ -76,5 +76,6 @@ pub async fn built_bundle(app: &Path) -> Bundle {
         access.insert(package.clone(), Peers::default());
         packages.push(BundlePackage { package, entry: built.entry.clone() });
     }
-    Bundle { modules, packages, access: PackageAccess::new(access), build_id: "built".to_string() }
+    let step_modules = server.step_modules.iter().map(|step| (step.key.clone(), step.code.clone())).collect();
+    Bundle { modules, packages, access: PackageAccess::new(access), build_id: "built".to_string(), step_modules }
 }

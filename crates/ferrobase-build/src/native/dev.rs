@@ -474,6 +474,7 @@ impl Core {
             cache: options.cache.clone(),
             watch: options.watch.clone(),
             known_bytecode: Vec::new(),
+            schema_version: None,
         };
         let (css_entries, styles, resolutions) = (Arc::default(), Arc::default(), Arc::default());
         let inputs = NativeInputs {
