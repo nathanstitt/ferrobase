@@ -397,7 +397,8 @@ fn route_glob(app: &Path) -> Result<Vec<String>, BuildError> {
 /// route table imports (rulings 31 and 32).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RouteMounts {
-    /// The mount of each route file of a package, by its file relative to the app (the one that the table imports).
+    /// The mount of each route file of a package, by its file as the table imports it: relative to the app, or the
+    /// `ferrobase:packages/file/…` name of a file of a package outside the app.
     files: BTreeMap<String, Mount>,
     /// The directory of each package outside the app, as [`RouteScan`] has it.
     outside: BTreeMap<String, PathBuf>,
@@ -460,10 +461,12 @@ impl RouteMounts {
         Ok(Self { files, outside })
     }
 
-    /// The module id of the route file `file` (relative to the app, as the route table writes it) for the entry's import.
-    /// The guard of server code speaks first, before any rule of place (ruling 32). A file of a package must be a file
-    /// of its routes directory that `check_package_file` takes (not hidden, no `node_modules` below the package); any
-    /// other file must be inside `<app>/app` with no `node_modules` below it. `is_server` judges an id.
+    /// The module id of the route file `file` (as the route table writes it: relative to the app, or the
+    /// `ferrobase:packages/file/…` name of a file of a package outside the app) for the entry's import. The guard of
+    /// server code speaks first, before any rule of place (ruling 32). A file of a package must be a file of its routes
+    /// directory that `check_package_file` takes (not hidden, no `node_modules` below the package); a
+    /// `ferrobase:packages/file/…` name that the table does not mount is refused; any other file must be inside
+    /// `<app>/app` with no `node_modules` below it. `is_server` judges an id.
     ///
     /// # Errors
     ///
@@ -479,6 +482,9 @@ impl RouteMounts {
             EntryRefusal::Outside(why.map_or(place.clone(), |why| format!("{place}: {why}")))
         };
         let Some(mount) = self.files.get(file) else {
+            if file.starts_with(FILE_PREFIX) {
+                return Err(outside("a package", Some("the name names no route file of the table".to_string())));
+            }
             // A route file of the shell: a real file inside `<app>/app`, not under `node_modules`.
             let root = app.join("app").canonicalize();
             let inside = target.canonicalize().ok().zip(root.ok()).is_some_and(|(found, root)| {
@@ -1398,6 +1404,27 @@ mod tests {
         let id = app.path().join(file).display().to_string();
         assert_eq!(mounts.check(app.path(), file, |judged| judged == id), Err(EntryRefusal::Server));
         assert_eq!(mounts.check(app.path(), "lib/outside.tsx", |_| true), Err(EntryRefusal::Server));
+    }
+
+    /// Ruling 49 of plan 4e (M2 of the review of Task 15): a `ferrobase:packages/file/…` name that the route table does
+    /// not mount is refused, also when it names a real file: an unknown package, a name with `..`, and a file of the
+    /// package outside its routes directory. The twin: the mounted name passes.
+    #[test]
+    fn a_virtual_name_that_the_table_does_not_mount_is_refused() {
+        let app = app_with(&["app/index.tsx"]);
+        let elsewhere = app_with(&["packages/notes/routes/index.tsx", "packages/notes/secret.tsx", "packages/ghost/routes/index.tsx"]);
+        let foreign = package(elsewhere.path(), "notes", Some("routes"));
+        let scan = scan_routes_with(app.path(), ClientTarget::Web, std::slice::from_ref(&foreign)).unwrap();
+        let mounts = RouteMounts::of(app.path(), &scan.routes, &[foreign]).unwrap();
+        assert!(mounts.check(app.path(), "ferrobase:packages/file/notes/routes/index.tsx", not_server).is_ok());
+        for name in [
+            "ferrobase:packages/file/ghost/routes/index.tsx",
+            "ferrobase:packages/file/notes/routes/../secret.tsx",
+            "ferrobase:packages/file/notes/secret.tsx",
+        ] {
+            let text = refusal_text(mounts.check(app.path(), name, not_server));
+            assert!(text.contains("names no route file of the table"), "{name}: {text}");
+        }
     }
 
     /// Ruling 31 (E4 twin): a routes directory that is hidden (`.r`) is refused by the rule of the package's files,
