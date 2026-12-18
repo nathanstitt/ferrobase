@@ -71,6 +71,12 @@ pub trait CertStore: Send + Sync + 'static {
     /// `Store` when the store cannot be read.
     fn names(&self) -> Result<Vec<NameRow>, TlsError>;
 
+    /// The row of `name` in `_tls_names`, if there is one.
+    ///
+    /// # Errors
+    /// `Store` when the store cannot be read.
+    fn name_row(&self, name: &str) -> Result<Option<NameRow>, TlsError>;
+
     /// Stores one name. The service adds a name that it does not have yet only.
     ///
     /// # Errors
@@ -163,6 +169,10 @@ mod memory {
 
         fn names(&self) -> Result<Vec<NameRow>, TlsError> {
             Ok(self.rows().names.values().cloned().collect())
+        }
+
+        fn name_row(&self, name: &str) -> Result<Option<NameRow>, TlsError> {
+            Ok(self.rows().names.get(name).cloned())
         }
 
         fn add_name(&self, row: &NameRow) -> Result<(), TlsError> {

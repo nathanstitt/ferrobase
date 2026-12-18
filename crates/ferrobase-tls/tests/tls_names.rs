@@ -259,6 +259,46 @@ async fn a_stored_name_of_an_inactive_package_is_not_served() {
     run.guard.end().await;
 }
 
+/// A stored name that the start did not serve (its package was not active) goes back to its own package only: a request
+/// of the same package serves and orders it, records the owner and writes no second row; a request of another package
+/// is `NotOwned` and writes nothing. The twin: a free name passes.
+#[tokio::test]
+async fn a_stored_name_that_is_not_served_goes_back_to_its_package_only() {
+    const OLD: &str = "old.a.test";
+    const LATER: &str = "later";
+    let fixture = Fixture::new().await;
+    fixture.store.add_name(&row(NAME, "gone", 1)).expect("a row");
+    fixture.store.add_name(&row(OLD, LATER, 2)).expect("a row");
+    let run = fixture.run(&[]).await;
+    let writes = fixture.store.name_writes();
+    assert_eq!(writes, 2);
+
+    // Another package: `NotOwned`, and no write.
+    assert_eq!(run.tls.request_name(NAME, PACKAGE).await.err(), Some(TlsError::NotOwned));
+    assert_eq!(fixture.store.name_writes(), writes, "no INSERT is tried");
+    assert!(!run.tls.resolver().manages(NAME));
+
+    // The same package, active at run time: the name is served and ordered, with no second row.
+    fixture.server.route(OLD, Some(run.address), None);
+    let request = guard(run.tls.request_name(OLD, LATER)).await;
+    assert_eq!(request.as_ref().err(), None, "the owner gets its name back");
+    let mut watch = request.expect("checked above");
+    let serial = first_serial(&mut watch).await;
+    assert_eq!(issued_serials(&fixture.server, OLD), vec![serial.clone()]);
+    assert_eq!(serial_of(&handshake_leaf(run.address, Some(OLD)).await), serial);
+    assert_eq!(fixture.store.name_writes(), writes, "no second row");
+    assert_eq!(fixture.rows(), vec![row(NAME, "gone", 1), row(OLD, LATER, 2)]);
+    // The owner is recorded: only it releases the name.
+    assert_eq!(run.tls.release_name(OLD, PACKAGE).await, Err(TlsError::NotOwned));
+    guard(run.tls.release_name(OLD, LATER)).await.expect("the owner releases");
+    assert_eq!(fixture.rows(), vec![row(NAME, "gone", 1)]);
+
+    // The twin: a free name passes.
+    run.ordered(&fixture, "free.a.test").await;
+    assert!(run.tls.resolver().manages("free.a.test"));
+    run.guard.end().await;
+}
+
 /// N4: the files mode has the names of `tls.domains` only: a request is `NamesFixed` and writes no row; a stored row
 /// gives one warning at the start.
 #[tokio::test]
@@ -395,6 +435,10 @@ impl CertStore for HeldNames {
 
     fn names(&self) -> Result<Vec<NameRow>, TlsError> {
         self.inner.names()
+    }
+
+    fn name_row(&self, name: &str) -> Result<Option<NameRow>, TlsError> {
+        self.inner.name_row(name)
     }
 
     fn add_name(&self, row: &NameRow) -> Result<(), TlsError> {

@@ -6,7 +6,8 @@ use ferrobase_auth::{
     secrets::WRAPPED,
     test_support::{SettingsPatch, TestAuth},
     tls_store::{
-        StoredName, delete_cert, delete_name, load_account, load_certs, load_names, save_account, save_cert as save_cert_of, save_name,
+        StoredName, delete_cert, delete_name, load_account, load_certs, load_name, load_names, save_account, save_cert as save_cert_of,
+        save_name,
     },
 };
 use ferrobase_data::{Origin, WriteError};
@@ -279,6 +280,8 @@ async fn a_name_round_trips() {
     assert_eq!(stored, expected);
     assert_eq!(save_name(store, "a.test", "other", 3).expect_err("a second row").code, "storage");
     assert_eq!(load_names(store).expect("loaded"), expected, "the owner does not change");
+    assert_eq!(load_name(store, "b.test").expect("read"), Some(expected[1].clone()), "one row by its name");
+    assert_eq!(load_name(store, "none.test").expect("read"), None, "no row");
 
     delete_name(store, "a.test").expect("deleted");
     delete_name(store, "none.test").expect("no row is no error");

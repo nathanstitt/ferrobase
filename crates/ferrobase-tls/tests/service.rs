@@ -444,6 +444,10 @@ impl CertStore for BlockingStore {
         self.inner.names()
     }
 
+    fn name_row(&self, name: &str) -> Result<Option<NameRow>, TlsError> {
+        self.inner.name_row(name)
+    }
+
     fn add_name(&self, row: &NameRow) -> Result<(), TlsError> {
         self.inner.add_name(row)
     }

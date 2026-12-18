@@ -242,7 +242,9 @@ impl Tls {
     /// release waits for the change.
     ///
     /// # Errors
-    /// `BadName`; `NamesFixed` in the files mode; `TooManyNames` past `MAX_DYNAMIC_NAMES`; `Store`; `Stopped`.
+    /// `BadName`; `NamesFixed` in the files mode; `NotOwned` for a stored name of another package that the start did not
+    /// serve (its own package gets it back with no second row); `TooManyNames` past `MAX_DYNAMIC_NAMES`; `Store`;
+    /// `Stopped`.
     pub async fn request_name(&self, name: &str, package: &str) -> Result<watch::Receiver<Option<Certified>>, TlsError> {
         let name = checked_name(name)?;
         let change = Arc::clone(&self.changes).lock_owned().await;
@@ -355,12 +357,23 @@ impl NameWork {
         if self.acme.is_none() {
             return Err(TlsError::NamesFixed);
         }
-        if self.names().owners.len() >= MAX_DYNAMIC_NAMES {
-            return Err(TlsError::TooManyNames);
-        }
-        let row = NameRow { name: name.clone(), package: package.clone(), added_at_ms: self.core.clock.now_ms() };
+        // A stored row that the start did not serve (its package was not active then) belongs to its package: that
+        // package gets the name back with no second row, and another package cannot take it.
         let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || store.add_name(&row)).await.map_err(|_| TlsError::Store)??;
+        let key = name.clone();
+        let stored = tokio::task::spawn_blocking(move || store.name_row(&key)).await.map_err(|_| TlsError::Store)??;
+        match stored {
+            Some(stored) if stored.package != package => return Err(TlsError::NotOwned),
+            Some(_) => {}
+            None => {
+                if self.names().owners.len() >= MAX_DYNAMIC_NAMES {
+                    return Err(TlsError::TooManyNames);
+                }
+                let row = NameRow { name: name.clone(), package: package.clone(), added_at_ms: self.core.clock.now_ms() };
+                let store = Arc::clone(&self.store);
+                tokio::task::spawn_blocking(move || store.add_name(&row)).await.map_err(|_| TlsError::Store)??;
+            }
+        }
         self.core.resolver.add(&name);
         let watch = self.core.resolver.watch(&name).ok_or(TlsError::NotManaged)?;
         let mut names = self.names();
@@ -553,6 +566,10 @@ impl CertStore for GateStore {
 
     fn names(&self) -> Result<Vec<NameRow>, TlsError> {
         self.inner.names()
+    }
+
+    fn name_row(&self, name: &str) -> Result<Option<NameRow>, TlsError> {
+        self.inner.name_row(name)
     }
 
     fn add_name(&self, row: &NameRow) -> Result<(), TlsError> {

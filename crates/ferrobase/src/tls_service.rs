@@ -96,6 +96,12 @@ impl CertStore for AuthCertStore {
         Ok(rows.into_iter().map(|row| NameRow { name: row.name, package: row.package, added_at_ms: row.added_at_ms }).collect())
     }
 
+    fn name_row(&self, name: &str) -> Result<Option<NameRow>, TlsError> {
+        let auth = self.auth()?;
+        let row = stored(ferrobase_auth::tls_store::load_name(&auth, name))?;
+        Ok(row.map(|row| NameRow { name: row.name, package: row.package, added_at_ms: row.added_at_ms }))
+    }
+
     fn add_name(&self, row: &NameRow) -> Result<(), TlsError> {
         let auth = self.auth()?;
         stored(ferrobase_auth::tls_store::save_name(&auth, &row.name, &row.package, row.added_at_ms))

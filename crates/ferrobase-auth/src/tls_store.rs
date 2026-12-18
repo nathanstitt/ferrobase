@@ -277,6 +277,23 @@ pub fn load_names(auth: &Auth) -> AuthResult<Vec<StoredName>> {
         .map_err(|error| AuthError::storage(format!("the TLS names cannot be read: {error}")))
 }
 
+/// The row of `name` in `_tls_names`, if there is one.
+///
+/// # Errors
+///
+/// `storage` when the table cannot be read.
+pub fn load_name(auth: &Auth, name: &str) -> AuthResult<Option<StoredName>> {
+    let name = name.to_string();
+    auth.db
+        .auth_read(move |conn| {
+            conn.query_row("SELECT name, package, added_at FROM _tls_names WHERE name = ?1", [name], |row| {
+                Ok(StoredName { name: row.get(0)?, package: row.get(1)?, added_at_ms: row.get(2)? })
+            })
+            .optional()
+        })
+        .map_err(|error| AuthError::storage(format!("the TLS name cannot be read: {error}")))
+}
+
 /// Stores one name. A name that is stored already is an error: the service adds a new name only.
 ///
 /// # Errors
