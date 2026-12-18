@@ -158,6 +158,22 @@ pub fn save_cert(auth: &Auth, name: &str, directory: &str, chain_pem: &str, key_
     Ok(())
 }
 
+/// Deletes the certificate of `name` (no error when there is none): the release of a name that a package asked for.
+///
+/// # Errors
+///
+/// `storage`.
+pub fn delete_cert(auth: &Auth, name: &str) -> AuthResult<()> {
+    let name = name.to_string();
+    auth.db
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("DELETE FROM _tls_certs WHERE name = ?1", params![name])?;
+            Ok(())
+        })
+        .map_err(|error| AuthError::storage(format!("the certificate cannot be deleted: {error}")))?;
+    Ok(())
+}
+
 /// The sealed credentials of the account of `directory`, if the row exists.
 fn read_account(auth: &Auth, directory: &str) -> AuthResult<Option<Vec<u8>>> {
     let directory = directory.to_string();

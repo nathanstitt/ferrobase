@@ -105,6 +105,11 @@ impl CertStore for AuthCertStore {
         let auth = self.auth()?;
         stored(ferrobase_auth::tls_store::delete_name(&auth, name))
     }
+
+    fn remove_cert(&self, name: &str) -> Result<(), TlsError> {
+        let auth = self.auth()?;
+        stored(ferrobase_auth::tls_store::delete_cert(&auth, name))
+    }
 }
 
 /// What `start` gives when TLS is on.

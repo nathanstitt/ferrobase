@@ -74,7 +74,7 @@ pub trait CertStore: Send + Sync + 'static {
     /// Stores one name. The service adds a name that it does not have yet only.
     ///
     /// # Errors
-    /// `Store` when the row cannot be written.
+    /// `Store` when the row cannot be written, also when a row of the name exists.
     fn add_name(&self, row: &NameRow) -> Result<(), TlsError>;
 
     /// Removes the row of `name` (no error when there is none).
@@ -82,6 +82,12 @@ pub trait CertStore: Send + Sync + 'static {
     /// # Errors
     /// `Store` when the row cannot be removed.
     fn remove_name(&self, name: &str) -> Result<(), TlsError>;
+
+    /// Removes the stored certificate of `name` (no error when there is none): the release of a name.
+    ///
+    /// # Errors
+    /// `Store` when the row cannot be removed.
+    fn remove_cert(&self, name: &str) -> Result<(), TlsError>;
 }
 
 /// The store in memory: it ships with the feature `test-support` only.
@@ -128,7 +134,7 @@ mod memory {
             self.rows().accounts.len()
         }
 
-        /// The number of `add_name` calls (a second row of the same name replaces the first, so the rows do not show it).
+        /// The number of `add_name` calls, a refused one included.
         #[must_use]
         pub fn name_writes(&self) -> usize {
             self.name_writes.load(Ordering::SeqCst)
@@ -160,13 +166,23 @@ mod memory {
         }
 
         fn add_name(&self, row: &NameRow) -> Result<(), TlsError> {
-            self.rows().names.insert(row.name.clone(), row.clone());
             self.name_writes.fetch_add(1, Ordering::SeqCst);
+            // As the primary key of `_tls_names`: a second row of a name is refused.
+            let mut rows = self.rows();
+            if rows.names.contains_key(&row.name) {
+                return Err(TlsError::Store);
+            }
+            rows.names.insert(row.name.clone(), row.clone());
             Ok(())
         }
 
         fn remove_name(&self, name: &str) -> Result<(), TlsError> {
             self.rows().names.remove(name);
+            Ok(())
+        }
+
+        fn remove_cert(&self, name: &str) -> Result<(), TlsError> {
+            self.rows().certificates.remove(name);
             Ok(())
         }
     }

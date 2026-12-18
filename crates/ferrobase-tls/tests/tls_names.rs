@@ -4,7 +4,7 @@
 mod common;
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use common::{LEAF_KEY_PEM, OTHER_KEY_PEM, guard, handshake_leaf, listen, self_signed, serial_of, try_handshake};
 use ferrobase_data::TestClock;
@@ -16,9 +16,9 @@ use ferrobase_tls::certified::{Certified, key_from_pem, parse_chain_and_key};
 use ferrobase_tls::listener::TlsListener;
 use ferrobase_tls::resolver::{ACME_TLS_ALPN, CertResolver};
 use ferrobase_tls::service::{MAX_DYNAMIC_NAMES, Mode, Tls, TlsConfig, TlsGuard};
-use ferrobase_tls::store::{CertStore, MemoryStore, NameRow};
+use ferrobase_tls::store::{CertRow, CertStore, MemoryStore, NameRow};
 use ferrobase_tls::test_acme::{AcmeServer, Step};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use zeroize::Zeroizing;
 
 const NOW_MS: i64 = 1_700_000_000_000;
@@ -200,7 +200,17 @@ async fn only_the_owner_releases() {
     assert!(issued_serials(&fixture.server, NAME).is_empty());
     assert_eq!(issued_serials(&fixture.server, "other.a.test"), vec![other]);
     assert_eq!(fixture.store.saves(), 2, "a.example and other.a.test only");
+
+    // A release deletes the stored certificate of the name; the certificate of an operator name stays (the twin).
+    assert_eq!(cert_names(&fixture.store), ["a.example", "other.a.test"]);
+    guard(run.tls.release_name("other.a.test", PACKAGE)).await.expect("the owner releases");
+    assert_eq!(cert_names(&fixture.store), ["a.example"]);
     run.guard.end().await;
+}
+
+/// The names of the stored certificates, in order.
+fn cert_names(store: &MemoryStore) -> Vec<String> {
+    store.load().expect("the rows").0.into_iter().map(|row| row.name).collect()
 }
 
 /// N3: a stored row of a name that `tls.domains` lists now gives the package no hold on the name.
@@ -325,4 +335,83 @@ async fn a_challenge_of_a_name_that_is_not_managed_is_refused() {
     assert!(resolver.remove("a.test"));
     assert!(!resolver.put_challenge("a.test", certified("a.test", 7, OTHER_KEY_PEM).key));
     assert!(try_handshake(address, Some("a.test"), &[ACME_TLS_ALPN]).await.is_none());
+}
+
+/// A store whose first `add_name` waits until the test lets it go, and tells when it has ended.
+struct HeldNames {
+    inner: MemoryStore,
+    entered: Notify,
+    done: Notify,
+    release: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl CertStore for HeldNames {
+    fn load(&self) -> Result<(Vec<CertRow>, Vec<String>), TlsError> {
+        self.inner.load()
+    }
+
+    fn save(&self, row: &CertRow) -> Result<(), TlsError> {
+        self.inner.save(row)
+    }
+
+    fn account(&self, directory: &str) -> Result<Option<Zeroizing<String>>, TlsError> {
+        self.inner.account(directory)
+    }
+
+    fn save_account(&self, directory: &str, credentials: &str) -> Result<(), TlsError> {
+        self.inner.save_account(directory, credentials)
+    }
+
+    fn names(&self) -> Result<Vec<NameRow>, TlsError> {
+        self.inner.names()
+    }
+
+    fn add_name(&self, row: &NameRow) -> Result<(), TlsError> {
+        let held = self.release.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Some(release) = held else { return self.inner.add_name(row) };
+        self.entered.notify_one();
+        // A thread of `spawn_blocking` waits here, never a thread of the runtime.
+        let _ = release.recv();
+        let result = self.inner.add_name(row);
+        self.done.notify_one();
+        result
+    }
+
+    fn remove_name(&self, name: &str) -> Result<(), TlsError> {
+        self.inner.remove_name(name)
+    }
+
+    fn remove_cert(&self, name: &str) -> Result<(), TlsError> {
+        self.inner.remove_cert(name)
+    }
+}
+
+/// A caller that drops `request_name` while its row is written does not split the write from the change in memory: the
+/// row lands, the name is served, and a retry gives the name with no second row. A release works after it.
+#[tokio::test]
+async fn a_dropped_request_keeps_the_name_whole() {
+    let fixture = Fixture::new().await;
+    let (release, receiver) = mpsc::channel();
+    let store = Arc::new(HeldNames {
+        inner: MemoryStore::default(),
+        entered: Notify::new(),
+        done: Notify::new(),
+        release: Mutex::new(Some(receiver)),
+    });
+    let run = fixture.run_with(store.clone(), &[]).await;
+    let tls = run.tls.clone();
+    let request = tokio::spawn(async move { tls.request_name(NAME, PACKAGE).await.map(|_| ()) });
+    guard(store.entered.notified()).await;
+    request.abort();
+    assert!(guard(request).await.is_err_and(|error| error.is_cancelled()), "the caller is gone");
+    release.send(()).expect("the write waits");
+    guard(store.done.notified()).await;
+    assert_eq!(store.inner.names().expect("rows"), vec![row(NAME, PACKAGE, NOW_MS)]);
+
+    guard(run.tls.request_name(NAME, PACKAGE)).await.expect("a retry gives the name");
+    assert_eq!(store.inner.name_writes(), 1, "the retry writes no second row");
+    assert!(run.tls.resolver().manages(NAME));
+    guard(run.tls.release_name(NAME, PACKAGE)).await.expect("the owner releases");
+    assert!(store.inner.names().expect("rows").is_empty());
+    assert!(!run.tls.resolver().manages(NAME));
 }

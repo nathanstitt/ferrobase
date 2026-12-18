@@ -5,7 +5,9 @@ use ferrobase_auth::{
     schema::PRIVATE_TABLES,
     secrets::WRAPPED,
     test_support::{SettingsPatch, TestAuth},
-    tls_store::{StoredName, delete_name, load_account, load_certs, load_names, save_account, save_cert as save_cert_of, save_name},
+    tls_store::{
+        StoredName, delete_cert, delete_name, load_account, load_certs, load_names, save_account, save_cert as save_cert_of, save_name,
+    },
 };
 use ferrobase_data::{Origin, WriteError};
 
@@ -298,4 +300,18 @@ async fn server_code_cannot_read_the_names() {
         assert!(refused.message.to_lowercase().contains("_tls_names"), "{sql}: {}", refused.message);
     }
     assert_eq!(load_names(auth.auth()).expect("the auth scope reads it").len(), 1);
+}
+
+/// `delete_cert` removes the certificate of one name (the release of a name); the other row stays, and a delete of no
+/// row is no error.
+#[tokio::test]
+async fn a_certificate_is_deleted() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let store = auth.auth();
+    save_cert(store, "a.example", CHAIN, KEY, 1_000).expect("a");
+    save_cert(store, "b.example", CHAIN, KEY, 1_000).expect("b");
+    delete_cert(store, "b.example").expect("deleted");
+    delete_cert(store, "none.example").expect("no row is no error");
+    let names: Vec<String> = load_certs(store).expect("loaded").0.into_iter().map(|cert| cert.name).collect();
+    assert_eq!(names, ["a.example"]);
 }

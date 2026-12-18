@@ -450,6 +450,10 @@ impl CertStore for BlockingStore {
     fn remove_name(&self, name: &str) -> Result<(), TlsError> {
         self.inner.remove_name(name)
     }
+
+    fn remove_cert(&self, name: &str) -> Result<(), TlsError> {
+        self.inner.remove_cert(name)
+    }
 }
 
 #[tokio::test]
