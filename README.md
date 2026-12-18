@@ -1695,7 +1695,14 @@ A listener with a TLS mode gets its sockets, its mode, its TLS configuration and
 
 **Private tables.** A Rust package can make private tables, with names `_<package>_<name>`. Its migrations can create, change and drop them. Server code in JS cannot read or write them. The SQL of a Rust package runs through a handle that refuses each other table that starts with `_`, and each collection table of a package that it cannot address. The handle can read the columns of `users`. It cannot write the guarded columns of `users`, such as the role and the password. A trigger on a private table is part of the schema, and the check does not judge what its body writes. This is a known gap.
 
-**Functions.** A Rust package defines functions that a client calls over the sync socket, as a JS package does with `rpc.define` (see "The exports of `ferrobase:server`" and "Calls of server functions"). The package returns them from `RustPackage::functions`. This method has no context argument, so `ferrobase types` can read the list without a started package. The default is no function. Each `RustFunction` has these parts: a short name (the full name is `<package>.<name>`), a `FunctionScope` (`Read` or `Write`), the TypeScript text of its arguments and of its result, and a handler. `RustFunction::typed` makes one from a handler `async fn(RustCall, A) -> Result<R, RustRpcError>` with serde types. Arguments that do not fit `A` give `invalid_request` before the handler runs. A result that does not serialize gives `server_error`.
+**Functions.** A Rust package defines functions that a client calls over the sync socket, as a JS package does with `rpc.define` (see "The exports of `ferrobase:server`" and "Calls of server functions"). The package returns them from `RustPackage::functions`. This method has no context argument, so `ferrobase types` can read the list without a started package. The default is no function. Each `RustFunction` has four parts:
+
+- a short name (the full name is `<package>.<name>`)
+- a `FunctionScope` (`Read` or `Write`)
+- the TypeScript text of its arguments and of its result
+- a handler.
+
+`RustFunction::typed` makes one from a handler `async fn(RustCall, A) -> Result<R, RustRpcError>` with serde types. Arguments that do not fit `A` give `invalid_request` before the handler runs. A result that does not serialize gives `server_error`.
 
 ```rust
 fn functions(&self) -> Vec<RustFunction> {
@@ -1706,9 +1713,15 @@ fn functions(&self) -> Vec<RustFunction> {
 - **`RustCall`** gives `user()`, `call_id()`, `args()`, `setting(key)`, `secret(key)` and `over()` (it resolves when the call is over, so work that the handler detached can stop). It gives no handle of the whole `PackageContext`.
 - **`RustCall::db()`** reads and writes as the caller. `get`, `find` and `write(ops)` follow the rules of the user and the scopes of the token. A write runs the guards and the `before` and `beforeCommit` hooks of server code, as a client write does.
 - **`RustCall::admin()`** has full authority in the scope of the package (`write` and `read` with a closure on the connection). It has no rule of the caller and no scope rule, as `ctx.admin.db` of a JS function.
-- **The recheck.** Both handles read the caller again before each write. A caller that is gone gives `session_ended`. A fault of that read gives `server_busy`.
+- **The recheck.** Both handles read the caller again before each write. A caller that is gone gives `session_ended`. A fault of that read gives `server_busy`. When a handler ignores the refusal and returns a value, the answer is `session_ended` all the same, and the socket closes with 4003.
 - **The commit sequence** of each write goes into the `seq` of the answer. The server waits for a write that has begun when the call ends (a limit, a drop of the future). A write that starts after the call is over is refused (`server_error`). So the `seq` holds each commit of the call.
-- **The same rules as JS.** These are the same: the name rules (`rpc_name_taken`, `rpc_name_package`, and a bad name that stops the start), the `read` scope rule, `rpc.maxInFlight`, `--route-calls`, `--route-wait-ms`, `--call-limit-ms`, the `seq` rule and the whitelist of error codes. A function of an inactive package is `unknown_function`.
+- **The same rules as JS.** These rules are the same for the two kinds of package:
+  - the name rules: `rpc_name_taken`, `rpc_name_package`, and a bad name that stops the start
+  - the `read` scope rule
+  - `rpc.maxInFlight`, `--route-calls`, `--route-wait-ms` and `--call-limit-ms`
+  - the `seq` rule and the whitelist of error codes.
+
+  A function of an inactive package is `unknown_function`.
 - **The call limit.** A Rust function runs as a tokio task under `--call-limit-ms`. At the limit the server drops the future at its next `.await`. The writes that committed stay, and the answer is `timeout` with their `seq`. A handler that blocks a thread without an `.await` is not stopped. Do blocking work in `tokio::task::spawn_blocking`. `AdminDb::write` and `AdminDb::read` already do.
 - **The types.** The TypeScript text is not checked against the Rust types: check both by hand. `ferrobase types` writes the functions of a required Rust peer into the `ferrobase-rpc.ts` of the packages that name it as a peer.
 
@@ -3745,13 +3758,15 @@ A client calls a server function with a `call` frame. A function is a `rpc.defin
 {"t":"callResult","id":"c8","ok":false,"error":{"code":"rejected","message":"the contact is locked","reason":"locked"}}
 ```
 
-- **Order.** The answer goes out after each `commit` frame up to its `seq`. A client reads a `callResult` with `seq` N. Its live queries then already have the changes of commit N. The client does not wait more. A write of an `after` hook or of a job that the call caused is not in `seq`. It comes later, as for a `write`.
+- **Order.** The answer goes out after each `commit` frame up to its `seq`. A client that reads a `callResult` with `seq` N already has the changes of commit N in its live queries. The client does not wait more. A write of an `after` hook or of a job that the call caused is not in `seq`. It comes later, as for a `write`.
 - **`seq`.** It is the largest commit sequence of the writes that the call made with `ctx.db` and `ctx.admin.db` (also by a transaction or by raw SQL). A call that committed nothing has no `seq`. An error also has the `seq` when an earlier write of the call stayed committed.
 - **Calls at the same time.** The calls of one connection run at the same time. The answers come in the order in which the calls end, not in the order of the frames.
 - **At most once.** A call has no key and the server does not store it. A client that loses the socket before the answer does not know if the function ran (`unknown_outcome`), and does not send the call again. A function that must be safe to repeat takes its own key in `args` and checks it, for example with `kv`.
 - **The id.** The id of a `call` has its own space: it does not meet the ids of `sub`, `agg` and `write`. An id of a call that has no answer yet cannot be used again (`id_in_use`, in a `callResult`). A call before `hello` gets an `error` frame `not_ready`.
 - **The same limits as a route.** A call runs on a place of the shared threads, as a route does. It shares `routes.calls` (`--route-calls`), `routes.waitMs` (`--route-wait-ms`) and `serverCode.callLimitMs` (`--call-limit-ms`) with the routes. A call takes one token of the message bucket, as each JSON frame does. The answer, as a frame, must fit in 1 MiB.
-- **The caller is checked again.** Before each write, `begin` and commit of a call, the server checks the session of the connection, as for a route. An ended session, a disabled user or a changed role gives `session_ended`. The server then closes the socket with 4003. A fault of this check (not a refusal) gives `server_busy` for that write. The socket stays open.
+- **The caller is checked again.** Before each write, `begin` and commit of a call, the server reads the session row (or the API token row) of the connection again. It does not check the access token of the `hello` again: the socket lives as long as the session, and the access token can expire first. Raw SQL is checked as a write, also a `SELECT`. The issue and the use of a code (`codes.issue`, `codes.redeem`) are checked as writes too. An ended session, a revoked API token, or a disabled or deleted user gives `session_ended`, and the write does not occur. A fault of this check (not a refusal) gives `server_busy` for that write. The socket stays open.
+- **The close with 4003.** When a check finds the caller gone, the answer of the call is `session_ended`, and the server closes the socket with 4003 after the answer. This occurs also when the function catches the refusal and returns a value. The server closes the socket for the check, not for the code: a function that throws `session_ended` itself does not close the socket.
+- **Known limit: registry functions.** A registry function that a function calls is its own top call, as it is from a route. Its writes are not in the `seq` of the call, and the server does not check them again as the caller.
 - **A swap.** A call runs on the generation of the server code that it started on. A swap during the call does not stop it. The close 4005 of the swap ends the socket, and the answer is lost (`unknown_outcome`).
 
 A frame that is not valid gives an `error` frame with the id of the call (`invalid_message`, `rate_limited`, `not_ready`). The other refusals are in a `callResult` with `ok` false: `unknown_function`, `too_many_calls`, `id_in_use` and `not_allowed`. So are the failures of the function (see "Sync errors"). The error of a function has one of the codes of a route. These are `rejected` (with its `reason` and `field`), `invalid_row`, `rule_denied`, `insufficient_scope`, `not_found`, `conflict`, `too_large`, `rate_limited`, `server_busy`, `hook_timeout` and `session_ended`. Any other error is `server_error` with a fixed message, also an error of the server that the function did not make. The log has the full text.
@@ -4192,7 +4207,7 @@ A `call()` of the client rejects with a `FerrobaseError`. The code is one of the
 | `timeout` | `callResult`, with `seq` when a write stayed | The call passed `--call-limit-ms`. The writes that committed stay |
 | `server_busy` | `callResult` | No place in `--route-wait-ms`; or a fault of the check of the caller before a write |
 | `invalid_request` | `callResult` | The arguments do not fit the type of a Rust function. The handler did not run |
-| `session_ended` | `callResult` | The caller is gone. The server closes the socket with 4003 |
+| `session_ended` | `callResult` | The check before a write found the caller gone. The server closes the socket with 4003. A function that throws this code itself does not close the socket |
 | `not_ready`, `invalid_message`, `rate_limited` | `error` frame with the id of the call | The frame was refused before it was a call |
 | `offline`, `unknown_outcome` | The client only | There was no socket (nothing was sent), or the socket ended after the frame went out (see `client/README.md`) |
 | `rpc_name_taken`, `rpc_name_package` | The load of the server code, or the start of a Rust package | Two functions have one name; a name does not start with its package |
