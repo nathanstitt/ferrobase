@@ -307,6 +307,11 @@ async fn npm_operator_package(
     let link = data.join("packages").join("sources").join(&row.name).join(&row.version);
     let shown = link.to_string_lossy().into_owned();
     let dir = link.canonicalize().map_err(|_| source_gone(&row.name, &shown, "that link is gone"))?;
+    // A link that someone changed must not make the server load code from outside the module tree.
+    let tree = data.join("packages").join("modules").canonicalize();
+    if !tree.is_ok_and(|tree| dir.starts_with(tree)) {
+        return Err(source_gone(&row.name, &shown, "that link leaves the module tree"));
+    }
     if !dir.join("manifest.ts").is_file() {
         return Err(source_gone(&row.name, &shown, "that directory has no manifest.ts now"));
     }
@@ -700,13 +705,14 @@ impl App {
     /// An app directory that is not there; each error of `base_set`; a schema that does not build, is not valid or cannot
     /// be merged (the error names the file).
     ///
-    /// `operator` is the rows of `_packages` of the data directory (rulings 4 and 36 of plan 4c): each row of origin
-    /// `operator` adds its package to the set. A caller with no data directory passes `&[]`.
-    pub async fn load(dir: &Path, manager_roles: &[String], rust: RustPackages, operator: &[PackageRow]) -> anyhow::Result<App> {
-        App::load_with_files(dir, &mut BTreeSet::new(), manager_roles, rust, operator, None).await
+    /// The base set only: a load with the operator rows of `_packages` (rulings 4 and 36 of plan 4c) goes through
+    /// `load_in`, which has the data directory that those rows need.
+    pub async fn load(dir: &Path, manager_roles: &[String], rust: RustPackages) -> anyhow::Result<App> {
+        App::load_with_files(dir, &mut BTreeSet::new(), manager_roles, rust, &[], None).await
     }
 
-    /// As `load`, with the data directory `data`: an operator row from npm has its files there (ruling 16 of plan 4g).
+    /// As `load`, with the data directory `data` and the rows `operator` of `_packages`: each row of origin `operator`
+    /// adds its package to the set, and one from npm has its files in the data directory (ruling 16 of plan 4g).
     ///
     /// # Errors
     /// As `load`; `package_source_gone` for an npm row whose link in `<data>/packages/sources/` is gone.
@@ -829,9 +835,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let managers = vec!["owner".to_string(), "admin".to_string()];
         // No data directory: no operator rows.
-        let none = App::load(dir.path(), &[], RustPackages::default(), &[]).await.expect("app");
-        let owners = App::load(dir.path(), &managers, RustPackages::default(), &[]).await.expect("app");
-        let again = App::load(dir.path(), &managers, RustPackages::default(), &[]).await.expect("app");
+        let none = App::load(dir.path(), &[], RustPackages::default()).await.expect("app");
+        let owners = App::load(dir.path(), &managers, RustPackages::default()).await.expect("app");
+        let again = App::load(dir.path(), &managers, RustPackages::default()).await.expect("app");
         let version = |app: &App| schema_version(&app.compiled, &[]);
         assert_ne!(version(&none), version(&owners));
         assert_eq!(version(&owners), version(&again));

@@ -2187,7 +2187,7 @@ mod tests {
         let log = crate::test_log::Capture::start();
         let _bounds = ferrobase_build::compiler_bounds::zero_bounds();
         // A build of a fresh app: no data directory, so no operator rows.
-        let loaded = crate::app::App::load(app.path(), &[], Default::default(), &[]).await.unwrap();
+        let loaded = crate::app::App::load(app.path(), &[], Default::default()).await.unwrap();
         super::build_web(
             &loaded,
             Default::default(),

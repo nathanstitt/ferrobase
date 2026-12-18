@@ -510,7 +510,7 @@ pub(crate) fn write_types_for_serve(app: &App) -> ServeTypes {
 pub async fn run(app_dir: &Path) -> anyhow::Result<Outcome> {
     // The types follow the fields; the manager roles change only rules (1c spec 5.1).
     // `ferrobase types` has no data directory, so no operator rows: it writes the files of the packages of the app.
-    let app = App::load(app_dir, &[], crate::rust_packages::compiled_in()?, &[]).await?;
+    let app = App::load(app_dir, &[], crate::rust_packages::compiled_in()?).await?;
     for package in &app.packages {
         if let Some(npm) = package.npm() {
             tracing::info!(

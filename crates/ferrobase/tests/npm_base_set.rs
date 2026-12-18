@@ -315,7 +315,7 @@ async fn types_imports_follow_the_lexical_paths() {
         installed_at: 0,
         updated_at: 0,
     };
-    let loaded = ferrobase::app::App::load(&linked, &[], Default::default(), &[row]).await.unwrap();
+    let loaded = ferrobase::app::App::load_in(&linked, &linked, &[], Default::default(), &[row]).await.unwrap();
     let name = |text: &str| ferrobase_data::PackageName::parse(text).unwrap();
     let env = ferrobase::types_command::generated_types(&loaded, &name("demo")).unwrap().env;
     let imports: Vec<&str> = env.lines().filter(|line| line.starts_with("import type ")).collect();

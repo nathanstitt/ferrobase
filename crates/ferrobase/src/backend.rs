@@ -1589,7 +1589,7 @@ mod tests {
     /// the field module, so a change of the fields of a schema needs it.
     async fn write_types(app: &Path) {
         // No data directory: no operator rows.
-        crate::types_command::write_types(&App::load(app, &[], RustPackages::default(), &[]).await.unwrap()).unwrap();
+        crate::types_command::write_types(&App::load(app, &[], RustPackages::default()).await.unwrap()).unwrap();
     }
 
     /// The inputs of [`BackendInputs::load`] with no manager roles. These tests make their data directories fresh, so
