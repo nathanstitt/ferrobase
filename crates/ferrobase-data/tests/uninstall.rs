@@ -492,6 +492,15 @@ fn departures_of(db: &Database, collection: &'static str) -> i64 {
         .unwrap()
 }
 
+/// The stored `seq` and `live` of the `_horizons` rows of `collection` by `column`, live or ended.
+fn stored_horizons(db: &Database, collection: &'static str, column: &'static str) -> Vec<(i64, i64)> {
+    db.read_for_tests(move |conn| {
+        let mut statement = conn.prepare("SELECT seq, live FROM _horizons WHERE collection = ?1 AND scope_column = ?2")?;
+        statement.query_map(params![collection, column], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    })
+    .unwrap()
+}
+
 /// T5 (plan dav-1b, ruling 20): `owned_on` counts the departures and the horizons of the package's collections, and
 /// `uninstall_on` deletes them; the rows of another package stay.
 #[test]
@@ -546,8 +555,8 @@ fn the_writer_forgets_the_watches_of_an_uninstall() {
     assert_eq!(departures_of(&fx.db, "extra/items"), 0, "no departure of a removed watch");
 }
 
-/// The uninstall ends each live watch of the package on a collection of another package; the watch keeps its horizon,
-/// and makes no more departures.
+/// The uninstall ends each live watch of the package on a collection of another package; the watch keeps its stored
+/// horizon, answers none, and makes no more departures.
 #[test]
 fn an_uninstall_ends_the_watches_of_the_package() {
     let fx = full();
@@ -567,8 +576,13 @@ fn an_uninstall_ends_the_watches_of_the_package() {
         .unwrap();
     assert!(fx.db.watches().unwrap().is_empty(), "the watch ended");
     // The closure of the uninstall can raise each horizon (ruling 16); an ended watch keeps its row, and no horizon goes down.
-    let after = fx.db.horizon_of(&address("demo/notes"), "title").unwrap();
-    assert!(after.is_some() && after >= horizon, "an ended watch keeps its horizon: {horizon:?} then {after:?}");
+    let before = i64::try_from(horizon.unwrap()).unwrap();
+    let after = stored_horizons(&fx.db, "demo/notes", "title");
+    assert!(
+        matches!(after.as_slice(), [(seq, 0)] if *seq >= before),
+        "an ended watch keeps its horizon: {horizon:?} then {after:?}"
+    );
+    assert_eq!(fx.db.horizon_of(&address("demo/notes"), "title").unwrap(), None, "an ended watch answers no horizon");
     assert_eq!(departures_of(&fx.db, "demo/notes"), 1, "the departure of `demo/notes` stays");
     fx.db.write_as(&Authority::Full, vec![retitle("demo/notes", "n1", "two")]).unwrap();
     assert_eq!(departures_of(&fx.db, "demo/notes"), 1, "no departure of an ended watch");

@@ -422,7 +422,9 @@ impl Database {
         self.with_reader(|conn| live_watches(conn).map_err(storage))
     }
 
-    /// The horizon of the watch `(collection, scope_column)` (ruling 16): `None` when it has no row in `_horizons`.
+    /// The horizon of the live watch `(collection, scope_column)` (ruling 16). `None` when no watch named the pair, when an
+    /// uninstall deleted the rows of the collection, and when the watch ended (ruling F-horizon): an ended watch writes no
+    /// departure, so a token against its old horizon could miss departures. A watch again starts at the current seq.
     ///
     /// # Errors
     ///
@@ -432,7 +434,7 @@ impl Database {
         self.with_reader(|conn| {
             let seq: Option<i64> = conn
                 .query_row(
-                    "SELECT seq FROM _horizons WHERE collection = ?1 AND scope_column = ?2",
+                    "SELECT seq FROM _horizons WHERE collection = ?1 AND scope_column = ?2 AND live = 1",
                     rusqlite::params![address, scope_column],
                     |r| r.get(0),
                 )

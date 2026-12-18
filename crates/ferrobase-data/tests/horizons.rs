@@ -8,6 +8,8 @@ mod support;
 
 use std::{os::unix::fs::PermissionsExt as _, sync::Arc, time::Duration};
 
+use rusqlite::OptionalExtension as _;
+
 use ferrobase_data::{
     AuthGuard, Authority, CollectionName, Database, Durability, Op, Options, PackageName, Row, Schema, TestClock, Value, departures::Watch,
     test_id,
@@ -160,6 +162,22 @@ impl Fx {
 
     fn horizon_of(&self, collection: &str, column: &str) -> Option<u64> {
         self.db.horizon_of(&name(collection), column).unwrap()
+    }
+
+    /// The stored `seq` of the `_horizons` row, live or ended.
+    fn stored_horizon(&self, collection: &str, column: &str) -> Option<u64> {
+        let (address, column) = (name(collection).to_string(), column.to_string());
+        self.db
+            .read_for_tests(move |conn| {
+                conn.query_row(
+                    "SELECT seq FROM _horizons WHERE collection = ?1 AND scope_column = ?2",
+                    rusqlite::params![address, column],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+            })
+            .unwrap()
+            .map(|seq| u64::try_from(seq).unwrap())
     }
 
     /// Moves the clock to `day` days after day 0 and trims.
@@ -317,8 +335,24 @@ fn each_column_has_its_horizon() {
     assert_eq!(fx.horizon_of("events", "list"), Some(deleted));
 }
 
-/// T3: a watch that ends keeps its horizon; its tombstones and departures then follow the core retention, and their
-/// removal raises its horizon.
+/// Ruling F-horizon: an ended watch writes no departure, so it answers no horizon; a live watch answers one, and a watch
+/// again starts at the current seq (ruling 16).
+#[test]
+fn an_ended_watch_has_no_horizon() {
+    let fx = open();
+    let watched_at = fx.first_watch(vec![watch("events", "calendar", 30 * DAY)]);
+    assert_eq!(fx.horizon_of("events", "calendar"), Some(watched_at), "the twin: a live watch has a horizon");
+    fx.write(vec![event("e1", "A", None)]);
+    fx.watch(vec![]);
+    assert_eq!(fx.horizon_of("events", "calendar"), None, "an ended watch has no horizon");
+    assert_eq!(fx.stored_horizon("events", "calendar"), Some(watched_at), "the row of the ended watch stays");
+    fx.write(vec![event("e2", "A", None)]);
+    let again = fx.first_watch(vec![watch("events", "calendar", 30 * DAY)]);
+    assert!(again > watched_at, "a watch again starts at the current seq");
+}
+
+/// T3: a watch that ends keeps its stored horizon; its tombstones and departures then follow the core retention, and their
+/// removal raises its stored horizon.
 #[test]
 fn an_ended_watch_keeps_its_horizon_and_follows_the_core() {
     let fx = open();
@@ -327,12 +361,12 @@ fn an_ended_watch_keeps_its_horizon_and_follows_the_core() {
     let deleted = fx.write(vec![delete("events", "e1")]);
     fx.trim_at(1);
     fx.watch(vec![]);
-    assert_eq!(fx.horizon_of("events", "calendar"), Some(watched_at), "an ended watch keeps its horizon");
+    assert_eq!(fx.stored_horizon("events", "calendar"), Some(watched_at), "an ended watch keeps its horizon");
     assert_eq!((fx.tombstones("events"), fx.departures("events", "calendar")), (1, 1));
 
     fx.trim_at(8);
     assert_eq!((fx.tombstones("events"), fx.departures("events", "calendar")), (0, 0));
-    assert_eq!(fx.horizon_of("events", "calendar"), Some(deleted));
+    assert_eq!(fx.stored_horizon("events", "calendar"), Some(deleted));
 }
 
 /// T3, the twin in a collection that keeps a live watch: the departures of a column whose watch ended follow the core
@@ -349,7 +383,7 @@ fn an_ended_column_of_a_watched_collection_follows_the_core() {
 
     fx.trim_at(8);
     assert_eq!(fx.departures("events", "list"), 0, "the ended column follows the core retention");
-    assert_eq!(fx.horizon_of("events", "list"), Some(deleted));
+    assert_eq!(fx.stored_horizon("events", "list"), Some(deleted));
     assert_eq!((fx.departures("events", "calendar"), fx.tombstones("events")), (1, 1), "the live column keeps its rows");
     assert_eq!(fx.horizon_of("events", "calendar"), Some(watched_at));
 }
