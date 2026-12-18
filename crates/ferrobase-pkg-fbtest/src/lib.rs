@@ -273,6 +273,10 @@ impl RustPackage for Fbtest {
         routing::claims(pool)
     }
 
+    fn registry_types(&self) -> Option<&'static str> {
+        Some(include_str!("../fbtest-registries.d.ts"))
+    }
+
     fn seed(&self, cx: SeedContext) -> Option<PackageFuture<'static, Result<(), PackageError>>> {
         Some(Box::pin(seed_fbtest(cx)))
     }

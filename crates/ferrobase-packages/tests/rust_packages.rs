@@ -187,6 +187,69 @@ fn the_default_claims_nothing() {
     assert!(claims.is_empty());
 }
 
+const TYPED_LABELS: ferrobase_js::RegistryDecl = ferrobase_js::RegistryDecl {
+    name: "typed.labels",
+    form: ferrobase_js::RegistryForm::Data,
+    cardinality: ferrobase_js::Cardinality::Many,
+    check: |_| Ok(()),
+    limit: std::time::Duration::ZERO,
+    max_entries: 4,
+    failure: "a data entry is never called",
+};
+
+const TYPED: PackageDecl = PackageDecl { name: "typed", crate_name: "typed-crate", registries: &[TYPED_LABELS], ..DEMO };
+
+/// A package with the registry `typed.labels` and the registry types `text`.
+struct Typed(&'static str);
+
+impl RustPackage for Typed {
+    fn decl(&self) -> &'static PackageDecl {
+        &TYPED
+    }
+
+    fn router(&self, _cx: &Arc<PackageContext>) -> axum::Router {
+        axum::Router::new()
+    }
+
+    fn registry_types(&self) -> Option<&'static str> {
+        Some(self.0)
+    }
+
+    fn start(&self, _cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+        Box::pin(async { Ok(PackageHandle::none()) })
+    }
+}
+
+const GOOD_TYPES: &str = "// The registries of the test package typed.\ndeclare module 'ferrobase:server' {\n    interface Registries {\n        'typed.labels': string\n    }\n}\n";
+
+/// The code that `RustPackages::new` gives for the types text `text`.
+fn code_of(text: &'static str) -> Option<&'static str> {
+    RustPackages::new(vec![Arc::new(Typed(text))]).err().map(|error| error.code)
+}
+
+/// T3 (plan dav-1c, ruling 13): `RustPackages::new` refuses a registry types text of the wrong form, or one that names a
+/// registry that the decl does not have.
+#[test]
+fn a_wrong_types_text_is_refused() {
+    // The twin: the right text passes.
+    assert_eq!(code_of(GOOD_TYPES), None);
+    assert_eq!(code_of("declare module 'ferrobase:server' {\n    interface Registries {\n    }\n}\n"), None);
+
+    let other_module = "declare module 'other:module' {\n    interface Registries {\n        'typed.labels': string\n    }\n}\n";
+    assert_eq!(code_of(other_module), Some("manifest_registry_types"));
+    assert_eq!(code_of("interface Registries {\n    'typed.labels': string\n}\n"), Some("manifest_registry_types"));
+
+    let foreign = "declare module 'ferrobase:server' {\n    interface Registries {\n        'other.thing': string\n    }\n}\n";
+    assert_eq!(code_of(foreign), Some("manifest_registry_types"));
+
+    let no_interface = "declare module 'ferrobase:server' {\n    interface Other {\n        'typed.labels': string\n    }\n}\n";
+    assert_eq!(code_of(no_interface), Some("manifest_registry_types"));
+
+    let error = RustPackages::new(vec![Arc::new(Typed(foreign))]).err().expect("refused");
+    assert_eq!((error.package.as_str(), error.field.as_str()), ("typed", "registryTypes"));
+    assert!(error.message.contains("other.thing"), "{}", error.message);
+}
+
 /// A package reads its own secrets only: the context names its own package in each read, and the pool gives no reader of
 /// the secrets of the packages to a package (`Pool::package_secrets` is not public).
 #[test]

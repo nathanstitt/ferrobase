@@ -453,6 +453,13 @@ pub trait RustPackage: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The TypeScript members of this package's registries (ruling 13): a module augmentation of `ferrobase:server` that adds
+    /// members to `interface Registries`, or `None`. A JS package that has this package as a peer gets the text in its
+    /// declaration file. [`RustPackages::new`] checks the form and that each member is a registry of the decl.
+    fn registry_types(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Starts the services of an active package.
     fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>>;
 
@@ -477,6 +484,47 @@ pub trait RustPackage: Send + Sync + 'static {
     }
 }
 
+/// The line that opens the module augmentation of a registry types text.
+const TYPES_MODULE: &str = "declare module 'ferrobase:server' {";
+
+/// The line that opens the registries in a registry types text.
+const TYPES_INTERFACE: &str = "interface Registries {";
+
+/// Checks the registry types `text` of `decl` (ruling 13): after optional lines of `//` comments it starts with
+/// [`TYPES_MODULE`], it holds [`TYPES_INTERFACE`] with its closing `}` on a line of its own, and each member inside (a
+/// trimmed line that starts with `'`) is named for a registry of `decl`. A member type must not have a line that is only
+/// `}`: the scan takes such a line as the end of the interface.
+fn check_registry_types(decl: &PackageDecl, text: &str) -> Result<(), ManifestError> {
+    let refuse = |message: String| ManifestError {
+        code: "manifest_registry_types",
+        package: decl.name.to_string(),
+        file: format!("rust:{}", decl.crate_name),
+        field: "registryTypes".to_string(),
+        message,
+    };
+    let mut lines = text.lines().skip_while(|line| line.trim_start().starts_with("//"));
+    if lines.next().map(str::trim) != Some(TYPES_MODULE) {
+        return Err(refuse(format!("the text must start with `{TYPES_MODULE}`, after lines of `//` comments")));
+    }
+    let mut lines = lines.map(str::trim).skip_while(|line| *line != TYPES_INTERFACE).skip(1);
+    let mut closed = false;
+    for line in lines.by_ref() {
+        if line == "}" {
+            closed = true;
+            break;
+        }
+        let Some(member) = line.strip_prefix('\'') else { continue };
+        let name = member.split_once('\'').map_or(member, |(name, _)| name);
+        if !decl.registries.iter().any(|registry| registry.name == name) {
+            return Err(refuse(format!("the member '{name}' is not a registry of the package {}", decl.name)));
+        }
+    }
+    if !closed {
+        return Err(refuse(format!("the text must hold `{TYPES_INTERFACE}` and its closing `}}`")));
+    }
+    Ok(())
+}
+
 /// The Rust packages of a binary (ruling 6), a value of the app object.
 #[derive(Clone, Default)]
 pub struct RustPackages {
@@ -493,6 +541,9 @@ impl RustPackages {
         for package in &packages {
             let decl = package.decl();
             compile_rust(decl)?;
+            if let Some(text) = package.registry_types() {
+                check_registry_types(decl, text)?;
+            }
             if !seen.insert(decl.name) {
                 return Err(ManifestError {
                     code: "manifest_name",
