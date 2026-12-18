@@ -444,6 +444,8 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     // 16: the client packages of the watch are source (a companion under `node_modules` included), and a file of a
     // companion is named through its link (4e).
     (16, "a050170d03f632d08d6aeefe63d0ea14facbb0c26b7601c0979294216813f2e9"),
+    // 17: a companion hoisted above the app is source by its link form and by its normalized path (4e final pass).
+    (17, "5552211bf667d10fc4c686cde780f57e6884de2f1928bd04928aa19126b31b0a"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes
