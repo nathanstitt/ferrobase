@@ -170,7 +170,9 @@ async fn prepare(args: &SeedArgs) -> anyhow::Result<Prepared> {
     };
     let rust = crate::rust_packages_of(&settings)?;
     let (auth, env_values) = crate::load_auth_settings(layers.clone(), &registry)?;
-    // The operator packages of the data directory are in the set (ruling 36 of plan 4c).
+    // The operator packages of the data directory are in the set (ruling 36 of plan 4c), and the npm ones load from the tree
+    // of the lock (the caller holds the lock of the directory).
+    crate::seed_run::off_the_workers(|| crate::operation::steps::tree_of_the_lock(&args.data, &args.app))?;
     let operator = crate::operation::record::operator_rows(&args.data)?;
     let loaded = App::load_in(&args.app, &args.data, &auth.manager_roles, rust.clone(), &operator).await?;
     let package_settings = crate::package_settings::resolve_package_settings(&loaded, &layers, &mut registry)?;

@@ -55,6 +55,9 @@ pub enum OpFault {
     Begin,
     /// The end of the operation cannot be written (`end`), after the steps ran.
     End,
+    /// An operation with no server panics after its build (step 3), when the module tree of the new set is made
+    /// (`panic-after-build`).
+    PanicAfterBuild,
 }
 
 impl OpFault {
@@ -81,6 +84,7 @@ impl OpFault {
             "task-panic" => OpFault::TaskPanic,
             "begin" => OpFault::Begin,
             "end" => OpFault::End,
+            "panic-after-build" => OpFault::PanicAfterBuild,
             _ => return None,
         })
     }

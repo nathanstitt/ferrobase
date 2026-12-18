@@ -1404,7 +1404,13 @@ An entry of `ferrobase.packages` with `@` or `/` is an npm package that the pack
 
 The server keeps three things in `<data>/packages/`. The **store** (`store/sha512/<aa>/<bb>/<hex>/`) holds one unpacked tarball for each integrity value, read-only. The **module tree** (`modules/<name>@<version>/node_modules/...`) holds a hard link of each file of a store entry, with a link to each dependency, so a resolver finds the dependencies of a package. The **lockfile** is the table `_package_lock`: one row for each npm package that an operator package reaches, with its integrity, its `resolved` URL and its edges. An operation writes the rows in its transaction. A row that no installed package reaches goes away. A row that a range of the new set still accepts is reused as it is, so a shared dependency does not change under a package that the operation does not name.
 
-The end of each operation, also a refusal, a dry run, a failure, a panic and a stop, trims: it makes the module tree of the rows that the database holds, and deletes each store entry, module entry and `sources/` link that no row names. A request that ends in the plan also trims.
+The end of each operation with npm work trims: it makes the module tree of the rows that the database holds, and deletes each store entry, module entry and `sources/` link that no row names. These ends trim: a refusal, a dry run, a failure, a panic of a step (with or without a server), a stop of `serve`, and a request that ends in the plan (also when its client goes away). A process that dies (a kill, a crash, a power cut) cannot trim. So these commands make the tree of the lock again before they load code from it:
+
+- The next start of `serve`, when the database has an operation that a process left `running` or `planned`, before it marks it. This also applies when the database has no lock row and no npm package.
+- Each `ferrobase package` operation with no server (a dry run too), before its plan.
+- `ferrobase seed` and `ferrobase migrate down` with no server, before they load the app.
+
+A store entry that the lock needs and that is gone stops these commands. `ferrobase package fetch` or a start of `serve` fetches it again.
 
 The `resolved` URL of a row stays in the database as the registry gave it. It is never in a plan, a log line or an error. **A registry that signs its tarball URLs (a URL with a short-lived query) puts that URL in the database and in its backups.** Keep the backups private.
 

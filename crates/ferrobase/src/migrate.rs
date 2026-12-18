@@ -605,7 +605,9 @@ pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outco
 /// no database. It has two write runtimes and a server session, because the pool refuses a bundle with jobs or `after`
 /// hooks when it has none (as `backend::check_load`).
 async fn steps_pool(app: &Path, data: &Path) -> anyhow::Result<std::sync::Arc<ferrobase_js::Pool>> {
-    // The operator packages of the data directory are in the set, as `serve` loads it (ruling 36 of plan 4c).
+    // The operator packages of the data directory are in the set, as `serve` loads it (ruling 36 of plan 4c), and the npm ones
+    // load from the tree of the lock (`down` holds the lock of the directory).
+    crate::seed_run::off_the_workers(|| crate::operation::steps::tree_of_the_lock(data, app))?;
     let operator = crate::operation::record::operator_rows(data)?;
     let app = crate::app::App::load_in(app, data, &[], crate::rust_packages::compiled_in()?, &operator).await?;
     let mut read = BTreeSet::new();

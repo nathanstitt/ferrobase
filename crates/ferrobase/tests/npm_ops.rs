@@ -990,6 +990,61 @@ async fn a_stored_token_reaches_the_registry() {
     assert!(!packuments.is_empty() && packuments.iter().all(|request| request.authorized), "{packuments:?}");
 }
 
+// ---- a panic and a crash ----
+
+/// An operation with no server that panics after its build (the module tree of the new set is made) ends with the trim:
+/// the tree of the lock comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_panic_after_the_build_ends_with_the_trim() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    let env = registry_env(&registry);
+    fixture.op(&["install", "@acme/todo"], &env).done();
+    let (tree, rows) = (fixture.module_tree(), lock(fixture.data()));
+    let mut failing = env.clone();
+    failing.push(("FERROBASE_TEST_OP_FAULT", "panic-after-build".to_string()));
+    let run = fixture.op(&["install", "@acme/crm@1"], &failing);
+    assert_ne!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    assert!(run.stderr.contains("panics after its build"), "{}", run.stderr);
+    assert_eq!(lock(fixture.data()), rows);
+    assert_eq!(fixture.module_tree(), tree, "the entries of crm and nanoid went with the panic");
+    assert_eq!(fixture.tree().0.len(), 3, "the store holds the entries of the lock only");
+}
+
+/// A process that dies after the build of its operation leaves a module tree that is not the tree of the lock. The next
+/// start of `serve` marks the operation and makes the tree of the lock again, also when the database has no lock row and no
+/// npm package; an operation with no server (here a dry run of a local package) makes it before its plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_after_the_build_is_repaired_before_the_next_use() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    let env = registry_env(&registry);
+    let mut killing = env.clone();
+    killing.push(("FERROBASE_TEST_OP_FAULT", "kill-in-hold".to_string()));
+    let interrupted = || strings(&database(fixture.data()), "SELECT state FROM _package_ops ORDER BY rowid DESC LIMIT 1", []);
+
+    let run = fixture.op(&["install", "@acme/crm@1"], &killing);
+    assert_ne!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    assert!(lock(fixture.data()).is_empty());
+    assert!(!fixture.module_tree().is_empty(), "the build made the entries of the operation");
+    drop(start_app(&fixture.app(), fixture.data()));
+    assert_eq!(interrupted(), [vec!["interrupted".to_string()]]);
+    assert_eq!(fixture.tree(), (Vec::new(), Vec::new(), Vec::new()), "no lock row: the start left no entry");
+
+    fixture.op(&["install", "@acme/todo"], &env).done();
+    let tree = fixture.module_tree();
+    let run = fixture.op(&["install", "@acme/crm@1"], &killing);
+    assert_ne!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    assert_ne!(fixture.module_tree(), tree);
+    let local = Path::new(FIXTURE).join("extra-1.0.0");
+    let _ = fixture.op(&["install", local.to_str().unwrap(), "--dry-run"], &env);
+    assert_eq!(fixture.module_tree(), tree, "the operation made the tree of the lock before its plan");
+    assert_eq!(fixture.tree().0.len(), 3);
+    drop(start_app(&fixture.app(), fixture.data()));
+    assert_eq!(interrupted(), [vec!["interrupted".to_string()]]);
+    assert_eq!(fixture.module_tree(), tree);
+}
+
 // ---- a bare name ----
 
 /// `install <bare name>` that is not a Rust package of the binary is `package_source_later`; its text names the two npm

@@ -331,8 +331,8 @@ pub(crate) fn at_start(data: &Path, app: &App, allow: &Allow) -> anyhow::Result<
         None => None,
     };
     warn_unused(allow, planned.as_ref());
-    // After the refusals and before any other write (ruling 28).
-    steps::mark_crashed(data)?;
+    // After the refusals and before any other write (ruling 28); it makes the tree of the lock again first.
+    steps::mark_crashed(data, &app.dir)?;
     clean_ops(data)?;
     Ok(planned.filter(BaseSetPlan::needed_at_start))
 }

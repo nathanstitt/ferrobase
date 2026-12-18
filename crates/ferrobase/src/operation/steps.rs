@@ -1129,6 +1129,10 @@ async fn run_started(data: &Path, dir: &DirSettings, planned: &Planned, id: &str
         Err((code, message)) => return failed(&code, "build", message),
     };
     step_line(id, "build", "ok");
+    #[cfg(feature = "test-support")]
+    if fault::is(OpFault::PanicAfterBuild) {
+        std::panic::panic_any("the operation panics after its build (test fault)");
+    }
 
     // Step 4: the load of the pool of the new set (the memory check ran in step 1, once).
     if let Err(message) = record("load") {
@@ -1337,11 +1341,14 @@ pub(crate) fn now_ms() -> i64 {
 /// Ends each `planned` or `running` row of `_package_ops` with the rule of ruling 28 (`committed` → `done_with_errors`,
 /// else `interrupted`) and removes the build directory of each. The caller holds the exclusive lock of the data directory,
 /// which `serve` holds too, so such a row belongs to a process that died. A database with no such row is not opened for
-/// writing.
-pub(crate) fn mark_crashed(data: &Path) -> anyhow::Result<()> {
+/// writing. Before the marks, the module tree, the store and the links are made the tree of the lock again
+/// ([`tree_of_the_lock`]): a process that died after its build left the entries of its new set; a trim that fails leaves
+/// the rows unmarked, so the next start tries again.
+pub(crate) fn mark_crashed(data: &Path, app_dir: &Path) -> anyhow::Result<()> {
     if !super::record::has_active_op(data)? {
         return Ok(());
     }
+    tree_of_the_lock(data, app_dir)?;
     let conn = record_conn(data)?;
     let ids =
         ferrobase_data::package_ops::interrupt_ops_on(&conn, now_ms()).map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
@@ -1354,6 +1361,42 @@ pub(crate) fn mark_crashed(data: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Makes the module tree and the links of the lock rows that the database holds, and deletes each store entry, module entry
+/// and link that no row names (`trim_npm`), before a command with no server loads the app or plans: a process that died, or
+/// a trim that did not end, can leave a tree that is not the tree of the lock, and code would load from it. A data directory
+/// with no npm package and no store or module tree is not touched. The caller holds the lock of the data directory. Blocks.
+///
+/// # Errors
+/// The database cannot be read; a store entry that a lock row needs is gone (`ferrobase package fetch`, or a start of
+/// `serve`, fetches it again); a write fails.
+pub(crate) fn tree_of_the_lock(data: &Path, app_dir: &Path) -> anyhow::Result<()> {
+    let packages = data.join("packages");
+    let has_tree = ["store", "modules", "sources"].iter().any(|name| std::fs::symlink_metadata(packages.join(name)).is_ok());
+    if !has_tree {
+        return Ok(());
+    }
+    npm::trim_npm(data, app_dir).context(
+        "the module tree of the npm packages is not the tree of the lock and cannot be made again; run `ferrobase package fetch`",
+    )
+}
+
+/// The trim at the end of an operation with no server that goes on after its plan (ruling 17 of plan 4g): its drop trims,
+/// also when a step panics, before the lock of the data directory goes (the lock is declared first, so it drops last).
+struct RunTrim<'a> {
+    app_dir: &'a Path,
+    data: &'a Path,
+    /// True when the operation has npm work.
+    armed: bool,
+}
+
+impl Drop for RunTrim<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            trim_after(self.app_dir, self.data);
+        }
+    }
 }
 
 /// Steps 1 to 6 on a data directory that this process holds (no server; ruling 25). A refusal of the plan is an
@@ -1369,8 +1412,10 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
         crate::lock_data_dir(data)
     })?;
     if !request.dry_run {
-        off_the_workers(|| mark_crashed(data))?;
+        off_the_workers(|| mark_crashed(data, app_dir))?;
     }
+    // A dry run too plans on the tree of the lock: it marks nothing, so the tree is made here.
+    off_the_workers(|| tree_of_the_lock(data, app_dir))?;
     let mut dir = off_the_workers(|| dir_settings(app_dir, data))?;
     let rust = rust_packages()?;
     let planned = match plan_step(app_dir, data, &request, &mut dir, rust, MemoryCheck::InPlan).await {
@@ -1383,6 +1428,8 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
     if request.dry_run {
         return Ok(OpOutcome { operation: None, plan: planned.plan, state: OpState::Planned.as_str().to_string(), error: None });
     }
+    // From here each end of the operation trims, a panic of a step too (`plan_step` trimmed after a refusal and a dry run).
+    let trim = RunTrim { app_dir, data, armed: planned.npm_source.is_some() };
 
     // Step 2: the record.
     let id = new_op_id(now_ms());
@@ -1410,13 +1457,9 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
         }
         Ok(())
     });
-    // The plan already put the manifests of the new packages in the store: a record that fails must not leave them.
-    if let Err(error) = begun {
-        if planned.npm_source.is_some() {
-            trim_after(app_dir, data);
-        }
-        return Err(error);
-    }
+    // The plan already put the manifests of the new packages in the store: a record that fails must not leave them (the
+    // drop of `trim` removes them).
+    begun?;
     let ops_dir = data.join("packages").join("ops").join(&id);
     let ended = run_started(data, &dir, &planned, &id, &ops_dir).await;
     let (state, error) = ended;
@@ -1437,9 +1480,7 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
     // After the build output is gone: the trim makes the tree of the lock rows that the database holds now, so that a failed
     // operation leaves the last good state, and deletes what no row names (ruling 17 of plan 4g). It runs also when the end
     // cannot be written.
-    if planned.npm_source.is_some() {
-        trim_after(app_dir, data);
-    }
+    drop(trim);
     end_written?;
     if let Some(error) = &error {
         tracing::error!(operation = %id, code = %error["code"].as_str().unwrap_or_default(), "operation_failed");
