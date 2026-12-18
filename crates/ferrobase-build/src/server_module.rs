@@ -284,7 +284,7 @@ fn server_graph(package: &Path, start: &ServerStart) -> Result<BTreeSet<PathBuf>
 const ENTRY_PREFIX: &str = "virtual:ferrobase-server-entry/";
 const ENTRY_PREFIX_RESOLVED: &str = "\0virtual:ferrobase-server-entry/";
 /// The id that Rolldown gives a module that a `browser` field maps to `false`.
-const EMPTY_MODULE_PREFIX: &str = "\0rolldown/empty.js";
+const EMPTY_MODULE_PREFIX: &str = "\0rolldown/empty.js?";
 /// The prefix of the name of the instance of `ferrobase:server` of a package.
 const INSTANCE_PREFIX: &str = "ferrobase:server/";
 /// The end of the name of a data step file, and the directory of the migrations of a package.
@@ -615,7 +615,9 @@ impl Plugin for ServerModulePlugin {
             self.seen().externals.push((importer.to_string(), specifier.to_string()));
             return Self::external(specifier);
         }
-        // A module that a `browser` field stubs with `false`: Rolldown makes it empty, and it holds no code to check.
+        // A module that a `browser` field stubs with `false`: Rolldown makes it empty, and it holds no code to check. It
+        // returns before the edge below, so the stub stays in the module graph only through its importer, and a file
+        // of the stub's path that changes is no watched file of the build.
         if id.starts_with(EMPTY_MODULE_PREFIX) {
             return Ok(None);
         }

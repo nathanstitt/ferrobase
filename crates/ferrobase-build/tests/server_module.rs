@@ -258,6 +258,34 @@ async fn the_object_form_of_the_browser_field_remaps_and_stubs() {
     assert!(!module.code.contains("lib-node") && !module.code.contains("native-node"), "{}", module.code);
 }
 
+/// A remap of the `browser` field gets no way around the read rule: a target outside the package, and a file of another
+/// package, are refused and the error names the path.
+#[tokio::test]
+async fn a_browser_remap_that_leaves_the_package_is_refused() {
+    let escaping = app(&[
+        ("packages/notes/server/index.ts", "import esc from 'esc'\nexport const out = esc\n"),
+        ("node_modules/esc/package.json", "{\"name\": \"esc\", \"main\": \"./index.js\", \"browser\": {\"./a.js\": \"../../outside.js\"}}"),
+        ("node_modules/esc/index.js", "module.exports = require('./a.js')\n"),
+        ("node_modules/esc/a.js", "module.exports = 'a-node'\n"),
+        ("outside.js", "module.exports = 'outside-file'\n"),
+    ]);
+    let error = build_error(escaping.path()).await;
+    let text = error.to_string();
+    assert!(text.contains("outside.js") && text.contains("outside the importing package's root"), "{error:?}: {text}");
+
+    let crossing = app(&[
+        ("packages/notes/server/index.ts", "import cross from 'cross'\nexport const out = cross\n"),
+        ("node_modules/cross/package.json", "{\"name\": \"cross\", \"main\": \"./index.js\", \"browser\": {\"./x.js\": \"other-pkg\"}}"),
+        ("node_modules/cross/index.js", "module.exports = require('./x.js')\n"),
+        ("node_modules/cross/x.js", "module.exports = 'x-node'\n"),
+        ("node_modules/other-pkg/package.json", "{\"name\": \"other-pkg\", \"main\": \"./index.js\"}"),
+        ("node_modules/other-pkg/index.js", "module.exports = 'other-file'\n"),
+    ]);
+    let error = build_error(crossing.path()).await;
+    let text = error.to_string();
+    assert!(text.contains("node_modules/other-pkg/index.js") && text.contains("outside the importing package's root"), "{error:?}: {text}");
+}
+
 #[tokio::test]
 async fn each_of_the_five_addon_checks_fails_with_its_name() {
     let cases = [
