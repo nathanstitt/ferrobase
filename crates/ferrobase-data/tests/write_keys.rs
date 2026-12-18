@@ -167,8 +167,13 @@ fn open(dir: &Path, options: Options) -> Database {
 }
 
 fn count(db: &Database, table: &str) -> i64 {
-    let sql = format!("SELECT count(*) FROM \"{table}\"");
-    db.with_writer(move |conn| conn.query_row(&sql, [], |r| r.get(0)).unwrap()).unwrap()
+    let sql = match table {
+        "demo_parents" => "SELECT count(*) FROM \"demo_parents\"",
+        "demo_docs" => "SELECT count(*) FROM \"demo_docs\"",
+        "_writes" => "SELECT count(*) FROM \"_writes\"",
+        other => panic!("no count statement for {other}"),
+    };
+    db.with_writer(move |conn| conn.query_row(sql, [], |r| r.get(0)).unwrap()).unwrap()
 }
 
 fn parents(db: &Database) -> i64 {

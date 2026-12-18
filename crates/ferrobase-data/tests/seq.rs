@@ -178,9 +178,15 @@ fn open_clocked(dir: &Path, start: i64) -> (Database, TestClock, Arc<Mutex<Vec<A
 
 /// The `_seq` of each row of `collection`, by id.
 fn seqs(db: &Database, collection: &str) -> BTreeMap<String, i64> {
-    let sql = format!("SELECT id, _seq FROM \"{}\"", name(collection).table());
+    let sql = match collection {
+        "parents" => "SELECT id, _seq FROM \"demo_parents\"",
+        "children" => "SELECT id, _seq FROM \"demo_children\"",
+        "tags" => "SELECT id, _seq FROM \"demo_tags\"",
+        other => panic!("no seq statement for {other}"),
+    };
+    assert_eq!(name(collection).table(), format!("demo_{collection}"));
     db.with_writer(move |conn| {
-        conn.prepare(&sql).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<BTreeMap<_, _>, _>>().unwrap()
+        conn.prepare(sql).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<BTreeMap<_, _>, _>>().unwrap()
     })
     .unwrap()
 }
@@ -343,9 +349,15 @@ fn a_delete_and_a_later_insert_of_one_id_keep_the_tombstone_and_a_later_delete_r
 
 /// The `_version` of each row of `collection`, by id.
 fn versions(db: &Database, collection: &str) -> BTreeMap<String, i64> {
-    let sql = format!("SELECT id, _version FROM \"{}\"", name(collection).table());
+    let sql = match collection {
+        "parents" => "SELECT id, _version FROM \"demo_parents\"",
+        "children" => "SELECT id, _version FROM \"demo_children\"",
+        "tags" => "SELECT id, _version FROM \"demo_tags\"",
+        other => panic!("no version statement for {other}"),
+    };
+    assert_eq!(name(collection).table(), format!("demo_{collection}"));
     db.with_writer(move |conn| {
-        conn.prepare(&sql).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<BTreeMap<_, _>, _>>().unwrap()
+        conn.prepare(sql).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<BTreeMap<_, _>, _>>().unwrap()
     })
     .unwrap()
 }
@@ -540,18 +552,14 @@ fn the_stamping_pass_covers_rows_that_raw_sql_writes_inside_a_batch() {
     let user = alice();
     db.write(&user, vec![parent("p1"), parent("old"), tag("t1", "p1")]).unwrap();
     db.with_writer(|conn| {
-        // A trigger cannot bind values: the ids are in its text.
-        conn.execute_batch(&format!(
-            "CREATE TRIGGER make_tag AFTER INSERT ON demo_parents WHEN NEW.id = '{p2}' BEGIN
-                 INSERT INTO demo_tags (id, title, parent) VALUES ('{raw}', 'r', NEW.id);
-                 UPDATE demo_tags SET title = 'touched' WHERE id = '{t1}';
-                 DELETE FROM demo_parents WHERE id = '{old}';
+        // A trigger cannot bind values: the ids are literals in its text (the ids guard test checks them against `test_id`).
+        conn.execute_batch(
+            "CREATE TRIGGER make_tag AFTER INSERT ON demo_parents WHEN NEW.id = '07032000000000000000000000' BEGIN
+                 INSERT INTO demo_tags (id, title, parent) VALUES ('07261770000000000000000000', 'r', NEW.id);
+                 UPDATE demo_tags SET title = 'touched' WHERE id = '07431000000000000000000000';
+                 DELETE FROM demo_parents WHERE id = '06F6C640000000000000000000';
              END;",
-            p2 = test_id("p2"),
-            raw = test_id("raw"),
-            t1 = test_id("t1"),
-            old = test_id("old"),
-        ))
+        )
     })
     .unwrap()
     .unwrap();
@@ -851,15 +859,12 @@ fn raw_sql_that_changes_an_id_in_a_batch_gives_a_tombstone_to_the_old_id_and_the
     let user = alice();
     db.write(&user, vec![parent("p1"), tag("t1", "p1")]).unwrap();
     db.with_writer(|conn| {
-        // A trigger cannot bind values: the ids are in its text.
-        conn.execute_batch(&format!(
-            "CREATE TRIGGER move_tag AFTER INSERT ON demo_parents WHEN NEW.id = '{p2}' BEGIN
-                 UPDATE demo_tags SET id = '{moved}' WHERE id = '{t1}';
+        // A trigger cannot bind values: the ids are literals in its text (the ids guard test checks them against `test_id`).
+        conn.execute_batch(
+            "CREATE TRIGGER move_tag AFTER INSERT ON demo_parents WHEN NEW.id = '07032000000000000000000000' BEGIN
+                 UPDATE demo_tags SET id = '06D6F766564000000000000000' WHERE id = '07431000000000000000000000';
              END;",
-            p2 = test_id("p2"),
-            moved = test_id("moved"),
-            t1 = test_id("t1"),
-        ))
+        )
     })
     .unwrap()
     .unwrap();

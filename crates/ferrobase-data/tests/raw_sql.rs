@@ -209,8 +209,8 @@ fn open_options(mut options: Options) -> Fx {
     options.on_commit = Box::new(move |commit| sink.lock().unwrap().push(commit));
     options.durability = ferrobase_data::Durability::Off;
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
-    let ddl = format!("{}{SET_UP}", support::ddl(&schema()));
-    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let ddl = support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl).and_then(|()| conn.execute_batch(SET_UP))).unwrap().unwrap();
     db.write_as(&Authority::Full, vec![note("n1", "one"), line("l1", "n1")]).unwrap();
     Fx { db: Arc::new(db), commits, _dir: dir }
 }
@@ -249,9 +249,17 @@ fn dump(db: &Database) -> Vec<String> {
                 out.extend(rows.map(|row| format!("  {object}: {row}")));
             }
         }
-        for setting in ["journal_mode", "foreign_keys", "query_only", "user_version", "application_id", "writable_schema", "database_list"]
-        {
-            let mut statement = conn.prepare(&format!("PRAGMA {setting}")).unwrap();
+        let settings = [
+            ("journal_mode", "PRAGMA journal_mode"),
+            ("foreign_keys", "PRAGMA foreign_keys"),
+            ("query_only", "PRAGMA query_only"),
+            ("user_version", "PRAGMA user_version"),
+            ("application_id", "PRAGMA application_id"),
+            ("writable_schema", "PRAGMA writable_schema"),
+            ("database_list", "PRAGMA database_list"),
+        ];
+        for (setting, pragma) in settings {
+            let mut statement = conn.prepare(pragma).unwrap();
             let width = statement.column_count();
             let rows = statement
                 .query_map([], |r| Ok((0..width).map(|i| format!("{:?}", r.get_ref(i).unwrap())).collect::<Vec<_>>().join("|")))
@@ -756,9 +764,10 @@ fn result_rows_map_each_type_and_refuse_what_js_cannot_hold() {
 #[test]
 fn a_result_has_at_most_max_find_rows_rows() {
     let fx = open();
-    let count = |n: usize| format!("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < {n}) SELECT x FROM c");
-    assert_eq!(fx.rows(&count(ferrobase_data::MAX_FIND_ROWS), &[]).len(), ferrobase_data::MAX_FIND_ROWS);
-    let error = fx.refused(&count(ferrobase_data::MAX_FIND_ROWS + 1), &[]);
+    let count = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?) SELECT x FROM c";
+    let bound = |n: usize| [SqlValue::Int(i64::try_from(n).unwrap())];
+    assert_eq!(fx.rows(count, &bound(ferrobase_data::MAX_FIND_ROWS)).len(), ferrobase_data::MAX_FIND_ROWS);
+    let error = fx.refused(count, &bound(ferrobase_data::MAX_FIND_ROWS + 1));
     assert_eq!(error.code, "too_many_rows");
     let endless = fx.refused("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT x FROM c", &[]);
     assert_eq!(endless.code, "too_many_rows");
@@ -775,7 +784,8 @@ fn a_result_has_at_most_max_find_rows_rows() {
 fn a_result_has_at_most_max_sql_result_bytes() {
     let fx = open();
     let half = ferrobase_data::MAX_SQL_RESULT_BYTES / 2 + 1;
-    let error = fx.refused(&format!("SELECT printf('%.*c', {half}, 'x') AS a, printf('%.*c', {half}, 'y') AS b"), &[]);
+    let width = [SqlValue::Int(i64::try_from(half).unwrap()), SqlValue::Int(i64::try_from(half).unwrap())];
+    let error = fx.refused("SELECT printf('%.*c', ?, 'x') AS a, printf('%.*c', ?, 'y') AS b", &width);
     assert_eq!(error.code, "too_many_rows", "{}", error.message);
 }
 
@@ -862,9 +872,9 @@ fn vacuum_into_a_file_is_refused_and_writes_no_file() {
     let target = fx._dir.path().join("copy.sqlite");
     let path = target.to_str().unwrap().to_string();
     let texts = [
-        ("VACUUM INTO lower(?)".to_string(), vec![SqlValue::Text(path.clone())]),
-        (format!("VACUUM INTO trim('{path}')"), Vec::new()),
-        (format!(" -- a comment\n /* and one more */ ; vacuum main INTO trim('{path}')"), Vec::new()),
+        ("VACUUM INTO lower(?)", vec![SqlValue::Text(path.clone())]),
+        ("VACUUM INTO trim(?)", vec![SqlValue::Text(path.clone())]),
+        (" -- a comment\n /* and one more */ ; vacuum main INTO trim(?)", vec![SqlValue::Text(path)]),
     ];
     for (text, params) in &texts {
         let error = fx.refused(text, params);
@@ -917,17 +927,16 @@ fn a_layer_of_the_connection_stays_after_a_raw_statement_and_judges_it() {
             );
         })
         .unwrap();
-    let create =
-        |table: &'static str| fx.db.with_writer(move |conn| conn.execute_batch(&format!("CREATE TABLE {table} (a)")).is_ok()).unwrap();
-    assert!(!create("z1"), "the outer layer refuses before a raw statement");
+    let create = |statement: &'static str| fx.db.with_writer(move |conn| conn.execute_batch(statement).is_ok()).unwrap();
+    assert!(!create("CREATE TABLE z1 (a)"), "the outer layer refuses before a raw statement");
     fx.rows("UPDATE demo_notes SET title = ? WHERE id = ?", &[SqlValue::Text("two".into()), SqlValue::Text(test_id("n1"))]);
     assert_eq!(fx.refused("SELECT 1 FROM nothing_here", &[]).code, "storage");
-    assert!(!create("z2"), "the outer layer still refuses after a raw write and a raw refusal");
+    assert!(!create("CREATE TABLE z2 (a)"), "the outer layer still refuses after a raw write and a raw refusal");
     // A write runs on the writer, whose layer this is (a read alone runs on a reader).
     let error = fx.refused("UPDATE demo_notes SET title = (SELECT a FROM secret)", &[]);
     assert_eq!(error.code, "forbidden_sql", "{}", error.message);
     assert!(error.message.contains("the outer layer refuses secret"), "{}", error.message);
-    assert!(!create("z3"), "the outer layer still refuses after its own refusal of a raw statement");
+    assert!(!create("CREATE TABLE z3 (a)"), "the outer layer still refuses after its own refusal of a raw statement");
 }
 
 /// A delete with no `WHERE` (which SQLite can run with no row-by-row delete) is captured row by row.
@@ -1079,11 +1088,22 @@ fn each_function_of_sqlite_is_in_the_allow_list_or_the_deny_list() {
         assert!(allowed != denied, "{function}: allowed {allowed}, denied {denied}");
     }
     assert!(!ferrobase_data::DENIED_SQL_FUNCTIONS.is_empty());
-    for function in ferrobase_data::DENIED_SQL_FUNCTIONS {
-        let count = functions.iter().find(|(name, _)| name == function).map_or(1, |(_, count)| *count);
-        let arguments = vec!["'x'"; usize::try_from(count).unwrap()].join(", ");
-        let error = fx.refused(&format!("SELECT {function}({arguments}) AS x"), &[]);
+    // One static statement for each denied function, with the smallest count of arguments that it takes.
+    let probes = [
+        ("fts3_tokenizer", "SELECT fts3_tokenizer('x') AS x"),
+        ("fts5", "SELECT fts5('x') AS x"),
+        ("load_extension", "SELECT load_extension('x') AS x"),
+        ("optimize", "SELECT optimize('x') AS x"),
+        ("sqlite_log", "SELECT sqlite_log('x', 'x') AS x"),
+    ];
+    let probed: Vec<&str> = probes.iter().map(|(function, _)| *function).collect();
+    assert_eq!(probed, ferrobase_data::DENIED_SQL_FUNCTIONS, "a probe for each denied function");
+    for (function, statement) in probes {
+        let error = fx.refused(statement, &[]);
         assert_eq!(error.code, "forbidden_sql", "{function}: {}", error.message);
+        // The refusal is for the function, not for a wrong count of arguments.
+        assert!(!error.message.contains("wrong number of arguments"), "{function}: {}", error.message);
+        assert!(error.message.contains(function), "{function}: {}", error.message);
     }
 }
 
@@ -1170,6 +1190,7 @@ fn a_tail_of_white_space_and_comments_is_allowed_and_any_other_tail_is_refused()
 fn a_text_longer_than_the_bound_is_refused() {
     let fx = open();
     let max = ferrobase_data::MAX_SQL_TEXT_BYTES;
+    // Allowed text built from a variable: the length of the SQL text is the subject of this test.
     let at_bound = format!("SELECT 1 AS one -- {}", "x".repeat(max - 19));
     assert_eq!(at_bound.len(), max);
     assert_eq!(fx.rows(&at_bound, &[]).len(), 1);

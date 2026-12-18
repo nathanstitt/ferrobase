@@ -44,8 +44,8 @@ impl Fixture {
 
     /// Gives the note `name` the title `title`, with bound values, as another tool would.
     fn retitle(&self, name: &str, title: &str) {
-        let statement = format!(r#"UPDATE "{NOTES}" SET "title" = ?1 WHERE "id" = ?2"#);
-        connection::open(file(self.data())).unwrap().execute(&statement, [title, &test_id(name)]).unwrap();
+        let statement = r#"UPDATE "notes_notes" SET "title" = ?1 WHERE "id" = ?2"#;
+        connection::open(file(self.data())).unwrap().execute(statement, [title, &test_id(name)]).unwrap();
     }
 
     fn reindex(&self, more: &[&str]) -> Run {
@@ -128,9 +128,9 @@ fn reindex(app: &Path, data: &Path, more: &[&str]) -> Run {
 /// The ids of the notes whose title holds `word`, by the `IN` form of spec 8.4.
 fn found(data: &Path, word: &str) -> Vec<String> {
     let conn = connection::open(file(data)).unwrap();
-    let index = engine().names(NOTES).index;
-    let sql = format!(r#"SELECT "id" FROM "{NOTES}" WHERE "_doc" IN (SELECT rowid FROM "{index}" WHERE "{index}" MATCH ?1) ORDER BY "id""#);
-    conn.prepare(&sql).unwrap().query_map([word], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    assert_eq!(engine().names(NOTES).index, "_notes_notes:fts", "the index name of the statement below");
+    let sql = r#"SELECT "id" FROM "notes_notes" WHERE "_doc" IN (SELECT rowid FROM "_notes_notes:fts" WHERE "_notes_notes:fts" MATCH ?1) ORDER BY "id""#;
+    conn.prepare(sql).unwrap().query_map([word], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
 }
 
 /// Each file of a directory, below it at any depth, with its bytes.
@@ -147,10 +147,15 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     all
 }
 
+/// The statement of the engine that drops the shadow table `shadow`: the last of its `reset` list that names it (the
+/// first statement of the list drops the config table too, and makes it again).
+fn drop_of<'a>(reset: &'a [String], shadow: &str) -> &'a str {
+    reset.iter().rev().find(|statement| statement.contains(shadow)).expect("a drop of the shadow table")
+}
+
 /// Drops the update trigger of the notes index and changes a title.
 fn break_the_trigger(fixture: &Fixture) {
-    let au = &engine().names(NOTES).triggers[2];
-    fixture.sql(&format!(r#"DROP TRIGGER "{au}";"#));
+    fixture.sql(&engine().names(NOTES).drop[2]);
     fixture.retitle("n3", "zebra");
 }
 
@@ -169,9 +174,9 @@ fn check_writes_nothing_beside_a_wal_that_a_crash_left() {
     // The lock file of the data directory: the command takes it, and it holds no bytes.
     std::fs::write(crashed.path().join("lock"), b"").unwrap();
     let open = connection::open(file(fixture.data())).unwrap();
-    let au = &engine().names(NOTES).triggers[2];
-    open.execute_batch(&format!(r#"PRAGMA wal_autocheckpoint = 0; DROP TRIGGER "{au}";"#)).unwrap();
-    open.execute(&format!(r#"UPDATE "{NOTES}" SET "title" = 'zebra' WHERE "id" = ?1"#), [test_id("n3")]).unwrap();
+    open.execute_batch("PRAGMA wal_autocheckpoint = 0;").unwrap();
+    open.execute_batch(&engine().names(NOTES).drop[2]).unwrap();
+    open.execute(r#"UPDATE "notes_notes" SET "title" = 'zebra' WHERE "id" = ?1"#, [test_id("n3")]).unwrap();
     // The image of a crash: the database file and its WAL while the connection is still open.
     for suffix in ["", "-wal"] {
         std::fs::copy(format!("{}{suffix}", file(fixture.data()).display()), format!("{}{suffix}", file(crashed.path()).display()))
@@ -203,8 +208,8 @@ fn a_dropped_trigger_differs_and_the_repair_makes_it_again() {
 #[test]
 fn a_changed_trigger_differs_and_the_repair_makes_it_again() {
     let fixture = fixture();
-    let ai = &engine().names(NOTES).triggers[0];
-    fixture.sql(&format!(r#"DROP TRIGGER "{ai}"; CREATE TRIGGER "{ai}" AFTER INSERT ON "{NOTES}" BEGIN SELECT 1; END;"#));
+    fixture.sql(&engine().names(NOTES).drop[0]);
+    fixture.sql(r#"CREATE TRIGGER "_notes_notes:fts_ai" AFTER INSERT ON "notes_notes" BEGIN SELECT 1; END;"#);
     fixture.reindex(&["--check"]).assert(1, "differs notes_notes: the trigger _notes_notes:fts_ai differs from the schema\n");
     fixture.reindex(&[]).assert(0, "reindexed notes_notes\n");
     fixture.reindex(&["--check"]).assert(0, "ok notes_notes\n");
@@ -212,11 +217,11 @@ fn a_changed_trigger_differs_and_the_repair_makes_it_again() {
 
 #[test]
 fn each_dropped_shadow_table_differs_and_the_repair_makes_the_index_again() {
-    let shadows = engine().names(NOTES).shadow_tables;
-    assert_eq!(shadows.len(), 4, "{shadows:?}");
-    for shadow in shadows {
+    let names = engine().names(NOTES);
+    assert_eq!(names.shadow_tables.len(), 4, "{:?}", names.shadow_tables);
+    for shadow in names.shadow_tables {
         let fixture = fixture();
-        fixture.sql(&format!(r#"DROP TABLE "{shadow}";"#));
+        fixture.sql(drop_of(&names.reset, &shadow));
         fixture.reindex(&["--check"]).assert(1, &format!("differs notes_notes: the shadow table {shadow} is missing\n"));
         fixture.reindex(&[]).assert(0, "reindexed notes_notes\n");
         fixture.reindex(&["--check"]).assert(0, "ok notes_notes\n");
@@ -227,7 +232,12 @@ fn each_dropped_shadow_table_differs_and_the_repair_makes_the_index_again() {
 /// 40 fixed bytes that are not the engine's (the text "garbage" repeated). Random bytes (`randomblob(40)`) made the
 /// test depend on the draw: for some bytes FTS5 reads a huge size in the structure record and answers "out of memory"
 /// where the test wants the check to say "differs".
-const GARBAGE: &str = "x'67617262616765676172626167656761726261676567617262616765676172626167656761726261'";
+const GARBAGE_BLOCKS: &str = r#"UPDATE "_notes_notes:fts_data" SET "block" = x'67617262616765676172626167656761726261676567617262616765676172626167656761726261' WHERE "id" > 10;"#;
+
+/// The FTS5 data table of the notes index, which the statements of the garbage tests name.
+fn assert_data_table() {
+    assert_eq!(engine().names(NOTES).shadow_tables[0], "_notes_notes:fts_data");
+}
 
 /// Bytes that are not the engine's: the blocks of the index, and the record that describes their structure (the
 /// block with id 10 in FTS5's data table). The bytes are fixed, so each run checks the same index. The structure
@@ -235,12 +245,17 @@ const GARBAGE: &str = "x'6761726261676567617262616765676172626167656761726261676
 /// 2147483647 segments: FTS5 reserves memory for that count before it compares it with the count of segments.
 #[test]
 fn garbage_blocks_and_a_garbage_structure_record_differ_and_the_repair_makes_the_index_again() {
-    let data = &engine().names(NOTES).shadow_tables[0];
-    let blocks = format!("X'{}'", "A5".repeat(40));
-    let cases = [("blocks", r#""id" > 10"#, blocks.as_str()), ("structure", r#""id" = 10"#, "X'000000000101000087FFFFFF7F'")];
-    for (case, condition, bytes) in cases {
+    assert_data_table();
+    let cases = [
+        (
+            "blocks",
+            r#"UPDATE "_notes_notes:fts_data" SET "block" = X'A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5' WHERE "id" > 10;"#,
+        ),
+        ("structure", r#"UPDATE "_notes_notes:fts_data" SET "block" = X'000000000101000087FFFFFF7F' WHERE "id" = 10;"#),
+    ];
+    for (case, statement) in cases {
         let fixture = fixture();
-        fixture.sql(&format!(r#"UPDATE "{data}" SET "block" = {bytes} WHERE {condition};"#));
+        fixture.sql(statement);
         let check = fixture.reindex(&["--check"]);
         assert_eq!(
             (check.code, check.stdout.as_str()),
@@ -258,7 +273,7 @@ fn garbage_blocks_and_a_garbage_structure_record_differ_and_the_repair_makes_the
 #[test]
 fn an_index_whose_table_was_dropped_gets_a_line() {
     let fixture = fixture();
-    fixture.sql(&format!(r#"DROP TABLE "{NOTES}";"#));
+    fixture.sql(r#"DROP TABLE "notes_notes";"#);
     let line = "error notes_notes: the table notes_notes does not exist\n";
     fixture.reindex(&["--check"]).assert(1, line);
     fixture.reindex(&[]).assert(1, line);
@@ -269,9 +284,8 @@ fn an_index_whose_table_was_dropped_gets_a_line() {
 fn one_index_that_fails_does_not_stop_the_others() {
     let fixture = two_indexes();
     fixture.reindex(&["--check"]).assert(0, "ok notes_authors\nok notes_notes\n");
-    fixture.sql(&format!(r#"DROP TABLE "{NOTES}";"#));
-    let au = &engine().names(AUTHORS).triggers[2];
-    fixture.sql(&format!(r#"DROP TRIGGER "{au}";"#));
+    fixture.sql(r#"DROP TABLE "notes_notes";"#);
+    fixture.sql(&engine().names(AUTHORS).drop[2]);
     fixture.reindex(&["--check"]).assert(
         1,
         "differs notes_authors: the trigger _notes_authors:fts_au is missing\nerror notes_notes: the table notes_notes does not exist\n",
@@ -417,12 +431,12 @@ fn repaired(fixture: &Fixture, ok: &str, reindexed: &str) {
 /// makes the config table again before it drops the index.
 #[test]
 fn a_damaged_config_table_is_repaired() {
-    let config = format!("{}_config", engine().names(NOTES).index);
+    assert_eq!(engine().names(NOTES).shadow_tables[3], "_notes_notes:fts_config");
     let version = two_indexes();
-    version.sql(&format!(r#"UPDATE "{config}" SET "v" = 99 WHERE "k" = 'version';"#));
+    version.sql(r#"UPDATE "_notes_notes:fts_config" SET "v" = 99 WHERE "k" = 'version';"#);
     repaired(&version, "ok notes_authors\nok notes_notes\n", "reindexed notes_authors\nreindexed notes_notes\n");
     let shape = fixture();
-    shape.sql(&format!(r#"DROP TABLE "{config}"; CREATE TABLE "{config}"("x");"#));
+    shape.sql(r#"DROP TABLE "_notes_notes:fts_config"; CREATE TABLE "_notes_notes:fts_config"("x");"#);
     repaired(&shape, "ok notes_notes\n", "reindexed notes_notes\n");
 }
 
@@ -430,9 +444,17 @@ fn a_damaged_config_table_is_repaired() {
 #[test]
 fn a_view_in_place_of_a_shadow_table_is_repaired() {
     let shadows = engine().names(NOTES).shadow_tables;
-    for shadow in &shadows {
+    let replaced = [
+        r#"DROP TABLE "_notes_notes:fts_data"; CREATE VIEW "_notes_notes:fts_data" AS SELECT 1 AS "id";"#,
+        r#"DROP TABLE "_notes_notes:fts_idx"; CREATE VIEW "_notes_notes:fts_idx" AS SELECT 1 AS "id";"#,
+        r#"DROP TABLE "_notes_notes:fts_docsize"; CREATE VIEW "_notes_notes:fts_docsize" AS SELECT 1 AS "id";"#,
+        r#"DROP TABLE "_notes_notes:fts_config"; CREATE VIEW "_notes_notes:fts_config" AS SELECT 1 AS "id";"#,
+    ];
+    assert_eq!(shadows.len(), replaced.len());
+    for (shadow, statement) in shadows.iter().zip(replaced) {
+        assert!(statement.contains(shadow.as_str()), "{shadow}");
         let fixture = fixture();
-        fixture.sql(&format!(r#"DROP TABLE "{shadow}"; CREATE VIEW "{shadow}" AS SELECT 1 AS "id";"#));
+        fixture.sql(statement);
         fixture.reindex(&["--check"]).assert(1, &format!("differs notes_notes: the shadow table {shadow} is missing\n"));
         fixture.reindex(&[]).assert(0, "reindexed notes_notes\n");
         fixture.reindex(&["--check"]).assert(0, "ok notes_notes\n");
@@ -443,12 +465,12 @@ fn a_view_in_place_of_a_shadow_table_is_repaired() {
 /// Two shadow tables gone at once, the config table among them.
 #[test]
 fn two_dropped_shadow_tables_are_repaired() {
-    let index = engine().names(NOTES).index;
+    assert_eq!(engine().names(NOTES).index, "_notes_notes:fts");
     let fixture = fixture();
-    fixture.sql(&format!(r#"DROP TABLE "{index}_config"; DROP TABLE "{index}_docsize";"#));
+    fixture.sql(r#"DROP TABLE "_notes_notes:fts_config"; DROP TABLE "_notes_notes:fts_docsize";"#);
     fixture.reindex(&["--check"]).assert(
         1,
-        &format!("differs notes_notes: the shadow table {index}_docsize is missing; the shadow table {index}_config is missing\n"),
+        "differs notes_notes: the shadow table _notes_notes:fts_docsize is missing; the shadow table _notes_notes:fts_config is missing\n",
     );
     repaired(&fixture, "ok notes_notes\n", "reindexed notes_notes\n");
 }
@@ -458,7 +480,7 @@ fn two_dropped_shadow_tables_are_repaired() {
 #[test]
 fn a_repair_that_fails_rolls_back_its_index_only() {
     let fixture = two_indexes();
-    fixture.sql(&format!(r#"ALTER TABLE "{NOTES}" RENAME COLUMN "title" TO "heading";"#));
+    fixture.sql(r#"ALTER TABLE "notes_notes" RENAME COLUMN "title" TO "heading";"#);
     let before = objects_of(fixture.data(), NOTES);
     let repair = fixture.reindex(&[]);
     assert_eq!(repair.code, Some(1), "{}", repair.stderr);
@@ -476,7 +498,8 @@ fn check_writes_nothing_beside_a_crash_image_with_its_wal_index() {
         std::fs::create_dir_all(crashed.path().join("db")).unwrap();
         std::fs::write(crashed.path().join("lock"), b"").unwrap();
         let open = connection::open(file(fixture.data())).unwrap();
-        open.execute_batch(&format!("PRAGMA wal_autocheckpoint = 0; {statement}")).unwrap();
+        open.execute_batch("PRAGMA wal_autocheckpoint = 0;").unwrap();
+        open.execute_batch(statement).unwrap();
         for suffix in ["", "-wal", "-shm"] {
             let from = format!("{}{suffix}", file(fixture.data()).display());
             if Path::new(&from).exists() {
@@ -487,15 +510,15 @@ fn check_writes_nothing_beside_a_crash_image_with_its_wal_index() {
         crashed
     };
     let intact = fixture();
-    let crashed = image(&intact, &format!(r#"UPDATE "{NOTES}" SET "title" = 'walword' WHERE rowid = 3;"#));
+    let crashed = image(&intact, r#"UPDATE "notes_notes" SET "title" = 'walword' WHERE rowid = 3;"#);
     let before = files(crashed.path());
     assert!(before.keys().any(|path| path.to_string_lossy().ends_with("-shm")), "the image has its wal-index");
     reindex(intact.app(), crashed.path(), &["--check"]).assert(0, "ok notes_notes\n");
     assert!(files(crashed.path()) == before, "the check of an intact index changed the data directory");
 
     let garbage = fixture();
-    let data = &engine().names(NOTES).shadow_tables[0];
-    let crashed = image(&garbage, &format!(r#"UPDATE "{data}" SET "block" = {GARBAGE} WHERE "id" > 10;"#));
+    assert_data_table();
+    let crashed = image(&garbage, GARBAGE_BLOCKS);
     let before = files(crashed.path());
     reindex(garbage.app(), crashed.path(), &["--check"]).assert(1, "differs notes_notes: the index differs from the rows\n");
     assert!(files(crashed.path()) == before, "the check of a damaged index changed the data directory");

@@ -150,18 +150,26 @@ fn conn_b() -> Connection {
 
 /// The rows of the three child tables, as `table:id/parent`.
 fn child_rows(conn: &Connection) -> Vec<String> {
-    ["child_cascade", "child_restrict", "child_null"]
-        .iter()
-        .flat_map(|t| strings(conn, &format!("SELECT '{t}:' || id || '/' || ifnull(parent, 'NULL') FROM {t} ORDER BY id")))
-        .collect()
+    [
+        "SELECT 'child_cascade:' || id || '/' || ifnull(parent, 'NULL') FROM child_cascade ORDER BY id",
+        "SELECT 'child_restrict:' || id || '/' || ifnull(parent, 'NULL') FROM child_restrict ORDER BY id",
+        "SELECT 'child_null:' || id || '/' || ifnull(parent, 'NULL') FROM child_null ORDER BY id",
+    ]
+    .into_iter()
+    .flat_map(|sql| strings(conn, sql))
+    .collect()
 }
 
 /// The table that each child's foreign key names, as `child->parent`.
 fn fk_targets(conn: &Connection) -> Vec<String> {
-    ["child_cascade", "child_restrict", "child_null"]
-        .iter()
-        .flat_map(|t| strings(conn, &format!("SELECT '{t}->' || \"table\" FROM pragma_foreign_key_list('{t}')")))
-        .collect()
+    [
+        "SELECT 'child_cascade->' || \"table\" FROM pragma_foreign_key_list('child_cascade')",
+        "SELECT 'child_restrict->' || \"table\" FROM pragma_foreign_key_list('child_restrict')",
+        "SELECT 'child_null->' || \"table\" FROM pragma_foreign_key_list('child_null')",
+    ]
+    .into_iter()
+    .flat_map(|sql| strings(conn, sql))
+    .collect()
 }
 
 const KEPT: [&str; 4] = ["child_cascade:c1/p1", "child_cascade:c2/p2", "child_restrict:r1/p1", "child_null:n1/p1"];
@@ -315,15 +323,26 @@ fn foreign_keys_on_with_only_a_set_null_child_nulls_the_column_and_the_commit_su
 /// Sequence 1 with foreign keys on and one referencing table: the rows vanish or turn null, and the commit succeeds.
 fn assert_single_child_rebuild(action: &str) {
     let conn = ferrobase_data::connection::open_in_memory().expect("open");
-    conn.execute_batch(&format!(
-        "PRAGMA foreign_keys = ON;
+    let setup = match action {
+        "ON DELETE CASCADE" => {
+            "PRAGMA foreign_keys = ON;
          CREATE TABLE parent(id TEXT PRIMARY KEY, v TEXT);
-         CREATE TABLE child(id TEXT PRIMARY KEY, parent TEXT REFERENCES parent(id) {action});
+         CREATE TABLE child(id TEXT PRIMARY KEY, parent TEXT REFERENCES parent(id) ON DELETE CASCADE);
          INSERT INTO parent VALUES ('p1', 'a');
          INSERT INTO child VALUES ('c1', 'p1');
          BEGIN; PRAGMA defer_foreign_keys = ON;"
-    ))
-    .expect("setup");
+        }
+        "ON DELETE SET NULL" => {
+            "PRAGMA foreign_keys = ON;
+         CREATE TABLE parent(id TEXT PRIMARY KEY, v TEXT);
+         CREATE TABLE child(id TEXT PRIMARY KEY, parent TEXT REFERENCES parent(id) ON DELETE SET NULL);
+         INSERT INTO parent VALUES ('p1', 'a');
+         INSERT INTO child VALUES ('c1', 'p1');
+         BEGIN; PRAGMA defer_foreign_keys = ON;"
+        }
+        other => panic!("no static setup for {other}"),
+    };
+    conn.execute_batch(setup).expect("setup");
     plain_rebuild(&conn);
     let after_rebuild = strings(&conn, "SELECT id || '/' || ifnull(parent, 'NULL') FROM child");
     if action.contains("CASCADE") {
@@ -346,27 +365,31 @@ fn assert_single_child_rebuild(action: &str) {
 fn rebuild_with_foreign_keys_on_works_when_the_referencing_tables_are_rebuilt_too() {
     let conn = conn_b();
     conn.execute_batch("BEGIN; PRAGMA defer_foreign_keys = ON").expect("begin");
-    let children = [("child_cascade", "ON DELETE CASCADE"), ("child_restrict", "ON DELETE RESTRICT"), ("child_null", "ON DELETE SET NULL")];
-    let mut steps = Vec::new();
-    // 1. Copy each referencing table to a plain table, then drop it: nothing references the children, so no action runs.
-    for (name, _) in children {
-        steps.push(format!("CREATE TABLE stash_{name} AS SELECT * FROM {name}"));
-    }
-    for (name, _) in children {
-        steps.push(format!("DROP TABLE {name}"));
-    }
-    // 2. Nothing references the parent now: rebuild it freely.
-    steps.push(PARENT_NEW.to_string());
-    steps.push(COPY_NEW.to_string());
-    steps.push("DROP TABLE parent".to_string());
-    steps.push("ALTER TABLE parent_new RENAME TO parent".to_string());
-    // 3. Create the referencing tables again and fill them from the stash.
-    for (name, action) in children {
-        steps.push(format!("CREATE TABLE {name}(id TEXT PRIMARY KEY, parent TEXT REFERENCES parent(id) {action})"));
-        steps.push(format!("INSERT INTO {name} SELECT * FROM stash_{name}"));
-        steps.push(format!("DROP TABLE stash_{name}"));
-    }
-    for sql in &steps {
+    let steps = [
+        // 1. Copy each referencing table to a plain table, then drop it: nothing references the children, so no action runs.
+        "CREATE TABLE stash_child_cascade AS SELECT * FROM child_cascade",
+        "CREATE TABLE stash_child_restrict AS SELECT * FROM child_restrict",
+        "CREATE TABLE stash_child_null AS SELECT * FROM child_null",
+        "DROP TABLE child_cascade",
+        "DROP TABLE child_restrict",
+        "DROP TABLE child_null",
+        // 2. Nothing references the parent now: rebuild it freely.
+        PARENT_NEW,
+        COPY_NEW,
+        "DROP TABLE parent",
+        "ALTER TABLE parent_new RENAME TO parent",
+        // 3. Create the referencing tables again and fill them from the stash.
+        "CREATE TABLE child_cascade(id TEXT PRIMARY KEY, parent TEXT REFERENCES parent(id) ON DELETE CASCADE)",
+        "INSERT INTO child_cascade SELECT * FROM stash_child_cascade",
+        "DROP TABLE stash_child_cascade",
+        "CREATE TABLE child_restrict(id TEXT PRIMARY KEY, parent TEXT REFERENCES parent(id) ON DELETE RESTRICT)",
+        "INSERT INTO child_restrict SELECT * FROM stash_child_restrict",
+        "DROP TABLE stash_child_restrict",
+        "CREATE TABLE child_null(id TEXT PRIMARY KEY, parent TEXT REFERENCES parent(id) ON DELETE SET NULL)",
+        "INSERT INTO child_null SELECT * FROM stash_child_null",
+        "DROP TABLE stash_child_null",
+    ];
+    for sql in steps {
         conn.execute_batch(sql).unwrap_or_else(|e| panic!("`{sql}` fails: {e}"));
     }
     assert_eq!(child_rows(&conn), KEPT);

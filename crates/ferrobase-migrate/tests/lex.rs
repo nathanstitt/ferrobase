@@ -187,7 +187,8 @@ fn every_operator_is_one_token() {
     }
 }
 
-/// True when SQLite reads `text` as one numeric literal.
+/// True when SQLite reads `text` as one numeric literal. Allowed text built from a variable: the lexer under test is
+/// compared with SQLite on the same text, so the text is the input of both.
 fn sqlite_reads_one_number(conn: &rusqlite::Connection, text: &str) -> bool {
     conn.query_row(&format!("SELECT typeof({text})"), [], |r| r.get::<_, String>(0)).is_ok_and(|kind| kind == "integer" || kind == "real")
 }

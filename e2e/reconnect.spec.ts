@@ -233,9 +233,11 @@ test('a write whose answer the cut drops is sent again and applied once: one row
     await add(alice.page, 'R2 written once')
     // The server committed it: Bob sees it. Alice got no answer, so her write still waits.
     await expect(rowWithTitle(bob.page, 'R2 written once')).toBeVisible()
+    // Bob's page does not order the frame events of Alice's page: the test waits for the frame in the record.
     const first = alice.sockets[0]
-    const sent = first?.sent.find((frame) => frame.t === 'write' && frame.ops?.[0]?.row?.title === 'R2 written once')
-    expect(sent?.key).toBeDefined()
+    const written = () => first?.sent.find((frame) => frame.t === 'write' && frame.ops?.[0]?.row?.title === 'R2 written once')
+    await expect.poll(() => written()?.key).toBeDefined()
+    const sent = written()
     expect(first?.received.some((frame) => frame.t === 'writeResult' && frame.id === sent?.id)).toBe(false)
 
     await cut(alice)

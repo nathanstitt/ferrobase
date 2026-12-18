@@ -389,6 +389,8 @@ fn count_search_changes(a: &Schema, b: &Schema, up: &Mapping, migration: &Migrat
         let t = name.table();
         let Some(source_table) = up.tables.get(&t) else { continue };
         let Some(source) = collection_of(a, source_table) else { continue };
+        // Allowed text built from a variable (here and in this file): the property test searches the migration that the
+        // generator under test made, and runs its output on random schemas, so no statement can be static.
         let copy = format!("INSERT INTO \"_new_{t}\"");
         match (&source.search, &collection.search) {
             (None, Some(_)) => added = true,

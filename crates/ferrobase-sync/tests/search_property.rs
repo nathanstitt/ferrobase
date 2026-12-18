@@ -351,10 +351,17 @@ fn texts(server: &TestServer) -> BTreeMap<String, (String, Option<String>)> {
 }
 
 fn ids(server: &TestServer, table: &'static str) -> Vec<String> {
+    let sql = match table {
+        "notes_projects" => "SELECT id FROM notes_projects ORDER BY id",
+        "notes_members" => "SELECT id FROM notes_members ORDER BY id",
+        "notes_notes" => "SELECT id FROM notes_notes ORDER BY id",
+        "notes_tasks" => "SELECT id FROM notes_tasks ORDER BY id",
+        other => panic!("no id statement for {other}"),
+    };
     server
         .database
         .with_writer(move |conn| {
-            let mut statement = conn.prepare(&format!("SELECT id FROM {table} ORDER BY id")).unwrap();
+            let mut statement = conn.prepare(sql).unwrap();
             statement.query_map([], |row| row.get::<_, String>(0)).unwrap().map(Result::unwrap).collect()
         })
         .unwrap()

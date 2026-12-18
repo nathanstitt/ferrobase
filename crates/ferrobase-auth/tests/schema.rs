@@ -353,6 +353,8 @@ fn guard_survives_a_table_rebuild() {
     drop(db);
     let (db, _) = open_bare(dir.path());
     // The generator's rebuild sequence for `users`: a new table, a copy, a drop and a rename. The drop takes the triggers.
+    // Allowed text built from a variable: the new table's DDL is the database's own `users` DDL, read back from
+    // `sqlite_schema`, with the table renamed.
     let create: String = db
         .auth_read(|conn| conn.query_row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'users'", [], |r| r.get(0)))
         .expect("users DDL");
@@ -421,6 +423,37 @@ const USER_ROWS_DELETED: &[&str] =
 /// ended-session set after a restart), history, a flow that ends by its own expiry, and the change itself.
 const USER_ROWS_KEPT: &[&str] = &["_sessions", "_auth_events", "_oauth_flows", "_impersonation_commits", "_auth_changes"];
 
+/// For a table with a `user` column: its name, the static `INSERT` of one row that gives a value to each column in
+/// table order (the marks count the columns), and the static count of its rows of one user.
+macro_rules! user_table {
+    ($table:literal, $marks:literal) => {
+        (
+            $table,
+            concat!("INSERT INTO \"", $table, "\" VALUES (", $marks, ")"),
+            concat!("SELECT count(*) FROM \"", $table, "\" WHERE \"user\" = ?1"),
+        )
+    };
+}
+
+const USER_TABLES: &[(&str, &str, &str)] = &[
+    user_table!("_credentials", "?1, ?2, ?3, ?4, ?5, ?6"),
+    user_table!("_auth_tokens", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8"),
+    user_table!("_pending", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8"),
+    user_table!("_otp", "?1, ?2, ?3, ?4, ?5, ?6, ?7"),
+    user_table!("_totp", "?1, ?2, ?3, ?4, ?5, ?6, ?7"),
+    user_table!("_recovery_codes", "?1, ?2, ?3, ?4"),
+    user_table!("_api_tokens", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10"),
+    user_table!("_oauth_identities", "?1, ?2, ?3, ?4, ?5"),
+    user_table!("_push_devices", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10"),
+    user_table!(
+        "_sessions",
+        "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24"
+    ),
+    user_table!("_oauth_flows", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13"),
+    user_table!("_impersonation_commits", "?1, ?2, ?3, ?4, ?5"),
+    user_table!("_auth_events", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10"),
+];
+
 /// The columns of a table: (name, declared type, not null).
 type Columns = Vec<(String, String, bool)>;
 
@@ -455,12 +488,13 @@ fn the_delete_trigger_covers_each_private_table_with_a_user_column() {
     system(&db, vec![user("gone", false, false), user("stays", false, false)]).expect("users");
     // `_auth_changes` is the log of the changes, which the auth service empties with their effects: not counted here.
     let tables: Vec<&'static str> = with_user.iter().copied().filter(|table| *table != "_auth_changes").collect();
+    let listed: BTreeSet<&str> = USER_TABLES.iter().map(|(table, _, _)| *table).collect();
+    assert_eq!(listed, tables.iter().copied().collect::<BTreeSet<_>>(), "a static statement for each table with a user column");
     let shapes: Vec<(&'static str, Columns)> = tables.iter().map(|table| (*table, columns(&db, table))).collect();
     db.system_write(Vec::new(), move |tx| {
         for (table, columns) in &shapes {
+            let (_, insert, _) = USER_TABLES.iter().find(|(name, _, _)| name == table).expect("a statement");
             for (n, who) in ["gone", "stays"].into_iter().enumerate() {
-                let names: Vec<String> = columns.iter().map(|(name, _, _)| format!("\"{name}\"")).collect();
-                let marks: Vec<String> = (1..=columns.len()).map(|i| format!("?{i}")).collect();
                 let values: Vec<rusqlite::types::Value> = columns
                     .iter()
                     .map(|(name, kind, _)| match (name.as_str(), kind.as_str()) {
@@ -473,8 +507,7 @@ fn the_delete_trigger_covers_each_private_table_with_a_user_column() {
                         _ => rusqlite::types::Value::Text(format!("{who}-{name}")),
                     })
                     .collect();
-                let sql = format!("INSERT INTO \"{table}\" ({}) VALUES ({})", names.join(", "), marks.join(", "));
-                tx.execute(&sql, rusqlite::params_from_iter(values))?;
+                tx.execute(insert, rusqlite::params_from_iter(values))?;
             }
         }
         Ok::<(), WriteError>(())
@@ -484,9 +517,10 @@ fn the_delete_trigger_covers_each_private_table_with_a_user_column() {
     raw_for(&db, "DELETE FROM users WHERE id = ?1", "gone").expect("raw delete");
     for table in tables {
         let rows = |who: &str| -> i64 {
-            let sql = format!("SELECT count(*) FROM \"{table}\" WHERE \"user\" = ?1");
+            let (_, _, sql) = USER_TABLES.iter().find(|(name, _, _)| *name == table).expect("a statement");
+            let sql: &'static str = sql;
             let who = id(who);
-            db.auth_read(move |conn| conn.query_row(&sql, [who], |r| r.get(0))).expect("count")
+            db.auth_read(move |conn| conn.query_row(sql, [who], |r| r.get(0))).expect("count")
         };
         assert_eq!(rows("stays"), 1, "{table}: the rows of another user stay");
         if USER_ROWS_DELETED.contains(&table) {

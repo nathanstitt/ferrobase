@@ -26,6 +26,8 @@ fn open() -> Connection {
 const INIT_UP: &str = "CREATE TABLE demo_notes (id TEXT PRIMARY KEY) STRICT;\n";
 const INIT_DOWN: &str = "-- This step loses the data of: demo_notes\nDROP TABLE demo_notes;\n";
 
+// The text of a migration file is the input of the runner under test: each SQL part is a static constant, and only the
+// header and the section markers are joined to it (the same in the files below).
 fn init_with_down() -> MigrationFile {
     MigrationFile::new("0001_init.sql", format!("{HEADER}-- up\n{INIT_UP}-- down\n{INIT_DOWN}"))
 }

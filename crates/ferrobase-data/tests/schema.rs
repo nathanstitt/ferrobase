@@ -453,22 +453,184 @@ const FALLBACK: &[&str] = &[
     "WITHOUT",
 ];
 
+/// Pairs of a word and the static statement that uses it as a column name (`concat!` at compile time, so no SQL text is
+/// built when the test runs).
+macro_rules! column_probes {
+    ($($word:literal),* $(,)?) => {
+        &[$(($word, concat!("CREATE TABLE t (", $word, " TEXT); DROP TABLE t;"))),*]
+    };
+}
+
+const KEYWORD_PROBES: &[(&str, &str)] = column_probes![
+    "ABORT",
+    "ACTION",
+    "ADD",
+    "AFTER",
+    "ALL",
+    "ALTER",
+    "ALWAYS",
+    "ANALYZE",
+    "AND",
+    "AS",
+    "ASC",
+    "ATTACH",
+    "AUTOINCREMENT",
+    "BEFORE",
+    "BEGIN",
+    "BETWEEN",
+    "BY",
+    "CASCADE",
+    "CASE",
+    "CAST",
+    "CHECK",
+    "COLLATE",
+    "COLUMN",
+    "COMMIT",
+    "CONFLICT",
+    "CONSTRAINT",
+    "CREATE",
+    "CROSS",
+    "CURRENT",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "DATABASE",
+    "DEFAULT",
+    "DEFERRABLE",
+    "DEFERRED",
+    "DELETE",
+    "DESC",
+    "DETACH",
+    "DISTINCT",
+    "DO",
+    "DROP",
+    "EACH",
+    "ELSE",
+    "END",
+    "ESCAPE",
+    "EXCEPT",
+    "EXCLUDE",
+    "EXCLUSIVE",
+    "EXISTS",
+    "EXPLAIN",
+    "FAIL",
+    "FILTER",
+    "FIRST",
+    "FOLLOWING",
+    "FOR",
+    "FOREIGN",
+    "FROM",
+    "FULL",
+    "GENERATED",
+    "GLOB",
+    "GROUP",
+    "GROUPS",
+    "HAVING",
+    "IF",
+    "IGNORE",
+    "IMMEDIATE",
+    "IN",
+    "INDEX",
+    "INDEXED",
+    "INITIALLY",
+    "INNER",
+    "INSERT",
+    "INSTEAD",
+    "INTERSECT",
+    "INTO",
+    "IS",
+    "ISNULL",
+    "JOIN",
+    "KEY",
+    "LAST",
+    "LEFT",
+    "LIKE",
+    "LIMIT",
+    "MATCH",
+    "MATERIALIZED",
+    "NATURAL",
+    "NO",
+    "NOT",
+    "NOTHING",
+    "NOTNULL",
+    "NULL",
+    "NULLS",
+    "OF",
+    "OFFSET",
+    "ON",
+    "OR",
+    "ORDER",
+    "OTHERS",
+    "OUTER",
+    "OVER",
+    "PARTITION",
+    "PLAN",
+    "PRAGMA",
+    "PRECEDING",
+    "PRIMARY",
+    "QUERY",
+    "RAISE",
+    "RANGE",
+    "RECURSIVE",
+    "REFERENCES",
+    "REGEXP",
+    "REINDEX",
+    "RELEASE",
+    "RENAME",
+    "REPLACE",
+    "RESTRICT",
+    "RETURNING",
+    "RIGHT",
+    "ROLLBACK",
+    "ROW",
+    "ROWS",
+    "SAVEPOINT",
+    "SELECT",
+    "SET",
+    "TABLE",
+    "TEMP",
+    "TEMPORARY",
+    "THEN",
+    "TIES",
+    "TO",
+    "TRANSACTION",
+    "TRIGGER",
+    "UNBOUNDED",
+    "UNION",
+    "UNIQUE",
+    "UPDATE",
+    "USING",
+    "VACUUM",
+    "VALUES",
+    "VIEW",
+    "VIRTUAL",
+    "WHEN",
+    "WHERE",
+    "WINDOW",
+    "WITH",
+    "WITHOUT",
+];
+
+const PLAIN_PROBES: &[(&str, &str)] =
+    column_probes!["notes", "title", "owner", "users", "private", "state", "due", "data", "count", "amount", "things"];
+
 #[test]
 fn the_keyword_list_matches_what_sqlite_parses() {
     let keywords = ferrobase_data::schema::SQLITE_KEYWORDS;
     assert_eq!(keywords.len(), 147, "SQLite 3.50 has 147 keywords");
+    let listed: Vec<&str> = KEYWORD_PROBES.iter().map(|(word, _)| *word).collect();
+    assert_eq!(listed, keywords, "a probe for each keyword of the list");
     let conn = ferrobase_data::connection::open_in_memory().unwrap();
     let mut accepted = Vec::new();
-    for word in keywords {
-        let result = conn.execute_batch(&format!("CREATE TABLE t ({word} TEXT); DROP TABLE t;"));
-        if result.is_ok() {
+    for (word, statement) in KEYWORD_PROBES {
+        if conn.execute_batch(statement).is_ok() {
             accepted.push(*word);
         }
     }
     assert_eq!(accepted, FALLBACK, "the keywords that SQLite takes as a column name");
-    for name in ["notes", "title", "owner", "users", "private", "state", "due", "data", "count", "amount", "things"] {
+    for (name, statement) in PLAIN_PROBES {
         assert!(!keywords.contains(&name.to_uppercase().as_str()), "{name}");
-        conn.execute_batch(&format!("CREATE TABLE t ({name} TEXT); DROP TABLE t;")).unwrap();
+        conn.execute_batch(statement).unwrap();
     }
 }
 

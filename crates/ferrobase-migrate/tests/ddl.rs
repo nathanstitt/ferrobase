@@ -59,6 +59,8 @@ fn addable_in_place_says_what_alter_table_add_column_does_on_a_table_with_rows()
         )
         .expect("create");
         let definition = column_definition("t", &name, &field).expect("definition");
+        // Allowed text built from a variable (here and below): `definition` is the output of the DDL generator under
+        // test, for each kind of field; the test runs it as the product does.
         let result = conn.execute_batch(&format!("ALTER TABLE t ADD COLUMN {definition}"));
         assert_eq!(result.is_ok(), addable_in_place(&field), "{definition}: {result:?}");
         if result.is_ok() {

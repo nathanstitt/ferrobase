@@ -55,6 +55,8 @@ fn the_file_steps_are_lines_of_their_section_and_parse_back() {
 
 #[test]
 fn a_file_step_of_the_wrong_form_or_outside_a_section_is_refused() {
+    // Allowed text built from a variable in this file: the migration file text is the input of the parser under test;
+    // each case joins one line to the header.
     for bad in ["-- This step moves the files of: notes/notes.cover", "-- This step frees the files of: Notes.cover"] {
         let text = format!("-- ferrobase migration, format 1\n-- up\n{bad}\nSELECT 1;\n");
         assert!(error(&text).contains("line 3: the file step"), "{bad}: {}", error(&text));

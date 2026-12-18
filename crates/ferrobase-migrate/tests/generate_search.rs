@@ -12,8 +12,8 @@ use rusqlite::{Connection, types::Value as Sql};
 
 const NO_RULES: &str = r#""rules":{"read":null,"create":null,"update":null,"delete":null}"#;
 const TITLE_AND_BODY: &str = r#""title": {"type": "text", "required": true}, "body": {"type": "text", "required": false}"#;
-const ROWS: &str =
-    "INSERT INTO {t} (id, title, body) VALUES ('n3', 'the quick fox', 'runs far'), ('n1', 'a slow dog', 'sleeps'), ('n2', 'owl', 'sees');";
+/// Three rows of `notes_notes`, the only table that a case starts with rows in.
+const NOTES_ROWS: &str = r#"INSERT INTO "notes_notes" (id, title, body) VALUES ('n3', 'the quick fox', 'runs far'), ('n1', 'a slow dog', 'sleeps'), ('n2', 'owl', 'sees');"#;
 
 fn package() -> PackageName {
     PackageName::parse("notes").expect("package")
@@ -79,7 +79,8 @@ fn database(schema: &Schema, table: Option<&str>) -> Connection {
         }
     }
     if let Some(table) = table {
-        conn.execute_batch(&ROWS.replace("{t}", &format!("\"{table}\""))).expect("rows");
+        assert_eq!(table, "notes_notes", "the static rows are for notes_notes");
+        conn.execute_batch(NOTES_ROWS).expect("rows");
     }
     conn
 }
@@ -96,8 +97,12 @@ fn assert_fixture(name: &str, text: &str) {
 
 /// The rows of a table by id: (id, title, body, _version, _seq).
 fn rows(conn: &Connection, table: &str) -> Vec<Vec<Sql>> {
-    let mut statement =
-        conn.prepare(&format!(r#"SELECT "id", "title", "body", "_version", "_seq" FROM "{table}" ORDER BY "id""#)).expect("select");
+    let select = match table {
+        "notes_notes" => r#"SELECT "id", "title", "body", "_version", "_seq" FROM "notes_notes" ORDER BY "id""#,
+        "notes_memos" => r#"SELECT "id", "title", "body", "_version", "_seq" FROM "notes_memos" ORDER BY "id""#,
+        other => panic!("no static select for {other}"),
+    };
+    let mut statement = conn.prepare(select).expect("select");
     statement
         .query_map([], |r| (0..5).map(|i| r.get::<_, Sql>(i)).collect::<Result<Vec<_>, _>>())
         .expect("query")
@@ -332,8 +337,11 @@ fn a_migration_that_fails_after_the_fill_leaves_the_old_index() {
     let old = notes(words());
     // The notes table with the `Words` index and 100 rows.
     let db = database(&old, None);
-    let rows: Vec<String> = (0..100).map(|n| format!("('n{n:03}', 'word{n} common', NULL)")).collect();
-    db.execute_batch(&format!(r#"INSERT INTO "notes_notes" (id, title, body) VALUES {};"#, rows.join(", "))).expect("rows");
+    let mut insert = db.prepare(r#"INSERT INTO "notes_notes" (id, title, body) VALUES (?1, ?2, NULL)"#).expect("prepare");
+    for n in 0..100 {
+        insert.execute([format!("n{n:03}"), format!("word{n} common")]).expect("rows");
+    }
+    drop(insert);
     let before = read_shape(&db).expect("read");
     let m = generated(&db, &notes(index(&["title", "body"], Analyzer::Trigram, false)), &[]).expect("generate").expect("a migration");
     let mut failing = m.up.clone();
@@ -350,6 +358,7 @@ fn a_migration_that_fails_after_the_fill_leaves_the_old_index() {
     db.execute_batch(&engine().names("notes_notes").check).expect("check");
     let q = ferrobase_data::read_text("word42", false).expect("text");
     let condition = engine().condition("notes_notes", &words().expect("index"), &q, ferrobase_data::Scope::All);
+    // Allowed text built from a variable: the condition is the SQL that the search engine under test generates.
     let found: String = db
         .query_row(
             &format!(r#"SELECT r."id" FROM "notes_notes" AS r WHERE {}"#, condition.text),

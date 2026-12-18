@@ -232,6 +232,8 @@ pub fn insert(conn: &Connection, rows: &Rows) {
         for row in list {
             let columns: Vec<String> = row.keys().map(|c| format!("\"{c}\"")).collect();
             let marks: Vec<&str> = row.keys().map(|_| "?").collect();
+            // Allowed text built from a variable: the table and the columns come from a random schema, so only the
+            // names are in the text; every value is bound.
             let sql = format!("INSERT INTO \"{table}\" ({}) VALUES ({})", columns.join(", "), marks.join(", "));
             conn.execute(&sql, rusqlite::params_from_iter(row.values())).unwrap_or_else(|e| panic!("{sql} {row:?}: {e}"));
         }

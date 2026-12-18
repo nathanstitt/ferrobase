@@ -153,8 +153,8 @@ fn open() -> Fx {
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
-    // `support::ddl` makes no index: the unique index of the schema, as a migration makes it.
-    let ddl = format!("{}\nCREATE UNIQUE INDEX notes_code ON \"{}\" (\"code\");", support::ddl(&schema()), name("notes").table());
+    // The canonical DDL makes the unique index of the schema.
+    let ddl = support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     let bob = user("bob");
     db.write_as(
@@ -213,11 +213,12 @@ struct State {
 fn state(fx: &Fx) -> State {
     let all = |collection: &str| fx.db.find_records(&Authority::Full, &name(collection), None, &[], None).unwrap();
     let count = |table: &'static str| {
-        // The table name is a constant of this test.
-        fx.db
-            .with_writer(move |conn| conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)))
-            .unwrap()
-            .unwrap()
+        let sql = match table {
+            "_writes" => "SELECT count(*) FROM _writes",
+            "_tombstones" => "SELECT count(*) FROM _tombstones",
+            other => panic!("no count statement for {other}"),
+        };
+        fx.db.with_writer(move |conn| conn.query_row(sql, [], |r| r.get::<_, i64>(0))).unwrap().unwrap()
     };
     State {
         notes: all("notes"),

@@ -9,6 +9,8 @@ use proptest::prelude::*;
 use rusqlite::types::Value as Sql;
 
 /// `SELECT <literal>, typeof(<literal>)`.
+// Allowed text built from a variable in this file: each statement embeds a literal, an identifier or a column type
+// that the SQL writer under test produced, and SQLite reads it back as the product's SQL is read.
 fn select(literal: &str) -> (Sql, String) {
     let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.query_row(&format!("SELECT {literal}, typeof({literal})"), [], |r| Ok((r.get(0)?, r.get(1)?))).expect("select")

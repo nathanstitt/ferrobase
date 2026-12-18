@@ -158,8 +158,8 @@ test('the count is right after a real cut of the connection and a reconnect, wit
     proxy.release()
 
     await expect(alice.page.getByTestId('public-count')).toHaveText(countText(start + 1))
-    // The new connection asked for the aggregate again and got a snapshot.
-    expect(alice.received.length).toBeGreaterThan(1)
+    // The new connection asked for the aggregate again and got a snapshot. The page's text does not order Playwright's
+    // frame events, so the test waits for the frame in the record.
     await expect.poll(() => alice.received.slice(1).some((types) => types.includes('aggSnapshot'))).toBe(true)
     expect(await alice.page.evaluate(() => (window as unknown as { marker?: number }).marker)).toBe(7)
     await expect(rowWithTitle(alice.page, 'Agg R1')).toBeVisible()

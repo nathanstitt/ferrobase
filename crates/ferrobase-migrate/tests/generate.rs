@@ -4,8 +4,6 @@
 //!
 //! Every migration runs through [`apply`], which runs statements as the runner does. Set
 //! `FERROBASE_BLESS=1` to write the expected files again; review the diff by eye.
-#[path = "support/ids.rs"]
-mod ids;
 
 use std::collections::BTreeMap;
 
@@ -14,7 +12,6 @@ use ferrobase_migrate::{
     Decisions, Down, GenerateError, Migration, Needed, compare, create_statements, generate, generate_part, parse, read_shape, render,
     run_statements, wanted_shape,
 };
-use ids::ids;
 use rusqlite::{Connection, types::Value as Sql};
 
 const NO_RULES: &str = r#""rules":{"read":null,"create":null,"update":null,"delete":null}"#;
@@ -52,7 +49,7 @@ fn database(schema: &Schema, rows: &str) -> Connection {
             conn.execute_batch(&statement).unwrap_or_else(|e| panic!("{statement}: {e}"));
         }
     }
-    conn.execute_batch(&ids(rows)).unwrap_or_else(|e| panic!("{rows}: {e}"));
+    conn.execute_batch(rows).unwrap_or_else(|e| panic!("{rows}: {e}"));
     conn
 }
 
@@ -127,8 +124,7 @@ fn down_statements(m: &Migration) -> &[String] {
 }
 
 fn rows(conn: &Connection, sql: &str) -> Vec<Vec<Sql>> {
-    let sql = ids(sql);
-    let mut statement = conn.prepare(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let mut statement = conn.prepare(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     let count = statement.column_count();
     statement
         .query_map([], |r| (0..count).map(|i| r.get::<_, Sql>(i)).collect::<Result<Vec<_>, _>>())
@@ -139,7 +135,14 @@ fn rows(conn: &Connection, sql: &str) -> Vec<Vec<Sql>> {
 
 /// Every row of the table by `id`, each as a map from column name to value.
 fn table_rows(conn: &Connection, table: &str) -> Vec<BTreeMap<String, Sql>> {
-    let mut statement = conn.prepare(&format!("SELECT * FROM \"{table}\" ORDER BY id")).expect("select");
+    let select = match table {
+        "notes_notes" => r#"SELECT * FROM "notes_notes" ORDER BY id"#,
+        "notes_tags" => r#"SELECT * FROM "notes_tags" ORDER BY id"#,
+        "notes_links" => r#"SELECT * FROM "notes_links" ORDER BY id"#,
+        "users" => r#"SELECT * FROM "users" ORDER BY id"#,
+        other => panic!("no static select for {other}"),
+    };
+    let mut statement = conn.prepare(select).expect("select");
     let names: Vec<String> = statement.column_names().into_iter().map(str::to_string).collect();
     statement
         .query_map([], |r| names.iter().enumerate().map(|(i, name)| Ok((name.clone(), r.get::<_, Sql>(i)?))).collect())
@@ -188,7 +191,12 @@ fn down_case(conn: &Connection, m: &Migration, old: &Schema) {
 }
 
 const TITLE: &str = r#""title": {"type": "text", "required": true}"#;
-const USERS_ROWS: &str = "INSERT INTO users (id) VALUES ('@u1'), ('@u2');";
+macro_rules! users_rows {
+    () => {
+        "INSERT INTO users (id) VALUES ('07531000000000000000000000'), ('07532000000000000000000000');"
+    };
+}
+const USERS_ROWS: &str = users_rows!();
 
 // ---------------------------------------------------------------------------------------------------
 // What it writes.
@@ -211,12 +219,16 @@ fn a_new_table_with_every_field_type() {
     let (conn, m) = up_case("new_table", &old, USERS_ROWS, &new, &[]);
     assert_eq!(m.loses_on_up, Vec::<String>::new());
     assert_eq!(m.loses_on_down, ["notes_notes"]);
-    conn.execute_batch(&ids("INSERT INTO notes_notes (id, title, owner) VALUES ('@n1', 't', '@u1')")).expect("insert");
+    conn.execute_batch(
+        "INSERT INTO notes_notes (id, title, owner) VALUES ('06E31000000000000000000000', 't', '07531000000000000000000000')",
+    )
+    .expect("insert");
     down_case(&conn, &m, &old);
     assert_eq!(rows(&conn, "SELECT id FROM users ORDER BY id"), [[id("u1")], [id("u2")]]);
 }
 
-const NOTE_ROWS: &str = "INSERT INTO notes_notes (id, title) VALUES ('@n1', 'a'), ('@n2', 'b');";
+const NOTE_ROWS: &str =
+    "INSERT INTO notes_notes (id, title) VALUES ('06E31000000000000000000000', 'a'), ('06E32000000000000000000000', 'b');";
 
 #[test]
 fn a_nullable_column_is_added_in_place() {
@@ -276,7 +288,7 @@ fn a_unique_index_is_added_in_place_and_fails_at_run_time_on_duplicates() {
     assert_shape(&conn, &old);
 }
 
-const COUNT_ROWS: &str = "INSERT INTO notes_notes (id, count) VALUES ('@n1', 1), ('@n2', NULL), ('@n3', 42);";
+const COUNT_ROWS: &str = "INSERT INTO notes_notes (id, count) VALUES ('06E31000000000000000000000', 1), ('06E32000000000000000000000', NULL), ('06E33000000000000000000000', 42);";
 
 #[test]
 fn a_type_change_rebuilds_the_table_with_a_cast() {
@@ -295,7 +307,7 @@ fn a_type_change_rebuilds_the_table_with_a_cast() {
 fn a_field_that_becomes_required_is_backfilled() {
     let old = notes(r#""title": {"type": "text", "required": false}"#, "");
     let new = notes(TITLE, "");
-    let rows_sql = "INSERT INTO notes_notes (id, title) VALUES ('@n1', 'a'), ('@n2', NULL);";
+    let rows_sql = "INSERT INTO notes_notes (id, title) VALUES ('06E31000000000000000000000', 'a'), ('06E32000000000000000000000', NULL);";
     let (conn, m) = up_case("required", &old, rows_sql, &new, &[r#"--backfill notes.title="untitled""#]);
     assert_eq!(rows(&conn, "SELECT title FROM notes_notes ORDER BY id"), [[text("a")], [text("untitled")]]);
     down_case(&conn, &m, &old);
@@ -315,7 +327,10 @@ fn a_table_without_seq_gets_the_column_and_its_index_in_place_and_a_down_that_re
     let schema = notes(TITLE, "");
     let conn = database_before_seq(
         &schema,
-        &format!("{USERS_ROWS} INSERT INTO notes_notes (id, title, _version) VALUES ('@n1', 'a', 3), ('@n2', 'b', 1);"),
+        concat!(
+            users_rows!(),
+            " INSERT INTO notes_notes (id, title, _version) VALUES ('06E31000000000000000000000', 'a', 3), ('06E32000000000000000000000', 'b', 1);"
+        ),
     );
     let before = read_shape(&conn).expect("read");
     let m = migration(&conn, &schema, &[]);
@@ -348,7 +363,13 @@ fn a_table_without_seq_gets_the_column_and_its_index_in_place_and_a_down_that_re
 fn a_rebuild_copies_seq_and_makes_its_index_again() {
     let old = notes(TITLE, "");
     let new = notes(r#""title": {"type": "text", "required": true, "default": "x"}"#, "");
-    let conn = database(&old, &format!("{USERS_ROWS} INSERT INTO notes_notes (id, title, _seq) VALUES ('@n1', 'a', 7), ('@n2', 'b', 9);"));
+    let conn = database(
+        &old,
+        concat!(
+            users_rows!(),
+            " INSERT INTO notes_notes (id, title, _seq) VALUES ('06E31000000000000000000000', 'a', 7), ('06E32000000000000000000000', 'b', 9);"
+        ),
+    );
     let m = migration(&conn, &new, &[]);
     assert!(m.up.iter().any(|statement| statement.starts_with(r#"CREATE TABLE "_new_notes_notes""#)), "{:?}", m.up);
     apply(&conn, &m.up).expect("up");
@@ -366,8 +387,9 @@ fn a_rebuild_copies_seq_and_makes_its_index_again() {
 fn a_new_default_rebuilds_the_table() {
     let old = notes(r#""count": {"type": "int", "required": false, "default": 0}"#, "");
     let new = notes(r#""count": {"type": "int", "required": false, "default": 5}"#, "");
-    let (conn, m) = up_case("default_change", &old, "INSERT INTO notes_notes (id, count) VALUES ('@n1', 3);", &new, &[]);
-    conn.execute_batch(&ids("INSERT INTO notes_notes (id) VALUES ('@n2')")).expect("insert");
+    let (conn, m) =
+        up_case("default_change", &old, "INSERT INTO notes_notes (id, count) VALUES ('06E31000000000000000000000', 3);", &new, &[]);
+    conn.execute_batch("INSERT INTO notes_notes (id) VALUES ('06E32000000000000000000000')").expect("insert");
     assert_eq!(rows(&conn, "SELECT count FROM notes_notes ORDER BY id"), [[Sql::Integer(3)], [Sql::Integer(5)]]);
     down_case(&conn, &m, &old);
     assert_eq!(rows(&conn, "SELECT count FROM notes_notes ORDER BY id"), [[Sql::Integer(3)], [Sql::Integer(5)]]);
@@ -380,8 +402,8 @@ fn a_new_relation_target_rebuilds_the_table() {
         schema(&[("notes", r#""owner": {"type": "relation", "target": "users", "onDelete": "restrict", "required": false}"#, ""), lists]);
     let new =
         schema(&[("notes", r#""owner": {"type": "relation", "target": "lists", "onDelete": "restrict", "required": false}"#, ""), lists]);
-    let rows_sql = "INSERT INTO users (id) VALUES ('@l1'); INSERT INTO notes_lists (id) VALUES ('@l1');
-                    INSERT INTO notes_notes (id, owner) VALUES ('@n1', '@l1'), ('@n2', NULL);";
+    let rows_sql = "INSERT INTO users (id) VALUES ('06C31000000000000000000000'); INSERT INTO notes_lists (id) VALUES ('06C31000000000000000000000');
+                    INSERT INTO notes_notes (id, owner) VALUES ('06E31000000000000000000000', '06C31000000000000000000000'), ('06E32000000000000000000000', NULL);";
     let (conn, m) = up_case("relation_target", &old, rows_sql, &new, &[]);
     assert_eq!(rows(&conn, "SELECT \"table\" FROM pragma_foreign_key_list('notes_notes')"), [[text("notes_lists")]]);
     assert_eq!(rows(&conn, "SELECT owner FROM notes_notes ORDER BY id"), [[id("l1")], [Sql::Null]]);
@@ -393,11 +415,12 @@ fn a_new_relation_target_rebuilds_the_table() {
 fn a_new_delete_action_rebuilds_the_table() {
     let old = notes(r#""owner": {"type": "relation", "target": "users", "onDelete": "cascade", "required": false}"#, "");
     let new = notes(r#""owner": {"type": "relation", "target": "users", "onDelete": "setNull", "required": false}"#, "");
-    let rows_sql = format!("{USERS_ROWS} INSERT INTO notes_notes (id, owner) VALUES ('@n1', '@u1');");
-    let (conn, m) = up_case("delete_action", &old, &rows_sql, &new, &[]);
+    let rows_sql =
+        concat!(users_rows!(), " INSERT INTO notes_notes (id, owner) VALUES ('06E31000000000000000000000', '07531000000000000000000000');");
+    let (conn, m) = up_case("delete_action", &old, rows_sql, &new, &[]);
     down_case(&conn, &m, &old);
     // The cascade of the old shape is enforced again.
-    conn.execute_batch(&ids("DELETE FROM users WHERE id = '@u1'")).expect("delete");
+    conn.execute_batch("DELETE FROM users WHERE id = '07531000000000000000000000'").expect("delete");
     assert_eq!(rows(&conn, "SELECT count(*) FROM notes_notes"), [[Sql::Integer(0)]]);
 }
 
@@ -408,8 +431,9 @@ const STATE_MORE: &str = r#""state": {"type": "enum", "values": ["draft", "done"
 fn a_new_enum_value_rebuilds_the_table_and_the_down_fills_the_old_default() {
     let old = notes(STATE, "");
     let new = notes(STATE_MORE, "");
-    let (conn, m) = up_case("enum_values", &old, "INSERT INTO notes_notes (id, state) VALUES ('@n1', 'done');", &new, &[]);
-    conn.execute_batch(&ids("INSERT INTO notes_notes (id, state) VALUES ('@n2', 'archived')")).expect("insert");
+    let (conn, m) =
+        up_case("enum_values", &old, "INSERT INTO notes_notes (id, state) VALUES ('06E31000000000000000000000', 'done');", &new, &[]);
+    conn.execute_batch("INSERT INTO notes_notes (id, state) VALUES ('06E32000000000000000000000', 'archived')").expect("insert");
     assert_eq!(m.loses_on_down, ["notes_notes.state"]);
     down_case(&conn, &m, &old);
     assert_eq!(rows(&conn, "SELECT state FROM notes_notes ORDER BY id"), [[text("done")], [text("draft")]]);
@@ -419,7 +443,8 @@ fn a_new_enum_value_rebuilds_the_table_and_the_down_fills_the_old_default() {
 fn a_new_enum_value_with_no_default_has_no_down() {
     let old = notes(r#""mood": {"type": "enum", "values": ["a", "b"], "required": false}"#, "");
     let new = notes(r#""mood": {"type": "enum", "values": ["a", "b", "c"], "required": false}"#, "");
-    let (_, m) = up_case("enum_values_no_down", &old, "INSERT INTO notes_notes (id, mood) VALUES ('@n1', 'a');", &new, &[]);
+    let (_, m) =
+        up_case("enum_values_no_down", &old, "INSERT INTO notes_notes (id, mood) VALUES ('06E31000000000000000000000', 'a');", &new, &[]);
     let Down::Omitted(reason) = &m.down else { panic!("a down") };
     assert_eq!(
         reason,
@@ -434,7 +459,7 @@ fn a_dropped_indexed_column_rebuilds_the_table() {
         r#"{"fields": ["title"], "unique": false}"#,
     );
     let new = notes(r#""n": {"type": "int", "required": false}"#, "");
-    let rows_sql = "INSERT INTO notes_notes (id, title, n) VALUES ('@n1', 'a', 1);";
+    let rows_sql = "INSERT INTO notes_notes (id, title, n) VALUES ('06E31000000000000000000000', 'a', 1);";
     let (conn, m) = up_case("drop_indexed_column", &old, rows_sql, &new, &["--allow-drop notes.title"]);
     assert_eq!(m.loses_on_up, ["notes_notes.title"]);
     assert_eq!(rows(&conn, "SELECT id, n FROM notes_notes"), [[id("n1"), Sql::Integer(1)]]);
@@ -471,14 +496,17 @@ fn equal_shapes_give_no_migration_and_a_decision_for_them_matches_nothing() {
 fn an_int_that_becomes_a_date_is_a_cast_and_a_value_outside_the_date_range_fails_its_check() {
     let int = notes(r#""due": {"type": "int", "required": false}"#, "");
     let date = notes(r#""due": {"type": "date", "required": false}"#, "");
-    let conn = database(&int, "INSERT INTO notes_notes (id, due) VALUES ('@n1', 1000000000000000), ('@n2', 9000000000000000);");
+    let conn = database(
+        &int,
+        "INSERT INTO notes_notes (id, due) VALUES ('06E31000000000000000000000', 1000000000000000), ('06E32000000000000000000000', 9000000000000000);",
+    );
     assert_eq!(needed(&conn, &date, &[]), ["--allow-cast notes.due"]);
     let m = migration(&conn, &date, &["--allow-cast notes.due"]);
     assert_eq!(m.loses_on_up, Vec::<String>::new(), "a value is kept, or the migration fails");
     let error = apply(&conn, &m.up).expect_err("9 * 10^15 is not a date");
     assert!(error.contains("CHECK constraint failed: ck_notes_notes_due"), "{error}");
     assert_shape(&conn, &int);
-    conn.execute_batch(&ids("UPDATE notes_notes SET due = 0 WHERE id = '@n2'")).expect("fix");
+    conn.execute_batch("UPDATE notes_notes SET due = 0 WHERE id = '06E32000000000000000000000'").expect("fix");
     apply(&conn, &m.up).expect("up");
     assert_shape(&conn, &date);
     assert_eq!(rows(&conn, "SELECT due FROM notes_notes ORDER BY id"), [[Sql::Integer(1_000_000_000_000_000)], [Sql::Integer(0)]]);
@@ -496,7 +524,7 @@ fn an_int_that_becomes_a_date_is_a_cast_and_a_value_outside_the_date_range_fails
 fn a_gone_field_and_a_new_field_need_a_rename_or_a_drop() {
     let old = notes(r#""title": {"type": "text", "required": false}"#, "");
     let new = notes(r#""name": {"type": "text", "required": false}"#, "");
-    let conn = database(&old, "INSERT INTO notes_notes (id, title) VALUES ('@n1', 'kept');");
+    let conn = database(&old, "INSERT INTO notes_notes (id, title) VALUES ('06E31000000000000000000000', 'kept');");
     assert_eq!(needed(&conn, &new, &[]), ["--rename notes.title:notes.name or --allow-drop notes.title"]);
     let Err(GenerateError::NeedsDecision(list)) = generated(&conn, &new, &[]) else { panic!("needs") };
     let explanations: Vec<&str> = list[0].alternatives.iter().map(|a| a.explanation.as_str()).collect();
@@ -513,7 +541,8 @@ fn a_gone_field_and_a_new_field_need_a_rename_or_a_drop() {
 fn a_rename_keeps_the_values() {
     let old = notes(r#""title": {"type": "text", "required": false}"#, r#"{"fields": ["title"], "unique": false}"#);
     let new = notes(r#""name": {"type": "text", "required": false}"#, r#"{"fields": ["name"], "unique": false}"#);
-    let rows_sql = "INSERT INTO notes_notes (id, title) VALUES ('@n1', 'kept'), ('@n2', NULL);";
+    let rows_sql =
+        "INSERT INTO notes_notes (id, title) VALUES ('06E31000000000000000000000', 'kept'), ('06E32000000000000000000000', NULL);";
     let (conn, m) = up_case("rename_field", &old, rows_sql, &new, &["--rename notes.title:notes.name"]);
     assert_eq!(m.loses_on_up, Vec::<String>::new());
     assert_eq!(m.loses_on_down, Vec::<String>::new());
@@ -526,7 +555,7 @@ fn a_rename_keeps_the_values() {
 fn a_drop_instead_of_a_rename_loses_the_values() {
     let old = notes(r#""title": {"type": "text", "required": false}"#, "");
     let new = notes(r#""name": {"type": "text", "required": false}"#, "");
-    let conn = database(&old, "INSERT INTO notes_notes (id, title) VALUES ('@n1', 'gone');");
+    let conn = database(&old, "INSERT INTO notes_notes (id, title) VALUES ('06E31000000000000000000000', 'gone');");
     let m = migration(&conn, &new, &["--allow-drop notes.title"]);
     assert_eq!(m.loses_on_up, ["notes_notes.title"]);
     apply(&conn, &m.up).expect("up");
@@ -547,8 +576,8 @@ const TAGS_OF_MEMOS: &str = r#""note": {"type": "relation", "target": "memos", "
 fn a_renamed_collection_is_rebuilt_and_the_tables_that_reference_it_follow() {
     let old = schema(&[("notes", TITLE, r#"{"fields": ["title"], "unique": true}"#), ("tags", TAGS_OF_NOTES, "")]);
     let new = schema(&[("memos", TITLE, r#"{"fields": ["title"], "unique": true}"#), ("tags", TAGS_OF_MEMOS, "")]);
-    let rows_sql = "INSERT INTO notes_notes (id, title) VALUES ('@n1', 'a'), ('@n2', 'b');
-                    INSERT INTO notes_tags (id, note) VALUES ('@t1', '@n1'), ('@t2', '@n2');";
+    let rows_sql = "INSERT INTO notes_notes (id, title) VALUES ('06E31000000000000000000000', 'a'), ('06E32000000000000000000000', 'b');
+                    INSERT INTO notes_tags (id, note) VALUES ('07431000000000000000000000', '06E31000000000000000000000'), ('07432000000000000000000000', '06E32000000000000000000000');";
     let (conn, m) = up_case("rename_collection", &old, rows_sql, &new, &["--rename notes:memos"]);
     assert_eq!(rows(&conn, "SELECT id, title FROM notes_memos ORDER BY id"), [[id("n1"), text("a")], [id("n2"), text("b")]]);
     assert_eq!(rows(&conn, "SELECT id, note FROM notes_tags ORDER BY id"), [[id("t1"), id("n1")], [id("t2"), id("n2")]]);
@@ -558,7 +587,7 @@ fn a_renamed_collection_is_rebuilt_and_the_tables_that_reference_it_follow() {
     let Sql::Text(sql) = &sql[0][0] else { panic!("sql") };
     assert!(sql.contains("ix_notes_memos:title") && !sql.contains("notes_notes") && !sql.contains("_new_"), "{sql}");
     // The cascade works on the renamed table.
-    conn.execute_batch(&ids("DELETE FROM notes_memos WHERE id = '@n1'")).expect("delete");
+    conn.execute_batch("DELETE FROM notes_memos WHERE id = '06E31000000000000000000000'").expect("delete");
     assert_eq!(rows(&conn, "SELECT id FROM notes_tags"), [[id("t2")]]);
     down_case(&conn, &m, &old);
     assert_eq!(rows(&conn, "SELECT id, note FROM notes_tags ORDER BY id"), [[id("t2"), id("n2")]]);
@@ -569,7 +598,7 @@ fn a_renamed_collection_is_rebuilt_and_the_tables_that_reference_it_follow() {
 fn a_rename_of_a_collection_and_of_its_field_together() {
     let old = notes(r#""title": {"type": "text", "required": false}"#, "");
     let new = schema(&[("memos", r#""name": {"type": "text", "required": false}"#, "")]);
-    let conn = database(&old, "INSERT INTO notes_notes (id, title) VALUES ('@n1', 'kept');");
+    let conn = database(&old, "INSERT INTO notes_notes (id, title) VALUES ('06E31000000000000000000000', 'kept');");
     let m = migration(&conn, &new, &["--rename notes:memos", "--rename notes.title:memos.name"]);
     apply(&conn, &m.up).expect("up");
     assert_shape(&conn, &new);
@@ -616,7 +645,10 @@ fn a_field_that_becomes_required_without_a_default_needs_a_backfill() {
     assert_eq!(needed(&database(&old, ""), &new, &[]), ["--backfill notes.title=<value>"]);
     // With a default, the rows that hold null get the default.
     let with_default = notes(r#""title": {"type": "text", "required": true, "default": "none"}"#, "");
-    let conn = database(&old, "INSERT INTO notes_notes (id, title) VALUES ('@n1', NULL), ('@n2', 'b');");
+    let conn = database(
+        &old,
+        "INSERT INTO notes_notes (id, title) VALUES ('06E31000000000000000000000', NULL), ('06E32000000000000000000000', 'b');",
+    );
     let m = migration(&conn, &with_default, &[]);
     apply(&conn, &m.up).expect("up");
     assert_eq!(rows(&conn, "SELECT title FROM notes_notes ORDER BY id"), [[text("none")], [text("b")]]);
@@ -627,7 +659,10 @@ fn a_type_change_needs_allow_cast_and_a_lossy_one_allow_lossy() {
     let int = notes(r#""count": {"type": "int", "required": false}"#, "");
     let text_field = notes(r#""count": {"type": "text", "required": false}"#, "");
     assert_eq!(needed(&database(&int, ""), &text_field, &[]), ["--allow-cast notes.count"]);
-    let conn = database(&text_field, "INSERT INTO notes_notes (id, count) VALUES ('@n1', '12'), ('@n2', 'x');");
+    let conn = database(
+        &text_field,
+        "INSERT INTO notes_notes (id, count) VALUES ('06E31000000000000000000000', '12'), ('06E32000000000000000000000', 'x');",
+    );
     assert_eq!(needed(&conn, &int, &[]), ["--allow-cast notes.count --allow-lossy notes.count"]);
     assert_eq!(needed(&conn, &int, &["--allow-cast notes.count"]), ["--allow-lossy notes.count"]);
     assert_eq!(needed(&conn, &int, &["--allow-lossy notes.count"]), ["--allow-cast notes.count"]);
@@ -642,7 +677,7 @@ fn an_enum_that_loses_a_value_needs_a_backfill() {
     let old = notes(r#""state": {"type": "enum", "values": ["draft", "done", "old"], "required": false}"#, "");
     let new = notes(r#""state": {"type": "enum", "values": ["draft", "done"], "required": false}"#, "");
     assert_eq!(needed(&database(&old, ""), &new, &[]), ["--backfill notes.state=<value>"]);
-    let rows_sql = "INSERT INTO notes_notes (id, state) VALUES ('@n1', 'old'), ('@n2', 'done'), ('@n3', NULL);";
+    let rows_sql = "INSERT INTO notes_notes (id, state) VALUES ('06E31000000000000000000000', 'old'), ('06E32000000000000000000000', 'done'), ('06E33000000000000000000000', NULL);";
     let (conn, m) = up_case("enum_loses_value", &old, rows_sql, &new, &["--backfill notes.state=draft"]);
     assert_eq!(rows(&conn, "SELECT state FROM notes_notes ORDER BY id"), [[text("draft")], [text("done")], [Sql::Null]]);
     assert_eq!(m.loses_on_up, ["notes_notes.state"]);
@@ -834,12 +869,12 @@ fn a_rebuild_keeps_every_row_and_value_of_the_table_and_of_the_tables_that_refer
     ]);
     let rows_sql = format!(
         "INSERT INTO notes_notes (id, title, body, count, score, data, flag, parent, state) VALUES
-            ('@n1', NULL, '', {max}, 0.1, '{{\"a\":[1,2.5,{{\"b\":null}}],\"c\":\"x''y\"}}', 1, NULL, 'b'),
-            ('@n2', 'it''s \"q\"; -- not a comment /* nor this */', 'line one
-line two', {min}, -1e300, 'null', 0, '@n1', 'a'),
-            ('@n3', 'ünï ☃ 日本', ';', NULL, NULL, NULL, NULL, '@n2', 'a');
-         INSERT INTO notes_tags (id, note) VALUES ('@t1', '@n1'), ('@t2', '@n2'), ('@t3', '@n2');
-         INSERT INTO notes_links (id, note) VALUES ('@l1', '@n1'), ('@l2', NULL), ('@l3', '@n3');",
+            ('06E31000000000000000000000', NULL, '', {max}, 0.1, '{{\"a\":[1,2.5,{{\"b\":null}}],\"c\":\"x''y\"}}', 1, NULL, 'b'),
+            ('06E32000000000000000000000', 'it''s \"q\"; -- not a comment /* nor this */', 'line one
+line two', {min}, -1e300, 'null', 0, '06E31000000000000000000000', 'a'),
+            ('06E33000000000000000000000', 'ünï ☃ 日本', ';', NULL, NULL, NULL, NULL, '06E32000000000000000000000', 'a');
+         INSERT INTO notes_tags (id, note) VALUES ('07431000000000000000000000', '06E31000000000000000000000'), ('07432000000000000000000000', '06E32000000000000000000000'), ('07433000000000000000000000', '06E32000000000000000000000');
+         INSERT INTO notes_links (id, note) VALUES ('06C31000000000000000000000', '06E31000000000000000000000'), ('06C32000000000000000000000', NULL), ('06C33000000000000000000000', '06E33000000000000000000000');",
         max = ferrobase_data::MAX_INT,
         min = -ferrobase_data::MAX_INT,
     );
@@ -853,7 +888,14 @@ line two', {min}, -1e300, 'null', 0, '@n1', 'a'),
     assert_eq!(after, before, "up keeps every row");
     // The children and the self-reference point to the rebuilt table, not to a temporary name.
     for table in ["notes_tags", "notes_links", "notes_notes"] {
-        assert_eq!(rows(&conn, &format!("SELECT \"table\" FROM pragma_foreign_key_list('{table}')")), [[text("notes_notes")]], "{table}");
+        let targets: Vec<String> = conn
+            .prepare("SELECT \"table\" FROM pragma_foreign_key_list(?1)")
+            .expect("prepare")
+            .query_map([table], |r| r.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        assert_eq!(targets, ["notes_notes"], "{table}");
     }
     let sql = rows(&conn, "SELECT group_concat(sql, ' ') FROM sqlite_schema");
     let Sql::Text(sql) = &sql[0][0] else { panic!("sql") };
@@ -864,14 +906,17 @@ line two', {min}, -1e300, 'null', 0, '@n1', 'a'),
     let after_down: Vec<_> = ["notes_notes", "notes_tags", "notes_links", "users"].iter().map(|t| table_rows(&conn, t)).collect();
     assert_eq!(after_down, before, "down keeps every row");
     // The foreign keys are enforced on the rebuilt table: a cascade, a set null and the self-reference.
-    conn.execute_batch(&ids("DELETE FROM notes_notes WHERE id = '@n1'")).expect("delete");
+    conn.execute_batch("DELETE FROM notes_notes WHERE id = '06E31000000000000000000000'").expect("delete");
     assert_eq!(rows(&conn, "SELECT id FROM notes_tags ORDER BY id"), [[id("t2")], [id("t3")]]);
     assert_eq!(
         rows(&conn, "SELECT id, note FROM notes_links ORDER BY id"),
         [[id("l1"), Sql::Null], [id("l2"), Sql::Null], [id("l3"), id("n3")]]
     );
-    assert_eq!(rows(&conn, "SELECT parent FROM notes_notes WHERE id = '@n2'"), [[Sql::Null]]);
-    assert!(conn.execute_batch(&ids("INSERT INTO notes_tags (id, note) VALUES ('@t9', '@missing')")).is_err());
+    assert_eq!(rows(&conn, "SELECT parent FROM notes_notes WHERE id = '06E32000000000000000000000'"), [[Sql::Null]]);
+    assert!(
+        conn.execute_batch("INSERT INTO notes_tags (id, note) VALUES ('07439000000000000000000000', '06D697373696E6700000000000')")
+            .is_err()
+    );
 }
 
 const EVIL: &str = "'); DROP TABLE users; --";
@@ -889,9 +934,12 @@ fn a_default_an_enum_value_and_a_backfill_that_look_like_sql_are_stored_exactly(
     assert_eq!(parse(&render(&m)).expect("parse").up, m.up, "the file splits into the same statements");
     apply(&conn, &m.up).expect("create");
     assert_shape(&conn, &first);
-    conn.execute_batch(&ids("INSERT INTO notes_notes (id) VALUES ('@n1')")).expect("defaults");
+    conn.execute_batch("INSERT INTO notes_notes (id) VALUES ('06E31000000000000000000000')").expect("defaults");
     assert_eq!(rows(&conn, "SELECT label, state FROM notes_notes"), [[text(EVIL), text(EVIL)]]);
-    assert!(conn.execute_batch(&ids("INSERT INTO notes_notes (id, state) VALUES ('@n2', 'other')")).is_err(), "the enum check holds");
+    assert!(
+        conn.execute_batch("INSERT INTO notes_notes (id, state) VALUES ('06E32000000000000000000000', 'other')").is_err(),
+        "the enum check holds"
+    );
     let second = notes(&format!(r#"{fields}, "note": {{"type": "text", "required": true}}"#), "");
     let m = migration(&conn, &second, &[&format!("--backfill notes.note={quoted}")]);
     assert_eq!(parse(&render(&m)).expect("parse").up, m.up);
@@ -914,12 +962,15 @@ fn a_rebuild_of_a_table_with_a_relation_to_itself_keeps_the_reference() {
         r#""parent": {"type": "relation", "target": "notes", "onDelete": "cascade", "required": false}, "n": {"type": "text", "required": false}"#,
         "",
     );
-    let conn = database(&old, "INSERT INTO notes_notes (id, parent) VALUES ('@a', NULL), ('@b', '@a');");
+    let conn = database(
+        &old,
+        "INSERT INTO notes_notes (id, parent) VALUES ('06100000000000000000000000', NULL), ('06200000000000000000000000', '06100000000000000000000000');",
+    );
     let m = migration(&conn, &new, &["--allow-cast notes.n"]);
     apply(&conn, &m.up).expect("up");
     assert_shape(&conn, &new);
     assert_eq!(rows(&conn, "SELECT \"table\" FROM pragma_foreign_key_list('notes_notes')"), [[text("notes_notes")]]);
-    conn.execute_batch(&ids("DELETE FROM notes_notes WHERE id = '@a'")).expect("delete");
+    conn.execute_batch("DELETE FROM notes_notes WHERE id = '06100000000000000000000000'").expect("delete");
     assert_eq!(rows(&conn, "SELECT count(*) FROM notes_notes"), [[Sql::Integer(0)]], "the cascade reaches the child row");
 }
 
@@ -930,13 +981,16 @@ fn a_failed_rebuild_rolls_back_and_leaves_no_temporary_table_so_it_can_run_again
         r#""title": {"type": "text", "required": false}, "n": {"type": "int", "required": false, "default": 1}"#,
         r#"{"fields": ["title"], "unique": true}"#,
     );
-    let conn = database(&old, "INSERT INTO notes_notes (id, title) VALUES ('@n1', 'same'), ('@n2', 'same');");
+    let conn = database(
+        &old,
+        "INSERT INTO notes_notes (id, title) VALUES ('06E31000000000000000000000', 'same'), ('06E32000000000000000000000', 'same');",
+    );
     let m = migration(&conn, &new, &[]);
     assert!(m.up.iter().any(|s| s.contains("\"_new_notes_notes\"")), "{:?}", m.up);
     apply(&conn, &m.up).expect_err("the unique index fails");
     assert_eq!(rows(&conn, "SELECT count(*) FROM sqlite_schema WHERE name LIKE '%new%'"), [[Sql::Integer(0)]]);
     assert_shape(&conn, &old);
-    conn.execute_batch(&ids("UPDATE notes_notes SET title = 'other' WHERE id = '@n2'")).expect("fix");
+    conn.execute_batch("UPDATE notes_notes SET title = 'other' WHERE id = '06E32000000000000000000000'").expect("fix");
     apply(&conn, &m.up).expect("the same migration runs");
     assert_shape(&conn, &new);
 }
@@ -956,19 +1010,20 @@ const KINDS: [(&str, &str); 8] = [
 ];
 
 /// The rows of a field of each kind, as SQL literals.
-fn samples(kind: &str) -> Vec<&'static str> {
+fn samples(kind: &str) -> Vec<Sql> {
+    use Sql::{Integer as I, Null as N, Real as R};
     match kind {
-        "text" => vec!["'abc'", "'12'", "''", "'b'", "NULL"],
+        "text" => vec![text("abc"), text("12"), text(""), text("b"), N],
         // Inside the date range, so that int to date keeps every value (a test below takes one outside).
-        "int" => vec!["0", "1", "42", "-8640000000000000", "NULL"],
-        "date" => vec!["0", "1", "-8640000000000000", "8640000000000000", "NULL"],
-        "real" => vec!["0.5", "1.0000000000000002", "-2.0", "NULL"],
-        "bool" => vec!["0", "1", "NULL"],
-        "enum" => vec!["'a'", "'b'", "NULL"],
-        "json" => vec!["'{\"a\":1}'", "'\"s\"'", "'3'", "NULL"],
+        "int" => vec![I(0), I(1), I(42), I(-8_640_000_000_000_000), N],
+        "date" => vec![I(0), I(1), I(-8_640_000_000_000_000), I(8_640_000_000_000_000), N],
+        "real" => vec![R(0.5), R(1.000_000_000_000_000_2), R(-2.0), N],
+        "bool" => vec![I(0), I(1), N],
+        "enum" => vec![text("a"), text("b"), N],
+        "json" => vec![text("{\"a\":1}"), text("\"s\""), text("3"), N],
         // The name "é": its test id is `0C3A9…`, text that a cast to a number reads as 0, as it read the
         // old id `u1`; the test id of `u1` starts with digits and casts to a number past the int range.
-        _ => vec!["'@é'", "NULL"],
+        _ => vec![text("0C3A9000000000000000000000"), N],
     }
 }
 
@@ -1044,9 +1099,11 @@ fn every_cast_between_field_kinds_gives_the_values_of_the_matrix() {
             let (lossy, expected) = cast(from, to);
             let old = notes(&format!(r#""v": {from_field}"#), "");
             let new = notes(&format!(r#""v": {to_field}"#), "");
-            let values: Vec<String> =
-                samples(from).iter().enumerate().map(|(i, v)| format!("INSERT INTO notes_notes (id, v) VALUES ('@r{i}', {v});")).collect();
-            let conn = database(&old, &format!("INSERT INTO users (id) VALUES ('@é'); {}", values.join("\n")));
+            let conn = database(&old, "INSERT INTO users (id) VALUES ('0C3A9000000000000000000000');");
+            for (i, value) in samples(from).iter().enumerate() {
+                conn.execute("INSERT INTO notes_notes (id, v) VALUES (?1, ?2)", rusqlite::params![test_id(&format!("r{i}")), value])
+                    .unwrap_or_else(|e| panic!("{cell}: {e}"));
+            }
             let original: Vec<Sql> =
                 rows(&conn, "SELECT v FROM notes_notes ORDER BY id").into_iter().map(|mut row| row.remove(0)).collect();
             let mut flags = vec!["--allow-cast notes.v".to_string()];
@@ -1157,7 +1214,10 @@ fn back(from: &str, to: &str) -> Back {
 fn a_nullable_text_that_becomes_a_required_enum_asks_for_one_backfill() {
     let old = notes(r#""state": {"type": "text", "required": false}"#, "");
     let new = notes(r#""state": {"type": "enum", "values": ["a", "b"], "required": true}"#, "");
-    let conn = database(&old, "INSERT INTO notes_notes (id, state) VALUES ('@n1', 'a'), ('@n2', NULL), ('@n3', 'x');");
+    let conn = database(
+        &old,
+        "INSERT INTO notes_notes (id, state) VALUES ('06E31000000000000000000000', 'a'), ('06E32000000000000000000000', NULL), ('06E33000000000000000000000', 'x');",
+    );
     assert_eq!(needed(&conn, &new, &[]), ["--allow-cast notes.state --backfill notes.state=<value>"]);
     let m = migration(&conn, &new, &["--allow-cast notes.state", "--backfill notes.state=b"]);
     apply(&conn, &m.up).expect("up");
@@ -1169,13 +1229,15 @@ fn a_nullable_text_that_becomes_a_required_enum_asks_for_one_backfill() {
 fn the_down_of_text_to_json_gives_the_text_back() {
     let old = notes(r#""v": {"type": "text", "required": false}"#, "");
     let new = notes(r#""v": {"type": "json", "required": false}"#, "");
-    let conn =
-        database(&old, "INSERT INTO notes_notes (id, v) VALUES ('@n1', 'abc'), ('@n2', 'it''s \"q\" é'), ('@n3', '12'), ('@n4', NULL);");
+    let conn = database(
+        &old,
+        "INSERT INTO notes_notes (id, v) VALUES ('06E31000000000000000000000', 'abc'), ('06E32000000000000000000000', 'it''s \"q\" é'), ('06E33000000000000000000000', '12'), ('06E34000000000000000000000', NULL);",
+    );
     let m = migration(&conn, &new, &["--allow-cast notes.v"]);
     apply(&conn, &m.up).expect("up");
     assert_eq!(rows(&conn, "SELECT v FROM notes_notes ORDER BY id")[0], [text("\"abc\"")]);
     // A JSON value that is not a string, written after up, keeps its text.
-    conn.execute_batch(&ids("INSERT INTO notes_notes (id, v) VALUES ('@n5', '[1, 2]')")).expect("insert");
+    conn.execute_batch("INSERT INTO notes_notes (id, v) VALUES ('06E35000000000000000000000', '[1, 2]')").expect("insert");
     apply(&conn, down_statements(&m)).expect("down");
     assert_shape(&conn, &old);
     assert_eq!(
@@ -1189,7 +1251,13 @@ fn the_down_of_text_to_json_gives_the_text_back() {
 fn the_down_of_relation_to_json_gives_the_ids_back() {
     let old = notes(r#""owner": {"type": "relation", "target": "users", "onDelete": "restrict", "required": false}"#, "");
     let new = notes(r#""owner": {"type": "json", "required": false}"#, "");
-    let conn = database(&old, &format!("{USERS_ROWS} INSERT INTO notes_notes (id, owner) VALUES ('@n1', '@u1'), ('@n2', NULL);"));
+    let conn = database(
+        &old,
+        concat!(
+            users_rows!(),
+            " INSERT INTO notes_notes (id, owner) VALUES ('06E31000000000000000000000', '07531000000000000000000000'),('06E32000000000000000000000', NULL);"
+        ),
+    );
     let m = migration(&conn, &new, &["--allow-cast notes.owner"]);
     apply(&conn, &m.up).expect("up");
     apply(&conn, down_statements(&m)).expect("down passes foreign_key_check");
@@ -1200,7 +1268,10 @@ fn the_down_of_relation_to_json_gives_the_ids_back() {
 fn the_down_of_an_enum_with_a_default_to_json_keeps_the_values() {
     let old = notes(r#""state": {"type": "enum", "values": ["a", "b"], "required": false, "default": "a"}"#, "");
     let new = notes(r#""state": {"type": "json", "required": false}"#, "");
-    let conn = database(&old, "INSERT INTO notes_notes (id, state) VALUES ('@n1', 'a'), ('@n2', 'b');");
+    let conn = database(
+        &old,
+        "INSERT INTO notes_notes (id, state) VALUES ('06E31000000000000000000000', 'a'), ('06E32000000000000000000000', 'b');",
+    );
     let m = migration(&conn, &new, &["--allow-cast notes.state"]);
     apply(&conn, &m.up).expect("up");
     apply(&conn, down_statements(&m)).expect("down");
@@ -1211,11 +1282,14 @@ fn the_down_of_an_enum_with_a_default_to_json_keeps_the_values() {
 fn the_down_of_json_to_text_gives_the_json_text_back() {
     let old = notes(r#""v": {"type": "json", "required": false}"#, "");
     let new = notes(r#""v": {"type": "text", "required": false}"#, "");
-    let conn = database(&old, "INSERT INTO notes_notes (id, v) VALUES ('@n1', '{\"a\": 1}'), ('@n2', '\"s\"'), ('@n3', NULL);");
+    let conn = database(
+        &old,
+        "INSERT INTO notes_notes (id, v) VALUES ('06E31000000000000000000000', '{\"a\": 1}'), ('06E32000000000000000000000', '\"s\"'), ('06E33000000000000000000000', NULL);",
+    );
     let m = migration(&conn, &new, &["--allow-cast notes.v"]);
     apply(&conn, &m.up).expect("up");
     // Text that is not JSON, written after up, becomes a JSON string.
-    conn.execute_batch(&ids("INSERT INTO notes_notes (id, v) VALUES ('@n4', 'abc')")).expect("insert");
+    conn.execute_batch("INSERT INTO notes_notes (id, v) VALUES ('06E34000000000000000000000', 'abc')").expect("insert");
     apply(&conn, down_statements(&m)).expect("down");
     assert_eq!(
         rows(&conn, "SELECT v FROM notes_notes ORDER BY id"),
@@ -1239,7 +1313,7 @@ fn the_down_of_json_to_text_reads_text_that_is_valid_json_as_json() {
     let conn = database(&old, "");
     let m = migration(&conn, &new, &["--allow-cast notes.v"]);
     apply(&conn, &m.up).expect("up");
-    conn.execute_batch(&ids(r#"INSERT INTO notes_notes (id, v) VALUES ('@n1', '123'), ('@n2', 'null'), ('@n3', '"q"')"#)).expect("insert");
+    conn.execute_batch(r#"INSERT INTO notes_notes (id, v) VALUES ('06E31000000000000000000000', '123'), ('06E32000000000000000000000', 'null'), ('06E33000000000000000000000', '"q"')"#).expect("insert");
     apply(&conn, down_statements(&m)).expect("down");
     // The number 123, JSON null and the string q: the texts "123", "null" and "\"q\"" are gone.
     let values = rows(&conn, "SELECT json_type(v), v ->> '$' FROM notes_notes ORDER BY id");
@@ -1261,7 +1335,8 @@ fn the_down_of_json_to_text_reads_text_that_is_valid_json_as_json() {
 fn a_field_that_becomes_not_null_with_a_default_lists_the_filled_nulls_as_lost_on_up() {
     let old = notes(r#""v": {"type": "text", "required": false}"#, "");
     let new = notes(r#""v": {"type": "text", "required": false, "default": "x"}"#, "");
-    let conn = database(&old, "INSERT INTO notes_notes (id, v) VALUES ('@n1', NULL), ('@n2', 'y');");
+    let conn =
+        database(&old, "INSERT INTO notes_notes (id, v) VALUES ('06E31000000000000000000000', NULL), ('06E32000000000000000000000', 'y');");
     let m = migration(&conn, &new, &[]);
     assert_eq!(m.loses_on_up, ["notes_notes.v"]);
     apply(&conn, &m.up).expect("up");
@@ -1272,7 +1347,7 @@ fn a_field_that_becomes_not_null_with_a_default_lists_the_filled_nulls_as_lost_o
 fn a_field_that_becomes_required_with_a_backfill_lists_the_filled_nulls_as_lost_on_up() {
     let old = notes(r#""v": {"type": "text", "required": false}"#, "");
     let new = notes(r#""v": {"type": "text", "required": true}"#, "");
-    let conn = database(&old, "INSERT INTO notes_notes (id, v) VALUES ('@n1', NULL);");
+    let conn = database(&old, "INSERT INTO notes_notes (id, v) VALUES ('06E31000000000000000000000', NULL);");
     let m = migration(&conn, &new, &["--backfill notes.v=\"z\""]);
     assert_eq!(m.loses_on_up, ["notes_notes.v"]);
 }
@@ -1281,11 +1356,11 @@ fn a_field_that_becomes_required_with_a_backfill_lists_the_filled_nulls_as_lost_
 fn a_down_that_makes_a_field_not_null_again_lists_it_as_lost() {
     let old = notes(r#""v": {"type": "text", "required": false, "default": "d"}"#, "");
     let new = notes(r#""v": {"type": "text", "required": false}"#, "");
-    let conn = database(&old, "INSERT INTO notes_notes (id, v) VALUES ('@n1', 'a');");
+    let conn = database(&old, "INSERT INTO notes_notes (id, v) VALUES ('06E31000000000000000000000', 'a');");
     let m = migration(&conn, &new, &[]);
     assert_eq!(m.loses_on_down, ["notes_notes.v"]);
     apply(&conn, &m.up).expect("up");
-    conn.execute_batch(&ids("INSERT INTO notes_notes (id, v) VALUES ('@n2', NULL)")).expect("insert");
+    conn.execute_batch("INSERT INTO notes_notes (id, v) VALUES ('06E32000000000000000000000', NULL)").expect("insert");
     apply(&conn, down_statements(&m)).expect("down");
     assert_eq!(rows(&conn, "SELECT v FROM notes_notes ORDER BY id"), [[text("a")], [text("d")]]);
 }
@@ -1325,7 +1400,10 @@ fn index_names_of_fields_and_tables_whose_names_join_to_the_same_text_do_not_col
 fn a_nullable_field_that_becomes_an_enum_with_a_default_fills_its_nulls_with_the_default() {
     let old = notes(r#""state": {"type": "text", "required": false}"#, "");
     let new = notes(r#""state": {"type": "enum", "values": ["a", "b"], "required": false, "default": "a"}"#, "");
-    let conn = database(&old, "INSERT INTO notes_notes (id, state) VALUES ('@n1', NULL), ('@n2', 'x'), ('@n3', 'b');");
+    let conn = database(
+        &old,
+        "INSERT INTO notes_notes (id, state) VALUES ('06E31000000000000000000000', NULL), ('06E32000000000000000000000', 'x'), ('06E33000000000000000000000', 'b');",
+    );
     let m = migration(&conn, &new, &["--allow-cast notes.state", "--backfill notes.state=b"]);
     apply(&conn, &m.up).expect("up");
     // The backfill is for the values that the enum does not have; a null gets the default, as for
@@ -1334,18 +1412,38 @@ fn a_nullable_field_that_becomes_an_enum_with_a_default_fills_its_nulls_with_the
 }
 
 /// A database made by hand-written DDL: `users` and the table `notes_notes` with this column `v`.
-fn hand_written(column: &str, strict: bool) -> Connection {
-    let conn = ferrobase_data::connection::open_in_memory().expect("open");
-    let strict = if strict { " STRICT" } else { "" };
-    conn.execute_batch(&ids(&format!(
-        "CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0) STRICT;
-         CREATE INDEX users_seq ON users (_seq);
-         CREATE TABLE notes_notes (id TEXT PRIMARY KEY NOT NULL, {column}, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0){strict};
-         CREATE INDEX notes_seq ON notes_notes (_seq);
-         INSERT INTO notes_notes (id) VALUES ('@n1');"
-    )))
-    .expect("hand-written tables");
-    conn
+/// The SQL is joined at compile time (`concat!`), so no SQL text is built when the test runs. `$strict` is
+/// ` STRICT` or empty.
+macro_rules! hand_written {
+    ($column:expr, $strict:expr) => {{
+        let conn = ferrobase_data::connection::open_in_memory().expect("open");
+        conn.execute_batch(concat!(
+            "CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0) STRICT;
+             CREATE INDEX users_seq ON users (_seq);
+             CREATE TABLE notes_notes (id TEXT PRIMARY KEY NOT NULL, ",
+            $column,
+            ", _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0)",
+            $strict,
+            ";
+             CREATE INDEX notes_seq ON notes_notes (_seq);
+             INSERT INTO notes_notes (id) VALUES ('06E31000000000000000000000');"
+        ))
+        .expect("hand-written tables");
+        conn
+    }};
+}
+
+/// A hand-written column `v` of this type with this literal as its default, migrated to this kind: the down
+/// must run, and take the default for a null.
+macro_rules! hand_written_default {
+    ($sql_type:literal, $kind:literal, $literal:literal) => {{
+        let conn = hand_written!(concat!(r#""v" "#, $sql_type, " NOT NULL DEFAULT ", $literal), " STRICT");
+        let new = notes(concat!(r#""v": {"type": ""#, $kind, r#"", "required": false}"#), "");
+        let m = migration(&conn, &new, &[]);
+        apply(&conn, &m.up).expect("up");
+        conn.execute_batch("INSERT INTO notes_notes (id) VALUES ('06E32000000000000000000000')").expect("a null");
+        apply(&conn, down_statements(&m)).unwrap_or_else(|e| panic!("{}: {e}", $literal));
+    }};
 }
 
 fn omitted_reason(m: &Migration) -> &str {
@@ -1358,33 +1456,28 @@ fn omitted_reason(m: &Migration) -> &str {
 #[test]
 fn a_down_does_not_use_a_hand_written_default_that_is_not_one_literal() {
     // `DEFAULT "x"` is the string x in a DEFAULT clause, and the column x inside an expression.
-    let conn = hand_written(r#""v" TEXT NOT NULL DEFAULT "x""#, true);
+    let conn = hand_written!(r#""v" TEXT NOT NULL DEFAULT "x""#, " STRICT");
     let new = notes(r#""v": {"type": "text", "required": false}"#, "");
     let m = migration(&conn, &new, &[]);
     let reason = omitted_reason(&m);
     assert!(reason.contains("notes.v") && reason.contains("\"x\""), "{reason}");
     // A default that is one literal is used.
-    let conn = hand_written(r#""v" TEXT NOT NULL DEFAULT 'x'"#, true);
+    let conn = hand_written!(r#""v" TEXT NOT NULL DEFAULT 'x'"#, " STRICT");
     let m = migration(&conn, &new, &[]);
     assert!(down_statements(&m).iter().any(|s| s.contains("COALESCE(\"v\", 'x')")), "{:?}", m.down);
-    for (sql_type, kind, literal) in [("INTEGER", "int", "-1"), ("REAL", "real", "+2.5"), ("INTEGER", "int", "TRUE")] {
-        let conn = hand_written(&format!(r#""v" {sql_type} NOT NULL DEFAULT {literal}"#), true);
-        let new = notes(&format!(r#""v": {{"type": "{kind}", "required": false}}"#), "");
-        let m = migration(&conn, &new, &[]);
-        apply(&conn, &m.up).expect("up");
-        conn.execute_batch(&ids("INSERT INTO notes_notes (id) VALUES ('@n2')")).expect("a null");
-        apply(&conn, down_statements(&m)).unwrap_or_else(|e| panic!("{literal}: {e}"));
-    }
+    hand_written_default!("INTEGER", "int", "-1");
+    hand_written_default!("REAL", "real", "+2.5");
+    hand_written_default!("INTEGER", "int", "TRUE");
 }
 
 #[test]
 fn a_down_casts_only_to_a_strict_type_name() {
-    let conn = hand_written(r#""v" VARCHAR(10)"#, false);
+    let conn = hand_written!(r#""v" VARCHAR(10)"#, "");
     let new = notes(r#""v": {"type": "text", "required": false}"#, "");
     let m = migration(&conn, &new, &["--allow-cast notes.v", "--allow-lossy notes.v"]);
     let reason = omitted_reason(&m);
     assert!(reason.contains("VARCHAR(10)"), "{reason}");
-    let conn = hand_written(r#""v" BLOB"#, true);
+    let conn = hand_written!(r#""v" BLOB"#, " STRICT");
     let m = migration(&conn, &new, &["--allow-cast notes.v", "--allow-lossy notes.v"]);
     assert!(down_statements(&m).iter().any(|s| s.contains("CAST(\"v\" AS BLOB)")), "{:?}", m.down);
 }
@@ -1395,7 +1488,7 @@ fn a_down_casts_only_to_a_strict_type_name() {
 #[test]
 fn the_last_collection_of_a_package_is_dropped_from_the_part_that_the_caller_gives() {
     let old = notes(r#""title":{"type":"text","required":true}"#, "");
-    let conn = database(&old, "INSERT INTO notes_notes (id, title) VALUES ('@n1', 'a');");
+    let conn = database(&old, "INSERT INTO notes_notes (id, title) VALUES ('06E31000000000000000000000', 'a');");
     let empty = schema(&[]);
     assert_eq!(generated(&conn, &empty, &[]).expect("generate"), None, "generate does not see the table");
     let current = read_shape(&conn).expect("read");
@@ -1450,9 +1543,9 @@ fn rebuild_insert(statements: &[String]) -> &str {
 
 /// Three rows, inserted so that the rowid order (n3, n1, n2) is not the id order.
 const THREE_ROWS: &str = r#"
-    INSERT INTO notes_notes (id, title, count, _version, _seq) VALUES ('@n3', 'c', 'z', 4, 7);
-    INSERT INTO notes_notes (id, title, count, _version, _seq) VALUES ('@n1', 'a', NULL, 1, 5);
-    INSERT INTO notes_notes (id, title, count, _version, _seq) VALUES ('@n2', 'b', 'y', 2, 6);"#;
+    INSERT INTO notes_notes (id, title, count, _version, _seq) VALUES ('06E33000000000000000000000', 'c', 'z', 4, 7);
+    INSERT INTO notes_notes (id, title, count, _version, _seq) VALUES ('06E31000000000000000000000', 'a', NULL, 1, 5);
+    INSERT INTO notes_notes (id, title, count, _version, _seq) VALUES ('06E32000000000000000000000', 'b', 'y', 2, 6);"#;
 
 #[test]
 fn a_collection_with_search_gets_the_doc_layout() {
@@ -1512,13 +1605,13 @@ fn a_rebuild_for_another_reason_keeps_each_doc() {
         &["title"],
     );
     // Nine rows; the rows with `_doc` 2 to 4 and 6 to 8 are deleted, so the rows keep 1, 5 and 9.
-    let nine: Vec<String> = (1..=9).map(|n| format!("('@n{n}', 't{n}', '{n}')")).collect();
     let conn = database(
         &old,
-        &format!(
-            "INSERT INTO notes_notes (id, title, count) VALUES {}; DELETE FROM notes_notes WHERE _doc NOT IN (1, 5, 9);",
-            nine.join(", ")
-        ),
+        "INSERT INTO notes_notes (id, title, count) VALUES
+            ('06E31000000000000000000000', 't1', '1'), ('06E32000000000000000000000', 't2', '2'), ('06E33000000000000000000000', 't3', '3'),
+            ('06E34000000000000000000000', 't4', '4'), ('06E35000000000000000000000', 't5', '5'), ('06E36000000000000000000000', 't6', '6'),
+            ('06E37000000000000000000000', 't7', '7'), ('06E38000000000000000000000', 't8', '8'), ('06E39000000000000000000000', 't9', '9');
+         DELETE FROM notes_notes WHERE _doc NOT IN (1, 5, 9);",
     );
     assert_eq!(docs(&conn), [[id("n1"), Sql::Integer(1)], [id("n5"), Sql::Integer(5)], [id("n9"), Sql::Integer(9)]]);
     let m = migration(&conn, &new, &["--allow-cast notes.count", "--allow-lossy notes.count"]);
@@ -1543,7 +1636,7 @@ fn a_missing_doc_is_never_added_in_place() {
     for statement in [&without_doc, &wanted[1]] {
         conn.execute_batch(statement).unwrap_or_else(|e| panic!("{statement}: {e}"));
     }
-    conn.execute_batch(&ids(THREE_ROWS)).expect("rows");
+    conn.execute_batch(THREE_ROWS).expect("rows");
     let before = note_rows(&conn);
     let m = migration(&conn, &new, &[]);
     assert!(!m.up.iter().any(|s| s.contains("ADD COLUMN")), "{:?}", m.up);
@@ -1558,7 +1651,7 @@ fn a_missing_doc_is_never_added_in_place() {
 fn a_gone_int_field_is_not_offered_a_rename_to_doc() {
     let old = notes(r#""title": {"type": "text", "required": true}, "n": {"type": "int", "required": false}"#, "");
     let new = with_search(notes(TITLE, ""), "notes", &["title"]);
-    let conn = database(&old, "INSERT INTO notes_notes (id, title, n) VALUES ('@n1', 'a', 1);");
+    let conn = database(&old, "INSERT INTO notes_notes (id, title, n) VALUES ('06E31000000000000000000000', 'a', 1);");
     let needed = match generated(&conn, &new, &[]) {
         Err(GenerateError::NeedsDecision(needed)) => needed,
         other => panic!("expected NeedsDecision, got {other:?}"),

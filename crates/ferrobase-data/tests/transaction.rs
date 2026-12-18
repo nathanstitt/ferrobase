@@ -135,9 +135,23 @@ fn open_options(mut options: Options) -> Fx {
     options.durability = ferrobase_data::Durability::Off;
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     // A deferred foreign key is checked at the commit, not at the statement.
-    let ddl = support::ddl(&schema()).replace("ON DELETE RESTRICT", "ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED");
-    assert!(ddl.contains("DEFERRABLE INITIALLY DEFERRED"), "the tags table has a deferred foreign key");
-    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    // The production DDL for every table but `tags`, which has this static table in its place: the schema has no
+    // option for a deferred foreign key.
+    const DEFERRED_TAGS: &str = r#"CREATE TABLE "demo_tags" (
+        "id" TEXT PRIMARY KEY NOT NULL,
+        "note" TEXT NOT NULL REFERENCES "demo_notes"("id") ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
+        "_version" INTEGER NOT NULL DEFAULT 1,
+        "_seq" INTEGER NOT NULL DEFAULT 0
+    ) STRICT;"#;
+    let statements: Vec<String> =
+        support::statements(&schema()).into_iter().filter(|statement| !statement.starts_with(r#"CREATE TABLE "demo_tags""#)).collect();
+    assert_eq!(statements.len(), support::statements(&schema()).len() - 1, "one production statement is replaced");
+    db.with_writer(move |conn| {
+        conn.execute_batch(DEFERRED_TAGS)?;
+        statements.iter().try_for_each(|statement| conn.execute_batch(statement))
+    })
+    .unwrap()
+    .unwrap();
     Fx { db: Arc::new(db), commits, _dir: dir }
 }
 
@@ -617,14 +631,14 @@ fn on_commit_runs_after_the_commit_is_visible_to_a_reader() {
     let file = dir.path().join("data").join("data.sqlite");
     let seen: Arc<Mutex<Vec<i64>>> = Arc::default();
     let sink = seen.clone();
-    // The table name comes from a validated collection name.
-    let count = format!("SELECT count(*) FROM \"{}\"", name("notes").table());
+    assert_eq!(name("notes").table(), "demo_notes");
+    let count = "SELECT count(*) FROM \"demo_notes\"";
     let options = Options {
         hook_limits: long_limits(),
         durability: ferrobase_data::Durability::Off,
         on_commit: Box::new(move |_| {
             let reader = ferrobase_data::connection::open(&file).unwrap();
-            sink.lock().unwrap().push(reader.query_row(&count, [], |r| r.get(0)).unwrap());
+            sink.lock().unwrap().push(reader.query_row(count, [], |r| r.get(0)).unwrap());
         }),
         ..Options::default()
     };

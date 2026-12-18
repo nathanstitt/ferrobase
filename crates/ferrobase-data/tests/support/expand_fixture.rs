@@ -82,15 +82,6 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-/// The indexes that the schema declares, in the form of the migration generator.
-const INDEXES: &str = r#"
-    CREATE INDEX "ix_notes_members:team" ON "notes_members" ("team");
-    CREATE INDEX "ix_notes_authors:team" ON "notes_authors" ("team");
-    CREATE INDEX "ix_notes_notes:author" ON "notes_notes" ("author");
-    CREATE INDEX "ix_notes_notes:parent" ON "notes_notes" ("parent");
-    CREATE INDEX "ix_notes_comments:note" ON "notes_comments" ("note");
-"#;
-
 pub fn schema() -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::parse("notes").unwrap(), SCHEMA).unwrap();
     schema.validate().unwrap();
@@ -121,7 +112,7 @@ pub fn name_of(id: &str) -> String {
 /// A database in `dir` with the tables and the indexes of the schema.
 pub fn open(dir: &Path) -> Database {
     let db = Database::open(&dir.join("data"), schema(), Options::default()).unwrap();
-    let ddl = format!("{}{INDEXES}", super::support::ddl(&schema()));
+    let ddl = super::support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     db
 }
@@ -131,21 +122,47 @@ pub fn text(value: Option<&str>) -> Scalar {
     value.map_or(Scalar::Null, |value| Scalar::Text(value.into()))
 }
 
+/// For each collection: the columns that a row can give, and the static `INSERT` of all of them.
+const INSERTS: &[(&str, &[&str], &str)] = &[
+    ("teams", &["id", "name"], r#"INSERT INTO "notes_teams" ("id", "name") VALUES (?, ?)"#),
+    ("members", &["id", "team", "user"], r#"INSERT INTO "notes_members" ("id", "team", "user") VALUES (?, ?, ?)"#),
+    (
+        "authors",
+        &["id", "name", "owner", "private", "secret", "team"],
+        r#"INSERT INTO "notes_authors" ("id", "name", "owner", "private", "secret", "team") VALUES (?, ?, ?, ?, ?, ?)"#,
+    ),
+    (
+        "notes",
+        &["id", "title", "owner", "private", "secret", "author", "parent", "secret_author"],
+        r#"INSERT INTO "notes_notes" ("id", "title", "owner", "private", "secret", "author", "parent", "secret_author")
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)"#,
+    ),
+    (
+        "comments",
+        &["id", "note", "author", "owner", "private", "body", "secret"],
+        r#"INSERT INTO "notes_comments" ("id", "note", "author", "owner", "private", "body", "secret") VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+    ),
+];
+
 /// Inserts rows into the table of `short` with raw SQL on the writer (no commit, no seq), in one
 /// transaction. Each row is its cells by column name; every row of one call has the same columns.
 pub fn put(db: &Database, short: &str, rows: Vec<Vec<(&'static str, Scalar)>>) {
-    let Some(first) = rows.first() else {
+    if rows.is_empty() {
         return;
-    };
-    let columns: Vec<String> = first.iter().map(|(column, _)| format!("\"{column}\"")).collect();
-    let marks = vec!["?"; columns.len()].join(", ");
-    let text = format!("INSERT INTO \"{}\" ({}) VALUES ({marks})", name(short).table(), columns.join(", "));
+    }
+    let (_, columns, text) = INSERTS.iter().find(|(name, _, _)| *name == short).expect("a collection with an insert");
     db.with_writer(move |conn| {
         let tx = conn.transaction().unwrap();
         {
-            let mut insert = tx.prepare(&text).unwrap();
+            let mut insert = tx.prepare(text).unwrap();
             for row in &rows {
-                insert.execute(rusqlite::params_from_iter(row.iter().map(|(_, value)| value))).unwrap();
+                assert!(row.iter().all(|(cell, _)| columns.contains(cell)), "a cell that is not a column: {row:?}");
+                // A column that a row does not give is null, as in a table whose fields have no default.
+                let values: Vec<&Scalar> = columns
+                    .iter()
+                    .map(|column| row.iter().find(|(cell, _)| cell == column).map_or(&Scalar::Null, |(_, value)| value))
+                    .collect();
+                insert.execute(rusqlite::params_from_iter(values)).unwrap();
             }
         }
         tx.commit().unwrap();

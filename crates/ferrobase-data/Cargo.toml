@@ -37,6 +37,8 @@ rand_chacha.workspace = true
 
 [dev-dependencies]
 ferrobase-data = { path = ".", features = ["test-support"] }
+# The canonical DDL of a test schema (`tests/support/mod.rs`): the tests write no DDL text.
+ferrobase-migrate = { path = "../ferrobase-migrate" }
 # Fact B1 of plan 4d: the stream of a seed is the ChaCha20 keystream.
 chacha20 = "0.10"
 # `trace`: a test counts the statements that a write runs.

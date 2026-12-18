@@ -104,6 +104,8 @@ fn key_read(schema: &Schema, collection: &str, columns: &[&str], field: &str, va
     let rule: &RowRule = schema.collections[&collection].rules.read.as_ref().unwrap();
     let (rule_sql, mut params) = rule.to_sql(schema, &collection, &alice());
     let columns: Vec<String> = columns.iter().map(|c| format!("r.\"{c}\"")).collect();
+    // Allowed text built from a variable: the read rule is the SQL that the rule compiler under test generates, and the
+    // statement is the shape of the product's own key read.
     let sql = format!(
         "SELECT {}, r.\"_version\" FROM \"{}\" AS r WHERE ({rule_sql}) AND (r.\"{field}\" IN (SELECT value FROM json_each(?))) ORDER BY r.\"id\" COLLATE BINARY ASC LIMIT ?",
         columns.join(", "),

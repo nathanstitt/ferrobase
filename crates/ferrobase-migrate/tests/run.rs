@@ -3,9 +3,6 @@
 //! Each refusal names the package and the file; a failed `up` or `down` leaves the database as it was
 //! (compared by its shape, its rows and its `_migrations` rows: a WAL database file is not comparable
 //! byte for byte); foreign keys are off during the transaction and on after it, on every path.
-#[path = "support/ids.rs"]
-mod ids;
-
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -16,7 +13,6 @@ use ferrobase_migrate::{
     Decisions, MigrationFile, PackageMigrations, RunError, Shape, ShapeCheckError, check_shape as check_shape_with, checksum, down,
     generate, read_shape, render, run_statements, status, up,
 };
-use ids::ids;
 use rusqlite::{Connection, functions::FunctionFlags, types::Value as Sql};
 
 const HEADER: &str = "-- ferrobase migration, format 1\n";
@@ -25,7 +21,8 @@ fn notes_package() -> PackageName {
     PackageName::parse("notes").expect("package")
 }
 
-/// A migration file with this up text and, when given, this down text.
+/// A migration file with this up text and, when given, this down text. The file text is the input of the runner under
+/// test: its SQL is static in each test, and only the file header and the markers are joined to it.
 fn file(name: &str, up_sql: &str, down_sql: Option<&str>) -> MigrationFile {
     let down_part = down_sql.map(|sql| format!("-- down\n{sql}\n")).unwrap_or_default();
     MigrationFile::new(name, format!("{HEADER}-- up\n{up_sql}\n{down_part}"))
@@ -115,6 +112,8 @@ fn content(conn: &Connection) -> Content {
         .expect("rows");
     let mut rows = BTreeMap::new();
     for table in tables {
+        // The table names are read back from the database itself (`sqlite_schema`), so the dump covers every table
+        // that a migration made; a name cannot be written as a bound value.
         let mut statement = conn.prepare(&format!("SELECT * FROM \"{table}\" ORDER BY 1")).expect("select");
         let count = statement.column_count();
         let values: Vec<Vec<Sql>> =
@@ -394,14 +393,14 @@ fn nothing_persists(failing: &str, needles: &[&str]) {
     let mut conn = open();
     // A database with rows: core and notes 0001 applied, two users, one note.
     up(&mut conn, &[core(vec![users_file()]), notes(vec![notes_file()])]).expect("setup");
-    conn.execute_batch(&ids(
-        "INSERT INTO users (id) VALUES ('@alice'), ('@bob'); INSERT INTO notes_notes (id, owner) VALUES ('@n1', '@alice');",
-    ))
+    conn.execute_batch(
+        "INSERT INTO users (id) VALUES ('0616C696365000000000000000'), ('0626F620000000000000000000'); INSERT INTO notes_notes (id, owner) VALUES ('06E31000000000000000000000', '0616C696365000000000000000');",
+    )
     .expect("rows");
     let before = content(&conn);
     let core_second = file("0002_tags.sql", "CREATE TABLE tags (id TEXT PRIMARY KEY) STRICT; INSERT INTO tags VALUES ('t');", None);
     let first = file("0002_title.sql", "ALTER TABLE notes_notes ADD COLUMN title TEXT; UPDATE notes_notes SET title = 'x';", None);
-    let second = file("0003_bad.sql", &ids(failing), None);
+    let second = file("0003_bad.sql", failing, None);
     let error = up(&mut conn, &[core(vec![users_file(), core_second]), notes(vec![notes_file(), first, second])]).expect_err("fails");
     let text = chain(&error);
     for needle in needles {
@@ -420,13 +419,16 @@ fn a_sql_error_in_the_second_file_leaves_the_database_as_it_was() {
 
 #[test]
 fn a_foreign_key_violation_found_before_the_commit_leaves_the_database_as_it_was() {
-    nothing_persists("INSERT INTO notes_notes (id, owner) VALUES ('@n2', '@nobody');", &["foreign_key_check", "notes_notes", "users"]);
+    nothing_persists(
+        "INSERT INTO notes_notes (id, owner) VALUES ('06E32000000000000000000000', '06E6F626F64790000000000000');",
+        &["foreign_key_check", "notes_notes", "users"],
+    );
 }
 
 #[test]
 fn a_unique_conflict_leaves_the_database_as_it_was() {
     nothing_persists(
-        "INSERT INTO notes_notes (id, owner) VALUES ('@n1', '@alice');",
+        "INSERT INTO notes_notes (id, owner) VALUES ('06E31000000000000000000000', '0616C696365000000000000000');",
         &["notes", "0003_bad.sql", "UNIQUE constraint failed"],
     );
 }
@@ -464,14 +466,14 @@ const SPY: &str = "SELECT spy((SELECT foreign_keys FROM pragma_foreign_keys));";
 #[test]
 fn foreign_keys_are_off_during_the_transaction_and_on_after_it_on_success_and_on_each_failure() {
     let cases: [(&str, &[&str], bool); 4] = [
-        ("success", &[SPY, "INSERT INTO p VALUES ('@a');"], true),
+        ("success", &[SPY, "INSERT INTO p VALUES ('06100000000000000000000000');"], true),
         ("a sql error", &[SPY, "INSERT INTO nowhere VALUES (1);"], false),
-        ("a foreign key violation", &[SPY, "INSERT INTO c VALUES ('@c1', '@missing');"], false),
-        ("a constraint error", &[SPY, "INSERT INTO p VALUES ('@x'), ('@x');"], false),
+        ("a foreign key violation", &[SPY, "INSERT INTO c VALUES ('06331000000000000000000000', '06D697373696E6700000000000');"], false),
+        ("a constraint error", &[SPY, "INSERT INTO p VALUES ('07800000000000000000000000'), ('07800000000000000000000000');"], false),
     ];
     for (case, statements, ok) in cases {
         let (conn, seen) = spied();
-        let statements: Vec<String> = statements.iter().map(|statement| ids(statement)).collect();
+        let statements: Vec<String> = statements.iter().map(ToString::to_string).collect();
         let result = run_statements(&conn, &statements);
         assert_eq!(result.is_ok(), ok, "{case}: {result:?}");
         assert_eq!(*seen.lock().expect("lock"), [0], "{case}: off during the transaction");
@@ -485,10 +487,26 @@ fn foreign_keys_are_off_during_the_transaction_and_on_after_it_on_success_and_on
     assert_eq!(foreign_keys(&conn), 1);
 }
 
+/// Twelve rows of `c` (the test ids of c1 to c12) whose parent `p` does not exist.
+const TWELVE_ORPHANS: [&str; 12] = [
+    "INSERT INTO c VALUES ('06331000000000000000000000', '06D697373696E6700000000000');",
+    "INSERT INTO c VALUES ('06332000000000000000000000', '06D697373696E6700000000000');",
+    "INSERT INTO c VALUES ('06333000000000000000000000', '06D697373696E6700000000000');",
+    "INSERT INTO c VALUES ('06334000000000000000000000', '06D697373696E6700000000000');",
+    "INSERT INTO c VALUES ('06335000000000000000000000', '06D697373696E6700000000000');",
+    "INSERT INTO c VALUES ('06336000000000000000000000', '06D697373696E6700000000000');",
+    "INSERT INTO c VALUES ('06337000000000000000000000', '06D697373696E6700000000000');",
+    "INSERT INTO c VALUES ('06338000000000000000000000', '06D697373696E6700000000000');",
+    "INSERT INTO c VALUES ('06339000000000000000000000', '06D697373696E6700000000000');",
+    "INSERT INTO c VALUES ('06331300000000000000000000', '06D697373696E6700000000000');",
+    "INSERT INTO c VALUES ('06331310000000000000000000', '06D697373696E6700000000000');",
+    "INSERT INTO c VALUES ('06331320000000000000000000', '06D697373696E6700000000000');",
+];
+
 #[test]
 fn a_foreign_key_violation_names_the_table_and_rowid_of_each_row_up_to_ten() {
     let (conn, _) = spied();
-    let inserts: Vec<String> = (1..=12).map(|n| ids(&format!("INSERT INTO c VALUES ('@c{n}', '@missing');"))).collect();
+    let inserts: Vec<String> = TWELVE_ORPHANS.iter().map(ToString::to_string).collect();
     let error = run_statements(&conn, &inserts).expect_err("violations");
     let RunError::ForeignKeys { violations, total, files } = &error else { panic!("{error:?}") };
     assert_eq!(*total, 12);
@@ -516,9 +534,9 @@ CREATE TABLE notes_nulls (id TEXT PRIMARY KEY, parent TEXT REFERENCES notes_pare
         None,
     );
     up(&mut conn, &[notes(vec![setup.clone()])]).expect("setup");
-    conn.execute_batch(&ids("INSERT INTO notes_parents VALUES ('@p1', 'a'), ('@p2', 'b');
-         INSERT INTO notes_cascades VALUES ('@c1', '@p1'), ('@c2', '@p2');
-         INSERT INTO notes_nulls VALUES ('@n1', '@p1'), ('@n2', '@p2');"))
+    conn.execute_batch("INSERT INTO notes_parents VALUES ('07031000000000000000000000', 'a'), ('07032000000000000000000000', 'b');
+         INSERT INTO notes_cascades VALUES ('06331000000000000000000000', '07031000000000000000000000'), ('06332000000000000000000000', '07032000000000000000000000');
+         INSERT INTO notes_nulls VALUES ('06E31000000000000000000000', '07031000000000000000000000'), ('06E32000000000000000000000', '07032000000000000000000000');")
         .expect("rows");
     let rebuild = file(
         "0002_rebuild.sql",
@@ -786,7 +804,8 @@ fn the_start_up_check_refuses_another_tokenizer() {
     let (conn, schema) = searched_database();
     let english =
         ferrobase_migrate::search_statements(&search_schema(ferrobase_data::Analyzer::English), "notes_notes").expect("statements");
-    conn.execute_batch(&format!(r#"DROP TABLE "_notes_notes:fts"; {}"#, english[0])).expect("another tokenizer");
+    conn.execute_batch(r#"DROP TABLE "_notes_notes:fts";"#).expect("drop");
+    conn.execute_batch(&english[0]).expect("another tokenizer");
     let only = only_difference(&conn, &schema);
     assert_eq!(only.package, Some(notes_package()));
     assert!(
@@ -835,9 +854,7 @@ fn a_foreign_key_violation_of_up_lists_the_pending_files_that_ran() {
     let mut conn = open();
     let bad = file(
         "0001_init.sql",
-        &ids(
-            "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users (id), _version INTEGER NOT NULL DEFAULT 1) STRICT; INSERT INTO notes_notes (id, owner) VALUES ('@n1', '@nobody');",
-        ),
+        "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users (id), _version INTEGER NOT NULL DEFAULT 1) STRICT; INSERT INTO notes_notes (id, owner) VALUES ('06E31000000000000000000000', '06E6F626F64790000000000000');",
         None,
     );
     let error = up(&mut conn, &[core(vec![users_file()]), notes(vec![bad])]).expect_err("violation");

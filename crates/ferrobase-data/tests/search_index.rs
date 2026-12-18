@@ -64,6 +64,7 @@ fn search(db: &Database, word: &str) -> Vec<String> {
     let index = notes_schema(Analyzer::Words).collections[&notes()].search.clone().expect("index");
     let condition = engine().condition(NOTES, &index, &query, Scope::All);
     db.with_writer(move |conn| {
+        // Allowed text built from a variable: the condition is the output of the search engine under test.
         let mut statement = conn.prepare(&format!(r#"SELECT r."id" FROM "{NOTES}" AS r WHERE {} ORDER BY r."id""#, condition.text))?;
         statement.query_map(rusqlite::params_from_iter(&condition.params), |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()
     })
@@ -74,7 +75,7 @@ fn search(db: &Database, word: &str) -> Vec<String> {
 /// The ids of the notes in the table.
 fn stored_ids(db: &Database) -> Vec<String> {
     db.with_writer(|conn| {
-        let mut statement = conn.prepare(&format!(r#"SELECT "id" FROM "{NOTES}" ORDER BY "id""#))?;
+        let mut statement = conn.prepare(r#"SELECT "id" FROM "demo_notes" ORDER BY "id""#)?;
         statement.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()
     })
     .expect("writer")
@@ -260,8 +261,8 @@ fn run_step(db: &Database, step: &Step, model: &mut Model, stats: &Stats) -> Res
             let old = model.notes.get(&id).cloned().expect("the note");
             model.gone.push(old.0.clone());
             model.notes.insert(id.clone(), (title.clone(), None, None));
-            let sql = format!(r#"INSERT OR REPLACE INTO "{NOTES}" ("id", "title", "body", "state") VALUES (?1, ?2, 'replaced', 'draft')"#);
-            db.with_writer(move |conn| conn.execute(&sql, [id, title])).expect("writer").map_err(|e| format!("replace: {e}"))?;
+            let sql = r#"INSERT OR REPLACE INTO "demo_notes" ("id", "title", "body", "state") VALUES (?1, ?2, 'replaced', 'draft')"#;
+            db.with_writer(move |conn| conn.execute(sql, [id, title])).expect("writer").map_err(|e| format!("replace: {e}"))?;
             stats.add("step: INSERT OR REPLACE of an existing id");
         }
         Step::UpdateId(index) => {
@@ -269,20 +270,20 @@ fn run_step(db: &Database, step: &Step, model: &mut Model, stats: &Stats) -> Res
             let new = model.new_id();
             let entry = model.notes.remove(&id).expect("the note");
             model.notes.insert(new.clone(), entry);
-            let sql = format!(r#"UPDATE "{NOTES}" SET "id" = ?1 WHERE "id" = ?2"#);
-            db.with_writer(move |conn| conn.execute(&sql, [new, id])).expect("writer").map_err(|e| format!("update of id: {e}"))?;
+            let sql = r#"UPDATE "demo_notes" SET "id" = ?1 WHERE "id" = ?2"#;
+            db.with_writer(move |conn| conn.execute(sql, [new, id])).expect("writer").map_err(|e| format!("update of id: {e}"))?;
             stats.add("step: UPDATE of id by raw SQL");
         }
         Step::RolledBack => {
             let (id, title) = (model.new_id(), model.word("t"));
             let other = model.pick_note(0);
-            let sql = format!(r#"INSERT INTO "{NOTES}" ("id", "title") VALUES (?1, ?2)"#);
-            let update = format!(r#"UPDATE "{NOTES}" SET "title" = 'rolled back' WHERE "id" = ?1"#);
+            let sql = r#"INSERT INTO "demo_notes" ("id", "title") VALUES (?1, ?2)"#;
+            let update = r#"UPDATE "demo_notes" SET "title" = 'rolled back' WHERE "id" = ?1"#;
             db.with_writer(move |conn| -> rusqlite::Result<()> {
                 let tx = conn.transaction()?;
-                tx.execute(&sql, [&id, &title])?;
+                tx.execute(sql, [&id, &title])?;
                 if let Some(other) = other {
-                    tx.execute(&update, [other])?;
+                    tx.execute(update, [other])?;
                 }
                 tx.rollback()
             })
@@ -293,13 +294,13 @@ fn run_step(db: &Database, step: &Step, model: &mut Model, stats: &Stats) -> Res
         Step::Savepoint => {
             let (id, title) = (model.new_id(), model.word("t"));
             let other = model.pick_note(1);
-            let sql = format!(r#"INSERT INTO "{NOTES}" ("id", "title") VALUES (?1, ?2)"#);
-            let update = format!(r#"UPDATE "{NOTES}" SET "title" = 'rolled back' WHERE "id" = ?1"#);
+            let sql = r#"INSERT INTO "demo_notes" ("id", "title") VALUES (?1, ?2)"#;
+            let update = r#"UPDATE "demo_notes" SET "title" = 'rolled back' WHERE "id" = ?1"#;
             db.with_writer(move |conn| -> rusqlite::Result<()> {
                 conn.execute_batch("SAVEPOINT s")?;
-                conn.execute(&sql, [&id, &title])?;
+                conn.execute(sql, [&id, &title])?;
                 if let Some(other) = other {
-                    conn.execute(&update, [other])?;
+                    conn.execute(update, [other])?;
                 }
                 conn.execute_batch("ROLLBACK TO s; RELEASE s")
             })
@@ -451,8 +452,9 @@ fn the_horizon_does_not_count_the_shadow_tables() {
     let fill = engine().names(NOTES).fill;
     db.with_writer(move |conn| conn.execute_batch(&fill)).expect("writer").expect("fill");
     assert_eq!(db.horizon().expect("horizon"), before, "a fill of the index moved the horizon");
-    let sql = format!(r#"INSERT INTO "{NOTES}" ("id", "title") VALUES ('{}', 'raw')"#, test_id("n2"));
-    db.with_writer(move |conn| conn.execute_batch(&sql)).expect("writer").expect("insert");
+    db.with_writer(move |conn| conn.execute(r#"INSERT INTO "demo_notes" ("id", "title") VALUES (?1, 'raw')"#, [test_id("n2")]))
+        .expect("writer")
+        .expect("insert");
     assert!(db.horizon().expect("horizon") > before, "a row written by raw SQL moves the horizon");
 }
 
@@ -465,7 +467,7 @@ fn a_transaction_that_did_not_commit_before_a_crash_leaves_the_index_equal() {
     let tx = other.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).expect("begin");
     let ids: Vec<String> = (0..50).map(|n| test_id(&format!("c{n}"))).collect();
     for id in &ids {
-        tx.execute(&format!(r#"INSERT INTO "{NOTES}" ("id", "title") VALUES (?1, 'crash word')"#), [id]).expect("insert");
+        tx.execute(r#"INSERT INTO "demo_notes" ("id", "title") VALUES (?1, 'crash word')"#, [id]).expect("insert");
     }
     let image = |name: &str| {
         let copy = tempfile::tempdir().expect("dir");
@@ -509,12 +511,14 @@ fn index_is_intact_is_false_for_a_wrong_index_and_true_after_rebuild_index() {
     one_note(&db, "n1", "quick fox");
     let index = notes_schema(Analyzer::Words).collections[&notes()].search.clone().expect("index");
     let au = engine().names(NOTES).triggers[2].clone();
-    let damage = au.clone();
+    // The engine's own statement that drops the update trigger.
+    let damage = engine().names(NOTES).drop[2].clone();
     let (tables, good, wrong) = db
         .with_writer(move |conn| -> rusqlite::Result<(Vec<String>, bool, bool)> {
             let tables = indexed_tables(conn)?;
             let good = index_is_intact(conn, NOTES)?;
-            conn.execute_batch(&format!(r#"DROP TRIGGER "{damage}"; UPDATE "{NOTES}" SET "title" = 'zebra';"#))?;
+            conn.execute_batch(&damage)?;
+            conn.execute_batch(r#"UPDATE "demo_notes" SET "title" = 'zebra';"#)?;
             let wrong = index_is_intact(conn, NOTES)?;
             Ok((tables, good, wrong))
         })
@@ -542,18 +546,17 @@ fn index_is_intact_is_false_for_a_wrong_index_and_true_after_rebuild_index() {
 /// when the engine can no longer open its table.
 #[test]
 fn rebuild_index_makes_the_index_again_after_any_shadow_table_is_dropped() {
-    let shadows = engine().names(NOTES).shadow_tables;
-    assert!(!shadows.is_empty(), "the engine names its shadow tables");
+    let names = engine().names(NOTES);
+    assert!(!names.shadow_tables.is_empty(), "the engine names its shadow tables");
     let index = notes_schema(Analyzer::Words).collections[&notes()].search.clone().expect("index");
-    for shadow in shadows {
+    for shadow in names.shadow_tables {
+        // The engine's own statement that drops this shadow table (its `reset` list ends with them).
+        let drop_shadow = names.reset.iter().rev().find(|statement| statement.contains(&shadow)).expect("a drop of the shadow table");
         let (dir, db) = search_db(notes_schema(Analyzer::Words), Options::default());
         one_note(&db, "n1", "quick fox");
         drop(db);
         let file = dir.path().join("data").join("data.sqlite");
-        ferrobase_data::connection::open(&file)
-            .expect("open")
-            .execute_batch(&format!(r#"DROP TABLE "{shadow}";"#))
-            .unwrap_or_else(|e| panic!("{shadow}: {e}"));
+        ferrobase_data::connection::open(&file).expect("open").execute_batch(drop_shadow).unwrap_or_else(|e| panic!("{shadow}: {e}"));
         // A new connection: the engine opens its table from the stored objects, as `data reindex` does.
         let conn = ferrobase_data::connection::open(&file).expect("open");
         rebuild_index(&conn, NOTES, &index).unwrap_or_else(|e| panic!("{shadow}: {e}"));

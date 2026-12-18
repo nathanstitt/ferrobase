@@ -13,6 +13,8 @@ pub fn statements(schema: &Schema) -> Vec<String> {
     let mut out = Vec::new();
     for (name, collection) in &schema.collections {
         let table = name.table();
+        // Allowed text built from a variable (to the end of this file): the DDL is written by hand, in another spelling than
+        // the generator's, from a random schema, to test that the shape reader reads either; no statement can be static.
         let mut lines = vec!["_seq integer not null default 0".to_string(), "_version integer not null default 1".to_string()];
         let mut table_checks = Vec::new();
         let unique_columns: Vec<&String> =

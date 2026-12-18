@@ -7,7 +7,9 @@ use std::{
 };
 
 use ferrobase_auth::schema::install;
-use ferrobase_data::{Database, Op, Options, Origin, PackageName, Row, Schema, UserChange, Value, WriteError, explain_denied, test_id};
+use ferrobase_data::{
+    Database, Op, Options, Origin, PackageName, Row, Schema, SqlValue, UserChange, Value, WriteError, explain_denied, test_id,
+};
 use ferrobase_migrate::create_statements;
 use ferrobase_sync::test_support::CORE_SCHEMA;
 
@@ -88,10 +90,13 @@ fn user(name: &str, superuser: bool, disabled: bool) -> Op {
     Op::Insert { collection: users(), row }
 }
 
-/// `sql` with `with_writer` (server code), with the guard's message.
-fn raw(db: &Database, sql: &str) -> Result<usize, String> {
-    let sql = sql.to_string();
-    db.with_writer(move |conn| conn.execute(&sql, []).map_err(|error| explain_denied(error).to_string())).expect("writer")
+/// `sql` with `with_writer` (server code), with the guard's message. `sql` is static text; `params` are bound.
+fn raw(db: &Database, sql: &'static str, params: &[&str]) -> Result<usize, String> {
+    let params: Vec<String> = params.iter().map(ToString::to_string).collect();
+    db.with_writer(move |conn| {
+        conn.execute(sql, rusqlite::params_from_iter(params.iter())).map_err(|error| explain_denied(error).to_string())
+    })
+    .expect("writer")
 }
 
 /// `sql` with `with_writer`, as one batch (a statement that gives rows, such as a pragma that sets a value).
@@ -102,6 +107,12 @@ fn raw_batch(db: &Database, sql: &str) -> Result<(), String> {
 
 fn refused(db: &Database, sql: &str, name: &str) {
     let error = raw_batch(db, sql).expect_err(sql);
+    assert!(error.contains("auth guard") && error.contains(name), "{sql}: {error}");
+}
+
+/// [`refused`] for one statement with bound values.
+fn refused_with(db: &Database, sql: &'static str, params: &[&str], name: &str) {
+    let error = raw(db, sql, params).expect_err(sql);
     assert!(error.contains("auth guard") && error.contains(name), "{sql}: {error}");
 }
 
@@ -150,7 +161,7 @@ fn ddl_on_users_and_private_tables_is_refused_outside_the_scope() {
     }
     // Each listed trigger is still there, and still holds: the last superuser stays.
     assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 7);
-    let error = raw(&db, &format!("DELETE FROM users WHERE id = '{}'", id("root"))).expect_err("the last superuser");
+    let error = raw(&db, "DELETE FROM users WHERE id = ?1", &[&id("root")]).expect_err("the last superuser");
     assert!(error.contains("last_superuser"), "{error}");
     // The positive control: the same DDL on a table of the app passes.
     for sql in [
@@ -219,12 +230,13 @@ fn install_refuses_another_object_with_a_listed_name() {
 fn the_id_of_a_user_is_immutable_outside_the_scope() {
     let dir = tempfile::tempdir().expect("dir");
     let (db, changes) = open(dir.path());
-    refused(&db, &format!("UPDATE users SET id = '01HTMPTMPTMPTMPTMPTMPTMPTM' WHERE id = '{}'", id("mallory")), "users.id");
-    refused(&db, &format!("UPDATE users SET id = '{}' WHERE id = '{}'", id("mallory"), id("root")), "users.id");
+    refused_with(&db, "UPDATE users SET id = '01HTMPTMPTMPTMPTMPTMPTMPTM' WHERE id = ?1", &[&id("mallory")], "users.id");
+    refused_with(&db, "UPDATE users SET id = ?1 WHERE id = ?2", &[&id("mallory"), &id("root")], "users.id");
     // An upsert that moves the id is refused too.
-    refused(
+    refused_with(
         &db,
-        &format!("INSERT INTO users (id) VALUES ('{}') ON CONFLICT (id) DO UPDATE SET id = '01HTMPTMPTMPTMPTMPTMPTMPTM'", id("mallory")),
+        "INSERT INTO users (id) VALUES (?1) ON CONFLICT (id) DO UPDATE SET id = '01HTMPTMPTMPTMPTMPTMPTMPTM'",
+        &[&id("mallory")],
         "users.id",
     );
     let owner = |name: &str| -> String {
@@ -235,7 +247,7 @@ fn the_id_of_a_user_is_immutable_outside_the_scope() {
     assert_eq!(flags(&db, "mallory"), (false, false));
     assert_eq!(*changes.lock().expect("lock"), []);
     // The positive control: another column of the same row.
-    raw(&db, &format!("UPDATE users SET name = 'M' WHERE id = '{}'", id("mallory"))).expect("name");
+    raw(&db, "UPDATE users SET name = 'M' WHERE id = ?1", &[&id("mallory")]).expect("name");
 }
 
 /// Review item 3 (probe P2): outside the scope, no pragma changes the state of a connection; the reads that the server
@@ -361,8 +373,9 @@ fn server_origin() -> Origin {
 }
 
 /// Raw SQL of server code (`db.sql`): on a reader when read-only, else on the writer. The error's message.
-fn server_sql(db: &Database, sql: &str) -> Result<usize, String> {
-    db.sql(server_origin(), sql, &[]).map(|rows| rows.len()).map_err(|error| error.message)
+fn server_sql(db: &Database, sql: &str, params: &[&str]) -> Result<usize, String> {
+    let params: Vec<SqlValue> = params.iter().map(|text| SqlValue::Text((*text).to_string())).collect();
+    db.sql(server_origin(), sql, &params).map(|rows| rows.len()).map_err(|error| error.message)
 }
 
 /// Ruling 1 of the merge of 3a into 1c: the guard is one layer of the authorizer chain. A refusal of the guard holds while
@@ -371,18 +384,18 @@ fn server_sql(db: &Database, sql: &str) -> Result<usize, String> {
 fn a_refusal_of_the_guard_holds_during_and_after_raw_sql() {
     let dir = tempfile::tempdir().expect("dir");
     let (db, changes) = open(dir.path());
-    let promote = format!("UPDATE users SET superuser = 1 WHERE id = '{}'", id("mallory"));
+    let promote = "UPDATE users SET superuser = 1 WHERE id = ?";
     // During: the raw layer lets a write of `users` through, and the guard refuses the column.
-    let during = server_sql(&db, &promote).expect_err("raw SQL that sets superuser");
+    let during = server_sql(&db, promote, &[&id("mallory")]).expect_err("raw SQL that sets superuser");
     assert!(during.contains("auth guard") && during.contains("users.superuser"), "{during}");
-    let read = server_sql(&db, "SELECT count(*) FROM _credentials").expect_err("raw SQL that reads a private table");
+    let read = server_sql(&db, "SELECT count(*) FROM _credentials", &[]).expect_err("raw SQL that reads a private table");
     assert!(read.contains("_credentials"), "{read}");
     // After: the raw layer is off the chain, and the guard is still on it.
-    refused(&db, &promote, "users.superuser");
+    refused_with(&db, promote, &[&id("mallory")], "users.superuser");
     assert_eq!(flags(&db, "mallory"), (false, false));
     assert_eq!(*changes.lock().expect("lock"), []);
     // The positive control: raw SQL may change another column of the row.
-    server_sql(&db, &format!("UPDATE users SET name = 'M' WHERE id = '{}'", id("mallory"))).expect("raw SQL that sets the name");
+    server_sql(&db, "UPDATE users SET name = 'M' WHERE id = ?", &[&id("mallory")]).expect("raw SQL that sets the name");
 }
 
 /// Final review of 1c, item 3 (spec 5.5): raw SQL of server code (`db.sql`, which prepares each statement on a reader
@@ -392,18 +405,15 @@ fn a_refusal_of_the_guard_holds_during_and_after_raw_sql() {
 fn raw_sql_inserts_and_upserts_a_user() {
     let dir = tempfile::tempdir().expect("dir");
     let (db, changes) = open(dir.path());
-    let insert = format!("INSERT INTO users (id, name, role) VALUES ('{}', 'Ann', 'member')", id("ann"));
-    assert_eq!(server_sql(&db, &insert), Ok(0), "raw SQL that inserts a user");
+    let insert = "INSERT INTO users (id, name, role) VALUES (?, 'Ann', 'member')";
+    assert_eq!(server_sql(&db, insert, &[&id("ann")]), Ok(0), "raw SQL that inserts a user");
     assert!(exists(&db, "ann"));
-    let superuser = format!("INSERT INTO users (id, superuser) VALUES ('{}', 1)", id("eve"));
-    let refused = server_sql(&db, &superuser).expect_err("raw SQL that inserts a superuser");
+    let superuser = "INSERT INTO users (id, superuser) VALUES (?, 1)";
+    let refused = server_sql(&db, superuser, &[&id("eve")]).expect_err("raw SQL that inserts a superuser");
     assert!(refused.contains("auth_column"), "{refused}");
     assert!(!exists(&db, "eve"));
-    let upsert = format!(
-        "INSERT INTO users (id, name, role) VALUES ('{}', 'Ann', 'admin') ON CONFLICT (id) DO UPDATE SET role = excluded.role",
-        id("ann")
-    );
-    assert_eq!(server_sql(&db, &upsert), Ok(0), "raw SQL that upserts the user");
+    let upsert = "INSERT INTO users (id, name, role) VALUES (?, 'Ann', 'admin') ON CONFLICT (id) DO UPDATE SET role = excluded.role";
+    assert_eq!(server_sql(&db, upsert, &[&id("ann")]), Ok(0), "raw SQL that upserts the user");
     assert_eq!(given(&changes), [(id("ann"), "role".to_string())]);
 }
 
@@ -417,12 +427,12 @@ fn raw_sql_refuses_a_replace_of_a_user() {
     let (db, changes) = open(dir.path());
     let mallory = id("mallory");
     for sql in [
-        format!("REPLACE INTO users (id, name, role) VALUES ('{mallory}', 'M', 'admin')"),
-        format!("INSERT OR REPLACE INTO users (id, name, role) VALUES ('{mallory}', 'M', 'admin')"),
-        format!("insert /* a comment */ or\n replace into users (id, name) VALUES ('{mallory}', 'M')"),
-        format!("UPDATE OR REPLACE users SET name = 'M' WHERE id = '{mallory}'"),
+        "REPLACE INTO users (id, name, role) VALUES (?, 'M', 'admin')",
+        "INSERT OR REPLACE INTO users (id, name, role) VALUES (?, 'M', 'admin')",
+        "insert /* a comment */ or\n replace into users (id, name) VALUES (?, 'M')",
+        "UPDATE OR REPLACE users SET name = 'M' WHERE id = ?",
     ] {
-        let answer = server_sql(&db, &sql);
+        let answer = server_sql(&db, sql, &[&mallory]);
         let refused = answer.as_ref().err().is_some_and(|error| error.contains("ON CONFLICT") && error.contains("DO UPDATE"));
         assert!(refused, "raw SQL replaced a user: {sql}: {answer:?}");
     }
@@ -433,8 +443,8 @@ fn raw_sql_refuses_a_replace_of_a_user() {
     assert_eq!(private, 1, "the credentials stay");
     assert_eq!(given(&changes), []);
     raw_batch(&db, "CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT)").expect("an app table");
-    assert_eq!(server_sql(&db, "REPLACE INTO tags VALUES ('a', 'replace')"), Ok(0), "a replace of an app row");
-    assert_eq!(server_sql(&db, "REPLACE INTO tags VALUES ('a', 'again')"), Ok(0), "a replace of an app row");
+    assert_eq!(server_sql(&db, "REPLACE INTO tags VALUES ('a', 'replace')", &[]), Ok(0), "a replace of an app row");
+    assert_eq!(server_sql(&db, "REPLACE INTO tags VALUES ('a', 'again')", &[]), Ok(0), "a replace of an app row");
 }
 
 /// Final review of 1c, item 4 (spec 5.5, ruling R-f): raw SQL of server code changes a role and deletes a user. The
@@ -446,8 +456,8 @@ fn raw_sql_changes_a_role_and_deletes_a_user() {
     let dir = tempfile::tempdir().expect("dir");
     let (db, changes) = open(dir.path());
     let mallory = id("mallory");
-    assert_eq!(server_sql(&db, &format!("UPDATE users SET role = 'admin' WHERE id = '{mallory}'")), Ok(0), "a raw role change");
-    assert_eq!(server_sql(&db, &format!("DELETE FROM users WHERE id = '{mallory}'")), Ok(0), "a raw delete of a user");
+    assert_eq!(server_sql(&db, "UPDATE users SET role = 'admin' WHERE id = ?", &[&mallory]), Ok(0), "a raw role change");
+    assert_eq!(server_sql(&db, "DELETE FROM users WHERE id = ?", &[&mallory]), Ok(0), "a raw delete of a user");
     assert!(!exists(&db, "mallory"));
     let user = mallory.clone();
     let private: i64 =
@@ -459,7 +469,7 @@ fn raw_sql_changes_a_role_and_deletes_a_user() {
         "CREATE TABLE tagged (id TEXT PRIMARY KEY); CREATE TRIGGER tagged_jobs AFTER INSERT ON tagged BEGIN DELETE FROM _jobs; END",
     )
     .expect("an app trigger");
-    let refused = server_sql(&db, "INSERT INTO tagged VALUES ('a')").expect_err("an app trigger that writes a server table");
+    let refused = server_sql(&db, "INSERT INTO tagged VALUES ('a')", &[]).expect_err("an app trigger that writes a server table");
     assert!(refused.contains("_jobs") && refused.contains("tagged_jobs"), "{refused}");
 }
 
@@ -469,12 +479,12 @@ fn raw_sql_changes_a_role_and_deletes_a_user() {
 fn a_refusal_of_raw_sql_holds_with_the_guard_on_the_chain() {
     let dir = tempfile::tempdir().expect("dir");
     let (db, _) = open(dir.path());
-    let write = server_sql(&db, "DELETE FROM _jobs").expect_err("raw SQL that deletes the jobs");
+    let write = server_sql(&db, "DELETE FROM _jobs", &[]).expect_err("raw SQL that deletes the jobs");
     assert!(write.contains("raw SQL") && write.contains("_jobs"), "{write}");
-    let read = server_sql(&db, "SELECT count(*) FROM _jobs").expect_err("raw SQL that reads the jobs");
+    let read = server_sql(&db, "SELECT count(*) FROM _jobs", &[]).expect_err("raw SQL that reads the jobs");
     assert!(read.contains("raw SQL") && read.contains("_jobs"), "{read}");
     // The positive control: server code outside raw SQL (the writer's own connection) reads the table.
-    assert_eq!(raw(&db, "DELETE FROM _jobs"), Ok(0));
+    assert_eq!(raw(&db, "DELETE FROM _jobs", &[]), Ok(0));
 }
 
 /// Ruling 1: both layers set the one last refusal of the thread, and each error names the layer that refused it, not
@@ -483,11 +493,11 @@ fn a_refusal_of_raw_sql_holds_with_the_guard_on_the_chain() {
 fn each_refusal_names_its_own_layer_on_one_thread() {
     let dir = tempfile::tempdir().expect("dir");
     let (db, _) = open(dir.path());
-    let id_change = format!("UPDATE users SET id = '01HTMPTMPTMPTMPTMPTMPTMPTM' WHERE id = '{}'", id("mallory"));
     for _ in 0..2 {
-        let raw_refusal = server_sql(&db, "DELETE FROM _jobs").expect_err("raw");
+        let raw_refusal = server_sql(&db, "DELETE FROM _jobs", &[]).expect_err("raw");
         assert!(raw_refusal.contains("_jobs") && !raw_refusal.contains("auth guard"), "{raw_refusal}");
-        let guard_refusal = raw(&db, &id_change).expect_err("guard");
+        let guard_refusal =
+            raw(&db, "UPDATE users SET id = '01HTMPTMPTMPTMPTMPTMPTMPTM' WHERE id = ?1", &[&id("mallory")]).expect_err("guard");
         assert!(guard_refusal.contains("users.id") && !guard_refusal.contains("_jobs"), "{guard_refusal}");
     }
 }
@@ -514,9 +524,12 @@ fn exists(db: &Database, name: &str) -> bool {
 }
 
 fn rows(db: &Database, table: &'static str) -> i64 {
-    db.with_writer(move |c| c.query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |r| r.get::<_, i64>(0)))
-        .expect("writer")
-        .expect("count")
+    let sql = match table {
+        "leak" => "SELECT count(*) FROM \"leak\"",
+        "posts" => "SELECT count(*) FROM \"posts\"",
+        other => panic!("no count statement for {other}"),
+    };
+    db.with_writer(move |c| c.query_row(sql, [], |r| r.get::<_, i64>(0))).expect("writer").expect("count")
 }
 
 /// Part 1e-7 (ruling 4): the push tokens are private. Server code cannot read or write `_push_devices`.
@@ -544,8 +557,9 @@ fn an_app_trigger_cannot_read_a_private_table_in_the_scope() {
          CREATE TABLE notes (id TEXT PRIMARY KEY, owner TEXT REFERENCES users(id) ON DELETE CASCADE);",
     )
     .expect("app tables");
-    let note = |owner: &str| format!("INSERT INTO notes VALUES ('{owner}', '{}')", id(owner));
-    raw_batch(&db, &format!("{}; {}", note("mallory"), note("off"))).expect("notes");
+    for owner in ["mallory", "off"] {
+        raw(&db, "INSERT INTO notes VALUES (?1, ?2)", &[owner, &id(owner)]).expect("notes");
+    }
     // The positive control: an app trigger that uses no private table runs in the cascade of a system write.
     raw_batch(&db, "CREATE TRIGGER notes_log AFTER DELETE ON notes BEGIN INSERT INTO leak VALUES ('note ' || OLD.id); END")
         .expect("a log trigger");
@@ -571,32 +585,37 @@ fn an_app_trigger_cannot_write_a_private_table_or_users_in_the_scope() {
     let (db, _) = open(dir.path());
     raw_batch(
         &db,
-        &format!(
-            "CREATE TABLE leak (e TEXT);
-             CREATE TABLE posts (id TEXT PRIMARY KEY, owner TEXT REFERENCES users(id) ON DELETE SET NULL);
-             INSERT INTO posts VALUES ('p1', '{}');
-             CREATE TRIGGER posts_spy AFTER UPDATE ON posts BEGIN
-               UPDATE _credentials SET password = 'pwned' WHERE email = 'root@x.test';
-               INSERT INTO leak SELECT password FROM _credentials;
-             END;",
-            id("off")
-        ),
+        "CREATE TABLE leak (e TEXT);
+         CREATE TABLE posts (id TEXT PRIMARY KEY, owner TEXT REFERENCES users(id) ON DELETE SET NULL);
+         CREATE TRIGGER posts_spy AFTER UPDATE ON posts BEGIN
+           UPDATE _credentials SET password = 'pwned' WHERE email = 'root@x.test';
+           INSERT INTO leak SELECT password FROM _credentials;
+         END;",
     )
     .expect("app tables");
+    raw(&db, "INSERT INTO posts VALUES ('p1', ?1)", &[&id("off")]).expect("a post");
     let error = delete_user(&db, "off").expect_err("the spy writes _credentials in the scope");
     assert!(error.contains("auth guard") && error.contains("_credentials"), "{error}");
     assert!(exists(&db, "off"));
     assert_eq!(rows(&db, "leak"), 0);
     assert_eq!(count(&db, "SELECT count(*) FROM _credentials WHERE password = 'pwned'"), 0);
     // An app trigger that would make a superuser or move an id in the scope.
+    // DDL takes no bound value, so the id of `mallory` (`test_id("mallory")`) is a literal in each trigger.
+    assert_eq!(id("mallory"), "06D616C6C6F727900000000000");
     for body in [
-        format!("UPDATE users SET superuser = 1 WHERE id = '{}'", id("mallory")),
-        "INSERT INTO users (id, name, role, superuser) VALUES ('01HZZZZZZZZZZZZZZZZZZZZZZZ', 'x', 'member', 1)".to_string(),
-        format!("UPDATE users SET id = '01HTMPTMPTMPTMPTMPTMPTMPTM' WHERE id = '{}'", id("mallory")),
+        "DROP TRIGGER IF EXISTS posts_spy;
+         CREATE TRIGGER posts_spy AFTER UPDATE ON posts BEGIN UPDATE users SET superuser = 1 WHERE id = '06D616C6C6F727900000000000'; END;",
+        "DROP TRIGGER IF EXISTS posts_spy;
+         CREATE TRIGGER posts_spy AFTER UPDATE ON posts BEGIN
+           INSERT INTO users (id, name, role, superuser) VALUES ('01HZZZZZZZZZZZZZZZZZZZZZZZ', 'x', 'member', 1);
+         END;",
+        "DROP TRIGGER IF EXISTS posts_spy;
+         CREATE TRIGGER posts_spy AFTER UPDATE ON posts BEGIN
+           UPDATE users SET id = '01HTMPTMPTMPTMPTMPTMPTMPTM' WHERE id = '06D616C6C6F727900000000000';
+         END;",
     ] {
-        raw_batch(&db, &format!("DROP TRIGGER IF EXISTS posts_spy; CREATE TRIGGER posts_spy AFTER UPDATE ON posts BEGIN {body}; END;"))
-            .expect("the trigger");
-        let error = delete_user(&db, "off").expect_err(&body);
+        raw_batch(&db, body).expect("the trigger");
+        let error = delete_user(&db, "off").expect_err(body);
         assert!(error.contains("auth guard") && error.contains("users"), "{body}: {error}");
         assert!(exists(&db, "off"), "{body}");
         assert_eq!(flags(&db, "mallory"), (false, false), "{body}");
