@@ -1045,6 +1045,35 @@ async fn a_crash_after_the_build_is_repaired_before_the_next_use() {
     assert_eq!(fixture.module_tree(), tree);
 }
 
+// ---- local and npm packages in one command ----
+
+/// One command installs a local package and an npm package whose peer is that local package: the solve takes the local
+/// package of the command as the source of the peer. The reverse: a local package whose optional peer is an npm package of
+/// the same command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_and_npm_packages_of_one_command_are_peers() {
+    let registry = registry().await;
+    registry.publish(simple("needslocal", "needslocal", "1.0.0", ", localpkg: '^1'", &[]));
+    let fixture = Fixture::started();
+    let env = registry_env(&registry);
+    let local = fixture.root.path().join("localpkg");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("manifest.ts"), manifest_ts("localpkg", "1.0.0", "", "")).unwrap();
+    fixture.op(&["install", local.to_str().unwrap(), "@acme/needslocal"], &env).done();
+    assert_eq!(package_row(fixture.data(), "localpkg")[0][2..4], ["operator", "1.0.0"]);
+    assert_eq!(package_row(fixture.data(), "needslocal")[0][2..4], ["operator", "1.0.0"]);
+    assert_eq!(lock(fixture.data()), ["@acme/needslocal@1.0.0"]);
+
+    let optional = fixture.root.path().join("localopt");
+    std::fs::create_dir_all(&optional).unwrap();
+    std::fs::write(optional.join("manifest.ts"), manifest_ts("localopt", "1.0.0", ", calendar: '^1'", "    optionalPeers: ['calendar'],\n"))
+        .unwrap();
+    fixture.op(&["install", optional.to_str().unwrap(), "@acme/calendar"], &env).refused("no_solution");
+    fixture.op(&["install", optional.to_str().unwrap(), "@acme/calendar@^1"], &env).done();
+    assert_eq!(package_row(fixture.data(), "localopt")[0][3], "1.0.0");
+    assert_eq!(package_row(fixture.data(), "calendar")[0][3], "1.0.0");
+}
+
 // ---- a bare name ----
 
 /// `install <bare name>` that is not a Rust package of the binary is `package_source_later`; its text names the two npm

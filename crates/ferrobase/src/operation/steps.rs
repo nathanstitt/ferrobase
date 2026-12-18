@@ -716,7 +716,17 @@ async fn plan_inner(
     if npm::involves_npm(request, &rows) {
         let source = off_the_workers(|| open_npm_source(app_dir, data, dir))?;
         *with_npm = true;
-        let plan = npm::plan_npm(&source, request, &rows, &rust).await.map_err(|refusal| npm::refused_of(&refusal))?;
+        // The packages of the command from another source are in the new set of the solve (a peer of either side).
+        let mut other = npm::OtherChanges::default();
+        for change in &asked.changes {
+            match change {
+                Change::Install(manifest, _) | Change::Upgrade(manifest, _) | Change::Downgrade(manifest, _) => {
+                    other.manifests.push(manifest.clone());
+                }
+                Change::Uninstall(name) => other.uninstalled.push(name.clone()),
+            }
+        }
+        let plan = npm::plan_npm(&source, request, &rows, &rust, &other).await.map_err(|refusal| npm::refused_of(&refusal))?;
         npm_work = Some((source, plan));
     }
     if let Some((_, Some(plan))) = &npm_work {

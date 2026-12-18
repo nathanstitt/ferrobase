@@ -229,25 +229,47 @@ fn available_rust(rows: &[PackageRow], rust: &RustPackages) -> Result<Vec<Availa
     Ok(available)
 }
 
+/// The packages of the command that are not from npm (local package directories, Rust packages of the binary): the new
+/// manifest of each install, upgrade and downgrade, and the name of each uninstall. The solve takes them as the new set
+/// has them, so an npm package of the command can have one of them as its peer, and the reverse.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OtherChanges {
+    /// The manifests that the command installs or changes to.
+    pub(crate) manifests: Vec<CompiledManifest>,
+    /// The names that the command uninstalls.
+    pub(crate) uninstalled: Vec<PackageName>,
+}
+
 fn plan_blocking(
     source: &NpmSource,
     request: &OpRequest,
     installed: &[PackageRow],
     rust: &RustPackages,
+    other: &OtherChanges,
 ) -> Result<Option<NpmPlan>, PlanRefusal> {
     let work = classify(request, installed)?;
     if work.asked.is_empty() && work.removed.is_empty() {
         return Ok(None);
     }
     let binary = PackageVersion::parse(env!("CARGO_PKG_VERSION")).map_err(|error| refusal("plan_internal_error", error.to_string()))?;
-    let removed_names: BTreeSet<&str> = work.removed.iter().map(PackageName::as_str).collect();
+    // The rows that the command changes by another source give way to their new manifests (or go, for an uninstall).
+    let replaced: BTreeSet<&str> = other
+        .manifests
+        .iter()
+        .map(|manifest| manifest.name.as_str())
+        .chain(other.uninstalled.iter().map(PackageName::as_str))
+        .chain(work.removed.iter().map(PackageName::as_str))
+        .collect();
     let staying: Vec<&PackageRow> =
-        installed.iter().filter(|row| !work.named.contains(&row.name) && !removed_names.contains(row.name.as_str())).collect();
+        installed.iter().filter(|row| !work.named.contains(&row.name) && !replaced.contains(row.name.as_str())).collect();
     let solution = if work.asked.is_empty() {
         Solution { chosen: Vec::new(), rust: Vec::new(), warnings: Vec::new() }
     } else {
-        let fixed = staying.iter().map(|row| Ok(Fixed { manifest: stored_manifest(row)? })).collect::<Result<Vec<_>, PlanRefusal>>()?;
-        let available = available_rust(installed, rust)?;
+        let mut fixed =
+            staying.iter().map(|row| Ok(Fixed { manifest: stored_manifest(row)? })).collect::<Result<Vec<_>, PlanRefusal>>()?;
+        fixed.extend(other.manifests.iter().map(|manifest| Fixed { manifest: manifest.clone() }));
+        let mut available = available_rust(installed, rust)?;
+        available.retain(|candidate| !replaced.contains(candidate.manifest.name.as_str()));
         let input = SolveInput { binary: &binary, fixed: &fixed, available_rust: &available, asked: &work.asked, removed: &work.removed };
         let mut index = source.clone();
         solve(&input, &mut index).map_err(|error| PlanRefusal { code: error.code, details: vec![error.text] })?
@@ -271,7 +293,7 @@ fn plan_blocking(
         staying.iter().filter_map(|row| npm_of(row)).filter_map(|text| NpmName::parse(&text).ok()).collect();
     package_npm_names.extend(solution.chosen.iter().map(|each| each.npm.clone()));
     let manifests = staying.iter().map(|row| stored_manifest(row)).collect::<Result<Vec<_>, _>>()?;
-    for manifest in manifests.iter().chain(solution.chosen.iter().map(|each| &each.manifest)) {
+    for manifest in manifests.iter().chain(&other.manifests).chain(solution.chosen.iter().map(|each| &each.manifest)) {
         package_npm_names.extend(manifest.peer_sources.values().filter_map(|text| NpmName::parse(text).ok()));
     }
     let pins = crate::app::npm_pins(source.app()).map_err(|error| refusal("plan_internal_error", format!("{error:#}")))?;
@@ -299,9 +321,10 @@ pub(crate) async fn plan_npm(
     request: &OpRequest,
     installed: &[PackageRow],
     rust: &RustPackages,
+    other: &OtherChanges,
 ) -> Result<Option<NpmPlan>, PlanRefusal> {
-    let (source, request, installed, rust) = (source.clone(), request.clone(), installed.to_vec(), rust.clone());
-    tokio::task::spawn_blocking(move || plan_blocking(&source, &request, &installed, &rust))
+    let (source, request, installed, rust, other) = (source.clone(), request.clone(), installed.to_vec(), rust.clone(), other.clone());
+    tokio::task::spawn_blocking(move || plan_blocking(&source, &request, &installed, &rust, &other))
         .await
         .map_err(|error| refusal("plan_internal_error", format!("the npm plan did not finish: {error}")))?
 }
