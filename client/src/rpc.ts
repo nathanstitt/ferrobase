@@ -27,11 +27,18 @@ export type RpcArgs<F> = F extends RpcFunction<string, infer Args, unknown> ? Ar
 export type RpcResult<F> = F extends RpcFunction<string, unknown, infer Result> ? Result : never
 
 /**
- * The map from the name of each function of the union `F` to its arguments and its result:
- * `RpcMap<typeof add | typeof remove>` is `{ 'notes.add': { args: …; result: … }; 'notes.remove': { … } }`.
+ * The map from the name of each `RpcFunction` member of the module (or object) `M` to its arguments and its result:
+ * `RpcMap<typeof import('./server/rpc.ts')>` is `{ 'notes.add': { args: …; result: … }; 'notes.remove': { … } }`.
+ * A member that is not an `RpcFunction` is left out.
  */
-export type RpcMap<F extends RpcFunction<string, unknown, unknown>> = {
-    readonly [Fn in F as Fn['name']]: RpcEntry<RpcArgs<Fn>, RpcResult<Fn>>
+export type RpcMap<M> = {
+    readonly [K in keyof M as M[K] extends RpcFunction<infer N, unknown, unknown> ? N : never]: M[K] extends RpcFunction<
+        string,
+        infer A,
+        infer R
+    >
+        ? RpcEntry<A, R>
+        : never
 }
 
 /** The map of a client that knows no function: any name is allowed, and the arguments and the result are `unknown`. */

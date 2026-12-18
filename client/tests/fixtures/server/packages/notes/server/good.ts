@@ -239,7 +239,7 @@ const addNote = rpc.define('notes.addNote', async (args: { title: string }, ctx)
 })
 const countNotes = rpc.define('notes.countNotes', async (_args: null, ctx) => (await ctx.db.find('notes/notes', {})).length, { scope: 'read' })
 const noResult = rpc.define('notes.noResult', () => undefined)
-export type NoteRpc = RpcMap<typeof addNote | typeof countNotes>
+export type NoteRpc = RpcMap<{ addNote: typeof addNote; countNotes: typeof countNotes }>
 export const rpcShape: NoteRpc = {
     'notes.addNote': { args: { title: 'a' }, result: { id: 'x', total: 1, call: 'c' } },
     'notes.countNotes': { args: null, result: 1 },
