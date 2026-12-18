@@ -418,7 +418,9 @@ async fn a_held_call_counts_in_flight() {
 /// H6 (busy path): while a `sub` waits for its query permit the connection is busy, so the commit of the call's write goes
 /// to the queue of the connection and its frame is not sent yet. The answer of the call is ready by then and must wait
 /// for that commit frame. The call is sent before the `sub` (a call frame that comes while busy waits in the frame queue).
-/// A ping that follows each step has its pong from the same task after the step: no sleep and no deadline.
+/// The test frees the sub permit only after two events: the write of the call is done (its commit is in the feed), and
+/// the connection decided the answer (`Hub::wait_calls_decided`), so the answer is decided while the `sub` is pending.
+/// A ping and its pong show only that the `sub` is read. No sleep and no deadline but `HANG_GUARD`.
 #[tokio::test]
 async fn a_held_answer_waits_for_a_commit_that_the_busy_connection_queued() {
     let calls = FakeCalls::new();
@@ -445,6 +447,8 @@ async fn a_held_answer_waits_for_a_commit_that_the_busy_connection_queued() {
     gate.release();
     let waited = tokio::time::timeout(HANG_GUARD, written.notified()).await;
     assert!(waited.is_ok(), "the call did not write");
+    let decided = tokio::time::timeout(HANG_GUARD, server.hub.wait_calls_decided(1)).await;
+    assert!(decided.is_ok(), "the connection did not decide the answer");
     drop(permits);
 
     let mut frames = Vec::new();

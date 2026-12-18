@@ -548,6 +548,9 @@ pub struct Hub {
     server_code: RwLock<Arc<dyn ServerCode>>,
     /// The call service: it finds a function and runs a `call`. `NoCalls` until `attach_calls`.
     calls: RwLock<Arc<dyn Calls>>,
+    /// The count of call answers that `call_result` decided (held or queued): a test waits on it.
+    #[cfg(feature = "test-support")]
+    decided_calls: watch::Sender<usize>,
     /// The closing budget: one permit for each socket that sends its close frame or drains
     /// (`Limits::max_closing_sockets`). A socket that finds none is dropped at once.
     close_places: Arc<Semaphore>,
@@ -761,6 +764,8 @@ impl Hub {
             timer: OnceLock::new(),
             server_code: RwLock::new(Arc::new(NoServerCode)),
             calls: RwLock::new(Arc::new(NoCalls)),
+            #[cfg(feature = "test-support")]
+            decided_calls: watch::Sender::new(0),
             stop: watch::Sender::new(None),
             tasks: Mutex::new(JoinSet::new()),
         })
@@ -870,6 +875,14 @@ impl Hub {
     #[cfg(feature = "test-support")]
     pub async fn hold_sub_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
         hold_every_permit(&self.sub_permits, self.limits.sub_queries).await
+    }
+
+    /// Waits until `count` call answers are decided: each answer that `call_result` held or queued. A test hook.
+    #[cfg(feature = "test-support")]
+    pub async fn wait_calls_decided(&self, count: usize) {
+        let mut decided = self.decided_calls.subscribe();
+        // The sender lives in the hub, so the wait ends only with the count.
+        let _ = decided.wait_for(|decided| *decided >= count).await;
     }
 
     /// The sockets that the server is closing now: each sends its close frame or drains a frame over the
@@ -2749,7 +2762,7 @@ impl Connection {
             ServerMessage::CallResult { id: id.clone(), ok: false, value: None, seq: None, error: Some(body) }
         };
         let waits_for = seq.filter(|seq| self.session.as_ref().is_some_and(|session| *seq > session.last_commit));
-        match (waits_for, self.session.as_mut()) {
+        let out = match (waits_for, self.session.as_mut()) {
             (Some(seq), Some(session)) => {
                 // The call stays in flight (its id and its place) until `release_held` queues the answer.
                 session.held.entry(seq).or_default().push(frame);
@@ -2759,7 +2772,10 @@ impl Connection {
                 self.call_ids.remove(&id);
                 vec![frame]
             }
-        }
+        };
+        #[cfg(feature = "test-support")]
+        self.hub.decided_calls.send_modify(|decided| *decided += 1);
+        out
     }
 
     /// The answers of the calls whose commit frame is queued: each held entry with a key at most `last_commit`, in key
