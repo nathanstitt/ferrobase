@@ -345,6 +345,12 @@ async fn jobs_by_package() {
     server.run("notes", "enqueue", "{}").await;
     server.run("crm", "enqueue", "{}").await;
     assert_eq!(server.run("crm", "enqueue-foreign", "{}").await, "unknown_job");
+    // The raw insert comes after the runner has run both jobs and has nothing to claim: only the wake of the insert
+    // can make it claim the row (the order that hung before the closure woke the runner).
+    if tokio::time::timeout(HANG_GUARD, server.jobs.ended_for_tests(2)).await.is_err() {
+        panic!("the two jobs did not end in {HANG_GUARD:?}");
+    }
+    server.idle().await;
     server
         .db
         .with_writer(|conn| {
