@@ -253,9 +253,80 @@ fn types_import_an_npm_peer_from_its_directory() {
     assert_eq!(imports.len(), 2, "demo and notes2: {env}");
     for line in imports {
         let path = line.split('\'').nth(1).unwrap_or_else(|| panic!("no quoted path: {line}"));
-        assert!(server.join(format!("{path}.ts")).is_file(), "{line} names no file from {}", server.display());
+        assert!(lexical_join(&server, &format!("{path}.ts")).is_file(), "{line} names no file from {}", server.display());
     }
     assert!(env.contains("notes2: typeof notes2"), "{env}");
+}
+
+/// `dir` joined with the relative import `path`, with each `..` taken off the text (as TypeScript resolves an import
+/// from the importer's path), not by the file system (which goes to the parent of a link's target).
+fn lexical_join(dir: &Path, path: &str) -> PathBuf {
+    let mut joined = dir.to_path_buf();
+    for part in path.split('/') {
+        match part {
+            "." => {}
+            ".." => assert!(joined.pop(), "{path} leaves the root from {}", dir.display()),
+            name => joined.push(name),
+        }
+    }
+    joined
+}
+
+/// The imports of the generated types are computed from the lexical paths: here the app is reached through a link
+/// (`applink` → `real/app`), its peer `notes2` is an npm package of the app and its peer `extra` is a local operator
+/// package outside the app. Each import, resolved from the owner's lexical `server` directory, names a file; each
+/// starts with `./` or `../`.
+#[tokio::test]
+async fn types_imports_follow_the_lexical_paths() {
+    let root = private_dir();
+    let real = root.path().join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let copy = app();
+    copy_dir(copy.path(), &real.join("app"));
+    let linked = root.path().join("applink");
+    std::os::unix::fs::symlink(real.join("app"), &linked).unwrap();
+
+    let notes2 = linked.join(NOTES2).join("manifest.ts");
+    let original = std::fs::read_to_string(&notes2).unwrap();
+    std::fs::write(&notes2, original.replace(", demo: '^1'", "")).unwrap();
+    let demo = linked.join("packages/demo/manifest.ts");
+    let original = std::fs::read_to_string(&demo).unwrap();
+    let changed = original.replace("peerVersions: { ferrobase: '*' }", "peerVersions: { ferrobase: '*', notes2: '^1', extra: '^1' }");
+    assert_ne!(original, changed);
+    std::fs::write(&demo, changed).unwrap();
+
+    let extra = root.path().join("extra");
+    std::fs::create_dir_all(&extra).unwrap();
+    std::fs::write(
+        extra.join("manifest.ts"),
+        "import { defineManifest } from '@ferrobase/client/manifest'\n\nexport default defineManifest({\n    name: 'extra',\n    version: '1.0.0',\n    description: 'A local operator package outside the app',\n    peerVersions: { ferrobase: '*' },\n    schema: 'schema.ts',\n})\n",
+    )
+    .unwrap();
+    std::fs::copy(linked.join(NOTES2).join("schema.ts"), extra.join("schema.ts")).unwrap();
+    let row = ferrobase_data::PackageRow {
+        name: "extra".to_string(),
+        kind: "js".to_string(),
+        origin: "operator".to_string(),
+        version: "1.0.0".to_string(),
+        source: json!({ "local": extra.to_str().unwrap() }).to_string(),
+        manifest: "{}".to_string(),
+        schema: None,
+        grants: r#"{"fetch":[],"sql":false,"listen":[]}"#.to_string(),
+        installed_at: 0,
+        updated_at: 0,
+    };
+    let loaded = ferrobase::app::App::load(&linked, &[], Default::default(), &[row]).await.unwrap();
+    let name = |text: &str| ferrobase_data::PackageName::parse(text).unwrap();
+    let env = ferrobase::types_command::generated_types(&loaded, &name("demo")).unwrap().env;
+    let imports: Vec<&str> = env.lines().filter(|line| line.starts_with("import type ")).collect();
+    assert_eq!(imports.len(), 3, "demo, extra and notes2: {env}");
+    let server = linked.join("packages/demo/server");
+    for line in imports {
+        let path = line.split('\'').nth(1).unwrap_or_else(|| panic!("no quoted path: {line}"));
+        assert!(path.starts_with("./") || path.starts_with("../"), "{line}");
+        let file = lexical_join(&server, &format!("{path}.ts"));
+        assert!(file.is_file(), "{line} names {}, which is not a file", file.display());
+    }
 }
 
 /// BS4: `ferrobase types` writes nothing under `node_modules`, and logs one `types_npm_package` line. The twin: the

@@ -204,7 +204,10 @@ fn collections(app: &App, visible: &BTreeSet<String>) -> anyhow::Result<Vec<(Str
 /// The import path of the schema of `peer` in the generated files of `owner` (they are in `<owner dir>/server/`). Two
 /// packages of `packages/` give `../../<peer>/schema`. A package from another directory (an npm package in
 /// `node_modules`, a local operator package) gives the relative path from the owner's `server` directory to the peer's
-/// own directory, both canonical; so the import names a file that exists.
+/// own directory. Both ends are lexical paths (no link is resolved), as TypeScript resolves an import from the path of
+/// the importer: the app directory as given, made absolute; an npm package as `<app>/node_modules/<npm name>`; an
+/// operator package by its stored path, made absolute. So the import names a file that exists also when the app is
+/// reached through a link.
 fn schema_import(app: &App, owner: &PackageName, peer: &PackageName) -> String {
     let beside = format!("../../{peer}/schema");
     let find = |name: &PackageName| app.packages.iter().find(|package| &package.name == name);
@@ -213,33 +216,45 @@ fn schema_import(app: &App, owner: &PackageName, peer: &PackageName) -> String {
     if in_packages(from) && in_packages(to) {
         return beside;
     }
-    let root = app.dir.canonicalize().unwrap_or_else(|_| app.dir.clone());
+    let Ok(root) = std::path::absolute(&app.dir) else { return beside };
     let location = |package: &Package| -> Option<PathBuf> {
         if in_packages(package) {
             return Some(root.join("packages").join(package.name.as_str()));
         }
-        let dir = package.local_dir()?;
-        Some(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()))
+        if let Some(npm) = package.npm() {
+            let mut dir = root.join("node_modules");
+            dir.extend(npm.path_parts());
+            return Some(dir);
+        }
+        std::path::absolute(package.local_dir()?).ok()
     };
     let (Some(from), Some(to)) = (location(from), location(to)) else { return beside };
     relative_path(&from.join("server"), &to.join("schema")).unwrap_or(beside)
 }
 
 /// The path from the directory `from` to `to`, both absolute, with `/` between the parts: `..` for each part of `from`
-/// below the parts that the two share, then the rest of `to`. `None` for a part that is not UTF-8 or not a plain name.
+/// below the parts that the two share, then the rest of `to`, with `./` before it when it does not start with `../`.
+/// A `..` in either path takes off the part before it (lexically). `None` for a part that is not UTF-8.
 fn relative_path(from: &Path, to: &Path) -> Option<String> {
     let parts = |path: &Path| -> Option<Vec<String>> {
-        path.components()
-            .filter(|part| !matches!(part, Component::RootDir | Component::Prefix(_)))
-            .map(|part| match part {
-                Component::Normal(name) => name.to_str().map(str::to_string),
-                _ => None,
-            })
-            .collect()
+        let mut parts = Vec::new();
+        for part in path.components() {
+            match part {
+                Component::Normal(name) => parts.push(name.to_str()?.to_string()),
+                Component::ParentDir => {
+                    parts.pop();
+                }
+                Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
+            }
+        }
+        Some(parts)
     };
     let (from, to) = (parts(from)?, parts(to)?);
     let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
     let mut path: Vec<String> = from[shared..].iter().map(|_| "..".to_string()).collect();
+    if path.is_empty() {
+        path.push(".".to_string());
+    }
     path.extend(to[shared..].iter().cloned());
     Some(path.join("/"))
 }
