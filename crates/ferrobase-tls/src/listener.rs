@@ -81,6 +81,14 @@ fn ipv6_unavailable(_: &std::io::Error) -> bool {
     false
 }
 
+/// True when a failed bind of `address` is left out and does not stop the bind (B6): the list of addresses is the
+/// default of `tls.bind` (`default_bind`), `address` is an IPv6 address, and `error` tells that the host has no IPv6
+/// (`EAFNOSUPPORT`, `EADDRNOTAVAIL`). An address that the operator gives is never left out, and no other error is.
+#[must_use]
+pub fn skips_unavailable_ipv6(address: IpAddr, default_bind: bool, error: &std::io::Error) -> bool {
+    default_bind && address.is_ipv6() && ipv6_unavailable(error)
+}
+
 /// One listening socket for `listeners.bind` (ruling 20): an IPv6 socket gets `IPV6_V6ONLY` before the bind, so `0.0.0.0`
 /// and `::` coexist on one port; `SO_REUSEADDR`, a backlog of 1024, non-blocking. It needs no runtime, so the start can
 /// bind before the runtime of a package takes the socket.
@@ -179,7 +187,7 @@ fn bind_each(addresses: &[IpAddr], port: u16, default_bind: bool) -> Result<Vec<
                 }
                 listeners.push(listener);
             }
-            Err(error) if default_bind && address.is_ipv6() && ipv6_unavailable(&error) => {
+            Err(error) if skips_unavailable_ipv6(*address, default_bind, &error) => {
                 tracing::warn!(event = "tls_ipv6_unavailable", "this host cannot listen on IPv6: the TLS listener has no IPv6 address");
             }
             Err(error) if port == 0 && chosen != 0 && error.kind() == std::io::ErrorKind::AddrInUse => {
@@ -405,5 +413,36 @@ async fn handshake(
         }
         Ok(Err(_)) => tracing::debug!(%peer, "a TLS handshake failed"),
         Err(_) => tracing::debug!(%peer, "a TLS handshake did not end within the limit"),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io;
+    use std::net::IpAddr;
+
+    use nix::errno::Errno;
+
+    use super::skips_unavailable_ipv6;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    /// B6: an IPv6 address of the default `tls.bind` that the host cannot bind is left out, for each of the two errors.
+    #[test]
+    fn a_default_ipv6_address_with_no_ipv6_is_left_out() {
+        for errno in [Errno::EAFNOSUPPORT, Errno::EADDRNOTAVAIL] {
+            assert!(skips_unavailable_ipv6(ip("::"), true, &io::Error::from(errno)), "{errno}");
+        }
+    }
+
+    /// The twins: an address that the operator gives, an IPv4 address and another error stop the bind.
+    #[test]
+    fn each_other_failure_stops_the_bind() {
+        let no_ipv6 = io::Error::from(Errno::EAFNOSUPPORT);
+        assert!(!skips_unavailable_ipv6(ip("::"), false, &no_ipv6), "an address that the operator gives");
+        assert!(!skips_unavailable_ipv6(ip("0.0.0.0"), true, &no_ipv6), "an IPv4 address");
+        assert!(!skips_unavailable_ipv6(ip("::"), true, &io::Error::from(Errno::EADDRINUSE)), "a port in use");
     }
 }

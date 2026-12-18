@@ -71,6 +71,9 @@ pub struct BindPlan {
     pub addresses: Vec<SocketAddr>,
     /// The mode of the listener.
     pub mode: TlsMode,
+    /// True when the addresses are the default of `tls.bind` (the short form, and no `tls.bind` is set): an IPv6 address
+    /// that the host cannot bind is then left out, as `tls.port` does (B6).
+    pub default_bind: bool,
 }
 
 /// Parses the values of `listeners.bind`. The checks that need the declaration or the TLS settings come in [`plan`].
@@ -176,7 +179,7 @@ fn server_ports(http_port: u16, tls: &TlsSettings) -> Vec<(&'static str, u16, Ve
 /// The plan of each bind (ruling 19): the name must be declared by an installed Rust package (a JS package declares no
 /// listener, ruling 21). `Plain` keeps the loopback rule of the parse. `Short` and `Address` need `tls.mode` `acme` or
 /// `files` and a declaration with a TLS mode; the short form takes each address of `tls.bind` and the port of the
-/// declaration.
+/// declaration (with the default `tls.bind`, the bind leaves out an IPv6 address that the host cannot bind; B6).
 ///
 /// # Errors
 /// `listener_unknown`, `listener_needs_tls`.
@@ -193,7 +196,7 @@ fn plan_one(app: &App, bind: &ListenerBind, tls: &TlsSettings) -> anyhow::Result
         anyhow!("listener_needs_tls: the bind \"{}\" of listeners.bind {rule} (key listeners.bind, value {})", bind.text(), bind.text())
     };
     let address = match bind.form {
-        BindForm::Plain(address) => return Ok(BindPlan { full, addresses: vec![address], mode: TlsMode::Plain }),
+        BindForm::Plain(address) => return Ok(BindPlan { full, addresses: vec![address], mode: TlsMode::Plain, default_bind: false }),
         BindForm::Address(address) => Some(address),
         BindForm::Short => None,
     };
@@ -205,11 +208,11 @@ fn plan_one(app: &App, bind: &ListenerBind, tls: &TlsSettings) -> anyhow::Result
     if !tls.on() {
         return Err(needs_tls("is a TLS form: it needs tls.mode acme or files"));
     }
-    let addresses = match address {
-        Some(address) => vec![address],
-        None => tls.bind.iter().map(|ip| SocketAddr::new(*ip, decl.port)).collect(),
+    let (addresses, default_bind) = match address {
+        Some(address) => (vec![address], false),
+        None => (tls.bind.iter().map(|ip| SocketAddr::new(*ip, decl.port)).collect(), tls.default_bind),
     };
-    Ok(BindPlan { full, addresses, mode })
+    Ok(BindPlan { full, addresses, mode, default_bind })
 }
 
 /// Plans and checks each bind (ruling 19; B22): a name is given one time, or its ports differ; no nonzero port is used
@@ -264,16 +267,46 @@ fn mode_name(mode: TlsMode) -> &'static str {
     }
 }
 
-/// Binds one address. A port below 1024 that the OS refuses gets the hint of the capability.
-fn bind_address(full: &str, address: SocketAddr) -> anyhow::Result<TcpListener> {
-    ferrobase_tls::listener::bind_std(address).map_err(|error| {
-        let hint = if error.kind() == std::io::ErrorKind::PermissionDenied && address.port() < 1024 {
-            "; a port below 1024 needs CAP_NET_BIND_SERVICE"
-        } else {
-            ""
+/// The error of a failed bind. A port below 1024 that the OS refuses gets the hint of the capability.
+fn bind_error(full: &str, address: SocketAddr, error: &std::io::Error) -> anyhow::Error {
+    let hint = if error.kind() == std::io::ErrorKind::PermissionDenied && address.port() < 1024 {
+        "; a port below 1024 needs CAP_NET_BIND_SERVICE"
+    } else {
+        ""
+    };
+    anyhow!("listener_bind: cannot bind {full} to {address}: {error}{hint}")
+}
+
+/// Binds each address of `plan` with `bind_one` (`bind_std` in the server; a test gives its own). An IPv6 address of the
+/// default `tls.bind` that the host cannot bind is left out with one `warn` line `tls_ipv6_unavailable`, as `tls.port`
+/// does (B6); each other failure stops the bind.
+///
+/// # Errors
+/// `listener_bind`: a failure that is not left out, or no address of the plan was bound.
+fn bind_plan(plan: &BindPlan, bind_one: impl Fn(SocketAddr) -> std::io::Result<TcpListener>) -> anyhow::Result<Vec<TcpListener>> {
+    let full = &plan.full;
+    let mut sockets = Vec::new();
+    for requested in &plan.addresses {
+        let socket = match bind_one(*requested) {
+            Ok(socket) => socket,
+            Err(error) if ferrobase_tls::listener::skips_unavailable_ipv6(requested.ip(), plan.default_bind, &error) => {
+                tracing::warn!(
+                    event = "tls_ipv6_unavailable",
+                    name = %full,
+                    "this host cannot listen on IPv6: the listener {full} has no IPv6 address"
+                );
+                continue;
+            }
+            Err(error) => return Err(bind_error(full, *requested, &error)),
         };
-        anyhow!("listener_bind: cannot bind {full} to {address}: {error}{hint}")
-    })
+        let address = socket.local_addr().map_err(|error| anyhow!("listener_bind: cannot read the address of {full}: {error}"))?;
+        tracing::info!(event = "listener_bound", name = %full, address = %address.ip(), port = address.port(), tls = mode_name(plan.mode), "listener_bound: {full} listens on {address}");
+        sockets.push(socket);
+    }
+    if sockets.is_empty() {
+        bail!("listener_bind: no address of {full} was bound: this host cannot listen on IPv6, and tls.bind gives no other address");
+    }
+    Ok(sockets)
 }
 
 /// Checks the binds, then binds each one of an active package (non-blocking, so that the package can give it to its
@@ -285,19 +318,16 @@ pub fn bind(app: &App, binds: &[ListenerBind], states: &[PackageState], http_por
     let plans = checked(app, binds, http_port, tls)?;
     let mut bound = Bound::default();
     for (bind, plan) in binds.iter().zip(plans) {
-        let full = plan.full;
+        let full = plan.full.clone();
         let active = states.iter().any(|state| state.package == bind.package.to_string() && state.state == Activity::Active);
         if !active {
             tracing::info!(event = "listener_not_bound", name = %full, reason = "inactive", "listener_not_bound: the package {} is inactive, so {full} is not bound", bind.package);
             continue;
         }
-        let mut sockets = Vec::new();
-        for requested in &plan.addresses {
-            let socket = bind_address(&full, *requested)?;
-            let address = socket.local_addr().map_err(|error| anyhow!("listener_bind: cannot read the address of {full}: {error}"))?;
-            tracing::info!(event = "listener_bound", name = %full, address = %address.ip(), port = address.port(), tls = mode_name(plan.mode), "listener_bound: {full} listens on {address}");
-            bound.ports.entry(full.clone()).or_insert(address.port());
-            sockets.push(socket);
+        let sockets = bind_plan(&plan, ferrobase_tls::listener::bind_std)?;
+        if let Some(first) = sockets.first() {
+            let port = first.local_addr().map_err(|error| anyhow!("listener_bind: cannot read the address of {full}: {error}"))?.port();
+            bound.ports.insert(full, port);
         }
         bound.sockets.entry(bind.package.clone()).or_default().insert(bind.name.clone(), (sockets, plan.mode));
     }
@@ -380,7 +410,7 @@ mod tests {
 
     use ferrobase_listen::TlsMode;
 
-    use super::{BindForm, KeptListeners, ListenerBind, check_binds, parse_binds, plan};
+    use super::{BindForm, BindPlan, KeptListeners, ListenerBind, bind_plan, check_binds, parse_binds, plan};
     use crate::app::App;
     use crate::rust_runtime::{Activity, PackageState};
     use crate::tls_settings::{TlsModeSetting, TlsSettings};
@@ -632,6 +662,61 @@ mod tests {
                 assert!(no_ipv6, "not a host with no IPv6: {error}");
                 assert!(bind_std("0.0.0.0:0".parse().unwrap()).is_ok());
             }
+        }
+    }
+
+    /// TLS on (`files`), with the default `tls.bind` (`0.0.0.0` and `::`).
+    fn tls_default_bind() -> TlsSettings {
+        TlsSettings {
+            mode: TlsModeSetting::Files { cert: "chain.pem".into(), key: "key.pem".into() },
+            port: 8443,
+            ..TlsSettings::default()
+        }
+    }
+
+    /// A bind of a test: an IPv6 address fails with `errno` (a host with no IPv6, made without one), and an IPv4 address
+    /// binds a free port of the loopback (never the port of the plan).
+    fn no_ipv6(errno: nix::errno::Errno) -> impl Fn(SocketAddr) -> std::io::Result<std::net::TcpListener> {
+        move |address: SocketAddr| match address {
+            SocketAddr::V6(_) => Err(std::io::Error::from(errno)),
+            SocketAddr::V4(_) => std::net::TcpListener::bind("127.0.0.1:0"),
+        }
+    }
+
+    /// B6: the short form with the default `tls.bind` leaves out an IPv6 address that the host cannot bind, with one warn
+    /// line, and binds the IPv4 address; when no address binds, it is `listener_bind`.
+    #[tokio::test]
+    async fn the_short_form_with_the_default_bind_skips_an_unavailable_ipv6() {
+        use nix::errno::Errno;
+        let (_dir, app) = app().await;
+        let plans = plan(&app, &binds_of(&["listening.secure"]), &tls_default_bind()).unwrap();
+        assert!(plans[0].default_bind, "the short form takes the default tls.bind");
+        for errno in [Errno::EAFNOSUPPORT, Errno::EADDRNOTAVAIL] {
+            let log = ferrobase_testlog::Capturing::start();
+            let sockets = bind_plan(&plans[0], no_ipv6(errno)).unwrap();
+            assert_eq!(sockets.len(), 1, "{errno}: the IPv4 socket only");
+            assert!(sockets[0].local_addr().unwrap().is_ipv4());
+            let warned: Vec<_> = log.all().into_iter().filter(|line| line.field("event") == Some("tls_ipv6_unavailable")).collect();
+            assert_eq!(warned.len(), 1, "{errno}: {warned:?}");
+            assert_eq!(warned[0].level, tracing::Level::WARN);
+        }
+        // No address binds: the start stops.
+        let ipv6_only = BindPlan { addresses: vec!["[::]:0".parse().unwrap()], ..plans[0].clone() };
+        assert_eq!(error_code(bind_plan(&ipv6_only, no_ipv6(Errno::EAFNOSUPPORT))), "listener_bind");
+    }
+
+    /// B6, the twins: an address that the operator gives (the address form, or a `tls.bind` that is set) is never left out:
+    /// the same error is `listener_bind`.
+    #[tokio::test]
+    async fn an_operator_ipv6_address_is_never_skipped() {
+        use nix::errno::Errno;
+        let (_dir, app) = app().await;
+        let address_form = plan(&app, &binds_of(&["listening.secure=[::]:0"]), &tls_default_bind()).unwrap();
+        let operator_bind = plan(&app, &binds_of(&["listening.secure"]), &tls_on(&["0.0.0.0", "::"], 8443)).unwrap();
+        for plans in [address_form, operator_bind] {
+            assert!(!plans[0].default_bind, "{:?}", plans[0]);
+            let error = bind_plan(&plans[0], no_ipv6(Errno::EAFNOSUPPORT)).map(drop).unwrap_err().to_string();
+            assert!(error.starts_with("listener_bind: cannot bind listening.secure to [::]"), "{error}");
         }
     }
 
