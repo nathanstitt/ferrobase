@@ -1322,6 +1322,11 @@ This section lists what each part builds. Each part adds a "Built in" line and t
   - No control op and no CLI command for groups (ruling 12).
   - Constraints for mail-2: (a) each mail relation to `user_groups` (`group_id`) has an index, because a delete of a group looks up its referencing rows through the relation; (b) a data step or a seed that writes `user_groups` in the same run as core migration 0005 checks the name length itself, because the name triggers are installed after the migrations.
   - `commit_wake()` ends with the database: when the database closes, the sender drops and `changed()` returns `Err`. A follower treats that as the end of the stream.
+- omnidoc-odf: built in the omnidoc repository, omnidoc PR #206, merge commit `f853bdf3f78076d03ad72198c2182ef86d4b52ba` on omnidoc `main`. mail-2 moves the `rev` pin of section 10.6.1 to this commit. Decisions:
+  - A skipped part is counted once for each kind in each document (one skip line for each kind, not one for each item).
+  - Caps: `MAX_EXPANDED_SPACES` 1 Mi, `MAX_REPEATED_BYTES` 64 MiB, `MAX_CONTEXTS` 16, `MAX_PICTURE_BYTES` 512 MiB.
+  - The headers and footers of a text document are read once for each document.
+  - A sheet with no name is `Sheet N`.
 - mail-1a: not built.
 - mail-1b: not built.
 - mail-2: not built. The measurement of risk 9 goes here.
