@@ -1,0 +1,1269 @@
+# The mail package (SMTP, submission, IMAP, outbound delivery): design
+
+Date: 2026-12-17
+Status: The owner decisions of section 5 are approved by the owner (2026-12-17). The rulings of section 30 are decided by this design; section 31 lists the items that the owner should confirm.
+Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 12 (the sub-projects: the mail package is a product Rust package after sub-project 4; shard mode is sub-project 9). Builds on `docs/specs/2026-12-14-packages-4-design.md` (section 12: Rust packages; section 12.6: listeners; section 12.8: the first Rust packages; section 23, item 3: the crate name `ferrobase-pkg-mail`; section 26: what 4b to 4f built), on `docs/specs/2026-12-14-js-3c-registries-listeners-design.md` (3c-1 registries, built; 3c-2 and 3c-3 listeners, deferred; the crate `ferrobase-listen` of section 8.1), on `docs/specs/2026-12-12-services-1e-design.md` (1e-2 files, 1e-3 the outbound mailer, 1e-7 push, 1e-8 TLS), on `docs/specs/2026-12-07-data-core-1d-fts-design.md` (FTS), and on the DAV design on branch `dav-design` (`docs/specs/2026-12-17-dav-package-design.md`, called "the dav spec" below: section 8, the core handles of dav-1a and dav-1b; section 18.4, which waits for the iMIP handle of this spec).
+
+The mark **[hard]** shows a decision that is hard to reverse: a stored format, a name that clients or operators keep, a public name.
+
+## 1. Goal
+
+The `mail` package is a complete mail server for the users of one Ferrobase app.
+
+- It receives mail for the app's domains on port 25, or from a mail provider by a signed webhook. It checks SPF, DKIM, DMARC and ARC on each message, and it runs a filter chain.
+- It stores each message one time, as the raw bytes, with a small index that the web app and the native app read through sync.
+- It serves standard mail clients: IMAP on port 993 and SMTP submission on ports 465 and 587.
+- It sends mail through one outbound transport for each deployment: direct to MX with its own queue and DKIM signatures, a smarthost relay, or a provider API (Postmark first).
+- It manages domains, addresses, shared mailboxes, groups, quotas, DKIM keys and the DNS records that an admin must publish.
+- It is at tinycld parity or better (section 4).
+
+The package owns its schema. The app adds the UI and its own rules on top, and it joins the mail flow through registries (section 23). The client UI waits until the tinycld port (owner decision 10); this spec gives the APIs only.
+
+## 2. Not in the mail package (v1)
+
+| Item | Where it goes |
+|---|---|
+| The web and native mail UI (thread list, composer, settings screens) | The tinycld port (owner decision 10). This spec gives the collections and routes that the UI uses |
+| JS listeners (3c-2, 3c-3) | Deferred, as 3c says. The mail protocols are Rust (owner decision 3) |
+| POP3, IMAP on port 143 with STARTTLS, JMAP, ManageSieve, Sieve scripts | Later. Rules of the app use the registry `mail.delivered` (section 23) |
+| LMTP, mail forwarding to outside addresses, ARC sealing | Later. The package never forwards a received message to another host in v1 |
+| Outbound TLS-RPT reports (RFC 8460) and DMARC aggregate reports that we send | Later. The package publishes no `rua` address. It honours MTA-STS of other domains (section 16.4) |
+| PDF and office text extraction by the package | The registry `mail.extract` lets an app add an extractor (ruling 17). Built-in: text, HTML, `message/rfc822`, OOXML, ODF |
+| A signed Apple configuration profile | Later. v1 gives an unsigned profile (ruling 33) |
+| Zero-downtime hand-off of mail sockets | Not built for any listener (packages-4, section 26, 4b: "The socket hand-off of section 12.6 is not built"). A restart closes mail connections; clients retry (section 32, risk 6) |
+| Shard mode, a front that routes mail connections to shards | Sub-project 9. This design keeps no process-wide state (section 7.4) |
+| AI classification, automation rules, the image proxy, folder count rows | The app, through the registries and the collections. Not part of the package |
+
+## 3. Terms
+
+| Term | Meaning |
+|---|---|
+| Raw message | The bytes of one message as RFC 5322 text, with the trace headers that the package adds at receipt (section 10.1) |
+| Raw blob | The raw message in the content-addressed files store of 1e-2 |
+| Index row | The `mail/messages` row of one message in one mailbox. It holds the UI headers, the thread keys, the snippet, the part list and the auth results |
+| Part list | The list of MIME parts of a raw message with the type, the name, the size and the byte range of each part inside the raw blob (section 10.2) |
+| Mailbox | A store of messages. It is `personal` (one owner) or `shared` (many members) |
+| Address | One `local@domain` that routes to one mailbox or to one group |
+| Identity | An address that a user may send as, with a display name |
+| State row | The per-user state of one message: its folder and its flags (`mail/states`) |
+| Folder | A per-user container of a mailbox: `inbox`, `sent`, `drafts`, `archive`, `junk`, `trash`, or a folder that the user made |
+| Transport | The outbound path of the deployment: `direct`, `relay` or `postmark` (section 16.1) |
+| Queue | The durable list of outbound messages that wait for delivery (section 16.2) |
+| Verdict | The result of the filter chain for one message: `accept`, `junk`, `reject`, `discard` (section 14) |
+| Auth results | The SPF, DKIM, DMARC and ARC results of one inbound message (section 12.4) |
+| iTIP handle | The pair of core traits through which `dav` sends invitations by mail and receives them from mail (section 22.1) |
+| The listen layer | The core crate `ferrobase-listen`: accept loops, caps, throttle, TLS and STARTTLS for Rust package listeners (section 8.1) |
+
+## 4. tinycld today and the Ferrobase mail package
+
+tinycld serves mail from the feature package `mail/server/*.go` and the core helpers `core/server/{mailer,mailproto,davauth,maildomains}`. The libraries are `go-smtp`, `go-imap/v2`, `bluemonday` and the Postmark REST API.
+
+| Area | tinycld today | Ferrobase `mail` |
+|---|---|---|
+| Storage of a message | Fields and files: `body_html`, `raw_headers`, one PocketBase file for each attachment (`mail/README.md:198-209`). IMAP FETCH builds RFC 5322 again from the fields (`mail/README.md:289`) | The raw bytes, one time, in the content-addressed store. An index row with byte ranges. FETCH serves the stored bytes (section 10) |
+| What FETCH keeps | A built message: DKIM signatures, S/MIME and PGP of the original fail | The exact bytes: a client can verify DKIM again, and S/MIME and PGP work |
+| DKIM signing of outbound mail | None: "signing is out of scope for v1" (`mail/server/smtp_provider.go:43-46`) | Keys made and rotated by the package; each direct and relay message is signed (section 16.7) |
+| Outbound queue and retries | None. A direct send runs once in the request (`core/server/mailer/smtp.go:88`); a failed send returns the error | A durable queue with backoff, a delay warning and DSN bounces (sections 16.2, 16.8) |
+| Outbound TLS | Opportunistic: a failed STARTTLS falls back to plain text (`core/server/mailer/smtp.go:197-200`) | STARTTLS, MTA-STS of the other domain, optional DANE (section 16.4) |
+| Inbound auth checks | None: no SPF, DKIM, DMARC or ARC on received mail | Each message, with the results stored and given to the filter chain (section 12.4) |
+| Spam and virus checks | None | A built-in filter, optional rspamd, ClamAV and a JS filter (section 14) |
+| Inbound webhook | The URL itself is the credential: "there's no signature" (`mail/README.md:250`; `mail/server/endpoints_inbound.go:37`) | A credential in a header, checked constant-time, never in the URL; a signature where the provider signs (section 13) |
+| Quota | One deployment-wide total from `total_size` (`mail/server/register.go:80-87`) | A quota for each mailbox, with standard SMTP and IMAP refusals (section 10.7) |
+| IMAP UIDs | One counter for each mailbox; a folder is a view (`mail/server/imap_uid.go:51`) | One UID space for each folder of each user, so a move gives a new UID as RFC 3501 requires (section 18.4) |
+| IMAP extensions | IDLE, UID validity (`mail/README.md:27`) | IDLE, MOVE, UIDPLUS, CONDSTORE, QRESYNC, ENABLE, LITERAL+, SPECIAL-USE, NAMESPACE, QUOTA (section 18.1) |
+| Per-user state | One row for each thread and user (`mail/README.md:210-214`) | One row for each message and user, so IMAP flags are exact (ruling 8) |
+| Sign-in of mail clients | The account password (`core/server/davauth/davauth.go:71`) | App passwords with the scope `mail`, or the account password with no second factor (dav-1a) |
+| TLS of mail ports | Cert files or autocert, by env (`core/server/mailproto/tls.go:145`) | The core certificate store and ACME: the mail host name joins `tls.domains` (section 8.3) |
+| Client setup | Autoconfig, Autodiscover, Apple profile (`mail/server/client_discovery.go:39`, `client_profile.go:40`) | The same, plus MTA-STS policy publication (sections 20.5, 21) |
+| Send limits and containment | `checkSendAllowed` (`mail/server/send_gate.go:53`), sender containment (`mail/server/sender_containment.go:38-56`) | The same gate and containment, ported (section 16.9) |
+
+What tinycld lacks that this package adds: DKIM signing, a durable outbound queue with retries and DSNs, SPF/DKIM/DMARC/ARC checks of inbound mail, a spam and virus filter chain, raw byte-exact storage, per-mailbox quotas, signed or header-authenticated webhooks, MTA-STS (publish and honour), per-folder IMAP UIDs and CONDSTORE/QRESYNC.
+
+How tinycld hosting routes ports (for reference only): a router holds ports 25, 465 and 993 and passes each org's connections to a Unix socket of that org's process (`hosting/tenantmain/tenantmain.go:173-175`); the mail package serves sockets that it is given (`mail/README.md:39`). Ferrobase has no such front until sub-project 9. Section 8.1 keeps the accept source behind a trait so that a later front can give connections to a shard.
+
+## 5. Owner decisions
+
+The owner made these decisions on 2026-12-17. They are approved. This section records them as given; later sections give the details.
+
+1. **The package.** Crate `ferrobase-pkg-mail`, package `mail`, cargo feature `pkg-mail` on by default, inactive until configured (the required settings are ruled in section 6.3). The package owns its schema as collections that apps and clients sync: domains, mailboxes (personal and shared), members (users and groups, with roles), addresses (one address to one mailbox or one group), identities (send-as), threads, messages (the index), per-user state (folder, read, starred and the other flags), and private tables for DKIM keys, the outbound queue and the IMAP UID state. The app adds UI and rules; the package registers hooks.
+2. **Storage.** The raw RFC 5322 bytes of each message are stored one time as a blob in the content-addressed files store. A small index holds the UI headers, the flags, the thread keys, a snippet of about 200 characters, and for each MIME part: the type, the name, the size, and the byte offset and length inside the raw blob. Bodies and attachments are read by byte range and decoded on read. Sanitized HTML is made at the first read and cached. IMAP FETCH serves the stored bytes (exact; DKIM verification again, S/MIME and PGP keep working). FTS covers the extracted text, attachments included.
+3. **The listen layer.** A core crate `ferrobase-listen`, used by mail: public binds through `listeners.bind` (the loopback-only rule is lifted for packages that declare listeners), TLS by SNI from the certificate store with a mail TLS configuration (no ALPN), STARTTLS (25, 587) and implicit TLS (465, 993), connection caps, a per-address throttle, an idle limit and handshake caps. The protocol state machines are Rust, in the mail package. App code joins through registries and hooks, not for each frame. The JS listeners of 3c stay deferred.
+4. **Inbound SMTP.** An own server on `smtp-proto` (0.2 or later; 0.1.x was AGPL). Port 25 as MX with STARTTLS, or a provider webhook (signed and verified, not a bare URL secret). For each message: SPF, DKIM, DMARC and ARC verification (`mail-auth`), stored on the message and usable by rules; a DNSBL lookup; a size cap; then the inbound filter hook (a registry): the built-in filter (auth results, the DMARC policy action, heuristics), optional rspamd, ClamAV or a JS filter. An unknown recipient gets `550 5.1.1`. Group addresses fan out; plus addressing; catch-alls.
+5. **Submission and IMAP.** Submission on 465 and 587 and IMAP on 993 (IMAP4rev1 with IDLE, MOVE, UIDPLUS, CONDSTORE, QRESYNC, ENABLE and LITERAL+, as `imap-codec` supports them), on `imap-codec` and `imap-next`. Sign-in through the Basic handle of dav-1a with the scope `mail` (app passwords, or the account password without a second factor; the tinycld guards). Submission checks MAIL FROM against the user's addresses and identities, and runs the send gate.
+6. **Outbound.** A provider interface with three transports, all built: direct to MX (own queue and MX selection, `lettre` for each delivery, DKIM signatures with `mail-auth`, retries with backoff, DSN bounces), a smarthost relay (it extends `ferrobase-mail`), and a provider API (Postmark first, with signed delivery, bounce and complaint webhooks). One transport for each deployment. A shared durable queue, send limits (hourly, daily) and sender containment (tinycld `send_gate`, `sender_containment`).
+7. **Domains.** tinycld parity (custom domains with MX, SPF, DKIM and DMARC checks and an hourly check again, coverage rules, identities), plus per-mailbox quotas, DKIM keys made and rotated by the package with the DNS records shown to the admin, catch-alls, plus addressing, and autoconfig, Autodiscover and Apple profiles for client setup.
+8. **Integration.** An iMIP handle that `dav` uses as an optional peer (outgoing invitations, and the hand-off of incoming REQUEST and REPLY; both directions are defined here; dav spec section 18.4 waits for this). Push for new mail through the core notify path. Live web updates through sync.
+9. **Crates.** `smtp-proto` 0.2 or later, `imap-codec` and `imap-next`, `mail-parser` (approved although it has unsafe SIMD code: it is a third-party crate), `mail-auth`, `lettre`, `hickory-resolver`. `viaspf` (GPL) is refused. No Stalwart server crate. A missing piece is vendored.
+10. **Controller rulings (accepted).** The mail host names join `tls.domains` automatically and get ACME certificates. The package publishes an MTA-STS policy and honours the MTA-STS policy of other domains on outbound mail. Outbound DANE is optional (a setting). The client UI waits until the tinycld port (APIs only now). No process-wide state (shards come later).
+
+## 6. The package
+
+### 6.1 The declaration
+
+| Field | Value |
+|---|---|
+| `name` | `mail` **[hard]** |
+| `crate_name` | `ferrobase-pkg-mail` (`crates/ferrobase-pkg-mail`) |
+| Cargo feature | `pkg-mail` of the binary, added to `default` (packages-4, section 26, 4b: "a product build adds `pkg-mail` and `pkg-dav` to `default` when those packages exist"). One line in `crates/ferrobase/src/rust_packages.rs:18-35` |
+| `version` | The crate version |
+| `peer_versions` | None. `dav` names `mail` as an optional peer, not the reverse (section 22.1) |
+| `schema` | `schema.ts` in the crate, compiled JSON checked in (packages-4, section 12.3). Section 9 |
+| `migrations` | `0001_mail.sql` (collections, private tables, the FTS objects of 1d) |
+| `private_tables` | `_mail_dkim_keys`, `_mail_queue`, `_mail_queue_rcpts`, `_mail_imap_folders`, `_mail_imap_uids`, `_mail_imap_vanished`, `_mail_send_log`, `_mail_mta_sts`, `_mail_webhook_events` (section 9.3) |
+| `registries` | `mail.filters`, `mail.delivered`, `mail.beforeSend`, `mail.extract` (section 23) |
+| `config` | Section 27 |
+| `secrets` | `relay.password`, `postmark.serverToken`, `postmark.webhookSecret`, `rspamd.password` (section 27) |
+| `required` | `hostname`, `outbound` (section 6.3) |
+| `listeners` | `smtp` (25, STARTTLS), `submission` (587, STARTTLS), `submissions` (465, implicit TLS), `imaps` (993, implicit TLS) **[hard]** |
+| `top_level_paths` | `/.well-known/mta-sts.txt`, `/.well-known/autoconfig`, `/mail/config-v1.1.xml`, `/autodiscover/autodiscover.xml`, `/Autodiscover/Autodiscover.xml` **[hard]** |
+| `capabilities` | `fetch: ["*"]` (MX hosts, MTA-STS policy hosts, the provider, rspamd); `listen` the four names |
+| `has_seed` | `true`: a seed with two domains, three users, a shared mailbox, a group and a small set of messages (section 28.6) |
+
+- The core `mail.*` keys of 1e-3 (the mailer of auth and of `mail.send`) are a different namespace. The package keys are `pkg.mail.*` (packages-4, section 26, 4b). The two never share a key.
+- The routes of the package are below `/api/mail/` (packages-4, section 12.6). `mail` is not a core segment of `/api/` (`crates/ferrobase/src/http.rs:24`: `auth`, `files`, `push`).
+- `/mail/config-v1.1.xml` is one exact path. It does not take the whole `/mail/` prefix: a declared path hides only the paths that belong to it (`crates/ferrobase/src/rust_runtime.rs:57-64`). So the client mount of a JS package named `webmail` or of the app is not touched.
+
+### 6.2 Installed and active
+
+- A Rust package is installed only when the app names it, or when a required peer needs it (packages-4, section 26, 4b). An app that wants mail names `mail` in its base set.
+- An installed `mail` with no value for a required key is **inactive** (packages-4, section 12.4). Its collections exist and sync; its routes answer 503 `package_inactive`; it binds no listener and starts no task.
+- An active `mail` starts its tasks (section 7.4) and serves each listener that the operator binds (section 8.2). A listener with no bind serves nothing. So an active package with no bind is a valid state: for example, the provider transport with the webhook inbound and no IMAP.
+
+### 6.3 The required settings
+
+| Key | Why it is required |
+|---|---|
+| `pkg.mail.hostname` | The DNS name of the mail server: the MX target, the EHLO name, the IMAP and SMTP host of clients, the `authserv-id` of Authentication-Results, and a TLS name (section 8.3). No safe default exists: a wrong name breaks delivery and TLS |
+| `pkg.mail.outbound` | `direct`, `relay` or `postmark`. The choice decides how the deployment's mail reaches the world and which DNS records the admin publishes. A default would send mail in a way that the operator did not choose |
+
+Each other key has a safe default (section 27). The inbound mode (`pkg.mail.inbound`) defaults to `smtp`; the listener of port 25 still serves only when the operator binds it.
+
+## 7. Architecture
+
+### 7.1 Layers
+
+```
+Sockets: listeners.bind → ferrobase-listen (core)          HTTP (axum, the core's port)
+ ├─ caps, throttle class L, handshake caps, idle limits     └─ /api/mail/…, top-level paths
+ ├─ TLS by SNI (mail TLS config) or STARTTLS                    ├─ webhooks (provider)
+ └─ Handler of each listener (crate ferrobase-pkg-mail)         ├─ send, drafts, parts, html, domains
+     ├─ smtp (25): smtp-proto session                           └─ autoconfig, autodiscover, MTA-STS
+     ├─ submission (587, 465): smtp-proto session + AUTH
+     └─ imaps (993): imap-codec + imap-next session
+
+Pipelines (crate ferrobase-pkg-mail)
+ ├─ inbound: parse (mail-parser) → auth (mail-auth over the Dns trait) → DNSBL → filters
+ │            → route (addresses, plus, catch-all, groups) → quota → store → deliver
+ ├─ outbound: build or accept raw → send gate → DKIM sign (mail-auth) → queue
+ │            → transport: direct (MX, lettre, MTA-STS, DANE) | relay (ferrobase-mail) | postmark
+ ├─ IMAP view: folders, UID maps, CONDSTORE/QRESYNC, IDLE
+ └─ domains: DNS checks, DKIM keys, coverage, MTA-STS policy
+
+Core handles used: Basic verify (dav-1a), as_user and system (dav-1b), files (dav-1b),
+change sequence and departures (dav-1b), seal and mac, push, user admin, change follower,
+typed peer handles, TLS names (section 8)
+```
+
+### 7.2 One inbound message (port 25)
+
+1. The listen layer accepts the TCP connection. It checks the caps and the throttle class L (section 8.1). A refusal closes the socket with no byte.
+2. The SMTP session sends `220`. EHLO offers STARTTLS. The client upgrades (STARTTLS is offered on port 25, not required: RFC 3207, section 4).
+3. MAIL FROM and RCPT TO: each recipient is resolved (section 11). An unknown recipient gets `550 5.1.1`. A known recipient whose mailbox is full gets `452 4.2.2`. The DNSBL result of the client address is known before the first RCPT (section 12.3).
+4. DATA: the bytes stream to a temp file with the size cap. The end of DATA runs SPF, DKIM, DMARC and ARC (section 12.4), then the filter chain (section 14).
+5. A `reject` verdict answers `550 5.7.1` and stores nothing. Else the package writes the raw blob one time, then an index row, a thread and state rows for each target mailbox, in one transaction for each mailbox (section 15). Then it answers `250 2.0.0`.
+6. After the commit: the `mail.delivered` registry, the iTIP hand-off (section 22.1), the push batch (section 22.2), and the IDLE wake-up of IMAP sessions (section 18.8). Sync sends the new rows to the web app.
+
+### 7.3 Threads
+
+- `PackageDb` and the handles of dav-1b block the thread (`crates/ferrobase-data/src/package_scope.rs:13-14`). The package runs each database call in `spawn_blocking`, as `dav` does.
+- Parsing a message (`mail-parser`), text extraction, HTML sanitizing and DKIM signing of a large message run in `spawn_blocking`.
+- Network work (SMTP, IMAP, DNS, outbound delivery, webhooks) is async.
+
+### 7.4 State
+
+- The package keeps no `static` value, no global cache and no process-wide lock (master spec, section 12, rule of 2026-12-15; owner decision 10).
+- These are fields of the package instance, which is a value of the app object (`RustPackages`): the queue worker, the domain check task, the push batch buffers, the IMAP session table for IDLE, the DKIM key cache, the DNS resolver, the listen handles. In shard mode each org has its own app object and so its own values.
+- Durable state is in the database: the collections (section 9.1) and the private tables (section 9.3). A restart loses only the push batch buffers (at most one batch period of pushes; ruling 37) and open connections.
+
+## 8. New core features
+
+These are core features. `mail` uses them first. Each has tests in the core with the test package `fbtest`, not with `mail`: the core names no package. They are built in plan parts mail-1a and mail-1b (section 29).
+
+### 8.1 The listen layer: `ferrobase-listen`
+
+3c (section 8.1) named this crate for JS listeners. Owner decision 3 builds it now for Rust package listeners, with no QuickJS. The JS half of 3c stays deferred.
+
+```rust
+pub enum TlsMode { Implicit, StartTls, Plain }
+
+pub struct ListenLimits {
+    pub max_open: usize,            // open connections of the listener
+    pub max_per_peer: usize,        // open connections of one address (/32, or /64 for IPv6)
+    pub pending_handshakes: usize,  // connections in a TLS handshake at one time (256)
+    pub handshake: Duration,        // the limit of one handshake (10 s)
+}
+
+pub trait Handler: Send + Sync + 'static {
+    fn serve(&self, conn: Conn) -> BoxFuture<'static, ()>;
+}
+
+pub struct Conn { /* AsyncRead + AsyncWrite */ }
+impl Conn {
+    pub fn peer(&self) -> SocketAddr;
+    pub fn local(&self) -> SocketAddr;
+    pub fn tls(&self) -> Option<&TlsInfo>;            // server name, version, cipher suite
+    pub async fn start_tls(self) -> Result<Conn, ListenError>;   // StartTls mode only, one time
+    pub fn read_idle(&mut self, limit: Duration);     // the idle limit of the next read
+}
+
+pub struct Listener { /* the accept loops of one socket */ }
+impl Listener {
+    pub fn serve(socket: std::net::TcpListener, mode: TlsMode, tls: Option<MailTls>,
+                 limits: ListenLimits, throttle: Arc<dyn ConnThrottle>, handler: Arc<dyn Handler>,
+                 stop: watch::Receiver<bool>) -> Listener;
+    pub fn counts(&self) -> ListenerCounts;           // open, accepted, refused by reason, closed by reason
+    pub async fn stop(self, grace: Duration);
+}
+```
+
+- **Caps.** The connection cap of 1e-8 (`ConnCap`, `crates/ferrobase-tls/src/conn_cap.rs:83-106`) counts the open connections of the listener and of one peer. A connection over a cap closes with no byte, and the counts say why.
+- **Throttle.** A new class L of the 1c throttle: each accepted connection, by peer address, 600 in 5 minutes (3c, section 8.11). A connection above it closes with no byte.
+- **Handshakes.** At most `pending_handshakes` connections are in a TLS handshake at one time. A place is taken before the accept (the model of 1e-8, ruling 9; `crates/ferrobase-tls/src/listener.rs:27-55`). A handshake longer than `handshake` closes the connection. A failed handshake is one `debug` line with no other text.
+- **STARTTLS.** A `StartTls` listener gives the handler a plain `Conn`. The handler calls `start_tls` after its protocol says so. The listen layer refuses a second call, and it drops each byte that the client sent after the STARTTLS command and before the handshake (the "STARTTLS command injection" fault, CVE-2011-0411). The handler must have read exactly the command line; the layer checks that its read buffer is empty.
+- **Idle.** Each read has the idle limit that the handler set. A read past it ends the connection with a protocol close text that the handler gave (`421 4.4.2` for SMTP, `* BYE` for IMAP).
+- **Stop.** At the stop of the package or of `serve`, the layer stops accepting, tells each handler (a `watch`), waits `grace` (default 5 s), then closes each connection.
+- **Accept source.** The accept loop reads connections from a trait `Accept` (a `TcpListener` today). A later shard front gives connections through the same trait.
+- **Logs.** No log line holds a byte of a connection. The peer address is in `debug` lines only.
+
+### 8.2 `listeners.bind` with TLS
+
+Today a bind has one form, `<package>.<name>=<loopback address>:<port>/plain`, and each other form is `listener_needs_tls` (`crates/ferrobase/src/listener_settings.rs:51-67`). The change:
+
+| Form | Meaning |
+|---|---|
+| `<package>.<name>` | Bind each address of `tls.bind` on the port of the declaration, with the TLS mode of the declaration |
+| `<package>.<name>=<address>:<port>` | Bind one address (any address), with the TLS mode of the declaration |
+| `<package>.<name>=<loopback address>:<port>/plain` | As today: plain, loopback only. A `StartTls` listener in this form offers no STARTTLS |
+
+- `ListenerDecl` (`crates/ferrobase-packages/src/rust.rs:38-43`) gains `tls: ListenerTls` with `Implicit` or `StartTls`. A Rust listener with no TLS mode can use the `/plain` form only.
+- A TLS form needs `tls.mode` `acme` or `files`. Else the start stops with `listener_needs_tls`, with the key and the value.
+- A TLS form of a JS listener stays `listener_needs_tls` (3c-3 is deferred).
+- A port below 1024 needs `CAP_NET_BIND_SERVICE`. A refusal of the OS is `listener_bind` with the OS error (3c, section 8.2). The README says so.
+- The checks of `check_binds` (`listener_settings.rs:127-158`) stay: `listener_unknown`, `listener_port_conflict` (also against `tls.port` and `tls.httpPort` on overlapping addresses), a name bound two times. An IPv6 address is bound with `IPV6_V6ONLY`.
+- `dev` and `test-server` bind each listener of an active package on `127.0.0.1` with a free port, plain, as 4b does. The ready line has the `listeners` map.
+
+### 8.3 The mail TLS configuration and TLS names
+
+- **The configuration.** `ferrobase_tls::listener::mail_server_config(resolver, default_name)`: `ring`, TLS 1.2 and 1.3, no client certificate, **no ALPN** (a client's ALPN offer is ignored), and a resolver that gives the certificate of the server name of the client. The HTTPS configuration has ALPN `[http/1.1, acme-tls/1]` (`crates/ferrobase-tls/src/listener.rs:61-68`); the mail configuration never serves `acme-tls/1`, so a TLS-ALPN-01 challenge is never answered on a mail port.
+- **No server name.** Many SMTP clients send no SNI. The core resolver gives the first name of `tls.domains` then (`crates/ferrobase-tls/src/resolver.rs:109-119`). The mail resolver gives the certificate of `pkg.mail.hostname` then.
+- **An unknown server name** aborts the handshake, as on the HTTPS listener (1e-8, ruling 12).
+- **Renewal.** The resolver reads the watch of each name (`Tls::certificate`, `crates/ferrobase-tls/src/service.rs:176`), so a renewal reaches the next handshake. An open connection keeps its session.
+- **Static names.** A Rust package can give TLS names at start: `RustPackage::tls_names(&Settings) -> Vec<String>`. The binary adds them to `tls.domains` before `Tls::start` (`crates/ferrobase/src/tls_service.rs:217`), after the names of the operator, with no duplicate. `mail` gives `pkg.mail.hostname`. In `files` mode the operator's certificate must cover the name; else the start stops with the 1e-8 error `NotNamed`.
+- **Dynamic names.** A domain that an admin adds at run time needs `mta-sts.<domain>` and `autoconfig.<domain>` (sections 20.5, 21). `Tls::request_name(name) -> Result<watch::Receiver<…>, TlsError>` adds a name to the resolver and orders its certificate in `acme` mode. The names are kept in a new core table `_tls_names (name, package, added_at)`, so a restart orders them again. `Tls::release_name(name)` removes one. The resolver today has a fixed list of slots (`resolver.rs:19-38`); it becomes a map behind a lock that no handshake holds across an `await`. In `files` mode a request is refused with `TlsError::NamesFixed`, and `mail` writes the `warn` line `mail_tls_name_missing` with the name (ruling 13).
+- A name is checked before an order: a DNS name of 1 to 253 bytes, not an IP address, and (for `mail`) a name below a domain of `mail/domains` whose DNS check found the record that points it at the server. So a user cannot make the server order certificates for names that it does not serve.
+
+### 8.4 Package handles
+
+dav-1a and dav-1b add `auth()`, `as_user()`, `system()`, `files()` and `changes()` to `PackageContext`. `mail` uses each of them. mail-1b adds these:
+
+| Handle | API | Why `mail` needs it |
+|---|---|---|
+| `seal()` | `seal(label, aad, bytes) -> Vec<u8>`, `open(label, aad, sealed) -> Zeroizing<Vec<u8>>` | DKIM private keys at rest. XChaCha20-Poly1305 with the sub-key of the HKDF label `ferrobase/1/wrap/pkg/<package>/<label>`, as `_secrets` (1e-1, section 5.5). A private table that holds sealed values is listed in `PackageDecl::wrapped_tables`, so a rotation of the master key seals each value again |
+| `mac()` | `sign(label, bytes) -> [u8; 32]`, `verify(label, bytes, mac) -> bool` (constant time) | The profile token of section 21.3 and the webhook credential of section 13. Sub-key `ferrobase/1/mac/pkg/<package>/<label>` |
+| `push()` | `send(PushRequest) -> PushCount` | New-mail pushes (section 22.2) and the containment notice to admins (section 16.9). The `Pusher` of 1e-7, with `push.sendsPerMinute` |
+| `users()` | `disable(user, reason) -> Result<bool, …>`, `admins() -> Vec<UserId>` | Sender containment disables an account (section 16.9). A disable through this handle writes an auth event with the actor `package:mail` |
+| `follow()` | `follow(after_seq) -> Stream<ChangeBatch>` of the package's own collections | IDLE, thread summaries and UID maps react to writes of the web app (sections 15.4, 18.8). It reads the change capture of 1a, as packages-4 section 12.2 says ("a change stream of the package's own collections") |
+| `handles()` | `PackagePool::handle::<T>(package) -> Option<Arc<T>>` for a typed handle that a Rust package gives | The iTIP handle between `mail` and `dav` (section 22.1) |
+| `clock()` | The database clock | Queue times, DKIM rotation, tokens; the test clock in tests |
+
+- Each handle is `None` in a context that the binary made without it, as `auth()` of dav-1a (its ruling 19).
+- `users().disable` is a narrow write. It cannot enable, delete or change a role. The core refuses a disable of the last owner of the org.
+- **Typed peer handles.** `RustPackage::handles(&self, cx) -> PackageHandles` gives typed values (`Arc<dyn ItipTransport>`, `Arc<dyn ItipReceiver>`). The traits live in the core crate `ferrobase-packages` under the module `itip` (generic RFC 6047 terms; no package name). `PackagePool::handle::<T>(package)` gives the handle of an installed, active package, else `None`. A JS package cannot give or take one.
+
+### 8.5 What `mail` reuses from dav-1
+
+| dav-1 part | What `mail` uses |
+|---|---|
+| dav-1a | `Auth::verify_basic(name, password, BasicProtocol::Mail, peer)`, the credential cache, the core collection `app_passwords` with the scope `mail` (dav spec section 29). A Basic user acts with the session kind `server` (dav-1a plan, ruling 15) |
+| dav-1b | `as_user(user)` for each IMAP and submission write of a user; `system()` for delivery and the writes that the package's own access logic decides (section 15.1); `files()` for the raw blobs and the HTML cache; `changes().watch` and departures for the IMAP UID maps (section 18.4) |
+| dav-1c | `call_registry_of` is not used: each `mail.*` registry call goes to each entry (section 23) |
+
+## 9. Schema
+
+### 9.1 Collections **[hard]**
+
+Each collection is `mail/<name>` in JS and `mail_<name>` in SQL. Columns `id`, `_version`, `_seq` are added by the core. "Server" in a rule column means: no client write; only the package writes.
+
+| Collection | Fields | Unique and other indexes | Read rule | Client writes |
+|---|---|---|---|---|
+| `domains` | `name` (text, lower case, punycode), `status` (`pending`, `active`, `failing`), `checks` (json: section 20.2), `checked_at` (date), `coverage` (`everyone`, `groups`, `manual`), `inbound` (bool, default true), `outbound` (bool, default true) | `name` | Each signed-in user | Admin: create, delete, `coverage`. Server: the rest |
+| `domain_groups` | `domain`, `group` | (`domain`, `group`) | Each signed-in user | Admin |
+| `groups` | `name`, `description` | `name` | Each signed-in user | Admin |
+| `group_members` | `group`, `user` | (`group`, `user`) | Each signed-in user | Admin |
+| `mailboxes` | `kind` (`personal`, `shared`), `name`, `display_name`, `owner` (users; personal only; `onDelete: cascade`), `quota_bytes` (int, null: the default), `used_bytes` (int), `message_count` (int) | `owner` | A member (section 9.2) | Admin: create and delete of a shared mailbox, `name`, `display_name`, `quota_bytes`. Server: the rest |
+| `members` | `mailbox`, `user` (nullable), `group` (nullable), `role` (`owner`, `member`, `reader`) | (`mailbox`, `user`, `group`); exactly one of `user`, `group` | A member of the mailbox | Admin, or an `owner` of the mailbox |
+| `addresses` | `local_part` (text, lower case; `*` is the catch-all), `domain`, `mailbox` (nullable), `group` (nullable), `source` (`manual`, `rule`) | (`local_part`, `domain`); exactly one of `mailbox`, `group` | Each signed-in user | Admin; an `owner` of a shared mailbox for its own addresses. Server: `source = 'rule'` rows |
+| `profiles` | `user` (`onDelete: cascade`), `email_name`, `inbox` (mailbox), `default_identity`, `notify` (`all`, `off`) | `user`; `email_name` | The user; an admin | The user: `default_identity`, `notify`. Admin: `email_name`. Server: the rest |
+| `identities` | `user`, `address`, `display_name` | (`user`, `address`) | The user | The user (the rule checks that the address belongs to a mailbox where the user is `owner` or `member`) |
+| `folders` | `user`, `mailbox`, `name`, `special` (`inbox`, `sent`, `drafts`, `archive`, `junk`, `trash`, or null), `subscribed` (bool) | (`user`, `mailbox`, `name`); (`user`, `mailbox`, `special`) | The user | The user: create, rename and delete of a folder with no `special`. Server: the special folders |
+| `threads` | `mailbox`, `subject` (normalized), `snippet`, `latest_at`, `message_count`, `has_attachments`, `participants` (text) | (`mailbox`, `latest_at`) | A member | Server |
+| `messages` | Section 9.4 | Section 9.4 | A member of `mailbox` | Server (drafts and sends go through routes, section 16.10) |
+| `states` | `message`, `user`, `mailbox`, `thread`, `folder`, `seen`, `flagged`, `answered`, `draft`, `deleted` (each bool), `keywords` (text: names with one space between, at most 32), `received_at` (date, copied) | (`message`, `user`); (`folder`, `received_at`); (`user`, `thread`) | The user | The user: `folder` (a folder of the same user and mailbox), the flags, `keywords`. Server: create, delete |
+| `thread_states` | `thread`, `user`, `mailbox`, `latest_at`, `unread`, `total`, `flagged`, `folders` (text: the special names of the folders that hold the user's messages of the thread) | (`thread`, `user`); (`user`, `mailbox`, `latest_at`) | The user | Server (derived, section 15.4) |
+| `deliveries` | `message`, `recipient` (text), `status` (`queued`, `sent`, `delivered`, `deferred`, `bounced`, `complaint`, `refused`), `code` (text, the enhanced status code), `detail` (text, at most 500 characters), `attempts`, `next_at`, `updated_at` | (`message`, `recipient`) | A member of the message's mailbox | Server |
+
+- A collection rule is in `schema.ts` of the crate. The app cannot change a rule of a collection that it does not own. It adds its own collections and its own hooks on these collections (packages-4, section 10.3).
+- The `admin` test in rules is the core role test (`_user.role` is `owner` or `admin`).
+- A `reader` member can read and change only its own `states` rows. It cannot send and cannot change mailbox data (ruling 9).
+
+### 9.2 The membership rule
+
+A user is a member of a mailbox when a `members` row has the user, or has a group with a `group_members` row of the user. The read rule of each mailbox-scoped collection is a subquery of this form on `members` and `group_members`. The package keeps no copy of group membership in `members` (tinycld has derived rows, `mail/README.md:179-183`); one rule reads both (ruling 10).
+
+### 9.3 Private tables **[hard]**
+
+| Table | Columns | Keys | Purpose |
+|---|---|---|---|
+| `_mail_dkim_keys` | `id`, `domain`, `selector`, `algorithm` (`rsa-sha256`), `private_key` (sealed), `public_key` (DER, base64), `state` (`published`, `active`, `retiring`, `retired`), `created_at`, `active_at`, `retire_at` | PK `id`; unique (`domain`, `selector`) | Section 20.3 |
+| `_mail_queue` | `id`, `message` (message id, nullable for a DSN), `blob` (file id of the bytes to send), `sender` (MAIL FROM), `user`, `created_at`, `expires_at`, `require_tls` (bool) | PK `id` | Section 16.2 |
+| `_mail_queue_rcpts` | `queue`, `recipient`, `domain`, `status`, `attempts`, `next_at`, `last_code`, `last_at`, `warned` (bool) | PK (`queue`, `recipient`); index (`status`, `next_at`); index `domain` | Section 16.2 |
+| `_mail_imap_folders` | `user`, `folder`, `uid_validity`, `uid_next`, `synced_seq`, `database_id` | PK (`user`, `folder`) | Section 18.4 |
+| `_mail_imap_uids` | `user`, `folder`, `uid`, `state` (state row id), `message`, `modseq` | PK (`user`, `folder`, `uid`); unique (`user`, `folder`, `state`) | Section 18.4 |
+| `_mail_imap_vanished` | `user`, `folder`, `uid`, `modseq`, `at` | PK (`user`, `folder`, `uid`) | QRESYNC (section 18.5) |
+| `_mail_send_log` | `user`, `at`, `recipients` | index (`user`, `at`); index `at` | The send gate (section 16.9) |
+| `_mail_mta_sts` | `domain`, `policy_id`, `mode`, `mx` (json), `max_age`, `fetched_at` | PK `domain` | The outbound policy cache (section 16.4) |
+| `_mail_webhook_events` | `provider`, `event_id`, `at` | PK (`provider`, `event_id`) | Idempotent webhook events (section 13) |
+
+- `_mail_dkim_keys` is in `wrapped_tables` (section 8.4).
+- Each private table is trimmed by a package task: `_mail_send_log` after 2 days, `_mail_imap_vanished` after `qresyncRetention`, `_mail_webhook_events` after 7 days, `_mail_mta_sts` at `max_age`.
+
+### 9.4 `messages` **[hard]**
+
+| Field | Type | Meaning |
+|---|---|---|
+| `mailbox`, `thread` | relation | The copy's mailbox and thread |
+| `raw` | file | The raw blob (section 10.1) |
+| `size` | int | Bytes of the raw message (RFC 822 size) |
+| `direction` | `in`, `out`, `draft` | Received, sent, or a draft |
+| `message_id`, `in_reply_to` | text | Without angle brackets; at most 998 characters |
+| `references` | text | The last 20 ids of `References`, with one space between |
+| `subject` | text | Decoded, at most 1,000 characters |
+| `from_name`, `from_address`, `reply_to` | text | The first `From` mailbox, decoded |
+| `to_text`, `cc_text` | text | Decoded display forms, at most 4,000 characters each |
+| `date` | date | The `Date` header; the receipt time when it is missing or bad |
+| `received_at` | date | The time of the commit |
+| `snippet` | text | The first 200 characters of the body text, white space folded |
+| `has_attachments` | bool | A part with disposition `attachment`, or a named part that is not text |
+| `parts` | json | The part list (section 10.2) |
+| `auth` | json | The auth results (section 12.4); empty for `out` and `draft` |
+| `verdict`, `score` | text, number | The filter result (section 14) |
+| `envelope_from` | text | The MAIL FROM of an inbound message |
+| `delivered_to` | relation `addresses` | The address through which this copy came (nullable) |
+| `sent_by` | relation `users` | The user who sent an `out` message, or wrote a `draft` |
+| `html`, `html_version` | file, int | The sanitized HTML cache (section 10.5) |
+| `body_text`, `attachment_text` | text | The extracted text for search (section 10.6) |
+| `search` | 1d index | `fields: ['subject', 'from_address', 'from_name', 'to_text', 'body_text', 'attachment_text']`, `analyzer: 'words'` |
+
+Indexes: (`mailbox`, `message_id`); (`thread`, `date`); (`mailbox`, `received_at`); `raw`.
+
+## 10. Storage of a message
+
+### 10.1 The raw blob **[hard]**
+
+- The raw blob is the bytes that the client or the sending server gave, with a block of trace headers at the top that the package adds at receipt: `Return-Path`, `Received` (one line for this hop), and `Authentication-Results` with the `authserv-id` `pkg.mail.hostname`.
+- The trace block is the same for each recipient of one SMTP transaction, so all copies of one inbound message share **one** blob. The address of each copy is the index field `delivered_to`, not a header (ruling 3).
+- An `Authentication-Results` header of the received bytes that has our `authserv-id` is removed before the store (RFC 8601, section 5). This is the only change of received bytes (ruling 4).
+- The store is the files service of 1e-2 through `PackageContext::files()` (dav-1b): the bytes stream to a temp file with their SHA-256, and two equal byte strings keep one blob. Each index row has its own `_files` record; a copy for another mailbox is `duplicate(record)` (dav spec section 8.3), so no bytes are copied.
+- A sent message: the blob is the bytes that go to the transport, DKIM signature included (section 16.7). A draft: the bytes that the package built or that the client appended.
+- A blob is never changed. A changed draft is a new blob and a new index row; the old row is deleted.
+
+### 10.2 The part list **[hard]**
+
+`mail-parser` gives the MIME tree with the byte offsets of each part. The package writes one entry for each leaf part and each `message/rfc822` part, in the order of the tree, at most `maxIndexedParts` (default 256) entries:
+
+```json
+{ "id": "1.2", "type": "text/html", "charset": "utf-8", "encoding": "quoted-printable",
+  "disposition": "inline", "name": null, "cid": "img1@x", "size": 18342,
+  "header": [1203, 211], "body": [1414, 24310] }
+```
+
+- `id` is the IMAP part number (RFC 3501, section 6.4.5).
+- `header` and `body` are the byte offset and the length inside the raw blob. `body` is the encoded body of the part, so `BODY[1.2]` of IMAP is exactly that range.
+- `size` is the decoded size, an estimate for base64 (three quarters of the encoded length, less the line ends).
+- A message with more parts than the limit keeps the first `maxIndexedParts`. The raw blob keeps all, and IMAP FETCH of a later part reads the raw message again (section 18.6).
+- A part that `mail-parser` cannot parse is one entry of type `application/octet-stream` that covers its bytes.
+
+### 10.3 Reads
+
+- `GET /api/mail/messages/<id>/parts/<part id>` reads the `body` range of the blob through `files().open(record, range)`, decodes the transfer encoding and, for text, the charset to UTF-8. It streams the answer with the part's type. The rule of the row decides access: a user who cannot read the row gets 404.
+- An attachment answer has `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and the sandbox CSP of 1e-2 (section 6.3 of 1e). HTML and SVG parts are never inline.
+- `GET /api/mail/messages/<id>/raw` gives the raw blob (for "show original" and export).
+- A part with the verdict `virus` gives 403 `mail_part_blocked`.
+
+### 10.4 The index at receipt
+
+The package parses the message one time, in `spawn_blocking`, and writes the index fields of section 9.4. A message that does not parse at all is stored with the headers it could read, one part that covers the body, and the verdict of the filters. Nothing is dropped because it does not parse (ruling 5).
+
+### 10.5 The HTML cache
+
+- The first read of `GET /api/mail/messages/<id>/html` sanitizes the HTML body (the first `text/html` part of the main alternative), and writes it as a file in the field `html`, with `html_version` = the sanitizer version. The write uses `system()` (section 15.1).
+- A later read with the same `html_version` serves the file. A new sanitizer version makes the cache again at the next read.
+- The sanitizer is `ammonia` (MIT or Apache-2.0) with a fixed policy: tables and inline styles of common elements are kept; scripts, forms, frames, event attributes and unsafe URL schemes go. `cid:` URLs become `/api/mail/messages/<id>/parts/<part id>` links. An external image URL is kept as `data-src` and is not loaded by the answer; the app decides about remote images (tinycld's image proxy is app work, section 2).
+- The answer has `Content-Security-Policy: sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'` and `X-Content-Type-Options: nosniff`.
+- Copies of one message in many mailboxes make the same sanitized bytes, so the files store keeps one blob of it.
+
+### 10.6 Search
+
+- `body_text` is the text of the main body: the `text/plain` part, else the HTML part converted to text. `attachment_text` is the extracted text of each other part, joined with a blank line.
+- Built-in extractors: `text/*`, HTML, `message/rfc822` (its headers and body, one level), OOXML (`docx`, `xlsx`, `pptx`) and ODF (`odt`, `ods`, `odp`) by their XML. Other types go to the `mail.extract` registry when an entry exists for the type (section 23).
+- The text of one message is cut at `maxIndexedTextBytes` (default 1 MiB) for each of the two fields, at a character boundary.
+- The FTS index is the 1d index of `messages` (section 9.4). A search is a sync subscription with `search` on `mail/messages`, with the read rule of the row (1d, section 9). 1d has no rank; the app orders by `date` (1d, section 2).
+- Extraction runs at receipt for small parts. A part above `extractInlineBytes` (default 2 MiB) is extracted by a package job after the commit, which updates the two fields with `system()`.
+
+### 10.7 Quota
+
+- Each mailbox has `quota_bytes` (null: `pkg.mail.defaultQuotaMb`; 0: no quota) and `used_bytes`. `used_bytes` is the sum of `size` of the mailbox's messages. The package changes it in the same transaction as each insert or delete of a `messages` row (ruling 6).
+- A copy in each of three mailboxes counts three times, one in each mailbox, although the blob is stored one time. The quota is a promise to the mailbox, not a count of disk bytes (ruling 7).
+- **Inbound SMTP.** At RCPT, a mailbox whose `used_bytes` is at or above `quota_bytes` gives `452 4.2.2 Mailbox full`. A message with a `SIZE` parameter that is larger than the space left also gives `452 4.2.2`. A mailbox below its quota takes a message that puts it above (a grace of one message), so a DATA reply never differs between recipients.
+- **Webhook inbound.** A full mailbox gets no copy, and the webhook answer names the recipient (section 13.3).
+- **IMAP APPEND, COPY, MOVE into another mailbox, submission (the Sent copy), web send and drafts.** Over the quota: IMAP `NO [OVERQUOTA]` (RFC 9208), SMTP `552 5.2.2`, HTTP 507 `mail_quota_exceeded`. A send over the quota is refused before the queue, because the Sent copy is part of the send.
+- IMAP `GETQUOTAROOT` gives the mailbox's root with `STORAGE` in KiB (section 18.1).
+
+## 11. Addresses and routing
+
+### 11.1 Resolution of one recipient
+
+For a recipient `local@domain` (the local part in lower case, the domain in lower case and punycode):
+
+1. `domain` must be a row of `mail/domains` with `inbound = true`. Else the address is not ours (`550 5.7.1 Relay access denied` on port 25).
+2. An `addresses` row of (`local`, `domain`) gives its mailbox or group.
+3. Else, when `local` has the separator `pkg.mail.plusSeparator` (default `+`), the part before the first separator is tried in step 2. The tag is kept in the index for the app (`delivered_to` is the base address).
+4. Else the catch-all row (`*`, `domain`) gives its mailbox or group.
+5. Else the address is unknown: `550 5.1.1 No such user`.
+
+- `postmaster@<domain>` and `abuse@<domain>` resolve for each domain. When no row exists, they go to each admin's personal mailbox (RFC 5321, section 4.5.1; RFC 2142).
+- A lookup that fails (a database error) gives `451 4.3.0` and the sender tries again.
+
+### 11.2 Groups
+
+- A group address resolves to the personal mailbox of each member of the group. A member with no personal mailbox is skipped.
+- A group with no member that can receive is unknown (`550 5.1.1`), as tinycld (`mail/server/smtp_inbound_server.go:236-241`).
+- One mailbox that two recipients of one transaction reach stores one copy. Its `delivered_to` is the first address in RCPT order.
+- A group cannot send: no identity can name a group address.
+
+### 11.3 Coverage and profiles
+
+- Each user who is not a guest has a `profiles` row with an `email_name` and a personal mailbox, made by the package. `email_name` starts as the local part of the user's email, else the username, made unique with a number.
+- A domain's `coverage` decides who gets `<email_name>@<domain>` automatically: `everyone`, the members of `domain_groups`, or nobody (`manual`). These rows have `source = 'rule'`.
+- The **reconciler** makes and removes the profiles and the `rule` addresses. It runs at start, every hour, after a change of a `domains`, `domain_groups`, `groups` or `group_members` row (through `follow()`), and at the first sign-in of a user to IMAP or submission. A new user can wait for the next run (ruling 11). A `manual` row is never removed by the reconciler.
+- A change of `email_name` by an admin moves the user's `rule` addresses and keeps the old address as a `manual` address of the same mailbox, so mail to it still arrives (as tinycld `username_follow.go`).
+- A deleted user: the personal mailbox, its messages, and its rows go by `onDelete: cascade` from `mailboxes.owner`. The blobs go at the next file trim. Shared mailboxes keep their messages; a shared mailbox never loses its last `owner` member (a guard of the package refuses that delete with `mail_last_owner`).
+
+## 12. Inbound SMTP (port 25)
+
+### 12.1 The session
+
+- `smtp-proto` parses the commands and writes the replies. The session is the package's state machine.
+- Greeting: `220 <hostname> ESMTP`. EHLO answers `PIPELINING`, `SIZE <maxMessageBytes>`, `8BITMIME`, `SMTPUTF8`, `ENHANCEDSTATUSCODES`, `CHUNKING`, and `STARTTLS` before TLS. No `AUTH` on port 25.
+- The HELO or EHLO name is kept for SPF. A bad syntax gives `501 5.5.4`.
+- At most `maxRecipients` (default 100) RCPT in one transaction: then `452 4.5.3`.
+- DATA and BDAT stream to a temp file through the files handle. Over `maxMessageBytes` (default 25 MiB, the value of tinycld: `mail/server/smtp_inbound_server.go:92`): `552 5.3.4`, and the bytes are dropped.
+- More than `maxReceivedHeaders` (default 100) `Received` headers: `554 5.4.6` (a mail loop; RFC 5321, section 6.3).
+- Idle limit `smtpIdle` (default 5 minutes, RFC 5321, section 4.5.3.2): `421 4.4.2` and close.
+- At the stop of the package, an idle session gets `421 4.3.2` and a session in DATA gets the same when its DATA ends.
+
+### 12.2 TLS on port 25
+
+- STARTTLS is offered and not required. A public MX must accept plain text (RFC 3207, section 4), and most senders upgrade.
+- The certificate is that of the client's server name, else of `pkg.mail.hostname` (section 8.3).
+- The TLS version and cipher go into the `Received` line (`with ESMTPS`).
+
+### 12.3 DNSBL
+
+- `pkg.mail.dnsbl.zones` lists the DNSBL zones (default empty: public resolvers are often blocked by DNSBL operators, and a zone often needs an agreement). For each zone the package looks up the reversed client address below the zone, before the first RCPT reply.
+- `pkg.mail.dnsbl.action`: `reject` (default) or `score`. `reject` gives `550 5.7.1 Client address listed by <zone>` to each RCPT, except `postmaster@` and `abuse@`. `score` adds `dnsbl.score` (default 5) to the built-in filter's score.
+- A lookup that fails or times out counts as "not listed", with one `debug` line.
+
+### 12.4 Auth results
+
+At the end of DATA, `mail-auth` checks the message with the client address, the HELO name, the MAIL FROM and the raw bytes:
+
+| Check | Result stored | Notes |
+|---|---|---|
+| SPF (RFC 7208) | `spf.result` (`pass`, `fail`, `softfail`, `neutral`, `none`, `temperror`, `permerror`), `spf.domain` | Of MAIL FROM, else of HELO |
+| DKIM (RFC 6376) | `dkim`: a list of `{ result, domain, selector }`, at most 10 signatures | Each signature checked; above 10, the rest are `neutral` |
+| DMARC (RFC 7489) | `dmarc.result`, `dmarc.policy` (`none`, `quarantine`, `reject`), `dmarc.domain`, `dmarc.aligned` (`spf`, `dkim`, both, none) | The `From` domain |
+| ARC (RFC 8617) | `arc.result` (`pass`, `fail`, `none`), `arc.sealers` (the `d=` of each valid ARC set) | Read only; the package does not seal |
+| iprev | `iprev.result`, `iprev.name` | The reverse name of the client, checked forward |
+
+- The results go into the `auth` field of each index row and into the `Authentication-Results` header of the trace block.
+- **The DMARC action.** A DMARC `fail` with `p=reject`: `550 5.7.1` when `pkg.mail.dmarcReject` is `reject` (default), else the verdict `junk`. With `p=quarantine`: the verdict `junk`. The built-in filter applies it (section 14.1).
+- **ARC override.** A DMARC `fail` with an ARC `pass` whose newest sealer is in `pkg.mail.arcTrustedSealers` (default empty) is treated as `pass` for the action. The `auth` field records `dmarc.override: "arc"`. This saves mailing lists and forwarders that the operator trusts.
+
+### 12.5 The end of DATA
+
+1. Auth results (section 12.4).
+2. The filter chain (section 14). `reject` answers `550 5.7.1` (or the code of the filter); `tempfail` answers `451 4.7.1`; `discard` answers `250` and stores nothing (logged).
+3. The delivery (section 15), one transaction for each target mailbox.
+4. All copies stored: `250 2.0.0 Ok <id>`. A storage failure of any copy: `451 4.3.0`, and the stored copies stay; a retry is safe because a copy whose mailbox has the same `message_id` and the same blob hash is skipped (section 15.2).
+
+The package never sends a bounce for a message that it accepted (no backscatter). A refusal is always an SMTP reply in the session.
+
+### 12.6 DNS
+
+- The package has a trait `Dns` with `mx`, `a`, `aaaa`, `txt`, `ptr` and `tlsa` lookups. The production value is `hickory-resolver` with the system configuration or `pkg.mail.dns.servers`. Tests use a fake with a fixed table (section 28).
+- `mail-auth` must take its lookups from this trait. The first task of mail-3 is a spike that checks this (section 32, risk 1); when it cannot, the vendored `mail-auth` gets a resolver seam.
+- DANE (section 16.4) needs a resolver that checks DNSSEC. `hickory-resolver` with its DNSSEC feature does this when `outboundDane` is on.
+
+## 13. Inbound by provider webhook
+
+### 13.1 The mode
+
+`pkg.mail.inbound = webhook` turns the webhook route on. The MX of the domains then points at the provider. The port-25 listener can still be bound (both modes work at one time when the operator binds it).
+
+### 13.2 Authentication of a webhook **[hard]**
+
+- The route is `POST /api/mail/webhooks/<provider>/inbound` (and `/events` for delivery events, section 16.6). The URL holds no secret.
+- Each provider has a verifier in the transport interface (`verify_webhook(headers, body) -> Result<(), WebhookRefusal>`). A provider that signs its webhooks (an HMAC or a public key signature over the body and a time stamp) is checked by its signature, with a time window of 5 minutes and the event id kept in `_mail_webhook_events` against replays.
+- **Postmark does not sign its webhooks.** It can send HTTP Basic credentials that the receiver chooses. The package sets them through the Postmark webhook API (`HttpAuth`), with the user name `ferrobase` and a random 32-byte secret (`pkg.mail.postmark.webhookSecret`, made by the package when it is not set). The route checks the `Authorization` header with a constant-time compare. It is a shared secret in a header, over TLS, never in a URL (ruling 14). `pkg.mail.postmark.webhookSources` can also list the source address ranges that the route accepts (default empty: each address).
+- A refused webhook gets 401 with no body text. Each refusal is one `warn` line `mail_webhook_refused` with the provider and the reason kind.
+- The core transport rule applies: the route needs TLS, loopback or a trusted proxy (dav spec, section 7.2).
+
+### 13.3 The message
+
+- Postmark's inbound JSON must carry the raw message (`RawEmail`; the package turns this option on through the Postmark server API when it configures the domain). A payload with no raw message is refused with 422 `mail_webhook_no_raw`.
+- The recipients are the envelope recipients of the payload (`OriginalRecipient`, else the `To` and `Cc` addresses), as tinycld does (`mail/README.md:252`).
+- SPF needs the address of the sending host. The provider's own newest `Received` header gives it, and the HELO name; the package trusts this header because the webhook is authenticated. When it is missing, `spf.result` is `none`. DKIM, DMARC and ARC are checked on the raw bytes as in section 12.4 (ruling 15).
+- The filter chain runs. `reject` cannot refuse a message that the provider already accepted: the copy is stored with the verdict `junk` (or not stored for `discard`).
+- **Answers.** All copies stored: 200. No recipient known: 403 with the list of unknown recipients, so Postmark does not retry and bounces (tinycld behaviour, `mail/README.md:252`). A storage failure: 500, and the provider retries; a retry skips the copies that are stored (section 15.2). Some copies stored and others refused (unknown, full): 200 with the list.
+- The body limit of the route is `maxMessageBytes` plus 40 % (base64 and JSON).
+
+## 14. Filters
+
+### 14.1 The chain
+
+The chain runs in this order. Each step can end the chain.
+
+1. **Built-in filter.** It reads the auth results, the DNSBL result and these heuristics: no `Date`, no `Message-ID`, a `From` with one of our domains that fails DMARC, a display name that holds an address of another domain, an executable attachment type (`.exe`, `.scr`, `.js`, `.vbs`, `.bat`, `.cmd`, `.com`, `.pif`, `.jar`, `.msi`, `.lnk`, `.iso` with an executable inside is not opened), more than 50 recipients in `To` and `Cc`, a body that is only a link to an IP address. Each heuristic adds a fixed score. It applies the DMARC action of section 12.4.
+2. **ClamAV** (when `pkg.mail.clamav.address` is set: `tcp://host:port` or `unix:/path`). The raw bytes go to `clamd` with `INSTREAM`. A virus: verdict `reject` (`554 5.7.1 Virus found`) on port 25; on the webhook path, the copy is stored with the verdict `virus` and its parts are blocked (section 10.3). A clamd failure: `pkg.mail.clamav.onError` (`tempfail`, the default, or `accept`).
+3. **rspamd** (when `pkg.mail.rspamd.url` is set). `POST /checkv2` with the raw bytes and the headers `IP`, `Helo`, `From`, `Rcpt`, `Hostname`, and `Password` from the secret. rspamd's action maps: `reject` to `reject`, `soft reject` to `tempfail`, `add header` and `rewrite subject` to `junk`, `greylist` to `tempfail`, `no action` to no change. Its score replaces the built-in score. A failure: `pkg.mail.rspamd.onError` (`accept`, the default, or `tempfail`).
+4. **The `mail.filters` registry** (section 23.1). Each entry runs in the order of the catalogue. An entry's verdict replaces the verdict before it, except that it cannot turn a `virus` result into `accept`.
+
+- The final score above `pkg.mail.junkScore` (default 6) is the verdict `junk`; above `pkg.mail.rejectScore` (default 15) is `reject`.
+- `junk` puts the copy in the `junk` folder of each user, with `seen = false`.
+- The verdict, the score and the reasons (at most 16 short codes) are stored on the index row, so the app and its rules can read them.
+
+### 14.2 Times
+
+Each step has a time limit: the built-in filter none (it does no I/O), ClamAV `clamav.timeout` (default 30 s), rspamd `rspamd.timeout` (default 15 s), each registry call 5 s. The SMTP client waits during the chain; the total stays below the 10 minutes that RFC 5321, section 4.5.3.2 gives the DATA end.
+
+## 15. Delivery
+
+### 15.1 Who writes
+
+- Delivery writes with `system()` (dav spec, section 8.2): the package's own access logic decided the target mailboxes from the addresses table, so no user rule applies. Each `system()` call has a comment that says what is skipped and why (ruling 12).
+- A user's own action (an IMAP flag change, a move, a draft save, a send) writes with `as_user(user)`, so the rules of the collections decide.
+
+### 15.2 One copy
+
+In one transaction for each target mailbox:
+
+1. **Duplicate check.** A row of the mailbox with the same `message_id` and the same raw blob hash: skip this copy (a retried webhook or SMTP session).
+2. **Thread.** `In-Reply-To` finds a message of the mailbox with that `message_id`: its thread. Else the `References` ids from newest to oldest. Else, for a subject with a reply or forward prefix (`Re:`, `Fwd:`, `Fw:`, `AW:`, `WG:`, `SV:`, `Antw:` and the bracketed list forms), the newest thread of the mailbox with the same normalized subject and a `latest_at` within `threadSubjectDays` (default 60). Else a new thread. This is the tinycld order (`mail/server/store.go:30`; `mail/README.md:235-242`) with a time window added (ruling 16).
+3. **Index row** (section 9.4), `used_bytes` and `message_count` of the mailbox (section 10.7).
+4. **State rows**: one for each user member (direct or through a group) with the folder `inbox` (or `junk` for the verdict `junk`) and `seen = false`. A sent copy gets the folder `sent` and `seen = true`.
+5. **Thread row**: `latest_at`, `message_count`, `snippet`, `participants`, `has_attachments`.
+
+### 15.3 After the commit
+
+- The `mail.delivered` registry (section 23.2) with the message id and the mailbox. A failure is logged and does not undo the delivery.
+- The iTIP hand-off (section 22.1).
+- The push batch (section 22.2).
+- The IDLE wake-up (section 18.8) comes from `follow()`, so a write by any path wakes the sessions.
+
+### 15.4 Thread summaries
+
+`thread_states` is derived from `states` (ruling 8). A package task follows the changes of `states` (`follow()`) and computes the summary again for each (user, thread) that a batch touched, in one `system()` write for each batch. The web app sees the summary after the state change by the time of one batch (milliseconds). A state change through the package itself updates the summary in the same transaction.
+
+### 15.5 A new member
+
+A user who becomes a member of a mailbox (a `members` row, or a `group_members` row of a member group) gets state rows for the existing messages, through a package job in batches of 500 rows, as tinycld does (`mail/server/member_backfill.go`). A user who stops being a member loses the state rows of that mailbox in the same way.
+
+## 16. Outbound
+
+### 16.1 The transport interface
+
+```rust
+pub trait Transport: Send + Sync {
+    fn kind(&self) -> TransportKind;                    // Direct, Relay, Postmark
+    fn signs_dkim(&self) -> bool;                       // false for Postmark: it signs
+    fn deliver(&self, job: DeliveryJob) -> BoxFuture<'_, DeliveryOutcome>;
+    fn verify_webhook(&self, headers: &HeaderMap, body: &[u8]) -> Result<(), WebhookRefusal>;
+    fn parse_events(&self, body: &[u8]) -> Result<Vec<DeliveryEvent>, WebhookRefusal>;
+    fn domain_records(&self, domain: &str) -> BoxFuture<'_, Result<Vec<DnsRecord>, TransportError>>;
+}
+```
+
+- `DeliveryJob` has the queue id, the sender, the recipients of one destination (direct: one domain; relay and Postmark: all), and the blob.
+- `DeliveryOutcome` has one result for each recipient: `Delivered { code }`, `Deferred { code, text }`, `Bounced { code, text }`, or `Accepted { provider_id }` for a provider that reports later.
+- One transport for each deployment (`pkg.mail.outbound`). The choice applies at a restart.
+
+### 16.2 The queue
+
+- Each send (web, submission, a registry, an iTIP message, a DSN) puts one `_mail_queue` row and one `_mail_queue_rcpts` row for each recipient, in the transaction that stores the Sent copy. So a message is never sent without its Sent copy, and never lost after the client got `250` (ruling 18).
+- The queue worker is one task of the package instance. It takes the due recipients (`status = 'queued' or 'deferred'`, `next_at <= now`), groups them by domain (direct) or takes them all (relay, Postmark), and calls the transport.
+- **Concurrency.** At most `queue.concurrency` (default 8) deliveries at one time, and at most `queue.perDomain` (default 2) for one domain.
+- **Backoff.** After a deferral the next attempt is at 1, 5, 15 and 30 minutes, then each hour, then each 4 hours after 12 hours (fixed steps; no random jitter, so tests are exact).
+- **Delay warning.** A recipient still deferred after `queue.warnAfter` (default 4 h) gets one warning DSN to the sender (section 16.8).
+- **End.** A recipient still deferred at `queue.lifetime` (default 5 days) bounces with `5.4.7` and a DSN.
+- Each change of a recipient writes its `deliveries` row (`queued`, `deferred`, `sent`, `bounced`), so the web app sees the state through sync.
+- A queue row with no recipient left is deleted with its recipients. The blob stays while the Sent copy refers to it.
+- At start, the worker takes the rows that a crash left in `sending` back to `deferred` with `next_at = now`. A recipient can then get the message two times (section 32, risk 7).
+
+### 16.3 Direct to MX
+
+1. **MX.** The `Dns` trait gives the MX records of the domain. They are sorted by preference; records of the same preference are tried in a random order in production and in a fixed order in tests (the order source is a trait). No MX: the A and AAAA records of the domain (RFC 5321, section 5.1). A null MX (`0 .`, RFC 7505): bounce `5.1.10`.
+2. **Policy.** The MTA-STS policy and the DANE records of the domain decide the TLS rule (section 16.4).
+3. **Connection.** For each host in order, each address (IPv6 first when the host has one, then IPv4), on port 25, with the time limits of RFC 5321, section 4.5.3.2. The EHLO name is `pkg.mail.hostname`. The source address can be set (`outboundBind4`, `outboundBind6`).
+4. **SMTP.** `lettre`'s low-level `AsyncSmtpConnection` (one connection for each delivery job) sends EHLO, STARTTLS, MAIL FROM, one RCPT for each recipient (each reply kept), DATA and the blob bytes. The high-level `send` of `lettre` stops at the first refused recipient, so it is not used here (section 32, risk 3).
+5. **Results.** `2xx` at DATA end: `Delivered` for each accepted recipient. A `5xx` at RCPT: `Bounced` for that recipient. A `4xx`, a network failure or a time-out: `Deferred`, and the next MX host is tried in the same job; when no host is left, the recipients wait for the next attempt.
+
+### 16.4 Outbound TLS
+
+| Case | Rule |
+|---|---|
+| The domain has a valid MTA-STS policy in `enforce` mode | The MX host must match a policy `mx` pattern; STARTTLS is required; the certificate must chain to the webpki roots and name the MX host. A failure defers the recipient |
+| The domain has an MTA-STS policy in `testing` mode | As with no policy; a failure is a `warn` line `mail_mta_sts_testing_fail` |
+| `outboundDane = true`, and the MX host has TLSA records that DNSSEC proved (RFC 7672) | STARTTLS required; the certificate must match a TLSA record (`DANE-EE` or `DANE-TA`). DANE wins over MTA-STS (RFC 8461, section 2) |
+| No policy | Opportunistic STARTTLS with no certificate check (RFC 7435). A failed handshake falls back to plain text on a new connection |
+
+- The MTA-STS policy is found by the TXT record `_mta-sts.<domain>` and fetched from `https://mta-sts.<domain>/.well-known/mta-sts.txt` with no redirect, a 64 KiB limit and a 10 s limit (RFC 8461, section 3.3). It is cached in `_mail_mta_sts` for its `max_age` (at most one year). A new `id` in the TXT record fetches it again.
+- A fetch failure with a cached, unexpired policy uses the cached policy. With no cache, it is "no policy".
+
+### 16.5 The smarthost relay
+
+- `pkg.mail.outbound = relay` sends each queue job to one relay through `ferrobase-mail`'s `SmtpSender` (`crates/ferrobase-mail/src/smtp.rs:268-344`).
+- `ferrobase-mail` gains `SmtpSender::send_raw(lane, envelope, bytes) -> Result<RawOutcome, SendError>`, which sends stored bytes with an explicit envelope and gives a result for each recipient. The message builder is not used for this path. The sender's rules stay: TLS required (`starttls` or `tls`; `none` only on loopback), checked certificates, the permit pool, no secret in a log line (`smtp.rs:1-13`).
+- The keys are the package's own: `pkg.mail.relay.host`, `.port`, `.security`, `.username`, the secret `pkg.mail.relay.password`, `.pool`, `.timeoutSeconds`. The core `mail.smtp.*` keys of 1e-3 stay for the mail of auth and of `mail.send` (ruling 19).
+- The package signs with DKIM before the relay (section 16.7).
+
+### 16.6 Postmark
+
+- `pkg.mail.outbound = postmark` sends each queue job with the Postmark API (`POST /email`), with the server token `pkg.mail.postmark.serverToken`. The package converts the stored raw message to Postmark's JSON: `From`, `To`, `Cc`, `Bcc` (from the envelope), `Subject`, `TextBody`, `HtmlBody`, `ReplyTo`, `Headers` (`Message-ID`, `In-Reply-To`, `References`, and each `X-` header), `Attachments` (base64, with `ContentID` for inline parts), and `MessageStream`.
+- Postmark builds and signs the bytes that it sends. So the bytes that a recipient gets are not the stored Sent copy (ruling 20).
+- The answer's `MessageID` is the `provider_id` of each recipient (`Accepted`). An answer with an error code `300` (invalid email) or `406` (inactive recipient) bounces that recipient; a `429` or `5xx` defers the job.
+- **Events.** `POST /api/mail/webhooks/postmark/events` takes the Delivery, Bounce and SpamComplaint webhooks (credentials of section 13.2). A Delivery sets the recipient's `deliveries` row to `delivered`. A Bounce sets `bounced` with a class (`hard` or `soft` from Postmark's `Type`, as tinycld `bounce_classify.go`). A SpamComplaint sets `complaint`. A Delivery after a bounce or a complaint changes nothing (tinycld `mail/README.md:266`). The event id is kept against replays.
+- **Domains.** `domain_records` reads the domain's DKIM and Return-Path records from the Postmark Domains API, so the admin sees Postmark's records (section 20.2).
+
+### 16.7 DKIM signing
+
+- Direct and relay transports sign each message with the `active` key of the domain of the `From` address. A message whose `From` domain has no active key is refused by the send gate (section 16.9).
+- `mail-auth` signs with `rsa-sha256`, `c=relaxed/relaxed`, no `l=` tag, and these headers: `From` (two times: over-signed), `Reply-To`, `Subject`, `Date`, `To`, `Cc`, `Message-ID`, `In-Reply-To`, `References`, `MIME-Version`, `Content-Type`, `Content-Transfer-Encoding`, `List-Unsubscribe`.
+- The `DKIM-Signature` header is put before the other headers, and the signed bytes are the stored Sent copy (section 10.1).
+- Signing runs in `spawn_blocking`.
+
+### 16.8 DSNs
+
+- A bounce or a delay warning is an RFC 3464 report (`multipart/report; report-type=delivery-status`): a text part, the `message/delivery-status` part, and the headers of the original (`text/rfc822-headers`).
+- The sender of each queue row is a local user, so a DSN is delivered **locally** into the sender's mailbox, in the folder `inbox`, from `MAILER-DAEMON@<hostname>`. A DSN never goes to an outside address (ruling 21).
+- A DSN updates the `deliveries` row of the recipient too.
+
+### 16.9 The send gate and containment
+
+Each send path calls the gate before the queue (as tinycld: `mail/server/provider.go:35-42`; `mail/server/send_gate.go:53`). The gate refuses, with a reason that the sender sees:
+
+| Check | Default | Refusal |
+|---|---|---|
+| Recipients of one message | at most `sendLimit.recipients` (100, `send_gate.go:27`) | `mail_too_many_recipients` |
+| The `From` domain is `active` for outbound: MX, SPF and DKIM checks pass for this transport (section 20.2) | — | `mail_domain_not_verified`, with the records that fail |
+| Recipients a user sent in the last hour | `sendLimit.userHour` (500) | `mail_send_limit` with `retryAfter` |
+| Recipients a user sent in the last 24 hours | `sendLimit.userDay` (2,000) | `mail_send_limit` |
+| Recipients the deployment sent since 00:00 UTC | `sendLimit.deploymentDay` (0: none; tinycld `mail.max_sends_per_day`, `send_gate.go:216`) | `mail_send_limit` |
+| The `mail.beforeSend` registry (section 23.3) | — | its reason |
+| A count that cannot be read | — | `mail_send_unavailable` (the gate fails closed, as tinycld) |
+
+- The counts come from `_mail_send_log`, written in the transaction of the queue rows.
+- **Containment** (as tinycld `sender_containment.go:38-118`). A task runs every 15 minutes over the window `containment.window` (default 24 h). When the window has at least `containment.minFailures` (5) hard bounces and complaints, and one user sent at least `containment.share` (80 %) of them, the package disables that user (`users().disable`, section 8.4), stops the user's queued recipients (`refused`), and pushes a notice to each owner and admin. `containment.enabled` (default true) turns it off. Soft bounces do not count.
+
+### 16.10 Sends and drafts from the web app
+
+- `POST /api/mail/send` `{ identity, to, cc, bcc, subject, text, html, attachments: [file ids], inReplyTo?: message id, draft?: message id }`. The caller must be a user session with the scope `write`.
+- The route checks that the identity is the caller's and that the caller is an `owner` or `member` of the identity's mailbox. It builds the MIME message with the `lettre` builder (as 1e-3), adds `Message-ID` (`<32 hex>@<From domain>`), `Date`, `In-Reply-To` and `References` from the replied message, runs the gate, signs, stores the Sent copy (without `Bcc` in the bytes; the `Bcc` list is in the queue only), puts the queue rows, and deletes the draft. All in one transaction after the blob write.
+- `PUT /api/mail/drafts/<id>` with the same body stores a draft: a new blob, a new index row with `direction = 'draft'` and a state row in `drafts`, and the old draft row deleted. `POST /api/mail/drafts` makes the first one.
+- An attachment file id must be a file of the caller (1e-2 upload). The total size is at most `maxMessageBytes`.
+- Answers: 200 `{ message, queued: n }`; 422 for a bad body; 403 `mail_not_sender`; 413 `too_large`; 429 or 403 from the gate; 507 `mail_quota_exceeded`.
+
+## 17. Submission (465, 587)
+
+- `submissions` (465) is implicit TLS. `submission` (587) offers STARTTLS and requires it before AUTH: `530 5.7.0 Must issue a STARTTLS command first`. A `/plain` loopback bind (dev, tests) allows AUTH with no TLS, as the core transport rule allows loopback.
+- EHLO after TLS answers `AUTH PLAIN LOGIN`, `PIPELINING`, `SIZE`, `8BITMIME`, `SMTPUTF8`, `ENHANCEDSTATUSCODES`, `CHUNKING`.
+- **AUTH** (section 19). A refusal: `535 5.7.8`. The throttle: `454 4.7.0` (temporary). A `reader`-only user can sign in but each MAIL FROM is refused.
+- **MAIL FROM** must be an address that the user may send as: an address of a mailbox where the user is `owner` or `member`. Else `550 5.7.1 Sender address not allowed`. An empty MAIL FROM is refused. A failed lookup: `451 4.3.0`.
+- **RCPT TO** needs AUTH (`530 5.7.0`) and MAIL FROM (`503 5.5.1`). At most `sendLimit.recipients`: `452 4.5.3`.
+- **DATA.** The package parses the headers. The first `From` address must also be an address that the user may send as (`550 5.7.1 From address not allowed`). The package does not rewrite `From` (tinycld rewrites it, `mail/README.md:276`; ruling 22). It adds `Message-ID` and `Date` when they are missing, removes a `Bcc` header from the bytes it sends, then runs the gate, signs, stores the Sent copy and queues, as section 16.10. The reply comes after the queue commit: `250 2.0.0 Queued`.
+- **The Sent copy and clients that append.** Many clients APPEND the sent message to `Sent` themselves. An APPEND into `sent` of a message whose `Message-ID` equals a Sent copy of the same user and mailbox from the last 10 minutes stores nothing new and answers with the existing UID (`APPENDUID`) (ruling 23).
+- Idle limit `smtpIdle`. Size limit `maxMessageBytes`.
+
+## 18. IMAP (993)
+
+### 18.1 Capabilities
+
+`IMAP4rev1`, `IDLE`, `MOVE`, `UIDPLUS`, `CONDSTORE`, `QRESYNC`, `ENABLE`, `LITERAL+`, `SPECIAL-USE`, `NAMESPACE`, `ID`, `UNSELECT`, `QUOTA`, `SASL-IR`, `AUTH=PLAIN`, `CHILDREN`. The list is cut to what `imap-codec` and `imap-next` support at plan time; the plan of mail-7 lists each one with its test. `IMAP4rev2` is not claimed in v1.
+
+### 18.2 Sign-in and namespace
+
+- `LOGIN` and `AUTHENTICATE PLAIN` through the Basic handle (section 19). Before TLS (on a `/plain` loopback bind only) the capability list has `LOGINDISABLED` unless the peer is loopback.
+- A user with one mailbox sees its folders at the root (`INBOX`, `Sent`, …). A user with two or more sees the personal mailbox at the root and each other mailbox below its `name` (`Support/INBOX`), as tinycld (`mail/README.md:285`). The hierarchy separator is `/`.
+
+### 18.3 Folders
+
+- Each (user, mailbox) has six special folders, made by the package: `INBOX`, `Sent` (`\Sent`), `Drafts` (`\Drafts`), `Archive` (`\Archive`), `Junk` (`\Junk`), `Trash` (`\Trash`). A user can CREATE, RENAME and DELETE other folders (rows of `folders`). A special folder cannot be renamed or deleted (`NO [CANNOT]`).
+- There is no virtual "All Mail" or "Starred" folder in v1. A message is in one folder for each user (ruling 24).
+- `SUBSCRIBE` and `UNSUBSCRIBE` set `folders.subscribed`.
+- A `reader` member can SELECT and change its own flags. Each other write to the mailbox (APPEND, COPY into it, MOVE out, EXPUNGE, CREATE) gets `NO [NOPERM]`.
+
+### 18.4 UIDs **[hard]**
+
+- Each (user, folder) has its own UID space in `_mail_imap_folders` and `_mail_imap_uids`. A message that enters a folder gets the next UID of that folder; a message that leaves it is expunged there. So UIDs grow in each folder, as RFC 3501, section 2.3.1.1 requires.
+- **The sync step.** The UID map of a folder is brought up to date from the state rows. The scope column of `mail/states` is `folder`: the package watches it with `changes().watch` (dav-1b), so the core keeps a departure for each row that leaves a folder. The step reads `changed(states, folder, F, synced_seq)` and `departed(states, F, synced_seq)`: a changed row with no UID gets the next UID; a changed row with a UID gets the new `modseq`; a departed row's UID goes to `_mail_imap_vanished`. Then `synced_seq` is the `newest_seq()` read before the step. The step is one private-table write.
+- The step runs when a session selects the folder, at each `NOOP`, `IDLE` wake-up and command that reads the folder, and for each folder that a `follow()` batch touched while a session has it selected.
+- **UIDVALIDITY.** A new folder map gets a UIDVALIDITY from the low 32 bits of `_meta.seq` at its creation (never 0). The map stores the database id (dav-1b). A restore of a backup gives a new database id; the next step then makes the map again with a new UIDVALIDITY, so clients sync again (ruling 25).
+- A message's UID never changes while it stays in the folder. A flag change does not change the UID.
+
+### 18.5 CONDSTORE and QRESYNC
+
+- **MODSEQ** of a message in a folder is the `_seq` of its state row at the last change (the commit number of the core). It grows across all folders, which RFC 7162 permits. `HIGHESTMODSEQ` is the largest `modseq` of the map and of `_mail_imap_vanished` of the folder (ruling 25).
+- `CHANGEDSINCE`, `UNCHANGEDSINCE` (STORE with a conflict check: the state row's `_version` is checked by the write, dav-1b), `SELECT (CONDSTORE)`, `ENABLE CONDSTORE QRESYNC`, `SELECT (QRESYNC (...))` with `VANISHED (EARLIER)`.
+- `_mail_imap_vanished` keeps expunged UIDs for `qresyncRetention` (default 30 days). A client whose known modseq is older than the oldest kept row gets, as RFC 7162 permits, `VANISHED (EARLIER)` for each UID of its known range that is not in the folder now.
+
+### 18.6 FETCH
+
+- `BODY[]`, `BODY.PEEK[]`, `RFC822`: the raw blob, streamed through `files().open`.
+- `BODY[<part>]`, `BODY[<part>.MIME]`, `BODY[HEADER]`, `BODY[HEADER.FIELDS (...)]`, `BODY[TEXT]` and partial ranges `<n.m>`: the byte ranges of the part list (section 10.2). A part beyond the indexed parts: the package parses the raw blob again for that FETCH.
+- `BODYSTRUCTURE` and `BODY` are made from the part list and the header ranges.
+- `ENVELOPE`, `FLAGS`, `INTERNALDATE` (`received_at`), `RFC822.SIZE` (`size`), `UID`, `MODSEQ`.
+- A FETCH of a body without `PEEK` sets `seen` (a write as the user).
+- `BINARY` is not offered in v1.
+
+### 18.7 Other commands
+
+- **STORE**: the flags map to `seen`, `flagged`, `answered`, `draft`, `deleted`; other flags and keywords to `keywords` (at most 32; then `NO [LIMIT]`). `PERMANENTFLAGS` has `\*`.
+- **COPY** and **MOVE** in one mailbox: a COPY makes a new index row with `duplicate(raw)` (a second copy in the same mailbox counts in its quota); a MOVE changes the state row's folder (the message leaves the old folder and gets a new UID in the new one). Between two mailboxes: a new index row in the target mailbox (quota of the target), and for MOVE the source state row is deleted. `COPYUID` is answered (UIDPLUS).
+- **APPEND**: a literal up to `maxMessageBytes`. A non-synchronizing literal (`LITERAL+`, RFC 7888) above it gets `BAD`, and the connection closes, because its bytes are already on the way. The raw is parsed and stored with `direction = 'draft'` for `Drafts`, `out` for `Sent`, else `in`. Quota: `NO [OVERQUOTA]`.
+- **EXPUNGE** and `UID EXPUNGE`: delete the user's state rows with `deleted = true` in the folder. A message whose last state row goes is deleted, with its quota bytes; its blob goes at the next file trim (ruling 26).
+- **SEARCH** and `UID SEARCH`: header, flag, date, size and UID keys run on the index and the state rows. `TEXT` and `BODY` use the FTS index of section 10.6, so they match words, not substrings (ruling 27). `ESEARCH` is not offered in v1.
+- **GETQUOTAROOT**, **GETQUOTA**: the mailbox's root `<mailbox name>` with `STORAGE`.
+- **ID**: answers `name` `Ferrobase` and the version.
+
+### 18.8 IDLE
+
+- The package instance keeps a table of sessions by (user, folder). The `follow()` stream wakes the sessions of each folder that a batch touched: the session runs the sync step and sends `EXISTS`, `EXPUNGE` (or `VANISHED`), and `FETCH (FLAGS MODSEQ)`.
+- An IDLE lasts at most 29 minutes; then the server sends `* OK still here`. The idle limit outside IDLE is `imapIdle` (default 30 minutes, RFC 3501, section 5.4).
+
+### 18.9 Limits
+
+- At most `imapSessionsPerUser` (default 20) sessions for one user. One more gets `NO [LIMIT]` at sign-in.
+- A command line or a literal over its limit: `BAD`, and the connection closes when the input cannot be resynchronized.
+- A FETCH of more than `imapFetchBatch` (default 1000) messages is answered in batches; the client sees one answer.
+
+## 19. Sign-in
+
+- IMAP `LOGIN` and `AUTHENTICATE PLAIN`, and submission `AUTH PLAIN` and `AUTH LOGIN`, call `Auth::verify_basic(name, password, BasicProtocol::Mail, peer)` (dav-1a). The password is an app password with the scope `mail`, or the account password when the user has no confirmed second factor and the org does not require MFA.
+- **The name.** The sign-in name of `auth.signInWith` (email or username). The package also accepts an address of the user's personal mailbox: it maps the address to the user's sign-in name before the call (as tinycld's `addressOwner`, `mail/README.md:273`). An address that maps to no user is passed as given, so the dummy hash runs and the time is the same.
+- **The guards** of dav-1a apply: the throttle of class A, the dummy hash, the refusal of a disabled user, of a user who must change the password and of an invited user, and the credential cache, which a change ends at once.
+- **Refusals.** All kinds give the same protocol answer (`NO [AUTHENTICATIONFAILED]`, `535 5.7.8`). The throttle gives `NO [UNAVAILABLE]` or `454 4.7.0`. A full hash queue gives the same temporary answer.
+- A Basic user acts with the session kind `server` (dav-1a plan, ruling 15). The package's rules allow this kind for the writes that IMAP and submission make.
+- **TLS.** A sign-in needs TLS, or a loopback peer on a `/plain` bind. There is no setting that allows a password in plain text over a network.
+
+## 20. Domains
+
+### 20.1 Adding a domain
+
+- An admin makes a `domains` row (client write, rule: admin). The package then makes the domain's first DKIM key (section 20.3) and sets `status = 'pending'`.
+- The admin reads the records to publish from `GET /api/mail/domains/<id>/records` (section 20.2).
+- A domain is removed by a delete of its row. Its addresses go with it (`onDelete: cascade`), and its DKIM keys and dynamic TLS names are released.
+
+### 20.2 Records and checks
+
+`GET /api/mail/domains/<id>/records` gives each record with its name, type, value and check result:
+
+| Record | Value | Needed for |
+|---|---|---|
+| MX | `<domain> MX 10 <hostname>.` (inbound `smtp`); the provider's MX (inbound `webhook`) | Inbound |
+| SPF | `v=spf1 a:<hostname> -all` (direct); the relay's include, from `pkg.mail.relay.spfInclude` (relay); Postmark's Return-Path CNAME (postmark) | Outbound |
+| DKIM | `<selector>._domainkey.<domain> TXT "v=DKIM1; k=rsa; p=<key>"` for each `published`, `active` and `retiring` key (direct, relay); Postmark's DKIM record (postmark) | Outbound |
+| DMARC | `_dmarc.<domain> TXT "v=DMARC1; p=quarantine"` (a recommendation; the check only reads that one exists) | A warning only |
+| MTA-STS | `_mta-sts.<domain> TXT "v=STSv1; id=<id>"` and `mta-sts.<domain>` A or CNAME to the server | Optional (section 20.5) |
+| Autoconfig | `autoconfig.<domain>` CNAME to `<hostname>` | Optional (section 21) |
+
+- **The checks** run through the `Dns` trait. MX: a record points at `<hostname>` (or the provider's host). SPF: `mail-auth` evaluates the domain's SPF for the server's outbound address (`pkg.mail.outboundIps`, else the A and AAAA records of `hostname`) and needs `pass`. DKIM: the TXT record holds the public key of the active key. DMARC: a record exists. Postmark: the provider says that DKIM and Return-Path are verified.
+- `status` is `active` when the records that the domain's `inbound` and `outbound` flags need pass, `failing` when an `active` domain later fails a check, else `pending`. The send gate reads `checks.outbound_ok` (section 16.9). Inbound mail is accepted for each domain row, whatever its status, so mail does not bounce while DNS is slow.
+- **The check again.** A package task checks each domain every hour, and each `pending` or `failing` domain every 10 minutes for its first day (tinycld checks every hour: `mail/server/domain_verify_ticker.go:13`). `POST /api/mail/domains/<id>/check` (admin) checks at once. Checks of one domain never run at one time (a per-domain flag in the package instance).
+
+### 20.3 DKIM keys and rotation
+
+- A key is RSA 2048 bits, made with the `rsa` crate in `spawn_blocking`. The private key is sealed (section 8.4) in `_mail_dkim_keys`.
+- **The selector** is `fb<yyyymmdd>` of the key's creation date, with a letter added when a domain gets two keys on one day (`fb20261217b`) **[hard]**.
+- **States.** `published` (made; its record is shown; not used to sign), `active` (signs), `retiring` (does not sign; its record must stay so that mail in transit still verifies), `retired` (deleted after its record is gone).
+- The first key of a domain is `active` at once, because no mail was signed before it; the gate refuses sends until the DNS check sees its record.
+- **Rotation.** Every `dkim.rotateDays` (default 180) the package makes a new `published` key. When the DNS check sees the new record, the new key becomes `active` and the old one `retiring` with `retire_at` = now + 7 days. The admin is told (a field in `checks` and the records list) to publish the new record and later to remove the old one. With no new record, the old key stays `active`: a rotation never stops mail (ruling 28).
+- `POST /api/mail/domains/<id>/dkim/rotate` (admin) starts a rotation at once.
+
+### 20.4 Coverage and identities
+
+Section 11.3 gives the reconciler. An identity row is the user's choice of an address and a display name for sending; a user may add an identity for each address of a mailbox where it is `owner` or `member` (the rule of `identities`). The default identity is `profiles.default_identity`, else the personal mailbox's first address.
+
+### 20.5 MTA-STS publication
+
+- For each domain with `pkg.mail.mtaSts.mode` not `none` (default `testing`), the package serves `https://mta-sts.<domain>/.well-known/mta-sts.txt`:
+  ```
+  version: STSv1
+  mode: testing
+  mx: <hostname>
+  max_age: 604800
+  ```
+- The route is the top-level path `/.well-known/mta-sts.txt`. It reads the `Host` header, takes the domain after `mta-sts.`, and answers only for a domain of `mail/domains` with inbound `smtp`; else 404.
+- The certificate for `mta-sts.<domain>` comes from `Tls::request_name` (section 8.3) after the DNS check sees that the name points at the server.
+- The policy `id` is the hash of the policy text (the first 20 hex characters), so the TXT record changes only when the policy changes. The records list shows it.
+- `enforce` is the admin's choice when the domain is stable (`pkg.mail.mtaSts.mode`).
+
+## 21. Client setup
+
+### 21.1 Autoconfig (Thunderbird)
+
+`GET /mail/config-v1.1.xml` and `GET /.well-known/autoconfig/mail/config-v1.1.xml`, on `autoconfig.<domain>` or the domain itself. The answer gives IMAP `<hostname>:993` SSL and SMTP `<hostname>:465` SSL (and 587 STARTTLS when it is bound), with the user name `%EMAILADDRESS%`. It answers only for a domain of `mail/domains`, and the answer depends on the domain only, so it never says if an address exists (as tinycld, `mail/README.md:82`).
+
+### 21.2 Autodiscover (Outlook)
+
+`POST /autodiscover/autodiscover.xml` and `POST /Autodiscover/Autodiscover.xml` with the POX request. The answer has the IMAP and SMTP settings of the request's domain (the same rule as 21.1). The XML body is at most 16 KiB.
+
+### 21.3 Apple profile
+
+- `POST /api/mail/mobileconfig/token` (a signed-in user) gives a token for 10 minutes: the user id and the end time, with a MAC (section 8.4).
+- `GET /api/mail/mobileconfig?token=<token>` gives a `.mobileconfig` with an email payload: IMAP and SMTP hosts, ports, SSL, the user's sign-in name and the default identity's address. It holds no password. The device asks for an app password at install.
+- The profile is not signed in v1 (ruling 33).
+
+### 21.4 Ports to bind
+
+The README tells an operator to bind `mail.smtp`, `mail.submissions`, `mail.submission` and `mail.imaps` with the short form of section 8.2, and to give the process `CAP_NET_BIND_SERVICE`.
+
+## 22. Integration
+
+### 22.1 The iTIP handle (for `dav`) **[hard]**
+
+The core module `ferrobase_packages::itip` holds two traits. `mail` gives `ItipTransport`; `dav` gives `ItipReceiver` (section 8.4, typed peer handles).
+
+```rust
+pub trait ItipTransport: Send + Sync {
+    /// Sends one iTIP message (RFC 5546) by iMIP (RFC 6047) from a user of the server.
+    fn send(&self, message: ItipOutgoing) -> BoxFuture<'_, Vec<(String, ItipStatus)>>;
+}
+pub struct ItipOutgoing {
+    pub user: UserId,              // the organizer or the replying attendee
+    pub from: String,              // the calendar user address (mailto:)
+    pub recipients: Vec<String>,   // outside addresses only
+    pub method: ItipMethod,        // Request, Reply, Cancel, Counter, DeclineCounter, Refresh, Add, Publish
+    pub uid: String,
+    pub summary: String,           // for the subject and the text part
+    pub ical: String,              // the iCalendar text with METHOD
+}
+pub enum ItipStatus { Pending, Delivered, Refused { code: String }, NotPermitted }
+
+pub trait ItipReceiver: Send + Sync {
+    /// Takes an iTIP message that arrived by mail for a user of the server.
+    fn receive(&self, message: ItipIncoming) -> BoxFuture<'_, Result<(), ItipRefusal>>;
+}
+pub struct ItipIncoming {
+    pub user: UserId,              // the recipient
+    pub sender: String,            // the From address
+    pub sender_verified: bool,     // DMARC pass, or SPF or DKIM pass aligned with the From domain
+    pub method: ItipMethod,
+    pub ical: String,
+    pub message: String,           // the mail message id, for the app's link
+}
+```
+
+**Outgoing (dav to mail).**
+
+- `dav` names `mail` in `peer_versions` as an optional peer. At a scheduling step with outside attendees it calls `PackagePool::handle::<dyn ItipTransport>("mail")`. `None` (mail is absent or inactive) keeps the dav spec's rule: `SCHEDULE-STATUS=5.1`.
+- `mail` checks that `from` is an address that the user may send as (else `NotPermitted`, and dav sets `5.3`). It builds a message: `multipart/mixed` with `multipart/alternative` (a text part with the summary, and `text/calendar; method=<METHOD>; charset=utf-8`), plus an `application/ics` attachment of the same text (for Outlook). The subject is `Invitation: <summary>`, `Updated invitation: …`, `Cancelled: …`, or `<status>: <summary>` for a reply.
+- The message goes through the send gate and the queue like each send. No Sent copy is stored: an invitation is not mail that the user wrote (ruling 29).
+- The answer for each recipient: queued gives `Pending`, which dav maps to `SCHEDULE-STATUS=1.1`; a gate refusal gives `Refused`, which dav maps to `5.1`. A later bounce updates nothing in dav in v1 (section 32, risk 11).
+
+**Incoming (mail to dav).**
+
+- After the commit of an inbound copy (section 15.3), when the message has a `text/calendar` part with a `METHOD` of `REQUEST`, `REPLY`, `CANCEL`, `ADD`, `COUNTER` or `REFRESH`, and the copy's mailbox is a personal mailbox, `mail` calls `receive` of each installed package that gives an `ItipReceiver` (in v1, `dav`) with the mailbox's owner.
+- `sender_verified` is true only when DMARC passed, or when SPF or DKIM passed for a domain aligned with the `From` domain. `dav` decides with it: a REPLY updates the organizer's copy only when the sender is verified and is the ATTENDEE that the REPLY names (dav spec, section 18.3, by the same logic as a local REPLY).
+- A message with the verdict `junk` or `virus` is not handed off.
+- A receiver failure is one `warn` line `mail_itip_receive_failed`; the mail copy stays.
+
+### 22.2 Push for new mail
+
+- After an inbound copy is stored, the package adds (sender name, subject, message id) to the batch buffer of each member user whose `profiles.notify` is `all` and whose state row is in `inbox`.
+- Every `notifyBatch` (default 2 minutes, as tinycld `mail/README.md:320`) the package drains each buffer: a message that has left the user's inbox by then is dropped. One message gives "New mail from <sender>" with the subject; more give "<n> new messages". It sends through `push()` (section 8.4) with the collapse key `mail` and the data `{ mailbox, message }`.
+- A user with no device gets nothing. A push failure is logged.
+
+### 22.3 Live updates
+
+Each change is a row of a collection, so the web app and the native app get it by sync. The package adds nothing for live updates. `thread_states` keeps thread lists cheap (section 15.4).
+
+## 23. Registries **[hard]**
+
+| Registry | Form | Cardinality | Limit | When |
+|---|---|---|---|---|
+| `mail.filters` | Function | Many (one for each package) | 5 s for each call | The end of the filter chain (section 14.1) |
+| `mail.delivered` | Function | Many | 5 s | After the commit of an inbound copy (section 15.3) |
+| `mail.beforeSend` | Function | Many | 2 s | In the send gate, before the queue (section 16.9) |
+| `mail.extract` | Function | Many | 30 s, 16 MiB of input | Text extraction of a part type that no built-in extractor reads (section 10.6) |
+
+### 23.1 `mail.filters`
+
+Input: `{ envelope: { from, to[], clientAddress, helo, tls }, headers: { <name>: [values] } (at most 64 KiB), auth, verdict, score, reasons, size, parts: [{ type, name, size }], text: <the first 64 KiB of body_text> }`. Result: `{ verdict?: 'accept' | 'junk' | 'reject' | 'discard' | 'tempfail', score?: number, reason?: string (at most 64 characters, [a-z0-9_]), smtpCode?: '5.7.1' }`. An undefined result changes nothing. A throw, a time-out or a bad result: `pkg.mail.filterFailure` (`accept`, the default, or `tempfail`), with the `error` line `mail_filter_failed` that names the package.
+
+### 23.2 `mail.delivered`
+
+Input: `{ message, mailbox, thread, users: [the members], verdict }`. The function runs as a registry call with full authority, so `ctx.as(user)` is the safe path for per-user writes (3c, section 6.5). The result is ignored. This is the hook for the app's rules (labels, moves, automations).
+
+### 23.3 `mail.beforeSend`
+
+Input: `{ user, identity, from, to[], cc[], bcc[], subject, size, attachments: [{ type, name, size }], path: 'web' | 'submission' | 'itip' | 'registry' }`. Result: `{ refuse?: { reason } }`. A throw or a time-out refuses the send (`mail_send_unavailable`): the gate fails closed.
+
+### 23.4 `mail.extract`
+
+Each entry names its types in its registration (`types: ['application/pdf']`). Input: the decoded bytes of the part (at most 16 MiB) and its type. Result: `{ text }` (at most `maxIndexedTextBytes`). The call runs in a job after the commit (section 10.6), never inside a session.
+
+## 24. HTTP routes
+
+| Route | Who | Section |
+|---|---|---|
+| `POST /api/mail/send` | user, scope `write` | 16.10 |
+| `POST /api/mail/drafts`, `PUT /api/mail/drafts/<id>` | user, scope `write` | 16.10 |
+| `GET /api/mail/messages/<id>/parts/<part>` | user who can read the row | 10.3 |
+| `GET /api/mail/messages/<id>/html` | user who can read the row | 10.5 |
+| `GET /api/mail/messages/<id>/raw` | user who can read the row | 10.3 |
+| `GET /api/mail/domains/<id>/records` | admin | 20.2 |
+| `POST /api/mail/domains/<id>/check` | admin | 20.2 |
+| `POST /api/mail/domains/<id>/dkim/rotate` | admin | 20.3 |
+| `POST /api/mail/reconcile` | admin | 11.3 |
+| `POST /api/mail/mobileconfig/token` | user | 21.3 |
+| `GET /api/mail/mobileconfig?token=…` | token | 21.3 |
+| `POST /api/mail/webhooks/<provider>/inbound`, `/events` | provider credentials | 13 |
+| `GET /.well-known/mta-sts.txt` | public | 20.5 |
+| `GET /mail/config-v1.1.xml`, `GET /.well-known/autoconfig/mail/config-v1.1.xml` | public | 21.1 |
+| `POST /autodiscover/autodiscover.xml`, `POST /Autodiscover/Autodiscover.xml` | public | 21.2 |
+
+When part 2d makes RPCs, the user routes become RPCs with the same bodies.
+
+## 25. Errors and limits
+
+### 25.1 SMTP replies
+
+| Reply | When |
+|---|---|
+| `250 2.0.0` | Accepted (stored or queued) |
+| `421 4.3.2` | The package stops |
+| `421 4.4.2` | Idle limit |
+| `451 4.3.0` | A database or storage failure; a failed lookup |
+| `451 4.7.1` | A filter `tempfail` (ClamAV or rspamd failure with `tempfail`) |
+| `452 4.2.2` | A full mailbox at RCPT |
+| `452 4.5.3` | Too many recipients |
+| `454 4.7.0` | The sign-in throttle; a full hash queue |
+| `501 5.5.4` | A bad argument |
+| `503 5.5.1` | A bad command order |
+| `530 5.7.0` | AUTH or STARTTLS needed |
+| `535 5.7.8` | A refused sign-in |
+| `550 5.1.1` | An unknown recipient |
+| `550 5.7.1` | Relay access denied; a DNSBL listing; a DMARC reject; a filter `reject`; a sender or From address not allowed |
+| `552 5.2.2` | Over quota at submission |
+| `552 5.3.4` | Over `maxMessageBytes` |
+| `554 5.4.6` | A mail loop |
+| `554 5.7.1` | A virus |
+
+### 25.2 IMAP responses
+
+`NO [AUTHENTICATIONFAILED]`, `NO [UNAVAILABLE]` (throttle, busy), `NO [OVERQUOTA]`, `NO [NOPERM]` (a `reader` write; a rule refusal), `NO [CANNOT]` (a special folder), `NO [LIMIT]` (sessions, keywords), `NO [NONEXISTENT]`, `NO [ALREADYEXISTS]`, `NO [MODIFIED]` (an `UNCHANGEDSINCE` conflict), `BAD` (syntax, size).
+
+### 25.3 HTTP codes and codes
+
+| Code | Status | Where |
+|---|---|---|
+| `package_inactive` | 503 | Each route of an inactive package (core) |
+| `mail_quota_exceeded` | 507 | Section 10.7 |
+| `mail_part_blocked` | 403 | Section 10.3 |
+| `mail_not_sender` | 403 | Section 16.10 |
+| `mail_too_many_recipients` | 422 | Section 16.9 |
+| `mail_domain_not_verified` | 403 | Section 16.9 |
+| `mail_send_limit` | 429 | Section 16.9 |
+| `mail_send_unavailable` | 503 | Section 16.9 |
+| `mail_last_owner` | 409 | Section 11.3 |
+| `mail_webhook_no_raw` | 422 | Section 13.3 |
+| `mail_webhook_refused` | 401 and a `warn` line | Section 13.2 |
+| `mail_filter_failed` | an `error` line | Section 23.1 |
+| `mail_itip_receive_failed` | a `warn` line | Section 22.1 |
+| `mail_mta_sts_testing_fail` | a `warn` line | Section 16.4 |
+| `mail_tls_name_missing` | a `warn` line | Section 8.3 |
+| `mail_dkim_rotation_waiting` | an `info` line once a day | Section 20.3 |
+| `mail_sender_contained` | a `warn` line and a push to admins | Section 16.9 |
+| `listener_needs_tls`, `listener_bind`, `listener_unknown`, `listener_port_conflict` | start errors (core) | Section 8.2 |
+
+No log line holds an address, a subject, a body byte, a password or a token. A log line has the kind, the code and an id (a message id or a queue id).
+
+### 25.4 Limits
+
+| Limit | Default | Key |
+|---|---|---|
+| Message size (inbound, submission, APPEND, web send) | 25 MiB | `maxMessageBytes` |
+| Recipients of one transaction or one message | 100 | `maxRecipients`, `sendLimit.recipients` |
+| Received headers | 100 | `maxReceivedHeaders` |
+| Indexed parts of one message | 256 | `maxIndexedParts` |
+| Indexed text of one message (each of two fields) | 1 MiB | `maxIndexedTextBytes` |
+| DKIM signatures checked for one message | 10 | constant |
+| IMAP sessions of one user | 20 | `imapSessionsPerUser` |
+| Keywords of one message | 32 | constant |
+| Connections: listen caps | 1,024 open, 32 for one address | `listen.maxConnections`, `listen.maxPerAddress` |
+| Connections: throttle class L | 600 in 5 minutes for one address | core constant |
+| Handshakes at one time | 256 | core constant |
+
+## 26. Hooks of the app on mail collections
+
+The app can put `guard`, `before` and `after` hooks on the mail collections (packages-4, section 10.3). Writes through `as_user` and `system()` run them (dav-1b). A hook that refuses a delivery write makes that copy fail: the SMTP reply is `451 4.3.0` and the sender retries. An app must not refuse delivery writes in a hook; it uses `mail.filters` for that.
+
+## 27. Settings
+
+Each key is `pkg.mail.<key>` (env `FERROBASE_PKG_MAIL_<KEY>`). **[hard]**: the key names.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `hostname` | string | required | Section 6.3 |
+| `outbound` | `direct`, `relay`, `postmark` | required | Section 16.1 |
+| `inbound` | `smtp`, `webhook` | `smtp` | Section 13.1 |
+| `maxMessageBytes` | int | `26214400` | Section 25.4 |
+| `maxRecipients` | int | `100` | Section 12.1 |
+| `maxReceivedHeaders` | int | `100` | Section 12.1 |
+| `maxIndexedParts` | int | `256` | Section 10.2 |
+| `maxIndexedTextBytes` | int | `1048576` | Section 10.6 |
+| `extractInlineBytes` | int | `2097152` | Section 10.6 |
+| `defaultQuotaMb` | int | `10240` (0: none) | Section 10.7 |
+| `plusSeparator` | string | `"+"` (empty: off) | Section 11.1 |
+| `threadSubjectDays` | int | `60` | Section 15.2 |
+| `smtpIdle` | duration | `"5m"` | Section 12.1 |
+| `imapIdle` | duration | `"30m"` | Section 18.8 |
+| `imapSessionsPerUser` | int | `20` | Section 18.9 |
+| `imapFetchBatch` | int | `1000` | Section 18.9 |
+| `qresyncRetention` | duration | `"30d"` | Section 18.5 |
+| `listen.maxConnections` | int | `1024` | Section 8.1 |
+| `listen.maxPerAddress` | int | `32` | Section 8.1 |
+| `dns.servers` | list | system | Section 12.6 |
+| `dnsbl.zones` | list | `[]` | Section 12.3 |
+| `dnsbl.action` | `reject`, `score` | `reject` | Section 12.3 |
+| `dnsbl.score` | number | `5` | Section 12.3 |
+| `dmarcReject` | `reject`, `junk` | `reject` | Section 12.4 |
+| `arcTrustedSealers` | list | `[]` | Section 12.4 |
+| `junkScore`, `rejectScore` | number | `6`, `15` | Section 14.1 |
+| `filterFailure` | `accept`, `tempfail` | `accept` | Section 23.1 |
+| `clamav.address`, `clamav.timeout`, `clamav.onError` | string, duration, enum | none, `"30s"`, `tempfail` | Section 14.1 |
+| `rspamd.url`, `rspamd.timeout`, `rspamd.onError` | string, duration, enum | none, `"15s"`, `accept` | Section 14.1 |
+| `queue.concurrency`, `queue.perDomain` | int | `8`, `2` | Section 16.2 |
+| `queue.warnAfter`, `queue.lifetime` | duration | `"4h"`, `"5d"` | Section 16.2 |
+| `outboundBind4`, `outboundBind6` | string | none | Section 16.3 |
+| `outboundIps` | list | the A and AAAA of `hostname` | Section 20.2 |
+| `outboundDane` | bool | `false` | Section 16.4 |
+| `relay.host`, `.port`, `.security`, `.username`, `.pool`, `.timeoutSeconds`, `.spfInclude` | as 1e-3 | as 1e-3; `spfInclude` none | Section 16.5 |
+| `postmark.messageStream` | string | `"outbound"` | Section 16.6 |
+| `postmark.webhookSources` | list | `[]` | Section 13.2 |
+| `sendLimit.recipients`, `.userHour`, `.userDay`, `.deploymentDay` | int | `100`, `500`, `2000`, `0` | Section 16.9 |
+| `containment.enabled`, `.window`, `.minFailures`, `.share` | bool, duration, int, number | `true`, `"24h"`, `5`, `0.8` | Section 16.9 |
+| `dkim.rotateDays` | int | `180` (0: no rotation) | Section 20.3 |
+| `mtaSts.mode` | `none`, `testing`, `enforce` | `testing` | Section 20.5 |
+| `notifyBatch` | duration | `"2m"` | Section 22.2 |
+
+Secrets: `relay.password`, `postmark.serverToken`, `postmark.webhookSecret`, `rspamd.password`. A setting changes at a restart (1e-1); a secret is read at each use (packages-4, section 26, 4b).
+
+## 28. Testing
+
+### 28.1 Rules
+
+- Red first: each test fails before its code exists.
+- No `sleep`, and no time bound except `HANG_GUARD`. A wait is on an event (a watch, a count).
+- No random input. Fixtures are files of the crate: messages, DKIM keys, TLS chains of an `rcgen` CA made at the test from fixed seeds, DNS tables.
+- No real network: the `Dns` trait has a fake with a fixed table; the outbound connector has a fake that maps an MX host to an in-process SMTP server; Postmark, rspamd and clamd have in-process fakes.
+- No fixed port: each test listener binds port 0.
+- The clock is the core test clock. Queue backoff, DKIM rotation, tokens and the containment window move with it.
+- No `unwrap` or `expect` on a production path. No SQL text from a variable: each value is bound. No `unsafe` in the package or the core changes (`mail-parser`'s own unsafe code is approved as a third-party crate).
+
+### 28.2 Core tests (mail-1a, mail-1b, with `fbtest`)
+
+- The listen layer: caps (`max_open + 1`, `max_per_peer + 1` closed with no byte, with the counts), throttle class L, 256 silent clients hold the handshake places and the 257th waits, a handshake limit of zero cuts a silent client (the twin with one hour stays open), STARTTLS upgrade, a second STARTTLS refused, bytes after STARTTLS and before the handshake dropped (the injection test), the idle limit, the stop with grace.
+- `listeners.bind`: each form, `listener_needs_tls` with `tls.mode` off, a TLS form of a JS listener refused, a public address with TLS accepted (the method of 1e-8, ruling 26), port conflicts.
+- The mail TLS configuration: no ALPN; a client that offers only `acme-tls/1` gets the normal certificate; no SNI gives the default name; an unknown name aborts; a renewal reaches the next handshake.
+- TLS names: a static name joins `tls.domains`; `request_name` orders in `acme` mode against the test ACME server of 1e-8; `files` mode refuses with `NamesFixed`; `_tls_names` survives a restart.
+- `seal`/`open` with the AAD, and a master key rotation that seals a `wrapped_tables` value again; `mac`; `users().disable` and the refusal of the last owner; `follow()` from a sequence; typed handles (`None` for an inactive package).
+
+### 28.3 Protocol and pipeline tests (Rust)
+
+A test server with an example app that installs `mail` and `dav`, with a seed: two domains, three users, a shared mailbox with a `reader`, a group, a catch-all, and messages of the corpus.
+
+- **Inbound SMTP:** each reply of section 25.1; plus addressing; a catch-all; a group fan-out to two mailboxes stores one blob; a retry after a storage failure stores no duplicate; quota at RCPT and the grace of one message; STARTTLS and the `Received` line; DNSBL `reject` and `score` against the fake DNS.
+- **Auth results:** SPF pass, fail and softfail; DKIM pass, a body change that fails, two signatures; DMARC pass, `p=reject` refused, `p=quarantine` to junk; ARC pass with a trusted sealer that overrides; the trace header; a forged Authentication-Results with our id removed.
+- **Filters:** built-in heuristics; a fake clamd with EICAR (`reject`; webhook: `virus` and blocked parts); a fake rspamd for each action; a JS filter that refuses, throws, and times out.
+- **Storage:** a corpus message's part list matches `mail-parser` and each byte range gives the part; `BODY[]` equals the stored bytes; a DKIM signature of a stored message verifies again from FETCH; an S/MIME fixture's signature verifies from FETCH; HTML sanitizer cases; the cache is made one time; FTS finds a word of a text attachment and of a `docx`; a non-member gets 404.
+- **Outbound:** the fake MX: MX preference order, a `4xx` on the first host and success on the second, a `5xx` RCPT for one of two recipients, backoff steps on the test clock, a delay warning DSN, an expiry bounce, a null MX; MTA-STS `enforce` with a wrong certificate defers; DANE with fake DNSSEC answers; the relay against the `ferrobase-mail` sink; Postmark against the fake API and its events; a crash between `sending` and the result (the restart takes the row back).
+- **DKIM keys:** the first key, a rotation that waits for DNS, `retiring` after 7 days, signing with the active key only, sealed at rest.
+- **Send gate and containment:** each check; a fail-closed count; five hard bounces from one user disable the user and push to admins.
+- **Submission:** AUTH before TLS refused on 587; an app password with scope `dav` only refused; MAIL FROM and From checks; a `reader`; the Sent copy; the APPEND dedupe.
+- **IMAP:** each capability of section 18.1 with its RFC example; UIDs in two folders; a move gives a new UID; CONDSTORE and QRESYNC after a web flag change and a web move (the departure); UIDVALIDITY change after a restore; IDLE wake-up from a web write; FETCH ranges; APPEND over quota; EXPUNGE of the last state row deletes the message; `reader` writes refused.
+- **Sign-in:** the dav-1a guards on IMAP and submission: throttle, dummy hash timing path, MFA user with the account password refused, the address as user name.
+- **Webhooks:** a missing or wrong credential (401), a replayed event id, `RawEmail` missing (422), an unknown recipient (403), a partial store (200 with the list).
+- **iTIP:** dav sends a REQUEST to an outside attendee (a queued message with `text/calendar; method=REQUEST`, status `1.1`); mail absent (`5.1`); an inbound REPLY with DMARC pass reaches dav and updates the organizer's copy; the same with DMARC fail is handed off with `sender_verified = false` and dav does not apply it.
+- **Domains:** the records list for each transport; the checks against the fake DNS; the hourly check on the test clock; MTA-STS policy by `Host`; autoconfig and autodiscover answer only for a known domain; the mobileconfig token's end.
+
+### 28.4 Conformance
+
+- **Message corpus.** A vendored corpus of real messages with odd MIME (as tinycld `mail/server/testdata/corpus/`, `mail/README.md:438`), with a licence check of each source. Each message parses, and each part range is checked.
+- **imaptest** (Dovecot's test tool, run as an outside program in CI, not linked) against a test server, where practical. The plan of mail-8 lists the tests that run and the skips; a skip needs the owner's approval.
+- **Recorded client flows** of Thunderbird, Apple Mail (macOS, iOS), Outlook (Windows, macOS), the Gmail app and Thunderbird for Android: setup by autoconfig or by hand, first sync, a send, a move, a flag, a delete, IDLE. Recorded one time by hand against a test server, normalized, and replayed in tests (no real client runs in a test), as the dav spec section 23.4.
+
+### 28.5 The manual check
+
+At the end of mail-8, a person runs a server with a real domain and real DNS: sends from Gmail and Outlook.com to it, and from it to them, with each transport. The check reads `spf=pass`, `dkim=pass` and `dmarc=pass` in the receivers' headers, MTA-STS, and each client of section 28.4. The result goes into the plan's ledger.
+
+### 28.6 The seed
+
+`mail` has a seed (packages-4, section 15): the users of the example app get profiles and personal mailboxes; a shared mailbox `support` with an `owner`, a `member` and a `reader`; a group `team`; a catch-all; and messages from the corpus delivered through the real pipeline with a fixed clock, so the web app shows threads at once.
+
+## 29. Plan parts
+
+| Part | Contents | Depends on |
+|---|---|---|
+| mail-1a | Core sockets: the crate `ferrobase-listen` (section 8.1), the TLS forms of `listeners.bind` and `ListenerDecl.tls` (8.2), the mail TLS configuration, static and dynamic TLS names and `_tls_names` (8.3), throttle class L | 4b (merged) |
+| mail-1b | Core handles: `seal`/`open` with `wrapped_tables`, `mac`, `push()`, `users()`, `follow()`, `clock()`, typed peer handles and the `itip` traits (8.4) | dav-1a, dav-1b |
+| mail-2 | The crate `ferrobase-pkg-mail`: decl, feature, `schema.ts`, migrations, rules, settings; the `Dns` trait and its fake; parse and index (`mail-parser`), raw blobs, part reads, HTML cache (`ammonia`), extraction, FTS; quota; addresses, groups, coverage, profiles, the reconciler; threads and states; `thread_states`; the seed | mail-1b, dav-1a, dav-1b |
+| mail-3 | Inbound: the `mail-auth` resolver spike (first task), the port-25 session on `smtp-proto`, auth results, DNSBL, the filter chain (built-in, ClamAV, rspamd, `mail.filters`), delivery, `mail.delivered`, push batching | mail-1a, mail-2 |
+| mail-4 | Outbound: the transport interface, the queue, the `lettre` low-level spike (first task), direct to MX, MTA-STS, DANE, DSNs, DKIM keys and signing and rotation, domain records and checks, the send gate, `mail.beforeSend`, containment, the relay (`send_raw` in `ferrobase-mail`), web send and drafts | mail-1b, mail-2 |
+| mail-5 | Postmark: outbound API, events, the inbound webhook, webhook credentials and replays, Postmark domain records | mail-3, mail-4 |
+| mail-6 | Submission on 465 and 587: AUTH through the Basic handle, the sender checks, the APPEND dedupe link | mail-1a, mail-4 |
+| mail-7 | IMAP on `imap-codec` and `imap-next`: sign-in, namespace, folders, UID maps and the sync step, FETCH from ranges, STORE, COPY, MOVE, APPEND, EXPUNGE, SEARCH, CONDSTORE, QRESYNC, IDLE, QUOTA | mail-1a, mail-2 |
+| mail-8 | Client setup (autoconfig, Autodiscover, mobileconfig), MTA-STS publication, the iTIP handle both ways (with the change of the dav spec's section 18.4 in `dav`), the corpus, imaptest, the recorded client flows, the manual check | mail-3 to mail-7, dav-5 |
+
+- mail-1a and mail-1b can run in parallel. mail-3, mail-4 and mail-7 can run in parallel after mail-2 (mail-3 and mail-7 also need mail-1a).
+- Each part ships alone and leaves a server that builds and passes its tests. Until mail-4 the package can be configured with `outbound` set, but a send answers `mail_send_unavailable`.
+- Each new crate is vendored in its part, with its licence and its dependencies' licences checked by `cargo deny` (section 33).
+
+## 30. Rulings
+
+Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a ruling that is hard to reverse.
+
+1. Ruling: the required settings are `hostname` and `outbound`; each other key has a default — without a host name the server cannot greet, sign or get a certificate, and without a transport choice it would send mail in a way that the operator did not choose — an operator who only wants IMAP of imported mail must still choose a transport.
+2. Ruling: the four listener names `smtp`, `submission`, `submissions`, `imaps`, with their TLS modes in the declaration **[hard]** — the operator writes them in `listeners.bind`; the IANA service names say what each is — a rename breaks each deployment's configuration.
+3. Ruling: the trace headers that the package adds are the same for each recipient of one transaction, and the per-copy address is the index field `delivered_to`, not a `Delivered-To` header **[hard]** — one blob for each received message is the owner's storage rule — a client that reads `Delivered-To` to pick an identity does not find it.
+4. Ruling: an Authentication-Results header with our `authserv-id` is removed before the store — RFC 8601, section 5 requires it, and a forged header would mislead clients that read it — the only change of received bytes; a DKIM signature that covered such a header (very rare) fails a later verification.
+5. Ruling: a message that does not parse is stored with what could be read, never dropped — mail loss is worse than a poor index — a hostile message can make an index row with few fields.
+6. Ruling: `used_bytes` is kept by the package in the transaction of each insert and delete of a message — a sum query at each delivery is too slow for a large mailbox — a bug can make the count drift; a repair job (`POST /api/mail/reconcile`) computes it again.
+7. Ruling: a copy counts against each mailbox that holds it, although the blob is stored one time — a quota is a promise to the mailbox and must not change when another mailbox deletes its copy — the disk use can be lower than the sum of quotas.
+8. Ruling: the per-user state is one row for each message and user; `thread_states` is a summary derived by the package **[hard]** — IMAP flags and folders are for each message; a thread row cannot say which messages are read — more rows (members × messages); a large shared mailbox costs more storage than tinycld's thread rows; the summary lags a web write by one batch.
+9. Ruling: a third member role `reader` — tinycld has `owner` and `member` only (`mail/README.md:180`), and the owner asked for roles; a read-only shared mailbox is common — one more value in a public enum.
+10. Ruling: the package owns `groups` and `group_members`, and the membership rule reads group members directly, with no derived member rows **[hard]** — the Ferrobase core has no groups, and derived rows can drift — when the core gets groups, the package must move to them with a migration; a rule with a subquery costs more than a direct row.
+11. Ruling: profiles and rule addresses are made by a reconciler (start, hourly, on mail changes, at first mail sign-in), not by a hook on `users` — a Rust package has no write hook on core collections, and `follow()` covers only its own collections — a new user can wait up to an hour before mail to its address arrives, unless an admin calls reconcile.
+12. Ruling: delivery and derived writes use `system()`; user actions use `as_user` — the package's routing logic decides who gets a message; the rules decide what a user may change (dav spec, owner decision 5) — a bug in routing can deliver to a wrong mailbox; tests cover each routing case.
+13. Ruling: dynamic TLS names for `mta-sts.<domain>` and `autoconfig.<domain>` are a core feature with its own table; in `files` mode they are refused with a warning — MTA-STS needs a certificate for each domain, and the domains change at run time — a core change to the resolver; a `files`-mode operator must cover the names in its own certificate.
+14. Ruling: Postmark webhooks are authenticated by HTTP Basic credentials that the package sets, checked constant-time, with an optional source address list; signed providers are checked by signature **[hard]** — Postmark signs no webhook; a credential in a header over TLS is the best that it offers and is not a URL secret — a stolen secret lets an attacker post mail into mailboxes until the secret is changed; this does not meet the owner's "signed" bar for Postmark (section 31, item 1).
+15. Ruling: on the webhook path SPF uses the client address and HELO of the provider's newest `Received` header — the provider is the hop that saw the sender — a provider that changes its header form gives `spf=none` until the parser follows.
+16. Ruling: the subject fallback of threading has a 60-day window — tinycld's fallback has no window and joins a `Re:` to an old thread (`mail/README.md:242`) — a reply to a thread older than 60 days with no `In-Reply-To` starts a new thread.
+17. Ruling: built-in text extraction covers text, HTML, `message/rfc822`, OOXML and ODF; PDF and other formats go through `mail.extract` — a PDF parser on hostile input in the server process is a risk, and the owner asked for no cut of attachment search, which the registry keeps open — PDF attachments are not searchable until an app gives an extractor.
+18. Ruling: the queue rows and the Sent copy commit in one transaction before the `250` reply — a message that the client was told is sent must survive a crash — a crash after the remote `250` and before the result write sends a message two times.
+19. Ruling: the relay uses its own keys `pkg.mail.relay.*`, not the core `mail.smtp.*` — users' mail and the server's own mail often go through different accounts and limits — an operator who wants one relay sets two sets of keys.
+20. Ruling: Postmark sends Postmark's own build of the message; the stored Sent copy is our bytes — Postmark's `/email` API takes fields, not raw MIME — the recipient's bytes differ from the Sent copy (headers, boundaries); our DKIM keys are not used for this transport.
+21. Ruling: DSNs go only to local mailboxes, and the package never bounces a message that it accepted — each queued sender is a local user, and an accepted inbound message is always stored — none known.
+22. Ruling: submission refuses a `From` address that the user may not send as, and does not rewrite it — a rewrite changes bytes that S/MIME or PGP clients signed and hides the client's error — a client with a wrong From setting gets a refusal where tinycld would have fixed it.
+23. Ruling: an APPEND to `Sent` with the `Message-ID` of a Sent copy of the last 10 minutes is a duplicate and stores nothing — the server stores the Sent copy, and most clients append their own — a client that appends a changed copy with the same id within 10 minutes keeps the server's copy.
+24. Ruling: IMAP has no virtual "All Mail" or "Starred" folder in v1 — virtual folders show each message two times and confuse clients' quotas and deletes — users who want them see them in the web app only.
+25. Ruling: one UID space for each (user, folder); UIDVALIDITY from `_meta.seq` at map creation and a new one after a restore; MODSEQ is the core commit number **[hard]** — RFC 3501 needs growing UIDs in each folder; the core sequence is already monotonic and is the change marker of sync — clients store these values; a change of the scheme forces a full resync of each client one time.
+26. Ruling: EXPUNGE removes the user's state row; the message goes when its last state row goes — the state is for each user, so one member's delete must not remove the message for the others — a shared mailbox keeps a message while any member keeps it, so a mailbox's quota frees only when all members delete.
+27. Ruling: IMAP `TEXT` and `BODY` search use the FTS word index — a substring scan of raw blobs is too slow — a search for part of a word finds nothing (as Dovecot with FTS).
+28. Ruling: a DKIM rotation waits for the new DNS record before it switches keys, and the old key stays 7 days as `retiring` — a switch before the record exists fails each signature — a domain whose admin never adds the new record keeps the old key for good; an `info` line repeats each day.
+29. Ruling: an iTIP message stores no Sent copy — it is not mail that the user wrote, and dav keeps the event — a user cannot see in mail which invitations went out.
+30. Ruling: the iTIP traits are core traits in `ferrobase_packages::itip`, given and taken as typed peer handles — a Rust package cannot call another's code through a JS registry, and a trait in core names no package — a new core module; a third iTIP provider would need the same traits.
+31. Ruling: a send counts recipients, not messages, in the send limits — reputation and abuse grow with recipients — a user who writes to a list of 100 uses a fifth of the hourly limit at once.
+32. Ruling: the HTML sanitizer is `ammonia` — it is permissive (MIT or Apache-2.0), on `html5ever`, and has an allow-list model as `bluemonday` — a new crate; its policy must be checked against tinycld's corporate-template cases.
+33. Ruling: the Apple profile is unsigned in v1 — a CMS signature needs a new crate and the TLS key — iOS shows "Not Verified" at install.
+34. Ruling: the throttle class L counts each accepted connection by address for all mail listeners, also port 25 — one rule for all listeners (3c) — a busy sending server (a large provider) that opens more than 600 connections in 5 minutes from one address is refused for a while and retries; the operator can raise `listen.maxPerAddress` but not class L.
+35. Ruling: a listener's STARTTLS checks that no byte follows the command before the handshake — CVE-2011-0411 — none.
+36. Ruling: the DNSBL list is empty by default — public resolvers are often refused by DNSBL operators, and some zones need an agreement — a new server has no DNSBL until the operator sets one.
+37. Ruling: the push batch buffers are in memory — a restart loses at most one batch of notifications, and a durable buffer costs a write for each message and member — some new mail after a restart gives no push.
+
+## 31. For the owner
+
+Each item is decided as its ruling says. The owner can veto. **[hard]** marks the items that are hard to reverse.
+
+1. **Postmark webhooks are not signed** (ruling 14). Owner decision 4 asks for "signed and verified, not a bare URL secret". Postmark has no signature. This design uses a Basic credential in a header (not in the URL), checked constant-time, plus an optional address allow list. The other choice is to support inbound webhooks only from providers that sign (for example Mailgun, Amazon SES through SNS) and to keep Postmark for outbound and events only. Recommendation: accept the header credential for Postmark, and add a signing provider later.
+2. **[hard]** The schema of section 9 (collections, fields, the per-message state rows, `thread_states`, the roles with `reader`, mail-owned groups) (rulings 8, 9, 10). Recommendation: accept.
+3. **[hard]** The UID, UIDVALIDITY and MODSEQ scheme (ruling 25). Recommendation: accept.
+4. **[hard]** The raw blob form: one shared trace block, no `Delivered-To`, and the removal of our own forged Authentication-Results (rulings 3, 4). Recommendation: accept.
+5. **[hard]** Listener names, settings keys, registry names, route paths and the DKIM selector form (rulings 2, section 27, section 23, section 24, section 20.3). Recommendation: accept.
+6. The core additions of mail-1a and mail-1b, including dynamic TLS names and a narrow `users().disable` for containment (rulings 13, 30). Recommendation: accept.
+7. Profiles by a reconciler, with up to one hour of delay for a new user (ruling 11). Recommendation: accept; a core change-stream handle for core collections can remove the delay later.
+8. PDF text through a registry, not built in (ruling 17). Recommendation: accept.
+9. Submission refuses a wrong `From` instead of a rewrite (ruling 22). Recommendation: accept.
+
+## 32. Open risks
+
+1. **`mail-auth` and our DNS trait.** `mail-auth` does its own lookups with `hickory-resolver`. If it has no seam for a custom resolver, the tests cannot use fake DNS without a vendored change. mail-3 starts with a spike; a vendored seam is the fallback.
+2. **`imap-codec` coverage.** QRESYNC, CONDSTORE and LITERAL+ in `imap-codec` and the server side of `imap-next` must be complete. The plan of mail-7 starts by listing what each crate supports; a missing piece is vendored and added.
+3. **`lettre` low-level API.** Per-recipient RCPT results need `AsyncSmtpConnection`. If its API cannot give each reply, mail-4 vendors `lettre` with a small change, or writes the client side with `smtp-proto`.
+4. **Postmark message fidelity.** Postmark builds its own MIME. Header pass-through of `Message-ID`, `In-Reply-To` and `References` must be checked against Postmark's documents and a test account in the manual check; threading at the recipient depends on it.
+5. **Deliverability.** A new server's address has no reputation. Large receivers can defer or junk its mail even with SPF, DKIM and DMARC. The relay and Postmark transports exist for this. The README says so.
+6. **Restarts close mail connections.** There is no socket hand-off. SMTP senders retry; IMAP clients reconnect. An operator who restarts often sees more reconnects.
+7. **Two sends after a crash.** A crash after a remote server took the message and before the result commit sends it again at the next start (ruling 18).
+8. **Storage growth.** The FTS fields hold up to 2 MiB of text for each message, beside the raw blob. A large mailbox doubles its database size in the worst case. The limits are settings.
+9. **State rows in large shared mailboxes.** 100 members × 100,000 messages is 10,000,000 state rows. The plan measures delivery and backfill at this size and reports it before mail-2 merges.
+10. **Port 25 from cloud hosts.** Many cloud providers block outbound port 25. The `direct` transport then defers everything. The domain check cannot see this; a test connection at start (to the MX of a domain the operator names, `pkg.mail.selfTest`) is a later addition.
+11. **iTIP bounces.** A bounce of an invitation does not change the attendee's `SCHEDULE-STATUS` in dav in v1.
+12. **Throttle class L and busy senders.** See ruling 34.
+13. **Client quirks.** Outlook's Autodiscover forms, Apple's IDLE habits, Thunderbird's CONDSTORE use. The recorded flows catch the known ones.
+
+## 33. Crates
+
+| Crate | Version | Part | Note |
+|---|---|---|---|
+| `smtp-proto` | 0.2 or later, the newest at plan time | mail-3, mail-6 | Apache-2.0 or MIT. 0.1.x was AGPL and is refused. Vendored |
+| `imap-codec` | the newest at plan time | mail-7 | MIT or Apache-2.0. Vendored |
+| `imap-next` | the newest at plan time | mail-7 | MIT or Apache-2.0. Vendored |
+| `mail-parser` | the newest at plan time | mail-2 | Apache-2.0 or MIT. Has unsafe SIMD code; approved (owner decision 9). Vendored |
+| `mail-auth` | the newest at plan time | mail-3, mail-4 | Apache-2.0 or MIT. SPF, DKIM, DMARC, ARC, DKIM signing. Vendored |
+| `hickory-resolver` | the newest at plan time | mail-2 | MIT or Apache-2.0. DNSSEC feature for DANE |
+| `lettre` | 0.11.26 | mail-4 | In the workspace (`Cargo.toml`, pinned `=0.11.26`) |
+| `ammonia` | the newest at plan time | mail-2 | MIT or Apache-2.0. HTML sanitizer (ruling 32) |
+| `rsa` | 0.10 | mail-4 | In the lock. DKIM key generation |
+| `quick-xml` | as dav-2 | mail-2 | OOXML and ODF text; Autodiscover XML |
+| `zip` | the newest at plan time | mail-2 | MIT. OOXML and ODF are ZIP files. Vendored |
+| `reqwest` | in the workspace | mail-4, mail-5 | MTA-STS policy fetch, Postmark, rspamd |
+
+No crate with an AGPL, GPL or LGPL licence; `viaspf` (GPL) is refused. No Stalwart server crate. A plan that adds a crate checks its licence and its dependencies' licences with `cargo deny`.
+
+### Crates that change
+
+| Crate | Parts |
+|---|---|
+| A new crate `ferrobase-listen` | mail-1a |
+| `ferrobase-tls` | mail-1a: `mail_server_config`, the dynamic resolver, `request_name`, `release_name` |
+| `ferrobase-packages` | mail-1a: `ListenerDecl.tls`, `RustPackage::tls_names`; mail-1b: `seal`, `mac`, `push`, `users`, `follow`, `clock`, `handles`, `wrapped_tables`, the `itip` module |
+| `ferrobase-auth` | mail-1a: throttle class L; mail-1b: `users().disable` with the package actor |
+| `ferrobase` | mail-1a: `listeners.bind` forms, the mail TLS names at start, `_tls_names`; mail-2: `pkg-mail` in `default` and in `rust_packages.rs` |
+| `ferrobase-mail` | mail-4: `SmtpSender::send_raw` |
+| A new crate `ferrobase-pkg-mail` | mail-2 to mail-8 |
+| `ferrobase-pkg-dav` | mail-8: the optional peer `mail` and the `ItipReceiver` |
+| `example` | mail-2: the app names `mail`; mail-8: the recorded flows' server |
+
+## 34. What is built
+
+This section lists what each part builds. Each part adds a "Built in" line and the decisions that its plan made, as packages-4, section 26 does. Where a decision differs from the text above, this section decides.
+
+- mail-1a: not built.
+- mail-1b: not built.
+- mail-2: not built. The measurement of risk 9 goes here.
+- mail-3: not built. The result of the `mail-auth` resolver spike goes here.
+- mail-4: not built. The result of the `lettre` low-level spike goes here.
+- mail-5: not built.
+- mail-6: not built.
+- mail-7: not built. The list of `imap-codec` and `imap-next` support goes here.
+- mail-8: not built. The list of imaptest tests that run and that are skipped goes here.
