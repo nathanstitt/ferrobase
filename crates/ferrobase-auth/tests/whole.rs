@@ -79,11 +79,13 @@ fn spec_routes() -> BTreeSet<(String, String, String)> {
         .collect()
 }
 
-/// The routes that a later spec adds after the 53 of spec 12: the create of an app password (the spec of the DAV
-/// package, section 8.1; plan dav-1a, ruling 12).
+/// The routes that the DAV spec adds after the 53 of spec 12 (spec 12 is of part 1c). They are routes of a later
+/// spec, not routes that are built later: the create of an app password (the spec of the DAV package, section 8.1;
+/// plan dav-1a, ruling 12).
 const LATER_ROUTES: [(&str, &str, &str); 1] = [("R54", "POST", "/app-passwords")];
 
-/// The events that a later spec adds to the names of spec 23 (the spec of the DAV package, section 8.1).
+/// The events that the DAV spec adds to the names of spec 23 (the spec of the DAV package, section 8.1). They are
+/// events of a spec after part 1c, not events that are built later.
 const LATER_EVENTS: [&str; 3] = ["app_password.created", "app_password.revoked", "basic_signin"];
 
 /// The control ops that a later spec adds to the 22 of spec 26.2 (plan dav-1a, ruling 13).

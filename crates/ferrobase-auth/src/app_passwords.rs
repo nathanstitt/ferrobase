@@ -208,7 +208,7 @@ impl Auth {
         let id = random::ulid(now)?;
         let normal = new_normal_text()?;
         let password = grouped(&normal);
-        let hash = self.master().mac_key(MacLabel::AppPassword).mac(&[normal.as_bytes()]);
+        let service = self.arc()?;
         let user = caller.user.to_string();
         let row: Row = [
             ("id".to_string(), DataValue::Text(id.clone())),
@@ -242,6 +242,9 @@ impl Auth {
         let (row_id, row_name, row_scopes) = (id.clone(), name.clone(), stored);
         self.db
             .system_write_checked(first, vec![Op::Insert { collection: app_passwords()?, row }], move |tx| {
+                // The keyed hash is made in the write, so a master key rotation between the check and the write
+                // cannot leave a hash of the old key: a rotation takes the same writer.
+                let hash = service.master().mac_key(MacLabel::AppPassword).mac(&[normal.as_bytes()]);
                 tx.execute(
                     "INSERT INTO _api_tokens (id, user, kind, name, hash, scopes, created_at, expires_at) \
                      VALUES (?1, ?2, 'app_password', ?3, ?4, ?5, ?6, NULL)",

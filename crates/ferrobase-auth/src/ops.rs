@@ -909,7 +909,8 @@ pub fn app_password_list(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<V
 
 /// `app_password.revoke` (`ferrobase auth app-password revoke`): deletes the row `id` of `app_passwords` of a user, or
 /// each row of the user when `id` is `None`, with full authority. The trigger `app_passwords_revoke` revokes each
-/// secret in the same transaction, and the change worker writes the event `app_password.revoked` (ruling 11). Returns
+/// secret in the same transaction, and the transaction writes the time of each secret and one event
+/// `app_password.revoked` with the operator as actor, so the change worker writes none (ruling 11). Returns
 /// the count of the deleted rows.
 ///
 /// # Errors
@@ -921,14 +922,37 @@ pub fn app_password_revoke(auth: &Auth, actor: &Actor, user: &str, id: Option<&s
     auth.admin_write_step();
     let (refusal, first) = checked(auth, actor, &target, Act::EndSessions);
     let row = id.map(ToString::to_string);
+    let (now, actor) = (auth.timer.now_ms(), actor.clone());
+    let source = cli_source();
     let (_, revoked) = auth
         .db
         .system_write_checked(first, Vec::new(), move |tx| {
-            // A delete of the collection row: the clients see it, and the trigger revokes the secret.
+            let ids: Vec<String> = match &row {
+                Some(row) => tx
+                    .prepare("SELECT id FROM app_passwords WHERE user = ?1 AND id = ?2 ORDER BY id")?
+                    .query_map(params![target, row], |found| found.get(0))?
+                    .collect::<rusqlite::Result<_>>()?,
+                None => tx
+                    .prepare("SELECT id FROM app_passwords WHERE user = ?1 ORDER BY id")?
+                    .query_map([&target], |found| found.get(0))?
+                    .collect::<rusqlite::Result<_>>()?,
+            };
+            // A delete of the collection row: the clients see it, and the trigger marks the secret.
             let deleted = match row {
                 Some(row) => tx.execute("DELETE FROM app_passwords WHERE user = ?1 AND id = ?2", params![target, row])?,
                 None => tx.execute("DELETE FROM app_passwords WHERE user = ?1", [&target])?,
             };
+            // The operator's revoke writes the time and the event of the operator here, so the change worker, which
+            // writes only the secrets that are still marked, writes no second event with the actor `System`.
+            for id in ids {
+                let stamped = tx.execute(
+                    "UPDATE _api_tokens SET revoked_at = ?1 WHERE id = ?2 AND kind = 'app_password' AND revoked_at = ?3",
+                    params![now, id, crate::schema::DISABLE_REVOKED],
+                )?;
+                if stamped > 0 {
+                    note_from(tx, "app_password.revoked", Some(&target), &actor, now, json!({"appPasswordId": id}), &source)?;
+                }
+            }
             Ok(deleted)
         })
         .map_err(|error| refusal.or(error, storage))?;

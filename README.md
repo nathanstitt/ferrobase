@@ -61,7 +61,14 @@ The client module is `@ferrobase/client/auth`: `createAuth({ url, storage })` gi
 
 **Safari and local web development.** WebKit refuses the `__Host-fb_refresh` cookie from `http://localhost` and from `http://127.0.0.1`, although the page is a secure context (fact B14 of `docs/plans/2026-12-10-auth-1c-facts.md`, with WebKit of Playwright on Linux). Chromium and Firefox keep it. So on Safari a session does not live through a reload on a plain HTTP server: local web development on Safari needs dev TLS. Real Safari was not checked; WebKit's result makes the same refusal likely. The browser tests run on Chromium only.
 
-The commands below run while the server of the quick start runs; they go through the control socket. `token` prints an access token for a script, `set-role` changes a role (the user's sockets close with 4004 and connect again), `end-sessions` ends each session of a user (the sockets close with 4003), and `events` prints the audit events, newest first. `app-password list` prints the app passwords of a user (with no secret), and `app-password revoke` deletes one (`--id <id>`) or each one (`--all`) of a user.
+The commands below run while the server of the quick start runs; they go through the control socket:
+
+- `token` prints an access token for a script.
+- `set-role` changes a role (the user's sockets close with 4004 and connect again).
+- `end-sessions` ends each session of a user (the sockets close with 4003).
+- `events` prints the audit events, newest first.
+- `app-password list` prints the app passwords of a user (with no secret).
+- `app-password revoke` deletes one app password (`--id <id>`) or each one (`--all`) of a user.
 
 <!-- test: auth-commands -->
 ```bash
@@ -79,8 +86,8 @@ The spec is section 8.1 of `docs/specs/2026-12-17-dav-package-design.md`.
 
 - **Make one:** `POST /api/auth/app-passwords` (R54), with step-up and a session of the user. An API token and an impersonation session are refused. The body is `{"name": "Phone", "scopes": ["dav", "mail"]}`: `name` is 1 to 100 characters, and `scopes` (the protocols `dav` and `mail`, each one time) is optional and means both. The answer is `{"password", "id", "name", "scopes", "created"}`. The `password` is 20 characters in 5 groups of 4, joined by `-` (for example `abcd-efgh-jkmn-pqrs-tuvw`). The server shows it one time and cannot show it again. A user has at most 50: the 51st is `409 app_password_limit`.
 - **List and revoke:** the metadata of each app password is a row of the core collection `app_passwords` (`user`, `name`, `scopes`, `created`, `last_used`). A user reads and deletes only the own rows, through sync. No client creates or updates a row, and the secret is never in the collection. A delete of a row revokes the app password at once. There is no list route and no revoke route.
-- **What removes app passwords:** a delete of the row; a password reset; a password set by the operator; a disable; a delete of the user; a master key rotation and `ferrobase auth reset-secrets`. A rotation and a reset delete the rows of each user, so each device needs a new app password after one.
-- **Basic rules for a package:** `ctx.auth()` of a Rust package gives a handle with `verify_basic(name, password, protocol, peer)` and nothing else of auth. The password is an app password that has the protocol in its scopes, or the account password of a user that has no second factor while `requireMfa` is off. Each other case is `401`, `429` (with `Retry-After`) or `503`. A success is cached for 5 minutes for each name, password and protocol. Each hit reads the state of the credential again, so a revoke, a password change, a disable or a new second factor ends it at once. A Basic user runs with the session kind `server` (`_session.kind == 'server'` in a rule).
+- **What removes app passwords:** a delete of the row; a password reset; a password set by the operator; a disable; a delete of the user; a master key rotation and `ferrobase auth reset-secrets`. A master key rotation and `reset-secrets` delete the rows of each user, so each device needs a new app password after one. A password reset or a password set by the operator deletes the rows of one user only.
+- **Basic rules for a package:** `ctx.auth()` of a Rust package gives `Option<&PackageAuth>`: it is none in a context with no auth. The handle has `verify_basic(name, password, protocol, peer)` and nothing else of auth. The password is an app password that has the protocol in its scopes, or the account password of a user that has no second factor while `requireMfa` is off. Each other answer is `401`, `429` (with `Retry-After`), `503` (with `Retry-After`) or `500` (storage). A success is cached for 5 minutes for each name, password and protocol. Each hit reads the state of the credential again. A revoke of an app password, or a disable, ends its entry at once. A password change, a new second factor or `requireMfa` ends the entry of the account password only: an app password stays valid with a second factor. A Basic user runs with the session kind `server` (`_session.kind == 'server'` in a rule).
 
 ### Behind a reverse proxy
 

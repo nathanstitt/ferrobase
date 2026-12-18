@@ -13,7 +13,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use ferrobase_data::{Op, Row, UserId, Value as DataValue};
+use ferrobase_data::{Op, Row, UserId, Value as DataValue, WriteError};
 use rusqlite::OptionalExtension as _;
 use serde_json::json;
 use subtle::ConstantTimeEq as _;
@@ -239,13 +239,18 @@ impl Slots {
 pub(crate) struct CredentialCache {
     slots: Mutex<Slots>,
     /// The count of calls that started to wait on a flight: a seam of the tests.
+    #[cfg(feature = "test-support")]
     waits: watch::Sender<u64>,
 }
 
 impl Default for CredentialCache {
     fn default() -> Self {
         let slots = Slots { map: HashMap::new(), ages: BTreeMap::new(), next: 0, epoch: 0, max: BASIC_CACHE_MAX };
-        CredentialCache { slots: Mutex::new(slots), waits: watch::Sender::new(0) }
+        CredentialCache {
+            slots: Mutex::new(slots),
+            #[cfg(feature = "test-support")]
+            waits: watch::Sender::new(0),
+        }
     }
 }
 
@@ -286,6 +291,7 @@ impl CredentialCache {
             Some(Slot::Pending { flown, .. }) => {
                 let flown = flown.clone();
                 drop(slots);
+                #[cfg(feature = "test-support")]
                 self.waits.send_modify(|count| *count += 1);
                 return Claim::Wait(flown);
             }
@@ -473,7 +479,9 @@ impl Auth {
         ]);
         let hit = Hit { form: named.form.as_deref(), name_hash: named.name_hash, protocol, peer };
         if let Some(entry) = self.basic_cache.ready(&key, self.timer.now_ms()) {
-            // Spec 8.1 step 1: the throttle before the cache. A ready entry proves that the user existed (C4).
+            // Spec 8.1 step 1: the throttle before the cache. On a cache hit the throttle is checked by the hash of the
+            // name and by the address, with no credential read: a ready entry proves that the user existed, and the
+            // validation read below checks the rest.
             self.throttle.check(LimitClass::A, &ThrottleKey::Address(limit_key(peer))).map_err(refusal_of)?;
             self.throttle.check(LimitClass::A, &ThrottleKey::Name(named.name_hash)).map_err(refusal_of)?;
             if let Some(verified) = self.basic_hit(&hit, &entry).await? {
@@ -527,14 +535,16 @@ impl Auth {
             Credential::AppPassword { id, .. } => (Some(id.clone()), BasicMethod::AppPassword { id: id.clone() }),
             Credential::Password { .. } => (None, BasicMethod::Password),
         };
-        self.throttle.clear(LimitClass::A, &ThrottleKey::Name(hit.name_hash));
         let source = Source { ip: stored(hit.peer), user_agent: String::new() };
-        self.basic_signed_in(entry.user.as_str(), app, last_used, hit.protocol, source).await.map_err(refusal_of)?;
+        if !self.basic_signed_in(entry.user.as_str(), app, last_used, hit.protocol, source).await {
+            return Ok(None);
+        }
+        self.throttle.clear(LimitClass::A, &ThrottleKey::Name(hit.name_hash));
         Ok(Some(VerifiedUser { id: entry.user.clone(), role, method, protocol: hit.protocol }))
     }
 
     /// The validation read of a ready entry (ruling 2), in one read transaction: the name still names the user of the
-    /// entry (C19); for an app password, its secret row is live, of the user, of the kind `app_password`, with the
+    /// entry, so an old name does not work after it moves to another user; for an app password, its secret row is live, of the user, of the kind `app_password`, with the
     /// protocol in its scopes, its collection row is there, and the user is not disabled; for the account password, the
     /// keyed hash of the stored PHC text is the one of the entry (constant time), the user is not disabled, has no
     /// confirmed TOTP, and `requireMfa` is off. Gives the role of the user and the `last_used` of an app password.
@@ -676,9 +686,11 @@ impl Auth {
                 return Err(self.basic_refused(lookup, Some(&user), Reason::UserDisabled, protocol, &source).await);
             }
         };
+        if !self.basic_signed_in(&user, app, last_used, protocol, source.clone()).await {
+            return Err(self.basic_refused(lookup, Some(&user), Reason::WrongPassword, protocol, &source).await);
+        }
         // Spec 8.1 step 7: the name counter only; the address counter stays (as R2).
         self.throttle.clear(LimitClass::A, &lookup.name_key);
-        self.basic_signed_in(&user, app, last_used, protocol, source).await.map_err(refusal_of)?;
         // The entry holds the keyed hash of the PHC text that the hash used, never the text (ruling 3).
         let credential = match &method {
             BasicMethod::AppPassword { id } => Some(Credential::AppPassword { id: id.clone(), protocol }),
@@ -761,6 +773,9 @@ impl Auth {
 
     /// Step 7: the event `basic_signin` (ruling 16) and the `last_used` of the collection row of an app password
     /// (ruling 18), each at most one time in an hour, in one write when both are due. No write when neither is due.
+    /// A failed write is a log line and the sign-in goes on, as the use of an API token does: the credential is
+    /// verified, and the event waits for the next sign-in. Gives `false` when the row of the app password went after
+    /// the read: the delete revokes the password, so the call is `Invalid`.
     async fn basic_signed_in(
         &self,
         user: &str,
@@ -768,7 +783,7 @@ impl Auth {
         last_used: Option<i64>,
         protocol: BasicProtocol,
         source: Source,
-    ) -> AuthResult<()> {
+    ) -> bool {
         let now = self.timer.now_ms();
         let key: EventKey = (user.to_string(), app.clone(), protocol);
         let event_due = self.basic_events.take(&key, now);
@@ -777,16 +792,20 @@ impl Auth {
             && last_used.is_none_or(|at| now.saturating_sub(at) >= HOUR_MS)
         {
             let set: Row = [("last_used".to_string(), DataValue::Int(now))].into_iter().collect();
-            // A record update with full authority, so the user's clients see it.
-            ops.push(Op::Update { collection: app_passwords()?, id: id.clone().into(), set });
+            match app_passwords() {
+                // A record update with full authority, so the user's clients see it.
+                Ok(collection) => ops.push(Op::Update { collection, id: id.clone().into(), set }),
+                Err(error) => tracing::warn!(error = %error, "the last use of an app password was not written"),
+            }
         }
         if !event_due && ops.is_empty() {
-            return Ok(());
+            return true;
         }
         let user = user.to_string();
         let written = self
             .blocking(move |auth| {
-                auth.db
+                Ok(auth
+                    .db
                     .system_write(ops, move |tx| {
                         if event_due {
                             let method = if app.is_some() { "app_password" } else { "password" };
@@ -803,14 +822,22 @@ impl Auth {
                         }
                         Ok(())
                     })
-                    .map(|_| ())
-                    .map_err(storage)
+                    .map(|_| ()))
             })
             .await;
-        if written.is_err() && event_due {
+        let (row_is_there, failure) = match written {
+            Ok(Ok(())) => return true,
+            Ok(Err(WriteError::NotFound { .. })) => (false, None),
+            Ok(Err(error)) => (true, Some(error.to_string())),
+            Err(error) => (true, Some(error.to_string())),
+        };
+        if event_due {
             self.basic_events.give_back(&key, now);
         }
-        written
+        if let Some(error) = failure {
+            tracing::warn!(error = %error, "the sign-in event or the last use of an app password was not written");
+        }
+        row_is_there
     }
 }
 
@@ -838,5 +865,77 @@ mod tests {
         }
         assert_eq!(cache.len(), 2, "the cache has the two entries");
         assert_eq!(format!("{cache:?}"), "CredentialCache { ready: 2, .. }");
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod write_tests {
+    use ferrobase_data::{CollectionName, Op, WriteError};
+    use serde_json::json;
+
+    use super::BasicProtocol;
+    use crate::{
+        events::Source,
+        test_support::{SettingsPatch, TestAuth},
+    };
+
+    /// Runs `sql` (when it is not empty) and the delete of the row `delete` of `app_passwords` in one system write.
+    async fn run_sql(auth: &TestAuth, sql: &'static str, delete: Option<String>) {
+        let database = auth.database().clone();
+        tokio::task::spawn_blocking(move || {
+            let ops = delete
+                .map(|id| vec![Op::Delete { collection: CollectionName::parse("app_passwords").expect("the name"), id: id.into() }])
+                .unwrap_or_default();
+            database.system_write(ops, move |tx| {
+                if !sql.is_empty() {
+                    tx.execute(sql, [])?;
+                }
+                Ok::<(), WriteError>(())
+            })
+        })
+        .await
+        .expect("the write ends")
+        .expect("the write");
+    }
+
+    /// The count of events `basic_signin`.
+    fn signins(auth: &TestAuth) -> usize {
+        auth.events().iter().filter(|event| event.event == "basic_signin").count()
+    }
+
+    /// A row of an app password that went after the read is `false` (the call is `Invalid`); the twin, with the row
+    /// there, is `true`.
+    #[tokio::test]
+    async fn a_missing_app_password_row_ends_the_sign_in() {
+        let auth = TestAuth::start(SettingsPatch::default()).await;
+        let alice = auth.make_user("member").await;
+        let signed = auth.sign_in(&alice).await;
+        let reply = auth.http().with_bearer(&signed.access_token).post("/api/auth/app-passwords", &json!({"name": "a phone"})).await;
+        assert_eq!(reply.status, 200, "R54 answers 200");
+        let id = reply.json()["id"].as_str().expect("an id").to_string();
+        let service = auth.auth().clone();
+        let there = service.basic_signed_in(&alice.id, Some(id.clone()), None, BasicProtocol::Dav, Source::default()).await;
+        assert!(there, "the twin: the row is there");
+        run_sql(&auth, "", Some(id.clone())).await;
+        let gone = service.basic_signed_in(&alice.id, Some(id), None, BasicProtocol::Dav, Source::default()).await;
+        assert!(!gone, "the row went after the read");
+    }
+
+    /// A write that fails and is no missing row (the table of the events is not there) leaves the sign-in good and
+    /// gives the event back, so the next sign-in writes it.
+    #[tokio::test]
+    async fn a_failed_event_write_does_not_refuse_the_sign_in() {
+        let auth = TestAuth::start(SettingsPatch::default()).await;
+        let alice = auth.make_user("member").await;
+        let service = auth.auth().clone();
+        let before = signins(&auth);
+        run_sql(&auth, "ALTER TABLE _auth_events RENAME TO _auth_events_off", None).await;
+        let kept = service.basic_signed_in(&alice.id, None, None, BasicProtocol::Dav, Source::default()).await;
+        run_sql(&auth, "ALTER TABLE _auth_events_off RENAME TO _auth_events", None).await;
+        assert!(kept, "the write failed and the sign-in stands");
+        assert_eq!(signins(&auth), before, "no event was written");
+        let again = service.basic_signed_in(&alice.id, None, None, BasicProtocol::Dav, Source::default()).await;
+        assert!(again, "the next sign-in stands");
+        assert_eq!(signins(&auth), before + 1, "the failed event was given back, so the next sign-in writes it");
     }
 }

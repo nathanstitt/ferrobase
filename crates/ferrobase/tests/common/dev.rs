@@ -114,6 +114,9 @@ pub struct Harness {
     /// no listener (the marker of the transport reaches the auth router). `plain_peers` is the same with no marker.
     pub tls_router: axum::Router,
     pub plain_peers: axum::Router,
+    /// `plain_peers` with the loopback address in the list of peers too, so one router sees a remote peer and a
+    /// loopback peer (the twin of a refusal for a remote peer).
+    pub plain_peers_loopback: axum::Router,
     /// The test hooks of the native engines (5e).
     pub native_hooks: NativeHooks,
     /// The `/message` and `/hot` sockets of the session (5e).
@@ -576,6 +579,10 @@ impl Harness {
             ..session.loopback_lists_on(port)
         };
         let tls_router = session.router_for_tls(peer_lists.clone());
+        let plain_peers_loopback = session.router_for(ferrobase::dev::guard::Lists {
+            peers: Some(vec!["10.9.9.8".parse().unwrap(), "10.9.9.9".parse().unwrap(), "127.0.0.1".parse().unwrap()]),
+            ..session.loopback_lists_on(port)
+        });
         let plain_peers = session.router_for(peer_lists);
         let served = router.clone();
         let server = tokio::spawn(async move {
@@ -608,6 +615,7 @@ impl Harness {
             api,
             tls_router,
             plain_peers,
+            plain_peers_loopback,
             native_hooks,
             stock,
             dirs,

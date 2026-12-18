@@ -176,6 +176,7 @@ async fn a_sync_delete_revokes_the_secret_at_once() {
     assert_eq!(events.len(), 1, "one event: {events:?}");
     assert_eq!(events[0].detail, json!({"appPasswordId": id}));
     assert_eq!(events[0].user.as_deref(), Some(alice.id.as_str()));
+    assert_eq!(events[0].actor.as_deref(), Some("system"), "the worker is the actor of a delete by a client");
     assert_eq!(events[0].at, now);
     assert_eq!(count(&auth, "SELECT count(*) FROM _auth_changes WHERE user = ?1", &alice.id), 0, "the change row is handled");
 }
@@ -302,7 +303,7 @@ async fn a_revoked_secret_is_trimmed() {
     assert_eq!(revoked_at(&auth, &id), None, "the trim deletes the secret after the retention");
 }
 
-/// D6 (controller ruling C1, plan Task 3): the effect of a disable writes the time of the API tokens of the kind
+/// D6 (plan Task 3): the effect of a disable writes the time of the API tokens of the kind
 /// `personal`, and deletes the user's rows of `app_passwords` in its transaction: the delete of each row writes the time
 /// of its secret and its one event `app_password.revoked`. No secret stays marked with no path that writes its time.
 /// A record write of server code (`Op::Delete`) revokes a secret too.
@@ -366,7 +367,7 @@ async fn two_app_passwords(auth: &TestAuth, signed: &Signed) -> Vec<String> {
 
 /// The events `app_password.revoked` that name `id`.
 fn events_of(auth: &TestAuth, id: &str) -> usize {
-    revoked_events(auth).iter().filter(|event| event.detail == json!({"appPasswordId": id})).count()
+    revoked_events(auth).iter().filter(|event| event.detail["appPasswordId"] == json!(id)).count()
 }
 
 /// Asserts that `user` has no row of `app_passwords`, and that each secret of `ids` has a time of revoke and one event.
@@ -430,7 +431,7 @@ async fn a_reset_and_a_set_remove_them() {
     assert_eq!(deleted_ids(&mut client, set.len()).await, set, "the socket gets each delete of the set");
 }
 
-/// R2 (plan Task 3, ruling 14, controller ruling C1): a disable deletes the rows, and each secret gets its time and
+/// R2 (plan Task 3, ruling 14): a disable deletes the rows, and each secret gets its time and
 /// exactly one event `app_password.revoked` (no `api_token.revoked`); an enable brings back no row and no live secret.
 #[tokio::test]
 async fn a_disable_removes_them_and_an_enable_does_not_bring_them_back() {
@@ -585,6 +586,10 @@ async fn the_ops_list_and_revoke() {
     auth.user_changes_settled().await;
     assert_eq!(revoked_at(&auth, &first).flatten().map(|at| at > DISABLE_REVOKED), Some(true), "the revoke of one");
     assert_kept(&auth, &rest, "the revoke of one keeps the others");
+    let events = revoked_events(&auth);
+    let actors: Vec<Option<&str>> =
+        events.iter().filter(|event| event.detail["appPasswordId"] == json!(first)).map(|event| event.actor.as_deref()).collect();
+    assert_eq!(actors, [Some("cli")], "one event of the revoke, with the operator as the actor");
     let each = auth.control(&json!({"v": 1, "op": "app_password.revoke", "args": {"user": alice.email}})).await;
     assert_eq!(each["result"], json!({"revoked": 2}), "{each}");
     auth.user_changes_settled().await;
@@ -593,8 +598,9 @@ async fn the_ops_list_and_revoke() {
     assert_eq!(after["result"], json!({"appPasswords": []}), "{after}");
 }
 
-/// R5 (plan Task 3, ruling 14): a master key rotation deletes the rows of each user and revokes each secret. A new app
-/// password after the rotation has a live secret (controller ruling C3: its `verify_basic` is Task 5's).
+/// R5 (plan Task 3, ruling 14): a master key rotation deletes the rows of each user and revokes each secret, and a
+/// subscribed socket of the user gets each delete. A new app password after the rotation has a live secret (the check
+/// of such a password with `verify_basic` is the work of Task 5).
 #[tokio::test]
 async fn a_master_key_rotation_removes_them() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
@@ -602,9 +608,12 @@ async fn a_master_key_rotation_removes_them() {
     let (bob, bob_signed) = member(&auth).await;
     let alice_ids = two_app_passwords(&auth, &signed).await;
     let bob_ids = vec![app_password(&auth, &bob_signed).await];
+    let token = auth.api_token(&alice, &["read"]).await;
+    let mut client = subscribed(&auth, &token).await;
     let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master"})).await;
     assert_eq!(rotated["ok"], true, "{rotated}");
     auth.user_changes_settled().await;
+    assert_eq!(deleted_ids(&mut client, alice_ids.len()).await, alice_ids, "the socket gets each delete of the rotation");
     assert_removed(&auth, &alice.id, &alice_ids, "the rotation, alice");
     assert_removed(&auth, &bob.id, &bob_ids, "the rotation, bob");
     let signed = auth.sign_in(&alice).await;

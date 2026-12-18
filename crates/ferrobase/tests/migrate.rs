@@ -548,7 +548,10 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
     assert_eq!(json["status"], "ok");
     assert_eq!(json["packages"][0]["package"], "core");
     let core_applied: Vec<&str> = json["packages"][0]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
-    assert_eq!(core_applied, ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0005_groups.sql"]);
+    assert_eq!(
+        core_applied,
+        ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0005_groups.sql", "0006_app_passwords.sql"]
+    );
     assert_eq!(json["packages"][1]["package"], "notes");
     assert_eq!(json["packages"][1]["applied"][0]["checksum"], "ok");
     assert_eq!(json["packages"][1]["pending"], json!([]));

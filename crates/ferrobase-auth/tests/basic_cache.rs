@@ -385,7 +385,9 @@ async fn a_throttled_address_is_refused_with_a_ready_entry() {
 /// reaches the gate) and passes.
 #[tokio::test]
 async fn a_dropped_flight_frees_its_waiters() {
-    let auth = TestAuth::start(SettingsPatch::default()).await;
+    // The hash of the dropped flight keeps one slot while the gate is closed, so the waiter's own hash needs a second
+    // slot: the patch names two and does not rely on the default.
+    let auth = TestAuth::start(SettingsPatch::default().set("auth.hashConcurrency", "2")).await;
     let member = auth.make_user("member").await;
     let mut hold = auth.hold_hashes();
     let mut waits = auth.auth().basic_cache_waits();

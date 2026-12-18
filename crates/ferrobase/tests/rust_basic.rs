@@ -36,10 +36,9 @@ const EMAIL: &str = "alice@example.test";
 fn fbtest_app() -> tempfile::TempDir {
     let app = example_copy();
     let file = app.path().join("package.json");
-    let mut package: Value = match std::fs::read_to_string(&file) {
-        Ok(text) => serde_json::from_str(&text).unwrap(),
-        Err(_) => json!({}),
-    };
+    // The example app has a `package.json`: a read error is a broken fixture, and the test fails with it.
+    let text = std::fs::read_to_string(&file).unwrap_or_else(|error| panic!("the package.json of the example app: {error}"));
+    let mut package: Value = serde_json::from_str(&text).unwrap();
     package["ferrobase"]["packages"] = json!(["fbtest"]);
     std::fs::write(file, package.to_string()).unwrap();
     app
@@ -267,14 +266,15 @@ async fn basic_over_plain_http_from_a_remote_peer_is_refused() {
             .unwrap()
     };
     for password in [text.as_str(), "aaaa-aaaa-aaaa-aaaa-aaaa"] {
-        let (status, body) = send(h.plain_peers.clone(), ask(password), "10.9.9.8").await;
+        let (status, body) = send(h.plain_peers_loopback.clone(), ask(password), "10.9.9.8").await;
         assert_eq!((status, body["error"]["code"].as_str()), (403, Some("insecure_transport")), "{body}");
     }
     assert_eq!((events(&data, "basic_signin"), events(&data, "sign_in.failed")), (0, 0), "the route did not run");
 
-    let (status, body) = send(h.router.clone(), ask(&text), "127.0.0.1").await;
+    // The same router as the refusals above: only the peer changes.
+    let (status, body) = send(h.plain_peers_loopback.clone(), ask(&text), "127.0.0.1").await;
     assert_eq!((status, body["method"].as_str()), (200, Some("app_password")), "from loopback");
-    let (status, _) = send(h.router.clone(), ask("aaaa-aaaa-aaaa-aaaa-aaaa"), "127.0.0.1").await;
+    let (status, _) = send(h.plain_peers_loopback.clone(), ask("aaaa-aaaa-aaaa-aaaa-aaaa"), "127.0.0.1").await;
     assert_eq!(status, 401, "a wrong password from loopback");
     assert_eq!((events(&data, "basic_signin"), events(&data, "sign_in.failed")), (1, 1), "the route ran for loopback");
     h.stop().await;
