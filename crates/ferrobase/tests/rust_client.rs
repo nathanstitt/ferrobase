@@ -308,6 +308,15 @@ async fn the_dev_engines_mount_the_companion() {
         assert!(chunk.contains("\"/app/fbclient/index.tsx\""), "{layout:?}: the native dev entry has no mount");
         let text = dev.bundle().await.unwrap().build_text.clone();
         assert!(text.contains("MARKER_FBCLIENT_INDEX"), "{layout:?}: the route text is not in the native dev bundle");
+        // Final pass (Task 11): the native dev entry and bundle have no absolute path of this machine. (The dev engines
+        // name each module by Rolldown's id of it, relative to the app, in web and in native dev alike: a store path
+        // there is relative, and that naming is the dev runtime's, not this package's.)
+        let texts: [(&str, &str); 2] = [("the native dev entry", chunk), ("the native dev bundle", &text)];
+        for (what, text) in texts {
+            for root in [client.root.path().to_path_buf(), client.root.path().canonicalize().unwrap()] {
+                assert!(!text.contains(root.to_str().unwrap()), "{layout:?}: {what} has a path of this machine");
+            }
+        }
         dev.close().await.unwrap();
     }
 }

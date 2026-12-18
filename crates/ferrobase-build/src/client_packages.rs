@@ -9,7 +9,8 @@ use std::{
 use crate::{
     error::{BuildError, CrossPackageImport, NativeModuleReason, io},
     sources::{
-        Refusal, check_package_file, display, in_installed_package, in_package_source, node_package_link, node_package_root, path_from,
+        Refusal, check_package_file, display, in_installed_package, in_package_source, node_package_link, node_package_root, normalize,
+        path_from,
     },
 };
 
@@ -137,11 +138,16 @@ pub(crate) fn check_client_packages(app: &Path, packages: &[ClientPackage]) -> R
         if let Some(npm) = &package.companion_missing {
             return Err(missing(npm));
         }
-        // The load of the app made the list; a lookup that cannot read is an error of its own, not "not installed".
-        if let Some(npm) = &package.companion
-            && companion_link(app, npm)?.is_none()
-        {
-            return Err(missing(npm));
+        // The load of the app made the list; a lookup that cannot read is an error of its own, not "not installed". A
+        // companion that the lookup finds in another directory than the load did (the install changed in between) is
+        // not built from the old place. The two paths are compared by their real directories: the caller may give the
+        // app in another form (`/var` and `/private/var` on macOS).
+        if let Some(npm) = &package.companion {
+            let Some(found) = companion_link(app, npm)? else { return Err(missing(npm)) };
+            let same = found.canonicalize().ok().zip(package.dir.canonicalize().ok()).is_some_and(|(found, given)| found == given);
+            if !same {
+                return Err(BuildError::RustClientMoved { package: package.name.clone(), npm: npm.clone() });
+            }
         }
     }
     let modules = native_modules_of(app, packages)?;
@@ -272,7 +278,14 @@ impl ClientOwners {
             if let Some(schema) = &package.schema {
                 owners.schema_graphs.insert(package.name.clone(), crate::server_module::schema_graph(&dir, schema)?);
             }
-            owners.links.push(app.join(&label));
+            // The link form as the route table writes it (`<app>/../node_modules/<npm>` for a hoisted companion), and the
+            // same path lexically normalized: a module id can come in either form.
+            let link = app.join(&label);
+            let normalized = normalize(&link);
+            if normalized != link {
+                owners.links.push(normalized);
+            }
+            owners.links.push(link);
             owners.labels.insert(package.name.clone(), label);
             owners.packages.push((package.name.clone(), dir, package.required_peers.clone()));
         }
@@ -454,5 +467,100 @@ mod native_module_tests {
         assert!(error.to_string().starts_with("package.json: "), "{error}");
         assert!(!error.to_string().contains(app.to_str().unwrap()), "{error}");
         assert_eq!(native_modules_of(app, &[]).unwrap(), Vec::<String>::new());
+    }
+}
+
+/// Final pass (Task 11): the directory of a companion, and the link roots of the owners.
+#[cfg(test)]
+mod companion_tests {
+    use super::*;
+
+    const NPM: &str = "@acme/x-client";
+
+    fn write(root: &Path, relative: &str) {
+        let file = root.join(relative);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "{}").unwrap();
+    }
+
+    /// The package `name` with the directory `dir`; a companion `NPM` when `companion`.
+    fn package(name: &str, dir: PathBuf, companion: bool) -> ClientPackage {
+        ClientPackage {
+            name: name.into(),
+            version: "1.0.0".into(),
+            dir,
+            companion: companion.then(|| NPM.to_string()),
+            companion_missing: None,
+            routes: None,
+            nav: None,
+            settings: Vec::new(),
+            help: None,
+            native_modules: Vec::new(),
+            schema: None,
+            required_peers: Vec::new(),
+            help_tokens: BTreeMap::new(),
+            config_bools: Vec::new(),
+        }
+    }
+
+    /// A workspace `<root>` with the app `<root>/app` (canonical paths) and the companion link `<app>/node_modules/NPM`
+    /// to `target`.
+    fn workspace(target: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let app = root.join("app");
+        write(&app, "package.json");
+        write(&root, &format!("{target}/package.json"));
+        std::fs::create_dir_all(app.join("node_modules/@acme")).unwrap();
+        std::os::unix::fs::symlink(root.join(target), app.join("node_modules").join(NPM)).unwrap();
+        (dir, root, app)
+    }
+
+    /// A companion inside the directory of another package, and a companion that holds another package (an operator
+    /// package outside the app), are `rust_client_dir` naming that package. Twin: a companion of its own passes.
+    #[test]
+    fn a_companion_inside_or_around_another_package_is_refused() {
+        let (_dir, _root, app) = workspace("app/packages/notes/inner");
+        let notes = package("notes", app.join("packages/notes"), false);
+        let companion = package("x", app.join("node_modules").join(NPM), true);
+        let error = check_client_packages(&app, &[notes, companion]).unwrap_err();
+        assert!(matches!(&error, BuildError::RustClientDir { package, other } if package == "x" && other == "notes"), "{error:?}");
+
+        let (_dir, root_b, app_b) = workspace("outer");
+        let operator = package("ext", root_b.join("outer/ext"), false);
+        write(&root_b, "outer/ext/package.json");
+        let companion_b = package("x", app_b.join("node_modules").join(NPM), true);
+        let error = check_client_packages(&app_b, &[operator, companion_b]).unwrap_err();
+        assert!(matches!(&error, BuildError::RustClientDir { package, other } if package == "x" && other == "ext"), "{error:?}");
+
+        // The twin: the same companion with no other package.
+        let (_dir, _root, app_c) = workspace("store/x");
+        check_client_packages(&app_c, &[package("x", app_c.join("node_modules").join(NPM), true)]).unwrap();
+    }
+
+    /// The lookup of the build finds the companion at another place than the load of the app did (the install changed
+    /// in between): `rust_client_moved`, not a build from the old place. Twin: the same place passes.
+    #[test]
+    fn a_companion_found_at_another_place_is_refused() {
+        let (_dir, root, app) = workspace("store/x");
+        let stale = package("x", root.join("node_modules").join(NPM), true);
+        let error = check_client_packages(&app, &[stale]).unwrap_err();
+        assert_eq!(error.code(), "rust_client_moved", "{error:?}");
+        assert!(!error.to_string().contains(root.to_str().unwrap()), "{error}");
+        check_client_packages(&app, &[package("x", app.join("node_modules").join(NPM), true)]).unwrap();
+    }
+
+    /// A hoisted companion has the label `../node_modules/<npm>`; its link root is the normalized path, the form that a
+    /// module id has.
+    #[test]
+    fn the_link_root_of_a_hoisted_companion_is_normalized() {
+        let (_dir, root, app) = workspace("store/x");
+        std::fs::create_dir_all(root.join("node_modules/@acme")).unwrap();
+        std::os::unix::fs::symlink(root.join("store/x"), root.join("node_modules").join(NPM)).unwrap();
+        let hoisted = package("x", root.join("node_modules").join(NPM), true);
+        let owners = ClientOwners::new(&app, &[hoisted]).unwrap();
+        assert_eq!(owners.labels["x"], format!("../node_modules/{NPM}"));
+        assert_eq!(owners.links, [root.join("node_modules").join(NPM), app.join("../node_modules").join(NPM)]);
+        assert!(owners.under_link(&root.join("node_modules").join(NPM).join("routes/index.tsx")));
     }
 }

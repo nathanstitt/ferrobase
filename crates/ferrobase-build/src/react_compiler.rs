@@ -227,7 +227,11 @@ fn add_client_sources(app: &Path, packages: &mut BTreeMap<PathBuf, String>, clie
     for package in client {
         if let Ok(root) = package.dir.canonicalize() {
             let label = crate::client_packages::dir_label(app, &package.dir);
+            // Lexically normalized: a hoisted label (`../node_modules/<npm>`) gives the form that a module id has.
+            // The link form as the route table writes it (`<app>/../node_modules/<npm>` for a hoisted companion), and the
+            // same path lexically normalized: a module id can come in either form.
             packages.entry(app.join(&label)).or_insert_with(|| label.clone());
+            packages.entry(crate::sources::normalize(&app.join(&label))).or_insert_with(|| label.clone());
             packages.entry(root).or_insert(label);
         }
     }
@@ -1252,6 +1256,40 @@ mod tests {
 
     fn app() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    /// Final pass (Task 11): a companion hoisted above the app (`../node_modules/<npm>`) is source by the normalized
+    /// path, the form of a module id that names it through the link.
+    #[test]
+    fn a_hoisted_companion_is_source_by_its_normalized_path() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let app = root.join("app");
+        std::fs::create_dir_all(app.join("app")).unwrap();
+        std::fs::create_dir_all(root.join("store/x/routes")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/@acme")).unwrap();
+        std::os::unix::fs::symlink(root.join("store/x"), root.join("node_modules/@acme/x-client")).unwrap();
+        let companion = ClientPackage {
+            name: "x".into(),
+            version: "1.0.0".into(),
+            dir: root.join("node_modules/@acme/x-client"),
+            companion: Some("@acme/x-client".into()),
+            companion_missing: None,
+            routes: Some("routes".into()),
+            nav: None,
+            settings: Vec::new(),
+            help: None,
+            native_modules: Vec::new(),
+            schema: None,
+            required_peers: Vec::new(),
+            help_tokens: BTreeMap::new(),
+            config_bools: Vec::new(),
+        };
+        let mut packages = BTreeMap::new();
+        add_client_sources(&app, &mut packages, &[companion]);
+        let id = root.join("node_modules/@acme/x-client/routes/index.tsx").display().to_string();
+        assert!(packages.contains_key(&root.join("node_modules/@acme/x-client")), "{packages:?}");
+        assert!(is_source(&app, &packages, &id), "{packages:?}");
     }
 
     /// Two components that are no function declarations (a `const` arrow and an arrow in `memo`), each with a

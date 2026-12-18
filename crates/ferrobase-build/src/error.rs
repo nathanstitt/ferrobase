@@ -149,6 +149,17 @@ pub enum BuildError {
         /// The npm name of its companion.
         npm: String,
     },
+    /// The lookup of a client build finds a Rust package's companion at another place than the load of the app found it:
+    /// the install changed in between. The build does not read the old place.
+    #[error(
+        "rust_client_moved: the npm package {npm} of the package {package} is now at another place than when the packages were read (the install changed); build again"
+    )]
+    RustClientMoved {
+        /// The Rust package.
+        package: String,
+        /// The npm name of its companion.
+        npm: String,
+    },
     /// The directory of a Rust package's companion is the app, holds the app, or is, holds or is inside the directory of
     /// another package: a companion is a directory of its own.
     #[error(
@@ -792,6 +803,7 @@ impl BuildError {
             BuildError::NativeModuleMissing { .. } => "native_module_missing",
             BuildError::AppPackageJson { .. } => "package_json_invalid",
             BuildError::RustClientMissing { .. } => "rust_client_missing",
+            BuildError::RustClientMoved { .. } => "rust_client_moved",
             BuildError::RustClientPath { .. } => "rust_client_path",
             BuildError::RustClientDir { .. } => "rust_client_dir",
             BuildError::InvalidRouteFile { .. } => "invalid_route_file",
@@ -906,7 +918,9 @@ impl BuildError {
             BuildError::PackageFileOutside { package, file } => vec![whole(Some(&format!("packages/{package}/{file}")))],
             // The component names no file: the diagnostic names the file that declares the screen.
             BuildError::SettingsComponentMissing { file, .. } => vec![whole(Some(file.as_ref()))],
-            BuildError::RustClientMissing { .. } | BuildError::AppPackageJson { .. } => vec![whole(Some("package.json"))],
+            BuildError::RustClientMissing { .. } | BuildError::RustClientMoved { .. } | BuildError::AppPackageJson { .. } => {
+                vec![whole(Some("package.json"))]
+            }
             BuildError::ServerNodeBuiltin { chain, .. }
             | BuildError::ServerNativeAddon { chain, .. }
             | BuildError::ServerExternalImport { chain, .. }
@@ -1060,6 +1074,7 @@ mod tests {
             BuildError::NativeModuleMissing { package: text(), module: text(), reason: NativeModuleReason::NotListed },
             BuildError::AppPackageJson { reason: text() },
             BuildError::RustClientMissing { package: text(), npm: text() },
+            BuildError::RustClientMoved { package: text(), npm: text() },
             BuildError::RustClientPath { package: text(), field: "routes" },
             BuildError::RustClientDir { package: text(), other: text() },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
@@ -1141,6 +1156,7 @@ mod tests {
                 | BuildError::NativeModuleMissing { .. }
                 | BuildError::AppPackageJson { .. }
                 | BuildError::RustClientMissing { .. }
+                | BuildError::RustClientMoved { .. }
                 | BuildError::RustClientPath { .. }
                 | BuildError::RustClientDir { .. }
                 | BuildError::InvalidRouteFile { .. }
