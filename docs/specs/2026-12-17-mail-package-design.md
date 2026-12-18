@@ -281,7 +281,7 @@ dav-1a and dav-1b add `auth()`, `as_user()`, `system()`, `files()` and `changes(
 | `mac()` | `sign(label, bytes) -> [u8; 32]`, `verify(label, bytes, mac) -> bool` (constant time) | The profile token of section 21.3 and the webhook credential of section 13. Sub-key `ferrobase/1/mac/pkg/<package>/<label>` |
 | `push()` | `send(PushRequest) -> PushCount` | New-mail pushes (section 22.2) and the containment notice to admins (section 16.9). The `Pusher` of 1e-7, with `push.sendsPerMinute` |
 | `users()` | `disable(user, reason) -> Result<bool, …>`, `admins() -> Vec<UserId>` | Sender containment disables an account (section 16.9). A disable through this handle writes an auth event with the actor `package:mail` |
-| `follow()` | `follow(after_seq) -> Stream<ChangeBatch>` of the package's own collections and of the core `groups` and `group_members` | IDLE, thread summaries and UID maps react to writes of the web app (sections 15.4, 18.8). It reads the change capture of 1a, as packages-4 section 12.2 says ("a change stream of the package's own collections") |
+| `follow()` | `follow(after_seq) -> Stream<ChangeBatch>` of the package's own collections and of the core `user_groups` and `group_members` | IDLE, thread summaries and UID maps react to writes of the web app (sections 15.4, 18.8). It reads the change capture of 1a, as packages-4 section 12.2 says ("a change stream of the package's own collections") |
 | `handles()` | `PackagePool::handle::<T>(package) -> Option<Arc<T>>` for a typed handle that a Rust package gives | The iTIP handle between `mail` and `dav` (section 22.1) |
 | `clock()` | The database clock | Queue times, DKIM rotation, tokens; the test clock in tests |
 
@@ -494,7 +494,7 @@ For a recipient `local@domain` (the local part in lower case, the domain in lowe
 
 - Each user who is not a guest has a `profiles` row with an `email_name` and a personal mailbox, made by the package. `email_name` starts as the local part of the user's email, else the username, made unique with a number.
 - A domain's `coverage` decides who gets `<email_name>@<domain>` automatically: `everyone`, the members of `domain_groups`, or nobody (`manual`). These rows have `source = 'rule'`.
-- The **reconciler** makes and removes the profiles and the `rule` addresses. It runs at start, every hour, after a change of a `domains`, `domain_groups` row or of a core `groups` or `group_members` row (through `follow()`), and at the first sign-in of a user to IMAP or submission. A new user can wait for the next run (ruling 11). A `manual` row is never removed by the reconciler.
+- The **reconciler** makes and removes the profiles and the `rule` addresses. It runs at start, every hour, after a change of a `domains`, `domain_groups` row or of a core `user_groups` or `group_members` row (through `follow()`), and at the first sign-in of a user to IMAP or submission. A new user can wait for the next run (ruling 11). A `manual` row is never removed by the reconciler.
 - A change of `email_name` by an admin moves the user's `rule` addresses and keeps the old address as a `manual` address of the same mailbox, so mail to it still arrives (as tinycld `username_follow.go`).
 - A deleted user: the personal mailbox, its messages, and its rows go by `onDelete: cascade` from `mailboxes.owner`. The blobs go at the next file trim. Shared mailboxes keep their messages; a shared mailbox never loses its last `owner` member (a guard of the package refuses that delete with `mail_last_owner`).
 
@@ -1191,7 +1191,7 @@ At the end of mail-8, a person runs a server with a real domain and real DNS: se
 
 | Part | Contents | Depends on |
 |---|---|---|
-| core-groups | Core groups: the core collections `groups` and `group_members` with rules, the core migration, `follow()` of these two collections (section 8.6) | dav-1a (migration order) |
+| core-groups | Core groups: the core collections `user_groups` and `group_members` with rules, the core migration, `follow()` of these two collections (section 8.6) | dav-1a (migration order) |
 | mail-1a | Core sockets: the crate `ferrobase-listen` (section 8.1), the TLS forms of `listeners.bind` and `ListenerDecl.tls` (8.2), the mail TLS configuration, static and dynamic TLS names and `_tls_names` (8.3), throttle class L | 4b (merged) |
 | mail-1b | Core handles: `seal`/`open` with `wrapped_tables`, `mac`, `push()`, `users()`, `follow()`, `clock()`, typed peer handles and the `itip` traits (8.4) | dav-1a, dav-1b, core-groups (for `follow()` of the core group collections) |
 | omnidoc-odf | In the omnidoc repository: ODF text extraction (`odt`, `ods`, `odp`) with `Format` values and MIME entries, merged to omnidoc `main`; the Ferrobase pin moves to that commit | none (omnidoc repository) |
@@ -1295,7 +1295,7 @@ No crate with an AGPL, GPL or LGPL licence; `viaspf` (GPL) is refused. No Stalwa
 | Crate | Parts |
 |---|---|
 | A new crate `ferrobase-listen` | mail-1a |
-| `ferrobase` (core schema) | core-groups: the core collections `groups` and `group_members`, their migration |
+| `ferrobase` (core schema) | core-groups: the core collections `user_groups` and `group_members`, their migration |
 | `ferrobase-tls` | mail-1a: `mail_server_config`, the dynamic resolver, `request_name`, `release_name` |
 | `ferrobase-packages` | mail-1a: `ListenerDecl.tls`, `RustPackage::tls_names`; mail-1b: `seal`, `mac`, `push`, `users`, `follow`, `clock`, `handles`, `wrapped_tables`, the `itip` module |
 | `ferrobase-auth` | mail-1a: throttle class L; mail-1b: `users().disable` with the package actor |
@@ -1320,6 +1320,8 @@ This section lists what each part builds. Each part adds a "Built in" line and t
   - Ruling 9: `Database::commit_wake()` is a `tokio::sync::watch` of the `_meta.seq` of the newest commit. It is sent after `on_commit`. A rolled-back write does not move it. The value is seeded at open with the stored seq, so a reopened database does not start at 0. mail-1b builds `follow()` on it.
   - Ruling 11: the `fbtest` collection `shared` (`group_id`: relation `user_groups`, `onDelete: cascade`; `title`) has the read rule `exists(core.group_members, (m) => and(eq(m.group_id, row.group_id), eq(m.user, user.id)))` and no write rule. Its migration is `0003_shared.sql`.
   - No control op and no CLI command for groups (ruling 12).
+  - Constraints for mail-2: (a) each mail relation to `user_groups` (`group_id`) has an index, because a delete of a group looks up its referencing rows through the relation; (b) a data step or a seed that writes `user_groups` in the same run as core migration 0005 checks the name length itself, because the name triggers are installed after the migrations.
+  - `commit_wake()` ends with the database: when the database closes, the sender drops and `changed()` returns `Err`. A follower treats that as the end of the stream.
 - mail-1a: not built.
 - mail-1b: not built.
 - mail-2: not built. The measurement of risk 9 goes here.
