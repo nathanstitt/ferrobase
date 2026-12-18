@@ -55,6 +55,7 @@ import {
     type WriteQueue,
 } from './queue.ts'
 import type { QueueScope, QueueStorage, StoredMutation } from './queue-storage.ts'
+import type { UnknownRpc } from './rpc.ts'
 import type { Auth } from './auth/index.ts'
 import { type AuthLink, authLinkOf, type TokenReason } from './auth/link.ts'
 
@@ -244,7 +245,16 @@ export function queueLinkOf(connection: Connection): QueueLink | undefined {
     return queueLinks.get(connection)
 }
 
-export interface Connection {
+export interface Connection<R extends UnknownRpc = UnknownRpc> {
+    /**
+     * Calls the server function `name` (protocol 8) and resolves with its result. The `R` of `connect<R>()` types the names,
+     * the arguments and the result (the `Rpc` type of `ferrobase-rpc.ts`). A call is never kept for a later socket: with no
+     * socket ready it rejects at once with `offline`; a socket that closes before the answer, or a wait of more than
+     * {@link callWaitMs}, rejects a call that was sent with `unknown_outcome` (the function may have run) and one that was
+     * not sent with `offline`. A refusal or a failure of the function rejects with a `FerrobaseError` of its code, and `seq`
+     * when the function wrote before it failed.
+     */
+    call<N extends keyof R & string>(name: N, args: R[N]['args']): Promise<R[N]['result']>
     /**
      * Subscribes to the rows of a collection that `query` selects; the result ends the subscription. On a connection
      * that is closed for good (`close()`, or a refusal of the server) it fails at once: `onError` gets the error
@@ -322,6 +332,25 @@ export type TokenSource = (reason: TokenReason) => string | null | Promise<strin
  * below the server's write key retention (7 days by default, at least 1 day).
  */
 export const MAX_WRITE_WAIT_MS = 60_000
+
+// A call that has no answer: its promise, whether its frame went out, and the timer of its wait.
+interface PendingCall {
+    resolve(value: unknown): void
+    reject(error: FerrobaseError): void
+    sent: boolean
+    timer: ReturnType<typeof setTimeout>
+}
+
+/** What a call may wait beyond the call limit of the server: the time to send the frame and to read the answer (spec 8.5). */
+export const CALL_WAIT_MS_MARGIN = 5_000
+
+/**
+ * The longest wait of a call, counted from its creation: `ready.limits.callLimitMs` plus {@link CALL_WAIT_MS_MARGIN}
+ * (the docs call it `CALL_WAIT_MS`). It depends on the limits of the last `ready`, so it is not one constant.
+ */
+export function callWaitMs(limits: { readonly callLimitMs: number }): number {
+    return limits.callLimitMs + CALL_WAIT_MS_MARGIN
+}
 
 /**
  * The client sends `ping` when it got no frame for this long (spec section 10). A browser does not show
@@ -623,7 +652,7 @@ export function sendStateOf(connection: Connection): SendState {
     return state()
 }
 
-export function connect(options: ConnectOptions): Connection {
+export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptions): Connection<R> {
     let socket: WebSocket | null = null
     let state: ConnectionStatus = 'connecting'
     const readyListeners = new Set<(resumed: boolean) => void>()
@@ -737,6 +766,11 @@ export function connect(options: ConnectOptions): Connection {
     let readySchema: string | null = null
     // The answers of `requestToken`, by the id of the `token` frame.
     const tokenRequests = new Map<string, { resolve(answer: { token: string; expiresAt: number }): void; reject(error: FerrobaseError): void }>()
+    // The calls with no answer, by call id. A call belongs to one socket: it is never sent on the next one (spec 8.4), so a
+    // close ends each of them. `sent`: the frame went out, so the function may have run.
+    const calls = new Map<string, PendingCall>()
+    // `ready.limits.callLimitMs` of the current socket: the wait of a call is this and the margin (`callWaitMs`).
+    let callLimitMs = 0
     // The user and the session of the last `ready`.
     let readyUser: ReadyUser | null = null
     let readyAuth: ReadyAuth | null = null
@@ -2241,6 +2275,7 @@ export function connect(options: ConnectOptions): Connection {
         stopKeepalive()
         clearOutbox()
         rejectTokenRequests()
+        rejectCalls()
         if (code === 4001) {
             failPermanently(new FerrobaseError('unsupported_protocol', 'The server closed the connection: it does not serve this protocol version'))
             return
@@ -2432,6 +2467,27 @@ export function connect(options: ConnectOptions): Connection {
             .catch((cause: unknown) => report(new FerrobaseError('queue_storage', `The offline queue could not close its storage: ${cause instanceof Error ? cause.message : String(cause)}`)))
     }
 
+    // Ends a call that has no answer with `error`, and its timer.
+    function endCall(id: string, call: PendingCall, error: FerrobaseError) {
+        calls.delete(id)
+        clearTimeout(call.timer)
+        call.reject(error)
+    }
+
+    // The error of a call that the connection ends with no answer: a sent frame may have run the function.
+    function lostCall(call: PendingCall, why: string): FerrobaseError {
+        return call.sent
+            ? new FerrobaseError('unknown_outcome', `${why}; the function may have run`)
+            : new FerrobaseError('offline', `${why}; the call was not sent`)
+    }
+
+    // Each call with no answer rejects: its socket closed, or the connection ended. It is not sent again.
+    function rejectCalls() {
+        for (const [id, call] of [...calls]) {
+            endCall(id, call, lostCall(call, 'The connection closed before the server answered the call'))
+        }
+    }
+
     // Each `requestToken` with no answer rejects: its socket closed.
     function rejectTokenRequests() {
         for (const request of tokenRequests.values()) {
@@ -2521,6 +2577,7 @@ export function connect(options: ConnectOptions): Connection {
                 resumed = message.resumed
                 readySeq = message.seq
                 readyTime = message.time
+                callLimitMs = message.limits.callLimitMs
                 readySchema = message.schemaVersion
                 clearReloadMarker(builtSchemaVersion(), build(), message.schemaVersion, storageFailed)
                 socketSeq = message.seq
@@ -2716,6 +2773,22 @@ export function connect(options: ConnectOptions): Connection {
             case 'pong':
                 // Any frame starts the keepalive time again; a pong has nothing else to say.
                 break
+            case 'callResult': {
+                const call = calls.get(message.id)
+                if (call === undefined) {
+                    // The call ended before its answer (a wait that ran out): the answer is nothing.
+                    break
+                }
+                calls.delete(message.id)
+                clearTimeout(call.timer)
+                if (message.ok) {
+                    call.resolve(message.value)
+                } else {
+                    const { code, message: text, field, reason, seq } = message.error
+                    call.reject(new FerrobaseError(code, text, undefined, { field, reason, seq }))
+                }
+                break
+            }
             case 'token': {
                 const request = tokenRequests.get(message.id)
                 tokenRequests.delete(message.id)
@@ -2739,6 +2812,7 @@ export function connect(options: ConnectOptions): Connection {
         stopUserWatch = null
         stopKeepalive()
         rejectTokenRequests()
+        rejectCalls()
         stopWaiting?.()
         stopWaiting = null
         clearOutbox()
@@ -2829,6 +2903,13 @@ export function connect(options: ConnectOptions): Connection {
         // The close 4005 follows this frame; a proxy may rewrite that close, so the frame stops the connection too.
         if (message.code === 'generation_changed') {
             goStale()
+            return
+        }
+        // The server refused a `call` before it ran it (a bad frame, `rate_limited`, `not_ready`): the answer is an `error`
+        // frame with the id of the call, not a `callResult`.
+        const call = message.id === undefined ? undefined : calls.get(message.id)
+        if (call !== undefined && message.id !== undefined) {
+            endCall(message.id, call, error)
             return
         }
         const tokenRequest = message.id === undefined ? undefined : tokenRequests.get(message.id)
@@ -3007,6 +3088,41 @@ export function connect(options: ConnectOptions): Connection {
 
     const made: Connection = {
         ...(core === null ? {} : { queue: core.api }),
+        call(name, args) {
+            if (!isReady || socket === null) {
+                return Promise.reject(new FerrobaseError('offline', 'No socket of the connection is ready'))
+            }
+            const id = newId('c')
+            let text: string
+            try {
+                text = JSON.stringify({ t: 'call', id, name, args: args ?? null })
+            } catch (cause) {
+                return Promise.reject(new FerrobaseError('invalid_message', `The arguments of the call are not JSON: ${cause instanceof Error ? cause.message : String(cause)}`))
+            }
+            if (tooLarge(text)) {
+                return Promise.reject(frameTooLarge('call'))
+            }
+            return new Promise((resolve, reject) => {
+                const call: PendingCall = {
+                    resolve,
+                    reject,
+                    sent: false,
+                    timer: setTimeout(() => endCall(id, call, lostCall(call, 'The server did not answer the call in time')), callWaitMs({ callLimitMs })),
+                }
+                calls.set(id, call)
+                // The frame takes a token of the server's bucket, as the other frames do. A close before it goes out ends the
+                // call (`rejectCalls`), and the frame leaves the queue with the socket.
+                sendPaced({
+                    prepare: () => {
+                        if (calls.get(id) !== call) {
+                            return null
+                        }
+                        call.sent = true
+                        return text
+                    },
+                })
+            })
+        },
         get user() {
             return readyUser
         },
@@ -3233,6 +3349,7 @@ export function connect(options: ConnectOptions): Connection {
         stopped = true
         stopKeepalive()
         rejectTokenRequests()
+        rejectCalls()
         stopWaiting?.()
         stopWaiting = null
         stopSignOutHook?.()
@@ -3342,5 +3459,6 @@ export function connect(options: ConnectOptions): Connection {
             stopIdentity?.()
         }
     }
-    return made
+    // The one `call` of `made` takes the names of `R`; at run time the names are strings, and the server checks them.
+    return made as Connection<R>
 }

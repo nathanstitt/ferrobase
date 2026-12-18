@@ -23,7 +23,7 @@ import { connectAs, testId } from './helpers.ts'
 import { nodeSqliteDriver } from './node-sqlite-driver.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
-const binary = join(repo, 'target/release/ferrobase')
+const binary = join(process.env.CARGO_TARGET_DIR ?? join(repo, 'target'), 'release/ferrobase')
 const fixture = join(repo, 'e2e/fixture-dev')
 const SCHEMA = 'packages/notes/schema.ts'
 const NOTES = 'notes/notes'

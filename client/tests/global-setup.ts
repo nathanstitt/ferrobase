@@ -1,14 +1,16 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { nodeVersionProblem } from './node-version.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
 const example = join(repo, 'example')
-const binary = join(repo, 'target/release/ferrobase')
+// `CARGO_TARGET_DIR` moves the build directory off the worktree.
+const targetDir = process.env.CARGO_TARGET_DIR ?? join(repo, 'target')
+const binary = join(targetDir, 'release/ferrobase')
 // The server of the auth tests (tests/auth-server.ts): the binary with the test clock (plan Task 16).
-const testBinary = join(repo, 'target/release/ferrobase-test')
+const testBinary = join(targetDir, 'release/ferrobase-test')
 // vite.config.ts is for One's own tools; Ferrobase never reads it, and each build of an app that has it gives the
 // warning `vite_config_ignored`. Each server that a test starts builds the copy, so with the file in the copy the log
 // gets one such warning for each server start.
@@ -85,6 +87,11 @@ function fill(ferrobase: string, copyRoot: string, remove: () => void): ExampleC
         )
         execFileSync(ferrobase, ['migrate', 'generate', '--app', app, '--package', name, '--name', 'init'], { stdio: ['ignore', 'ignore', 'inherit'] })
     }
+    // The function of the call tests: `notes.add` in `server/rpc.ts` of the notes package, which its server code imports.
+    // (`ferrobase types` below writes the stub `ferrobase-rpc.ts` for it.)
+    const notesServer = join(app, 'packages/notes/server')
+    cpSync(join(import.meta.dirname, 'fixtures/rpc/rpc.ts'), join(notesServer, 'rpc.ts'))
+    appendFileSync(join(notesServer, 'index.ts'), "\nimport './rpc'\n")
     // The new packages change the generated types that the example's server code imports: `build` writes nothing in
     // the app and refuses a stale `server/ferrobase-fields.ts`, so the copy gets them first, as an app developer would.
     execFileSync(ferrobase, ['types', '--app', app], { stdio: ['ignore', 'ignore', 'inherit'] })

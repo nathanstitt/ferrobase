@@ -432,8 +432,10 @@ export class FerrobaseError extends Error {
     readonly field?: string
     /** The app's code of a `rejected` write. */
     readonly reason?: string
+    /** The last commit of a `call` that failed after it wrote: the changes up to this number are stored. */
+    readonly seq?: number
 
-    constructor(code: string, message: string, limit?: ErrorLimit, detail?: { field?: string; reason?: string }) {
+    constructor(code: string, message: string, limit?: ErrorLimit, detail?: { field?: string; reason?: string; seq?: number }) {
         super(message)
         this.name = 'FerrobaseError'
         this.code = code
@@ -445,6 +447,9 @@ export class FerrobaseError extends Error {
         }
         if (detail?.reason !== undefined) {
             this.reason = detail.reason
+        }
+        if (detail?.seq !== undefined) {
+            this.seq = detail.seq
         }
     }
 }

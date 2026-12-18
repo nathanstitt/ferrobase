@@ -11,7 +11,7 @@ import { startServer } from '../src/testing.ts'
 import schema from './fixtures/seeded/packages/demo/schema.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
-const binary = join(repo, 'target/release/ferrobase')
+const binary = join(process.env.CARGO_TARGET_DIR ?? join(repo, 'target'), 'release/ferrobase')
 
 let root = ''
 let app = ''
