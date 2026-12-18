@@ -125,7 +125,17 @@ pub struct HelpRoutes {
 
 /// `GET /api/packages/help-values` (ruling 28): a core route, so it answers before the dispatch of a package.
 pub fn router(routes: Arc<HelpRoutes>) -> Router {
-    Router::new().route(HELP_VALUES_PATH, get(answer)).with_state(routes).layer(axum::middleware::map_response(finish))
+    Router::new()
+        .route(HELP_VALUES_PATH, get(answer).fallback(other_method))
+        .with_state(routes)
+        .layer(axum::middleware::map_response(finish))
+}
+
+/// Another verb than `GET` (and `HEAD`): the JSON 405 of the core routes, with `Allow` (final review of 4e, M2).
+async fn other_method() -> Response {
+    let mut response = refuse(405, "method_not_allowed", "this path has no route for this method");
+    response.headers_mut().insert(axum::http::header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+    response
 }
 
 async fn answer(State(routes): State<Arc<HelpRoutes>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {

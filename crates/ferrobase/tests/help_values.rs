@@ -120,6 +120,36 @@ async fn the_help_values_route_is_a_core_route() {
     assert_eq!((status, body["error"]["code"].as_str()), (401, Some("invalid_token")), "{body}");
 }
 
+/// Final review of 4e, M2: the path with a trailing slash is the JSON 404 `not_found` of `/api`, and another verb on the
+/// path is the JSON 405 `method_not_allowed` of the core routes, each with no value in the body.
+#[tokio::test]
+async fn another_path_or_verb_is_a_json_error() {
+    let app = notes_app();
+    let data = private_dir();
+    let server = {
+        let (app, data) = (app.path().to_owned(), data.path().to_owned());
+        tokio::task::spawn_blocking(move || serve(&app, &data, &[HOST_ENV, HIDE_ENV], &[])).await.unwrap()
+    };
+    let token = token(data.path(), "help-m2").await;
+    let client = ferrobase_client_tls::builder().unwrap().no_proxy().build().unwrap();
+    let path = format!("{}/api/packages/help-values", server.url);
+    let requests = [
+        (client.get(format!("{path}/")), 404, "not_found"),
+        (client.post(&path), 405, "method_not_allowed"),
+        (client.delete(&path), 405, "method_not_allowed"),
+    ];
+    for (request, status, code) in requests {
+        let response = tokio::time::timeout(HANG_GUARD, request.bearer_auth(&token).send()).await.expect("the request ends").unwrap();
+        let got = response.status().as_u16();
+        let kind = response.headers().get("content-type").and_then(|value| value.to_str().ok()).map(str::to_string);
+        let text = tokio::time::timeout(HANG_GUARD, response.text()).await.expect("the answer ends").unwrap();
+        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        assert_eq!((got, body["error"]["code"].as_str()), (status, Some(code)), "{text}");
+        assert_eq!(kind.as_deref(), Some("application/json"), "{text}");
+        assert!(!text.contains("notes.acme.test") && !text.contains("hideTips"), "{text}");
+    }
+}
+
 /// HV1: a signed-in user gets the values of the declared token and of the condition. Twin (ruling 36): the same app served
 /// with `--prebuilt` gives the same answer, and the answer says `no-store`.
 #[tokio::test]
