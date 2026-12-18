@@ -1,0 +1,255 @@
+//! The departures of watched scopes and the watch set of the writer (spec 8.4; rulings 14, 15, 16 and 18 of plan dav-1b).
+//!
+//! A package watches a collection by a scope column (`Database::watch`): a calendar's events by `calendar`, for example.
+//! For each live watch, the stamping pass of each commit writes a departure for each row that left a scope of that
+//! column (the row was deleted, or its value of the column changed), in the transaction of the commit. A client that
+//! reads a scope then learns that a row left it, also when the row is still there in another scope.
+//!
+//! The watches are stored in `_horizons`, not only held in memory: the writer loads them at open, so that a write between
+//! a start and the first `watch` of a package still makes its departures.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::mpsc,
+    time::Duration,
+};
+
+use rusqlite::{Connection, TransactionBehavior};
+
+use crate::{
+    database::{Database, QueryError, WriterCommand, storage},
+    names::{CollectionName, PackageName},
+    schema::{FieldType, Schema},
+};
+
+/// The core tables of the departures (ruling 14): one row for each (collection, scope column, scope, row id), with the
+/// commit and the time of the last departure of that row from that scope. **[hard]**
+pub(crate) const DEPARTURES_DDL: &str = "
+    CREATE TABLE IF NOT EXISTS _departures (
+        collection TEXT NOT NULL, scope_column TEXT NOT NULL, scope TEXT NOT NULL, id TEXT NOT NULL,
+        seq INTEGER NOT NULL, at INTEGER NOT NULL,
+        PRIMARY KEY (collection, scope_column, scope, id)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS _departures_seq ON _departures (collection, scope_column, scope, seq);
+    CREATE INDEX IF NOT EXISTS _departures_at ON _departures (at);";
+
+/// The watches and their horizons (rulings 15 and 16): one row for each watched (collection, scope column). A row with
+/// `live = 1` is a live watch; a row with `live = 0` is the horizon of a watch that ended.
+pub(crate) const HORIZONS_DDL: &str = "
+    CREATE TABLE IF NOT EXISTS _horizons (
+        collection TEXT NOT NULL, scope_column TEXT NOT NULL, seq INTEGER NOT NULL, package TEXT NOT NULL,
+        retention_ms INTEGER NOT NULL, live INTEGER NOT NULL,
+        PRIMARY KEY (collection, scope_column)
+    ) STRICT, WITHOUT ROWID;";
+
+/// The upsert of one departure (ruling 14): a newer departure of a row from a scope replaces the older one.
+pub(crate) const DEPARTURE_STATEMENT: &str =
+    "INSERT INTO _departures (collection, scope_column, scope, id, seq, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+     ON CONFLICT (collection, scope_column, scope, id) DO UPDATE SET seq = excluded.seq, at = excluded.at";
+
+/// The shortest retention of a watch (ruling 18).
+const MIN_RETENTION: Duration = Duration::from_secs(24 * 3600);
+
+/// The longest retention of a watch (ruling 18).
+const MAX_RETENTION: Duration = Duration::from_secs(365 * 24 * 3600);
+
+/// One watch of a package (ruling 18): the rows of `collection` are in scopes by their value of `scope_column`, and a
+/// departure from a scope is kept for `retention` at least.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Watch {
+    /// The watched collection.
+    pub collection: CollectionName,
+    /// The field whose value is the scope of a row: a `relation` or a `text` field, not `id`.
+    pub scope_column: String,
+    /// How long a departure is kept: from 1 day to 365 days.
+    pub retention: Duration,
+}
+
+/// Why a watch is refused. No watch of the refused call is applied.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WatchError {
+    /// The schema has no collection of this name.
+    #[error("unknown collection \"{0}\"")]
+    UnknownCollection(CollectionName),
+    /// The package may not address the collection.
+    #[error("the package may not address the collection \"{0}\"")]
+    NotAddressable(CollectionName),
+    /// The scope column is not a `relation` or a `text` field of the collection, or it is `id`.
+    #[error("the field \"{column}\" of \"{collection}\" cannot be a scope: a scope is a relation or a text field, not id")]
+    BadColumn {
+        /// The collection of the watch.
+        collection: CollectionName,
+        /// The refused column.
+        column: String,
+    },
+    /// The retention is not from 1 day to 365 days.
+    #[error("the retention of the watch of \"{collection}\" must be from 1 day to 365 days")]
+    BadRetention {
+        /// The collection of the watch.
+        collection: CollectionName,
+    },
+    /// The call holds the same (collection, column) two times.
+    #[error("the watch of \"{collection}\" by \"{column}\" is in the call two times")]
+    Duplicate {
+        /// The collection of the watch.
+        collection: CollectionName,
+        /// The column of the watch.
+        column: String,
+    },
+    /// A failure of the database or of the writer.
+    #[error("storage: {0}")]
+    Storage(String),
+}
+
+impl WatchError {
+    /// The stable code of the refusal.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            WatchError::UnknownCollection(_) => "unknown_collection",
+            WatchError::NotAddressable(_) => "collection_not_addressable",
+            WatchError::BadColumn { .. } => "watch_column",
+            WatchError::BadRetention { .. } => "watch_retention",
+            WatchError::Duplicate { .. } => "watch_duplicate",
+            WatchError::Storage(_) => "storage",
+        }
+    }
+}
+
+/// The live watches, as the writer holds them: each watched collection with each of its live scope columns and the
+/// retention of that watch.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct WatchSet(BTreeMap<CollectionName, Vec<(String, Duration)>>);
+
+impl WatchSet {
+    /// The live scope columns of `collection`, with their retention; empty when it has no live watch.
+    pub(crate) fn columns(&self, collection: &CollectionName) -> &[(String, Duration)] {
+        self.0.get(collection).map_or(&[], Vec::as_slice)
+    }
+
+    /// The live watches of `_horizons`.
+    pub(crate) fn load(conn: &Connection) -> rusqlite::Result<WatchSet> {
+        let mut set: BTreeMap<CollectionName, Vec<(String, Duration)>> = BTreeMap::new();
+        for (_, watch) in live_watches(conn)? {
+            set.entry(watch.collection).or_default().push((watch.scope_column, watch.retention));
+        }
+        Ok(WatchSet(set))
+    }
+}
+
+/// The live watches of `_horizons`, with their packages, ordered by collection and column.
+fn live_watches(conn: &Connection) -> rusqlite::Result<Vec<(PackageName, Watch)>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT package, collection, scope_column, retention_ms FROM _horizons WHERE live = 1 ORDER BY collection, scope_column",
+    )?;
+    let rows =
+        statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)))?;
+    let mut watches = Vec::new();
+    for row in rows {
+        let (package, collection, scope_column, retention_ms) = row?;
+        let package = PackageName::parse(&package).map_err(|e| conversion(0, e))?;
+        let collection = CollectionName::parse(&collection).map_err(|e| conversion(1, e))?;
+        let retention = Duration::from_millis(u64::try_from(retention_ms).map_err(|e| conversion(3, e))?);
+        watches.push((package, Watch { collection, scope_column, retention }));
+    }
+    Ok(watches)
+}
+
+/// A stored value of `_horizons` that does not convert.
+fn conversion(column: usize, error: impl std::error::Error + Send + Sync + 'static) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, Box::new(error))
+}
+
+/// Checks each watch of a call (ruling 18), in order: the first refusal names its watch.
+pub(crate) fn check(schema: &Schema, watches: &[Watch], can_address: &dyn Fn(&CollectionName) -> bool) -> Result<(), WatchError> {
+    let mut seen = BTreeSet::new();
+    for watch in watches {
+        let Some(collection) = schema.collections.get(&watch.collection) else {
+            return Err(WatchError::UnknownCollection(watch.collection.clone()));
+        };
+        if !can_address(&watch.collection) {
+            return Err(WatchError::NotAddressable(watch.collection.clone()));
+        }
+        let scope = collection
+            .fields
+            .get(&watch.scope_column)
+            .is_some_and(|field| matches!(field.field_type, FieldType::Text | FieldType::Relation { .. }));
+        if !scope || watch.scope_column == "id" {
+            return Err(WatchError::BadColumn { collection: watch.collection.clone(), column: watch.scope_column.clone() });
+        }
+        if watch.retention < MIN_RETENTION || watch.retention > MAX_RETENTION {
+            return Err(WatchError::BadRetention { collection: watch.collection.clone() });
+        }
+        if !seen.insert((&watch.collection, &watch.scope_column)) {
+            return Err(WatchError::Duplicate { collection: watch.collection.clone(), column: watch.scope_column.clone() });
+        }
+    }
+    Ok(())
+}
+
+/// Replaces the live watches of `package` with `watches` in one transaction (rulings 15 and 16), and returns the watch set
+/// of the database after it, read in the same transaction. The first watch of a (collection, column), and a watch that
+/// comes back after it ended, gets the current `_meta.seq` as its horizon; a watch that stays live keeps it; a live watch
+/// of the package that the call leaves out ends (`live = 0`) and keeps it.
+pub(crate) fn store(conn: &mut Connection, package: &PackageName, watches: &[Watch]) -> rusqlite::Result<WatchSet> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let seq: i64 = tx.query_row("SELECT value FROM _meta WHERE key = 'seq'", [], |r| r.get(0))?;
+    let ended: Vec<(CollectionName, String)> = live_watches(&tx)?
+        .into_iter()
+        .filter(|(owner, watch)| {
+            owner == package && !watches.iter().any(|kept| kept.collection == watch.collection && kept.scope_column == watch.scope_column)
+        })
+        .map(|(_, watch)| (watch.collection, watch.scope_column))
+        .collect();
+    for (collection, column) in ended {
+        tx.execute(
+            "UPDATE _horizons SET live = 0 WHERE collection = ?1 AND scope_column = ?2",
+            rusqlite::params![collection.to_string(), column],
+        )?;
+    }
+    for watch in watches {
+        let retention_ms = i64::try_from(watch.retention.as_millis()).map_err(|e| conversion(4, e))?;
+        tx.execute(
+            "INSERT INTO _horizons (collection, scope_column, seq, package, retention_ms, live) VALUES (?1, ?2, ?3, ?4, ?5, 1)
+             ON CONFLICT (collection, scope_column) DO UPDATE SET
+                 seq = CASE WHEN live = 1 THEN seq ELSE excluded.seq END,
+                 package = excluded.package, retention_ms = excluded.retention_ms, live = 1",
+            rusqlite::params![watch.collection.to_string(), watch.scope_column, seq, package.as_str(), retention_ms],
+        )?;
+    }
+    let set = WatchSet::load(&tx)?;
+    tx.commit()?;
+    Ok(set)
+}
+
+impl Database {
+    /// Replaces the live watches of `package` (rulings 15, 16 and 18): one writer command, all or nothing. `can_address`
+    /// is the package's address check (ruling 9), given by the caller. From the commit of the call on, each commit writes
+    /// the departures of the watched collections.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of the first watch that does not pass its checks (no watch of the call is applied), or
+    /// `WatchError::Storage` when the writer has stopped or SQLite fails.
+    pub fn watch(
+        &self,
+        package: &PackageName,
+        watches: Vec<Watch>,
+        can_address: &dyn Fn(&CollectionName) -> bool,
+    ) -> Result<(), WatchError> {
+        check(&self.schema(), &watches, can_address)?;
+        let (reply, answer) = mpsc::channel();
+        let command = WriterCommand::Watch { package: package.clone(), watches, span: crate::TraceContext::capture(), reply };
+        let stopped = || WatchError::Storage("the writer has stopped".into());
+        self.writer.send(command).map_err(|_| stopped())?;
+        answer.recv().map_err(|_| stopped())?
+    }
+
+    /// The live watches, with their packages, ordered by collection and column (a reader).
+    ///
+    /// # Errors
+    ///
+    /// A SQLite failure.
+    pub fn watches(&self) -> Result<Vec<(PackageName, Watch)>, QueryError> {
+        self.with_reader(|conn| live_watches(conn).map_err(storage))
+    }
+}

@@ -1,6 +1,7 @@
 //! The stamping pass of a write batch (spec section 7): after the last op, each collection row that
 //! the batch changed gets the commit's sequence number in `_seq`, and each collection row that it
-//! deleted gets a tombstone with that number, in the batch's transaction.
+//! deleted gets a tombstone with that number, in the batch's transaction. Each row of a watched collection that left a
+//! scope of a live watch gets a departure with that number, in the same transaction (`crate::departures`).
 //!
 //! The write path sets `_seq` in its own statements (an insert, an update, the version raise of a
 //! set-null row), so for those rows the pass runs no statement. It finds the other rows in the
@@ -12,11 +13,15 @@
 //! one change.
 use std::collections::BTreeMap;
 
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::{
+    Connection, OptionalExtension as _,
+    types::{ToSqlOutput, ValueRef},
+};
 
 use crate::{
     capture::{Stored, id_in},
     database::{Deadline, Feed, HookTimer, WriteError, deleted_version},
+    departures::DEPARTURE_STATEMENT,
     names::CollectionName,
 };
 
@@ -44,6 +49,55 @@ struct Touched {
     /// The `_version` of each row before the batch, from the first change of its id; `None` when that change
     /// made the row.
     before: BTreeMap<(CollectionName, String), Option<i64>>,
+    /// For each row of a watched collection: its scopes before the batch (from the first change of its id), one for each
+    /// live watch of the collection, in the order of `Feed::watched`; each is `None` when the row was not there.
+    first_scopes: BTreeMap<(CollectionName, String), Vec<Scope>>,
+    /// For each row of a watched collection that exists after the batch: its scopes after its last change.
+    last_scopes: BTreeMap<(CollectionName, String), Vec<Scope>>,
+}
+
+/// The value of a scope column of a row: the bytes of a text value; `None` for any other value. Raw SQL can write text
+/// that is not UTF-8, so the bytes are kept as SQLite has them.
+type Scope = Option<Vec<u8>>;
+
+/// One departure (ruling 14): a row that left a scope of a watched column.
+struct Departure {
+    collection: CollectionName,
+    column: String,
+    scope: Vec<u8>,
+    id: String,
+}
+
+/// The scopes of a row: its text value of each watched column of `watched`.
+fn scopes_in(values: &[Stored], columns: &[String], watched: &[(String, std::time::Duration)]) -> Vec<Scope> {
+    watched
+        .iter()
+        .map(|(column, _)| {
+            columns.iter().position(|name| name == column).and_then(|index| match values.get(index) {
+                Some(Stored::Text(bytes)) => Some(bytes.clone()),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+/// The departures of a batch: for each watched column of each row, one when the row's scope before the batch is a
+/// non-empty text and the row is deleted at the end of the batch or its last scope differs. A row that leaves a scope
+/// and comes back in one batch makes none; A → B → C makes one, of A.
+fn departures(touched: &Touched, feed: &Feed<'_>) -> Vec<Departure> {
+    let mut departures = Vec::new();
+    for (key, first) in &touched.first_scopes {
+        let (collection, id) = key;
+        let last = touched.last_scopes.get(key);
+        for (index, ((column, _), scope)) in feed.watched.columns(collection).iter().zip(first).enumerate() {
+            let Some(scope) = scope.as_ref().filter(|scope| !scope.is_empty()) else { continue };
+            let stays = last.and_then(|last| last.get(index)).is_some_and(|now| now.as_ref() == Some(scope));
+            if !stays {
+                departures.push(Departure { collection: collection.clone(), column: column.clone(), scope: scope.clone(), id: id.clone() });
+            }
+        }
+    }
+    departures
 }
 
 /// The value of the integer column `column` in `values`.
@@ -95,6 +149,22 @@ fn collect(feed: &Feed<'_>) -> Result<Touched, WriteError> {
         if let Some(id) = new_id {
             touched.before.entry((name.clone(), id.to_string())).or_insert(None);
         }
+        let watched = feed.watched.columns(name);
+        if !watched.is_empty() {
+            if let (Some(id), Some(values)) = (old_id, change.old.as_deref()) {
+                touched.first_scopes.entry((name.clone(), id.to_string())).or_insert_with(|| scopes_in(values, columns, watched));
+            }
+            if let Some(id) = new_id {
+                touched.first_scopes.entry((name.clone(), id.to_string())).or_insert_with(|| vec![None; watched.len()]);
+            }
+            // A delete, or the old id of a changed id: the row is gone, unless a later change makes it again.
+            if let Some(old_id) = old_id.filter(|old_id| Some(*old_id) != new_id) {
+                touched.last_scopes.remove(&(name.clone(), old_id.to_string()));
+            }
+            if let (Some(id), Some(values)) = (new_id, change.new.as_deref()) {
+                touched.last_scopes.insert((name.clone(), id.to_string()), scopes_in(values, columns, watched));
+            }
+        }
         let mut raw = !change.by_record;
         if let Some(old_id) = old_id.filter(|old_id| Some(*old_id) != new_id) {
             let key = (name.clone(), old_id.to_string());
@@ -123,6 +193,8 @@ pub(crate) struct Stamped {
     pub stamped: usize,
     /// The tombstones that the pass wrote.
     pub tombstones: usize,
+    /// The departures that the pass wrote.
+    pub departures: usize,
 }
 
 /// The `_version` that a row that raw SQL made or changed gets, whatever the statement wrote (raw SQL cannot reach
@@ -209,7 +281,18 @@ pub(crate) fn stamp(conn: &Connection, feed: &Feed<'_>, seq: i64, at: i64, end: 
             .execute(rusqlite::params![name.to_string(), id, seq, at, version])
             .map_err(|e| WriteError::Storage(format!("collection \"{name}\": a tombstone cannot be written: {e}")))?;
     }
-    Ok(Stamped { stamped, tombstones: touched.deleted.len() })
+    // In the transaction of the commit: a departure exists with its cause or not at all.
+    let departed = departures(&touched, feed);
+    let mut departure = conn
+        .prepare_cached(DEPARTURE_STATEMENT)
+        .map_err(|e| WriteError::Storage(format!("the departure statement cannot be prepared: {e}")))?;
+    for Departure { collection, column, scope, id } in &departed {
+        past(end)?;
+        departure
+            .execute(rusqlite::params![collection.to_string(), column, ToSqlOutput::Borrowed(ValueRef::Text(scope)), id, seq, at])
+            .map_err(|e| WriteError::Storage(format!("collection \"{collection}\": a departure cannot be written: {e}")))?;
+    }
+    Ok(Stamped { stamped, tombstones: touched.deleted.len(), departures: departed.len() })
 }
 
 #[cfg(test)]
@@ -237,6 +320,7 @@ mod tests {
         let no_columns = BTreeMap::new();
         let no_files = BTreeMap::new();
         let triggers = crate::raw_sql::TriggerMap::default();
+        let watched = crate::departures::WatchSet::default();
         let feed = Feed {
             capture: &capture,
             tables: &tables,
@@ -245,6 +329,7 @@ mod tests {
             auth_triggers: &[],
             access: None,
             triggers: &triggers,
+            watched: &watched,
         };
         let error = stamp(&conn, &feed, 1, 0, None).err().expect("the pass refuses a change it cannot map");
         assert_eq!(error.code(), "storage");

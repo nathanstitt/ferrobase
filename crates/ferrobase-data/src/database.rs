@@ -24,6 +24,7 @@ use crate::{
     authority::{Authority, authorize_delete, authorize_insert, authorize_update, merged_row, visible_to},
     authorizer,
     capture::{Capture, Stored, has_net_change, id_in, load_columns, raw_id, record_changes, table_names, to_changes},
+    departures::{DEPARTURES_DDL, HORIZONS_DDL, Watch, WatchError, WatchSet},
     expand::{ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
     guard::{AuthGuard, Denied, ScopeFlag},
@@ -1683,6 +1684,8 @@ pub(crate) struct Feed<'a> {
     pub(crate) access: Option<&'a Arc<PackageAccess>>,
     /// The triggers of the database as the writer connection last read them, for the checks of `access`.
     pub(crate) triggers: &'a TriggerMap,
+    /// The live watches: the stamping pass writes the departures of their scopes (ruling 14 of plan dav-1b).
+    pub(crate) watched: &'a WatchSet,
 }
 
 /// The triggers of `guard`, for [`Feed::auth_triggers`].
@@ -2714,7 +2717,7 @@ pub(crate) fn finish_batch(
     }
     // First, so that a refused file field ends the batch before any stamp, and the settle sees only record changes.
     crate::files::refs::settle(&tx, feed, at)?;
-    let Stamped { stamped, tombstones } = stamp(&tx, feed, seq, at, end)?;
+    let Stamped { stamped, tombstones, departures } = stamp(&tx, feed, seq, at, end)?;
     let stored: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
     if stored != seq {
@@ -2730,7 +2733,7 @@ pub(crate) fn finish_batch(
     // The last step before the commit: from here the write is decided.
     claim_commit(claim)?;
     tx.commit().map_err(write_storage)?;
-    tracing::debug!(seq, stamped, tombstones, "commit");
+    tracing::debug!(seq, stamped, tombstones, departures, "commit");
     u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))
 }
 
@@ -3257,6 +3260,14 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<crate::files::FilesAnswer, DbError>>,
     },
+    /// Replaces the live watches of a package (`Database::watch`): its own small transaction on `_horizons` only, with
+    /// no sequence number and no `Commit`. The writer then holds the watch set of the table.
+    Watch {
+        package: PackageName,
+        watches: Vec<Watch>,
+        span: crate::TraceContext,
+        reply: Sender<Result<(), WatchError>>,
+    },
 }
 
 /// The small write transaction of a write on the tables of files, as `cron_alone`.
@@ -3568,6 +3579,8 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag) -> Result<Connection, O
     conn.execute_batch(crate::package_ops::PACKAGE_OPS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::seeded::SEEDED_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::files::FILES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(DEPARTURES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(HORIZONS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // The id is made once, at creation: the OS gives random bytes only when the row is missing. The 8
@@ -3875,6 +3888,8 @@ struct WriterSide {
     served: Arc<Served>,
     /// The sender of `Database::commit_wake`.
     commit_wake: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The live watches of `_horizons` at open; each `watch` replaces them.
+    watched: WatchSet,
 }
 
 fn writer_loop(
@@ -3886,7 +3901,8 @@ fn writer_loop(
     wake: &tokio::sync::watch::Sender<u64>,
     side: WriterSide,
 ) -> WriterEnd {
-    let WriterSide { mut wal, scope, again, served, commit_wake } = side;
+    let WriterSide { mut wal, scope, again, served, commit_wake, watched } = side;
+    let mut watched = Arc::new(watched);
     #[cfg(any(test, feature = "test-support"))]
     let Options {
         on_commit,
@@ -3997,6 +4013,7 @@ fn writer_loop(
                     auth_triggers: auth_triggers(guard),
                     access: packages.as_ref(),
                     triggers: &triggers,
+                    watched: &watched,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -4117,6 +4134,21 @@ fn writer_loop(
                 }
                 let _ = reply.send(answer);
             }
+            WriterCommand::Watch { package, watches, span, reply } => {
+                let _entered = span.enter();
+                // The caller checked the address and the schema that it was served; the writer checks again against its
+                // own schema, which an operation can have replaced since.
+                let answer = crate::departures::check(&schema, &watches, &|_| true)
+                    .and_then(|()| crate::departures::store(&mut conn, &package, &watches).map_err(|e| WatchError::Storage(e.to_string())));
+                if let Err(problem) = close_open_transaction(&conn, "watch") {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a watch; the writer stops");
+                    died = true;
+                    break;
+                }
+                // The set of the table after the commit: the next commit writes the departures of each live watch.
+                let answer = answer.map(|set| watched = Arc::new(set));
+                let _ = reply.send(answer);
+            }
             WriterCommand::StoreRefusal { keyed, error, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
@@ -4148,6 +4180,7 @@ fn writer_loop(
                     auth_triggers: auth_triggers(guard),
                     access: packages.as_ref(),
                     triggers: &triggers,
+                    watched: &watched,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -4199,6 +4232,7 @@ fn writer_loop(
                     auth_triggers: auth_triggers(guard),
                     access: packages.as_ref(),
                     triggers: &triggers,
+                    watched: &watched,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -4313,6 +4347,7 @@ fn writer_loop(
                     auth_triggers: auth_triggers(guard),
                     access: packages.as_ref(),
                     triggers: &triggers,
+                    watched: &watched,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -5304,14 +5339,23 @@ impl Database {
                         .map_err(|source| OpenError::Setup { path: data_dir.clone(), source })?;
                     let seq = u64::try_from(stored)
                         .map_err(|_| OpenError::Setup { path: data_dir.clone(), source: rusqlite::Error::IntegralValueOutOfRange(0, stored) })?;
-                    Ok((conn, columns, seq))
+                    // Before the first command: a write before the first `watch` of this start makes its departures.
+                    let watched = WatchSet::load(&conn).map_err(|source| OpenError::Setup { path: db_path(&data_dir), source })?;
+                    Ok((conn, columns, seq, watched))
                 });
                 match opened {
-                    Ok((conn, columns, seq)) => {
+                    Ok((conn, columns, seq, watched)) => {
                         writer_commit_wake.send_replace(seq);
                         let _ = ready_tx.send(Ok(()));
                         let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            let side = WriterSide { wal, scope, again: writer_again, served: writer_served, commit_wake: writer_commit_wake };
+                            let side = WriterSide {
+                                wal,
+                                scope,
+                                again: writer_again,
+                                served: writer_served,
+                                commit_wake: writer_commit_wake,
+                                watched,
+                            };
                             writer_loop(conn, writer_schema, columns, commands, options, &writer_wake, side)
                         }));
                         let end = match run {
