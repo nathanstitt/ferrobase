@@ -173,6 +173,8 @@ pub(crate) struct OneEntryPlugin {
     /// With Fast Refresh: the `runtime.js` of `react-refresh` (`preamble::refresh_runtime`), which the refresh script
     /// holds. `None`: no footer.
     refresh_runtime: Option<PathBuf>,
+    /// The roots of the packages of which the build has one copy (the backstop of the one-copy rule).
+    one_copy: crate::sources::OneCopyRoots,
 }
 
 impl OneEntryPlugin {
@@ -586,8 +588,10 @@ impl Plugin for OneEntryPlugin {
         let (path, query) = split_query(args.specifier);
         let url_form = query == "url" && (extension(path) == "css" || is_asset_extension(&extension(path)));
         let specifier = if url_form { path } else { args.specifier };
-        // One copy of React, the client and TanStack DB: a file outside the app gets the app's (`sources::one_copy_origin`).
-        let one_copy = crate::sources::one_copy_origin(&self.app, importer, specifier);
+        // One copy of React, the client and TanStack DB: a file outside the app or of a client package gets the app's
+        // (`sources::one_copy_origin`).
+        let package_file = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owners.owns(importer);
+        let one_copy = crate::sources::one_copy_origin(&self.app, importer, specifier, package_file);
         let mut resolution = ctx.resolve(specifier, Some(one_copy.as_deref().unwrap_or(importer)), Some(options)).await?;
         // Ruling 8: a file of a package that is a link to a place outside the app has no `node_modules` above it, so its
         // bare imports resolve from the app, as they do for a file of the app. The plugin then gives the result itself,
@@ -606,6 +610,13 @@ impl Plugin for OneEntryPlugin {
         let from_app = (retry || one_copy.is_some()) && resolution.is_ok();
         if let Ok(resolved) = &resolution {
             self.record(importer, args.specifier, resolved.id.as_str());
+            let origin = if from_app { self.app.join("package.json").display().to_string() } else { importer.to_string() };
+            if let Err(error) = self.one_copy.check(&self.app, importer, &origin, specifier, resolved.id.as_str()) {
+                let message = error.to_string();
+                let key = format!("{}\0{specifier}", display_name(&self.app, Path::new(importer)));
+                self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, error));
+                return Err(anyhow::anyhow!(message));
+            }
         }
         // Ruling 7: what a file of a package may read. The server-code guard below speaks first for a server file.
         let mut client = None;
@@ -1356,6 +1367,7 @@ pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option
         loaded: state.loaded.clone(),
         sources: source_packages(app, &watch.client_packages())?,
         refresh_runtime: inputs.refresh_runtime.filter(|_| matches!(inputs.mode, Mode::Dev { fast_refresh: true })).map(Path::to_path_buf),
+        one_copy: crate::sources::OneCopyRoots::default(),
     })
 }
 

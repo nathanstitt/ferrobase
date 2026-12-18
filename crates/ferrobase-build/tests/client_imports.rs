@@ -663,3 +663,82 @@ async fn a_linked_package_gets_the_one_copy_packages_of_the_app() {
     }
     assert!(two_copies.is_empty(), "the output has the package's own copy of a one-copy package: {two_copies:?}");
 }
+
+/// A package of the app (a directory of `packages/`, and a companion that is a real directory in the app's
+/// `node_modules`) with its own copies of `@ferrobase/client` and `@tanstack/db` below it, as dev dependencies: its route
+/// imports get the app's copies, as a file outside the app does (final review of 4e, I1). The web fixture has stand-ins
+/// for the app's copies; the native fixture has the real ones.
+#[tokio::test]
+async fn a_package_in_the_app_gets_the_one_copy_packages_of_the_app() {
+    let route = "import * as client from '@ferrobase/client'\nimport * as db from '@tanstack/db'\n\
+                 export default function Index() { return 'MARKER_PACKAGE' + String(client.marker) + String(db.marker) }\n";
+    let mut two_copies = Vec::new();
+    for companion in [false, true] {
+        for mode in WITH_DEV {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            if matches!(mode, Mode::Web | Mode::DevWeb) {
+                fake_react(root, "APP");
+                write(
+                    root,
+                    "node_modules/@ferrobase/client/package.json",
+                    "{\"name\": \"@ferrobase/client\", \"exports\": {\".\": \"./index.js\", \"./schema\": \"./schema.js\"}}",
+                );
+                write(root, "node_modules/@ferrobase/client/index.js", "export const marker = 'MARKER_APP_CLIENT'\n");
+                fake_package(root, "@tanstack/db", "MARKER_APP_DB");
+            }
+            let mut package = package(root, "notes", false, &[]);
+            if companion {
+                package.dir = root.join("node_modules/@acme/notes-client");
+                package.companion = Some("@acme/notes-client".into());
+                write(&package.dir, "package.json", "{\"name\": \"@acme/notes-client\"}");
+            }
+            write(&package.dir, "routes/index.tsx", route);
+            fake_package(&package.dir, "@ferrobase/client", "MARKER_OWN_COPY");
+            fake_package(&package.dir, "@tanstack/db", "MARKER_OWN_COPY");
+            let text = built(mode, root, vec![package]).await;
+            assert!(text.contains("MARKER_PACKAGE"), "{mode:?}: the package is not in the output");
+            if text.contains("MARKER_OWN_COPY") {
+                two_copies.push((companion, mode));
+            }
+        }
+    }
+    assert!(two_copies.is_empty(), "the output has the package's own copy (companion, mode): {two_copies:?}");
+}
+
+/// The backstop of the one-copy rule (final review of 4e, I1): an npm package of the app with its own copy of
+/// `@tanstack/db` below it, which the app also imports. The build has two copies, so it stops with
+/// `client_package_two_copies`, which names both copies by their link paths. Twin: with no own copy, it builds.
+#[tokio::test]
+async fn two_copies_of_a_one_copy_package_stop_the_build() {
+    for mode in WITH_DEV {
+        for own_copy in [true, false] {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            if matches!(mode, Mode::Web | Mode::DevWeb) {
+                fake_react(root, "APP");
+                fake_package(root, "@tanstack/db", "MARKER_APP_DB");
+            }
+            fake_package(root, "widget", "MARKER_WIDGET");
+            let widget = root.join("node_modules/widget");
+            write(&widget, "index.js", "import * as db from '@tanstack/db'\nexport const marker = ['MARKER_WIDGET', db]\n");
+            if own_copy {
+                fake_package(&widget, "@tanstack/db", "MARKER_OWN_COPY");
+            }
+            write(
+                root,
+                "app/index.tsx",
+                "import * as db from '@tanstack/db'\nimport { marker } from 'widget'\nexport default function Page() { return String([db, marker].length) }\n",
+            );
+            let result = run(mode, root, Vec::new(), "").await;
+            if !own_copy {
+                result.unwrap_or_else(|errors| panic!("{mode:?}: {errors:#?}"));
+                continue;
+            }
+            let errors = result.err().unwrap_or_else(|| panic!("{mode:?}: the build took two copies"));
+            assert_first(mode, &errors, "client_package_two_copies", &["@tanstack/db", "node_modules/widget/node_modules/@tanstack/db"]);
+            let message = &errors[0].message;
+            assert!(!message.contains(root.to_str().unwrap()), "{mode:?}: {message}");
+        }
+    }
+}

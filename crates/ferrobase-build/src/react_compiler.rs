@@ -931,14 +931,21 @@ impl Step {
 
     /// Fails when the `react` package that the directory of the compiled file `path` finds is not the app's:
     /// the file's import of `react/compiler-runtime` resolves from that directory. A file outside the app (a package
-    /// that the app links from another directory, an operator package) passes: the build resolves its imports of React,
-    /// the runtime included, from the app (`sources::one_copy_origin`), whatever React its own directory has.
+    /// that the app links from another directory, an operator package) and a file of a client package pass: the build
+    /// resolves their imports of React, the runtime included, from the app (`sources::one_copy_origin`), whatever React
+    /// their own directory has.
     ///
     /// # Errors
     ///
     /// [`BuildError::ReactCompilerOtherReact`], or [`BuildError::Io`] when a directory cannot be read.
     fn check_one_react(&self, path: &Path, file: &str) -> Result<(), BuildError> {
-        if crate::sources::one_copy_origin(&self.app, &path.to_string_lossy(), "react/compiler-runtime").is_some() {
+        let package_file = self
+            .watch
+            .client_packages()
+            .iter()
+            .filter_map(|package| package.dir.canonicalize().ok())
+            .any(|dir| crate::sources::in_package_source(&dir, path));
+        if crate::sources::one_copy_origin(&self.app, &path.to_string_lossy(), "react/compiler-runtime", package_file).is_some() {
             return Ok(());
         }
         let dir = path.parent().unwrap_or(path);

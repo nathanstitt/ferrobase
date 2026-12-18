@@ -357,6 +357,8 @@ struct NativePlugin {
     maps: bool,
     /// The analysis of One's iOS link set (`link_set`): iOS only, when the app's One has a catalog.
     link_scan: Option<Arc<link_set::LinkScan>>,
+    /// The roots of the packages of which the build has one copy (the backstop of the one-copy rule).
+    one_copy: crate::sources::OneCopyRoots,
 }
 
 impl NativePlugin {
@@ -652,11 +654,13 @@ impl Plugin for NativePlugin {
         }
         // uniwind's Metro wrapper resolves each `uniwind` request from the app (`uniwind::native_resolve`).
         let uniwind_pinned = self.uniwind.is_some() && is_uniwind_request(args.specifier);
-        // One copy of React, the client and TanStack DB: a file outside the app gets the app's (`sources::one_copy_origin`).
+        // One copy of React, the client and TanStack DB: a file outside the app or of a client package gets the app's
+        // (`sources::one_copy_origin`).
         let pinned_origin = if uniwind_pinned {
             Some(Uniwind::request_origin(&self.app).display().to_string())
         } else {
-            crate::sources::one_copy_origin(&self.app, importer, args.specifier)
+            let package_file = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.owns(importer);
+            crate::sources::one_copy_origin(&self.app, importer, args.specifier, package_file)
         };
         let pinned = pinned_origin.is_some();
         let origin = pinned_origin.as_deref().unwrap_or(importer);
@@ -703,6 +707,11 @@ impl Plugin for NativePlugin {
                 let rewrite = self.link_scan.as_ref().is_some_and(|scan| scan.is_rewrite_import(args.specifier));
                 if !importer.starts_with('\0') && !resolved.id.starts_with('\0') && !rewrite {
                     self.check_target(origin, args.specifier, resolved.id.as_str())?;
+                }
+                let app_origin = self.app.join("package.json").display().to_string();
+                let copy_origin = if from_app { app_origin.as_str() } else { origin };
+                if let Err(error) = self.one_copy.check(&self.app, importer, copy_origin, args.specifier, resolved.id.as_str()) {
+                    return Err(self.fail(format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier), error));
                 }
                 if let Some(redirected) = self.uniwind_rule(ctx, importer, args, &resolved).await? {
                     self.record(importer, args.specifier, &redirected.id);
@@ -1023,6 +1032,7 @@ fn plugin(
         resolutions: inputs.resolutions.clone(),
         react_compiler: step,
         link_scan,
+        one_copy: crate::sources::OneCopyRoots::default(),
     })
 }
 

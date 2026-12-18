@@ -149,6 +149,22 @@ pub enum BuildError {
         /// The npm name of its companion.
         npm: String,
     },
+    /// A client build resolved two copies of one package of which it has one copy (React and its renderers, the client,
+    /// TanStack DB): an npm package that holds its own copy, for example. Each copy is named by its link path relative
+    /// to the app.
+    #[error(
+        "client_package_two_copies: the build has two copies of {package}: {first} and {second} (imported by {importer}); a client build has one copy of React, the client and TanStack DB: remove the second copy"
+    )]
+    ClientPackageTwoCopies {
+        /// The npm name.
+        package: String,
+        /// The copy that the build resolved first.
+        first: String,
+        /// The other copy.
+        second: String,
+        /// The file whose import resolved to the other copy.
+        importer: String,
+    },
     /// The lookup of a client build finds a Rust package's companion at another place than the load of the app found it:
     /// the install changed in between. The build does not read the old place.
     #[error(
@@ -804,6 +820,7 @@ impl BuildError {
             BuildError::AppPackageJson { .. } => "package_json_invalid",
             BuildError::RustClientMissing { .. } => "rust_client_missing",
             BuildError::RustClientMoved { .. } => "rust_client_moved",
+            BuildError::ClientPackageTwoCopies { .. } => "client_package_two_copies",
             BuildError::RustClientPath { .. } => "rust_client_path",
             BuildError::RustClientDir { .. } => "rust_client_dir",
             BuildError::InvalidRouteFile { .. } => "invalid_route_file",
@@ -909,6 +926,7 @@ impl BuildError {
             | BuildError::PatchPackage { file, .. }
             | BuildError::NativeAsset { file, .. }
             | BuildError::ReactCompilerOtherReact { file, .. }
+            | BuildError::ClientPackageTwoCopies { importer: file, .. }
             | BuildError::HelpTopic { file, .. }
             | BuildError::HelpLink { file, .. }
             | BuildError::HelpImage { file, .. }
@@ -1075,6 +1093,7 @@ mod tests {
             BuildError::AppPackageJson { reason: text() },
             BuildError::RustClientMissing { package: text(), npm: text() },
             BuildError::RustClientMoved { package: text(), npm: text() },
+            BuildError::ClientPackageTwoCopies { package: text(), first: text(), second: text(), importer: text() },
             BuildError::RustClientPath { package: text(), field: "routes" },
             BuildError::RustClientDir { package: text(), other: text() },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
@@ -1157,6 +1176,7 @@ mod tests {
                 | BuildError::AppPackageJson { .. }
                 | BuildError::RustClientMissing { .. }
                 | BuildError::RustClientMoved { .. }
+                | BuildError::ClientPackageTwoCopies { .. }
                 | BuildError::RustClientPath { .. }
                 | BuildError::RustClientDir { .. }
                 | BuildError::InvalidRouteFile { .. }

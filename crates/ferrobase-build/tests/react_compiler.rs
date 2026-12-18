@@ -901,9 +901,15 @@ async fn a_package_inside_the_app_with_its_own_react_is_an_error_that_names_it()
     };
     check(build_web(&app, &root_path.join("web"), &plain()).await.unwrap_err());
     check(build_native(&app, &root_path.join("ios"), &native_options(Platform::Ios, ReactCompiler::FromApp)).await.unwrap_err());
-    // With the compiler off, nothing imports the runtime.
+    // With the compiler off, nothing imports the runtime, but the package's own `import 'react'` still gives the build a
+    // second copy of React: the backstop of the one-copy rule (final review of 4e, I1) names both copies.
     let off = BuildOptions { react_compiler: ReactCompiler::Off, ..plain() };
-    build_web(&app, &root_path.join("off"), &off).await.unwrap();
+    let error = build_web(&app, &root_path.join("off"), &off).await.unwrap_err();
+    assert_eq!(error.code(), "client_package_two_copies", "{error}");
+    let message = error.to_string();
+    for part in ["node_modules/react and packages/widgets/node_modules/react", "packages/widgets/index.tsx"] {
+        assert!(message.contains(part), "{part} is not in: {message}");
+    }
 }
 
 /// The twin (Task 15 of plan 4e): a package outside the app with no React of its own (an operator package, or a sibling

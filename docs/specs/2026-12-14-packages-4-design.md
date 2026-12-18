@@ -1121,7 +1121,7 @@ Sub-part 4e (client code) made these decisions. Where one differs from the text 
 
 - Rulings 7 and 33: a file of a package is app code. It may read its own files, npm files by a bare name, and the schema graph of a required peer. Each other target in a package directory, and each file of the app outside `packages/`, is `client_cross_package_import`, by any path (relative, bare name, link). The owner of the target decides first. The shell keeps its rule. A package reaches the connection through the provider (ruling 26).
 - Ruling 8: a bare import from a linked package with no `node_modules` above it resolves from the app root.
-- Review of Task 14 (the one-copy rule): a build has one copy of `react`, `react-dom`, `react-native`, `@ferrobase/client`, `@tanstack/db` and `@tanstack/react-db`. A bare import of one of them from a file outside the app resolves from the app's `package.json`. A linked package that needs its own copy cannot have one.
+- Review of Task 14 (the one-copy rule): a build has one copy of `react`, `react-dom`, `react-native`, `@ferrobase/client`, `@tanstack/db` and `@tanstack/react-db`. A bare import of one of them from a file outside the app, or from a file of a client package (a package directory or a companion, in the app or outside it), resolves from the app's `package.json`. A package that needs its own copy cannot have one. The final review of 4e adds a backstop: a build that resolves two copies of one of them (two package roots) stops with `client_package_two_copies`, which names the package and the two copies by their paths relative to the app.
 
 **The module `ferrobase:packages` (14.2)**
 
