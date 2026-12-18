@@ -313,3 +313,70 @@ async fn an_alias_import_builds() {
     let code = all_code(&bundle);
     assert!(code.contains("string-width-v4") && code.contains("string-width-v5"), "both versions are in the bundle:\n{code}");
 }
+
+/// The client part of an operator package from npm (plans 4e and 4g): its directory in the module tree is outside the
+/// app, so the web build mounts its routes by their `ferrobase:packages/file/…` names (no path of the data directory in
+/// the output), its bare import resolves in the tree, and `react` resolves from the app (the one-copy rule), not from
+/// the copy that the tree holds for it.
+#[tokio::test]
+async fn the_client_routes_of_a_tree_package_build_with_one_react() {
+    let case = Case::new();
+    let app = case.app().canonicalize().expect("canonical app");
+    let one = app.join("node_modules/one");
+    fs::create_dir_all(&one).expect("one dir");
+    fs::write(one.join("package.json"), r#"{"name":"one","main":"index.js"}"#).expect("one package.json");
+    fs::write(one.join("index.js"), "export function createApp() {}\nexport function registerPreloadedRoute() {}\n").expect("one");
+    // The stand-in React of the case has no compiler runtime.
+    fs::write(app.join("package.json"), r#"{"name":"tiny","ferrobase":{"reactCompiler":false}}"#).expect("package.json");
+    fs::create_dir_all(app.join("app")).expect("app dir");
+    fs::write(app.join("app/index.tsx"), "export default function Home() { return 'MARKER_SHELL_HOME' }\n").expect("home");
+    let route = "import { tag } from 'dep'\nimport { version } from 'react'\nexport default function Index() { return 'MARKER_CRM_INDEX' + tag + version }\n";
+    let rows = [
+        case.stored(
+            "@acme/crm",
+            "1.0.0",
+            &[("routes/index.tsx", route)],
+            r#"{"dep":{"range":"^1","to":"1.0.0"},"react":{"range":"^19","to":"19.0.0"}}"#,
+            "{}",
+        ),
+        case.stored("dep", "1.0.0", &[("index.js", "export const tag = 'from-dep-1.0.0'\n")], "{}", "{}"),
+        case.stored("react", "19.0.0", &[("index.js", "export const version = 'react-of-the-tree'\n")], "{}", "{}"),
+    ];
+    case.materialize(&rows);
+    let package = ferrobase_build::ClientPackage {
+        name: "crm".into(),
+        version: "1.0.0".into(),
+        dir: case.package_dir("@acme/crm", "1.0.0").canonicalize().expect("canonical crm"),
+        companion: None,
+        companion_missing: None,
+        routes: Some("routes".into()),
+        nav: None,
+        settings: Vec::new(),
+        help: None,
+        native_modules: Vec::new(),
+        schema: None,
+        required_peers: Vec::new(),
+        help_tokens: std::collections::BTreeMap::new(),
+        config_bools: Vec::new(),
+    };
+    let out = tempfile::tempdir().expect("out");
+    let watch = ferrobase_build::CompileWatch::default().with_client_packages(vec![package]);
+    let options = ferrobase_build::BuildOptions { minify: false, watch, ..Default::default() };
+    if let Err(error) = ferrobase_build::build_web(&app, out.path(), &options).await {
+        panic!("the web build failed: {error:#}");
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(out.path().join("build.json")).expect("build.json")).expect("json");
+    let entry = fs::read_to_string(out.path().join(manifest["entry"].as_str().expect("entry"))).expect("entry chunk");
+    assert!(entry.contains("\"/app/crm/index.tsx\""), "the entry has no key of the route");
+    let chunk = manifest["routes"]["/crm/index"].as_str().unwrap_or_else(|| panic!("no route /crm/index: {manifest}"));
+    let text = fs::read_to_string(out.path().join(chunk)).expect("route chunk");
+    assert!(text.contains("MARKER_CRM_INDEX") && text.contains("from-dep-1.0.0"), "{text}");
+    assert!(text.contains("react-of-the-app") && !text.contains("react-of-the-tree"), "{text}");
+    let data = case.data().canonicalize().expect("canonical data");
+    for entry in walkdir::WalkDir::new(out.path()).into_iter().map(|entry| entry.expect("walk")) {
+        if entry.file_type().is_file() {
+            let text = String::from_utf8_lossy(&fs::read(entry.path()).expect("read")).into_owned();
+            assert!(!text.contains(data.to_str().expect("utf-8")), "{} names the data directory", entry.path().display());
+        }
+    }
+}

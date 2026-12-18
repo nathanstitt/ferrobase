@@ -636,7 +636,9 @@ impl Plugin for OneEntryPlugin {
             && is_script(resolved.id.as_str())
             && !self.is_server_file(resolved.id.as_str())
         {
-            let (importer_file, _) = split_query(importer);
+            // A one-copy package is judged from the app, where the build resolved it (as the native build does): the rule
+            // of the module tree, that a package of the tree imports only its lock row, does not hold for it.
+            let (importer_file, _) = split_query(one_copy.as_deref().unwrap_or(importer));
             let (file, _) = split_query(resolved.id.as_str());
             let by_alias = self.tsconfig.as_ref().is_some_and(|t| t.has_alias(args.specifier));
             check_script(&self.app, Path::new(importer_file), split_query(args.specifier).0, by_alias, Path::new(file))
