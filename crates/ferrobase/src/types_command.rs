@@ -205,9 +205,10 @@ fn collections(app: &App, visible: &BTreeSet<String>) -> anyhow::Result<Vec<(Str
 /// packages of `packages/` give `../../<peer>/schema`. A package from another directory (an npm package in
 /// `node_modules`, a local operator package) gives the relative path from the owner's `server` directory to the peer's
 /// own directory. Both ends are lexical paths (no link is resolved), as TypeScript resolves an import from the path of
-/// the importer: the app directory as given, made absolute; an npm package as `<app>/node_modules/<npm name>`; an
-/// operator package by its stored path, made absolute. So the import names a file that exists also when the app is
-/// reached through a link.
+/// the importer: the app directory as given, made absolute; an npm package of the app as `<app>/node_modules/<npm name>`;
+/// a local operator package by its stored path, made absolute; an npm package that the operator installed by its
+/// directory in the module tree of the data directory (its files are not in `<app>/node_modules`). So the import names a
+/// file that exists also when the app is reached through a link.
 fn schema_import(app: &App, owner: &PackageName, peer: &PackageName) -> String {
     let beside = format!("../../{peer}/schema");
     let find = |name: &PackageName| app.packages.iter().find(|package| &package.name == name);
@@ -221,7 +222,7 @@ fn schema_import(app: &App, owner: &PackageName, peer: &PackageName) -> String {
         if in_packages(package) {
             return Some(root.join("packages").join(package.name.as_str()));
         }
-        if let Some(npm) = package.npm() {
+        if let (Some(npm), Origin::App) = (package.npm(), package.origin) {
             let mut dir = root.join("node_modules");
             dir.extend(npm.path_parts());
             return Some(dir);

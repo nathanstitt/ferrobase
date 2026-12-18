@@ -989,3 +989,55 @@ async fn a_stored_token_reaches_the_registry() {
     let packuments = registry.requests();
     assert!(!packuments.is_empty() && packuments.iter().all(|request| request.authorized), "{packuments:?}");
 }
+
+// ---- types of an operator npm peer ----
+
+/// The generated types of a local package whose optional peer the operator installed from npm import the peer's schema
+/// from its directory in the module tree (`<data>/packages/modules/...`), not from `<app>/node_modules`, where the operator
+/// package has no files: each import, resolved from the owner's lexical `server` directory, names a file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn types_import_an_operator_npm_peer_from_the_module_tree() {
+    let registry = registry().await;
+    // A `crm` with a schema and no peer `demo` (the `crm` of `acme()` needs `demo`, which would make a cycle).
+    let solo = FakeVersion {
+        version: "1.0.0".to_string(),
+        files: vec![
+            package_json("@acme/crm-solo", "1.0.0"),
+            file(
+                "manifest.ts",
+                "import { defineManifest } from '@ferrobase/client/manifest'\n\nexport default defineManifest({\n    name: 'crm',\n    version: '1.0.0',\n    description: 'A package of the npm tests',\n    peerVersions: { ferrobase: '*' },\n})\n",
+            ),
+            file("schema.ts", DEALS_1),
+            file("migrations/0001_init.sql", INIT),
+        ],
+        ..FakeVersion::default()
+    };
+    registry.publish(package("@acme/crm-solo", vec![solo], "1.0.0"));
+    let fixture = Fixture::started();
+    let demo = fixture.app().join("packages/demo/manifest.ts");
+    let original = std::fs::read_to_string(&demo).unwrap();
+    let changed =
+        original.replace("peerVersions: { ferrobase: '*' },", "peerVersions: { ferrobase: '*', crm: '^1' },\n    optionalPeers: ['crm'],");
+    assert_ne!(original, changed);
+    std::fs::write(&demo, changed).unwrap();
+    fixture.op(&["install", "@acme/crm-solo"], &registry_env(&registry)).done();
+
+    drop(start_app(&fixture.app(), fixture.data()));
+    let server = fixture.app().join("packages/demo/server");
+    let env = std::fs::read_to_string(server.join("ferrobase-env.d.ts")).unwrap();
+    let imports: Vec<&str> = env.lines().filter(|line| line.starts_with("import type ")).collect();
+    assert_eq!(imports.len(), 2, "demo and crm: {env}");
+    for line in imports {
+        let path = line.split('\'').nth(1).unwrap_or_else(|| panic!("no quoted path: {line}"));
+        let mut file = server.clone();
+        for part in path.split('/') {
+            match part {
+                "." => {}
+                ".." => assert!(file.pop(), "{line}"),
+                name => file.push(name),
+            }
+        }
+        file.set_extension("ts");
+        assert!(file.is_file(), "{line} names {}, which is not a file", file.display());
+    }
+}
