@@ -146,6 +146,23 @@ fn id(short: &str) -> SqlValue {
     SqlValue::Text(test_id(short))
 }
 
+/// A raw write that changes a row gives the number of its commit, which is the number of the database after it; a read
+/// and a statement that changes no row give none (no change, no commit).
+#[test]
+fn a_raw_write_gives_the_number_of_its_commit() {
+    let fx = open(false);
+    let seq_of = |text: &str, params: &[SqlValue]| {
+        fx.db.sql_unless_gone_with_seq(origin(), (text, params), WriteClaim::new(), Some(fx.scope("notes"))).unwrap().0
+    };
+    let before = fx.db.seq().unwrap();
+    let written = seq_of("INSERT INTO notes_items (id, title) VALUES (?, 'x')", &[id("a")]);
+    assert_eq!(written, Some(before + 1));
+    assert_eq!(fx.db.seq().unwrap(), before + 1);
+    assert_eq!(seq_of("UPDATE notes_items SET title = 'x' WHERE id = 'nothing'", &[]), None, "no row changed");
+    assert_eq!(seq_of("SELECT id FROM notes_items", &[]), None, "a read");
+    assert_eq!(fx.db.seq().unwrap(), before + 1);
+}
+
 /// A2. A package reads and writes the tables of itself and of its peers, and its statement on the table of another package
 /// is `sql_not_a_peer`, outside a transaction and in one, for a read and for each kind of write.
 #[test]

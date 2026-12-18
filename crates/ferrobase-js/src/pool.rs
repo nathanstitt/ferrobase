@@ -958,6 +958,7 @@ impl Pool {
             limit: self.call_limit,
             job: id.map(str::to_string),
             route: None,
+            seq: None,
         };
         place.run(call).await
     }
@@ -1291,6 +1292,7 @@ impl Pool {
             limit,
             job: None,
             route: None,
+            seq: None,
         };
         place.run(call).await.map(drop)
     }
@@ -2059,6 +2061,7 @@ mod tests {
             path: Some("/a".to_string()),
             public: Some(1.0),
             stream: Some(0.0),
+            scope: None,
             function: true,
             position: "server/index.js:1:1".to_string(),
             too_long: None,

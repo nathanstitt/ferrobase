@@ -36,9 +36,11 @@ import {
     log,
     registries,
     routes,
+    rpc,
     newId,
     reject,
 } from 'ferrobase:server'
+import type { RpcMap } from '@ferrobase/client/rpc'
 import { fields } from './ferrobase-fields.ts'
 
 const note = fields['notes/notes']
@@ -228,6 +230,22 @@ routes.get('/ping', (_request, ctx) => new Response(ctx.user === null ? 'anonymo
 routes.delete('/notes/:id/old', () => new Response(null, { status: 204 }), { public: false })
 routes.put('/files/*path', () => new Response('ok'))
 routes.patch('/flag', (_request, ctx) => new Response(ctx.user?.id ?? ''), { public: Math.random() > 0.5 })
+
+// Functions that a client calls by name: the arguments and the result are typed, and a map of the functions has them by name.
+const addNote = rpc.define('notes.addNote', async (args: { title: string }, ctx) => {
+    const made: Rec<'notes/notes'> = await ctx.db.create('notes/notes', { title: args.title, private: false, owner: ctx.user.id })
+    const total: number = (await ctx.admin.db.find('notes/notes', {})).length
+    return { id: made.id, total, call: ctx.call.id }
+})
+const countNotes = rpc.define('notes.countNotes', async (_args: null, ctx) => (await ctx.db.find('notes/notes', {})).length, { scope: 'read' })
+const noResult = rpc.define('notes.noResult', () => undefined)
+export type NoteRpc = RpcMap<typeof addNote | typeof countNotes>
+export const rpcShape: NoteRpc = {
+    'notes.addNote': { args: { title: 'a' }, result: { id: 'x', total: 1, call: 'c' } },
+    'notes.countNotes': { args: null, result: 1 },
+}
+export const rpcName: 'notes.addNote' = addNote.name
+export const noName: 'notes.noResult' = noResult.name
 
 // A data step of a migration: `sql` only, with the package and the migration.
 export const step = {

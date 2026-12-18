@@ -1251,7 +1251,9 @@ impl State {
         let spec = text("spec", MAX_CRON_SPEC_BYTES)?;
         let payload = text("payload", ferrobase_data::MAX_JOB_PAYLOAD)?;
         let method = text("method", MAX_FIELD_NAME_BYTES)?;
+        // The name of `rpc.define` is in `path`; it has the longest limit of the two.
         let path = text("path", MAX_ROUTE_PATH_BYTES)?;
+        let scope = text("scope", MAX_FIELD_NAME_BYTES)?;
         let attempts: Option<f64> = record.get::<_, Value>("attempts")?.as_number();
         let public: Option<f64> = record.get::<_, Value>("public")?.as_number();
         let stream: Option<f64> = record.get::<_, Value>("stream")?.as_number();
@@ -1272,6 +1274,7 @@ impl State {
             path,
             public,
             stream,
+            scope,
             function,
             position,
             too_long,
@@ -1526,6 +1529,7 @@ fn too_long_name(name: &str) -> Option<&'static str> {
         "spec" => Some("spec"),
         "payload" => Some("payload"),
         "path" => Some("path"),
+        "scope" => Some("scope"),
         _ => None,
     }
 }

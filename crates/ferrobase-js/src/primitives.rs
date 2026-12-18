@@ -14,7 +14,7 @@ use std::time::Instant;
 use ferrobase_data::{
     AggregateQuery, Authority, CheckOperation, CollectionName, Database, DbError, ExpandPlan, HookSession, JobCommit, JobWriteKey,
     KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants, PackageName, QueryError, Row, RowId, Schema,
-    SqlScope, SqlValue, TxHandle, TxReply, TxRequest, User, Value as RowValue, WriteClaim, WriteKey, condition_from_str,
+    SqlScope, SqlValue, TxHandle, TxReply, TxRequest, User, Value as RowValue, WriteClaim, WriteKey, Written, condition_from_str,
 };
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
@@ -137,6 +137,18 @@ pub(crate) struct Outside {
     /// The environment and the run of the call when it is a seed (`TopTarget::Seed`); `None` for each other call. The seed
     /// requests of `ctx.put` take them from here, never from the text of the request.
     pub(crate) seed: Option<crate::seed::SeedRunInfo>,
+    /// The commit sequence of a call of `rpc.define`: each commit of the call records its sequence here. `None` for each
+    /// other call.
+    pub(crate) seq: Option<Arc<crate::rpc::CallSeq>>,
+}
+
+impl Outside {
+    /// Records the sequence of a commit that the call made (ruling 5).
+    fn note_commit(&self, seq: u64) {
+        if let Some(record) = &self.seq {
+            record.record(seq);
+        }
+    }
 }
 
 /// True when `text` is a request of the database primitive (a JSON object), not a request of `__test`.
@@ -1048,7 +1060,14 @@ pub(crate) async fn serve_outside(scope: &mut CallScope, outside: &Outside, requ
     };
     let text = match ruled {
         Ok(parsed) => match serve_parsed(scope, outside, parsed).await {
-            Answer::Reply(reply) => reply_text(&reply),
+            Answer::Reply(reply) => {
+                // The commit of a `db.transaction` gives its sequence here; a write or a raw statement outside a
+                // transaction records its own (`outside_request`).
+                if let TxReply::Committed(seq) = &reply {
+                    outside.note_commit(*seq);
+                }
+                reply_text(&reply)
+            }
             Answer::Replayed(result) => json!({ "replayed": result }).to_string(),
             Answer::Text(text) => text,
         },
@@ -1312,11 +1331,17 @@ async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobW
             let rows = blocking(move || {
                 #[cfg(feature = "test-support")]
                 pool.note_for_tests("outside:sql");
-                database.sql_unless_gone(origin, (&text, &params), held, scope).map(TxReply::SqlRows)
+                database.sql_unless_gone_with_seq(origin, (&text, &params), held, scope)
             })
             .await;
             drop(claim);
-            rows
+            // A statement that changed no row made no commit and has no sequence.
+            rows.map(|(seq, rows)| {
+                if let Some(seq) = seq {
+                    outside.note_commit(seq);
+                }
+                TxReply::SqlRows(rows)
+            })
         }
         TxRequest::Write { authority, ops } => {
             let (pool, origin, ends) = (outside.pool.clone(), outside.origin.clone(), outside.ends);
@@ -1329,7 +1354,10 @@ async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobW
             let target = Target { authority, origin, ops, key, run: outside.job.clone(), generated };
             let written = write(pool, database, target, ends, held).await;
             drop(claim);
-            written
+            written.map(|written| {
+                outside.note_commit(written.seq);
+                TxReply::Written(written.records)
+            })
         }
         TxRequest::Enqueue(job) => {
             // Its own small write transaction, with the claim of the request (spec 8.9; plan 2, Task 2): a job of a call
@@ -1444,7 +1472,7 @@ async fn write(
     target: Target,
     ends: Instant,
     claim: Arc<WriteClaim>,
-) -> Result<TxReply, DbError> {
+) -> Result<Written, DbError> {
     let read = (database.clone(), claim.clone());
     let ready = blocking(move || before_session(&read.0, target, &read.1)).await?;
     let session =
@@ -1503,7 +1531,7 @@ fn with_session(
     mut session: Option<Lease>,
     ends: Instant,
     claim: &Arc<WriteClaim>,
-) -> Result<TxReply, DbError> {
+) -> Result<Written, DbError> {
     let Ready { authority, origin, ops, key, .. } = ready;
     let authority = &authority;
     if let (Some(lease), Authority::User(user)) = (session.as_mut(), authority) {
@@ -1541,7 +1569,7 @@ fn with_session(
         Some(key) => database.write_job_unless_gone(authority, origin, key, ops, session, claim.clone()),
         None => database.write_unless_gone(authority, origin, ops, session, claim.clone()),
     };
-    written.map(|written| TxReply::Written(written.records)).map_err(|cause| DbError::from(&cause))
+    written.map_err(|cause| DbError::from(&cause))
 }
 
 /// The text of the answer to a request: a JSON object with one key that names the kind of the reply.

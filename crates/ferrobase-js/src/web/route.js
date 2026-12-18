@@ -71,15 +71,35 @@ async function routeRespond(value) {
     }
 }
 
+/**
+ * The part of the context that a route and an RPC function share: `user`, `db` and `admin`. The user that the app sees can
+ * be changed by the app; the `db` of the context keeps its own copy. The `db` of `ctx.admin` has full authority; both
+ * views ask through the natives of the package of the function.
+ */
+function callerContext(P, inputUser) {
+    const user = inputUser === null ? null : { id: inputUser.id, role: inputUser.role }
+    const caller = inputUser === null ? null : ObjectFreeze({ __proto__: null, id: inputUser.id, role: inputUser.role })
+    const admin = ObjectFreeze({ db: P.adminDb })
+    return { user, db: caller === null ? noCallerDb : makeView(P, 'route', caller, 'ctx.db'), admin }
+}
+
+/**
+ * The call of a function of `rpc.define`: `handler(args, ctx)`. The context has the caller, `ctx.db` (the caller's rights),
+ * `ctx.admin.db` (full authority) and the id of the call; no `params` and no `route`. The result goes to Rust as JSON text
+ * (`undefined` is `null`); a value that JSON cannot write throws, which is a `server_error`.
+ */
+async function runRpc(entry, input) {
+    const base = callerContext(entry.P, input.user)
+    const ctx = { user: base.user, db: base.db, admin: base.admin, call: ObjectFreeze({ id: input.call.id }) }
+    const value = await entry.run(input.args, ctx)
+    const result = JSONStringify(value === undefined ? null : value)
+    return { __proto__: null, result: result === undefined ? 'null' : result, record: null }
+}
+
 /** The call of a route: the context, the request, the function, then the answer. Rust sends the input as JSON text. */
 async function runRoute(entry, input) {
-    // The user that the app sees can be changed by the app; the `db` of the context keeps its own copy.
-    const user = input.user === null ? null : { id: input.user.id, role: input.user.role }
-    const caller = input.user === null ? null : ObjectFreeze({ __proto__: null, id: input.user.id, role: input.user.role })
-    // The `db` of `ctx.admin` has full authority; both views ask through the natives of the package of the route.
-    const P = entry.P
-    const admin = ObjectFreeze({ db: P.adminDb })
-    const ctx = { user, params: input.params, route: input.route, db: caller === null ? noCallerDb : makeView(P, 'route', caller, 'ctx.db'), admin }
+    const base = callerContext(entry.P, input.user)
+    const ctx = { user: base.user, params: input.params, route: input.route, db: base.db, admin: base.admin }
     const value = await entry.run(routeRequest(input.request), ctx)
     await routeRespond(value)
     return { __proto__: null, result: 'null', record: null }

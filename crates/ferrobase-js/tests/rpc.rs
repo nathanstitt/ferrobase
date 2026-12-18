@@ -1,0 +1,649 @@
+//! `rpc.define`, the function table and `Pool::rpc` (plan 2d-1, Task 4, a security task): the place of the class `Route`,
+//! the context, the commit sequence of a call, the answers of a throw, the names, and the rights of the caller (the scope
+//! check, the recheck before a write, begin and commit, the authority of `ctx.db`).
+//!
+//! Test rules: no sleep, no bound on elapsed time. The pool has a held timer (no limit comes by real time). A test waits
+//! on a result, on a count of the pool, or on a gate. `HANG_GUARD` is a failure path.
+#[allow(dead_code, reason = "each test binary uses a part of the support module")]
+mod support;
+
+#[path = "../../ferrobase-data/tests/support/mod.rs"]
+#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
+mod data_support;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use ferrobase_data::{Authority, CollectionName, Database, Durability, Options, PackageName, Schema, User, Value, test_id};
+use ferrobase_js::rpc::{FunctionScope, RpcAnswer, RpcFailure, RpcRequest};
+use ferrobase_js::{
+    Bundle, CallError, CallerCheck, CallerGone, LoadError, Pool, PoolSettings, RawRegistration, Recheck, Registrations, RouteIdentity,
+    RouteLimits, RouteScopes, RuntimeSettings, RuntimeThread,
+};
+use serde_json::{Value as Json, json};
+use support::{HANG_GUARD, TestTimer, bundle, collect_events, shared_settings, tokio_runtime_with, wait_for};
+
+const SCHEMA: &str = r#"{
+    "formatVersion": 6,
+    "collections": {
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": false },
+                "owner": { "type": "text", "required": true }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "owner": { "_eq": { "_user": "id" } } },
+                "create": { "owner": { "_eq": { "_user": "id" } } },
+                "update": { "owner": { "_eq": { "_user": "id" } } },
+                "delete": { "owner": { "_eq": { "_user": "id" } } }
+            }
+        },
+        "vault": {
+            "fields": { "title": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": {
+                "read": { "_user": { "role": { "_eq": "admin" } } },
+                "create": {},
+                "update": {},
+                "delete": {}
+            }
+        }
+    }
+}"#;
+
+const PRELUDE: &str = "import { rpc, reject, db } from 'ferrobase:server'
+";
+
+fn schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("notes").unwrap(), SCHEMA).unwrap()
+}
+
+fn collection(name: &str) -> CollectionName {
+    CollectionName::parse(name).unwrap()
+}
+
+fn user(name: &str, role: &str) -> User {
+    ferrobase_data::test_user(test_id(name), role)
+}
+
+/// Alice, a member, who signed in with a session (no scopes).
+fn alice() -> RouteIdentity {
+    RouteIdentity { user: user("alice", "member"), scopes: None, mark: None, recheck: None }
+}
+
+fn limits() -> RouteLimits {
+    RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO }
+}
+
+fn settings() -> PoolSettings {
+    shared_settings(1, 8)
+}
+
+struct Server {
+    _dir: tempfile::TempDir,
+    db: Arc<Database>,
+    pool: Arc<Pool>,
+    runtime: tokio::runtime::Runtime,
+    _events: support::Events,
+}
+
+fn server(code: &str) -> Server {
+    server_with(code, settings())
+}
+
+fn server_with(code: &str, settings: PoolSettings) -> Server {
+    let events = collect_events();
+    let timer = TestTimer::held();
+    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings, timer.clone()) {
+        Ok(pool) => pool,
+        Err(error) => panic!("the pool did not start: {error}"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let options = Options {
+        durability: Durability::Off,
+        hook_timer: timer.clone(),
+        on_commit: Box::new(pool.after_listener()),
+        ..Options::default()
+    };
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    let ddl = data_support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let db = Arc::new(db);
+    pool.attach(db.clone());
+    let runtime = tokio_runtime_with(&events);
+    Server { _dir: dir, db, pool, runtime, _events: events }
+}
+
+fn request(args: Json, identity: RouteIdentity) -> RpcRequest {
+    RpcRequest { args, call_id: "call-1".to_string(), request_id: "request-1".to_string(), identity }
+}
+
+impl Server {
+    /// Calls `name` with `args` as `identity`; a call that gives no answer in `HANG_GUARD` fails the test.
+    fn call(&self, name: &str, args: Json, identity: RouteIdentity) -> Result<RpcAnswer, RpcFailure> {
+        let found = self.pool.find_function(name);
+        assert!(found.is_some(), "the pool finds no function {name}");
+        let (pool, found) = (self.pool.clone(), found.unwrap_or_else(|| panic!("no function {name}")));
+        self.runtime.block_on(async move {
+            match tokio::time::timeout(HANG_GUARD, pool.rpc(found, request(args, identity), limits())).await {
+                Ok(answer) => answer,
+                Err(_) => panic!("the call did not answer in {HANG_GUARD:?}"),
+            }
+        })
+    }
+
+    /// The same, as a task: the test goes on while the call runs.
+    fn spawn_call(&self, name: &str, args: Json, identity: RouteIdentity) -> tokio::task::JoinHandle<Result<RpcAnswer, RpcFailure>> {
+        let found = self.pool.find_function(name);
+        assert!(found.is_some(), "the pool finds no function {name}");
+        let (pool, found) = (self.pool.clone(), found.unwrap_or_else(|| panic!("no function {name}")));
+        self.runtime.spawn(async move { pool.rpc(found, request(args, identity), limits()).await })
+    }
+
+    /// Waits until a call waits at the gate `name`.
+    fn wait_at(&self, gate: &str) {
+        self.pool.wait_for_requests_for_tests(&format!("wait:{gate}"), 1);
+    }
+
+    fn finish(&self, task: tokio::task::JoinHandle<Result<RpcAnswer, RpcFailure>>) -> Result<RpcAnswer, RpcFailure> {
+        self.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, task).await.expect("an answer").unwrap() })
+    }
+
+    fn ok(&self, name: &str, args: Json) -> RpcAnswer {
+        match self.call(name, args, alice()) {
+            Ok(answer) => answer,
+            Err(failure) => panic!("{name} failed: {failure:?}"),
+        }
+    }
+
+    fn failed(&self, name: &str, args: Json) -> RpcFailure {
+        match self.call(name, args, alice()) {
+            Ok(answer) => panic!("{name} must fail; it gave {answer:?}"),
+            Err(failure) => failure,
+        }
+    }
+
+    /// The sequence number of the last commit of the database.
+    fn db_seq(&self) -> u64 {
+        self.db.seq().unwrap()
+    }
+
+    fn count(&self, owner: &str) -> i64 {
+        let owner = owner.to_string();
+        self.db
+            .read_for_tests(move |conn| conn.query_row("SELECT count(*) FROM \"notes_notes\" WHERE owner = ?1", [owner], |row| row.get(0)))
+            .unwrap()
+    }
+}
+
+fn code_of(failure: &RpcFailure) -> String {
+    match &*failure.error {
+        CallError::Thrown { code: Some(code), .. } => code.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn alice_id() -> String {
+    test_id("alice")
+}
+
+/// P1 (B3): a call runs on a place of the class `Route`: it counts as a call of the pool, and with each route place taken
+/// the next call is `server_busy`.
+#[test]
+fn a_function_runs_on_a_route_place() {
+    let server = server_with(
+        "rpc.define('notes.add', async () => { await __test.wait('p1'); return { n: 1 } })
+rpc.define('notes.ping', () => 'pong')",
+        PoolSettings { route_calls: 1, ..settings() },
+    );
+    let first = server.spawn_call("notes.add", Json::Null, alice());
+    wait_for(&server.pool, |counts| counts.shared_calls == 1);
+    let busy = server.failed("notes.ping", Json::Null);
+    assert_eq!(code_of(&busy), "server_busy");
+    assert_eq!(busy.seq, None);
+    server.pool.open_for_tests("p1");
+    let answer = server.finish(first).unwrap();
+    assert_eq!((answer.value, answer.seq), (json!({ "n": 1 }), None));
+    wait_for(&server.pool, |counts| counts.shared_calls == 0);
+    assert_eq!(server.ok("notes.ping", Json::Null).value, json!("pong"));
+}
+
+/// P2: the context has the caller, `db`, `admin` and the call id, and no `params` and no `route`.
+#[test]
+fn ctx_has_the_route_fields_and_the_call_id() {
+    let server = server(
+        "rpc.define('notes.ctx', (args, ctx) => ({ id: ctx.user.id, role: ctx.user.role, call: ctx.call.id, keys: Object.keys(ctx).sort(), args }))",
+    );
+    let answer = server.ok("notes.ctx", json!({ "a": [1, 2] }));
+    assert_eq!(
+        answer.value,
+        json!({ "id": alice_id(), "role": "member", "call": "call-1", "keys": ["admin", "call", "db", "user"], "args": { "a": [1, 2] } })
+    );
+    assert_eq!(answer.seq, None);
+}
+
+const WRITES: &str = "
+rpc.define('notes.writes', async (args, ctx) => {
+    await ctx.db.create('notes/notes', { owner: ctx.user.id, title: 'one' })
+    await ctx.db.transaction(async (tx) => {
+        await tx.create('notes/notes', { owner: ctx.user.id, title: 'two' })
+        await tx.create('notes/notes', { owner: ctx.user.id, title: 'three' })
+    })
+    return null
+})
+rpc.define('notes.transactionThenWrite', async (args, ctx) => {
+    await ctx.db.transaction(async (tx) => {
+        await tx.create('notes/notes', { owner: ctx.user.id, title: 'tx' })
+    })
+    return null
+})
+rpc.define('notes.read', async (args, ctx) => (await ctx.db.find('notes/notes', {})).length)
+rpc.define('notes.refused', async (args, ctx) => {
+    await ctx.db.create('notes/notes', { owner: ctx.user.id, title: 'passes' })
+    await ctx.db.create('notes/notes', { owner: 'someone-else', title: 'refused' })
+})
+rpc.define('notes.rawSql', async (args, ctx) => {
+    await ctx.admin.db.sql`INSERT INTO notes_notes (id, title, owner) VALUES (${args.id}, 'raw', ${ctx.user.id})`
+    return null
+})
+rpc.define('notes.rawNoChange', async (args, ctx) => {
+    await ctx.admin.db.sql`UPDATE notes_notes SET title = 'x' WHERE id = ${args.id}`
+    return null
+})
+rpc.define('notes.rawRead', async (args, ctx) => (await ctx.admin.db.sql`SELECT count(*) AS n FROM notes_notes`)[0].n)
+";
+
+/// Q1: a function that writes once outside a transaction and then in one gives the sequence of the last commit, which is
+/// larger than the first.
+#[test]
+fn the_seq_is_the_largest_commit() {
+    let server = server(WRITES);
+    let before = server.db_seq();
+    let answer = server.ok("notes.writes", Json::Null);
+    let after = server.db_seq();
+    // The insert outside a transaction is `before + 1`; the transaction is one commit, `before + 2`.
+    assert_eq!(after, before + 2);
+    assert_eq!(answer.seq, Some(before + 2), "the transaction's commit, not the first insert");
+    assert_eq!(server.count(&alice_id()), 3);
+    // The twin: a transaction alone gives its own commit.
+    let single = server.ok("notes.transactionThenWrite", Json::Null);
+    assert_eq!(single.seq, Some(after + 1));
+}
+
+/// Q2: a function with no write has no sequence, also one that reads.
+#[test]
+fn a_function_with_no_write_has_no_seq() {
+    let server = server(WRITES);
+    server.ok("notes.writes", Json::Null);
+    let answer = server.ok("notes.read", Json::Null);
+    assert_eq!((answer.value, answer.seq), (json!(3), None));
+}
+
+/// Q3: a refused write keeps the sequence of the earlier write; the failure is `rule_denied`.
+#[test]
+fn a_refused_write_keeps_the_earlier_seq() {
+    let server = server(WRITES);
+    let before = server.db_seq();
+    let failure = server.failed("notes.refused", Json::Null);
+    assert_eq!(code_of(&failure), "rule_denied");
+    assert_eq!(failure.seq, Some(before + 1));
+    assert_eq!(server.count(&alice_id()), 1);
+}
+
+/// Q4 (B2): a raw SQL write outside a transaction gives its commit sequence; the twin that changes no row has none.
+#[test]
+fn a_raw_sql_write_gives_its_seq() {
+    let server = server(WRITES);
+    let before = server.db_seq();
+    let answer = server.ok("notes.rawSql", json!({ "id": test_id("raw") }));
+    assert_eq!(server.db_seq(), before + 1);
+    assert_eq!(answer.seq, Some(before + 1));
+    let unchanged = server.ok("notes.rawNoChange", json!({ "id": "no-such-row" }));
+    assert_eq!(unchanged.seq, None, "a statement that changes no row makes no commit");
+    assert_eq!(server.db_seq(), before + 1);
+    assert_eq!(server.ok("notes.rawRead", Json::Null).seq, None, "a read has no commit");
+}
+
+const RESULTS: &str = "
+rpc.define('notes.throws', () => { throw new Error('secret detail') })
+rpc.define('notes.rejects', () => { throw reject('min_length', 'too short', { field: 'title' }) })
+rpc.define('notes.appCode', () => { throw __test.fail('conflict', 'taken', { field: 'x', reason: 'y' }) })
+rpc.define('notes.undefinedResult', () => undefined)
+rpc.define('notes.bigint', () => 10n)
+rpc.define('notes.cycle', () => { const a = {}; a.a = a; return a })
+";
+
+fn thrown(failure: &RpcFailure) -> (Option<String>, Option<String>, Option<String>, String) {
+    match &*failure.error {
+        CallError::Thrown { code, reason, field, message, .. } => (code.clone(), reason.clone(), field.clone(), message.clone()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// R1: a throw with no code is `server_error` with a fixed message; the text of the throw does not reach the answer.
+#[test]
+fn a_throw_is_server_error() {
+    let server = server(RESULTS);
+    let (code, reason, field, message) = thrown(&server.failed("notes.throws", Json::Null));
+    assert_eq!(code.as_deref(), Some("server_error"));
+    assert_eq!((reason, field), (None, None));
+    assert_eq!(message, "the server could not answer this call");
+    assert!(!message.contains("secret"));
+}
+
+/// R2: `reject` keeps its reason and field; another code keeps its code, and loses reason and field.
+#[test]
+fn reject_keeps_reason_and_field() {
+    let server = server(RESULTS);
+    let (code, reason, field, message) = thrown(&server.failed("notes.rejects", Json::Null));
+    assert_eq!(
+        (code.as_deref(), reason.as_deref(), field.as_deref(), message.as_str()),
+        (Some("rejected"), Some("min_length"), Some("title"), "too short")
+    );
+    let (code, reason, field, _) = thrown(&server.failed("notes.appCode", Json::Null));
+    assert_eq!((code.as_deref(), reason, field), (Some("conflict"), None, None));
+}
+
+/// R3: `undefined` is `null`.
+#[test]
+fn undefined_is_null() {
+    let server = server(RESULTS);
+    assert_eq!(server.ok("notes.undefinedResult", Json::Null).value, Json::Null);
+}
+
+/// R4: a result that JSON cannot write (a `BigInt`, a cycle) is `server_error`.
+#[test]
+fn a_bigint_result_is_server_error() {
+    let server = server(RESULTS);
+    for name in ["notes.bigint", "notes.cycle"] {
+        let (code, _, _, message) = thrown(&server.failed(name, Json::Null));
+        assert_eq!(code.as_deref(), Some("server_error"), "{name}");
+        assert_eq!(message, "the server could not answer this call", "{name}");
+    }
+}
+
+fn notes() -> PackageName {
+    PackageName::parse("notes").unwrap()
+}
+
+fn untimed() -> RuntimeSettings {
+    RuntimeSettings { load_limit: Duration::from_secs(3600), ..RuntimeSettings::default() }
+}
+
+fn load(code: &str) -> (RuntimeThread, Vec<RawRegistration>) {
+    let bundle = Bundle::single(notes(), format!("{PRELUDE}{code}"), None, "test-build");
+    RuntimeThread::start(&bundle, &untimed()).unwrap_or_else(|error| panic!("the load failed: {error}"))
+}
+
+fn access() -> ferrobase_data::PackageAccess {
+    ferrobase_data::PackageAccess::single(notes())
+}
+
+fn check(code: &str) -> Result<Registrations, LoadError> {
+    let (_runtime, raw) = load(code);
+    Registrations::check(raw, &schema(), &access())
+}
+
+/// The code and the message of the registration error of a bundle that loads.
+fn refusal_of(code: &str) -> (&'static str, String) {
+    match check(code) {
+        Ok(table) => panic!("the table must be refused; it is {table:?}"),
+        Err(LoadError::Registration { code, message, .. }) => (code, message),
+        Err(other) => panic!("the error must be a registration error; it is {other:?}"),
+    }
+}
+
+/// N1: a second define of a name is `rpc_name_taken`; the twin with two names loads, and the table has both.
+#[test]
+fn a_second_define_is_rpc_name_taken() {
+    let (code, message) = refusal_of("rpc.define('notes.add', () => 1)\nrpc.define('notes.add', () => 2)\n");
+    assert_eq!(code, "rpc_name_taken");
+    assert!(message.contains("notes.add"), "{message}");
+    let table = check("rpc.define('notes.add', () => 1)\nrpc.define('notes.sub', () => 2, { scope: 'read' })\n").unwrap();
+    let names: Vec<&String> = table.functions.keys().collect();
+    assert_eq!(names, ["notes.add", "notes.sub"]);
+    assert_eq!(table.functions["notes.add"].scope, FunctionScope::Write, "the default scope is write");
+    assert_eq!(table.functions["notes.sub"].scope, FunctionScope::Read);
+    assert_eq!(table.functions["notes.sub"].package, notes());
+    assert_eq!((table.functions["notes.add"].index, table.functions["notes.sub"].index), (0, 1));
+}
+
+/// N2: the package part of the name is the package of the module.
+#[test]
+fn another_package_is_rpc_name_package() {
+    let (code, message) = refusal_of("rpc.define('other.add', () => 1)\n");
+    assert_eq!(code, "rpc_name_package");
+    assert!(message.contains("other.add") && message.contains("notes."), "{message}");
+    assert!(check("rpc.define('notes.add', () => 1)\n").is_ok(), "the twin: the own package loads");
+}
+
+/// N3: a bad name or scope is refused (`registration`, the code of a bad `routes.get` option); the twin of 64 characters
+/// passes.
+#[test]
+fn a_bad_name_is_refused() {
+    let long = "a".repeat(65);
+    let limit = "a".repeat(64);
+    let bad = [
+        "rpc.define('notes.Add', () => 1)".to_string(),
+        "rpc.define('notes.', () => 1)".to_string(),
+        "rpc.define('notes', () => 1)".to_string(),
+        "rpc.define('notes.1a', () => 1)".to_string(),
+        "rpc.define('notes.a-b', () => 1)".to_string(),
+        "rpc.define('notes.a.b', () => 1)".to_string(),
+        "rpc.define(42, () => 1)".to_string(),
+        format!("rpc.define('notes.{long}', () => 1)"),
+        "rpc.define('notes.add', 'not a function')".to_string(),
+        "rpc.define('notes.add', () => 1, { scope: 'admin' })".to_string(),
+        "rpc.define('notes.add', () => 1, { scope: 1 })".to_string(),
+    ];
+    for code in bad {
+        let (refused, message) = refusal_of(&format!("{code}\n"));
+        assert_eq!(refused, "registration", "{code}: {message}");
+        assert!(message.starts_with("rpc.define:"), "{code}: {message}");
+    }
+    let table = check(&format!("rpc.define('notes.{limit}', () => 1)\nrpc.define('notes.aB9', () => 1, {{ scope: 'write' }})\n")).unwrap();
+    assert!(table.functions.contains_key(&format!("notes.{limit}")));
+    assert!(table.functions.contains_key("notes.aB9"));
+}
+
+/// N4: `define` after the load throws `unavailable_here`, as `routes.get` does.
+#[test]
+fn define_after_the_load_throws() {
+    let (runtime, _) = load("globalThis.late = rpc\n");
+    let code = runtime
+        .eval_for_tests("try { late.define('notes.late', () => {}); 'no error' } catch (error) { `${error.name} ${error.code}` }")
+        .unwrap();
+    assert_eq!(code, "FerrobaseError unavailable_here");
+}
+
+/// `define` returns the frozen `{ name }`.
+#[test]
+fn define_returns_its_name() {
+    let (runtime, _) = load("globalThis.made = rpc.define('notes.add', () => 1)\n");
+    assert_eq!(runtime.eval_for_tests("JSON.stringify(made) + Object.isFrozen(made)").unwrap(), "{\"name\":\"notes.add\"}true");
+}
+
+/// K1: a caller whose token may read and may not write cannot write through `ctx.db`: the scope refusal of a route, for
+/// a write and for a begin. The twin with a write scope writes. A read still works.
+#[test]
+fn a_read_caller_cannot_write() {
+    let server = server(WRITES);
+    let reader = RouteIdentity { scopes: Some(RouteScopes { read: true, write: false }), ..alice() };
+    let failure = server.call("notes.refused", Json::Null, reader.clone()).unwrap_err();
+    assert_eq!(code_of(&failure), "insufficient_scope");
+    assert_eq!(failure.seq, None);
+    let failure = server.call("notes.transactionThenWrite", Json::Null, reader.clone()).unwrap_err();
+    assert_eq!(code_of(&failure), "insufficient_scope", "a begin is a write");
+    assert_eq!(server.count(&alice_id()), 0);
+    assert_eq!(server.call("notes.read", Json::Null, reader).unwrap().value, json!(0));
+    let writer = RouteIdentity { scopes: Some(RouteScopes { read: true, write: true }), ..alice() };
+    assert!(server.call("notes.transactionThenWrite", Json::Null, writer).is_ok());
+    assert_eq!(server.count(&alice_id()), 1);
+}
+
+/// A check of a caller that a test switches off.
+struct Switch {
+    gone: AtomicBool,
+    identity: RouteIdentity,
+}
+
+impl CallerCheck for Switch {
+    fn check(&self) -> Result<RouteIdentity, CallerGone> {
+        if self.gone.load(Ordering::SeqCst) { Err(CallerGone) } else { Ok(self.identity.clone()) }
+    }
+}
+
+fn watched() -> (Arc<Switch>, RouteIdentity) {
+    let switch = Arc::new(Switch { gone: AtomicBool::new(false), identity: alice() });
+    let identity = RouteIdentity { recheck: Some(Recheck(switch.clone())), ..alice() };
+    (switch, identity)
+}
+
+const GATED: &str = "
+rpc.define('notes.twoWrites', async (args, ctx) => {
+    await ctx.db.create('notes/notes', { owner: ctx.user.id, title: 'first' })
+    await __test.wait(args.gate)
+    await ctx.db.create('notes/notes', { owner: ctx.user.id, title: 'second' })
+})
+rpc.define('notes.beginAfterGate', async (args, ctx) => {
+    await __test.wait(args.gate)
+    await ctx.db.transaction(async (tx) => { await tx.create('notes/notes', { owner: ctx.user.id, title: 'tx' }) })
+})
+rpc.define('notes.commitAfterGate', async (args, ctx) => {
+    await ctx.db.transaction(async (tx) => {
+        await tx.create('notes/notes', { owner: ctx.user.id, title: 'tx' })
+        await __test.wait(args.gate)
+    })
+})
+rpc.define('notes.adminWrite', async (args, ctx) => {
+    await __test.wait(args.gate)
+    await ctx.admin.db.create('notes/notes', { owner: ctx.user.id, title: 'admin' })
+})
+";
+
+/// G1: the recheck runs before each write: a caller that is gone between two writes cannot make the second one, and the
+/// call keeps the sequence of the first. The twin: with the caller still there, both writes pass.
+#[test]
+fn a_caller_that_is_gone_cannot_write() {
+    let server = server(GATED);
+    let before = server.db_seq();
+    // The twin: a caller who stays makes both writes.
+    let (_, identity) = watched();
+    let task = server.spawn_call("notes.twoWrites", json!({ "gate": "stays" }), identity);
+    server.wait_at("stays");
+    server.pool.open_for_tests("stays");
+    assert_eq!(server.finish(task).unwrap().seq, Some(before + 2));
+    assert_eq!(server.count(&alice_id()), 2);
+    // A caller who is gone after the first write cannot make the second.
+    let (switch, identity) = watched();
+    let task = server.spawn_call("notes.twoWrites", json!({ "gate": "leaves" }), identity);
+    server.wait_at("leaves");
+    switch.gone.store(true, Ordering::SeqCst);
+    server.pool.open_for_tests("leaves");
+    let failure = server.finish(task).unwrap_err();
+    assert_eq!(code_of(&failure), "session_ended");
+    assert_eq!(failure.seq, Some(before + 3), "the first write of the call stays, with its sequence");
+    assert_eq!(server.count(&alice_id()), 3);
+}
+
+/// G4: the write of `ctx.admin.db` runs the same recheck: the authority of the admin view is not the authority of a caller
+/// who is gone.
+#[test]
+fn a_caller_that_is_gone_cannot_write_as_admin() {
+    let server = server(GATED);
+    let (switch, identity) = watched();
+    let task = server.spawn_call("notes.adminWrite", json!({ "gate": "admin" }), identity);
+    server.wait_at("admin");
+    switch.gone.store(true, Ordering::SeqCst);
+    server.pool.open_for_tests("admin");
+    let failure = server.finish(task).unwrap_err();
+    assert_eq!(code_of(&failure), "session_ended");
+    assert_eq!(server.count(&alice_id()), 0);
+}
+
+/// G2: the recheck also runs before a begin and before a commit; a caller that is gone at either end gets
+/// `session_ended`, and the transaction leaves no row.
+#[test]
+fn a_caller_that_is_gone_cannot_begin_or_commit() {
+    let server = server(GATED);
+    // Begin.
+    let (switch, identity) = watched();
+    let task = server.spawn_call("notes.beginAfterGate", json!({ "gate": "begin" }), identity);
+    server.wait_at("begin");
+    switch.gone.store(true, Ordering::SeqCst);
+    server.pool.open_for_tests("begin");
+    let failure = server.finish(task).unwrap_err();
+    assert_eq!(code_of(&failure), "session_ended");
+    assert_eq!(server.count(&alice_id()), 0);
+    // Commit: the write inside the transaction passes, the caller goes, the commit is refused.
+    let (switch, identity) = watched();
+    let task = server.spawn_call("notes.commitAfterGate", json!({ "gate": "commit" }), identity);
+    server.wait_at("commit");
+    switch.gone.store(true, Ordering::SeqCst);
+    server.pool.open_for_tests("commit");
+    let failure = server.finish(task).unwrap_err();
+    assert_eq!(code_of(&failure), "session_ended");
+    assert_eq!(server.count(&alice_id()), 0, "the transaction did not commit");
+    assert_eq!(failure.seq, None);
+}
+
+/// A1: `ctx.db` acts for the caller with the rules of the caller; `ctx.admin.db` has full authority.
+#[test]
+fn ctx_db_has_the_rights_of_the_caller() {
+    let server = server(
+        "rpc.define('notes.vault', async (args, ctx) => ({
+    caller: (await ctx.db.find('notes/vault', {})).length,
+    admin: (await ctx.admin.db.find('notes/vault', {})).length,
+}))
+rpc.define('notes.other', async (args, ctx) => {
+    await ctx.db.create('notes/notes', { owner: args.owner, title: 'x' })
+})
+rpc.define('notes.global', async () => {
+    try { await db.find('notes/notes', {}); return 'allowed' } catch (error) { return error.code }
+})
+",
+    );
+    server
+        .db
+        .write_as(
+            &Authority::Full,
+            vec![ferrobase_data::Op::Insert {
+                collection: collection("notes/vault"),
+                row: [("id".to_string(), Value::Text(test_id("v1"))), ("title".to_string(), Value::Text("secret".to_string()))].into(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(server.ok("notes.vault", Json::Null).value, json!({ "caller": 0, "admin": 1 }));
+    let admin = RouteIdentity { user: user("root", "admin"), ..alice() };
+    assert_eq!(server.call("notes.vault", Json::Null, admin).unwrap().value, json!({ "caller": 1, "admin": 1 }));
+    // A member cannot create a row for another user: the rule of the caller holds, also for an id that the text names.
+    let failure = server.failed("notes.other", json!({ "owner": test_id("bob") }));
+    assert_eq!(code_of(&failure), "rule_denied");
+    assert_eq!(server.count(&test_id("bob")), 0);
+    // The module's `db` has no place in a call.
+    assert_eq!(server.ok("notes.global", Json::Null).value, json!("unavailable_here"));
+}
+
+/// H1: a call has no way to answer as a route: a `respond` request is refused.
+#[test]
+fn a_function_cannot_respond_as_a_route() {
+    let server = server(
+        "rpc.define('notes.noRespond', async () => JSON.parse(await __test.request('{\"op\":\"respond\",\"h\":1,\"status\":200,\"headers\":\"\",\"body\":\"none\"}')))",
+    );
+    let answer = server.ok("notes.noRespond", Json::Null);
+    assert_eq!(answer.value["error"]["code"], json!("unavailable_here"), "{}", answer.value);
+    assert!(answer.value["error"]["message"].as_str().unwrap_or_default().contains("works only in a route call"), "{}", answer.value);
+}
+
+/// F1: a call on a swapped generation: the function that was found runs on the generation that held it; a function that
+/// the table of this generation does not have is not run.
+#[test]
+fn an_unknown_name_is_not_found() {
+    let server = server("rpc.define('notes.add', () => 1)");
+    assert!(server.pool.find_function("notes.add").is_some());
+    assert!(server.pool.find_function("notes.missing").is_none());
+    assert!(server.pool.find_function("add").is_none());
+    assert!(server.pool.find_function("other.add").is_none());
+}

@@ -448,6 +448,10 @@ const ENTRIES: &[(&str, Bound)] = &[
         "database::Database::sql_unless_gone",
         Bound::Unruled("`sql` with the claim of a call (spec 8.9): full authority only, under the authorizer"),
     ),
+    (
+        "database::Database::sql_unless_gone_with_seq",
+        Bound::Unruled("`sql_unless_gone` that also gives the commit number: full authority only, under the authorizer"),
+    ),
     ("tx::Database::transaction", Bound::Requests),
     ("authority::Database::check", Bound::User),
     ("server_read::Database::get_record", Bound::Authority),

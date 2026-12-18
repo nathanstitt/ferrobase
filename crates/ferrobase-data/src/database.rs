@@ -4264,11 +4264,11 @@ fn writer_loop(
                     Ok((Some(seq), rows)) => {
                         publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), &command.origin);
                         wal.after_commit();
-                        Ok(rows)
+                        Ok((Some(seq), rows))
                     }
                     Ok((None, rows)) => {
                         capture.clear();
-                        Ok(rows)
+                        Ok((None, rows))
                     }
                     Err(error) => {
                         capture.clear();
@@ -6080,7 +6080,7 @@ impl Database {
     /// message is for server code, which is trusted: it can hold SQLite's message. It never goes to a client as it is
     /// (spec section 14.2).
     pub fn sql(&self, origin: Origin, text: &str, params: &[SqlValue]) -> Result<Vec<SqlRow>, DbError> {
-        self.raw(origin, (text, params), None, None)
+        self.raw(origin, (text, params), None, None).map(|(_, rows)| rows)
     }
 
     /// [`Database::sql`] for a call that can end while its statement waits or runs (spec 8.9, `WriteClaim`): a write
@@ -6098,6 +6098,22 @@ impl Database {
         claim: Arc<WriteClaim>,
         scope: Option<SqlScope>,
     ) -> Result<Vec<SqlRow>, DbError> {
+        self.raw(origin, (text, params), Some(claim), scope).map(|(_, rows)| rows)
+    }
+
+    /// [`Database::sql_unless_gone`] that also gives the sequence number of the commit that the statement made. It is
+    /// `None` for a statement that ran on a reader and for a statement that changed no row (no change, no commit).
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::sql_unless_gone`].
+    pub fn sql_unless_gone_with_seq(
+        &self,
+        origin: Origin,
+        (text, params): (&str, &[SqlValue]),
+        claim: Arc<WriteClaim>,
+        scope: Option<SqlScope>,
+    ) -> Result<(Option<u64>, Vec<SqlRow>), DbError> {
         self.raw(origin, (text, params), Some(claim), scope)
     }
 
@@ -6107,7 +6123,7 @@ impl Database {
         (text, params): (&str, &[SqlValue]),
         claim: Option<Arc<WriteClaim>>,
         scope: Option<SqlScope>,
-    ) -> Result<Vec<SqlRow>, DbError> {
+    ) -> Result<(Option<u64>, Vec<SqlRow>), DbError> {
         let end = Deadline::after(self.timer.as_ref(), self.limits.db_transaction, Limit::DbTransaction);
         let auth_triggers = self.guard.get().map_or(&[][..], |guard| guard.triggers);
         let read = self
@@ -6118,7 +6134,7 @@ impl Database {
             })
             .map_err(|error| DbError::from(&error))?;
         if let Some(rows) = read.map_err(RawFailure::into_db_error)? {
-            return Ok(rows);
+            return Ok((None, rows));
         }
         let (reply, answer) = mpsc::channel();
         let command =

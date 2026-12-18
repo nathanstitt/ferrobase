@@ -1,0 +1,243 @@
+//! Functions that a client calls by name (`rpc.define`; spec 2d section 8): the entry of the function table, the lookup
+//! of a function in the current generation, and `Pool::rpc`, the call itself.
+//!
+//! A call is a top-level call of the class `Route` (spec 8.2 step 4) on the generation that `Pool::find_function` held
+//! (step 9). `ctx.db` acts for the caller and each write, begin and commit of the call runs the caller's recheck, as a
+//! route does. The commit sequence of the call (step 7) is the largest sequence of each commit that the call made.
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use ferrobase_data::{Origin, PackageName};
+use serde_json::{Value, json};
+
+use crate::TraceContext;
+use crate::pool::{Pool, RouteHold};
+use crate::route_call::{RouteChannels, RouteIdentity, RouteLimits};
+use crate::shared::{CallError, TopCall, TopTarget};
+use crate::trace::{Outcome, record_end, route_span};
+
+/// The longest short name of a function, in characters. A short name matches `^[a-z][a-zA-Z0-9]{0,63}$`.
+pub const MAX_FUNCTION_NAME_CHARS: usize = 64;
+
+/// The fixed message of a function that threw with no code: the client never sees the message or the stack of a throw.
+pub const SERVER_ERROR_MESSAGE: &str = "the server could not answer this call";
+
+/// What a function may do (spec 8.1): a `Read` function can be called with a token that may only read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionScope {
+    /// The function is open to a token with the `read` scope.
+    Read,
+    /// The function needs a token with the `write` scope. The default.
+    Write,
+}
+
+/// One function of the table of a generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionEntry {
+    /// The package that defined the function.
+    pub package: PackageName,
+    /// The short name: the part of `<package>.<name>` after the dot.
+    pub name: String,
+    /// The scope of the function.
+    pub scope: FunctionScope,
+    /// The index of the registration in the table of the generation.
+    pub index: usize,
+}
+
+impl FunctionEntry {
+    /// The name of the function as a client sends it: `<package>.<name>`.
+    #[must_use]
+    pub fn full_name(&self) -> String {
+        format!("{}.{}", self.package, self.name)
+    }
+}
+
+/// True when `name` matches `^[a-z][a-zA-Z0-9]{0,63}$`.
+#[must_use]
+pub fn function_name_ok(name: &str) -> bool {
+    let mut characters = name.chars();
+    name.len() <= MAX_FUNCTION_NAME_CHARS
+        && matches!(characters.next(), Some('a'..='z'))
+        && characters.all(|character| character.is_ascii_alphanumeric())
+}
+
+/// A function that `Pool::find_function` found, with a hold on its generation: until the call takes a place, a swap does
+/// not end the idle threads that the call needs.
+#[derive(Debug, Clone)]
+pub struct FunctionFound {
+    /// The function.
+    pub entry: FunctionEntry,
+    /// The number of the generation whose table gave the function.
+    pub generation: u64,
+    /// The hold on that generation.
+    pub hold: Option<Arc<RouteHold>>,
+}
+
+/// The commit sequence of one call: the largest sequence of each commit that the call made (spec 8.2 step 7). The call
+/// holds one `Arc` of it, so it is no state of the process. Each sequence that it records is one of a commit that the
+/// writer published, so the hub sends the commit frame of it to each connection.
+#[derive(Debug, Default)]
+pub struct CallSeq(AtomicU64);
+
+impl CallSeq {
+    /// A record with no commit.
+    #[must_use]
+    pub fn new() -> CallSeq {
+        CallSeq::default()
+    }
+
+    /// Records the sequence of a commit of the call.
+    pub fn record(&self, seq: u64) {
+        self.0.fetch_max(seq, Ordering::SeqCst);
+    }
+
+    /// The largest sequence recorded; `None` when the call made no commit. A commit never has the sequence 0.
+    #[must_use]
+    pub fn get(&self) -> Option<u64> {
+        match self.0.load(Ordering::SeqCst) {
+            0 => None,
+            seq => Some(seq),
+        }
+    }
+}
+
+/// One call of a function.
+#[derive(Debug)]
+pub struct RpcRequest {
+    /// The arguments, as the client sent them.
+    pub args: Value,
+    /// The id of the call (`ctx.call.id`).
+    pub call_id: String,
+    /// The id of the request, for the origin of each write of the call.
+    pub request_id: String,
+    /// The caller.
+    pub identity: RouteIdentity,
+}
+
+/// The answer of a call that ended with a value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RpcAnswer {
+    /// The value of the function, as JSON (`null` for `undefined`).
+    pub value: Value,
+    /// The largest sequence of the commits of the call; `None` when the call made none.
+    pub seq: Option<u64>,
+}
+
+/// The answer of a call that failed. `seq` is the largest sequence of the commits that the call made before it failed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RpcFailure {
+    /// Why the call failed. A throw is normalized: a throw with no code is `server_error` with a fixed message; a throw
+    /// with the code `rejected` keeps `reason` and `field`; each other thrown code keeps its code and message only. A
+    /// call that got no place is a throw with the code `server_busy`, and a retired pool `pool_retired`.
+    ///
+    /// Boxed, so that the `Err` of `Pool::rpc` stays small.
+    pub error: Box<CallError>,
+    /// The largest sequence of the commits of the call.
+    pub seq: Option<u64>,
+}
+
+fn refusal(code: &str, message: &str) -> RpcFailure {
+    RpcFailure {
+        error: Box::new(CallError::Thrown {
+            code: Some(code.to_string()),
+            reason: None,
+            field: None,
+            message: message.to_string(),
+            stack: String::new(),
+        }),
+        seq: None,
+    }
+}
+
+/// The error of a call as the client may see it (see [`RpcFailure::error`]). The full text of a throw with no code goes
+/// to the log, never to the client.
+fn normalized(error: CallError) -> CallError {
+    match error {
+        CallError::Thrown { code: Some(code), reason, field, message, stack } if code == "rejected" => {
+            CallError::Thrown { code: Some(code), reason, field, message, stack }
+        }
+        CallError::Thrown { code: Some(code), message, stack, .. } => {
+            CallError::Thrown { code: Some(code), reason: None, field: None, message, stack }
+        }
+        CallError::Thrown { code: None, message, stack, .. } => {
+            tracing::error!(error = %message, stack, "rpc_failed: a function threw with no code");
+            CallError::Thrown {
+                code: Some("server_error".to_string()),
+                reason: None,
+                field: None,
+                message: SERVER_ERROR_MESSAGE.to_string(),
+                stack: String::new(),
+            }
+        }
+        other => other,
+    }
+}
+
+impl Pool {
+    /// The function `name` (`<package>.<name>`) of the current generation, with a hold on that generation (as
+    /// `find_route`). `None` when the generation defines no such function.
+    #[must_use]
+    pub fn find_function(&self, name: &str) -> Option<FunctionFound> {
+        let hold = Arc::new(self.hold_current());
+        let entry = hold.registrations().functions.get(name)?.clone();
+        Some(FunctionFound { generation: hold.generation(), entry, hold: Some(hold) })
+    }
+
+    /// Runs the function of `found` on a place of the class `Route` with the limits `limits` (the route limits): it waits
+    /// at most `limits.wait` for a place (else `server_busy`), then runs with the limit `limits.call` on the generation
+    /// that `found` held. The drop of this future cuts the call.
+    ///
+    /// # Errors
+    ///
+    /// [`RpcFailure`]: the pool is retired (`pool_retired`), no place came in time (`server_busy`), or the call failed
+    /// (`error` is normalized; see [`RpcFailure::error`]).
+    pub async fn rpc(self: &Arc<Self>, found: FunctionFound, request: RpcRequest, limits: RouteLimits) -> Result<RpcAnswer, RpcFailure> {
+        let FunctionFound { entry, generation, hold } = found;
+        if self.is_retired() {
+            return Err(refusal("pool_retired", "this generation of the server code has ended; send the call again"));
+        }
+        let Some(place) = self.route_place(limits.wait, generation, false).await else {
+            return Err(refusal("server_busy", "the server is busy; send the call again"));
+        };
+        // The place keeps the thread of the generation from here on.
+        drop(hold);
+        let RpcRequest { args, call_id, request_id, identity } = request;
+        let user = identity.user.clone();
+        let mark = identity.mark.clone();
+        let input = json!({
+            "args": args,
+            "user": { "id": user.id.as_str(), "role": user.role },
+            "call": { "id": call_id },
+        });
+        let name = entry.full_name();
+        let span = route_span(&entry.package, "RPC", &name, &request_id, Some(user.id.as_str()), place.build_id());
+        let seq = Arc::new(CallSeq::new());
+        let call = TopCall {
+            target: TopTarget::Rpc { entry },
+            input: input.to_string(),
+            origin: Origin { request_id, caller: Some(user), depth: 0, chain: Vec::new(), mark },
+            limit: limits.call,
+            job: None,
+            route: Some(Arc::new(RouteChannels::for_caller(identity))),
+            seq: Some(seq.clone()),
+        };
+        let trace = span.in_scope(TraceContext::capture);
+        let started = Instant::now();
+        let result = trace.instrument(place.run(call)).await;
+        record_end(&span, started, Outcome::of_result(&result));
+        let seq = seq.get();
+        match result {
+            Ok(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(value) => Ok(RpcAnswer { value, seq }),
+                Err(cause) => {
+                    tracing::error!(error = %cause, "rpc_failed: the result of a function is not JSON");
+                    let thrown =
+                        CallError::Thrown { code: None, reason: None, field: None, message: cause.to_string(), stack: String::new() };
+                    Err(RpcFailure { error: Box::new(normalized(thrown)), seq })
+                }
+            },
+            Err(error) => Err(RpcFailure { error: Box::new(normalized(error)), seq }),
+        }
+    }
+}

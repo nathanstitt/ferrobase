@@ -234,6 +234,12 @@ impl RouteChannels {
         RouteChannels { caller, parts: Mutex::new(Some((body, head))) }
     }
 
+    /// The channels of a call of `rpc.define`: it has a caller and no body and no head. Its `respond` stays refused
+    /// (`HeadState::NotRoute`), because `start` finds no head sender.
+    pub(crate) fn for_caller(caller: RouteIdentity) -> RouteChannels {
+        RouteChannels { caller: Some(caller), parts: Mutex::new(None) }
+    }
+
     /// The caller, for the primitives of the call.
     pub(crate) fn scope(&self) -> RouteScope {
         RouteScope { caller: self.caller.clone() }
@@ -453,7 +459,7 @@ fn report(error: &CallError) {
 impl Pool {
     /// Waits for a place of the class `Route` (`StreamRoute` for a route with `stream`): at most `wait`. A held timer holds
     /// the wait (a test).
-    async fn route_place(self: &Arc<Self>, wait: Duration, generation: u64, stream: bool) -> Option<Place> {
+    pub(crate) async fn route_place(self: &Arc<Self>, wait: Duration, generation: u64, stream: bool) -> Option<Place> {
         let place = self.place_in(if stream { Class::StreamRoute } else { Class::Route }, generation);
         if wait.is_zero() {
             return tokio::time::timeout(Duration::ZERO, place).await.ok().flatten();
@@ -523,6 +529,7 @@ impl Pool {
             limit: if entry.stream { limits.stream_call } else { limits.call },
             job: None,
             route: Some(Arc::new(RouteChannels::new(caller, body, sender))),
+            seq: None,
         };
         let trace = span.in_scope(TraceContext::capture);
         let started = Instant::now();

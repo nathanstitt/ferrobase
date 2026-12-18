@@ -221,7 +221,7 @@ function putText(record, key, value, limit) {
     record[key] = value
 }
 
-function register(P, kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload, method, path, isPublic, isStream) {
+function register(P, kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload, method, path, isPublic, isStream, scope) {
     const record = {
         __proto__: null,
         kind,
@@ -235,6 +235,7 @@ function register(P, kind, name, collection, operation, job, attempts, run, cron
         path: null,
         public: isPublic === undefined ? null : isPublic,
         stream: isStream === undefined ? null : isStream,
+        scope: null,
         attempts,
         function: typeof run === 'function',
         position: callerPosition(),
@@ -249,6 +250,7 @@ function register(P, kind, name, collection, operation, job, attempts, run, cron
     putText(record, 'payload', cronPayload, MAX_CRON_PAYLOAD_UNITS)
     putText(record, 'method', method, MAX_OPERATION_UNITS)
     putText(record, 'path', path, MAX_ADDRESS_UNITS)
+    putText(record, 'scope', scope, MAX_OPERATION_UNITS)
     // The package is not in the record: the native of the package adds it (it is a value of Rust).
     const index = P.register(record)
     if (index === -1) throw unavailable(name, 'a registration works only while the entry module loads')
@@ -577,6 +579,33 @@ function routeRegister(P, method, path, run, options) {
     const isPublic = options === undefined ? null : routeFlag(name, options, 'public')
     const isStream = options === undefined ? null : routeFlag(name, options, 'stream')
     register(P, 'route', name, null, null, null, null, run, null, null, null, method, path, isPublic, isStream)
+}
+
+/**
+ * `rpc.define(name, handler, options)` (plan 2d-1): at the load only. Rust checks the name (`<package>.<name>`, the package
+ * of the module), the handler and the scope. A `scope` that is not a text is sent as a text that is no scope, so that Rust
+ * refuses it.
+ */
+function rpcDefine(P, name, handler, options) {
+    const fn = 'rpc.define'
+    if (options !== undefined && (options === null || typeof options !== 'object')) {
+        throw typeError(fn, 'the options must be an object')
+    }
+    let scope = null
+    if (options !== undefined) {
+        const value = ownOption(fn, options, 'scope')
+        if (value !== undefined) scope = typeof value === 'string' ? value : '<not text>'
+    }
+    register(P, 'rpc', fn, null, null, null, null, handler, null, null, null, null, name, null, null, scope)
+    return ObjectFreeze({ name })
+}
+
+function rpcOf(P) {
+    return ObjectFreeze({
+        define(name, handler, options) {
+            return rpcDefine(P, name, handler, options)
+        },
+    })
 }
 
 function routesOf(P) {
@@ -1339,7 +1368,7 @@ function askIn(P, message) {
 /** Throws before anything when the module's `db` is used while a transaction of the call is open (spec 8.6). */
 function checkScope(name, view) {
     // A route acts for its caller (`ctx.db`) or with full authority (`ctx.admin.db`): the module's `db` has no place in it.
-    if (view === 'global' && callKind === 'route') throw unavailable(name, IN_A_ROUTE)
+    if (view === 'global' && (callKind === 'route' || callKind === 'rpc')) throw unavailable(name, IN_A_ROUTE)
     if ((view === 'global' || view === 'route' || view === 'admin') && openTransactions > 0) throw unavailable(name, HOLDS_THE_WRITER)
 }
 
@@ -1805,6 +1834,7 @@ async function runCall(kind, index, input) {
     // A route has its own context (`ctx.db` acts for the caller; `ctx.admin.db` has full authority) and answers with a
     // `Response`: `web/route.js`. The module's `db` has no place in it, so `dbFor('route')` gives an object that throws.
     if (kind === 'route') return runRoute(entry, context)
+    if (kind === 'rpc') return runRpc(entry, context)
     if (kind === 'registry') return runRegistry(entry, context)
     if (kind === 'seed') return runSeed(entry, context)
     if (kind === 'migrationStep') {
@@ -1877,6 +1907,7 @@ export function bind() {
         cron: cronOf(P),
         registries: registriesOf(P),
         routes: routesOf(P),
+        rpc: rpcOf(P),
         kv: kvOf(P),
         files: filesOf(P),
         mail: mailOf(P),

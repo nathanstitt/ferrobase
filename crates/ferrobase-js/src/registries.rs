@@ -373,6 +373,7 @@ impl Pool {
             limit: call.limit,
             job: None,
             route: None,
+            seq: None,
         };
         let result = place.run(top).instrument(span.clone()).await;
         let outcome = match result {

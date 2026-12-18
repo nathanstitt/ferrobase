@@ -690,6 +690,7 @@ pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
         limit,
         job: None,
         route: None,
+        seq: None,
     }
 }
 

@@ -48,6 +48,7 @@ pub mod registries;
 mod resolver;
 mod route_call;
 mod routes;
+pub mod rpc;
 mod runtime;
 pub mod seed;
 mod shared;

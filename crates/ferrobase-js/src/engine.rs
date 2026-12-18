@@ -596,12 +596,13 @@ fn canonical(registration: &RawRegistration) -> String {
         RegistrationKind::MigrationStep => "migrationStep",
         RegistrationKind::Seed => "seed",
         RegistrationKind::Registry => "registry",
+        RegistrationKind::Rpc => "rpc",
     };
     let text = |text: Option<&str>| text.map_or_else(|| "-".to_string(), |text| format!("{}:{text}", text.len()));
     let bits = |number: Option<f64>| number.map_or_else(|| "-".to_string(), |number| format!("{:016x}", number.to_bits()));
     let attempts = bits(registration.attempts);
     format!(
-        "{kind}|{}|{}|{}|{}|{}|{}|{}|{attempts}|{}|{}|{}|{}|{}|{}|{}",
+        "{kind}|{}|{}|{}|{}|{}|{}|{}|{attempts}|{}|{}|{}|{}|{}|{}|{}|{}",
         text(Some(registration.package.as_str())),
         text(registration.collection.as_deref()),
         text(registration.operation.as_deref()),
@@ -616,6 +617,7 @@ fn canonical(registration: &RawRegistration) -> String {
         u8::from(registration.function),
         text(Some(&registration.position)),
         text(registration.too_long),
+        text(registration.scope.as_deref()),
     )
 }
 
@@ -1309,6 +1311,7 @@ mod table_key_tests {
             path: Some("/a".to_string()),
             public: Some(1.0),
             stream: Some(0.0),
+            scope: None,
             function: true,
             position: "server/index.js:1:1".to_string(),
             too_long: None,
