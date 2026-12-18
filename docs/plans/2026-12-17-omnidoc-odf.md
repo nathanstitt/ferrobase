@@ -31,12 +31,12 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`. The rules of omnidoc's `
 8. Ruling: a spreadsheet gives, for each `table:table` of `office:spreadsheet`, an `h2` with the sheet name and the table. A cell gives its text paragraphs; a cell with `office:value` and no text gives the value. A sheet that `styles` hide (`table:display="false"` in its table style) is still given, with a log line — the hidden state is a style — a hidden sheet's text is in the output.
 9. Ruling: a presentation gives one `section` for each `draw:page`, with the frames in document order; the page size is the size of the page layout of the master page of the first `draw:page` (`style:page-layout-properties` `fo:page-width`, `fo:page-height` in `styles.xml`), given to `with_page_size_first` as the PPTX frontend does (fact A5). Speaker notes (`presentation:notes`) are skipped with a log line and a BACKLOG item — the PPTX frontend does not read notes either — the notes of a talk are not in the text.
 10. Ruling: the limits: each part at most `MAX_PART_SIZE = 256 MiB` decompressed and all parts at most `512 MiB` (the values of `epub.rs`, fact A6); the depth of nested elements at most 256 (deeper content is skipped with a log line) — the input is hostile (CONTRIBUTING: "think that its input comes from an attacker") — a real document deeper than 256 levels loses its deep part.
-11. Ruling: the tests make their ODF inputs in the test with `omnidoc_zip::writer::Writer` (fact A3; CONTRIBUTING: "make test inputs in the test"); three real files go into `testdata/odf/` with their licence (files that the owner makes with LibreOffice, or files from a project whose licence permits it), and the snapshot test records their outputs — omnidoc's test rules — none.
+11. Ruling: the tests make their ODF inputs in the test with `omnidoc_zip::writer::Writer` (fact A3; CONTRIBUTING: "make test inputs in the test"); three real files go into `testdata/odf/` and the snapshot test records their outputs. Controller ruling (2026-12-17): the implementer makes the three files (`sample.odt`, `sample.ods`, `sample.odp`) with LibreOffice, from sources committed beside them in `testdata/odf/src/`: `sample.txt` (headings, paragraphs and a list, as plain text) → `soffice --headless --convert-to odt`; `sample.csv` (a header row, text, numbers and a date) → `soffice --headless --convert-to ods`; `sample.fodp` (a flat-XML ODF presentation, a text file, with two pages and a title and a text frame on each) → `soffice --headless --convert-to odp`. The commands are in `testdata/odf/src/make.sh`. If LibreOffice is not installed, `make.sh` writes the three files as minimal ODF zips (`mimetype` first and stored with `zip -X -0`, then `META-INF/manifest.xml`, `content.xml` and `styles.xml` from `testdata/odf/src/min/<type>/`, with `zip -X -r`). `testdata/odf/README.md` names, for each file, its source, the tool (LibreOffice and its version, or `make.sh` with no LibreOffice), and the licence: the files and their sources carry omnidoc's own licence (MIT, the repository's `LICENSE`). The `.txt` and `.csv` sources are also corpus inputs (the corpus test reads each file of a known format, fact A8) and get their own snapshots; `.fodp` and `make.sh` are not a known format and are skipped — omnidoc's test rules — no owner files are needed; a file that LibreOffice writes can change with its version, so the README records the version.
 12. Ruling: the Ferrobase pin does not move in this plan. Ferrobase has no omnidoc dependency yet; mail-2 adds it with `rev` = the merge commit of this PR (spec 10.6.1, 33). Task 5 reports the commit id — spec 29 ("the Ferrobase pin then moves to that commit") — none.
 
 ### Owner questions
 
-1. **Real ODF files for `testdata/odf/`.** Ruling 11 needs three real files (one of each type) with a licence. The owner gives them, or approves files made with LibreOffice by the implementer (the files then carry the repository's MIT licence).
+None open. The real ODF files of ruling 11 are made by the implementer (controller ruling, 2026-12-17).
 
 ## Global Constraints
 
@@ -71,7 +71,7 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`. The rules of omnidoc's `
 | 2 | `crates/omnidoc/src/odf.rs`, `crates/omnidoc/tests/odf.rs` | `crates/omnidoc/src/{lib.rs,document.rs,error.rs}` |
 | 3 | — | `crates/omnidoc/src/odf.rs`, `crates/omnidoc/tests/odf.rs` |
 | 4 | — | `crates/omnidoc/src/odf.rs`, `crates/omnidoc/src/document.rs`, `crates/omnidoc/tests/odf.rs` |
-| 5 | `testdata/odf/{*.odt,*.ods,*.odp,LICENSE or README.md}`, `testdata/snapshots/odf/…` (generated) | `FEATURES.md`, `docs/BACKLOG.md`, `README.md` (the format list, if it has one), this plan (the answers of B1-B4) |
+| 5 | `testdata/odf/{sample.odt,sample.ods,sample.odp,README.md}`, `testdata/odf/src/{sample.txt,sample.csv,sample.fodp,make.sh,min/…}`, `testdata/snapshots/odf/…` (generated) | `testdata/README.md` (the row `odf/`), `FEATURES.md`, `docs/BACKLOG.md`, `README.md` (the format list, if it has one), this plan (the answers of B1-B4) |
 
 ## Where the parts meet
 
@@ -99,7 +99,7 @@ Checked at `7ad27e80` on 2026-12-17. A fact that turns out different is not a re
 - **A5.** `crates/omnidoc/src/pptx.rs`: the model of a zip frontend (`MAX_PART_SIZE = 256 << 20`, `PptxError` with `#[non_exhaustive]`, the XML decoder `omnidoc_xml::decoder::Decoder`, `omnidoc_xml::dom::{Attr, Token}`, pictures as `data:` URLs with `crate::frontends::base64` :201). `crates/omnidoc/src/rtf.rs:1078-1088` is the model of a skip line (`tracing::warn!("rtf: skipping …")`).
 - **A6.** `crates/omnidoc/src/epub.rs`: `MAX_PART_SIZE = 256 << 20` (:21), `MAX_TOTAL_PART_BYTES = 512 << 20` (:24), the read loop (:78-95).
 - **A7.** `crates/omnidoc/src/error.rs`: `Repr::{Rtf, Pptx, Epub, …}` (:162-168).
-- **A8.** `crates/omnidoc/tests/corpus.rs` and `testdata/README.md`: the snapshot test; `OMNIDOC_UPDATE_SNAPSHOTS=1 cargo test -p omnidoc --test corpus` writes `testdata/snapshots/<input>/{p1.png…,out.md,out.txt,log.txt}`.
+- **A8.** `crates/omnidoc/tests/corpus.rs` and `testdata/README.md`: the snapshot test; `OMNIDOC_UPDATE_SNAPSHOTS=1 cargo test -p omnidoc --test corpus` writes `testdata/snapshots/<input>/{p1.png…,out.md,out.txt,log.txt}`. `inputs` (:43-63) walks each folder of `testdata/` but `snapshots` and `wpt`, skips `README*` and `LICENSE*`, and takes each file whose `Format::from_path` is known (`.txt`, `.csv` are; `.fodp`, `.sh` are not, ruling 5).
 - **A9.** `crates/xml/src/decoder.rs`: `Decoder` keeps a `depth` (:11).
 
 ## Facts to verify (Part B)
@@ -233,7 +233,7 @@ git commit -m "odf: read odp pages with their page size and pictures"
 
 ### Task 5: The corpus, the docs and the PR
 
-- [ ] **Step 1:** Add the three real files of the owner question to `testdata/odf/` with their licence, run `OMNIDOC_UPDATE_SNAPSHOTS=1 cargo test -p omnidoc --test corpus`, and examine each new snapshot (`out.txt` has the text of each file; each PNG shows the text). No existing snapshot changes (`git diff --stat testdata/snapshots` shows only the new folder).
+- [ ] **Step 1:** Write the sources and `make.sh` of ruling 11 in `testdata/odf/src/`, run `sh testdata/odf/src/make.sh` (LibreOffice at `/Applications/LibreOffice.app/Contents/MacOS/soffice` or `soffice` on the `PATH`; else the zip path), write `testdata/odf/README.md` (source, tool and version, licence of each file) and add a row `odf/` to the table of `testdata/README.md`, then run `OMNIDOC_UPDATE_SNAPSHOTS=1 cargo test -p omnidoc --test corpus`, and examine each new snapshot (`out.txt` has the text of each file; each PNG shows the text). No existing snapshot changes (`git diff --stat testdata/snapshots` shows only the new folder).
 - [ ] **Step 2:** `FEATURES.md`: "ODF (odt, ods, odp) input: …" with the read parts and each skip of rulings 7-9 named honestly. `docs/BACKLOG.md`: the ODF writer (ruling 2), flat ODF (ruling 5), styles (ruling 7), hidden sheets (ruling 8), speaker notes (ruling 9), each with its reason. The answers of B1-B4 in this plan.
 - [ ] **Step 3:** Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo check --workspace --target armv7-unknown-linux-gnueabihf` when the target is installed — Expected: PASS.
 - [ ] **Step 4: Commit**
