@@ -70,11 +70,31 @@ fn open(schema: &Schema) -> Connection {
     conn
 }
 
+/// For each collection: the columns that a row can give, and the static `INSERT` of all of them. A column that a row
+/// does not give is null, as in a table whose fields have no default.
+const INSERTS: &[(&str, &[&str], &str)] = &[
+    ("projects", &["id", "name"], r#"INSERT INTO "t_projects" ("id", "name") VALUES (?, ?)"#),
+    (
+        "members",
+        &["id", "user", "project", "level", "score", "admin"],
+        r#"INSERT INTO "t_members" ("id", "user", "project", "level", "score", "admin") VALUES (?, ?, ?, ?, ?, ?)"#,
+    ),
+    (
+        "notes",
+        &["id", "owner", "project", "rank", "weight", "flag", "parent"],
+        r#"INSERT INTO "t_notes" ("id", "owner", "project", "rank", "weight", "flag", "parent") VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+    ),
+    ("tags", &["id", "name"], r#"INSERT INTO "t_tags" ("id", "name") VALUES (?, ?)"#),
+];
+
 fn insert(conn: &Connection, collection: &str, cells: &[(&str, Scalar)]) {
-    let columns: Vec<String> = cells.iter().map(|(column, _)| format!("\"{column}\"")).collect();
-    let marks = vec!["?"; cells.len()].join(", ");
-    let sql = format!("INSERT INTO \"{}\" ({}) VALUES ({marks})", name(collection).table(), columns.join(", "));
-    conn.execute(&sql, rusqlite::params_from_iter(cells.iter().map(|(_, value)| value))).unwrap();
+    let (_, columns, sql) = INSERTS.iter().find(|(name, _, _)| *name == collection).expect("a collection with an insert");
+    assert!(cells.iter().all(|(cell, _)| columns.contains(cell)), "a cell of {collection} that is not a column: {cells:?}");
+    let values: Vec<Scalar> = columns
+        .iter()
+        .map(|column| cells.iter().find(|(cell, _)| cell == column).map_or(Scalar::Null, |(_, value)| value.clone()))
+        .collect();
+    conn.execute(sql, rusqlite::params_from_iter(values.iter())).unwrap();
 }
 
 fn text(value: &str) -> Scalar {
@@ -138,6 +158,9 @@ fn matching(conn: &Connection, schema: &Schema, rule: &RowRule, user: &User) -> 
     }
     ids
 }
+
+// Allowed text built from a variable in this file: the statements below that embed `condition` run the SQL that the
+// rule compiler under test generates, as the product runs it.
 
 /// The fixture of the fixed tests.
 ///

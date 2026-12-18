@@ -17,6 +17,8 @@ fn open() -> Connection {
 }
 
 fn core() -> PackageMigrations {
+    // The text of a migration file is the input of the runner under test: the SQL is static, and only the header and
+    // the section markers are joined to it (the same below).
     PackageMigrations {
         package: PackageName::core(),
         files: vec![MigrationFile::new(

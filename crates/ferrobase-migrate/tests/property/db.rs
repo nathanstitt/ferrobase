@@ -48,6 +48,8 @@ pub fn read_rows(conn: &Connection, schema: &Schema) -> Rows {
     let mut out = Rows::new();
     for name in schema.collections.keys() {
         let table = name.table();
+        // Allowed text built from a variable (here and in this file): the tables and the fields of a random schema are
+        // not known before the run; the names are quoted by the production `ident`, and the values by `literal`.
         let mut statement = conn.prepare(&format!("SELECT * FROM {}", ident(&table))).expect("select");
         let names: Vec<String> = statement.column_names().into_iter().map(str::to_string).collect();
         let mut rows: Vec<Row> = statement

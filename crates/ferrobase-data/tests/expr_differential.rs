@@ -318,6 +318,8 @@ fn stored(table: &Table) -> (rusqlite::Connection, Row) {
     let db = ferrobase_data::connection::open_in_memory().unwrap();
     db.execute_batch(&ddl(&table.nullable)).unwrap();
     db.execute("INSERT INTO x VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rusqlite::params_from_iter(&table.cells)).unwrap();
+    // Allowed text built from a variable: the SQL of this test is the output of the expression compiler under test,
+    // run as the product runs it; the field list is a constant of the test.
     let row: Row = db
         .query_row(&format!("SELECT {} FROM x", FIELDS.join(", ")), [], |stored| {
             Ok(FIELDS

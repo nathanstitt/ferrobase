@@ -55,6 +55,8 @@ fn a_missing_table() {
 
 #[test]
 fn an_extra_table() {
+    // Allowed text built from a variable in this file: each case adds one object to the DDL that the generator under
+    // test made (`edited(&[])`), to give the shape comparison a database that differs from the schema.
     let sql = format!("{}\nCREATE TABLE demo_old (id TEXT PRIMARY KEY NOT NULL) STRICT;", edited(&[]));
     assert_eq!(sentences(&sql), ["the database has the table demo_old, which the schema does not declare"]);
 }

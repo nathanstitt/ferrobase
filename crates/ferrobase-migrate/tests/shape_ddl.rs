@@ -84,6 +84,7 @@ fn writable() -> Vec<String> {
         edited(&[("\"id\" TEXT PRIMARY KEY NOT NULL", "\"id\" TEXT NOT NULL"), (pk_from, pk_to.as_str())]),
         edited(&[("\"title\" TEXT NOT NULL", "\"title\" TEXT NOT NULL COLLATE NOCASE")]),
         edited(&[(short_from, short_to.as_str())]),
+        // Allowed text built from a variable: the DDL that the generator under test made, with one object added.
         format!("{}\nCREATE INDEX \"extra\" ON \"demo_things\" (\"n\");", edited(&[])),
         format!("{}\nCREATE INDEX \"zz_again\" ON \"demo_things\" (\"owner\", \"state\");", edited(&[])),
         edited(&[("CREATE UNIQUE INDEX \"ix_demo_things:title\"", "CREATE INDEX \"ix_demo_things:title\"")]),

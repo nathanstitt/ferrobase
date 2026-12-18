@@ -64,6 +64,7 @@ fn search(db: &Database, word: &str) -> Vec<String> {
     let index = notes_schema(Analyzer::Words).collections[&notes()].search.clone().expect("index");
     let condition = engine().condition(NOTES, &index, &query, Scope::All);
     db.with_writer(move |conn| {
+        // Allowed text built from a variable: the condition is the output of the search engine under test.
         let mut statement = conn.prepare(&format!(r#"SELECT r."id" FROM "{NOTES}" AS r WHERE {} ORDER BY r."id""#, condition.text))?;
         statement.query_map(rusqlite::params_from_iter(&condition.params), |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()
     })

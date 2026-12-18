@@ -222,6 +222,8 @@ fn check(conn: &Connection) {
     conn.execute_batch(&engine().names(TABLE).check).unwrap();
 }
 
+// Allowed text built from a variable in this file: each statement embeds the condition or the snippet that the search
+// engine under test generates, and runs it as the product does.
 fn ids(conn: &Connection, sql: &SearchSql) -> Vec<String> {
     let text = format!(r#"SELECT r."id" FROM "notes_notes" AS r WHERE {} ORDER BY r."id""#, sql.text);
     let mut statement = conn.prepare(&text).unwrap();

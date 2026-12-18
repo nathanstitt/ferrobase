@@ -233,6 +233,8 @@ struct Run {
     elapsed: Duration,
 }
 
+// Allowed text built from a variable in this file: the statements join the generated search conditions and the
+// orders that the planner measurement compares; the statement shape is what the test measures.
 fn end_value_sql(order: &Order) -> String {
     format!(r#"SELECT r."{}" FROM "t" AS r WHERE ({RULE} AND (1)) AND {MATCH} ORDER BY {} LIMIT 1 OFFSET ?"#, order.field, order.term)
 }

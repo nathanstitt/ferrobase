@@ -246,7 +246,15 @@ fn f7_a_rebuild_without_the_rowid_gives_new_rowids() {
            INSERT INTO "named"(rowid, "id", "v") SELECT rowid, "id", "v" FROM "u";"#,
     )
     .expect("setup");
-    let rowids = |table: &str| strings(&conn, &format!(r#"SELECT "id" || '=' || rowid FROM "{table}" ORDER BY "id""#));
+    let rowids = |table: &str| {
+        let select = match table {
+            "u" => r#"SELECT "id" || '=' || rowid FROM "u" ORDER BY "id""#,
+            "plain" => r#"SELECT "id" || '=' || rowid FROM "plain" ORDER BY "id""#,
+            "named" => r#"SELECT "id" || '=' || rowid FROM "named" ORDER BY "id""#,
+            other => panic!("no static select for {other}"),
+        };
+        strings(&conn, select)
+    };
     assert_eq!(rowids("u"), ["a=1", "d=4", "e=5"]);
     assert_eq!(rowids("plain"), ["a=1", "d=2", "e=3"], "a copy of the named columns gives new rowids");
     assert_eq!(rowids("named"), ["a=1", "d=4", "e=5"], "a copy that names rowid keeps them");
@@ -411,6 +419,8 @@ fn f12_exists_is_cheap_for_ids_and_in_is_cheap_for_all_rows() {
     conn.execute_batch("COMMIT").expect("commit");
     assert_eq!(found(&conn, r#"("rare")"#).len(), 20);
 
+    // Allowed text built from a variable: the statements join the condition forms that the search engine generates; the
+    // plan of those forms is what this test measures.
     let ids = r#"r."id" IN (?2, ?3, ?4)"#;
     let three = [r#"("common")"#, "r00001", "r00002", "r00003"];
     let (exists_count, exists_steps) =

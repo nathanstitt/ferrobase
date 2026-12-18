@@ -110,6 +110,11 @@ fn open(dir: &Path) -> Database {
     db
 }
 
+const THINGS_COLUMNS: [&str; 12] = ["id", "t", "n", "r", "b", "d", "e", "p", "j", "owner", "h", "open"];
+
+const INSERT_THING: &str = r#"INSERT INTO "demo_things" ("id", "t", "n", "r", "b", "d", "e", "p", "j", "owner", "h", "open")
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#;
+
 /// Inserts rows into `things` with raw SQL on the writer (no commit, no seq): each row is the name of
 /// its id (the id is `test_id` of it) and some cells; `owner` is alice's id unless a cell gives it.
 fn insert(db: &Database, rows: Vec<(&str, Vec<(&str, Scalar)>)>) {
@@ -122,10 +127,13 @@ fn insert(db: &Database, rows: Vec<(&str, Vec<(&str, Scalar)>)>) {
                 cells.push(("owner".into(), text(&test_id("alice"))));
             }
             cells.push(("id".into(), Scalar::Text(test_id(&id))));
-            let columns: Vec<String> = cells.iter().map(|(column, _)| format!("\"{column}\"")).collect();
-            let marks = vec!["?"; cells.len()].join(", ");
-            let sql = format!("INSERT INTO demo_things ({}) VALUES ({marks})", columns.join(", "));
-            tx.execute(&sql, rusqlite::params_from_iter(cells.iter().map(|(_, value)| value))).unwrap();
+            assert!(cells.iter().all(|(cell, _)| THINGS_COLUMNS.contains(&cell.as_str())), "a cell that is not a column: {cells:?}");
+            // A column that a row does not give is null, as in a table whose fields have no default.
+            let values: Vec<Scalar> = THINGS_COLUMNS
+                .iter()
+                .map(|column| cells.iter().find(|(cell, _)| cell == column).map_or(Scalar::Null, |(_, value)| value.clone()))
+                .collect();
+            tx.execute(INSERT_THING, rusqlite::params_from_iter(values.iter())).unwrap();
         }
         tx.commit().unwrap();
     })

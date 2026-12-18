@@ -1088,10 +1088,18 @@ fn each_function_of_sqlite_is_in_the_allow_list_or_the_deny_list() {
         assert!(allowed != denied, "{function}: allowed {allowed}, denied {denied}");
     }
     assert!(!ferrobase_data::DENIED_SQL_FUNCTIONS.is_empty());
-    for function in ferrobase_data::DENIED_SQL_FUNCTIONS {
-        let count = functions.iter().find(|(name, _)| name == function).map_or(1, |(_, count)| *count);
-        let arguments = vec!["'x'"; usize::try_from(count).unwrap()].join(", ");
-        let error = fx.refused(&format!("SELECT {function}({arguments}) AS x"), &[]);
+    // One static statement for each denied function, with the smallest count of arguments that it takes.
+    let probes = [
+        ("fts3_tokenizer", "SELECT fts3_tokenizer('x') AS x"),
+        ("fts5", "SELECT fts5('x') AS x"),
+        ("load_extension", "SELECT load_extension('x') AS x"),
+        ("optimize", "SELECT optimize('x') AS x"),
+        ("sqlite_log", "SELECT sqlite_log('x', 'x') AS x"),
+    ];
+    let probed: Vec<&str> = probes.iter().map(|(function, _)| *function).collect();
+    assert_eq!(probed, ferrobase_data::DENIED_SQL_FUNCTIONS, "a probe for each denied function");
+    for (function, statement) in probes {
+        let error = fx.refused(statement, &[]);
         assert_eq!(error.code, "forbidden_sql", "{function}: {}", error.message);
     }
 }
@@ -1179,6 +1187,7 @@ fn a_tail_of_white_space_and_comments_is_allowed_and_any_other_tail_is_refused()
 fn a_text_longer_than_the_bound_is_refused() {
     let fx = open();
     let max = ferrobase_data::MAX_SQL_TEXT_BYTES;
+    // Allowed text built from a variable: the length of the SQL text is the subject of this test.
     let at_bound = format!("SELECT 1 AS one -- {}", "x".repeat(max - 19));
     assert_eq!(at_bound.len(), max);
     assert_eq!(fx.rows(&at_bound, &[]).len(), 1);

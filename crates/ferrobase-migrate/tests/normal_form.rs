@@ -14,6 +14,8 @@ fn sample() -> Connection {
     conn
 }
 
+// Allowed text built from a variable in this file: the expression is the input of the normal-form code under test, and
+// SQLite evaluates the same text, to compare the two.
 fn results(conn: &Connection, expression: &str) -> Vec<Value> {
     let mut statement =
         conn.prepare(&format!("SELECT {expression}\nFROM r ORDER BY rowid")).unwrap_or_else(|e| panic!("{expression}: {e}"));
