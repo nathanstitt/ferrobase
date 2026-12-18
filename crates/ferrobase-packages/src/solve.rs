@@ -864,8 +864,9 @@ fn in_pick_order(mut listed: Vec<NpmCandidate>) -> Vec<PackageVersion> {
         ))
     });
     let mut versions: Vec<PackageVersion> = listed.into_iter().map(|candidate| candidate.version).collect();
+    // The text is the key: a `PackageVersion` has interior mutability, so it is no key of a set.
     let mut seen = BTreeSet::new();
-    versions.retain(|version| seen.insert(version.clone()));
+    versions.retain(|version| seen.insert(version.to_string()));
     versions
 }
 
