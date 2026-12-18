@@ -1324,11 +1324,6 @@ where
     if let Some(backup) = backup {
         backup.end().await;
     }
-    // The TLS service ends before the control socket and the database: its renewal tasks and the files check end, an order
-    // in progress is dropped, and no write of the store follows the end (plan 1e-8, ruling 21).
-    if let Some(guard) = tls_guard {
-        guard.end().await;
-    }
     trim.end().await;
     control.stop().await;
     if tokio::time::timeout(backend::STOP_LIMIT, hub.close_all(ferrobase_sync::server::CLOSE_GOING_AWAY, "the server stops")).await.is_err()
@@ -1338,6 +1333,12 @@ where
     // The services of the Rust packages use the database and the pool: they end before both.
     if tokio::time::timeout(backend::STOP_LIMIT, rust.stop()).await.is_err() {
         tracing::warn!(event = "packages_not_stopped", "the services of a Rust package did not end in time; the database closes now");
+    }
+    // The TLS service ends after the Rust packages (the reverse of the start, mail-1a): a package can release a name while
+    // it stops. It ends before the database: its renewal tasks and the files check end, an order in progress is dropped,
+    // and no write of the store follows the end (plan 1e-8, ruling 21).
+    if let Some(guard) = tls_guard {
+        guard.end().await;
     }
     // Each mail that still waits for a worker is logged as dropped (1c review 22, item 4).
     mail.close_mail();
@@ -1962,7 +1963,7 @@ async fn start(
     let site = Arc::new(static_files::Site::new(site));
     // The one-run mutex of the seed runs, the operations and the reloads (ruling 2 of plan 4c).
     let one_run = server_ops::OneRun::new();
-    // A step after this point can still fail (ops, control socket, HTTP bind, TLS): the started packages then stop in order
+    // A step after this point can still fail (ops, control socket, HTTP bind): the started packages then stop in order
     // (ruling 17) before the pool and the database go.
     let after_packages = async {
         let packages =

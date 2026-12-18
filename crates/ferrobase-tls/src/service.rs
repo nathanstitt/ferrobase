@@ -153,7 +153,8 @@ pub struct Tls {
 impl Tls {
     /// Starts the service. Files mode: the first read and checks happen here (a fault is the error of the start), and
     /// each row of `_tls_names` gives one warning `tls_name_not_served`. ACME mode: the stored rows are loaded and served
-    /// (in `spawn_blocking`), each row of `_tls_names` joins the names, and one task orders and renews each name.
+    /// (in `spawn_blocking`), each row of `_tls_names` of an active package (`TlsConfig::packages`) joins the names (a
+    /// row of another package gives one warning `tls_name_not_served`), and one task orders and renews each name.
     ///
     /// # Errors
     /// Files: the error of the source or of the checks (`Chain`, `Key`, `KeyMismatch`, `NotNamed(domain)`, `Ended`,
