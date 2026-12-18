@@ -281,8 +281,8 @@ fn drop_unlisted_triggers(tx: &rusqlite::Transaction<'_>) -> Result<(), WriteErr
     Ok(())
 }
 
-/// Makes the private tables, their indexes and the triggers on `users`, makes again each trigger that is missing or
-/// changed, and then sets the guard. All of it is one system write with no op: it makes no commit number. A second call
+/// Makes the private tables, their indexes and the triggers on `users` and on `user_groups`, makes again each trigger
+/// that is missing or changed, and then sets the guard. All of it is one system write with no op: it makes no commit number. A second call
 /// changes nothing.
 ///
 /// # Errors
@@ -298,7 +298,7 @@ pub fn install(db: &Database) -> AuthResult<()> {
             let found: Option<(String, String)> = other.query_row([name], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             if let Some((kind, name)) = found {
                 return Err(WriteError::Storage(format!(
-                    "the database has a {kind} named {name}, the name of an auth trigger on users; drop it with a migration"
+                    "the database has a {kind} named {name}, the name of an auth trigger on users or user_groups; drop it with a migration"
                 )));
             }
         }
@@ -306,9 +306,10 @@ pub fn install(db: &Database) -> AuthResult<()> {
         tx.execute_batch(TABLES)?;
         drop_unlisted_triggers(tx)?;
         for (name, text) in TRIGGERS {
-            // A start-time change of the package set opens the database and runs `install` before the hold runs the core
-            // migrations, so a database that is older than the table has none yet. The migration makes the table, and the
-            // `install` of the normal start, which runs after the migrations, makes the trigger.
+            // A database that is older than the table has none yet when `install` runs before the core migrations: at a
+            // start-time change of the package set (the hold runs the migrations after `install`) and at a direct CLI
+            // operation that applies the migrations. The migration makes the table, and the `install` of the next normal
+            // start, which runs after the migrations, makes the trigger.
             if let Some((_, table)) = CORE_TABLE_TRIGGERS.iter().find(|(trigger, _)| trigger == name) {
                 let made: bool =
                     tx.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)", [table], |r| r.get(0))?;
@@ -322,7 +323,7 @@ pub fn install(db: &Database) -> AuthResult<()> {
             match stored {
                 Some(Some(sql)) if sql == *text => continue,
                 Some(_) => {
-                    tracing::warn!(trigger = name, "an auth trigger on users has another text; it is made again");
+                    tracing::warn!(trigger = name, "an auth trigger on users or user_groups has another text; it is made again");
                     // The name is a constant of this module.
                     tx.execute_batch(&format!("DROP TRIGGER \"{name}\""))?;
                 }
