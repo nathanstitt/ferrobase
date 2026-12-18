@@ -337,10 +337,41 @@ async fn refill_step<T: Send + 'static>(
     ended.map_err(|error| coded(&error, code))
 }
 
-/// The error `error` as the text `code: message`: its own code when its text starts with one, else `code`.
+/// The codes that the steps of a refill and its settings give (their own errors write the code at the start of the text).
+const REFILL_CODES: &[&str] = &[
+    "invalid_config",
+    "storage",
+    "plan_internal_error",
+    "package_store_missing",
+    "npm_pin_missing",
+    "npm_case_conflict",
+    "npm_lock_edge",
+    "npm_lock_duplicate",
+    "npm_not_a_package",
+    "npm_name",
+    "npm_version",
+    "npm_metadata",
+    "npm_integrity_missing",
+    "npm_integrity_mismatch",
+    "npm_registry_not_tls",
+    "npm_tarball_url",
+    "npm_fetch_failed",
+    "npm_not_found",
+    "npm_auth",
+    "npm_too_large",
+    "tarball_entry",
+    "tarball_format",
+    "tarball_too_large",
+];
+
+/// The error `error` as the text `code: message`: its own code when its text starts with a code of [`REFILL_CODES`], else
+/// `code`. A foreign error (an I/O or a database error) can start with a word and `: `, which is not a code.
 fn coded(error: &anyhow::Error, code: &str) -> anyhow::Error {
-    let refused = crate::operation::OpRefused::of_text(&format!("{error:#}"), code);
-    anyhow::anyhow!("{}: {}", refused.code, refused.message)
+    let text = format!("{error:#}");
+    match text.split_once(": ") {
+        Some((own, message)) if REFILL_CODES.contains(&own) => anyhow::anyhow!("{own}: {message}"),
+        _ => anyhow::anyhow!("{code}: {text}"),
+    }
 }
 
 /// An operator package from npm: its package name, its npm name and its version.
@@ -460,4 +491,26 @@ pub fn npm_secrets(data: &Path, layers: &Layers, env_values: &ferrobase_auth::se
         None => stored(TOKENS_KEY)?.map(|text| tokens_of(&text, '\n')).unwrap_or_default(),
     };
     Ok(NpmSecrets { default_token: default.filter(|token| !token.is_empty()), host_tokens })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A code of the text of a foreign error is a code only when the list of the codes of a refill has it (final pass of
+    /// Task 14): the text of an I/O or a database error can start with a word and `: `.
+    #[test]
+    fn only_a_known_code_leads_the_text_of_an_error() {
+        let foreign = anyhow::anyhow!("disk_full: no room left");
+        assert_eq!(coded(&foreign, "storage").to_string(), "storage: disk_full: no room left");
+        let plain = anyhow::anyhow!("no room left");
+        assert_eq!(coded(&plain, "storage").to_string(), "storage: no room left");
+
+        // The twins: each code of the list keeps its place.
+        assert!(REFILL_CODES.contains(&"package_store_missing") && REFILL_CODES.contains(&"npm_pin_missing"));
+        for code in REFILL_CODES {
+            let own = anyhow::anyhow!("{code}: a reason");
+            assert_eq!(coded(&own, "storage").to_string(), format!("{code}: a reason"));
+        }
+    }
 }
