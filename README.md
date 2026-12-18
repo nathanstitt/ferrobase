@@ -1406,11 +1406,11 @@ The server keeps three things in `<data>/packages/`. The **store** (`store/sha51
 
 The end of each operation with npm work trims: it makes the module tree of the rows that the database holds, and deletes each store entry, module entry and `sources/` link that no row names. These ends trim: a refusal, a dry run, a failure, a panic of a step (with or without a server), a stop of `serve`, and a request that ends in the plan (also when its client goes away). A process that dies (a kill, a crash, a power cut) cannot trim. So these commands make the tree of the lock again before they load code from it:
 
-- The next start of `serve`, when the database has an operation that a process left `running` or `planned`, before it marks it. This also applies when the database has no lock row and no npm package.
-- Each `ferrobase package` operation with no server (a dry run too), before its plan.
-- `ferrobase seed` and `ferrobase migrate down` with no server, before they load the app.
+- The next start of `serve`. The fill of the store makes the tree of the lock before the load (see **At start** below). After the load, when the database has an operation that a process left `running` or `planned`, the start trims again before it marks the operation. This also applies when the database has no lock row and no npm package.
+- Each `ferrobase package` operation with no server (a dry run too), before its plan. When it marks an operation of a process that died, that trim is the only one.
+- `ferrobase seed`, `ferrobase migrate down` with a data step, and the start of `ferrobase dev`, before they load the app or its server code.
 
-A store entry that the lock needs and that is gone stops these commands. `ferrobase package fetch` or a start of `serve` fetches it again.
+When a store entry that the lock needs is gone, these commands (not the start of `serve`, which fetches it) stop with `package_store_missing` and write nothing. `ferrobase package fetch` or a start of `serve` fetches the entry again. Other failures of this step (the database cannot be read, a write fails, `npm_case_conflict`) keep their own code and text.
 
 The `resolved` URL of a row stays in the database as the registry gave it. It is never in a plan, a log line or an error. **A registry that signs its tarball URLs (a URL with a short-lived query) puts that URL in the database and in its backups.** Keep the backups private.
 
@@ -1419,7 +1419,7 @@ The `resolved` URL of a row stays in the database as the registry gave it. It is
 - On a running server, an install, an upgrade, a downgrade or an uninstall of an npm package runs through the server. The server holds the one-run mutex from the plan to the trim. A dry run with npm work takes it too: beside a running operation, it is `operation_running` (or `seed_running`). A stop of `serve` cancels the fetch.
 - **At start,** the order is: read the operator rows, fill the store, load the app, then the checks of the start of 4c. The start reads `_package_lock`. For each row whose store entry is not there, it fetches the tarball from the `resolved` URL (the token comes from the URL), and checks the integrity of the row. Then it makes the module tree and the `sources/` links again. This is the start after a restore of a backup to a new machine: the database has the rows and the new machine has no store. The start needs the registry then. When the registry does not give an entry, the start stops with `package_store_missing`, with each name, version and fetch code, before it writes anything. A pin of the app that is gone is `npm_pin_missing`. A pin outside the range of an edge is a warning line. The fill is the first step because the load needs the `sources/` links that it makes. A start that a check then refuses can have written files of the store: nothing in the database.
 - **`ferrobase package fetch --data <dir> --app <dir>`** does the same with no server, so an operator can fill the store before the first start. With a server on the directory it is `server_running`. It prints each entry that it fetched, or `--json` gives `{fetched, warnings}`.
-- **`migrate` and `seed` with no server** load the app. After a restore, with no store, they need `ferrobase package fetch` (or a start) first. Before that they give `package_source_gone`.
+- **`migrate` and `seed` with no server** load the app. After a restore they need `ferrobase package fetch` (or a start) first. With no store, module tree or `sources/` directory, they give `package_source_gone`. When some of these exist and a store entry that the lock needs is gone, they give `package_store_missing`.
 
 ### How the build reads an npm package
 
