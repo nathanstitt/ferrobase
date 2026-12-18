@@ -273,7 +273,7 @@ type Installed = (Arc<dyn RustPackage>, CompiledManifest);
 ///
 /// # Errors
 /// `package_unavailable` (a `ManifestError`) for a bare name in `package.json` at `ferrobase.packages` that `rust` lacks;
-/// `npm_name` for a name with `@` or `/` that is not an npm name; `package_source_later` for a list that is not a list of
+/// `npm_name` for a name with `@` or `/` that is not an npm name; `package_list` for a value that is not a list of
 /// texts; a [`PackageLoadFailed`] with each directory that is not a package directory (`manifest_name`, `manifest_path`),
 /// each directory or npm package that has the name of a package of the binary (`package_name_reserved_by_binary`), each
 /// npm package that is not in `node_modules` (`npm_package_missing`) or has no manifest (`npm_not_a_package`), each name
@@ -419,7 +419,7 @@ pub(crate) async fn installed_set(
             }
         };
         let label = format!("node_modules/{}/manifest.ts", npm.as_str());
-        match crate::manifest::load_manifest_dir(dir, &package_dir, &label).await {
+        match crate::manifest::load_manifest_dir(dir, &package_dir, npm.as_str(), &label).await {
             Ok(manifest) => npm_loaded.push(NpmLoaded { npm: npm.clone(), dir: package_dir, manifest }),
             Err(error) => failed.push(error.downcast::<ManifestError>()?),
         }
@@ -535,20 +535,20 @@ fn check_package_sources(dir: &Path, rust: &RustPackages) -> anyhow::Result<Name
             message,
         })
     };
-    let later = |package: &str| {
+    let not_a_list = || {
         refuse(
-            "package_source_later",
-            package,
-            "ferrobase.packages names a package from a source, which this version cannot load; name a package of the binary, or make the package a directory of packages/"
+            "package_list",
+            "",
+            "ferrobase.packages must be a list of package names: the name of a Rust package of the binary, or an npm name (@scope/name)"
                 .to_string(),
         )
     };
     let Some(list) = packages.as_array() else {
-        return Err(later(""));
+        return Err(not_a_list());
     };
     let mut named = Named::default();
     for item in list {
-        let Some(name) = item.as_str() else { return Err(later("")) };
+        let Some(name) = item.as_str() else { return Err(not_a_list()) };
         let shown: String = name.chars().take(40).flat_map(char::escape_debug).collect();
         if name.contains('@') || name.contains('/') {
             let npm = NpmName::parse(name).map_err(|error| refuse(error.code, &shown, error.message))?;

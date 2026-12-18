@@ -192,9 +192,21 @@ async fn ferrobase_packages_names_the_binary_or_a_later_source() {
     std::fs::write(app.path().join("package.json"), r#"{"ferrobase": {"packages": ["fbtest"]}}"#).unwrap();
     assert_eq!(names_of(app.path()).await, ["fbtest", "notes"]);
 
-    std::fs::write(app.path().join("package.json"), r#"{"ferrobase": {"packages": "mail"}}"#).unwrap();
-    let message = error_of(app.path()).await;
-    assert!(message.contains("package_source_later"), "{message}");
+    // A value that is not a list of package names, and a list with an item that is not a text.
+    for value in [r#""mail""#, r#"["fbtest", 3]"#, r#"{"mail": true}"#] {
+        std::fs::write(app.path().join("package.json"), format!(r#"{{"ferrobase": {{"packages": {value}}}}}"#)).unwrap();
+        let error = App::load(app.path(), &[], rust(), NO_DATA).await.err().unwrap();
+        let typed = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<ManifestError>())
+            .unwrap_or_else(|| panic!("{value}: no ManifestError in {error:#}"));
+        assert_eq!(
+            (typed.code, typed.file.as_str(), typed.field.as_str()),
+            ("package_list", "package.json", "ferrobase.packages"),
+            "{value}"
+        );
+        assert!(typed.message.contains("a list of package names"), "{value}: {}", typed.message);
+    }
 
     std::fs::write(app.path().join("package.json"), r#"{"ferrobase": {"packages": []}}"#).unwrap();
     assert_eq!(names_of(app.path()).await, ["notes"]);

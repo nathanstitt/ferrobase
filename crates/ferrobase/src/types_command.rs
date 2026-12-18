@@ -21,13 +21,16 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, bail};
 use ferrobase_data::{CollectionName, FieldType, PackageName, Peers};
 
-use crate::{app::App, migrate::Outcome};
+use crate::{
+    app::{App, Origin, Package},
+    migrate::Outcome,
+};
 
 /// The declaration file, relative to a package.
 pub const ENV_FILE: &str = "server/ferrobase-env.d.ts";
@@ -198,6 +201,49 @@ fn collections(app: &App, visible: &BTreeSet<String>) -> anyhow::Result<Vec<(Str
     Ok(all)
 }
 
+/// The import path of the schema of `peer` in the generated files of `owner` (they are in `<owner dir>/server/`). Two
+/// packages of `packages/` give `../../<peer>/schema`. A package from another directory (an npm package in
+/// `node_modules`, a local operator package) gives the relative path from the owner's `server` directory to the peer's
+/// own directory, both canonical; so the import names a file that exists.
+fn schema_import(app: &App, owner: &PackageName, peer: &PackageName) -> String {
+    let beside = format!("../../{peer}/schema");
+    let find = |name: &PackageName| app.packages.iter().find(|package| &package.name == name);
+    let (Some(from), Some(to)) = (find(owner), find(peer)) else { return beside };
+    let in_packages = |package: &Package| package.origin == Origin::App && package.npm().is_none();
+    if in_packages(from) && in_packages(to) {
+        return beside;
+    }
+    let root = app.dir.canonicalize().unwrap_or_else(|_| app.dir.clone());
+    let location = |package: &Package| -> Option<PathBuf> {
+        if in_packages(package) {
+            return Some(root.join("packages").join(package.name.as_str()));
+        }
+        let dir = package.local_dir()?;
+        Some(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()))
+    };
+    let (Some(from), Some(to)) = (location(from), location(to)) else { return beside };
+    relative_path(&from.join("server"), &to.join("schema")).unwrap_or(beside)
+}
+
+/// The path from the directory `from` to `to`, both absolute, with `/` between the parts: `..` for each part of `from`
+/// below the parts that the two share, then the rest of `to`. `None` for a part that is not UTF-8 or not a plain name.
+fn relative_path(from: &Path, to: &Path) -> Option<String> {
+    let parts = |path: &Path| -> Option<Vec<String>> {
+        path.components()
+            .filter(|part| !matches!(part, Component::RootDir | Component::Prefix(_)))
+            .map(|part| match part {
+                Component::Normal(name) => name.to_str().map(str::to_string),
+                _ => None,
+            })
+            .collect()
+    };
+    let (from, to) = (parts(from)?, parts(to)?);
+    let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut path: Vec<String> = from[shared..].iter().map(|_| "..".to_string()).collect();
+    path.extend(to[shared..].iter().cloned());
+    Some(path.join("/"))
+}
+
 /// The text of `ferrobase-env.d.ts` and of `ferrobase-fields.ts` of `package`: its own schema, the schema of core, and the
 /// schemas of its required peers and of its optional peers that are installed (and have a schema).
 ///
@@ -232,9 +278,8 @@ fn generated_for(app: &App, package: &PackageName, peers: &Peers) -> anyhow::Res
         .map(|(name, _)| PackageName::parse(name))
         .collect::<Result<_, _>>()?;
     let mut env = format!("{HEADER}/// <reference types=\"@ferrobase/client/server\" />\n");
-    for package in &packages {
-        // The file is in `packages/<name>/server/`, so a schema is two directories up and then the package.
-        env.push_str(&format!("import type {} from {}\n", binding(package), quote(&format!("../../{package}/schema"))));
+    for peer in &packages {
+        env.push_str(&format!("import type {} from {}\n", binding(peer), quote(&schema_import(app, package, peer))));
     }
     if packages.is_empty() {
         // A module, as with imports: the block below then adds to the declarations, and does not declare them again.

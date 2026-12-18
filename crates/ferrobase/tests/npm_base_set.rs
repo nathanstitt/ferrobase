@@ -79,25 +79,40 @@ fn files_below(dir: &Path) -> BTreeSet<PathBuf> {
 
 /// Q6 (B6): the manifest of a package directory of the module tree (`<data>/packages/modules/<dir>@<v>/node_modules/
 /// <name>/`, outside the app) loads with the app's `@ferrobase/client`; the name comes from the manifest, and an error
-/// names the label that the caller gives.
+/// names the package and the label that the caller gives (the npm name, not the directory name).
 #[tokio::test]
 async fn a_manifest_loads_from_a_module_tree_directory() {
     let app = app();
     let data = private_dir();
     let dir = data.path().join("packages/modules/@acme+ferrobase-notes2@1.0.0/node_modules/@acme/ferrobase-notes2");
     copy_dir(&app.path().join(NOTES2), &dir);
+    let npm = "@acme/ferrobase-notes2";
     let label = "modules/@acme+ferrobase-notes2@1.0.0/manifest.ts";
-    let manifest = ferrobase::manifest::load_manifest_dir(app.path(), &dir, label).await.unwrap();
+    let manifest = ferrobase::manifest::load_manifest_dir(app.path(), &dir, npm, label).await.unwrap();
     assert_eq!((manifest.name.as_str(), manifest.version.as_str()), ("notes2", "1.0.0"));
     assert_eq!(manifest.peer_versions.get("demo").map(String::as_str), Some("^1"));
 
-    std::fs::write(dir.join("manifest.ts"), "export default {\n").unwrap();
-    let error = ferrobase::manifest::load_manifest_dir(app.path(), &dir, label).await.unwrap_err();
-    let typed = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<ferrobase_packages::manifest::ManifestError>())
-        .unwrap_or_else(|| panic!("no ManifestError in {error:#}"));
-    assert_eq!((typed.code, typed.file.as_str()), ("manifest_bundle_failed", label), "{typed:?}");
+    let refused = |error: anyhow::Error| {
+        let typed = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<ferrobase_packages::manifest::ManifestError>())
+            .unwrap_or_else(|| panic!("no ManifestError in {error:#}"))
+            .clone();
+        (typed.code, typed.package, typed.file)
+    };
+    let manifest = dir.join("manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, "export default {\n").unwrap();
+    let error = ferrobase::manifest::load_manifest_dir(app.path(), &dir, npm, label).await.unwrap_err();
+    assert_eq!(refused(error), ("manifest_bundle_failed", npm.to_string(), label.to_string()));
+
+    std::fs::write(&manifest, "export default (() => {\n    throw new Error('no')\n})()\n").unwrap();
+    let error = ferrobase::manifest::load_manifest_dir(app.path(), &dir, npm, label).await.unwrap_err();
+    assert_eq!(refused(error), ("manifest_eval", npm.to_string(), label.to_string()));
+
+    std::fs::write(&manifest, text.replace("name: 'notes2'", "name: 'Notes2'")).unwrap();
+    let error = ferrobase::manifest::load_manifest_dir(app.path(), &dir, npm, label).await.unwrap_err();
+    assert_eq!(refused(error), ("manifest_name", npm.to_string(), label.to_string()));
 }
 
 /// Q7 (B7): the schema of a package under `<app>/node_modules` and under `<data>/packages/modules` resolves
@@ -201,6 +216,46 @@ fn refusals_of_the_base_set() {
     name_packages(bad_name.path(), &["@acme/../x"]);
     let refused = failure(bad_name.path());
     assert_eq!(refused["code"], "npm_name", "{refused}");
+
+    // A manifest that does not build is named by the npm name and its file in node_modules.
+    let broken = app();
+    std::fs::write(broken.path().join(NOTES2).join("manifest.ts"), "export default {\n").unwrap();
+    let refused = failure(broken.path());
+    assert_eq!(
+        (refused["code"].as_str(), refused["package"].as_str()),
+        (Some("manifest_bundle_failed"), Some("@acme/ferrobase-notes2")),
+        "{refused}"
+    );
+    assert!(refused["message"].as_str().unwrap().starts_with("node_modules/@acme/ferrobase-notes2/manifest.ts"), "{refused}");
+}
+
+/// The generated types of a local package whose peer is an npm package import the peer's schema from its directory in
+/// `node_modules`: the path of the import is a file.
+#[test]
+fn types_import_an_npm_peer_from_its_directory() {
+    let app = app();
+    let notes2 = app.path().join(NOTES2).join("manifest.ts");
+    let original = std::fs::read_to_string(&notes2).unwrap();
+    std::fs::write(&notes2, original.replace(", demo: '^1'", "")).unwrap();
+    let demo = app.path().join("packages/demo/manifest.ts");
+    let original = std::fs::read_to_string(&demo).unwrap();
+    let changed = original.replace("peerVersions: { ferrobase: '*' }", "peerVersions: { ferrobase: '*', notes2: '^1' }");
+    assert_ne!(original, changed);
+    std::fs::write(&demo, changed).unwrap();
+    std::fs::create_dir_all(app.path().join("packages/demo/server")).unwrap();
+    std::fs::write(app.path().join("packages/demo/server/index.ts"), "import {} from 'ferrobase:server'\n").unwrap();
+
+    let output = exit_output(&mut ferrobase(&["types", "--app", text(app.path())]));
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let server = app.path().join("packages/demo/server");
+    let env = std::fs::read_to_string(server.join("ferrobase-env.d.ts")).unwrap();
+    let imports: Vec<&str> = env.lines().filter(|line| line.starts_with("import type ")).collect();
+    assert_eq!(imports.len(), 2, "demo and notes2: {env}");
+    for line in imports {
+        let path = line.split('\'').nth(1).unwrap_or_else(|| panic!("no quoted path: {line}"));
+        assert!(server.join(format!("{path}.ts")).is_file(), "{line} names no file from {}", server.display());
+    }
+    assert!(env.contains("notes2: typeof notes2"), "{env}");
 }
 
 /// BS4: `ferrobase types` writes nothing under `node_modules`, and logs one `types_npm_package` line. The twin: the
