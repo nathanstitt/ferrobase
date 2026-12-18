@@ -10,7 +10,7 @@ use ferrobase_auth::{
     schema::{DISABLE_REVOKED, TRIGGERS, install},
     test_support::{Reply, SettingsPatch, Signed, TestAuth, TestEvent, TestUser},
 };
-use ferrobase_data::{Clock as _, WriteError};
+use ferrobase_data::{Clock as _, Origin, SqlValue, WriteError};
 use ferrobase_sync::test_support::{Client, HANG_GUARD};
 use rusqlite::OptionalExtension as _;
 use serde_json::{Value, json};
@@ -20,6 +20,9 @@ const CLI: Actor = Actor::Cli { uid: 0 };
 
 /// The name of the trigger of ruling 11.
 const TRIGGER: &str = "app_passwords_revoke";
+
+/// The text of the error line of the change worker for a kind that it does not know (`user_changes.rs`).
+const UNKNOWN_KIND: &str = "a user change of an unknown kind";
 
 /// One day in milliseconds.
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -97,12 +100,23 @@ fn revoked_events(auth: &TestAuth) -> Vec<TestEvent> {
 
 /// A socket of `access`, subscribed (`s1`) to `app_passwords`.
 async fn subscribed(auth: &TestAuth, access: &str) -> Client {
+    subscribed_with_snapshot(auth, access).await.0
+}
+
+/// [`subscribed`], with the snapshot of the subscription.
+async fn subscribed_with_snapshot(auth: &TestAuth, access: &str) -> (Client, Value) {
     let (mut client, ready) = auth.socket(access).await;
     assert_eq!(ready["t"], "ready", "{ready}");
     client.send(json!({"t": "sub", "id": "s1", "collection": "app_passwords", "where": null})).await;
     let snapshot = client.next().await;
     assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
-    client
+    (client, snapshot)
+}
+
+/// The ids of the rows of a snapshot.
+fn snapshot_ids(snapshot: &Value) -> Vec<String> {
+    let rows = snapshot["rows"].as_array().unwrap_or_else(|| panic!("a snapshot has rows: {snapshot}"));
+    rows.iter().filter_map(|row| row["id"].as_str().map(ToString::to_string)).collect()
 }
 
 /// The `writeResult` of a sync delete of the row `id` of `app_passwords` on `client`.
@@ -163,15 +177,51 @@ async fn a_sync_delete_revokes_the_secret_at_once() {
     assert_eq!(count(&auth, "SELECT count(*) FROM _auth_changes WHERE user = ?1", &alice.id), 0, "the change row is handled");
 }
 
-/// D2: another user's sync delete of the row is `not_found` (the read rule hides it), and the secret stays live. The
-/// twin is D1.
+/// D1b (review M5): raw SQL of server code (`db.sql`, the raw layer that JS raw SQL uses) deletes the row: the secret
+/// is revoked in the commit of the statement (read while the worker is held), then the worker writes the time and one
+/// event.
+#[tokio::test]
+async fn a_raw_sql_delete_revokes_the_secret() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let (alice, signed) = member(&auth).await;
+    let id = app_password(&auth, &signed).await;
+    auth.clock().advance(std::time::Duration::from_secs(5));
+    let (reached, release) = auth.auth().hold_user_change_end();
+    let (database, row) = (auth.database().clone(), id.clone());
+    let deleted = tokio::task::spawn_blocking(move || {
+        let origin = Origin { request_id: "raw-delete".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+        database.sql(origin, "DELETE FROM app_passwords WHERE id = ?", &[SqlValue::Text(row)]).map(|rows| rows.len())
+    })
+    .await
+    .expect("the statement ends");
+    assert_eq!(deleted.as_ref().map_err(|error| error.message.clone()), Ok(&0), "the raw delete runs");
+    assert_eq!(count(&auth, "SELECT count(*) FROM app_passwords WHERE id = ?1", &id), 0, "the row is gone");
+    assert_eq!(revoked_at(&auth, &id), Some(Some(DISABLE_REVOKED)), "the commit of the statement revokes the secret");
+    let held = tokio::task::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends");
+    assert!(held.is_ok(), "the worker reached the hold");
+    assert_eq!(revoked_at(&auth, &id), Some(Some(DISABLE_REVOKED)), "the secret is revoked while the worker is held");
+    release.send(()).expect("the release");
+    auth.user_changes_settled().await;
+    let now = auth.clock().now_ms();
+    assert_eq!(revoked_at(&auth, &id), Some(Some(now)), "the worker writes the time of its run");
+    let events = revoked_events(&auth);
+    assert_eq!(events.len(), 1, "one event: {events:?}");
+    assert_eq!(events[0].detail, json!({"appPasswordId": id}));
+    assert_eq!(events[0].user.as_deref(), Some(alice.id.as_str()));
+}
+
+/// D2 (Review Focus 2): another user's query does not hold the row, and his sync delete of it is `not_found` (the
+/// read rule hides it); the secret stays live. The twins: alice's snapshot holds the row, and D1 is the owner's delete.
 #[tokio::test]
 async fn another_user_cannot_delete_it() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let (alice, signed) = member(&auth).await;
     let (_, bob) = member(&auth).await;
     let id = app_password(&auth, &signed).await;
-    let mut client = subscribed(&auth, &bob.access_token).await;
+    let (_, own) = subscribed_with_snapshot(&auth, &signed.access_token).await;
+    assert_eq!(snapshot_ids(&own), std::slice::from_ref(&id), "the twin: alice's query holds her row");
+    let (mut client, snapshot) = subscribed_with_snapshot(&auth, &bob.access_token).await;
+    assert!(snapshot_ids(&snapshot).is_empty(), "bob's query does not hold the row of alice: {snapshot}");
     let delete = sync_delete(&mut client, "w1", &id).await;
     assert_eq!(delete["error"]["code"], "not_found", "{delete}");
     assert_eq!(count(&auth, "SELECT count(*) FROM app_passwords WHERE user = ?1", &alice.id), 1, "the row stays");
@@ -225,8 +275,10 @@ async fn a_user_delete_removes_rows_and_secrets() {
     assert_eq!(count(&auth, "SELECT count(*) FROM _auth_changes WHERE user = ?1", &alice.id), 0, "each change row is handled");
     let log = logged(lines);
     assert!(log.contains("ferrobase"), "the log has lines of the server");
-    let errors: Vec<&str> = log.lines().filter(|line| line.contains("app_password_revoked")).collect();
-    assert!(errors.is_empty(), "no line about the change: {errors:?}");
+    // The subscriber is global: only the error line of an unknown kind for this kind counts, not a line of another test.
+    let errors: Vec<&str> =
+        log.lines().filter(|line| line.contains("ERROR") && line.contains(UNKNOWN_KIND) && line.contains("app_password_revoked")).collect();
+    assert!(errors.is_empty(), "the kind is known: {errors:?}");
 }
 
 /// D5 (fact A18): the trim keeps a revoked secret for the retention, then deletes it.

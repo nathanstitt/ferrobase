@@ -632,6 +632,52 @@ fn an_app_trigger_cannot_write_a_private_table_or_users_in_the_scope() {
     assert_eq!(rows(&db, "posts"), 1);
 }
 
+/// The names of the triggers on `app_passwords`, sorted.
+fn app_password_triggers(db: &Database) -> Vec<String> {
+    db.auth_read(|c| {
+        c.prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'app_passwords' ORDER BY name")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()
+    })
+    .expect("read")
+}
+
+/// Plan dav-1a, Task 2, review I1: outside the scope no statement drops the trigger `app_passwords_revoke`, or drops,
+/// renames or alters the table that holds it (a dropped table fires no delete trigger, so each secret would stay
+/// live). The twins: a drop of an unlisted trigger on the same table, DDL on an app table, and raw row writes of
+/// `app_passwords` (the delete runs the trigger) pass.
+#[test]
+fn the_app_password_trigger_and_its_table_are_kept_outside_the_scope() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    raw_batch(&db, "CREATE TRIGGER app_passwords_other AFTER INSERT ON app_passwords BEGIN SELECT 1; END").expect("an app trigger");
+    assert_eq!(app_password_triggers(&db), ["app_passwords_other", "app_passwords_revoke"]);
+    for (sql, name) in [
+        ("DROP TRIGGER app_passwords_revoke", "app_passwords_revoke"),
+        ("DROP TRIGGER \"APP_PASSWORDS_REVOKE\"", "app_passwords_revoke"),
+        ("DROP TRIGGER IF EXISTS main.app_passwords_revoke", "app_passwords_revoke"),
+        ("DROP TABLE app_passwords", "app_passwords"),
+        ("DROP TABLE \"APP_PASSWORDS\"", "app_passwords"),
+        ("ALTER TABLE app_passwords RENAME TO old_app_passwords", "app_passwords"),
+        ("ALTER TABLE app_passwords ADD COLUMN extra TEXT", "app_passwords"),
+        ("ALTER TABLE app_passwords RENAME COLUMN name TO label", "app_passwords"),
+        ("ALTER TABLE app_passwords DROP COLUMN last_used", "app_passwords"),
+    ] {
+        let error = raw_batch(&db, sql).err().unwrap_or_default().to_ascii_lowercase();
+        assert!(error.contains("auth guard") && error.contains(name), "{sql} is refused: {error:?}");
+    }
+    assert_eq!(app_password_triggers(&db), ["app_passwords_other", "app_passwords_revoke"], "the triggers stay");
+    // The twins.
+    raw_batch(&db, "DROP TRIGGER app_passwords_other").expect("a drop of an unlisted trigger");
+    raw_batch(&db, "CREATE TABLE notes (x TEXT); ALTER TABLE notes ADD COLUMN y TEXT; ALTER TABLE notes RENAME TO old_notes")
+        .expect("DDL on an app table");
+    raw_batch(&db, "DROP TABLE old_notes").expect("a drop of an app table");
+    raw(&db, "INSERT INTO app_passwords (id, user, name, scopes, created) VALUES ('ap1', ?1, 'a phone', 'dav', 1)", &[&id("mallory")])
+        .expect("a raw insert of a row");
+    raw(&db, "DELETE FROM app_passwords WHERE id = 'ap1'", &[]).expect("a raw delete of a row: the trigger runs");
+    assert_eq!(app_password_triggers(&db), ["app_passwords_revoke"]);
+}
+
 /// Review 7, items 2 and 3: each name compare of the guard ignores ASCII case, as SQLite's names do.
 #[test]
 fn the_guard_compares_names_in_any_letter_case() {
