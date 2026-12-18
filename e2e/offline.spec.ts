@@ -194,9 +194,10 @@ test('offline changes show at once and reach the server in order, one time each'
     const fresh = await open(await newContext(browser), direct, 'alice')
     await untilOwnTitles(fresh.page, await ownTitles(alice.page))
     await expect(toggleOf(fresh.page, x)).toHaveText('Make public')
-    const writes = alice.sockets.slice(before).flatMap((socket) => writesOf(socket))
-    expect(writes.map((frame) => frame.ops?.[0]?.op)).toEqual(['insert', 'update', 'delete'])
-    expect(new Set(writes.map((frame) => frame.key)).size).toBe(3)
+    // The pages do not order Playwright's frame events: the test waits for the frames in the record.
+    const sentAgain = () => alice.sockets.slice(before).flatMap((socket) => writesOf(socket))
+    await expect.poll(() => sentAgain().map((frame) => frame.ops?.[0]?.op)).toEqual(['insert', 'update', 'delete'])
+    expect(new Set(sentAgain().map((frame) => frame.key)).size).toBe(3)
 })
 
 test('a reload with a queue that is not empty shows the changes before a socket is open', async ({ browser }) => {
@@ -256,8 +257,10 @@ test('a lost answer and a reload: the new page sends the same key, and the row e
     await add(alice.page, title)
     // The server applied it: Bob sees it. Alice got no answer.
     await expect(rowWithTitle(bob.page, title)).toBeVisible()
-    const old = allWrites(alice).find((frame) => frame.ops?.[0]?.row?.title === title)
-    expect(old?.key).toBeDefined()
+    // Bob's page does not order the frame events of Alice's page: the test waits for the frame in the record.
+    const written = () => allWrites(alice).find((frame) => frame.ops?.[0]?.row?.title === title)
+    await expect.poll(() => written()?.key).toBeDefined()
+    const old = written()
 
     await goOffline(alice)
     const before = alice.sockets.length
@@ -265,10 +268,12 @@ test('a lost answer and a reload: the new page sends the same key, and the row e
     await expect(rowWithTitle(alice.page, title)).toBeVisible()
     server.release()
     await expect(alice.page.getByTestId('queue-entries')).toHaveText('0')
-    const writes = alice.sockets.slice(before).flatMap((socket) => writesOf(socket))
-    expect(writes.map((frame) => frame.key)).toEqual([old?.key])
-    const answer = alice.sockets.slice(before).flatMap((socket) => socket.received).find((frame) => frame.t === 'writeResult' && frame.id === writes[0]?.id)
-    expect(answer?.ok).toBe(true)
+    // The page's text does not order Playwright's frame events: the test waits for the answer in the record. A
+    // socket's frames come in their order, so its write frames are in the record before the answer.
+    const sentAgain = () => alice.sockets.slice(before).flatMap((socket) => writesOf(socket))
+    const answer = () => alice.sockets.slice(before).flatMap((socket) => socket.received).find((frame) => frame.t === 'writeResult' && frame.id === sentAgain()[0]?.id)
+    await expect.poll(() => answer()?.ok).toBe(true)
+    expect(sentAgain().map((frame) => frame.key)).toEqual([old?.key])
     await expect(rowWithTitle(bob.page, title)).toHaveCount(1)
     await expect(rowWithTitle(alice.page, title)).toHaveCount(1)
 })
@@ -328,10 +333,9 @@ test('a tab that closes with unsent notes: the other tab shows them and sends th
     await expect(rowWithTitle(bob.page, one)).toHaveCount(1)
     await expect(rowWithTitle(bob.page, two)).toHaveCount(1)
     // Tab B wrote nothing of its own: every write frame of its sockets (the socket that waited in the proxy was made
-    // at the cut) is one of tab A's.
-    const writes = allWrites(tabB)
-    expect(writes.map((frame) => frame.ops?.[0]?.row?.title)).toEqual([one, two])
-    expect(new Set(writes.map((frame) => frame.key)).size).toBe(2)
+    // at the cut) is one of tab A's. The pages do not order Playwright's frame events: the test waits for the frames.
+    await expect.poll(() => allWrites(tabB).map((frame) => frame.ops?.[0]?.row?.title)).toEqual([one, two])
+    expect(new Set(allWrites(tabB).map((frame) => frame.key)).size).toBe(2)
 })
 
 test.describe('with the back/forward cache of Chromium on', () => {
@@ -388,10 +392,10 @@ test.describe('with the back/forward cache of Chromium on', () => {
         proxy?.release()
         await expect(tabB.page.getByTestId('queue-entries')).toHaveText('0')
         await expect(rowWithTitle(bob.page, note)).toContainText(newer)
-        // Tab B wrote nothing before the cut, and the socket that waited in the proxy was made at the cut.
-        const writes = allWrites(tabB)
-        expect(writes.map((frame) => frame.ops?.[0]?.set?.name)).toEqual([older, newer])
-        expect(new Set(writes.map((frame) => frame.key)).size).toBe(2)
+        // Tab B wrote nothing before the cut, and the socket that waited in the proxy was made at the cut. The pages do
+        // not order Playwright's frame events: the test waits for the frames.
+        await expect.poll(() => allWrites(tabB).map((frame) => frame.ops?.[0]?.set?.name)).toEqual([older, newer])
+        expect(new Set(allWrites(tabB).map((frame) => frame.key)).size).toBe(2)
 
         // Positive control: tab A was in the cache, and the lock request of tab B made Chromium drop it.
         await tabA.page.goBack()
