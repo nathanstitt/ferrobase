@@ -188,7 +188,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
                 failure = Some(late);
                 break;
             }
-            match apply(self.w, Some(&mut *session), authority, &place, op) {
+            match apply(self.w, Some(&mut *session), authority, &place, op, None) {
                 Ok(Some(record)) => records.push(record),
                 Ok(None) => {}
                 Err(error) => {

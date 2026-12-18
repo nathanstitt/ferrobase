@@ -28,7 +28,7 @@ use crate::{
     expr::{Expr, ExprError, MAX_NODES},
     guard::{AuthGuard, Denied, ScopeFlag},
     keys::{KeyError, KeyField},
-    names::{CollectionName, RowId, UserId},
+    names::{CollectionName, PackageName, RowId, UserId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
     package_scope::PackageScope,
     packages::PackageAccess,
@@ -805,6 +805,14 @@ pub enum WriteError {
         /// The `id` of the row.
         id: RowId,
     },
+    /// The row has a `_version` other than the one that the caller read ([`Database::write_checked`]). Its code is `stale`.
+    #[error("the row changed after it was read")]
+    Stale {
+        /// The collection.
+        collection: CollectionName,
+        /// The `id` of the row.
+        id: RowId,
+    },
     /// A row with this `id` exists already.
     #[error("collection \"{collection}\": a row with id \"{id}\" exists already")]
     Conflict {
@@ -876,6 +884,7 @@ impl WriteError {
             WriteError::HookTimeout { .. } => "hook_timeout",
             WriteError::Busy => "server_busy",
             WriteError::NotFound { .. } => "not_found",
+            WriteError::Stale { .. } => "stale",
             WriteError::Conflict { .. } | WriteError::Referenced { .. } | WriteError::Taken { .. } => "conflict",
             WriteError::NotAPeer(_) => "sql_not_a_peer",
             WriteError::PackageScope(_) => "package_scope",
@@ -944,7 +953,7 @@ pub(crate) fn capped(text: &str, max: usize) -> &str {
 
 /// The codes that the writer stores (see `WriteError::is_decided`), to read a stored code back as a
 /// `&'static str`.
-const STORED_CODES: [&str; 6] = ["rule_denied", "invalid_row", "rejected", "not_found", "conflict", "unknown_collection"];
+const STORED_CODES: [&str; 7] = ["rule_denied", "invalid_row", "rejected", "not_found", "conflict", "unknown_collection", "stale"];
 
 /// Why `Database::open` failed.
 #[derive(Debug, thiserror::Error)]
@@ -2000,6 +2009,7 @@ pub(crate) fn apply(
     authority: &Authority,
     place: &Place<'_>,
     op: Op,
+    expect: Option<i64>,
 ) -> Result<Option<Row>, WriteError> {
     let guard_user = authority.user().filter(|_| place.guards_in_tx && session.is_some()).cloned();
     // The deadline of this op's hooks, set at its first hook call: the record limit covers them together.
@@ -2041,6 +2051,7 @@ pub(crate) fn apply(
                 run_guards(w, session, place, &mut deadline, &collection, Operation::Update, user, Some(&set), stored.as_ref())?;
             }
             let old = stored.ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
+            check_version(&collection, &id, &old, expect)?;
             let (set, new) = prepare_update(&collection, spec, &old, set)?;
             // The rules run before the hook, on the stored row and on the merged row; the table still holds
             // the old version of this row. Then the type check of `set`.
@@ -2068,6 +2079,7 @@ pub(crate) fn apply(
                 run_guards(w, session, place, &mut deadline, &collection, Operation::Delete, user, None, stored.as_ref())?;
             }
             let old = stored.ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
+            check_version(&collection, &id, &old, expect)?;
             // Only the named row's rule, on the stored row before the delete and before its cascades: see `Op::Delete`.
             authorize_delete(w.conn, w.schema, &collection, spec, authority, &old)?;
             if let Some(session) = session {
@@ -2080,6 +2092,17 @@ pub(crate) fn apply(
             version_set_null_rows(w.conn, w.feed, start, w.batch.seq)?;
             Ok(None)
         }
+    }
+}
+
+/// The version check of `Database::write_checked`: `old` is the stored row that the authority can see, so a row that is gone
+/// or hidden was `not_found` before this point and gives no answer about its version.
+fn check_version(collection: &CollectionName, id: &RowId, old: &Row, expect: Option<i64>) -> Result<(), WriteError> {
+    match expect {
+        Some(want) if old.get("_version") != Some(&Value::Int(want)) => {
+            Err(WriteError::Stale { collection: collection.clone(), id: id.clone() })
+        }
+        _ => Ok(()),
     }
 }
 
@@ -2351,6 +2374,8 @@ struct Run<'a> {
     authority: &'a Authority,
     origin: &'a Origin,
     ops: Vec<Op>,
+    /// The `_version` that the caller read for each op: empty (no check) or one item for each op.
+    expect: &'a [Option<i64>],
     /// The time in milliseconds, for tombstones and for the stored key.
     at: i64,
     /// The write key, for a keyed write.
@@ -2526,7 +2551,7 @@ fn write_batch(
     run: Run<'_>,
     mut session: Option<&mut (dyn HookSession + 'static)>,
 ) -> Result<(Applied, Vec<Row>), WriteError> {
-    let Run { authority, origin, ops, at, key, records: wanted, claim, mark } = run;
+    let Run { authority, origin, ops, expect, at, key, records: wanted, claim, mark } = run;
     let limits = tools.limits;
     // A job write that committed before (plan 2, Task 2B): the answer is the records as they were at its commit, which
     // the key stores, so that a run again sees what the first run saw, also when a record changed or went later. The
@@ -2552,16 +2577,17 @@ fn write_batch(
     // The (collection, id) of each record that a create op made, for `_writes.created` of a job key.
     let mut created: Vec<(String, String)> = Vec::new();
     let mut failure = None;
-    for op in ops {
+    for (index, op) in ops.into_iter().enumerate() {
         let current: Option<&mut dyn HookSession> = match session.as_mut() {
             Some(session) => Some(&mut **session),
             None => None,
         };
+        let wanted_version = expect.get(index).copied().flatten();
         let collection = match &op {
             Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. } => collection.clone(),
         };
         let create = matches!(op, Op::Insert { .. });
-        match apply(&mut w, current, authority, &place, op) {
+        match apply(&mut w, current, authority, &place, op, wanted_version) {
             Ok(Some(record)) => {
                 if create {
                     created.push((collection.to_string(), String::from(id_text(&record))));
@@ -2883,7 +2909,7 @@ fn system_batch(
     let mut w = tools.writing(&tx, schema, feed, Batch::new(seq), None);
     let had_ops = !ops.is_empty();
     for op in ops {
-        apply(&mut w, None, &Authority::Full, &place, op)?;
+        apply(&mut w, None, &Authority::Full, &place, op, None)?;
     }
     let Writing { batch, .. } = w;
     if let Some(error) = batch.fatal.clone().or_else(|| transaction_gone(&tx)) {
@@ -3040,6 +3066,8 @@ pub(crate) struct WriteCommand {
     /// The generation of the writer under which the sync hub decided the guards of the write (`Served::stamp`); `None`
     /// for a write that no guard decision of the hub precedes.
     decided: Option<u64>,
+    /// The `_version` that the caller read for each op (`Database::write_checked`): empty, or one item for each op.
+    expect: Vec<Option<i64>>,
     span: crate::TraceContext,
     reply: Sender<Result<Written, WriteError>>,
 }
@@ -3931,7 +3959,7 @@ fn writer_loop(
                 let _ = write.reply.send(read_seq(&conn).map(|seq| Written { seq, records: Vec::new() }).map_err(write_storage));
             }
             WriterCommand::Write(write) => {
-                let WriteCommand { authority, origin, ops, key, mut session, records, claim, mark, decided, span, reply } = *write;
+                let WriteCommand { authority, origin, ops, key, mut session, records, claim, mark, decided, expect, span, reply } = *write;
                 let _entered = span.enter();
                 // The hub decided its guards under another generation (an operation swapped the server code since): the
                 // write is not run and not stored; the client sends it again under the new generation (I1 of the review
@@ -3972,8 +4000,17 @@ fn writer_loop(
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
-                let run =
-                    Run { authority: &authority, origin: &origin, ops, at: now, key: key.as_ref(), records, claim: claim.as_deref(), mark };
+                let run = Run {
+                    authority: &authority,
+                    origin: &origin,
+                    ops,
+                    expect: &expect,
+                    at: now,
+                    key: key.as_ref(),
+                    records,
+                    claim: claim.as_deref(),
+                    mark,
+                };
                 let result = write_batch(&mut conn, &schema, &feed, tools, run, session.as_deref_mut());
                 let generation = session.as_ref().and_then(|session| session.generation());
                 if let Err(problem) = close_open_transaction(&conn, &origin.request_id) {
@@ -6988,6 +7025,50 @@ impl Database {
         self.write_keyed_marked_with(authority, origin, key, ops, session, None)
     }
 
+    /// A record write (as [`Database::write_keyed_with`] with no key) where `expect[i]` is the `_version` that the caller
+    /// read for the update or delete at `i`. `expect` is empty (no check) or has one item for each op; an insert has `None`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::write_keyed_with`].
+    pub fn write_checked(
+        &self,
+        authority: &Authority,
+        origin: Origin,
+        ops: Vec<Op>,
+        expect: Vec<Option<i64>>,
+        session: Option<Box<dyn HookSession>>,
+    ) -> Result<Written, WriteError> {
+        if !expect.is_empty() && expect.len() != ops.len() {
+            // An empty batch has no collection to name; the core `writes` name stands for the batch itself.
+            let collection = match ops.first() {
+                Some(Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. }) => collection.clone(),
+                None => CollectionName::new(&PackageName::core(), "writes").map_err(|error| WriteError::ServerError(error.to_string()))?,
+            };
+            return Err(WriteError::InvalidRow {
+                collection,
+                message: format!("{} expected versions for {} ops", expect.len(), ops.len()),
+                field: None,
+            });
+        }
+        let authority = authority.clone();
+        let answer = self.enqueue(|reply| WriteCommand {
+            authority,
+            origin,
+            ops,
+            key: None,
+            session,
+            records: true,
+            claim: None,
+            mark: None,
+            decided: None,
+            expect,
+            span: crate::TraceContext::capture(),
+            reply,
+        })?;
+        answer.recv().map_err(|_| writer_gone())?
+    }
+
     /// [`Database::write_keyed_with`] with the `mark` of a write of an impersonation session (part 1c spec 21): the
     /// commit also writes one row of the auth guard's marks table in its transaction, in the auth scope: the commit's
     /// number, the session, the actor and the target. The writes of the `before` and `beforeCommit` hooks of the batch
@@ -7097,6 +7178,7 @@ impl Database {
             claim: Some(claim),
             mark: None,
             decided: None,
+            expect: Vec::new(),
             span: crate::TraceContext::capture(),
             reply,
         })?;
@@ -7134,6 +7216,7 @@ impl Database {
             claim: Some(claim),
             mark: None,
             decided: None,
+            expect: Vec::new(),
             span: crate::TraceContext::capture(),
             reply,
         })?;
@@ -7259,6 +7342,7 @@ impl Database {
             claim: None,
             mark,
             decided,
+            expect: Vec::new(),
             span: crate::TraceContext::capture(),
             reply,
         })
