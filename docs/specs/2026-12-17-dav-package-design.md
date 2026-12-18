@@ -835,6 +835,9 @@ This section lists what each part builds. Each part adds a "Built in" line and t
   - The S3 store gives no `NoSpace` (ruling 13).
   - `_horizons` has six columns with the key (collection, scope_column). `_departures` has the scope column. The watch set is stored (rulings 14, 15).
   - Horizon rules: the first watch starts at the current number, a watch that comes back after it ended starts at the current number, and each removal of a tombstone or a departure and each data step with no capture raises it (ruling 16).
+  - F-horizon: `horizon` is `None` for a watch that ended (`live = 0`), as for a pair that no watch named and after an uninstall deleted the rows of the collection. An ended watch writes no departure, so no token is valid for it. The `_horizons` row of an ended watch keeps its number, and the trim still raises it.
+  - An insert with an expected version is `invalid_row`. An insert has no row to compare.
+  - The address check reads the entry values only when the pool generation changes. A check in a known generation reads no registry.
   - The trim is static SQL with bound values: a departure and a tombstone of a watched collection keep the longer of the core retention and the retention of the watch (ruling 17).
   - The reads of a scope are `changed`, `departed`, `newest_in_scope`, `horizon`, `newest_seq` and `database_id` (ruling 19).
   - T2-C1: a watch of a (collection, column) that is live for another package is `watch_taken`. A row with `live = 0` can be taken.
