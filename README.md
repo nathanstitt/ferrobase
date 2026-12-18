@@ -1668,6 +1668,7 @@ nativeModules: ['react-native-mmkv'],
 - `client.help` is the directory of the help topics. The default is `help`, when that directory exists.
 - A path of `client` (`routes`, `help`, a settings `component`) with a part that starts with `.` or that is `node_modules` is the error `manifest_client`.
 - `ferrobase package check` does not run the client checks. Each client build runs them: an error in a help file shows at the first build.
+- A package from npm has client code too. The build reads an npm package of the base set through its link `node_modules/<npm>`, never through a store of the package manager. An operator package from npm is in the module tree of the data directory, outside the app: it is an operator package for these rules. Its bare imports resolve in the tree, and `react` and the other one-copy packages resolve from the app.
 
 ### The mount
 
