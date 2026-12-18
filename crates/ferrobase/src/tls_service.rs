@@ -18,7 +18,7 @@ use ferrobase_tls::{
     conn_cap::{CappedListener, ConnCap, MAX_PER_PEER, PORT_80_MAX_OPEN},
     listener::{ListenerLimits, TlsListener, bind_all, server_config},
     service::{Mode, Tls, TlsConfig, TlsGuard},
-    store::{CertRow, CertStore},
+    store::{CertRow, CertStore, NameRow},
 };
 use tokio::net::TcpListener;
 use zeroize::Zeroizing;
@@ -88,6 +88,22 @@ impl CertStore for AuthCertStore {
     fn save_account(&self, directory: &str, credentials: &str) -> Result<(), TlsError> {
         let auth = self.auth()?;
         stored(ferrobase_auth::tls_store::save_account(&auth, directory, credentials))
+    }
+
+    fn names(&self) -> Result<Vec<NameRow>, TlsError> {
+        let auth = self.auth()?;
+        let rows = stored(ferrobase_auth::tls_store::load_names(&auth))?;
+        Ok(rows.into_iter().map(|row| NameRow { name: row.name, package: row.package, added_at_ms: row.added_at_ms }).collect())
+    }
+
+    fn add_name(&self, row: &NameRow) -> Result<(), TlsError> {
+        let auth = self.auth()?;
+        stored(ferrobase_auth::tls_store::save_name(&auth, &row.name, &row.package, row.added_at_ms))
+    }
+
+    fn remove_name(&self, name: &str) -> Result<(), TlsError> {
+        let auth = self.auth()?;
+        stored(ferrobase_auth::tls_store::delete_name(&auth, name))
     }
 }
 
@@ -198,7 +214,11 @@ pub async fn start_tls(
             let http_port = (*challenge == ferrobase_tls::acme::ChallengeKind::Http01).then_some(*http_port);
             (Mode::Acme { config, client, store }, http_port)
         }
-        TlsModeSetting::Files { cert, key } => (Mode::Files { source: file_source(cert.clone(), key.clone()) }, None),
+        TlsModeSetting::Files { cert, key } => {
+            // The files mode reads `_tls_names` only, to tell which names it does not serve.
+            let store: Arc<dyn CertStore> = Arc::new(AuthCertStore::of(auth));
+            (Mode::Files { source: file_source(cert.clone(), key.clone()), store }, None)
+        }
     };
     let tcp = bind_all(&settings.bind, settings.port, settings.default_bind)
         .await
@@ -318,8 +338,12 @@ mod tests {
     async fn tls_on_loopback(pki: &Pki, head: Duration) -> (TlsListener, SocketAddr, TlsGuard) {
         let (chain, key) = (pki.chain.clone().into_bytes(), pki.key.clone().into_bytes());
         let source = Box::new(move || Ok((Zeroizing::new(chain.clone()), Zeroizing::new(key.clone()))));
-        let config =
-            TlsConfig { domains: vec!["a.test".to_owned()], mode: Mode::Files { source }, clock: Arc::new(ferrobase_data::SystemClock) };
+        let store = Arc::new(ferrobase_tls::store::MemoryStore::default());
+        let config = TlsConfig {
+            domains: vec!["a.test".to_owned()],
+            mode: Mode::Files { source, store },
+            clock: Arc::new(ferrobase_data::SystemClock),
+        };
         let (tls, guard) = Tls::start(config).await.unwrap();
         let tcp = bind_all(&["127.0.0.1".parse().unwrap()], 0, false).await.unwrap();
         let address = tcp[0].local_addr().unwrap();

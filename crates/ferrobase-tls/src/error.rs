@@ -74,6 +74,18 @@ pub enum TlsError {
     /// The service ended.
     #[error("the TLS service has stopped")]
     Stopped,
+    /// The files mode serves the names of `tls.domains` only: a package cannot add a name (ruling 15).
+    #[error("the TLS names are fixed in the files mode")]
+    NamesFixed,
+    /// The service has `MAX_DYNAMIC_NAMES` names that packages asked for already.
+    #[error("too many TLS names were asked for")]
+    TooManyNames,
+    /// The name is a name of `tls.domains`, a name of another package, or no name that was asked for.
+    #[error("the name is not owned by the package")]
+    NotOwned,
+    /// The name is not a DNS name of 1 to 253 bytes (an address, a wildcard, an empty label).
+    #[error("the name is not a DNS name")]
+    BadName,
 }
 
 impl TlsError {
@@ -105,6 +117,10 @@ impl TlsError {
             Self::File(_) => "file",
             Self::NotManaged => "not_managed",
             Self::Stopped => "stopped",
+            Self::NamesFixed => "names_fixed",
+            Self::TooManyNames => "too_many_names",
+            Self::NotOwned => "not_owned",
+            Self::BadName => "bad_name",
         }
     }
 }

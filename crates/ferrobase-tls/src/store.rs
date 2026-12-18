@@ -27,6 +27,17 @@ impl std::fmt::Debug for CertRow {
     }
 }
 
+/// One name that a package asked for at run time (a row of `_tls_names`, ruling 17). No secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameRow {
+    /// The name, normalised (ASCII lower case, no trailing `.`): the key of the row.
+    pub name: String,
+    /// The package that asked for the name: only it can release the name.
+    pub package: String,
+    /// When the name was asked for, in milliseconds of the clock of the service.
+    pub added_at_ms: i64,
+}
+
 /// Where the service keeps its state (the binary: the sealed tables of auth). Each method blocks: the service calls it
 /// in `spawn_blocking`.
 pub trait CertStore: Send + Sync + 'static {
@@ -53,6 +64,24 @@ pub trait CertStore: Send + Sync + 'static {
     /// # Errors
     /// `Store` when the row cannot be written.
     fn save_account(&self, directory: &str, credentials: &str) -> Result<(), TlsError>;
+
+    /// Each name that a package asked for (the rows of `_tls_names`).
+    ///
+    /// # Errors
+    /// `Store` when the store cannot be read.
+    fn names(&self) -> Result<Vec<NameRow>, TlsError>;
+
+    /// Stores one name. The service adds a name that it does not have yet only.
+    ///
+    /// # Errors
+    /// `Store` when the row cannot be written.
+    fn add_name(&self, row: &NameRow) -> Result<(), TlsError>;
+
+    /// Removes the row of `name` (no error when there is none).
+    ///
+    /// # Errors
+    /// `Store` when the row cannot be removed.
+    fn remove_name(&self, name: &str) -> Result<(), TlsError>;
 }
 
 /// The store in memory: it ships with the feature `test-support` only.
@@ -64,13 +93,14 @@ mod memory {
 
     use zeroize::Zeroizing;
 
-    use super::{CertRow, CertStore};
+    use super::{CertRow, CertStore, NameRow};
     use crate::TlsError;
 
     #[derive(Default)]
     struct Rows {
         certificates: BTreeMap<String, CertRow>,
         accounts: BTreeMap<String, Zeroizing<String>>,
+        names: BTreeMap<String, NameRow>,
     }
 
     /// A store in memory (tests and `test-support`).
@@ -78,6 +108,7 @@ mod memory {
     pub struct MemoryStore {
         rows: Mutex<Rows>,
         saves: AtomicUsize,
+        name_writes: AtomicUsize,
     }
 
     impl MemoryStore {
@@ -95,6 +126,12 @@ mod memory {
         #[must_use]
         pub fn accounts(&self) -> usize {
             self.rows().accounts.len()
+        }
+
+        /// The number of `add_name` calls (a second row of the same name replaces the first, so the rows do not show it).
+        #[must_use]
+        pub fn name_writes(&self) -> usize {
+            self.name_writes.load(Ordering::SeqCst)
         }
     }
 
@@ -115,6 +152,21 @@ mod memory {
 
         fn save_account(&self, directory: &str, credentials: &str) -> Result<(), TlsError> {
             self.rows().accounts.insert(directory.to_owned(), Zeroizing::new(credentials.to_owned()));
+            Ok(())
+        }
+
+        fn names(&self) -> Result<Vec<NameRow>, TlsError> {
+            Ok(self.rows().names.values().cloned().collect())
+        }
+
+        fn add_name(&self, row: &NameRow) -> Result<(), TlsError> {
+            self.rows().names.insert(row.name.clone(), row.clone());
+            self.name_writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn remove_name(&self, name: &str) -> Result<(), TlsError> {
+            self.rows().names.remove(name);
             Ok(())
         }
     }

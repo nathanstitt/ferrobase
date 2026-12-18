@@ -112,9 +112,19 @@ impl CertResolver {
         Some(self.names_read().certificates.get(&normalise(name))?.subscribe())
     }
 
-    /// Puts the validation certificate of a TLS-ALPN-01 challenge of `name` (until `withdraw`).
-    pub fn put_challenge(&self, name: &str, key: Arc<CertifiedKey>) {
-        self.challenges().insert(normalise(name), key);
+    /// Puts the validation certificate of a TLS-ALPN-01 challenge of `name` (until `withdraw`). `false`, and nothing is
+    /// put, for a name that is not managed.
+    pub fn put_challenge(&self, name: &str, key: Arc<CertifiedKey>) -> bool {
+        let name = normalise(name);
+        // The read lock of the names is held while the challenge is put: `remove` takes the write lock before it clears the
+        // challenge, so it cannot run between the check and the put.
+        let names = self.names_read();
+        if !names.certificates.contains_key(&name) {
+            return false;
+        }
+        self.challenges().insert(name, key);
+        drop(names);
+        true
     }
 
     /// Removes the validation certificate of `name`.

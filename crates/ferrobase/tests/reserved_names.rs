@@ -100,6 +100,7 @@ const NAMED_CORE_TABLES: &[&str] = &[
     "_settings",
     "_signing_keys",
     "_tls_certs",
+    "_tls_names",
     "_tombstones",
     "_totp",
     "_writes",

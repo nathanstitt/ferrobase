@@ -4,12 +4,13 @@
 //! A stop (`TlsGuard::end`) ends only the waits: the wait for the clock, for the order mutex and for the ACME service. A
 //! write of the store runs in `spawn_blocking` and is awaited to its end, so no write of the store happens after `end`
 //! returns (ruling 21).
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ferrobase_data::Clock;
 use rustls::sign::CertifiedKey;
-use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls_pki_types::{DnsName, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -19,7 +20,7 @@ use crate::acme::{AcmeConfig, Challenges, NOT_BEFORE_ALLOWANCE_MS, issue};
 use crate::acme_http::OwnedClient;
 use crate::certified::{Certified, covers, key_from_pem, parse_chain_and_key, renew_at};
 use crate::resolver::{CertResolver, normalise};
-use crate::store::{CertRow, CertStore};
+use crate::store::{CertRow, CertStore, NameRow};
 
 /// The bytes of the two files of the files mode: the chain (PEM), then the key (PEM). Erased on drop.
 pub type FilePair = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
@@ -43,6 +44,9 @@ pub enum Mode {
     Files {
         /// Reads the two files.
         source: FileSource,
+        /// Where the names that packages asked for are kept: the files mode reads them to tell that it does not serve
+        /// them, and never writes (ruling 17).
+        store: Arc<dyn CertStore>,
     },
 }
 
@@ -62,6 +66,8 @@ pub const BACKOFF_FIRST_MS: i64 = 5 * 60 * 1000;
 pub const BACKOFF_MAX_MS: i64 = 6 * 60 * 60 * 1000;
 /// The time between two reads of the files (ruling 19).
 pub const FILES_CHECK_MS: i64 = 5 * 60 * 1000;
+/// The most names that packages can ask for at run time (ruling 15): each is one ACME order and one renewal task.
+pub const MAX_DYNAMIC_NAMES: usize = 1000;
 
 /// What each task shares: the clock, the resolver, the stop flag and the counts that the tests wait on.
 struct Core {
@@ -107,6 +113,16 @@ impl Core {
     }
 }
 
+/// The names that packages asked for, and the order task of each name (ACME mode). The lock is never held across an
+/// `await`.
+#[derive(Default)]
+struct Names {
+    /// The owner package of each name that a package asked for. A name of `tls.domains` has none.
+    owners: HashMap<String, String>,
+    /// The order and renewal task of each managed name (ACME mode).
+    orders: HashMap<String, JoinHandle<()>>,
+}
+
 /// The TLS service.
 pub struct Tls {
     core: Arc<Core>,
@@ -114,15 +130,23 @@ pub struct Tls {
     reload: Arc<Notify>,
     /// The tasks that copy a new certificate of a name into the watch of a caller of `certificate`.
     forwarders: Mutex<Vec<JoinHandle<()>>>,
+    /// What an order needs (ACME mode); `None` in the files mode.
+    acme: Option<Arc<AcmeState>>,
+    /// The store behind its gate (both modes).
+    store: Arc<GateStore>,
+    names: Mutex<Names>,
+    /// One `request_name` or `release_name` at a time, so that the check of a name and its change are one step.
+    changes: tokio::sync::Mutex<()>,
 }
 
 impl Tls {
-    /// Starts the service. Files mode: the first read and checks happen here (a fault is the error of the start). ACME
-    /// mode: the stored rows are loaded and served (in `spawn_blocking`), and one task orders and renews each name.
+    /// Starts the service. Files mode: the first read and checks happen here (a fault is the error of the start), and
+    /// each row of `_tls_names` gives one warning `tls_name_not_served`. ACME mode: the stored rows are loaded and served
+    /// (in `spawn_blocking`), each row of `_tls_names` joins the names, and one task orders and renews each name.
     ///
     /// # Errors
     /// Files: the error of the source or of the checks (`Chain`, `Key`, `KeyMismatch`, `NotNamed(domain)`, `Ended`,
-    /// `NotYetValid`). ACME: `Store`.
+    /// `NotYetValid`). Both modes: `Store`.
     pub async fn start(config: TlsConfig) -> Result<(Arc<Tls>, TlsGuard), TlsError> {
         let TlsConfig { domains, mode, clock } = config;
         let mut names: Vec<String> = Vec::new();
@@ -142,18 +166,120 @@ impl Tls {
         });
         let challenges = Challenges::default();
         let reload = Arc::new(Notify::new());
-        let (tasks, gate) = match mode {
+        let mut state = Names::default();
+        let (tasks, acme, gate) = match mode {
             Mode::Acme { config, client, store } => {
                 // Each write goes through the gate, so `end` can wait for a write in flight and refuse the next ones.
                 let gate = Arc::new(GateStore::new(store));
                 let store: Arc<dyn CertStore> = gate.clone();
                 let acme = Arc::new(AcmeState { config, client, store, order: tokio::sync::Mutex::new(()) });
-                (start_acme(&core, &acme, &challenges, &names).await?, Some(gate))
+                // A stored name joins the resolver and gets its order task (ruling 17). A name that `tls.domains` lists
+                // now is the operator's: the row stays, but no package owns the name.
+                let mut managed = names;
+                for row in load_names(&gate).await? {
+                    // Each row passed the check when it was written.
+                    let Ok(name) = checked_name(&row.name) else { continue };
+                    if core.resolver.add(&name) {
+                        state.owners.insert(name.clone(), row.package);
+                        managed.push(name);
+                    }
+                }
+                state.orders = start_acme(&core, &acme, &challenges, &managed).await?.into_iter().collect();
+                (Vec::new(), Some(acme), gate)
             }
-            Mode::Files { source } => (start_files(&core, source, &reload, names).await?, None),
+            Mode::Files { source, store } => {
+                let gate = Arc::new(GateStore::new(store));
+                // Read before the task of the files starts: a failed read then leaves no task behind.
+                let stored = load_names(&gate).await?;
+                let tasks = start_files(&core, source, &reload, names).await?;
+                for row in stored {
+                    tracing::warn!(
+                        event = "tls_name_not_served",
+                        name = row.name.as_str(),
+                        package = row.package.as_str(),
+                        "a TLS name that a package asked for is not served in the files mode"
+                    );
+                }
+                (tasks, None, gate)
+            }
         };
-        let tls = Arc::new(Tls { core, challenges, reload, forwarders: Mutex::default() });
-        Ok((Arc::clone(&tls), TlsGuard { tls, tasks, gate }))
+        let tls = Arc::new(Tls {
+            core,
+            challenges,
+            reload,
+            forwarders: Mutex::default(),
+            acme,
+            store: gate,
+            names: Mutex::new(state),
+            changes: tokio::sync::Mutex::new(()),
+        });
+        Ok((Arc::clone(&tls), TlsGuard { tls, tasks }))
+    }
+
+    /// Adds `name` for `package` (ruling 15, 16): ACME mode stores the row in `_tls_names`, serves the name and starts its
+    /// order. Gives the watch of its certificate (`None` until the first one); it does not wait for the order. A name
+    /// that is served already gives its watch and writes nothing.
+    ///
+    /// # Errors
+    /// `BadName`; `NamesFixed` in the files mode; `TooManyNames` past `MAX_DYNAMIC_NAMES`; `Store`; `Stopped`.
+    pub async fn request_name(&self, name: &str, package: &str) -> Result<watch::Receiver<Option<Certified>>, TlsError> {
+        let name = checked_name(name)?;
+        let _change = self.changes.lock().await;
+        if self.core.stopping() {
+            return Err(TlsError::Stopped);
+        }
+        if let Some(watch) = self.core.resolver.watch(&name) {
+            return Ok(watch);
+        }
+        if self.acme.is_none() {
+            return Err(TlsError::NamesFixed);
+        }
+        if self.names().owners.len() >= MAX_DYNAMIC_NAMES {
+            return Err(TlsError::TooManyNames);
+        }
+        let row = NameRow { name: name.clone(), package: package.to_owned(), added_at_ms: self.core.clock.now_ms() };
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.add_name(&row)).await.map_err(|_| TlsError::Store)??;
+        self.core.resolver.add(&name);
+        let watch = self.core.resolver.watch(&name).ok_or(TlsError::NotManaged)?;
+        let mut names = self.names();
+        if let Some(acme) = &self.acme {
+            names.orders.insert(name.clone(), order_task(&self.core, acme, &self.challenges, &name, None));
+        }
+        names.owners.insert(name.clone(), package.to_owned());
+        drop(names);
+        tracing::info!(event = "tls_name_added", name = name.as_str(), package);
+        Ok(watch)
+    }
+
+    /// Removes `name` of `package`: the row, the order task, and the name from the resolver. A name of `tls.domains` or of
+    /// another package is `NotOwned`. The order task ends before the name leaves the resolver, so an order of the name
+    /// that still runs cannot serve a validation certificate after this returns.
+    ///
+    /// # Errors
+    /// `BadName`; `NotOwned`; `Store`.
+    pub async fn release_name(&self, name: &str, package: &str) -> Result<(), TlsError> {
+        let name = checked_name(name)?;
+        let _change = self.changes.lock().await;
+        if self.names().owners.get(&name).map(String::as_str) != Some(package) {
+            return Err(TlsError::NotOwned);
+        }
+        let store = Arc::clone(&self.store);
+        let key = name.clone();
+        tokio::task::spawn_blocking(move || store.remove_name(&key)).await.map_err(|_| TlsError::Store)??;
+        let order = {
+            let mut names = self.names();
+            names.owners.remove(&name);
+            names.orders.remove(&name)
+        };
+        if let Some(order) = order {
+            order.abort();
+            // An aborted task gives `Cancelled`; the drop of its future withdraws its challenge.
+            let _ = order.await;
+        }
+        self.core.resolver.remove(&name);
+        tracing::info!(event = "tls_name_released", name = name.as_str(), package);
+        Ok(())
     }
 
     /// The resolver of the listener.
@@ -216,6 +342,10 @@ impl Tls {
     fn forwarders(&self) -> std::sync::MutexGuard<'_, Vec<JoinHandle<()>>> {
         self.forwarders.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn names(&self) -> std::sync::MutexGuard<'_, Names> {
+        self.names.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl std::fmt::Debug for Tls {
@@ -227,9 +357,8 @@ impl std::fmt::Debug for Tls {
 /// Ends the tasks of the service (ruling 21). Dropped: the tasks are aborted.
 pub struct TlsGuard {
     tls: Arc<Tls>,
+    /// The task of the files mode. The order tasks are in the map of the service.
     tasks: Vec<JoinHandle<()>>,
-    /// The gate of the store (ACME mode).
-    gate: Option<Arc<GateStore>>,
 }
 
 impl TlsGuard {
@@ -242,25 +371,29 @@ impl TlsGuard {
             // A task that panicked has nothing more to join.
             let _ = task.await;
         }
+        let orders = std::mem::take(&mut self.tls.names().orders);
+        for task in orders.into_values() {
+            let _ = task.await;
+        }
         let forwarders = std::mem::take(&mut *self.tls.forwarders());
         for task in forwarders {
             let _ = task.await;
         }
-        if let Some(gate) = self.gate.take() {
-            // The write lock waits for a write that holds the read lock; a panic of the closing thread leaves nothing to do.
-            let _ = tokio::task::spawn_blocking(move || gate.close()).await;
-        }
+        let gate = Arc::clone(&self.tls.store);
+        // The write lock waits for a write that holds the read lock; a panic of the closing thread leaves nothing to do.
+        let _ = tokio::task::spawn_blocking(move || gate.close()).await;
     }
 }
 
 impl Drop for TlsGuard {
     fn drop(&mut self) {
         self.tls.core.stop.send_replace(true);
-        if let Some(gate) = &self.gate {
-            // The unclean path: a write in flight is not waited for, and each write that starts after this call is refused.
-            gate.try_close();
-        }
+        // The unclean path: a write in flight is not waited for, and each write that starts after this call is refused.
+        self.tls.store.try_close();
         for task in &self.tasks {
+            task.abort();
+        }
+        for task in self.tls.names().orders.values() {
             task.abort();
         }
         for task in self.tls.forwarders().iter() {
@@ -361,6 +494,18 @@ impl CertStore for GateStore {
     fn save_account(&self, directory: &str, credentials: &str) -> Result<(), TlsError> {
         self.write(|store| store.save_account(directory, credentials))
     }
+
+    fn names(&self) -> Result<Vec<NameRow>, TlsError> {
+        self.inner.names()
+    }
+
+    fn add_name(&self, row: &NameRow) -> Result<(), TlsError> {
+        self.write(|store| store.add_name(row))
+    }
+
+    fn remove_name(&self, name: &str) -> Result<(), TlsError> {
+        self.write(|store| store.remove_name(name))
+    }
 }
 
 /// What the order tasks share.
@@ -378,7 +523,7 @@ async fn start_acme(
     acme: &Arc<AcmeState>,
     challenges: &Challenges,
     names: &[String],
-) -> Result<Vec<JoinHandle<()>>, TlsError> {
+) -> Result<Vec<(String, JoinHandle<()>)>, TlsError> {
     let store = Arc::clone(&acme.store);
     let (rows, _unopened) = tokio::task::spawn_blocking(move || store.load()).await.map_err(|_| TlsError::Store)??;
     let now = core.clock.now_ms();
@@ -390,10 +535,34 @@ async fn start_acme(
             .iter()
             .find(|row| normalise(&row.name) == *name && row.directory == acme.config.directory)
             .and_then(|row| serve_stored(core, name, row, now));
-        let renewal = Renewal { core: Arc::clone(core), acme: Arc::clone(acme), challenges: challenges.clone(), name: name.clone() };
-        tasks.push(tokio::spawn(renewal.run(current)));
+        tasks.push((name.clone(), order_task(core, acme, challenges, name, current)));
     }
     Ok(tasks)
+}
+
+/// The rows of `_tls_names` (in `spawn_blocking`).
+async fn load_names(store: &Arc<GateStore>) -> Result<Vec<NameRow>, TlsError> {
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || store.names()).await.map_err(|_| TlsError::Store)?
+}
+
+/// The name that `request_name` and `release_name` use: normalised, and a DNS name (ruling 15).
+fn checked_name(name: &str) -> Result<String, TlsError> {
+    let name = normalise(name);
+    // `normalise` takes one trailing dot away: a name with a second one is not the name without them.
+    if name.ends_with('.') {
+        return Err(TlsError::BadName);
+    }
+    // 1 to 253 bytes; labels of 1 to 63 letters, digits, `-` and `_`; a last label that is not a number. So no IP address
+    // (an IPv4 address has a number as its last label; IPv6 and `[…]` have bytes that a DNS name has not) and no wildcard.
+    DnsName::try_from(name.as_str()).map_err(|_| TlsError::BadName)?;
+    Ok(name)
+}
+
+/// Starts the order and renewal task of `name`.
+fn order_task(core: &Arc<Core>, acme: &Arc<AcmeState>, challenges: &Challenges, name: &str, current: Option<(i64, i64)>) -> JoinHandle<()> {
+    let renewal = Renewal { core: Arc::clone(core), acme: Arc::clone(acme), challenges: challenges.clone(), name: name.to_owned() };
+    tokio::spawn(renewal.run(current))
 }
 
 /// Serves a stored row when it is usable now: it parses, its key matches, its leaf names `name`, and it is inside its

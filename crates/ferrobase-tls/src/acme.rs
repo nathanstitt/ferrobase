@@ -252,7 +252,10 @@ async fn answer(
             ChallengeKind::TlsAlpn01 => {
                 let digest = <[u8; 32]>::try_from(key_authorization.digest().as_ref()).map_err(|_| TlsError::Acme("acme_crypto"))?;
                 withdraw.names.push(name.to_owned());
-                resolver.put_challenge(name, validation_key(name, &digest)?);
+                // A name that was released while its order ran is not managed: its challenge is not served.
+                if !resolver.put_challenge(name, validation_key(name, &digest)?) {
+                    return Err(TlsError::NotManaged);
+                }
             }
             ChallengeKind::Http01 => {
                 withdraw.tokens.push(challenge.token.clone());

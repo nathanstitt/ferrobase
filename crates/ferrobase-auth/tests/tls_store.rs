@@ -5,7 +5,7 @@ use ferrobase_auth::{
     schema::PRIVATE_TABLES,
     secrets::WRAPPED,
     test_support::{SettingsPatch, TestAuth},
-    tls_store::{load_account, load_certs, save_account, save_cert as save_cert_of},
+    tls_store::{StoredName, delete_name, load_account, load_certs, load_names, save_account, save_cert as save_cert_of, save_name},
 };
 use ferrobase_data::{Origin, WriteError};
 
@@ -256,4 +256,46 @@ fn the_tables_are_wrapped_with_the_tls_label() {
         assert_eq!((row.key_column, row.value_column, row.label.text()), (key, value, "ferrobase/1/wrap/tls"));
         assert!(row.bound_columns.is_empty());
     }
+    // `_tls_names` holds no secret (mail-1a ruling 17): it is private, and not wrapped.
+    assert!(PRIVATE_TABLES.contains(&"_tls_names"));
+    assert!(!WRAPPED.iter().any(|wrapped| wrapped.table == "_tls_names"));
+}
+
+/// `_tls_names` (mail-1a ruling 17): a row round trips in the order of the names, a second row of a name is refused, a
+/// delete removes one row (and a delete of no row is no error), and bad input is refused.
+#[tokio::test]
+async fn a_name_round_trips() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let store = auth.auth();
+    save_name(store, "b.test", "fbtest", 2).expect("b");
+    save_name(store, "a.test", "mail", 1).expect("a");
+    let stored = load_names(store).expect("loaded");
+    let expected = [
+        StoredName { name: "a.test".into(), package: "mail".into(), added_at_ms: 1 },
+        StoredName { name: "b.test".into(), package: "fbtest".into(), added_at_ms: 2 },
+    ];
+    assert_eq!(stored, expected);
+    assert_eq!(save_name(store, "a.test", "other", 3).expect_err("a second row").code, "storage");
+    assert_eq!(load_names(store).expect("loaded"), expected, "the owner does not change");
+
+    delete_name(store, "a.test").expect("deleted");
+    delete_name(store, "none.test").expect("no row is no error");
+    assert_eq!(load_names(store).expect("loaded"), expected[1..]);
+
+    for result in [save_name(store, "", "fbtest", 1), save_name(store, "c.test", "", 1)] {
+        assert_eq!(result.expect_err("refused").code, "invalid_request");
+    }
+    assert_eq!(load_names(store).expect("loaded").len(), 1);
+}
+
+/// Raw SQL of server code cannot read `_tls_names`.
+#[tokio::test]
+async fn server_code_cannot_read_the_names() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    save_name(auth.auth(), "a.test", "fbtest", 1).expect("a name");
+    for sql in ["SELECT * FROM _tls_names", "SELECT * FROM _TLS_NAMES"] {
+        let refused = auth.database().sql(origin(), sql, &[]).expect_err(sql);
+        assert!(refused.message.to_lowercase().contains("_tls_names"), "{sql}: {}", refused.message);
+    }
+    assert_eq!(load_names(auth.auth()).expect("the auth scope reads it").len(), 1);
 }

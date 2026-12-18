@@ -135,7 +135,7 @@ fn indexes(db: &Database, table: &'static str) -> BTreeSet<(bool, String)> {
 fn install_makes_each_table() {
     let dir = tempfile::tempdir().expect("dir");
     let (db, _) = open(dir.path());
-    assert_eq!(PRIVATE_TABLES.len(), 21);
+    assert_eq!(PRIVATE_TABLES.len(), 22);
     let tables: BTreeSet<String> = objects(&db).into_iter().filter(|(kind, _, _)| kind == "table").map(|(_, name, _)| name).collect();
     for table in PRIVATE_TABLES {
         assert!(tables.contains(*table), "{table} is missing: {tables:?}");

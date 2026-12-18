@@ -18,7 +18,7 @@ use ferrobase_tls::acme_http::{OwnedClient, Roots};
 use ferrobase_tls::listener::TlsListener;
 use ferrobase_tls::resolver::ACME_TLS_ALPN;
 use ferrobase_tls::service::{Mode, Tls, TlsConfig, TlsGuard};
-use ferrobase_tls::store::{CertRow, CertStore, MemoryStore};
+use ferrobase_tls::store::{CertRow, CertStore, MemoryStore, NameRow};
 use ferrobase_tls::test_acme::{AcmeServer, Step};
 use rustls::sign::CertifiedKey;
 use zeroize::Zeroizing;
@@ -437,6 +437,18 @@ impl CertStore for BlockingStore {
         // A thread of `spawn_blocking` waits here, never a thread of the runtime.
         let _ = self.release.lock().unwrap_or_else(PoisonError::into_inner).recv();
         self.inner.save_account(directory, credentials)
+    }
+
+    fn names(&self) -> Result<Vec<NameRow>, TlsError> {
+        self.inner.names()
+    }
+
+    fn add_name(&self, row: &NameRow) -> Result<(), TlsError> {
+        self.inner.add_name(row)
+    }
+
+    fn remove_name(&self, name: &str) -> Result<(), TlsError> {
+        self.inner.remove_name(name)
     }
 }
 

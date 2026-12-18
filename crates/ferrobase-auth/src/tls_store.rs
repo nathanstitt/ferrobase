@@ -4,6 +4,9 @@
 //! sub-key of [`WrapLabel::Tls`]. The read and write paths are those of `_secrets` (`config_secrets.rs`): a read with
 //! a retry when the master key changed under it, and a write that seals on the writer. No log line, error or `Debug`
 //! text holds a key, a chain or a credential.
+//!
+//! `_tls_names` (mail-1a ruling 17) keeps the names that packages asked for at run time. It holds no secret, so it is
+//! not sealed and the master key does not bind it.
 use std::{fmt, sync::Arc};
 
 use ferrobase_data::WriteError;
@@ -229,5 +232,66 @@ pub fn save_account(auth: &Auth, directory: &str, credentials: &str) -> AuthResu
         })
         .map_err(|error| AuthError::storage(format!("the ACME account cannot be stored: {error}")))?;
     tracing::info!("acme_account_stored");
+    Ok(())
+}
+
+/// One row of `_tls_names`: a name that a package asked for at run time (no secret, so not sealed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredName {
+    /// The name: the key of the row.
+    pub name: String,
+    /// The package that asked for it.
+    pub package: String,
+    /// When it was asked for, in milliseconds.
+    pub added_at_ms: i64,
+}
+
+/// Each row of `_tls_names`, in the order that the names were asked for.
+///
+/// # Errors
+///
+/// `storage` when the table cannot be read.
+pub fn load_names(auth: &Auth) -> AuthResult<Vec<StoredName>> {
+    auth.db
+        .auth_read(|conn| {
+            conn.prepare("SELECT name, package, added_at FROM _tls_names ORDER BY added_at, name")?
+                .query_map([], |row| Ok(StoredName { name: row.get(0)?, package: row.get(1)?, added_at_ms: row.get(2)? }))?
+                .collect()
+        })
+        .map_err(|error| AuthError::storage(format!("the TLS names cannot be read: {error}")))
+}
+
+/// Stores one name. A name that is stored already is an error: the service adds a new name only.
+///
+/// # Errors
+///
+/// `invalid_request` for an empty name or package; `storage`.
+pub fn save_name(auth: &Auth, name: &str, package: &str, added_at_ms: i64) -> AuthResult<()> {
+    if name.is_empty() || package.is_empty() {
+        return Err(AuthError::new("invalid_request", 400, "a TLS name has a name and a package"));
+    }
+    let (name, package) = (name.to_string(), package.to_string());
+    auth.db
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("INSERT INTO _tls_names (name, package, added_at) VALUES (?1, ?2, ?3)", params![name, package, added_at_ms])?;
+            Ok(())
+        })
+        .map_err(|error| AuthError::storage(format!("the TLS name cannot be stored: {error}")))?;
+    Ok(())
+}
+
+/// Deletes the row of `name` (no error when there is none).
+///
+/// # Errors
+///
+/// `storage`.
+pub fn delete_name(auth: &Auth, name: &str) -> AuthResult<()> {
+    let name = name.to_string();
+    auth.db
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("DELETE FROM _tls_names WHERE name = ?1", params![name])?;
+            Ok(())
+        })
+        .map_err(|error| AuthError::storage(format!("the TLS name cannot be deleted: {error}")))?;
     Ok(())
 }
