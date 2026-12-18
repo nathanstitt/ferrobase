@@ -556,7 +556,7 @@ impl Plugin for OneEntryPlugin {
         }
         let Some(importer) = args.importer else { return Ok(None) };
         if importer == ENTRY_RESOLVED {
-            if let Some(file) = args.specifier.strip_prefix("./") {
+            if let Some(file) = crate::routes::entry_route_file(args.specifier) {
                 // Defence in depth: the scan refuses links in `app/` and in a routes directory, and the route table is
                 // still checked here (the guard of server code, then the rule of place of the file).
                 return Ok(Some(HookResolveIdOutput::from_id(self.entry_target(file)?)));
@@ -1116,7 +1116,7 @@ fn route_chunk_names(app: &Path, scan: &RouteScan) -> BTreeMap<String, String> {
     let mut names = BTreeMap::new();
     for route in &scan.routes {
         for file in std::iter::once(&route.file).chain(&route.fallback) {
-            names.insert(app.join(file).display().to_string(), chunk_name(route));
+            names.insert(scan.source_of(app, file).display().to_string(), chunk_name(route));
         }
     }
     names
@@ -1224,13 +1224,16 @@ impl RouteState {
                 .iter()
                 .filter(|r| r.kind == RouteKind::Layout && r.pattern == "/")
                 .flat_map(|r| std::iter::once(&r.file).chain(&r.fallback))
-                .map(|f| app.join(f).display().to_string())
+                .map(|f| scan.source_of(app, f).display().to_string())
                 .collect(),
             files: route_table_files(&scan.routes),
             entry_code: route_table_module(&scan.routes),
             roots: std::iter::once(ENTRY_RESOLVED.to_string())
                 .chain(
-                    scan.routes.iter().flat_map(|r| std::iter::once(&r.file).chain(&r.fallback)).map(|f| app.join(f).display().to_string()),
+                    scan.routes
+                        .iter()
+                        .flat_map(|r| std::iter::once(&r.file).chain(&r.fallback))
+                        .map(|f| scan.source_of(app, f).display().to_string()),
                 )
                 .collect(),
         })
@@ -1395,8 +1398,11 @@ fn has_component(exports: &[impl AsRef<str>]) -> bool {
 /// export list says so): One renders nothing for it. A `.web` file's plain sibling is not checked:
 /// the web never loads it.
 fn component_warnings(app: &Path, scan: &RouteScan, output: &[Output]) -> Vec<Diagnostic> {
-    let routes: BTreeMap<String, String> =
-        scan.routes.iter().map(|r| (app.join(&r.file).display().to_string(), r.file.to_string_lossy().replace('\\', "/"))).collect();
+    let routes: BTreeMap<String, String> = scan
+        .routes
+        .iter()
+        .map(|r| (scan.source_of(app, &r.file).display().to_string(), r.file.to_string_lossy().replace('\\', "/")))
+        .collect();
     let mut missing: Vec<&String> = output
         .iter()
         .filter_map(|o| match o {
@@ -1685,7 +1691,7 @@ fn route_chunks_of(app: &Path, scan: &RouteScan, output: &[Output]) -> Result<BT
     scan.routes
         .iter()
         .map(|route| {
-            let id = app.join(&route.file).display().to_string();
+            let id = scan.source_of(app, &route.file).display().to_string();
             chunks
                 .get(&id)
                 .map(|chunk| (route.route.clone(), chunk.clone()))

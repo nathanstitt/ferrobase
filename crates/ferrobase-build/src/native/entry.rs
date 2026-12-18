@@ -8,7 +8,7 @@ use crate::client_packages::{ClientOwners, ClientPackage};
 use crate::diagnostic::Diagnostic;
 use crate::error::BuildError;
 use crate::packages_module::{PackageIds, PackagesModules};
-use crate::routes::{Route, RouteMounts, RouteScan, route_table_entries};
+use crate::routes::{Route, RouteMounts, RouteScan, route_import, route_table_entries};
 
 /// The specifier of the entry, and its resolved id.
 pub(crate) const ENTRY: &str = "virtual:one-entry-native";
@@ -81,7 +81,7 @@ pub(crate) fn entry_module(routes: &[Route], mode: NativeMode) -> String {
         .iter()
         .map(|(key, file)| {
             let load = match file {
-                Some(file) => format!("() => import({})", json_string(&format!("./{file}"))),
+                Some(file) => format!("() => import({})", json_string(&route_import(file))),
                 None => "() => Promise.resolve({})".to_string(),
             };
             format!("  {}: {load},\n", json_string(&format!("/{key}")))

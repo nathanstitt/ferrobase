@@ -109,9 +109,41 @@ pub struct Plan {
     /// The npm part of the plan (ruling 22 of plan 4g): `null` with no npm work. The binary sets it; no `resolved` URL is
     /// in it.
     pub npm: Option<serde_json::Value>,
+    /// The native check of a `serve` with `--native` (ruling 19 of plan 4e); the binary fills it. `None` (`null`) when
+    /// the check is skipped (no `--native`, or no server).
+    pub native_modules: Option<NativeModules>,
     /// The stored grants of each changed package that is not uninstalled, after the operation.
     #[serde(skip)]
     pub new_grants: BTreeMap<String, Grants>,
+}
+
+/// The native modules of the new set and the modules that each active update line lacks (ruling 19 of plan 4e).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NativeModules {
+    /// The native modules that the packages of the new set need, sorted.
+    pub new: Vec<String>,
+    /// One entry for each active line of the channel, for each platform of `--native`.
+    pub lines: Vec<NativeLine>,
+}
+
+/// One active update line and the native modules of the new set that its current release does not have.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NativeLine {
+    /// The platform: `ios` or `android`.
+    pub platform: String,
+    /// The fingerprint of the binaries of the line.
+    pub fingerprint: String,
+    /// The modules of the new set that the current release of the line does not have, sorted
+    /// ([`crate::native::added_native_modules`]).
+    pub added: Vec<String>,
+}
+
+impl NativeModules {
+    /// The lines whose binaries lack a module of the new set.
+    #[must_use]
+    pub fn changed_lines(&self) -> Vec<&NativeLine> {
+        self.lines.iter().filter(|line| !line.added.is_empty()).collect()
+    }
 }
 
 impl Plan {
@@ -305,6 +337,7 @@ pub fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanRefusal> {
         warnings: Vec::new(),
         grants: grants.lines,
         npm: None,
+        native_modules: None,
         new_grants: grants.new_grants,
     })
 }

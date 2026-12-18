@@ -1174,6 +1174,11 @@ struct OperationFlags {
     /// done_with_errors.
     #[arg(long)]
     keep_prebuilt_native: bool,
+    /// On a server with --native: go on when the packages of the new set need a native module that the current release of
+    /// an update line does not have. The operator ships a new store binary; the operation retires each such line, and its
+    /// binaries get 426 update_app.
+    #[arg(long)]
+    new_store_binary: bool,
     /// Print one JSON document: `{"operation", "plan", "state", "error"}`, or `{"status": "error", "code", ...}`.
     #[arg(long)]
     json: bool,
@@ -1213,6 +1218,7 @@ impl OperationFlags {
             files_gone,
             skip_memory_check: self.skip_memory_check,
             keep_prebuilt_native: self.keep_prebuilt_native,
+            new_store_binary: self.new_store_binary,
             grants: grant.grants,
             grant_all: grant.grant_all,
             json: self.json,

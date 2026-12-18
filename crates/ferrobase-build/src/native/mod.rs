@@ -617,7 +617,7 @@ impl Plugin for NativePlugin {
         }
         let Some(importer) = args.importer else { return Ok(None) };
         if importer == ENTRY_RESOLVED {
-            if let Some(file) = args.specifier.strip_prefix("./") {
+            if let Some(file) = crate::routes::entry_route_file(args.specifier) {
                 // As on the web: the guard of server code, then the rule of place of the file.
                 return Ok(Some(HookResolveIdOutput::from_id(self.entry_target(file)?)));
             }

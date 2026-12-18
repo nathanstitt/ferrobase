@@ -1448,6 +1448,8 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
             return Err(refused.into());
         }
     };
+    // With no server the operation does not know which platforms a later `serve` serves (ruling 19 of plan 4e).
+    super::live::native_check_skipped("no server runs");
     if request.dry_run {
         return Ok(OpOutcome { operation: None, plan: planned.plan, state: OpState::Planned.as_str().to_string(), error: None });
     }
@@ -1606,6 +1608,7 @@ mod tests {
             files_gone: false,
             skip_memory_check: false,
             keep_prebuilt_native: false,
+            new_store_binary: false,
             grants: Vec::new(),
             grant_all: false,
             actor: super::super::request::Actor::Cli,

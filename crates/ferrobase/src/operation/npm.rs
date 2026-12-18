@@ -626,6 +626,7 @@ mod tests {
             files_gone: false,
             skip_memory_check: false,
             keep_prebuilt_native: false,
+            new_store_binary: false,
             grants: Vec::new(),
             grant_all: false,
             actor: super::super::request::Actor::Cli,

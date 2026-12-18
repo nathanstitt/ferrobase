@@ -872,6 +872,40 @@ async fn a_package_with_its_own_react_is_an_error_that_names_it() {
     build_web(&app, &root_path.join("off"), &off).await.unwrap();
 }
 
+/// The twin (Task 15 of plan 4e): a package outside the app with no React of its own (an operator package, or a sibling
+/// repository with no `node_modules`). Its import of `react/compiler-runtime` resolves from the app, as each bare React
+/// import of a file outside the app does (`sources::one_copy_origin`), so the build has one copy of React and passes.
+#[tokio::test]
+async fn a_package_outside_the_app_with_no_react_uses_the_apps() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let app = root_path.join("app");
+    copy_tree(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-react-compiler"), &app);
+    std::fs::create_dir_all(app.join("node_modules")).unwrap();
+    for entry in std::fs::read_dir(example_modules()).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(entry.path(), app.join("node_modules").join(entry.file_name())).unwrap();
+    }
+    let widgets = root_path.join("outside/widgets");
+    write(&widgets, "package.json", r#"{"name": "fixture-widgets", "type": "module", "main": "index.tsx"}"#);
+    write(
+        &widgets,
+        "index.tsx",
+        "import { useState } from 'react'\nimport { Text } from 'react-native'\n\nexport function Widget({ label }: { label: string }) {\n    const [n] = useState(0)\n    return <Text>{`${label} ${n}`}</Text>\n}\n",
+    );
+    std::fs::create_dir_all(app.join("packages")).unwrap();
+    std::os::unix::fs::symlink(&widgets, app.join("packages/widgets")).unwrap();
+    std::os::unix::fs::symlink(&widgets, app.join("node_modules/fixture-widgets")).unwrap();
+    write(
+        &app,
+        "app/index.tsx",
+        "import { Widget } from 'fixture-widgets'\n\nexport default function Home() {\n    return <Widget label=\"home\" />\n}\n",
+    );
+    let web = build_web(&app, &root_path.join("web"), &plain()).await.unwrap();
+    assert!(web.react_compiler.compiled_files > 0, "{:?}", web.react_compiler);
+    build_native(&app, &root_path.join("ios"), &native_options(Platform::Ios, ReactCompiler::FromApp)).await.unwrap();
+}
+
 /// The compiler's source map of a file with a BOM counts the BOM as one column of the first line, and nothing else
 /// moves. That is the column in the map's source content: the build step puts the source with its BOM there
 /// (`module_map`), and Oxc's offsets count the BOM. (The report's places do not count it: they

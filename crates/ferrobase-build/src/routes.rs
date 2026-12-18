@@ -63,6 +63,7 @@ use std::{
 use crate::client_packages::ClientPackage;
 use crate::env::ClientTarget;
 use crate::error::{BuildError, io};
+use crate::packages_module::FILE_PREFIX;
 use crate::sources::{check_package_file, in_package_source};
 
 /// What a route file is to One's router.
@@ -113,6 +114,38 @@ pub struct RouteScan {
     pub routes: Vec<Route>,
     /// One line for each file under `app/` that the web build ignores, sorted: `<file>: <why>`.
     pub warnings: Vec<String>,
+    /// The directory (a link path) of each package whose directory is not below the app (an operator package, ruling 49
+    /// of plan 4e): the files of its routes are `ferrobase:packages/file/<package>/<path>`, never an absolute path.
+    pub(crate) outside: BTreeMap<String, PathBuf>,
+}
+
+impl RouteScan {
+    /// The source file of the route file `file` of the table (see [`Route::file`]): `<app>/<file>`, or for a file of a
+    /// package outside the app (`ferrobase:packages/file/<package>/<path>`), `<package directory>/<path>`. It is the
+    /// module id that the entry's import of the file resolves to.
+    #[must_use]
+    pub fn source_of(&self, app: &Path, file: &Path) -> PathBuf {
+        outside_source(&self.outside, file).unwrap_or_else(|| app.join(file))
+    }
+}
+
+/// The source of a route file `ferrobase:packages/file/<package>/<path>` of a package of `outside`; `None` for any other
+/// file.
+fn outside_source(outside: &BTreeMap<String, PathBuf>, file: &Path) -> Option<PathBuf> {
+    let (name, path) = file.to_str()?.strip_prefix(FILE_PREFIX)?.split_once('/')?;
+    Some(outside.get(name)?.join(path))
+}
+
+/// The text of the import of the route file `file` in the route table: `./<file>` (relative to the app), or the
+/// `ferrobase:packages/file/…` id of a file of a package outside the app as it is.
+pub(crate) fn route_import(file: &str) -> String {
+    if file.starts_with(FILE_PREFIX) { file.to_string() } else { format!("./{file}") }
+}
+
+/// The route file that the entry's import `specifier` names: the text after `./`, or a `ferrobase:packages/file/…` id as
+/// it is (see [`route_import`]).
+pub(crate) fn entry_route_file(specifier: &str) -> Option<&str> {
+    specifier.strip_prefix("./").or_else(|| specifier.starts_with(FILE_PREFIX).then_some(specifier))
 }
 
 /// One's platform names (`getRoutes.ts`, `validPlatforms`).
@@ -366,6 +399,8 @@ fn route_glob(app: &Path) -> Result<Vec<String>, BuildError> {
 pub(crate) struct RouteMounts {
     /// The mount of each route file of a package, by its file relative to the app (the one that the table imports).
     files: BTreeMap<String, Mount>,
+    /// The directory of each package outside the app, as [`RouteScan`] has it.
+    outside: BTreeMap<String, PathBuf>,
 }
 
 /// The package of a mounted route file.
@@ -395,9 +430,13 @@ impl RouteMounts {
     /// `BuildError::Io` when the directory of a package with routes cannot be made canonical.
     pub(crate) fn of(app: &Path, routes: &[Route], packages: &[ClientPackage]) -> Result<Self, BuildError> {
         let mut files = BTreeMap::new();
+        let mut outside = BTreeMap::new();
         for package in packages {
             let Some(routes_dir) = &package.routes else { continue };
             let label = format!("{}/", routes_label(app, package, routes_dir)?);
+            if label.starts_with(FILE_PREFIX) {
+                outside.insert(package.name.clone(), package.dir.clone());
+            }
             let key_prefix = format!("app/{}/", package.name);
             let mounted: Vec<String> = routes
                 .iter()
@@ -418,7 +457,7 @@ impl RouteMounts {
                 );
             }
         }
-        Ok(Self { files })
+        Ok(Self { files, outside })
     }
 
     /// The module id of the route file `file` (relative to the app, as the route table writes it) for the entry's import.
@@ -430,7 +469,7 @@ impl RouteMounts {
     ///
     /// [`EntryRefusal`].
     pub(crate) fn check(&self, app: &Path, file: &str, is_server: impl Fn(&str) -> bool) -> Result<String, EntryRefusal> {
-        let target = app.join(file);
+        let target = outside_source(&self.outside, Path::new(file)).unwrap_or_else(|| app.join(file));
         let id = target.display().to_string();
         if is_server(&id) {
             return Err(EntryRefusal::Server);
@@ -463,12 +502,9 @@ fn routes_label(app: &Path, package: &ClientPackage, routes: &str) -> Result<Str
     let base = match crate::client_packages::dir_under_app(app, &package.dir) {
         Some(under) => under.to_string_lossy().replace('\\', "/"),
         None if package.companion.is_some() => crate::client_packages::dir_label(app, &package.dir),
-        None => {
-            return Err(BuildError::InvalidRouteFile {
-                file: package.name.clone(),
-                reason: format!("the directory of the package {} is not below the app", package.name),
-            });
-        }
+        // A package outside the app (an operator package, ruling 49 of plan 4e): the table imports its files by their
+        // `ferrobase:packages/file/…` id, which holds no path of this machine.
+        None => format!("{FILE_PREFIX}{}", package.name),
     };
     Ok(format!("{base}/{}", routes.trim_end_matches('/')))
 }
@@ -601,6 +637,11 @@ pub(crate) fn scan_routes_with(app: &Path, target: ClientTarget, packages: &[Cli
         }
     }
     check_mounts(&every_target, &mounts.iter().map(|(package, _, label)| (*package, label.clone())).collect::<Vec<_>>())?;
+    let outside: BTreeMap<String, PathBuf> = mounts
+        .iter()
+        .filter(|(_, _, label)| label.starts_with(FILE_PREFIX))
+        .map(|(package, _, _)| (package.name.clone(), package.dir.clone()))
+        .collect();
     let mut found_all = shell;
     for (package, routes, _) in &mounts {
         for (key, file) in package_route_files(app, package, routes, &mut warnings)? {
@@ -688,7 +729,7 @@ pub(crate) fn scan_routes_with(app: &Path, target: ClientTarget, packages: &[Cli
     routes.sort_by(|a, b| (a.pattern.as_bytes(), a.kind, &a.file).cmp(&(b.pattern.as_bytes(), b.kind, &b.file)));
     check_screens(&routes)?;
     warnings.extend(shared_url_warnings(&routes));
-    Ok(RouteScan { routes, warnings })
+    Ok(RouteScan { routes, warnings, outside })
 }
 
 /// The name of a route's screen in its navigator, as One gives it: a page's route key without a
@@ -797,7 +838,7 @@ pub fn route_table_module(routes: &[Route]) -> String {
     // The web build loads the plain file of a `.web` route too, as it always did: its key maps to its own file.
     let table: String = table_rows(routes)
         .iter()
-        .map(|(key, file, _)| format!("  {}: () => import({}),\n", json_string(&format!("/{key}")), json_string(&format!("./{file}"))))
+        .map(|(key, file, _)| format!("  {}: () => import({}),\n", json_string(&format!("/{key}")), json_string(&route_import(file))))
         .collect();
     format!(
         "import {{ createApp, registerPreloadedRoute as _registerPreloadedRoute }} from 'one'\n\
@@ -1208,7 +1249,7 @@ mod tests {
     /// Fix round 1: a routes directory that is missing or is a file gives no routes; a package directory that is not
     /// below the app is refused.
     #[test]
-    fn a_missing_routes_directory_gives_no_routes_and_a_foreign_package_directory_is_refused() {
+    fn a_missing_routes_directory_gives_no_routes_and_a_foreign_package_directory_is_virtual() {
         let app = app_with(&["app/index.tsx", "packages/notes/routes"]);
         let scan = scan_routes_with(app.path(), ClientTarget::Web, &[package(app.path(), "notes", Some("routes"))]).unwrap();
         assert_eq!(files_of(&scan), [("app/index.tsx", "app/index.tsx")]);
@@ -1217,8 +1258,18 @@ mod tests {
         let elsewhere = app_with(&["routes/index.tsx"]);
         let mut foreign = package(app.path(), "notes", Some("routes"));
         foreign.dir = elsewhere.path().to_path_buf();
-        let error = scan_routes_with(app.path(), ClientTarget::Web, &[foreign]).unwrap_err();
-        assert!(matches!(&error, BuildError::InvalidRouteFile { reason, .. } if reason.contains("not below the app")), "{error:?}");
+        // Ruling 49 of plan 4e: the files of a package outside the app (an operator package) have a virtual name that
+        // holds no path of this machine, and the scan maps it to the file.
+        let scan = scan_routes_with(app.path(), ClientTarget::Web, std::slice::from_ref(&foreign)).unwrap();
+        let virtual_file = "ferrobase:packages/file/notes/routes/index.tsx";
+        assert_eq!(files_of(&scan), [("app/index.tsx", "app/index.tsx"), ("app/notes/index.tsx", virtual_file)]);
+        assert_eq!(scan.source_of(app.path(), Path::new(virtual_file)), elsewhere.path().join("routes/index.tsx"));
+        assert_eq!(scan.source_of(app.path(), Path::new("app/index.tsx")), app.path().join("app/index.tsx"));
+        assert_eq!(route_import(virtual_file), virtual_file);
+        assert_eq!(route_import("app/index.tsx"), "./app/index.tsx");
+        let mounts = RouteMounts::of(app.path(), &scan.routes, &[foreign]).unwrap();
+        let checked = mounts.check(app.path(), virtual_file, |_| false).unwrap();
+        assert_eq!(Path::new(&checked), elsewhere.path().join("routes/index.tsx"));
     }
 
     /// Fix round 1: a read error names a path relative to the app, never the canonical one.
@@ -1327,11 +1378,13 @@ mod tests {
         assert_eq!(files_of(&scan).into_iter().filter(|(key, _)| key.starts_with("app/notes/")).count(), 1, "{:?}", scan.routes);
         let mounts = RouteMounts::of(&canonical, &scan.routes, &packages).unwrap();
         assert!(mounts.check(&canonical, "packages/notes/routes/index.tsx", not_server).is_ok());
-        // The twin: a directory that is no package of the app stays refused.
-        let elsewhere = tempfile::tempdir().unwrap();
+        // The twin: a directory that is not below the app gets the virtual name of a package outside the app (ruling 49
+        // of plan 4e), not a name relative to the app.
+        let elsewhere = app_with(&["packages/notes/routes/index.tsx"]);
         let outside = [package(elsewhere.path(), "notes", Some("routes"))];
-        let error = scan_routes_with(&canonical, ClientTarget::Web, &outside).unwrap_err();
-        assert!(error.to_string().contains("not below the app"), "{error}");
+        let scan = scan_routes_with(&canonical, ClientTarget::Web, &outside).unwrap();
+        let notes: Vec<_> = files_of(&scan).into_iter().filter(|(key, _)| key.starts_with("app/notes/")).collect();
+        assert_eq!(notes, [("app/notes/index.tsx", "ferrobase:packages/file/notes/routes/index.tsx")]);
     }
 
     /// Ruling 32: the guard of server code speaks first, also for a file that the rule of place refuses.

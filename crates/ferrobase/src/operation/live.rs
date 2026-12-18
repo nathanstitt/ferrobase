@@ -159,6 +159,9 @@ struct OpArguments {
     skip_memory_check: bool,
     #[serde(default)]
     keep_prebuilt_native: bool,
+    /// `--new-store-binary` (ruling 19 of plan 4e).
+    #[serde(default)]
+    new_store_binary: bool,
     /// Each `--grant` as the operator wrote it (ruling 11 of plan 4f).
     #[serde(default)]
     grants: Vec<String>,
@@ -175,6 +178,100 @@ struct NativePlan {
     build: Vec<Platform>,
     schema_version: String,
     stale_prebuilt: Vec<Platform>,
+    /// The update lines whose binaries lack a native module of the new set, which `--new-store-binary` accepted: step 7
+    /// retires each (ruling 19 of plan 4e).
+    retire: Vec<(Platform, String)>,
+}
+
+/// What the request says about the native side of the plan.
+#[derive(Clone, Copy)]
+struct NativeAsk {
+    /// `--keep-prebuilt-native`.
+    keep_prebuilt: bool,
+    /// `--new-store-binary`.
+    new_store_binary: bool,
+    /// `--dry-run`: the plan shows each changed line and refuses nothing for it.
+    dry_run: bool,
+}
+
+impl NativeAsk {
+    /// The native side of `request`.
+    fn of(request: &OpRequest) -> NativeAsk {
+        NativeAsk { keep_prebuilt: request.keep_prebuilt_native, new_store_binary: request.new_store_binary, dry_run: request.dry_run }
+    }
+}
+
+/// One `info` line: the operation does not compare native modules (ruling 19 of plan 4e, spec risk 8).
+pub(crate) fn native_check_skipped(why: &str) {
+    tracing::info!(
+        event = "native_check_skipped",
+        "native_check_skipped: {why}, so the operation does not compare the native modules of the new set with the update lines; the next `serve --native` start builds and releases the bundles"
+    );
+}
+
+/// The native modules that the packages of `app` need: the sorted union of their lists.
+fn native_modules_of(app: &crate::app::App) -> Vec<String> {
+    let modules: std::collections::BTreeSet<String> =
+        app.client_packages().into_iter().flat_map(|package| package.native_modules).collect();
+    modules.into_iter().collect()
+}
+
+/// The native check of step 1 (ruling 19 of plan 4e): for each platform of `platforms` (once each), each active line of
+/// `channel` in the update store of `data`, with the modules of `new` that the `native.json` of its current release does
+/// not have. It reads files: the caller runs it on a blocking thread.
+///
+/// # Errors
+/// `OpRefused` with the code of the store when its index or the current update of a line does not verify: the check
+/// cannot know what the binaries of the line have.
+fn native_lines(
+    data: &Path,
+    channel: &crate::ota::Channel,
+    platforms: &[Platform],
+    new: &[String],
+) -> Result<Vec<ferrobase_packages::plan::NativeLine>, OpRefused> {
+    let store = crate::ota::Store::open(data);
+    let refused = |error: &crate::ota::OtaError| {
+        OpRefused::new(error.code(), format!("the native check of the operation cannot read the update store: {error}"))
+    };
+    let index = store.read_index().map_err(|error| refused(&error))?;
+    let mut lines = Vec::new();
+    let mut seen = Vec::new();
+    for platform in platforms {
+        if seen.contains(platform) {
+            continue;
+        }
+        seen.push(*platform);
+        let Some(found) = index.channels.get(channel.as_str()).and_then(|platforms| platforms.get(platform.as_str())) else {
+            continue;
+        };
+        for (fingerprint, line) in found.iter().filter(|(_, line)| line.active) {
+            let (native, _) = store.verify_update(&line.current).map_err(|error| refused(&error))?;
+            lines.push(ferrobase_packages::plan::NativeLine {
+                platform: platform.as_str().to_string(),
+                fingerprint: fingerprint.clone(),
+                added: ferrobase_packages::native::added_native_modules(&native.native_modules, new),
+            });
+        }
+    }
+    Ok(lines)
+}
+
+/// The refusal `native_modules_changed` of the lines `changed` of `channel` (ruling 19 of plan 4e): one detail for each
+/// line, with its added modules.
+fn native_modules_changed(channel: &crate::ota::Channel, changed: &[&ferrobase_packages::plan::NativeLine]) -> OpRefused {
+    let details: Vec<String> = changed
+        .iter()
+        .map(|line| format!("{} {} {}: {}", channel.as_str(), line.platform, line.fingerprint, line.added.join(", ")))
+        .collect();
+    let mut refused = OpRefused::new(
+        "native_modules_changed",
+        format!(
+            "the packages of the new set need native modules that the binaries of these update lines do not have: {}. Build a new store binary with the modules, and pass --new-store-binary to go on: the operation then retires these lines, and their binaries get 426 update_app",
+            details.join("; ")
+        ),
+    );
+    refused.details = details;
+    refused
 }
 
 /// The release of the native bundle of one platform: its update id, or the code and the text of its failure.
@@ -444,7 +541,7 @@ impl Operations {
             AuthError::new(
                 "invalid_request",
                 400,
-                "the arguments are specs, dryRun, allowDataLoss, filesGone, skipMemoryCheck, keepPrebuiltNative, grants and grantAll",
+                "the arguments are specs, dryRun, allowDataLoss, filesGone, skipMemoryCheck, keepPrebuiltNative, newStoreBinary, grants and grantAll",
             )
         })?;
         if self.parts.prebuilt {
@@ -473,6 +570,7 @@ impl Operations {
             files_gone: arguments.files_gone,
             skip_memory_check: arguments.skip_memory_check,
             keep_prebuilt_native: arguments.keep_prebuilt_native,
+            new_store_binary: arguments.new_store_binary,
             grants,
             grant_all: arguments.grant_all,
             actor,
@@ -492,7 +590,7 @@ impl Operations {
                 if planned.npm_source.is_some() && !request.dry_run {
                     guard.trim = Some((app_dir.clone(), data.clone()));
                 }
-                self.native_plan(planned, &context, request.keep_prebuilt_native).await
+                self.native_plan(planned, &context, NativeAsk::of(&request)).await
             }
             Err(refused) => Err(refused),
         };
@@ -602,8 +700,10 @@ impl Operations {
         .await
         .map_err(|_| OpRefused::new("plan_internal_error", "the plan of the reload stopped"))??;
         let planned = plan.into_planned(app, settings.config, secret_keys, memory_need);
-        // A reload has no `--keep-prebuilt-native`: a change of the schema version of a prebuilt platform is refused.
-        let (planned, native) = self.native_plan(planned, &context, false).await?;
+        // A reload has no `--keep-prebuilt-native` and no `--new-store-binary`: a change of the schema version of a prebuilt
+        // platform, and a native module that an update line lacks, are refused.
+        let ask = NativeAsk { keep_prebuilt: false, new_store_binary: false, dry_run: false };
+        let (planned, native) = self.native_plan(planned, &context, ask).await?;
         // A stop that came during the plan: no row is begun (M1).
         if *self.stop.borrow() {
             return Err(stopped());
@@ -623,6 +723,7 @@ impl Operations {
             files_gone: false,
             skip_memory_check: false,
             keep_prebuilt_native: false,
+            new_store_binary: false,
             // A base set takes no grant: each app package gets what its manifest asks (ruling 11 of plan 4f).
             grants: Vec::new(),
             grant_all: false,
@@ -648,21 +749,54 @@ impl Operations {
     /// The native part of the plan (Task 14): the schema version of the new set (read on a blocking thread: it reads the
     /// migration files), the platforms to build, and the prebuilt platforms whose bundle the new schema version makes
     /// stale. Such a platform is refused with `prebuilt_native_stale` (its clients would get 4005 and find no update)
-    /// unless `keep` (`--keep-prebuilt-native`); with `keep` the plan names it in its warnings.
-    async fn native_plan(&self, mut planned: Planned, context: &Context, keep: bool) -> Result<(Planned, NativePlan), OpRefused> {
+    /// unless `--keep-prebuilt-native`; with it the plan names it in its warnings. Then the native check (ruling 19 of plan
+    /// 4e): with no `--native` it is skipped (one `info` line `native_check_skipped`); else the plan gets `nativeModules`,
+    /// and a line whose binaries lack a module of the new set refuses the plan with `native_modules_changed` unless
+    /// `--new-store-binary` (step 7 then retires the line) or `--dry-run`.
+    async fn native_plan(&self, mut planned: Planned, context: &Context, ask: NativeAsk) -> Result<(Planned, NativePlan), OpRefused> {
         let native = &self.parts.native;
         let prebuilt = &self.parts.prebuilt_platforms;
+        if native.platforms.is_empty() {
+            native_check_skipped("this server has no --native");
+        }
         if native.platforms.is_empty() && prebuilt.is_empty() {
             return Ok((planned, NativePlan::default()));
         }
-        let (planned_back, schema_version) = tokio::task::spawn_blocking(move || {
+        let channel = native.channel.clone().unwrap_or_else(crate::ota::Channel::production);
+        let (data, platforms) = (self.parts.data.clone(), native.platforms.clone());
+        let (planned_back, schema_version, lines) = tokio::task::spawn_blocking(move || {
             let version = backend::schema_version_of(&planned.new_app);
-            (planned, version)
+            let new = native_modules_of(&planned.new_app);
+            let lines = if platforms.is_empty() {
+                None
+            } else {
+                Some(native_lines(&data, &channel, &platforms, &new).map(|lines| ferrobase_packages::plan::NativeModules { new, lines }))
+            };
+            (planned, version, lines)
         })
         .await
         .map_err(|_| OpRefused::new("plan_internal_error", "the schema version of the new set was not computed"))?;
         planned = planned_back;
         let schema_version = schema_version.map_err(|error| OpRefused::new("plan_internal_error", format!("{error:#}")))?;
+        let channel = native.channel.clone().unwrap_or_else(crate::ota::Channel::production);
+        let mut retire = Vec::new();
+        if let Some(modules) = lines.transpose()? {
+            let changed = modules.changed_lines();
+            if !changed.is_empty() && !ask.new_store_binary && !ask.dry_run {
+                return Err(native_modules_changed(&channel, &changed));
+            }
+            if ask.new_store_binary {
+                for line in changed {
+                    let platform: Platform =
+                        line.platform.parse().map_err(|reason: String| OpRefused::new("plan_internal_error", reason))?;
+                    retire.push((platform, line.fingerprint.clone()));
+                }
+            }
+            let value = serde_json::to_value(&modules).map_err(|error| OpRefused::new("plan_internal_error", error.to_string()))?;
+            if let Some(plan) = planned.plan.as_object_mut() {
+                plan.insert("nativeModules".to_string(), value);
+            }
+        }
         let build: Vec<Platform> =
             native.platforms.iter().copied().filter(|platform| !prebuilt.contains(platform)).fold(Vec::new(), |mut platforms, platform| {
                 if !platforms.contains(&platform) {
@@ -674,7 +808,7 @@ impl Operations {
             if schema_version == context.live.current().schema_version { Vec::new() } else { prebuilt.clone() };
         if !stale_prebuilt.is_empty() {
             let names: Vec<String> = stale_prebuilt.iter().map(ToString::to_string).collect();
-            if !keep {
+            if !ask.keep_prebuilt {
                 let mut refused = OpRefused::new(
                     "prebuilt_native_stale",
                     format!(
@@ -693,7 +827,7 @@ impl Operations {
                 warnings.push(Value::String(warning));
             }
         }
-        Ok((planned, NativePlan { build, schema_version, stale_prebuilt }))
+        Ok((planned, NativePlan { build, schema_version, stale_prebuilt, retire }))
     }
 
     /// The build directory of the operation `id`.
@@ -1144,7 +1278,7 @@ impl Operations {
     /// `operation_release_failed`; a prebuilt bundle that the operation made stale (`--keep-prebuilt-native`) is one `warn`
     /// line `prebuilt_native_stale`. Each gives the error `{code, step: "publish", message}`: the new generation serves.
     async fn publish(&self, context: &Context, id: &str, native: &NativePlan, releases: Vec<PlatformRelease>) -> Result<(), Value> {
-        if native.build.is_empty() && native.stale_prebuilt.is_empty() {
+        if native.build.is_empty() && native.stale_prebuilt.is_empty() && native.retire.is_empty() {
             return Ok(());
         }
         #[cfg(feature = "test-support")]
@@ -1160,7 +1294,9 @@ impl Operations {
                 releases.push((*platform, Err(("release_failed".to_string(), "the hold ended before the release".to_string()))));
             }
         }
-        if releases.iter().any(|(_, release)| release.is_ok())
+        let released: Vec<String> = releases.iter().filter_map(|(_, release)| release.as_ref().ok().cloned()).collect();
+        let (retired, retire_failures) = self.retire_lines(id, &native.retire, released).await;
+        if (releases.iter().any(|(_, release)| release.is_ok()) || retired)
             && let Some(service) = &self.parts.ota
         {
             service.reload().await;
@@ -1204,6 +1340,15 @@ impl Operations {
             tracing::warn!(event = "prebuilt_native_stale", operation = %id, "prebuilt_native_stale: {message}");
             error = error.or_else(|| Some(step_error("prebuilt_native_stale", "publish", &message)));
         }
+        if let Some((code, _)) = retire_failures.first() {
+            let texts: Vec<&str> = retire_failures.iter().map(|(_, text)| text.as_str()).collect();
+            let message = format!(
+                "the update lines whose binaries lack a native module of the new set were not retired: {}. Their binaries still get the update of before; retire each with `ferrobase ota retire`",
+                texts.join("; ")
+            );
+            tracing::error!(event = "native_line_retire_failed", operation = %id, code = %code, "native_line_retire_failed: {message}");
+            error = error.or_else(|| Some(step_error(code, "publish", &message)));
+        }
         match error {
             Some(error) => {
                 step_line(id, "publish", "failed");
@@ -1213,6 +1358,57 @@ impl Operations {
                 step_line(id, "publish", "ok");
                 Ok(())
             }
+        }
+    }
+
+    /// Step 7, after the release: retires each update line of `lines` (`--new-store-binary`, ruling 19 of plan 4e), so a
+    /// binary of that fingerprint gets 426 `update_app`. A line whose current release is one that this operation released
+    /// (`released`) is kept: the build of the new set gave the binary of the app that fingerprint, so its binaries have
+    /// the modules. Gives whether a line was retired, and the code and the text of each failure.
+    async fn retire_lines(&self, id: &str, lines: &[(Platform, String)], released: Vec<String>) -> (bool, Vec<(String, String)>) {
+        if lines.is_empty() {
+            return (false, Vec::new());
+        }
+        let (data, lines) = (self.parts.data.clone(), lines.to_vec());
+        let channel = self.parts.native.channel.clone().unwrap_or_else(crate::ota::Channel::production);
+        let operation = id.to_string();
+        let retire = move || {
+            let store = crate::ota::Store::open(&data);
+            let mut retired = false;
+            let mut failures = Vec::new();
+            for (platform, fingerprint) in lines {
+                let current = store.read_index().map(|index| {
+                    index
+                        .channels
+                        .get(channel.as_str())
+                        .and_then(|platforms| platforms.get(platform.as_str()))
+                        .and_then(|found| found.get(&fingerprint))
+                        .map(|line| line.current.clone())
+                });
+                match current {
+                    Ok(Some(current)) if released.contains(&current) => {
+                        tracing::info!(operation = %operation, %platform, %fingerprint, "native_line_kept: the operation released to the line {platform} {fingerprint}, so its binaries have the native modules of the new set");
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        failures.push((error.code().to_string(), format!("{platform} {fingerprint}: {error}")));
+                        continue;
+                    }
+                }
+                match store.retire(&channel, platform, &fingerprint) {
+                    Ok(()) => {
+                        retired = true;
+                        tracing::info!(operation = %operation, %platform, %fingerprint, "native_line_retired: the binaries of the line {platform} {fingerprint} lack a native module of the new set; they get 426 update_app");
+                    }
+                    Err(error) => failures.push((error.code().to_string(), format!("{platform} {fingerprint}: {error}"))),
+                }
+            }
+            (retired, failures)
+        };
+        match blocking(retire).await {
+            Ok(done) => done,
+            Err(error) => (false, vec![("native_line_retire_failed".to_string(), error.message)]),
         }
     }
 

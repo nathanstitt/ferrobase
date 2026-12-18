@@ -945,6 +945,13 @@ impl Step {
         if found == self.react {
             return Ok(());
         }
+        // A file outside the app with no React of its own (an operator package, a sibling repository with no
+        // `node_modules`): the build resolves its React imports from the app (`sources::one_copy_origin`), so the import
+        // of the runtime gets the app's copy too.
+        let outside = crate::sources::one_copy_origin(&self.app, &path.to_string_lossy(), "react/compiler-runtime").is_some();
+        if found.is_none() && outside {
+            return Ok(());
+        }
         let describe = |root: &Option<PathBuf>| match root {
             Some(root) => {
                 let version = root_version(root, "react").unwrap_or_else(|_| "with no version".into());
