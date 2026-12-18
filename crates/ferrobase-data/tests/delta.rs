@@ -438,15 +438,30 @@ fn the_row_limits_of_the_options_bound_the_delta_and_the_snapshot() {
     assert_eq!(ordered.unwrap_err(), QueryError::TooManyRows { limit: 4 });
 }
 
-/// The reads ask for one row more than the limit: the largest limit must not overflow that `+ 1`, nor the
-/// `LIMIT` of the statement.
+/// Final review of 4e, M5: a row limit is from 1 to the limit of the spec. `RowLimits::new` refuses 0 and a value above
+/// 10 000 with `row_limits_invalid`, and so does `Database::open` for the same values in `Options`. The twin: 1 and
+/// 10 000 are accepted.
+#[test]
+fn a_row_limit_is_from_1_to_the_limit_of_the_spec() {
+    for (snapshot_rows, delta_entries) in [(0, 5), (5, 0), (MAX_SNAPSHOT_ROWS + 1, 5), (5, MAX_DELTA_ENTRIES + 1), (usize::MAX, usize::MAX)] {
+        let error = RowLimits::new(snapshot_rows, delta_entries).unwrap_err();
+        assert!(error.to_string().starts_with("row_limits_invalid: "), "{error}");
+        let dir = tempfile::tempdir().unwrap();
+        let options = Options { row_limits: RowLimits { snapshot_rows, delta_entries }, ..Options::default() };
+        let opened = Database::open(&dir.path().join("data"), schema(), options);
+        let error = opened.err().unwrap_or_else(|| panic!("({snapshot_rows}, {delta_entries}) opened"));
+        assert!(error.to_string().starts_with("row_limits_invalid: "), "{error}");
+        assert!(!dir.path().join("data").exists(), "a refused open makes no data directory");
+    }
+    assert_eq!(RowLimits::new(1, 1).unwrap(), RowLimits { snapshot_rows: 1, delta_entries: 1 });
+    assert_eq!(RowLimits::new(MAX_SNAPSHOT_ROWS, MAX_DELTA_ENTRIES).unwrap(), RowLimits::default());
+}
+
+/// The reads ask for one row more than the limit: the largest limit reads every row.
 #[test]
 fn the_largest_row_limits_read_every_row() {
     let dir = tempfile::tempdir().unwrap();
-    let db = open_with(
-        dir.path(),
-        Options { row_limits: RowLimits { snapshot_rows: usize::MAX, delta_entries: usize::MAX }, ..Options::default() },
-    );
+    let db = open_with(dir.path(), Options { row_limits: RowLimits::new(MAX_SNAPSHOT_ROWS, MAX_DELTA_ENTRIES).unwrap(), ..Options::default() });
     let alice = user(&test_id("alice"));
     db.write(&alice, many(0, 3)).unwrap(); // seq 1
     db.write(&alice, vec![delete(&test_id("m00000"))]).unwrap(); // seq 2

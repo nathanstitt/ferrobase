@@ -467,6 +467,35 @@ impl Default for RowLimits {
     }
 }
 
+impl RowLimits {
+    /// The limits `snapshot_rows` and `delta_entries`, each from 1 to the limit of the spec ([`MAX_SNAPSHOT_ROWS`],
+    /// [`MAX_DELTA_ENTRIES`]); `Database::open` makes the same check of `Options::row_limits`.
+    ///
+    /// # Errors
+    /// [`RowLimitsInvalid`] (`row_limits_invalid`) for 0 or a value above the limit of the spec.
+    pub fn new(snapshot_rows: usize, delta_entries: usize) -> Result<RowLimits, RowLimitsInvalid> {
+        RowLimits { snapshot_rows, delta_entries }.checked()
+    }
+
+    /// The limits when each is from 1 to the limit of the spec.
+    fn checked(self) -> Result<RowLimits, RowLimitsInvalid> {
+        let good = (1..=MAX_SNAPSHOT_ROWS).contains(&self.snapshot_rows) && (1..=MAX_DELTA_ENTRIES).contains(&self.delta_entries);
+        if good { Ok(self) } else { Err(RowLimitsInvalid { snapshot_rows: self.snapshot_rows, delta_entries: self.delta_entries }) }
+    }
+}
+
+/// A row limit of 0 or above the limit of the spec (final review of 4e, M5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "row_limits_invalid: a snapshot limit and a delta limit are each from 1 to 10000; these are {snapshot_rows} rows and {delta_entries} entries"
+)]
+pub struct RowLimitsInvalid {
+    /// The snapshot limit that was given.
+    pub snapshot_rows: usize,
+    /// The delta limit that was given.
+    pub delta_entries: usize,
+}
+
 /// What changed for a subscription after a sequence number N (spec section 8): applied to the rows that
 /// the client held at N (upsert `rows`, remove `deletes`), it gives the rows of a snapshot at `seq`.
 #[derive(Debug, Clone, PartialEq)]
@@ -979,6 +1008,9 @@ pub enum OpenError {
     /// `Options::seed` is set and `Options::clock` is not the clock of that seed.
     #[error("seed_clock_mismatch: the clock of the database is not the clock of its seed source")]
     SeedClockMismatch,
+    /// `Options::row_limits` has a limit of 0 or above the limit of the spec.
+    #[error(transparent)]
+    RowLimits(#[from] RowLimitsInvalid),
     /// The OS gave no random bytes for the database id.
     #[error("cannot make a database id")]
     Random(#[source] getrandom::Error),
@@ -5157,6 +5189,7 @@ impl Database {
     /// An invalid schema, a directory or database file that cannot be opened, or a writer thread that cannot start.
     pub fn open(dir: &Path, mut schema: Schema, options: Options) -> Result<Database, OpenError> {
         schema.validate()?;
+        options.row_limits.checked()?;
         // Only the data pointers: two pointers to one object can have two vtables.
         if options.seed.as_ref().is_some_and(|seed| Arc::as_ptr(&seed.clock()).cast::<()>() != Arc::as_ptr(&options.clock).cast::<()>()) {
             return Err(OpenError::SeedClockMismatch);
