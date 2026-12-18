@@ -990,6 +990,20 @@ async fn a_stored_token_reaches_the_registry() {
     assert!(!packuments.is_empty() && packuments.iter().all(|request| request.authorized), "{packuments:?}");
 }
 
+// ---- a bare name ----
+
+/// `install <bare name>` that is not a Rust package of the binary is `package_source_later`; its text names the two npm
+/// forms of the name too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_name_suggests_the_npm_forms() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    let refused = fixture.op(&["install", "todo"], &registry_env(&registry)).refused("package_source_later");
+    let text = refused["message"].as_str().unwrap();
+    assert!(text.contains("`npm:todo`") && text.contains("`todo@latest`"), "{refused}");
+    assert!(registry.requests().is_empty(), "a bare name reads no registry");
+}
+
 // ---- a republished version ----
 
 /// A module entry that is left from an earlier state (here: the rows of `todo` are gone from the database, its entry is

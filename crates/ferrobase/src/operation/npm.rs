@@ -92,9 +92,14 @@ fn classify(request: &OpRequest, installed: &[PackageRow]) -> Result<Work, PlanR
         match (request.kind, spec) {
             (_, Spec::Npm(install)) => {
                 if let Some(row) = installed.iter().find(|row| npm_of(row).as_deref() == Some(install.name.as_str())) {
+                    let change = if row.origin == Origin::App.as_str() {
+                        "it comes from the app: change it in the package.json of the app (its dependencies and `ferrobase.packages`), then deploy"
+                    } else {
+                        "upgrade or downgrade it"
+                    };
                     return Err(refusal(
                         "package_installed",
-                        format!("{} is installed as the package {}; upgrade or downgrade it", install.name.as_str(), row.name),
+                        format!("{} is installed as the package {}; {change}", install.name.as_str(), row.name),
                     ));
                 }
                 work.asked.push(Asked { npm: install.name.clone(), request: install.request.clone(), package: None });
@@ -573,6 +578,50 @@ mod tests {
         };
         let error = scratch_npm(&source, &plan).unwrap_err();
         assert!(format!("{error:#}").contains("no lock row for crm-lib@1.0.0"), "{error:#}");
+    }
+
+    fn installed_row(origin: Origin) -> PackageRow {
+        PackageRow {
+            name: "crm".to_string(),
+            kind: "js".to_string(),
+            origin: origin.as_str().to_string(),
+            version: "1.0.0".to_string(),
+            source: json!({ "npm": "@acme/crm", "integrity": null }).to_string(),
+            manifest: "{}".to_string(),
+            schema: None,
+            grants: "{}".to_string(),
+            installed_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn install_of(text: &str) -> OpRequest {
+        OpRequest {
+            kind: OpKind::Install,
+            specs: vec![Spec::parse(OpKind::Install, text).unwrap()],
+            dry_run: false,
+            allow_data_loss: false,
+            files_gone: false,
+            skip_memory_check: false,
+            keep_prebuilt_native: false,
+            grants: Vec::new(),
+            grant_all: false,
+            actor: super::super::request::Actor::Cli,
+        }
+    }
+
+    /// `package_installed` tells what changes the package: an operator package is upgraded or downgraded; a package of the
+    /// app changes with `ferrobase.packages` of its `package.json` (an upgrade of it is `package_origin_app`).
+    #[test]
+    fn package_installed_names_the_way_to_change_the_package() {
+        let Err(operator) = classify(&install_of("@acme/crm"), &[installed_row(Origin::Operator)]) else { panic!("refused") };
+        assert_eq!(operator.code, "package_installed");
+        assert!(operator.details[0].contains("upgrade or downgrade it"), "{:?}", operator.details);
+        let Err(app) = classify(&install_of("@acme/crm"), &[installed_row(Origin::App)]) else { panic!("refused") };
+        assert_eq!(app.code, "package_installed");
+        let text = &app.details[0];
+        assert!(text.contains("ferrobase.packages") && text.contains("package.json"), "{text}");
+        assert!(!text.contains("upgrade") && !text.contains("downgrade"), "{text}");
     }
 
     /// A database with no `_package_lock` table yet: the trim still removes the store entries that the operation fetched.

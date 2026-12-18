@@ -345,7 +345,9 @@ async fn asked(app_dir: &Path, data: &Path, request: &OpRequest, rows: &[Package
             (OpKind::Install, Spec::Name(name) | Spec::NameAt(name, _)) => {
                 return Err(OpRefused::new(
                     "package_source_later",
-                    format!("{name} is not a Rust package of this binary; give the path of a local package directory"),
+                    format!(
+                        "{name} is not a Rust package of this binary; give the path of a local package directory, or `npm:{name}` or `{name}@latest` for the npm package {name}"
+                    ),
                 ));
             }
             (kind, spec) => {
