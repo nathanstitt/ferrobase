@@ -926,12 +926,17 @@ impl Step {
     }
 
     /// Fails when the `react` package that the directory of the compiled file `path` finds is not the app's:
-    /// the file's import of `react/compiler-runtime` resolves from that directory.
+    /// the file's import of `react/compiler-runtime` resolves from that directory. A file outside the app (a package
+    /// that the app links from another directory, an operator package) passes: the build resolves its imports of React,
+    /// the runtime included, from the app (`sources::one_copy_origin`), whatever React its own directory has.
     ///
     /// # Errors
     ///
     /// [`BuildError::ReactCompilerOtherReact`], or [`BuildError::Io`] when a directory cannot be read.
     fn check_one_react(&self, path: &Path, file: &str) -> Result<(), BuildError> {
+        if crate::sources::one_copy_origin(&self.app, &path.to_string_lossy(), "react/compiler-runtime").is_some() {
+            return Ok(());
+        }
         let dir = path.parent().unwrap_or(path);
         let cached = self.react_of_dir.lock().unwrap_or_else(PoisonError::into_inner).get(dir).cloned();
         let found = match cached {
@@ -943,13 +948,6 @@ impl Step {
             }
         };
         if found == self.react {
-            return Ok(());
-        }
-        // A file outside the app with no React of its own (an operator package, a sibling repository with no
-        // `node_modules`): the build resolves its React imports from the app (`sources::one_copy_origin`), so the import
-        // of the runtime gets the app's copy too.
-        let outside = crate::sources::one_copy_origin(&self.app, &path.to_string_lossy(), "react/compiler-runtime").is_some();
-        if found.is_none() && outside {
             return Ok(());
         }
         let describe = |root: &Option<PathBuf>| match root {
