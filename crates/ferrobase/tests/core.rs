@@ -8,10 +8,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    sync::{Arc, Mutex},
 };
 
 use ferrobase_data::{
-    CollectionName, Database, Expr, FieldType, Op, Options, PackageName, Row, RowRule, Scalar, Schema, User, Value, test_id,
+    Authority, CollectionName, Commit, Database, Expr, FieldType, OldRow, Op, Options, PackageName, Row, RowRule, Scalar, Schema, User,
+    Value, test_id,
 };
 use ferrobase_migrate::{Decisions, MigrationFile, PackageMigrations, Shape, compare, generate, read_shape, render, up, wanted_shape};
 
@@ -108,7 +110,8 @@ fn the_core_schema_has_users_with_the_auth_fields_that_no_client_writes() {
 fn manager_roles_fill_the_marker() {
     use ferrobase::core_package::{COMPILED_SCHEMA, MANAGER_ROLES_MARKER, compiled_schema, fill_manager_roles, schema};
     assert_eq!(MANAGER_ROLES_MARKER, "$managerRoles");
-    assert_eq!(COMPILED_SCHEMA.matches(MANAGER_ROLES_MARKER).count(), PRIVATE_FIELDS.len(), "one marker in each private field's rule");
+    // One marker in each private field's rule, and one in each of the 3 write rules of the 2 group collections.
+    assert_eq!(COMPILED_SCHEMA.matches(MANAGER_ROLES_MARKER).count(), PRIVATE_FIELDS.len() + 2 * 3);
     let filled = compiled_schema(&roles(&["owner", "admin"])).expect("filled");
     assert!(!filled.contains(MANAGER_ROLES_MARKER), "{filled}");
     let users = &schema(&roles(&["owner", "admin"])).expect("valid").collections[&users_name()];
@@ -281,11 +284,11 @@ fn the_last_core_migration_is_what_the_generator_gives_from_the_files_before_it(
     let files = core_files();
     assert_eq!(
         files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(),
-        ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql"]
+        ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0005_groups.sql"]
     );
     let text = generated_from(&shape_after(files.len() - 1), &schema, &PackageName::core());
     let refresh = "run the tests with FERROBASE_BLESS=1 to write it again";
-    assert_file(&Path::new(CORE).join("migrations/0004_users_auth.sql"), &text, refresh);
+    assert_file(&Path::new(CORE).join("migrations/0005_groups.sql"), &text, refresh);
 }
 
 #[test]
@@ -344,4 +347,286 @@ fn the_core_schema_of_the_sync_test_server_is_the_core_schema() {
     let test_server: serde_json::Value = serde_json::from_str(ferrobase_sync::test_support::CORE_SCHEMA).expect("json");
     let core: serde_json::Value = serde_json::from_str(ferrobase::core_package::COMPILED_SCHEMA).expect("json");
     assert_eq!(test_server, core);
+}
+
+fn groups_name() -> CollectionName {
+    CollectionName::parse("user_groups").expect("name")
+}
+
+fn members_name() -> CollectionName {
+    CollectionName::parse("group_members").expect("name")
+}
+
+fn rule(json: &str) -> Option<RowRule> {
+    Some(RowRule::Pure(serde_json::from_str(json).expect("rule")))
+}
+
+const NOT_GUEST: &str = r#"{"_user":{"role":{"_neq":"guest"}}}"#;
+
+fn managers(list: &str) -> String {
+    format!(r#"{{"_user":{{"role":{{"_in":{list}}}}}}}"#)
+}
+
+/// B1 and G1: the compiled core schema has `groups` and `group_members` with their fields, indexes and rules; the
+/// marker is in each write rule, and the roles of the setting replace it.
+#[test]
+fn the_core_schema_has_groups_and_members() {
+    use ferrobase::core_package::{COMPILED_SCHEMA, MANAGER_ROLES_MARKER, schema};
+    let schema_with = |list: &[&str]| schema(&roles(list)).expect("valid");
+    let filled = schema_with(&["owner", "admin"]);
+
+    let groups = &filled.collections[&groups_name()];
+    let names: BTreeSet<&str> = groups.fields.keys().map(String::as_str).collect();
+    assert_eq!(names, BTreeSet::from(["id", "name", "description"]));
+    assert_eq!((groups.fields["name"].field_type.clone(), groups.fields["name"].required), (FieldType::Text, true));
+    assert_eq!((groups.fields["description"].field_type.clone(), groups.fields["description"].nullable()), (FieldType::Text, true));
+    let unique = |fields: &[&str]| ferrobase_data::Index { fields: fields.iter().map(|name| (*name).to_string()).collect(), unique: true };
+    assert_eq!(groups.indexes, [unique(&["name"])]);
+
+    let members = &filled.collections[&members_name()];
+    let names: BTreeSet<&str> = members.fields.keys().map(String::as_str).collect();
+    assert_eq!(names, BTreeSet::from(["id", "group_id", "user"]));
+    for (field, target) in [("group_id", "user_groups"), ("user", "users")] {
+        let found = &members.fields[field];
+        let expected =
+            FieldType::Relation { target: CollectionName::parse(target).expect("name"), on_delete: ferrobase_data::OnDelete::Cascade };
+        assert_eq!((found.field_type.clone(), found.required), (expected, true), "{field}");
+    }
+    assert_eq!(members.indexes, [unique(&["group_id", "user"]), ferrobase_data::Index { fields: vec!["user".into()], unique: false }]);
+
+    // The read rule is "not a guest"; each write rule holds the marker in the compiled text.
+    let compiled: serde_json::Value = serde_json::from_str(COMPILED_SCHEMA).expect("json");
+    let marker_rule: serde_json::Value = serde_json::from_str(&managers(&format!(r#"["{MANAGER_ROLES_MARKER}"]"#))).expect("json");
+    let not_guest: serde_json::Value = serde_json::from_str(NOT_GUEST).expect("json");
+    for name in ["user_groups", "group_members"] {
+        let rules = &compiled["collections"][name]["rules"];
+        assert_eq!(rules["read"], not_guest, "{name}");
+        for kind in ["create", "update", "delete"] {
+            assert_eq!(rules[kind], marker_rule, "{name} {kind}");
+        }
+    }
+    // The roles of the setting fill it; the empty setting gives the empty list.
+    for (list, json) in [(vec!["owner", "admin"], r#"["owner","admin"]"#), (vec!["lead"], r#"["lead"]"#), (vec![], "[]")] {
+        let schema = schema_with(&list);
+        for name in [groups_name(), members_name()] {
+            let rules = &schema.collections[&name].rules;
+            assert_eq!(rules.read, rule(NOT_GUEST), "{name}");
+            for found in [&rules.create, &rules.update, &rules.delete] {
+                assert_eq!(*found, rule(&managers(json)), "{name} {json}");
+            }
+        }
+    }
+}
+
+const GROUP_ROLES: [&str; 5] = ["owner", "admin", "lead", "member", "guest"];
+
+/// A database with the core schema and migrations, `managers` as the manager roles, one user for each role in
+/// `GROUP_ROLES` (named by the role), and the group `g0` with the member `m0` (the user `member`). The commits go to
+/// `commits`.
+fn groups_database(dir: &Path, managers: &[&str], commits: Arc<Mutex<Vec<Arc<Commit>>>>) -> Database {
+    let schema = ferrobase::core_package::schema(&roles(managers)).expect("valid");
+    let on_commit = Box::new(move |commit: Arc<Commit>| commits.lock().expect("lock").push(commit));
+    let db = Database::open(dir, schema, Options { on_commit, ..Options::default() }).expect("open");
+    db.with_writer(|conn| up(conn, &[ferrobase::core_package::migrations()]).map(|_| ())).expect("writer").expect("migrations");
+    let ops = GROUP_ROLES
+        .iter()
+        .map(|role| Op::Insert { collection: users_name(), row: user_row(role, role) })
+        .chain([insert_group("g0", "seed"), insert_member("m0", "g0", "member")])
+        .collect();
+    db.write_as(&Authority::Full, ops).expect("seed");
+    db
+}
+
+fn user_row(name: &str, role: &str) -> Row {
+    [
+        ("id", Value::Text(test_id(name))),
+        ("name", Value::Text(name.into())),
+        ("role", Value::Text(role.into())),
+        ("email", Value::Null),
+        ("username", Value::Null),
+        ("email_verified", Value::Bool(false)),
+        ("disabled", Value::Bool(false)),
+        ("superuser", Value::Bool(false)),
+    ]
+    .map(|(key, value)| (key.to_string(), value))
+    .into()
+}
+
+fn insert_group(id: &str, name: &str) -> Op {
+    let row = [("id", Value::Text(test_id(id))), ("name", Value::Text(name.into())), ("description", Value::Null)]
+        .map(|(key, value)| (key.to_string(), value))
+        .into();
+    Op::Insert { collection: groups_name(), row }
+}
+
+fn insert_member(id: &str, group: &str, user: &str) -> Op {
+    let row = [("id", Value::Text(test_id(id))), ("group_id", Value::Text(test_id(group))), ("user", Value::Text(test_id(user)))]
+        .map(|(key, value)| (key.to_string(), value))
+        .into();
+    Op::Insert { collection: members_name(), row }
+}
+
+fn set(collection: CollectionName, id: &str, field: &str, value: Value) -> Op {
+    Op::Update { collection, id: test_id(id).into(), set: [(field.to_string(), value)].into() }
+}
+
+fn delete(collection: CollectionName, id: &str) -> Op {
+    Op::Delete { collection, id: test_id(id).into() }
+}
+
+/// The ids of the rows of `groups` and of `group_members`, read with full authority (raw SQL).
+fn stored(db: &Database) -> (Vec<String>, Vec<String>) {
+    db.with_writer(|conn| {
+        let ids = |sql: &str| -> rusqlite::Result<Vec<String>> { conn.prepare(sql)?.query_map([], |row| row.get(0))?.collect() };
+        Ok::<_, rusqlite::Error>((ids("SELECT id FROM user_groups ORDER BY id")?, ids("SELECT id FROM group_members ORDER BY id")?))
+    })
+    .expect("writer")
+    .expect("rows")
+}
+
+/// The writes of G2, each a batch of its own: a manager passes them in this order, so each is valid when it runs.
+fn group_writes() -> Vec<(&'static str, Op)> {
+    vec![
+        ("insert group", insert_group("gx", "extra")),
+        ("insert member", insert_member("mx", "g0", "lead")),
+        ("update group", set(groups_name(), "g0", "description", Value::Text("changed".into()))),
+        ("update member", set(members_name(), "m0", "user", Value::Text(test_id("guest")))),
+        ("delete member", delete(members_name(), "m0")),
+        ("delete group", delete(groups_name(), "g0")),
+    ]
+}
+
+/// G2: only a user whose role is in the manager roles writes `groups` and `group_members`.
+#[test]
+fn only_managers_write_groups() {
+    let seeded = (vec![test_id("g0")], vec![test_id("m0")]);
+    let mut done = 0;
+    // (the manager roles, the roles that write)
+    let cases: [(&[&str], &[&str]); 3] = [(&["lead"], &["lead"]), (&["owner", "admin"], &["owner", "admin"]), (&[], &[])];
+    for (managers, writers) in cases {
+        for role in GROUP_ROLES {
+            let dir = tempfile::tempdir().expect("dir");
+            let db = groups_database(dir.path(), managers, Arc::default());
+            for (label, op) in group_writes() {
+                let result = db.write(&person(role, role), vec![op]);
+                if writers.contains(&role) {
+                    result.unwrap_or_else(|error| panic!("{role} {label} with managers {managers:?}: {error}"));
+                } else {
+                    let error = result.expect_err("refused");
+                    // A guest cannot read the stored row, so its update or delete finds no row: `not_found`, which
+                    // reveals nothing that the guest could not read, and changes nothing.
+                    let finds_no_row = role == "guest" && (label.starts_with("update") || label.starts_with("delete"));
+                    let code = if finds_no_row { "not_found" } else { "rule_denied" };
+                    assert_eq!(error.code(), code, "{role} {label} with managers {managers:?}");
+                }
+                done += 1;
+            }
+            let after = stored(&db);
+            if writers.contains(&role) {
+                // `g0` is deleted last, and its delete takes `mx` with it.
+                assert_eq!(after, (vec![test_id("gx")], Vec::<String>::new()), "{role} with managers {managers:?}");
+            } else {
+                assert_eq!(after, seeded, "{role} with managers {managers:?}");
+            }
+        }
+    }
+    assert_eq!(done, cases.len() * GROUP_ROLES.len() * group_writes().len());
+}
+
+/// G3: a guest reads no row of either collection; a member reads each row (the twin).
+#[test]
+fn guests_do_not_read_groups() {
+    let dir = tempfile::tempdir().expect("dir");
+    let db = groups_database(dir.path(), &["owner", "admin"], Arc::default());
+    for name in [groups_name(), members_name()] {
+        let member = db.query(&person("member", "member"), &name, None).expect("query").rows;
+        assert_eq!(member.len(), 1, "{name}: a member reads the seeded row");
+        let guest = db.query(&person("guest", "guest"), &name, None).expect("query").rows;
+        assert!(guest.is_empty(), "{name}: {guest:?}");
+    }
+}
+
+/// The `group_members` ids that a commit deleted, and the other collections of its changes.
+fn deleted_members(commit: &Commit) -> Vec<String> {
+    let mut ids: Vec<String> = commit
+        .changes
+        .iter()
+        .filter(|change| change.collection == members_name() && change.new.is_none())
+        .filter_map(|change| match &change.old {
+            OldRow::Row(row) => match row.get("id") {
+                Some(Value::Text(id)) => Some(id.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// B4 and G4: a deleted user, and a deleted group, take their membership rows in the same commit.
+#[test]
+fn a_deleted_user_or_group_leaves_no_member_row() {
+    let dir = tempfile::tempdir().expect("dir");
+    let commits: Arc<Mutex<Vec<Arc<Commit>>>> = Arc::default();
+    let db = groups_database(dir.path(), &["owner", "admin"], commits.clone());
+    // `lead` is in `g0` (as `member` is) and in a second group `g1`; `guest` is in `g1` only.
+    let setup = vec![
+        insert_group("g1", "second"),
+        insert_member("m1", "g0", "lead"),
+        insert_member("m2", "g1", "lead"),
+        insert_member("m3", "g1", "guest"),
+    ];
+    db.write_as(&Authority::Full, setup).expect("setup");
+    let before = commits.lock().expect("lock").len();
+    db.write_as(&Authority::Full, vec![delete(users_name(), "lead")]).expect("delete user");
+    {
+        let commits = commits.lock().expect("lock");
+        assert_eq!(commits.len(), before + 1, "one commit");
+        let last = commits.last().expect("commit");
+        assert_eq!(deleted_members(last), [test_id("m1"), test_id("m2")], "both rows of the user go in the commit");
+    }
+    let (groups, members) = stored(&db);
+    assert_eq!(groups, [test_id("g0"), test_id("g1")]);
+    assert_eq!(members, [test_id("m0"), test_id("m3")], "the rows of the other users stay");
+
+    // A group with three members: `g2`.
+    let setup = vec![
+        insert_group("g2", "third"),
+        insert_member("n1", "g2", "owner"),
+        insert_member("n2", "g2", "admin"),
+        insert_member("n3", "g2", "member"),
+    ];
+    db.write_as(&Authority::Full, setup).expect("setup");
+    let before = commits.lock().expect("lock").len();
+    db.write_as(&Authority::Full, vec![delete(groups_name(), "g2")]).expect("delete group");
+    {
+        let commits = commits.lock().expect("lock");
+        assert_eq!(commits.len(), before + 1, "one commit");
+        let last = commits.last().expect("commit");
+        assert_eq!(deleted_members(last), [test_id("n1"), test_id("n2"), test_id("n3")]);
+    }
+    let (groups, members) = stored(&db);
+    assert_eq!(groups, [test_id("g0"), test_id("g1")]);
+    assert_eq!(members, [test_id("m0"), test_id("m3")], "the rows of the other groups stay");
+}
+
+/// G5: a group name is unique (by bytes), and so is a (`group`, `user`) pair.
+#[test]
+fn a_name_and_a_pair_are_unique() {
+    let dir = tempfile::tempdir().expect("dir");
+    let db = groups_database(dir.path(), &["owner", "admin"], Arc::default());
+    db.write(&person("owner", "owner"), vec![insert_group("t1", "team")]).expect("first");
+    let taken = |error: ferrobase_data::WriteError, collection: CollectionName, fields: &[&str]| {
+        let expected = ferrobase_data::WriteError::Taken { collection, fields: fields.iter().map(|name| (*name).to_string()).collect() };
+        assert_eq!(error, expected);
+        assert_eq!(error.code(), "conflict");
+    };
+    let error = db.write(&person("owner", "owner"), vec![insert_group("t2", "team")]).expect_err("taken");
+    taken(error, groups_name(), &["name"]);
+    db.write(&person("owner", "owner"), vec![insert_group("t3", "Team")]).expect("a name with another case is another name");
+    // `m0` is the pair (`g0`, `member`); the same pair under a new id is refused, another user passes.
+    let error = db.write(&person("owner", "owner"), vec![insert_member("m9", "g0", "member")]).expect_err("taken");
+    taken(error, members_name(), &["group_id", "user"]);
+    db.write(&person("owner", "owner"), vec![insert_member("m8", "g0", "lead")]).expect("another user in the same group");
 }

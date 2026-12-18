@@ -156,3 +156,13 @@ fn each_core_path_word_that_a_package_can_take_is_a_reserved_mount() {
         assert!(PackageName::parse(mount).is_ok(), "{mount} is a reserved name of the core already; it needs no reserved mount");
     }
 }
+
+/// R5 (plan core-groups): a package named `group` would own the table `group_members`, and one named `groups` the
+/// table `groups`, so both names are reserved. The twin: a name that no core table uses passes.
+#[test]
+fn group_names_are_reserved() {
+    for name in ["group", "groups"] {
+        assert_eq!(PackageName::parse(name), Err(NameError::ReservedPackage(name.to_string())), "{name}");
+    }
+    assert!(PackageName::parse("grouper").is_ok());
+}

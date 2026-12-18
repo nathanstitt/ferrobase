@@ -39,6 +39,12 @@ import { FerrobaseError } from '../src/protocol.ts'
 /** The read rule of a private field of `users`: the user, or a manager (spec 1c, section 5.1). */
 const PRIVATE = { _or: [{ id: { _eq: { _user: 'id' } } }, { _user: { role: { _in: ['$managerRoles'] } } }] }
 
+/** The read rule of the group collections: a user whose role is not `guest`. */
+const NOT_GUEST = { _user: { role: { _neq: 'guest' } } }
+
+/** The write rule of the group collections: a manager. */
+const MANAGERS = { _user: { role: { _in: ['$managerRoles'] } } }
+
 /** The compiled core schema: `users` with the fields and rules of spec 1c, section 5.1. */
 const CORE_COMPILED = {
     formatVersion: 6,
@@ -55,6 +61,22 @@ const CORE_COMPILED = {
             },
             indexes: [],
             rules: { read: {}, create: null, update: null, delete: null },
+        },
+        user_groups: {
+            fields: { name: { type: 'text', required: true }, description: { type: 'text', required: false } },
+            indexes: [{ fields: ['name'], unique: true }],
+            rules: { read: NOT_GUEST, create: MANAGERS, update: MANAGERS, delete: MANAGERS },
+        },
+        group_members: {
+            fields: {
+                group_id: { type: 'relation', target: 'user_groups', onDelete: 'cascade', required: true },
+                user: { type: 'relation', target: 'users', onDelete: 'cascade', required: true },
+            },
+            indexes: [
+                { fields: ['group_id', 'user'], unique: true },
+                { fields: ['user'], unique: false },
+            ],
+            rules: { read: NOT_GUEST, create: MANAGERS, update: MANAGERS, delete: MANAGERS },
         },
     },
 }
@@ -994,9 +1016,10 @@ describe('the JSON form of the compiled schema (format 6)', () => {
         expect(coreSchema.compiled).toEqual(CORE_COMPILED)
         // The server hashes the text of the compiled file, so the order of the fields is part of the result.
         expect(Object.keys(coreSchema.compiled.collections.users?.fields ?? {})).toEqual(['name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser'])
-        // The server fills the marker of each private field's read rule; the marker is in no other place.
+        // The server fills the marker of each private field's read rule and of each write rule of the 2 group
+        // collections; the marker is in no other place.
         const text = JSON.stringify(coreSchema.compiled)
-        expect(text.split(JSON.stringify(MANAGER_ROLES_MARKER)).length - 1).toBe(6)
+        expect(text.split(JSON.stringify(MANAGER_ROLES_MARKER)).length - 1).toBe(6 + 2 * 3)
     })
 
     it('a rule with no JSON form fails with the collection and the rule in the message', () => {

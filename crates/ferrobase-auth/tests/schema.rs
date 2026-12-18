@@ -26,7 +26,8 @@ fn users() -> ferrobase_data::CollectionName {
 
 type Changes = Arc<Mutex<Vec<UserChange>>>;
 
-/// The database in `dir` with the core `users` table as the generator makes it; `install` is not run.
+/// The database in `dir` with the core tables (`users` and the two group tables) as the generator makes them;
+/// `install` is not run.
 fn open_bare(dir: &Path) -> (Database, Changes) {
     let changes = Changes::default();
     let seen = changes.clone();
@@ -37,12 +38,14 @@ fn open_bare(dir: &Path) -> (Database, Changes) {
     };
     let schema = schema();
     let db = Database::open(&dir.join("db"), schema.clone(), options).expect("open");
-    let statements = create_statements(&schema, "users").expect("ddl");
+    let tables = ["users", "user_groups", "group_members"].map(|table| (table, create_statements(&schema, table).expect("ddl")));
     db.with_writer(move |conn| -> rusqlite::Result<()> {
-        let made: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'users')", [], |r| r.get(0))?;
-        if !made {
-            for statement in statements {
-                conn.execute_batch(&statement)?;
+        for (table, statements) in tables {
+            let made: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = ?1)", [table], |r| r.get(0))?;
+            if !made {
+                for statement in statements {
+                    conn.execute_batch(&statement)?;
+                }
             }
         }
         Ok(())
