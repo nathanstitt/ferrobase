@@ -451,6 +451,21 @@ impl TestServer {
         self.database.write_as(&ferrobase_data::Authority::Full, ops)
     }
 
+    /// A function that writes `ops` with full authority each time it runs and gives the commit sequence, for the action
+    /// of a [`FakeCalls`] function (it owns a handle of the database, so it can run inside a call).
+    ///
+    /// # Panics
+    ///
+    /// When `ops` is not an array of write operations, and when the function runs and the write fails.
+    pub fn full_writer(&self, ops: Value) -> impl Fn() -> u64 + Send + Sync + 'static {
+        let database = self.database.clone();
+        let ops: Vec<crate::protocol::WriteOp> = serde_json::from_value(ops).unwrap();
+        move || {
+            let ops: Vec<Op> = ops.iter().cloned().map(|op| Op::try_from(op).unwrap()).collect();
+            database.write_as(&ferrobase_data::Authority::Full, ops).unwrap()
+        }
+    }
+
     /// The rows of a new snapshot of `address` for `user` with the JSON `filter`, as JSON by `id`: what a
     /// client must hold for that subscription.
     ///
@@ -1301,7 +1316,11 @@ struct FakeState {
     gates: BTreeMap<String, Gate>,
     requests: Vec<(String, String, Value)>,
     users: Vec<String>,
+    actions: BTreeMap<String, Action>,
 }
+
+/// The work of a function of a [`FakeCalls`] that makes its own answer, such as a write.
+type Action = Arc<dyn Fn() -> crate::calls::CallAnswer + Send + Sync>;
 
 /// A call service for tests: a function has a name, a scope and a fixed answer, and can have a [`Gate`]. It records each
 /// request that it runs, without the token.
@@ -1324,6 +1343,19 @@ impl FakeCalls {
     /// Makes the function `name` with `scope`, which answers `answer` to each call.
     pub fn answer(&self, name: &str, scope: crate::calls::FunctionScope, answer: crate::calls::CallAnswer) {
         self.state().answers.insert(name.to_string(), (scope, answer));
+    }
+
+    /// Makes the function `name` with `scope`, whose each call runs `action` (after its gate) and answers what it
+    /// returns: the action can write to the database and answer with the commit sequence.
+    pub fn act(
+        &self,
+        name: &str,
+        scope: crate::calls::FunctionScope,
+        action: impl Fn() -> crate::calls::CallAnswer + Send + Sync + 'static,
+    ) {
+        let mut state = self.state();
+        state.answers.insert(name.to_string(), (scope, crate::calls::CallAnswer { outcome: Ok(Value::Null), seq: None }));
+        state.actions.insert(name.to_string(), Arc::new(action));
     }
 
     /// The gate of the function `name`: its calls wait at it, after they are recorded.
@@ -1351,15 +1383,22 @@ impl crate::calls::Calls for FakeCalls {
     }
 
     fn call(&self, request: crate::calls::CallRequest) -> crate::calls::CallFuture {
-        let (gate, answer) = {
+        let (gate, answer, action) = {
             let mut state = self.state();
             state.requests.push((request.name.clone(), request.call_id.clone(), request.args.clone()));
             state.users.push(request.user.id.as_str().to_string());
-            (state.gates.get(&request.name).cloned(), state.answers.get(&request.name).map(|(_, answer)| answer.clone()))
+            (
+                state.gates.get(&request.name).cloned(),
+                state.answers.get(&request.name).map(|(_, answer)| answer.clone()),
+                state.actions.get(&request.name).cloned(),
+            )
         };
         Box::pin(async move {
             if let Some(gate) = gate {
                 gate.pass().await;
+            }
+            if let Some(action) = action {
+                return action();
             }
             answer.unwrap_or_else(|| crate::calls::CallAnswer {
                 outcome: Err(crate::protocol::ErrorBody::new("unknown_function", "this server has no function with that name".into())),

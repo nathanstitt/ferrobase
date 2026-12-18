@@ -71,6 +71,10 @@ async fn an_ok_answer_carries_its_seq_and_a_failed_one_carries_it_in_the_error()
     let failed = CallAnswer { outcome: Err(ErrorBody::new("rejected", "no".into())), seq: Some(8) };
     calls.answer("notes.fail", FunctionScope::Write, failed);
     let server = serve(&calls).await;
+    // Commits 1 to 8 are seen before the connection starts, so no answer waits for a later commit.
+    for n in 0..8 {
+        server.write_full(insert_note(&format!("n{n}"))).unwrap();
+    }
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     client.send(call("c1", "notes.add")).await;
     let answer = client.next().await;
@@ -251,4 +255,162 @@ async fn an_impersonation_call_whose_actor_ended_is_refused() {
     twin.send(call("c2", "notes.add")).await;
     passed(&twin.next().await, "c2");
     assert_eq!(calls.requests().len(), 1);
+}
+
+const ONE_NOTE: &str = "n0";
+
+fn insert_note(name: &str) -> Value {
+    json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id(name), "title": name}}])
+}
+
+/// A write of one `notes` row with full authority, as the action of a function: the answer carries its commit sequence.
+fn writes(server: &TestServer, name: &str) -> impl Fn() -> CallAnswer + Send + Sync + 'static {
+    let write = server.full_writer(insert_note(name));
+    move || ok(json!(null), Some(write()))
+}
+
+async fn subscribe(client: &mut Client, id: &str) {
+    client.send(json!({"t": "sub", "id": id, "collection": "notes/notes", "where": null})).await;
+    loop {
+        let frame = client.next().await;
+        if frame["id"] == id || frame["sub"] == id {
+            return;
+        }
+        assert!(frame["t"] == "change" || frame["t"] == "commit", "{frame}");
+    }
+}
+
+/// The frame kinds and the `seq` of the next frames, in order.
+async fn next_kinds(client: &mut Client, count: usize) -> Vec<(String, Option<u64>)> {
+    let mut kinds = Vec::new();
+    for _ in 0..count {
+        let frame = client.next().await;
+        kinds.push((frame["t"].as_str().unwrap_or_default().to_string(), frame["seq"].as_u64()));
+    }
+    kinds
+}
+
+fn kind(name: &str, seq: u64) -> (String, Option<u64>) {
+    (name.to_string(), Some(seq))
+}
+
+/// H1: the commit frame of the write of a call goes before the answer of the call, which names the same `seq`.
+#[tokio::test]
+async fn the_answer_follows_the_commit_frame() {
+    let calls = FakeCalls::new();
+    let server = serve(&calls).await;
+    calls.act("notes.add", FunctionScope::Write, writes(&server, "n1"));
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    subscribe(&mut client, "s1").await;
+    client.send(call("c1", "notes.add")).await;
+    let change = client.next().await;
+    assert_eq!(change["t"], "change", "{change}");
+    let commit = client.next().await;
+    assert_eq!(commit["t"], "commit", "{commit}");
+    assert!(commit["seq"].as_u64().is_some(), "{commit}");
+    let answer = client.next().await;
+    passed(&answer, "c1");
+    assert_eq!(answer["seq"], commit["seq"], "the answer names the commit that went before it: {answer}");
+}
+
+/// H2: a call with no write does not wait for the held answer of another call.
+#[tokio::test]
+async fn a_call_with_no_write_does_not_wait() {
+    let calls = FakeCalls::new();
+    let server = serve(&calls).await;
+    calls.act("notes.add", FunctionScope::Write, writes(&server, "n1"));
+    calls.answer("notes.list", FunctionScope::Read, ok(json!([]), None));
+    let gate = calls.gate("notes.add");
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    subscribe(&mut client, "s1").await;
+    client.send(call("c1", "notes.add")).await;
+    gate.wait_reached(1).await;
+    client.send(call("c2", "notes.list")).await;
+    passed(&client.next().await, "c2");
+    // The twin: after the gate the write commits, and its answer follows its commit frame.
+    gate.release();
+    let kinds = next_kinds(&mut client, 3).await;
+    assert_eq!(kinds[0].0, "change");
+    assert_eq!(kinds[1].0, "commit");
+    assert_eq!((kinds[2].0.as_str(), kinds[2].1), ("callResult", kinds[1].1));
+}
+
+/// H3 (B1): alice has no subscription, so the commit has no `change` frame, but `last_commit` still passes the `seq` of
+/// the answer. The answer has a `seq` above `last_commit`, so it waits for the commit, which the test makes after
+/// the answer ended. The call with no `seq` that follows ends after the first call, so its answer shows that the first
+/// answer is held, not lost: the `callResult` comes after the `commit`.
+#[tokio::test]
+async fn a_held_answer_goes_after_a_commit_of_no_subscription() {
+    let calls = FakeCalls::new();
+    let server = serve(&calls).await;
+    let first = server.write_full(insert_note(ONE_NOTE)).unwrap();
+    let next = first + 1;
+    calls.answer("notes.later", FunctionScope::Write, ok(json!("later"), Some(next)));
+    calls.answer("notes.list", FunctionScope::Read, ok(json!([]), None));
+    let gate = calls.gate("notes.later");
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    client.send(call("c1", "notes.later")).await;
+    gate.wait_reached(1).await;
+    gate.release();
+    client.send(call("c2", "notes.list")).await;
+    passed(&client.next().await, "c2");
+
+    assert_eq!(server.write_full(insert_note("n1")).unwrap(), next);
+    assert_eq!(next_kinds(&mut client, 2).await, vec![kind("commit", next), kind("callResult", next)]);
+}
+
+/// H4: an answer whose `seq` the connection has seen already goes at once, also when it is the last commit.
+#[tokio::test]
+async fn the_answer_of_an_already_seen_seq_goes_at_once() {
+    let calls = FakeCalls::new();
+    let server = serve(&calls).await;
+    let first = server.write_full(insert_note(ONE_NOTE)).unwrap();
+    let last = server.write_full(insert_note("n1")).unwrap();
+    calls.answer("notes.below", FunctionScope::Write, ok(json!("below"), Some(first)));
+    calls.answer("notes.equal", FunctionScope::Write, ok(json!("equal"), Some(last)));
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    client.send(call("c1", "notes.below")).await;
+    passed(&client.next().await, "c1");
+    client.send(call("c2", "notes.equal")).await;
+    passed(&client.next().await, "c2");
+    // The next commit comes after the answers, and nothing was held for it.
+    let written = server.write_full(insert_note("n2")).unwrap();
+    assert_eq!(next_kinds(&mut client, 1).await, vec![kind("commit", written)]);
+}
+
+/// H5: a held answer counts as in flight: its id stays in use and its place stays taken until the answer goes out.
+#[tokio::test]
+async fn a_held_call_counts_in_flight() {
+    let calls = FakeCalls::new();
+    let server = serve(&calls).await;
+    let first = server.write_full(insert_note(ONE_NOTE)).unwrap();
+    let next = first + 1;
+    calls.answer("notes.later", FunctionScope::Write, ok(json!("later"), Some(next)));
+    calls.answer("notes.list", FunctionScope::Read, ok(json!([]), None));
+    let gate = calls.gate("notes.later");
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    for n in 0..15 {
+        client.send(call(&format!("h{n}"), "notes.later")).await;
+    }
+    gate.wait_reached(15).await;
+    gate.open();
+    // The call with no `seq` ends after the 15 calls that the gate let pass, so their answers are held by now.
+    client.send(call("c1", "notes.list")).await;
+    passed(&client.next().await, "c1");
+    client.send(call("h0", "notes.later")).await;
+    client.send(json!({"t": "ping"})).await;
+    assert_eq!(refusal(&client.next().await, "h0"), "id_in_use");
+    assert_eq!(client.next().await["t"], "pong");
+    // The bound: 15 held calls and one more fill the 16 places.
+    client.send(call("h15", "notes.later")).await;
+    client.send(call("c2", "notes.list")).await;
+    assert_eq!(refusal(&client.next().await, "c2"), "too_many_calls");
+
+    // The twin: the commit frees the places, and the 16 answers follow it.
+    assert_eq!(server.write_full(insert_note("n1")).unwrap(), next);
+    let kinds = next_kinds(&mut client, 17).await;
+    assert_eq!(kinds[0], kind("commit", next));
+    assert!(kinds[1..].iter().all(|answer| *answer == kind("callResult", next)), "{kinds:?}");
+    client.send(call("c3", "notes.list")).await;
+    passed(&client.next().await, "c3");
 }

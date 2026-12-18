@@ -1806,6 +1806,9 @@ pub(crate) struct Session {
     /// The number that the next live aggregate takes (`LiveAggregate::generation`): a re-run's answer is for
     /// the aggregate of its id and number only, never for a later aggregate that took the same id.
     next_generation: u64,
+    /// The `callResult` frames that wait for a commit, by the `seq` of the call: the answer of a call goes after the commit
+    /// frame of its write (spec 8.3). `on_commit` releases an entry in key order once its commit frame is queued.
+    held: BTreeMap<u64, Vec<ServerMessage>>,
     _registration: Registration,
 }
 
@@ -2728,7 +2731,6 @@ impl Connection {
                 return Vec::new();
             }
         };
-        self.call_ids.remove(&id);
         let seq = answer.seq;
         let frame = match answer.outcome {
             Ok(value) => ServerMessage::CallResult { id: id.clone(), ok: true, value: Some(value), seq, error: None },
@@ -2738,13 +2740,43 @@ impl Connection {
             }
         };
         let size = serde_json::to_string(&frame).map_or(usize::MAX, |text| text.len());
-        if size <= self.hub.limits.max_frame_bytes {
-            return vec![frame];
+        let frame = if size <= self.hub.limits.max_frame_bytes {
+            frame
+        } else {
+            let mut body = ErrorBody::new("result_too_large", "the answer of the function does not fit in a frame".into());
+            body.seq = seq;
+            record_failure("result_too_large", &body.message);
+            ServerMessage::CallResult { id: id.clone(), ok: false, value: None, seq: None, error: Some(body) }
+        };
+        let waits_for = seq.filter(|seq| self.session.as_ref().is_some_and(|session| *seq > session.last_commit));
+        match (waits_for, self.session.as_mut()) {
+            (Some(seq), Some(session)) => {
+                // The call stays in flight (its id and its place) until `release_held` queues the answer.
+                session.held.entry(seq).or_default().push(frame);
+                Vec::new()
+            }
+            _ => {
+                self.call_ids.remove(&id);
+                vec![frame]
+            }
         }
-        let mut body = ErrorBody::new("result_too_large", "the answer of the function does not fit in a frame".into());
-        body.seq = seq;
-        record_failure("result_too_large", &body.message);
-        vec![ServerMessage::CallResult { id, ok: false, value: None, seq: None, error: Some(body) }]
+    }
+
+    /// The answers of the calls whose commit frame is queued: each held entry with a key at most `last_commit`, in key
+    /// order. Called only where the commit frame of `last_commit` is queued, after it, so that no answer goes before the
+    /// commit frame of its `seq`, also when the commit was held back while the connection was busy. The id of each
+    /// answer leaves `call_ids` here: until now the call counted as in flight.
+    fn release_held(&mut self) -> Vec<ServerMessage> {
+        let Some(session) = self.session.as_mut() else { return Vec::new() };
+        let later = session.held.split_off(&session.last_commit.saturating_add(1));
+        let due = std::mem::replace(&mut session.held, later);
+        let frames: Vec<ServerMessage> = due.into_values().flatten().collect();
+        for frame in &frames {
+            if let ServerMessage::CallResult { id, .. } = frame {
+                self.call_ids.remove(id);
+            }
+        }
+        frames
     }
 
     /// The connection joins the hub before it reads the sequence number, so no commit can fall in
@@ -2862,6 +2894,7 @@ impl Connection {
             next_generation: 1,
             rows: 0,
             key_values: 0,
+            held: BTreeMap::new(),
             _registration: registration,
         });
         self.places.user = Some(user_slot);
@@ -3868,6 +3901,7 @@ impl Connection {
         }
         out.push(ServerMessage::Commit { seq: commit.seq });
         session.last_commit = commit.seq;
+        out.extend(self.release_held());
         out
     }
 }
