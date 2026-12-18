@@ -266,6 +266,41 @@ fn departures_are_by_scope_column() {
     assert_eq!(fx.departed("list", "A", 0, 100), pairs(&[("e2", deleted)]));
 }
 
+/// S9 (ruling T4-page): a page never splits one commit. A limit that ends inside the rows of one commit gives all of them,
+/// and the next page after that sequence number gives the later rows.
+#[test]
+fn a_page_never_splits_one_commit() {
+    let fx = open();
+    let first = fx.write(vec![event("e1", "A", None), event("e2", "A", None), event("e3", "A", None)]);
+    let later = fx.write(vec![event("e4", "A", None)]);
+    let page = fx.changes("A", 0, 2);
+    assert_eq!(page.rows, pairs(&[("e1", first), ("e2", first), ("e3", first)]), "all rows of the commit, past the limit");
+    assert_eq!(fx.changes("A", first, 2).rows, pairs(&[("e4", later)]));
+    // The twin: the limit ends on the border of two commits, so the page holds exactly `limit` rows.
+    let exact = open();
+    let one = exact.write(vec![event("e1", "A", None), event("e2", "A", None)]);
+    exact.write(vec![event("e3", "A", None)]);
+    assert_eq!(exact.changes("A", 0, 2).rows, pairs(&[("e1", one), ("e2", one)]));
+}
+
+/// S10 (ruling T4-page): the same for the departures.
+#[test]
+fn a_departed_page_never_splits_one_commit() {
+    let fx = open();
+    fx.watch_calendar();
+    fx.write(vec![event("e1", "A", None), event("e2", "A", None), event("e3", "A", None), event("e4", "A", None)]);
+    let first = fx.write(vec![delete("e1"), delete("e2"), delete("e3")]);
+    let later = fx.write(vec![delete("e4")]);
+    assert_eq!(fx.departed("calendar", "A", 0, 2), pairs(&[("e1", first), ("e2", first), ("e3", first)]));
+    assert_eq!(fx.departed("calendar", "A", first, 2), pairs(&[("e4", later)]));
+    let exact = open();
+    exact.watch_calendar();
+    exact.write(vec![event("e1", "A", None), event("e2", "A", None), event("e3", "A", None)]);
+    let one = exact.write(vec![delete("e1"), delete("e2")]);
+    exact.write(vec![delete("e3")]);
+    assert_eq!(exact.departed("calendar", "A", 0, 2), pairs(&[("e1", one), ("e2", one)]));
+}
+
 /// S7: a limit above `MAX_SCOPE_READ` is cut to it.
 #[test]
 fn a_big_limit_is_cut() {

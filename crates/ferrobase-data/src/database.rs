@@ -5066,7 +5066,18 @@ pub(crate) fn scope_changes_on(
     let condition = scope_condition(schema, collection, column, scope)?;
     let (text, params) = scope_statement(&condition, after, limit)?;
     let newest = read_seq(conn)?;
-    let (rows, scans) = scope_rows(conn, &text, &params)?;
+    let (mut rows, scans) = scope_rows(conn, &text, &params)?;
+    // A full page may end inside one commit: the rest of that commit's rows follow, so that `after` = the last number loses none.
+    if let Some((last_id, last_seq)) = rows.last().filter(|_| rows.len() >= limit).cloned() {
+        let Condition { source, sql, params, .. } = &condition;
+        let mut values = params.clone();
+        values.push(Scalar::Int(i64::try_from(last_seq).map_err(storage)?));
+        values.push(Scalar::Text(last_id.to_string()));
+        let text = format!(
+            "SELECT {ROW_ALIAS}.\"id\", {ROW_ALIAS}.\"_seq\" FROM {source} WHERE {sql} AND {ROW_ALIAS}.\"_seq\" = ? AND {ROW_ALIAS}.\"id\" > ? ORDER BY {ROW_ALIAS}.\"id\" COLLATE BINARY"
+        );
+        rows.extend(scope_rows(conn, &text, &values)?.0);
+    }
     Ok((ScopeChanges { newest, rows }, scans))
 }
 

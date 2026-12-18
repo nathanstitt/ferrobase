@@ -55,7 +55,9 @@ pub struct ScopeChanges {
     pub rows: Vec<(RowId, u64)>,
 }
 
-/// The most ids that one read of a scope gives.
+/// The most ids that one read of a scope gives, when its rows are of different commits. A page never splits one commit
+/// (ruling T4-page): when the limit ends inside the rows of one commit, the page holds all of them, so it can pass the limit
+/// by the rows of that one commit, and `after` = the last sequence number of a page loses no row.
 pub const MAX_SCOPE_READ: usize = 1000;
 
 /// The shortest retention of a watch (ruling 18).
@@ -368,6 +370,17 @@ fn raise<K: Ord>(raised: &mut BTreeMap<K, i64>, key: K, seq: i64) {
     *largest = (*largest).max(seq);
 }
 
+/// The `(id, seq)` rows of a departures statement.
+fn departure_rows(statement: &mut rusqlite::Statement<'_>, params: impl rusqlite::Params) -> Result<Vec<(RowId, u64)>, QueryError> {
+    let rows = statement.query_map(params, |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(storage)?;
+    rows.map(|row| {
+        let (id, seq) = row.map_err(storage)?;
+        let seq = u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}")))?;
+        Ok((RowId::from(id.as_str()), seq))
+    })
+    .collect()
+}
+
 /// A JSON array of texts, for a bound `json_each` (no name goes into the text of a statement).
 fn json_array<T: serde::Serialize>(items: impl Iterator<Item = T>) -> rusqlite::Result<String> {
     serde_json::to_string(&items.collect::<Vec<_>>()).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
@@ -461,7 +474,7 @@ impl Database {
         scope_definition(&schema, collection, scope_column)?;
         let (address, scope) = (collection.to_string(), scope.to_string());
         let after = i64::try_from(after).map_err(storage)?;
-        let limit = i64::try_from(limit.min(MAX_SCOPE_READ)).map_err(storage)?;
+        let limit = limit.min(MAX_SCOPE_READ);
         self.with_reader(|conn| {
             let mut statement = conn
                 .prepare(
@@ -469,17 +482,20 @@ impl Database {
                      ORDER BY seq, id LIMIT ?5",
                 )
                 .map_err(storage)?;
-            let rows = statement
-                .query_map(rusqlite::params![address, scope_column, scope, after, limit], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-                })
-                .map_err(storage)?;
-            rows.map(|row| {
-                let (id, seq) = row.map_err(storage)?;
-                let seq = u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}")))?;
-                Ok((RowId::from(id.as_str()), seq))
-            })
-            .collect()
+            let limit_value = i64::try_from(limit).map_err(storage)?;
+            let mut rows = departure_rows(&mut statement, rusqlite::params![address, scope_column, scope, after, limit_value])?;
+            // A full page may end inside one commit: the rest of that commit's departures follow (ruling T4-page).
+            if let Some((last_id, last_seq)) = rows.last().filter(|_| rows.len() >= limit).cloned() {
+                let mut rest = conn
+                    .prepare(
+                        "SELECT id, seq FROM _departures WHERE collection = ?1 AND scope_column = ?2 AND scope = ?3 AND seq = ?4
+                         AND id > ?5 ORDER BY id",
+                    )
+                    .map_err(storage)?;
+                let last_seq = i64::try_from(last_seq).map_err(storage)?;
+                rows.extend(departure_rows(&mut rest, rusqlite::params![address, scope_column, scope, last_seq, last_id.to_string()])?);
+            }
+            Ok(rows)
         })
     }
 
