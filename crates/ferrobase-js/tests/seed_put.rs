@@ -113,6 +113,7 @@ fn seeded(seed_body: &str, env: &'static str) -> Seeded {
         access: PackageAccess::new(
             [(name("demo"), ferrobase_data::Peers::default()), (name("other"), ferrobase_data::Peers::default())].into_iter().collect(),
         ),
+        grants: ferrobase_data::PackageGrants::app_code([name("demo"), name("other")]),
         build_id: "seed".to_string(),
         step_modules: Default::default(),
     };

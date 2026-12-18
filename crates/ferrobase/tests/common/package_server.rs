@@ -77,5 +77,7 @@ pub async fn built_bundle(app: &Path) -> Bundle {
         packages.push(BundlePackage { package, entry: built.entry.clone() });
     }
     let step_modules = server.step_modules.iter().map(|step| (step.key.clone(), step.code.clone())).collect();
-    Bundle { modules, packages, access: PackageAccess::new(access), build_id: "built".to_string(), step_modules }
+    // The server code of a test app is the app's own: it gets each capability.
+    let grants = ferrobase_data::PackageGrants::app_code(packages.iter().map(|entry| entry.package.clone()));
+    Bundle { modules, packages, access: PackageAccess::new(access), grants, build_id: "built".to_string(), step_modules }
 }

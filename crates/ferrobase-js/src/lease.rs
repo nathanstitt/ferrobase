@@ -83,7 +83,7 @@ impl Lease {
         if side_kind(text).is_some() {
             return refused_in_hook();
         }
-        let who = (package, &self.generation.access);
+        let who = (package, &self.generation.access, self.generation.grants.as_ref());
         // A token or a code request needs the key of the pool and the clock, not the transaction of the write.
         if is_primitive(text) {
             let pool = self.shared.pool.get().and_then(Weak::upgrade);

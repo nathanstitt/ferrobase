@@ -19,20 +19,21 @@ use std::{
 
 use ferrobase_auth::{Auth, AuthError};
 use ferrobase_build::Platform;
-use ferrobase_data::{Database, PackageName, files::Files, package_ops::OpState};
+use ferrobase_data::{Database, PackageName, files::Files, grants::Grants, package_ops::OpState};
 use ferrobase_js::{Cron, Jobs, Pool};
-use ferrobase_packages::rust_package::RustPackages;
+use ferrobase_packages::{grants::GrantSpec, rust_package::RustPackages};
 use ferrobase_sync::{protocol::ClientPlatform, server::Hub};
 use serde_json::{Value, json};
 
 #[cfg(feature = "test-support")]
 use super::fault::{self, OpFault, TEST_GATE};
-use super::request::{Actor, OpKind, OpRefused, OpRequest, Spec};
+use super::request::{Actor, OpKind, OpRefused, OpRequest, Spec, parse_grants};
 use super::steps::{
     DirSettings, MemoryCheck, OPS_LIST_LIMIT, Planned, free_memory, hold_work, memory_check, plan_step, step_error, step_line,
 };
 use crate::{
     backend::{self, Services},
+    grants_command::{GrantChange, change as grants_change},
     live::{CommitCell, Generation, Live},
     mail_service::MailService,
     push_service::PushService,
@@ -132,6 +133,12 @@ struct OpArguments {
     skip_memory_check: bool,
     #[serde(default)]
     keep_prebuilt_native: bool,
+    /// Each `--grant` as the operator wrote it (ruling 11 of plan 4f).
+    #[serde(default)]
+    grants: Vec<String>,
+    /// `--grant-all`.
+    #[serde(default)]
+    grant_all: bool,
 }
 
 /// What an operation does with the native bundles (Task 14): the platforms that step 3 builds for the new set, its
@@ -169,6 +176,85 @@ struct OpsArguments {
     id: Option<String>,
     #[serde(default)]
     wait: bool,
+}
+
+/// The arguments of `package.revoke` and `package.grant`: the text `<package>:<capability>`.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GrantArguments {
+    grant: String,
+}
+
+/// Why a grant change did not end: the rules refused it before any write, or a step failed.
+enum GrantFailure {
+    Refused(OpRefused),
+    Failed(AuthError),
+}
+
+impl From<OpRefused> for GrantFailure {
+    fn from(refused: OpRefused) -> GrantFailure {
+        GrantFailure::Refused(refused)
+    }
+}
+
+/// The blocking work of a grant change (ruling 28): the row is read, checked and written, the pool generation is swapped
+/// with the server bundle that the pool serves and the new grant of the package, and the generation of `live` takes the
+/// new row (ruling 27). When the swap fails the old grants are written back. The caller holds the one-run mutex.
+fn grant_work(live: &Live, database: &Database, spec: &GrantSpec, kind: GrantChange) -> Result<Value, GrantFailure> {
+    let failed = |error: &dyn std::fmt::Display| GrantFailure::Failed(AuthError::storage(error.to_string()));
+    let read = |name: &str| -> Result<Option<ferrobase_data::PackageRow>, GrantFailure> {
+        let rows = database.package_rows().map_err(|error| failed(&error))?;
+        Ok(rows.into_iter().find(|row| row.name == name))
+    };
+    let old_row = read(&spec.package)?.ok_or_else(|| crate::grants_command::not_installed(&spec.package))?;
+    // Each refusal of the rules comes before the write.
+    let new = grants_change(&old_row, spec.capability, kind)?;
+    let old = Grants::parse(&old_row.grants).map_err(|error| failed(&error))?;
+    // The grant in force comes from the manifest that the app loaded (the directory), as `App::set_grants` has it, not from
+    // the manifest of the stored row: after an edit of the directory and a reload they differ (M1 of the final review).
+    let current = live.current();
+    let effective = match current.inputs.app.effective_grants(&spec.package, &new) {
+        Some(effective) => effective,
+        None => crate::grants_command::effective_of_row(&old_row, &new).map_err(|error| failed(&format!("{error:#}")))?,
+    };
+    let package = PackageName::parse(&spec.package).map_err(|error| failed(&error))?;
+    if !database.set_grants(&spec.package, &new).map_err(|error| failed(&error))? {
+        return Err(crate::grants_command::not_installed(&spec.package).into());
+    }
+    // The pool is the owner of the code that serves: after a `SIGHUP` reload it is newer than `inputs.bundle`.
+    let mut bundle = current.pool.current_bundle();
+    bundle.grants.set(package, effective);
+    #[cfg(feature = "test-support")]
+    let swapped = if crate::test_hooks::grant_fault() == Some(crate::test_hooks::GrantFault::Swap) {
+        Err("the swap failed (test fault)".to_string())
+    } else {
+        current.pool.swap(bundle.clone()).map_err(|error| error.to_string())
+    };
+    #[cfg(not(feature = "test-support"))]
+    let swapped = current.pool.swap(bundle.clone()).map_err(|error| error.to_string());
+    if let Err(cause) = swapped {
+        let capability = spec.capability.name();
+        tracing::error!(event = "grant_swap_failed", package = %spec.package, capability, %cause, "grant_swap_failed: the swap of the pool generation failed; the old grant is written back");
+        match database.set_grants(&spec.package, &old) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::error!(event = "grant_record_differs", package = %spec.package, capability, "grant_record_differs: the row is gone, so the old grant was not written back");
+            }
+            Err(error) => {
+                tracing::error!(event = "grant_record_differs", package = %spec.package, capability, %error, "grant_record_differs: the old grant could not be written back; the record differs from the grant in force");
+            }
+        }
+        return Err(GrantFailure::Failed(AuthError::new(
+            "grant_swap_failed",
+            500,
+            format!("the swap of the pool generation for {}:{capability} failed, so the grant is as it was: {cause}", spec.package),
+        )));
+    }
+    // Nothing after the swap can fail: a later reload then cannot bring the old grant back. The row is the old one with the
+    // new grants (the stored time of change is not read by any consumer of the generation).
+    live.replace_grants(bundle, ferrobase_data::PackageRow { grants: new.to_json(), ..old_row }, &new);
+    tracing::info!(event = "grant_changed", package = %spec.package, capability = spec.capability.name(), "grant_changed: the grant is in force for new calls");
+    crate::grants_command::answer(spec, &new).map_err(|error| failed(&format!("{error:#}")))
 }
 
 /// The end of a step that did not go on: the end state of the row and its error.
@@ -221,6 +307,8 @@ impl Operations {
             "package.upgrade" => OpKind::Upgrade,
             "package.downgrade" => OpKind::Downgrade,
             "package.uninstall" => OpKind::Uninstall,
+            "package.revoke" => return self.grant_change(GrantChange::Revoke, args).await,
+            "package.grant" => return self.grant_change(GrantChange::Grant, args).await,
             _ => return Err(AuthError::new("unknown_op", 400, "this server has no such op")),
         };
         // The row names the uid of the peer of the socket (M5 of the review of Task 12).
@@ -229,6 +317,43 @@ impl Operations {
             ferrobase_auth::Actor::User { .. } | ferrobase_auth::Actor::System => Actor::Cli,
         };
         self.start(kind, args, actor).await
+    }
+
+    /// `package.revoke` and `package.grant { grant }` (plan 4f, rulings 13, 20, 28 and 36): the one-run mutex is taken with
+    /// no wait (a seed run, an operation or a reload that holds it is `seed_running` or `operation_running`) and held to
+    /// the end under the label of an operation; then one blocking step reads the row, checks the change, writes the row and
+    /// swaps the pool generation. The answer comes after the swap. A call that runs on the old generation keeps its grant
+    /// until it ends.
+    async fn grant_change(self: &Arc<Self>, kind: GrantChange, args: Value) -> Result<Value, AuthError> {
+        let arguments: GrantArguments =
+            serde_json::from_value(args).map_err(|_| AuthError::new("invalid_request", 400, "the argument is grant"))?;
+        let spec = match parse_grants(&[arguments.grant]) {
+            Ok(mut specs) => specs.pop().ok_or_else(|| storage("one grant text gave no grant"))?,
+            Err(refused) => return Ok(refusal(&refused)),
+        };
+        if *self.stop.borrow() {
+            return Err(stopping());
+        }
+        let _guard = self.parts.one_run.try_take(HOLDER_OPERATION)?;
+        let live = self.parts.live.upgrade().ok_or_else(stopping)?;
+        let database = self.parts.database.upgrade().ok_or_else(stopping)?;
+        #[cfg(feature = "test-support")]
+        let gate = self.parts.data.join(TEST_GATE);
+        let done = blocking(move || {
+            #[cfg(feature = "test-support")]
+            if crate::test_hooks::grant_fault() == Some(crate::test_hooks::GrantFault::Gate)
+                && let Err(error) = crate::test_hooks::grant_gate(&gate)
+            {
+                return Err(GrantFailure::Failed(AuthError::new("test_gate", 500, error.to_string())));
+            }
+            grant_work(&live, &database, &spec, kind)
+        })
+        .await?;
+        match done {
+            Ok(answer) => Ok(answer),
+            Err(GrantFailure::Refused(refused)) => Ok(refusal(&refused)),
+            Err(GrantFailure::Failed(error)) => Err(error),
+        }
     }
 
     /// The stop of `serve` (ruling 51): an operation before its hold is cancelled (`failed`, `stopped`), the hold is waited
@@ -292,7 +417,7 @@ impl Operations {
             AuthError::new(
                 "invalid_request",
                 400,
-                "the arguments are specs, dryRun, allowDataLoss, filesGone, skipMemoryCheck and keepPrebuiltNative",
+                "the arguments are specs, dryRun, allowDataLoss, filesGone, skipMemoryCheck, keepPrebuiltNative, grants and grantAll",
             )
         })?;
         if self.parts.prebuilt {
@@ -302,6 +427,10 @@ impl Operations {
                 "this server serves a prebuilt directory: a package operation builds the app, so it needs a server of the app source",
             ));
         }
+        let grants = match parse_grants(&arguments.grants) {
+            Ok(grants) => grants,
+            Err(refused) => return Ok(refusal(&refused)),
+        };
         let mut specs = Vec::with_capacity(arguments.specs.len());
         for text in &arguments.specs {
             match Spec::parse(text) {
@@ -317,6 +446,8 @@ impl Operations {
             files_gone: arguments.files_gone,
             skip_memory_check: arguments.skip_memory_check,
             keep_prebuilt_native: arguments.keep_prebuilt_native,
+            grants,
+            grant_all: arguments.grant_all,
             actor,
         };
         if *self.stop.borrow() {
@@ -451,6 +582,9 @@ impl Operations {
             files_gone: false,
             skip_memory_check: false,
             keep_prebuilt_native: false,
+            // A base set takes no grant: each app package gets what its manifest asks (ruling 11 of plan 4f).
+            grants: Vec::new(),
+            grant_all: false,
             actor: Actor::Sighup,
         };
         // The task of the operation is the one that a stop of `serve` waits for (ruling 51); the reload waits for its end.

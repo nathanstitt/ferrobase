@@ -471,6 +471,8 @@ pub(crate) struct SideContext {
     pub(crate) mail: Option<Arc<dyn crate::mail::AppMail>>,
     /// The push service that `push.send` uses; `None` when none is attached to the pool.
     pub(crate) push: Option<Arc<dyn crate::push::AppPush>>,
+    /// The grant `fetch` of the package of the call (plan 4f, ruling 6).
+    pub(crate) fetch: Arc<fetch::FetchGrant>,
 }
 
 /// A side request in flight: the request that it answers, and its answer.
@@ -621,7 +623,9 @@ impl Side {
         };
         // A call has at most `per_call` fetches open (in flight, or with a body that is not at its end). The one past the
         // cap is refused at once: it must not wait for a permit that its own call holds.
-        let prepared = fetch::Prepared::new(&json, bytes, &context.streams);
+        // The grant is checked before the permit: a refused request frees the one that `taken` holds with the request.
+        let prepared = fetch::Prepared::new(&json, bytes, &context.streams)
+            .and_then(|prepared| prepared.check_grant(&context.fetch).map(|()| prepared));
         let permit = match prepared.and_then(|prepared| fetch::call_permit(taken).map(|permit| (prepared, permit))) {
             Ok(both) => both,
             Err(failure) => {
@@ -629,10 +633,10 @@ impl Side {
                 return;
             }
         };
-        let (egress, streams) = (context.egress.clone(), context.streams.clone());
+        let (egress, streams, grant) = (context.egress.clone(), context.streams.clone(), context.fetch.clone());
         let (work, handle) = abortable(async move {
             let (prepared, permit) = permit;
-            fetch::run(&egress, prepared, permit, &streams).await
+            fetch::run(&egress, grant, prepared, permit, &streams).await
         });
         self.reads.insert(h, (request, handle));
         self.read_handles.insert(request, h);
@@ -822,6 +826,7 @@ mod tests {
             files: None,
             mail: None,
             push: None,
+            fetch: Arc::new(fetch::FetchGrant { package: None, grants: ferrobase_data::Grants::app_code() }),
         }
     }
 

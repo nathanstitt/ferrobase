@@ -5425,9 +5425,10 @@ impl Database {
     }
 
     /// Writes the base set `rows` (each with `installed_at` and `updated_at` ignored: the writer's time is used) in one
-    /// small write transaction: a new name is inserted; a row whose `version`, `manifest`, `schema` or `source` differs is
-    /// updated with `updated_at`; an equal row is not written. A stored row whose name is not in `rows` is left (the
-    /// caller refused the start before, ruling 19). Gives the names that it inserted or updated.
+    /// small write transaction: a new name is inserted; a row whose `version`, `manifest`, `schema`, `source` or `grants`
+    /// differs is updated with `updated_at` (`kind` and `origin` stay); an equal row is not written. A stored row whose
+    /// name is not in `rows` is left (the caller refused the start before, ruling 19). Gives the names that it inserted
+    /// or updated.
     ///
     /// # Errors
     /// `WriteError` of the writer.
@@ -5435,6 +5436,17 @@ impl Database {
         let now_ms = self.clock.now_ms();
         let (_, changed) = self.system_write(Vec::new(), move |tx| crate::packages::record_on(tx, &rows, now_ms).map_err(write_storage))?;
         Ok(changed)
+    }
+
+    /// Writes `grants` to the row `name` in one small system write; false when the row does not exist.
+    ///
+    /// # Errors
+    /// `WriteError` of the writer.
+    pub fn set_grants(&self, name: &str, grants: &crate::grants::Grants) -> Result<bool, WriteError> {
+        let (name, json, now_ms) = (name.to_string(), grants.to_json(), self.clock.now_ms());
+        let (_, found) =
+            self.system_write(Vec::new(), move |tx| crate::packages::set_grants_on(tx, &name, &json, now_ms).map_err(write_storage))?;
+        Ok(found)
     }
 
     /// Sets each `running` run of `env` to `failed` (`interrupted`), then starts the run `max(run) + 1` of `env`

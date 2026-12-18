@@ -1,6 +1,7 @@
 //! Packages (sub-project 4): versions and ranges, the compiled manifest and its validator, the set check and the
 //! dependency order.
 
+pub mod grants;
 pub mod manifest;
 pub mod npm;
 pub mod plan;

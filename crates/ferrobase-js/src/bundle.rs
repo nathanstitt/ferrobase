@@ -3,7 +3,7 @@
 //! [`PackageName`], by two fixed functions: no text of server code and no request holds a package name.
 use std::collections::{BTreeMap, BTreeSet};
 
-use ferrobase_data::{PackageAccess, PackageName};
+use ferrobase_data::{PackageAccess, PackageGrants, PackageName};
 
 use crate::LoadError;
 
@@ -45,6 +45,8 @@ pub struct Bundle {
     pub packages: Vec<BundlePackage>,
     /// The set that the bundle was built for.
     pub access: PackageAccess,
+    /// The capabilities that each package has (plan 4f, ruling 9). A swap may change them: they are not in `access`.
+    pub grants: PackageGrants,
     /// The build id of the build that holds the bundle.
     pub build_id: String,
     /// The standalone module of each data step that has a `down`, by the key of the step (`<package>/<file stem>`; plan 4c,
@@ -61,18 +63,21 @@ impl Bundle {
             modules: Vec::new(),
             packages: Vec::new(),
             access: PackageAccess::default(),
+            grants: PackageGrants::default(),
             build_id: String::new(),
             step_modules: BTreeMap::new(),
         }
     }
 
-    /// One package `package` whose entry is `code`, with no peers.
+    /// One package `package` whose entry is `code`, with no peers. The one package gets each capability: use it only for
+    /// the app's own code (tests, a stored step, the empty core bundle).
     #[must_use]
     pub fn single(package: PackageName, code: impl Into<String>, map: Option<String>, build_id: impl Into<String>) -> Bundle {
         let entry = module_of(&package);
         Bundle {
             modules: vec![BundleModule { name: entry.clone(), code: code.into(), map }],
             packages: vec![BundlePackage { package: package.clone(), entry }],
+            grants: PackageGrants::app_code([package.clone()]),
             access: PackageAccess::single(package),
             build_id: build_id.into(),
             step_modules: BTreeMap::new(),
@@ -154,7 +159,7 @@ pub fn instance_of(package: &PackageName) -> String {
 mod tests {
     use super::{Bundle, BundleModule, BundlePackage, instance_of, module_of};
     use crate::LoadError;
-    use ferrobase_data::{PackageAccess, PackageName};
+    use ferrobase_data::{PackageAccess, PackageGrants, PackageName};
 
     fn name(text: &str) -> PackageName {
         PackageName::parse(text).unwrap()
@@ -172,6 +177,7 @@ mod tests {
                 BundlePackage { package: name("crm"), entry: "server/crm.js".to_string() },
             ],
             access: PackageAccess::new([(name("notes"), Default::default()), (name("crm"), Default::default())].into()),
+            grants: PackageGrants::default(),
             build_id: "b".to_string(),
             step_modules: Default::default(),
         }

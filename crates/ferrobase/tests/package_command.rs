@@ -103,8 +103,9 @@ fn list_after_a_start() {
     let notes = &packages[0];
     assert_eq!(
         (notes["name"].clone(), notes["kind"].clone(), notes["origin"].clone(), notes["source"].clone(), notes["grants"].clone()),
-        (json!("notes"), json!("js"), json!("app"), json!({"local": "packages/notes"}), json!({}))
+        (json!("notes"), json!("js"), json!("app"), json!({"local": "packages/notes"}), json!({"fetch": [], "sql": false, "listen": []}))
     );
+    assert_eq!(notes["capabilities"], json!({"fetch": [], "sql": false, "listen": []}));
     assert_eq!(notes["version"], "1.0.0");
 
     let plain = run(&["package", "list", "--data", text(data.path())]);

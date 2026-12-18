@@ -20,6 +20,7 @@ pub mod file_settings;
 pub mod files_command;
 pub mod files_http;
 pub mod fingerprint_command;
+pub mod grants_command;
 pub mod hermesc;
 mod http;
 pub mod listener_settings;
@@ -782,6 +783,7 @@ fn read_server_bundle(
     manifest: &ferrobase_build::BuildManifest,
     expected: &[(String, String)],
     access: ferrobase_data::PackageAccess,
+    grants: ferrobase_data::PackageGrants,
 ) -> anyhow::Result<Bundle> {
     let built: Vec<(String, String)> =
         manifest.server.packages.iter().map(|package| (package.name.clone(), package.version.clone())).collect();
@@ -817,7 +819,7 @@ fn read_server_bundle(
     for step in &manifest.server.step_modules {
         step_modules.insert(step.key.clone(), read_server_file(dir, &step.file, &manifest.server.files)?);
     }
-    Ok(Bundle { modules, packages, access, build_id: manifest.build_id.clone(), step_modules })
+    Ok(Bundle { modules, packages, access, grants, build_id: manifest.build_id.clone(), step_modules })
 }
 
 /// Verifies the build output in `dir` against its `build.json`, loads its web files for serving, with the headers of
@@ -828,13 +830,14 @@ async fn load_build(dir: &Path, settings: &AuthSettings, app: &App) -> anyhow::R
     let settings = settings.clone();
     let expected = backend::server_package_versions(app);
     let access = backend::access_of(app)?;
+    let grants = app.grants();
     tokio::task::spawn_blocking(move || {
         let refused = || format!("the build in {} cannot be served", dir.display());
         let manifest = ferrobase_build::read_manifest(&dir).with_context(refused)?;
         let mut site = StaticSite::load(&dir, &manifest).with_context(refused)?;
         let headers = static_files::html_headers(&settings, site.script_hashes()).map_err(|error| anyhow::anyhow!(error.message))?;
         site.set_html_headers(headers);
-        let server = read_server_bundle(&dir, &manifest, &expected, access).with_context(refused)?;
+        let server = read_server_bundle(&dir, &manifest, &expected, access, grants).with_context(refused)?;
         Ok(LoadedBuild { site: Arc::new(site), build_id: manifest.build_id, client_build_id: manifest.client_build_id, server })
     })
     .await
@@ -1967,7 +1970,12 @@ async fn start(
         builds: std::sync::atomic::AtomicU64::new(0),
         auth: reload_settings,
     });
-    let target = Arc::new(reload::ServeTarget { live: Arc::downgrade(&live), site: site.clone(), hub: Arc::downgrade(&hub) });
+    let target = Arc::new(reload::ServeTarget {
+        live: Arc::downgrade(&live),
+        site: site.clone(),
+        hub: Arc::downgrade(&hub),
+        database: Arc::downgrade(&database),
+    });
     let reloader = reload::Reloader::new(Box::new(source), target, version).with_live(Arc::downgrade(&live), one_run);
     // A build of the app source with another base set or schema runs as a `base_set` operation (Task 13 of plan 4c);
     // `serve --prebuilt` refuses it (`base_set_changed`), and `test-server` has no operations.

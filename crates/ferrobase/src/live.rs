@@ -4,10 +4,13 @@
 //! the same pool after the swap of the code.
 //!
 //! No `static` holds any of it: `Live` is a value of the start of `serve` (the owner rule of 2026-12-15).
-use std::sync::{Arc, PoisonError, RwLock, Weak};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, PoisonError, RwLock, Weak},
+};
 
-use ferrobase_data::{Busy, Commit, HookSession, Op, PackageRow, Row, ServerCode, User, WriteError};
-use ferrobase_js::Pool;
+use ferrobase_data::{Busy, Commit, HookSession, Op, PackageRow, Row, ServerCode, User, WriteError, grants::Grants};
+use ferrobase_js::{Bundle, Pool};
 
 use crate::backend::{BackendInputs, Ledger};
 use crate::reload::DeclaredKeys;
@@ -74,6 +77,31 @@ impl Generation {
     }
 }
 
+impl Generation {
+    /// The same generation with the inputs and the operator rows of a grant change, and the next number. The pool, the
+    /// routes and the build ids stay.
+    fn with_grants(&self, inputs: Arc<BackendInputs>, operator: Vec<PackageRow>) -> Generation {
+        Generation {
+            pool: self.pool.clone(),
+            inputs,
+            rust_routes: self.rust_routes.clone(),
+            states: self.states.clone(),
+            schema_version: self.schema_version.clone(),
+            build_id: self.build_id.clone(),
+            client_build_id: self.client_build_id.clone(),
+            ledger: self.ledger.clone(),
+            base_set: self.base_set.clone(),
+            setting_keys: self.setting_keys.clone(),
+            operator,
+            number: self.number + 1,
+            reloaded: self.reloaded,
+            // A grant change installs no schema, so the writer keeps its generation.
+            write_stamp: self.write_stamp,
+            handle: self.handle.clone(),
+        }
+    }
+}
+
 impl Drop for Generation {
     /// The last holder of a pool that runs sends its retire to a blocking thread (ruling 30): no async worker joins the
     /// threads of a pool. A pool that a generation shares with another one (a reload) is not retired here, and neither is
@@ -115,6 +143,23 @@ impl Live {
     pub(crate) fn replace(&self, next: Arc<Generation>) {
         let old = std::mem::replace(&mut *self.current.write().unwrap_or_else(PoisonError::into_inner), next);
         drop(old);
+    }
+
+    /// The next generation after a grant change (plan 4f, ruling 27): `bundle` (the server bundle that the pool now serves,
+    /// with the new grants) in the inputs, the operator row `row` in `operator`, and a clone of `inputs.app` with
+    /// `App::set_grants` of the new grant. Each other field is kept. A consumer of the inputs (a seed run) and a reload
+    /// (which loads the operator rows) then give the new grant, not the old one. The caller holds the one-run mutex.
+    pub(crate) fn replace_grants(&self, bundle: Bundle, row: PackageRow, stored: &Grants) {
+        let current = self.current();
+        let mut app = current.inputs.app.clone();
+        app.set_grants(&BTreeMap::from([(row.name.clone(), stored.clone())]));
+        let inputs = Arc::new(current.inputs.with_grants(app, bundle));
+        let mut operator = current.operator.clone();
+        match operator.iter_mut().find(|stored| stored.name == row.name) {
+            Some(slot) => *slot = row,
+            None => operator.push(row),
+        }
+        self.replace(Arc::new(current.with_grants(inputs, operator)));
     }
 
     /// The pool source of `Jobs`, `Cron` and the Rust packages: the current pool (ruling 16).

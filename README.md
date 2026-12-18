@@ -1132,7 +1132,7 @@ The migrations of the packages run in dependency order: a package runs after eac
 Commands:
 
 - `ferrobase package check --app <dir>` loads each manifest of the app with no database, checks the set, and prints the dependency order. It prints each failure (`peer_missing`, `peer_conflict`, `dependency_cycle`, `package_name_taken`, and the codes of a manifest) and exits with code 1 when one fails. `--json` prints one JSON document.
-- `ferrobase package list --data <dir>` prints the installed packages that the database holds: name, kind, origin, version and source. It reads the database and does not lock it. `--json` prints one JSON document.
+- `ferrobase package list --data <dir>` prints the installed packages that the database holds: name, kind, origin, version, source, `capabilities` and `grants`. It reads the database and does not lock it. `--json` prints one JSON document.
 - `ferrobase migrate status` prints the errors of the set, and exits with code 1, when the set fails its check.
 
 At each start the server writes one row of `_packages` for each package. A package that the record holds and that the app no longer has stops the start (`package_removed`). `ferrobase.packages` in `package.json` names the Rust packages that the binary has (see "Rust packages"). A name that has `@` or `/` is a source that is not supported yet and stops the load (`package_source_later`).
@@ -1152,7 +1152,7 @@ ferrobase package ops --data /var/lib/ferrobase
 ### The commands
 
 - A spec is a path (it contains `/` or starts with `.`) to a local package directory, or the bare name of a Rust package that the binary has. The source of a local package is stored as its absolute canonical path. A spec with `@` before a range, or an npm name, is `package_source_later`. A version text that does not parse is `invalid_version`. The same package twice in one call is `package_twice`.
-- `install <spec>...`, `upgrade <spec>...`, `downgrade <spec>...` and `uninstall <name>...` take `--data <dir>`, `--app <dir>`, `--dry-run`, `--allow-data-loss`, `--skip-memory-check`, `--keep-prebuilt-native`, `--json` and `--no-wait`. `uninstall` also takes `--files-gone`.
+- `install <spec>...`, `upgrade <spec>...`, `downgrade <spec>...` and `uninstall <name>...` take `--data <dir>`, `--app <dir>`, `--dry-run`, `--allow-data-loss`, `--skip-memory-check`, `--keep-prebuilt-native`, `--json` and `--no-wait`. `install`, `upgrade` and `downgrade` also take `--grant` and `--grant-all` (see "Capabilities and grants"). `uninstall` also takes `--files-gone`.
 - `upgrade <name>` reads the stored directory again. `downgrade <name>@<version>` needs a stored directory that holds exactly that version (`downgrade_version_mismatch`). `downgrade <path>` uses the directory as it is now.
 - `--dry-run` prints the plan and writes nothing. The plan has the changes, the order, the files that run up and down, the objects that an uninstall removes (with row counts), the data loss, the memory need and warnings. With `--json` it is one JSON document.
 - `--allow-data-loss` accepts the data loss that the plan lists. Without it, a down that drops a column or a table that holds rows is `data_loss_needs_permission`, with the list. A destructive statement that the scan does not see (for example a `DELETE`) is not in the list: the backup holds the data.
@@ -1206,7 +1206,7 @@ The states are `planned`, `running`, `done`, `done_with_errors`, `failed` and `i
 - **A stop** during an operation cancels steps 1 to 4, waits for step 5, and cuts the drain. The row ends `failed` (`stopped`) before step 5. A stop that cuts the drain ends `done`.
 - **A Rust package** that is installed on a running server is inactive with the reason `restart_needed` until the next start: its routes answer 503 `package_inactive` with `restartNeeded`. A Rust package that is uninstalled has its services stopped before step 5. When a later step fails, it stays stopped and inactive until a restart (`package_stopped_by_failed_operation`).
 - **Settings and secrets** of an installed package: `secret set` knows its keys at once. A key of the configuration file needs a restart. The keys of a failed install stay known by name until a restart.
-- **A grant is consent, not a sandbox.** An operator package is code that the operator chose. The grants of packages are a later part (4f): this part checks none.
+- **A grant is consent, not a sandbox.** An operator package is code that the operator chose. See "Capabilities and grants".
 
 ### Uninstall
 
@@ -1248,6 +1248,38 @@ With `--native`, an operation builds the native bundles in step 3 and imports th
 - A platform that `--prebuilt-native` covers is not built by an operation. When an operation changes the schema version on a server that has such a platform, the plan is refused with `prebuilt_native_stale` (it names the platforms; `--dry-run` shows it). With `--keep-prebuilt-native` the operation goes on and ends `done_with_errors` (the step `publish`, the code `prebuilt_native_stale`). The clients of those platforms get 4005 and have no sync until a new bundle is published. A `SIGHUP` that changes the set on such a server is refused the same way. It has no flag: use an operation.
 - A release runs in the writer hold and waits for the lock of the update store. A CLI `ota` command that holds the lock delays the hold while it holds it.
 - A CLI `ferrobase ota publish` on a running server is seen by the 4005 check after the next request below `/ota/v1`, or after the next operation.
+
+### Capabilities and grants
+
+A package can ask for three capabilities in `manifest.ts`, in the field `capabilities`. Each one has its own form:
+
+```ts
+capabilities: {
+    fetch: ['api.example.com', '*.example.com'],
+    sql: true,
+    listen: ['imap'],
+},
+```
+
+- `fetch` is a list of host patterns: a host name, `*.<name>` (each name below it), or `*`. The server checks the host of each `fetch`, and of each redirect. The port, the scheme and the path take no part. A host that is an IP address matches only the same address or `*`. Without the capability, `fetch` fails with `capability_missing`.
+- `sql` is `true`. Without it, `sql` fails with `capability_missing`. The record API does not need it.
+- `listen` is a list of listener names. `listen` has no effect today: no load path checks it. When JS listeners exist (plan 3c-2, `listeners.define`), a JS listener of a name that is not granted will stop the load of the code.
+- A bad value is the error `manifest_capability`.
+
+An app package (origin `app`) gets each capability that its manifest asks for. It must list each capability that its code uses. A package of the binary (Rust) is the same. An operator package needs a grant from the operator. A grant is all or nothing for each capability: `--grant crm:fetch` grants the whole host list that the manifest asks for.
+
+- `ferrobase package install`, `upgrade` and `downgrade` show each capability that the package asks and that is not granted. With `--dry-run` the command prints the plan, with each missing grant, and exits 0. Without it, a missing grant is the error `grant_missing`, before any write.
+- `--grant <package>:<capability>` grants one capability. Use it more than once for more grants. `--grant-all` grants each capability that each operator package of the operation asks. A bad text is `invalid_grant`. A grant for a package, or for a capability, that the operation does not ask for is `grant_not_asked`.
+- The plan JSON has the key `grants`: a list of `{"package", "capability", "asked", "state"}`. `state` is `app`, `binary`, `kept`, `given` or `missing`.
+- An upgrade that asks for more (a new capability, or more hosts) needs a new grant. An upgrade that asks for less needs none, and the record keeps only what the new manifest asks.
+- `ferrobase package grants <name>` shows what the package asks and what is granted. `ferrobase package revoke <name>:<capability>` removes a grant. `ferrobase package grant <name>:<capability>` gives back what the manifest asks. They refuse a Rust package (`capability_of_binary`), an app package (`package_origin_app`), a capability that the manifest does not ask (`capability_not_asked`), a grant that is there (`already_granted`) and a revoke of a capability that is not granted (`not_granted`). On a running server, a change applies at once. With no server, the next start applies it. Beside `ferrobase dev` or `ferrobase test-server`, `revoke` and `grant` give `operations_need_serve`: those servers have no operations. A change of only `capabilities` in a manifest applies in `dev` when the manifest is saved, and in `serve` at a `SIGHUP` (the rows of the app packages are written then). When that write fails, the server writes the warning `reload_record_failed`, and the next start writes the rows.
+- `fetch` is checked for the package of the call. `sql` is checked for the package of the request. A data step of a migration needs no grant.
+
+**A grant is consent, not a sandbox.** Package code is trusted with the data. The checks stop mistakes and surprises, not hostile code. Remember three facts:
+
+- A package that changes a shared global or prototype runs its code in every package's calls, with their grants.
+- A migration of an operator package (an SQL file or a data step) runs raw SQL with no grant. It can read the tables of the core collections and of its peers.
+- A call in flight (a held stream route included) keeps the old grant until it ends. A restart stops it at once.
 
 ## Seed data
 

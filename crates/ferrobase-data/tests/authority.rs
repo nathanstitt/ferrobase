@@ -527,6 +527,10 @@ const ENTRIES: &[(&str, Bound)] = &[
         "packages::remove_on",
         Bound::Unruled("deletes one row of the table of the installed packages only, in the transaction of the caller"),
     ),
+    (
+        "packages::set_grants_on",
+        Bound::Unruled("updates the grants of one row of the table of the installed packages only, in the transaction of the caller"),
+    ),
     ("package_ops::op_begin_on", Bound::Unruled("writes the record of package operations only: no row of a collection")),
     ("package_ops::op_set_on", Bound::Unruled("writes the record of package operations only: no row of a collection")),
     ("package_ops::op_backup_on", Bound::Unruled("writes the record of package operations only: no row of a collection")),
@@ -561,6 +565,10 @@ const ENTRIES: &[(&str, Bound)] = &[
     ),
     ("uninstall::count_rows_on", Bound::Unruled("counts the cells of a table that the package owns by `dbstat`: it returns no row")),
     ("database::Database::record_packages", Bound::Unruled("writes the table of the installed packages only: no row of a collection")),
+    (
+        "database::Database::set_grants",
+        Bound::Unruled("writes `_packages.grants` only, the record of the operator's grants; the caller checked the grant change"),
+    ),
     // Plan 4d, Task 5: the record of seeding. A seed run is server code with full authority (spec 15.1).
     ("database::Database::begin_seed_run", Bound::Unruled("writes the table of the seed runs only: no row of a collection")),
     ("database::Database::end_seed_run", Bound::Unruled("writes the table of the seed runs only: no row of a collection")),

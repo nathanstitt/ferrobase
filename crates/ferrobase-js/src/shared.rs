@@ -1395,7 +1395,7 @@ impl Place {
         // The side requests of the call that are in flight (ruling 11). Declared after `guard`, so that its drop (the
         // futures in flight) comes before the cut of the call, and no side answer reaches a call after its end.
         let mut side = Side::default();
-        let context = self.side_context(services, &call.target);
+        let context = self.side_context(services, &call.target, &call_package);
         // The events that came while a request of the database primitive waited, and that the call serves after it:
         // the database requests of one call keep their order (fact F2).
         let mut later: VecDeque<CallEvent> = VecDeque::new();
@@ -1596,7 +1596,7 @@ impl Place {
 
     /// What the side requests of an attempt of this place use. The seed requests have the package and the run of the
     /// call, only when the call is a seed (plan 4d, Task 4).
-    fn side_context(&self, services: AttachedServices, target: &TopTarget) -> SideContext {
+    fn side_context(&self, services: AttachedServices, target: &TopTarget, package: &PackageName) -> SideContext {
         let seed = match target {
             TopTarget::Seed { package, run } => {
                 Some(crate::seed::SeedAttempt { package: package.clone(), run: run.clone(), services: services.seed.clone() })
@@ -1612,6 +1612,11 @@ impl Place {
             streams: StreamTable::default(),
             egress: self.shared.egress.clone(),
             head: crate::route_call::HeadSlot::default(),
+            // A call whose package has no entry has no grant (spec 16.3).
+            fetch: Arc::new(crate::fetch::FetchGrant {
+                package: Some(package.clone()),
+                grants: self.generation.grants.of(package).cloned().unwrap_or_default(),
+            }),
         }
     }
 
@@ -1678,13 +1683,14 @@ impl Place {
         };
         let route = call.route.as_ref().map(|route| route.scope());
         let access = self.generation.access.clone();
+        let grants = self.generation.grants.clone();
         let registrations = self.generation.registrations.clone();
         let seed = match &call.target {
             TopTarget::Seed { run, .. } => Some(run.clone()),
             _ => None,
         };
         let outside =
-            Outside { database, pool, origin: call.origin.clone(), ends, claim, job, route, package, access, registrations, seed };
+            Outside { database, pool, origin: call.origin.clone(), ends, claim, job, route, package, access, grants, registrations, seed };
         let answer = serve_outside(scope, &outside, text).await;
         // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread
         // (an `after` run): the drop of the pool joins the threads of the pool, so it goes to a helper thread.

@@ -44,6 +44,7 @@ fn bundle(entries: &[(&str, &str)], access: PackageAccess) -> Bundle {
             .map(|(package, _)| BundlePackage { package: name(package), entry: format!("server/{package}.js") })
             .collect(),
         access,
+        grants: Default::default(),
         build_id: "table".to_string(),
         step_modules: Default::default(),
     }

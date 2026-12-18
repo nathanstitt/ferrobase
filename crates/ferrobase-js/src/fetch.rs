@@ -3,14 +3,17 @@
 //!
 //! The JS half sends only primitive values (`headers` is one text of `name: value` lines, no array), so that nothing
 //! the app code can reach shapes the request. Rust follows each redirect itself, so that every hop passes the same
-//! checks as the first request: the scheme, the address of an IP literal (here) and each address of a host name (in the
-//! resolver of the client, `egress.rs`).
+//! checks as the first request: the grant `fetch` of the package for the host (before the call permit and at each hop),
+//! the scheme, that the URL has no credentials, the address of an IP literal (here) and each address of a host name (in
+//! the resolver of the client, `egress.rs`).
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use ::bytes::Bytes;
+use ferrobase_data::grants::UrlHost;
+use ferrobase_data::{Grants, PackageName};
 use futures_util::{FutureExt, Stream, StreamExt};
 use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, USER_AGENT};
 use reqwest::{Method, StatusCode};
@@ -19,6 +22,9 @@ use url::{Host, Url};
 
 use crate::egress::{EGRESS_REFUSED, Egress, EgressRefused};
 use crate::side::{Incoming, OutgoingBody, Permits, StreamError, StreamTable};
+
+/// The code of a fetch that the grant of its package does not allow.
+const CAPABILITY_MISSING: &str = "capability_missing";
 
 /// The most redirects that one fetch follows.
 const MAX_REDIRECTS: usize = 20;
@@ -104,6 +110,15 @@ fn check_scheme(url: &Url) -> Result<(), Failure> {
     }
 }
 
+/// The Fetch standard refuses a URL with credentials (reqwest would turn them into an Authorization header). A redirect
+/// target is checked too, so that credentials in a `Location` are never sent to the next hop.
+fn check_credentials(url: &Url) -> Result<(), Failure> {
+    if url.username().is_empty() && url.password().is_none() {
+        return Ok(());
+    }
+    Err(Failure::new("credentials_refused", "fetch does not take a URL with a user name or a password: use a header"))
+}
+
 /// An IP literal in the URL does not reach the resolver of the client, so it is checked here.
 fn check_literal(egress: &Egress, url: &Url) -> Result<(), Failure> {
     let address = match url.host() {
@@ -117,7 +132,33 @@ fn check_literal(egress: &Egress, url: &Url) -> Result<(), Failure> {
     Err(Failure::new(EGRESS_REFUSED, "fetch refused: the address in the URL is in a range that server code may not reach"))
 }
 
+/// The grant `fetch` of the package of the call (plan 4f, ruling 6).
+pub(crate) struct FetchGrant {
+    /// The package of the call; `None` only in a unit test.
+    pub(crate) package: Option<PackageName>,
+    pub(crate) grants: Grants,
+}
+
+/// Refuses the host of `url` when the grant has no pattern for it. The message never has the path, the query or a header.
+fn check_grant(grant: &FetchGrant, url: &Url) -> Result<(), Failure> {
+    // A URL with no host has no grant to match.
+    if UrlHost::of_url(url).is_some_and(|host| grant.grants.allows_host(&host)) {
+        return Ok(());
+    }
+    let host = url.host_str().unwrap_or("");
+    let package = grant.package.as_ref().map_or("(no package)", PackageName::as_str);
+    Err(Failure::new(
+        CAPABILITY_MISSING,
+        format!("fetch refused: the package {package} has no grant to reach the host {host}: see `ferrobase package grants {package}`"),
+    ))
+}
+
 impl Prepared {
+    /// Refuses the first hop when the grant does not match its host.
+    pub(crate) fn check_grant(&self, grant: &FetchGrant) -> Result<(), Failure> {
+        check_grant(grant, &self.url)
+    }
+
     /// Reads the request `json` and its `bytes`, and takes the body stream of the call that it names.
     pub(crate) fn new(json: &serde_json::Value, bytes: Option<Bytes>, streams: &StreamTable) -> Result<Prepared, Failure> {
         let text = |field: &str| json.get(field).and_then(serde_json::Value::as_str);
@@ -135,10 +176,7 @@ impl Prepared {
         let method = Method::from_bytes(text("method").ok_or_else(|| invalid("method"))?.as_bytes()).map_err(|_| invalid("method"))?;
         let url = Url::parse(text("url").ok_or_else(|| invalid("url"))?).map_err(|_| invalid("url"))?;
         check_scheme(&url)?;
-        // The Fetch standard refuses a URL with credentials; reqwest would turn them into an Authorization header.
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(Failure::new("credentials_refused", "fetch does not take a URL with a user name or a password: use a header"));
-        }
+        check_credentials(&url)?;
         let headers = parse_headers(text("headers").unwrap_or(""))?;
         let redirect = match text("redirect") {
             Some("follow") => Redirect::Follow,
@@ -214,10 +252,11 @@ fn is_redirect(status: StatusCode) -> bool {
 const BODY_HEADERS: [&str; 4] = ["content-encoding", "content-language", "content-location", "content-type"];
 
 /// Runs the request through its redirects (`prepared.redirect` decides what a 3xx answer does).
-async fn exchange(egress: &Egress, prepared: Prepared) -> Result<Done, Failure> {
+async fn exchange(egress: &Egress, grant: &FetchGrant, prepared: Prepared) -> Result<Done, Failure> {
     let Prepared { mut method, mut url, mut headers, mut body, redirect } = prepared;
     let (mut hops, mut redirected) = (0_usize, false);
     loop {
+        check_grant(grant, &url)?;
         check_literal(egress, &url)?;
         let response = send(egress, &method, &url, &headers, &mut body).await?;
         let status = response.status();
@@ -234,6 +273,7 @@ async fn exchange(egress: &Egress, prepared: Prepared) -> Result<Done, Failure> 
         hops += 1;
         let next = url.join(&location).map_err(|_| Failure::new("invalid_redirect", "the Location of a redirect is not a URL"))?;
         check_scheme(&next)?;
+        check_credentials(&next)?;
         let to_get = match status.as_u16() {
             303 => method != Method::GET && method != Method::HEAD,
             301 | 302 => method == Method::POST,
@@ -338,11 +378,17 @@ pub(crate) fn call_permit(taken: crate::side::Taken) -> Result<OwnedSemaphorePer
 
 /// Serves one fetch, which holds `call` (a permit of its call): the answer text of the side request. It waits for a
 /// permit of the process. Its future is dropped at the end of the call and by a `cancel`, and then the request ends.
-pub(crate) async fn run(egress: &Egress, prepared: Prepared, call: OwnedSemaphorePermit, streams: &StreamTable) -> String {
+pub(crate) async fn run(
+    egress: &Egress,
+    grant: Arc<FetchGrant>,
+    prepared: Prepared,
+    call: OwnedSemaphorePermit,
+    streams: &StreamTable,
+) -> String {
     let started = Instant::now();
     let (method, scheme, host) =
         (prepared.method.to_string(), prepared.url.scheme().to_string(), prepared.url.host_str().unwrap_or("").to_string());
-    let outcome = answer(egress, prepared, call, streams).await;
+    let outcome = answer(egress, &grant, prepared, call, streams).await;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let status = match &outcome {
         Ok((status, _)) => *status,
@@ -356,11 +402,17 @@ pub(crate) async fn run(egress: &Egress, prepared: Prepared, call: OwnedSemaphor
     }
 }
 
-async fn answer(egress: &Egress, prepared: Prepared, call: OwnedSemaphorePermit, streams: &StreamTable) -> Result<(u16, String), Failure> {
+async fn answer(
+    egress: &Egress,
+    grant: &FetchGrant,
+    prepared: Prepared,
+    call: OwnedSemaphorePermit,
+    streams: &StreamTable,
+) -> Result<(u16, String), Failure> {
     let closed = |_| Failure::new("unavailable_here", "fetch does not work here: the limits of fetch were closed");
     // The wait for a process permit ends with the future: at the end of the call, which is its deadline at the latest.
     let connection = egress.connections().clone().acquire_owned().await.map_err(closed)?;
-    let Done { response, url, redirected } = exchange(egress, prepared).await?;
+    let Done { response, url, redirected } = exchange(egress, grant, prepared).await?;
     let status = response.status();
     let (answer_has_no_body, headers) =
         (status.as_u16() == 204 || status.as_u16() == 205 || status.as_u16() == 304, header_pairs(response.headers()));

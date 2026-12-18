@@ -637,7 +637,7 @@ Each command is never interactive and has `--json`. Each command that changes st
 | `ferrobase package downgrade <name>@<version>` | 4c |
 | `ferrobase package uninstall <name>… [--files-gone]` | 4c |
 | `ferrobase package ops [<id>]` | 4c: the record of operations |
-| `ferrobase package grants <name>`, `ferrobase package revoke <name>:<capability>` | 4f |
+| `ferrobase package grants <name>`, `ferrobase package revoke <name>:<capability>`, `ferrobase package grant <name>:<capability>` | 4f |
 | `ferrobase seed` | 4d |
 | `ferrobase migrate status` | 4a: also shows the package order |
 
@@ -705,6 +705,8 @@ Built in 4b: the catalogue row.
 Built in 4d: no row.
 
 Built in 4c: the rows `crates/ferrobase-migrate/src/run.rs` (the down text in the ledger, `LedgerDown`), `crates/ferrobase/src/reload.rs` (`SIGHUP` runs a base set change as an operation) and `crates/ferrobase-sync` (`hello`, protocol 7, close 4005).
+
+Built in 4f: the row `ferrobase-js` (capability checks).
 
 ## 21. Sequence of a typical install
 
@@ -1012,3 +1014,28 @@ Sub-part 4c (operations) made these decisions. Where one differs from the text a
 
 - The native modules check (`native_modules_changed`) and the grants (`grant_missing`) are for 4e and 4f (ruling 26).
 - `serve --prebuilt` refuses an operator operation (`needs_app_source`), and `dev` runs none (`operations_need_serve`) (ruling 27). The start-time `base_set` operation is not refused (see "Start").
+
+Sub-part 4f (capabilities and grants) made these decisions. Where one differs from the text above, this section decides. The plan is `docs/plans/2026-12-17-packages-4f.md`; "ruling n" is a ruling of that plan.
+
+**Stored form and coverage**
+
+- The stored form (rulings 2 and 17): `_packages.grants` is the JSON `{"fetch":[…],"sql":bool,"listen":[…]}`. A capability is all or nothing: the whole asked value, or nothing. One form holds the asked and the granted value.
+- Coverage and the effective grant (rulings 3 and 4): a granted pattern covers an asked pattern when they are equal, or the grant is `*`, or the grant is `*.s` and the asked host is a name below `s`. The grant in force is the part of the ask that the stored grant covers, so a grant never exceeds the ask.
+- The host rules (ruling 5): one trailing `.` is removed. An IP literal matches only an equal pattern or `*`. The port, the scheme and the path take no part.
+
+**Checks**
+
+- `fetch` (ruling 6) is checked for the package of the call, before the permit of the call and again at each redirect hop. The refusal is `capability_missing`; its message names the package and the host, never the path, the query or a header.
+- `db.sql` (ruling 7) is checked for the package of the request. A data step is exempt (ruling 24). The record API needs no grant.
+- `listen` (rulings 8 and 23) is checked by `PackageGrants::check_listeners`. No load path calls it in 4f.
+- 3c-2 (`listeners.define`) must call `PackageGrants::check_listeners` with the defined listener names at each load and refuse the bundle with `capability_missing`, so `listen` is enforced when 3c-2 lands. The 3c-2 row of `docs/specs/2026-12-14-js-3c-registries-listeners-design.md` says it too.
+- The grants travel in the bundle (ruling 9): a pool swap can change them and nothing else.
+- An app package lists its capabilities (rulings 10 and 21): it gets what its manifest asks and nothing more.
+
+**Operations and commands**
+
+- The plan has the key `grants`, a list of `{"package","capability","asked","state"}` with `state` one of `app`, `binary`, `kept`, `given`, `missing` (rulings 11, 12 and 18). `grant_missing` comes after the plan and before any write. It never comes in a dry run.
+- New command `ferrobase package grant <name>:<capability>` and the control op `package.grant` (ruling 19). `package.revoke` and `package.grant` apply with their own pool swap, with no build, no migration and no backup (ruling 20). A call in flight keeps the old grant until it ends (ruling 43).
+- `package list` shows `capabilities` beside `grants` (ruling 14). This closes the 4b gap.
+- Public codes (ruling 15): `capability_missing`, `grant_missing`, `grant_not_asked`, `invalid_grant`, `capability_of_binary`, `capability_not_asked`, `already_granted`, `not_granted`, `grant_swap_failed`.
+- The README states the trust limits (rulings 41-43): a shared global or prototype runs in every package's calls with their grants; a migration of an operator package runs raw SQL with no grant; a call in flight keeps the old grant.

@@ -16,7 +16,7 @@ use ferrobase_auth::{
 };
 use ferrobase_backup::{copy::SystemPacer, manifest::Kind, target::LocalTarget};
 use ferrobase_data::files::{Files, FilesOp};
-use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, PackageRow, Schema, SystemTimer, WriterPanicked};
+use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, PackageRow, Schema, SystemTimer, WriterPanicked, grants::Grants};
 use ferrobase_js::{Bundle, Cron, Jobs, PackageConfig, Pool, PoolDataSteps, PoolSettings};
 use ferrobase_migrate::{MigrationFile, PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, file_checksum, up_with};
 use ferrobase_packages::rust_package::RustPackages;
@@ -30,7 +30,7 @@ use ferrobase_mail::templates::Templates;
 
 use crate::{
     Settings,
-    app::App,
+    app::{App, Package},
     core_package,
     file_settings::{FileSettings, StoreChoice},
     files_http::MasterFileKey,
@@ -317,6 +317,19 @@ impl BackendInputs {
         Ok(BackendInputs { app, bundle, migrations, read: BTreeSet::new(), templates, mail_files: Vec::new(), package_config })
     }
 
+    /// The same inputs with `app` and `bundle` of a grant change (plan 4f, ruling 27): each other field is kept.
+    pub(crate) fn with_grants(&self, app: App, bundle: Bundle) -> BackendInputs {
+        BackendInputs {
+            app,
+            bundle,
+            migrations: self.migrations.clone(),
+            read: self.read.clone(),
+            templates: self.templates.clone(),
+            mail_files: self.mail_files.clone(),
+            package_config: self.package_config.clone(),
+        }
+    }
+
     /// True when the compiled schemas, the server module (its code and its map), the stored step modules and the list of migration files
     /// (package, name, text) are equal, and so are the files of `<app>/mail/` that the loader reads (their names and
     /// bytes: a changed, new or removed template is a change).
@@ -324,6 +337,7 @@ impl BackendInputs {
         self.app.compiled == other.app.compiled
             && (&self.bundle.modules, &self.bundle.packages) == (&other.bundle.modules, &other.bundle.packages)
             && self.bundle.step_modules == other.bundle.step_modules
+            && self.bundle.grants == other.bundle.grants
             && migration_files(&self.migrations) == migration_files(&other.migrations)
             && self.mail_files == other.mail_files
             && self.package_config == other.package_config
@@ -1200,7 +1214,7 @@ fn refuse_lost_packages(database: &Database, app: &App, hint: base_set::Hint) ->
 ///
 /// # Errors
 /// A manifest that cannot be written as JSON.
-pub(crate) fn app_rows(app: &App) -> Result<Vec<PackageRow>, serde_json::Error> {
+pub(crate) fn app_rows(app: &App) -> anyhow::Result<Vec<PackageRow>> {
     app.packages
         .iter()
         .filter(|package| package.origin == crate::app::Origin::App)
@@ -1215,7 +1229,7 @@ pub(crate) fn app_rows(app: &App) -> Result<Vec<PackageRow>, serde_json::Error> 
                 source: package.source_json().to_string(),
                 manifest: package.manifest.to_json()?,
                 schema: app.compiled.iter().find(|(owner, _)| owner == name).map(|(_, json)| json.clone()),
-                grants: "{}".to_string(),
+                grants: row_grants(package, None, None)?,
                 installed_at: 0,
                 updated_at: 0,
             })
@@ -1223,11 +1237,31 @@ pub(crate) fn app_rows(app: &App) -> Result<Vec<PackageRow>, serde_json::Error> 
         .collect()
 }
 
+/// The `grants` text of a `PackageRow` that the binary builds (ruling 25 of plan 4f): an app or Rust package: what its
+/// manifest asks; an operator package that the plan changes: its `new_grants` entry; an operator package that the plan
+/// does not change: the stored text, unchanged. `stored` is the row of an operator package that the plan does not
+/// change, and `None` for a changed one.
+///
+/// # Errors
+/// `plan_internal_error` for a changed operator package with no `new_grants` entry (ruling 33): never an empty grant
+/// in its place.
+pub(crate) fn row_grants(package: &Package, stored: Option<&PackageRow>, new_grants: Option<&Grants>) -> anyhow::Result<String> {
+    if package.origin == crate::app::Origin::App || package.rust().is_some() {
+        return Ok(ferrobase_packages::grants::asked_of(&package.manifest).to_json());
+    }
+    match (stored, new_grants) {
+        (Some(_), Some(_)) => anyhow::bail!("plan_internal_error: {} is both unchanged and changed by the plan", package.name),
+        (Some(row), None) => Ok(row.grants.clone()),
+        (None, Some(grants)) => Ok(grants.to_json()),
+        (None, None) => anyhow::bail!("plan_internal_error: the plan has no grants of the changed package {}", package.name),
+    }
+}
+
 /// Writes one row of `_packages` for each package of the base set (ruling 19 of plan 4a-1): a package that is new or
 /// whose version, manifest, schema or source changed. A start with no change writes no row. Only the packages of origin
 /// `app` are written: an operator row keeps its origin and its absolute source (ruling 42 of plan 4c).
 fn record_base_set(database: &Database, app: &App) -> Result<(), StartFailure> {
-    let rows = app_rows(app).map_err(|error| StartFailure::After(anyhow::anyhow!("cannot write the manifest of a package: {error}")))?;
+    let rows = app_rows(app).map_err(|error| StartFailure::After(anyhow::anyhow!("cannot write the row of a package: {error:#}")))?;
     let changed = database
         .record_packages(rows)
         .map_err(|error| StartFailure::After(anyhow::anyhow!("cannot record the installed packages: {error}")))?;
@@ -1361,7 +1395,7 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
         packages.push(ferrobase_js::BundlePackage { package, entry: built.entry.clone() });
     }
     let step_modules = server.step_modules.iter().map(|step| (step.key.clone(), step.code.clone())).collect();
-    Ok(Bundle { modules, packages, access: access_of(app)?, build_id: build_id.to_string(), step_modules })
+    Ok(Bundle { modules, packages, access: access_of(app)?, grants: app.grants(), build_id: build_id.to_string(), step_modules })
 }
 
 /// Loads `bundle` in a scratch pool and drops it: a throw at load, a registration for a collection that the schema
@@ -1977,5 +2011,75 @@ mod tests {
             Err(other) => panic!("not Shape: {:#}", other.into_error()),
             Ok(_) => panic!("tables that do not match started a backend"),
         }
+    }
+
+    /// A package `crm` of `origin` that asks for `fetch: ["api.example.test"]` and `sql`.
+    fn crm(origin: crate::app::Origin) -> Package {
+        use ferrobase_packages::manifest::{Capabilities, ClientParts, MANIFEST_FORMAT, PackageKind};
+        let capabilities = Capabilities { fetch: vec!["api.example.test".to_string()], sql: true, listen: Vec::new() };
+        let manifest = ferrobase_packages::manifest::CompiledManifest {
+            format_version: MANIFEST_FORMAT,
+            kind: PackageKind::Js,
+            name: "crm".to_string(),
+            version: "1.0.0".to_string(),
+            description: "a test package".to_string(),
+            peer_versions: [("ferrobase".to_string(), "*".to_string())].into(),
+            optional_peers: Vec::new(),
+            peer_sources: std::collections::BTreeMap::new(),
+            schema: None,
+            migrations: None,
+            server: None,
+            seed: None,
+            config: std::collections::BTreeMap::new(),
+            secrets: std::collections::BTreeMap::new(),
+            capabilities,
+            client: ClientParts::default(),
+            native_modules: Vec::new(),
+        };
+        Package {
+            name: ferrobase_data::PackageName::parse("crm").unwrap(),
+            source: crate::app::PackageSource::Local { dir: PathBuf::from("/srv/crm") },
+            manifest,
+            origin,
+            grants: Grants::default(),
+        }
+    }
+
+    /// The stored row of `crm` with the grants `grants`.
+    fn crm_row(grants: &str) -> PackageRow {
+        PackageRow {
+            name: "crm".to_string(),
+            kind: "js".to_string(),
+            origin: "operator".to_string(),
+            version: "1.0.0".to_string(),
+            source: r#"{"local":"/srv/crm"}"#.to_string(),
+            manifest: "{}".to_string(),
+            schema: None,
+            grants: grants.to_string(),
+            installed_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    /// GO9 (rulings 25 and 33): the grants of each row that the binary builds come from one function. A changed operator
+    /// package with no `new_grants` entry is `plan_internal_error`, never an empty grant.
+    #[test]
+    fn a_missing_new_grant_entry_is_an_internal_refusal() {
+        use crate::app::Origin;
+        let operator = crm(Origin::Operator);
+        let missing = row_grants(&operator, None, None).map_err(|error| format!("{error:#}"));
+        assert!(missing.as_ref().is_err_and(|text| text.starts_with("plan_internal_error:")), "{missing:?}");
+
+        let given = Grants { fetch: vec!["api.example.test".to_string()], ..Grants::default() };
+        assert_eq!(row_grants(&operator, None, Some(&given)).unwrap(), r#"{"fetch":["api.example.test"],"sql":false,"listen":[]}"#);
+
+        let stored = r#"{"fetch":[],"sql":true,"listen":[]}"#;
+        assert_eq!(row_grants(&operator, Some(&crm_row(stored)), None).unwrap(), stored, "an untouched row keeps its text");
+        let both = row_grants(&operator, Some(&crm_row(stored)), Some(&given)).map_err(|error| format!("{error:#}"));
+        assert!(both.as_ref().is_err_and(|text| text.starts_with("plan_internal_error:")), "a package is changed or not: {both:?}");
+
+        let asked = r#"{"fetch":["api.example.test"],"sql":true,"listen":[]}"#;
+        assert_eq!(row_grants(&crm(Origin::App), None, None).unwrap(), asked, "an app package gets what it asks");
+        assert_eq!(row_grants(&crm(Origin::App), Some(&crm_row("{}")), Some(&given)).unwrap(), asked);
     }
 }

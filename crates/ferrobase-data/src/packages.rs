@@ -165,7 +165,16 @@ pub fn remove_on(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     Ok(conn.execute("DELETE FROM _packages WHERE name = ?1", params![name])? > 0)
 }
 
-/// Writes `rows` (see `Database::record_packages`) and gives the names that it inserted or updated. The caller holds the
+/// Sets the `grants` (and `updated_at`) of the row `name`; false when there is no row. The caller holds the write.
+///
+/// # Errors
+/// The error of SQLite.
+pub fn set_grants_on(conn: &Connection, name: &str, grants_json: &str, now_ms: i64) -> rusqlite::Result<bool> {
+    Ok(conn.execute("UPDATE _packages SET grants = ?2, updated_at = ?3 WHERE name = ?1", params![name, grants_json, now_ms])? > 0)
+}
+
+/// Writes `rows` (see `Database::record_packages`) and gives the names that it inserted or updated. A row whose `version`,
+/// `manifest`, `schema`, `source` or `grants` differs is updated (`kind` and `origin` stay). The caller holds the
 /// write transaction (inside the migration transaction of an operation, in the system scope).
 ///
 /// # Errors
@@ -173,9 +182,9 @@ pub fn remove_on(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
 pub fn record_on(conn: &Connection, rows: &[PackageRow], now_ms: i64) -> rusqlite::Result<Vec<String>> {
     let mut changed = Vec::new();
     for wanted in rows {
-        let stored: Option<(String, String, Option<String>, String)> = conn
-            .query_row("SELECT version, manifest, schema, source FROM _packages WHERE name = ?1", params![wanted.name], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        let stored: Option<(String, String, Option<String>, String, String)> = conn
+            .query_row("SELECT version, manifest, schema, source, grants FROM _packages WHERE name = ?1", params![wanted.name], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
             })
             .optional()?;
         match stored {
@@ -197,13 +206,18 @@ pub fn record_on(conn: &Connection, rows: &[PackageRow], now_ms: i64) -> rusqlit
                 )?;
                 changed.push(wanted.name.clone());
             }
-            Some((version, manifest, schema, source))
-                if version != wanted.version || manifest != wanted.manifest || schema != wanted.schema || source != wanted.source =>
+            Some((version, manifest, schema, source, grants))
+                if version != wanted.version
+                    || manifest != wanted.manifest
+                    || schema != wanted.schema
+                    || source != wanted.source
+                    || grants != wanted.grants =>
             {
-                // `kind`, `origin` and `grants` stay: a later part writes them by other ways than the base set.
+                // `kind` and `origin` stay: a later part writes them by other ways than the base set. The caller gives the
+                // `grants` that it wants in force, so an equal text is the only text that writes nothing.
                 conn.execute(
-                    "UPDATE _packages SET version = ?2, source = ?3, manifest = ?4, schema = ?5, updated_at = ?6 WHERE name = ?1",
-                    params![wanted.name, wanted.version, wanted.source, wanted.manifest, wanted.schema, now_ms],
+                    "UPDATE _packages SET version = ?2, source = ?3, manifest = ?4, schema = ?5, grants = ?7, updated_at = ?6 WHERE name = ?1",
+                    params![wanted.name, wanted.version, wanted.source, wanted.manifest, wanted.schema, now_ms, wanted.grants],
                 )?;
                 changed.push(wanted.name.clone());
             }

@@ -372,6 +372,18 @@ impl ServerOps {
         Ok(json!({ "packages": packages }))
     }
 
+    /// What the package `name` asks, has and who gives it (`package.grants { name }`, ruling 13). A `dev` session answers it
+    /// too: it writes nothing (ruling 40).
+    async fn package_grants(&self, args: Value) -> Result<Value, AuthError> {
+        let name = Arguments::read("package.grants", args, &["name"])?.required("name")?;
+        let database = self.packages.as_ref().ok_or_else(unknown_op)?.database.clone();
+        let rows = blocking(move || database.package_rows().map_err(|error| AuthError::storage(error.to_string()))).await?;
+        let Some(row) = rows.iter().find(|row| row.name == name) else {
+            return Err(AuthError::new("package_not_installed", 404, crate::grants_command::not_installed(&name).message));
+        };
+        crate::grants_command::show(row).map_err(|error| AuthError::storage(format!("{error:#}")))
+    }
+
     async fn push_op(&self, op: &str, args: Value) -> Result<Value, AuthError> {
         let service = self.push.as_ref().ok_or_else(unknown_op)?;
         match op {
@@ -430,6 +442,9 @@ impl ExtraOps for ServerOps {
             "backup.now",
             "backup.list",
             "package.list",
+            "package.grants",
+            "package.revoke",
+            "package.grant",
             "package.install",
             "package.upgrade",
             "package.downgrade",
@@ -447,6 +462,9 @@ impl ExtraOps for ServerOps {
         Box::pin(async move {
             if op == "package.list" {
                 return self.package_list(args).await;
+            }
+            if op == "package.grants" {
+                return self.package_grants(args).await;
             }
             if op.starts_with("package.") {
                 return self.operations.as_ref().ok_or_else(unknown_op)?.run(actor, op, args).await;

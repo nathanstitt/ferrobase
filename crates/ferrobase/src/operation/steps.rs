@@ -12,11 +12,13 @@ use anyhow::Context;
 use ferrobase_backup::{copy::SystemPacer, manifest::Kind, target::LocalTarget};
 use ferrobase_data::{
     CollectionName, FieldType, PackageName, PackageRow, Peers, Schema,
+    grants::Grants,
     package_ops::{OpState, new_op_id, op_backup_on, op_begin_on, op_end_on, op_set_on},
 };
 use ferrobase_js::PoolDataSteps;
 use ferrobase_migrate::{LedgerDown, LedgerEntry, OperationWork, PackageMigrations, RunError};
 use ferrobase_packages::{
+    grants::GrantInput,
     manifest::{CompiledManifest, PackageKind},
     plan::{Change, Installed, Plan, PlanInput},
     rust::compile_rust,
@@ -236,8 +238,9 @@ async fn local_manifest(app_dir: &Path, path: &Path) -> Result<(CompiledManifest
     Ok((manifest, dir))
 }
 
-/// The row of `_packages` of a new or changed operator package.
-fn operator_row(manifest: &CompiledManifest, source: String) -> Result<PackageRow, OpRefused> {
+/// The row of `_packages` of a new or changed operator package. Its grants are those of the old row (none for a new
+/// package), which `App::load` reads (ruling 34 of plan 4f), until [`plan_step`] sets them with `backend::row_grants`.
+fn operator_row(manifest: &CompiledManifest, source: String, old: Option<&PackageRow>) -> Result<PackageRow, OpRefused> {
     let kind = if manifest.kind == PackageKind::Rust { "rust" } else { "js" };
     Ok(PackageRow {
         name: manifest.name.clone(),
@@ -247,7 +250,7 @@ fn operator_row(manifest: &CompiledManifest, source: String) -> Result<PackageRo
         source,
         manifest: manifest.to_json().map_err(|error| OpRefused::new("plan_internal_error", error.to_string()))?,
         schema: None,
-        grants: "{}".to_string(),
+        grants: old.map_or_else(|| "{}".to_string(), |row| row.grants.clone()),
         installed_at: 0,
         updated_at: 0,
     })
@@ -297,7 +300,7 @@ async fn asked(app_dir: &Path, request: &OpRequest, rows: &[PackageRow], rust: &
                     .map_err(|error| OpRefused::new(error.code, error.message))?
                     .ok_or_else(|| OpRefused::new("package_unavailable", format!("{name} is not a Rust package of this binary")))?;
                 let source = json!({ "builtin": decl.map(|decl| decl.crate_name) }).to_string();
-                asked.rows.push(operator_row(&manifest, source.clone())?);
+                asked.rows.push(operator_row(&manifest, source.clone(), installed(&manifest.name))?);
                 asked.changes.push(match request.kind {
                     OpKind::Install => Change::Install(manifest, source),
                     OpKind::Downgrade => Change::Downgrade(manifest, source),
@@ -336,7 +339,7 @@ async fn asked(app_dir: &Path, request: &OpRequest, rows: &[PackageRow], rust: &
                     ));
                 }
                 let source = local_source(&dir);
-                asked.rows.push(operator_row(&manifest, source.clone())?);
+                asked.rows.push(operator_row(&manifest, source.clone(), installed(&manifest.name))?);
                 asked.changes.push(match kind {
                     OpKind::Install => Change::Install(manifest, source),
                     OpKind::Downgrade => Change::Downgrade(manifest, source),
@@ -356,7 +359,10 @@ pub(crate) fn installed_of(rows: &[PackageRow]) -> Result<Vec<Installed>, OpRefu
                 OpRefused::new("plan_internal_error", format!("the stored manifest of {} does not read: {error}", row.name))
             })?;
             let name = PackageName::parse(&row.name).map_err(|error| OpRefused::new("plan_internal_error", error.to_string()))?;
-            Ok(Installed { name, kind: row.kind.clone(), origin: row.origin.clone(), version: row.version.clone(), manifest })
+            let grants = Grants::parse(&row.grants).map_err(|error| {
+                OpRefused::new("plan_internal_error", format!("the stored grants of {} do not read: {error}", row.name))
+            })?;
+            Ok(Installed { name, kind: row.kind.clone(), origin: row.origin.clone(), version: row.version.clone(), manifest, grants })
         })
         .collect()
 }
@@ -597,13 +603,32 @@ pub(crate) async fn plan_step(
     let asked = asked(app_dir, request, &rows, &rust).await?;
     let installed = installed_of(&rows)?;
     let binary = PackageVersion::parse(env!("CARGO_PKG_VERSION")).map_err(|error| internal(anyhow::anyhow!("{error}")))?;
-    let input =
-        PlanInput { kind: request.kind.change_kind(), installed: &installed, changes: &asked.changes, binary: &binary, operator: true };
+    let input = PlanInput {
+        kind: request.kind.change_kind(),
+        installed: &installed,
+        changes: &asked.changes,
+        binary: &binary,
+        operator: true,
+        grants: GrantInput { given: &request.grants, all: request.grant_all },
+    };
     let mut plan: Plan = ferrobase_packages::plan::plan(&input).map_err(|refusal| OpRefused {
         code: refusal.code.to_string(),
         message: refusal.details.join("; "),
         details: refusal.details,
     })?;
+    // A dry run shows each missing grant in its plan; any other run stops here, before the record, the build and the
+    // backup (ruling 11 of plan 4f).
+    let missing = plan.missing_grants();
+    if !request.dry_run && !missing.is_empty() {
+        return Err(OpRefused {
+            code: "grant_missing".to_string(),
+            message: format!(
+                "the operation needs a grant of {}; give --grant <package>:<capability> for each, or --grant-all",
+                missing.join(", ")
+            ),
+            details: missing,
+        });
+    }
 
     // The new set: the operator rows that stay, with the changed ones in their place.
     let changed: BTreeSet<&str> =
@@ -611,9 +636,11 @@ pub(crate) async fn plan_step(
     let mut operator: Vec<PackageRow> =
         rows.iter().filter(|row| row.origin == Origin::Operator.as_str() && !changed.contains(row.name.as_str())).cloned().collect();
     operator.extend(asked.rows.iter().cloned());
-    let new_app = App::load(app_dir, &dir.auth.manager_roles, rust.clone(), &operator)
+    let mut new_app = App::load(app_dir, &dir.auth.manager_roles, rust.clone(), &operator)
         .await
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
+    // The bundle of the new set carries the grants after the operation (ruling 33 of plan 4f).
+    new_app.set_grants(&plan.new_grants);
     crate::rust_runtime::check_paths(&new_app).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "path_conflict"))?;
     let package_settings = crate::package_settings::resolve_package_settings(&new_app, &dir.layers, &mut dir.registry)
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;
@@ -660,6 +687,13 @@ pub(crate) async fn plan_step(
     let mut new_rows = asked.rows;
     for row in &mut new_rows {
         row.schema = new_app.compiled.iter().find(|(owner, _)| *owner == row.name).map(|(_, json)| json.clone());
+        let package = new_app
+            .packages
+            .iter()
+            .find(|package| package.name.as_str() == row.name)
+            .ok_or_else(|| OpRefused::new("plan_internal_error", format!("the new set has no package {}", row.name)))?;
+        row.grants = backend::row_grants(package, None, plan.new_grants.get(&row.name))
+            .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "plan_internal_error"))?;
     }
     let record_rows = new_rows.clone();
     let plan = serde_json::to_value(&plan).map_err(|error| internal(error.into()))?;

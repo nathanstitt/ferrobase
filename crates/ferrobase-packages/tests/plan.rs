@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 
 use ferrobase_data::PackageName;
+use ferrobase_data::grants::Grants;
+use ferrobase_packages::grants::GrantInput;
 use ferrobase_packages::manifest::{Capabilities, ClientParts, CompiledManifest, MANIFEST_FORMAT, PackageKind};
 use ferrobase_packages::plan::{Change, ChangeKind, Installed, Plan, PlanInput, PlanRefusal, plan};
 use ferrobase_packages::version::PackageVersion;
@@ -43,6 +45,7 @@ fn installed(manifest: CompiledManifest, origin: &str) -> Installed {
         origin: origin.to_owned(),
         version: manifest.version.clone(),
         manifest,
+        grants: Grants::default(),
     }
 }
 
@@ -63,7 +66,7 @@ fn binary() -> PackageVersion {
 }
 
 fn run(kind: ChangeKind, installed: &[Installed], changes: &[Change], operator: bool) -> Result<Plan, PlanRefusal> {
-    plan(&PlanInput { kind, installed, changes, binary: &binary(), operator })
+    plan(&PlanInput { kind, installed, changes, binary: &binary(), operator, grants: GrantInput::default() })
 }
 
 fn refusal(result: Result<Plan, PlanRefusal>) -> PlanRefusal {
@@ -219,7 +222,7 @@ fn the_plan_json_has_its_fields() {
     let object = json.as_object().expect("object");
     let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["changes", "dataLoss", "down", "kind", "memory", "order", "removes", "up", "warnings"]);
+    assert_eq!(keys, ["changes", "dataLoss", "down", "grants", "kind", "memory", "order", "removes", "up", "warnings"]);
     assert_eq!(object["kind"], "install");
     assert_eq!(object["memory"], serde_json::Value::Null);
     let change = &object["changes"][0];
@@ -228,6 +231,16 @@ fn the_plan_json_has_its_fields() {
     assert_eq!(change["from"], serde_json::Value::Null);
     assert_eq!(change["to"], "1.0.0");
     assert_eq!(change["source"]["path"], "/x");
+
+    let asking = CompiledManifest { capabilities: Capabilities { sql: true, ..Capabilities::default() }, ..demo("1.0.0") };
+    let planned = run(ChangeKind::Install, &[], &[install(asking)], true).expect("plan");
+    let json = serde_json::to_value(&planned).expect("json");
+    let line = json["grants"][0].as_object().expect("a grant line");
+    let mut keys: Vec<&str> = line.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["asked", "capability", "package", "state"]);
+    assert_eq!(json["grants"].as_array().map(Vec::len), Some(1));
+    assert_eq!(json["grants"][0]["state"], "missing");
 
     let gone = run(ChangeKind::Uninstall, &now, &[Change::Uninstall(PackageName::parse("demo").expect("name"))], true).expect("plan");
     let json = serde_json::to_value(&gone).expect("json");

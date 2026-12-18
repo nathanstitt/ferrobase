@@ -43,10 +43,16 @@ fn json_of(response: ureq::Response) -> Value {
     serde_json::from_str(&response.into_string().unwrap()).unwrap_or(Value::Null)
 }
 
-/// A copy of the example app with the server code of the fixture.
+/// A copy of the example app with the server code of the fixture. Its `notes` asks for `fetch` of each host, because the
+/// route calls it (ruling 10 of plan 4f); the egress rules of the server still decide which address it reaches.
 fn app_with_routes() -> tempfile::TempDir {
     let app = example_copy();
     std::fs::write(app.path().join("packages/notes/server/index.ts"), SERVER).unwrap();
+    let manifest = app.path().join("packages/notes/manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let asked = text.replace("server: 'server/index.ts',", "server: 'server/index.ts',\n    capabilities: { fetch: ['*'] },");
+    assert_ne!(text, asked, "the manifest of the example changed");
+    std::fs::write(&manifest, asked).unwrap();
     app
 }
 

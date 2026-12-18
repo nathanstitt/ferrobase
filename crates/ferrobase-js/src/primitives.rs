@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use ferrobase_data::{
     AggregateQuery, Authority, CheckOperation, CollectionName, Database, DbError, ExpandPlan, HookSession, JobCommit, JobWriteKey,
-    KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageName, QueryError, Row, RowId, Schema, SqlScope, SqlValue,
-    TxHandle, TxReply, TxRequest, User, Value as RowValue, WriteClaim, WriteKey, condition_from_str,
+    KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants, PackageName, QueryError, Row, RowId, Schema,
+    SqlScope, SqlValue, TxHandle, TxReply, TxRequest, User, Value as RowValue, WriteClaim, WriteKey, condition_from_str,
 };
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
@@ -130,6 +130,8 @@ pub(crate) struct Outside {
     pub(crate) package: PackageName,
     /// The installed packages and the peers of each: what the package of the request can address.
     pub(crate) access: Arc<PackageAccess>,
+    /// The capabilities of each package, from the generation of the call.
+    pub(crate) grants: Arc<PackageGrants>,
     /// The registration table of the generation of the call: the jobs that its code defines.
     pub(crate) registrations: Arc<crate::Registrations>,
     /// The environment and the run of the call when it is a seed (`TopTarget::Seed`); `None` for each other call. The seed
@@ -218,6 +220,28 @@ struct Parsed {
 
 fn error(code: &'static str, message: impl Into<String>) -> DbError {
     DbError { code, message: message.into(), field: None, reason: None }
+}
+
+/// Refuses `db.sql` of a package with no grant `sql` (spec 16.3; ruling 7).
+fn refuse_ungranted_sql(request: &Request, name: &str, package: &PackageName, grants: &PackageGrants) -> Result<(), DbError> {
+    match request {
+        Request::Data(data) => refuse_ungranted(data, name, package, grants),
+        _ => Ok(()),
+    }
+}
+
+/// [`refuse_ungranted_sql`] for a request of data.
+fn refuse_ungranted(request: &TxRequest, name: &str, package: &PackageName, grants: &PackageGrants) -> Result<(), DbError> {
+    if !matches!(request, TxRequest::Sql { .. }) || grants.allows_sql(package) {
+        return Ok(());
+    }
+    Err(error(
+        "capability_missing",
+        format!(
+            "{name}: the package {package} has no grant sql: an app package asks for it in the capabilities of its manifest; \
+             an operator package needs `ferrobase package grant {package}:sql`"
+        ),
+    ))
 }
 
 fn unavailable(name: &str, why: &str) -> DbError {
@@ -914,7 +938,12 @@ async fn serve_package_secret(outside: &Outside, name: &str, key: &str) -> Strin
 
 /// The answer to a request of `tokens` or `codes` that a guard, a hook or a data step made, or `None` for each other
 /// request. A token works in a hook (ruling 23: each call kind but a guard and the load); a code does not.
-pub(crate) fn secret_in_lease(scope: &CallScope, text: &str, pool: &Pool, who: (&PackageName, &Arc<PackageAccess>)) -> Option<String> {
+pub(crate) fn secret_in_lease(
+    scope: &CallScope,
+    text: &str,
+    pool: &Pool,
+    who: (&PackageName, &Arc<PackageAccess>, &PackageGrants),
+) -> Option<String> {
     if !text.contains("\"token.") && !text.contains("\"code.") {
         return None;
     }
@@ -938,7 +967,7 @@ pub(crate) fn hook_request(
     scope: &CallScope,
     request: &str,
     schema: Option<&Schema>,
-    who: (&PackageName, &Arc<PackageAccess>),
+    who: (&PackageName, &Arc<PackageAccess>, &PackageGrants),
 ) -> Result<TxRequest, String> {
     let parsed = parse(request, schema, who.0, who.1).map_err(|refusal| error_text(&refusal))?;
     let refuse = |refusal: DbError| Err(error_text(&refusal));
@@ -981,7 +1010,13 @@ pub(crate) fn hook_request(
         (CallScope::DataStep, _, Request::Begin | Request::Commit | Request::Rollback) => {
             refuse(unavailable(name, "a data step runs in the transaction of the migration: it cannot open or end one"))
         }
-        (CallScope::Hook | CallScope::DataStep, _, Request::Data(request)) => Ok(request),
+        // The views and the shape of the request are checked above, so the grant check comes last; a data step needs no
+        // grant (ruling 7).
+        (CallScope::Hook, _, Request::Data(request)) => match refuse_ungranted(&request, name, who.0, who.2) {
+            Ok(()) => Ok(request),
+            Err(refusal) => refuse(refusal),
+        },
+        (CallScope::DataStep, _, Request::Data(request)) => Ok(request),
         (CallScope::Outside | CallScope::InTransaction { .. }, ..) => refuse(unavailable(name, "the request is not of a guard or a hook")),
     }
 }
@@ -1004,7 +1039,9 @@ pub(crate) async fn serve_outside(scope: &mut CallScope, outside: &Outside, requ
     let schema = outside.database.schema();
     let ruled = match parse(request, Some(&schema), &outside.package, &outside.access) {
         Ok(mut parsed) => match fresh_caller(outside, &parsed).await {
-            Ok(fresh) => route_rules(scope, outside, &mut parsed, fresh.as_ref()).map(|()| parsed),
+            Ok(fresh) => route_rules(scope, outside, &mut parsed, fresh.as_ref())
+                .and_then(|()| refuse_ungranted_sql(&parsed.request, &parsed.name, &outside.package, &outside.grants))
+                .map(|()| parsed),
             Err(refusal) => Err(refusal),
         },
         Err(refusal) => Err(refusal),
@@ -1582,4 +1619,28 @@ fn error_value(refusal: &DbError) -> Value {
 /// The attached database of `pool`, or the refusal of a call of a pool with none.
 pub(crate) fn attached(pool: &Pool) -> Result<Arc<Database>, String> {
     pool.database().ok_or_else(|| error_text(&unavailable("db", "the database is not attached to the pool")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The refusal code of `hook_request` for a raw SQL request of `view` in a hook of a package with no grant.
+    fn hook_code(view: &str) -> String {
+        let package = PackageName::parse("crm").unwrap();
+        let access = Arc::new(PackageAccess::new(Default::default()));
+        let grants = PackageGrants::default();
+        let request = json!({ "view": view, "op": "sql", "text": "SELECT 1", "name": "db.sql" }).to_string();
+        let refusal = hook_request(&CallScope::Hook, &request, None, (&package, &access, &grants)).unwrap_err();
+        serde_json::from_str::<Value>(&refusal).unwrap()["error"]["code"].as_str().unwrap().to_string()
+    }
+
+    /// M5 of the final review: in a hook the view match comes before the grant check, so a request of a view that a hook
+    /// has not is `unavailable_here` (what it is with the grant), and only a request of `ctx` is `capability_missing`.
+    #[test]
+    fn a_hook_view_is_refused_before_the_grant_check() {
+        assert_eq!(hook_code("route"), "unavailable_here");
+        assert_eq!(hook_code("admin"), "unavailable_here");
+        assert_eq!(hook_code("ctx"), "capability_missing");
+    }
 }
