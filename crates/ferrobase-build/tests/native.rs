@@ -779,7 +779,8 @@ async fn fixture_bundle_builds_for_each_platform() {
         assert!(code.contains("registerComponent(\"Fixture\","), "{name}: the app is not registered as Fixture");
         // Task 19: the fixture uses `@ferrobase/client/updates`, and the core of the client module is in the bundle.
         // The root layout (4e Task 14) also gives the package routes a context of `@ferrobase/client/react`, so the sync
-        // client and its `@tanstack/db` are in this bundle too.
+        // client and its `@tanstack/db` are in this bundle too. `tests/updates_only.rs` checks an app with the updates
+        // module alone.
         assert!(code.contains("E_UPDATES_NOT_APPLIED"), "{name}: the client updates core is not in the bundle");
         assert!(code.contains("function createFerrobaseContext("), "{name}: the client React module is not in the bundle");
     }
