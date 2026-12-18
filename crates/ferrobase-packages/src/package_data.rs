@@ -521,7 +521,7 @@ impl PackageFiles {
         self.0.put_limited(PutFile { owner, name, claimed_type }, body, limit).await
     }
 
-    /// The row of a file.
+    /// The row of a file. The call blocks (a reader): run it in `spawn_blocking`.
     ///
     /// # Errors
     /// The database failed.
@@ -537,7 +537,8 @@ impl PackageFiles {
         self.0.open_blob(record, range).await
     }
 
-    /// A new unattached row of the blob of `record`, with a new id (ruling 12).
+    /// A new unattached row of the blob of `record`, with a new id (ruling 12). The call blocks (the writer): run it in
+    /// `spawn_blocking`.
     ///
     /// # Errors
     /// `not_found` when the source row is gone; `storage`.
