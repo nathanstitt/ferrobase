@@ -1805,8 +1805,9 @@ The native build writes the sorted list in `native.json` as `nativeModules`. Wit
 
 - A line whose fingerprint is the one that the app gives a bundle of the line has a binary of the app's native tree. That binary links each module of the new set (`native_module_missing` makes sure). This line is not changed, it needs no flag, and the operation never retires it, also when its release fails.
 - Each other line is judged by the `nativeModules` of its current release.
+- The check reads only the lines of its channel and of the `--native` platforms. A damaged line of another channel or platform does not stop the operation. When the current update of a checked line does not verify, the operation cannot know which modules its binary has: it is refused with `native_line_unreadable`, which names the line. Repair the store (`ferrobase ota status` shows the damaged line), or give `--new-store-binary`: the operation then retires that line too.
 
-Give `--new-store-binary` (control op `newStoreBinary`) to go on: after the release, the operation retires each changed line, so a phone with that binary gets 426 `update_app`. With no `--native`, and on the direct path with no server, the check is skipped with one `info` line `native_check_skipped`. The plan JSON has `"nativeModules": {"new": [...], "lines": [{"platform", "fingerprint", "added": [...]}]}`, or `null`.
+Give `--new-store-binary` (control op `newStoreBinary`) to go on: after the release, the operation retires each changed line, so a phone with that binary gets 426 `update_app`. A `SIGHUP` reload has no `--new-store-binary`: its refusal (`base_set_refused` in the log) names the `ferrobase ota retire` command of each line. Retire the lines and send `SIGHUP` again, or run the change as an operation with `--new-store-binary`. With no `--native`, and on the direct path with no server, the check is skipped with one `info` line `native_check_skipped`. The plan JSON has `"nativeModules": {"new": [...], "lines": [{"platform", "fingerprint", "added": [...]}]}`, or `null`.
 
 ### The client parts of a Rust package
 

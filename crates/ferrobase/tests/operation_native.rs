@@ -280,6 +280,12 @@ impl Serving {
         Serving { server: Server { child, url }, ready, lines, seen: Vec::new() }
     }
 
+    /// Sends `signal` to the process.
+    fn signal(&self, signal: nix::sys::signal::Signal) {
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.server.child.id()).unwrap());
+        nix::sys::signal::kill(pid, signal).unwrap();
+    }
+
     /// The update id of the ready line for iOS, and its fingerprint.
     fn ios_update(&self) -> (String, String) {
         let ios = &self.ready["updates"]["ios"];
@@ -498,4 +504,95 @@ async fn a_line_of_the_apps_fingerprint_is_never_retired() {
     assert_eq!(lines, &json!([{"platform": "ios", "fingerprint": fingerprint, "added": []}]), "{value}");
     let line = fixture.ios_line(&fingerprint);
     assert_eq!((&line["active"], &line["current"]), (&json!(true), &json!(old)), "{line}");
+}
+
+/// `text` with its last character changed: a name of the same form (an update id, a fingerprint) that the store does
+/// not hold.
+fn changed_last(text: &str) -> String {
+    let mut chars: Vec<char> = text.chars().collect();
+    let last = chars.last_mut().unwrap();
+    *last = match *last {
+        '0'..='8' | 'a'..='y' | 'A'..='Y' => char::from(*last as u8 + 1),
+        '9' => '0',
+        'z' => 'a',
+        _ => 'A',
+    };
+    chars.into_iter().collect()
+}
+
+impl Fixture {
+    /// Writes into the index of the update store the line `<channel> ios <fingerprint>`: a copy of the line
+    /// `production ios <from>` whose releases name an update that the store does not hold. Its current update then does
+    /// not verify.
+    fn damaged_line(&self, channel: &str, from: &str, fingerprint: &str) {
+        let mut index: Value = serde_json::from_slice(&self.index_bytes()).unwrap();
+        let line = index["channels"]["production"]["ios"][from].clone();
+        let current = line["current"].as_str().unwrap().to_string();
+        let text = line.to_string().replace(&current, &changed_last(&current));
+        index["channels"][channel]["ios"][fingerprint] = serde_json::from_str(&text).unwrap();
+        std::fs::write(self.data().join("ota/index.json"), serde_json::to_vec_pretty(&index).unwrap()).unwrap();
+    }
+}
+
+/// Final review of 4e, I2: a damaged line of another channel does not stop the native check, which judges the lines of
+/// its own channel only: the operation is `done`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_line_of_another_channel_does_not_stop_the_check() {
+    let fixture = Fixture::new(true);
+    let fingerprint = fixture.register_ios();
+    let _serving = fixture.serve(&["--native", "ios"]);
+    fixture.damaged_line("beta", &fingerprint, &fingerprint);
+
+    let run = fixture.op_async(&["install", &fixture.spec()]).await;
+    let value = run.json();
+    assert_eq!((run.code, value["state"].as_str()), (Some(0), Some("done")), "{value}\n{}", run.stderr);
+    let lines = &value["plan"]["nativeModules"]["lines"];
+    assert_eq!(lines, &json!([{"platform": "ios", "fingerprint": fingerprint, "added": []}]), "{value}");
+}
+
+/// Final review of 4e, I2: an active line of the checked channel whose current update does not verify is refused with
+/// `native_line_unreadable`, which names the line; nothing changes. With `--new-store-binary` the operation goes on and
+/// retires that line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_checked_line_is_refused_unless_a_new_store_binary() {
+    let fixture = Fixture::new(true);
+    let fingerprint = fixture.register_ios();
+    let _serving = fixture.serve(&["--native", "ios"]);
+    let damaged = changed_last(&fingerprint);
+    fixture.damaged_line("production", &fingerprint, &damaged);
+    let store_before = fixture.index_bytes();
+
+    let run = fixture.op_async(&["install", &fixture.spec()]).await;
+    let value = run.json();
+    assert_eq!((run.code, value["code"].as_str()), (Some(1), Some("native_line_unreadable")), "{value}\n{}", run.stderr);
+    let details = value["details"].to_string();
+    assert!(details.contains(&damaged) && details.contains("production ios"), "{value}");
+    assert_eq!(fixture.op_rows(), 0, "a refusal of step 1 writes no operation row");
+    assert_eq!(fixture.index_bytes(), store_before, "the update store is the one of before");
+
+    let run = fixture.op_async(&["install", &fixture.spec(), "--new-store-binary"]).await;
+    let value = run.json();
+    assert_eq!((run.code, value["state"].as_str()), (Some(0), Some("done")), "{value}\n{}", run.stderr);
+    assert_eq!(fixture.ios_line(&damaged)["active"], false, "the damaged line is retired");
+    assert_eq!(fixture.ios_line(&fingerprint)["active"], true, "the line of the app stays");
+}
+
+/// Final review of 4e, M1: a `SIGHUP` reload whose new base set (a package of the app with a native module) needs a module
+/// that the binary of a line does not have is refused with `native_modules_changed`. A reload has no flag, so the text
+/// names what the operator can do: an operation with `--new-store-binary`, or `ferrobase ota retire` for the line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_refused_for_a_native_module_says_how_to_go_on() {
+    let fixture = Fixture::new(false);
+    let fingerprint = fixture.register_ios();
+    let mut serving = fixture.serve(&["--native", "ios"]);
+    fixture.list_module(true);
+    copy_dir(&fixture.extra_dirs().0, &fixture.app().join("packages/extra"));
+    serving.signal(nix::sys::signal::Signal::SIGHUP);
+    let line = serving.wait_line(|line| ["reloaded", "reload_operation", "base_set_refused", "reload_failed"].iter().any(|w| line.contains(w)));
+    assert!(line.contains("base_set_refused") && line.contains("native_modules_changed"), "{line}");
+    assert!(line.contains("a SIGHUP reload has no --new-store-binary"), "{line}");
+    assert!(line.contains("run the change as an operation with --new-store-binary"), "{line}");
+    let retire = format!("ferrobase ota retire --channel production --platform ios --fingerprint {fingerprint}");
+    assert!(line.contains(&retire), "{line}");
+    assert!(!line.contains("pass --new-store-binary to go on"), "{line}");
 }

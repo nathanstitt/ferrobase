@@ -231,22 +231,63 @@ fn native_modules_of(app: &crate::app::App) -> Vec<String> {
 /// the modules that the `native.json` of its current release does not have. It reads files: the caller runs it on a
 /// blocking thread.
 ///
+/// The index is read leniently (final review of 4e, I2): a damaged release of a line of another channel or platform
+/// does not stop the check. An active checked line whose current update does not verify is in the second list (its
+/// platform, fingerprint and the reason): the check cannot know what its binaries have.
+///
 /// # Errors
-/// `OpRefused` with the code of the store when its index or the current update of a line does not verify: the check
-/// cannot know what the binaries of the line have.
+/// `OpRefused` with the code of the store when its index cannot be read.
 fn native_lines(
     app: &Path,
     data: &Path,
     channel: &crate::ota::Channel,
     platforms: &[Platform],
     new: &[String],
-) -> Result<Vec<ferrobase_packages::plan::NativeLine>, OpRefused> {
+) -> Result<(Vec<ferrobase_packages::plan::NativeLine>, Vec<UnreadableLine>), OpRefused> {
     let store = crate::ota::Store::open(data);
     let refused = |error: &crate::ota::OtaError| {
         OpRefused::new(error.code(), format!("the native check of the operation cannot read the update store: {error}"))
     };
-    let index = store.read_index().map_err(|error| refused(&error))?;
+    store
+        .read_index_lenient_with(|index, _damaged| Ok(checked_lines(app, &store, &index, channel, platforms, new)))
+        .map_err(|error| refused(&error))
+}
+
+/// A line that the native check cannot judge: its current update does not verify.
+struct UnreadableLine {
+    platform: Platform,
+    fingerprint: String,
+    reason: String,
+}
+
+/// The refusal `native_line_unreadable` of the lines `lines` of `channel`: one detail for each line.
+fn native_line_unreadable(ask: NativeAsk, channel: &crate::ota::Channel, lines: &[UnreadableLine]) -> OpRefused {
+    let details: Vec<String> =
+        lines.iter().map(|line| format!("{} {} {}: {}", channel.as_str(), line.platform, line.fingerprint, line.reason)).collect();
+    let named: Vec<(String, String)> = lines.iter().map(|line| (line.platform.to_string(), line.fingerprint.clone())).collect();
+    let mut refused = OpRefused::new(
+        "native_line_unreadable",
+        format!(
+            "the current update of these update lines does not verify, so the check cannot know which native modules their binaries have: {}. Repair the update store, or {}",
+            details.join("; "),
+            native_go_on(ask, channel, &named)
+        ),
+    );
+    refused.details = details;
+    refused
+}
+
+/// The work of [`native_lines`] under the shared lock of the store.
+fn checked_lines(
+    app: &Path,
+    store: &crate::ota::Store,
+    index: &crate::ota::Index,
+    channel: &crate::ota::Channel,
+    platforms: &[Platform],
+    new: &[String],
+) -> (Vec<ferrobase_packages::plan::NativeLine>, Vec<UnreadableLine>) {
     let mut lines = Vec::new();
+    let mut unreadable = Vec::new();
     let mut seen = Vec::new();
     for platform in platforms {
         if seen.contains(platform) {
@@ -257,7 +298,14 @@ fn native_lines(
             continue;
         };
         for (fingerprint, line) in found.iter().filter(|(_, line)| line.active) {
-            let (native, _) = store.verify_update(&line.current).map_err(|error| refused(&error))?;
+            let native = match store.verify_update(&line.current) {
+                Ok((native, _)) => native,
+                Err(error) => {
+                    let reason = ferrobase_build::printable(&error.to_string());
+                    unreadable.push(UnreadableLine { platform: *platform, fingerprint: fingerprint.clone(), reason });
+                    continue;
+                }
+            };
             // A fingerprint that cannot be computed is no match: the line is judged by its release. The log says why, so
             // an operator who sees an unexpected `native_modules_changed` can find the cause.
             let own = match crate::ota::app_fingerprint(app, *platform, &native) {
@@ -281,21 +329,47 @@ fn native_lines(
             });
         }
     }
-    Ok(lines)
+    (lines, unreadable)
+}
+
+/// How an operator goes on past a refusal of the native check for the lines `lines` (platform, fingerprint) of
+/// `channel`. An operation request takes `--new-store-binary`; a `SIGHUP` reload has no flag (final review of 4e, M1), so
+/// its text names the operation and the `ota retire` command of each line.
+fn native_go_on(ask: NativeAsk, channel: &crate::ota::Channel, lines: &[(String, String)]) -> String {
+    if ask.operation {
+        return "pass --new-store-binary to go on: the operation then retires these lines, and their binaries get 426 update_app"
+            .to_string();
+    }
+    let retire: Vec<String> = lines
+        .iter()
+        .map(|(platform, fingerprint)| {
+            format!("ferrobase ota retire --channel {} --platform {platform} --fingerprint {fingerprint}", channel.as_str())
+        })
+        .collect();
+    format!(
+        "a SIGHUP reload has no --new-store-binary: run the change as an operation with --new-store-binary, or retire these lines ({}) and send SIGHUP again",
+        retire.join("; ")
+    )
 }
 
 /// The refusal `native_modules_changed` of the lines `changed` of `channel` (ruling 19 of plan 4e): one detail for each
 /// line, with its added modules.
-fn native_modules_changed(channel: &crate::ota::Channel, changed: &[&ferrobase_packages::plan::NativeLine]) -> OpRefused {
+fn native_modules_changed(
+    ask: NativeAsk,
+    channel: &crate::ota::Channel,
+    changed: &[&ferrobase_packages::plan::NativeLine],
+) -> OpRefused {
     let details: Vec<String> = changed
         .iter()
         .map(|line| format!("{} {} {}: {}", channel.as_str(), line.platform, line.fingerprint, line.added.join(", ")))
         .collect();
+    let lines: Vec<(String, String)> = changed.iter().map(|line| (line.platform.clone(), line.fingerprint.clone())).collect();
     let mut refused = OpRefused::new(
         "native_modules_changed",
         format!(
-            "the packages of the new set need native modules that the binaries of these update lines do not have: {}. Build a new store binary with the modules, and pass --new-store-binary to go on: the operation then retires these lines, and their binaries get 426 update_app",
-            details.join("; ")
+            "the packages of the new set need native modules that the binaries of these update lines do not have: {}. Build a new store binary with the modules; then {}",
+            details.join("; "),
+            native_go_on(ask, channel, &lines)
         ),
     );
     refused.details = details;
@@ -801,7 +875,7 @@ impl Operations {
             } else {
                 Some(
                     native_lines(&planned.new_app.dir, &data, &check_channel, &platforms, &new)
-                        .map(|lines| ferrobase_packages::plan::NativeModules { new, lines }),
+                        .map(|(lines, unreadable)| (ferrobase_packages::plan::NativeModules { new, lines }, unreadable)),
                 )
             };
             (planned, version, lines)
@@ -811,10 +885,13 @@ impl Operations {
         planned = planned_back;
         let schema_version = schema_version.map_err(|error| OpRefused::new("plan_internal_error", format!("{error:#}")))?;
         let mut retire = Vec::new();
-        if let Some(modules) = lines.transpose()? {
+        if let Some((modules, unreadable)) = lines.transpose()? {
             let changed = modules.changed_lines();
+            if !unreadable.is_empty() && !ask.new_store_binary && !ask.dry_run {
+                return Err(native_line_unreadable(ask, &channel, &unreadable));
+            }
             if !changed.is_empty() && !ask.new_store_binary && !ask.dry_run {
-                return Err(native_modules_changed(&channel, &changed));
+                return Err(native_modules_changed(ask, &channel, &changed));
             }
             if ask.new_store_binary {
                 for line in changed {
@@ -822,6 +899,7 @@ impl Operations {
                         line.platform.parse().map_err(|reason: String| OpRefused::new("plan_internal_error", reason))?;
                     retire.push((platform, line.fingerprint.clone()));
                 }
+                retire.extend(unreadable.into_iter().map(|line| (line.platform, line.fingerprint)));
             }
             let value = serde_json::to_value(&modules).map_err(|error| OpRefused::new("plan_internal_error", error.to_string()))?;
             if let Some(plan) = planned.plan.as_object_mut() {
