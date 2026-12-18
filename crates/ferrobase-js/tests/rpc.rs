@@ -86,7 +86,7 @@ struct Server {
     db: Arc<Database>,
     pool: Arc<Pool>,
     runtime: tokio::runtime::Runtime,
-    _events: support::Events,
+    events: support::Events,
 }
 
 fn server(code: &str) -> Server {
@@ -115,7 +115,7 @@ fn server_with(code: &str, settings: PoolSettings) -> Server {
     pool.attach(db.clone());
     pool.attach_token_key(Arc::new(FixedKey));
     let runtime = tokio_runtime_with(&events);
-    Server { _dir: dir, db, pool, runtime, _events: events }
+    Server { _dir: dir, db, pool, runtime, events }
 }
 
 /// The keys of `codes` and `tokens`: a keyed hash with fixed keys.
@@ -367,6 +367,11 @@ fn a_throw_is_server_error() {
     assert_eq!((reason, field), (None, None));
     assert_eq!(message, "the server could not answer this request");
     assert!(!message.contains("secret"));
+    // The log line names a function, not a route.
+    let failed = server.events.named("rpc_failed");
+    assert_eq!(failed.len(), 1, "{:?}", server.events.all());
+    assert!(failed[0].message.contains("the function threw"), "{:?}", failed[0]);
+    assert!(server.events.named("route_failed").is_empty(), "{:?}", server.events.all());
 }
 
 const LEAKS: &str = "

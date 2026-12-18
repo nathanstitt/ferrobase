@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::TraceContext;
 use crate::pool::{Pool, RouteHold};
-use crate::route_call::{RouteChannels, RouteIdentity, RouteLimits, RouteResponse, answer_of, is_server_error, report};
+use crate::route_call::{Reported, RouteChannels, RouteIdentity, RouteLimits, RouteResponse, answer_of, is_server_error, report};
 use crate::shared::{CallError, TopCall, TopTarget};
 use crate::trace::{Outcome, record_end, route_span};
 
@@ -180,7 +180,7 @@ fn normalized(error: CallError) -> CallError {
         return error;
     }
     if is_server_error(&error) {
-        report(&error);
+        report(&error, Reported::Function);
     }
     match answer_of(&error) {
         RouteResponse::Error { code, message, field, reason, .. } => {

@@ -446,8 +446,17 @@ pub(crate) fn is_server_error(error: &CallError) -> bool {
         || matches!(answer_of(error), RouteResponse::Error { status: 500, .. })
 }
 
+/// What kind of call a log line of [`report`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reported {
+    /// A route call: the event `route_failed`.
+    Route,
+    /// A call of a function (`rpc.define`): the event `rpc_failed`.
+    Function,
+}
+
 /// The `error` event of a call that ended with a failure that the client does not see. Its span is the one of the call.
-pub(crate) fn report(error: &CallError) {
+pub(crate) fn report(error: &CallError, kind: Reported) {
     let (what, detail, stack) = match error {
         CallError::Thrown { code, message, stack, .. } => {
             ("threw", format!("{}{message}", code.as_deref().map_or(String::new(), |code| format!("{code}: "))), stack.as_str())
@@ -461,7 +470,10 @@ pub(crate) fn report(error: &CallError) {
         CallError::UnknownJob(name) => ("is not in the table of its generation", name.clone(), ""),
         CallError::UnknownRegistryEntry { registry, .. } => ("ran a registry target", registry.clone(), ""),
     };
-    tracing::error!(error = %detail, stack, "route_failed: the route {what}");
+    match kind {
+        Reported::Route => tracing::error!(error = %detail, stack, "route_failed: the route {what}"),
+        Reported::Function => tracing::error!(error = %detail, stack, "rpc_failed: the function {what}"),
+    }
 }
 
 impl Pool {
@@ -549,7 +561,7 @@ impl Pool {
                     if let Err(error) = &result
                         && is_server_error(error)
                     {
-                        report(error);
+                        report(error, Reported::Route);
                     }
                     record_end(&task_span, started, Outcome::of_result(&result));
                     result
