@@ -414,3 +414,42 @@ async fn a_held_call_counts_in_flight() {
     client.send(call("c3", "notes.list")).await;
     passed(&client.next().await, "c3");
 }
+
+/// H6 (busy path): while a `sub` waits for its query permit the connection is busy, so the commit of the call's write goes
+/// to the queue of the connection and its frame is not sent yet. The answer of the call is ready by then and must wait
+/// for that commit frame. The call is sent before the `sub` (a call frame that comes while busy waits in the frame queue).
+/// A ping that follows each step has its pong from the same task after the step: no sleep and no deadline.
+#[tokio::test]
+async fn a_held_answer_waits_for_a_commit_that_the_busy_connection_queued() {
+    let calls = FakeCalls::new();
+    let server = serve(&calls).await;
+    calls.act("notes.add", FunctionScope::Write, writes(&server, "n1"));
+    let gate = calls.gate("notes.add");
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    client.send(call("c1", "notes.add")).await;
+    gate.wait_reached(1).await;
+
+    let permits = server.hub.hold_sub_permits().await;
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
+    client.send(json!({"t": "ping"})).await;
+    assert_eq!(client.next().await["t"], "pong", "the sub is read: the connection waits for its permit");
+
+    gate.release();
+    client.send(json!({"t": "ping"})).await;
+    assert_eq!(client.next().await["t"], "pong", "the write committed and the call ended while the connection was busy");
+    drop(permits);
+
+    let mut frames = Vec::new();
+    loop {
+        let frame = client.next().await;
+        let done = frame["t"] == "callResult";
+        frames.push(frame);
+        if done {
+            break;
+        }
+    }
+    let answer = frames.pop().unwrap_or_default();
+    passed(&answer, "c1");
+    let committed = frames.iter().any(|frame| frame["t"] == "commit" && frame["seq"] == answer["seq"]);
+    assert!(committed, "the commit frame of seq {} went before the answer: {frames:?}", answer["seq"]);
+}
