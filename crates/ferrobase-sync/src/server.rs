@@ -4578,9 +4578,6 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
                     Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
                 }
             }
-            Some(ended) = connection.calls.join_next(), if !connection.calls.is_empty() => {
-                connection.call_result(ended)
-            }
             Some(commit) = next_commit(&mut connection.commits) => {
                 // `Hub::unread_commits` changed.
                 connection.hub.slots.changed();
@@ -4590,6 +4587,10 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
                 } else {
                     connection.handle_commit(commit).await
                 }
+            }
+            // After the commits: a ready commit goes out before the answer of a call that wrote it.
+            Some(ended) = connection.calls.join_next(), if !connection.calls.is_empty() => {
+                connection.call_result(ended)
             }
             _ = pings.tick() => {
                 let ping = Message::Ping(Default::default());
