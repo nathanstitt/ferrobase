@@ -550,7 +550,8 @@ pub async fn fetch(data: &Path, app: &Path, json: bool) -> anyhow::Result<Outcom
     drop(lock);
     let report = match refilled {
         Ok(report) => report,
-        Err(error) => return Ok(refusal_outcome(&OpRefused::of_text(&format!("{error:#}"), "package_store_missing"), json)),
+        // Each error of the refill has its code (`package_store_missing`, `npm_pin_missing`, `storage`, ...).
+        Err(error) => return Ok(refusal_outcome(&OpRefused::of_text(&format!("{error:#}"), "plan_internal_error"), json)),
     };
     if json {
         return Ok(Outcome { code: 0, stdout: document(&serde_json::to_value(&report)?), stderr: String::new() });

@@ -303,21 +303,37 @@ pub(crate) async fn refill_store(
 ) -> anyhow::Result<RefillReport> {
     let (data, app) = (data.to_path_buf(), app.to_path_buf());
     let read = data.clone();
-    let (lock, operator) = tokio::task::spawn_blocking(move || installed_npm(&read)).await??;
+    let (lock, operator) = refill_step("storage", move || installed_npm(&read)).await?;
     if lock.is_empty() && operator.is_empty() {
         return Ok(RefillReport::default());
     }
     let open = data.clone();
-    let store = tokio::task::spawn_blocking(move || Store::open(&open)).await??;
+    let store = refill_step("storage", move || Ok(Store::open(&open)?)).await?;
     let missing: Vec<LockRow> =
         lock.iter().filter(|row| !Integrity::parse(&row.integrity).is_ok_and(|integrity| store.contains(&integrity))).cloned().collect();
     let mut report = RefillReport::default();
     if !missing.is_empty() {
-        let source = NpmSource::new(&data, &app, settings()?)?;
-        report.fetched = tokio::task::spawn_blocking(move || fetch_missing(&source, &missing)).await??;
+        let settings = settings().map_err(|error| coded(&error, "invalid_config"))?;
+        let source = NpmSource::new(&data, &app, settings).map_err(|error| coded(&error, "plan_internal_error"))?;
+        report.fetched = refill_step("package_store_missing", move || fetch_missing(&source, &missing)).await?;
     }
-    report.warnings = tokio::task::spawn_blocking(move || make_tree(&data, &app, &lock, &operator)).await??;
+    report.warnings = refill_step("plan_internal_error", move || make_tree(&data, &app, &lock, &operator)).await?;
     Ok(report)
+}
+
+/// `work` on a blocking thread. An error with no code of its own gets the code `code` (the text `code: message`).
+async fn refill_step<T: Send + 'static>(
+    code: &'static str,
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let ended = tokio::task::spawn_blocking(work).await.map_err(anyhow::Error::from).and_then(|done| done);
+    ended.map_err(|error| coded(&error, code))
+}
+
+/// The error `error` as the text `code: message`: its own code when its text starts with one, else `code`.
+fn coded(error: &anyhow::Error, code: &str) -> anyhow::Error {
+    let refused = crate::operation::OpRefused::of_text(&format!("{error:#}"), code);
+    anyhow::anyhow!("{}: {}", refused.code, refused.message)
 }
 
 /// An operator package from npm: its package name, its npm name and its version.

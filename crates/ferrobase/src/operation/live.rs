@@ -115,8 +115,33 @@ struct Task {
     id: String,
     request: OpRequest,
     dir: DirSettings,
-    guard: OneRunGuard,
+    guard: RunGuard,
     native: NativePlan,
+}
+
+/// The one-run mutex of a live operation, and the trim of its npm work (rulings 17 and 18 of plan 4g). The drop trims the
+/// store, the module tree and the links to the lock rows that the database holds, before the mutex goes: each end of the
+/// operation after its plan (a refusal of the native plan, a stop, a record that fails, the end of the task, a panic of the
+/// task) leaves only what the lockfile names, and no other run starts before the trim ended.
+struct RunGuard {
+    /// The app and the data directory of the trim; `None` with no npm work (or when the plan trimmed already).
+    trim: Option<(PathBuf, PathBuf)>,
+    _guard: OneRunGuard,
+}
+
+impl RunGuard {
+    fn new(guard: OneRunGuard) -> RunGuard {
+        RunGuard { trim: None, _guard: guard }
+    }
+}
+
+impl Drop for RunGuard {
+    // The fields drop after this body: the trim ends before the mutex goes.
+    fn drop(&mut self) {
+        if let Some((app_dir, data)) = self.trim.take() {
+            trim_after(&app_dir, &data);
+        }
+    }
 }
 
 /// The arguments of `package.install|upgrade|downgrade|uninstall` (ruling 25).
@@ -456,13 +481,19 @@ impl Operations {
             return Err(stopping());
         }
         // Held from step 1 to the end of step 7 (Global Constraints); a refusal names the holder (ruling 2).
-        let guard = self.parts.one_run.try_take(HOLDER_OPERATION)?;
+        let mut guard = RunGuard::new(self.parts.one_run.try_take(HOLDER_OPERATION)?);
         let context = self.context().ok_or_else(stopping)?;
         let mut dir = self.dir();
         let (app_dir, data) = (self.parts.app_dir.clone(), self.parts.data.clone());
         let planned = plan_step(&app_dir, &data, &request, &mut dir, self.parts.rust_packages.clone(), MemoryCheck::AtLoad).await;
         let planned = match planned {
-            Ok(planned) => self.native_plan(planned, &context, request.keep_prebuilt_native).await,
+            Ok(planned) => {
+                // `plan_step` trimmed after a refusal and a dry run; from here each end trims when the guard drops.
+                if planned.npm_source.is_some() && !request.dry_run {
+                    guard.trim = Some((app_dir.clone(), data.clone()));
+                }
+                self.native_plan(planned, &context, request.keep_prebuilt_native).await
+            }
             Err(refused) => Err(refused),
         };
         let (planned, native) = match planned {
@@ -480,9 +511,17 @@ impl Operations {
             return Err(stopping());
         }
         let (database, plan, kind_text, actor_text) = (context.database.clone(), planned.plan.clone(), request.kind.as_str(), actor.text());
-        let id = blocking(move || database.op_begin(kind_text, &plan, &actor_text))
-            .await?
-            .map_err(|error| AuthError::new(error.code(), 409, error.to_string()))?;
+        let id = blocking(move || {
+            #[cfg(feature = "test-support")]
+            if fault::is(OpFault::Begin) {
+                return Err(ferrobase_data::database::WriteError::Storage(
+                    "the record of the operation cannot be written (test fault)".to_string(),
+                ));
+            }
+            database.op_begin(kind_text, &plan, &actor_text)
+        })
+        .await?
+        .map_err(|error| AuthError::new(error.code(), 409, error.to_string()))?;
         step_line(&id, "plan", "ok");
         let answer = json!({ "operation": id, "plan": planned.plan, "state": OpState::Planned.as_str() });
         let task = self.spawn_task(Task { context, planned, id, request, dir, guard, native }, None);
@@ -591,6 +630,7 @@ impl Operations {
         };
         // The task of the operation is the one that a stop of `serve` waits for (ruling 51); the reload waits for its end.
         let (ended, end) = tokio::sync::oneshot::channel();
+        let guard = RunGuard::new(guard);
         let task = self.spawn_task(Task { context, planned, id: id.clone(), request, dir, guard, native }, Some(ended));
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
         // The task sends at its end, also after a panic of the operation; only a runtime that ends drops it unsent.
@@ -665,7 +705,6 @@ impl Operations {
     async fn run_task(&self, task: Task) {
         let Task { context, planned, id, request, dir, guard, native } = task;
         let ops_dir = self.ops_dir(&id);
-        let npm_work = planned.npm_source.is_some();
         let (state, error) = self.steps(&context, planned, &id, &request, &dir, native).await;
         // Only an operation whose swap did not run (`failed`) leaves its build output unused: after the swap (`done`, and
         // `done_with_errors` after the commit) the live site serves from it and owns it (I2 of the review of Task 12).
@@ -684,11 +723,9 @@ impl Operations {
         if let Some(error) = &error {
             tracing::error!(operation = %id, code = %error["code"].as_str().unwrap_or_default(), "operation_failed");
         }
-        // Under the one-run mutex, after the drain of the old pool (ruling 17 of plan 4g): the tree of the lock rows that the
-        // database holds now comes back (the last good state after a failure), then what no row names is deleted.
-        if npm_work {
-            trim_after(&self.parts.app_dir, &self.parts.data);
-        }
+        // The trim of npm work runs here, after the end of the row and the drain of the old pool, before the mutex goes
+        // (ruling 17 of plan 4g): the tree of the lock rows that the database holds now comes back (the last good state after
+        // a failure), then what no row names is deleted. A panic of the task drops the guard too, so it trims as well.
         drop(guard);
         drop(context);
         self.ends.send_modify(|count| *count += 1);
@@ -740,7 +777,9 @@ impl Operations {
         // Step 2 of an npm operation (ruling 17 of plan 4g): the tarball of each new lock row goes in the store, then the
         // module tree and the links of the new set are made. The source ends a fetch at the stop of `serve` (ruling 51 of
         // plan 4c). Neither runs as a future that the stop drops: a blocking write of the store or of the tree that went on
-        // after the stop could run beside the trim at the end of the task.
+        // after the stop could run beside the trim at the end of the task. The module tree is the first part of step 3, so
+        // the step `build` is recorded here and not again below.
+        let npm_work = planned.npm_source.is_some() && planned.npm.is_some();
         if let (Some(source), Some(npm_plan)) = (&planned.npm_source, &planned.npm) {
             if let Err(message) = record("fetch").await {
                 return failed("storage", "fetch", message);
@@ -763,7 +802,9 @@ impl Operations {
 
         // Step 3: the web files and the server bundle of the new set.
         let built = self.until_stop("build", async {
-            record("build").await.map_err(|message| failed("storage", "build", message))?;
+            if !npm_work {
+                record("build").await.map_err(|message| failed("storage", "build", message))?;
+            }
             #[cfg(feature = "test-support")]
             if fault::is(OpFault::BuildGate) {
                 fault::build_gate(&self.parts.data.join(TEST_GATE))

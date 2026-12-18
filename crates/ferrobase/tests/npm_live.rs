@@ -703,6 +703,50 @@ async fn package_fetch_fills_the_store_offline() {
     assert_eq!(get(&serving.url("/api/crm/hello")), crm_answer("1.1.0"));
 }
 
+/// L6b: the refusals of `ferrobase package fetch` have their own codes: a pin of the app that is gone is
+/// `npm_pin_missing`, and a registry that does not answer is `package_store_missing` with the name of each entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn package_fetch_refusals() {
+    let registry = registry().await;
+    let fixture = Fixture::pinned();
+    let env = registry_env(&registry);
+    let serving = fixture.serve(&env);
+    // The fake registry answers on the other workers of this runtime meanwhile.
+    tokio::task::block_in_place(|| fixture.op(&["install", "@acme/pinned@^1"], &[])).done();
+    drop(serving);
+    let fetch = |env: &[(&str, String)]| {
+        let mut command = ferrobase(&["package", "fetch", "--json"]);
+        command.arg("--data").arg(fixture.data()).arg("--app").arg(&fixture.app);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        tokio::task::block_in_place(|| Run::of(&mut command))
+    };
+
+    let react = fixture.app.join("node_modules/react");
+    std::fs::remove_dir_all(&react).unwrap();
+    let run = fetch(&env);
+    assert_eq!(run.refused(), "npm_pin_missing", "{}", run.stdout);
+    std::fs::create_dir(&react).unwrap();
+    copy_dir(Path::new(PINNED_REACT), &react);
+
+    // A module tree that cannot be written is no missing store entry.
+    let modules = fixture.data().join("packages/modules");
+    make_writable_for_tests(fixture.data()).unwrap();
+    std::fs::remove_dir_all(&modules).unwrap();
+    std::fs::create_dir(&modules).unwrap();
+    std::fs::set_permissions(&modules, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let run = fetch(&env);
+    assert_eq!(run.refused(), "plan_internal_error", "{}", run.stdout);
+    std::fs::set_permissions(&modules, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    fixture.lose_the_store(&["modules", "sources"]);
+    drop(registry);
+    let run = fetch(&env);
+    assert_eq!(run.refused(), "package_store_missing", "{}", run.stdout);
+    assert!(run.stdout.contains("uses-react@1.0.0"), "{}", run.stdout);
+}
+
 // ---- L7 ----
 
 /// L7: a peer edge `app` follows the app: after the app directory moves, the start links the pin of the new directory;
@@ -735,30 +779,89 @@ async fn a_moved_app_relinks_the_pins() {
 
 // ---- L8 ----
 
-/// L8 (pre-flight F16): a stop of `serve` during the fetch step ends the row `failed` with `stopped`, and the trim leaves
-/// only what the lock names (here nothing).
+/// L8 (pre-flight F16): a stop of `serve` during the fetch step cancels the fetch: `serve` ends while the registry still
+/// holds the request, the row is `failed` with `stopped`, and the trim leaves only what the lock names (here nothing).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_during_fetch() {
     let registry = registry().await;
     let gate = registry.hold("/-/t/ms/2.1.0.tgz");
     let fixture = Arc::new(Fixture::new());
-    let mut serving = fixture.serve(&registry_env(&registry));
+    let serving = fixture.serve(&registry_env(&registry));
     let install = tokio::spawn({
         let fixture = fixture.clone();
         async move { fixture.op_async(&["install", "@acme/crm@^1"]).await }
     });
     tokio::time::timeout(HANG_GUARD, gate.reached()).await.expect("the fetch of ms reaches the registry");
     serving.signal(nix::sys::signal::Signal::SIGTERM);
-    serving.wait_line(|line| line.contains("stopping"));
-    gate.release();
     let (status, _) = serving.exit();
     assert!(status.success(), "{status}");
+    gate.release();
     drop(install.await.unwrap());
     let (rows, error) = ops_rows(fixture.data());
     assert_eq!(rows, [vec!["install".to_string(), "failed".to_string()]]);
     assert_eq!((error["code"].as_str(), error["step"].as_str()), (Some("stopped"), Some("fetch")), "{error}");
     assert!(lock(fixture.data()).is_empty());
     assert_eq!(fixture.store_entries(), Vec::<PathBuf>::new(), "the store holds only what the lock names");
+}
+
+/// L8b: a stop of `serve` during the plan cancels the fetch of the plan: `serve` ends while the registry still holds the
+/// tarball that the plan reads, no row is begun, and the store is empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_during_plan() {
+    let registry = registry().await;
+    let gate = registry.hold("/-/t/@acme/crm/1.1.0.tgz");
+    let fixture = Arc::new(Fixture::new());
+    let serving = fixture.serve(&registry_env(&registry));
+    let install = tokio::spawn({
+        let fixture = fixture.clone();
+        async move { fixture.op_async(&["install", "@acme/crm@^1"]).await }
+    });
+    tokio::time::timeout(HANG_GUARD, gate.reached()).await.expect("the plan reads the tarball of crm");
+    serving.signal(nix::sys::signal::Signal::SIGTERM);
+    let (status, _) = serving.exit();
+    assert!(status.success(), "{status}");
+    gate.release();
+    let run = install.await.unwrap();
+    assert_ne!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(ops_rows(fixture.data()).0, Vec::<Vec<String>>::new(), "no row is begun");
+    assert!(lock(fixture.data()).is_empty());
+    assert_eq!(fixture.store_entries(), Vec::<PathBuf>::new(), "the store is empty");
+}
+
+/// L8c (rulings 17 and 18): an end of a live operation after its plan and before its task trims too: here the record of
+/// the operation cannot be written. The plan put the tarball of crm in the store; the trim takes it away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_record_after_the_plan_trims() {
+    let registry = registry().await;
+    let fixture = Arc::new(Fixture::new());
+    let mut env = registry_env(&registry);
+    env.push(("FERROBASE_TEST_OP_FAULT", "begin".to_string()));
+    let serving = fixture.serve(&env);
+    let run = fixture.op_async(&["install", "@acme/crm@^1"]).await;
+    assert_ne!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("storage"), "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(ops_rows(fixture.data()).0, Vec::<Vec<String>>::new(), "no row is begun");
+    assert_eq!(fixture.store_entries(), Vec::<PathBuf>::new(), "the store holds only what the lock names");
+    assert_eq!(fixture.module_tree(), Vec::<String>::new(), "the module tree holds only what the lock names");
+    drop(serving);
+}
+
+/// L8d (rulings 17 and 18): a panic of the task of a live operation trims before the mutex goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_panicked_task_trims() {
+    let registry = registry().await;
+    let fixture = Arc::new(Fixture::new());
+    let mut env = registry_env(&registry);
+    env.push(("FERROBASE_TEST_OP_FAULT", "task-panic".to_string()));
+    let serving = fixture.serve(&env);
+    let run = fixture.op_async(&["install", "@acme/crm@^1"]).await;
+    let value = run.json();
+    assert_eq!(value["state"], "failed", "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(value["error"]["code"], "operation_panicked", "{value}");
+    assert!(lock(fixture.data()).is_empty());
+    assert_eq!(fixture.store_entries(), Vec::<PathBuf>::new(), "the store holds only what the lock names");
+    assert_eq!(fixture.module_tree(), Vec::<String>::new(), "the module tree holds only what the lock names");
+    drop(serving);
 }
 
 // ---- L9 ----
