@@ -213,9 +213,15 @@ pub(crate) struct DirSettings {
 /// # Errors
 /// A setting that does not read or is refused.
 pub(crate) fn dir_settings(app_dir: &Path, data: &Path) -> anyhow::Result<DirSettings> {
+    dir_settings_with(app_dir, data, Vec::new())
+}
+
+/// As [`dir_settings`], with the settings `flags` as flags of the command (a unit test names its registry so).
+fn dir_settings_with(app_dir: &Path, data: &Path, mut flags: Vec<(String, String)>) -> anyhow::Result<DirSettings> {
     let registry = crate::serve_settings::registry()?;
     // An operation sends no mail and makes no link: the auth service of the hold needs a public URL, and no answer has it.
-    let start = AuthStart { flags: vec![("http.publicUrl".to_string(), "http://127.0.0.1:1".to_string())], ..AuthStart::default() };
+    flags.push(("http.publicUrl".to_string(), "http://127.0.0.1:1".to_string()));
+    let start = AuthStart { flags, ..AuthStart::default() };
     let layers = crate::serve_settings::layers(data, Some(app_dir), None, &start)?;
     crate::serve_settings::check(&layers, &registry)?;
     let mut flags = ServerCodeFlags::default();
@@ -1486,6 +1492,48 @@ mod tests {
 
         assert!(waits(true, false).now_or_never().is_none());
         assert!(!store.contains(&integrity), "the dropped plan trims the entry that no lock row names");
+    }
+
+    /// `plan_step` itself: its future is dropped while the registry holds the first request of the plan (the packument of
+    /// the asked package), and the drop trims the store entry that no lock row names. So the guard exists before the plan's
+    /// first await on the registry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plan_step_trims_when_its_future_is_dropped_at_the_first_request() {
+        let (_dir, data, app, store, integrity) = data_with_a_fetched_entry();
+        ferrobase_data::connection::open(data.join("db/data.sqlite"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE _packages (name TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, origin TEXT NOT NULL, version TEXT NOT NULL, source TEXT NOT NULL, manifest TEXT NOT NULL, schema TEXT, grants TEXT NOT NULL, installed_at INTEGER NOT NULL, updated_at INTEGER NOT NULL) STRICT",
+            )
+            .unwrap();
+        let registry = ferrobase_packages::npm::fake::FakeRegistry::start(Vec::new()).await;
+        let gate = registry.hold("/@acme%2fcrm");
+        let flags = vec![
+            ("packages.npmRegistry".to_string(), registry.url()),
+            ("fetch.allowCidr".to_string(), "127.0.0.0/8".to_string()),
+        ];
+        let mut dir = dir_settings_with(&app, &data, flags).unwrap();
+        let request = OpRequest {
+            kind: OpKind::Install,
+            specs: vec![Spec::parse(OpKind::Install, "@acme/crm@^1").unwrap()],
+            dry_run: false,
+            allow_data_loss: false,
+            files_gone: false,
+            skip_memory_check: false,
+            keep_prebuilt_native: false,
+            grants: Vec::new(),
+            grant_all: false,
+            actor: super::super::request::Actor::Cli,
+        };
+        let mut plan = Box::pin(plan_step(&app, &data, &request, &mut dir, RustPackages::default(), MemoryCheck::InPlan));
+        tokio::select! {
+            ended = &mut plan => panic!("the plan ended while the registry held its request: {:?}", ended.err()),
+            () = gate.reached() => {}
+        }
+        assert!(store.contains(&integrity), "the plan trims nothing while it waits");
+        drop(plan);
+        assert!(!store.contains(&integrity), "the dropped plan trims the entry that no lock row names");
+        drop(gate);
     }
 
     /// The down of a column drop as `migrate generate` writes it (the fixture `extra-1.1.0`, 0002).
