@@ -3677,6 +3677,8 @@ struct ClosureSide<'a> {
     scope: &'a ScopeFlag,
     again: &'a AtomicBool,
     on_user_changes: &'a (dyn Fn(Vec<UserChange>) + Send),
+    /// The wake of the job runner (`Database::job_wake`).
+    wake: &'a tokio::sync::watch::Sender<u64>,
 }
 
 /// How the closure path ended.
@@ -3692,15 +3694,17 @@ enum ClosureEnd<R> {
 /// The closure path of the writer (`Database::with_writer`, `Database::operation`): `job` runs with change capture off,
 /// between the marker of a closure and its end. `in_scope` runs `job` in the auth scope (an operation). After `job`, also
 /// when it panicked, the connection is restored (`restore_writer`), the horizon rises when `job` changed a row, the chain
-/// of the authorizer is set again, and the changes of `users` that `job` wrote go out. The caller reads the columns.
+/// of the authorizer is set again, the changes of `users` that `job` wrote go out, and the job runner wakes when `job`
+/// wrote `_jobs`. The caller reads the columns.
 fn closure_path<R>(conn: &mut Connection, side: &ClosureSide<'_>, in_scope: bool, job: impl FnOnce(&mut Connection) -> R) -> ClosureEnd<R> {
-    let ClosureSide { capture, guard, scope, again, on_user_changes } = *side;
+    let ClosureSide { capture, guard, scope, again, on_user_changes, wake } = *side;
     let auth = Auth { guard: guard.as_ref(), scope, again };
     // The closure's writes are not changes of clients: capture is off while it runs, and
     // anything recorded before it is dropped.
     capture.clear();
     capture.set_enabled(false);
     capture.take_unrecorded();
+    capture.take_jobs_unrecorded();
     // The marker, in its own transaction before the closure: a crash before `end_closure`
     // leaves it, and the next open raises the horizon.
     if let Err(error) = conn.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES (?1, 1)", [DIRTY]) {
@@ -3750,6 +3754,11 @@ fn closure_path<R>(conn: &mut Connection, side: &ClosureSide<'_>, in_scope: bool
     }
     // Raw SQL makes no commit, so the changes of `users` that its triggers wrote go now (ruling R-f).
     changes_after(conn, auth, mark, on_user_changes);
+    // The runner finds a new row only after a wake, and raw SQL does not count the jobs that it adds: a closure that
+    // wrote `_jobs` wakes it, also when the change rolled back (a wake with nothing due costs one claim).
+    if capture.take_jobs_unrecorded() > 0 {
+        wake.send_modify(|count| *count += 1);
+    }
     ClosureEnd::Ran { ran, raised }
 }
 
@@ -4184,7 +4193,7 @@ fn writer_loop(
             }
             WriterCommand::Run { job, span, done } => {
                 let _entered = span.enter();
-                let side = ClosureSide { capture: &capture, guard, scope: &scope, again: &again, on_user_changes: &*on_user_changes };
+                let side = ClosureSide { capture: &capture, guard, scope: &scope, again: &again, on_user_changes: &*on_user_changes, wake };
                 let status = match closure_path(&mut conn, &side, false, job) {
                     ClosureEnd::NotRun(error) => Err(error),
                     ClosureEnd::Died => {
@@ -4199,7 +4208,7 @@ fn writer_loop(
             }
             WriterCommand::Operation { job, next, swap, span, done } => {
                 let _entered = span.enter();
-                let side = ClosureSide { capture: &capture, guard, scope: &scope, again: &again, on_user_changes: &*on_user_changes };
+                let side = ClosureSide { capture: &capture, guard, scope: &scope, again: &again, on_user_changes: &*on_user_changes, wake };
                 let status = match closure_path(&mut conn, &side, true, job) {
                     ClosureEnd::NotRun(error) => Err(error),
                     ClosureEnd::Died => {
@@ -5706,8 +5715,9 @@ impl Database {
         answer.recv().map_err(|_| DbError::from(&writer_gone()))?
     }
 
-    /// A receiver whose value goes up by one after each commit that added a job, and after each enqueue outside a
-    /// transaction that added one: the wake of the job runner. A rolled-back transaction does not change it.
+    /// A receiver whose value goes up by one after each commit that added a job, after each enqueue outside a
+    /// transaction that added one, and after each closure of [`Database::with_writer`] or [`Database::operation`] that
+    /// wrote `_jobs`: the wake of the job runner. A rolled-back transaction does not change it.
     #[must_use]
     pub fn job_wake(&self) -> tokio::sync::watch::Receiver<u64> {
         self.wake.subscribe()
@@ -5939,7 +5949,7 @@ impl Database {
     /// number, do not reach `on_commit`, and leave nothing for the next commit. Afterwards, also when
     /// `work` panicked, the writer rolls back a transaction that `work` left open, turns foreign keys and
     /// recursive triggers on again if `work` turned them off, and reads the table columns again, for the tables that `work`
-    /// made or changed.
+    /// made or changed. When `work` wrote `_jobs`, the job runner wakes (`Database::job_wake`) before the call returns.
     ///
     /// # Errors
     ///
