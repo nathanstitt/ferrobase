@@ -471,9 +471,26 @@ fn has_rpc(app: &App, package: &PackageName) -> bool {
         .is_some_and(|dir| dir.join(RPC_SOURCE).is_file())
 }
 
-/// The text of `ferrobase-rpc.ts` of `package`, or `None` when it has no `server/rpc.ts`: the types of its own functions
-/// and of those of its required peers that have functions. An optional peer is left out (it may be absent), and so is a
-/// Rust peer (it has no module to import).
+/// The entries of the functions of the required Rust peers in `peers`, in the order of their full names:
+/// `'fbtest.echo': { args: …; result: … }`. The type texts are the ones that the Rust package wrote. `ferrobase types`
+/// reads them with no start and no context.
+fn rust_function_entries(app: &App, peers: &Peers) -> Vec<String> {
+    let mut entries = BTreeMap::new();
+    for peer in peers.required.iter().filter_map(|peer| app.packages.iter().find(|package| &package.name == peer)) {
+        let Some(rust) = peer.rust() else { continue };
+        for function in rust.functions() {
+            let name = format!("{}.{}", peer.name, function.name);
+            let entry = format!("    {}: {{ args: {}; result: {} }}\n", quote(&name), function.args_ts, function.result_ts);
+            entries.insert(name, entry);
+        }
+    }
+    entries.into_values().collect()
+}
+
+/// The text of `ferrobase-rpc.ts` of `package`, or `None` when it has no `server/rpc.ts` and no required Rust peer with
+/// functions: the types of its own functions, of those of its required peers that have functions, and a literal part for
+/// the functions of its required Rust peers (they have no module to import). An optional peer is left out (it may be
+/// absent). A package with no `server/rpc.ts` gets only the literal part.
 ///
 /// # Errors
 ///
@@ -484,19 +501,27 @@ pub fn rpc_stub(app: &App, package: &PackageName) -> anyhow::Result<Option<Strin
         .iter()
         .find(|candidate| &candidate.name == package)
         .with_context(|| format!("{package} is not a package of the app"))?;
-    if !has_rpc(app, package) {
+    let own = has_rpc(app, package);
+    let peers = crate::schema::peers_of(found)?;
+    let rust = rust_function_entries(app, &peers);
+    if !own && rust.is_empty() {
         return Ok(None);
     }
-    let peers = crate::schema::peers_of(found)?;
     let mut stub = String::from(RPC_HEADER);
-    let mut maps = vec![format!("RpcMap<typeof {}>", rpc_binding(package))];
-    stub.push_str(&format!("import type * as {} from './{RPC_SOURCE}'\n", rpc_binding(package)));
-    for peer in peers.required.iter().filter(|peer| !is_rust(app, peer) && has_rpc(app, peer)) {
-        let path = peer_import(app, package, peer, "", RPC_SOURCE, format!("../{peer}/{RPC_SOURCE}"));
-        stub.push_str(&format!("import type * as {} from {}\n", rpc_binding(peer), quote(&path)));
-        maps.push(format!("RpcMap<typeof {}>", rpc_binding(peer)));
+    let mut maps = Vec::new();
+    if own {
+        stub.push_str(&format!("import type * as {} from './{RPC_SOURCE}'\n", rpc_binding(package)));
+        maps.push(format!("RpcMap<typeof {}>", rpc_binding(package)));
+        for peer in peers.required.iter().filter(|peer| !is_rust(app, peer) && has_rpc(app, peer)) {
+            let path = peer_import(app, package, peer, "", RPC_SOURCE, format!("../{peer}/{RPC_SOURCE}"));
+            stub.push_str(&format!("import type * as {} from {}\n", rpc_binding(peer), quote(&path)));
+            maps.push(format!("RpcMap<typeof {}>", rpc_binding(peer)));
+        }
+        stub.push_str("import type { RpcMap } from '@ferrobase/client/rpc'\n");
     }
-    stub.push_str("import type { RpcMap } from '@ferrobase/client/rpc'\n");
+    if !rust.is_empty() {
+        maps.push(format!("{{\n{}}}", rust.concat()));
+    }
     stub.push_str(&format!("export type Rpc = {}\n", maps.join(" & ")));
     Ok(Some(stub))
 }
