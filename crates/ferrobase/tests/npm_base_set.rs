@@ -33,14 +33,21 @@ fn private_dir() -> tempfile::TempDir {
 /// needs) is linked beside the fixture's `@acme` scope.
 fn app() -> tempfile::TempDir {
     let app = private_dir();
-    copy_dir(Path::new(FIXTURE), app.path());
+    install_app(app.path());
+    app
+}
+
+/// The fixture app in `dir`, with the example's `node_modules` linked beside the fixture's `@acme` scope. A test that needs
+/// the app in another place calls this and never copies an app that has the links: `copy_dir` follows a link, and the
+/// `node_modules` of the example is some GB (a copy of it was 22 of the 23 seconds of a test).
+fn install_app(dir: &Path) {
+    copy_dir(Path::new(FIXTURE), dir);
     let example = Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap();
     for entry in std::fs::read_dir(&example).unwrap() {
         let name = entry.unwrap().file_name();
         assert_ne!(name, "@acme", "the example has no @acme scope");
-        std::os::unix::fs::symlink(example.join(&name), app.path().join("node_modules").join(&name)).unwrap();
+        std::os::unix::fs::symlink(example.join(&name), dir.join("node_modules").join(&name)).unwrap();
     }
-    app
 }
 
 fn text(path: &Path) -> &str {
@@ -280,9 +287,7 @@ fn lexical_join(dir: &Path, path: &str) -> PathBuf {
 async fn types_imports_follow_the_lexical_paths() {
     let root = private_dir();
     let real = root.path().join("real");
-    std::fs::create_dir_all(&real).unwrap();
-    let copy = app();
-    copy_dir(copy.path(), &real.join("app"));
+    install_app(&real.join("app"));
     let linked = root.path().join("applink");
     std::os::unix::fs::symlink(real.join("app"), &linked).unwrap();
 
