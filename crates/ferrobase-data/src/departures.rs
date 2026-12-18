@@ -95,13 +95,27 @@ pub enum WatchError {
         /// The column of the watch.
         column: String,
     },
-    /// A failure of the database or of the writer.
+    /// The (collection, column) has a live watch of another package (ruling C1). A watch that ended (`live = 0`) can be
+    /// taken; a live one cannot, so that no package ends or shortens the watch of another.
+    #[error("the watch of \"{collection}\" by \"{column}\" is live for another package")]
+    Taken {
+        /// The collection of the watch.
+        collection: CollectionName,
+        /// The column of the watch.
+        column: String,
+    },
+    /// The writer has stopped (ruling C4).
+    #[error("the writer has stopped; try again later")]
+    Busy,
+    /// A failure of the database.
     #[error("storage: {0}")]
     Storage(String),
 }
 
 impl WatchError {
-    /// The stable code of the refusal.
+    /// The stable code of the refusal: `collection_not_addressable` (a collection that the package may not address,
+    /// whether it exists or not), `unknown_collection`, `watch_column`, `watch_retention`, `watch_duplicate`,
+    /// `watch_taken`, `server_busy` (the writer has stopped) or `storage`.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -110,6 +124,8 @@ impl WatchError {
             WatchError::BadColumn { .. } => "watch_column",
             WatchError::BadRetention { .. } => "watch_retention",
             WatchError::Duplicate { .. } => "watch_duplicate",
+            WatchError::Taken { .. } => "watch_taken",
+            WatchError::Busy => "server_busy",
             WatchError::Storage(_) => "storage",
         }
     }
@@ -159,16 +175,17 @@ fn conversion(column: usize, error: impl std::error::Error + Send + Sync + 'stat
     rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, Box::new(error))
 }
 
-/// Checks each watch of a call (ruling 18), in order: the first refusal names its watch.
+/// Checks each watch of a call (ruling 18), in order: the first refusal names its watch. The address check comes before
+/// the schema check, so that a package cannot learn if a collection that it may not address exists (ruling M1).
 pub(crate) fn check(schema: &Schema, watches: &[Watch], can_address: &dyn Fn(&CollectionName) -> bool) -> Result<(), WatchError> {
     let mut seen = BTreeSet::new();
     for watch in watches {
-        let Some(collection) = schema.collections.get(&watch.collection) else {
-            return Err(WatchError::UnknownCollection(watch.collection.clone()));
-        };
         if !can_address(&watch.collection) {
             return Err(WatchError::NotAddressable(watch.collection.clone()));
         }
+        let Some(collection) = schema.collections.get(&watch.collection) else {
+            return Err(WatchError::UnknownCollection(watch.collection.clone()));
+        };
         let scope = collection
             .fields
             .get(&watch.scope_column)
@@ -189,11 +206,33 @@ pub(crate) fn check(schema: &Schema, watches: &[Watch], can_address: &dyn Fn(&Co
 /// Replaces the live watches of `package` with `watches` in one transaction (rulings 15 and 16), and returns the watch set
 /// of the database after it, read in the same transaction. The first watch of a (collection, column), and a watch that
 /// comes back after it ended, gets the current `_meta.seq` as its horizon; a watch that stays live keeps it; a live watch
-/// of the package that the call leaves out ends (`live = 0`) and keeps it.
-pub(crate) fn store(conn: &mut Connection, package: &PackageName, watches: &[Watch]) -> rusqlite::Result<WatchSet> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+/// of the package that the call leaves out ends (`live = 0`) and keeps it. A watch that is live for another package is
+/// `WatchError::Taken`, and the transaction rolls back before any change; a row of another package that ended is taken,
+/// as a watch that comes back.
+pub(crate) fn store(conn: &mut Connection, package: &PackageName, watches: &[Watch]) -> Result<WatchSet, WatchError> {
+    let storage = |e: rusqlite::Error| WatchError::Storage(e.to_string());
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(storage)?;
+    let live = live_watches(&tx).map_err(storage)?;
+    // Before any change: a refusal leaves each row as it was (the drop of `tx` rolls back).
+    if let Some(watch) = watches.iter().find(|watch| {
+        live.iter().any(|(owner, held)| owner != package && held.collection == watch.collection && held.scope_column == watch.scope_column)
+    }) {
+        return Err(WatchError::Taken { collection: watch.collection.clone(), column: watch.scope_column.clone() });
+    }
+    let set = replace(&tx, package, watches, live).map_err(storage)?;
+    tx.commit().map_err(storage)?;
+    Ok(set)
+}
+
+/// The changes of [`store`], in its transaction, after its checks; `live` is the live watches before the call.
+fn replace(
+    tx: &rusqlite::Transaction<'_>,
+    package: &PackageName,
+    watches: &[Watch],
+    live: Vec<(PackageName, Watch)>,
+) -> rusqlite::Result<WatchSet> {
     let seq: i64 = tx.query_row("SELECT value FROM _meta WHERE key = 'seq'", [], |r| r.get(0))?;
-    let ended: Vec<(CollectionName, String)> = live_watches(&tx)?
+    let ended: Vec<(CollectionName, String)> = live
         .into_iter()
         .filter(|(owner, watch)| {
             owner == package && !watches.iter().any(|kept| kept.collection == watch.collection && kept.scope_column == watch.scope_column)
@@ -207,7 +246,8 @@ pub(crate) fn store(conn: &mut Connection, package: &PackageName, watches: &[Wat
         )?;
     }
     for watch in watches {
-        let retention_ms = i64::try_from(watch.retention.as_millis()).map_err(|e| conversion(4, e))?;
+        // `check` keeps the retention at 365 days or less, so it fits; the error is only a guard.
+        let retention_ms = i64::try_from(watch.retention.as_millis()).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         tx.execute(
             "INSERT INTO _horizons (collection, scope_column, seq, package, retention_ms, live) VALUES (?1, ?2, ?3, ?4, ?5, 1)
              ON CONFLICT (collection, scope_column) DO UPDATE SET
@@ -216,9 +256,7 @@ pub(crate) fn store(conn: &mut Connection, package: &PackageName, watches: &[Wat
             rusqlite::params![watch.collection.to_string(), watch.scope_column, seq, package.as_str(), retention_ms],
         )?;
     }
-    let set = WatchSet::load(&tx)?;
-    tx.commit()?;
-    Ok(set)
+    WatchSet::load(tx)
 }
 
 impl Database {
@@ -228,8 +266,9 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// The refusal of the first watch that does not pass its checks (no watch of the call is applied), or
-    /// `WatchError::Storage` when the writer has stopped or SQLite fails.
+    /// The refusal of the first watch that does not pass its checks, or `WatchError::Taken` for a watch that is live for
+    /// another package (no watch of the call is applied); `WatchError::Busy` when the writer has stopped;
+    /// `WatchError::Storage` when SQLite fails.
     pub fn watch(
         &self,
         package: &PackageName,
@@ -239,9 +278,8 @@ impl Database {
         check(&self.schema(), &watches, can_address)?;
         let (reply, answer) = mpsc::channel();
         let command = WriterCommand::Watch { package: package.clone(), watches, span: crate::TraceContext::capture(), reply };
-        let stopped = || WatchError::Storage("the writer has stopped".into());
-        self.writer.send(command).map_err(|_| stopped())?;
-        answer.recv().map_err(|_| stopped())?
+        self.writer.send(command).map_err(|_| WatchError::Busy)?;
+        answer.recv().map_err(|_| WatchError::Busy)?
     }
 
     /// The live watches, with their packages, ordered by collection and column (a reader).

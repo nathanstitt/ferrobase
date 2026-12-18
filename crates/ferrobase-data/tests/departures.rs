@@ -393,7 +393,15 @@ fn a_refused_watch_changes_nothing() {
         &anything,
         "unknown_collection",
     );
-    assert_eq!(error, WatchError::UnknownCollection(nothing));
+    assert_eq!(error, WatchError::UnknownCollection(nothing.clone()));
+    // A name that the package may not address is refused as such whether it exists or not: no existence oracle.
+    let not_nothing = |collection: &CollectionName| collection.to_string() != "cal/nothing";
+    let error = refuse(
+        Watch { collection: nothing.clone(), scope_column: "calendar".into(), retention: 30 * DAY },
+        &not_nothing,
+        "collection_not_addressable",
+    );
+    assert_eq!(error, WatchError::NotAddressable(nothing));
     let error = refuse(watch("events", "priority", 30 * DAY), &anything, "watch_column");
     assert_eq!(error, WatchError::BadColumn { collection: name("events"), column: "priority".into() });
     refuse(watch("events", "id", 30 * DAY), &anything, "watch_column");
@@ -507,4 +515,49 @@ fn a_departure_needs_its_commit() {
     // The twin: the same delete alone leaves its departure.
     let seq = fx.write(vec![delete("events", "e1")]);
     assert_eq!(fx.departures(), [departure("calendar", "A", "e1", seq)]);
+}
+
+fn other() -> PackageName {
+    PackageName::parse("other").unwrap()
+}
+
+/// Ruling C1: a live watch of another package cannot be taken; a watch that ended can, with a new horizon.
+#[test]
+fn a_live_watch_of_another_package_is_not_taken() {
+    let fx = open();
+    fx.watch(vec![events_by_calendar()]).unwrap();
+    fx.write(vec![event("e1", "A", None)]);
+    let before = fx.horizons();
+    assert_eq!(before, [horizon("calendar", 1, 1)]);
+    // Two watches in the call: the free one is not applied either.
+    let answer = fx.db.watch(&other(), vec![watch("lists", "title", 60 * DAY), watch("events", "calendar", 60 * DAY)], &anything);
+    assert!(answer.is_err(), "another package took a live watch: {:?}", fx.horizons());
+    let error = answer.unwrap_err();
+    assert_eq!(error.code(), "watch_taken", "{error}");
+    assert_eq!(error.to_string(), "the watch of \"cal/events\" by \"calendar\" is live for another package");
+    assert_eq!(fx.horizons(), before, "a refused call changes no row");
+    assert_eq!(fx.db.watches().unwrap(), [(cal(), events_by_calendar())]);
+    // The watch of `cal` still makes its departures.
+    let seq = fx.write(vec![delete("events", "e1")]);
+    assert_eq!(fx.departures(), [departure("calendar", "A", "e1", seq)]);
+
+    // The twin: after `cal` ends its watch, `other` takes it, with the current number as its horizon.
+    fx.watch(Vec::new()).unwrap();
+    fx.write(vec![event("e2", "A", None)]);
+    let current = fx.db.seq().unwrap();
+    assert_eq!(current, 4);
+    fx.db.watch(&other(), vec![watch("events", "calendar", 60 * DAY)], &anything).unwrap();
+    assert_eq!(fx.horizons(), [("cal/events".into(), "calendar".into(), 4, "other".into(), 60 * 24 * 3600 * 1000, 1)]);
+    assert_eq!(fx.db.watches().unwrap(), [(other(), watch("events", "calendar", 60 * DAY))]);
+}
+
+/// Ruling C4: a stopped writer refuses a watch as busy.
+#[test]
+fn a_watch_on_a_stopped_writer_is_busy() {
+    let fx = open();
+    // The twin: the writer serves the watch.
+    fx.watch(vec![events_by_calendar()]).unwrap();
+    fx.db.shutdown().unwrap();
+    let error = fx.watch(vec![events_by_calendar()]).unwrap_err();
+    assert_eq!(error.code(), "server_busy", "{error}");
 }

@@ -4139,7 +4139,7 @@ fn writer_loop(
                 // The caller checked the address and the schema that it was served; the writer checks again against its
                 // own schema, which an operation can have replaced since.
                 let answer = crate::departures::check(&schema, &watches, &|_| true)
-                    .and_then(|()| crate::departures::store(&mut conn, &package, &watches).map_err(|e| WatchError::Storage(e.to_string())));
+                    .and_then(|()| crate::departures::store(&mut conn, &package, &watches));
                 if let Err(problem) = close_open_transaction(&conn, "watch") {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a watch; the writer stops");
                     died = true;

@@ -69,6 +69,10 @@ struct Departure {
 }
 
 /// The scopes of a row: its text value of each watched column of `watched`.
+///
+/// A watched column that the table does not have (a migration removed it after the watch) gives `None`, so no
+/// departure and no error: no row change carries an old value of a column that does not exist, so no departure can be
+/// due. The package's next `watch` call refuses the column (`watch_column`).
 fn scopes_in(values: &[Stored], columns: &[String], watched: &[(String, std::time::Duration)]) -> Vec<Scope> {
     watched
         .iter()
