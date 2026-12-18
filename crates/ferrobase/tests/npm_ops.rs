@@ -229,6 +229,37 @@ impl Fixture {
         all
     }
 
+    /// Adds the app package `extra` (the fixture `extra-1.1.0`: its `0002` has a data step, so `migrate down` loads the
+    /// server code of the set), and a start installs it.
+    fn with_data_step_package(&self) {
+        copy_dir(&Path::new(FIXTURE).join("extra-1.1.0"), &self.app().join("packages/extra"));
+        drop(start_app(&self.app(), self.data()));
+    }
+
+    /// `ferrobase seed --production-seed --json` with no server.
+    fn seed(&self) -> Run {
+        let mut command = ferrobase(&["seed", "--production-seed", "--json"]);
+        command.env("FERROBASE_HTTP_PUBLIC_URL", "http://127.0.0.1:1").arg("--app").arg(self.app()).arg("--data").arg(self.data());
+        Run::of(&mut command)
+    }
+
+    /// `ferrobase migrate down --package extra --to 0001_init` with no server (it runs the down of the data step).
+    fn migrate_down(&self) -> Run {
+        let mut command = ferrobase(&["migrate", "down", "--package", "extra", "--to", "0001_init"]);
+        command.arg("--app").arg(self.app()).arg("--data").arg(self.data());
+        Run::of(&mut command)
+    }
+
+    /// Removes the store entry of the lock row of `name`.
+    fn lose_the_store_entry_of(&self, name: &str) {
+        let integrity = strings(&database(self.data()), "SELECT integrity FROM _package_lock WHERE name = ?1", [name]);
+        let hex = Integrity::parse(&integrity[0][0]).unwrap().hexes().into_iter().next().unwrap();
+        let entry = self.data().join(format!("packages/store/sha512/{}/{}/{hex}", &hex[..2], &hex[2..4]));
+        assert!(entry.is_dir(), "{}", entry.display());
+        make_writable_for_tests(self.data()).unwrap();
+        std::fs::remove_dir_all(entry).unwrap();
+    }
+
     /// The names of the entries of the store, of the module tree and of `sources/`: what the trim leaves.
     fn tree(&self) -> (Vec<PathBuf>, Vec<String>, Vec<PathBuf>) {
         let packages = self.data().join("packages");
@@ -1013,11 +1044,13 @@ async fn a_panic_after_the_build_ends_with_the_trim() {
 
 /// A process that dies after the build of its operation leaves a module tree that is not the tree of the lock. The next
 /// start of `serve` marks the operation and makes the tree of the lock again, also when the database has no lock row and no
-/// npm package; an operation with no server (here a dry run of a local package) makes it before its plan.
+/// npm package; an operation with no server (here a dry run of a local package), `seed`, `migrate down` (a data step: it
+/// loads the server code of the set) and `ferrobase dev` make it before they plan or load.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crash_after_the_build_is_repaired_before_the_next_use() {
     let registry = registry().await;
     let fixture = Fixture::started();
+    fixture.with_data_step_package();
     let env = registry_env(&registry);
     let mut killing = env.clone();
     killing.push(("FERROBASE_TEST_OP_FAULT", "kill-in-hold".to_string()));
@@ -1033,9 +1066,38 @@ async fn a_crash_after_the_build_is_repaired_before_the_next_use() {
 
     fixture.op(&["install", "@acme/todo"], &env).done();
     let tree = fixture.module_tree();
-    let run = fixture.op(&["install", "@acme/crm@1"], &killing);
-    assert_ne!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
-    assert_ne!(fixture.module_tree(), tree);
+    let crash = || {
+        let run = fixture.op(&["install", "@acme/crm@1"], &killing);
+        assert_ne!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+        assert_ne!(fixture.module_tree(), tree, "the build of the killed operation changed the tree");
+    };
+
+    crash();
+    let seeded = fixture.seed();
+    assert_eq!(seeded.code, Some(0), "{}\n{}", seeded.stdout, seeded.stderr);
+    assert_eq!(fixture.module_tree(), tree, "seed made the tree of the lock before it loaded the app");
+
+    crash();
+    let down = fixture.migrate_down();
+    assert_eq!(down.code, Some(0), "{}\n{}", down.stdout, down.stderr);
+    assert_eq!(fixture.module_tree(), tree, "migrate down made the tree of the lock before it loaded the server code");
+
+    crash();
+    let dev = dev_server::start_dev(&fixture.app(), fixture.data(), &[]);
+    assert_eq!(fixture.module_tree(), tree, "dev made the tree of the lock before it loaded the app");
+    drop(dev);
+
+    // An operation (not a dry run) after a crash: the marks make the tree, and the operation does not make it a second time.
+    crash();
+    let mut logged = env.clone();
+    logged.push(("RUST_LOG", "info".to_string()));
+    let run = fixture.op(&["install", "@acme/calendar@^1"], &logged);
+    run.done();
+    assert_eq!(run.stderr.matches("npm_tree_of_the_lock:").count(), 1, "{}", run.stderr);
+    fixture.op(&["uninstall", "calendar"], &env).done();
+    assert_eq!(fixture.module_tree(), tree);
+
+    crash();
     let local = Path::new(FIXTURE).join("extra-1.0.0");
     let _ = fixture.op(&["install", local.to_str().unwrap(), "--dry-run"], &env);
     assert_eq!(fixture.module_tree(), tree, "the operation made the tree of the lock before its plan");
@@ -1043,6 +1105,54 @@ async fn a_crash_after_the_build_is_repaired_before_the_next_use() {
     drop(start_app(&fixture.app(), fixture.data()));
     assert_eq!(interrupted(), [vec!["interrupted".to_string()]]);
     assert_eq!(fixture.module_tree(), tree);
+}
+
+/// A store entry that a lock row needs is gone: the repair of the tree cannot make its entry, so each command that repairs
+/// stops with `package_store_missing` and the hint `ferrobase package fetch` (an operation with no server, its dry run, the
+/// marks of a process that died, `seed`, `migrate down`), and writes nothing. Another failure of the repair keeps its own
+/// text, with no such hint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_store_entry_stops_the_repair_with_its_code() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    fixture.with_data_step_package();
+    let env = registry_env(&registry);
+    fixture.op(&["install", "@acme/todo"], &env).done();
+    let mut killing = env.clone();
+    killing.push(("FERROBASE_TEST_OP_FAULT", "kill-in-hold".to_string()));
+    assert_ne!(fixture.op(&["install", "@acme/crm@1"], &killing).code, Some(0));
+    fixture.lose_the_store_entry_of("ms");
+    let before = fixture.state();
+    let stopped = |run: &Run, what: &str| {
+        let text = format!("{}{}", run.stdout, run.stderr);
+        assert_ne!(run.code, Some(0), "{what}: {text}");
+        // The code leads the message, or is the `code` of the JSON of a refusal of an operation.
+        let coded = text.contains("package_store_missing: ms@2.1.0")
+            || serde_json::from_str::<Value>(&run.stdout).is_ok_and(|value| {
+                value["code"] == "package_store_missing" && value["message"].as_str().is_some_and(|text| text.starts_with("ms@2.1.0 "))
+            });
+        assert!(coded && text.contains("ferrobase package fetch"), "{what}: {text}");
+        assert_eq!(fixture.state(), before, "{what} wrote nothing");
+    };
+    let local = Path::new(FIXTURE).join("extra-1.0.0");
+    let dry = fixture.op(&["install", local.to_str().unwrap(), "--dry-run"], &env);
+    assert_eq!(dry.json()["code"], "package_store_missing", "{}", dry.stdout);
+    stopped(&dry, "a dry run");
+    // Not a dry run: the marks of the operation that the kill left come first, and stop before they mark it.
+    stopped(&fixture.op(&["install", "@acme/calendar@^1"], &env), "an operation");
+    let state = strings(&database(fixture.data()), "SELECT state FROM _package_ops ORDER BY rowid DESC LIMIT 1", []);
+    assert_eq!(state, [vec!["running".to_string()]], "the operation is not marked before the tree is made");
+    stopped(&fixture.seed(), "seed");
+    stopped(&fixture.migrate_down(), "migrate down");
+
+    // Another failure of the repair (a file where the module tree must be) keeps its own text.
+    let modules = fixture.data().join("packages/modules");
+    std::fs::rename(&modules, fixture.data().join("packages/modules-aside")).unwrap();
+    std::fs::write(&modules, b"not a directory").unwrap();
+    let run = fixture.op(&["install", local.to_str().unwrap(), "--dry-run"], &env);
+    let text = format!("{}{}", run.stdout, run.stderr);
+    assert_ne!(run.code, Some(0), "{text}");
+    assert!(!text.contains("package_store_missing") && !text.contains("ferrobase package fetch"), "{text}");
 }
 
 // ---- local and npm packages in one command ----

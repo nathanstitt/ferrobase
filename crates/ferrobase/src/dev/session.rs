@@ -1298,7 +1298,10 @@ impl DevSession {
         let package_layers = layers.clone();
         let mut auth_inputs = crate::auth_start(&data, layers, &registry, timer, &mut settings.sync.allowed_origins)?;
         let rust = crate::rust_packages_of(&settings)?;
-        // The operator packages of the data directory are in the set (ruling 36 of plan 4c).
+        // The operator packages of the data directory are in the set (ruling 36 of plan 4c). The npm ones load from the tree
+        // of the lock: an operation with no server that died can leave another tree, which is made again here (the session
+        // holds the lock of the directory).
+        crate::seed_run::off_the_workers(|| crate::operation::steps::tree_of_the_lock(&data, &app))?;
         let operator = crate::seed_run::off_the_workers(|| crate::operation::record::operator_rows(&data))?;
         let mut loaded =
             BackendInputs::load(&app, &auth_inputs.settings.manager_roles, rust, Arc::default(), &operator, Some(&data)).await?;
@@ -2264,8 +2267,9 @@ impl DevSession {
         // Step 1: the schemas, the server bundle (built and loaded once), the migration files.
         let mut read = BTreeSet::new();
         let (rust, config) = (self.inputs.app.rust.clone(), self.inputs.package_config.clone());
-        // The operator packages of the data directory are in the set (ruling 36 of plan 4c); `dev` runs no operation, so
-        // the rows change only when an operator ran one with no server.
+        // The operator packages of the data directory are in the set (ruling 36 of plan 4c). `dev` runs no operation, and the
+        // session holds the lock of the directory until it ends, so no operation with no server runs (or dies) on it: the
+        // tree of the lock that the start of the session made is not made again here.
         let loaded = match crate::seed_run::off_the_workers(|| crate::operation::record::operator_rows(&self.data)) {
             Ok(operator) => {
                 BackendInputs::load_reading(

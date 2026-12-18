@@ -21,6 +21,7 @@ use ferrobase_migrate::{LedgerDown, LedgerEntry, OperationWork, PackageMigration
 use ferrobase_packages::{
     grants::GrantInput,
     manifest::{CompiledManifest, PackageKind},
+    npm::ModulesError,
     plan::{Change, Installed, Plan, PlanInput},
     rust::compile_rust,
     rust_package::RustPackages,
@@ -1353,10 +1354,10 @@ pub(crate) fn now_ms() -> i64 {
 /// which `serve` holds too, so such a row belongs to a process that died. A database with no such row is not opened for
 /// writing. Before the marks, the module tree, the store and the links are made the tree of the lock again
 /// ([`tree_of_the_lock`]): a process that died after its build left the entries of its new set; a trim that fails leaves
-/// the rows unmarked, so the next start tries again.
-pub(crate) fn mark_crashed(data: &Path, app_dir: &Path) -> anyhow::Result<()> {
+/// the rows unmarked, so the next start tries again. True when it made the tree (there was a row to mark).
+pub(crate) fn mark_crashed(data: &Path, app_dir: &Path) -> anyhow::Result<bool> {
     if !super::record::has_active_op(data)? {
-        return Ok(());
+        return Ok(false);
     }
     tree_of_the_lock(data, app_dir)?;
     let conn = record_conn(data)?;
@@ -1370,7 +1371,7 @@ pub(crate) fn mark_crashed(data: &Path, app_dir: &Path) -> anyhow::Result<()> {
             std::fs::remove_dir_all(&build).with_context(|| format!("cannot remove {}", build.display()))?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Makes the module tree and the links of the lock rows that the database holds, and deletes each store entry, module entry
@@ -1379,16 +1380,21 @@ pub(crate) fn mark_crashed(data: &Path, app_dir: &Path) -> anyhow::Result<()> {
 /// with no npm package and no store or module tree is not touched. The caller holds the lock of the data directory. Blocks.
 ///
 /// # Errors
-/// The database cannot be read; a store entry that a lock row needs is gone (`ferrobase package fetch`, or a start of
-/// `serve`, fetches it again); a write fails.
+/// `package_store_missing` (with the hint `ferrobase package fetch`) when a store entry that a lock row needs is gone; each
+/// other failure (the database cannot be read, a write fails, `npm_case_conflict`, ...) with its own text.
 pub(crate) fn tree_of_the_lock(data: &Path, app_dir: &Path) -> anyhow::Result<()> {
     let packages = data.join("packages");
     let has_tree = ["store", "modules", "sources"].iter().any(|name| std::fs::symlink_metadata(packages.join(name)).is_ok());
     if !has_tree {
         return Ok(());
     }
-    npm::trim_npm(data, app_dir)
-        .context("the module tree of the npm packages is not the tree of the lock and cannot be made again; run `ferrobase package fetch`")
+    tracing::info!(event = "npm_tree_of_the_lock", "npm_tree_of_the_lock: the module tree is made from the lock before the load");
+    npm::trim_npm(data, app_dir).map_err(|error| match error.downcast_ref::<ModulesError>() {
+        Some(ModulesError::StoreMissing(name, version)) => anyhow::anyhow!(
+            "package_store_missing: {name}@{version} is in the lockfile and not in the store, so the module tree of the lock cannot be made and nothing was changed; run `ferrobase package fetch` (or start `serve`), which fetches it again"
+        ),
+        _ => error,
+    })
 }
 
 /// The trim at the end of an operation with no server that goes on after its plan (ruling 17 of plan 4g): its drop trims,
@@ -1420,11 +1426,19 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
         crate::check_data_dir(data, false)?;
         crate::lock_data_dir(data)
     })?;
-    if !request.dry_run {
-        off_the_workers(|| mark_crashed(data, app_dir))?;
+    // The plan runs on the tree of the lock: the marks make it when there is a row to mark; else (and for a dry run, which
+    // marks nothing) it is made here. One trim either way.
+    // A failure whose text leads with its code (`package_store_missing`, `npm_case_conflict`, ...) is a refusal with that
+    // code: nothing of the operation was written. Another failure (an I/O error) stays as it is.
+    let refused = |error: anyhow::Error| {
+        let text = format!("{error:#}");
+        let refusal = OpRefused::of_text(&text, "");
+        if refusal.code.is_empty() { error } else { anyhow::Error::from(refusal) }
+    };
+    let repaired = !request.dry_run && off_the_workers(|| mark_crashed(data, app_dir)).map_err(refused)?;
+    if !repaired {
+        off_the_workers(|| tree_of_the_lock(data, app_dir)).map_err(refused)?;
     }
-    // A dry run too plans on the tree of the lock: it marks nothing, so the tree is made here.
-    off_the_workers(|| tree_of_the_lock(data, app_dir))?;
     let mut dir = off_the_workers(|| dir_settings(app_dir, data))?;
     let rust = rust_packages()?;
     let planned = match plan_step(app_dir, data, &request, &mut dir, rust, MemoryCheck::InPlan).await {

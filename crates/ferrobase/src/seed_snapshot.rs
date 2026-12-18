@@ -752,7 +752,9 @@ pub async fn snapshot_for_tests(args: SnapshotForTests) -> anyhow::Result<String
     if seeds_empty {
         refuse_key_from_env(&env_values)?;
     }
-    // The operator packages of the data directory are in the set (ruling 36 of plan 4c).
+    // The operator packages of the data directory are in the set (ruling 36 of plan 4c); the npm ones load from the tree of
+    // the lock, made again first (this command holds the lock of the directory).
+    crate::seed_run::off_the_workers(|| crate::operation::steps::tree_of_the_lock(&data, &app))?;
     let operator = crate::operation::record::operator_rows(&data)?;
     let loaded = App::load_in(&app, &data, &auth_settings.manager_roles, rust.clone(), &operator).await?;
     let package_settings = crate::package_settings::resolve_package_settings(&loaded, &layers, &mut registry)?;

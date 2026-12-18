@@ -1029,7 +1029,9 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     }
     let rust = crate::rust_packages_of(&settings)?;
     let (auth_settings, env_values) = crate::load_auth_settings(layers.clone(), &registry)?;
-    // The operator packages of the data directory are in the set (ruling 36 of plan 4c).
+    // The operator packages of the data directory are in the set (ruling 36 of plan 4c). No repair of the npm tree here
+    // (`tree_of_the_lock`): this test command takes no lock of the directory, and a repair deletes files that a server
+    // or another command on the same directory can use. Its directory is a new one, or one that its test owns.
     let operator = crate::operation::record::operator_rows(&dir)?;
     let loaded = App::load_in(&app, &dir, &auth_settings.manager_roles, rust.clone(), &operator).await?;
     let package_settings = crate::package_settings::resolve_package_settings(&loaded, &layers, &mut registry)?;
