@@ -66,10 +66,18 @@ fn manifest_ts(name: &str, version: &str, peers: &str, more: &str) -> String {
 const DEALS: &str = "import { and, collection, defineSchema, text } from '@ferrobase/client/schema'\n\nexport default defineSchema({\n    deals: collection({\n        fields: { title: text({ required: true }) },\n        rules: { read: () => and(), create: () => and(), update: () => and(), delete: () => and() },\n    }),\n})\n";
 const INIT: &str = "-- ferrobase migration, format 1\n-- up\nCREATE TABLE \"crm_deals\" (\n    \"id\" TEXT PRIMARY KEY NOT NULL,\n    \"title\" TEXT NOT NULL,\n    \"_version\" INTEGER NOT NULL DEFAULT 1,\n    \"_seq\" INTEGER NOT NULL DEFAULT 0\n) STRICT;\nCREATE INDEX \"ix_crm_deals:_seq\" ON \"crm_deals\" (\"_seq\");\n-- down\n-- This step loses the data of: crm_deals\nDROP TABLE \"crm_deals\";\n";
 
-/// A version of `@acme/crm` with the dependencies `dependencies`; its route names the version.
+/// The settings and the client part of each version of `@acme/crm`: a help token and the bool of a `hiddenWhen`.
+const CRM_CLIENT: &str = "    config: {\n        host: { type: 'string', default: 'crm.acme.test', description: 'The host that the help names' },\n        hideTips: { type: 'bool', default: false, description: 'Hide the tips topic' },\n    },\n    client: { helpTokens: { 'crm-host': { setting: 'host' } } },\n";
+/// The help topic of `@acme/crm`.
+const CRM_HELP: &str = "---\ntitle: Tips\nsummary: Short tips\nhiddenWhen: pkg.crm.hideTips\n---\nThe deals are on {{crm-host}}.\n";
+
+/// A version of `@acme/crm` with the dependencies `dependencies`; its server route and its client route name the version,
+/// and it has a help topic.
 fn crm_with(version: &str, dependencies: &[(&str, &str)]) -> FakeVersion {
-    let (peers, more) =
+    let (peers, sources) =
         if version == "2.0.0" { (", calendar: '^2'", "    peerSources: { calendar: '@acme/calendar' },\n") } else { ("", "") };
+    let more = format!("{sources}{CRM_CLIENT}");
+    let page = format!("import debug from 'debug'\nexport default function Index() {{ return 'MARKER_CRM_INDEX_{version} ' + debug.tag }}\n");
     let route = if dependencies.iter().any(|(name, _)| *name == "nanoid") {
         format!(
             "import {{ routes }} from 'ferrobase:server'\nimport debug from 'debug'\nimport {{ id }} from 'nanoid'\nroutes.get('/hello', async () => new Response(`crm {version} ${{debug.tag}} ${{id}}`), {{ public: true }})\n"
@@ -81,10 +89,12 @@ fn crm_with(version: &str, dependencies: &[(&str, &str)]) -> FakeVersion {
     };
     let files = vec![
         package_json("@acme/crm", version),
-        file("manifest.ts", &manifest_ts("crm", version, peers, more)),
+        file("manifest.ts", &manifest_ts("crm", version, peers, &more)),
         file("schema.ts", DEALS),
         file("migrations/0001_init.sql", INIT),
         file("server/index.ts", &route),
+        file("routes/index.tsx", &page),
+        file("help/tips.md", CRM_HELP),
     ];
     FakeVersion { version: version.to_string(), files, dependencies: pairs(dependencies), ..FakeVersion::default() }
 }
@@ -564,6 +574,91 @@ async fn an_npm_install_on_a_running_server() {
     assert_eq!(get(&serving.url("/api/crm/hello")), crm_answer("1.1.0"));
     assert_eq!(lock(fixture.data()), ["@acme/crm@1.1.0", "debug@4.0.0", "ms@2.1.0", "nanoid@5.0.0"]);
     assert_eq!(fixture.store_entries().len(), 4, "the store holds the entries of the lock only: {:?}", fixture.store_entries());
+    // The served build has the client route of the package from the module tree, with no path of the data directory.
+    let page = served_crm_route(&serving);
+    assert!(page.contains("MARKER_CRM_INDEX_1.1.0") && page.contains("debug-4.0.0"), "{page}");
+    assert!(!page.contains(fixture.data().to_str().unwrap()) && !page.contains("packages/modules"), "{page}");
+}
+
+/// The text of the chunk of the client route `/crm/index` of the build that `serving` serves: the entry script of `/`
+/// names the route chunk.
+fn served_crm_route(serving: &Serving) -> String {
+    let (status, index) = get(&serving.url("/"));
+    assert_eq!(status, 200, "{index}");
+    let script = index.split("src=\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or_else(|| panic!("no script: {index}"));
+    let (status, entry) = get(&serving.url(script));
+    assert_eq!(status, 200, "{entry}");
+    let at = entry.find("route-crm-").unwrap_or_else(|| panic!("the entry names no chunk of the route of crm"));
+    let end = at + entry[at..].find(".js").unwrap_or_else(|| panic!("no end of the chunk name")) + 3;
+    let (status, page) = get(&serving.url(&format!("/assets/{}", &entry[at..end])));
+    assert_eq!(status, 200, "{page}");
+    page
+}
+
+/// The client part of an operator package from npm: after the install with no server, the load of the app with the
+/// operator rows gives it with its directory in the module tree (the canonical place of its `sources/` link), outside
+/// the app, with its routes and help.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_client_part_of_an_operator_npm_package_is_in_the_tree() {
+    let registry = registry().await;
+    let fixture = Arc::new(Fixture::new());
+    // A first start makes the database; the install runs with no server.
+    drop(fixture.serve(&registry_env(&registry)));
+    fixture.op(&["install", "@acme/crm@^1"], &registry_env(&registry)).done();
+    let rows: Vec<ferrobase_data::PackageRow> = ferrobase_data::packages::rows_on(&database(fixture.data()))
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.origin == "operator")
+        .collect();
+    let rust = ferrobase::rust_packages::compiled_in().unwrap();
+    let loaded = ferrobase::app::App::load_in(&fixture.app, fixture.data(), &[], rust, &rows).await.unwrap();
+    let packages = loaded.client_packages();
+    let crm = packages.iter().find(|package| package.name == "crm").unwrap_or_else(|| panic!("no crm"));
+    let tree = fixture.data().join("packages/sources/crm/1.1.0").canonicalize().unwrap();
+    assert_eq!(crm.dir, tree);
+    assert!(!crm.dir.starts_with(fixture.app.canonicalize().unwrap()), "{}", crm.dir.display());
+    assert_eq!((crm.routes.as_deref(), crm.help.as_deref()), (Some("routes"), Some("help")));
+}
+
+/// After a live install of a package with routes and help: a `SIGHUP` reload builds, the help values still name the
+/// condition and the token of its topic, and `modules/tmp` is empty. Then a dry run that plans the same version, which
+/// the registry published again with other bytes, leaves the live entry as it was: its stamp and its dependency links.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_after_a_live_install_keeps_the_client_part() {
+    let registry = registry().await;
+    let fixture = Arc::new(Fixture::new());
+    let mut serving = fixture.serve(&registry_env(&registry));
+    let data = fixture.data().to_path_buf();
+    let token = tokio::task::spawn_blocking(move || token_for(&data, "ann")).await.unwrap();
+    fixture.op_async(&["install", "@acme/crm@^1"]).await.done();
+
+    serving.signal(nix::sys::signal::Signal::SIGHUP);
+    let line = serving.wait_line(|line| line.contains("reloaded") || line.contains("reload_failed") || line.contains("_changed"));
+    assert!(line.contains("reloaded"), "{line}");
+    assert!(served_crm_route(&serving).contains("MARKER_CRM_INDEX_1.1.0"));
+    let values = ureq::get(&serving.url("/api/packages/help-values"))
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+        .unwrap()
+        .into_string()
+        .unwrap();
+    let values: Value = serde_json::from_str(&values).unwrap();
+    assert_eq!(values, json!({ "tokens": { "crm-host": "crm.acme.test" }, "conditions": { "pkg.crm.hideTips": false } }));
+    let tmp = fixture.data().join("packages/modules/tmp");
+    assert!(entries_below(&tmp, 1).is_empty(), "{:?}", entries_below(&tmp, 1));
+
+    let entry = fixture.data().join("packages/modules/@acme+crm@1.1.0");
+    let stamp = std::fs::read_to_string(entry.join(".integrity")).unwrap();
+    let tree = fixture.module_tree();
+    let mut republished = crm_version("1.1.0");
+    republished.files.push(file("extra.js", "export const extra = 1\n"));
+    registry.publish(package("@acme/crm", vec![crm_version("1.0.0"), republished, crm_version("2.0.0")], "1.1.0"));
+    let run = fixture.op_async(&["upgrade", "crm@1.1.0", "--dry-run"]).await;
+    // The plan reads the new packument; the lock row of 1.1.0 stays (its range accepts it), and the version is no upgrade.
+    assert_eq!(run.refused(), "not_an_upgrade");
+    assert_eq!(std::fs::read_to_string(entry.join(".integrity")).unwrap(), stamp, "the stamp of the live entry: {}", run.stdout);
+    assert_eq!(fixture.module_tree(), tree, "the live tree: {}", run.stdout);
+    assert!(served_crm_route(&serving).contains("MARKER_CRM_INDEX_1.1.0"));
 }
 
 // ---- L2 ----
