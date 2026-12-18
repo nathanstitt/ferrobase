@@ -34,7 +34,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use super::{DevSession, JOINED_DURING_A_BUILD, log_errors, log_warnings, page_update, write_site};
 use crate::build_command::printable;
-use crate::dev::classify::Classes;
+use crate::dev::classify::{Classes, LinkMap};
 use crate::dev::clients::{Clients, PageState};
 use crate::dev::events::{BuildState, CompilerCounts, Event, NativeReady, NativeState};
 use crate::dev::frames::{ClientPlatform, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
@@ -538,6 +538,8 @@ pub(super) struct NativeJob {
     /// The engine number of each new engine of a Config batch. The loop gives them: the numbers of the web and the
     /// native engines of a session are one sequence.
     numbers: BTreeMap<ClientPlatform, u64>,
+    /// The link paths of the packages that come from outside the app, after the batch's re-scan of the roots.
+    links: LinkMap,
 }
 
 /// What the loop gives the native worker, in order.
@@ -594,7 +596,7 @@ impl NativeWorker {
         while let Some(message) = jobs.recv().await {
             match message {
                 NativeMessage::Job(job) => {
-                    let work = self.native_work(&job.classified, job.classes, &job.numbers).await;
+                    let work = self.native_work(&job.classified, job.classes, &job.numbers, &job.links).await;
                     self.native_results(&job.changed, job.classes, work, job.schema_changed, job.started).await;
                 }
                 NativeMessage::Delivered { platform, file } => self.delivered(platform, &file).await,
@@ -703,6 +705,7 @@ impl NativeWorker {
         classified: &[(FileChange, Classes)],
         classes: Classes,
         numbers: &BTreeMap<ClientPlatform, u64>,
+        links: &LinkMap,
     ) -> Vec<(ClientPlatform, NativeWork)> {
         let mut done = Vec::new();
         let platforms: Vec<ClientPlatform> = ORDER.iter().copied().filter(|platform| self.natives.contains_key(platform)).collect();
@@ -713,6 +716,9 @@ impl NativeWorker {
             let modules = engine.modules.clone();
             let changes: Vec<FileChange> = classified
                 .iter()
+                // A file of a package that comes from outside the app is a module under its path through the link or
+                // under its real path: the change goes under the id that the engine has.
+                .map(|(change, c)| (FileChange { path: links.module_path(&change.path, &modules), kind: change.kind }, c))
                 // A file of `public/` is also of the class Web (web code can import it), but no work of a native engine
                 // unless the engine's graph has it.
                 .filter(|(change, c)| {
@@ -720,7 +726,7 @@ impl NativeWorker {
                         && (!c.public || modules.contains(&change.path))
                         && (change.kind != ChangeKind::Delete || modules.contains(&change.path))
                 })
-                .map(|(change, _)| change.clone())
+                .map(|(change, _)| change)
                 .collect();
             if !classes.config && !classes.routes && changes.is_empty() {
                 done.push((platform, NativeWork::Nothing));
@@ -1043,7 +1049,8 @@ impl DevSession {
             }
         }
         // A worker that ended (a panic) takes no job; its engines stay at their last build.
-        if jobs.send(NativeMessage::Job(NativeJob { classified, classes, changed, schema_changed, started, numbers })).is_err() {
+        let links = self.layout.link_map();
+        if jobs.send(NativeMessage::Job(NativeJob { classified, classes, changed, schema_changed, started, numbers, links })).is_err() {
             tracing::error!("the native engines stopped: a change is not built for a phone");
         }
     }

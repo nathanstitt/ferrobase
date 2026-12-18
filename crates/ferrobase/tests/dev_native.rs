@@ -331,6 +331,30 @@ async fn a_new_route_file_is_a_full_build_of_each_engine_and_reload() {
     h.stop().await;
 }
 
+/// D5 (plan 4e, Task 13): a new route file of a package that mounts routes is a Routes batch of the native engine too, so
+/// the next native bundle has the key of the new route.
+#[tokio::test]
+async fn the_native_engine_follows_the_mount() {
+    let manifest = "export default { name: 'notes', version: '1.0.0', description: 'Test package notes', peerVersions: { ferrobase: '*' }, client: { routes: 'routes' } }\n";
+    let route = "export default function Notes() {\n    return 'MARKER_NOTES_ROUTE'\n}\n";
+    let added = [("packages/notes/manifest.ts", manifest), ("packages/notes/routes/index.tsx", route)];
+    let mut h = Harness::start_native(&[Platform::Ios], &added, |_| {}).await;
+    h.web_only = true;
+    let (_, before) = h.bundle("ios").await;
+    assert!(before.contains("\"/app/notes/index.tsx\"") && !before.contains("\"/app/notes/extra.tsx\""), "the first bundle");
+    h.send_one(h.write("packages/notes/routes/extra.tsx", route));
+    let events = h.engine_events(2).await;
+    for event in &events {
+        match event {
+            Event::Built { action, .. } => assert_eq!(*action, Action::Reload, "{event:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    let (_, after) = h.bundle("ios").await;
+    assert!(after.contains("\"/app/notes/extra.tsx\""), "the new package route is not in the native bundle");
+    h.stop().await;
+}
+
 /// Carried item 5 of Task 14: the build number of a new engine follows the number of the engine that it replaces.
 #[tokio::test]
 async fn a_config_change_makes_each_engine_new() {

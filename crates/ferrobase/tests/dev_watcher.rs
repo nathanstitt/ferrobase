@@ -32,7 +32,7 @@ impl Dir {
     }
 
     fn roots(&self) -> WatchRoots {
-        WatchRoots { app: self.root.clone(), linked: Vec::new(), inside: Vec::new(), ignored: Vec::new() }
+        WatchRoots { app: self.root.clone(), linked: Vec::new(), companions: Vec::new(), inside: Vec::new(), ignored: Vec::new() }
     }
 }
 
@@ -80,7 +80,7 @@ fn has(changes: &[FileChange], path: &Path, kind: ChangeKind) -> bool {
 /// A write of a new file is a `Create`; a second write is an `Update`.
 async fn a_write_names_the_file(poll: bool) {
     let dir = Dir::new();
-    let mut source = WatcherSource::start(&dir.roots(), poll).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), poll).unwrap();
     let a = dir.write("a.txt", "one");
     let changes = batch_with(&mut source, &a).await;
     assert!(has(&changes, &a, ChangeKind::Create), "{changes:#?}");
@@ -105,7 +105,7 @@ async fn the_poll_mode_names_a_file() {
 async fn a_rename_over_a_file_names_the_file() {
     let dir = Dir::new();
     let a = dir.write("a.txt", "one");
-    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
     let temporary = dir.write("b.tmp", "two");
     std::fs::rename(&temporary, &a).unwrap();
     let changes = batch_with(&mut source, &a).await;
@@ -116,7 +116,7 @@ async fn a_rename_over_a_file_names_the_file() {
 async fn a_delete_names_the_file() {
     let dir = Dir::new();
     let a = dir.write("a.txt", "one");
-    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
     std::fs::remove_file(&a).unwrap();
     let changes = batch_with(&mut source, &a).await;
     assert!(has(&changes, &a, ChangeKind::Delete), "{changes:#?}");
@@ -125,7 +125,7 @@ async fn a_delete_names_the_file() {
 #[tokio::test]
 async fn a_file_in_a_new_directory_names_the_file() {
     let dir = Dir::new();
-    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
     std::fs::create_dir_all(dir.root.join("new/deep")).unwrap();
     let x = dir.write("new/deep/x.ts", "export const x = 1\n");
     let changes = batch_with(&mut source, &x).await;
@@ -161,7 +161,7 @@ async fn missed_files_of_new_directories() -> Vec<PathBuf> {
     const THREADS: usize = 8;
     const DIRECTORIES: usize = 500;
     let dir = Dir::new();
-    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
     let in_threads = |make: fn(&Path, usize, usize) -> PathBuf| -> Vec<PathBuf> {
         let threads: Vec<_> = (0..THREADS)
             .map(|thread| {
@@ -215,7 +215,7 @@ async fn missed_files_of_directories_made_again(rename: bool) -> (Vec<PathBuf>, 
     for i in 0..DIRECTORIES {
         std::fs::create_dir(dir.root.join(format!("d{i}"))).unwrap();
     }
-    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
     for i in 0..DIRECTORIES {
         let path = dir.root.join(format!("d{i}"));
         if rename {
@@ -252,7 +252,7 @@ async fn w2_a_directory_renamed_away_and_made_again_is_watched() {
 async fn a_cancelled_next_loses_no_change() {
     const FILES: usize = 200;
     let dir = Dir::new();
-    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
     let (tick, mut ticks) = tokio::sync::mpsc::unbounded_channel();
     let root = dir.root.clone();
     let writer = std::thread::spawn(move || {
@@ -297,7 +297,7 @@ async fn a_cancelled_next_loses_no_change() {
 async fn a_write_under_node_modules_gives_no_batch() {
     let dir = Dir::new();
     std::fs::create_dir_all(dir.root.join("node_modules/p")).unwrap();
-    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
     dir.write("node_modules/p/index.js", "export default 1\n");
     dir.write("node_modules/q/index.js", "export default 2\n");
     let after = dir.write("after.txt", "after");
@@ -309,7 +309,7 @@ async fn a_write_under_node_modules_gives_no_batch() {
 async fn a_write_under_a_tagged_directory_gives_no_batch() {
     let dir = Dir::new();
     dir.write("cache/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n");
-    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
     dir.write("cache/x", "x");
     let after = dir.write("after.txt", "after");
     let changes = batch_with(&mut source, &after).await;
@@ -330,7 +330,7 @@ async fn a_write_in_an_ignored_directory_gives_no_batch() {
     let dir = Dir::new();
     std::fs::create_dir_all(dir.root.join("data")).unwrap();
     let roots = WatchRoots { ignored: vec![dir.root.join("data")], ..dir.roots() };
-    let mut source = WatcherSource::start(&roots, false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&roots, false).unwrap();
     dir.write("data/db.sqlite", "rows");
     dir.write("data/web/index.html", "<html></html>");
     let after = dir.write("after.txt", "after");
@@ -344,7 +344,7 @@ async fn a_linked_directory_is_watched() {
     let dir = Dir::new();
     let other = Dir::new();
     let roots = WatchRoots { linked: vec![other.root.clone()], ..dir.roots() };
-    let mut source = WatcherSource::start(&roots, false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&roots, false).unwrap();
     let schema = other.write("schema.ts", "export const schema = 1\n");
     let changes = batch_with(&mut source, &schema).await;
     assert!(has(&changes, &schema, ChangeKind::Create), "{changes:#?}");
@@ -358,7 +358,7 @@ async fn a_linked_directory_is_watched() {
 async fn a_file_at_the_path_of_a_deleted_directory_is_created() {
     let dir = Dir::new();
     let x = dir.write("lib/x.ts", "1");
-    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
     std::fs::remove_dir_all(dir.root.join("lib")).unwrap();
     let lib = dir.root.join("lib");
     let changes = batch_with(&mut source, &lib).await;
@@ -374,7 +374,7 @@ async fn a_file_at_the_path_of_a_deleted_directory_is_created() {
 async fn a_file_at_the_old_path_of_a_renamed_directory_is_created() {
     let dir = Dir::new();
     let x = dir.write("lib/x.ts", "1");
-    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
     std::fs::rename(dir.root.join("lib"), dir.root.join("lib2")).unwrap();
     let moved = dir.root.join("lib2/x.ts");
     let changes = batch_with(&mut source, &moved).await;
@@ -397,7 +397,7 @@ async fn the_files_of_a_directory_moved_into_the_root_are_created() {
     let x = outside.write("pkg/deep/x.ts", "1");
     let y = outside.write("pkg/y.ts", "2");
     outside.write("pkg/node_modules/m/index.js", "3");
-    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
     std::fs::rename(outside.root.join("pkg"), dir.root.join("pkg")).unwrap();
     let (x, y) = (dir.root.join(x.strip_prefix(&outside.root).unwrap()), dir.root.join(y.strip_prefix(&outside.root).unwrap()));
     let changes = batch_with_all(&mut source, &[x.clone(), y.clone()]).await;
@@ -415,7 +415,7 @@ async fn a_rename_across_directories_is_a_delete_and_a_create() {
     let dir = Dir::new();
     let from = dir.write("a/x.ts", "1");
     std::fs::create_dir_all(dir.root.join("b")).unwrap();
-    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
     let to = dir.root.join("b/x.ts");
     std::fs::rename(&from, &to).unwrap();
     let changes = batch_with_all(&mut source, &[from.clone(), to.clone()]).await;
@@ -428,7 +428,7 @@ async fn a_rename_across_directories_is_a_delete_and_a_create() {
 async fn a_symlink_is_named_and_a_write_through_it_names_its_target() {
     let dir = Dir::new();
     let target = dir.write("t.ts", "1");
-    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
     let link = dir.root.join("link.ts");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let changes = batch_with(&mut source, &link).await;
@@ -443,7 +443,7 @@ async fn a_symlink_is_named_and_a_write_through_it_names_its_target() {
 async fn many_small_writes_of_a_new_file_name_it() {
     use std::io::Write as _;
     let dir = Dir::new();
-    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
     let path = dir.root.join("big.ts");
     let mut file = std::fs::File::create(&path).unwrap();
     for i in 0..2000 {
@@ -462,7 +462,7 @@ async fn many_small_writes_of_a_new_file_name_it() {
 async fn a_burst_of_saves_names_each_file_as_an_update() {
     let dir = Dir::new();
     let files: Vec<PathBuf> = (0..50).map(|i| dir.write(&format!("s/f{i}.ts"), "0")).collect();
-    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
     for round in 0..3 {
         for (i, file) in files.iter().enumerate() {
             std::fs::write(file, format!("round {round} {i}")).unwrap();
@@ -476,13 +476,41 @@ async fn a_burst_of_saves_names_each_file_as_an_update() {
 async fn a_write_under_git_gives_no_batch() {
     let dir = Dir::new();
     std::fs::create_dir_all(dir.root.join(".git/objects")).unwrap();
-    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
     dir.write(".git/index", "x");
     dir.write(".git/objects/ab", "x");
     dir.write("sub/.git/HEAD", "x");
     let after = dir.write("after.txt", "after");
     let changes = batch_with(&mut source, &after).await;
     assert!(changes.iter().all(|change| !change.path.components().any(|c| c.as_os_str() == ".git")), "{changes:#?}");
+}
+
+/// Q10 (B10, ruling 17): a root added to a running watcher gives events: a write of a file there is an `Update` (the
+/// files that exist are known, so no `Create`), a new file is a `Create`. After `remove_root`, a write there gives no
+/// batch: the next batch, which an event of the app gives, holds only the file of the app.
+#[tokio::test]
+async fn a_root_added_while_watching_gives_events() {
+    let dir = Dir::new();
+    let other = Dir::new();
+    let known = other.write("known.ts", "one");
+    let (mut source, control) = WatcherSource::start(&dir.roots(), false).unwrap();
+    control.add_root(&other.root).unwrap();
+    other.write("known.ts", "the second text");
+    let changes = batch_with(&mut source, &known).await;
+    assert_eq!(kinds(&changes, &known), [ChangeKind::Update], "{changes:#?}");
+    let new = other.write("new.ts", "one");
+    let changes = batch_with(&mut source, &new).await;
+    assert!(has(&changes, &new, ChangeKind::Create), "{changes:#?}");
+    control.remove_root(&other.root).unwrap();
+    other.write("new.ts", "the second text");
+    let app_file = dir.write("app.ts", "one");
+    let changes = batch_with(&mut source, &app_file).await;
+    assert_eq!(changes, [FileChange { path: app_file, kind: ChangeKind::Create }], "no change of the removed root");
+    // The root can be added again: its files are known again, from the walk.
+    control.add_root(&other.root).unwrap();
+    other.write("new.ts", "the third text, which is longer");
+    let changes = batch_with(&mut source, &new).await;
+    assert_eq!(kinds(&changes, &new), [ChangeKind::Update], "{changes:#?}");
 }
 
 /// A linked directory that does not exist, or that is under `node_modules` (the library does not watch it, and says

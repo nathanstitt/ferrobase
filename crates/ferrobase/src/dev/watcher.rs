@@ -6,6 +6,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime},
 };
 
@@ -16,6 +17,7 @@ use rolldown_utils::pattern_filter::{StringOrRegex, normalize_path};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::change::{ChangeKind, ChangeSource, FileChange, Waiting};
+use super::classify::CompanionRoot;
 
 /// The directories that the watcher watches, and the directories below them that it does not.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +26,9 @@ pub struct WatchRoots {
     pub app: PathBuf,
     /// The real directory of each package of `<app>/packages` that is a link to a place outside the app.
     pub linked: Vec<PathBuf>,
+    /// The real directory of each Rust companion that is a link to a directory outside the app and outside
+    /// `node_modules` (ruling 17), sorted. A companion in the store under `node_modules` changes only by an install.
+    pub companions: Vec<PathBuf>,
     /// The real directory of each package of `<app>/packages` that is a link to a place inside the app, with the
     /// package name. The app root watches it already; the session gives its files the classes of a package.
     pub inside: Vec<(PathBuf, String)>,
@@ -68,8 +73,62 @@ impl WatchRoots {
         inside.sort();
         let data = canonical_or_given(data);
         let ignored = if data.starts_with(&app) && data != app { vec![data] } else { Vec::new() };
-        Ok(WatchRoots { app, linked, inside, ignored })
+        Ok(WatchRoots { app, linked, companions: Vec::new(), inside, ignored })
     }
+
+    /// As [`WatchRoots::of`], with the companions of the Rust packages of `client` that are watched roots.
+    ///
+    /// # Errors
+    ///
+    /// As [`WatchRoots::of`].
+    pub fn of_set(app: &Path, data: &Path, client: &[ferrobase_build::ClientPackage]) -> anyhow::Result<WatchRoots> {
+        let mut roots = WatchRoots::of(app, data)?;
+        roots.companions = companion_roots(&roots.app, client).into_iter().map(|companion| companion.dir).collect();
+        Ok(roots)
+    }
+
+    /// Each directory that the session holds a watch of: the linked packages and the companions, sorted.
+    #[must_use]
+    pub fn held(&self) -> BTreeSet<PathBuf> {
+        self.linked.iter().chain(&self.companions).cloned().collect()
+    }
+}
+
+/// The real directory of each installed companion of `client` that a person can edit: not inside the app (the app root
+/// has the watch) and not below a `node_modules` (a store changes only by an install, which changes `package.json` or
+/// the lockfile). A companion that cannot be made canonical is left out: the build says why.
+pub(crate) fn companion_roots(app: &Path, client: &[ferrobase_build::ClientPackage]) -> Vec<CompanionRoot> {
+    let mut roots: Vec<CompanionRoot> = client
+        .iter()
+        .filter(|package| package.companion_missing.is_none())
+        .filter_map(|package| {
+            let npm = package.companion.clone()?;
+            let dir = package.dir.canonicalize().ok()?;
+            let watched = !dir.starts_with(app) && !dir.components().any(|part| part.as_os_str() == "node_modules");
+            watched.then(|| CompanionRoot { dir, link: package.dir.clone(), npm, package: package.name.clone() })
+        })
+        .collect();
+    roots.sort_by(|a, b| a.dir.cmp(&b.dir));
+    roots.dedup_by(|a, b| a.dir == b.dir);
+    roots
+}
+
+/// Adds and removes watched roots of a running [`WatcherSource`] (ruling 17). A per-instance handle; a test gives a
+/// recording twin.
+pub trait WatchControl: Send + Sync {
+    /// Watches `dir` (canonical) and all below it; its files become known (no Create event for the files that exist).
+    ///
+    /// # Errors
+    ///
+    /// When the watcher cannot watch `dir`.
+    fn add_root(&self, dir: &Path) -> anyhow::Result<()>;
+
+    /// Stops the watch of `dir`; its known files are forgotten (no Delete event).
+    ///
+    /// # Errors
+    ///
+    /// When the watch cannot be stopped.
+    fn remove_root(&self, dir: &Path) -> anyhow::Result<()>;
 }
 
 /// The debounce of the watcher, inside the change source (spec 7).
@@ -87,55 +146,131 @@ const NEVER_WATCHED: [&str; 3] = ["node_modules", ".git", ".ferrobase"];
 
 /// The file watcher as a change source.
 pub struct WatcherSource {
-    /// The watcher stops when it is dropped, so the source keeps it.
-    _watcher: FsWatcher,
+    /// The roots and their watchers stop when they are dropped, so the source keeps them (the control is the handle that
+    /// the session gets, and a clone of this one).
+    _roots: Arc<Roots>,
     /// The batches of the watcher, oldest first.
     batches: UnboundedReceiver<Vec<FileChange>>,
 }
 
+/// The roots that a running [`WatcherSource`] watches: one library watcher for each root, so that a root can be dropped.
+/// Every watcher gives its events to one [`Handler`].
+struct Roots {
+    /// The app directory, canonical (the base of the patterns of each watcher).
+    app: PathBuf,
+    /// The directories below the roots that are not watched.
+    ignored: Vec<PathBuf>,
+    poll: bool,
+    handler: Arc<Mutex<Handler>>,
+    /// The library watcher of each root, by its canonical directory.
+    watchers: Mutex<BTreeMap<PathBuf, FsWatcher>>,
+}
+
+/// The handler that each watcher of the roots gets: a lock around the one [`Handler`].
+struct SharedHandler(Arc<Mutex<Handler>>);
+
+impl FsEventHandler for SharedHandler {
+    fn handle_rescan(&mut self, paths: Vec<PathBuf>) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).handle_rescan(paths);
+    }
+
+    fn handle_events(&mut self, events: Vec<FsEvent>) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).handle_events(events);
+    }
+}
+
+impl Roots {
+    /// Starts the library watcher of `dir` (canonical). The handler lock is held by the caller, so an event that comes
+    /// before the caller made the files of `dir` known waits for it.
+    fn watcher_of(&self, dir: &Path, tagged: &[PathBuf]) -> anyhow::Result<FsWatcher> {
+        // A glob ignores a directory only when it matches every path below it, so each pattern ends with `/**`.
+        let mut patterns: Vec<StringOrRegex> = NEVER_WATCHED.iter().map(|name| StringOrRegex::String(format!("**/{name}/**"))).collect();
+        for dir in self.ignored.iter().chain(tagged) {
+            patterns.push(StringOrRegex::String(format!("{}/**", glob_literal(dir))));
+        }
+        let config = FsWatcherConfig {
+            enabled: true,
+            use_debounce: true,
+            debounce_delay: DEBOUNCE_MS,
+            use_polling: self.poll,
+            poll_interval: POLL_INTERVAL_MS,
+            ignored: Some(patterns),
+            cwd: self.app.clone(),
+            ..FsWatcherConfig::default()
+        };
+        let mut watcher = FsWatcher::new(SharedHandler(self.handler.clone()), &config)
+            .map_err(|error| anyhow!("the file watcher cannot start: {error:?}"))?;
+        watcher.watch_paths([dir], |_| true).map_err(|error| anyhow!("the file watcher cannot watch {}: {error:?}", dir.display()))?;
+        // The library skips a path that it cannot watch and tries it again at its next call; there is no next call.
+        if !watcher.is_watched(dir) {
+            bail!("the file watcher cannot watch {}", dir.display());
+        }
+        Ok(watcher)
+    }
+}
+
+impl WatchControl for Roots {
+    /// One library watcher for `dir`. The handler stays locked from the walk to the end, so an event of the new watcher
+    /// waits until the files of `dir` are known (an event of a file that the walk found is then no `Create`).
+    fn add_root(&self, dir: &Path) -> anyhow::Result<()> {
+        let mut watchers = self.watchers.lock().unwrap_or_else(PoisonError::into_inner);
+        if watchers.contains_key(dir) {
+            return Ok(());
+        }
+        let mut handler = self.handler.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = walk(&[dir.to_path_buf()], &self.ignored);
+        let watcher = self.watcher_of(dir, &found.tagged)?;
+        handler.roots.push(dir.to_path_buf());
+        handler.files.extend(stamped(found.files));
+        watchers.insert(dir.to_path_buf(), watcher);
+        Ok(())
+    }
+
+    /// Drops the watcher of `dir` and forgets its files. An event of the watcher that is already on its way names a path
+    /// below no root any more, and the handler leaves it out.
+    fn remove_root(&self, dir: &Path) -> anyhow::Result<()> {
+        let watcher = self.watchers.lock().unwrap_or_else(PoisonError::into_inner).remove(dir);
+        {
+            let mut handler = self.handler.lock().unwrap_or_else(PoisonError::into_inner);
+            handler.roots.retain(|root| root != dir);
+            handler.files.retain(|file, _| !file.starts_with(dir));
+            handler.tagged.retain(|tagged, _| !tagged.starts_with(dir));
+        }
+        // The library watcher joins its thread when it is dropped; the handler lock is free by then.
+        drop(watcher);
+        Ok(())
+    }
+}
+
 impl WatcherSource {
-    /// Watches `roots.app` and each `roots.linked` directory with everything below. Not watched: `node_modules`, `.git`,
-    /// each directory of `roots.ignored`, and each directory that holds a `CACHEDIR.TAG`.
+    /// Watches `roots.app`, each `roots.linked` directory and each `roots.companions` directory with everything below.
+    /// Not watched: `node_modules`, `.git`, each directory of `roots.ignored`, and each directory that holds a
+    /// `CACHEDIR.TAG`. The control that goes with the source adds and removes roots later (ruling 17).
     ///
     /// `poll` uses polling in place of the events of the operating system (for a file system that gives no events).
     ///
     /// # Errors
     ///
     /// When a root cannot be made canonical, or the watcher cannot start or cannot watch a root.
-    pub fn start(roots: &WatchRoots, poll: bool) -> anyhow::Result<WatcherSource> {
+    pub fn start(roots: &WatchRoots, poll: bool) -> anyhow::Result<(WatcherSource, Arc<dyn WatchControl>)> {
         let app = roots.app.canonicalize().with_context(|| format!("the app directory {}", roots.app.display()))?;
-        let mut watched = vec![app.clone()];
-        for linked in &roots.linked {
-            watched.push(linked.canonicalize().with_context(|| format!("the linked directory {}", linked.display()))?);
-        }
         let ignored: Vec<PathBuf> = roots.ignored.iter().map(|dir| canonical_or_given(dir)).collect();
-
-        let found = walk(&watched, &ignored);
-        // A glob ignores a directory only when it matches every path below it, so each pattern ends with `/**`.
-        let mut patterns: Vec<StringOrRegex> = NEVER_WATCHED.iter().map(|name| StringOrRegex::String(format!("**/{name}/**"))).collect();
-        for dir in ignored.iter().chain(&found.tagged) {
-            patterns.push(StringOrRegex::String(format!("{}/**", glob_literal(dir))));
-        }
-
+        let found = walk(std::slice::from_ref(&app), &ignored);
         let (sender, batches) = unbounded_channel();
-        let handler = Handler::with_found(watched.clone(), ignored, sender, found.files);
-        let config = FsWatcherConfig {
-            enabled: true,
-            use_debounce: true,
-            debounce_delay: DEBOUNCE_MS,
-            use_polling: poll,
-            poll_interval: POLL_INTERVAL_MS,
-            ignored: Some(patterns),
-            cwd: app,
-            ..FsWatcherConfig::default()
-        };
-        let mut watcher = FsWatcher::new(handler, &config).map_err(|error| anyhow!("the file watcher cannot start: {error:?}"))?;
-        watcher.watch_paths(&watched, |_| true).map_err(|error| anyhow!("the file watcher cannot watch the app: {error:?}"))?;
-        // The library skips a path that it cannot watch and tries it again at its next call; there is no next call.
-        if let Some(root) = watched.iter().find(|root| !watcher.is_watched(root)) {
-            bail!("the file watcher cannot watch {}", root.display());
+        let handler = Arc::new(Mutex::new(Handler::with_found(vec![app.clone()], ignored.clone(), sender, found.files)));
+        let shared = Arc::new(Roots { app: app.clone(), ignored, poll, handler, watchers: Mutex::new(BTreeMap::new()) });
+        let watcher = shared.watcher_of(&app, &found.tagged)?;
+        shared.watchers.lock().unwrap_or_else(PoisonError::into_inner).insert(app, watcher);
+        for linked in &roots.linked {
+            let dir = linked.canonicalize().with_context(|| format!("the linked directory {}", linked.display()))?;
+            shared.add_root(&dir)?;
         }
-        Ok(WatcherSource { _watcher: watcher, batches })
+        for companion in &roots.companions {
+            let dir = companion.canonicalize().with_context(|| format!("the companion directory {}", companion.display()))?;
+            shared.add_root(&dir)?;
+        }
+        let control: Arc<dyn WatchControl> = shared.clone();
+        Ok((WatcherSource { _roots: shared, batches }, control))
     }
 }
 
@@ -306,7 +441,8 @@ impl Handler {
         }
         let mut batch: Vec<FileChange> = Vec::with_capacity(events.len());
         for event in events {
-            if self.is_below_a_tag(&event.path) {
+            // A root that was removed (`WatchControl::remove_root`) can still have events on their way.
+            if !self.roots.iter().any(|root| event.path.starts_with(root)) || self.is_below_a_tag(&event.path) {
                 continue;
             }
             // The removal of a path that exists again (review of Task 24, a ruling): the patch of `rolldown-notify` gives
@@ -543,8 +679,13 @@ mod tests {
         std::fs::create_dir_all(base.join("notes")).unwrap();
         std::os::unix::fs::symlink(base.join("notes"), app.join("packages/notes")).unwrap();
         let roots = WatchRoots::of(&app, &app.join(".data")).unwrap();
-        let expected =
-            WatchRoots { app: app.clone(), linked: vec![base.join("notes")], inside: Vec::new(), ignored: vec![app.join(".data")] };
+        let expected = WatchRoots {
+            app: app.clone(),
+            linked: vec![base.join("notes")],
+            companions: Vec::new(),
+            inside: Vec::new(),
+            ignored: vec![app.join(".data")],
+        };
         assert_eq!(roots, expected);
         // A data directory outside the app is no part of the roots; a relative app is made canonical.
         let roots = WatchRoots::of(&app.join("packages/.."), &base.join("data")).unwrap();
@@ -556,6 +697,63 @@ mod tests {
         let roots = WatchRoots::of(&app, &base.join("data")).unwrap();
         assert_eq!(roots.linked, vec![base.join("notes")]);
         assert_eq!(roots.inside, vec![(app.join("lib/shared"), "shared".to_string())]);
+    }
+
+    /// The client package `name`, whose files are in `dir`; a companion when `npm` is given.
+    fn client_package(name: &str, dir: PathBuf, npm: Option<&str>, missing: bool) -> ferrobase_build::ClientPackage {
+        ferrobase_build::ClientPackage {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            dir,
+            companion: npm.map(str::to_string),
+            companion_missing: (missing && npm.is_some()).then(|| npm.unwrap_or_default().to_string()),
+            routes: Some("routes".to_string()),
+            nav: None,
+            settings: Vec::new(),
+            help: None,
+            native_modules: Vec::new(),
+            schema: None,
+            required_peers: Vec::new(),
+            help_tokens: BTreeMap::new(),
+            config_bools: Vec::new(),
+        }
+    }
+
+    /// Ruling 17: a companion is a watched root when it is a link to a directory outside the app and outside
+    /// `node_modules`. A companion in a store below `node_modules`, one inside the app, one that is not installed and a JS
+    /// package are not.
+    #[test]
+    fn a_companion_is_a_root_only_when_a_person_can_edit_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let app = base.join("app");
+        let (developed, store, inside) = (base.join("fbclient-client"), app.join("node_modules/.pnpm/x/node_modules/y"), app.join("lib/y"));
+        for place in [&developed, &store, &inside, &app.join("node_modules/@acme")] {
+            std::fs::create_dir_all(place).unwrap();
+        }
+        let link = |name: &str, target: &Path| {
+            let link = app.join("node_modules/@acme").join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            link
+        };
+        let client = [
+            client_package("developed", link("developed", &developed), Some("@acme/developed"), false),
+            client_package("stored", link("stored", &store), Some("@acme/stored"), false),
+            client_package("inside", link("inside", &inside), Some("@acme/inside"), false),
+            client_package("missing", app.join("node_modules/@acme/missing"), Some("@acme/missing"), true),
+            client_package("js", app.join("packages/js"), None, false),
+        ];
+        let roots = companion_roots(&app, &client);
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        assert_eq!(
+            (roots[0].dir.clone(), roots[0].npm.as_str(), roots[0].package.as_str()),
+            (developed.clone(), "@acme/developed", "developed")
+        );
+        assert_eq!(roots[0].link, app.join("node_modules/@acme/developed"));
+        std::fs::create_dir_all(app.join("packages")).unwrap();
+        let set = WatchRoots::of_set(&app, &base.join("data"), &client).unwrap();
+        assert_eq!(set.held(), BTreeSet::from([developed.clone()]));
+        assert_eq!(set.companions, std::slice::from_ref(&developed));
     }
 
     /// A package that links to the app or to a directory that holds it would watch the app again below itself; it is

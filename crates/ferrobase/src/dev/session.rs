@@ -44,7 +44,7 @@ use ferrobase_sync::server::{Hub, upgrade_on};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::change::{ChangeKind, ChangeSource, FileChange, Waiting, merge};
-use super::classify::{Classes, Layout, app_path, classify};
+use super::classify::{Classes, ClientDirs, Layout, app_path, classify, fold};
 use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, is_client_id};
 use super::events::{Address, BackendState, BuildState, CompilerCounts, Event, NativeState};
 use super::frames::{ClientPlatform, CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
@@ -55,6 +55,7 @@ use super::rules::{Action, Decision, Facts, PageUpdate, decide};
 use super::secret::SessionSecret;
 use super::site::DevSite;
 use super::symbolicate::NativeMaps;
+use super::watcher::{WatchControl, WatchRoots, companion_roots};
 use crate::backend::{
     AuthInputs, Backend, BackendInputs, Control, STOP_LIMIT, StartFailure, Stop, StopError, schema_pending, start_backend_control,
     start_backend_with,
@@ -76,6 +77,9 @@ pub struct SessionOptions {
     pub data: PathBuf,
     /// Whether the build prepares React Fast Refresh (`--no-fast-refresh` turns it off).
     pub fast_refresh: bool,
+    /// The control of the file watcher that gave the change source: the session adds and removes the roots that a new
+    /// package set needs (ruling 17).
+    pub watch: Arc<dyn WatchControl>,
     /// The settings of the backend.
     pub settings: Settings,
     /// The port of the listener, which the caller bound before the start: the request checks need it
@@ -913,6 +917,13 @@ pub struct DevSession {
     /// Set when a manifest change moved a server entry: the guard of a running engine was made with the old entries, so
     /// the batch starts new engines.
     entries_moved: bool,
+    /// Set when a load of the backend gave other client packages than the watch had: the batch is a Routes batch (a full
+    /// build reads the new set, and its route table, owners and `ferrobase:packages` come from it).
+    client_moved: bool,
+    /// The control of the file watcher (ruling 17).
+    watch_control: Arc<dyn WatchControl>,
+    /// The directories that the watcher watches besides the app: the linked packages and the companions that are roots.
+    held: BTreeSet<PathBuf>,
     /// The schema version of the last backend that started (it stays when no backend runs after a failure): a new
     /// backend with another version is rule 3 of spec 10 (review of Task 24).
     last_version: String,
@@ -1243,22 +1254,49 @@ fn log_warnings(warnings: &[Diagnostic]) {
     }
 }
 
-/// The layout of `app` for the classes: its linked packages, and the files of the last loads.
-fn layout_of(app: &Path) -> anyhow::Result<Layout> {
+/// The layout of `app` for the classes: its linked packages, the client directories of `client`, and the files of the last
+/// loads.
+fn layout_of(app: &Path, client: &ferrobase_build::ClientPackages) -> anyhow::Result<Layout> {
     let mut layout = Layout { app: app.to_path_buf(), ..Layout::default() };
-    for package in crate::app::packages(app)? {
-        let is_link = std::fs::symlink_metadata(&package.dir).is_ok_and(|meta| meta.file_type().is_symlink());
-        if !is_link {
-            continue;
-        }
-        let real = package.dir.canonicalize().with_context(|| format!("the linked package {}", package.dir.display()))?;
-        if real.starts_with(app) {
-            layout.inside.push((real, package.name.to_string()));
-        } else {
-            layout.linked.push((real, package.name.to_string()));
-        }
-    }
+    layout.set_links(app)?;
+    layout.client = client_dirs_of(client);
+    layout.companions = companion_roots(app, client);
     Ok(layout)
+}
+
+/// The client directories of each package of `client` (ruling 16).
+fn client_dirs_of(client: &ferrobase_build::ClientPackages) -> Vec<ClientDirs> {
+    client
+        .iter()
+        .map(|package| ClientDirs {
+            package: package.name.clone(),
+            routes: package.routes.clone(),
+            help: package.help.clone(),
+            components: package.settings.iter().map(|screen| screen.component.clone()).collect(),
+        })
+        .collect()
+}
+
+impl Layout {
+    /// Reads the packages that are links again: those to a place outside the app (`linked`) and those to a place inside it
+    /// (`inside`).
+    fn set_links(&mut self, app: &Path) -> anyhow::Result<()> {
+        self.linked.clear();
+        self.inside.clear();
+        for package in crate::app::packages(app)? {
+            let is_link = std::fs::symlink_metadata(&package.dir).is_ok_and(|meta| meta.file_type().is_symlink());
+            if !is_link {
+                continue;
+            }
+            let real = package.dir.canonicalize().with_context(|| format!("the linked package {}", package.dir.display()))?;
+            if real.starts_with(app) {
+                self.inside.push((real, package.name.to_string()));
+            } else {
+                self.linked.push((real, package.name.to_string()));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl DevSession {
@@ -1274,6 +1312,7 @@ impl DevSession {
             app,
             data,
             fast_refresh,
+            watch: watch_control,
             mut settings,
             port,
             threads,
@@ -1338,8 +1377,9 @@ impl DevSession {
         // (review 30).
         let session = session_id()?;
         let secret = SessionSecret::new().context("cannot make the session secret")?;
-        let mut layout = layout_of(&app)?;
+        let mut layout = layout_of(&app, &inputs.app.client_packages())?;
         layout.server_read.clone_from(&inputs.read);
+        let held = layout.linked.iter().map(|(dir, _)| dir.clone()).collect();
         let lists = Lists::loopback(port, platforms.iter().any(|(platform, _)| *platform == ClientPlatform::Android));
         // The sync socket accepts the origins of the listeners only (spec 13 of 5e): no loopback name with another port.
         // The hub has one list, so it gets the union of the lists of the listeners (Task 17); the guard of each listener
@@ -1485,6 +1525,9 @@ impl DevSession {
                 watch
             },
             entries_moved: false,
+            client_moved: false,
+            watch_control,
+            held,
             inputs,
             settings,
             auth,
@@ -1529,6 +1572,9 @@ impl DevSession {
             #[cfg(feature = "test-support")]
             kept_engine: Arc::default(),
         };
+        // The watcher started with the app and its linked packages, before the manifests were read: a companion that is a
+        // link to a directory outside `node_modules` is a root too (ruling 17).
+        dev.rescan_roots().map_err(anyhow::Error::msg)?;
         dev.hooks_after_batch();
         #[cfg(feature = "test-support")]
         dev.threads.clone().before_first_build().await;
@@ -2212,6 +2258,9 @@ impl DevSession {
     /// One merged batch: steps 1 to 9 of the loop.
     async fn batch(&mut self, waiting: Waiting) {
         let started = Instant::now();
+        // Before the merge: the merge turns the `Delete` of a link to a package into the `Delete` of each module below
+        // it, and the link itself is the change that the re-scan needs.
+        let rescan = self.rescan_wanted(waiting.iter().flatten());
         let changes = merge(waiting, &self.known());
         let classified: Vec<(FileChange, Classes)> = changes
             .into_iter()
@@ -2230,14 +2279,30 @@ impl DevSession {
         // and while it waits the loop serves the dev sockets and the lazy requests, before the web task of the batch
         // (review of Task 24). Its steps 4 to 7 run after the web task and before the frames of the pages: a new schema
         // version is rule 3 of spec 10.
+        // The backend procedure reads the manifests of the new package set (the client packages of the full build of this
+        // batch), so a change that asks for the re-scan is a Server change too (ruling 17).
+        classes.server |= rescan;
         let restart = if classes.server { self.backend_procedure().await } else { None };
         // A moved server entry changes the guard of each engine, so each engine starts again, as for a config file.
         classes.config |= std::mem::take(&mut self.entries_moved);
+        classes.routes |= std::mem::take(&mut self.client_moved);
+        // Ruling 17: a change of the package set (a new or a removed package directory, `package.json`, the lockfile) can
+        // change the directories that the watcher needs. The batch is a Routes batch: the full build reads the new set.
+        let mut watch_failure = None;
+        if rescan {
+            classes.routes = true;
+            watch_failure = self.rescan_roots().err();
+        }
         let web = self.work(&classified, classes).await;
         let schema_changed = match restart {
             Some(new) => self.restart(new).await,
             None => false,
         };
+        // After the restart, which would replace the event: the batch is a batch error of the kind `backend` that names the
+        // directory. The directory is not held, so the next re-scan tries it again.
+        if let Some(message) = watch_failure {
+            self.backend_failed_with(message);
+        }
         match web {
             Ok((task, css_changed)) => self.good(changed.clone(), classes, task.as_ref(), css_changed, schema_changed, started).await,
             Err(errors) => self.fail(changed.clone(), errors),
@@ -2256,6 +2321,70 @@ impl DevSession {
         }
         self.native_job(classified, classes, changed, schema_changed, started);
         self.hooks_after_batch();
+    }
+
+    /// Whether a change of `classified` asks for the re-scan of the watched roots (ruling 17): a new or a removed entry
+    /// directly under `packages/`, `package.json`, or the lockfile. Nothing under `node_modules` is watched (ruling 42), so
+    /// a link that a person makes there by hand shows only through `package.json`.
+    fn rescan_wanted<'a>(&self, mut changes: impl Iterator<Item = &'a FileChange>) -> bool {
+        changes.any(|change| {
+            let Some(path) = app_path(&self.layout, &change.path) else { return false };
+            let parts: Vec<String> = path.split('/').filter(|part| !part.is_empty()).map(fold).collect();
+            match parts.as_slice() {
+                [name] => name == "package.json" || name == "pnpm-lock.yaml",
+                [top, _] => top == "packages" && matches!(change.kind, ChangeKind::Create | ChangeKind::Delete),
+                _ => false,
+            }
+        })
+    }
+
+    /// The re-scan of ruling 17: the roots of the package set now (`WatchRoots::of_set` over the client packages of the
+    /// last good load), the difference with the roots that the watcher holds, and the layout of the classes. One `info`
+    /// line `linked_packages_changed` for a scan that changed the roots. A directory that cannot be watched is an error
+    /// that names it; it is not held, so the next re-scan tries it again.
+    ///
+    /// # Errors
+    ///
+    /// The text of the first failure.
+    fn rescan_roots(&mut self) -> Result<(), String> {
+        let client = self.watch.client_packages();
+        let roots = WatchRoots::of_set(&self.app, &self.data, &client).map_err(|error| format!("{error:#}"))?;
+        let wanted = roots.held();
+        let removed: Vec<PathBuf> = self.held.difference(&wanted).cloned().collect();
+        let added: Vec<PathBuf> = wanted.difference(&self.held).cloned().collect();
+        let mut failure = None;
+        for dir in &removed {
+            if let Err(error) = self.watch_control.remove_root(dir) {
+                tracing::warn!(dir = %dir.display(), error = %printable(&format!("{error:#}")), "the file watcher did not stop watching a directory");
+            }
+            self.held.remove(dir);
+        }
+        let mut watching = Vec::new();
+        for dir in &added {
+            match self.watch_control.add_root(dir) {
+                Ok(()) => {
+                    self.held.insert(dir.clone());
+                    watching.push(dir.clone());
+                }
+                Err(error) => {
+                    failure.get_or_insert_with(|| format!("the directory {} cannot be watched: {error:#}", dir.display()));
+                }
+            }
+        }
+        if let Err(error) = self.layout.set_links(&self.app) {
+            failure.get_or_insert_with(|| format!("{error:#}"));
+        }
+        self.layout.client = client_dirs_of(&client);
+        self.layout.companions = companion_roots(&self.layout.app, &client);
+        if !removed.is_empty() || !watching.is_empty() {
+            let shown = |dirs: &[PathBuf]| dirs.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>().join(", ");
+            tracing::info!(
+                added = %printable(&shown(&watching)),
+                removed = %printable(&shown(&removed)),
+                "linked_packages_changed: the watched package directories changed"
+            );
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     /// Steps 1 to 3 of the backend procedure of spec 15 for a batch with a Server path: the new inputs when the backend
@@ -2335,10 +2464,14 @@ impl DevSession {
             self.watch.set_server_entries(entries);
             self.entries_moved = true;
         }
-        // Task 13 makes a change of the client packages a Routes batch; until then no build reads them.
+        // A change of the client packages is a Routes batch: the full build reads the new set (its route table, its
+        // owners and `ferrobase:packages` are made again from the watch). The backend procedure runs before the web task of
+        // the batch, so that build is the one of this batch (B5).
         let client_packages = new.app.client_packages();
         if client_packages != self.watch.client_packages() {
+            self.layout.client = client_dirs_of(&client_packages);
             self.watch.set_client_packages(client_packages);
+            self.client_moved = true;
         }
         let new = Arc::new(new);
         let Some(running) = &self.backend else {
@@ -2685,13 +2818,17 @@ impl DevSession {
                 // platform that is no module of the engine: the engine would scan it as an entry, and it would join the
                 // web build, which the production web build never does (`DevWeb::native_only`).
                 let modules = web.module_files();
+                // A file of a package that comes from outside the app is a module under its path through the link or
+                // under its real path: the change goes under the id that the engine has.
+                let links = self.layout.link_map();
                 let changes: Vec<FileChange> = classified
                     .iter()
+                    .map(|(change, c)| (FileChange { path: links.module_path(&change.path, &modules), kind: change.kind }, c))
                     .filter(|(change, c)| {
                         c.web
                             && (modules.contains(&change.path) || (change.kind != ChangeKind::Delete && !DevWeb::native_only(&change.path)))
                     })
-                    .map(|(change, _)| change.clone())
+                    .map(|(change, _)| change)
                     .collect();
                 if changes.is_empty() { None } else { Some(web.change(&changes).await) }
             }
