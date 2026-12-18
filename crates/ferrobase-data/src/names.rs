@@ -167,6 +167,7 @@ pub const RESERVED_PACKAGE_NAMES: &[&str] = &[
     "tls",
     "tombstones",
     "totp",
+    "user",
     "writes",
     "ws",
 ];
