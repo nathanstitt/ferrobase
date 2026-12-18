@@ -1,0 +1,161 @@
+import { c as _c } from "react/compiler-runtime";
+import { useState } from 'react';
+import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { auth } from '../lib/auth';
+
+/** The message of a failure, for the page. */
+function messageOf(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+// The form's state and its submit: R2 through `auth.signIn`. A pending step (a second factor) is not in this example:
+// the page says so.
+function useSignIn() {
+  const $ = _c(8);
+  const [name, setName] = useState("");
+  const [password, setPassword] = useState("");
+  const [problem, setProblem] = useState("");
+  let t0;
+  if ($[0] !== name || $[1] !== password) {
+    t0 = () => auth.signIn(name, password).then(answer => setProblem("session" in answer ? "" : "This account needs a second factor, which this example does not have"), cause => setProblem(messageOf(cause)));
+    $[0] = name;
+    $[1] = password;
+    $[2] = t0;
+  } else {
+    t0 = $[2];
+  }
+  const submit = t0;
+  let t1;
+  if ($[3] !== name || $[4] !== password || $[5] !== problem || $[6] !== submit) {
+    t1 = {
+      name,
+      setName,
+      password,
+      setPassword,
+      problem,
+      submit
+    };
+    $[3] = name;
+    $[4] = password;
+    $[5] = problem;
+    $[6] = submit;
+    $[7] = t1;
+  } else {
+    t1 = $[7];
+  }
+  return t1;
+}
+interface ProblemProps {
+  message: string;
+}
+function Problem(t0) {
+  const $ = _c(2);
+  const {
+    message
+  } = t0;
+  if (message === "") {
+    return null;
+  }
+  let t1;
+  if ($[0] !== message) {
+    t1 = <Text style={styles.error} testID="sign-in-error">{message}</Text>;
+    $[0] = message;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  return t1;
+}
+
+/** The sign-in page: the layout shows it while no user is signed in. */
+export default function SignIn() {
+  const $ = _c(18);
+  const form = useSignIn();
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = <Text style={styles.heading}>Sign in</Text>;
+    $[0] = t0;
+  } else {
+    t0 = $[0];
+  }
+  let t1;
+  if ($[1] !== form.name || $[2] !== form.setName) {
+    t1 = <TextInput style={styles.input} value={form.name} onChangeText={form.setName} placeholder="Email" autoCapitalize="none" testID="sign-in-name" />;
+    $[1] = form.name;
+    $[2] = form.setName;
+    $[3] = t1;
+  } else {
+    t1 = $[3];
+  }
+  let t2;
+  if ($[4] !== form.password || $[5] !== form.setPassword || $[6] !== form.submit) {
+    t2 = <TextInput style={styles.input} value={form.password} onChangeText={form.setPassword} placeholder="Password" secureTextEntry={true} onSubmitEditing={form.submit} testID="sign-in-password" />;
+    $[4] = form.password;
+    $[5] = form.setPassword;
+    $[6] = form.submit;
+    $[7] = t2;
+  } else {
+    t2 = $[7];
+  }
+  let t3;
+  if ($[8] === Symbol.for("react.memo_cache_sentinel")) {
+    t3 = <Text>Sign in</Text>;
+    $[8] = t3;
+  } else {
+    t3 = $[8];
+  }
+  let t4;
+  if ($[9] !== form.submit) {
+    t4 = <Pressable style={styles.button} onPress={form.submit} testID="sign-in-submit">{t3}</Pressable>;
+    $[9] = form.submit;
+    $[10] = t4;
+  } else {
+    t4 = $[10];
+  }
+  let t5;
+  if ($[11] !== form.problem) {
+    t5 = <Problem message={form.problem} />;
+    $[11] = form.problem;
+    $[12] = t5;
+  } else {
+    t5 = $[12];
+  }
+  let t6;
+  if ($[13] !== t1 || $[14] !== t2 || $[15] !== t4 || $[16] !== t5) {
+    t6 = <View style={styles.screen} testID="sign-in">{t0}{t1}{t2}{t4}{t5}</View>;
+    $[13] = t1;
+    $[14] = t2;
+    $[15] = t4;
+    $[16] = t5;
+    $[17] = t6;
+  } else {
+    t6 = $[17];
+  }
+  return t6;
+}
+const styles = StyleSheet.create({
+  screen: {
+    padding: 16,
+    gap: 8,
+    maxWidth: 400
+  },
+  heading: {
+    fontSize: 24,
+    fontWeight: '600'
+  },
+  input: {
+    borderWidth: 1,
+    borderColor: '#999',
+    padding: 8
+  },
+  button: {
+    borderWidth: 1,
+    borderColor: '#999',
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    alignSelf: 'flex-start'
+  },
+  error: {
+    color: '#b00020'
+  }
+});

@@ -1,177 +1,171 @@
 import { c as _c } from "react/compiler-runtime";
-import { useLayoutEffect, useRef, useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
-import { count, rendered, said } from '../lib/render-log';
-function Fixed(t0) {
-  const $ = _c(4);
+import { helpTopics, searchHelpTopics, visibleHelpTopics } from '@ferrobase/client/packages';
+import packages from 'ferrobase:packages';
+import type { PackageHelpTopic } from 'ferrobase:packages';
+import { Link } from 'one';
+import { Suspense, use, useState } from 'react';
+import { StyleSheet, Text, TextInput, View } from 'react-native';
+import { useDb } from '../../lib/db';
+const allTopics = helpTopics(packages);
+
+/** The page of a topic: `/help/<package>/<topic>`. */
+function topicHref(topic: PackageHelpTopic): string {
+  const name = topic.id.slice(0, topic.id.indexOf(':'));
+  return `/help/${name}/${topic.topic}`;
+}
+function TopicRow(t0) {
+  const $ = _c(11);
   const {
-    name
+    topic
   } = t0;
   let t1;
-  if ($[0] !== name) {
-    t1 = () => {
-      rendered(name);
-    };
-    $[0] = name;
+  if ($[0] !== topic) {
+    t1 = topicHref(topic);
+    $[0] = topic;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  useLayoutEffect(t1);
-  let t2;
-  if ($[2] !== name) {
-    t2 = <Text>{name}</Text>;
-    $[2] = name;
-    $[3] = t2;
-  } else {
-    t2 = $[3];
-  }
-  return t2;
-}
-function Changing(t0) {
-  const $ = _c(4);
-  const {
-    name,
-    value
-  } = t0;
-  let t1;
-  if ($[0] !== name) {
-    t1 = () => {
-      rendered(name);
-    };
-    $[0] = name;
-    $[1] = t1;
-  } else {
-    t1 = $[1];
-  }
-  useLayoutEffect(t1);
-  const t2 = `${name} value ${value}`;
+  const t2 = `help-topic-${topic.id}`;
   let t3;
-  if ($[2] !== t2) {
-    t3 = <Text>{t2}</Text>;
-    $[2] = t2;
-    $[3] = t3;
-  } else {
-    t3 = $[3];
-  }
-  return t3;
-}
-function result(who: string) {
-  const line = `${who} fixed=${count(`${who}-fixed`)} changing=${count(`${who}-changing`)}`;
-  said(line);
-  return line;
-}
-function Compiled() {
-  const $ = _c(13);
-  const [tick, setTick] = useState(0);
-  const [report, setReport] = useState("");
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = () => setTick(_temp);
-    $[0] = t0;
-  } else {
-    t0 = $[0];
-  }
-  const t1 = `compiled tick ${tick}`;
-  let t2;
-  if ($[1] !== t1) {
-    t2 = <Pressable testID="compiled-tick" role="button" onPress={t0}><Text>{t1}</Text></Pressable>;
-    $[1] = t1;
-    $[2] = t2;
-  } else {
-    t2 = $[2];
-  }
-  let t3;
-  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
-    t3 = <Pressable testID="compiled-report" role="button" onPress={() => setReport(result("compiled"))}><Text>compiled report</Text></Pressable>;
+  if ($[2] !== topic.title) {
+    t3 = <Text style={styles.title}>{topic.title}</Text>;
+    $[2] = topic.title;
     $[3] = t3;
   } else {
     t3 = $[3];
   }
   let t4;
-  if ($[4] !== report) {
-    t4 = <Text testID="compiled-result">{report}</Text>;
-    $[4] = report;
+  if ($[4] !== topic.summary) {
+    t4 = <Text> — {topic.summary}</Text>;
+    $[4] = topic.summary;
     $[5] = t4;
   } else {
     t4 = $[5];
   }
   let t5;
-  if ($[6] === Symbol.for("react.memo_cache_sentinel")) {
-    t5 = <Fixed name="compiled-fixed" />;
-    $[6] = t5;
+  if ($[6] !== t1 || $[7] !== t2 || $[8] !== t3 || $[9] !== t4) {
+    t5 = <Link href={t1} testID={t2} style={styles.row}>{t3}{t4}</Link>;
+    $[6] = t1;
+    $[7] = t2;
+    $[8] = t3;
+    $[9] = t4;
+    $[10] = t5;
   } else {
-    t5 = $[6];
+    t5 = $[10];
   }
-  let t6;
-  if ($[7] !== tick) {
-    t6 = <Changing name="compiled-changing" value={tick} />;
-    $[7] = tick;
-    $[8] = t6;
-  } else {
-    t6 = $[8];
-  }
-  let t7;
-  if ($[9] !== t2 || $[10] !== t4 || $[11] !== t6) {
-    t7 = <View>{t2}{t3}{t4}{t5}{t6}</View>;
-    $[9] = t2;
-    $[10] = t4;
-    $[11] = t6;
-    $[12] = t7;
-  } else {
-    t7 = $[12];
-  }
-  return t7;
-}
-function _temp(n) {
-  return n + 1;
-}
-function OptedOut() {
-  'use no memo';
-
-  const [tick, setTick] = useState(0);
-  const [report, setReport] = useState('');
-  return <View>
-            <Pressable testID="opted-out-tick" role="button" onPress={() => setTick(n => n + 1)}>
-                <Text>{`opted-out tick ${tick}`}</Text>
-            </Pressable>
-            <Pressable testID="opted-out-report" role="button" onPress={() => setReport(result('opted-out'))}>
-                <Text>opted-out report</Text>
-            </Pressable>
-            <Text testID="opted-out-result">{report}</Text>
-            <Fixed name="opted-out-fixed" />
-            <Changing name="opted-out-changing" value={tick} />
-        </View>;
-}
-function Violator() {
-  const renders = useRef(0);
-  renders.current += 1;
-  const [tick, setTick] = useState(0);
-  const [report, setReport] = useState('');
-  return <View>
-            <Pressable testID="violator-tick" role="button" onPress={() => setTick(n => n + 1)}>
-                <Text>{`violator tick ${tick}`}</Text>
-            </Pressable>
-            <Pressable testID="violator-report" role="button" onPress={() => setReport(result('violator'))}>
-                <Text>violator report</Text>
-            </Pressable>
-            <Text testID="violator-result">{report}</Text>
-            <Fixed name="violator-fixed" />
-            <Changing name="violator-changing" value={tick} />
-        </View>;
+  return t5;
 }
 
-// The space at the top keeps the buttons below the status bar of a phone (e2e-native/maestro/memo.yaml taps them).
-export default function Memo() {
-  const $ = _c(1);
+// The topics that the server's conditions do not hide, ranked by the search text. The list waits for the server's
+// help values, so a hidden topic never shows for a moment.
+function TopicList(t0) {
+  const $ = _c(7);
+  const {
+    query
+  } = t0;
+  const t1 = useDb();
+  let t2;
+  if ($[0] !== t1) {
+    t2 = t1.loadHelpValues();
+    $[0] = t1;
+    $[1] = t2;
+  } else {
+    t2 = $[1];
+  }
+  const {
+    conditions
+  } = use(t2);
+  let t3;
+  if ($[2] !== conditions || $[3] !== query) {
+    const results = searchHelpTopics(visibleHelpTopics(allTopics, conditions), query);
+    t3 = results.map(_temp);
+    $[2] = conditions;
+    $[3] = query;
+    $[4] = t3;
+  } else {
+    t3 = $[4];
+  }
+  const rows = t3;
+  let t4;
+  if ($[5] !== rows) {
+    t4 = <View testID="help-topics">{rows}</View>;
+    $[5] = rows;
+    $[6] = t4;
+  } else {
+    t4 = $[6];
+  }
+  return t4;
+}
+function _temp(t0) {
+  const {
+    topic
+  } = t0;
+  return <TopicRow key={topic.id} topic={topic} />;
+}
+export default function HelpHub() {
+  const $ = _c(9);
+  const [query, setQuery] = useState("");
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = <View style={{
-      paddingTop: 64
-    }}><Compiled /><OptedOut /><Violator /></View>;
+    t0 = <Text style={styles.heading}>Help</Text>;
     $[0] = t0;
   } else {
     t0 = $[0];
   }
-  return t0;
+  let t1;
+  if ($[1] !== query) {
+    t1 = <TextInput style={styles.input} value={query} onChangeText={setQuery} placeholder="Search help" testID="help-search" />;
+    $[1] = query;
+    $[2] = t1;
+  } else {
+    t1 = $[2];
+  }
+  let t2;
+  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = <Text>Loading</Text>;
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  let t3;
+  if ($[4] !== query) {
+    t3 = <Suspense fallback={t2}><TopicList query={query} /></Suspense>;
+    $[4] = query;
+    $[5] = t3;
+  } else {
+    t3 = $[5];
+  }
+  let t4;
+  if ($[6] !== t1 || $[7] !== t3) {
+    t4 = <View style={styles.screen}>{t0}{t1}{t3}</View>;
+    $[6] = t1;
+    $[7] = t3;
+    $[8] = t4;
+  } else {
+    t4 = $[8];
+  }
+  return t4;
 }
+const styles = StyleSheet.create({
+  screen: {
+    padding: 16,
+    gap: 8,
+    maxWidth: 640
+  },
+  heading: {
+    fontSize: 24,
+    fontWeight: '600'
+  },
+  input: {
+    borderWidth: 1,
+    borderColor: '#999',
+    padding: 8
+  },
+  row: {
+    paddingVertical: 4
+  },
+  title: {
+    fontWeight: '600'
+  }
+});
