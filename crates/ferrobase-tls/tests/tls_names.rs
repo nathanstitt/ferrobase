@@ -64,6 +64,7 @@ impl Fixture {
             domains: domains.iter().map(|name| (*name).to_owned()).collect(),
             mode: Mode::Acme { config: acme, client: self.client.clone(), store },
             clock: self.clock.clone(),
+            packages: vec![PACKAGE.to_owned()],
         };
         let (tls, guard) = Tls::start(config).await.expect("a service");
         let (address, listener) = listen(&tls.resolver()).await;
@@ -229,6 +230,35 @@ async fn a_name_of_tls_domains_is_never_owned() {
     run.guard.end().await;
 }
 
+/// A stored name of a package that is not active (removed or inactive) is not served and gets no order: its row stays,
+/// and the start gives one warning `tls_name_not_served`. The twin: the stored name of an active package is ordered and
+/// served. The row of the inactive package sorts first, so its order (if it had one) would take the order lock before
+/// the twin on the test runtime.
+#[tokio::test]
+async fn a_stored_name_of_an_inactive_package_is_not_served() {
+    const TWIN: &str = "twin.a.test";
+    let fixture = Fixture::new().await;
+    fixture.store.add_name(&row(NAME, "gone", 1)).expect("a row");
+    fixture.store.add_name(&row(TWIN, PACKAGE, 2)).expect("a row");
+    let log = Capturing::start();
+    let run = fixture.run(&[]).await;
+    fixture.server.route(NAME, Some(run.address), None);
+    fixture.server.route(TWIN, Some(run.address), None);
+
+    let mut watch = run.tls.resolver().watch(TWIN).expect("the name of the active package is managed");
+    let twin = first_serial(&mut watch).await;
+    assert_eq!(serial_of(&handshake_leaf(run.address, Some(TWIN)).await), twin);
+    assert!(!run.tls.resolver().manages(NAME), "the name of the inactive package is not served");
+    assert!(try_handshake(run.address, Some(NAME), &[]).await.is_none(), "the handshake for the name aborts");
+    assert!(issued_serials(&fixture.server, NAME).is_empty(), "no order of the name");
+    let warnings = lines(&log, "tls_name_not_served");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].level, tracing::Level::WARN);
+    assert_eq!(warnings[0].field("name"), Some(NAME));
+    assert_eq!(fixture.rows(), vec![row(NAME, "gone", 1), row(TWIN, PACKAGE, 2)], "the rows stay");
+    run.guard.end().await;
+}
+
 /// N4: the files mode has the names of `tls.domains` only: a request is `NamesFixed` and writes no row; a stored row
 /// gives one warning at the start.
 #[tokio::test]
@@ -242,6 +272,7 @@ async fn files_mode_has_fixed_names() {
         domains: vec!["a.example".to_owned()],
         mode: Mode::Files { source, store: store.clone() },
         clock: Arc::new(TestClock::at(NOW_MS)),
+        packages: vec![PACKAGE.to_owned()],
     };
     let (tls, tls_guard) = Tls::start(config).await.expect("a service");
 

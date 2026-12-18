@@ -1900,8 +1900,11 @@ async fn start(
     // The TLS service starts before the listeners of the packages bind and before the packages start (mail-1a, ruling 14):
     // a listener with a TLS mode needs its resolver, and it serves the static names of the active packages too. A failure
     // stops the start before the ready line, with the message of the error. Each later failure of the start ends it.
+    // A stored name of a package that is not active (removed or inactive) is not served (mail-1a final review).
     let static_names = rust_runtime::static_tls_names(&inputs.app, &inputs.package_config, &states);
-    let tls = tls_service::start_tls(&settings.tls, &static_names, &auth, clock, acme_roots(&settings)?).await?;
+    let active: Vec<String> =
+        states.iter().filter(|state| state.state == rust_runtime::Activity::Active).map(|state| state.package.clone()).collect();
+    let tls = tls_service::start_tls(&settings.tls, &static_names, &active, &auth, clock, acme_roots(&settings)?).await?;
     let conn_throttle = listen_throttle_of(&auth, &settings, &auth_inputs);
     let packages_started = async {
         let listener_binds = listener_settings::bind(&inputs.app, &requested_binds, &states, port, &settings.tls)?;

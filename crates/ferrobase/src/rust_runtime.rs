@@ -862,6 +862,7 @@ mod tests {
             domains: vec!["a.test".to_owned()],
             mode: Mode::Files { source, store },
             clock: Arc::new(ferrobase_data::SystemClock),
+            packages: Vec::new(),
         };
         Tls::start(config).await.unwrap()
     }

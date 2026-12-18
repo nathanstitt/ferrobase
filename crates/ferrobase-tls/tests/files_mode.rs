@@ -89,6 +89,7 @@ async fn try_start(files: &Arc<Files>, clock: &Arc<TestClock>, domains: &[&str])
         domains: domains.iter().map(|name| (*name).to_owned()).collect(),
         mode: Mode::Files { source: files.source(), store: Arc::new(MemoryStore::default()) },
         clock: clock.clone(),
+        packages: Vec::new(),
     };
     Tls::start(config).await
 }

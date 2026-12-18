@@ -81,6 +81,7 @@ impl Fixture {
             domains: domains.iter().map(|name| (*name).to_owned()).collect(),
             mode: Mode::Acme { config: acme, client: self.client.clone(), store },
             clock: self.counting.clone(),
+            packages: Vec::new(),
         }
     }
 

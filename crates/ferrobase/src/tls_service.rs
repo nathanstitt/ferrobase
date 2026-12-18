@@ -228,13 +228,15 @@ pub fn merged_domains(operator: &[String], extra: &[(PackageName, Vec<String>)])
 ///
 /// The service serves the names of `tls.domains` and the static names of the active packages (`extra_names`), merged by
 /// [`merged_domains`]; `settings` keeps the operator's list (the redirect of port 80 reads it). In files mode the files
-/// must cover each name (`NotNamed`).
+/// must cover each name (`NotNamed`). A stored name (`_tls_names`) of a package that is not in `active` (removed or
+/// inactive) is not served and gets no order: one `warn` line `tls_name_not_served` each.
 ///
 /// # Errors
 /// A bad static name, a bind failure (the address), the checks of the files (the path and the rule), the store.
 pub async fn start_tls(
     settings: &TlsSettings,
     extra_names: &[(PackageName, Vec<String>)],
+    active: &[String],
     auth: &Arc<Auth>,
     clock: Arc<dyn Clock>,
     roots: Roots,
@@ -269,7 +271,7 @@ pub async fn start_tls(
         }
         None => None,
     };
-    let (tls, guard) = Tls::start(TlsConfig { domains, mode, clock }).await?;
+    let (tls, guard) = Tls::start(TlsConfig { domains, mode, clock, packages: active.to_vec() }).await?;
     let config = server_config(tls.resolver())?;
     let listener = TlsListener::new(tcp, config, ListenerLimits::serve());
     Ok(Some(TlsStarted { tls, guard, listener, tls_port, http01 }))
@@ -378,6 +380,7 @@ mod tests {
             domains: vec!["a.test".to_owned()],
             mode: Mode::Files { source, store },
             clock: Arc::new(ferrobase_data::SystemClock),
+            packages: Vec::new(),
         };
         let (tls, guard) = Tls::start(config).await.unwrap();
         let tcp = bind_all(&["127.0.0.1".parse().unwrap()], 0, false).await.unwrap();

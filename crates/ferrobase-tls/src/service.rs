@@ -58,6 +58,9 @@ pub struct TlsConfig {
     pub mode: Mode,
     /// The clock of the database.
     pub clock: Arc<dyn Clock>,
+    /// The packages that are active at this start. A row of `_tls_names` of another package (removed or inactive) stays
+    /// in the table, but its name is not served and gets no order.
+    pub packages: Vec<String>,
 }
 
 /// The first renewal back-off (ruling 16): 5 min; each next one is twice as long.
@@ -156,7 +159,7 @@ impl Tls {
     /// Files: the error of the source or of the checks (`Chain`, `Key`, `KeyMismatch`, `NotNamed(domain)`, `Ended`,
     /// `NotYetValid`). Both modes: `Store`.
     pub async fn start(config: TlsConfig) -> Result<(Arc<Tls>, TlsGuard), TlsError> {
-        let TlsConfig { domains, mode, clock } = config;
+        let TlsConfig { domains, mode, clock, packages } = config;
         let mut names: Vec<String> = Vec::new();
         for domain in &domains {
             let name = normalise(domain);
@@ -182,11 +185,22 @@ impl Tls {
                 let store: Arc<dyn CertStore> = gate.clone();
                 let acme = Arc::new(AcmeState { config, client, store, order: tokio::sync::Mutex::new(()) });
                 // A stored name joins the resolver and gets its order task (ruling 17). A name that `tls.domains` lists
-                // now is the operator's: the row stays, but no package owns the name.
+                // now is the operator's: the row stays, but no package owns the name. A name of a package that is not
+                // active is not served and gets no order: its row stays, so that the package gets it back at the next
+                // start where it is active.
                 let mut managed = names;
                 for row in load_names(&gate).await? {
                     // Each row passed the check when it was written.
                     let Ok(name) = checked_name(&row.name) else { continue };
+                    if !core.resolver.manages(&name) && !packages.contains(&row.package) {
+                        tracing::warn!(
+                            event = "tls_name_not_served",
+                            name = row.name.as_str(),
+                            package = row.package.as_str(),
+                            "a TLS name of a package that is not active is not served"
+                        );
+                        continue;
+                    }
                     if core.resolver.add(&name) {
                         state.owners.insert(name.clone(), row.package);
                         managed.push(name);
