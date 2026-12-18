@@ -422,3 +422,115 @@ pub(crate) fn changes_of(plan: &NpmPlan) -> BTreeMap<String, (CompiledManifest, 
         .filter_map(|each| Some((each.package.as_str().to_string(), (each.manifest.clone(), plan.source_json(each.package.as_str())?))))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{os::unix::fs::MetadataExt as _, sync::Arc};
+
+    use ferrobase_packages::{
+        manifest::{Capabilities, ClientParts, MANIFEST_FORMAT, PackageKind},
+        npm::{FetchError, Registry, UnpackLimits, fake::tgz},
+    };
+    use futures_util::future::BoxFuture;
+
+    use super::*;
+
+    /// A registry that the test never reaches.
+    struct Nowhere;
+
+    impl Registry for Nowhere {
+        fn packument<'a>(&'a self, _: &'a NpmName) -> BoxFuture<'a, Result<Vec<u8>, FetchError>> {
+            Box::pin(async { Err(FetchError { code: "npm_unreachable", message: "no registry in this test".to_string() }) })
+        }
+
+        fn tarball<'a>(&'a self, _: &'a NpmName, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>, FetchError>> {
+            Box::pin(async { Err(FetchError { code: "npm_unreachable", message: "no registry in this test".to_string() }) })
+        }
+    }
+
+    fn manifest() -> CompiledManifest {
+        CompiledManifest {
+            format_version: MANIFEST_FORMAT,
+            kind: PackageKind::Js,
+            name: "crmlib".to_string(),
+            version: "1.0.0".to_string(),
+            description: "a test package".to_string(),
+            peer_versions: BTreeMap::new(),
+            optional_peers: Vec::new(),
+            peer_sources: BTreeMap::new(),
+            schema: None,
+            migrations: None,
+            server: None,
+            seed: None,
+            config: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+            capabilities: Capabilities::default(),
+            client: ClientParts::default(),
+            native_modules: Vec::new(),
+        }
+    }
+
+    fn row(name: &str, bytes: &[u8], package: Option<&str>, dependencies: &str) -> LockRow {
+        LockRow {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            integrity: Integrity::of_bytes(bytes).to_sri(),
+            resolved: String::new(),
+            package: package.map(str::to_string),
+            dependencies: dependencies.to_string(),
+            peers: "{}".to_string(),
+            optional: false,
+            os: Vec::new(),
+            cpu: Vec::new(),
+            libc: Vec::new(),
+        }
+    }
+
+    /// F11: the plan-time scratch step never replaces an entry of the module tree that is there already. A root with the
+    /// name and the version of a live entry (which has its dependency links) keeps that entry: same directory, same link.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_scratch_step_keeps_a_live_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let (data, app) = (dir.path().join("data"), dir.path().join("app"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        let limits = UnpackLimits { max_bytes: 1 << 20, max_entries: 100 };
+        let source = NpmSource::with_registry(&data, &app, Arc::new(Nowhere), limits).unwrap();
+        let package_json =
+            |name: &str| (String::from("package.json"), format!("{{\"name\":\"{name}\",\"version\":\"1.0.0\"}}").into_bytes());
+        let (lib_bytes, dep_bytes) = (tgz(&[package_json("crm-lib")]), tgz(&[package_json("dep")]));
+        let live = row("crm-lib", &lib_bytes, Some("crmlib"), r#"{"dep":{"range":"^1","to":"1.0.0"}}"#);
+        let dep = row("dep", &dep_bytes, None, "{}");
+        for (each, bytes) in [(&live, &lib_bytes), (&dep, &dep_bytes)] {
+            source.store().put(&Integrity::parse(&each.integrity).unwrap(), bytes, &limits).unwrap();
+        }
+        let modules = Modules::open(&data).unwrap();
+        modules.materialize(source.store(), &[live.clone(), dep], &app).unwrap();
+        let name = NpmName::parse("crm-lib").unwrap();
+        let entry = modules.package_dir(&name, &NpmVersion::parse("1.0.0").unwrap());
+        let top = entry.parent().and_then(Path::parent).unwrap().to_path_buf();
+        let link = entry.parent().unwrap().join("dep");
+        let (top_ino, target) = (std::fs::metadata(&top).unwrap().ino(), std::fs::read_link(&link).unwrap());
+
+        let chosen = Chosen {
+            package: PackageName::parse("crmlib").unwrap(),
+            npm: name,
+            version: PackageVersion::parse("1.0.0").unwrap(),
+            manifest: manifest(),
+            reason: ChosenReason::Asked,
+        };
+        let plan = NpmPlan {
+            chosen: vec![chosen],
+            rust: Vec::new(),
+            rows: vec![live],
+            locked: Vec::new(),
+            json: Value::Null,
+            warnings: Vec::new(),
+        };
+        scratch_npm(&source, &plan).unwrap();
+        assert_eq!(std::fs::metadata(&top).unwrap().ino(), top_ino, "the live entry was replaced");
+        assert_eq!(std::fs::read_link(&link).unwrap(), target, "the live entry lost its dependency link");
+        assert!(data.join("packages/sources/crmlib/1.0.0").exists(), "the source link is made");
+    }
+}
