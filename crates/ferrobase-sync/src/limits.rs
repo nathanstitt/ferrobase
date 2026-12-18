@@ -118,6 +118,13 @@ pub struct Limits {
     /// ([`ferrobase_data::MAX_SNAPSHOT_ROWS`]): the rows of its snapshot, and the rows that its `keyed`
     /// answers and its change feed add. A subscription with `search` holds at most as many. Tests use a small limit.
     pub queried_rows: usize,
+    /// The most rows of one snapshot ([`ferrobase_data::MAX_SNAPSHOT_ROWS`]); `ready` tells it as `maxSnapshotRows`.
+    /// The database refuses a larger answer with its own `RowLimits` (`ferrobase_data::Options::row_limits`): give
+    /// it [`Limits::row_limits`]. A test server takes a small limit, so that its tests reach it with a few rows.
+    pub snapshot_rows: usize,
+    /// The most entries of a delta ([`ferrobase_data::MAX_DELTA_ENTRIES`]); a larger one falls back to a snapshot. As
+    /// `snapshot_rows`, the database applies it.
+    pub delta_entries: usize,
     /// The most live subscriptions with `search` of one connection ([`MAX_SEARCH_SUBSCRIPTIONS`]).
     pub search_subscriptions: usize,
     /// The budget of each answer of a search, in progress-handler operations ([`ferrobase_data::MAX_SEARCH_OPS`], 1d
@@ -149,9 +156,19 @@ impl Default for Limits {
             key_set_bytes: MAX_KEY_SET_BYTES,
             connection_key_values: MAX_CONNECTION_KEY_VALUES,
             queried_rows: ferrobase_data::MAX_SNAPSHOT_ROWS,
+            snapshot_rows: ferrobase_data::MAX_SNAPSHOT_ROWS,
+            delta_entries: ferrobase_data::MAX_DELTA_ENTRIES,
             search_subscriptions: MAX_SEARCH_SUBSCRIPTIONS,
             search_ops: ferrobase_data::MAX_SEARCH_OPS,
         }
+    }
+}
+
+impl Limits {
+    /// The row limits that the database of the hub must have (`ferrobase_data::Options::row_limits`).
+    #[must_use]
+    pub fn row_limits(&self) -> ferrobase_data::RowLimits {
+        ferrobase_data::RowLimits { snapshot_rows: self.snapshot_rows, delta_entries: self.delta_entries }
     }
 }
 

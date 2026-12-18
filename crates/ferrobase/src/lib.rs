@@ -144,6 +144,9 @@ pub struct SyncSettings {
     pub idle_timeout: Duration,
     /// The least time between two queries of one live aggregate. A test setting (`--aggregate-interval-ms`).
     pub aggregate_interval: Duration,
+    /// The most rows of a snapshot and the most entries of a delta, for the hub (`ready`) and the database alike. A test
+    /// setting (`--row-limit`).
+    pub row_limits: ferrobase_data::RowLimits,
 }
 
 impl Default for SyncSettings {
@@ -158,6 +161,7 @@ impl Default for SyncSettings {
             ping_interval: limits.ping_interval,
             idle_timeout: limits.idle_timeout,
             aggregate_interval: limits.aggregate_interval,
+            row_limits: limits.row_limits(),
         }
     }
 }

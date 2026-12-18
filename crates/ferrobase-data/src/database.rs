@@ -53,7 +53,8 @@ const READERS: usize = 4;
 /// it ends and the pool holds this many already, the reader is closed.
 const MAX_IDLE_READERS: usize = 8;
 
-/// The most rows of a snapshot: `Database::query` and `Database::query_ordered` refuse a larger result,
+/// The most rows of a snapshot (the default of [`RowLimits::snapshot_rows`]): `Database::query` and
+/// `Database::query_ordered` refuse a larger result,
 /// of any collection, with `QueryError::TooManyRows`. Each takes at most one row more from SQLite, so
 /// a large result is never loaded whole. The change feed of a dependent subscription keeps state for each row, which
 /// this also bounds. An app that needs more rows pages with an order and a limit.
@@ -258,6 +259,8 @@ pub struct Options {
     /// The size of the WAL file above which the writer stops the reads that run ([`DEFAULT_WAL_CEILING`]; spec
     /// section 8.10). It is also SQLite's `journal_size_limit`.
     pub wal_ceiling: u64,
+    /// The most rows of a snapshot and the most entries of a delta ([`RowLimits::default`]).
+    pub row_limits: RowLimits,
     /// The time limits of the hooks of a session and the hook depth ([`HookLimits::default`]).
     pub hook_limits: HookLimits,
     /// The timer that measures the hook time of a transaction ([`SystemTimer`]); a test gives its own.
@@ -400,6 +403,7 @@ impl Default for Options {
             clock: Arc::new(SystemClock),
             durability: Durability::Normal,
             wal_ceiling: DEFAULT_WAL_CEILING,
+            row_limits: RowLimits::default(),
             on_user_changes: Box::new(|_| {}),
             packages: None,
             seed: None,
@@ -440,10 +444,28 @@ pub struct Snapshot {
     pub seq: u64,
 }
 
-/// The most entries (changed rows plus tombstones) that a delta can have (spec section 8). A larger
+/// The most entries (changed rows plus tombstones) that a delta can have (spec section 8; the default of
+/// [`RowLimits::delta_entries`]). A larger
 /// delta is refused ([`ResumeRefusal::TooLarge`]): the client then takes a snapshot. The query reads at
 /// most one entry more than this, so a large delta is never loaded whole.
 pub const MAX_DELTA_ENTRIES: usize = 10_000;
+
+/// The row limits of the reads of a database (`Options::row_limits`). The default has the values of the spec,
+/// [`MAX_SNAPSHOT_ROWS`] and [`MAX_DELTA_ENTRIES`]; a test server takes small ones, so that its tests reach a limit
+/// with a few rows. The sync hub tells them to a client in `ready`, from its own `Limits`: give both the same values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowLimits {
+    /// The most rows of a snapshot ([`MAX_SNAPSHOT_ROWS`]).
+    pub snapshot_rows: usize,
+    /// The most entries of a delta ([`MAX_DELTA_ENTRIES`]).
+    pub delta_entries: usize,
+}
+
+impl Default for RowLimits {
+    fn default() -> Self {
+        RowLimits { snapshot_rows: MAX_SNAPSHOT_ROWS, delta_entries: MAX_DELTA_ENTRIES }
+    }
+}
 
 /// What changed for a subscription after a sequence number N (spec section 8): applied to the rows that
 /// the client held at N (upsert `rows`, remove `deletes`), it gives the rows of a snapshot at `seq`.
@@ -3348,6 +3370,8 @@ pub struct Database {
     /// The hook timer and the limits of the writer: a raw read on a reader has the same clock and limit.
     timer: Arc<dyn HookTimer>,
     limits: HookLimits,
+    /// The row limits of the reads (`Options::row_limits`).
+    rows: RowLimits,
     /// The writer's clock (`Options::clock`), also for the job runner.
     clock: Arc<dyn Clock>,
     /// The seed source of a fresh seed run (`Options::seed`).
@@ -3782,6 +3806,7 @@ fn writer_loop(
         clock,
         durability: _,
         wal_ceiling: _,
+        row_limits: _,
         hook_limits,
         hook_timer,
         request_fault,
@@ -3799,6 +3824,7 @@ fn writer_loop(
             clock,
             durability: _,
             wal_ceiling: _,
+            row_limits: _,
             hook_limits,
             hook_timer,
             on_user_changes,
@@ -4883,17 +4909,18 @@ pub(crate) fn projected(collection: &Collection, authority: &Authority, rows: Ve
     }
 }
 
-/// The rows of `condition` projected for `authority`, in its order: at most [`MAX_SNAPSHOT_ROWS`], else
+/// The rows of `condition` projected for `authority`, in its order: at most `limit` (`RowLimits::snapshot_rows`), else
 /// `QueryError::TooManyRows`. One row more than the limit is read, to tell a full result from one that is too large.
 fn limited_rows(
     conn: &Connection,
     name: &CollectionName,
     condition: &Condition<'_>,
     authority: &Authority,
+    limit: usize,
 ) -> Result<Vec<Row>, QueryError> {
-    let rows = select_rows(conn, name, condition, Some(MAX_SNAPSHOT_ROWS + 1))?;
-    if rows.len() > MAX_SNAPSHOT_ROWS {
-        return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
+    let rows = select_rows(conn, name, condition, Some(limit + 1))?;
+    if rows.len() > limit {
+        return Err(QueryError::TooManyRows { limit });
     }
     Ok(projected(condition.definition, authority, rows))
 }
@@ -5137,7 +5164,7 @@ impl Database {
         let served =
             Arc::new(Served { current: RwLock::new((schema, options.packages.clone())), stamp: std::sync::atomic::AtomicU64::new(0) });
         let writer_served = served.clone();
-        let (durability, wal_ceiling) = (options.durability, options.wal_ceiling);
+        let (durability, wal_ceiling, rows) = (options.durability, options.wal_ceiling, options.row_limits);
         let again = Arc::new(AtomicBool::new(false));
         let writer_again = again.clone();
         let (timer, limits, clock) = (options.hook_timer.clone(), options.hook_limits, options.clock.clone());
@@ -5209,11 +5236,18 @@ impl Database {
             reads,
             timer,
             limits,
+            rows,
             clock,
             seed,
             life,
             wake,
         })
+    }
+
+    /// The row limits of the reads of this database (`Options::row_limits`).
+    #[must_use]
+    pub fn row_limits(&self) -> RowLimits {
+        self.rows
     }
 
     /// The seed source of a fresh seed run (`Options::seed`); the file service takes the ids of its files from it.
@@ -6274,12 +6308,13 @@ impl Database {
             // The first read of the transaction fixes its snapshot; the rows come from the same one.
             let seq = read_seq(conn)?;
             // One row more than the limit tells a full result from a result that is too large.
-            let rows = select_rows(conn, collection, &condition, Some(MAX_SNAPSHOT_ROWS + 1))?;
+            let rows = select_rows(conn, collection, &condition, Some(self.rows.snapshot_rows + 1))?;
             Ok(Snapshot { rows: projected(condition.definition, authority, rows), seq })
         })?;
-        if snapshot.rows.len() > MAX_SNAPSHOT_ROWS {
-            tracing::debug!(collection = %collection, dependent, limit = MAX_SNAPSHOT_ROWS, "a query has too many rows");
-            return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
+        let limit = self.rows.snapshot_rows;
+        if snapshot.rows.len() > limit {
+            tracing::debug!(collection = %collection, dependent, limit, "a query has too many rows");
+            return Err(QueryError::TooManyRows { limit });
         }
         tracing::debug!(collection = %collection, dependent, rows = snapshot.rows.len(), seq = snapshot.seq, "query");
         Ok(snapshot)
@@ -6317,14 +6352,15 @@ impl Database {
         let snapshot = self.with_reader(|conn| {
             // The first read of the transaction fixes its snapshot; both statements read the same one.
             let seq = read_seq(conn)?;
-            let (rows, end) = Self::read_window(conn, authority, collection, &read)?;
+            let (rows, end) = self.read_window(conn, authority, collection, &read)?;
             Ok(OrderedSnapshot { rows, seq, end })
         })?;
         let dependent = schema.is_dependent(collection);
         let open = snapshot.end == WindowEnd::Open;
-        if snapshot.rows.len() > MAX_SNAPSHOT_ROWS {
-            tracing::debug!(collection = %collection, dependent, open, limit = MAX_SNAPSHOT_ROWS, "an ordered query has too many rows");
-            return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
+        let limit = self.rows.snapshot_rows;
+        if snapshot.rows.len() > limit {
+            tracing::debug!(collection = %collection, dependent, open, limit, "an ordered query has too many rows");
+            return Err(QueryError::TooManyRows { limit });
         }
         tracing::debug!(collection = %collection, dependent, terms = order.len(), open, rows = snapshot.rows.len(), seq = snapshot.seq, "ordered query");
         Ok(snapshot)
@@ -6359,8 +6395,9 @@ impl Database {
     }
 
     /// The rows of the window of `read` and its end, in the read transaction of `conn`: the end value,
-    /// then at most [`MAX_SNAPSHOT_ROWS`] + 1 rows, projected for `authority`.
+    /// then at most the snapshot row limit of this server + 1 rows, projected for `authority`.
     fn read_window(
+        &self,
         conn: &Connection,
         authority: &Authority,
         collection: &CollectionName,
@@ -6374,7 +6411,7 @@ impl Database {
         };
         let window = effective_filter(*filter, order.terms(), &end);
         let condition = Self::condition(schema, definition, authority, collection, window.as_ref(), *order)?;
-        let rows = select_rows(conn, collection, &condition, Some(MAX_SNAPSHOT_ROWS + 1))?;
+        let rows = select_rows(conn, collection, &condition, Some(self.rows.snapshot_rows + 1))?;
         Ok((projected(definition, authority, rows), end))
     }
 
@@ -6505,11 +6542,11 @@ impl Database {
             // The first read of the transaction fixes its snapshot; the root and every node read the same one.
             let seq = read_seq(conn)?;
             let (rows, end) = match &root {
-                RootRead::Plain(condition) => (limited_rows(conn, collection, condition, authority)?, None),
+                RootRead::Plain(condition) => (limited_rows(conn, collection, condition, authority, self.rows.snapshot_rows)?, None),
                 RootRead::Ordered(read) => {
-                    let (rows, end) = Self::read_window(conn, authority, collection, read)?;
-                    if rows.len() > MAX_SNAPSHOT_ROWS {
-                        return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
+                    let (rows, end) = self.read_window(conn, authority, collection, read)?;
+                    if rows.len() > self.rows.snapshot_rows {
+                        return Err(QueryError::TooManyRows { limit: self.rows.snapshot_rows });
                     }
                     (rows, Some(end))
                 }
@@ -6599,7 +6636,7 @@ impl Database {
         let condition = Self::key_condition(&schema, authority, key, values)?;
         let snapshot = self.with_reader(|conn| {
             let seq = read_seq(conn)?;
-            Ok(Snapshot { rows: limited_rows(conn, key.collection(), &condition, authority)?, seq })
+            Ok(Snapshot { rows: limited_rows(conn, key.collection(), &condition, authority, self.rows.snapshot_rows)?, seq })
         });
         log_keys(key, values, snapshot.as_ref().map(|snapshot| (snapshot.rows.len(), snapshot.seq)));
         snapshot
@@ -6627,7 +6664,7 @@ impl Database {
         let expander = expander_in(&schema, authority, key.collection(), plan, None, limits)?;
         let answer = self.with_reader(|conn| {
             let seq = read_seq(conn)?;
-            let rows = limited_rows(conn, key.collection(), &condition, authority)?;
+            let rows = limited_rows(conn, key.collection(), &condition, authority, self.rows.snapshot_rows)?;
             let nodes = expander.read(conn, authority, &rows)?;
             Ok(ExpandedSnapshot { rows, end: None, nodes, seq })
         });
@@ -6779,13 +6816,14 @@ impl Database {
                 return Ok(Resume::Refused(ResumeRefusal::AboveSeq));
             }
             // One entry more than the limit tells a full delta from one that is too large.
-            let (rows, other) = changed_rows(conn, collection, condition, since, MAX_DELTA_ENTRIES + 1)?;
+            let limit = self.rows.delta_entries;
+            let (rows, other) = changed_rows(conn, collection, condition, since, limit + 1)?;
             let changed = rows.len() + other.len();
-            if changed > MAX_DELTA_ENTRIES {
+            if changed > limit {
                 return Ok(Resume::Refused(ResumeRefusal::TooLarge));
             }
-            let tombstones = tombstones_after(conn, collection, since, MAX_DELTA_ENTRIES + 1 - changed)?;
-            if changed + tombstones.len() > MAX_DELTA_ENTRIES {
+            let tombstones = tombstones_after(conn, collection, since, limit + 1 - changed)?;
+            if changed + tombstones.len() > limit {
                 return Ok(Resume::Refused(ResumeRefusal::TooLarge));
             }
             let rows = projected(condition.definition, authority, rows);

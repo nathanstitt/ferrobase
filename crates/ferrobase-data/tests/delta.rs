@@ -16,8 +16,8 @@ use std::{
 };
 
 use ferrobase_data::{
-    Clock, CollectionName, Database, Delta, Direction, Expr, MAX_DELTA_ENTRIES, Nulls, Op, Options, OrderTerm, PackageName, QueryError,
-    Resume, ResumeRefusal, Row, RowId, Scalar, Schema, User, Value, Window, WindowEnd, test_id,
+    Clock, CollectionName, Database, Delta, Direction, Expr, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, Nulls, Op, Options, OrderTerm,
+    PackageName, QueryError, Resume, ResumeRefusal, Row, RowId, RowLimits, Scalar, Schema, User, Value, Window, WindowEnd, test_id,
 };
 use proptest::{
     prelude::*,
@@ -417,6 +417,25 @@ fn a_collection_whose_read_rule_has_exists_is_refused() {
 
 fn many(from: usize, count: usize) -> Vec<Op> {
     (from..from + count).map(|i| item(&test_id(&format!("m{i:05}")), None, &test_id("alice"), false, None)).collect()
+}
+
+/// `Options::row_limits` sets the limits of a database: a test server's are small. The default is the spec's.
+#[test]
+fn the_row_limits_of_the_options_bound_the_delta_and_the_snapshot() {
+    assert_eq!(RowLimits::default(), RowLimits { snapshot_rows: MAX_SNAPSHOT_ROWS, delta_entries: MAX_DELTA_ENTRIES });
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_with(dir.path(), Options { row_limits: RowLimits { snapshot_rows: 4, delta_entries: 2 }, ..Options::default() });
+    assert_eq!(db.row_limits(), RowLimits { snapshot_rows: 4, delta_entries: 2 });
+    let alice = user(&test_id("alice"));
+    db.write(&alice, many(0, 2)).unwrap(); // seq 1
+    assert_eq!(delta_of(&db, &alice, 0).rows.len(), 2);
+    db.write(&alice, many(2, 2)).unwrap(); // seq 2
+    assert_eq!(db.query_delta(&alice, &items(), None, 0).unwrap(), Resume::Refused(ResumeRefusal::TooLarge));
+    assert_eq!(db.query(&alice, &items(), None).unwrap().rows.len(), 4);
+    db.write(&alice, many(4, 1)).unwrap(); // seq 3
+    assert_eq!(db.query(&alice, &items(), None).unwrap_err(), QueryError::TooManyRows { limit: 4 });
+    let ordered = db.query_ordered(&alice, &items(), None, &[asc_last("id")], &ferrobase_data::Extent::All);
+    assert_eq!(ordered.unwrap_err(), QueryError::TooManyRows { limit: 4 });
 }
 
 #[test]

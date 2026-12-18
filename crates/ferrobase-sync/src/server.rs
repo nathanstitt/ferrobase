@@ -49,9 +49,9 @@ use axum::{
 };
 use ferrobase_data::{
     AggregateQuery, AggregateSnapshot, Authority, CheckedSearch, CollectionName, Commit, CommitMark, Database, Delta, ExpandLimits,
-    ExpandPlan, Expr, Extent, Json, KeyField, MAX_SNAPSHOT_ROWS, NoServerCode, NodeRows, Op, OrderTerm, Origin, QueryError, Resume,
-    ResumeRefusal, Row, RowId, SearchError, SearchSpec, ServerCode, Snapshot, User, UserId, Value, Window, WindowEnd, WriteError, WriteKey,
-    Written, effective_filter, new_ulid, read_condition,
+    ExpandPlan, Expr, Extent, Json, KeyField, NoServerCode, NodeRows, Op, OrderTerm, Origin, QueryError, Resume, ResumeRefusal, Row, RowId,
+    SearchError, SearchSpec, ServerCode, Snapshot, User, UserId, Value, Window, WindowEnd, WriteError, WriteKey, Written, effective_filter,
+    new_ulid, read_condition,
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
@@ -821,7 +821,7 @@ impl Hub {
         WireLimits {
             max_frame_bytes: self.limits.max_frame_bytes,
             max_limit: ferrobase_data::MAX_LIMIT,
-            max_snapshot_rows: MAX_SNAPSHOT_ROWS,
+            max_snapshot_rows: self.limits.snapshot_rows,
             max_subscriptions: MAX_SUBSCRIPTIONS,
             write_key_retention_seconds: self.write_key_retention.as_secs(),
             rate_per_second: self.limits.rate_per_second,

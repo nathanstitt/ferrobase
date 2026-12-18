@@ -237,6 +237,10 @@ enum Command {
         /// last query, in ms (0 or more; 0 runs it at the first free turn of its connection).
         #[arg(long, value_name = "MS", hide = true)]
         aggregate_interval_ms: Option<u64>,
+        /// A test setting: the most rows of a snapshot and the most entries of a delta (at least 1; 10 000 when left
+        /// out). A test sets a small limit, so that it reaches the limit with a few rows.
+        #[arg(long, value_name = "ROWS", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
+        row_limit: Option<u64>,
         /// The ceiling of the WAL file of the database, in MiB (at least 1). While a long read holds the WAL and the
         /// file grows above it, the server stops the reads that run (a client sends them again), and SQLite cuts the
         /// file back to it.
@@ -1736,6 +1740,7 @@ async fn run(
             ping_interval_ms,
             idle_timeout_ms,
             aggregate_interval_ms,
+            row_limit,
             wal_ceiling_mb,
             server_code,
             log_format: _,
@@ -1800,6 +1805,10 @@ async fn run(
                 ping_interval,
                 idle_timeout,
                 aggregate_interval: aggregate_interval_ms.map_or(defaults.aggregate_interval, std::time::Duration::from_millis),
+                row_limits: row_limit.map_or(defaults.row_limits, |rows| {
+                    let rows = usize::try_from(rows).unwrap_or(usize::MAX);
+                    ferrobase_data::RowLimits { snapshot_rows: rows, delta_entries: rows }
+                }),
             };
             let native = ferrobase::NativeServe {
                 platforms: native,

@@ -760,8 +760,12 @@ pub(crate) fn open_backend_checking(
         ping_interval: sync.ping_interval,
         idle_timeout: sync.idle_timeout,
         aggregate_interval: sync.aggregate_interval,
+        snapshot_rows: sync.row_limits.snapshot_rows,
+        delta_entries: sync.row_limits.delta_entries,
         ..Limits::default()
     };
+    // The database applies the row limits that the hub tells a client in `ready`.
+    let row_limits = limits.row_limits();
     let hub = Hub::with_config(HubConfig {
         limits,
         allowed_origins: sync.allowed_origins.clone(),
@@ -795,6 +799,7 @@ pub(crate) fn open_backend_checking(
         failed_job_retention: jobs.failed_retention,
         durability: Durability::Normal,
         wal_ceiling: storage.wal_ceiling,
+        row_limits,
         hook_limits: server_code.hooks(),
         hook_timer: timer,
         ..Options::default()

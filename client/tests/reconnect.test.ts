@@ -22,7 +22,13 @@ interface Frame {
     until?: unknown
     since?: number
     limit?: number
+    /** The limits of a `ready`. */
+    limits?: { maxSnapshotRows?: number }
 }
+
+// The row limit of the test server (`--row-limit`): the most rows of a snapshot and the most entries of a delta. Small, so
+// that a test passes it with a few rows. Each test here holds at most a few dozen rows below it.
+const ROW_LIMIT = 50
 
 /** What `untilNoneCollectable` reads of a live query collection. */
 interface Collectable {
@@ -103,7 +109,7 @@ describe('reconnect by sequence number on the real server', () => {
     beforeEach(async () => {
         sockets = []
         reports = []
-        server = await startServer()
+        server = await startServer({ rowLimit: ROW_LIMIT })
         proxy = await startProxy(Number(new URL(server.url).port))
     })
 
@@ -437,15 +443,17 @@ describe('reconnect by sequence number on the real server', () => {
         await all.preload()
         await untilChanged([all], () => all.toArray.length === 20)
         const first = socketAt(0)
+        // The server's row limit, from its `ready`: the delta and the snapshot limit have this one value.
+        const limit = first.received.find((frame) => frame.t === 'ready')?.limits?.maxSnapshotRows
+        expect(limit, 'the ready of the test server tells its row limit').toBe(ROW_LIMIT)
+        const rows = limit ?? ROW_LIMIT
 
         proxy.hold()
         proxy.cut()
         await untilSocket(first, () => first.closed)
-        // More than 10 000 changed rows: the delta falls back to a snapshot, which is above the
+        // More changed rows than the delta limit: the delta falls back to a snapshot, which is above the
         // snapshot limit, so the server refuses the resumed sub with too_many_rows.
-        for (let batch = 0; batch < 11; batch += 1) {
-            await bob.write(insertOps(Array.from({ length: 1000 }, (_, index) => note(`b${batch}-${index}`, 'bob'))))
-        }
+        await bob.write(insertOps(Array.from({ length: rows + 1 }, (_, index) => note(`b${String(index).padStart(5, '0')}`, 'bob'))))
         proxy.release()
 
         await untilEvent((listener) => notes.on('health:change', listener), () => notes.health.failureReason !== null)
