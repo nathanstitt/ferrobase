@@ -1,4 +1,4 @@
-import { helpTopics, navigation, resolveHelpImage, substituteHelpTokens } from '@ferrobase/client/packages'
+import { helpTopics, type NavigationEntry, navigation, resolveHelpImage, substituteHelpTokens } from '@ferrobase/client/packages'
 import packages from 'ferrobase:packages'
 import type { HelpModule } from 'ferrobase:packages'
 import { Link } from 'one'
@@ -8,7 +8,8 @@ import { serverUrl } from '../lib/server-url'
 
 // The client parts of the packages (flow packages): the nav entries of `ferrobase:packages` and the first help topic,
 // with its image and its body after the token substitution. The fixture's package has one route, `hello`.
-const entries = navigation(packages)
+// A package with no routes has no href: it gets no link, as in the example's nav (example/lib/package-nav.tsx).
+const entries = navigation(packages).filter((entry): entry is NavigationEntry & { href: string } => entry.href !== null)
 const topic = helpTopics(packages)[0]
 // Loaded when this page's module loads: `use` needs one promise for all renders.
 const topicModule: Promise<HelpModule | null> = topic === undefined ? Promise.resolve(null) : topic.load()
@@ -52,7 +53,7 @@ function NavLink({ name, label, href }: { name: string; label: string; href: str
 }
 
 export default function Packages() {
-    const links = entries.map((entry) => <NavLink key={entry.package} name={entry.package} label={entry.label} href={entry.href ?? ''} />)
+    const links = entries.map((entry) => <NavLink key={entry.package} name={entry.package} label={entry.label} href={entry.href} />)
     return (
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
             {links}
