@@ -434,6 +434,8 @@ struct TestRequests {
     hold_ends: bool,
     /// The attempts that stop there now.
     held_ends: usize,
+    /// The attempts whose begin went to their thread so far (`SharedTestCounts::begun_calls`).
+    begun: u64,
     /// The receiver of the last `Outgoing` that `__test.outgoing()` made: the test reads the chunks that the JS wrote.
     outgoing: Option<crate::side::OutgoingBody>,
     /// The `body.write` requests (call, request) that wait for their answer (`track_write`).
@@ -460,6 +462,9 @@ pub struct SharedTestCounts {
     /// The held limits of calls that started so far. A call reads the start of its limit (its first attempt, on the
     /// pool's timer) before its limit starts: after this count, a move of the timer is inside the limit.
     pub started_limits: u64,
+    /// The attempts whose begin went to their thread so far. A place comes before the begin of its call, from the task
+    /// of the caller: after this count, an end of the thread reaches the attempt as the end of its events.
+    pub begun_calls: u64,
 }
 
 /// What a new shared thread needs.
@@ -1384,6 +1389,8 @@ impl Place {
             thread_ended(shared, self.slot, &self.thread, "thread_ended");
             return Attempt::NotStarted;
         }
+        #[cfg(feature = "test-support")]
+        shared.threads.count_begun(&shared.changes);
         let mut guard = CutOnDrop { thread: self.thread.clone(), call: id, armed: true };
         let mut started = false;
         // The writer scope of this call (spec 8.6): its own, not its thread's. Its drop at the end of the attempt drops
@@ -1831,7 +1838,14 @@ impl Threads {
             held_requeues: state.tests.held,
             held_ends: state.tests.held_ends,
             started_limits: state.tests.started_limits,
+            begun_calls: state.tests.begun,
         }
+    }
+
+    /// Counts an attempt whose begin went to its thread.
+    fn count_begun(&self, changes: &crate::queue::Changes) {
+        self.state().tests.begun += 1;
+        changes.bump();
     }
 
     /// Sets or clears the hold of the attempts before they handle the end of their thread.
