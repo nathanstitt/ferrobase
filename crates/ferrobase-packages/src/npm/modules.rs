@@ -310,6 +310,30 @@ impl Modules {
         join_parts(&self.root.join(format!("{}@{}", name.dir_part(), version.as_str())).join("node_modules"), &parts)
     }
 
+    /// True when the entry of `row` is there and was made from the row's store entry: its stamp `.integrity` names that
+    /// entry and its `package.json` is the store's. The links are not compared, so an entry with the files of the row and
+    /// other edges (a scratch entry, the live entry) gives true; an entry of other bytes at the same name and version (a
+    /// republished version) gives false. A row that the npm layer refuses gives false.
+    #[must_use]
+    pub fn has_files_of(&self, store: &Store, row: &LockRow) -> bool {
+        let (Ok(name), Ok(version), Ok(integrity)) =
+            (NpmName::parse(&row.name), NpmVersion::parse(&row.version), Integrity::parse(&row.integrity))
+        else {
+            return false;
+        };
+        let entry = store.entry_dir(&integrity);
+        let stamp = entry.file_name().map(|hex| hex.to_string_lossy().into_owned()).unwrap_or_default();
+        self.has_stamped_files(&format!("{}@{}", name.dir_part(), version.as_str()), &owned_parts(&name), &entry, &stamp)
+    }
+
+    /// True when the entry `dir` has the stamp `stamp` and the `package.json` of the store entry `store` as its package
+    /// `parts`.
+    fn has_stamped_files(&self, dir: &str, parts: &[String], store: &Path, stamp: &str) -> bool {
+        let package = join_parts(&self.root.join(dir).join("node_modules"), parts);
+        fs::read_to_string(self.root.join(dir).join(STAMP)).is_ok_and(|text| text == stamp)
+            && same_file(&package.join("package.json"), &store.join("package.json"))
+    }
+
     /// Makes an entry for each row (hard links of the store's regular files, `symlink` again for its links, a link for
     /// each edge; `app` edges to `<app>/node_modules/<name>`), keeps each entry that equals its row, replaces by rename
     /// one that differs. Each row is checked before any entry is written.
@@ -417,12 +441,7 @@ impl Modules {
     /// `package.json` is the store's, and its links are the row's edges.
     fn is_complete(&self, planned: &Planned) -> bool {
         let modules = self.root.join(&planned.dir).join("node_modules");
-        let package = join_parts(&modules, &planned.parts);
-        let stamp = self.root.join(&planned.dir).join(STAMP);
-        if !fs::read_to_string(stamp).is_ok_and(|text| text == planned.stamp) {
-            return false;
-        }
-        if !same_file(&package.join("package.json"), &planned.store.join("package.json")) {
+        if !self.has_stamped_files(&planned.dir, &planned.parts, &planned.store, &planned.stamp) {
             return false;
         }
         let Ok(found) = Self::links_in(&modules, &planned.parts) else { return false };

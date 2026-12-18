@@ -328,10 +328,13 @@ fn root_rows(plan: &NpmPlan) -> anyhow::Result<Vec<(&Chosen, &LockRow, NpmVersio
 /// A store entry that is not there, or a write of the tree that fails.
 pub(crate) fn scratch_npm(source: &NpmSource, plan: &NpmPlan) -> anyhow::Result<()> {
     let modules = Modules::open(source.data())?;
-    // An entry that is there already is the live one (or an earlier scratch): nothing is replaced before the checks pass.
+    let store = source.store();
+    // An entry with the files of the row is the live one (or an earlier scratch): it is kept, so the live entry is not
+    // replaced before the checks pass. An entry of other bytes at the same name and version (a version that was published
+    // again) is replaced, so the plan reads the files of the row; the trim at the end makes the tree of the lock again.
     let alone: Vec<LockRow> = root_rows(plan)?
         .into_iter()
-        .filter(|(each, _, version)| !modules.package_dir(&each.npm, version).exists())
+        .filter(|(_, row, _)| !modules.has_files_of(store, row))
         .map(|(_, row, _)| LockRow { dependencies: "{}".to_string(), peers: "{}".to_string(), ..row.clone() })
         .collect();
     modules.materialize(source.store(), &alone, source.app())?;

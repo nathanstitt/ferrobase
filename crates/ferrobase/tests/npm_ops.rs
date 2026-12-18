@@ -990,6 +990,38 @@ async fn a_stored_token_reaches_the_registry() {
     assert!(!packuments.is_empty() && packuments.iter().all(|request| request.authorized), "{packuments:?}");
 }
 
+// ---- a republished version ----
+
+/// A module entry that is left from an earlier state (here: the rows of `todo` are gone from the database, its entry is
+/// not) is not used for the plan of a `name@version` whose bytes changed in the registry: the scratch makes a fresh entry,
+/// so the plan reads the new files (a migration now).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_plan_reads_a_republished_version_from_its_new_bytes() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    let env = registry_env(&registry);
+    fixture.op(&["install", "@acme/todo"], &env).done();
+    let conn = ferrobase_data::connection::open(fixture.data().join("db/data.sqlite")).unwrap();
+    conn.execute_batch("DELETE FROM _packages WHERE name = 'todo'; DELETE FROM _package_lock;").unwrap();
+    drop(conn);
+    let tree = fixture.module_tree();
+    assert!(tree.iter().any(|line| line.contains("todo@1.0.0/node_modules/@acme/todo/manifest.ts")), "{tree:#?}");
+
+    let republished = FakeVersion {
+        version: "1.0.0".to_string(),
+        files: vec![
+            package_json("@acme/todo", "1.0.0"),
+            file("manifest.ts", &manifest_ts("todo", "1.0.0", "", "")),
+            file("schema.ts", DEALS_1),
+            file("migrations/0001_init.sql", &INIT.replace("crm_deals", "todo_deals")),
+        ],
+        ..FakeVersion::default()
+    };
+    registry.publish(package("@acme/todo", vec![republished], "1.0.0"));
+    let value = fixture.op(&["install", "@acme/todo", "--dry-run"], &env).json();
+    assert_eq!(value["plan"]["up"], json!([["todo", "0001_init"]]), "{value}");
+}
+
 // ---- types of an operator npm peer ----
 
 /// The generated types of a local package whose optional peer the operator installed from npm import the peer's schema
