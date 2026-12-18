@@ -50,6 +50,8 @@ test-support = ["ferrobase-js/test-support"]
 ferrobase-packages = { path = ".", features = ["test-support"] }
 # RG5: the capture of the log events of the fetches.
 ferrobase-testlog = { path = "../ferrobase-testlog" }
+# The decls of the test packages (`tests/rust_decl.rs`, plan 4e RC0): `fbtest` has no client part, `fbclient` has one.
+ferrobase-pkg-fbtest = { path = "../ferrobase-pkg-fbtest" }
 proptest.workspace = true
 # `examples/record_npm.rs`: the sha1 check of a tarball that has no sha512 value (pre-flight F34).
 sha1 = { workspace = true }

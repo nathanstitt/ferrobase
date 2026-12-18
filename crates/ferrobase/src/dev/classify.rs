@@ -12,9 +12,45 @@ use ferrobase_data::PackageName;
 
 use super::change::{ChangeKind, FileChange};
 
+/// The client directories of one package, from its compiled manifest (ruling 16).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientDirs {
+    /// The package name.
+    pub package: String,
+    /// `client.routes`, relative to the package directory.
+    pub routes: Option<String>,
+    /// `client.help`, relative to the package directory.
+    pub help: Option<String>,
+    /// Each settings `component` (a module path in the package, no extension).
+    pub components: Vec<String>,
+}
+
+/// A Rust companion that is a watched root (ruling 17): a link to a directory outside `node_modules`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompanionRoot {
+    /// The real directory of the companion.
+    pub dir: PathBuf,
+    /// The link path where the build finds the companion (`<app>/node_modules/<npm>`, or above the app): the form of its
+    /// files in the module ids of an engine.
+    pub link: PathBuf,
+    /// The npm name: the app shows the files as `node_modules/<npm>/…`.
+    pub npm: String,
+    /// The name of the package that the companion serves (its entry in [`Layout::client`]).
+    pub package: String,
+    /// The real directory is inside the app: the app watch has its files, so no root is added. Its files still get the
+    /// client rules (a new route file is a Routes change), as those of a link to a place inside the app do
+    /// ([`Layout::inside`]).
+    pub inside: bool,
+}
+
 /// What the session knows about the app's files, for the classes.
 #[derive(Debug, Clone, Default)]
 pub struct Layout {
+    /// The client directories of each package with client parts, from the manifests of the last good load. A Rust
+    /// companion that is a watched root has its entry here too.
+    pub client: Vec<ClientDirs>,
+    /// The Rust companions that are watched roots ([`CompanionRoot`]).
+    pub companions: Vec<CompanionRoot>,
     /// The app directory, canonical.
     pub app: PathBuf,
     /// The real directory of each package that is a link to a place outside the app, with its name.
@@ -74,21 +110,52 @@ impl Classes {
     }
 }
 
+/// The directories that a package brings from outside the app, each with the link path where the build finds it.
+#[derive(Debug, Clone, Default)]
+pub struct LinkMap(Vec<(PathBuf, PathBuf)>);
+
+impl LinkMap {
+    /// The path of the file `path` as an engine's graph names its module. A file that a package brings from a directory
+    /// outside the app (a linked package, a companion that is a root) has the module id of its path through the link when
+    /// the entry imports it, and its real path when another file of the package imports it by a relative path. A change
+    /// event has the real path: each id in `modules` that names the file (a file can be a module under both ids, and both
+    /// must change), else `path`.
+    #[must_use]
+    pub fn module_paths(&self, path: &Path, modules: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+        let through_links = self.0.iter().filter_map(|(dir, link)| path.strip_prefix(dir).ok().map(|rest| link.join(rest)));
+        let mut ids: Vec<PathBuf> = std::iter::once(path.to_path_buf()).chain(through_links).filter(|id| modules.contains(id)).collect();
+        if ids.is_empty() {
+            ids.push(path.to_path_buf());
+        }
+        ids
+    }
+}
+
+impl Layout {
+    /// The link paths of the linked packages and of the companions that are roots.
+    #[must_use]
+    pub fn link_map(&self) -> LinkMap {
+        let packages = self.app.join("packages");
+        let linked = self.linked.iter().map(|(dir, name)| (dir.clone(), packages.join(name)));
+        LinkMap(linked.chain(self.companions.iter().map(|companion| (companion.dir.clone(), companion.link.clone()))).collect())
+    }
+}
+
 /// The path of `change` as the app shows it (`packages/notes/schema.ts` also for a linked package), or `None` outside
 /// the roots. The parts are joined with `/`.
 #[must_use]
 pub fn app_path(layout: &Layout, path: &Path) -> Option<String> {
     let (prefix, rest) = match path.strip_prefix(&layout.app) {
         Ok(rest) => (None, rest),
-        Err(_) => {
-            let (dir, name) = layout.linked.iter().find(|(dir, _)| path.starts_with(dir))?;
-            (Some(name), path.strip_prefix(dir).ok()?)
-        }
+        Err(_) => match layout.linked.iter().find(|(dir, _)| path.starts_with(dir)) {
+            Some((dir, name)) => (Some(vec!["packages".to_string(), name.clone()]), path.strip_prefix(dir).ok()?),
+            None => {
+                let companion = layout.companions.iter().find(|companion| path.starts_with(&companion.dir))?;
+                (Some(vec!["node_modules".to_string(), companion.npm.clone()]), path.strip_prefix(&companion.dir).ok()?)
+            }
+        },
     };
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(name) = prefix {
-        parts.extend(["packages".to_string(), name.clone()]);
-    }
+    let mut parts: Vec<String> = prefix.unwrap_or_default();
     for component in rest.components() {
         match component {
             Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
@@ -112,7 +179,67 @@ pub fn classify(layout: &Layout, change: &FileChange) -> Classes {
             classes = classes.union(classes_of(layout, &in_package, change));
         }
     }
+    for companion in &layout.companions {
+        if let Some(rest) = strip_fs_prefix(&change.path, &companion.dir) {
+            let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+            classes = classes.union(companion_classes(layout, &companion.package, &rest, change));
+        }
+    }
     classes
+}
+
+/// What a path of a client package adds to its classes (ruling 16): a route file that comes or goes, any change below the
+/// help directory (`help_only`: the Tailwind scan reads no help file), and a settings component that comes or goes.
+#[derive(Debug, Clone, Copy, Default)]
+struct ClientEffect {
+    routes: bool,
+    help_only: bool,
+}
+
+/// The effect of the file `rest` (parts below the package directory) of `package` on its classes.
+fn client_effect(layout: &Layout, package: &str, rest: &[&str], kind: ChangeKind) -> ClientEffect {
+    let Some(dirs) = layout.client.iter().find(|dirs| fold(&dirs.package) == fold(package)) else { return ClientEffect::default() };
+    let folded: Vec<String> = rest.iter().map(|part| fold(part)).collect();
+    let comes_or_goes = matches!(kind, ChangeKind::Create | ChangeKind::Delete);
+    let below = |dir: &Option<String>| {
+        dir.as_deref().is_some_and(|dir| {
+            let dir: Vec<String> = dir.split('/').filter(|part| !part.is_empty() && *part != ".").map(fold).collect();
+            !dir.is_empty() && folded.len() > dir.len() && folded.starts_with(&dir)
+        })
+    };
+    let name = folded.last().map_or("", String::as_str);
+    let is_route_file = name.ends_with(".ts") || name.ends_with(".tsx");
+    let in_routes = below(&dirs.routes);
+    let in_help = below(&dirs.help);
+    let component = comes_or_goes && dirs.components.iter().any(|component| component_matches(&folded.join("/"), component));
+    ClientEffect {
+        routes: (in_routes && ((comes_or_goes && is_route_file) || kind == ChangeKind::Delete)) || in_help || component,
+        help_only: in_help,
+    }
+}
+
+/// Whether `file` (a path below the package directory) is the settings component `component`: the path without its
+/// extension and without one platform part equals the component path.
+fn component_matches(file: &str, component: &str) -> bool {
+    let Some(stem) = ["ts", "tsx", "js", "jsx"].iter().find_map(|extension| file.strip_suffix(&format!(".{extension}"))) else {
+        return false;
+    };
+    let plain = ["web", "native", "ios", "android"].iter().find_map(|platform| stem.strip_suffix(&format!(".{platform}"))).unwrap_or(stem);
+    let component = component.trim_start_matches("./");
+    plain == fold(component)
+}
+
+/// The classes of the file `rest` (parts below the directory) of a Rust companion that is a watched root. The app shows
+/// the file as `node_modules/<npm>/…`, which no other rule reads. A client file is web code; the Tailwind scan may read
+/// it, so an extra style build only costs time.
+fn companion_classes(layout: &Layout, package: &str, rest: &[&str], change: &FileChange) -> Classes {
+    if rest.is_empty() || is_ignored(rest) {
+        return Classes::default();
+    }
+    let effect = client_effect(layout, package, rest, change.kind);
+    let name = fold(rest[rest.len() - 1]);
+    let style_read = layout.style_read.contains(&change.path);
+    Classes { routes: effect.routes, web: true, style: style_read || (!effect.help_only && !name.ends_with(".css")), ..Classes::default() }
 }
 
 /// The classes of the path `parts` (relative to the app) of `change`.
@@ -173,8 +300,11 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     let web = !config && !server_code && !migration && !mail;
     // The class scan of Tailwind reads no CSS file; a CSS file is an input only when a stylesheet read it.
     let scanned = !name.ends_with(".css") && layout.scan_dirs.iter().any(|dir| strip_fs_prefix(&in_app, dir).is_some());
-    let style = (web && scanned) || style_read;
-    Classes { config, routes, public, server, web, style }
+    // A client file of a package (ruling 16). A help file is no input of the stylesheet scan.
+    let client =
+        if package && parts.len() >= 3 { client_effect(layout, parts[1], &parts[2..], change.kind) } else { ClientEffect::default() };
+    let style = (web && scanned && !client.help_only) || style_read;
+    Classes { config, routes: routes || client.routes, public, server, web, style }
 }
 
 /// A name that is never a file of the app's code: a temporary name of an editor ([`is_editor_temporary`]), a hidden
@@ -207,7 +337,7 @@ fn is_editor_temporary(name: &str) -> bool {
 
 /// `name` as the file system of the app compares it: macOS (APFS, HFS+) ignores the case of a name by default, Linux
 /// does not.
-fn fold(name: &str) -> String {
+pub(super) fn fold(name: &str) -> String {
     if cfg!(target_os = "macos") { name.to_lowercase() } else { name.to_string() }
 }
 
@@ -232,6 +362,19 @@ mod tests {
 
     fn layout() -> Layout {
         Layout {
+            client: vec![ClientDirs {
+                package: "notes".into(),
+                routes: Some("routes".into()),
+                help: Some("help".into()),
+                components: vec!["settings/general".into()],
+            }],
+            companions: vec![CompanionRoot {
+                dir: "/w/companion/notes-client".into(),
+                link: "/w/app/node_modules/@acme/notes-client".into(),
+                npm: "@acme/notes-client".into(),
+                package: "notes".into(),
+                inside: false,
+            }],
             app: "/w/app".into(),
             linked: vec![("/w/linked/notes".into(), "notes".into())],
             inside: vec![],
@@ -329,6 +472,42 @@ mod tests {
         assert_eq!(classes("web").union(classes("style")), classes("web style"));
     }
 
+    /// Ruling 16 (D1): the client files of a package have their classes: a route file that comes or goes, any change of
+    /// a help file, and a settings component that comes or goes are Routes (a full build, then a reload).
+    #[test]
+    fn client_files_have_their_classes() {
+        use ChangeKind::{Create, Delete, Update};
+        let rows: &[(&str, ChangeKind, &str)] = &[
+            ("packages/notes/routes/x.tsx", Create, "routes web style"),
+            ("packages/notes/routes/x.tsx", Update, "web style"),
+            ("packages/notes/routes/x.tsx", Delete, "routes web style"),
+            ("packages/notes/help/a.md", Update, "routes web"),
+            ("packages/notes/help/images/a.png", Create, "routes web"),
+            ("packages/notes/settings/general.native.tsx", Create, "routes web style"),
+            ("packages/notes/settings/general.native.tsx", Update, "web style"),
+            ("packages/notes/settings/general.tsx", Delete, "routes web style"),
+            ("packages/notes/settings/other.tsx", Create, "web style"),
+            // A package with no client directories has the classes of any file of a package.
+            ("packages/extra/routes/x.tsx", Create, "web style"),
+            ("/w/linked/notes/routes/x.tsx", Create, "routes web style"),
+            ("/w/linked/notes/help/a.md", Update, "routes web"),
+            // The companion of a Rust package, a watched root: its files are shown as `node_modules/<npm>/…`.
+            ("/w/companion/notes-client/routes/x.tsx", Create, "routes web style"),
+            ("/w/companion/notes-client/routes/x.tsx", Update, "web style"),
+            ("/w/companion/notes-client/help/a.md", Update, "routes web"),
+            ("/w/companion/notes-client/settings/general.web.tsx", Create, "routes web style"),
+            ("/w/companion/notes-client/settings/other.tsx", Create, "web style"),
+            ("/w/companion/notes-client/node_modules/m/index.js", Update, ""),
+        ];
+        let wrong = wrong_rows(&layout(), rows);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        let layout = layout();
+        assert_eq!(
+            app_path(&layout, Path::new("/w/companion/notes-client/routes/x.tsx")).as_deref(),
+            Some("node_modules/@acme/notes-client/routes/x.tsx")
+        );
+    }
+
     #[test]
     fn a_package_directory_that_is_added_or_removed_is_server() {
         let layout = layout();
@@ -349,6 +528,8 @@ mod tests {
     fn a_path_goes_to_each_class_that_it_can_change() {
         use ChangeKind::{Create, Delete, Update};
         let layout = Layout {
+            client: vec![],
+            companions: vec![],
             app: "/w/app".into(),
             linked: vec![],
             inside: vec![("/w/app/shared/notes".into(), "notes".into())],
@@ -405,6 +586,8 @@ mod tests {
     /// The layout of the probes of the review of Task 18: a plain Tailwind entry in the app root scans the app root.
     fn layout_of_review_18() -> Layout {
         Layout {
+            client: vec![],
+            companions: vec![],
             app: "/w/app".into(),
             linked: vec![],
             inside: vec![("/w/app/shared/notes".into(), "notes".into())],
@@ -534,6 +717,30 @@ mod tests {
         let got = classify(&layout(), &FileChange { path: path_of("Packages/notes/Schema.ts"), kind: ChangeKind::Update });
         let expected = if cfg!(target_os = "macos") { classes("server web style") } else { classes("web") };
         assert_eq!(got, expected);
+    }
+
+    /// A file of a linked package or of a companion root can be a module under its real path or under its path through the
+    /// link: a change event has the real path.
+    #[test]
+    fn a_module_path_is_the_id_that_the_engine_has() {
+        let layout = layout().link_map();
+        let real_route = PathBuf::from("/w/linked/notes/routes/x.tsx");
+        let through_link = PathBuf::from("/w/app/packages/notes/routes/x.tsx");
+        let by_link: BTreeSet<PathBuf> = [through_link.clone()].into();
+        let by_real: BTreeSet<PathBuf> = [real_route.clone()].into();
+        assert_eq!(layout.module_paths(&real_route, &by_link), std::slice::from_ref(&through_link));
+        assert_eq!(layout.module_paths(&real_route, &by_real), std::slice::from_ref(&real_route));
+        let both: BTreeSet<PathBuf> = [through_link.clone(), real_route.clone()].into();
+        assert_eq!(layout.module_paths(&real_route, &both), [real_route.clone(), through_link], "both modules change");
+        assert_eq!(layout.module_paths(&real_route, &BTreeSet::new()), [real_route], "no module: the path as it is");
+        let companion = PathBuf::from("/w/companion/notes-client/routes/x.tsx");
+        let linked_companion: BTreeSet<PathBuf> = [PathBuf::from("/w/app/node_modules/@acme/notes-client/routes/x.tsx")].into();
+        assert_eq!(
+            layout.module_paths(&companion, &linked_companion),
+            [PathBuf::from("/w/app/node_modules/@acme/notes-client/routes/x.tsx")]
+        );
+        let elsewhere = PathBuf::from("/w/app/lib/a.ts");
+        assert_eq!(layout.module_paths(&elsewhere, &by_link), [elsewhere]);
     }
 
     #[test]

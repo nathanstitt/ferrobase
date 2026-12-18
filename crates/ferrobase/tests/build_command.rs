@@ -130,6 +130,34 @@ fn json_success_has_the_manifest_the_out_path_the_times_and_the_warnings() {
     assert!(stdout(&output).ends_with("}\n"));
 }
 
+/// E6 (plan 4e, Task 4): the command gives the client parts of the manifests to the build, so a package whose manifest
+/// names `client.routes` is mounted at `/<package>/`. With no `client.routes` the same files give no mount.
+#[test]
+fn ferrobase_build_mounts_the_routes() {
+    let app = example_copy();
+    write(app.path(), "packages/notes/routes/index.tsx", "export default function Index() { return 'MARKER_NOTES_INDEX' }\n");
+    write(app.path(), "packages/notes/routes/[id].tsx", "export default function Note() { return 'MARKER_NOTES_ID' }\n");
+    let out = tempfile::tempdir().unwrap();
+    let output = build(app.path(), &out.path().join("web"), &["--json"]);
+    assert_eq!(output.status.code(), Some(0), "stdout: {}\nstderr: {}", stdout(&output), stderr(&output));
+    let result = json(&output);
+    let routes = &result["routes"];
+    for route in ["/notes/index", "/notes/[id]"] {
+        let chunk = routes[route].as_str().unwrap_or_else(|| panic!("no route {route}: {routes}"));
+        let text = std::fs::read_to_string(out.path().join("web").join(chunk)).unwrap();
+        assert!(text.contains("MARKER_NOTES_"), "{route}: {chunk}");
+    }
+    let manifest: Value = serde_json::from_slice(&std::fs::read(out.path().join("web/build.json")).unwrap()).unwrap();
+    assert_eq!(manifest["routes"], *routes);
+
+    // The twin: a package with no `routes` directory mounts nothing.
+    let plain = example_copy();
+    std::fs::remove_dir_all(plain.path().join("packages/notes/routes")).unwrap();
+    let output = build(plain.path(), &out.path().join("plain"), &["--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(json(&output)["routes"].as_object().unwrap().keys().all(|route| !route.starts_with("/notes")));
+}
+
 #[test]
 fn warnings_go_to_stderr_and_also_into_the_json() {
     let out = tempfile::tempdir().unwrap();

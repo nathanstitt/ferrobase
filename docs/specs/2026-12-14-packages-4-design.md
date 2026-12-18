@@ -708,6 +708,8 @@ Built in 4c: the rows `crates/ferrobase-migrate/src/run.rs` (the down text in th
 
 Built in 4f: the row `ferrobase-js` (capability checks).
 
+Built in 4e: the rows `dev/classify.rs` (the web part of the manifest) and `ferrobase-build` (package mounts, `ferrobase:packages`, the native module list).
+
 Built in 4g: no row (4g adds code; it changes no row of the table).
 
 ## 21. Sequence of a typical install
@@ -1093,3 +1095,73 @@ Sub-part 4g (npm source, store and solver) made these decisions. Where one diffe
 **Codes (ruling 24)**
 
 - The public codes of 4g: `npm_name`, `npm_version`, `npm_range`, `npm_spec`, `npm_spec_unsupported`, `npm_registry_not_tls`, `npm_tarball_url`, `npm_not_found`, `npm_no_version`, `npm_auth`, `npm_fetch_failed`, `npm_too_large`, `npm_metadata`, `npm_integrity_missing`, `npm_integrity_mismatch`, `tarball_entry`, `tarball_too_large`, `tarball_format`, `npm_peer_conflict`, `npm_platform`, `npm_case_conflict`, `npm_dependency_is_package`, `npm_not_a_package`, `npm_name_mismatch`, `npm_package_missing`, `npm_version_needed`, `npm_pin_missing`, `package_store_missing`, `manifest_peer_sources`, `package_list`, `npm_lock_edge`, `npm_lock_duplicate`, the check name `prebuilds` of `server_native_addon`, and the codes of this section that already existed (`package_name_taken`, `peer_missing`, `no_solution`, `package_installed`). The warnings are `npm_overrides_ignored`, `npm_install_script_skipped`, `npm_peer_range_unmet`, `npm_peer_unmet`, `npm_duplicate_of_app`, `npm_optional_skipped`, `npm_deprecated`, `npm_name_changed` and `npm_pin_out_of_range`. `package_source_later` stays for a bare name that is not a Rust package of the binary.
+
+Sub-part 4e (client code) made these decisions. Where one differs from the text above, this section decides. The plan is `docs/plans/2026-12-17-packages-4e.md`; "ruling n" is a ruling of that plan. The README section "Packages: client code" has the user rules.
+
+**The build inputs and the manifest**
+
+- Ruling 2: the client parts of the packages reach each build on `CompileWatch` (`with_client_packages`, `set_client_packages`), beside the server entries. `backend::set_watch_packages` fills both. A build with no client packages mounts no package.
+- Ruling 3 (accepted as the owner decision of 2026-12-17, ruling 59): a Rust package can carry client parts. This changes 5.2 and 12.2. `PackageDecl` gets `client: Option<ClientDecl>`: the npm name of a companion package that holds the client files, and `routes`, `help` (paths in the companion), `nav`, `settings`, `native_modules` and `help_tokens`. An installed Rust package whose companion is not installed stops each client build with `rust_client_missing`.
+- Ruling 4: `client.routes` has the default `routes`, and `client.help` the default `help`, each only when the directory exists.
+- Ruling 21: `ferrobase package check` does not run the client checks. Each client build runs them.
+- Ruling 31: a `client.routes`, `client.help` or settings `component` with a part that starts with `.` or is `node_modules` is `manifest_client`.
+
+**Routes (14.1)**
+
+- Ruling 5: the routes of a package `p` mount at `/<p>/` with the One key `/app/p/<path>`. The package's `_layout` wraps its routes, and the shell's root layout wraps the package. No file is written into `app/`.
+- Ruling 6: `route_conflict_package` covers a shell route whose first segment after the groups is the name of a package that mounts routes. A package with no routes reserves nothing. This narrows 14.1 ("a package name").
+- Ruling 58: a package that mounts routes cannot be named `index`, `status`, `message`, `hot` or `symbolicate` (`route_conflict_package` with a reason).
+- Ruling 31: the walk of a routes directory skips hidden files and `node_modules` (warning `route_file_ignored`). Rulings 31 and 32: the entry of a package route goes through the read rule of the package and the server-code guard.
+- Ruling 38, changed by the review of Task 11: `ClientPackage.dir` is a link path, never the canonical one. A companion is found where Node's lookup finds it (the app's `node_modules` or one above the app); its labels go through that link, never through a store path. A companion must be a directory of its own (`rust_client_dir`); a companion path in the decl must be a directory inside it (`rust_client_path`); a companion that moved since the load is `rust_client_moved`.
+- Ruling 39: one pre-check at the start of each client build (web, native, dev web, dev native): `rust_client_missing`, then `native_module_missing`, then the companion checks.
+- Review of Task 14: a dynamic segment cannot use a param name that React Navigation reserves (`screen`, `params`, `initial`, `state`, `path`, `pop`); such a route file is `invalid_route_file`.
+- Ruling 60: an inactive Rust package (12.4) mounts its client parts; its API answers 503.
+
+**The read rule of client code (14.1)**
+
+- Rulings 7 and 33: a file of a package is app code. It may read its own files, npm files by a bare name, and the schema graph of a required peer. Each other target in a package directory, and each file of the app outside `packages/`, is `client_cross_package_import`, by any path (relative, bare name, link). The owner of the target decides first. The shell keeps its rule. A package reaches the connection through the provider (ruling 26).
+- Ruling 8: a bare import from a linked package with no `node_modules` above it resolves from the app root.
+- Review of Task 14 (the one-copy rule): a build has one copy of `react`, `react-dom`, `react-native`, `@ferrobase/client`, `@tanstack/db` and `@tanstack/react-db`. A bare import of one of them from a file outside the app, or from a file of a client package (a package directory or a companion, in the app or outside it), resolves from the app's `package.json`. A package that needs its own copy cannot have one. The final review of 4e adds a backstop: a build that resolves two copies of one of them (two package roots) stops with `client_package_two_copies`, which names the package and the two copies by their paths relative to the app.
+
+**The module `ferrobase:packages` (14.2)**
+
+- Ruling 9: the module exports `packages` (also the default): each package with routes, `nav`, a settings screen or a help topic, in name order, as `{ name, version, mount, nav, settings, help }`. Settings screens and help topics are lazy imports. The type of a settings component is the app's, through `ClientTypes`.
+- Ruling 10: `ferrobase:packages/file/<name>/<path>` names a file of a package with the resolver's platform rules. A settings component that does not resolve is `settings_component_missing`.
+- Review of Task 15: the route files of an operator package (outside the app) are imported through `ferrobase:packages/file/…` in web, native and dev builds. A virtual name that the route table does not mount is refused. A dev page never sees such a name or a path outside the app. The final review of 4e makes this true for each module: the dev engines (web and native, the first build and each patch) write each module id that leaves the app as the name of the production source map (`node_modules/<package>/<path>`), or as a made-up name `@m/<n>`. A web build with no minify has no `// <path>` line at the start of a module.
+- Ruling 12: help topics are in `order`, then in topic id order; the settings screens are in manifest order. `navigation(packages)` sorts by `nav.order`, `label`, `name`.
+- Ruling 20: server code that imports `ferrobase:packages` fails the server bundle.
+
+**Help**
+
+- Ruling 11: the help topic format (`<id>.md`, front matter `title`, `summary`, `tags`, `order`, `hiddenWhen`, `help_topic_invalid`, `help_file_ignored`, `help_empty`). tinycld's `keyPrefix` becomes `hiddenWhen`.
+- Rulings 22 to 25: cross-links `help://<package>:<topic>` (`help_link_unknown`), images and their dark twins (`help_image_invalid`), tokens (`{{server-host}}` and `client.helpTokens`; `help_token_taken`, `help_token_unknown`; a token with no value gives `your-<token>`), and the shortcut glyphs. The final pass: the glyphs give `Ctrl+Shift+S` (with `+`), and every form of Markdown code keeps its glyphs.
+- Rulings 29 and 34: `hiddenWhen` names a `bool` setting of the topic's own package (`help_condition_unknown`). Ruling 35: `hiddenWhen` is no access control; the body of a hidden topic is in the public bundle.
+- Rulings 28, 36 and 37: `GET /api/packages/help-values` (a core route; `packages` is a reserved API segment) answers a signed-in user with the declared tokens and the named conditions, from the settings of the start. It never reads a secret. Each start (`serve`, `serve --prebuilt`, `dev`) reads the condition keys from the help files, not from a build. A setting that a token or a condition names is readable by each signed-in user.
+- Review of Task 12 and the final pass: the help values follow the live generation. An operation computes them for its set, a `SIGHUP` reload for the help files of its build, and `dev` at each backend load. A help directory that cannot be read fails open: its conditions are absent, and the topics show.
+- Ruling 27: the help search uses tinycld's weights.
+
+**The client package**
+
+- Rulings 26 and 57: `@ferrobase/client/react` gives `createFerrobaseContext`, `FerrobaseProvider`, `useFerrobase` (`ferrobase_provider_missing`) and `useFerrobaseCollection({ package?, collection })`. The cache is a field of the value. React is an optional peer of `@ferrobase/client`. The final pass: the cache key holds the collection handle, `package: 'core'` is refused, `usePackage(name)` binds one package, and a new connection needs a new value.
+
+**Native modules (14.3)**
+
+- Ruling 13: `native_module_missing` (reason `not_listed` or `not_installed`) at each client build, web included, so a web-only app must list its packages' native modules too. A hoisted or linked module is installed. The final pass: an app `package.json` that is not JSON is `package_json_invalid`.
+- Ruling 14: `native.json` gets `nativeModules` (absent when empty, so the bundle ids stay).
+- Ruling 15: `added_native_modules(current, new)` is the one comparison.
+- Ruling 19: the native check of an operation. Step 1 reads each active line and the `nativeModules` of its current release. A line with an added module refuses the plan with `native_modules_changed` unless `--new-store-binary` (`newStoreBinary`); then step 7 retires each such line after the release. With no `--native`, and on the direct path, the check is skipped with `native_check_skipped`. The plan JSON gets `nativeModules`. The final review of 4e: the check reads the store leniently and judges only the lines of its channel and platforms. A checked active line whose current update does not verify refuses the plan with `native_line_unreadable` (naming the line), unless `--new-store-binary`, which retires it.
+- Ruling 62 (ruling 19a): step 1 decides which lines changed, and step 7 does not decide again. A line whose fingerprint is the one that the app gives a bundle of the line is not changed: it needs no flag, and step 7 never retires it, also when its release fails. A fingerprint that cannot be computed matches no line.
+
+**Dev (spec 18)**
+
+- Ruling 16: the classes of client files. A Create or a Delete of a route file, any change under a help directory, and a Create or a Delete of a settings component are Routes. A change of the client packages after a backend load makes the batch Routes.
+- Rulings 17 and 42: the watched roots follow the package set with no restart (`WatchControl`, `linked_packages_changed`). Nothing under `node_modules` is watched: a link made by hand there needs a restart of `dev`.
+- Ruling 41: the owners of client files are part of the route state, made again at each full build.
+
+**Sync**
+
+- Review of Task 14: the row limits of a sync read (10 000 rows of a snapshot, 10 000 entries of a delta) are limits of each server, not constants. The hidden test flag `serve --row-limit` (1 to 10 000) sets a smaller limit.
+
+**The example (spec 19)**
+
+- Ruling 18: `example/packages/notes` has routes, a settings screen and help topics, and the shell has the navigation, the settings pages and the help hub, and mounts `FerrobaseProvider`. No shell file names a package.

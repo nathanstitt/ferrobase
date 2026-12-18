@@ -90,6 +90,7 @@ e2e-native/fixture/app/index.tsx
 e2e-native/fixture/app/location.tsx
 e2e-native/fixture/app/memo.tsx
 e2e-native/fixture/app/native-views.tsx
+e2e-native/fixture/app/packages.tsx
 e2e-native/fixture/app/q6.tsx
 e2e-native/fixture/app/queue.tsx
 e2e-native/fixture/app/second.tsx
@@ -110,13 +111,19 @@ e2e-native/fixture/lib/platform.web.ts
 e2e-native/fixture/lib/render-log.ts
 e2e-native/fixture/lib/server-url.ts
 example/app/_layout.tsx
+example/app/help/[package]/[topic].tsx
+example/app/help/index.tsx
 example/app/index.tsx
 example/app/invite.tsx
 example/app/memo.tsx
+example/app/settings/[package]/[id].tsx
+example/app/settings/index.tsx
 example/app/sign-in.tsx
 example/lib/auth.ts
 example/lib/db.ts
+example/lib/help-view.tsx
 example/lib/latest-load.ts
+example/lib/package-nav.tsx
 example/lib/queue-storage.native.ts
 example/lib/queue-storage.web.ts
 example/lib/render-log.ts

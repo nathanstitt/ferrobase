@@ -6,8 +6,9 @@ use ferrobase_data::{PackageName, Peers, Schema};
 use ferrobase_js::Catalogue;
 
 use crate::manifest::{
-    ClientParts, CompiledManifest, ConfigKey, ConfigType, Ctx, MANIFEST_FORMAT, ManifestError, PackageKind, SecretKey, capabilities_of,
-    check_description, check_name, check_settings, clip, is_listener_name,
+    ClientParts, CompiledManifest, ConfigKey, ConfigType, Ctx, HelpTokenSource, MANIFEST_FORMAT, ManifestError, Nav, PackageKind,
+    SecretKey, SettingsScreen, capabilities_of, check_client, check_description, check_name, check_native_modules, check_settings, clip,
+    is_listener_name, is_native_module, is_plain_relative,
 };
 use crate::version::{PackageVersion, VersionRange};
 
@@ -87,6 +88,59 @@ pub struct PackageDecl {
     /// True when `RustPackage::seed` gives a seed (plan 4d, ruling 24). The decl says it because the binary reads it before
     /// it makes a context: a package that says `true` and gives no seed fails the run with `seed_missing`.
     pub has_seed: bool,
+    /// The client parts (ruling 3 of plan 4e): routes, navigation, settings screens and help in a companion npm package.
+    /// `None` for a package with no client part.
+    pub client: Option<ClientDecl>,
+}
+
+/// One navigation entry of a Rust package.
+#[derive(Debug, Clone, Copy)]
+pub struct NavDecl {
+    /// The text of the entry, 1 to 64 characters.
+    pub label: &'static str,
+    /// The icon name, 1 to 64 bytes of `[a-z0-9-]`.
+    pub icon: &'static str,
+    /// The place in the navigation.
+    pub order: i64,
+}
+
+/// One settings screen of a Rust package; `component` is a module path in the companion.
+#[derive(Debug, Clone, Copy)]
+pub struct SettingsDecl {
+    /// The id, `^[a-z][a-z0-9-]{0,31}$`, unique in the package.
+    pub id: &'static str,
+    /// The text of the screen, 1 to 64 characters.
+    pub label: &'static str,
+    /// The module path, relative to the companion's root.
+    pub component: &'static str,
+}
+
+/// The client parts of a Rust package (ruling 3 of plan 4e): its files are in the companion npm package `npm`.
+#[derive(Debug, Clone, Copy)]
+pub struct ClientDecl {
+    /// The npm name of the companion (`@ferrobase/fbclient-client`).
+    pub npm: &'static str,
+    /// The routes directory, relative to the companion's root.
+    pub routes: Option<&'static str>,
+    /// The help directory, relative to the companion's root.
+    pub help: Option<&'static str>,
+    /// The navigation entry.
+    pub nav: Option<NavDecl>,
+    /// The settings screens, in order.
+    pub settings: &'static [SettingsDecl],
+    /// The native modules of the client.
+    pub native_modules: &'static [&'static str],
+    /// The help tokens (ruling 30): each names a `string` key of the decl's `config`.
+    pub help_tokens: &'static [HelpTokenDecl],
+}
+
+/// One help token of a Rust package.
+#[derive(Debug, Clone, Copy)]
+pub struct HelpTokenDecl {
+    /// The token name, `^[a-z][a-z0-9-]{0,31}$`, not `server-host`.
+    pub name: &'static str,
+    /// The short key of a `string` setting of the decl's `config`.
+    pub setting: &'static str,
 }
 
 /// The capabilities of a Rust package, as `&'static` data. Its listener names are the `listeners` of the decl.
@@ -120,6 +174,7 @@ pub fn compile_rust(decl: &PackageDecl) -> Result<CompiledManifest, ManifestErro
     let fetch = decl.capabilities.fetch.iter().map(|host| (*host).to_string()).collect();
     let listen = decl.listeners.iter().map(|listener| listener.name.to_string()).collect();
     let capabilities = capabilities_of(&ctx, fetch, decl.capabilities.sql, listen)?;
+    let (client, native_modules) = client_of(&ctx, decl, &config)?;
 
     Ok(CompiledManifest {
         format_version: MANIFEST_FORMAT,
@@ -137,9 +192,54 @@ pub fn compile_rust(decl: &PackageDecl) -> Result<CompiledManifest, ManifestErro
         config,
         secrets,
         capabilities,
-        client: ClientParts::default(),
-        native_modules: Vec::new(),
+        client,
+        native_modules,
     })
+}
+
+/// The client parts and the native modules of `decl`, checked with the rules of a JS manifest (rulings 3, 30 and 31 of
+/// plan 4e). The npm name of the companion stays in the decl: the stored form has no Rust-only fact.
+fn client_of(ctx: &Ctx, decl: &PackageDecl, config: &BTreeMap<String, ConfigKey>) -> Checked<(ClientParts, Vec<String>)> {
+    let Some(client) = decl.client else { return Ok((ClientParts::default(), Vec::new())) };
+    let fail = |field: &str, message: String| ctx.err("manifest_client", field, message);
+    if !is_native_module(client.npm) {
+        return Err(fail("client.npm", format!("\"{}\" is not the name of an npm package (at most 214 bytes)", clip(client.npm))));
+    }
+    // A JS manifest's paths are checked against its directory; a companion is not on this machine at compile time, so
+    // the form is checked here and the directory at each client build (`rust_client_path`).
+    for (field, path) in [("client.routes", client.routes), ("client.help", client.help)] {
+        if path.is_some_and(|path| !is_plain_relative(path)) {
+            return Err(fail(field, "the path is not a relative path of normal parts with / (at most 255 bytes)".to_string()));
+        }
+    }
+    if client.help_tokens.len() > MAX_ENTRIES {
+        return Err(fail("client.helpTokens", format!("more than {MAX_ENTRIES} tokens")));
+    }
+    let mut help_tokens = BTreeMap::new();
+    for token in client.help_tokens {
+        let source = HelpTokenSource { setting: token.setting.to_string() };
+        if help_tokens.insert(token.name.to_string(), source).is_some() {
+            return Err(fail(&format!("client.helpTokens.{}", clip(token.name)), "the token is given two times".to_string()));
+        }
+    }
+    let parts = ClientParts {
+        routes: client.routes.map(str::to_string),
+        nav: client.nav.map(|nav| Nav { label: nav.label.to_string(), icon: nav.icon.to_string(), order: nav.order }),
+        settings: client
+            .settings
+            .iter()
+            .map(|screen| SettingsScreen {
+                id: screen.id.to_string(),
+                label: screen.label.to_string(),
+                component: screen.component.to_string(),
+            })
+            .collect(),
+        help: client.help.map(str::to_string),
+        help_tokens,
+    };
+    check_client(ctx, &parts, config)?;
+    let native_modules = check_native_modules(ctx, client.native_modules.iter().map(|module| (*module).to_string()).collect())?;
+    Ok((parts, native_modules))
 }
 
 /// `pkg.<package>.<key>`.

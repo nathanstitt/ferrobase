@@ -21,7 +21,7 @@ fn start_error(what: &str, error: &OtaError) -> anyhow::Error {
 
 /// The fingerprint that the app gives a bundle of `platform` with the link set of `manifest` (iOS) — the value of a
 /// `serve --native` build of the bundle — or the reason that it cannot be computed.
-fn app_fingerprint(app: &Path, platform: Platform, manifest: &ferrobase_build::NativeManifest) -> Result<String, BuildError> {
+pub(crate) fn app_fingerprint(app: &Path, platform: Platform, manifest: &ferrobase_build::NativeManifest) -> Result<String, BuildError> {
     let version = ferrobase_build::BYTECODE_VERSION;
     match (platform, &manifest.ios_link_set) {
         (Platform::Ios, Some(set)) => ferrobase_build::update_fingerprint(app, platform, version, set),
@@ -96,11 +96,13 @@ fn link_set_file_differs(app: &Path, dir: &Path, bundle_fingerprint: &str) -> Op
 /// the import or the release (`ios_link_set_missing`, `ios_group_not_linked`, `plain_js_refused`, …).
 ///
 /// `server_entries`: the manifest `server` entries of the app's packages, which the caller loaded already; the guard of
-/// each build uses them. `schema_version` is the schema version of this server: each bundle that this start builds
-/// defines it for its client (a prebuilt directory has what its builder gave).
+/// each build uses them. `client_packages`: the client parts of the packages, which the caller loaded already (ruling 2).
+/// `schema_version` is the schema version of this server: each bundle that this start builds defines it for its client
+/// (a prebuilt directory has what its builder gave).
 pub async fn release_at_start(
     app: &Path,
     server_entries: &ferrobase_build::ServerEntries,
+    client_packages: &ferrobase_build::ClientPackages,
     data: &Path,
     native: &NativeServe,
     now: u64,
@@ -134,7 +136,7 @@ pub async fn release_at_start(
             to_build.push(*platform);
         }
     }
-    let inputs = NativeBuildInputs { data, server_entries, schema_version };
+    let inputs = NativeBuildInputs { data, server_entries, client_packages, schema_version };
     let built = build_native_for(app, &to_build, &data.join("native"), inputs).await?;
     bundles.extend(built.into_iter().map(|bundle| (bundle.platform, bundle.dir)));
     let mut released = Vec::new();
@@ -208,6 +210,8 @@ pub struct NativeBuildInputs<'a> {
     pub data: &'a Path,
     /// The manifest `server` entries of the app's packages, for the guard of each build.
     pub server_entries: &'a ferrobase_build::ServerEntries,
+    /// The client parts of the app's packages, for the routes, the help and the read rule of each build (ruling 2).
+    pub client_packages: &'a ferrobase_build::ClientPackages,
     /// The schema version of the set that the bundles are for: each bundle defines it for its client.
     pub schema_version: &'a str,
 }
@@ -262,7 +266,9 @@ pub async fn build_native_for(
             cancel: Cancel::new(),
             react_compiler: ReactCompiler::FromApp,
             cache: Some(inputs.data.join("cache")),
-            watch: CompileWatch::default().with_server_entries(inputs.server_entries.clone()),
+            watch: CompileWatch::default()
+                .with_server_entries(inputs.server_entries.clone())
+                .with_client_packages(inputs.client_packages.clone()),
             known_bytecode,
             schema_version: Some(inputs.schema_version.to_string()),
         };

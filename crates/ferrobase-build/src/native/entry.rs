@@ -1,7 +1,14 @@
 //! One's native entry (`virtual:one-entry-native`): React Native's environment, the native WebSocket,
 //! and `createApp` with the route table of the platform.
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use super::NativeMode;
-use crate::routes::Route;
+use crate::client_packages::{ClientOwners, ClientPackage};
+use crate::diagnostic::Diagnostic;
+use crate::error::BuildError;
+use crate::packages_module::{PackageIds, PackagesModules};
+use crate::routes::{Route, RouteMounts, RouteScan, route_import, route_table_entries};
 
 /// The specifier of the entry, and its resolved id.
 pub(crate) const ENTRY: &str = "virtual:one-entry-native";
@@ -9,6 +16,46 @@ pub(crate) const ENTRY_RESOLVED: &str = "\0one-entry-native";
 
 fn json_string(text: &str) -> String {
     serde_json::to_string(text).expect("a string always serializes")
+}
+
+/// The native entry of a build: its source and the places that its route files must be in. A full build of dev mode
+/// replaces both together, so the plugin never judges a route file by the places of another table.
+#[derive(Debug, Default)]
+pub(crate) struct NativeEntry {
+    /// The source of the entry ([`entry_module`]).
+    pub(crate) code: String,
+    /// The places of the route files of the packages.
+    pub(crate) mounts: RouteMounts,
+    /// The packages by canonical directory: the read rule of their client code.
+    pub(crate) owners: ClientOwners,
+    /// The source of `ferrobase:packages` (`crate::packages_module`).
+    pub(crate) packages_code: String,
+    /// The source of each help module, by `<package>/<topic>`.
+    pub(crate) help_modules: BTreeMap<String, String>,
+    /// What the plugin resolves and checks the ids of `ferrobase:packages` with.
+    pub(crate) package_ids: PackageIds,
+    /// The warnings of the help directories: the build adds them to its warnings.
+    pub(crate) help_warnings: Vec<Diagnostic>,
+}
+
+impl NativeEntry {
+    /// The entry of the routes of `scan` in `app`, for the packages `client`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`RouteMounts::of`] and of the help topics of the packages ([`PackagesModules::of`]).
+    pub(crate) fn of(app: &Path, scan: &RouteScan, mode: NativeMode, client: &[ClientPackage]) -> Result<Self, BuildError> {
+        let PackagesModules { code, help, warnings, ids } = PackagesModules::of(app, client)?;
+        Ok(Self {
+            packages_code: code,
+            help_modules: help,
+            package_ids: ids,
+            help_warnings: warnings,
+            code: entry_module(&scan.routes, mode),
+            mounts: RouteMounts::of(app, &scan.routes, client)?,
+            owners: ClientOwners::new(app, client)?,
+        })
+    }
 }
 
 /// The source of the native entry, from the routes of one platform (`routes::scan_routes_for`).
@@ -30,17 +77,16 @@ pub(crate) fn entry_module(routes: &[Route], mode: NativeMode) -> String {
             (if fast_refresh { super::dev_stubs::preamble_import() } else { "" }, super::dev_stubs::shell_import())
         }
     };
-    let path = |file: &std::path::Path| file.to_string_lossy().replace('\\', "/");
-    let mut table: Vec<(String, String)> = Vec::new();
-    for route in routes {
-        let file = path(&route.file);
-        table.push((file.clone(), format!("() => import({})", json_string(&format!("./{file}")))));
-        if let Some(fallback) = &route.fallback {
-            table.push((path(fallback), "() => Promise.resolve({})".to_string()));
-        }
-    }
-    table.sort();
-    let table: String = table.iter().map(|(file, load)| format!("  {}: {load},\n", json_string(&format!("/{file}")))).collect();
+    let table: String = route_table_entries(routes)
+        .iter()
+        .map(|(key, file)| {
+            let load = match file {
+                Some(file) => format!("() => import({})", json_string(&route_import(file))),
+                None => "() => Promise.resolve({})".to_string(),
+            };
+            format!("  {}: {load},\n", json_string(&format!("/{key}")))
+        })
+        .collect();
     format!(
         "{first}import * as ReactNativeEnvironment from 'react-native/setup-env';\n\
          {shell}import NativeWebSocket from 'react-native/Libraries/WebSocket/WebSocket';\n\
@@ -64,9 +110,11 @@ mod tests {
         Route {
             pattern: String::new(),
             route: String::new(),
+            key: file.to_string(),
             file: PathBuf::from(file),
             kind: RouteKind::Page,
             layouts: Vec::new(),
+            fallback_key: fallback.map(ToString::to_string),
             fallback: fallback.map(PathBuf::from),
         }
     }

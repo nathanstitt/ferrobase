@@ -294,6 +294,10 @@ fn the_default_limits_of_the_prefetch_are_those_of_the_spec() {
     let limits = Limits::default();
     assert_eq!(limits.expand, ExpandLimits::default());
     assert_eq!(limits.expand.back_relation_rows, MAX_BACK_RELATION_ROWS);
+    // A node has at most `snapshot_rows` rows: 10 000 in production, the test's own limit in a test.
+    assert_eq!(limits.expand_limits(), ExpandLimits { node_rows: MAX_SNAPSHOT_ROWS, ..ExpandLimits::default() });
+    let small = Limits { snapshot_rows: 7, ..Limits::default() };
+    assert_eq!(small.expand_limits(), ExpandLimits { node_rows: 7, ..ExpandLimits::default() });
     assert_eq!((limits.prefetch, limits.prefetch_rows, MAX_PREFETCH_ROWS), (true, 100, 100));
 }
 
@@ -704,11 +708,11 @@ async fn a_node_of_a_dependent_collection_is_left_out_with_the_nodes_under_it() 
     );
 }
 
-/// The left-out rule with the bounds of `Limits::expand`: a node above `node_rows` rows has no entry, nor has a
-/// node under it; a node that would pass `bytes` has none either.
+/// The left-out rule with the bounds of the limits: a node above `snapshot_rows` rows has no entry, nor has a
+/// node under it; a node that would pass `expand.bytes` has none either.
 #[tokio::test]
 async fn a_node_above_the_bounds_of_the_limits_is_left_out_with_the_nodes_under_it() {
-    let limits = Limits { expand: ExpandLimits { node_rows: 3, ..ExpandLimits::default() }, ..Limits::default() };
+    let limits = Limits { snapshot_rows: 3, ..Limits::default() };
     let server = serve_with(limits).await;
     let seq = fill(&server);
     let mut client = Client::connect(server.port, &test_id("bob")).await;

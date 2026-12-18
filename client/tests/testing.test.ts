@@ -31,6 +31,8 @@ beforeAll(() => {
         join(app, 'packages/notes/manifest.ts'),
         "export default { name: 'notes', version: '1.0.0', description: 'Notes of the harness', peerVersions: { ferrobase: '*', kinds: '*' }, server: 'server/index.ts' }\n"
     )
+    // The example's help uses the token `notes-host`, which only the client part of its own manifest declares.
+    rmSync(join(app, 'packages/notes/help'), { recursive: true })
     execFileSync(binary, ['types', '--app', app], { stdio: ['ignore', 'ignore', 'inherit'] })
     execFileSync(binary, ['build', '--app', app, '--out', web], { stdio: ['ignore', 'ignore', 'inherit'] })
 })

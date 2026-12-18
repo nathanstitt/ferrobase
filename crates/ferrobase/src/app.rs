@@ -10,7 +10,7 @@ use ferrobase_data::{PackageGrants, PackageName, PackageRow, Schema, grants::Gra
 use ferrobase_js::{Catalogue, CatalogueError, PoolSettings};
 use ferrobase_packages::{
     grants::asked_of,
-    manifest::{CompiledManifest, ManifestError},
+    manifest::{CompiledManifest, ConfigType, ManifestError},
     npm::{AppPin, NpmName},
     rust::compile_rust,
     rust_package::{RustPackage, RustPackages},
@@ -696,6 +696,90 @@ pub fn npm_pins(app: &Path) -> anyhow::Result<Vec<AppPin>> {
     Ok(pins)
 }
 
+/// The client parts of `packages` of the app in `dir`, in name order (see [`App::client_packages`]).
+pub(crate) fn client_packages_of(dir: &Path, packages: &[Package]) -> ferrobase_build::ClientPackages {
+    let mut found: Vec<_> = packages.iter().filter_map(|package| client_package_of(dir, package)).collect();
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found
+}
+
+/// Where the client files of a package are.
+struct ClientDir {
+    /// The directory, a link path.
+    dir: PathBuf,
+    /// The npm name of the companion of a Rust package.
+    companion: Option<String>,
+    /// The npm name of a companion that is not installed.
+    missing: Option<String>,
+}
+
+/// The directory of the client files of `package`. `None` for a Rust package with no client part.
+fn client_dir_of(app: &Path, package: &Package) -> Option<ClientDir> {
+    let npm = match &package.source {
+        // An npm package of the base set is read through its link `<app>/node_modules/<npm>` (ruling 38 of plan 4e), never
+        // through the place in a store of the app's package manager. An operator package from npm is in the module tree
+        // of the data directory, outside the app: its bare imports resolve from its canonical place in the tree.
+        PackageSource::Npm { npm, .. } if package.origin == Origin::App => {
+            let mut dir = app.join("node_modules");
+            dir.extend(npm.path_parts());
+            return Some(ClientDir { dir, companion: None, missing: None });
+        }
+        PackageSource::Local { dir } | PackageSource::Npm { dir, .. } => {
+            return Some(ClientDir { dir: dir.clone(), companion: None, missing: None });
+        }
+        PackageSource::Rust(rust) => rust.decl().client?.npm,
+    };
+    // Where Node's lookup finds the companion: the app's `node_modules` or one above it (a hoisted workspace). The link
+    // path, never the canonical place in a store: the build reads the files through it.
+    let (dir, missing) = match ferrobase_build::companion_link(app, npm) {
+        Ok(Some(link)) => (link, None),
+        Ok(None) => (app.join("node_modules").join(npm), Some(npm.to_string())),
+        Err(error) => {
+            // The check at the start of each build looks again and stops with this read error.
+            tracing::warn!(package = %package.name, npm, %error, "the companion npm package of a Rust package cannot be read");
+            (app.join("node_modules").join(npm), None)
+        }
+    };
+    Some(ClientDir { dir, companion: Some(npm.to_string()), missing })
+}
+
+/// The client parts of one package; `None` for a Rust package with no client part.
+fn client_package_of(app: &Path, package: &Package) -> Option<ferrobase_build::ClientPackage> {
+    let ClientDir { dir, companion, missing: companion_missing } = client_dir_of(app, package)?;
+    let manifest = &package.manifest;
+    let name = package.name.as_str();
+    let full_key = |key: &str| format!("pkg.{name}.{key}");
+    let client = &manifest.client;
+    Some(ferrobase_build::ClientPackage {
+        name: name.to_string(),
+        version: manifest.version.clone(),
+        dir,
+        companion,
+        companion_missing,
+        routes: client.routes.clone(),
+        nav: client.nav.as_ref().map(|nav| ferrobase_build::ClientNav {
+            label: nav.label.clone(),
+            icon: nav.icon.clone(),
+            order: nav.order,
+        }),
+        settings: client
+            .settings
+            .iter()
+            .map(|screen| ferrobase_build::ClientSettings {
+                id: screen.id.clone(),
+                label: screen.label.clone(),
+                component: screen.component.clone(),
+            })
+            .collect(),
+        help: client.help.clone(),
+        native_modules: manifest.native_modules.clone(),
+        schema: manifest.schema.clone(),
+        required_peers: manifest.required_peers().into_iter().map(str::to_string).collect(),
+        help_tokens: client.help_tokens.iter().map(|(token, source)| (token.clone(), full_key(&source.setting))).collect(),
+        config_bools: manifest.config.iter().filter(|(_, key)| key.key_type == ConfigType::Bool).map(|(key, _)| full_key(key)).collect(),
+    })
+}
+
 impl App {
     /// Loads the base set of `packages/*` (each manifest, checked as a set, in dependency order) and the merged schema of
     /// their `schema.ts` files, with `manager_roles` (the setting `auth.managerRoles`) in the core rules. The core text
@@ -743,6 +827,14 @@ impl App {
         let (schema, texts) = crate::schema::compiled_schemas_with_files(dir, &packages, read, manager_roles).await?;
         let compiled = texts.into_iter().map(|(name, json)| (name.to_string(), json)).collect();
         Ok(App { dir: dir.to_path_buf(), schema, packages, compiled, rust })
+    }
+
+    /// The client parts of each package of the app, in name order (ruling 3): each JS package, and each Rust package whose
+    /// decl has a client part, with its companion `<app>/node_modules/<npm>` (the link path, ruling 38). An inactive Rust
+    /// package is in the list too (ruling 60): the build does not know the state.
+    #[must_use]
+    pub fn client_packages(&self) -> ferrobase_build::ClientPackages {
+        client_packages_of(&self.dir, &self.packages)
     }
 
     /// The registries of the installed Rust packages, in dependency order (ruling 20). The core declares none, and an

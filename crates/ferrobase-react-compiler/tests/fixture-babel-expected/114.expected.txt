@@ -1,213 +1,65 @@
 import { c as _c } from "react/compiler-runtime";
-import { useRouter } from 'one';
-import { useEffect, useState } from 'react';
-import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
-import { auth } from '../lib/auth';
-
-/** The message of a failure, for the page. */
-function messageOf(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause);
-}
-
-// The token of the invite link: the server's mail and the CLI give `…/invite#token=…`. The fragment never reaches a
-// server log or a `Referer` header (1c spec 15.2).
-function inviteToken(): string | null {
-  return auth.tokenFromLocation(globalThis.location?.hash ?? '');
-}
-
-/** Takes the fragment out of the address bar, and keeps the router's history state. */
-function removeFragment() {
-  const location = globalThis.location;
-  if (location === undefined || location.hash === '') return;
-  globalThis.history?.replaceState(globalThis.history.state, '', location.pathname + location.search);
-}
-
-// The token is read one time, when the page loads, and kept in memory only: the page then takes it out of the address
-// bar, so that it is not in the history, a bookmark or a copied address (review 23, item 4). The router writes its first
-// address (with the fragment) in an effect of its own, which runs after the effects of the page in the same commit; so
-// the page removes the fragment in a task after that commit.
-function useInviteToken() {
+import { findHelpTopic } from '@ferrobase/client/packages';
+import packages from 'ferrobase:packages';
+import { useParams } from 'one';
+import { Suspense } from 'react';
+import { StyleSheet, Text, View } from 'react-native';
+import { HelpView } from '../../../lib/help-view';
+function MissingTopic() {
   const $ = _c(1);
-  const [token] = useState(inviteToken);
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = [];
+    t0 = <View style={styles.screen} testID="help-missing"><Text>No help topic has this name.</Text></View>;
     $[0] = t0;
   } else {
     t0 = $[0];
   }
-  useEffect(_temp, t0);
-  return token;
+  return t0;
 }
 
-// The form's state and its submit: R20 through `auth.acceptInvite`. The user is then signed in, and the notes page
-// shows. A pending step (a second factor) is not in this example: the page says so.
-function _temp() {
-  const task = setTimeout(removeFragment, 0);
-  return () => clearTimeout(task);
-}
-function useAcceptInvite() {
-  const $ = _c(10);
-  const router = useRouter();
-  const token = useInviteToken();
-  const [name, setName] = useState("");
-  const [password, setPassword] = useState("");
-  const [problem, setProblem] = useState("");
-  let t0;
-  if ($[0] !== name || $[1] !== password || $[2] !== router || $[3] !== token) {
-    t0 = () => {
-      if (token === null) {
-        setProblem("The link has no invite token");
-        return;
-      }
-      auth.acceptInvite(token, name, password).then(answer => {
-        if ("session" in answer) {
-          router.replace("/");
-        } else {
-          setProblem("This account needs a second factor, which this example does not have");
-        }
-      }, cause => setProblem(messageOf(cause)));
-    };
-    $[0] = name;
-    $[1] = password;
-    $[2] = router;
-    $[3] = token;
-    $[4] = t0;
-  } else {
-    t0 = $[4];
-  }
-  const submit = t0;
+// A topic by its link: also a topic that the server's conditions hide from the hub (ruling 29).
+export default function HelpTopicPage() {
+  const $ = _c(6);
+  const params = useParams();
+  const t0 = `${params.package ?? ""}:${params.topic ?? ""}`;
   let t1;
-  if ($[5] !== name || $[6] !== password || $[7] !== problem || $[8] !== submit) {
-    t1 = {
-      name,
-      setName,
-      password,
-      setPassword,
-      problem,
-      submit
-    };
-    $[5] = name;
-    $[6] = password;
-    $[7] = problem;
-    $[8] = submit;
-    $[9] = t1;
-  } else {
-    t1 = $[9];
-  }
-  return t1;
-}
-interface ProblemProps {
-  message: string;
-}
-function Problem(t0) {
-  const $ = _c(2);
-  const {
-    message
-  } = t0;
-  if (message === "") {
-    return null;
-  }
-  let t1;
-  if ($[0] !== message) {
-    t1 = <Text style={styles.error} testID="invite-error">{message}</Text>;
-    $[0] = message;
+  if ($[0] !== t0) {
+    t1 = findHelpTopic(packages, t0);
+    $[0] = t0;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  return t1;
-}
-
-/** The page of an invite link: the invited person sets a name and a password, and is signed in. */
-export default function Invite() {
-  const $ = _c(18);
-  const form = useAcceptInvite();
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = <Text style={styles.heading}>Accept the invite</Text>;
-    $[0] = t0;
-  } else {
-    t0 = $[0];
-  }
-  let t1;
-  if ($[1] !== form.name || $[2] !== form.setName) {
-    t1 = <TextInput style={styles.input} value={form.name} onChangeText={form.setName} placeholder="Name" testID="invite-name" />;
-    $[1] = form.name;
-    $[2] = form.setName;
-    $[3] = t1;
-  } else {
-    t1 = $[3];
+  const topic = t1;
+  if (topic === undefined) {
+    let t2;
+    if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+      t2 = <MissingTopic />;
+      $[2] = t2;
+    } else {
+      t2 = $[2];
+    }
+    return t2;
   }
   let t2;
-  if ($[4] !== form.password || $[5] !== form.setPassword || $[6] !== form.submit) {
-    t2 = <TextInput style={styles.input} value={form.password} onChangeText={form.setPassword} placeholder="Password" secureTextEntry={true} onSubmitEditing={form.submit} testID="invite-password" />;
-    $[4] = form.password;
-    $[5] = form.setPassword;
-    $[6] = form.submit;
-    $[7] = t2;
+  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = <Text style={styles.screen}>Loading</Text>;
+    $[3] = t2;
   } else {
-    t2 = $[7];
+    t2 = $[3];
   }
   let t3;
-  if ($[8] === Symbol.for("react.memo_cache_sentinel")) {
-    t3 = <Text>Accept</Text>;
-    $[8] = t3;
+  if ($[4] !== topic) {
+    t3 = <Suspense fallback={t2}><HelpView topic={topic} /></Suspense>;
+    $[4] = topic;
+    $[5] = t3;
   } else {
-    t3 = $[8];
+    t3 = $[5];
   }
-  let t4;
-  if ($[9] !== form.submit) {
-    t4 = <Pressable style={styles.button} onPress={form.submit} testID="invite-submit">{t3}</Pressable>;
-    $[9] = form.submit;
-    $[10] = t4;
-  } else {
-    t4 = $[10];
-  }
-  let t5;
-  if ($[11] !== form.problem) {
-    t5 = <Problem message={form.problem} />;
-    $[11] = form.problem;
-    $[12] = t5;
-  } else {
-    t5 = $[12];
-  }
-  let t6;
-  if ($[13] !== t1 || $[14] !== t2 || $[15] !== t4 || $[16] !== t5) {
-    t6 = <View style={styles.screen} testID="invite">{t0}{t1}{t2}{t4}{t5}</View>;
-    $[13] = t1;
-    $[14] = t2;
-    $[15] = t4;
-    $[16] = t5;
-    $[17] = t6;
-  } else {
-    t6 = $[17];
-  }
-  return t6;
+  return t3;
 }
 const styles = StyleSheet.create({
   screen: {
-    padding: 16,
-    gap: 8,
-    maxWidth: 400
-  },
-  heading: {
-    fontSize: 24,
-    fontWeight: '600'
-  },
-  input: {
-    borderWidth: 1,
-    borderColor: '#999',
-    padding: 8
-  },
-  button: {
-    borderWidth: 1,
-    borderColor: '#999',
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    alignSelf: 'flex-start'
-  },
-  error: {
-    color: '#b00020'
+    padding: 16
   }
 });

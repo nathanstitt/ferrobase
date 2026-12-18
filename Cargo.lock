@@ -1865,6 +1865,7 @@ dependencies = [
  "ferrobase-data",
  "ferrobase-js",
  "ferrobase-packages",
+ "ferrobase-pkg-fbtest",
  "ferrobase-testlog",
  "flate2",
  "futures-util",

@@ -339,6 +339,7 @@ mod tests {
         top_level_paths: &[],
         capabilities: CapabilitiesDecl { fetch: &[], sql: false },
         has_seed: false,
+        client: None,
     };
 
     struct Listening;

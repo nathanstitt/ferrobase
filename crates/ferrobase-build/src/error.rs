@@ -19,6 +19,36 @@ pub struct CrossPackageImport {
     pub other: String,
 }
 
+/// Why a native module of a package is missing (`BuildError::NativeModuleMissing`, ruling 13 of plan 4e).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeModuleReason {
+    /// No `dependencies`, `peerDependencies` or `devDependencies` of the app's `package.json` lists the module.
+    NotListed,
+    /// The app lists the module, and its `node_modules` does not have it.
+    NotInstalled,
+}
+
+impl NativeModuleReason {
+    /// The reason as a text: `not_listed` or `not_installed`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NativeModuleReason::NotListed => "not_listed",
+            NativeModuleReason::NotInstalled => "not_installed",
+        }
+    }
+
+    /// What is wrong and what to do, after "which".
+    fn text(self) -> &'static str {
+        match self {
+            NativeModuleReason::NotListed => {
+                "the app's package.json does not list in dependencies, peerDependencies or devDependencies; add it and build the store binary again"
+            }
+            NativeModuleReason::NotInstalled => "the app's node_modules does not have; install it and build the store binary again",
+        }
+    }
+}
+
 /// Why `build_web`, `build_server_bundle_with_files` or `build_schema_bundle` failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -79,6 +109,92 @@ pub enum BuildError {
         first: String,
         /// The second file, relative to the app.
         second: String,
+    },
+    /// A route of the shell at the mount of a package that mounts routes (ruling 6), or a package whose name a path of
+    /// the core already holds (ruling 58).
+    #[error("route_conflict_package: {file} {reason}")]
+    RouteConflictPackage {
+        /// The package.
+        package: String,
+        /// The route file of the shell, or the routes directory of the package (ruling 58), relative to the app.
+        file: String,
+        /// What is wrong with the file: the text after the file name in the message.
+        reason: String,
+    },
+    /// A native module that a package needs (spec 14.3, ruling 13) is not in the app's `package.json` or is not
+    /// installed.
+    #[error("native_module_missing: the package {package} needs the native module {module}, which {}", reason.text())]
+    NativeModuleMissing {
+        /// The package that needs the module.
+        package: String,
+        /// The module.
+        module: String,
+        /// Not listed or not installed.
+        reason: NativeModuleReason,
+    },
+    /// The app's `package.json` is not a JSON object, so the build cannot read the modules that it lists.
+    #[error("package.json: {reason}")]
+    AppPackageJson {
+        /// What is wrong.
+        reason: String,
+    },
+    /// The app installs a Rust package whose client parts are in a companion npm package that the app does not have
+    /// (plan 4e, rulings 3 and 39).
+    #[error(
+        "rust_client_missing: the package {package} has client parts in the npm package {npm}, which is not installed; add it to package.json"
+    )]
+    RustClientMissing {
+        /// The Rust package.
+        package: String,
+        /// The npm name of its companion.
+        npm: String,
+    },
+    /// A client build resolved two copies of one package of which it has one copy (React and its renderers, the client,
+    /// TanStack DB): an npm package that holds its own copy, for example. Each copy is named by its link path relative
+    /// to the app.
+    #[error(
+        "client_package_two_copies: the build has two copies of {package}: {copies} (imported by {importer}); a client build has one copy of React, the client and TanStack DB: remove the second copy"
+    )]
+    ClientPackageTwoCopies {
+        /// The npm name.
+        package: String,
+        /// The copy that the build resolved first and the other copy: `<first> and <second>` (one field, so that the error
+        /// type stays small).
+        copies: String,
+        /// The file whose import resolved to the other copy.
+        importer: String,
+    },
+    /// The lookup of a client build finds a Rust package's companion at another place than the load of the app found it:
+    /// the install changed in between. The build does not read the old place.
+    #[error(
+        "rust_client_moved: the npm package {npm} of the package {package} is now at another place than when the packages were read (the install changed); build again"
+    )]
+    RustClientMoved {
+        /// The Rust package.
+        package: String,
+        /// The npm name of its companion.
+        npm: String,
+    },
+    /// The directory of a Rust package's companion is the app, holds the app, or is, holds or is inside the directory of
+    /// another package: a companion is a directory of its own.
+    #[error(
+        "rust_client_dir: the companion npm package of the package {package} leads to a directory that is or holds {other}, or is inside it; a companion must be a directory of its own"
+    )]
+    RustClientDir {
+        /// The Rust package.
+        package: String,
+        /// `the app`, or the name of the other package.
+        other: String,
+    },
+    /// The `routes` or `help` of a Rust package's client part is not a directory inside its companion (ruling 39).
+    #[error(
+        "rust_client_path: the {field} directory of the package {package} is not a directory inside its companion npm package; publish the companion with it, or remove it from the decl"
+    )]
+    RustClientPath {
+        /// The Rust package.
+        package: String,
+        /// `routes` or `help`.
+        field: &'static str,
     },
     /// A file under `app/` that One's router refuses, for example `+name.tsx` or `(group).tsx`.
     #[error("the route file {file} is not valid: {reason}")]
@@ -203,6 +319,13 @@ pub enum BuildError {
         .0.importer, .0.package, .0.import, .0.other
     )]
     ServerCrossPackageImport(Box<CrossPackageImport>),
+    /// A client file of one package imports a file of another package, or a file of the app outside `packages/`
+    /// (`other` is `the app` then). The schema of a required peer is the one file graph that a package may read.
+    #[error(
+        "client_cross_package_import: {} (package {}) imports {}, a file of {}; a client file of a package may import its own files, npm modules and the schema of a required peer",
+        .0.importer, .0.package, .0.import, .0.other
+    )]
+    ClientCrossPackageImport(Box<CrossPackageImport>),
     /// A file that is no file of a package (an npm module, or a file of the app outside `packages/`) imports
     /// `ferrobase:server`: the module is the instance of one package.
     #[error(
@@ -443,6 +566,71 @@ pub enum BuildError {
         /// The path of the file in the package, with `/`.
         file: String,
     },
+    /// A help file of a package that the build refuses: a wrong id, front matter that is not valid (the reason names the
+    /// line), a file over 256 KiB, or a link out of the package (ruling 11).
+    #[error("help_topic_invalid: {file}: {reason}")]
+    HelpTopic {
+        /// The help file, relative to the app.
+        file: String,
+        /// What is wrong with it: the text after the file name in the message.
+        reason: String,
+    },
+    /// A `help://<package>:<topic>` link of a topic that names no topic of the set (ruling 22).
+    #[error("help_link_unknown: {file} links to {link}, which is no help topic of the packages of this app")]
+    HelpLink {
+        /// The topic file, relative to the app.
+        file: String,
+        /// The link as written.
+        link: String,
+    },
+    /// A relative image link of a topic that climbs out of the help directory or names no image file (ruling 24).
+    #[error("help_image_invalid: {file}: the image {image} is not an image file below the help directory of its package")]
+    HelpImage {
+        /// The topic file (or the image file, when the file is refused by the read rule), relative to the app.
+        file: String,
+        /// The image as written.
+        image: String,
+    },
+    /// A `{{token}}` of a topic that is not `server-host` and that no package of the set declares (ruling 23).
+    #[error("help_token_unknown: {file} uses the token {{{{{token}}}}}, which is not server-host and which no package declares")]
+    HelpToken {
+        /// The topic file, relative to the app.
+        file: String,
+        /// The token name.
+        token: String,
+    },
+    /// Two packages of the set declare one help token (ruling 23).
+    #[error("help_token_taken: the help token {token} is declared by the packages {}; a token belongs to one package", .packages.join(", "))]
+    HelpTokenTaken {
+        /// The token name.
+        token: String,
+        /// The packages that declare it, sorted.
+        packages: Vec<String>,
+    },
+    /// A `hiddenWhen` of a topic that is no `bool` setting of the package of the topic (rulings 29 and 34).
+    #[error("help_condition_unknown: {file} has hiddenWhen {setting}, which is no bool setting of its own package")]
+    HelpCondition {
+        /// The topic file, relative to the app.
+        file: String,
+        /// The `hiddenWhen` as written.
+        setting: String,
+    },
+    /// The `component` of a settings screen resolves to no file of its package (ruling 10).
+    #[error(
+        "settings_component_missing: the settings screen {id} of the package {package} names the component {component}, which resolves to no file of the package"
+    )]
+    SettingsComponentMissing {
+        /// The package name.
+        package: String,
+        /// The id of the settings screen.
+        id: String,
+        /// The component as the manifest gives it, relative to the package directory.
+        component: String,
+        /// The file of the app that declares the screen: `packages/<package>/manifest.ts`, or the `package.json` of the
+        /// companion of a Rust package (`node_modules/<npm>/package.json`), whose decl is in the binary. A `Box<str>`
+        /// keeps the variant smaller than `FileRefused`, so that `BuildError` keeps its size.
+        file: Box<str>,
+    },
     /// A package's `manifest.ts` does not exist, does not parse, or imports a name or a file that is not there.
     #[error("the manifest {file} cannot be built: {}", reasons.join("; "))]
     ManifestBundle {
@@ -620,11 +808,20 @@ impl BuildError {
             BuildError::SeedShape { .. } => "seed_shape",
             BuildError::ServerFieldsStale { .. } => "server_fields_stale",
             BuildError::ServerCrossPackageImport(_) => "server_cross_package_import",
+            BuildError::ClientCrossPackageImport(_) => "client_cross_package_import",
             BuildError::ServerImportOutsidePackage { .. } => "server_import_outside_package",
             BuildError::ServerDirRemoved => "server_dir_removed",
             BuildError::ServerExternalImport { .. } => "server_external_import",
             BuildError::ServerRequire { .. } => "server_require",
             BuildError::RouteConflict { .. } => "route_conflict",
+            BuildError::RouteConflictPackage { .. } => "route_conflict_package",
+            BuildError::NativeModuleMissing { .. } => "native_module_missing",
+            BuildError::AppPackageJson { .. } => "package_json_invalid",
+            BuildError::RustClientMissing { .. } => "rust_client_missing",
+            BuildError::RustClientMoved { .. } => "rust_client_moved",
+            BuildError::ClientPackageTwoCopies { .. } => "client_package_two_copies",
+            BuildError::RustClientPath { .. } => "rust_client_path",
+            BuildError::RustClientDir { .. } => "rust_client_dir",
             BuildError::InvalidRouteFile { .. } => "invalid_route_file",
             BuildError::MissingPlatformFallback { .. } => "missing_platform_fallback",
             BuildError::ServerCodeImported { .. } => "server_code_imported",
@@ -652,6 +849,13 @@ impl BuildError {
             BuildError::ManifestImport { .. } => "manifest_import",
             BuildError::ManifestBundle { .. } => "manifest_bundle_failed",
             BuildError::PackageFileOutside { .. } => "package_file_outside",
+            BuildError::HelpTopic { .. } => "help_topic_invalid",
+            BuildError::HelpLink { .. } => "help_link_unknown",
+            BuildError::HelpImage { .. } => "help_image_invalid",
+            BuildError::HelpToken { .. } => "help_token_unknown",
+            BuildError::HelpTokenTaken { .. } => "help_token_taken",
+            BuildError::HelpCondition { .. } => "help_condition_unknown",
+            BuildError::SettingsComponentMissing { .. } => "settings_component_missing",
             BuildError::Native(_) => "native_build_failed",
             BuildError::NativeTransform { .. } => "native_transform",
             BuildError::StalePatch { .. } => "stale_patch",
@@ -706,6 +910,7 @@ impl BuildError {
             }
             BuildError::RouteConflict { first, .. } => vec![whole(Some(first))],
             BuildError::InvalidRouteFile { file, .. }
+            | BuildError::RouteConflictPackage { file, .. }
             | BuildError::MigrationStepShape { file, .. }
             | BuildError::SeedShape { file, .. }
             | BuildError::MissingPlatformFallback { file, .. }
@@ -720,8 +925,19 @@ impl BuildError {
             | BuildError::PatchPackage { file, .. }
             | BuildError::NativeAsset { file, .. }
             | BuildError::ReactCompilerOtherReact { file, .. }
+            | BuildError::ClientPackageTwoCopies { importer: file, .. }
+            | BuildError::HelpTopic { file, .. }
+            | BuildError::HelpLink { file, .. }
+            | BuildError::HelpImage { file, .. }
+            | BuildError::HelpToken { file, .. }
+            | BuildError::HelpCondition { file, .. }
             | BuildError::IosLinkSetInvalid { file, .. } => vec![whole(Some(file))],
             BuildError::PackageFileOutside { package, file } => vec![whole(Some(&format!("packages/{package}/{file}")))],
+            // The component names no file: the diagnostic names the file that declares the screen.
+            BuildError::SettingsComponentMissing { file, .. } => vec![whole(Some(file.as_ref()))],
+            BuildError::RustClientMissing { .. } | BuildError::RustClientMoved { .. } | BuildError::AppPackageJson { .. } => {
+                vec![whole(Some("package.json"))]
+            }
             BuildError::ServerNodeBuiltin { chain, .. }
             | BuildError::ServerNativeAddon { chain, .. }
             | BuildError::ServerExternalImport { chain, .. }
@@ -733,7 +949,7 @@ impl BuildError {
             | BuildError::ServerImportOutsidePackage { importer }
             | BuildError::UnsupportedImport { importer, .. }
             | BuildError::FileRefused { importer, .. } => vec![whole(Some(importer))],
-            BuildError::ServerCrossPackageImport(found) => vec![whole(Some(&found.importer))],
+            BuildError::ServerCrossPackageImport(found) | BuildError::ClientCrossPackageImport(found) => vec![whole(Some(&found.importer))],
             BuildError::Public { path, .. } => vec![whole(Some(&format!("public/{path}")))],
             BuildError::ServerFieldsStale { file, .. } => vec![whole(Some(file))],
             BuildError::ServerDirRemoved => vec![whole(Some("server"))],
@@ -743,6 +959,10 @@ impl BuildError {
             | BuildError::NoEntryChunk
             | BuildError::Cancelled
             | BuildError::PackageMissing { .. }
+            | BuildError::NativeModuleMissing { .. }
+            // The decl of a Rust package is in the binary: no file of the app names the path.
+            | BuildError::RustClientPath { .. }
+            | BuildError::RustClientDir { .. }
             | BuildError::UnsupportedVersion { .. }
             | BuildError::Uniwind { .. }
             | BuildError::Hermes { .. }
@@ -754,6 +974,7 @@ impl BuildError {
             | BuildError::IosLinkSetMissing
             | BuildError::FingerprintMismatch { .. }
             | BuildError::Update(_)
+            | BuildError::HelpTokenTaken { .. }
             | BuildError::BuildScript { .. }
             | BuildError::OutputNotABuild { .. }
             | BuildError::OutputOlderFormat { .. }
@@ -855,11 +1076,25 @@ mod tests {
                 package: text(),
                 other: text(),
             })),
+            BuildError::ClientCrossPackageImport(Box::new(CrossPackageImport {
+                importer: text(),
+                import: text(),
+                package: text(),
+                other: text(),
+            })),
             BuildError::ServerImportOutsidePackage { importer: text() },
             BuildError::ServerDirRemoved,
             BuildError::ServerExternalImport { import: text(), chain: vec![] },
             BuildError::ServerRequire { call: text(), chain: vec![] },
             BuildError::RouteConflict { pattern: text(), first: text(), second: text() },
+            BuildError::RouteConflictPackage { package: text(), file: text(), reason: text() },
+            BuildError::NativeModuleMissing { package: text(), module: text(), reason: NativeModuleReason::NotListed },
+            BuildError::AppPackageJson { reason: text() },
+            BuildError::RustClientMissing { package: text(), npm: text() },
+            BuildError::RustClientMoved { package: text(), npm: text() },
+            BuildError::ClientPackageTwoCopies { package: text(), copies: text(), importer: text() },
+            BuildError::RustClientPath { package: text(), field: "routes" },
+            BuildError::RustClientDir { package: text(), other: text() },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
             BuildError::MissingPlatformFallback { file: text(), fallback: text() },
             BuildError::ServerCodeImported { importer: text(), import: text() },
@@ -887,6 +1122,13 @@ mod tests {
             BuildError::ManifestImport { file: text(), import: text() },
             BuildError::ManifestBundle { file: text(), reasons: vec![] },
             BuildError::PackageFileOutside { package: text(), file: text() },
+            BuildError::HelpTopic { file: text(), reason: text() },
+            BuildError::HelpLink { file: text(), link: text() },
+            BuildError::HelpImage { file: text(), image: text() },
+            BuildError::HelpToken { file: text(), token: text() },
+            BuildError::HelpTokenTaken { token: text(), packages: vec![] },
+            BuildError::HelpCondition { file: text(), setting: text() },
+            BuildError::SettingsComponentMissing { package: text(), id: text(), component: text(), file: text().into() },
             BuildError::Native(vec![]),
             BuildError::NativeTransform { step: "flow-strip", file: text(), reason: text() },
             BuildError::StalePatch { patch: "x", file: text() },
@@ -922,11 +1164,20 @@ mod tests {
                 | BuildError::SeedShape { .. }
                 | BuildError::ServerFieldsStale { .. }
                 | BuildError::ServerCrossPackageImport(_)
+                | BuildError::ClientCrossPackageImport(_)
                 | BuildError::ServerImportOutsidePackage { .. }
                 | BuildError::ServerDirRemoved
                 | BuildError::ServerExternalImport { .. }
                 | BuildError::ServerRequire { .. }
                 | BuildError::RouteConflict { .. }
+                | BuildError::RouteConflictPackage { .. }
+                | BuildError::NativeModuleMissing { .. }
+                | BuildError::AppPackageJson { .. }
+                | BuildError::RustClientMissing { .. }
+                | BuildError::RustClientMoved { .. }
+                | BuildError::ClientPackageTwoCopies { .. }
+                | BuildError::RustClientPath { .. }
+                | BuildError::RustClientDir { .. }
                 | BuildError::InvalidRouteFile { .. }
                 | BuildError::MissingPlatformFallback { .. }
                 | BuildError::ServerCodeImported { .. }
@@ -954,6 +1205,13 @@ mod tests {
                 | BuildError::ManifestImport { .. }
                 | BuildError::ManifestBundle { .. }
                 | BuildError::PackageFileOutside { .. }
+                | BuildError::HelpTopic { .. }
+                | BuildError::HelpLink { .. }
+                | BuildError::HelpImage { .. }
+                | BuildError::HelpToken { .. }
+                | BuildError::HelpTokenTaken { .. }
+                | BuildError::HelpCondition { .. }
+                | BuildError::SettingsComponentMissing { .. }
                 | BuildError::Native(_)
                 | BuildError::NativeTransform { .. }
                 | BuildError::StalePatch { .. }

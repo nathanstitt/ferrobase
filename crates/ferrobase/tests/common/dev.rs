@@ -13,6 +13,7 @@ use ferrobase::dev::clients::Clients;
 use ferrobase::dev::events::Event;
 use ferrobase::dev::native_sockets::StockSockets;
 use ferrobase::dev::session::{BackendHooks, BackendThreads, DevSession, KeptCounts, SessionOptions, TurnRecord};
+use ferrobase::dev::watcher::WatchControl;
 use ferrobase::test_hooks::NativeHooks;
 use ferrobase_build::Platform;
 use ferrobase_sync::test_support::HANG_GUARD;
@@ -27,8 +28,64 @@ pub fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
 
+/// One call that a session made to its [`WatchControl`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchCall {
+    /// `add_root(dir)`.
+    Add(PathBuf),
+    /// `remove_root(dir)`.
+    Remove(PathBuf),
+}
+
+/// The recording twin of the file watcher's control (ruling 56): a session on a `ChannelSource` has no watcher, so a test
+/// reads the roots that the session asked for. A call to a directory in `failing` answers with an error and is recorded
+/// too.
+#[derive(Default)]
+pub struct RecordingWatch {
+    calls: std::sync::Mutex<Vec<WatchCall>>,
+    failing: std::sync::Mutex<Vec<PathBuf>>,
+}
+
+impl RecordingWatch {
+    /// The calls since the start of the session or since the last [`RecordingWatch::take`], oldest first.
+    pub fn calls(&self) -> Vec<WatchCall> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    /// The calls so far; the list is empty after it.
+    pub fn take(&self) -> Vec<WatchCall> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+
+    /// Makes each later `add_root(dir)` fail (`fail` true) or work again.
+    pub fn fail_add(&self, dir: &Path, fail: bool) {
+        let mut failing = self.failing.lock().unwrap();
+        failing.retain(|known| known != dir);
+        if fail {
+            failing.push(dir.to_path_buf());
+        }
+    }
+}
+
+impl WatchControl for RecordingWatch {
+    fn add_root(&self, dir: &Path) -> anyhow::Result<()> {
+        self.calls.lock().unwrap().push(WatchCall::Add(dir.to_path_buf()));
+        if self.failing.lock().unwrap().iter().any(|known| known == dir) {
+            anyhow::bail!("the file watcher cannot watch {}", dir.display());
+        }
+        Ok(())
+    }
+
+    fn remove_root(&self, dir: &Path) -> anyhow::Result<()> {
+        self.calls.lock().unwrap().push(WatchCall::Remove(dir.to_path_buf()));
+        Ok(())
+    }
+}
+
 /// A dev session that runs on a copy of a fixture.
 pub struct Harness {
+    /// The roots that the session asked its file watcher to add or to drop (the recording twin of the control).
+    pub watch: Arc<RecordingWatch>,
     /// The app directory, canonical.
     pub app: PathBuf,
     /// The data directory.
@@ -359,6 +416,7 @@ impl Harness {
             app: app.to_path_buf(),
             data: data.to_path_buf(),
             fast_refresh: false,
+            watch: Arc::new(RecordingWatch::default()),
             settings: Settings::default(),
             port,
             threads: BackendThreads::default(),
@@ -460,6 +518,8 @@ impl Harness {
         let port = listener.local_addr().unwrap().port();
         let mut options = Harness::options(&app, data, port);
         edit(&mut options);
+        let watch = Arc::new(RecordingWatch::default());
+        options.watch = watch.clone();
         // With `options.lan`, the "LAN" listener of a test is a second loopback port, bound before the start so that
         // the sync origins of the hub can name it. Its lists have the host of `lan.address` and the peers `lan.devices`.
         let lan_listener = match options.lan {
@@ -533,6 +593,7 @@ impl Harness {
             },
         ));
         Harness {
+            watch,
             app,
             data: data.to_path_buf(),
             port,

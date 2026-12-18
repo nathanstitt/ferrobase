@@ -476,6 +476,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::next_job_at", Bound::NoRows),
     ("database::Database::failed_jobs", Bound::NoRows),
     ("database::Database::clock", Bound::NoRows),
+    ("database::Database::row_limits", Bound::NoRows),
     ("database::Database::kill_writer_for_tests", Bound::NoRows),
     ("database::Database::stop_unclean_for_tests", Bound::NoRows),
     ("database::Database::script_reads_for_tests", Bound::NoRows),

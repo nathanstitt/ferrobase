@@ -41,6 +41,7 @@ fn write_bundle(
         // An iOS build always records its link set; this bundle uses no group.
         ios_link_set: (platform == "ios").then(IosLinkSet::default),
         launch: launch.to_string(),
+        native_modules: Vec::new(),
         platform: platform.to_string(),
     };
     std::fs::write(dir.join("native.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();

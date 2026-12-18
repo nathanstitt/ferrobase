@@ -1,12 +1,20 @@
 import '../global.css'
+import { connect } from '@ferrobase/client'
+import { createFerrobaseContext, FerrobaseProvider } from '@ferrobase/client/react'
 import { opensScreens, type UpdateState } from '@ferrobase/client/updates'
 import { Link, Slot } from 'one'
 import { useEffect, useState } from 'react'
 import { Pressable, Text, View } from 'react-native'
 import { failMode, log, logStart } from '../lib/app-log'
 import { stateMessage, stateText, useUpdateGate } from '../lib/ota'
+import { serverUrl } from '../lib/server-url'
 
 logStart()
+
+// The value that the routes of the fixture's package read (`useFerrobase`, flow packages): a connection to the server
+// of lib/server-url.ts with no user. Its token source never gives a token, so the connection opens no socket and sends
+// nothing in any flow.
+const packagesContext = createFerrobaseContext(connect({ url: serverUrl(), auth: () => new Promise<string | null>(() => {}) }), null)
 
 // The bundles T and H of the flow `ota` (e2e-native/run.sh, Task 20): a JavaScript error, or a JavaScript thread that
 // never ends, before the root layout commits (so before One's launch proof). Other builds have no fail mode.
@@ -67,7 +75,9 @@ export default function Layout() {
     const content = contentOf(state)
     return (
         <View nativeID="MARKER_LAYOUT" style={{ flex: 1 }}>
-            <Body content={content} />
+            <FerrobaseProvider value={packagesContext}>
+                <Body content={content} />
+            </FerrobaseProvider>
             <MarkButton />
             {/* The dev lab (app/dev.tsx) of the dev runner. Absolute, so the layout of each screen does not change. */}
             <Link testID="go-dev" href="/dev" style={{ position: 'absolute', top: 56, left: 8, padding: 6, backgroundColor: '#e5e7eb' }}>

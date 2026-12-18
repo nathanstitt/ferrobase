@@ -77,6 +77,7 @@ pub use watch::{CompileWatch, SLOW_COMPILE};
 pub(crate) mod cache;
 pub(crate) mod watch;
 
+use crate::client_packages::ClientPackage;
 use crate::diagnostic::Diagnostic;
 use crate::error::BuildError;
 use crate::output::ReactCompiler;
@@ -201,20 +202,39 @@ pub(crate) fn off_report(state: &str) -> ReactCompilerReport {
     ReactCompilerReport { state: state.to_string(), ..ReactCompilerReport::default() }
 }
 
-/// The package roots of the app (`<app>/packages/<name>`, canonical), each with its name `packages/<name>`: the source
-/// that the compiler reads beside the app's own.
+/// The package roots of the app (`<app>/packages/<name>`, canonical), each with its name `packages/<name>`, and the
+/// canonical directory of each client package of `client` (a Rust package's companion under `node_modules` included,
+/// ruling 7): the source that the compiler reads beside the app's own.
 ///
 /// # Errors
 ///
 /// A [`BuildError::Io`] when `<app>/packages` cannot be read.
-pub(crate) fn source_packages(app: &Path) -> Result<BTreeMap<PathBuf, String>, BuildError> {
+pub(crate) fn source_packages(app: &Path, client: &[ClientPackage]) -> Result<BTreeMap<PathBuf, String>, BuildError> {
     let mut packages = BTreeMap::new();
     for (name, dir) in crate::schema_bundle::package_dirs(app)? {
         if let Ok(root) = dir.canonicalize() {
             packages.entry(root).or_insert_with(|| format!("packages/{name}"));
         }
     }
+    add_client_sources(app, &mut packages, client);
     Ok(packages)
+}
+
+/// Adds each package of `client` to `packages`, named by its directory relative to the app through its link path
+/// (`node_modules/<npm>` for a companion): its canonical directory, and `<app>/<that name>`, the form of the module id
+/// of a route file that the route table names through the link. A directory that does not exist adds nothing.
+fn add_client_sources(app: &Path, packages: &mut BTreeMap<PathBuf, String>, client: &[ClientPackage]) {
+    for package in client {
+        if let Ok(root) = package.dir.canonicalize() {
+            let label = crate::client_packages::dir_label(app, &package.dir);
+            // Lexically normalized: a hoisted label (`../node_modules/<npm>`) gives the form that a module id has.
+            // The link form as the route table writes it (`<app>/../node_modules/<npm>` for a hoisted companion), and the
+            // same path lexically normalized: a module id can come in either form.
+            packages.entry(app.join(&label)).or_insert_with(|| label.clone());
+            packages.entry(crate::sources::normalize(&app.join(&label))).or_insert_with(|| label.clone());
+            packages.entry(root).or_insert(label);
+        }
+    }
 }
 
 /// Whether the module `id` is a script of app or package source of the app `app` with the packages `packages` (see
@@ -842,7 +862,8 @@ impl Step {
     ///
     /// A [`BuildError::Io`] when `<app>/packages` or the app's `node_modules` cannot be read.
     pub(crate) fn new(app: &Path, map: bool, build: Build, cache: Option<Arc<Cache>>) -> Result<Self, BuildError> {
-        let packages = source_packages(app)?;
+        // The client packages come with the watch (`watched`).
+        let packages = source_packages(app, &[])?;
         let react = node_package_root(app, "react").map_err(|(path, source)| BuildError::Io { action: "read", path, source })?;
         // A test of a whole build sets the bounds of its thread to zero (`compiler_bounds`, feature `test-support`).
         #[cfg(feature = "test-support")]
@@ -863,9 +884,12 @@ impl Step {
         })
     }
 
-    /// The step with the watch `watch` of the build, which the caller reads (see [`CompileWatch`]).
+    /// The step with the watch `watch` of the build, which the caller reads (see [`CompileWatch`]). The client packages
+    /// of the watch are source too.
     pub(crate) fn watched(self, watch: &CompileWatch) -> Self {
-        Self { watch: watch.clone(), ..self }
+        let mut packages = self.packages;
+        add_client_sources(&self.app, &mut packages, &watch.client_packages());
+        Self { watch: watch.clone(), packages, ..self }
     }
 
     /// The step with the bounds `bounds` in place of [`Bounds::SAFE`].
@@ -906,12 +930,24 @@ impl Step {
     }
 
     /// Fails when the `react` package that the directory of the compiled file `path` finds is not the app's:
-    /// the file's import of `react/compiler-runtime` resolves from that directory.
+    /// the file's import of `react/compiler-runtime` resolves from that directory. A file outside the app (a package
+    /// that the app links from another directory, an operator package) and a file of a client package pass: the build
+    /// resolves their imports of React, the runtime included, from the app (`sources::one_copy_origin`), whatever React
+    /// their own directory has.
     ///
     /// # Errors
     ///
     /// [`BuildError::ReactCompilerOtherReact`], or [`BuildError::Io`] when a directory cannot be read.
     fn check_one_react(&self, path: &Path, file: &str) -> Result<(), BuildError> {
+        let package_file = self
+            .watch
+            .client_packages()
+            .iter()
+            .filter_map(|package| package.dir.canonicalize().ok())
+            .any(|dir| crate::sources::in_package_source(&dir, path));
+        if crate::sources::one_copy_origin(&self.app, &path.to_string_lossy(), "react/compiler-runtime", package_file).is_some() {
+            return Ok(());
+        }
         let dir = path.parent().unwrap_or(path);
         let cached = self.react_of_dir.lock().unwrap_or_else(PoisonError::into_inner).get(dir).cloned();
         let found = match cached {
@@ -936,9 +972,10 @@ impl Step {
     }
 
     /// The name of `file` in the report and for the compiler: as errors name it; a file of a package that the
-    /// app links from outside is named through the link.
+    /// app links from outside, or of a companion (in the app's `node_modules` or above the app), is named through the
+    /// link.
     fn name(&self, file: &Path) -> String {
-        if !file.starts_with(&self.app)
+        if !is_app_code(&self.app, &file.to_string_lossy())
             && let Some((root, name)) = self.package_of(file)
             && let Ok(rest) = file.strip_prefix(root)
         {
@@ -1226,6 +1263,40 @@ mod tests {
 
     fn app() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    /// Final pass (Task 11): a companion hoisted above the app (`../node_modules/<npm>`) is source by the normalized
+    /// path, the form of a module id that names it through the link.
+    #[test]
+    fn a_hoisted_companion_is_source_by_its_normalized_path() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let app = root.join("app");
+        std::fs::create_dir_all(app.join("app")).unwrap();
+        std::fs::create_dir_all(root.join("store/x/routes")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/@acme")).unwrap();
+        std::os::unix::fs::symlink(root.join("store/x"), root.join("node_modules/@acme/x-client")).unwrap();
+        let companion = ClientPackage {
+            name: "x".into(),
+            version: "1.0.0".into(),
+            dir: root.join("node_modules/@acme/x-client"),
+            companion: Some("@acme/x-client".into()),
+            companion_missing: None,
+            routes: Some("routes".into()),
+            nav: None,
+            settings: Vec::new(),
+            help: None,
+            native_modules: Vec::new(),
+            schema: None,
+            required_peers: Vec::new(),
+            help_tokens: BTreeMap::new(),
+            config_bools: Vec::new(),
+        };
+        let mut packages = BTreeMap::new();
+        add_client_sources(&app, &mut packages, &[companion]);
+        let id = root.join("node_modules/@acme/x-client/routes/index.tsx").display().to_string();
+        assert!(packages.contains_key(&root.join("node_modules/@acme/x-client")), "{packages:?}");
+        assert!(is_source(&app, &packages, &id), "{packages:?}");
     }
 
     /// Two components that are no function declarations (a `const` arrow and an arrow in `memo`), each with a

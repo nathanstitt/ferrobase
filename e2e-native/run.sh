@@ -7,10 +7,11 @@
 #   JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 #   e2e-native/run.sh ios smoke gesture        only these flows (names below)
 #   e2e-native/run.sh ios ota                  the OTA updates against `ferrobase serve` (lib/ota.sh; alone)
-# Flows: smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue (q6 = the 13
-# uniwind steps; memo = the React Compiler lab page with the compiler on, then with the compiler off; sqlite = two
-# steps of op-sqlite, the second after a stop of the app; queue = two steps of the offline write queue on SQLite:
-# writes with no server, then a start of the app with the runner's server). The flow ota must be the only flow of its
+# Flows: smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue packages (q6 =
+# the 13 uniwind steps; memo = the React Compiler lab page with the compiler on, then with the compiler off; sqlite =
+# two steps of op-sqlite, the second after a stop of the app; queue = two steps of the offline write queue on SQLite:
+# writes with no server, then a start of the app with the runner's server; packages = the nav entry, the help topic
+# and the route of the fixture's package notes). The flow ota must be the only flow of its
 # run: it has its own bundles, servers and checks (the header of lib/ota.sh); the steps below from 2 on are those of
 # the other flows.
 # Needs: Maestro (on PATH or in ~/.maestro/bin), python3, cargo (the caller's CARGO_HOME), the fixture's
@@ -112,7 +113,7 @@ expected_checks() {
         sqlite | sqlite-again) echo 6 ;;
         queue-write) echo 8 ;;
         queue-read) echo 9 ;;
-        styled | depfix | location-ios | location-android | q6-system-light | q6-ocean-system-dark | q6-ocean-system-light \
+        styled | depfix | packages | location-ios | location-android | q6-system-light | q6-ocean-system-dark | q6-ocean-system-light \
             | q6-system | q6-hold | q6-disabled) echo 4 ;;
         assets | q6-system-dark) echo 10 ;;
         q6-open) echo 42 ;;
@@ -122,12 +123,12 @@ expected_checks() {
         *) echo 0 ;;
     esac
 }
-ALL_FLOWS=(smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue)
-EXPECTED_STEPS_ALL=28
+ALL_FLOWS=(smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue packages)
+EXPECTED_STEPS_ALL=29
 # 10 checks before the device (ota patch --check, bytecode, native.json, warnings, React Compiler on, the build with
-# the compiler off, binary record, the copy, the copy with the compiler off, the default server is ready), 231 of the
-# 28 steps, 1 that the server of the flow queue was ready, 3 of the whole log, 1 that steps ran.
-EXPECTED_CHECKS_ALL=246
+# the compiler off, binary record, the copy, the copy with the compiler off, the default server is ready), 236 of the
+# 29 steps, 1 that the server of the flow queue was ready, 3 of the whole log, 1 that steps ran.
+EXPECTED_CHECKS_ALL=251
 
 rm -rf "$RUN"
 mkdir -p "$RUN/steps"
@@ -723,6 +724,8 @@ run_flow() {
         q6) q6_steps ;;
         sqlite) sqlite_steps ;;
         queue) queue_steps ;;
+        # HOST: the host of the server address that the build inlines (lib/server-url.ts), which the help topic shows.
+        packages) step packages packages 1 "HOST=$HOST_LOOPBACK:$QUEUE_PORT" -- ;;
         *) record FAIL "unknown flow '$1' (${ALL_FLOWS[*]}; ota alone)" ;;
     esac
 }

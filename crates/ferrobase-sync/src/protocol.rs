@@ -824,10 +824,11 @@ pub enum ServerMessage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Limit {
-    /// The rows of one answer (`MAX_SNAPSHOT_ROWS`): fewer values in one frame can cure it.
+    /// The rows of one answer (`Limits::snapshot_rows`, `maxSnapshotRows` of `ready`): fewer values in one frame can
+    /// cure it.
     Answer,
     /// The rows that one subscription of a dependent collection, or one subscription with `search`, holds
-    /// (`MAX_SNAPSHOT_ROWS`): only fewer values in the whole set can cure it.
+    /// (`Limits::snapshot_rows`): only fewer values in the whole set can cure it.
     Subscription,
     /// A total of the connection: its rows (`MAX_CONNECTION_ROWS`) or the values of its key subscriptions
     /// (`connectionKeyValues`). Only an `unsub`, or a remove in another subscription, can cure it.

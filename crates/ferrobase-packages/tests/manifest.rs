@@ -88,7 +88,7 @@ fn the_compiled_form() {
     let manifest = run(&dir, &base()).expect("compiles");
     assert_eq!(
         manifest.to_json().expect("json"),
-        r#"{"formatVersion":1,"kind":"js","name":"notes","version":"1.0.0","description":"Notes","peerVersions":{"ferrobase":"*"},"optionalPeers":[],"peerSources":{},"schema":"schema.ts","migrations":"migrations","server":"server/index.ts","seed":null,"config":{},"secrets":{},"capabilities":{"fetch":[],"sql":false,"listen":[]},"client":{"routes":null,"nav":null,"settings":[],"help":null},"nativeModules":[]}"#
+        r#"{"formatVersion":1,"kind":"js","name":"notes","version":"1.0.0","description":"Notes","peerVersions":{"ferrobase":"*"},"optionalPeers":[],"peerSources":{},"schema":"schema.ts","migrations":"migrations","server":"server/index.ts","seed":null,"config":{},"secrets":{},"capabilities":{"fetch":[],"sql":false,"listen":[]},"client":{"routes":null,"nav":null,"settings":[],"help":null,"helpTokens":{}},"nativeModules":[]}"#
     );
 
     let bare = ok(&base());
@@ -100,6 +100,74 @@ fn the_compiled_form() {
     let (_tmp, dir) = package(&["schema.ts/", "migrations"]);
     let manifest = run(&dir, &base()).expect("compiles");
     assert_eq!((manifest.schema, manifest.migrations), (None, None));
+}
+
+#[test]
+fn the_client_directories_have_defaults() {
+    let (_tmp, dir) = package(&["routes/", "help/"]);
+    let manifest = run(&dir, &base()).expect("compiles");
+    assert_eq!(manifest.client.routes.as_deref(), Some("routes"));
+    assert_eq!(manifest.client.help.as_deref(), Some("help"));
+    let json = manifest.to_json().expect("json");
+    assert!(json.contains(r#""client":{"routes":"routes","nav":null,"settings":[],"help":"help","helpTokens":{}}"#), "{json}");
+}
+
+#[test]
+fn a_file_is_no_default_directory() {
+    let (_tmp, dir) = package(&["routes", "help"]);
+    let manifest = run(&dir, &base()).expect("compiles");
+    assert_eq!((manifest.client.routes, manifest.client.help), (None, None));
+
+    let (_tmp, dir) = package(&["routes/", "screens/"]);
+    let manifest = run(&dir, &with(&[("client", json!({"routes": "screens"}))])).expect("compiles");
+    assert_eq!(manifest.client.routes.as_deref(), Some("screens"));
+}
+
+#[test]
+fn help_tokens_name_a_string_setting() {
+    let config = json!({
+        "mailHost": {"type": "string", "description": "x"},
+        "port": {"type": "int", "description": "x"},
+        "secure": {"type": "bool", "description": "x"},
+    });
+    let secrets = json!({"apiKey": {"description": "x"}});
+    let tokens = |value: Value| with(&[("config", config.clone()), ("secrets", secrets.clone()), ("client", json!({"helpTokens": value}))]);
+    let manifest = ok(&tokens(json!({"mail-host": {"setting": "mailHost"}})));
+    let json = manifest.to_json().expect("json");
+    assert!(json.contains(r#""helpTokens":{"mail-host":{"setting":"mailHost"}}}"#), "{json}");
+
+    let field = |value: Value| refused(&tokens(value), "manifest_client").field;
+    assert_eq!(field(json!({"server-host": {"setting": "mailHost"}})), "client.helpTokens.server-host");
+    assert_eq!(field(json!({"Mail": {"setting": "mailHost"}})), "client.helpTokens.Mail");
+    let long = "x".repeat(33);
+    assert_eq!(field(json!({ long.clone(): {"setting": "mailHost"} })), format!("client.helpTokens.{long}"));
+    assert_eq!(field(json!({"mail-host": {"setting": "absent"}})), "client.helpTokens.mail-host");
+    assert_eq!(field(json!({"mail-host": {"setting": "port"}})), "client.helpTokens.mail-host");
+    assert_eq!(field(json!({"mail-host": {"setting": "secure"}})), "client.helpTokens.mail-host");
+    // A secret is never a token value: its key is not a key of config.
+    assert_eq!(field(json!({"mail-host": {"setting": "apiKey"}})), "client.helpTokens.mail-host");
+    refused(&tokens(json!({"mail-host": {"setting": "mailHost", "x": 1}})), "manifest_field");
+
+    ok(&tokens(json!({ "x".repeat(32): {"setting": "mailHost"} })));
+    let many: serde_json::Map<String, Value> = (0..257).map(|n| (format!("t{n}"), json!({"setting": "mailHost"}))).collect();
+    assert_eq!(field(Value::Object(many)), "client.helpTokens");
+}
+
+#[test]
+fn client_paths_cannot_be_hidden() {
+    let (_tmp, dir) = package(&[".routes/", "node_modules/x/", "settings/.hidden", "screens/"]);
+    let client = |value: Value| with(&[("client", value)]);
+    let component = json!({"settings": [{"id": "g", "label": "G", "component": "settings/.hidden"}]});
+    for (value, field) in [
+        (json!({"routes": ".routes"}), "client.routes"),
+        (json!({"help": "node_modules/x"}), "client.help"),
+        (component, "client.settings[0].component"),
+    ] {
+        let error = run(&dir, &client(value.clone())).expect_err(&value.to_string());
+        assert_eq!((error.code, error.field.as_str()), ("manifest_client", field), "{value}: {error}");
+    }
+    let manifest = run(&dir, &client(json!({"routes": "screens"}))).expect("twin");
+    assert_eq!(manifest.client.routes.as_deref(), Some("screens"));
 }
 
 #[test]

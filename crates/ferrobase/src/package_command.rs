@@ -279,6 +279,8 @@ pub struct OperateArgs {
     pub skip_memory_check: bool,
     /// `--keep-prebuilt-native`.
     pub keep_prebuilt_native: bool,
+    /// `--new-store-binary`.
+    pub new_store_binary: bool,
     /// Each `--grant <package>:<capability>`, as the operator wrote it.
     pub grants: Vec<String>,
     /// `--grant-all`.
@@ -323,6 +325,7 @@ pub async fn operate(args: OperateArgs) -> anyhow::Result<Outcome> {
                     "filesGone": args.files_gone,
                     "skipMemoryCheck": args.skip_memory_check,
                     "keepPrebuiltNative": args.keep_prebuilt_native,
+                    "newStoreBinary": args.new_store_binary,
                     "grants": args.grants,
                     "grantAll": args.grant_all,
                 }),
@@ -365,6 +368,7 @@ pub async fn operate(args: OperateArgs) -> anyhow::Result<Outcome> {
                 files_gone: args.files_gone,
                 skip_memory_check: args.skip_memory_check,
                 keep_prebuilt_native: args.keep_prebuilt_native,
+                new_store_binary: args.new_store_binary,
                 grants,
                 grant_all: args.grant_all,
                 actor: Actor::Cli,

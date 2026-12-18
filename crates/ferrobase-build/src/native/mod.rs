@@ -32,21 +32,23 @@ use rolldown_common::{EcmaModuleAstUsage, ModuleInfo, NormalModule, Output, Reso
 use rolldown_error::BuildDiagnostic;
 
 use crate::assets::extension;
+use crate::client_packages::{ClientRefusal, check_client_packages};
 use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, Collected};
 use crate::output::{Cancel, ReactCompiler};
+use crate::packages_module::{FileRefusal, Step as PackagesStep};
 use crate::react_compiler::{
     Build, CompileWatch, ReactCompilerReport, Setting, Step, VersionError, cache::Cache, off_report, package_version,
 };
 use crate::resolve::{Tsconfig, explain_unresolved};
-use crate::routes::scan_routes_for;
+use crate::routes::{EntryRefusal, scan_routes_with};
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
 use crate::uniwind::native_resolve::{NativeRule, ResolutionLog, UniwindResolutions, is_uniwind_request};
 use crate::uniwind::{NativeStyles, StyleMode, Uniwind};
 use crate::web::{
-    SERVER_MODULE, app_name, imports_uniwind, is_app_code, is_dependency_missing_export, is_script, split_query, uniwind_entry,
+    NO_IMPORTER, SERVER_MODULE, app_name, imports_uniwind, is_dependency_missing_export, is_script, split_query, uniwind_entry,
 };
 
 pub(crate) mod assets;
@@ -67,7 +69,7 @@ use crate::dev::preamble::FOOTER;
 use crate::web::Resolutions;
 use assets::{NativeAsset, is_native_asset_extension};
 use dev_stubs::{HMR_CLIENT_STUB, NATIVE_PREAMBLE, NATIVE_PREAMBLE_RESOLVED, hmr_client_stub, is_hmr_client, native_preamble_module};
-use entry::{ENTRY, ENTRY_RESOLVED, entry_module};
+use entry::{ENTRY, ENTRY_RESOLVED, NativeEntry};
 pub use hermes::{BYTECODE_VERSION, HERMES_COMMIT, HERMES_TAG, HermesCompiler, bytecode_version};
 pub use link_set::{
     IosLinkSet, LinkCatalog, LinkUsage, LinkedSet, SdkManifest, app_ios_link_set, app_link_catalog, check_linked, compiled_link_set,
@@ -231,6 +233,8 @@ pub(crate) struct NativeBundle {
     pub react_compiler: ReactCompilerReport,
     /// The iOS link set of the bundle ([`link_set`]): none for Android; empty when the app's One has no catalog.
     pub ios_link_set: Option<link_set::IosLinkSet>,
+    /// The native modules of the packages of the set, sorted (ruling 14): the list of `native.json`.
+    pub native_modules: Vec<String>,
 }
 
 /// Takes the value of a lock, also after a panic in another thread.
@@ -317,8 +321,9 @@ struct NativePlugin {
     top_level_await: Arc<Mutex<BTreeMap<String, String>>>,
     /// The app's server code by canonical path (`crate::server_module::ServerCode`).
     server_code: crate::server_module::ServerCode,
-    /// The source of `virtual:one-entry-native`. A full build of dev mode replaces it (`dev::DevNative::full_build`).
-    entry_code: Arc<Mutex<String>>,
+    /// The source of `virtual:one-entry-native` and the places of its route files. A full build of dev mode replaces it
+    /// (`dev::DevNative::full_build`).
+    entry_code: Arc<Mutex<NativeEntry>>,
     /// The app's tsconfig, for the read rule of an alias and the message of an import that does not resolve.
     tsconfig: Option<Tsconfig>,
     /// The first error of a hook, by a key to sort them: refusals, unsupported imports, SWC errors.
@@ -352,6 +357,8 @@ struct NativePlugin {
     maps: bool,
     /// The analysis of One's iOS link set (`link_set`): iOS only, when the app's One has a catalog.
     link_scan: Option<Arc<link_set::LinkScan>>,
+    /// The roots of the packages of which the build has one copy (the backstop of the one-copy rule).
+    one_copy: crate::sources::OneCopyRoots,
 }
 
 impl NativePlugin {
@@ -375,7 +382,11 @@ impl NativePlugin {
     }
 
     fn refuse(&self, importer: &str, specifier: &str) -> anyhow::Error {
-        let importer = display(&self.app, Path::new(importer));
+        self.refuse_as(display(&self.app, Path::new(importer)), specifier)
+    }
+
+    /// As `refuse`, for an importer that has a name already (the entry, which is no file).
+    fn refuse_as(&self, importer: String, specifier: &str) -> anyhow::Error {
         let error = BuildError::ServerCodeImported { importer: importer.clone(), import: specifier.to_string() };
         self.refused.lock().unwrap_or_else(PoisonError::into_inner).push((importer, specifier.to_string()));
         anyhow::anyhow!(error)
@@ -384,6 +395,11 @@ impl NativePlugin {
     fn refused_file(&self, importer: &str, specifier: &str, refusal: Refusal) -> anyhow::Error {
         let import = if Path::new(specifier).is_absolute() { path_from(&self.app, Path::new(specifier)) } else { specifier.to_string() };
         let importer = display(&self.app, Path::new(importer));
+        self.refused_file_as(importer, import, specifier, refusal)
+    }
+
+    /// As `refused_file`, for an importer that has a name already.
+    fn refused_file_as(&self, importer: String, import: String, specifier: &str, refusal: Refusal) -> anyhow::Error {
         let key = format!("{importer}\0{specifier}");
         self.fail(key, BuildError::FileRefused { importer, import, path: refusal.path, reason: refusal.reason })
     }
@@ -392,6 +408,21 @@ impl NativePlugin {
         let (file, _) = split_query(id);
         let canonical = Path::new(file).canonicalize().unwrap_or_else(|_| PathBuf::from(file));
         self.server_code.contains(&canonical)
+    }
+
+    /// The module id of the route file `file` that the entry imports: the server-code guard first, then the rule of
+    /// place of the file's kind (`RouteMounts::check`).
+    fn entry_target(&self, file: &str) -> Result<String, anyhow::Error> {
+        let checked =
+            self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).mounts.check(&self.app, file, |id| self.is_server_file(id));
+        checked.map_err(|refusal| match refusal {
+            EntryRefusal::Server => self.refuse_as(ENTRY.to_string(), file),
+            EntryRefusal::Outside(reason) => {
+                let import = file.to_string();
+                let error = BuildError::FileRefused { importer: ENTRY.to_string(), import: import.clone(), path: import, reason };
+                self.fail(format!("{ENTRY}\0{file}"), error)
+            }
+        })
     }
 
     /// The module of the CSS file `file`: uniwind's native style module when the file has `@import "uniwind"` and the
@@ -436,8 +467,78 @@ impl NativePlugin {
         Ok(module)
     }
 
-    /// The read rule for a resolved import: a script by `check_script`, any other file by `check_read`.
+    /// The ids of `ferrobase:packages` (`crate::packages_module`), as on the web: `None` when the import is no concern of
+    /// that module family.
+    async fn packages_step(&self, ctx: &PluginContext, importer: &str, args: &HookResolveIdArgs<'_>) -> Option<HookResolveIdReturn> {
+        let step = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).package_ids.step(importer, args.specifier)?;
+        let name = crate::packages_module::importer_name(importer);
+        Some(match step {
+            PackagesStep::Id(id) => Ok(Some(HookResolveIdOutput::from_id(id))),
+            // No plugin resolves it, so Rolldown reports an unresolved import.
+            PackagesStep::Unknown => Ok(None),
+            PackagesStep::Refused(reason) => {
+                let error = BuildError::UnsupportedImport { importer: name.clone(), import: args.specifier.to_string(), reason };
+                Err(self.fail(format!("{name}\0{}", args.specifier), error))
+            }
+            PackagesStep::File(request) => self.package_file(ctx, &name, args.specifier, &request).await,
+        })
+    }
+
+    /// Ruling 10, as on the web: the file of a `ferrobase:packages/file/…` id, resolved from the canonical package
+    /// directory with the platform files of the build, then the server-code guard, then `PackageIds::check`.
+    async fn package_file(
+        &self,
+        ctx: &PluginContext,
+        name: &str,
+        specifier: &str,
+        request: &crate::packages_module::FileRequest,
+    ) -> HookResolveIdReturn {
+        let key = format!("{name}\0{specifier}");
+        let Ok(dir) = request.dir.canonicalize() else {
+            return Err(self.fail(key, crate::packages_module::missing(&self.app, request)));
+        };
+        let origin = dir.join("package.json").display().to_string();
+        let options =
+            PluginContextResolveOptions { import_kind: rolldown_common::ImportKind::Import, skip_self: true, ..Default::default() };
+        let Ok(resolved) = ctx.resolve(&format!("./{}", request.path), Some(&origin), Some(options)).await? else {
+            return Err(self.fail(key, crate::packages_module::missing(&self.app, request)));
+        };
+        if self.is_server_file(resolved.id.as_str()) {
+            return Err(self.refuse_as(name.to_string(), specifier));
+        }
+        let checked = {
+            let entry = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner);
+            entry.package_ids.check(&self.app, &entry.owners, request, resolved.id.as_str())
+        };
+        match checked {
+            Ok(canonical) => Ok(Some(HookResolveIdOutput::from_id(canonical.to_string_lossy().into_owned()))),
+            Err(FileRefusal::Cross(error)) => Err(self.fail(key, error)),
+            Err(FileRefusal::File(refusal)) => Err(self.refused_file_as(name.to_string(), specifier.to_string(), specifier, refusal)),
+        }
+    }
+
+    /// Whether `id` is app code: a file of the app, or a file of a package (also a link to a place outside the app, or
+    /// the companion of a Rust package).
+    fn is_client_code(&self, id: &str) -> bool {
+        self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.is_client_code(id)
+    }
+
+    /// The read rule for a resolved import: ruling 7 for an importer that is a file of a package (the read rule of its
+    /// own files, and `ClientOwners::may_read`), else a script by `check_script`, any other file by `check_read`.
     fn check_target(&self, importer: &str, specifier: &str, id: &str) -> Result<(), anyhow::Error> {
+        let judged = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.judge(importer, specifier, id);
+        match judged {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(ClientRefusal::File(refusal)) => {
+                let named = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.name_outside_app(Path::new(importer));
+                let name = named.unwrap_or_else(|| display(&self.app, Path::new(importer)));
+                let import =
+                    if Path::new(specifier).is_absolute() { path_from(&self.app, Path::new(specifier)) } else { specifier.to_string() };
+                return Err(self.refused_file_as(name, import, specifier, refusal));
+            }
+            Err(ClientRefusal::Cross { key, error }) => return Err(self.fail(key, error)),
+        }
         let (importer_file, _) = split_query(importer);
         let (file, _) = split_query(id);
         let specifier_path = split_query(specifier).0;
@@ -518,21 +619,16 @@ impl Plugin for NativePlugin {
         }
         let Some(importer) = args.importer else { return Ok(None) };
         if importer == ENTRY_RESOLVED {
-            if let Some(file) = args.specifier.strip_prefix("./") {
-                // As on the web: a route file must be a real file inside `<app>/app`, not under `node_modules`.
-                let target = self.app.join(file);
-                let root = self.app.join("app").canonicalize();
-                let inside = target.canonicalize().ok().zip(root.ok()).is_some_and(|(t, root)| {
-                    t.strip_prefix(&root).is_ok_and(|rest| !rest.components().any(|c| c.as_os_str() == "node_modules"))
-                });
-                if !inside {
-                    anyhow::bail!(
-                        "the route file {file} is not a file inside the route directory app/ (a route cannot be a link to another place)"
-                    );
-                }
-                return Ok(Some(HookResolveIdOutput::from_id(target.display().to_string())));
+            if let Some(file) = crate::routes::entry_route_file(args.specifier) {
+                // As on the web: the guard of server code, then the rule of place of the file.
+                return Ok(Some(HookResolveIdOutput::from_id(self.entry_target(file)?)));
             }
             return Ok(None);
+        }
+        // `ferrobase:packages`, its help modules and the files that they import; also each import of those two virtual
+        // modules, which the module family judges before the rule of a virtual importer below.
+        if let Some(answer) = self.packages_step(ctx, importer, args).await {
+            return answer;
         }
         if args.specifier == SERVER_MODULE {
             return Err(self.refuse(importer, args.specifier));
@@ -557,8 +653,16 @@ impl Plugin for NativePlugin {
             return Err(self.fail(format!("{file}\0{}", args.specifier), BuildError::NativeAsset { file, reason }));
         }
         // uniwind's Metro wrapper resolves each `uniwind` request from the app (`uniwind::native_resolve`).
-        let pinned = self.uniwind.is_some() && is_uniwind_request(args.specifier);
-        let pinned_origin = pinned.then(|| Uniwind::request_origin(&self.app).display().to_string());
+        let uniwind_pinned = self.uniwind.is_some() && is_uniwind_request(args.specifier);
+        // One copy of React, the client and TanStack DB: a file outside the app or of a client package gets the app's
+        // (`sources::one_copy_origin`).
+        let pinned_origin = if uniwind_pinned {
+            Some(Uniwind::request_origin(&self.app).display().to_string())
+        } else {
+            let package_file = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.owns(importer);
+            crate::sources::one_copy_origin(&self.app, importer, args.specifier, package_file)
+        };
+        let pinned = pinned_origin.is_some();
         let origin = pinned_origin.as_deref().unwrap_or(importer);
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
         let resolution = match ctx.resolve(args.specifier, Some(origin), Some(options)).await? {
@@ -573,6 +677,24 @@ impl Plugin for NativePlugin {
             },
             resolved => resolved,
         };
+        // Ruling 8: a file of a package that is a link to a place outside the app has no `node_modules` above it, so its
+        // bare imports resolve from the app, as they do for a file of the app. The plugin then gives the result itself,
+        // because Rolldown would resolve the import from the importer again and fail.
+        let mut from_app = false;
+        let resolution = match resolution {
+            Err(_)
+                if self.is_client_code(importer)
+                    && !Path::new(importer).starts_with(&self.app)
+                    && crate::sources::package_name(args.specifier).is_some() =>
+            {
+                let origin = self.app.join("package.json").display().to_string();
+                let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+                let retried = ctx.resolve(args.specifier, Some(&origin), Some(options)).await?;
+                from_app = retried.is_ok();
+                retried
+            }
+            resolution => resolution,
+        };
         match resolution {
             Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
             // Spec 8: in dev mode no client speaks Metro's protocol, so React Native's HMR client is a stub.
@@ -586,15 +708,20 @@ impl Plugin for NativePlugin {
                 if !importer.starts_with('\0') && !resolved.id.starts_with('\0') && !rewrite {
                     self.check_target(origin, args.specifier, resolved.id.as_str())?;
                 }
+                let app_origin = self.app.join("package.json").display().to_string();
+                let copy_origin = if from_app { app_origin.as_str() } else { origin };
+                if let Err(error) = self.one_copy.check(&self.app, importer, copy_origin, args.specifier, resolved.id.as_str()) {
+                    return Err(self.fail(format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier), error));
+                }
                 if let Some(redirected) = self.uniwind_rule(ctx, importer, args, &resolved).await? {
                     self.record(importer, args.specifier, &redirected.id);
                     return Ok(Some(redirected));
                 }
                 self.record(importer, args.specifier, resolved.id.as_str());
                 // Rolldown would resolve the request again from the importer, not from the app.
-                Ok(pinned.then(|| HookResolveIdOutput::from_resolved_id(resolved)))
+                Ok((pinned || from_app).then(|| HookResolveIdOutput::from_resolved_id(resolved)))
             }
-            Err(error) if pinned && !is_app_code(&self.app, importer) => Err(self.fail(
+            Err(error) if uniwind_pinned && !self.is_client_code(importer) => Err(self.fail(
                 format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier),
                 BuildError::Uniwind {
                     reason: format!(
@@ -605,10 +732,11 @@ impl Plugin for NativePlugin {
                 },
             )),
             // A library's own unresolved import stays Rolldown's to report.
-            Err(_) if !is_app_code(&self.app, importer) => Ok(None),
+            Err(_) if !self.is_client_code(importer) => Ok(None),
             Err(_) => {
                 let message = explain_unresolved(&self.app, self.tsconfig.as_ref(), Path::new(importer), args.specifier);
-                let file = crate::resolve::relative(&self.app, Path::new(importer));
+                let named = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.name_outside_app(Path::new(importer));
+                let file = named.unwrap_or_else(|| crate::resolve::relative(&self.app, Path::new(importer)));
                 let mut found = Diagnostic::new("unresolved_import", message.clone()).in_file(file.clone());
                 if let Some((line, column)) =
                     std::fs::read_to_string(importer).ok().and_then(|source| locate_specifier(&source, args.specifier))
@@ -624,7 +752,7 @@ impl Plugin for NativePlugin {
     async fn load(&self, ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
         self.loaded.lock().unwrap_or_else(PoisonError::into_inner).insert(args.id.to_string());
         if args.id == ENTRY_RESOLVED {
-            let code = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let code = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).code.clone();
             return Ok(Some(HookLoadOutput { code: code.into(), ..Default::default() }));
         }
         if args.id == HMR_CLIENT_STUB {
@@ -638,20 +766,33 @@ impl Plugin for NativePlugin {
         {
             return Ok(Some(HookLoadOutput { code: native_preamble_module(runtime).into(), ..Default::default() }));
         }
+        let found = {
+            let entry = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner);
+            crate::packages_module::load_module(args.id, &entry.packages_code, &entry.help_modules)
+        };
+        if let Some(code) = found {
+            return Ok(Some(HookLoadOutput { code: code.into(), module_type: Some(ModuleType::Js), ..Default::default() }));
+        }
         if args.id.starts_with('\0') {
             return Ok(None);
         }
         // The second line of the guards: a server file and a hidden file with no extension are never loaded.
-        if self.is_server_file(args.id) {
-            return Err(self.refuse("(no importer)", args.id));
-        }
         let (file, _) = split_query(args.id);
+        // The file as the error names it: relative to the app, or `packages/<name>/<path>` for a linked package.
+        let shown = || {
+            let named = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.name_outside_app(Path::new(file));
+            named.unwrap_or_else(|| display(&self.app, Path::new(file)))
+        };
+        if self.is_server_file(args.id) {
+            return Err(self.refuse_as(NO_IMPORTER.to_string(), &shown()));
+        }
         if is_hidden_without_extension(Path::new(file)) {
+            let shown = shown();
             let refusal = Refusal {
-                path: display(&self.app, Path::new(file)),
+                path: shown.clone(),
                 reason: "is a hidden file with no extension; it is no script and no import may load it".into(),
             };
-            return Err(self.refused_file("(no importer)", args.id, refusal));
+            return Err(self.refused_file_as(NO_IMPORTER.to_string(), shown.clone(), &shown, refusal));
         }
         let ext = extension(file);
         // Native has no stylesheet: uniwind's CSS entry is its native style module, and any other CSS file is an empty
@@ -687,7 +828,7 @@ impl Plugin for NativePlugin {
             Err(error) => return Err(self.fail(display(&self.app, Path::new(args.id)), error)),
         };
         let code = patched.as_deref().unwrap_or(source);
-        if code.contains("env") && is_app_code(&self.app, args.id) {
+        if code.contains("env") && self.is_client_code(args.id) {
             let uses = scan_env_uses(args.id, code);
             if !uses.is_empty() {
                 let file = crate::resolve::relative(&self.app, Path::new(args.id));
@@ -820,8 +961,9 @@ fn scaled_asset(importer: &str, specifier: &str) -> Option<String> {
 struct NativeInputs<'a> {
     app: &'a Path,
     options: &'a NativeOptions,
-    /// The source of the entry, shared with the plugin: a full build of dev mode replaces it.
-    entry_code: &'a Arc<Mutex<String>>,
+    /// The source of the entry and the places of its route files, shared with the plugin: a full build of dev mode
+    /// replaces it.
+    entry_code: &'a Arc<Mutex<NativeEntry>>,
     tsconfig: Option<&'a Tsconfig>,
     defines: &'a [(String, String)],
     worklets_version: Option<&'a str>,
@@ -857,7 +999,11 @@ fn plugin(
 ) -> Result<NativePlugin, BuildError> {
     let app = inputs.app;
     // Only the dev footer reads the package roots of the app.
-    let sources = if inputs.refresh_runtime.is_some() { crate::react_compiler::source_packages(app)? } else { BTreeMap::new() };
+    let sources = if inputs.refresh_runtime.is_some() {
+        crate::react_compiler::source_packages(app, &inputs.options.watch.client_packages())?
+    } else {
+        BTreeMap::new()
+    };
     Ok(NativePlugin {
         sources,
         refresh_runtime: inputs.refresh_runtime.map(Path::to_path_buf),
@@ -886,6 +1032,7 @@ fn plugin(
         resolutions: inputs.resolutions.clone(),
         react_compiler: step,
         link_scan,
+        one_copy: crate::sources::OneCopyRoots::default(),
     })
 }
 
@@ -1293,12 +1440,14 @@ pub(crate) async fn bundle_native(
     let react_compiler = crate::react_compiler::setting(app, options.react_compiler)?;
     let cache = Cache::open(react_compiler, options.cache.as_deref(), outputs, app)?;
     let target = ClientTarget::Native(options.platform);
-    let scan = scan_routes_for(app, target)?;
+    let client = options.watch.client_packages();
+    let native_modules = check_client_packages(app, &client)?;
+    let scan = scan_routes_with(app, target, &client)?;
     let tsconfig = Tsconfig::load(app)?;
     let public = PublicEnv::load(app, &options.env, EnvMode::Production)?.with_schema_version(options.schema_version.as_deref());
     let (native_name, name_warning) = native_app_name(app)?;
     let defines = client_defines(target, &native_name, &public, EnvMode::Production);
-    let entry_code = Arc::new(Mutex::new(entry_module(&scan.routes, NativeMode::Production)));
+    let entry_code = Arc::new(Mutex::new(NativeEntry::of(app, &scan, NativeMode::Production, &client)?));
     let worklets_version = worklets_version(app)?;
     let uniwind = Uniwind::detect(app)?;
     // One's files of the iOS link set are read before the bundle, so a bad file fails first.
@@ -1310,6 +1459,7 @@ pub(crate) async fn bundle_native(
     let styles = Arc::default();
     let resolutions = Arc::default();
     collected.warnings.extend(scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
+    collected.warnings.extend(entry_code.lock().unwrap_or_else(PoisonError::into_inner).help_warnings.iter().cloned());
     collected.warnings.extend(name_warning);
     let inputs = NativeInputs {
         app,
@@ -1329,9 +1479,10 @@ pub(crate) async fn bundle_native(
         maps: false,
         link_files: link_files.as_ref(),
     };
+    let owners = entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.clone();
     let bundled = match run(&inputs, false, collected).await? {
         Ok(bundled) => bundled,
-        Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
+        Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app, &owners)) => {
             collected.warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
             run(&inputs, true, collected).await?.map_err(|errors| failure(&errors, app))?
         }
@@ -1379,6 +1530,7 @@ pub(crate) async fn bundle_native(
         uniwind_resolutions: take(&resolutions).finish(),
         react_compiler: bundled.react_compiler,
         ios_link_set,
+        native_modules,
     })
 }
 

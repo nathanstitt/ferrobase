@@ -522,7 +522,8 @@ fn a_refused_start_does_not_mark_the_row() {
 }
 
 /// T5: a `SIGHUP` that finds a new package runs a `base_set` operation (actor `sighup`): the client gets 4005 and the
-/// package serves. The twin: with `--prebuilt`, the reload is refused with `base_set_changed` as before.
+/// package serves. A `SIGHUP` is no operation request: its plan logs no `native_check_skipped` (M5 of the review of Task
+/// 15 of plan 4e). The twin: with `--prebuilt`, the reload is refused with `base_set_changed` as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sighup_runs_a_base_set_change_as_an_operation() {
     let fixture = Arc::new(Fixture::new());
@@ -534,6 +535,8 @@ async fn sighup_runs_a_base_set_change_as_an_operation() {
     serving.sighup();
     let line = serving.wait_line(reload_end);
     assert!(line.contains("event=\"reload_operation\""), "{line}");
+    let skipped: Vec<&String> = serving.seen.iter().filter(|line| line.contains("native_check_skipped")).collect();
+    assert!(skipped.is_empty(), "{skipped:?}");
     closed_4005(&mut client).await;
     assert_eq!(ops_rows(fixture.data()), [vec!["base_set".to_string(), "done".into(), "sighup".into()]]);
     assert_eq!(get(&serving.url("/api/more/hello")), (200, b"more 1.0.0".to_vec()));

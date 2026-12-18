@@ -11,8 +11,7 @@ use std::{
 use rusqlite::Connection;
 
 use super::{
-    Condition, Database, ID_CHUNK, MAX_SNAPSHOT_ROWS, OrderedRead, QueryError, Snapshot, chain_text, end_value, projected, read_seq,
-    storage,
+    Condition, Database, ID_CHUNK, OrderedRead, QueryError, Snapshot, chain_text, end_value, projected, read_seq, sql_limit, storage,
 };
 use crate::{
     authority::Authority,
@@ -47,7 +46,7 @@ impl Database {
     /// # Errors
     ///
     /// The errors of `query_ordered` (an unknown collection, the filter, the order, a `limit` outside 1 to 1000 as
-    /// `QueryError::InvalidOrder`, more than [`MAX_SNAPSHOT_ROWS`] rows); `QueryError::InvalidSearch` for a collection with no
+    /// `QueryError::InvalidOrder`, more than `RowLimits::snapshot_rows` rows); `QueryError::InvalidSearch` for a collection with no
     /// search index; `QueryError::SearchBudget` when the statements pass `budget`; or a SQLite failure.
     #[expect(
         clippy::too_many_arguments,
@@ -100,7 +99,7 @@ impl Database {
     }
 
     /// The rows of the window that ends at `end`, projected for `authority`, with their snippets: at most
-    /// [`MAX_SNAPSHOT_ROWS`], else `QueryError::TooManyRows`.
+    /// `RowLimits::snapshot_rows`, else `QueryError::TooManyRows`.
     fn search_rows(
         &self,
         conn: &Connection,
@@ -113,10 +112,10 @@ impl Database {
         let window = effective_filter(read.filter, read.order.terms(), end);
         let condition = Self::condition(read.schema, read.definition, authority, collection, window.as_ref(), read.order)?;
         let condition = with_condition(&condition, parts.matched.clone());
-        limited_search_rows(conn, collection, &condition, authority, &parts.snippets)
+        limited_search_rows(conn, collection, &condition, authority, &parts.snippets, self.rows.snapshot_rows)
     }
 
-    /// The rows of a live search window, in id order: the full query of the change feed. At most `MAX_SNAPSHOT_ROWS`, else `TooManyRows`.
+    /// The rows of a live search window, in id order: the full query of the change feed. At most `RowLimits::snapshot_rows`, else `TooManyRows`.
     /// Under `budget` (spec 8.7), as `search`.
     ///
     /// The condition is that of `query_window` (the filter and the window's range, checked as there) AND the match over all rows.
@@ -145,7 +144,7 @@ impl Database {
             with_budget(conn, budget, |conn| {
                 // The first read of the transaction fixes its snapshot; the rows come from the same one.
                 let seq = read_seq(conn)?;
-                let rows = limited_search_rows(conn, collection, &condition, authority, &parts.snippets)?;
+                let rows = limited_search_rows(conn, collection, &condition, authority, &parts.snippets, self.rows.snapshot_rows)?;
                 Ok(Snapshot { rows, seq })
             })
             .0
@@ -225,18 +224,19 @@ fn log_answer(collection: &CollectionName, search: &CheckedSearch, answer: &Resu
     }
 }
 
-/// The rows of `condition` with their snippets, projected for `authority`, in its order: at most [`MAX_SNAPSHOT_ROWS`],
-/// else `QueryError::TooManyRows`.
+/// The rows of `condition` with their snippets, projected for `authority`, in its order: at most `limit`
+/// (`RowLimits::snapshot_rows`), else `QueryError::TooManyRows`.
 fn limited_search_rows(
     conn: &Connection,
     collection: &CollectionName,
     condition: &Condition<'_>,
     authority: &Authority,
     snippets: &[(String, SearchSql)],
+    limit: usize,
 ) -> Result<Vec<Row>, QueryError> {
-    let (rows, parts) = select_search_rows(conn, collection, condition, snippets, Some(MAX_SNAPSHOT_ROWS + 1))?;
-    if rows.len() > MAX_SNAPSHOT_ROWS {
-        return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
+    let (rows, parts) = select_search_rows(conn, collection, condition, snippets, Some(limit.saturating_add(1)))?;
+    if rows.len() > limit {
+        return Err(QueryError::TooManyRows { limit });
     }
     Ok(with_snippets(projected(condition.definition, authority, rows), parts, !snippets.is_empty()))
 }
@@ -310,7 +310,7 @@ fn search_select(
     params.extend(condition_params.iter().cloned());
     let limit = match limit {
         Some(limit) => {
-            params.push(Scalar::Int(i64::try_from(limit).map_err(storage)?));
+            params.push(sql_limit(limit));
             " LIMIT ?"
         }
         None => "",

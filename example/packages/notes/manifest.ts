@@ -6,4 +6,14 @@ export default defineManifest({
     description: 'Notes, tags and authors of the example app',
     peerVersions: { ferrobase: '>=0.0.1 <1' },
     server: 'server/index.ts',
+    config: {
+        host: { type: 'string', description: 'The host that the help names' },
+        hideTips: { type: 'bool', default: false, description: 'Hide the tips topic' },
+    },
+    // The routes (`routes/`) and the help topics (`help/`) are the default directories.
+    client: {
+        nav: { label: 'Notes', icon: 'notebook', order: 10 },
+        settings: [{ id: 'general', label: 'General', component: 'settings/general' }],
+        helpTokens: { 'notes-host': { setting: 'host' } },
+    },
 })

@@ -1,6 +1,10 @@
 //! The builds walk the module tree (plan 4g, Task 9; facts B2 and B8): a Ferrobase package of the tree builds with its
 //! npm dependencies, an alias import finds its target, and the refusals of the build hold in the tree.
 
+#[path = "../../ferrobase-build/tests/support/native_app.rs"]
+#[allow(dead_code, reason = "this binary uses a part of the native app helpers")]
+mod native_app;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -312,4 +316,301 @@ async fn an_alias_import_builds() {
     let bundle = built(case.build(&[("crm", "@acme/crm", "1.0.0")]).await);
     let code = all_code(&bundle);
     assert!(code.contains("string-width-v4") && code.contains("string-width-v5"), "both versions are in the bundle:\n{code}");
+}
+
+/// The client part of an operator package from npm (plans 4e and 4g): its directory in the module tree is outside the
+/// app, so the web build mounts its routes by their `ferrobase:packages/file/…` names (no path of the data directory in
+/// the output), its bare import resolves in the tree, and `react` resolves from the app (the one-copy rule), not from
+/// the copy that the tree holds for it.
+#[tokio::test]
+async fn the_client_routes_of_a_tree_package_build_with_one_react() {
+    let case = Case::new();
+    let app = client_app(&case, false);
+    let rows = [
+        case.stored("@acme/crm", "1.0.0", &[("routes/index.tsx", CRM_ROUTE)], CRM_EDGES_WITH_REACT, "{}"),
+        case.stored("dep", "1.0.0", &[("index.js", DEP)], "{}", "{}"),
+        tree_react(&case),
+    ];
+    case.materialize(&rows);
+    let built = web_client_build(&case, &app).await;
+    assert!(built.route.contains("from-dep-1.0.0"), "{}", built.route);
+    assert_one_react(&built.route);
+}
+
+/// The route of `crm` in the client tests: it imports `dep` and `react`.
+const CRM_ROUTE: &str = "import { tag } from 'dep'\nimport { version } from 'react'\nexport default function Index() { return 'MARKER_CRM_INDEX' + tag + version }\n";
+/// The edges of `crm` to `dep` and to the tree's own copy of `react`.
+const CRM_EDGES_WITH_REACT: &str = r#"{"dep":{"range":"^1","to":"1.0.0"},"react":{"range":"^19","to":"19.0.0"}}"#;
+/// The edge of `crm` to `dep` only.
+const CRM_EDGES: &str = r#"{"dep":{"range":"^1","to":"1.0.0"}}"#;
+const DEP: &str = "export const tag = 'from-dep-1.0.0'\n";
+/// A `dep` that imports `react` itself.
+const DEP_WITH_REACT: &str = "import { version } from 'react'\nexport const tag = 'from-dep-1.0.0' + version\n";
+
+/// The tree's own copy of `react` (19.0.0), which the one-copy rule must never take.
+fn tree_react(case: &Case) -> LockRow {
+    case.stored(
+        "react",
+        "19.0.0",
+        &[
+            ("index.js", "export const version = 'react-of-the-tree'\n"),
+            ("theme.css", ".theme-of-the-tree { color: red }\n"),
+            ("compiler-runtime.js", "export function c(size) { return new Array(size).fill('compiler-runtime-of-the-tree') }\n"),
+            ("jsx-runtime.js", "export const jsx = (type, props) => [type, props, 'jsx-of-the-tree']\nexport const jsxs = jsx\nexport const Fragment = 'f'\n"),
+        ],
+        "{}",
+        "{}",
+    )
+}
+
+/// The app of the case as a client app (canonical): a stand-in `one`, a home page, a `theme.css` and a compiler runtime in
+/// the case's React, and React Compiler on or off.
+fn client_app(case: &Case, compiler: bool) -> PathBuf {
+    let app = case.app().canonicalize().expect("canonical app");
+    let one = app.join("node_modules/one");
+    fs::create_dir_all(&one).expect("one dir");
+    fs::write(one.join("package.json"), r#"{"name":"one","main":"index.js"}"#).expect("one package.json");
+    fs::write(one.join("index.js"), "export function createApp() {}\nexport function registerPreloadedRoute() {}\n").expect("one");
+    let react = app.join("node_modules/react");
+    fs::write(react.join("theme.css"), ".theme-of-the-app { color: blue }\n").expect("theme.css");
+    fs::write(
+        react.join("compiler-runtime.js"),
+        "export function c(size) { return new Array(size).fill('compiler-runtime-of-the-app') }\n",
+    )
+    .expect("compiler-runtime.js");
+    fs::write(
+        react.join("jsx-runtime.js"),
+        "export const jsx = (type, props) => [type, props, 'jsx-of-the-app']\nexport const jsxs = jsx\nexport const Fragment = 'f'\n",
+    )
+    .expect("jsx-runtime.js");
+    let package = serde_json::json!({ "name": "tiny", "ferrobase": { "reactCompiler": compiler } });
+    fs::write(app.join("package.json"), package.to_string()).expect("package.json");
+    fs::create_dir_all(app.join("app")).expect("app dir");
+    fs::write(app.join("app/index.tsx"), "export default function Home() { return 'MARKER_SHELL_HOME' }\n").expect("home");
+    app
+}
+
+/// The client part of `@acme/crm 1.0.0` of the tree of `case`, with its `routes`.
+fn crm_client(case: &Case) -> ferrobase_build::ClientPackage {
+    ferrobase_build::ClientPackage {
+        name: "crm".into(),
+        version: "1.0.0".into(),
+        dir: case.package_dir("@acme/crm", "1.0.0").canonicalize().expect("canonical crm"),
+        companion: None,
+        companion_missing: None,
+        routes: Some("routes".into()),
+        nav: None,
+        settings: Vec::new(),
+        help: None,
+        native_modules: Vec::new(),
+        schema: None,
+        required_peers: Vec::new(),
+        help_tokens: std::collections::BTreeMap::new(),
+        config_bools: Vec::new(),
+    }
+}
+
+/// A web build of `app` with the client part of `crm`.
+struct WebClientBuild {
+    _out: tempfile::TempDir,
+    /// The text of the chunk of `/crm/index`.
+    route: String,
+    /// The text of each file of the output.
+    files: Vec<String>,
+}
+
+/// The web build of `app` with the client part of `crm`: its entry has the key of the route, and no file names the data
+/// directory.
+async fn web_client_build(case: &Case, app: &Path) -> WebClientBuild {
+    let out = tempfile::tempdir().expect("out");
+    let watch = ferrobase_build::CompileWatch::default().with_client_packages(vec![crm_client(case)]);
+    let options = ferrobase_build::BuildOptions { minify: false, watch, ..Default::default() };
+    if let Err(error) = ferrobase_build::build_web(app, out.path(), &options).await {
+        panic!("the web build failed: {error:#}");
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(out.path().join("build.json")).expect("build.json")).expect("json");
+    let entry = fs::read_to_string(out.path().join(manifest["entry"].as_str().expect("entry"))).expect("entry chunk");
+    assert!(entry.contains("\"/app/crm/index.tsx\""), "the entry has no key of the route");
+    let chunk = manifest["routes"]["/crm/index"].as_str().unwrap_or_else(|| panic!("no route /crm/index: {manifest}"));
+    let route = fs::read_to_string(out.path().join(chunk)).expect("route chunk");
+    assert!(route.contains("MARKER_CRM_INDEX"), "{route}");
+    let data = case.data().canonicalize().expect("canonical data");
+    let mut files = Vec::new();
+    for entry in walkdir::WalkDir::new(out.path()).into_iter().map(|entry| entry.expect("walk")) {
+        if entry.file_type().is_file() {
+            let text = String::from_utf8_lossy(&fs::read(entry.path()).expect("read")).into_owned();
+            assert!(!text.contains(data.to_str().expect("utf-8")), "{} names the data directory", entry.path().display());
+            files.push(text);
+        }
+    }
+    WebClientBuild { _out: out, route, files }
+}
+
+/// `text` has the app's React and not the tree's.
+fn assert_one_react(text: &str) {
+    assert!(text.contains("react-of-the-app") && !text.contains("react-of-the-tree"), "{text}");
+}
+
+/// The rows of a tree whose `dep` imports `react`, with or without an edge of `dep` to the tree's copy.
+fn dep_with_react_rows(case: &Case, dep_edge: bool) -> Vec<LockRow> {
+    let dep_edges = if dep_edge { r#"{"react":{"range":"^19","to":"19.0.0"}}"# } else { "{}" };
+    vec![
+        case.stored("@acme/crm", "1.0.0", &[("routes/index.tsx", CRM_ROUTE)], CRM_EDGES, "{}"),
+        case.stored("dep", "1.0.0", &[("index.js", DEP_WITH_REACT)], dep_edges, "{}"),
+        tree_react(case),
+    ]
+}
+
+/// I1: with the data directory inside the app, a dependency of a tree package is inside the app and no package file;
+/// its import of `react` still resolves from the app, with and without an edge to the tree's copy.
+#[tokio::test]
+async fn a_tree_dependency_below_the_app_gets_the_react_of_the_app() {
+    for dep_edge in [false, true] {
+        let case = Case::with_data_below_app();
+        let app = client_app(&case, false);
+        case.materialize(&dep_with_react_rows(&case, dep_edge));
+        assert_one_react(&web_client_build(&case, &app).await.route);
+    }
+}
+
+/// M1: a CSS file of a one-copy package that a tree package imports comes from the app's copy.
+#[tokio::test]
+async fn a_css_file_of_a_one_copy_package_comes_from_the_app() {
+    let case = Case::new();
+    let app = client_app(&case, false);
+    let route = format!("import 'react/theme.css'\n{CRM_ROUTE}");
+    let rows = [
+        case.stored("@acme/crm", "1.0.0", &[("routes/index.tsx", &route)], CRM_EDGES_WITH_REACT, "{}"),
+        case.stored("dep", "1.0.0", &[("index.js", DEP)], "{}", "{}"),
+        tree_react(&case),
+    ];
+    case.materialize(&rows);
+    let built = web_client_build(&case, &app).await;
+    let all = built.files.join("\n");
+    assert!(all.contains("theme-of-the-app") && !all.contains("theme-of-the-tree"), "{all}");
+}
+
+/// The route of `crm` in the dev tests: two versions of `dep` (the second by an alias), so two module ids outside the app
+/// have one production name, and `react`.
+const CRM_DEV_ROUTE: &str = "import { tag } from 'dep'\nimport { tag as two } from 'dep2'\nimport { version } from 'react'\nexport default function Index() { return 'MARKER_CRM_INDEX' + tag + two + version }\n";
+
+/// The tree of the dev tests: `crm` with `dep` 1.0.0, `dep2` as an alias of `dep` 2.0.0, and the tree's own `react`.
+fn dev_tree(case: &Case) {
+    let rows = [
+        case.stored(
+            "@acme/crm",
+            "1.0.0",
+            &[("routes/index.tsx", CRM_DEV_ROUTE)],
+            r#"{"dep":{"range":"^1","to":"1.0.0"},"dep2":{"range":"npm:dep@^2","name":"dep","to":"2.0.0"},"react":{"range":"^19","to":"19.0.0"}}"#,
+            "{}",
+        ),
+        case.stored("dep", "1.0.0", &[("index.js", DEP)], "{}", "{}"),
+        case.stored("dep", "2.0.0", &[("index.js", "export const tag = 'from-dep-2.0.0'\n")], "{}", "{}"),
+        tree_react(case),
+    ];
+    case.materialize(&rows);
+}
+
+/// `text` has the route of `crm` with both versions of `dep`, no React of the tree, and no path of the data directory.
+fn assert_dev_text(case: &Case, text: &str) {
+    for marker in ["MARKER_CRM_INDEX", "from-dep-1.0.0", "from-dep-2.0.0"] {
+        assert!(text.contains(marker), "no {marker} in the dev output");
+    }
+    assert!(!text.contains("react-of-the-tree"), "the dev output has the tree's React");
+    let data = case.data().canonicalize().expect("canonical data");
+    assert!(!text.contains(data.to_str().expect("utf-8")), "the dev output names the data directory");
+    assert!(!text.contains(case.data().to_str().expect("utf-8")), "the dev output names the data directory");
+    if let Some(at) = text.find("packages/modules/") {
+        let start = text[..at].char_indices().rev().nth(120).map_or(0, |(index, _)| index);
+        let end = text[at..].char_indices().nth(120).map_or(text.len(), |(index, _)| at + index);
+        panic!("the dev output names a module of the tree by its path: …{}…", &text[start..end]);
+    }
+    // The two versions of `dep` have one production name: the first takes it, the second gets a made-up name.
+    assert!(text.contains("\"node_modules/dep/index.js") && text.contains("\"@m/"), "no page names of the two copies of dep");
+}
+
+/// I3, dev web: each route of a tree package has an `@ext/` lazy id; its lazy compile has the route, both versions of its
+/// dependency and the app's React, and no path of the data directory.
+#[tokio::test]
+async fn a_tree_package_route_compiles_in_dev() {
+    let case = Case::new();
+    let app = client_app(&case, false);
+    dev_tree(&case);
+    let watch = ferrobase_build::CompileWatch::default().with_client_packages(vec![crm_client(&case)]);
+    let (dev, first) = ferrobase_build::dev::DevWeb::start(&app, ferrobase_build::dev::DevOptions { watch, ..Default::default() })
+        .await
+        .expect("dev start");
+    let output = first.build.unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let mut text: String = output.files.values().map(|bytes| String::from_utf8_lossy(bytes).into_owned()).collect::<Vec<_>>().join("\n");
+    let tokens: Vec<String> = dev.lazy_ids().into_iter().filter(|id| id.starts_with("@ext/")).collect();
+    assert_eq!(tokens.len(), 1, "{:?}", dev.lazy_ids());
+    dev.register_client("c1").await;
+    for id in &tokens {
+        let lazy = dev.lazy(id, "c1").await.unwrap_or_else(|error| panic!("the lazy compile of {id} failed: {error:#?}"));
+        text.push_str(&lazy.code);
+    }
+    assert_dev_text(&case, &text);
+    assert!(text.contains("react-of-the-app"), "the dev output has no React of the app");
+    dev.close().await.expect("close");
+}
+
+/// I3, dev native: the bundle of the native dev engine has the route of a tree package with both versions of its
+/// dependency, no React of the tree and no path of the data directory.
+#[tokio::test]
+async fn a_tree_package_route_loads_in_dev_native() {
+    let case = Case::new();
+    dev_tree(&case);
+    let app = native_app::App::new();
+    let watch = ferrobase_build::CompileWatch::default().with_client_packages(vec![crm_client(&case)]);
+    let options = ferrobase_build::NativeDevOptions { watch, ..native_app::options(ferrobase_build::Platform::Ios) };
+    let (dev, first) = ferrobase_build::DevNative::start(&app.root, options).await.expect("dev native start");
+    let chunk = &first.build.as_ref().unwrap_or_else(|errors| panic!("{errors:#?}")).chunk;
+    assert!(chunk.contains("\"/app/crm/index.tsx\""), "the first build has no mount");
+    let text = dev.bundle().await.expect("bundle").build_text.clone();
+    assert_dev_text(&case, &text);
+    dev.close().await.expect("close");
+}
+
+/// `react` with no edge of `crm` (a peer that the tree does not link) resolves from the app.
+#[tokio::test]
+async fn a_tree_package_with_no_react_edge_gets_the_react_of_the_app() {
+    let case = Case::new();
+    let app = client_app(&case, false);
+    let rows = [
+        case.stored("@acme/crm", "1.0.0", &[("routes/index.tsx", CRM_ROUTE)], CRM_EDGES, "{}"),
+        case.stored("dep", "1.0.0", &[("index.js", DEP)], "{}", "{}"),
+    ];
+    case.materialize(&rows);
+    assert_one_react(&web_client_build(&case, &app).await.route);
+}
+
+/// A dependency of a tree package (data outside the app) that imports `react` gets the app's copy, with and without an
+/// edge to the tree's copy.
+#[tokio::test]
+async fn a_tree_dependency_gets_the_react_of_the_app() {
+    for dep_edge in [false, true] {
+        let case = Case::new();
+        let app = client_app(&case, false);
+        case.materialize(&dep_with_react_rows(&case, dep_edge));
+        assert_one_react(&web_client_build(&case, &app).await.route);
+    }
+}
+
+/// React Compiler compiles a component of a tree package with the app's compiler runtime and JSX runtime, not the
+/// tree's.
+#[tokio::test]
+async fn the_compiler_runtime_of_a_tree_package_is_the_app_one() {
+    let case = Case::new();
+    let app = client_app(&case, true);
+    let route = "import { tag } from 'dep'\nexport default function Index({ name }: { name: string }) {\n    return <div title={name}>{tag} MARKER_CRM_INDEX</div>\n}\n";
+    let rows = [
+        case.stored("@acme/crm", "1.0.0", &[("routes/index.tsx", route)], CRM_EDGES_WITH_REACT, "{}"),
+        case.stored("dep", "1.0.0", &[("index.js", DEP)], "{}", "{}"),
+        tree_react(&case),
+    ];
+    case.materialize(&rows);
+    let built = web_client_build(&case, &app).await;
+    let all = built.files.join("\n");
+    assert!(all.contains("compiler-runtime-of-the-app") && !all.contains("compiler-runtime-of-the-tree"), "{}", built.route);
+    assert!(all.contains("jsx-of-the-app") && !all.contains("jsx-of-the-tree"), "{}", built.route);
 }

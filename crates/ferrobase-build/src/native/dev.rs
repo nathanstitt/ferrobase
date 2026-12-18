@@ -26,8 +26,9 @@ use rolldown_utils::indexmap::FxIndexMap;
 
 use super::{
     Bytecode, Findings, NativeInputs, NativeMode, NativeOptions, Platform, assets::NativeAsset, bundler_options, dev_stubs,
-    entry::entry_module, maps, native_app_name, notice, plugin, swc, worklets_version,
+    entry::NativeEntry, maps, native_app_name, notice, plugin, swc, worklets_version,
 };
+use crate::client_packages::{ClientOwners, check_client_packages};
 use crate::dev::{
     ChangeKind, ClientUpdate, EngineCore, EngineGraph, FileChange, Kind, OBSERVER, PageChange, Patch, dedup, exports, fast_refresh_state,
     joined, lock, page_change, sort_warning, with_delivery,
@@ -38,7 +39,7 @@ use crate::error::BuildError;
 use crate::output::{Cancel, ReactCompiler};
 use crate::react_compiler::{Build, CompileWatch, ReactCompilerReport, Setting, Step, cache::Cache, off_report, setting};
 use crate::resolve::Tsconfig;
-use crate::routes::{RouteScan, scan_routes_for};
+use crate::routes::{RouteScan, scan_routes_with};
 use crate::uniwind::{NativeStyles, Uniwind};
 use crate::web::{app_name, is_dependency_missing_export};
 
@@ -168,8 +169,11 @@ struct Core {
     fast_refresh: AtomicBool,
     /// The plain entry of `start_plain_for_tests`: its engine has no routes to read again.
     plain: bool,
-    /// The source of the native entry, shared with the plugin: `full_build` writes it again from the routes.
-    entry: Arc<Mutex<String>>,
+    /// The source of the native entry and the places of its route files, shared with the plugin: `full_build` writes
+    /// them again from the routes.
+    entry: Arc<Mutex<NativeEntry>>,
+    /// The watch of the start: each full build reads the client packages from it again.
+    watch: CompileWatch,
     findings: Findings,
     /// uniwind's native style module of each CSS entry, shared with the plugin. The start of each task keeps only the
     /// modules that are still current, so that a task makes each other style module again from its inputs, once.
@@ -187,6 +191,8 @@ struct Core {
     builds: Mutex<Builds>,
     /// The lowered text of a good build, by its number: one lowering for one build.
     lowered: tokio::sync::Mutex<Option<(u64, Arc<NativeDevBundle>)>>,
+    /// The page names of the module ids outside the app, which the bundle and each patch use (final review of 4e, I3).
+    page_names: crate::page_ids::PageNames,
     /// How many times the lowering step ran for a whole chunk.
     lowerings: AtomicUsize,
     /// The CSS entries whose style module the start of the task kept (Review 11, item 2).
@@ -445,7 +451,9 @@ impl Core {
         let target = ClientTarget::Native(options.platform);
         let react_compiler = setting(&app, options.react_compiler)?;
         let cache = Cache::open(react_compiler, options.cache.as_deref(), &[], &app)?;
-        let scan = if plain.is_some() { RouteScan::default() } else { scan_routes_for(&app, target)? };
+        let client = options.watch.client_packages();
+        check_client_packages(&app, &client)?;
+        let scan = if plain.is_some() { RouteScan::default() } else { scan_routes_with(&app, target, &client)? };
         let tsconfig = Tsconfig::load(&app)?;
         let public = PublicEnv::load(&app, &options.env, EnvMode::Development)?;
         let (native_name, name_warning) = if plain.is_some() { (app_name(&app), None) } else { native_app_name(&app)? };
@@ -454,15 +462,17 @@ impl Core {
         let uniwind = Uniwind::detect(&app)?;
         let runtime = if options.fast_refresh { dev_stubs::native_refresh_runtime(&app)? } else { None };
         let (fast_refresh, unavailable) = fast_refresh_state(options.fast_refresh, runtime.as_deref());
-        let entry_text = match plain {
-            None => entry_module(&scan.routes, NativeMode::Dev { fast_refresh }),
+        let entry = match plain {
+            None => NativeEntry::of(&app, &scan, NativeMode::Dev { fast_refresh }, &client)?,
             // A plain directory has no routes: the entry imports the plain entry by its path, after the preamble.
             Some(entry) => {
                 let first = if fast_refresh { dev_stubs::preamble_import() } else { "" };
-                format!("{first}import {};\n", serde_json::Value::String(app.join(entry).to_string_lossy().into_owned()))
+                let code = format!("{first}import {};\n", serde_json::Value::String(app.join(entry).to_string_lossy().into_owned()));
+                // The packages of the watch still own their files: the guards name them as a build does.
+                NativeEntry { code, owners: crate::client_packages::ClientOwners::new(&app, &client)?, ..NativeEntry::default() }
             }
         };
-        let entry_code = Arc::new(Mutex::new(entry_text));
+        let entry_code = Arc::new(Mutex::new(entry));
         let native_options = NativeOptions {
             platform: options.platform,
             minify: false,
@@ -513,6 +523,7 @@ impl Core {
             fast_refresh: AtomicBool::new(fast_refresh),
             plain: plain.is_some(),
             entry: entry_code,
+            watch: options.watch.clone(),
             findings,
             styles,
             step,
@@ -521,6 +532,7 @@ impl Core {
             assets: Mutex::default(),
             builds: Mutex::default(),
             lowered: tokio::sync::Mutex::default(),
+            page_names: crate::page_ids::PageNames::default(),
             lowerings: AtomicUsize::new(0),
             styles_kept: Mutex::default(),
             style_runs: AtomicUsize::new(0),
@@ -532,7 +544,8 @@ impl Core {
         let mut task = core.take_task().await;
         // The first build: no client holds an earlier output.
         task.page_change = PageChange::None;
-        task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
+        let help_warnings = lock(&core.entry).help_warnings.clone();
+        task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).chain(help_warnings));
         task.warnings.extend(name_warning);
         task.warnings.extend(unavailable);
         task.warnings.extend(core.check_refresh_copies());
@@ -612,17 +625,26 @@ impl Core {
 
     /// The body of [`DevNative::full_build`].
     async fn full_build(&self) -> Result<NativeTask, BuildError> {
-        let scan = if self.plain { RouteScan::default() } else { scan_routes_for(&self.app, ClientTarget::Native(self.platform))? };
+        let client = self.watch.client_packages();
+        check_client_packages(&self.app, &client)?;
+        let scan =
+            if self.plain { RouteScan::default() } else { scan_routes_with(&self.app, ClientTarget::Native(self.platform), &client)? };
+        let entry = if self.plain {
+            None
+        } else {
+            Some(NativeEntry::of(&self.app, &scan, NativeMode::Dev { fast_refresh: self.refresh_code }, &client)?)
+        };
+        let help_warnings = entry.as_ref().map(|entry| entry.help_warnings.clone()).unwrap_or_default();
         let _turn = self.turn.lock().await;
         self.begin().await;
-        if !self.plain {
-            *lock(&self.entry) = entry_module(&scan.routes, NativeMode::Dev { fast_refresh: self.refresh_code });
+        if let Some(entry) = entry {
+            *lock(&self.entry) = entry;
         }
         self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         self.settle().await;
         let mut task = self.take_task().await;
-        task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
+        task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).chain(help_warnings));
         Ok(task)
     }
 
@@ -777,7 +799,7 @@ impl Core {
         let updates: Vec<ClientUpdate> = clients
             .into_iter()
             .map(|update| {
-                client_update(update, self.maps).unwrap_or_else(|(client, error)| {
+                client_update(update, self.maps, &self.app, &self.page_names).unwrap_or_else(|(client, error)| {
                     errors.extend(error.diagnostics());
                     ClientUpdate::FullReload { client, reason: format!("the patch could not be lowered: {error}") }
                 })
@@ -806,7 +828,9 @@ impl Core {
                     match chunks.as_slice() {
                         _ if !errors.is_empty() => Err(dedup(std::mem::take(&mut errors))),
                         [chunk] => Ok(NativeDevOutput {
-                            chunk: Arc::from(chunk.code.as_str()),
+                            // Each module id outside the app gets its page name here, so each reader of the chunk
+                            // (the bundle, a test) has the names that the patches use (final review of 4e, I3).
+                            chunk: Arc::from(crate::page_ids::page_module_ids(&chunk.code, &self.app, &self.page_names)),
                             map: chunk.map.as_ref().map(|map| Arc::from(map.to_json_string())),
                             assets: self.live_assets(),
                         }),
@@ -846,7 +870,8 @@ impl Core {
         let app = self.app.as_path();
         let (shims, rolldown_warnings): (Vec<BuildDiagnostic>, Vec<BuildDiagnostic>) =
             rolldown_warnings.into_iter().partition(|w| w.kind().to_string() == "SHIMMED_EXPORT");
-        let explained = self.explain(&shims);
+        let owners = lock(&self.entry).owners.clone();
+        let explained = self.explain(&shims, &owners);
         let (missing, undefined): (Vec<BuildDiagnostic>, Vec<BuildDiagnostic>) =
             explained.found.into_iter().partition(|d| d.kind().to_string() == "MISSING_EXPORT");
         let library_shims: Vec<Diagnostic> = explained
@@ -857,7 +882,7 @@ impl Core {
             })
             .map(|shim| Diagnostic { code: "missing_export".into(), ..Diagnostic::from_rolldown(shim, app) })
             .collect();
-        let app_fails = !explained.unexplained.is_empty() || missing.iter().any(|d| !is_dependency_missing_export(d, app));
+        let app_fails = !explained.unexplained.is_empty() || missing.iter().any(|d| !is_dependency_missing_export(d, app, &owners));
         if app_fails {
             errors.extend(missing.iter().map(|d| Diagnostic::from_rolldown(d, app)));
             errors.extend(explained.unexplained);
@@ -869,7 +894,7 @@ impl Core {
         warnings.extend(library_shims);
         let undefined = if first_run_failed { Vec::new() } else { undefined };
         for warning in undefined.into_iter().chain(rolldown_warnings) {
-            match sort_warning(&warning, app) {
+            match sort_warning(&warning, app, &owners) {
                 Kind::Dropped => {}
                 Kind::Error => errors.push(Diagnostic::from_rolldown(&warning, app)),
                 Kind::Warning => warnings.push(Diagnostic::from_rolldown(&warning, app)),
@@ -878,13 +903,13 @@ impl Core {
     }
 
     /// The importers of the missing exports that `shims` (Rolldown's `SHIMMED_EXPORT` warnings) name.
-    fn explain(&self, shims: &[BuildDiagnostic]) -> exports::Explained {
+    fn explain(&self, shims: &[BuildDiagnostic], owners: &ClientOwners) -> exports::Explained {
         let shims: Vec<(String, String)> = shims.iter().filter_map(|shim| shim.exporter().zip(shim.binding())).collect();
         if shims.is_empty() {
             return exports::Explained::default();
         }
         let graph = EngineGraph { engine: &self.engine, resolved: &self.findings.resolved };
-        exports::explain(&shims, &graph, &self.app, &mut lock(&self.exports))
+        exports::explain(&shims, &graph, &self.app, owners, &mut lock(&self.exports))
     }
 
     /// Takes the asset modules that the plugin loaded in this task and keeps the bytes of each of their files
@@ -1024,11 +1049,17 @@ fn observer_update(update: ClientHmrUpdate) -> ClientUpdate {
 }
 
 /// The update of one client, with the code of a patch lowered (and the statement that reports it as run). `Err`: the
-/// client and the error of the lowering step.
-fn client_update(update: ClientHmrUpdate, maps: bool) -> Result<ClientUpdate, (String, BuildError)> {
+/// client and the error of the lowering step. Each module id outside `app` gets its page name first (`crate::page_ids`).
+fn client_update(
+    update: ClientHmrUpdate,
+    maps: bool,
+    app: &Path,
+    names: &crate::page_ids::PageNames,
+) -> Result<ClientUpdate, (String, BuildError)> {
     let client = update.client_id;
     match update.update {
-        HmrUpdate::Patch(patch) => {
+        HmrUpdate::Patch(mut patch) => {
+            patch.code = crate::page_ids::page_module_ids(&patch.code, app, names);
             // With maps (stage 3), the map of the lowered patch: the lowering step's map joined with the engine's.
             let lowered = match (maps, patch.sourcemap.as_deref()) {
                 (true, Some(engine_map)) => swc::hermes_dev_text_mapped(&patch.code, swc::HermesText::Patch).and_then(|stepped| {
@@ -1047,7 +1078,7 @@ fn client_update(update: ClientHmrUpdate, maps: bool) -> Result<ClientUpdate, (S
                         file: patch.filename,
                         map,
                         seq: patch.seq,
-                        changed_ids: patch.changed_ids,
+                        changed_ids: patch.changed_ids.iter().map(|id| crate::page_ids::page_module_id(id, app, names)).collect(),
                     },
                     client,
                 }),

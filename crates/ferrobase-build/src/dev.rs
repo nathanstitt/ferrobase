@@ -28,13 +28,14 @@ use rolldown_error::BuildDiagnostic;
 use rolldown_utils::indexmap::FxIndexMap;
 
 use crate::assets::AssetSink;
+use crate::client_packages::{ClientOwners, check_client_packages};
 use crate::diagnostic::Diagnostic;
 use crate::env::{BuildEnv, ClientTarget, EnvMode, PublicEnv, client_defines};
 use crate::error::BuildError;
 use crate::output::{ReactCompiler, SourceMaps};
 use crate::react_compiler::{CompileWatch, ReactCompilerReport, Step, cache::Cache, off_report, setting};
 use crate::resolve::Tsconfig;
-use crate::routes::{RouteScan, scan_routes};
+use crate::routes::{RouteScan, scan_routes_with};
 use crate::uniwind::Uniwind;
 use crate::web::{
     self, BuildInputs, Mode, PluginState, Resolutions, RouteState, app_name, is_dependency_missing_export, react_compiler_step,
@@ -96,9 +97,10 @@ pub struct DevOptions {
 
 /// The lazy ids of files outside the app (a dynamic import of a linked workspace package), as a page sees them: the
 /// opaque token `@ext/<n>` for the n-th such id of the session (the ruling after Task 22). A page never sees the path of
-/// a file outside the app; [`DevWeb::lazy`] maps the token back through this table. A clone shares the table.
+/// a file outside the app; [`DevWeb::lazy`] maps the token back through this table. A clone shares the table. It also
+/// holds the page names of the other module ids outside the app (`crate::page_ids`, final review of 4e, I3).
 #[derive(Debug, Clone, Default)]
-pub struct ExternalIds(Arc<Mutex<Vec<String>>>);
+pub struct ExternalIds(Arc<Mutex<Vec<String>>>, crate::page_ids::PageNames);
 
 /// The start of a token of [`ExternalIds`].
 const EXTERNAL_PREFIX: &str = "@ext/";
@@ -337,6 +339,8 @@ pub struct DevWeb {
 struct Core {
     base: EngineCore,
     app: PathBuf,
+    /// The watch of the start: each full build reads the client packages from it again.
+    watch: CompileWatch,
     /// The option of the start.
     fast_refresh: bool,
     /// With Fast Refresh: the refresh script of the dev page ([`REFRESH_PATH`]), read once at the start.
@@ -671,7 +675,9 @@ impl Core {
         let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
         let react_compiler = setting(&app, options.react_compiler)?;
         let cache = Cache::open(react_compiler, options.cache.as_deref(), &[], &app)?;
-        let scan = if plain.is_some() { RouteScan::default() } else { scan_routes(&app)? };
+        let client = options.watch.client_packages();
+        check_client_packages(&app, &client)?;
+        let scan = if plain.is_some() { RouteScan::default() } else { scan_routes_with(&app, ClientTarget::Web, &client)? };
         let tsconfig = Tsconfig::load(&app)?;
         let public = PublicEnv::load(&app, &options.env, EnvMode::Development)?;
         let uniwind = Uniwind::detect(&app)?;
@@ -685,6 +691,7 @@ impl Core {
             minify: false,
             source_maps: &SourceMaps::Served,
             scan: &scan,
+            client: &client,
             tsconfig: tsconfig.as_ref(),
             public: &public,
             uniwind: uniwind.as_ref(),
@@ -695,7 +702,9 @@ impl Core {
             refresh_runtime: runtime.as_deref(),
         };
         let step = react_compiler_step(&inputs)?;
-        let state = PluginState::new(AssetSink::memory(), RouteState::of(&app, &scan));
+        let routes = RouteState::of(&app, &scan, &client)?;
+        let help_warnings = routes.help_warnings.clone();
+        let state = PluginState::new(AssetSink::memory(), routes);
         let plugin = web::plugin(&inputs, &state, step.as_ref().ok().cloned())?;
         let defines = client_defines(ClientTarget::Web, &app_name(&app), &public, EnvMode::Development);
         let mut bundler_options = web::options(&inputs, true, Arc::default(), defines);
@@ -710,6 +719,7 @@ impl Core {
         let dev = Core {
             base,
             app,
+            watch: options.watch.clone(),
             fast_refresh,
             refresh_script,
             engine_number: options.engine,
@@ -736,7 +746,7 @@ impl Core {
         let mut task = dev.take_task().await;
         // The first build: no page holds an earlier output.
         task.page_change = PageChange::None;
-        task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
+        task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).chain(help_warnings));
         task.warnings.extend(unavailable);
         Ok((dev, task))
     }
@@ -850,16 +860,20 @@ impl Core {
 
     /// The body of [`DevWeb::full_build`].
     async fn full_build(&self) -> Result<Task, BuildError> {
-        let scan = scan_routes(&self.app)?;
+        let client = self.watch.client_packages();
+        check_client_packages(&self.app, &client)?;
+        let scan = scan_routes_with(&self.app, ClientTarget::Web, &client)?;
+        let state = RouteState::of(&self.app, &scan, &client)?;
+        let help_warnings = state.help_warnings.clone();
         let _turn = self.turn.lock().await;
         self.begin().await;
         self.new_generation();
-        *lock(&self.state.routes) = RouteState::of(&self.app, &scan);
+        *lock(&self.state.routes) = state;
         self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         self.settle(None).await;
         let mut task = self.take_task().await;
-        task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
+        task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).chain(help_warnings));
         Ok(task)
     }
 
@@ -1111,7 +1125,18 @@ impl Core {
 
     /// The body of [`DevWeb::lazy_ids`].
     fn lazy_ids(&self) -> Vec<String> {
-        lock(&self.state.routes).files.iter().map(|file| format!("{}{LAZY_PROXY_QUERY}", Path::new(file).display())).collect()
+        let routes = lock(&self.state.routes);
+        routes
+            .files
+            .iter()
+            .map(|file| match page_file(file) {
+                Some(file) => format!("{file}{LAZY_PROXY_QUERY}"),
+                // A route file of a companion above the app (`../node_modules/<npm>/…`) or of a package outside the app
+                // (`ferrobase:packages/file/…`, whose source is outside the app): a page sees a token of its source, as
+                // for any file outside the app (`page_lazy_ids`).
+                None => self.external.token(&format!("{}{LAZY_PROXY_QUERY}", routes.source_of(&self.app, file).display())),
+            })
+            .collect()
     }
 
     /// What the last task gave, each part taken, with the observer's update in place of an update in the task: its
@@ -1163,7 +1188,8 @@ impl Core {
                 }
                 let (shims, rolldown_warnings): (Vec<BuildDiagnostic>, Vec<BuildDiagnostic>) =
                     rolldown_warnings.into_iter().partition(|w| w.kind().to_string() == "SHIMMED_EXPORT");
-                let explained = self.explain(&shims);
+                let owners = lock(&self.state.routes).owners.clone();
+                let explained = self.explain(&shims, &owners);
                 if let Some(error) = plugin_error {
                     return Task {
                         build: Err(error.diagnostics()),
@@ -1188,7 +1214,7 @@ impl Core {
                     })
                     .map(|shim| Diagnostic { code: "missing_export".into(), ..Diagnostic::from_rolldown(shim, app) })
                     .collect();
-                let app_fails = !explained.unexplained.is_empty() || missing.iter().any(|d| !is_dependency_missing_export(d, app));
+                let app_fails = !explained.unexplained.is_empty() || missing.iter().any(|d| !is_dependency_missing_export(d, app, &owners));
                 if app_fails {
                     errors.extend(missing.iter().map(|d| Diagnostic::from_rolldown(d, app)));
                     errors.extend(explained.unexplained);
@@ -1207,7 +1233,7 @@ impl Core {
                 warnings.extend(library_shims);
                 let undefined = if first_run_failed { Vec::new() } else { undefined };
                 for warning in undefined.into_iter().chain(rolldown_warnings) {
-                    match sort_warning(&warning, app) {
+                    match sort_warning(&warning, app, &owners) {
                         Kind::Dropped => {}
                         Kind::Error => errors.push(Diagnostic::from_rolldown(&warning, app)),
                         Kind::Warning => warnings.push(Diagnostic::from_rolldown(&warning, app)),
@@ -1248,13 +1274,13 @@ impl Core {
     }
 
     /// The importers of the missing exports that `shims` (Rolldown's `SHIMMED_EXPORT` warnings) name: see `exports`.
-    fn explain(&self, shims: &[BuildDiagnostic]) -> exports::Explained {
+    fn explain(&self, shims: &[BuildDiagnostic], owners: &ClientOwners) -> exports::Explained {
         let shims: Vec<(String, String)> = shims.iter().filter_map(|shim| shim.exporter().zip(shim.binding())).collect();
         if shims.is_empty() {
             return exports::Explained::default();
         }
         let graph = EngineGraph { engine: &self.engine, resolved: &self.state.resolved };
-        exports::explain(&shims, &graph, &self.app, &mut lock(&self.exports))
+        exports::explain(&shims, &graph, &self.app, owners, &mut lock(&self.exports))
     }
 
     /// The files of `assets` and of the asset sink, by `assets/<name>`. The sink first drops the assets of the modules
@@ -1306,11 +1332,11 @@ pub(crate) enum Kind {
 /// The rules of the production build (`build_web_in_span`): a directive and a broken map are dropped; an unresolved
 /// import is an error; a missing export (found by `exports`) is a warning when its importer is library code and an
 /// error when it is app code.
-pub(crate) fn sort_warning(warning: &BuildDiagnostic, app: &Path) -> Kind {
+pub(crate) fn sort_warning(warning: &BuildDiagnostic, app: &Path, owners: &ClientOwners) -> Kind {
     match warning.kind().to_string().as_str() {
         "MODULE_LEVEL_DIRECTIVE" | "SOURCEMAP_BROKEN" => Kind::Dropped,
         "UNRESOLVED_IMPORT" => Kind::Error,
-        "MISSING_EXPORT" if is_dependency_missing_export(warning, app) => Kind::Warning,
+        "MISSING_EXPORT" if is_dependency_missing_export(warning, app, owners) => Kind::Warning,
         "MISSING_EXPORT" => Kind::Error,
         _ => Kind::Warning,
     }
@@ -1354,7 +1380,7 @@ fn client_update(app: &Path, external: &ExternalIds, update: ClientHmrUpdate) ->
                 map: patch.sourcemap.map(|map| page_map(&map)),
                 map_file: patch.sourcemap_filename,
                 seq: patch.seq,
-                changed_ids: patch.changed_ids,
+                changed_ids: patch.changed_ids.iter().map(|id| crate::page_ids::page_module_id(id, app, &external.1)).collect(),
             },
         },
         HmrUpdate::FullReload { reason } => ClientUpdate::FullReload { client, reason },
@@ -1417,7 +1443,14 @@ pub(crate) fn with_delivery(code: &str, file: &str, map_url: Option<&str>) -> St
 /// the token of `external` (`"@ext/<n>"`). Spaces after the literal give it the length of the old one in UTF-16 units
 /// (the columns of a source map), so that no column after it moves and the source map stays right. [`DevWeb::lazy`]
 /// maps it back.
+///
+/// Then each other module id outside the app gets its page name (`crate::page_ids::page_module_ids`).
 fn page_lazy_ids(code: &str, app: &Path, external: &ExternalIds) -> String {
+    crate::page_ids::page_module_ids(&lazy_ids(code, app, external), app, &external.1)
+}
+
+/// The lazy proxy ids of [`page_lazy_ids`].
+fn lazy_ids(code: &str, app: &Path, external: &ExternalIds) -> String {
     let prefix = format!("{}/", app.display());
     let mut out = String::with_capacity(code.len());
     // `code[..done]` is in `out`; the search goes on from `from`.
@@ -1433,12 +1466,17 @@ fn page_lazy_ids(code: &str, app: &Path, external: &ExternalIds) -> String {
             continue;
         };
         let id = &code[open + 1..end];
-        if !id.starts_with('/') || id.contains(['\\', '"', '\'', '\n']) {
+        let page_id = if let Some(virtual_id) = crate::packages_module::lazy_virtual_id(id) {
+            // A help module of `ferrobase:packages` has a virtual id, which the literal writes with the escape `\0`: the page
+            // gets a token for it, as for a file outside the app.
+            external.token(&virtual_id)
+        } else if !id.starts_with('/') || id.contains(['\\', '"', '\'', '\n']) {
             continue;
-        }
-        let page_id = match id.strip_prefix(&prefix) {
-            Some(file) => file.to_string(),
-            None => external.token(id),
+        } else {
+            match id.strip_prefix(&prefix).and_then(page_file) {
+                Some(file) => file.to_string(),
+                None => external.token(id),
+            }
         };
         out.push_str(&code[done..=open]);
         out.push_str(&page_id);
@@ -1489,6 +1527,17 @@ fn engine_lazy_id(app: &Path, external: &ExternalIds, page_id: &str) -> Option<S
         return None;
     }
     Some(format!("{}/{file}{LAZY_PROXY_QUERY}", app.display()))
+}
+
+/// `file` (relative to the app) when a page may name it as it is: normal parts only. A route file of a companion above
+/// the app (`../node_modules/<npm>/…`) is no such file: the page gets a token for it, as `engine_lazy_id` refuses `..`.
+/// A `ferrobase:packages/file/…` name of a package outside the app is none either: its source is outside the app.
+fn page_file(file: &str) -> Option<&str> {
+    if file.starts_with(crate::packages_module::FILE_PREFIX) {
+        return None;
+    }
+    let path = Path::new(file.split_once('?').map_or(file, |(path, _)| path));
+    path.components().all(|part| matches!(part, std::path::Component::Normal(_))).then_some(file)
 }
 
 /// The canonical form of a path, or the path as it is when it cannot be made canonical.

@@ -6,7 +6,7 @@ use ferrobase_data::PackageName;
 use ferrobase_data::grants::Grants;
 use ferrobase_packages::grants::GrantInput;
 use ferrobase_packages::manifest::{Capabilities, ClientParts, CompiledManifest, MANIFEST_FORMAT, PackageKind};
-use ferrobase_packages::plan::{Change, ChangeKind, Installed, Plan, PlanInput, PlanRefusal, plan};
+use ferrobase_packages::plan::{Change, ChangeKind, Installed, NativeLine, NativeModules, Plan, PlanInput, PlanRefusal, plan};
 use ferrobase_packages::version::PackageVersion;
 
 fn manifest(name: &str, version: &str, peers: &[(&str, &str)], optional: &[&str]) -> CompiledManifest {
@@ -222,9 +222,13 @@ fn the_plan_json_has_its_fields() {
     let object = json.as_object().expect("object");
     let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["changes", "dataLoss", "down", "grants", "kind", "memory", "npm", "order", "removes", "up", "warnings"]);
+    assert_eq!(
+        keys,
+        ["changes", "dataLoss", "down", "grants", "kind", "memory", "nativeModules", "npm", "order", "removes", "up", "warnings"]
+    );
     assert_eq!(object["kind"], "install");
     assert_eq!(object["memory"], serde_json::Value::Null);
+    assert_eq!(object["nativeModules"], serde_json::Value::Null);
     // Ruling 22 of plan 4g: `null` with no npm work; the binary sets it.
     assert_eq!(object["npm"], serde_json::Value::Null);
     let change = &object["changes"][0];
@@ -249,4 +253,29 @@ fn the_plan_json_has_its_fields() {
     assert_eq!(json["kind"], "uninstall");
     assert_eq!(json["changes"][0]["from"], "1.0.0");
     assert_eq!(json["changes"][0]["to"], serde_json::Value::Null);
+}
+
+/// Ruling 19 of plan 4e: the JSON of the native check, and the lines that it refuses.
+#[test]
+fn the_native_check_has_its_fields_and_its_changed_lines() {
+    let line = |fingerprint: &str, added: &[&str]| NativeLine {
+        platform: "ios".to_owned(),
+        fingerprint: fingerprint.to_owned(),
+        added: added.iter().map(|module| (*module).to_owned()).collect(),
+    };
+    let native = NativeModules {
+        new: vec!["react-native-keychain".to_owned()],
+        lines: vec![line("aa", &[]), line("bb", &["react-native-keychain"])],
+    };
+    assert_eq!(native.changed_lines(), [&line("bb", &["react-native-keychain"])]);
+    let json = serde_json::to_value(&native).expect("json");
+    assert_eq!(
+        json,
+        serde_json::json!({"new": ["react-native-keychain"], "lines": [
+            {"platform": "ios", "fingerprint": "aa", "added": []},
+            {"platform": "ios", "fingerprint": "bb", "added": ["react-native-keychain"]},
+        ]})
+    );
+    let none = NativeModules { new: Vec::new(), lines: vec![line("aa", &[])] };
+    assert!(none.changed_lines().is_empty());
 }

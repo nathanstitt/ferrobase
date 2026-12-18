@@ -441,3 +441,16 @@ async fn an_npm_module_inside_a_package_gets_no_instance() {
     let bundle = built(dir.path(), &["notes"]).await;
     assert!(code_of(&bundle, "server/notes.js").contains("inner-module-code"));
 }
+
+/// Plan 4e, P6 (ruling 20): `ferrobase:packages` is a module of the client builds only. Server code that imports it
+/// fails the server bundle, and the message names the module. The twin with no such import builds.
+#[tokio::test]
+async fn server_code_cannot_import_the_module() {
+    let importing = "import { hooks } from 'ferrobase:server'\nimport { packages } from 'ferrobase:packages'\nhooks.use(packages)\n";
+    let dir = app(&[("packages/notes/server/index.ts", importing)]);
+    let error = refused(dir.path(), &["notes"]).await;
+    assert!(error.to_string().contains("ferrobase:packages"), "{error}");
+    write(dir.path(), "packages/notes/server/index.ts", NOTES_INDEX);
+    let bundle = built(dir.path(), &["notes"]).await;
+    assert!(code_of(&bundle, "server/notes.js").contains("notes-code"));
+}

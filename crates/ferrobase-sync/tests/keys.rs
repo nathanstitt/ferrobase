@@ -849,7 +849,7 @@ async fn keys_the_limits_of_a_set_count_each_value_once_and_a_refused_add_change
 #[test]
 fn keys_the_default_limits_are_those_of_the_spec() {
     let limits = Limits::default();
-    assert_eq!((limits.key_values, limits.key_set_bytes, limits.queried_rows), (10_000, 1_048_576, MAX_SNAPSHOT_ROWS));
+    assert_eq!((limits.key_values, limits.key_set_bytes, limits.snapshot_rows), (10_000, 1_048_576, MAX_SNAPSHOT_ROWS));
     assert_eq!((ferrobase_sync::limits::MAX_KEY_VALUES, ferrobase_sync::limits::MAX_KEY_SET_BYTES), (10_000, 1_048_576));
     assert_eq!((limits.connection_key_values, ferrobase_sync::limits::MAX_CONNECTION_KEY_VALUES), (100_000, 100_000));
 }
@@ -1047,13 +1047,13 @@ async fn keys_key_subscriptions_count_against_the_subscriptions_of_a_connection(
     assert_eq!(client.next().await, snapshot("over", rows(&server, ITEMS, &["i1"]), seq));
 }
 
-/// A key subscription of a dependent collection holds at most `Limits::queried_rows` rows: a `sub` above it
-/// is `too_many_rows` and keeps nothing; an `add` that would take the subscription above it is
+/// A key subscription of a dependent collection holds at most `Limits::snapshot_rows` rows: a `sub` above it
+/// is `too_many_rows` (the answer's limit) and keeps nothing; an `add` that would take the subscription above it is
 /// `too_many_rows` with the subscription's id, the subscription stays live with its set, and the values
 /// join nothing.
 #[tokio::test]
 async fn keys_a_dependent_key_subscription_above_its_rows_is_too_many_rows_and_the_set_stays() {
-    let server = serve_with(Limits { queried_rows: 2, ..Limits::default() }).await;
+    let server = serve_with(Limits { snapshot_rows: 2, ..Limits::default() }).await;
     let member = |name: &str, team: &str| json!({"op": "insert", "collection": "notes/members", "row": {"id": id(name), "team": id(team), "user": id("alice")}});
     let task =
         |name: &str, team: &str| json!({"op": "insert", "collection": TASKS, "row": {"id": id(name), "team": id(team), "title": name}});
@@ -1075,7 +1075,8 @@ async fn keys_a_dependent_key_subscription_above_its_rows_is_too_many_rows_and_t
     let message = QueryError::TooManyRows { limit: 2 }.to_string();
     let mut client = Client::connect(server.port, &id("alice")).await;
     client.send(keys_sub("big", TASKS, "team", &["t1", "t2"])).await;
-    assert_eq!(client.next().await, limited(failure("too_many_rows", &message, "big"), "subscription"));
+    // A snapshot above the limit: the database refuses the answer, as at the production limit.
+    assert_eq!(client.next().await, limited(failure("too_many_rows", &message, "big"), "answer"));
     client.send(keys_sub("k", TASKS, "team", &["t1"])).await;
     assert_eq!(client.next().await, snapshot("k", rows(&server, TASKS, &["a1"]), seq));
     client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": ids(&["t2"])})).await;

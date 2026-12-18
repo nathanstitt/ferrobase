@@ -1,6 +1,7 @@
 //! Builds with Rolldown, with no Node: the server module, each package's schema bundle, the web SPA
 //! and the React Native bundle; and the runtime fingerprint of an app binary for each platform.
 mod assets;
+mod client_packages;
 #[cfg(feature = "test-support")]
 pub mod compiler_bounds;
 mod css;
@@ -12,12 +13,15 @@ mod error;
 mod fingerprint;
 #[cfg(feature = "test-support")]
 pub mod fixture_lock;
+mod help;
 mod manifest_bundle;
 #[cfg(feature = "test-support")]
 pub mod module_order;
 mod native;
 mod output;
 mod package_files;
+mod packages_module;
+mod page_ids;
 mod pnpm_patches;
 mod public;
 mod quickjs;
@@ -34,13 +38,34 @@ mod text;
 mod uniwind;
 mod web;
 
+pub use client_packages::{ClientNav, ClientPackage, ClientPackages, ClientSettings, companion_link};
 pub use diagnostic::{Diagnostic, hides_text, printable};
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
-pub use error::{BuildError, CrossPackageImport, FailedBuild};
+pub use error::{BuildError, CrossPackageImport, FailedBuild, NativeModuleReason};
 pub use fingerprint::{
     FINGERPRINT_MAX_DEPTH, FINGERPRINT_MAX_FILES, Fingerprint, InstalledPackage, NativePackage, debug_fingerprint, fingerprint,
     installed_package, update_fingerprint,
 };
+pub use help::{HelpRead, HelpTopic, read_help_topics};
+pub use packages_module::PACKAGES_MODULE;
+
+/// The source of `ferrobase:packages` for `packages` and the help topics `topics` (by package), for the tests of the
+/// crate.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+#[must_use]
+pub fn packages_module_for_tests(packages: &[ClientPackage], topics: &std::collections::BTreeMap<String, Vec<HelpTopic>>) -> String {
+    packages_module::packages_module(packages, topics)
+}
+
+/// The source of the help module of `topic` of the package `package` (help directory `help`, image files `image_files`
+/// below it), for the tests of the crate.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+#[must_use]
+pub fn help_module_for_tests(package: &str, help: &str, topic: &HelpTopic, image_files: &[String]) -> String {
+    packages_module::help_module(package, help, topic, image_files)
+}
 pub use manifest_bundle::{build_manifest_bundle_in, build_manifest_bundle_with_files};
 pub use output::{
     BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, ServerFiles,
@@ -51,7 +76,7 @@ pub use pnpm_patches::{patch_key_includes, workspace_patched_dependencies};
 pub use public::public_files;
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};
-pub use routes::{Route, RouteKind, RouteScan, route_table_module, scan_routes};
+pub use routes::{RESERVED_MOUNTS, Route, RouteKind, RouteScan, route_table_module, scan_routes};
 pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files};
 pub use server_module::{
     OutputModule, ServerBundle, ServerBundlePackage, ServerEntries, ServerEntry, ServerPackageInput, ServerStart, StepModule,

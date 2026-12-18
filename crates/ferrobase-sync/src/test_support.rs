@@ -1358,6 +1358,7 @@ async fn start_with_options(
         tombstone_retention,
         clock: clock.clone(),
         durability: ferrobase_data::Durability::Off,
+        row_limits: hub.limits.row_limits(),
         ..Options::default()
     };
     let options = match hook_timer {
@@ -1435,6 +1436,7 @@ impl TestServer {
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
             durability: ferrobase_data::Durability::Off,
+            row_limits: reopen.limits.row_limits(),
             ..Options::default()
         };
         let database = Arc::new(Database::open(&self._dir.path().join("data"), test_schema(&reopen.parts), options).unwrap());
@@ -1531,6 +1533,7 @@ impl TestServer {
             clock: reopen.clock.clone(),
             hook_timer: timer,
             durability: ferrobase_data::Durability::Off,
+            row_limits: reopen.limits.row_limits(),
             ..Options::default()
         };
         let database = Arc::new(Database::open(&dir.path().join("data"), test_schema(&reopen.parts), options).unwrap());
@@ -1560,6 +1563,7 @@ impl TestServer {
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
             durability: ferrobase_data::Durability::Off,
+            row_limits: reopen.limits.row_limits(),
             ..Options::default()
         };
         let database = Arc::new(Database::open(&data, test_schema(&reopen.parts), options).unwrap());

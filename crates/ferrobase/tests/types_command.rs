@@ -451,7 +451,9 @@ fn a_declaration_file_that_cannot_be_read_is_not_called_absent() {
 fn serve_writes_nothing_for_an_app_with_no_server_directory() {
     let app = example_copy();
     std::fs::remove_dir_all(app.path().join("packages/notes/server")).unwrap();
-    // The manifest of the example names the entry of the server code: a package with none declares no server code.
+    // The manifest of the example names the entry of the server code: a package with none declares no server code. The
+    // new manifest has no client part, so the help (which uses its token and its setting) goes too.
+    std::fs::remove_dir_all(app.path().join("packages/notes/help")).unwrap();
     common::manifest::write_manifest(app.path(), "notes", &[]);
     let before = tree(app.path());
     let data = tempfile::tempdir().unwrap();

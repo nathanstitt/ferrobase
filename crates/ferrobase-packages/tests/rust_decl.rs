@@ -3,10 +3,12 @@
 use std::time::Duration;
 
 use ferrobase_js::{Cardinality, RegistryDecl, RegistryForm, ValueFault};
-use ferrobase_packages::manifest::{ConfigType, ManifestError, PackageKind, compile_js};
+use ferrobase_packages::manifest::{ClientParts, ConfigType, ManifestError, PackageKind, compile_js};
 use ferrobase_packages::rust::{
-    CapabilitiesDecl, EmbeddedMigration, KeyDecl, ListenerDecl, PackageDecl, compile_rust, duration_ms, full_key,
+    CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, NavDecl, PackageDecl, SettingsDecl,
+    compile_rust, duration_ms, full_key,
 };
+use ferrobase_pkg_fbtest::CLIENT_PROBE_DECL;
 use serde_json::{Value, json};
 
 fn accept(_: &Value) -> Result<(), ValueFault> {
@@ -45,6 +47,7 @@ const GOOD: PackageDecl = PackageDecl {
     top_level_paths: &["/.well-known/demo"],
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
     has_seed: false,
+    client: None,
 };
 
 fn refused(decl: &PackageDecl) -> ManifestError {
@@ -67,7 +70,8 @@ fn a_good_decl_compiles() {
     assert_eq!(manifest.config["greeting"].default, Some(json!("hi")));
     assert_eq!(manifest.secrets.keys().map(String::as_str).collect::<Vec<_>>(), ["token"]);
     assert_eq!(manifest.secrets["token"].description, "The token");
-    assert_eq!(manifest.client, ferrobase_packages::manifest::ClientParts::default());
+    // A decl with `client: None` has no client part (plan 4e, RC0).
+    assert_eq!(manifest.client, ClientParts::default());
     assert!(manifest.native_modules.is_empty());
     assert_eq!(manifest.capabilities.listen, ["greet"]);
     let text = manifest.to_json().expect("json");
@@ -246,6 +250,121 @@ fn a_decl_refuses_more_than_256_entries_in_a_list() {
     let error = refused(&PackageDecl { private_tables: names(257), ..GOOD });
     assert_eq!((error.code, error.field.as_str()), ("manifest_private_table", "privateTables"));
     assert!(error.message.contains("256"), "{error}");
+}
+
+/// The client part of the test package `fbclient`, for the rows of RC0 that change one field of it.
+const CLIENT: ClientDecl = CLIENT_PROBE_DECL.client.unwrap();
+
+fn with_client(client: ClientDecl) -> PackageDecl {
+    PackageDecl { client: Some(client), ..CLIENT_PROBE_DECL }
+}
+
+/// RC0 (plan 4e, Task 11): the client part of a decl compiles into the manifest with the rules of a JS manifest.
+#[test]
+fn a_rust_decl_compiles_its_client() {
+    let manifest = compile_rust(&CLIENT_PROBE_DECL).expect("fbclient compiles");
+    let nav = manifest.client.nav.as_ref().expect("a nav entry");
+    assert_eq!((nav.label.as_str(), nav.icon.as_str(), nav.order), ("Test", "flask", 99));
+    assert_eq!(manifest.client.settings.len(), 1);
+    let screen = &manifest.client.settings[0];
+    assert_eq!((screen.id.as_str(), screen.label.as_str(), screen.component.as_str()), ("main", "Main", "settings/main"));
+    assert_eq!(manifest.client.routes.as_deref(), Some("routes"));
+    assert_eq!(manifest.client.help.as_deref(), Some("help"));
+    assert_eq!(
+        manifest.client.help_tokens.iter().map(|(token, source)| (token.as_str(), source.setting.as_str())).collect::<Vec<_>>(),
+        [("fbclient-greeting", "greeting")]
+    );
+    assert!(manifest.native_modules.is_empty());
+    // The npm name of the companion is no field of the stored form.
+    assert!(!manifest.to_json().expect("json").contains("fbclient-client"));
+
+    let plain = compile_rust(&ferrobase_pkg_fbtest::DECL).expect("fbtest compiles");
+    assert_eq!(plain.client, ClientParts::default());
+    assert!(plain.native_modules.is_empty());
+
+    let modules = compile_rust(&with_client(ClientDecl { native_modules: &["react-native-keychain", "@scope/native"], ..CLIENT }))
+        .expect("native modules compile");
+    assert_eq!(modules.native_modules, ["react-native-keychain", "@scope/native"]);
+    let bare = compile_rust(&with_client(ClientDecl { routes: None, help: None, nav: None, settings: &[], help_tokens: &[], ..CLIENT }))
+        .expect("a client part with only the npm name compiles");
+    assert_eq!(bare.client, ClientParts::default());
+}
+
+/// RC0, the refusals: each row has the code and the field. The twin is the first test of RC0.
+#[test]
+fn a_rust_client_part_is_checked() {
+    const INT_CONFIG: [KeyDecl; 2] = [
+        KeyDecl { key: "count", key_type: ConfigType::Int, default: Some("1"), description: "A count" },
+        KeyDecl { key: "greeting", key_type: ConfigType::String, default: Some("\"hello\""), description: "The greeting" },
+    ];
+    let screen = |component: &'static str| -> &'static [SettingsDecl] {
+        Box::leak(vec![SettingsDecl { id: "main", label: "Main", component }].into_boxed_slice())
+    };
+    let token = |setting: &'static str| -> &'static [HelpTokenDecl] {
+        Box::leak(vec![HelpTokenDecl { name: "fbclient-greeting", setting }].into_boxed_slice())
+    };
+    let cases: Vec<(&str, PackageDecl, &str, &str)> = vec![
+        (
+            "component that climbs out",
+            with_client(ClientDecl { settings: screen("../x"), ..CLIENT }),
+            "manifest_client",
+            "client.settings[0].component",
+        ),
+        (
+            "hidden component",
+            with_client(ClientDecl { settings: screen(".hidden/x"), ..CLIENT }),
+            "manifest_client",
+            "client.settings[0].component",
+        ),
+        (
+            "routes under node_modules",
+            with_client(ClientDecl { routes: Some("node_modules/x"), ..CLIENT }),
+            "manifest_client",
+            "client.routes",
+        ),
+        ("routes that climb out", with_client(ClientDecl { routes: Some("../x"), ..CLIENT }), "manifest_client", "client.routes"),
+        ("hidden help", with_client(ClientDecl { help: Some("docs/.help"), ..CLIENT }), "manifest_client", "client.help"),
+        ("absolute help", with_client(ClientDecl { help: Some("/help"), ..CLIENT }), "manifest_client", "client.help"),
+        ("npm name with a space", with_client(ClientDecl { npm: "Bad Name", ..CLIENT }), "manifest_client", "client.npm"),
+        ("empty npm name", with_client(ClientDecl { npm: "", ..CLIENT }), "manifest_client", "client.npm"),
+        (
+            "token of a secret",
+            with_client(ClientDecl { help_tokens: token("token"), ..CLIENT }),
+            "manifest_client",
+            "client.helpTokens.fbclient-greeting",
+        ),
+        (
+            "token of an int",
+            PackageDecl { config: &INT_CONFIG, ..with_client(ClientDecl { help_tokens: token("count"), ..CLIENT }) },
+            "manifest_client",
+            "client.helpTokens.fbclient-greeting",
+        ),
+        (
+            "token given two times",
+            with_client(ClientDecl {
+                help_tokens: &[
+                    HelpTokenDecl { name: "fbclient-greeting", setting: "greeting" },
+                    HelpTokenDecl { name: "fbclient-greeting", setting: "greeting" },
+                ],
+                ..CLIENT
+            }),
+            "manifest_client",
+            "client.helpTokens.fbclient-greeting",
+        ),
+        (
+            "nav label",
+            with_client(ClientDecl { nav: Some(NavDecl { label: "", icon: "flask", order: 1 }), ..CLIENT }),
+            "manifest_client",
+            "client.nav.label",
+        ),
+        ("native module", with_client(ClientDecl { native_modules: &["Bad Module"], ..CLIENT }), "manifest_native_module", "nativeModules"),
+    ];
+    assert!(!cases.is_empty());
+    for (what, decl, code, field) in cases {
+        let error = refused(&decl);
+        assert_eq!((error.code, error.field.as_str()), (code, field), "{what}: {error}");
+        assert_eq!(error.file, "rust:ferrobase-pkg-fbtest", "{what}");
+    }
 }
 
 #[test]

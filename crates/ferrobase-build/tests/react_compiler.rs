@@ -100,7 +100,8 @@ async fn the_lab_page_is_compiled_and_the_report_counts_it() {
     assert!(report.failed.is_empty(), "{report:?}");
     assert!(output.warnings.iter().all(|w| !w.code.starts_with("react_compiler")), "{:?}", output.warnings);
     let code = scripts(&root.path().join("out"));
-    assert!(code.contains("react/compiler-runtime") || code.contains("compiler-runtime.js"), "the runtime module is not in the bundle");
+    // The runtime's own text: the bundle has no `// <path>` line at a module (final review of 4e, I3).
+    assert!(code.contains("useMemoCache(size)"), "the runtime module is not in the bundle");
 }
 
 /// The watch of the build has each file while the compiler reads it, and reports a compile that reaches its
@@ -824,14 +825,16 @@ async fn a_module_that_the_native_build_reads_as_flow_is_not_compiled_and_is_cou
 
 // The React of a package.
 
-/// A package that the app links from outside, with its own `node_modules/react` (React 18): the compiled file
-/// imports `react/compiler-runtime`, which resolves from the package's directory to another copy of React. The
-/// build refuses it with an error that names the package and the two copies.
-#[tokio::test]
-async fn a_package_with_its_own_react_is_an_error_that_names_it() {
-    let root = tempfile::tempdir().unwrap();
-    let root_path = root.path().canonicalize().unwrap();
-    let app = root_path.join("app");
+/// The text of the stand-in React 18 that [`app_with_widgets`] gives the package: it is in an output only when the
+/// build bundles that copy.
+const OWN_REACT_MARK: &str = "own-react-18-copy";
+
+/// The fixture app at `<root>/app` with a package `fixture-widgets` that it imports. `outside`: the package directory is
+/// `<root>/outside/widgets`, and the app links it (`packages/widgets` and `node_modules/fixture-widgets`); else it is the
+/// real directory `packages/widgets` of the app. `own_react`: the package has its own `node_modules/react` (React 18,
+/// with no `react/compiler-runtime`), as a dev dependency.
+fn app_with_widgets(root: &Path, outside: bool, own_react: bool) -> PathBuf {
+    let app = root.join("app");
     let modules = example_modules();
     copy_tree(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-react-compiler"), &app);
     std::fs::create_dir_all(app.join("node_modules")).unwrap();
@@ -839,25 +842,57 @@ async fn a_package_with_its_own_react_is_an_error_that_names_it() {
         let entry = entry.unwrap();
         std::os::unix::fs::symlink(entry.path(), app.join("node_modules").join(entry.file_name())).unwrap();
     }
-    std::os::unix::fs::symlink(&modules, root_path.join("node_modules")).unwrap();
-    let widgets = root_path.join("outside/widgets");
+    let widgets = if outside { root.join("outside/widgets") } else { app.join("packages/widgets") };
     write(&widgets, "package.json", r#"{"name": "fixture-widgets", "type": "module", "main": "index.tsx"}"#);
     write(
         &widgets,
         "index.tsx",
         "import { useState } from 'react'\nimport { Text } from 'react-native'\n\nexport function Widget({ label }: { label: string }) {\n    const [n] = useState(0)\n    return <Text>{`${label} ${n}`}</Text>\n}\n",
     );
-    // The package's own React 18: no `react/compiler-runtime`.
-    write(&widgets, "node_modules/react/package.json", r#"{"name": "react", "version": "18.3.1", "main": "index.js"}"#);
-    write(&widgets, "node_modules/react/index.js", "exports.useState = function (v) { return [v, function () {}] }\n");
-    std::fs::create_dir_all(app.join("packages")).unwrap();
-    std::os::unix::fs::symlink(&widgets, app.join("packages/widgets")).unwrap();
+    if own_react {
+        write(&widgets, "node_modules/react/package.json", r#"{"name": "react", "version": "18.3.1", "main": "index.js"}"#);
+        write(
+            &widgets,
+            "node_modules/react/index.js",
+            format!("exports.mark = '{OWN_REACT_MARK}'\nexports.useState = function (v) {{ return [v, function () {{}}] }}\n"),
+        );
+    }
+    if outside {
+        std::fs::create_dir_all(app.join("packages")).unwrap();
+        std::os::unix::fs::symlink(&widgets, app.join("packages/widgets")).unwrap();
+    }
     std::os::unix::fs::symlink(&widgets, app.join("node_modules/fixture-widgets")).unwrap();
     write(
         &app,
         "app/index.tsx",
         "import { Widget } from 'fixture-widgets'\n\nexport default function Home() {\n    return <Widget label=\"home\" />\n}\n",
     );
+    app
+}
+
+/// A package that the app links from outside, with its own `node_modules/react` (React 18, a dev dependency). Since
+/// Task 14 of plan 4e, a file outside the app resolves `react` and `react/compiler-runtime` from the app
+/// (`sources::one_copy_origin`), so the compiled file imports the app's copy: the build passes with one React, and the
+/// package's copy is not in the output.
+#[tokio::test]
+async fn a_package_outside_the_app_with_its_own_react_uses_the_apps() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let app = app_with_widgets(&root_path, true, true);
+    let web = build_web(&app, &root_path.join("web"), &plain()).await.unwrap();
+    assert!(web.react_compiler.compiled_files > 0, "{:?}", web.react_compiler);
+    assert!(!scripts(&root_path.join("web")).contains(OWN_REACT_MARK));
+    build_native(&app, &root_path.join("ios"), &native_options(Platform::Ios, ReactCompiler::FromApp)).await.unwrap();
+}
+
+/// The twin: a package directory inside the app with its own `node_modules/react` (React 18). The compiled file
+/// imports `react/compiler-runtime`, which resolves from the package's directory to another copy of React. The build
+/// refuses it with an error that names the package and the two copies.
+#[tokio::test]
+async fn a_package_inside_the_app_with_its_own_react_is_an_error_that_names_it() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let app = app_with_widgets(&root_path, false, true);
     let check = |error: ferrobase_build::BuildError| {
         assert_eq!(error.code(), "react_compiler_other_react", "{error}");
         let message = error.to_string();
@@ -867,9 +902,28 @@ async fn a_package_with_its_own_react_is_an_error_that_names_it() {
     };
     check(build_web(&app, &root_path.join("web"), &plain()).await.unwrap_err());
     check(build_native(&app, &root_path.join("ios"), &native_options(Platform::Ios, ReactCompiler::FromApp)).await.unwrap_err());
-    // With the compiler off, nothing imports the runtime.
+    // With the compiler off, nothing imports the runtime, but the package's own `import 'react'` still gives the build a
+    // second copy of React: the backstop of the one-copy rule (final review of 4e, I1) names both copies.
     let off = BuildOptions { react_compiler: ReactCompiler::Off, ..plain() };
-    build_web(&app, &root_path.join("off"), &off).await.unwrap();
+    let error = build_web(&app, &root_path.join("off"), &off).await.unwrap_err();
+    assert_eq!(error.code(), "client_package_two_copies", "{error}");
+    let message = error.to_string();
+    for part in ["node_modules/react and packages/widgets/node_modules/react", "packages/widgets/index.tsx"] {
+        assert!(message.contains(part), "{part} is not in: {message}");
+    }
+}
+
+/// The twin (Task 15 of plan 4e): a package outside the app with no React of its own (an operator package, or a sibling
+/// repository with no `node_modules`). Its import of `react/compiler-runtime` resolves from the app, as each bare React
+/// import of a file outside the app does (`sources::one_copy_origin`), so the build has one copy of React and passes.
+#[tokio::test]
+async fn a_package_outside_the_app_with_no_react_uses_the_apps() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let app = app_with_widgets(&root_path, true, false);
+    let web = build_web(&app, &root_path.join("web"), &plain()).await.unwrap();
+    assert!(web.react_compiler.compiled_files > 0, "{:?}", web.react_compiler);
+    build_native(&app, &root_path.join("ios"), &native_options(Platform::Ios, ReactCompiler::FromApp)).await.unwrap();
 }
 
 /// The compiler's source map of a file with a BOM counts the BOM as one column of the first line, and nothing else

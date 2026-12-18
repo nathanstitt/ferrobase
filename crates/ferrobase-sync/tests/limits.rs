@@ -157,6 +157,13 @@ async fn with_no_local_origins_only_the_listed_origins_are_let_in() {
 // ---- ready ----
 
 #[test]
+fn by_default_a_snapshot_has_at_most_10_000_rows_and_a_delta_10_000_entries() {
+    let limits = Limits::default();
+    assert_eq!((limits.snapshot_rows, limits.delta_entries), (10_000, 10_000));
+    assert_eq!(limits.row_limits(), ferrobase_data::RowLimits::default());
+}
+
+#[test]
 fn by_default_a_connection_holds_8_searches_and_a_search_reads_at_most_5_000_000_operations() {
     assert_eq!((MAX_SEARCH_SUBSCRIPTIONS, ferrobase_data::MAX_SEARCH_OPS), (8, 5_000_000));
     let limits = Limits::default();
@@ -165,14 +172,17 @@ fn by_default_a_connection_holds_8_searches_and_a_search_reads_at_most_5_000_000
 
 #[tokio::test]
 async fn ready_tells_the_limits_of_the_server() {
-    let limits = Limits { max_frame_bytes: 4096, rate_per_second: 7, rate_burst: 30, ..Limits::default() };
+    let limits =
+        Limits { max_frame_bytes: 4096, rate_per_second: 7, rate_burst: 30, snapshot_rows: 25, delta_entries: 25, ..Limits::default() };
     let config = HubConfig { limits, write_key_retention: Duration::from_secs(2 * 24 * 3600), ..HubConfig::default() };
     let server = start_with_config(SCHEMA, config).await;
+    // The test server opens its database with the row limits of the hub.
+    assert_eq!(server.database.row_limits(), ferrobase_data::RowLimits { snapshot_rows: 25, delta_entries: 25 });
     let (_client, ready) = Client::connect_resuming(server.port, &test_id("alice"), None).await;
     assert_eq!(
         ready["limits"],
         json!({
-            "maxFrameBytes": 4096, "maxLimit": 1000, "maxSnapshotRows": 10_000, "maxSubscriptions": 100,
+            "maxFrameBytes": 4096, "maxLimit": 1000, "maxSnapshotRows": 25, "maxSubscriptions": 100,
             "writeKeyRetentionSeconds": 172_800, "ratePerSecond": 7, "rateBurst": 30,
             "keyValues": 10_000, "keySetBytes": 1_048_576, "connectionKeyValues": 100_000
         }),

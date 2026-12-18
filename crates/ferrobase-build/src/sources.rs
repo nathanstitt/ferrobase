@@ -23,6 +23,8 @@
 //! directory is below the app, and reach a package that the importer does not declare.
 use std::path::{Component, Path, PathBuf};
 
+use crate::error::BuildError;
+
 /// The empty file at the root of a module tree (`<data>/packages/modules/`). `ferrobase_packages::npm::Modules`
 /// writes it; it has the same text.
 pub const MODULE_TREE_MARKER: &str = ".ferrobase-module-tree";
@@ -66,11 +68,24 @@ pub(crate) fn display(app: &Path, path: &Path) -> String {
 ///
 /// The path that cannot be read and the error, for an error other than not-found.
 pub(crate) fn node_package_root(from: &Path, name: &str) -> Result<Option<PathBuf>, (PathBuf, std::io::Error)> {
+    match node_package_link(from, name)? {
+        Some(candidate) => candidate.canonicalize().map(Some).map_err(|error| (candidate, error)),
+        None => Ok(None),
+    }
+}
+
+/// As [`node_package_root`], but the place as the lookup found it: `<ancestor>/node_modules/<name>`, the link path, not
+/// made canonical.
+///
+/// # Errors
+///
+/// The path that cannot be read and the error, for an error other than not-found.
+pub(crate) fn node_package_link(from: &Path, name: &str) -> Result<Option<PathBuf>, (PathBuf, std::io::Error)> {
     for dir in from.ancestors() {
         let candidate = dir.join("node_modules").join(name);
         let manifest = candidate.join("package.json");
         match std::fs::metadata(&manifest) {
-            Ok(found) if found.is_file() => return candidate.canonicalize().map(Some).map_err(|error| (candidate, error)),
+            Ok(found) if found.is_file() => return Ok(Some(candidate)),
             Ok(_) => {}
             Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
             Err(error) => return Err((manifest, error)),
@@ -127,6 +142,95 @@ pub(crate) fn package_name(specifier: &str) -> Option<&str> {
     } else {
         name_part(first).then_some(first)
     }
+}
+
+/// The packages of which a client build has one copy: React and its renderers, the sync client and TanStack DB. Two
+/// copies of React break each hook of the code that imports the second one (its `useContext` has no renderer); two
+/// copies of the client give two `FerrobaseContext`s (a package's `useFerrobase` does not see the shell's provider);
+/// two copies of TanStack DB give collections that the queries of the other copy do not know.
+const ONE_COPY_PACKAGES: [&str; 6] = ["react", "react-dom", "react-native", "@ferrobase/client", "@tanstack/db", "@tanstack/react-db"];
+
+/// The importer from which a build resolves `specifier`, so that it has one copy of each package of
+/// [`ONE_COPY_PACKAGES`]: `<app>/package.json` for a bare import of one (or a path in one, `react/jsx-runtime`) from a
+/// real file outside the app, or from a file of a client package (`package_file`: a package directory or a companion,
+/// in the app or outside it). Such a file can have its own copy below it, as a dev dependency. A file of a module tree
+/// (below a directory with [`MODULE_TREE_MARKER`]) counts as outside the app, also when the data directory is inside
+/// it: the dependencies of an operator package from npm are no package files. `None` for each other import: it resolves
+/// from its importer.
+pub(crate) fn one_copy_origin(app: &Path, importer: &str, specifier: &str, package_file: bool) -> Option<String> {
+    let file = importer.split_once('?').map_or(importer, |(file, _)| file);
+    let real = !file.starts_with('\0') && Path::new(file).is_absolute();
+    let one_copy = package_name(specifier).is_some_and(|name| ONE_COPY_PACKAGES.contains(&name));
+    if !(real && one_copy) {
+        return None;
+    }
+    let path = Path::new(file);
+    let outside = !path.starts_with(app) || path.ancestors().skip(1).any(|dir| dir.join(MODULE_TREE_MARKER).is_file());
+    (outside || package_file).then(|| app.join("package.json").display().to_string())
+}
+
+/// The backstop of the one-copy rule: the canonical root of each package of [`ONE_COPY_PACKAGES`] that a build
+/// resolved, with its name in an error. A second root of one name is `client_package_two_copies`: an npm package that
+/// holds its own copy, or any other path that [`one_copy_origin`] does not cover.
+#[derive(Debug, Default)]
+pub(crate) struct OneCopyRoots(std::sync::Mutex<std::collections::BTreeMap<String, (PathBuf, String)>>);
+
+impl OneCopyRoots {
+    /// Records the root of the package that `specifier` of `importer` resolved to (`resolved`, a module id), when the
+    /// package is one of [`ONE_COPY_PACKAGES`]. `origin` is the importer from which the build resolved it.
+    ///
+    /// # Errors
+    /// `BuildError::ClientPackageTwoCopies` when the build has resolved another root of the same name.
+    pub(crate) fn check(&self, app: &Path, importer: &str, origin: &str, specifier: &str, resolved: &str) -> Result<(), BuildError> {
+        let Some(name) = package_name(specifier).filter(|name| ONE_COPY_PACKAGES.contains(name)) else { return Ok(()) };
+        let file = Path::new(resolved.split_once('?').map_or(resolved, |(file, _)| file));
+        if resolved.starts_with('\0') || !file.is_absolute() {
+            return Ok(());
+        }
+        let Ok(canonical) = file.canonicalize() else { return Ok(()) };
+        let mut roots = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if roots.get(name).is_some_and(|(root, _)| in_package_source(root, &canonical)) {
+            return Ok(());
+        }
+        // An alias (`react-native` to `react-native-web` on the web) resolves to a package of another name: no root.
+        let Some(root) = canonical.ancestors().skip(1).find(|dir| package_json_name(dir).as_deref() == Some(name)) else {
+            return Ok(());
+        };
+        let label = one_copy_label(app, origin, name);
+        match roots.get(name) {
+            None => {
+                roots.insert(name.to_string(), (root.to_path_buf(), label));
+                Ok(())
+            }
+            Some((known, _)) if known == root => Ok(()),
+            Some((_, first)) => Err(BuildError::ClientPackageTwoCopies {
+                package: name.to_string(),
+                copies: format!("{first} and {label}"),
+                importer: import_label(app, importer),
+            }),
+        }
+    }
+}
+
+/// The name of the copy of `name` that Node's lookup finds from `origin` (a file): its link path relative to the app
+/// (`node_modules/react`, `node_modules/x/node_modules/react`), or `<name> outside the app` when the lookup ends
+/// outside the app. Never a path of this machine and never a path that climbs out of the app.
+fn one_copy_label(app: &Path, origin: &str, name: &str) -> String {
+    let dir = Path::new(origin).parent().unwrap_or(app);
+    match node_package_link(dir, name) {
+        Ok(Some(link)) if normalize(&link).starts_with(app) => path_from(app, &link),
+        _ => format!("{name} outside the app"),
+    }
+}
+
+/// The name of the importer `importer` in an error: relative to the app inside it, or by its package name and path
+/// (`node_modules/<package>/<path>`) outside it.
+fn import_label(app: &Path, importer: &str) -> String {
+    let file = Path::new(importer.split_once('?').map_or(importer, |(file, _)| file));
+    if file.starts_with(app) {
+        return display(app, file);
+    }
+    file.canonicalize().ok().and_then(|real| linked_package_label(&real)).unwrap_or_else(|| "a file outside the app".to_string())
 }
 
 /// Why a client build refuses an import of a virtual module (`virtual_importer`).
@@ -281,7 +385,7 @@ pub(crate) fn is_hidden_without_extension(file: &Path) -> bool {
 /// or, for a package that the app links (its real path is outside any `node_modules`), below the nearest
 /// directory with such a `package.json` when the app's `node_modules` finds a package of that name
 /// whose real root is that directory.
-fn in_installed_package(app: &Path, canonical: &Path) -> bool {
+pub(crate) fn in_installed_package(app: &Path, canonical: &Path) -> bool {
     let parts: Vec<Component<'_>> = canonical.components().collect();
     if let Some(at) = parts.iter().rposition(|c| c.as_os_str() == "node_modules") {
         let first = parts.get(at + 1).map(|c| c.as_os_str().to_string_lossy().into_owned());

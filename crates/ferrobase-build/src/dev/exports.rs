@@ -38,6 +38,7 @@ use oxc::{
 use rolldown_error::BuildDiagnostic;
 use rolldown_utils::stabilize_id::stabilize_id;
 
+use crate::client_packages::ClientOwners;
 use crate::diagnostic::Diagnostic;
 use crate::web::{is_app_code, split_query};
 
@@ -253,7 +254,7 @@ enum Want {
 }
 
 /// The diagnostics for `shims` (`(exporter id, name)`), from the graph of the app `app`.
-pub(crate) fn explain(shims: &[(String, String)], graph: &impl Graph, app: &Path, cache: &mut Cache) -> Explained {
+pub(crate) fn explain(shims: &[(String, String)], graph: &impl Graph, app: &Path, owners: &ClientOwners, cache: &mut Cache) -> Explained {
     let mut explained = Explained::default();
     let mut queue: Vec<(Want, usize)> = shims
         .iter()
@@ -356,7 +357,7 @@ pub(crate) fn explain(shims: &[(String, String)], graph: &impl Graph, app: &Path
             continue;
         }
         let stable_exporter = stabilize_id(exporter, app);
-        if is_app_code(app, split_query(exporter).0) {
+        if is_app_code(app, split_query(exporter).0) || owners.owns(exporter) {
             explained.unexplained.push(
                 Diagnostic::new(
                     "missing_export",
@@ -439,7 +440,7 @@ mod tests {
     fn a_found_importer_gives_the_error_of_production() {
         let mut cache = Cache::default();
         let shims = [("/app/lib/y.ts".to_string(), "nope".to_string())];
-        let explained = explain(&shims, &Fake::new(), Path::new("/app"), &mut cache);
+        let explained = explain(&shims, &Fake::new(), Path::new("/app"), &ClientOwners::default(), &mut cache);
         assert_eq!(
             found(&explained),
             [Diagnostic::new("missing_export", "\"nope\" is not exported by \"lib/y.ts\", imported by \"lib/x.ts\".")
@@ -448,7 +449,7 @@ mod tests {
         );
         assert!(explained.unexplained.is_empty() && explained.shims.is_empty());
         // The same text is not parsed again.
-        explain(&shims, &Fake::new(), Path::new("/app"), &mut cache);
+        explain(&shims, &Fake::new(), Path::new("/app"), &ClientOwners::default(), &mut cache);
         assert_eq!(cache.parses, 1);
     }
 
@@ -457,10 +458,10 @@ mod tests {
         let mut cache = Cache::default();
         let graph = Fake::new();
         let shims = [("/app/lib/y.ts".to_string(), "nope".to_string())];
-        assert_eq!(found(&explain(&shims, &graph, Path::new("/app"), &mut cache)).len(), 1);
+        assert_eq!(found(&explain(&shims, &graph, Path::new("/app"), &ClientOwners::default(), &mut cache)).len(), 1);
         // The import moved to the second line: the place must follow the new text, not the cached facts.
         *graph.x.borrow_mut() = "export const before = 1\nimport { nope } from './y'\nexport const x = nope\n".into();
-        let explained = explain(&shims, &graph, Path::new("/app"), &mut cache);
+        let explained = explain(&shims, &graph, Path::new("/app"), &ClientOwners::default(), &mut cache);
         assert_eq!(found(&explained).iter().map(|d| (d.line, d.column)).collect::<Vec<_>>(), [(Some(2), Some(10))]);
         assert_eq!(cache.parses, 2);
     }
@@ -468,7 +469,7 @@ mod tests {
     #[test]
     fn a_shim_of_app_code_with_no_importer_found_is_an_error_that_names_the_exporter() {
         let shims = [("/app/lib/v.ts".to_string(), "gone".to_string()), ("/app/lib/none.ts".to_string(), "lost".to_string())];
-        let explained = explain(&shims, &Fake::new(), Path::new("/app"), &mut Cache::default());
+        let explained = explain(&shims, &Fake::new(), Path::new("/app"), &ClientOwners::default(), &mut Cache::default());
         assert!(explained.found.is_empty());
         let files: Vec<(Option<&str>, &str)> = explained.unexplained.iter().map(|d| (d.file.as_deref(), d.code.as_str())).collect();
         assert_eq!(files, [(Some("lib/v.ts"), "missing_export"), (Some("lib/none.ts"), "missing_export")]);
@@ -477,7 +478,7 @@ mod tests {
     #[test]
     fn a_shim_of_library_code_with_no_importer_found_stays_a_shim() {
         let shims = [("/app/node_modules/p/index.js".to_string(), "gone".to_string())];
-        let explained = explain(&shims, &Fake::new(), Path::new("/app"), &mut Cache::default());
+        let explained = explain(&shims, &Fake::new(), Path::new("/app"), &ClientOwners::default(), &mut Cache::default());
         assert!(explained.found.is_empty() && explained.unexplained.is_empty());
         assert_eq!(explained.shims, shims);
     }

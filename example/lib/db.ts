@@ -1,11 +1,13 @@
-import { connect, createFerrobaseCollection, ferrobaseAggregate, type FerrobaseRow, ferrobaseSearch } from '@ferrobase/client'
+import { connect, ferrobaseAggregate, type FerrobaseRow, ferrobaseSearch } from '@ferrobase/client'
+import { type HelpValues, helpValuesLoader } from '@ferrobase/client/packages'
+import { createFerrobaseContext } from '@ferrobase/client/react'
 import { createCollection } from '@tanstack/react-db'
 import { coreSchema, eq } from '@ferrobase/client/schema'
 import { checkUpdates, running } from '@ferrobase/client/updates'
 import { createContext, useContext } from 'react'
 import { Platform } from 'react-native'
 import schema from '../packages/notes/schema'
-import { auth } from './auth'
+import { auth, serverUrl } from './auth'
 import { queueStorage } from './queue-storage'
 
 /** A note as the app reads it; the type comes from `packages/notes/schema.ts`. */
@@ -48,16 +50,28 @@ function openDb(userId: string) {
     const writeQueue = connection.queue
     if (writeQueue === undefined) throw new Error('connect made no offline queue')
 
+    // The value that the layout gives to the routes and screens of the packages (`FerrobaseProvider`). The shell makes
+    // its collections through it too, so that the shell and a package share one instance of each collection.
+    const context = createFerrobaseContext(connection, userId)
+
     // Each collection is registered with the connection, so that the client can put related rows into it and keep them
     // live. The page reads the notes through `notesCollection.fetchRelations('author')`: the server sends the author row
     // of each note with the notes (a prefetch), and the client keeps the author rows live through one key subscription of
     // `notes/authors` (the ids that the notes point to). The join on `authorsCollection` reads the rows from the store.
-    const notesCollection = createFerrobaseCollection({ connection, package: 'notes', collection: schema.notes })
-    const authorsCollection = createFerrobaseCollection({ connection, package: 'notes', collection: schema.authors })
+    const notesCollection = context.collection({ package: 'notes', collection: schema.notes })
+    const authorsCollection = context.collection({ package: 'notes', collection: schema.authors })
 
     // The core `users` collection: a user reads the own row whole (it holds the user's role), and only the id and name
     // of the other rows.
-    const usersCollection = createFerrobaseCollection({ connection, collection: coreSchema.users })
+    const usersCollection = context.collection({ collection: coreSchema.users })
+
+    // The help values of the server (the help tokens and the conditions of hidden topics), asked when a help page first
+    // needs them. The answer never rejects. A failure fails open: the help shows with empty values (each token its
+    // fallback, each topic shown). The loader keeps an answer for the session, and a failure only until the next `ready`
+    // of the connection (a reconnect, or a new token): then the next help page asks again. A new sign-in opens a new Db.
+    const helpValues = helpValuesLoader(serverUrl, () => auth.accessToken())
+    const stopHelpRetry = connection.onReady?.(() => helpValues.retry())
+    const loadHelpValues = (): Promise<HelpValues> => helpValues.load()
 
     // The live search of the search box: the notes whose title holds every term of the text, newest first. The last term
     // is also a prefix, so the list follows the user's typing. The empty first text sends nothing: the list starts empty.
@@ -78,7 +92,13 @@ function openDb(userId: string) {
         })
     )
 
-    return { userId, connection, writeQueue, notesCollection, authorsCollection, usersCollection, notesSearchCollection, publicCountCollection }
+    // Ends the Db: the listener of `ready` goes, then the connection closes.
+    const close = () => {
+        stopHelpRetry?.()
+        connection.close()
+    }
+
+    return { userId, connection, close, context, loadHelpValues, writeQueue, notesCollection, authorsCollection, usersCollection, notesSearchCollection, publicCountCollection }
 }
 
 let current: Db | null = null
@@ -89,14 +109,14 @@ let current: Db | null = null
  */
 export function dbFor(userId: string): Db {
     if (current?.userId === userId) return current
-    current?.connection.close()
+    current?.close()
     current = openDb(userId)
     return current
 }
 
 auth.subscribe(() => {
     if (auth.state !== 'signedOut' || current === null) return
-    current.connection.close()
+    current.close()
     current = null
 })
 

@@ -281,7 +281,7 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     let threads = BackendThreads::default();
     tokio::spawn(exit_at_second_signal(interrupt.clone(), database.clone(), threads.clone()));
     let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
-    let watcher = WatcherSource::start(&WatchRoots::of(&app, &data)?, watch_poll)?;
+    let (watcher, watch) = WatcherSource::start(&WatchRoots::of(&app, &data)?, watch_poll)?;
     let source: Box<dyn ChangeSource> = Box::new(watcher);
     #[cfg(feature = "test-support")]
     let (source, end_hook) = crate::test_hooks::dev_end_on_stdin(source);
@@ -309,6 +309,7 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
         app,
         data,
         fast_refresh,
+        watch,
         settings,
         seed,
         port,

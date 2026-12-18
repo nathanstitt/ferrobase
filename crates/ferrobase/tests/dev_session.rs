@@ -1406,6 +1406,366 @@ async fn a_dev_restart_does_not_seed_again() {
     h.stop().await;
 }
 
+// The client packages in dev (plan 4e, Task 13, rulings 16, 17, 41 and 42).
+
+// The package is `shelf`: the fixture has a shell route `app/notes.tsx`, which a package `notes` that mounts routes would
+// conflict with (ruling 6).
+const NOTES_MANIFEST: &str = "export default { name: 'shelf', version: '1.0.0', description: 'Test package shelf', peerVersions: { ferrobase: '*' }, client: { routes: 'routes' } }\n";
+const NOTES_NAV_MANIFEST: &str = "export default { name: 'shelf', version: '1.0.0', description: 'Test package shelf', peerVersions: { ferrobase: '*' }, client: { routes: 'routes', nav: { label: 'MARKER_NAV_LABEL', icon: 'notebook', order: 1 } } }\n";
+const NOTES_ROUTE: &str = "export default function Notes() {\n    return <p>NOTES_ROUTE_ONE</p>\n}\n";
+/// A shell page that reads `ferrobase:packages`, as a navigation bar does, and loads each lazy part.
+const PACKAGES_PAGE: &str = "import { packages } from 'ferrobase:packages'\nexport default function Packages() {\n    return packages.map((p) => [p.name, p.nav, p.settings.map((s) => s.load()), p.help.map((h) => h.load())])\n}\n";
+const HELP_A: &str = "---\ntitle: Topic A\nsummary: The first topic\n---\nHELP_BODY_ONE\n";
+
+/// The fixture with the package `shelf` (a route and a help topic) and the page that reads the module.
+fn client_added() -> Vec<(&'static str, &'static str)> {
+    let mut added = ADDED.to_vec();
+    added.extend([
+        ("packages/shelf/manifest.ts", NOTES_MANIFEST),
+        ("packages/shelf/routes/index.tsx", NOTES_ROUTE),
+        ("packages/shelf/help/a.md", HELP_A),
+        ("app/packages.tsx", PACKAGES_PAGE),
+    ]);
+    added
+}
+
+/// A session with Fast Refresh on the fixture of [`client_added`].
+async fn start_with_client() -> Harness {
+    web_only(Harness::start(&fixture(), &client_added(), |options| options.fast_refresh = true).await)
+}
+
+/// The lazy ids that a dev chunk names, as a page sees them: each string literal that ends with `?rolldown-lazy=1`, and
+/// each token `@ext/<n>` (an id that a page may not see as it is).
+fn lazy_ids_of(code: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for (at, _) in code.match_indices("?rolldown-lazy=1\"") {
+        let start = code[..at].rfind('"').map_or(0, |quote| quote + 1);
+        ids.push(code[start..at + "?rolldown-lazy=1".len()].to_string());
+    }
+    for (at, _) in code.match_indices("\"@ext/") {
+        let token: String = code[at + 1..].chars().take_while(|c| *c != '"').collect();
+        ids.push(token);
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// What a new page reads of `ferrobase:packages`: the chunk of `app/packages.tsx` and each lazy part that it names (the
+/// settings screens and the help texts).
+async fn packages_text(h: &mut Harness) -> String {
+    let (socket, ready) = h.socket().await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let (status, chunk) = h.lazy("app/packages.tsx?rolldown-lazy=1", &socket.client).await;
+    assert_eq!(status, 200, "{chunk}");
+    let mut text = chunk.clone();
+    let ids = lazy_ids_of(&chunk);
+    assert!(!ids.is_empty(), "the chunk names no lazy part: {chunk}");
+    for id in ids {
+        let (status, part) = h.lazy(&id, &socket.client).await;
+        assert_eq!(status, 200, "{id}: {part}");
+        text.push_str(&part);
+    }
+    text
+}
+
+/// The `built` event of the next batch: its action, with a panic for any other event.
+async fn next_action(h: &mut Harness) -> Action {
+    built(h.event().await).2
+}
+
+/// D2: a new route file of a package that mounts routes is a Routes batch (a reload), and the entry has its key.
+#[tokio::test]
+async fn a_new_package_route_reloads_and_the_entry_has_it() {
+    let mut h = start_with_client().await;
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(entry.contains("\"/app/shelf/index.tsx\"") && !entry.contains("\"/app/shelf/extra.tsx\""), "{entry}");
+    h.send_one(h.write("packages/shelf/routes/extra.tsx", NOTES_ROUTE));
+    assert_eq!(next_action(&mut h).await, Action::Reload);
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(entry.contains("\"/app/shelf/extra.tsx\""), "{entry}");
+    h.send_one(h.remove("packages/shelf/routes/extra.tsx"));
+    assert_eq!(next_action(&mut h).await, Action::Reload);
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(!entry.contains("\"/app/shelf/extra.tsx\""), "{entry}");
+    h.stop().await;
+}
+
+/// Q5 (B5): a manifest change that adds `client.nav` is one batch: the backend procedure reads the manifest before the
+/// web task, so the full build of the same batch has the label in `ferrobase:packages`.
+#[tokio::test]
+async fn a_changed_nav_reaches_the_packages_module_in_one_batch() {
+    let mut h = start_with_client().await;
+    let before = packages_text(&mut h).await;
+    assert!(!before.contains("MARKER_NAV_LABEL"), "{before}");
+    h.send_one(h.write("packages/shelf/manifest.ts", NOTES_NAV_MANIFEST));
+    assert_eq!(next_action(&mut h).await, Action::Reload);
+    let after = packages_text(&mut h).await;
+    assert!(after.contains("MARKER_NAV_LABEL"), "{after}");
+    h.stop().await;
+}
+
+/// D4: an edit of a help topic is a Routes batch, and the new body is in the help chunk. A new image that the topic links
+/// is in the next build as an asset.
+#[tokio::test]
+async fn a_help_edit_rebuilds_the_module() {
+    let mut h = start_with_client().await;
+    assert!(packages_text(&mut h).await.contains("HELP_BODY_ONE"));
+    h.send_one(h.write("packages/shelf/help/a.md", &HELP_A.replace("HELP_BODY_ONE", "HELP_BODY_TWO")));
+    assert_eq!(next_action(&mut h).await, Action::Reload);
+    let text = packages_text(&mut h).await;
+    assert!(text.contains("HELP_BODY_TWO") && !text.contains("HELP_BODY_ONE"), "{text}");
+    // The image and the link in one batch: the topic names a file that exists.
+    let image = h.path("packages/shelf/help/images/pixel.png");
+    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+    std::fs::copy(repo().join("e2e-native/fixture/assets/pixel.png"), &image).unwrap();
+    let linked = HELP_A.replace("HELP_BODY_ONE", "HELP_BODY_THREE ![a pixel](images/pixel.png)");
+    h.send(vec![vec![
+        ferrobase::dev::change::FileChange { path: image, kind: ferrobase::dev::change::ChangeKind::Create },
+        h.write("packages/shelf/help/a.md", &linked),
+    ]]);
+    assert_eq!(next_action(&mut h).await, Action::Reload);
+    let text = packages_text(&mut h).await;
+    assert!(text.contains("HELP_BODY_THREE"), "{text}");
+    // The markdown source names `images/pixel.png`; the asset is what the build emits for the file.
+    let asset = text.split('"').find(|part| part.contains("/assets/pixel")).unwrap_or_else(|| panic!("no asset URL in {text}"));
+    let (status, _) = h.get(asset).await;
+    assert_eq!(status, 200, "{asset}");
+    h.stop().await;
+}
+
+/// The app's React in `dir/node_modules`: a package in a directory of its own has no `node_modules` above it, and React
+/// Compiler wants the one copy of React that the app has (a package makes `react` a peer dependency and installs it).
+fn give_react(dir: &Path) {
+    std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+    let react = repo().join("example/node_modules/react").canonicalize().unwrap();
+    std::os::unix::fs::symlink(react, dir.join("node_modules/react")).unwrap();
+}
+
+/// The package `shelf` of a copy of the fixture moved to a sibling directory, and `packages/shelf` a link to it.
+fn link_shelf(app: &Path) -> tempfile::TempDir {
+    let sibling = dev::private_tempdir();
+    std::fs::rename(app.join("packages/shelf"), sibling.path().join("shelf")).unwrap();
+    give_react(&sibling.path().join("shelf"));
+    std::os::unix::fs::symlink(sibling.path().join("shelf"), app.join("packages/shelf")).unwrap();
+    sibling
+}
+
+/// D6: a package that is a link to a sibling directory, watched from the start: an edit of its route file reaches the
+/// page as an update whose patch has the new text.
+#[tokio::test]
+async fn a_linked_package_route_reaches_the_page() {
+    let (dir, app, data) = dev::copy_app(&fixture(), &client_added());
+    let sibling = link_shelf(&app);
+    let real = sibling.path().canonicalize().unwrap().join("shelf");
+    let mut h = web_only(Harness::start_on(&app, &data, vec![dir, sibling], |options| options.fast_refresh = true).await);
+    let (mut socket, ready) = h.socket().await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    h.visit(&mut socket, "packages/shelf/routes/index.tsx").await;
+    std::fs::write(real.join("routes/index.tsx"), NOTES_ROUTE.replace("NOTES_ROUTE_ONE", "NOTES_ROUTE_CHANGED")).unwrap();
+    h.send_one(ferrobase::dev::change::FileChange {
+        path: real.join("routes/index.tsx"),
+        kind: ferrobase::dev::change::ChangeKind::Update,
+    });
+    let (_, changed, action, _) = built(h.event().await);
+    assert_eq!((changed.as_slice(), action), (&["packages/shelf/routes/index.tsx".to_string()][..], Action::Refresh));
+    let frame = socket.next().await;
+    let (url, _) = patch_url(&frame, 1);
+    let (status, code) = h.get(&url).await;
+    assert_eq!(status, 200, "{code}");
+    assert!(code.contains("NOTES_ROUTE_CHANGED"), "{code}");
+    h.stop().await;
+}
+
+/// The files of a package `extra` that mounts routes, in a sibling directory.
+fn write_extra(sibling: &Path) {
+    let manifest = "export default { name: 'extra', version: '1.0.0', description: 'A linked package', peerVersions: { ferrobase: '*' }, client: { routes: 'routes' } }\n";
+    std::fs::write(sibling.join("manifest.ts"), manifest).unwrap();
+    give_react(sibling);
+    std::fs::create_dir_all(sibling.join("routes")).unwrap();
+    std::fs::write(sibling.join("routes/index.tsx"), NOTES_ROUTE.replace("NOTES_ROUTE_ONE", "EXTRA_ROUTE_ONE")).unwrap();
+}
+
+/// D7 (ruling 17, the controller's ruling): a package that is linked while dev runs is picked up with no restart. The
+/// session asks the watcher for its directory, writes one `info` line, and makes a Routes batch: the entry has the route,
+/// and an edit in the new root has the classes of a package. Removing the link drops the root and the mount. A second
+/// batch with the same set writes no second line.
+#[tokio::test]
+async fn a_package_linked_during_the_session_is_picked_up() {
+    use dev::WatchCall;
+    use ferrobase::dev::change::{ChangeKind, FileChange};
+
+    let capture = ferrobase_testlog::Capturing::start();
+    let mut h = start_with_client().await;
+    let sibling = dev::private_tempdir();
+    write_extra(sibling.path());
+    let real = sibling.path().canonicalize().unwrap();
+    assert_eq!(h.watch.take(), [], "the start of this app has no root to add");
+
+    std::os::unix::fs::symlink(&real, h.path("packages/extra")).unwrap();
+    h.send_one(FileChange { path: h.path("packages/extra"), kind: ChangeKind::Create });
+    assert_eq!(next_action(&mut h).await, Action::Reload);
+    assert_eq!(h.watch.take(), [WatchCall::Add(real.clone())]);
+    let lines = capture.named("linked_packages_changed");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].field("added").is_some_and(|added| added.contains(real.to_str().unwrap())), "{:?}", lines[0]);
+    assert_eq!(lines[0].field("removed"), Some(""), "{:?}", lines[0]);
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(entry.contains("\"/app/extra/index.tsx\""), "{entry}");
+
+    // A second batch with the same set: a change of `package.json` runs the re-scan again.
+    let package = h.read("package.json");
+    h.send_one(h.write("package.json", &format!("{package}\n")));
+    next_action(&mut h).await;
+    assert_eq!(h.watch.take(), [], "the same set asks the watcher for nothing");
+    assert_eq!(capture.named("linked_packages_changed").len(), 1, "the same set writes no second line");
+
+    // An edit in the new root has the classes of a package: the page gets an update with the new text.
+    let (mut socket, ready) = h.socket().await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    h.visit(&mut socket, "packages/extra/routes/index.tsx").await;
+    std::fs::write(real.join("routes/index.tsx"), NOTES_ROUTE.replace("NOTES_ROUTE_ONE", "EXTRA_ROUTE_CHANGED")).unwrap();
+    h.send_one(FileChange { path: real.join("routes/index.tsx"), kind: ChangeKind::Update });
+    let (_, changed, _, _) = built(h.event().await);
+    assert_eq!(changed, ["packages/extra/routes/index.tsx"]);
+    let frame = socket.next().await;
+    let (url, _) = patch_url(&frame, 2);
+    let (status, code) = h.get(&url).await;
+    assert_eq!(status, 200, "{code}");
+    assert!(code.contains("EXTRA_ROUTE_CHANGED"), "{code}");
+
+    std::fs::remove_file(h.path("packages/extra")).unwrap();
+    h.send_one(FileChange { path: h.path("packages/extra"), kind: ChangeKind::Delete });
+    assert_eq!(next_action(&mut h).await, Action::Reload);
+    assert_eq!(h.watch.take(), [WatchCall::Remove(real.clone())]);
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(!entry.contains("/app/extra/"), "{entry}");
+    let lines = capture.named("linked_packages_changed");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[1].field("added"), Some(""), "{:?}", lines[1]);
+    assert!(lines[1].field("removed").is_some_and(|removed| removed.contains(real.to_str().unwrap())), "{:?}", lines[1]);
+    h.stop().await;
+}
+
+/// A directory that the watcher cannot watch is a batch error of the kind `backend` that names it, and the next batch
+/// tries again.
+#[tokio::test]
+async fn a_root_that_cannot_be_watched_is_a_backend_error_and_the_next_batch_tries_again() {
+    use dev::WatchCall;
+    use ferrobase::dev::change::{ChangeKind, FileChange};
+
+    let mut h = start_with_client().await;
+    let sibling = dev::private_tempdir();
+    write_extra(sibling.path());
+    let real = sibling.path().canonicalize().unwrap();
+    h.watch.fail_add(&real, true);
+    std::os::unix::fs::symlink(&real, h.path("packages/extra")).unwrap();
+    h.send_one(FileChange { path: h.path("packages/extra"), kind: ChangeKind::Create });
+    h.web_only = false;
+    let message = loop {
+        if let Event::Backend { state: BackendState::Failed, message, .. } = h.event().await {
+            break message.unwrap_or_default();
+        }
+    };
+    h.web_only = true;
+    assert!(message.contains(real.to_str().unwrap()), "{message}");
+    assert_eq!(h.watch.take(), [WatchCall::Add(real.clone())]);
+    h.watch.fail_add(&real, false);
+    // A plain file change is no re-scan batch, and it still tries the directory again.
+    let env = h.read("lib/env.ts");
+    h.send_one(h.write("lib/env.ts", &format!("{env}\n")));
+    next_action(&mut h).await;
+    assert_eq!(h.watch.take(), [WatchCall::Add(real)], "the next batch tries the directory again");
+    h.stop().await;
+}
+
+/// The companion `@ferrobase/fbclient-client`, copied from its fixture into `to`.
+fn copy_companion(to: &Path) {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().is_dir() {
+                copy(&entry.path(), &to.join(entry.file_name()));
+            } else {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    copy(&repo().join("crates/ferrobase/tests/fixtures/fbclient-client"), to);
+    give_react(to);
+}
+
+const FBCLIENT_PACKAGE_JSON: &str =
+    r#"{ "name": "fixture-dev", "private": true, "version": "0.0.0", "type": "module", "ferrobase": { "packages": ["fbclient"] } }"#;
+
+/// A session whose app has a `node_modules/@ferrobase` of its own (the copy links the example's, which a test must not
+/// write into), `fbclient` in the package set, a copy of its companion in `node_modules` (a store: no root, so the session
+/// starts with the package set that has `fbclient` and no watched companion), and a sibling directory with the companion
+/// that a test links in place of the copy.
+async fn start_with_companion() -> (Harness, PathBuf, PathBuf) {
+    let (dir, app, data) = dev::copy_app(&fixture(), &client_added());
+    let scope = app.join("node_modules/@ferrobase");
+    let example_scope = scope.canonicalize().unwrap();
+    std::fs::remove_file(&scope).unwrap();
+    std::fs::create_dir(&scope).unwrap();
+    for entry in std::fs::read_dir(example_scope).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(entry.path(), scope.join(entry.file_name())).unwrap();
+    }
+    let sibling = dev::private_tempdir();
+    copy_companion(sibling.path());
+    let real = sibling.path().canonicalize().unwrap();
+    let link = app.join("node_modules/@ferrobase/fbclient-client");
+    copy_companion(&link);
+    std::fs::write(app.join("package.json"), FBCLIENT_PACKAGE_JSON).unwrap();
+    let h = web_only(Harness::start_on(&app, &data, vec![dir, sibling], |options| options.fast_refresh = true).await);
+    let link = h.path("node_modules/@ferrobase/fbclient-client");
+    assert_eq!(h.watch.take(), [], "a companion in a store is no root");
+    (h, link, real)
+}
+
+/// D8 and its twin (ruling 42: nothing under `node_modules` is watched): a link that a person makes by hand in
+/// `node_modules` gives no event, so a change of `package.json` is what makes the session look again. With no such change
+/// the watcher is not asked for the directory; with it, the directory is added, and an edit of the route file of the
+/// companion reaches the page.
+#[tokio::test]
+async fn a_linked_companion_is_picked_up() {
+    use dev::WatchCall;
+    use ferrobase::dev::change::{ChangeKind, FileChange};
+
+    let (mut h, link, real) = start_with_companion().await;
+    // The person replaces the copy by a link: no event, as nothing under `node_modules` is watched.
+    std::fs::remove_dir_all(&link).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    // The twin: `fbclient` is in the package set, so a session that looked again at each batch would add the root now.
+    let env = h.read("lib/env.ts");
+    h.send_one(h.write("lib/env.ts", &format!("{env}\n")));
+    next_action(&mut h).await;
+    assert_eq!(h.watch.take(), [], "a link with no change of package.json is not picked up");
+
+    h.send_one(h.write("package.json", &format!("{FBCLIENT_PACKAGE_JSON}\n")));
+    next_action(&mut h).await;
+    assert_eq!(h.watch.take(), [WatchCall::Add(real.clone())]);
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(entry.contains("\"/app/fbclient/index.tsx\""), "{entry}");
+
+    let (mut socket, ready) = h.socket().await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    h.visit(&mut socket, "node_modules/@ferrobase/fbclient-client/routes/index.tsx").await;
+    std::fs::write(real.join("routes/index.tsx"), "export default function FbclientIndex() {\n    return 'MARKER_FBCLIENT_CHANGED'\n}\n")
+        .unwrap();
+    h.send_one(FileChange { path: real.join("routes/index.tsx"), kind: ChangeKind::Update });
+    let (_, changed, _, _) = built(h.event().await);
+    assert_eq!(changed, ["node_modules/@ferrobase/fbclient-client/routes/index.tsx"]);
+    let frame = socket.next().await;
+    let (url, _) = patch_url(&frame, 2);
+    let (status, code) = h.get(&url).await;
+    assert_eq!(status, 200, "{code}");
+    assert!(code.contains("MARKER_FBCLIENT_CHANGED"), "{code}");
+    h.stop().await;
+}
+
 /// Task 8, fix round 1, item 9: `dev` has none of the test control routes. `/_test/session` mints a session for any email,
 /// so it must not be there; the answer is the one of `serve` for a route that does not exist (405 and `Allow: GET, HEAD`).
 #[tokio::test]

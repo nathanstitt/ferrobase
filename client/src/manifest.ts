@@ -27,10 +27,14 @@ export interface ManifestDefinition {
     secrets?: Record<string, SecretKeyDefinition>
     capabilities?: { fetch?: string[]; sql?: true; listen?: string[] }
     client?: {
+        /** The directory of the routes. Default `routes` when the directory exists. */
         routes?: string
         nav?: { label: string; icon: string; order: number }
         settings?: { id: string; label: string; component: string }[]
+        /** The directory of the help topics. Default `help` when the directory exists. */
         help?: string
+        /** Help tokens by name; the value is a `string` key of this package's `config`. */
+        helpTokens?: Record<string, { setting: string }>
     }
     nativeModules?: string[]
 }

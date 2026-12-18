@@ -777,10 +777,12 @@ async fn fixture_bundle_builds_for_each_platform() {
         assert!(code.contains("\"gesture-box\""), "{name}: the gesture screen is not in the bundle");
         // The binary starts the component of its module name, `native.app.name` of vite.config.ts.
         assert!(code.contains("registerComponent(\"Fixture\","), "{name}: the app is not registered as Fixture");
-        // Task 19: the fixture uses `@ferrobase/client/updates`. The core of the client module is in the bundle, and
-        // only that subpath came in: no text of the sync client's `@tanstack/db`.
+        // Task 19: the fixture uses `@ferrobase/client/updates`, and the core of the client module is in the bundle.
+        // The root layout (4e Task 14) also gives the package routes a context of `@ferrobase/client/react`, so the sync
+        // client and its `@tanstack/db` are in this bundle too. `tests/updates_only.rs` checks an app with the updates
+        // module alone.
         assert!(code.contains("E_UPDATES_NOT_APPLIED"), "{name}: the client updates core is not in the bundle");
-        assert!(!code.contains("@tanstack/db"), "{name}: the bundle has the text @tanstack/db");
+        assert!(code.contains("function createFerrobaseContext("), "{name}: the client React module is not in the bundle");
     }
     let file = app.join("node_modules/react-native-gesture-handler/src/getShadowNodeFromRef.ts");
     let source = std::fs::read_to_string(&file).unwrap();

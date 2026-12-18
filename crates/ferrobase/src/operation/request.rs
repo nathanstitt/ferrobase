@@ -178,6 +178,10 @@ pub struct OpRequest {
     /// `--keep-prebuilt-native`: on a `serve` with `--prebuilt-native`, an operation that changes the schema version goes
     /// on and ends `done_with_errors`; without it the plan refuses with `prebuilt_native_stale` (Task 14, I2).
     pub keep_prebuilt_native: bool,
+    /// `--new-store-binary`: on a `serve` with `--native`, the operator ships a new store binary for a new set that needs
+    /// a native module that the current release of an update line does not have. The operation goes on, and step 7 retires
+    /// each such line; without it the plan refuses with `native_modules_changed` (ruling 19 of plan 4e).
+    pub new_store_binary: bool,
     /// Each `--grant <package>:<capability>` (ruling 11 of plan 4f).
     pub grants: Vec<GrantSpec>,
     /// `--grant-all`: each capability that an operator package of the operation asks.

@@ -21,6 +21,7 @@ pub mod files_command;
 pub mod files_http;
 pub mod fingerprint_command;
 pub mod grants_command;
+pub mod help_values;
 pub mod hermesc;
 mod http;
 pub mod listener_settings;
@@ -95,7 +96,7 @@ use ferrobase_sync::{
     server::Hub,
     time::Timer,
 };
-pub use http::CORE_API_SEGMENTS;
+pub use http::{CORE_API_SEGMENTS, CORE_PATH_PREFIXES};
 pub use schema::load_schema;
 pub use server_code_settings::{
     FilledFrom, LogFormat, MAX_AFTER_HOOK_BACKLOG, MAX_AFTER_HOOK_CONCURRENCY, MAX_FETCH_CALLS, MAX_FETCH_CONNECTIONS, MAX_IDLE_RUNTIMES,
@@ -143,6 +144,9 @@ pub struct SyncSettings {
     pub idle_timeout: Duration,
     /// The least time between two queries of one live aggregate. A test setting (`--aggregate-interval-ms`).
     pub aggregate_interval: Duration,
+    /// The most rows of a snapshot and the most entries of a delta, for the hub (`ready`) and the database alike. A test
+    /// setting (`--row-limit`).
+    pub row_limits: ferrobase_data::RowLimits,
 }
 
 impl Default for SyncSettings {
@@ -157,6 +161,7 @@ impl Default for SyncSettings {
             ping_interval: limits.ping_interval,
             idle_timeout: limits.idle_timeout,
             aggregate_interval: limits.aggregate_interval,
+            row_limits: limits.row_limits(),
         }
     }
 }
@@ -642,16 +647,17 @@ async fn build_web(
 ) -> anyhow::Result<()> {
     let app_argument = app.dir.to_string_lossy().into_owned();
     let (server, _) = backend::build_server_bundle(app, &server_fields_modules, &app_argument).await;
-    let server_entries = backend::server_entries_of(app);
     // The client code gets the schema version of this server as a define: its `hello` sends it, and the server closes a
     // client of another version (protocol 7). A prebuilt directory (`ferrobase build`) has none: the build does not know
     // the manager roles of the server that will serve it.
     let schema_version =
         backend::schema_version_of(app).with_context(|| format!("the schema version of {} was not computed", app.dir.display()))?;
+    let watch = ferrobase_build::CompileWatch::default();
+    backend::set_watch_packages(&watch, app);
     let app = &app.dir;
     let server = server.with_context(|| format!("the web build of {} failed", app.display()))?;
     let mut options = BuildOptions {
-        watch: ferrobase_build::CompileWatch::default().with_server_entries(server_entries),
+        watch,
         minify,
         source_maps,
         env: ferrobase_build::process_environment(),
@@ -1234,7 +1240,12 @@ where
     let push_routes = push_http::serve_router(&mail, files_clock.clone(), apns_topic);
     // Ended at the stop below, before the database closes; dropped (aborted) at each other exit of this function.
     let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
-    let routes = routes.merge(file_routes).merge(push_routes);
+    let help_routes = help_values::router(Arc::new(help_values::HelpRoutes {
+        values: live.help_source(),
+        caller: Arc::new(routes_http::AuthRouteCaller::of(&mail)),
+        plain_http: http::serve_plain_http(&mail),
+    }));
+    let routes = routes.merge(file_routes).merge(push_routes).merge(help_routes);
     #[cfg(feature = "test-support")]
     let routes = routes.merge(live::test_router(Arc::downgrade(&live)));
     let routes = match harness_control {
@@ -1650,6 +1661,9 @@ async fn start(
     let code_bytes: usize = server.modules.iter().map(|module| module.code.len()).sum();
     // Shared with the op `seed.run`, which seeds with the inputs of this start.
     let inputs = Arc::new(BackendInputs::of_build(app, server, templates, package_config.clone())?);
+    // The help values of the packages (ruling 28): read from the settings of this start, not from a build, so a prebuilt
+    // directory gets them too (ruling 36).
+    let help_values = Arc::new(help_values::help_values_for(&inputs.app, &package_config).await);
     // `test-server` is the only start that sets `seed_on_start` (ruling 20): an empty data directory gets the snapshot of the
     // environment before the pool and the backend start. Its directory is one that the harness just made, so the answer for
     // a directory with data (an in-place run on the first backend) is never `Some` here.
@@ -1686,8 +1700,16 @@ async fn start(
     // stops the start, as a failed web build does; a store that is damaged does not (`release_at_start`).
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
     let native = &settings.native;
-    let released =
-        ota::release_at_start(&inputs.app.dir, &backend::server_entries_of(&inputs.app), data, native, now, &schema_version).await?;
+    let released = ota::release_at_start(
+        &inputs.app.dir,
+        &backend::server_entries_of(&inputs.app),
+        &inputs.app.client_packages(),
+        data,
+        native,
+        now,
+        &schema_version,
+    )
+    .await?;
     // The update store. One bad OTA file must not stop the web app and sync (review of Task 14, item 2): a store that
     // does not load, or a line that does not verify, offers no update, with an `ERROR` line.
     let plain_js = if native.allow_plain_js { ota::PlainJs::Allow } else { ota::PlainJs::Refuse };
@@ -1717,6 +1739,7 @@ async fn start(
         // The database is not open yet: the full generation below reads the generation of its writer.
         write_stamp: 0,
         handle: tokio::runtime::Handle::current(),
+        help_values: help_values.clone(),
     });
     let operation_timer = timer.clone();
     // The start sequence of `dev` (the backend of spec 15 of part 5d), with the hold of a test between its steps. `serve`
@@ -1867,6 +1890,7 @@ async fn start(
         // An operation of the start (a `base_set` change) can have installed a generation of the writer already.
         write_stamp: database.write_generation(),
         handle: tokio::runtime::Handle::current(),
+        help_values,
     }));
     let site = Arc::new(static_files::Site::new(site));
     // The one-run mutex of the seed runs, the operations and the reloads (ruling 2 of plan 4c).

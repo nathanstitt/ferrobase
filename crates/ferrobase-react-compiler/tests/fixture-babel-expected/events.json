@@ -1094,7 +1094,7 @@
         {
             "kind": "compiled",
             "function": [
-                23,
+                31,
                 1
             ],
             "name": "MarkButton",
@@ -1103,7 +1103,7 @@
         {
             "kind": "compiled",
             "function": [
-                51,
+                59,
                 1
             ],
             "name": "Message",
@@ -1112,7 +1112,7 @@
         {
             "kind": "compiled",
             "function": [
-                59,
+                67,
                 1
             ],
             "name": "Body",
@@ -1121,7 +1121,7 @@
         {
             "kind": "compiled",
             "function": [
-                65,
+                73,
                 16
             ],
             "name": "Layout",
@@ -1359,6 +1359,35 @@
             "memoSlots": 26
         }
     ],
+    "e2e-native/fixture/app/packages.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                33,
+                1
+            ],
+            "name": "FirstTopic",
+            "memoSlots": 16
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                47,
+                1
+            ],
+            "name": "NavLink",
+            "memoSlots": 6
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                55,
+                16
+            ],
+            "name": "Packages",
+            "memoSlots": 3
+        }
+    ],
     "e2e-native/fixture/app/q6.tsx": [
         {
             "kind": "compiled",
@@ -1519,7 +1548,7 @@
         {
             "kind": "compiled",
             "function": [
-                20,
+                22,
                 1
             ],
             "name": "useShownUser",
@@ -1528,7 +1557,7 @@
         {
             "kind": "compiled",
             "function": [
-                28,
+                30,
                 1
             ],
             "name": "SigningOut",
@@ -1537,11 +1566,69 @@
         {
             "kind": "compiled",
             "function": [
-                36,
+                38,
                 16
             ],
             "name": "Layout",
-            "memoSlots": 8
+            "memoSlots": 7
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                50,
+                1
+            ],
+            "name": "SignedIn",
+            "memoSlots": 7
+        }
+    ],
+    "example/app/help/[package]/[topic].tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                8,
+                1
+            ],
+            "name": "MissingTopic",
+            "memoSlots": 1
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                17,
+                16
+            ],
+            "name": "HelpTopicPage",
+            "memoSlots": 6
+        }
+    ],
+    "example/app/help/index.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                17,
+                1
+            ],
+            "name": "TopicRow",
+            "memoSlots": 11
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                28,
+                1
+            ],
+            "name": "TopicList",
+            "memoSlots": 7
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                35,
+                16
+            ],
+            "name": "HelpHub",
+            "memoSlots": 9
         }
     ],
     "example/app/index.tsx": [
@@ -1912,6 +1999,55 @@
             "memoSlots": 1
         }
     ],
+    "example/app/settings/[package]/[id].tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                21,
+                1
+            ],
+            "name": "MissingScreen",
+            "memoSlots": 1
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                32,
+                16
+            ],
+            "name": "SettingsScreenPage",
+            "memoSlots": 8
+        }
+    ],
+    "example/app/settings/index.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                9,
+                1
+            ],
+            "name": "ScreenLink",
+            "memoSlots": 6
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                17,
+                1
+            ],
+            "name": "PackageSettings",
+            "memoSlots": 11
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                27,
+                16
+            ],
+            "name": "SettingsIndex",
+            "memoSlots": 2
+        }
+    ],
     "example/app/sign-in.tsx": [
         {
             "kind": "compiled",
@@ -1946,14 +2082,63 @@
         {
             "kind": "compiled",
             "function": [
-                107,
+                127,
                 8
             ],
             "name": "useDb",
             "memoSlots": 0
         }
     ],
+    "example/lib/help-view.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                57,
+                1
+            ],
+            "name": "HelpImage",
+            "memoSlots": 3
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                61,
+                1
+            ],
+            "name": "HelpLink",
+            "memoSlots": 6
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                70,
+                8
+            ],
+            "name": "HelpView",
+            "memoSlots": 19
+        }
+    ],
     "example/lib/latest-load.ts": [],
+    "example/lib/package-nav.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                17,
+                1
+            ],
+            "name": "PackageLink",
+            "memoSlots": 6
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                26,
+                8
+            ],
+            "name": "PackageNav",
+            "memoSlots": 3
+        }
+    ],
     "example/lib/queue-storage.native.ts": [],
     "example/lib/queue-storage.web.ts": [],
     "example/lib/render-log.ts": [],
