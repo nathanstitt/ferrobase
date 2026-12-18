@@ -84,7 +84,7 @@ fn spec_routes() -> BTreeSet<(String, String, String)> {
 const LATER_ROUTES: [(&str, &str, &str); 1] = [("R54", "POST", "/app-passwords")];
 
 /// The events that a later spec adds to the names of spec 23 (the spec of the DAV package, section 8.1).
-const LATER_EVENTS: [&str; 1] = ["app_password.created"];
+const LATER_EVENTS: [&str; 2] = ["app_password.created", "app_password.revoked"];
 
 /// Spec 12 and plan Task 36 `routes_table_is_the_spec`: `ROUTES` has 54 rows, R1 to R54: the method and the path of
 /// spec 12 for R1 to R53, and of [`LATER_ROUTES`] for R54.
@@ -625,6 +625,16 @@ async fn scripted_run() -> (TestAuth, Seen) {
     let app_password = app.json()["password"].as_str().expect("a password").to_string();
     seen.secret(&app_password);
     seen.secret(ferrobase_auth::app_passwords::normal_text(&app_password).expect("the normal form").as_str());
+    // The delete of its row (app_password.revoked; plan dav-1a, ruling 11): a record write of server code, then the
+    // change worker writes the event.
+    let app_id = app.json()["id"].as_str().expect("an id").to_string();
+    let delete = Op::Delete { collection: CollectionName::parse("app_passwords").expect("name"), id: app_id.into() };
+    let database = auth.database().clone();
+    tokio::task::spawn_blocking(move || database.system_write(vec![delete], |_| Ok::<(), WriteError>(())))
+        .await
+        .expect("the write ends")
+        .expect("the delete of the app password");
+    auth.user_changes_settled().await;
 
     // Impersonation (impersonation.start, impersonation.stop).
     let started = seen.post(&root, "/api/auth/impersonate", json!({"user": member_id})).await;

@@ -18,11 +18,13 @@ use std::sync::{
 
 use ferrobase_data::{UserChange, UserId, WriteError};
 use rusqlite::{OptionalExtension as _, params};
+use serde_json::json;
 
 use crate::{
     AuthError, AuthResult,
+    events::{EventFields, Source, record_in},
     schema::DISABLE_REVOKED,
-    service::Auth,
+    service::{Actor, Auth},
     sessions::{Ended, Which, storage},
 };
 
@@ -198,9 +200,11 @@ impl Auth {
                     self.sockets.end_api_token(&id);
                 }
                 self.end_with_row(change, move |auth, tx, now, upto| {
-                    // The trigger has no clock: the time of this run becomes the time of the revoke.
+                    // The trigger has no clock: the time of this run becomes the time of the revoke. An app password
+                    // secret that the trigger marked gets its time and its event from the revoke of its row (the kind
+                    // `app_password_revoked`), so that it has one event, `app_password.revoked`.
                     tx.execute(
-                        "UPDATE _api_tokens SET revoked_at = ?1 WHERE user = ?2 AND revoked_at = ?3",
+                        "UPDATE _api_tokens SET revoked_at = ?1 WHERE user = ?2 AND kind = 'personal' AND revoked_at = ?3",
                         params![now, user.as_str(), DISABLE_REVOKED],
                     )?;
                     let enabled: Option<bool> = tx
@@ -232,6 +236,19 @@ impl Auth {
                     Ok(Vec::new())
                 })
             }
+            // The trigger `app_passwords_revoke` marked the secret of a deleted row of `app_passwords` (plan dav-1a,
+            // ruling 11): the secret is refused from the commit of the delete, and this run writes its time and the
+            // event. It writes each marked secret of the user, so a change that comes two times writes nothing again.
+            "app_password_revoked" => {
+                #[cfg(feature = "test-support")]
+                if let Some(step) = self.take_user_change_hold() {
+                    step.wait();
+                }
+                self.end_with_row(change, move |_, tx, now, _| {
+                    app_passwords_revoked_in(tx, user.as_str(), now)?;
+                    Ok(Vec::new())
+                })
+            }
             other => {
                 tracing::error!(kind = other, "a user change of an unknown kind; its row goes");
                 self.end_with_row(change, |_, _, _, _| Ok(Vec::new()))
@@ -239,12 +256,13 @@ impl Auth {
         }
     }
 
-    /// The ids of the API tokens of `user` that the disable trigger revoked and whose time is not written yet.
+    /// The ids of the API tokens (the kind `personal`) of `user` that the disable trigger revoked and whose time is not
+    /// written yet.
     fn disable_revoked_tokens(&self, user: &UserId) -> AuthResult<Vec<String>> {
         let id = user.as_str().to_string();
         self.db
             .auth_read(move |conn| {
-                conn.prepare("SELECT id FROM _api_tokens WHERE user = ?1 AND revoked_at = ?2")?
+                conn.prepare("SELECT id FROM _api_tokens WHERE user = ?1 AND kind = 'personal' AND revoked_at = ?2")?
                     .query_map(params![id, DISABLE_REVOKED], |row| row.get(0))?
                     .collect()
             })
@@ -296,4 +314,32 @@ impl Auth {
         self.after_end(ended);
         Ok(())
     }
+}
+
+/// Writes in `tx` the time `now` to each app password secret of `user` that a trigger marked (`DISABLE_REVOKED`), with
+/// one event `app_password.revoked` for each (plan dav-1a, ruling 11). The event names the id only: no secret.
+///
+/// # Errors
+///
+/// The error of a statement or of the event.
+fn app_passwords_revoked_in(tx: &rusqlite::Transaction<'_>, user: &str, now: i64) -> Result<(), WriteError> {
+    let marked: Vec<String> = tx
+        .prepare("SELECT id FROM _api_tokens WHERE user = ?1 AND kind = 'app_password' AND revoked_at = ?2 ORDER BY id")?
+        .query_map(params![user, DISABLE_REVOKED], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let source = Source::default();
+    for id in marked {
+        tx.execute("UPDATE _api_tokens SET revoked_at = ?1 WHERE id = ?2", params![now, id])?;
+        let fields = EventFields {
+            at: now,
+            user: Some(user),
+            actor: Some(&Actor::System),
+            session: None,
+            api_token: None,
+            source: &source,
+            detail: json!({"appPasswordId": id}),
+        };
+        record_in(tx, "app_password.revoked", fields)?;
+    }
+    Ok(())
 }

@@ -25,7 +25,8 @@ fn users() -> ferrobase_data::CollectionName {
 
 type Changes = Arc<Mutex<Vec<UserChange>>>;
 
-/// The database in `dir` with the core `users` table; with no guard (a new process before `install`).
+/// The database in `dir` with the core tables that the auth triggers use (`users`, the group tables, `app_passwords`);
+/// with no guard (a new process before `install`).
 fn open_bare(dir: &Path) -> (Database, Changes) {
     let changes = Changes::default();
     let seen = changes.clone();
@@ -36,9 +37,11 @@ fn open_bare(dir: &Path) -> (Database, Changes) {
     };
     let schema = schema();
     let db = Database::open(&dir.join("db"), schema.clone(), options).expect("open");
-    // `install` makes triggers on `user_groups`, so the core tables of the groups are made too.
-    let statements: Vec<String> =
-        ["users", "user_groups", "group_members"].into_iter().flat_map(|table| create_statements(&schema, table).expect("ddl")).collect();
+    // `install` makes triggers on `user_groups` and `app_passwords`, so those core tables are made too.
+    let statements: Vec<String> = ["users", "user_groups", "group_members", "app_passwords"]
+        .into_iter()
+        .flat_map(|table| create_statements(&schema, table).expect("ddl"))
+        .collect();
     db.with_writer(move |conn| -> rusqlite::Result<()> {
         let made: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'users')", [], |r| r.get(0))?;
         if !made {
@@ -49,7 +52,7 @@ fn open_bare(dir: &Path) -> (Database, Changes) {
         Ok(())
     })
     .expect("writer")
-    .expect("users");
+    .expect("the core tables");
     (db, changes)
 }
 

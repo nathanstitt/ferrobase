@@ -41,6 +41,7 @@ pub const EVENTS: &[&str] = &[
     "api_token.revoked",
     // The spec of the DAV package, section 8.1 (plan dav-1a).
     "app_password.created",
+    "app_password.revoked",
     "identity.linked",
     "identity.unlinked",
     "provider.changed",
