@@ -1159,7 +1159,8 @@ fn bundle_error<D: std::borrow::Borrow<BuildDiagnostic>>(diagnostics: &[D], app:
 ///
 /// The output is ES modules with code splitting and no minify. TypeScript types are removed (`import type` only: an unused
 /// value import stays, so a wrong path in it is an error). Bare imports resolve from `<app>/node_modules` with the
-/// conditions `import` and `default` and the main fields `module` and `main`; `process.env.NODE_ENV` is `"production"`.
+/// conditions `browser`, `import` and `default` and the main fields `module`, `browser` and `main` (the runtime has no
+/// Node built-ins, so a package's browser build is the one that can run); `process.env.NODE_ENV` is `"production"`.
 /// The source maps have no `sourcesContent`, and their sources are relative to the app (`packages/<name>/…` for a file of a
 /// package, also a package that the app links from outside it). The function writes no file, and the same app gives the
 /// same bytes wherever it is.
@@ -1485,8 +1486,11 @@ async fn build_in_span(
         define: Some([("process.env.NODE_ENV".to_string(), "\"production\"".to_string())].into_iter().collect()),
         resolve: Some(ResolveOptions {
             extensions: Some([".ts", ".tsx", ".mjs", ".js", ".json"].map(String::from).to_vec()),
-            condition_names: Some(["import", "default"].map(String::from).to_vec()),
-            main_fields: Some(["module", "main"].map(String::from).to_vec()),
+            // `browser` comes before `main`, and is a condition: the runtime has no Node built-ins, so the entry of a
+            // package that has a browser build (`debug` reads `tty` in its Node entry, `nanoid` `node:crypto`) is the
+            // one that can run here.
+            condition_names: Some(["browser", "import", "default"].map(String::from).to_vec()),
+            main_fields: Some(["module", "browser", "main"].map(String::from).to_vec()),
             ..Default::default()
         }),
         // Keep an unused value import: TypeScript's default drops it before it is resolved, so a wrong path in it

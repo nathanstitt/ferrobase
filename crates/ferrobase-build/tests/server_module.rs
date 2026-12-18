@@ -196,6 +196,44 @@ async fn a_node_builtin_fails_and_names_the_module_and_the_chain() {
     assert!(sources(&module.map).contains(&"node_modules/events/events.js".to_string()), "{:?}", sources(&module.map));
 }
 
+/// The runtime has no Node built-ins, so a package that has a Node entry (`main`, which reads `tty`) and a `browser` entry
+/// (as `debug` has) builds from its `browser` entry. A `module` entry still wins over `browser`.
+#[tokio::test]
+async fn a_package_with_a_browser_entry_builds_from_it() {
+    let dir = app(&[
+        (
+            "packages/notes/server/index.ts",
+            "import tag from 'dual'\nimport lib from 'esm-and-browser'\nimport { other } from './other'\nexport const out = tag + lib + other\n",
+        ),
+        ("node_modules/dual/package.json", "{\"name\": \"dual\", \"main\": \"./node.js\", \"browser\": \"./browser.js\"}"),
+        ("node_modules/dual/node.js", "module.exports = require('tty').isatty(1) ? 'node' : 'node'\n"),
+        ("node_modules/dual/browser.js", "module.exports = 'dual-browser'\n"),
+        (
+            "node_modules/esm-and-browser/package.json",
+            "{\"name\": \"esm-and-browser\", \"main\": \"./main.js\", \"module\": \"./module.js\", \"browser\": \"./browser.js\"}",
+        ),
+        ("node_modules/esm-and-browser/main.js", "module.exports = 'main-entry'\n"),
+        ("node_modules/esm-and-browser/module.js", "export default 'module-entry'\n"),
+        ("node_modules/esm-and-browser/browser.js", "module.exports = 'lib-browser'\n"),
+        // An `exports` map with a `browser` condition before `default` (as `nanoid` has).
+        ("packages/notes/server/other.ts", "import id from 'mapped'\nexport const other = id\n"),
+        (
+            "node_modules/mapped/package.json",
+            "{\"name\": \"mapped\", \"exports\": {\".\": {\"browser\": \"./web.js\", \"default\": \"./node.js\"}}}",
+        ),
+        ("node_modules/mapped/node.js", "import { randomBytes } from 'node:crypto'\nexport default randomBytes\n"),
+        ("node_modules/mapped/web.js", "export default 'mapped-browser'\n"),
+    ]);
+    let module = build(dir.path()).await;
+    assert!(module.code.contains("dual-browser") && !module.code.contains("tty"), "{}", module.code);
+    assert!(module.code.contains("mapped-browser"), "{}", module.code);
+    assert!(
+        module.code.contains("module-entry") && !module.code.contains("main-entry") && !module.code.contains("lib-browser"),
+        "{}",
+        module.code
+    );
+}
+
 #[tokio::test]
 async fn each_of_the_five_addon_checks_fails_with_its_name() {
     let cases = [
