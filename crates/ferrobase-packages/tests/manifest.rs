@@ -125,8 +125,14 @@ fn a_file_is_no_default_directory() {
 
 #[test]
 fn help_tokens_name_a_string_setting() {
-    let config = json!({"mailHost": {"type": "string", "description": "x"}, "port": {"type": "int", "description": "x"}});
-    let tokens = |value: Value| with(&[("config", config.clone()), ("client", json!({"helpTokens": value}))]);
+    let config = json!({
+        "mailHost": {"type": "string", "description": "x"},
+        "port": {"type": "int", "description": "x"},
+        "secure": {"type": "bool", "description": "x"},
+    });
+    let secrets = json!({"apiKey": {"description": "x"}});
+    let tokens =
+        |value: Value| with(&[("config", config.clone()), ("secrets", secrets.clone()), ("client", json!({"helpTokens": value}))]);
     let manifest = ok(&tokens(json!({"mail-host": {"setting": "mailHost"}})));
     let json = manifest.to_json().expect("json");
     assert!(json.contains(r#""helpTokens":{"mail-host":{"setting":"mailHost"}}}"#), "{json}");
@@ -138,6 +144,9 @@ fn help_tokens_name_a_string_setting() {
     assert_eq!(field(json!({ long.clone(): {"setting": "mailHost"} })), format!("client.helpTokens.{long}"));
     assert_eq!(field(json!({"mail-host": {"setting": "absent"}})), "client.helpTokens.mail-host");
     assert_eq!(field(json!({"mail-host": {"setting": "port"}})), "client.helpTokens.mail-host");
+    assert_eq!(field(json!({"mail-host": {"setting": "secure"}})), "client.helpTokens.mail-host");
+    // A secret is never a token value: its key is not a key of config.
+    assert_eq!(field(json!({"mail-host": {"setting": "apiKey"}})), "client.helpTokens.mail-host");
     refused(&tokens(json!({"mail-host": {"setting": "mailHost", "x": 1}})), "manifest_field");
 
     ok(&tokens(json!({ "x".repeat(32): {"setting": "mailHost"} })));

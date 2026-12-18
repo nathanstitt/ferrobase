@@ -90,7 +90,10 @@ pub struct Route {
     /// `/notes/index`, `/notes/[id]`, `/notes/_layout`. Several routes may share a `pattern`
     /// (`/(a)/x` and `/(b)/x` are both `/x`); this key tells them apart, for the manifest too.
     pub route: String,
-    /// The file that the web loads, relative to the app directory with `/`: `app/notes/[id].tsx`.
+    /// The file that the client loads, as the route table imports it: relative to the app directory with `/`
+    /// (`app/notes/[id].tsx`, `packages/notes/routes/index.tsx`, `node_modules/<npm>/routes/index.tsx`), or the
+    /// `ferrobase:packages/file/<package>/<path>` name of a route file of a package outside the app (an operator
+    /// package, ruling 49 of plan 4e), which holds no path of the machine.
     pub file: PathBuf,
     /// One's key of the route in the table, without the first `/`: `app/notes/[id].tsx` (spec 14.1). For a route of
     /// the shell it equals `file`; for a route of a package it is `app/<package>/<path under its routes directory>`.
@@ -440,7 +443,9 @@ impl RouteMounts {
         let mut outside = BTreeMap::new();
         for package in packages {
             let Some(routes_dir) = &package.routes else { continue };
-            let label = format!("{}/", routes_label(app, package, routes_dir)?);
+            let package_label = package_label(app, package);
+            let routes_label = format!("{package_label}/{}", routes_dir.trim_end_matches('/'));
+            let label = format!("{routes_label}/");
             if label.starts_with(FILE_PREFIX) {
                 outside.insert(package.name.clone(), package.dir.clone());
             }
@@ -455,8 +460,9 @@ impl RouteMounts {
             if mounted.is_empty() {
                 continue;
             }
-            let package_dir = package.dir.canonicalize().map_err(io("read", &package.dir))?;
-            let routes_dir = package.dir.join(routes_dir).canonicalize().map_err(io("read", package.dir.join(routes_dir)))?;
+            // The labels, not the paths of the machine (Global Constraints: no absolute path in an error).
+            let package_dir = package.dir.canonicalize().map_err(io("read", package_label.as_str()))?;
+            let routes_dir = package.dir.join(routes_dir).canonicalize().map_err(io("read", routes_label.as_str()))?;
             for file in mounted {
                 files.insert(
                     file,
@@ -510,15 +516,20 @@ impl RouteMounts {
 /// The routes directory of a package, relative to the app through the package's link path: `packages/notes/routes`
 /// (see [`crate::client_packages::dir_under_app`]). The companion of a Rust package may be in a `node_modules` above the
 /// app, where Node's lookup finds it: `../node_modules/<npm>/routes` (see [`crate::client_packages::dir_label`]).
-fn routes_label(app: &Path, package: &ClientPackage, routes: &str) -> Result<String, BuildError> {
-    let base = match crate::client_packages::dir_under_app(app, &package.dir) {
+fn routes_label(app: &Path, package: &ClientPackage, routes: &str) -> String {
+    format!("{}/{}", package_label(app, package), routes.trim_end_matches('/'))
+}
+
+/// The directory of a package, relative to the app through its link path, or the `ferrobase:packages/file/<name>`
+/// name of a package outside the app (see [`routes_label`]).
+fn package_label(app: &Path, package: &ClientPackage) -> String {
+    match crate::client_packages::dir_under_app(app, &package.dir) {
         Some(under) => under.to_string_lossy().replace('\\', "/"),
         None if package.companion.is_some() => crate::client_packages::dir_label(app, &package.dir),
         // A package outside the app (an operator package, ruling 49 of plan 4e): the table imports its files by their
         // `ferrobase:packages/file/…` id, which holds no path of this machine.
         None => format!("{FILE_PREFIX}{}", package.name),
-    };
-    Ok(format!("{base}/{}", routes.trim_end_matches('/')))
+    }
 }
 
 /// The route files of one package, as `(key, source file)`: the key is `app/<package>/<path under the routes
@@ -531,7 +542,7 @@ fn package_route_files(
     routes: &str,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<(String, String)>, BuildError> {
-    let label = routes_label(app, package, routes)?;
+    let label = routes_label(app, package, routes);
     let root = match package.dir.join(routes).canonicalize() {
         Ok(root) => root,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -645,7 +656,7 @@ pub(crate) fn scan_routes_with(app: &Path, target: ClientTarget, packages: &[Cli
     let mut mounts = Vec::new();
     for package in packages {
         if let Some(routes) = &package.routes {
-            mounts.push((package, routes.as_str(), routes_label(app, package, routes)?));
+            mounts.push((package, routes.as_str(), routes_label(app, package, routes)));
         }
     }
     check_mounts(&every_target, &mounts.iter().map(|(package, _, label)| (*package, label.clone())).collect::<Vec<_>>())?;
@@ -1300,6 +1311,20 @@ mod tests {
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
         let error = result.unwrap_err();
         assert!(matches!(&error, BuildError::Io { path, .. } if path == Path::new("node_modules/@acme/x-client/routes/sub")), "{error:?}");
+    }
+
+    /// Final pass (Task 4): the mounts name a package directory that is gone by its path relative to the app.
+    #[test]
+    fn a_read_error_of_the_mounts_names_a_path_relative_to_the_app() {
+        let app = app_with(&["app/index.tsx", "packages/notes/routes/index.tsx"]);
+        let packages = [package(app.path(), "notes", Some("routes"))];
+        let scan = scan_routes_with(app.path(), ClientTarget::Web, &packages).unwrap();
+        std::fs::remove_dir_all(app.path().join("packages/notes/routes")).unwrap();
+        let error = RouteMounts::of(app.path(), &scan.routes, &packages).unwrap_err();
+        assert!(matches!(&error, BuildError::Io { path, .. } if path == Path::new("packages/notes/routes")), "{error:?}");
+        std::fs::remove_dir_all(app.path().join("packages/notes")).unwrap();
+        let error = RouteMounts::of(app.path(), &scan.routes, &packages).unwrap_err();
+        assert!(matches!(&error, BuildError::Io { path, .. } if path == Path::new("packages/notes")), "{error:?}");
     }
 
     /// R6 (ruling 58).

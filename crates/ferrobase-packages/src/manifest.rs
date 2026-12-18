@@ -575,6 +575,12 @@ pub fn is_listener_name(text: &str) -> bool {
     is_lower_name(text, 32, true)
 }
 
+/// `^[a-z][a-z0-9-]{0,31}$`: the rule for the name of a help token (ruling 23 of plan 4e), the rule of a listener name.
+#[must_use]
+pub fn is_help_token_name(text: &str) -> bool {
+    is_listener_name(text)
+}
+
 /// The capabilities of a Rust package, checked by the rules of a JS manifest.
 pub(crate) fn capabilities_of(ctx: &Ctx, fetch: Vec<String>, sql: bool, listen: Vec<String>) -> Checked<Capabilities> {
     check_capabilities(ctx, RawCapabilities { fetch, sql: sql.then_some(true), listen })
@@ -633,7 +639,7 @@ fn check_help_tokens(ctx: &Ctx, client: &ClientParts, config: &BTreeMap<String, 
     }
     for (token, source) in &client.help_tokens {
         let field = format!("client.helpTokens.{}", clip(token));
-        let message = if !is_listener_name(token) {
+        let message = if !is_help_token_name(token) {
             "a token name must match ^[a-z][a-z0-9-]{0,31}$"
         } else if token == "server-host" {
             "server-host is a built-in token"
