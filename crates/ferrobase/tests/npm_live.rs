@@ -730,14 +730,16 @@ async fn package_fetch_refusals() {
     std::fs::create_dir(&react).unwrap();
     copy_dir(Path::new(PINNED_REACT), &react);
 
-    // A module tree that cannot be written is no missing store entry.
+    // A module tree that cannot be written is no missing store entry. A file where the directory of the tree must be
+    // stops each write, also of a process that runs as root (a mode of the directory would not).
     let modules = fixture.data().join("packages/modules");
     make_writable_for_tests(fixture.data()).unwrap();
     std::fs::remove_dir_all(&modules).unwrap();
-    std::fs::create_dir(&modules).unwrap();
-    std::fs::set_permissions(&modules, std::fs::Permissions::from_mode(0o500)).unwrap();
+    std::fs::write(&modules, b"not a directory").unwrap();
     let run = fetch(&env);
     assert_eq!(run.refused(), "plan_internal_error", "{}", run.stdout);
+    std::fs::remove_file(&modules).unwrap();
+    std::fs::create_dir(&modules).unwrap();
     std::fs::set_permissions(&modules, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     fixture.lose_the_store(&["modules", "sources"]);
