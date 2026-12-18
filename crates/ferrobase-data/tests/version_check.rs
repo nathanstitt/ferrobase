@@ -81,7 +81,7 @@ fn delete(name: &str) -> Op {
 }
 
 fn checked(db: &Database, authority: &Authority, ops: Vec<Op>, expect: Vec<Option<i64>>) -> Result<u64, ferrobase_data::WriteError> {
-    db.write_checked(authority, origin(), ops, expect, None).map(|written| written.seq)
+    db.write_checked(authority, origin(), ops, expect, None, None).map(|written| written.seq)
 }
 
 /// The stored row of `name`, as alice sees it.

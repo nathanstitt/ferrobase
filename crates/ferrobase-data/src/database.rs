@@ -7182,6 +7182,9 @@ impl Database {
 
     /// A record write (as [`Database::write_keyed_with`] with no key) where `expect[i]` is the `_version` that the caller
     /// read for the update or delete at `i`. `expect` is empty (no check) or has one item for each op; an insert has `None`.
+    /// `decided` is the generation of the server code whose session and guards the caller used (`ServerCode::pinned`), as
+    /// the hub gives it: when the writer's generation is another one, the write is refused as `server_busy` and nothing is
+    /// written. `None`: no check.
     ///
     /// # Errors
     ///
@@ -7193,6 +7196,7 @@ impl Database {
         ops: Vec<Op>,
         expect: Vec<Option<i64>>,
         session: Option<Box<dyn HookSession>>,
+        decided: Option<u64>,
     ) -> Result<Written, WriteError> {
         if !expect.is_empty() && expect.len() != ops.len() {
             // An empty batch has no collection to name; the core `writes` name stands for the batch itself.
@@ -7216,7 +7220,7 @@ impl Database {
             records: true,
             claim: None,
             mark: None,
-            decided: None,
+            decided,
             expect,
             span: crate::TraceContext::capture(),
             reply,

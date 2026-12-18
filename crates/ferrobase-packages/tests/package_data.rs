@@ -11,8 +11,8 @@ use std::time::Duration;
 use ferrobase_data::departures::WatchError;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{
-    Authority, CollectionName, Database, Durability, NoServerCode, Op, Options, PackageAccess, PackageName, Peers, QueryError, Row, Schema,
-    ServerCode, User, Value, test_id, test_user,
+    Authority, Busy, CollectionName, Database, Durability, HookSession, NoServerCode, Op, Options, PackageAccess, PackageName, Peers,
+    QueryError, Row, Schema, ServerCode, User, Value, WriteError, test_id, test_user,
 };
 use ferrobase_js::{Cardinality, PackageSecretError, PackageSecrets, RegistryDecl, RegistryForm, RegistryValue, ValueFault};
 use ferrobase_packages::package_data::{CodeSource, DataError, DataParts, EntrySource, EntryValues, decl_values};
@@ -415,6 +415,73 @@ fn p7_changes_follow_the_address_check() {
     assert_eq!(changes.horizon("other/things", "owner").err(), refused);
     assert!(changes.horizon("crm/deals", "owner").unwrap().is_some());
     assert!(changes.database_id().is_ok());
+}
+
+/// Server code whose session and guards are of the generation `.0` (as `LiveCode` gives `pinned`).
+struct Pinned(u64);
+
+impl ServerCode for Pinned {
+    fn session(&self, _ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        Ok(None)
+    }
+
+    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &str, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
+        Ok(())
+    }
+
+    fn pinned(&self) -> Option<(Arc<dyn ServerCode>, u64)> {
+        Some((Arc::new(NoServerCode), self.0))
+    }
+}
+
+fn pinned_code(generation: u64) -> CodeSource {
+    Arc::new(move || Some(Arc::new(Pinned(generation)) as Arc<dyn ServerCode>))
+}
+
+/// Ruling T6-decided: a write carries the generation of the code that it pinned, as the hub's write does, and the writer
+/// refuses it (`server_busy`, as the hub's answer) when that generation is no longer the live one.
+#[test]
+fn p9_a_write_names_the_generation_of_its_code() {
+    let fx = open();
+    let live = fx.db.write_generation();
+    let before = fx.db.seq().unwrap();
+    let older = context_with(&fx, "crm", pinned_code(live + 1), no_entries());
+    let refused = older.as_user(alice()).unwrap().insert("crm/deals", deal("d-8", &alice()));
+    assert_eq!(refused.err(), Some(DataError::Busy), "the code of the write is not the live generation");
+    let refused = older.system().unwrap().delete("crm/deals", &test_id("d-bob"), None);
+    assert_eq!(refused.err(), Some(DataError::Busy));
+    assert_eq!(fx.db.seq().unwrap(), before, "a refused write writes nothing");
+    let deals = CollectionName::parse("crm/deals").unwrap();
+    assert_eq!(fx.db.get_record(&Authority::Full, &deals, &test_id("d-8").into()).unwrap(), None);
+
+    // The twin: the code of the live generation writes.
+    let current = context_with(&fx, "crm", pinned_code(live), no_entries());
+    let written = current.as_user(alice()).unwrap().insert("crm/deals", deal("d-8", &alice()));
+    assert_eq!(written.map(|row| row.get("title").cloned()), Ok(Some(text("d-8"))));
+}
+
+/// Rule (a) of ruling 9 uses the access of the current pool (`EntryValues::access`), not the access of the start.
+#[test]
+fn p10_rule_a_uses_the_access_of_the_current_pool() {
+    let fx = open();
+    let dav_needs_crm = |required: bool| {
+        let peers =
+            Peers { required: if required { BTreeSet::from([package("crm")]) } else { BTreeSet::new() }, optional: BTreeSet::new() };
+        Arc::new(PackageAccess::new(BTreeMap::from([(package("crm"), Peers::default()), (package("dav"), peers)])))
+    };
+    let context = |start: bool, current: bool| {
+        let given = EntryValues { generation: 1, access: dav_needs_crm(current), values: Vec::new() };
+        let entries: EntrySource = Arc::new(move || Some(given.clone()));
+        let parts = DataParts { database: fx.db.clone(), access: dav_needs_crm(start), code: no_server_code(), entries, files: None };
+        bare_context(&fx, "dav").with_data(parts)
+    };
+    let read = |cx: PackageContext| cx.system().unwrap().get("crm/deals", &test_id("d-bob")).map(|row| row.is_some());
+    assert_eq!(read(context(false, true)), Ok(true), "the current pool names crm as a peer of dav");
+    assert_eq!(read(context(true, false)), Err(address("crm/deals")), "the start access is not used while a pool exists");
+    // With no pool, the start access decides.
+    let parts =
+        DataParts { database: fx.db.clone(), access: dav_needs_crm(true), code: no_server_code(), entries: no_entries(), files: None };
+    assert_eq!(read(bare_context(&fx, "dav").with_data(parts)), Ok(true));
 }
 
 #[test]

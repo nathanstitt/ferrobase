@@ -279,9 +279,10 @@ struct Walk {
 }
 
 impl Walk {
-    /// Gives each string of `value` (at `depth`) to `found`, while the budget lasts.
+    /// Gives each string of `value` (at `depth`) to `found`, while the budget lasts. After the cut the walk visits no more
+    /// node.
     fn strings(&mut self, value: &serde_json::Value, depth: usize, found: &mut dyn FnMut(&str)) {
-        if depth > MAX_ENTRY_DEPTH {
+        if self.cut || depth > MAX_ENTRY_DEPTH {
             return;
         }
         match value {
@@ -430,10 +431,12 @@ impl PackageData {
         }
         // A write needs the hooks of the current pool; with no pool the write is busy (ruling 5).
         let current = (self.reach.parts.code)().ok_or(DataError::Busy)?;
+        // The code of this write is read one time, as the hub does (fact D7): its session and its guards are of one
+        // generation, and the writer refuses the write (`server_busy`) when another generation is live when it runs.
         let pinned = current.pinned();
-        let code: &dyn ServerCode = match &pinned {
-            Some((pinned, _)) => pinned.as_ref(),
-            None => current.as_ref(),
+        let (code, decided): (&dyn ServerCode, Option<u64>) = match &pinned {
+            Some((pinned, generation)) => (pinned.as_ref(), Some(*generation)),
+            None => (current.as_ref(), None),
         };
         let mut session = code.session(&ops).map_err(|_| DataError::Busy)?;
         let number = self.reach.cache.requests.fetch_add(1, Ordering::Relaxed).saturating_add(1);
@@ -447,7 +450,7 @@ impl PackageData {
             code.guard(held.as_mut(), user, &request_id, &ops, &old).map_err(write_error)?;
         }
         let origin = Origin { request_id, caller: self.authority.user().cloned(), depth: 0, chain: Vec::new(), mark: None };
-        let written = self.database().write_checked(&self.authority, origin, ops, expect, session).map_err(write_error)?;
+        let written = self.database().write_checked(&self.authority, origin, ops, expect, session, decided).map_err(write_error)?;
         Ok(written.records)
     }
 
