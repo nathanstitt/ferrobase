@@ -1082,13 +1082,15 @@ export default {
 
 ### Types of the server code
 
-`ferrobase types --app <dir>` writes three files in `packages/<p>/server/` of each package `<p>` that has a `server/` directory. It writes nothing for a package with no `server/` directory.
+`ferrobase types --app <dir>` writes three files in `packages/<p>/server/` of each package `<p>` that has a `server/` directory. It writes nothing for a package with no `server/` directory. A fourth file, for the functions of a package, is described after the list.
 
 - `ferrobase-env.d.ts`: the declaration file. It gives the types of `ferrobase:server` (from `@ferrobase/client/server`) the list of the schemas that the package can address: its own, and those of its required peers and of its optional peers that are installed. `tsc` reads it.
 - `ferrobase-fields.ts`: the field references of each collection of those schemas, and of the core collections. Server code imports `fields` from it and gives a field reference to the filter functions: `eq(fields['notes/notes'].owner, user.id)`. A `json` field has no field reference.
 - `tsconfig.json`: the TypeScript project of the package. It extends the `tsconfig.json` of the app and includes the directory `server/`. `tsc -p packages/<p>/server` then checks the package with only its own schemas. A call on a collection that the package cannot address, such as `db.find('notes/notes')` in a package that does not have `notes` as a peer, is a type error. The `tsc` of the app (`tsc` in the app directory) reads each package and sees every schema, so it is a wider check.
 
 The `tsconfig.json` is the same for each package. The other two files of a package differ from the files of another package when their peers differ.
+
+A package that has `server/rpc.ts` gets a fourth file, `packages/<p>/ferrobase-rpc.ts`, at the package root (not in `server/`). It has the type `Rpc`, which maps each function name to its arguments and its result. The file imports the types of the exported handles of `server/rpc.ts` of the package, and of `server/rpc.ts` of each required peer that has one. A required peer that is a Rust package has no `server/rpc.ts`: its functions are written as a literal type from the TypeScript text that the package gives (`{ 'dav.listCalendars': { args: …; result: … } }`). An optional peer adds nothing. A package with no `server/rpc.ts` and no Rust peer function gets no file, and `ferrobase types` removes a stale file that has the generated first line. The file is a source file: commit it, and do not format or edit it. The client types its calls with it (see `client/README.md`, "Server functions: `call()`"). The handler code is never read: the types are a help, and the server does not check the arguments against them.
 
 The declaration file does not declare `Request` and `Response`, which the type of a route uses. They come from the TypeScript library of the app: put `"lib": ["DOM"]` in its `tsconfig.json` (the example has it), or declare both classes in the app.
 
@@ -1692,6 +1694,21 @@ A listener with a TLS mode gets its sockets, its mode, its TLS configuration and
 **Top-level paths.** A Rust package can answer at paths outside `/api/<package>/`, for example `/.well-known/caldav`. A path is `/` and 1 to 8 segments of `a-z`, `0-9`, `.`, `_` and `-`, at most 64 bytes, with no `/` at the end. A request belongs to a path when it is equal to the path or is below it. A path cannot use the core prefixes `/api`, `/ws`, `/ota`, `/.well-known/acme-challenge`, `/assets`, `/index.html`, `/manifest.json`, `/status`, `/message`, `/hot`, `/symbolicate`, `/_one` and `/__ferrobase`, the paths that `ferrobase dev` refuses for the native client, or a path of another package. Each such path stops the start with `path_conflict`. A page of the web shell at a declared path is hidden by the package.
 
 **Private tables.** A Rust package can make private tables, with names `_<package>_<name>`. Its migrations can create, change and drop them. Server code in JS cannot read or write them. The SQL of a Rust package runs through a handle that refuses each other table that starts with `_`, and each collection table of a package that it cannot address. The handle can read the columns of `users`. It cannot write the guarded columns of `users`, such as the role and the password. A trigger on a private table is part of the schema, and the check does not judge what its body writes. This is a known gap.
+
+**Functions.** A Rust package defines functions that a client calls over the sync socket, as a JS package does with `rpc.define` (see "The exports of `ferrobase:server`" and "Calls of server functions"). The package returns them from `RustPackage::functions`, a method with no context argument, so `ferrobase types` can read the list without a started package. The default is no function. Each `RustFunction` has a short name (the full name is `<package>.<name>`), a `FunctionScope` (`Read` or `Write`), the TypeScript text of its arguments and of its result, and a handler. `RustFunction::typed` makes one from a handler `async fn(RustCall, A) -> Result<R, RustRpcError>` with serde types: arguments that do not fit `A` give `invalid_request` before the handler runs, and a result that does not serialize gives `server_error`.
+
+```rust
+fn functions(&self) -> Vec<RustFunction> {
+    vec![RustFunction::typed("addNote", FunctionScope::Write, "{ id: string; title: string }", "{ id: string }", add_note)]
+}
+```
+
+- **`RustCall`** gives `user()`, `call_id()`, `args()`, `setting(key)`, `secret(key)` and `over()` (it resolves when the call is over, so work that the handler detached can stop). It gives no handle of the whole `PackageContext`.
+- **`RustCall::db()`** reads and writes as the caller: `get`, `find` and `write(ops)` follow the rules of the user and the scopes of the token, and a write runs the guards and the `before` and `beforeCommit` hooks of server code, as a client write does. **`RustCall::admin()`** has full authority in the scope of the package (`write` and `read` with a closure on the connection). It has no rule of the caller and no scope rule, as `ctx.admin.db` of a JS function. Both read the caller again before each write: a caller that is gone gives `session_ended`, and a fault of that read gives `server_busy`.
+- **The commit sequence** of each write goes into the `seq` of the answer. A write that has begun when the call ends (a limit, a drop of the future) is waited for, and a write that starts after the call is over is refused (`server_error`), so the `seq` holds each commit of the call.
+- **The same rules as JS.** The name rules (`rpc_name_taken`, `rpc_name_package`, and a bad name that stops the start), the `read` scope rule, `rpc.maxInFlight`, `--route-calls`, `--route-wait-ms` and `--call-limit-ms`, the `seq` rule and the whitelist of error codes are the same. A function of an inactive package is `unknown_function`.
+- **The call limit.** A Rust function runs as a tokio task under `--call-limit-ms`. At the limit the server drops the future at its next `.await`: the writes that committed stay, and the answer is `timeout` with their `seq`. A handler that blocks a thread without an `.await` is not stopped. Do blocking work in `tokio::task::spawn_blocking`. `AdminDb::write` and `AdminDb::read` already do.
+- **The types.** The TypeScript text is not checked against the Rust types: check both by hand. `ferrobase types` writes the functions of a required Rust peer into the `ferrobase-rpc.ts` of the packages that name it as a peer.
 
 A Rust package gets a narrow handle to the server pool. The handle cannot replace the stores of the pool.
 
@@ -2418,7 +2435,7 @@ A browser can delete the store under storage pressure, Safari after 7 days with 
 
 An aggregate is a live count, sum, average, minimum or maximum of one collection. The server computes it in SQL and sends a small collection: one row for each group. Use it for a number that a list cannot give, such as the count of all public notes when the list holds only some of them.
 
-This client and server speak protocol 7 (see "Sync protocol").
+This client and server speak protocol 8 (see "Sync protocol").
 
 ```ts
 import { connect, ferrobaseAggregate } from '@ferrobase/client'
@@ -3680,7 +3697,7 @@ The tests do not order from the real Let's Encrypt, validate from the internet (
 
 The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol). Spec 2a shows `where` in the old form; [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format) gives the form of version 3.
 
-The protocol version is 7. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. In version 4 `expand` is a prefetch: `delta`, `keyed` and `change` can carry `expanded`, the frame `cap` and the field `change.path` are gone, and the client keeps related rows live (see "Related rows"). Version 5 reads each `where` with three values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null (see "Rules and null"). Version 6 adds full-text search: the `search` of `sub`, the key `_snippets` of a row, the `ignored` of `snapshot`, the code `invalid_search` and the limit `search` of `too_many_rows`. Version 6 also adds `ready.time`, the server's clock in milliseconds (the offline queue reads it). Version 7 adds three fields to `hello`: `schemaVersion` (the schema version that the client was built for), `build` (the web build id, or the native update id) and `platform` (`web`, `ios` or `android`). It removes `bundleId`. The server closes a socket with 4005 (`generation_changed`) when a given `schemaVersion` or `build` is not the current one (see "Packages: operations"). The server refuses a `hello` with protocol 1 to 6: it sends `unsupported_protocol` ("this server speaks protocol 7 to 7; the client sent protocol 6") and closes the socket with 4001. Upgrade the server and the clients together.
+The protocol version is 8. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. In version 4 `expand` is a prefetch: `delta`, `keyed` and `change` can carry `expanded`, the frame `cap` and the field `change.path` are gone, and the client keeps related rows live (see "Related rows"). Version 5 reads each `where` with three values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null (see "Rules and null"). Version 6 adds full-text search: the `search` of `sub`, the key `_snippets` of a row, the `ignored` of `snapshot`, the code `invalid_search` and the limit `search` of `too_many_rows`. Version 6 also adds `ready.time`, the server's clock in milliseconds (the offline queue reads it). Version 7 adds three fields to `hello`: `schemaVersion` (the schema version that the client was built for), `build` (the web build id, or the native update id) and `platform` (`web`, `ios` or `android`). It removes `bundleId`. The server closes a socket with 4005 (`generation_changed`) when a given `schemaVersion` or `build` is not the current one (see "Packages: operations"). Version 8 adds server functions that a client calls by name: the frames `call` and `callResult`, the field `seq` of an error in a `callResult`, and the keys `callLimitMs` and `maxCallsInFlight` of `ready.limits` (see "Calls of server functions" below). The server refuses a `hello` with protocol 1 to 7: it sends `unsupported_protocol` ("this server speaks protocol 8 to 8; the client sent protocol 7") and closes the socket with 4001. Upgrade the server and the clients together.
 
 Upgrade notes for a wrapper of a client `Connection`:
 
@@ -3691,12 +3708,13 @@ The compiled schema has `formatVersion` 6. Format 6 adds the field type `file` (
 
 | Client to server | What it does |
 |---|---|
-| `hello` | Starts the connection: `protocol` (7), `userId`, `resume` (the session of an earlier `ready`), and `schemaVersion`, `build` and `platform` (each can be `null`) |
+| `hello` | Starts the connection: `protocol` (8), `userId`, `resume` (the session of an earlier `ready`), and `schemaVersion`, `build` and `platform` (each can be `null`) |
 | `sub` | Subscribes: `id`, `collection`, `where` (a condition, or `null`) or `keys` (`field` and `values`: the rows whose field is one of the values); for a window `orderBy` and `limit` or `until`; `since` (after a reconnect, or for values that a prefetch brought); `expand`, the paths of the related rows to prefetch; `search` (`text`, and optional `prefix`, `fields`, `snippets`), with `where`, `orderBy` and `limit` and with no `keys`, `expand` or `until` |
 | `keys` | Changes the set of a key subscription: `sub`, `n` (larger for each `keys`), `add` and `remove` (values), `since` (for `add`) |
 | `unsub` | Ends a subscription or an aggregate |
 | `agg` | Asks for a live aggregate: `id`, `collection`, `where` (a condition, or `null`), `groupBy`, `measures` |
 | `write` | A batch of operations: `id`, `key` (the write key), `ops` |
+| `call` | Calls a server function: `id`, `name` (`<package>.<name>`), `args` (any JSON value; required, and `null` is a value) |
 | `ping` | Asks for a `pong` |
 
 | Server to client | What it says |
@@ -3708,11 +3726,33 @@ The compiled schema has `formatVersion` 6. Format 6 adds the field type `file` (
 | `change`, `commit` | A live change of a subscription (with `expanded` on an insert, or an update that changed a link, when the server computed one), and the end of each commit |
 | `aggSnapshot`, `aggChange` | The groups of an aggregate at `seq`; then the groups that changed (`upserts`) and the keys that left (`deletes`) |
 | `writeResult` | `ok` with `seq`, or `error` |
+| `callResult` | The answer to a `call`: `id`, `ok`. With `ok` true: `value`, and `seq` when the call committed a write. With `ok` false: `error`, with the field `seq` when a write of the call stayed committed |
 | `error`, `pong` | An error with a code (an error that answers a `keys` frame also has its `n`, and the key subscription stays); the answer to `ping` |
 
 - **Write keys.** Each `write` carries a key of 16 to 64 characters (`[A-Za-z0-9_-]`); the client makes 32 random hex characters. The server stores the key with the commit, for each user, for 7 days by default. A write with a key that the server knows is not applied again: the answer is the stored one. The same key with another payload is `key_reused`.
 - **Pacing.** The client sends its `sub` and `write` frames no faster than the rate that `ready.limits` tells (`ratePerSecond`, `rateBurst`), with a margin. A frame that the server still refuses with `rate_limited` is sent again after 1 s; the app gets no error.
 - **Write rate.** Writes reach the server in the order that the app made them: a write that waits to be sent again holds back the later writes. An app that writes faster than 40 writes a second for 60 s gets `rate_limited` for the writes that could not be sent; a refused write whose later write the server already applied also rejects with `rate_limited`, and is not stored.
+
+### Calls of server functions
+
+A client calls a server function with a `call` frame. A function is a `rpc.define` of server code (see "The exports of `ferrobase:server`") or a function of a Rust package (see "Rust packages"). The server answers each `call` with one `callResult` that has the same `id`.
+
+```json
+{"t":"call","id":"c7","name":"crm.mergeContacts","args":{"keep":"01JF8Z1Q0Q4W7N2C1H9K3B6D5E","drop":"01JF8Z1Q0Q4W7N2C1H9K3B6D5F"}}
+{"t":"callResult","id":"c7","ok":true,"value":{"merged":3},"seq":4182}
+{"t":"callResult","id":"c8","ok":false,"error":{"code":"rejected","message":"the contact is locked","reason":"locked"}}
+```
+
+- **Order.** The answer goes out after each `commit` frame up to its `seq`. When a client reads a `callResult` with `seq` N, its live queries already have the changes of commit N. The client does not wait more. A write of an `after` hook or of a job that the call caused is not in `seq`: it comes later, as for a `write`.
+- **`seq`.** It is the largest commit sequence of the writes that the call made with `ctx.db` and `ctx.admin.db` (also by a transaction or by raw SQL). A call that committed nothing has no `seq`. An error also has the `seq` when an earlier write of the call stayed committed.
+- **Calls at the same time.** The calls of one connection run at the same time. The answers come in the order in which the calls end, not in the order of the frames.
+- **At most once.** A call has no key and the server does not store it. A client that loses the socket before the answer does not know if the function ran (`unknown_outcome`), and does not send the call again. A function that must be safe to repeat takes its own key in `args` and checks it, for example with `kv`.
+- **The id.** The id of a `call` has its own space: it does not meet the ids of `sub`, `agg` and `write`. An id of a call that has no answer yet cannot be used again (`id_in_use`, in a `callResult`). A call before `hello` gets an `error` frame `not_ready`.
+- **The same limits as a route.** A call runs on a place of the shared threads, as a route does: it shares `routes.calls` (`--route-calls`), `routes.waitMs` (`--route-wait-ms`) and `serverCode.callLimitMs` (`--call-limit-ms`) with the routes. A call gets one token of the message bucket, as each JSON frame does. The answer, as a frame, must fit in 1 MiB.
+- **The caller is checked again.** Before each write, `begin` and commit of a call, the server checks the session of the connection, as for a route. A session that ended, a disabled user or a changed role gives `session_ended`, and the server closes the socket with 4003. A fault of this check (not a refusal) gives `server_busy` for that write, and the socket stays open.
+- **A swap.** A call runs on the generation of the server code that it started on. A swap during the call does not stop it. The close 4005 of the swap ends the socket, and the answer is lost (`unknown_outcome`).
+
+A frame that is not valid gives an `error` frame with the id of the call (`invalid_message`, `rate_limited`, `not_ready`). The other refusals (`unknown_function`, `too_many_calls`, `id_in_use`, `not_allowed`) and the failures of the function are in a `callResult` with `ok` false (see "Sync errors"). The error of a function has one of the codes of a route: `rejected` (with its `reason` and `field`), `invalid_row`, `rule_denied`, `insufficient_scope`, `not_found`, `conflict`, `too_large`, `rate_limited`, `server_busy`, `hook_timeout` or `session_ended`. Any other error, also an error of the server that the function did not make, is `server_error` with a fixed message. The log has the full text.
 
 ## Server code
 
@@ -3815,6 +3855,26 @@ export async function addNote(owner: string): Promise<void> {
 }
 ```
 
+`rpc.define(name, handler, options?)` registers a function that a client calls by name over the sync socket (`connection.call`). Like `hooks` and `routes`, it works only while the entry module loads. It gives a frozen handle `{ name }` of the type `RpcFunction<Name, Args, Result>`: export it from `server/rpc.ts` of the package, and `ferrobase types` gives the client typed arguments and a typed result.
+
+```ts
+import { newId, reject, rpc } from 'ferrobase:server'
+
+export const addNote = rpc.define('notes.add', async (args: { title: string }, ctx) => {
+    if (!args.title.trim()) throw reject('title_required', 'A note needs a title', { field: 'title' })
+    const note = await ctx.db.create('notes/notes', { id: newId(), title: args.title, private: false, owner: ctx.user.id })
+    return { id: note.id }
+})
+```
+
+- **The name** is `<package>.<name>`. The package part must be the package of the module that calls `define`, or the load fails with `rpc_name_package`. The rest matches `^[a-z][a-zA-Z0-9]{0,63}$`. A second `define` of a name is the load error `rpc_name_taken`. Any other bad name or scope is a load error with the code `registration`. The functions of Rust packages follow the same name rules (see "Rust packages").
+- **The context** is `{ user, db, admin: { db }, call: { id } }`. `user` is `{ id, role }`. `ctx.db` acts for the caller: each read and write follows the rules of the user and the scopes of the token. `ctx.admin.db` has full authority. A function has no `params`, no body stream and no headers. The other imports of `ferrobase:server` (`kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `config`, `secrets`, `tokens`, `log`) work as in a route.
+- **The value** that the handler returns is the `value` of the answer. It must be JSON. `undefined` gives `null`. A value that JSON cannot write (a `BigInt`, a cycle) gives `server_error`, and the log has the reason.
+- **Errors.** `reject(code, message, { field, reason })` gives `rejected` with your `reason`. A write of the function that the server refuses (`rule_denied`, `invalid_row`) and that the handler does not catch gives that code. Any other throw gives `server_error` with a fixed message; the log has the stack.
+- **`scope`** is `'write'` by default: a call with an API token that has no `write` scope gets `not_allowed`. A function with `{ scope: 'read' }` can be called with a read token, and needs no `read` scope. A write through `ctx.db` is still refused for a token with no `write` scope.
+- **The arguments** are not checked against the TypeScript types. A function checks its own input (with zod, for example).
+- A function that is not exported from `server/rpc.ts` still works. Its call has the types `unknown`.
+
 ### The four hook kinds
 
 | Kind | Runs | It can |
@@ -3846,7 +3906,7 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | `beforeCommit` hooks of one collection | 100 ms | `--before-commit-limit-ms` |
 | All hooks of one transaction, and all guards of one batch | 5 s | `--transaction-hook-limit-ms` |
 | Guards of one op | 100 ms | `--guard-limit-ms` |
-| An `after` hook, or one run of a job | 10 s | `--call-limit-ms` |
+| An `after` hook, one run of a job, or one call of a function (`rpc.define`; the same limit as a route call) | 10 s | `--call-limit-ms` |
 | One `db.transaction` | 1 s | `--transaction-limit-ms` |
 | One call of the data step of a migration (`up` or `down`) | 10 min | `--migration-step-limit-ms` |
 | Depth of hooks that write | 8 | `--hook-depth` |
@@ -3866,6 +3926,8 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Range of addresses that `fetch` can reach though it is not public, as a CIDR such as `10.0.0.0/8`. Give the flag again for each range | None. A range that is not a CIDR refuses the start, and so does a range of 0 bits (`0.0.0.0/0`, `::/0`). A range that reaches loopback, link-local or a cloud metadata address starts with a warning | `--fetch-allow-cidr` |
 | Fetches in flight for one call | 8. At most 1,000 | `--fetch-calls` |
 | Fetches in flight in the process (the idle connections of the pool are not counted) | 256. At most 100,000 | `--fetch-connections` |
+
+A call of a function (`rpc.define`, over the sync socket) takes a route place too: it counts in `--route-calls`, waits at most `--route-wait-ms` (then `server_busy`) and runs at most `--call-limit-ms` (then `timeout`). The bound of one connection is `--rpc-max-in-flight` (see "Limits and flags").
 
 A route is a function of server code that answers an HTTP request below `/api/<package>`. A body over its limit gets 413 (`too_large`). A route call that gets no place in `--route-wait-ms` gets 503 (`server_busy`, with `Retry-After`). `ferrobase dev` gives the same 503 on a path below `/api/<package>` while no backend runs (after a failed load). `fetch` reaches public addresses only: loopback, private, link-local and the other special ranges are refused, unless `--fetch-allow-cidr` opens the range. The part "Server code: routes, globals, KV, cron, tests" of `client/README.md` has the details.
 
@@ -3987,6 +4049,8 @@ A long read can keep the WAL file growing. The flag `--wal-ceiling-mb` (256 by d
 | Connections of one user | 32 (`--max-connections-per-user`) | `error` `too_many_connections`, then close 1013 |
 | Sockets that the server closes at once | 1024 (`--max-closing-sockets`) | The server tries the close frame once with no wait and drops the socket at once: no drain, and the client can see a reset with no close code |
 | Message rate of one connection | 50 a second, bursts of 200; `hello` counts | `rate_limited`; `unsub` and `ping` after `hello` are never refused |
+| Calls of one connection with no answer | 16 (`rpc.maxInFlight`, `--rpc-max-in-flight`; 1 to 1,000) | `callResult` with `too_many_calls` |
+| Answer of a call | One frame: 1 MiB, with the `callResult` text | `callResult` with `result_too_large` (and `seq`, when a write stayed) |
 | Subscriptions of one connection | 100 (aggregates count) | `too_many_subscriptions` |
 | Live searches of one connection | 8 (they count as subscriptions too) | `too_many_subscriptions` |
 | The work of one answer of a search | 5 000 000 operations (`MAX_SEARCH_OPS`) | `too_many_rows` with `"limit": "search"` (see "Search") |
@@ -4031,6 +4095,8 @@ Flags of `serve`:
 - `--tombstone-retention-days <n>` (7 by default, at least 1): how long the server keeps the record of a deleted row. A client that was away longer gets snapshots.
 - `--write-key-retention-days <n>` (7 by default, at least 1): how long the server keeps a write key. A write sent again after this time runs again.
 - `--wal-ceiling-mb <n>` (256 by default, at least 1): the ceiling of the WAL file of the database. When a long read keeps the WAL file growing above it, the server stops the reads that run, with `server_busy` (the client sends them again), and SQLite cuts the file back to the ceiling.
+
+- `--rpc-max-in-flight <n>` (16 by default, 1 to 1,000): the calls of one connection that have no answer. The server tells the value in `ready.limits.maxCallsInFlight`, and the call limit in `ready.limits.callLimitMs`. The calls share the places, the wait and the call limit of the routes: `--route-calls`, `--route-wait-ms` and `--call-limit-ms` (see "Limits and their flags"). A call that gets no place in the wait is `server_busy`; a call that passes the call limit is `timeout`, with the `seq` of the writes that already committed.
 
 SIGTERM and SIGINT stop `serve` in order: the database closes, and its id stays. After any other stop (a kill, a crash, a power loss), the next start gives the database a new id, so every client takes full snapshots. A commit survives a crash of the server process; a power loss or a crash of the operating system can lose the last commits.
 
@@ -4109,6 +4175,27 @@ Do not read `collection.status` for a sync problem: it stays `ready` after the f
 With the offline queue, a problem of the store (`queue_storage`, `queue_unavailable`, `queue_format`, `queue_purged`) goes to `onProtocolError` one time, and a refusal of the server goes to `connection.queue.onRefused` and `refused()`, not to the collection's health (see "Offline writes", "Error codes of the queue"). A load that waits for its first answer when the app calls `close()` or `signOut()` ends with no rows and no error (code `closed`), so a mounted live query logs nothing; a load after the close fails with `offline`.
 
 A search collection (see "Search") follows the same rules. A live search that passes its budget ends with `too_many_rows` and `"limit": "search"` in `health.failureReason`, and its rows stay; the problem clears when the rows of another text come. A search that the server refuses at once has the code `invalid_search` (the message names the reason, never the text). A search whose first text waits when the app calls `close()` or `signOut()` ends with no rows and no error (code `closed`), as a collection does; a later `utils.search` call that waits then rejects with `closed`.
+
+### Errors of a call of a function
+
+A `call()` of the client rejects with a `FerrobaseError`. The code is one of these.
+
+| Code | Where | Meaning |
+|---|---|---|
+| `unknown_function` | `callResult` | No function of the current generation has the name (also a function of an inactive Rust package) |
+| `too_many_calls` | `callResult` | The connection already has `rpc.maxInFlight` calls with no answer |
+| `result_too_large` | `callResult`, with `seq` when a write stayed | The answer does not fit in one frame. The writes of the call stay committed |
+| `id_in_use` | `callResult` | A call with this id has no answer yet |
+| `not_allowed` | `callResult` | The API token of the connection has no `write` scope, and the function is a `write` function |
+| `timeout` | `callResult`, with `seq` when a write stayed | The call passed `--call-limit-ms`. The writes that committed stay |
+| `server_busy` | `callResult` | No place in `--route-wait-ms`; or a fault of the check of the caller before a write |
+| `invalid_request` | `callResult` | The arguments do not fit the type of a Rust function. The handler did not run |
+| `session_ended` | `callResult` | The caller is gone. The server closes the socket with 4003 |
+| `not_ready`, `invalid_message`, `rate_limited` | `error` frame with the id of the call | The frame was refused before it was a call |
+| `offline`, `unknown_outcome` | The client only | There was no socket (nothing was sent), or the socket ended after the frame went out (see `client/README.md`) |
+| `rpc_name_taken`, `rpc_name_package` | The load of the server code, or the start of a Rust package | Two functions have one name; a name does not start with its package |
+
+The codes of a function itself (`rejected`, `rule_denied`, `invalid_row`, `not_found`, `conflict` and the others of a route) pass to the client with the `reason` and the `field` that the function gave. Any other error is `server_error` with a fixed message.
 
 ## Checks
 

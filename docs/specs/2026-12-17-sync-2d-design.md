@@ -881,6 +881,17 @@ const lost = await connection.yjs.recoverable()
 - Client: `call`, `RpcMap`, `offline` and `unknown_outcome` rules, send queue pacing.
 - Tests: protocol tests (each code of section 24); an e2e test that a write of a call shows in a live query before `call()` resolves; tests of the call limit and of a swap during a call.
 
+Built (plan `docs/plans/2026-12-17-sync-2d-1-rpc.md`). The plan rulings 2-18 and the rulings of the build, in short:
+
+- The hub and the pool meet through the trait `ferrobase_sync::calls::Calls` (ruling 2). The hub finds the function and its scope before it counts the call (ruling 3).
+- The recheck of a caller is the route recheck over the hello token, which the session keeps (ruling 4). A fault of the recheck is `server_busy` with the socket open. A refusal is `session_ended` and the close 4003. The answer of `session_ended` is not held for its commit frame.
+- `seq` is the largest commit sequence of the call, also of raw SQL (ruling 5; `sql_unless_gone_with_seq` in `ferrobase-data`). A held answer waits for `on_commit` to pass its `seq` (ruling 6).
+- `PROTOCOL_VERSION` and `MIN_PROTOCOL_VERSION` are 8 (ruling 7). `ready.limits` has only `callLimitMs` and `maxCallsInFlight` (ruling 8).
+- The typed stub is `packages/<p>/ferrobase-rpc.ts`, at the package root, not in a client directory (ruling 9). It also holds the functions of required Rust peers as a literal type (ruling 18). The client exports `RpcMap` over a module namespace, and `callWaitMs(limits)` with `CALL_WAIT_MS_MARGIN` for `CALL_WAIT_MS`.
+- Rust packages define functions with the same rules (rulings 10, 15, 16, 17): `RustPackage::functions`, `RustFunction::typed`, `RustCall::{db, admin}`, a tokio task under the call limit. `db()` writes run the guards and the hooks of server code. `admin()` has no scope rule, as `ctx.admin.db`.
+- A share connection is not refused here: 2d-3 adds that (ruling 11). A call before `hello` is `not_ready`. An answer is measured as the whole `callResult` text (ruling 12). A call takes a token of the message bucket, and its id space is its own (ruling 13). A result goes from JS as JSON text, and a value that JSON cannot write is `server_error` (ruling 14).
+- A `read` function needs no `read` scope. A `write` function needs the `write` scope (`not_allowed`). An error of a function is limited to the whitelist of a route; any other is `server_error`. A call refused before dispatch (a frame that is not valid, `rate_limited`, `not_ready`) is an `error` frame with the call id.
+
 ### 22.2 2d-2 Channels
 
 - `ferrobase-sync`: the channel table of the hub (app object); the frames; the queue and `chgap`; rule recompute for `row` rules.
