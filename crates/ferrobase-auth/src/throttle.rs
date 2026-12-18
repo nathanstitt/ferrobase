@@ -244,7 +244,7 @@ impl Throttle {
         self
     }
 
-    /// `Ok` when `key` is below the limit of `class`. For a class that counts each request (M, G), a request that
+    /// `Ok` when `key` is below the limit of `class`. For a class that counts each request (M, G, R, L), a request that
     /// passes is counted. A key of a kind that the class does not count has no limit.
     ///
     /// # Errors
