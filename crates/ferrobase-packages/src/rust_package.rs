@@ -14,9 +14,12 @@ use ferrobase_js::seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, See
 use ferrobase_js::{PackageSecretError, PackageSecrets, Pool, RegistryAnswer, RegistryError, RegistryValue};
 use zeroize::Zeroizing;
 
+use ferrobase_listen::{ConnThrottle, MailTls, TlsMode};
+
 use crate::manifest::ManifestError;
 use crate::package_auth::PackageAuth;
 use crate::package_data::{DataParts, EntryCache, PackageChanges, PackageData, PackageFiles};
+use crate::package_tls::PackageTls;
 use crate::rust::{PackageDecl, compile_rust};
 
 /// A boxed future that is `Send`.
@@ -108,6 +111,21 @@ pub struct PackageContext {
     auth: Option<PackageAuth>,
     data: Option<DataParts>,
     entries: Arc<EntryCache>,
+    bound: Mutex<BTreeMap<String, BoundListener>>,
+    tls: Option<PackageTls>,
+}
+
+/// A bound listener of a TLS mode: its sockets, its mode, its TLS configuration and its throttle. A listener that the
+/// `/plain` form binds has the mode `Plain` and no `MailTls`.
+pub struct BoundListener {
+    /// One socket for each bound address.
+    pub sockets: Vec<TcpListener>,
+    /// The mode of the listener.
+    pub mode: TlsMode,
+    /// The TLS configuration, `None` for the mode `Plain`.
+    pub tls: Option<MailTls>,
+    /// The throttle of the new connections.
+    pub throttle: Arc<dyn ConnThrottle>,
 }
 
 impl PackageContext {
@@ -131,7 +149,35 @@ impl PackageContext {
             auth: None,
             data: None,
             entries: Arc::new(EntryCache::default()),
+            bound: Mutex::default(),
+            tls: None,
         }
+    }
+
+    /// The same context with the bound listeners of a TLS mode, by short name.
+    #[must_use]
+    pub fn with_bound(mut self, bound: BTreeMap<String, BoundListener>) -> PackageContext {
+        self.bound = Mutex::new(bound);
+        self
+    }
+
+    /// The bound listener `name` (the short name), one time.
+    #[must_use]
+    pub fn take_bound(&self, name: &str) -> Option<BoundListener> {
+        self.bound.lock().unwrap_or_else(PoisonError::into_inner).remove(name)
+    }
+
+    /// The same context with the names handle of the TLS service.
+    #[must_use]
+    pub fn with_tls(mut self, tls: PackageTls) -> PackageContext {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// The names handle of the TLS service, `None` when TLS is off.
+    #[must_use]
+    pub fn tls(&self) -> Option<&PackageTls> {
+        self.tls.as_ref()
     }
 
     /// The package.
@@ -385,6 +431,13 @@ pub trait RustPackage: Send + Sync + 'static {
     /// package. A package whose decl has `has_seed` gives `Some`; `None` with `has_seed` is a failed run (`seed_missing`).
     fn seed(&self, _cx: SeedContext) -> Option<PackageFuture<'static, Result<(), PackageError>>> {
         None
+    }
+
+    /// The TLS names of the package (mail-1a, ruling 13): each is served by the TLS service while the package is active.
+    /// The binary calls it for an active package with the settings that the context gets. The first name is the default
+    /// name of the listeners of the package.
+    fn tls_names(&self, _settings: &BTreeMap<String, Option<serde_json::Value>>) -> Vec<String> {
+        Vec::new()
     }
 }
 

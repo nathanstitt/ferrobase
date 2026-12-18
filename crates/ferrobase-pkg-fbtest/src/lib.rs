@@ -20,7 +20,7 @@ use ferrobase_js::seed::SeedUserArgs;
 use ferrobase_js::{Cardinality, EntryOutcome, RegistryDecl, RegistryForm, ValueFault};
 use ferrobase_packages::manifest::ConfigType;
 use ferrobase_packages::rust::{
-    CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, NavDecl, PackageDecl, SettingsDecl,
+    CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl, SettingsDecl,
 };
 use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, SeedContext};
 use serde_json::{Value, json};
@@ -83,7 +83,7 @@ pub const DECL: PackageDecl = PackageDecl {
         description: "The secret that makes the package active",
     }],
     required: &["token"],
-    listeners: &[ListenerDecl { name: "greet", port: 7070 }],
+    listeners: &[ListenerDecl { name: "greet", port: 7070, tls: ListenerTls::None }],
     top_level_paths: &["/.well-known/fbtest"],
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
     has_seed: true,

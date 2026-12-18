@@ -5,7 +5,7 @@ use std::time::Duration;
 use ferrobase_js::{Cardinality, RegistryDecl, RegistryForm, ValueFault};
 use ferrobase_packages::manifest::{ClientParts, ConfigType, ManifestError, PackageKind, compile_js};
 use ferrobase_packages::rust::{
-    CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, NavDecl, PackageDecl, SettingsDecl,
+    CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl, SettingsDecl,
     compile_rust, duration_ms, full_key,
 };
 use ferrobase_pkg_fbtest::CLIENT_PROBE_DECL;
@@ -43,7 +43,7 @@ const GOOD: PackageDecl = PackageDecl {
     ],
     secrets: &[KeyDecl { key: "token", key_type: ConfigType::String, default: None, description: "The token" }],
     required: &["token"],
-    listeners: &[ListenerDecl { name: "greet", port: 7070 }],
+    listeners: &[ListenerDecl { name: "greet", port: 7070, tls: ListenerTls::None }],
     top_level_paths: &["/.well-known/demo"],
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
     has_seed: false,
@@ -82,11 +82,33 @@ fn a_good_decl_compiles() {
 
 #[test]
 fn a_peer_and_a_hyphenated_listener_compile() {
-    let decl = PackageDecl { peer_versions: &[("other", "^1.0")], listeners: &[ListenerDecl { name: "mail-imap", port: 143 }], ..GOOD };
+    let decl = PackageDecl {
+        peer_versions: &[("other", "^1.0")],
+        listeners: &[ListenerDecl { name: "mail-imap", port: 143, tls: ListenerTls::None }],
+        ..GOOD
+    };
     let manifest = compile_rust(&decl).expect("compiles");
     assert_eq!(manifest.peer_versions.get("other").map(String::as_str), Some("^1.0"));
     assert_eq!(manifest.required_peers(), ["other"]);
     assert_eq!(manifest.capabilities.listen, ["mail-imap"]);
+}
+
+/// K4: the TLS mode is a part of the decl, and a listener with a TLS mode compiles as one with none.
+#[test]
+fn the_listener_tls_is_in_the_decl() {
+    static LISTENERS: [[ListenerDecl; 1]; 3] = [
+        [ListenerDecl { name: "smtp", port: 587, tls: ListenerTls::None }],
+        [ListenerDecl { name: "smtp", port: 587, tls: ListenerTls::Implicit }],
+        [ListenerDecl { name: "smtp", port: 587, tls: ListenerTls::StartTls }],
+    ];
+    for (listeners, tls) in LISTENERS.iter().zip([ListenerTls::None, ListenerTls::Implicit, ListenerTls::StartTls]) {
+        let decl = PackageDecl { listeners, ..GOOD };
+        assert_eq!(decl.listeners[0].tls, tls);
+        let manifest = compile_rust(&decl).expect("compiles");
+        assert_eq!(manifest.capabilities.listen, ["smtp"]);
+    }
+    assert_ne!(ListenerTls::StartTls, ListenerTls::Implicit);
+    assert_ne!(ListenerTls::StartTls, ListenerTls::None);
 }
 
 #[test]
@@ -194,14 +216,25 @@ fn each_field_has_its_code() {
         ),
         (
             "listener name",
-            PackageDecl { listeners: &[ListenerDecl { name: "Greet", port: 7070 }], ..GOOD },
+            PackageDecl { listeners: &[ListenerDecl { name: "Greet", port: 7070, tls: ListenerTls::None }], ..GOOD },
             "manifest_listener",
             "listeners",
         ),
-        ("listener port", PackageDecl { listeners: &[ListenerDecl { name: "greet", port: 0 }], ..GOOD }, "manifest_listener", "listeners"),
+        (
+            "listener port",
+            PackageDecl { listeners: &[ListenerDecl { name: "greet", port: 0, tls: ListenerTls::None }], ..GOOD },
+            "manifest_listener",
+            "listeners",
+        ),
         (
             "listener twice",
-            PackageDecl { listeners: &[ListenerDecl { name: "greet", port: 1 }, ListenerDecl { name: "greet", port: 2 }], ..GOOD },
+            PackageDecl {
+                listeners: &[
+                    ListenerDecl { name: "greet", port: 1, tls: ListenerTls::None },
+                    ListenerDecl { name: "greet", port: 2, tls: ListenerTls::None },
+                ],
+                ..GOOD
+            },
             "manifest_listener",
             "listeners",
         ),

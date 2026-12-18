@@ -249,7 +249,7 @@ mod tests {
     use std::sync::Arc;
 
     use ferrobase_data::PackageName;
-    use ferrobase_packages::rust::{CapabilitiesDecl, ListenerDecl, PackageDecl};
+    use ferrobase_packages::rust::{CapabilitiesDecl, ListenerDecl, ListenerTls, PackageDecl};
     use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, RustPackages};
 
     use super::{KeptListeners, parse_binds};
@@ -335,7 +335,7 @@ mod tests {
         config: &[],
         secrets: &[],
         required: &[],
-        listeners: &[ListenerDecl { name: "greet", port: 7070 }],
+        listeners: &[ListenerDecl { name: "greet", port: 7070, tls: ListenerTls::None }],
         top_level_paths: &[],
         capabilities: CapabilitiesDecl { fetch: &[], sql: false },
         has_seed: false,

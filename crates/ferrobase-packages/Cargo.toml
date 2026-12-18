@@ -44,6 +44,9 @@ tokio = { workspace = true }
 futures-util = { workspace = true }
 # The solver of package versions (plan 4g, Task 8).
 pubgrub = { workspace = true }
+# `BoundListener` (the mode, the TLS configuration and the throttle of a TLS listener) and `PackageTls` (the names handle).
+ferrobase-listen = { path = "../ferrobase-listen" }
+ferrobase-tls = { path = "../ferrobase-tls" }
 
 [features]
 # `npm::rawtar`, `npm::fake` (the fake registry), `npm::store::make_writable_for_tests` and the test host map of the
