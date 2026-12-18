@@ -2,6 +2,8 @@
 //! secret, a listener and a top-level path, so that each part of a Rust package has a test that runs on a real binary.
 //! No product build holds it: the binary lists it only under the cargo feature `pkg-fbtest`.
 
+mod basic;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -200,6 +202,7 @@ impl RustPackage for Fbtest {
             .route("/.well-known/fbtest", get(well_known))
             .route("/.well-known/fbtest/{*rest}", get(well_known))
             .with_state(cx.clone())
+            .merge(basic::routes(cx))
     }
 
     fn seed(&self, cx: SeedContext) -> Option<PackageFuture<'static, Result<(), PackageError>>> {

@@ -1861,6 +1861,7 @@ version = "0.0.1"
 dependencies = [
  "axum",
  "data-encoding",
+ "ferrobase-auth",
  "ferrobase-client-tls",
  "ferrobase-data",
  "ferrobase-js",
@@ -1895,6 +1896,8 @@ name = "ferrobase-pkg-fbtest"
 version = "0.0.1"
 dependencies = [
  "axum",
+ "data-encoding",
+ "ferrobase-auth",
  "ferrobase-build",
  "ferrobase-data",
  "ferrobase-js",
