@@ -443,7 +443,8 @@ fn the_row_limits_of_the_options_bound_the_delta_and_the_snapshot() {
 /// 10 000 are accepted.
 #[test]
 fn a_row_limit_is_from_1_to_the_limit_of_the_spec() {
-    for (snapshot_rows, delta_entries) in [(0, 5), (5, 0), (MAX_SNAPSHOT_ROWS + 1, 5), (5, MAX_DELTA_ENTRIES + 1), (usize::MAX, usize::MAX)] {
+    for (snapshot_rows, delta_entries) in [(0, 5), (5, 0), (MAX_SNAPSHOT_ROWS + 1, 5), (5, MAX_DELTA_ENTRIES + 1), (usize::MAX, usize::MAX)]
+    {
         let error = RowLimits::new(snapshot_rows, delta_entries).unwrap_err();
         assert!(error.to_string().starts_with("row_limits_invalid: "), "{error}");
         let dir = tempfile::tempdir().unwrap();
@@ -461,7 +462,8 @@ fn a_row_limit_is_from_1_to_the_limit_of_the_spec() {
 #[test]
 fn the_largest_row_limits_read_every_row() {
     let dir = tempfile::tempdir().unwrap();
-    let db = open_with(dir.path(), Options { row_limits: RowLimits::new(MAX_SNAPSHOT_ROWS, MAX_DELTA_ENTRIES).unwrap(), ..Options::default() });
+    let db =
+        open_with(dir.path(), Options { row_limits: RowLimits::new(MAX_SNAPSHOT_ROWS, MAX_DELTA_ENTRIES).unwrap(), ..Options::default() });
     let alice = user(&test_id("alice"));
     db.write(&alice, many(0, 3)).unwrap(); // seq 1
     db.write(&alice, vec![delete(&test_id("m00000"))]).unwrap(); // seq 2

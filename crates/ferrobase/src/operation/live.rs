@@ -354,11 +354,7 @@ fn native_go_on(ask: NativeAsk, channel: &crate::ota::Channel, lines: &[(String,
 
 /// The refusal `native_modules_changed` of the lines `changed` of `channel` (ruling 19 of plan 4e): one detail for each
 /// line, with its added modules.
-fn native_modules_changed(
-    ask: NativeAsk,
-    channel: &crate::ota::Channel,
-    changed: &[&ferrobase_packages::plan::NativeLine],
-) -> OpRefused {
+fn native_modules_changed(ask: NativeAsk, channel: &crate::ota::Channel, changed: &[&ferrobase_packages::plan::NativeLine]) -> OpRefused {
     let details: Vec<String> = changed
         .iter()
         .map(|line| format!("{} {} {}: {}", channel.as_str(), line.platform, line.fingerprint, line.added.join(", ")))

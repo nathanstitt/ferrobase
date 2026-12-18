@@ -588,7 +588,8 @@ async fn a_reload_refused_for_a_native_module_says_how_to_go_on() {
     fixture.list_module(true);
     copy_dir(&fixture.extra_dirs().0, &fixture.app().join("packages/extra"));
     serving.signal(nix::sys::signal::Signal::SIGHUP);
-    let line = serving.wait_line(|line| ["reloaded", "reload_operation", "base_set_refused", "reload_failed"].iter().any(|w| line.contains(w)));
+    let line =
+        serving.wait_line(|line| ["reloaded", "reload_operation", "base_set_refused", "reload_failed"].iter().any(|w| line.contains(w)));
     assert!(line.contains("base_set_refused") && line.contains("native_modules_changed"), "{line}");
     assert!(line.contains("a SIGHUP reload has no --new-store-binary"), "{line}");
     assert!(line.contains("run the change as an operation with --new-store-binary"), "{line}");
