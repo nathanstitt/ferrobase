@@ -11,6 +11,7 @@ pub mod account;
 pub mod api_tokens;
 pub mod app_passwords;
 pub mod authenticator;
+pub mod basic;
 pub mod config_secrets;
 pub mod control;
 pub mod envfile;

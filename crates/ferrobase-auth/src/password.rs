@@ -183,8 +183,13 @@ pub struct Hasher {
     memory: Arc<Mutex<Vec<Vec<Block>>>>,
     shares: Arc<Mutex<Shares>>,
     runs: Arc<AtomicU64>,
+    /// The gate of the tests: each hash calls it before it starts. A test sets it on a running service (plan dav-1a,
+    /// Task 4), so it is behind a lock of this instance.
     #[cfg(feature = "test-support")]
-    gate: Option<Gate>,
+    gate: Mutex<Option<Gate>>,
+    /// The count of calls that [`Hasher::admit`] let in, for the tests: a test waits on it for a full queue.
+    #[cfg(feature = "test-support")]
+    admits: tokio::sync::watch::Sender<u64>,
 }
 
 impl std::fmt::Debug for Hasher {
@@ -228,7 +233,9 @@ impl Hasher {
             shares: Arc::default(),
             runs: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "test-support")]
-            gate: None,
+            gate: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            admits: tokio::sync::watch::Sender::new(0),
         })
     }
 
@@ -236,8 +243,23 @@ impl Hasher {
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn with_gate(mut self, gate: Gate) -> Hasher {
-        self.gate = Some(gate);
+        *self.gate.get_mut().unwrap_or_else(PoisonError::into_inner) = Some(gate);
         self
+    }
+
+    /// Sets or clears the function that each hash calls before it starts. A hash that started before the call keeps
+    /// the gate that it read.
+    #[cfg(feature = "test-support")]
+    pub fn set_gate(&self, gate: Option<Gate>) {
+        *self.gate.lock().unwrap_or_else(PoisonError::into_inner) = gate;
+    }
+
+    /// The count of calls that [`Hasher::admit`] let in since the start. It only goes up: a test waits on it, with
+    /// `wait_for`, until a number of calls hold a place in the queue.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn admits(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.admits.subscribe()
     }
 
     /// A place in the queue for a call of `keys`. Take it before other work that the call does, so that a full queue
@@ -275,6 +297,8 @@ impl Hasher {
             error.retry_after = Some(BUSY_RETRY_SECONDS);
             return Err(error);
         };
+        #[cfg(feature = "test-support")]
+        self.admits.send_modify(|count| *count += 1);
         Ok(Ticket { _admitted: admitted, _share: share })
     }
 
@@ -450,7 +474,7 @@ impl Hasher {
         let runs = self.runs.clone();
         let slots = self.memory.clone();
         #[cfg(feature = "test-support")]
-        let gate = self.gate.clone();
+        let gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner).clone();
         tokio::task::spawn_blocking(move || {
             let _held = (ticket, running);
             #[cfg(feature = "test-support")]

@@ -42,6 +42,7 @@ pub const EVENTS: &[&str] = &[
     // The spec of the DAV package, section 8.1 (plan dav-1a).
     "app_password.created",
     "app_password.revoked",
+    "basic_signin",
     "identity.linked",
     "identity.unlinked",
     "provider.changed",

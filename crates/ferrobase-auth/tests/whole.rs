@@ -84,7 +84,7 @@ fn spec_routes() -> BTreeSet<(String, String, String)> {
 const LATER_ROUTES: [(&str, &str, &str); 1] = [("R54", "POST", "/app-passwords")];
 
 /// The events that a later spec adds to the names of spec 23 (the spec of the DAV package, section 8.1).
-const LATER_EVENTS: [&str; 2] = ["app_password.created", "app_password.revoked"];
+const LATER_EVENTS: [&str; 3] = ["app_password.created", "app_password.revoked", "basic_signin"];
 
 /// The control ops that a later spec adds to the 22 of spec 26.2 (plan dav-1a, ruling 13).
 const LATER_OPS: [&str; 2] = ["app_password.list", "app_password.revoke"];
@@ -629,6 +629,12 @@ async fn scripted_run() -> (TestAuth, Seen) {
     let app_password = app.json()["password"].as_str().expect("a password").to_string();
     seen.secret(&app_password);
     seen.secret(ferrobase_auth::app_passwords::normal_text(&app_password).expect("the normal form").as_str());
+    // A Basic sign-in with it (basic_signin; plan dav-1a, Task 4).
+    let verified = auth
+        .auth()
+        .verify_basic(&email, &app_password, ferrobase_auth::app_passwords::BasicProtocol::Dav, std::net::IpAddr::from([198, 51, 100, 7]))
+        .await;
+    assert!(verified.is_ok(), "the app password passes: {verified:?}");
     // The delete of its row (app_password.revoked; plan dav-1a, ruling 11): a record write of server code, then the
     // change worker writes the event.
     let app_id = app.json()["id"].as_str().expect("an id").to_string();

@@ -170,7 +170,7 @@ fn wrong_code_in(tx: &Transaction<'_>, hash: &[u8]) -> rusqlite::Result<()> {
 }
 
 /// True when `user` has a complete TOTP enrolment.
-fn enrolled_in(conn: &rusqlite::Connection, user: &str) -> rusqlite::Result<bool> {
+pub(crate) fn enrolled_in(conn: &rusqlite::Connection, user: &str) -> rusqlite::Result<bool> {
     conn.query_row("SELECT EXISTS (SELECT 1 FROM _totp WHERE user = ?1 AND confirmed_at IS NOT NULL)", [user], |row| row.get(0))
 }
 
@@ -184,7 +184,7 @@ fn purpose_in(tx: &rusqlite::Connection, user: &str) -> rusqlite::Result<Option<
 }
 
 /// The org setting `requireMfa` (spec 19.2), read in the caller's transaction.
-fn require_mfa_in(tx: &rusqlite::Connection) -> rusqlite::Result<bool> {
+pub(crate) fn require_mfa_in(tx: &rusqlite::Connection) -> rusqlite::Result<bool> {
     let value: Option<String> = tx.query_row("SELECT value FROM _settings WHERE key = 'requireMfa'", [], |row| row.get(0)).optional()?;
     Ok(value.as_deref() == Some("true"))
 }
