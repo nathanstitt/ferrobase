@@ -716,6 +716,14 @@ struct ClientDir {
 /// The directory of the client files of `package`. `None` for a Rust package with no client part.
 fn client_dir_of(app: &Path, package: &Package) -> Option<ClientDir> {
     let npm = match &package.source {
+        // An npm package of the base set is read through its link `<app>/node_modules/<npm>` (ruling 38 of plan 4e), never
+        // through the place in a store of the app's package manager. An operator package from npm is in the module tree
+        // of the data directory, outside the app: its bare imports resolve from its canonical place in the tree.
+        PackageSource::Npm { npm, .. } if package.origin == Origin::App => {
+            let mut dir = app.join("node_modules");
+            dir.extend(npm.path_parts());
+            return Some(ClientDir { dir, companion: None, missing: None });
+        }
         PackageSource::Local { dir } | PackageSource::Npm { dir, .. } => {
             return Some(ClientDir { dir: dir.clone(), companion: None, missing: None });
         }

@@ -368,3 +368,45 @@ fn the_pins_are_the_root_dependencies_that_node_modules_holds() {
     let found: Vec<(&str, &str)> = pins.iter().map(|pin| (pin.name.as_str(), pin.version.as_str())).collect();
     assert_eq!(found, [("@acme/ferrobase-notes2", "1.0.0")]);
 }
+
+/// The client part of an npm package of the base set (plans 4e and 4g): a package manager with a store (pnpm) links
+/// `node_modules/<npm>` to its store, and the client build reads the package through that link (ruling 38 of plan 4e),
+/// never through the place in the store. Its routes mount at `/<name>/`.
+#[tokio::test]
+async fn the_client_part_of_an_npm_package_of_the_base_set_goes_through_its_link() {
+    let app = app();
+    let link = app.path().join(NOTES2);
+    // The app's `.pnpm` is a link to the example's store; the store of this app is a directory of its own.
+    let pnpm = app.path().join("node_modules/.pnpm");
+    std::fs::remove_file(&pnpm).unwrap();
+    let store = pnpm.join("@acme+ferrobase-notes2@1.0.0/node_modules/@acme/ferrobase-notes2");
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    std::fs::rename(&link, &store).unwrap();
+    std::os::unix::fs::symlink(&store, &link).unwrap();
+    std::fs::create_dir_all(store.join("routes")).unwrap();
+    std::fs::write(store.join("routes/index.tsx"), "export default function Index() { return 'MARKER_NOTES2_INDEX' }\n").unwrap();
+    std::fs::create_dir_all(app.path().join("app")).unwrap();
+    std::fs::write(app.path().join("app/index.tsx"), "export default function Home() { return 'MARKER_SHELL_HOME' }\n").unwrap();
+
+    let rust = ferrobase::rust_packages::compiled_in().unwrap();
+    let loaded = ferrobase::app::App::load(app.path(), &[], rust).await.unwrap();
+    let packages = loaded.client_packages();
+    let notes2 = packages.iter().find(|package| package.name == "notes2").unwrap_or_else(|| panic!("no notes2"));
+    assert_eq!(notes2.dir, link, "the directory is the link path, not the place in the store");
+    assert_eq!(notes2.routes.as_deref(), Some("routes"));
+
+    let out = private_dir();
+    let watch = ferrobase_build::CompileWatch::default().with_client_packages(packages);
+    let options = ferrobase_build::BuildOptions { minify: false, watch, ..Default::default() };
+    let canonical = app.path().canonicalize().unwrap();
+    if let Err(error) = ferrobase_build::build_web(&canonical, out.path(), &options).await {
+        panic!("the web build failed: {error:#}");
+    }
+    let manifest: Value = serde_json::from_slice(&std::fs::read(out.path().join("build.json")).unwrap()).unwrap();
+    let entry = std::fs::read_to_string(out.path().join(manifest["entry"].as_str().unwrap())).unwrap();
+    assert!(entry.contains("\"/app/notes2/index.tsx\""), "the entry has no key of the route");
+    let routes = manifest["routes"].as_object().unwrap();
+    let chunk = routes["/notes2/index"].as_str().unwrap_or_else(|| panic!("no route /notes2/index in {routes:?}"));
+    let text = std::fs::read_to_string(out.path().join(chunk)).unwrap();
+    assert!(text.contains("MARKER_NOTES2_INDEX"), "the chunk {chunk} has no route text");
+}
