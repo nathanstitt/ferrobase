@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use ferrobase_tls::conn_cap::ConnPermit;
 use ferrobase_tls::mail::{MailTls, TlsInfo};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::time::Sleep;
@@ -176,16 +176,19 @@ impl Conn {
 
     /// Starts TLS on the connection and gives the TLS connection (rulings 5, 6 and 7).
     ///
-    /// Before the handshake it drops each byte that the client sent after the STARTTLS line: the bytes in the read
+    /// The handler gives `reply`, the protocol's answer to the STARTTLS command (for example `b"220 go\r\n"`), and does
+    /// not write it itself. The layer drops each byte that the client sent before the reply: the bytes in the read
     /// buffer of the connection and the bytes that the socket has ready (CVE-2011-0411). It counts them in
-    /// `dropped_before_tls`. A handler that reads with its own buffer must drop that buffer itself. Then it waits for a
-    /// handshake place and runs the handshake with the handshake limit.
+    /// `dropped_before_tls`. Then it writes and flushes `reply`. A byte that the client sends after it reads the reply
+    /// (its ClientHello) is never dropped. A handler that reads with its own buffer must drop that buffer itself. Then
+    /// the layer waits for a handshake place and runs the handshake with the handshake limit.
     ///
     /// # Errors
     /// `NotStartTls` when the listener is not a `StartTls` listener (an `Implicit` connection too), `AlreadyTls` on a
-    /// connection after STARTTLS, `NoTls` when the listener has no TLS configuration, `Handshake` when the handshake
-    /// fails or takes too long, `Io` for an error of the socket. After an error the connection is closed.
-    pub async fn start_tls(mut self) -> Result<Conn, ListenError> {
+    /// connection after STARTTLS, `NoTls` when the listener has no TLS configuration: each of the three writes nothing.
+    /// `Handshake` when the handshake fails or takes too long, `Io` for an error of the socket. After an error the
+    /// connection is closed.
+    pub async fn start_tls(mut self, reply: &[u8]) -> Result<Conn, ListenError> {
         if self.mode != TlsMode::StartTls {
             return Err(ListenError::NotStartTls);
         }
@@ -198,6 +201,9 @@ impl Conn {
             Counters::add_many(&self.counters.dropped_before_tls, dropped);
             tracing::debug!(event = "listen_dropped_before_tls", peer = %self.peer, bytes = dropped, "the bytes before a STARTTLS handshake were dropped");
         }
+        // The drop comes before the reply: a client sends its ClientHello only after it reads the reply.
+        self.write_all(reply).await.map_err(|error| ListenError::Io(error.kind()))?;
+        self.flush().await.map_err(|error| ListenError::Io(error.kind()))?;
         let place = self.handshakes.place().await.ok_or(ListenError::Handshake)?;
         self.upgrade(&tls, place).await
     }

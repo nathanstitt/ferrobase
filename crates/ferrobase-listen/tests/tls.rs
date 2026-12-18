@@ -6,6 +6,7 @@
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use ferrobase_listen::{Conn, ConnThrottle, Handler, ListenError, ListenLimits, Listener, MailTls, TlsMode};
@@ -13,7 +14,7 @@ use ferrobase_tls::certified::{key_from_pem, parse_chain_and_key};
 use ferrobase_tls::resolver::CertResolver;
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsConnector;
@@ -106,19 +107,30 @@ impl Handler for Echo {
     }
 }
 
-/// A handler of a STARTTLS exchange: it reads one line, writes `220 go`, starts TLS, reads one line in TLS and writes
-/// `250 ok`, then calls `start_tls` a second time. When `wait_socket` is true, it waits for bytes in the socket before
-/// it writes `220 go`: the bytes that the client sent after the first line are in the socket, not in the buffer of
-/// `Conn`.
+/// The reply of the test handlers to STARTTLS.
+const GO: &[u8] = b"220 go\r\n";
+
+/// A handler of a STARTTLS exchange: it reads one line, starts TLS with the reply `reply` (the layer writes it), reads
+/// one line in TLS and writes `250 ok`, then calls `start_tls` a second time. When `wait_socket` is true, it waits for
+/// bytes in the socket before it starts TLS: the bytes that the client sent after the first line are in the socket,
+/// not in the buffer of `Conn`.
 struct StartTls {
     events: mpsc::UnboundedSender<Seen>,
     wait_socket: bool,
+    reply: Arc<[u8]>,
+}
+
+impl StartTls {
+    fn handler(events: mpsc::UnboundedSender<Seen>, wait_socket: bool) -> Arc<StartTls> {
+        Arc::new(StartTls { events, wait_socket, reply: GO.into() })
+    }
 }
 
 impl Handler for StartTls {
     fn serve(&self, mut conn: Conn) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
         let events = self.events.clone();
         let wait_socket = self.wait_socket;
+        let reply = self.reply.clone();
         Box::pin(async move {
             let _ = events.send(Seen::Started { server_name: server_name(&conn), can_start_tls: conn.can_start_tls() });
             let Ok(Some(line)) = conn.read_line(1024).await else { return };
@@ -126,10 +138,7 @@ impl Handler for StartTls {
             if wait_socket && conn.wait_socket_bytes().await.is_err() {
                 return;
             }
-            if conn.write_all(b"220 go\r\n").await.is_err() {
-                return;
-            }
-            let mut tls = match conn.start_tls().await {
+            let mut tls = match conn.start_tls(&reply).await {
                 Ok(tls) => tls,
                 Err(error) => {
                     let _ = events.send(Seen::Refused(error));
@@ -142,7 +151,7 @@ impl Handler for StartTls {
             if tls.write_all(b"250 ok\r\n").await.is_err() || tls.flush().await.is_err() {
                 return;
             }
-            if let Err(error) = tls.start_tls().await {
+            if let Err(error) = tls.start_tls(&reply).await {
                 let _ = events.send(Seen::Refused(error));
             }
         })
@@ -159,7 +168,7 @@ impl Handler for Probe {
         let events = self.events.clone();
         Box::pin(async move {
             let _ = events.send(Seen::Started { server_name: server_name(&conn), can_start_tls: conn.can_start_tls() });
-            if let Err(error) = conn.start_tls().await {
+            if let Err(error) = conn.start_tls(GO).await {
                 let _ = events.send(Seen::Refused(error));
             }
         })
@@ -324,8 +333,7 @@ async fn the_handshake_limit_cuts_a_silent_client() {
 async fn injection(first: &[u8], later: &[u8], wait_socket: bool) -> (Seen, u64) {
     let (tls, client) = pki();
     let (sender, mut seen) = events();
-    let handler = Arc::new(StartTls { events: sender, wait_socket });
-    let (listener, address, _stop) = serve(TlsMode::StartTls, Some(tls), limits(8, HOUR), handler);
+    let (listener, address, _stop) = serve(TlsMode::StartTls, Some(tls), limits(8, HOUR), StartTls::handler(sender, wait_socket));
     let mut tcp = connect(address).await;
     tcp.write_all(first).await.unwrap();
     assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: true });
@@ -367,8 +375,7 @@ async fn a_second_starttls_is_refused() {
 
     // A STARTTLS connection: TLS starts once; the second `start_tls` is `AlreadyTls`.
     let (sender, mut seen) = events();
-    let (_listener, address, _stop) =
-        serve(TlsMode::StartTls, Some(tls.clone()), limits(8, HOUR), Arc::new(StartTls { events: sender, wait_socket: false }));
+    let (_listener, address, _stop) = serve(TlsMode::StartTls, Some(tls.clone()), limits(8, HOUR), StartTls::handler(sender, false));
     let mut tcp = connect(address).await;
     tcp.write_all(b"STARTTLS\r\n").await.unwrap();
     assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: true });
@@ -380,20 +387,92 @@ async fn a_second_starttls_is_refused() {
     assert_eq!(next(&mut seen).await, Seen::Tls { server_name: Some("a.test".to_owned()), can_start_tls: false });
     assert_eq!(next(&mut seen).await, Seen::Line(b"NOOP\r\n".to_vec()));
     assert_eq!(next(&mut seen).await, Seen::Refused(ListenError::AlreadyTls));
+    assert_eq!(read_some(&mut stream, 8).await, b"250 ok\r\n");
+    assert_eq!(read_all(&mut stream).await, b"", "a refusal wrote the reply");
 
     // An `Implicit` connection is TLS, but its listener is not a STARTTLS listener.
     let (sender, mut seen) = events();
     let (_listener, address, _stop) = serve(TlsMode::Implicit, Some(tls), limits(8, HOUR), Arc::new(Probe { events: sender }));
-    let _stream = tls_client(&client, connect(address).await).await;
+    let mut stream = tls_client(&client, connect(address).await).await;
     assert_eq!(next(&mut seen).await, Seen::Started { server_name: Some("a.test".to_owned()), can_start_tls: false });
     assert_eq!(next(&mut seen).await, Seen::Refused(ListenError::NotStartTls));
+    assert_eq!(read_all(&mut stream).await, b"", "a refusal wrote the reply");
 
     // A `StartTls` listener with no `MailTls` offers no STARTTLS.
     let (sender, mut seen) = events();
     let (_listener, address, _stop) = serve(TlsMode::StartTls, None, limits(8, HOUR), Arc::new(Probe { events: sender }));
-    let _tcp = connect(address).await;
+    let mut tcp = connect(address).await;
     assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: false });
     assert_eq!(next(&mut seen).await, Seen::Refused(ListenError::NoTls));
+    assert_eq!(read_all(&mut tcp).await, b"", "a refusal wrote the reply");
+}
+
+/// The client end of a STARTTLS exchange whose reply is longer than what the sockets hold: it reads the first
+/// `GO.len()` bytes of the reply, then starts TLS at once. This stream skips the rest of the reply before the TLS
+/// layer reads. So the ClientHello is sent while the server still writes the reply.
+struct SkipReply {
+    tcp: TcpStream,
+    skip: usize,
+}
+
+impl AsyncRead for SkipReply {
+    fn poll_read(self: Pin<&mut Self>, context: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        while this.skip > 0 {
+            let mut chunk = [0_u8; 4096];
+            let length = this.skip.min(chunk.len());
+            let mut skipped = ReadBuf::new(&mut chunk[..length]);
+            ready!(Pin::new(&mut this.tcp).poll_read(context, &mut skipped))?;
+            if skipped.filled().is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            this.skip -= skipped.filled().len();
+        }
+        Pin::new(&mut this.tcp).poll_read(context, buf)
+    }
+}
+
+impl AsyncWrite for SkipReply {
+    fn poll_write(self: Pin<&mut Self>, context: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().tcp).poll_write(context, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().tcp).poll_flush(context)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().tcp).poll_shutdown(context)
+    }
+}
+
+#[tokio::test]
+async fn a_client_hello_after_the_reply_is_kept() {
+    // A reply of 16 MiB does not fit in the socket buffers: the server waits in its write of the reply while the
+    // client reads the start of the reply and sends its ClientHello. The drop comes before the reply, so the
+    // ClientHello is not dropped. A drop after the reply would read and drop it.
+    let mut reply = GO.to_vec();
+    reply.resize(16 << 20, b' ');
+    let (tls, client) = pki();
+    let (sender, mut seen) = events();
+    let handler = Arc::new(StartTls { events: sender, wait_socket: false, reply: reply.clone().into() });
+    let (listener, address, _stop) = serve(TlsMode::StartTls, Some(tls), limits(8, HOUR), handler);
+    let mut tcp = connect(address).await;
+    tcp.write_all(b"STARTTLS\r\n").await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: true });
+    assert_eq!(next(&mut seen).await, Seen::Line(b"STARTTLS\r\n".to_vec()));
+    assert_eq!(read_some(&mut tcp, GO.len()).await, GO);
+
+    let name = ServerName::try_from("a.test").unwrap();
+    let connect = TlsConnector::from(client).connect(name, SkipReply { tcp, skip: reply.len() - GO.len() });
+    let stream = within(connect).await;
+    assert!(matches!(stream, Some(Ok(_))), "the TLS handshake after the reply did not pass: {:?}", stream.map(Result::err));
+    let mut stream = stream.unwrap().unwrap();
+    stream.write_all(b"NOOP\r\n").await.unwrap();
+    stream.flush().await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Tls { server_name: Some("a.test".to_owned()), can_start_tls: false });
+    assert_eq!(next(&mut seen).await, Seen::Line(b"NOOP\r\n".to_vec()));
+    assert_eq!(listener.counts().dropped_before_tls, 0);
 }
 
 #[tokio::test]

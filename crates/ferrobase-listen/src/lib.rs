@@ -7,7 +7,8 @@
 //!
 //! TLS (rulings 5-7): a listener has `pending_handshakes` handshake places for all its sockets. An `Implicit` listener
 //! takes a place before each accept, and its handler gets only a connection whose handshake passed. A STARTTLS
-//! handshake ([`Conn::start_tls`]) drops the bytes that the client sent before it, then waits for a place. Each
+//! handshake ([`Conn::start_tls`]) drops the bytes that the client sent before the reply of the handler, writes the
+//! reply, then waits for a place. Each
 //! handshake has the limit `handshake`; a handshake that fails or takes too long counts in `closed_handshake` and writes
 //! one `debug` line with no text of the client.
 use std::net::SocketAddr;

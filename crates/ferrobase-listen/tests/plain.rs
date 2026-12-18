@@ -455,8 +455,9 @@ async fn the_tls_modes_with_no_tls() {
         let handler: Arc<dyn Handler> = Arc::new(StartTlsProbe { events });
         let (_stop, watched) = watch::channel(false);
         let listener = Listener::serve(vec![bound()], mode, None, limits(8, 8), Arc::new(AdmitAll), handler, watched).unwrap();
-        let _client = connect(listener.local_addrs()[0]).await;
+        let mut client = connect(listener.local_addrs()[0]).await;
         assert_eq!(within(seen.recv()).await.flatten(), Some((false, error)), "{mode:?}");
+        assert_eq!(read_all(&mut client).await.as_deref(), Some(&b""[..]), "a refusal wrote the reply: {mode:?}");
     }
 }
 
@@ -470,7 +471,7 @@ impl Handler for StartTlsProbe {
         let events = self.events.clone();
         Box::pin(async move {
             let can = conn.can_start_tls();
-            if let Err(error) = conn.start_tls().await {
+            if let Err(error) = conn.start_tls(b"220 go\r\n").await {
                 let _ = events.send((can, error));
             }
         })
