@@ -655,11 +655,13 @@ pub(crate) fn start_backend_with(
     // A `call` frame of a dev socket runs a function of this backend, as on `serve`. A rebuild starts a new backend with its
     // own hub and pool, so the source is the pool of this one.
     let pool = backend.pool.clone();
+    let code: Arc<dyn ferrobase_data::ServerCode> = pool.clone();
     let source: crate::calls_service::PoolSource = Arc::new(move || Some(pool.clone()));
     let authenticator = Arc::new(ferrobase_auth::AuthAuthenticator::new(backend.auth.clone()));
     backend.hub.attach_calls(Arc::new(
         crate::calls_service::LiveCalls::new(source, authenticator, &settings.server_code.routes())
-            .with_rust(backend.rust_functions.clone()),
+            .with_rust(backend.rust_functions.clone())
+            .with_code(code),
     ));
     Ok(backend)
 }

@@ -375,6 +375,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ),
     ("database::Database::write_as", Bound::Authority),
     ("database::Database::write_unless_gone", Bound::Authority),
+    ("database::Database::write_unless_gone_marked", Bound::Authority),
     // A run again of a job write gets the answer that its key stores: the records as the first run got them (plan 2, 2B).
     ("database::Database::write_job_unless_gone", Bound::Authority),
     (
@@ -432,9 +433,9 @@ const ENTRIES: &[(&str, Bound)] = &[
         ),
     ),
     (
-        "package_scope::write_with_seq",
+        "package_scope::write_claimed",
         Bound::Unruled(
-            "`package_scope::write` that also gives the commit sequence, for the call of a function of a Rust package: the same system write under the statement layer of its scope",
+            "`package_scope::write` for the call of a function of a Rust package, with the claim of the call (no write commits after the call ended) and the commit sequence: the same system write under the statement layer of its scope",
         ),
     ),
     ("database::Database::user_changes_again", Bound::NoRows),

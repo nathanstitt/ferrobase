@@ -22,12 +22,12 @@ use rusqlite::{
 use crate::{
     authority::Authority,
     authorizer,
-    database::{CommitMark, Database, Op, QueryError, WriteError, storage},
+    database::{CommitMark, Database, Op, QueryError, WriteClaim, WriteError, storage},
     expr::Expr,
     names::{CollectionName, PackageName, RowId},
     packages::PackageAccess,
-    scalar::{Row, User},
-    session::{Origin, Written},
+    scalar::{Row, User, Value},
+    session::{Origin, ServerCode, Written},
 };
 
 /// What the SQL of one Rust package can reach (ruling 11).
@@ -186,18 +186,30 @@ impl PackageDb {
         Ok(value)
     }
 
-    /// [`PackageDb::write`] that also gives the sequence of the commit (the call of a function records it, so that the
-    /// answer waits until the hub has sent the commit). `None` when the writer gave no sequence (0: nothing was ever
-    /// committed).
+    /// [`PackageDb::write`] for the call of a function (spec 8.9): it gives the sequence of the commit (`None` when the
+    /// writer gave none), and no write commits after its call ended. The write takes `claim` when its work begins, and again
+    /// at the last step of the work. A call that gave the claim up before (its limit ended it, or the connection went away)
+    /// gets `server_error`, and the transaction rolls back.
     ///
     /// # Errors
-    /// As [`PackageDb::write`].
-    pub fn write_with_seq<T: Send + 'static>(
+    /// As [`PackageDb::write`], and `server_error` for a write whose call has ended.
+    pub fn write_claimed<T: Send + 'static>(
         &self,
+        claim: Arc<WriteClaim>,
         work: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(Option<u64>, T), WriteError> {
         let scope = self.scope.clone();
-        let (seq, value) = self.database.package_write(move |tx| scope.write_in(tx, work))?;
+        let gone = || WriteError::ServerError("the call ended before its write".into());
+        let (seq, value) = self.database.package_write(move |tx| {
+            if !claim.begin() {
+                return Err(gone());
+            }
+            let value = scope.write_in(tx, work)?;
+            if !claim.commit() {
+                return Err(gone());
+            }
+            Ok(value)
+        })?;
         Ok(((seq != 0).then_some(seq), value))
     }
 
@@ -228,14 +240,55 @@ impl PackageDb {
         self.database.find_records(&Authority::User(user.clone()), collection, filter, &[], None)
     }
 
-    /// A write that `user` makes: the rules of `user` hold, as for a client write. `origin` names the request and
-    /// `mark` is the impersonation mark of the session of `user`. It is the write of the caller of a function
-    /// (`RustCall::db`). Blocking.
+    /// A write that `user` makes: the rules of `user` hold, and so do the guards and the `before` hooks of the server code
+    /// `code`, as for a client write (`ferrobase-sync`, `write_batch`). `origin` names the request and `mark` is the
+    /// impersonation mark of the session of `user`. No write commits after its call ended (`claim`, spec 8.9). It is the
+    /// write of the caller of a function (`RustCall::db`). Blocking.
     ///
     /// # Errors
-    /// `WriteError` of the write.
-    pub fn write_for_user(&self, user: &User, origin: Origin, ops: Vec<Op>, mark: Option<CommitMark>) -> Result<Written, WriteError> {
-        self.database.write_keyed_marked_with(&Authority::User(user.clone()), origin, None, ops, None, mark)
+    /// `WriteError` of the write: `server_busy` when no write runtime is free, the refusal of a guard, and `server_error`
+    /// for a write whose call has ended.
+    pub fn write_for_user(
+        &self,
+        user: &User,
+        (origin, mark): (Origin, Option<CommitMark>),
+        ops: Vec<Op>,
+        (code, claim): (&dyn ServerCode, Arc<WriteClaim>),
+    ) -> Result<Written, WriteError> {
+        if claim.is_gone() {
+            return Err(WriteError::ServerError("the call ended before its write ran".into()));
+        }
+        // The session and the guards are of one generation of the server code, which the writer checks (`pinned`).
+        let pinned = code.pinned();
+        let (code, decided): (&dyn ServerCode, Option<u64>) = match &pinned {
+            Some((pinned, generation)) => (pinned.as_ref(), Some(*generation)),
+            None => (code, None),
+        };
+        let mut session = code.session(&ops).map_err(|_| WriteError::Busy)?;
+        if let Some(held) = session.as_mut() {
+            let ids: Vec<(CollectionName, RowId)> = ops
+                .iter()
+                .map(|op| match op {
+                    Op::Insert { collection, row } => {
+                        let id = match row.get("id") {
+                            Some(Value::Text(id)) => id.clone(),
+                            _ => String::new(),
+                        };
+                        (collection.clone(), RowId::from(id))
+                    }
+                    Op::Update { collection, id, .. } | Op::Delete { collection, id } => (collection.clone(), id.clone()),
+                })
+                .collect();
+            let stored = self.database.stored_rows(user, &ids).map_err(|error| match error {
+                QueryError::Stopped => WriteError::Busy,
+                other => WriteError::Storage(other.to_string()),
+            })?;
+            // An insert has no `old` record; a row that the user cannot read is `None` too.
+            let old: Vec<Option<Row>> =
+                ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
+            code.guard(held.as_mut(), user, &origin.request_id, &ops, &old)?;
+        }
+        self.database.write_unless_gone_marked(&Authority::User(user.clone()), origin, ops, session, (claim, mark, decided))
     }
 
     /// The scope of the package: [`Database::seed_put`] takes it to push the layer around the work of a seed.

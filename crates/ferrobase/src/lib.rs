@@ -1827,7 +1827,8 @@ async fn start(
         );
     }
     // The hub runs the guards and hooks of a write on the pool of the current generation (fact C30).
-    hub.attach_server_code(Arc::new(live::LiveCode(Arc::downgrade(&live))));
+    let server_code: Arc<dyn ferrobase_data::ServerCode> = Arc::new(live::LiveCode(Arc::downgrade(&live)));
+    hub.attach_server_code(server_code.clone());
     // A `call` frame runs a function of the live generation, with the limits of a route call (spec 2d section 8.2).
     let calls_pool: calls_service::PoolSource = {
         let live = Arc::downgrade(&live);
@@ -1839,7 +1840,8 @@ async fn start(
             Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())),
             &settings.server_code.routes(),
         )
-        .with_rust(rust_functions.clone()),
+        .with_rust(rust_functions.clone())
+        .with_code(server_code),
     ));
     // A web client sends the client build id of its page: the hub refuses a page of another build with 4005.
     hub.set_generation(version.clone(), client_build_id.clone());

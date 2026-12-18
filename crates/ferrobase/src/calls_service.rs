@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use ferrobase_data::PackageName;
+use ferrobase_data::{NoServerCode, PackageName, ServerCode};
 use ferrobase_js::rpc::{FunctionFound, FunctionScope as JsScope, RpcFailure, RpcRequest, thrown_failure};
 use ferrobase_js::{CallError, Pool, RouteIdentity, RouteLimits, RouteResponse, RouteScopes, answer_of};
 use ferrobase_packages::package_rpc::{CallRecord, RustCall, RustFunction};
@@ -72,6 +72,7 @@ pub struct LiveCalls {
     authenticator: Arc<dyn Authenticator>,
     limits: RouteLimits,
     rust: RustFunctions,
+    code: Arc<dyn ServerCode>,
 }
 
 impl LiveCalls {
@@ -79,13 +80,21 @@ impl LiveCalls {
     /// `settings` gives the call limit and the wait for a place (a function is a route call: spec 8.2 steps 4 and 5).
     #[must_use]
     pub fn new(pool: PoolSource, authenticator: Arc<dyn Authenticator>, settings: &RouteSettings) -> LiveCalls {
-        LiveCalls { pool, authenticator, limits: settings.limits, rust: RustFunctions::default() }
+        LiveCalls { pool, authenticator, limits: settings.limits, rust: RustFunctions::default(), code: Arc::new(NoServerCode) }
     }
 
     /// The service with the functions of the Rust packages in `rust`: it reads the JS table first, then this one.
     #[must_use]
     pub fn with_rust(mut self, rust: RustFunctions) -> LiveCalls {
         self.rust = rust;
+        self
+    }
+
+    /// The service with the server code `code` (the one that the hub runs for a client write): a write of the caller of a
+    /// Rust function runs its guards and `before` hooks, as a client write does.
+    #[must_use]
+    pub fn with_code(mut self, code: Arc<dyn ServerCode>) -> LiveCalls {
+        self.code = code;
         self
     }
 }
@@ -125,18 +134,43 @@ impl<T> Drop for Aborting<T> {
     }
 }
 
+/// Abandons the unsettled writes of a call when the future of the call is dropped.
+struct AbandonOnDrop(Arc<CallRecord>);
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        self.0.abandon();
+    }
+}
+
 /// Runs the function of `entry` as a task under `limit` (spec 2d, ruling 15): the limit drops the handler at an `.await`
 /// (each write that committed before stays), a panic of the task is `server_error` with a log line, and the commit
 /// sequence is the largest one that the call recorded.
-async fn call_rust(entry: RustEntry, request: CallRequest, authenticator: Arc<dyn Authenticator>, limit: Duration) -> CallAnswer {
+async fn call_rust(
+    entry: RustEntry,
+    request: CallRequest,
+    (authenticator, code): (Arc<dyn Authenticator>, Arc<dyn ServerCode>),
+    limit: Duration,
+) -> CallAnswer {
     let CallRequest { args, call_id, request_id, user, scopes, mark, token, .. } = request;
+    // Arguments that do not fit the type of the function are the client's mistake: the answer is `invalid_request`, and the
+    // handler does not run. It is no throw of server code, so it does not go through the whitelist of a route.
+    if !(entry.function.args_fit)(&args) {
+        return refusal("invalid_request", "the arguments do not fit this function");
+    }
     let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
     let identity = RouteIdentity { user, scopes, mark, recheck: Some(recheck_of(authenticator, token)) };
     let record = CallRecord::new();
-    let call = RustCall::new(identity, call_id, request_id, args, entry.cx, record.clone());
+    let call = RustCall::new(identity, call_id, request_id, args, entry.cx, (record.clone(), code));
+    // A call whose connection went away drops this future: a write that the writer has not begun then does not run, and a
+    // begun one rolls back at its commit step (spec 8.9).
+    let _abandon = AbandonOnDrop(record.clone());
     let handler = entry.function.handler.clone();
     let mut task = Aborting(tokio::spawn(async move { tokio::time::timeout(limit, handler(call)).await }));
     let ended = (&mut task.0).await;
+    // The call is over (it answered, or its limit dropped the handler): no write commits after this point, and a write that
+    // the writer has begun is waited for, so `seq` covers each commit of the call (spec 8.9).
+    record.end().await;
     let seq = record.seq();
     let failure = match ended {
         // A caller that a recheck found gone ends the call whatever the handler returned: a handler that swallowed the
@@ -193,7 +227,7 @@ impl Calls for LiveCalls {
             return Box::pin(call_js(pool, found, request, authenticator, limits));
         }
         if let Some(entry) = self.rust.find(&request.name) {
-            return Box::pin(call_rust(entry, request, authenticator, limits.call));
+            return Box::pin(call_rust(entry, request, (authenticator, self.code.clone()), limits.call));
         }
         // A pool that is gone is a server that stops; a pool with no such function is a swap that took it away.
         let stopping = pool.is_none();

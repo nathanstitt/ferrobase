@@ -410,8 +410,7 @@ pub fn answer_of(error: &CallError) -> RouteResponse {
     };
     let app = |status: u16| error_response(status, code, message.clone(), field.clone(), reason.clone());
     match code.as_str() {
-        // `invalid_request`: the arguments of a function of a Rust package do not fit its type.
-        "rejected" | "invalid_row" | "invalid_code" | "invalid_request" => app(400),
+        "rejected" | "invalid_row" | "invalid_code" => app(400),
         "invalid_token" | "token_expired" | "session_ended" => app(401),
         "rule_denied" => error_response(403, code, "this request is not permitted", field.clone(), None),
         "insufficient_scope" => app(403),

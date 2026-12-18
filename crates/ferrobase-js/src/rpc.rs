@@ -128,7 +128,8 @@ pub struct RpcFailure {
     /// `invalid_code`, the 401 codes, `insufficient_scope`, `not_found`, `conflict`, `too_large`, `rate_limited`,
     /// `server_busy` and `hook_timeout` keep their message (and `rejected` its reason and field); `rule_denied` has the fixed
     /// message of a route; each other code is `server_error` with a fixed message. A call that got no place is a throw with
-    /// the code `server_busy`, and a retired pool `pool_retired`.
+    /// the code `server_busy`, and a retired pool `pool_retired`. (Arguments that do not fit the type of a function of a Rust
+    /// package are no throw: the call service answers `invalid_request` itself, before the handler runs.)
     ///
     /// Boxed, so that the `Err` of `Pool::rpc` stays small.
     pub error: Box<CallError>,

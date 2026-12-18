@@ -7369,6 +7369,43 @@ impl Database {
         answer.recv().map_err(|_| writer_gone())?
     }
 
+    /// [`Database::write_unless_gone`] for the write of a user that a Rust function makes: the commit has the impersonation
+    /// `mark` of the session, and `decided` is the generation of the writer under which the guards of the write were decided
+    /// (`ServerCode::pinned`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::write_unless_gone`], and `server_busy` for a write decided under another generation.
+    pub fn write_unless_gone_marked(
+        &self,
+        authority: &Authority,
+        origin: Origin,
+        ops: Vec<Op>,
+        session: Option<Box<dyn HookSession>>,
+        (claim, mark, decided): (Arc<WriteClaim>, Option<CommitMark>, Option<u64>),
+    ) -> Result<Written, WriteError> {
+        let origin = match &mark {
+            Some(mark) => Origin { mark: Some(mark.clone()), ..origin },
+            None => origin,
+        };
+        let authority = authority.clone();
+        let answer = self.enqueue(|reply| WriteCommand {
+            authority,
+            origin,
+            ops,
+            key: None,
+            session,
+            records: true,
+            claim: Some(claim),
+            mark,
+            decided,
+            expect: Vec::new(),
+            span: crate::TraceContext::capture(),
+            reply,
+        })?;
+        answer.recv().map_err(|_| writer_gone())?
+    }
+
     /// [`Database::write_unless_gone`] with the key of a job write (plan 2, Task 2B; spec 11.4): a key that is stored
     /// gives its stored answer, as a client key does, and runs no hook and no commit; the answer then has the record of
     /// each insert and update as it was at the commit, so that a run again of the job gets what the first run got. Else

@@ -10,10 +10,10 @@
 //! records its commit sequence into the call.
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use ferrobase_data::{CollectionName, Op, Origin, QueryError, Row, RowId, User, WriteError, condition_from_str};
+use ferrobase_data::{CollectionName, Op, Origin, QueryError, Row, RowId, ServerCode, User, WriteClaim, WriteError, condition_from_str};
 use ferrobase_js::rpc::{CallSeq, FunctionScope, function_name_ok};
 use ferrobase_js::{CallerGone, RouteIdentity};
 use serde::Serialize;
@@ -79,14 +79,26 @@ fn join_failure(error: &tokio::task::JoinError) -> RustRpcError {
     RustRpcError::new("server_error", &format!("a blocking task of a function did not end: {error}"))
 }
 
-/// What a call keeps for the service: the largest commit sequence of its writes, and whether a recheck found the caller
-/// gone. The service holds one `Arc` of it and reads it when the handler ends or the limit drops the handler (a per-call
-/// record, no state of the process). A write records its sequence on the blocking thread that made it, so a write that
-/// commits while the limit drops the handler is in the record too.
+/// A write of a call that the call end must settle: its claim, and the end of the blocking thread that makes it.
+#[derive(Debug)]
+struct Pending {
+    claim: Arc<WriteClaim>,
+    /// Resolves (with an error) when the blocking closure of the write ends, whatever way it ends.
+    done: tokio::sync::oneshot::Receiver<()>,
+}
+
+/// What a call keeps for the service: the largest commit sequence of its writes, whether a recheck found the caller gone,
+/// and the writes that are not settled. The service holds one `Arc` of it (a per-call record, no state of the process).
+/// A write records its sequence on the blocking thread that made it, before the thread ends.
+///
+/// No write commits after the call ended (spec 8.9): the service calls [`CallRecord::end`] when the handler ends or the
+/// limit drops it. A write that the writer has not begun then does not run, and a write that it has begun is waited for, so
+/// that [`CallRecord::seq`] after `end` covers each commit of the call.
 #[derive(Debug, Default)]
 pub struct CallRecord {
     seq: CallSeq,
     ended: AtomicBool,
+    pending: Mutex<Vec<Pending>>,
 }
 
 impl CallRecord {
@@ -94,6 +106,33 @@ impl CallRecord {
     #[must_use]
     pub fn new() -> Arc<CallRecord> {
         Arc::new(CallRecord::default())
+    }
+
+    /// Opens the claim of one write. The write keeps the sender until its blocking closure ends.
+    fn open(&self) -> (Arc<WriteClaim>, tokio::sync::oneshot::Sender<()>) {
+        let claim = WriteClaim::new();
+        let (done_tx, done) = tokio::sync::oneshot::channel();
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner).push(Pending { claim: claim.clone(), done });
+        (claim, done_tx)
+    }
+
+    /// The end of the call (the handler ended or the limit dropped it): a write that the writer has not begun is given up
+    /// and does not run; a write that it has begun is waited for (the hook limits bound the wait).
+    pub async fn end(&self) {
+        let pending = std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner));
+        for write in pending {
+            if !write.claim.give_up() {
+                let _ = write.done.await;
+            }
+        }
+    }
+
+    /// The end of a call that cannot wait (its future was dropped): a write that the writer has not begun does not run, and
+    /// a begun one rolls back at its commit step.
+    pub fn abandon(&self) {
+        for write in self.pending.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+            write.claim.abandon();
+        }
     }
 
     /// The largest sequence of the commits of the call; `None` when it made none.
@@ -117,6 +156,8 @@ struct CallInner {
     args: Value,
     cx: Arc<PackageContext>,
     record: Arc<CallRecord>,
+    /// The guards and `before` hooks of the server code, which a write of the caller runs as a client write does.
+    code: Arc<dyn ServerCode>,
 }
 
 impl CallInner {
@@ -164,7 +205,7 @@ pub struct RustCall {
 
 impl RustCall {
     /// A call of the caller `identity` (with its recheck), with the arguments `args`. `record` is the record that the
-    /// service reads after the call.
+    /// service reads after the call; `code` is the server code whose guards and hooks the writes of the caller run.
     #[must_use]
     pub fn new(
         identity: RouteIdentity,
@@ -172,9 +213,9 @@ impl RustCall {
         request_id: String,
         args: Value,
         cx: Arc<PackageContext>,
-        record: Arc<CallRecord>,
+        (record, code): (Arc<CallRecord>, Arc<dyn ServerCode>),
     ) -> RustCall {
-        RustCall { inner: Arc::new(CallInner { identity, call_id, request_id, args, cx, record }) }
+        RustCall { inner: Arc::new(CallInner { identity, call_id, request_id, args, cx, record, code }) }
     }
 
     /// The caller, with its session values.
@@ -195,10 +236,19 @@ impl RustCall {
         &self.inner.args
     }
 
-    /// The context of the package.
+    /// A setting of the package. A function has no handle of the whole `PackageContext`: its `db()` writes have no recheck of
+    /// the caller and no commit sequence, so a write goes through [`RustCall::db`] or [`RustCall::admin`] only.
     #[must_use]
-    pub fn context(&self) -> &Arc<PackageContext> {
-        &self.inner.cx
+    pub fn setting(&self, key: &str) -> Option<&Value> {
+        self.inner.cx.setting(key)
+    }
+
+    /// A secret of the package.
+    ///
+    /// # Errors
+    /// `PackageSecretError` when the read of the secret fails.
+    pub fn secret(&self, key: &str) -> Result<Option<zeroize::Zeroizing<String>>, ferrobase_js::PackageSecretError> {
+        self.inner.cx.secret(key)
     }
 
     /// The database as the caller sees it: the rules of the caller hold (ruling 16).
@@ -274,9 +324,12 @@ impl CallerDb {
             chain: Vec::new(),
             mark: fresh.mark.clone(),
         };
-        let (db, record) = (self.call.cx.db().clone(), self.call.record.clone());
+        let (db, record, code) = (self.call.cx.db().clone(), self.call.record.clone(), self.call.code.clone());
+        let (claim, done) = record.open();
         let written = tokio::task::spawn_blocking(move || {
-            let written = db.write_for_user(&fresh.user, origin, ops, fresh.mark)?;
+            // The sender drops when this closure ends, so the end of the call knows the write is settled.
+            let _done = done;
+            let written = db.write_for_user(&fresh.user, (origin, fresh.mark), ops, (code.as_ref(), claim))?;
             record.seq.record(written.seq);
             Ok::<u64, WriteError>(written.seq)
         })
@@ -304,8 +357,10 @@ impl AdminDb {
     ) -> Result<T, RustRpcError> {
         self.call.fresh().await?;
         let (db, record) = (self.call.cx.db().clone(), self.call.record.clone());
+        let (claim, done) = record.open();
         let written = tokio::task::spawn_blocking(move || {
-            let (seq, value) = db.write_with_seq(work)?;
+            let _done = done;
+            let (seq, value) = db.write_claimed(claim, work)?;
             if let Some(seq) = seq {
                 record.seq.record(seq);
             }
@@ -344,6 +399,9 @@ pub struct RustFunction {
     pub args_ts: &'static str,
     /// A TypeScript type text of the result.
     pub result_ts: &'static str,
+    /// True when the arguments fit the type of the function. The call service answers `invalid_request` when they do not,
+    /// before the handler runs.
+    pub args_fit: Arc<dyn Fn(&Value) -> bool + Send + Sync>,
     /// The handler.
     pub handler: RustHandler,
 }
@@ -355,8 +413,9 @@ impl std::fmt::Debug for RustFunction {
 }
 
 impl RustFunction {
-    /// A function whose handler takes typed arguments (a serde parse; a value that does not fit is `invalid_request`) and
-    /// gives a typed result (a result that does not serialize is `server_error`).
+    /// A function whose handler takes typed arguments (a serde parse; a value that does not fit is `invalid_request`, which the
+    /// call service answers before the handler runs) and gives a typed result (a result that does not serialize is
+    /// `server_error`).
     pub fn typed<A, R, F, Fut>(
         name: &'static str,
         scope: FunctionScope,
@@ -372,7 +431,8 @@ impl RustFunction {
     {
         let handler: RustHandler = Arc::new(move |call: RustCall| -> PackageFuture<'static, Result<Value, RustRpcError>> {
             match serde_json::from_value::<A>(call.args().clone()) {
-                Err(_) => Box::pin(async { Err(RustRpcError::new("invalid_request", "the arguments do not fit this function")) }),
+                // The service has refused such arguments already (`args_fit`).
+                Err(_) => Box::pin(async { Err(RustRpcError::new("server_error", "the arguments do not fit this function")) }),
                 Ok(args) => {
                     let work = handler(call, args);
                     Box::pin(async move {
@@ -383,7 +443,8 @@ impl RustFunction {
                 }
             }
         });
-        RustFunction { name, scope, args_ts, result_ts, handler }
+        let args_fit: Arc<dyn Fn(&Value) -> bool + Send + Sync> = Arc::new(|args| serde_json::from_value::<A>(args.clone()).is_ok());
+        RustFunction { name, scope, args_ts, result_ts, args_fit, handler }
     }
 }
 

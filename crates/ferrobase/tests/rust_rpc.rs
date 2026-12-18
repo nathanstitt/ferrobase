@@ -20,7 +20,10 @@ use std::time::Duration;
 use ferrobase::calls_service::{LiveCalls, PoolSource, RustFunctions};
 use ferrobase::routes_http::RouteSettings;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
-use ferrobase_data::{PackageAccess, PackageName, Peers};
+use ferrobase_data::{
+    Busy, CollectionName, HookCall, HookError, HookInput, HookReply, HookSession, HookTable, Op, Operation, PackageAccess, PackageName,
+    Peers, Row, ServerCode, TxServer, User, Value as RowValue, WriteError,
+};
 use ferrobase_js::{PackageSecretError, PackageSecrets};
 use ferrobase_packages::rust_package::{PackageContext, RustPackage};
 use ferrobase_pkg_fbtest::{DECL, Fbtest};
@@ -37,14 +40,86 @@ impl PackageSecrets for NoSecrets {
     }
 }
 
+/// The title that the guard of [`TestCode`] refuses.
+const GUARDED: &str = "guarded";
+/// The title whose `before` hook waits in the writer until a test releases it.
+const HELD: &str = "held";
+
+/// What the `before` hook of [`TestCode`] does for the title `HELD`: it tells the test that the write is in the writer (the
+/// write has begun), then waits for the release.
+struct Hold {
+    started: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+/// The server code of the scene: a guard that refuses the title `GUARDED`, and a `before` hook that waits for the title `HELD`.
+struct TestCode {
+    hold: Arc<Hold>,
+}
+
+struct TestSession {
+    table: HookTable,
+    hold: Arc<Hold>,
+}
+
+impl HookSession for TestSession {
+    fn table(&self) -> &HookTable {
+        &self.table
+    }
+
+    fn call(&mut self, call: HookCall, _tx: &mut dyn TxServer, _deadline: std::time::Instant) -> Result<HookReply, HookError> {
+        let HookInput::Before { record, .. } = call.input else { return Ok(HookReply::Done) };
+        if record.get("title") == Some(&RowValue::Text(HELD.into())) {
+            let _ = self.hold.started.send(());
+            let _ = self.hold.release.lock().unwrap().recv();
+        }
+        Ok(HookReply::Record(record))
+    }
+}
+
+impl ServerCode for TestCode {
+    fn session(&self, _ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        let mut table = HookTable::default();
+        let items = CollectionName::parse("fbtest/items").unwrap();
+        table.before.insert((items, Operation::Create), vec![0]);
+        Ok(Some(Box::new(TestSession { table, hold: self.hold.clone() })))
+    }
+
+    fn guard(&self, _session: &mut dyn HookSession, _user: &User, _id: &str, ops: &[Op], _old: &[Option<Row>]) -> Result<(), WriteError> {
+        for op in ops {
+            if let Op::Insert { row, .. } = op
+                && row.get("title") == Some(&RowValue::Text(GUARDED.into()))
+            {
+                return Err(WriteError::Rejected {
+                    reason: "guarded".into(),
+                    message: "a guard refuses this title".into(),
+                    field: Some("title".into()),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The ends of the hold of a scene, for the test.
+struct Held {
+    started: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
 /// The served `fbtest` of these tests: a test server with the schema of the package, and the call service with its functions.
 struct Scene {
     server: TestServer,
+    held: Option<Held>,
 }
 
 impl Scene {
     /// A scene with the call limit `call_limit`.
     async fn start(call_limit: Duration) -> Scene {
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let hold = Arc::new(Hold { started: started_tx, release: std::sync::Mutex::new(release_rx) });
+        let code: Arc<dyn ServerCode> = Arc::new(TestCode { hold });
         let schema = DECL.schema.expect("fbtest has a schema");
         let server = start_with_schemas(&[("fbtest", schema, Peers::default())]).await;
         let name = PackageName::parse("fbtest").unwrap();
@@ -65,8 +140,26 @@ impl Scene {
         functions.install(&name, &cx, Fbtest::default().functions());
         let source: PoolSource = Arc::new(|| None);
         let settings = RouteSettings::standard(call_limit);
-        server.hub.attach_calls(Arc::new(LiveCalls::new(source, server.authenticator.clone(), &settings).with_rust(functions)));
-        Scene { server }
+        let calls = LiveCalls::new(source, server.authenticator.clone(), &settings).with_rust(functions).with_code(code);
+        server.hub.attach_calls(Arc::new(calls));
+        Scene { server, held: Some(Held { started, release }) }
+    }
+
+    /// Waits until the write of a `HELD` item is in the writer, inside its `before` hook.
+    async fn until_held(&mut self) {
+        let held = self.held.take().expect("one hold for each scene");
+        let held = tokio::task::spawn_blocking(move || {
+            held.started.recv().expect("the hook starts");
+            held
+        })
+        .await
+        .unwrap();
+        self.held = Some(held);
+    }
+
+    /// Lets the held write go on.
+    fn release(&self) {
+        self.held.as_ref().expect("a hold").release.send(()).expect("the hook waits");
     }
 
     /// The usual scene: a call limit that no test reaches.
@@ -379,6 +472,58 @@ async fn an_admin_write_reads_the_caller_too() {
     assert_eq!(error_code(&answer), "server_busy", "{answer}");
     assert_eq!(scene.rows("after"), 0, "a caller that cannot be read cannot write through admin()");
     assert_eq!(scene.rows("before"), 1);
+}
+
+/// Fix 1: a write of `db()` runs the guards of the server code, as a client write does. The guard refuses the title
+/// `guarded` for the caller, with its reason; the twin title passes. `admin()` is the database of the package: no guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guard_refuses_a_caller_write() {
+    let scene = Scene::usual().await;
+    let mut alice = scene.alice().await;
+    alice.send(call("c1", "fbtest.addNote", &note("n1", GUARDED))).await;
+    let (answer, _) = result_of(&mut alice, "c1").await;
+    assert_eq!(error_code(&answer), "rejected", "{answer}");
+    assert_eq!(answer["error"]["reason"], "guarded", "{answer}");
+    assert_eq!(scene.rows(GUARDED), 0, "the guard held");
+
+    ok_of(&mut alice, "c2", "fbtest.addNote", &note("n2", "unguarded")).await;
+    assert_eq!(scene.rows("unguarded"), 1, "the twin passes the guard");
+
+    ok_of(&mut alice, "c3", "fbtest.adminNote", &note("n3", GUARDED)).await;
+    assert_eq!(scene.rows(GUARDED), 1, "the package itself has no guard");
+}
+
+/// Fix 2: the limit ends a call while its write is in the writer (inside a `before` hook). The write has begun, so the end
+/// waits for it: no answer comes while the write waits, the write commits before the answer, and the answer has its `seq`.
+/// The wait of 2.5 s is real time (the limit is 1 s) and only proves that no answer came; it does not bound a success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_began_at_the_limit_commits_before_the_answer() {
+    let mut scene = Scene::start(Duration::from_secs(1)).await;
+    let mut alice = scene.alice().await;
+    alice.send(call("c1", "fbtest.addNote", &note("n1", HELD))).await;
+    scene.until_held().await;
+    let early = tokio::time::timeout(Duration::from_millis(2500), result_of(&mut alice, "c1")).await;
+    assert!(early.is_err(), "the answer waits for the write that began");
+    scene.release();
+    let (answer, _) = result_of(&mut alice, "c1").await;
+    assert_eq!(error_code(&answer), "timeout", "{answer}");
+    assert_eq!(scene.rows(HELD), 1, "the write that began committed");
+    assert_eq!(answer["error"]["seq"], scene.server.database.seq().unwrap(), "the answer has the sequence of that commit: {answer}");
+}
+
+/// Fix 3: arguments that do not fit give `invalid_request` from the service itself, and a handler that returns that code is
+/// `server_error` (the whitelist of a route is as before).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_request_is_the_service_not_the_whitelist() {
+    let scene = Scene::usual().await;
+    let mut alice = scene.alice().await;
+    alice.send(call("c1", "fbtest.addNote", &json!({ "id": 5 }))).await;
+    let (answer, _) = result_of(&mut alice, "c1").await;
+    assert_eq!(error_code(&answer), "invalid_request", "{answer}");
+    assert_eq!(scene.rows("5"), 0);
+    alice.send(call("c2", "fbtest.refuse", &json!({ "code": "invalid_request" }))).await;
+    let (answer, _) = result_of(&mut alice, "c2").await;
+    assert_eq!(error_code(&answer), "server_error", "{answer}");
 }
 
 /// The names of the app of a process test.
