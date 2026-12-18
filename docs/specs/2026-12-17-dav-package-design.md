@@ -814,8 +814,8 @@ No crate with an AGPL, GPL or LGPL licence. A plan that adds a crate checks its 
 
 This section lists what each part builds. Each part adds a "Built in" line and the decisions that its plan made, as packages-4, section 26 does. Where a decision differs from the text above, this section decides.
 
-- dav-1a: not built.
-- dav-1b: not built.
+- dav-1a: not built. Owner decision of 2026-12-17, which changes section 8.1: app passwords use normal database calls where possible. The metadata of each app password (`user`, `name`, `scopes`, `created`, `last_used`) is a synced core collection `app_passwords`, with read and delete rules for its owner only and no client create or update. A user lists and revokes app passwords through normal sync queries and deletes. A core auth trigger on the delete revokes the secret row. The secret (a keyed hash) stays only in the private table `_api_tokens` and never syncs. One create call (`POST /api/auth/app-passwords`, step-up; an RPC when part 2d exists) makes the text and gives it one time. There is no list route and no revoke route. The R5 field `appPasswords` is dropped. The operator path is the control ops and the CLI `ferrobase auth app-password list|revoke`. Also accepted: a Basic user acts with the rule value `_session.kind == 'server'`. Plan: `docs/plans/2026-12-17-dav-1a.md`.
+- dav-1b: not built. Accepted by the owner (2026-12-17): `_horizons` has five columns (`collection`, `seq`, `package`, `scope_column`, `retention_ms`), and it also stores the watch set, so that the watches survive a restart. Plan: `docs/plans/2026-12-17-dav-1b.md`.
 - dav-1c: not built.
 - dav-2: not built. The litmus spike's decision (section 13.1) goes here.
 - dav-3: not built. The list of calcard gaps (section 27, risk 1) goes here.
