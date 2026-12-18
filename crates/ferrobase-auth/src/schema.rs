@@ -216,9 +216,21 @@ BEGIN
  "family_key" = NULL WHERE "user" = OLD."id";
 END"#,
     ),
+    // The length of a group name (1 to 100 characters, counted in characters): the schema builder has no length option.
+    // The refusal is `invalid_row` (`CHECK_TRIGGER_MESSAGES` in `ferrobase-data`).
+    (
+        "user_groups_name_check_insert",
+        r#"CREATE TRIGGER "user_groups_name_check_insert" BEFORE INSERT ON "user_groups"
+BEGIN SELECT RAISE(ABORT, 'group_name_length') WHERE length(NEW."name") NOT BETWEEN 1 AND 100; END"#,
+    ),
+    (
+        "user_groups_name_check_update",
+        r#"CREATE TRIGGER "user_groups_name_check_update" BEFORE UPDATE OF "name" ON "user_groups"
+BEGIN SELECT RAISE(ABORT, 'group_name_length') WHERE length(NEW."name") NOT BETWEEN 1 AND 100; END"#,
+    ),
 ];
 
-/// The names of the triggers on `users` that [`install`] makes (ruling R-g); the names of [`TRIGGERS`].
+/// The names of the triggers that [`install`] makes (ruling R-g); the names of [`TRIGGERS`].
 pub const PRIVATE_OBJECTS: &[&str] = &[
     "users_last_superuser_update",
     "users_last_superuser_delete",
@@ -227,6 +239,8 @@ pub const PRIVATE_OBJECTS: &[&str] = &[
     "users_auth_change_disabled",
     "users_auth_change_superuser",
     "users_auth_change_delete",
+    "user_groups_name_check_insert",
+    "user_groups_name_check_update",
 ];
 
 /// The guard of the writer and the readers (spec 5.5).

@@ -171,7 +171,7 @@ fn install_makes_each_table() {
         let wanted: BTreeSet<(bool, String)> = wanted.iter().map(|(unique, columns)| (*unique, (*columns).to_string())).collect();
         assert_eq!(indexes(&db, table), wanted, "{table}");
     }
-    assert_eq!(PRIVATE_OBJECTS.len(), 7);
+    assert_eq!(PRIVATE_OBJECTS.len(), 9);
     assert_eq!(triggers(&db), PRIVATE_OBJECTS.iter().map(|name| (*name).to_string()).collect());
     // A second install changes nothing: the same objects with the same text, and no new commit number.
     let (before, seq) = (objects(&db), db.seq().expect("seq"));
@@ -373,7 +373,9 @@ fn guard_survives_a_table_rebuild() {
     db.with_writer(move |conn| conn.execute_batch(&rebuild).map_err(|error| explain_denied(error).to_string()))
         .expect("writer")
         .expect("rebuild");
-    assert!(triggers(&db).is_empty(), "{:?}", triggers(&db));
+    // The drop takes the triggers on `users`; the two triggers on `user_groups` stay.
+    let kept: BTreeSet<String> = ["user_groups_name_check_insert", "user_groups_name_check_update"].map(String::from).into();
+    assert_eq!(triggers(&db), kept);
     install(&db).expect("install");
     assert_eq!(triggers(&db), PRIVATE_OBJECTS.iter().map(|name| (*name).to_string()).collect());
     last_superuser(system(&db, vec![delete("root")]));

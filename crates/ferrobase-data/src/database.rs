@@ -1484,6 +1484,9 @@ enum Statement {
     Delete,
 }
 
+/// The messages of trigger checks that are a refusal of the row, not a fault of the store.
+pub(crate) const CHECK_TRIGGER_MESSAGES: &[&str] = &["group_name_length"];
+
 /// Maps a constraint failure to the client's code; any other failure is `storage`.
 /// `spec` is the collection's definition, for the fields of a unique index that SQLite names by its index name.
 fn sqlite_error(name: &CollectionName, id: &RowId, spec: Option<&Collection>, statement: Statement, error: rusqlite::Error) -> WriteError {
@@ -1511,6 +1514,10 @@ fn sqlite_error(name: &CollectionName, id: &RowId, spec: Option<&Collection>, st
             message: format!("row \"{id}\": a relation points to a row that does not exist ({})", detail()),
             field: None,
         },
+        // A named check of a trigger is a refusal of the row, not a fault of the store.
+        rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER if message.as_deref().is_some_and(|text| CHECK_TRIGGER_MESSAGES.contains(&text)) => {
+            WriteError::InvalidRow { collection: name.clone(), message: format!("row \"{id}\": {}", detail()), field: None }
+        }
         rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL | rusqlite::ffi::SQLITE_CONSTRAINT_CHECK | rusqlite::ffi::SQLITE_CONSTRAINT_DATATYPE => {
             WriteError::InvalidRow { collection: name.clone(), message: format!("row \"{id}\": {}", detail()), field: None }
         }
