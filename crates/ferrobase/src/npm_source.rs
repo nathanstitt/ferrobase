@@ -1,0 +1,260 @@
+//! The npm source of one package operation (plan 4g, Task 13): the registry, the store and the packuments that one operation
+//! reads, as the two indexes that the solver and the resolver read. Its methods block (a fetch waits on the runtime of the
+//! caller), so the operation calls them from `spawn_blocking`.
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use anyhow::Context;
+use ferrobase_config::{Layers, Registry as SettingsRegistry};
+use ferrobase_data::package_lock::LockRow;
+use ferrobase_packages::{
+    manifest::{CompiledManifest, ManifestError},
+    npm::{
+        FetchError, HttpRegistry, Integrity, Metadata, NpmError, NpmName, Packument, Registry, Request, Store, StoreError, UnpackLimits,
+        VersionMeta,
+    },
+    solve::{Chosen, ChosenReason, NpmCandidate, SolveError, SolveIndex},
+    version::PackageVersion,
+};
+use zeroize::Zeroizing;
+
+use crate::npm_settings::{NpmSecrets, NpmSettings};
+
+/// The key of the secret `packages.npmToken` (the token of the default registry).
+const TOKEN_KEY: &str = "packages.npmToken";
+/// The key of the list secret `packages.npmTokens` (`host=token` items).
+const TOKENS_KEY: &str = "packages.npmTokens";
+
+/// The npm part of a plan (ruling 22) and what the later steps need.
+#[derive(Debug, Clone)]
+pub struct NpmPlan {
+    /// The npm packages that the operation installs, upgrades or downgrades, in package-name order.
+    pub chosen: Vec<Chosen>,
+    /// The Rust packages of the binary that the solve installs as peers, with the reason.
+    pub rust: Vec<(ferrobase_data::PackageName, ChosenReason)>,
+    /// The lock rows of the new set, sorted.
+    pub rows: Vec<LockRow>,
+    /// The `npm` key of the plan JSON (ruling 22). It has no URL of a tarball.
+    pub json: serde_json::Value,
+    /// The warnings of the solve and of the resolve.
+    pub warnings: Vec<String>,
+}
+
+impl NpmPlan {
+    /// The JSON text of the `source` column of the row of `package` (ruling 21): `{"npm", "integrity", "range"}`.
+    #[must_use]
+    pub fn source_json(&self, package: &str) -> Option<String> {
+        let found = self.json["packages"].as_array()?.iter().find(|entry| entry["package"] == package)?;
+        Some(serde_json::json!({ "npm": found["npm"], "integrity": found["integrity"], "range": found["range"] }).to_string())
+    }
+}
+
+/// The registry, the store and the caches of one operation. A clone shares them, so a clone can move into a thread.
+#[derive(Clone)]
+pub struct NpmSource {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    data: PathBuf,
+    app: PathBuf,
+    registry: Arc<dyn Registry>,
+    limits: UnpackLimits,
+    store: Store,
+    handle: tokio::runtime::Handle,
+    packuments: Mutex<BTreeMap<String, Arc<Packument>>>,
+    manifests: Mutex<BTreeMap<(String, String), CompiledManifest>>,
+}
+
+impl std::fmt::Debug for NpmSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("NpmSource").field("data", &self.inner.data).finish_non_exhaustive()
+    }
+}
+
+/// The error of the store as a `SolveError` (the public code and the text).
+fn store_error(error: &StoreError) -> SolveError {
+    match error {
+        StoreError::Tarball(failure) => SolveError { code: failure.code, text: failure.to_string() },
+        StoreError::Mismatch => SolveError { code: "npm_integrity_mismatch", text: error.to_string() },
+        StoreError::Io(_) => SolveError { code: "storage", text: error.to_string() },
+    }
+}
+
+fn fetch_error(error: &FetchError) -> SolveError {
+    SolveError { code: error.code, text: error.message.clone() }
+}
+
+fn npm_error(error: &NpmError) -> SolveError {
+    SolveError { code: error.code, text: error.message.clone() }
+}
+
+/// The error of a manifest that does not load.
+fn manifest_error(error: &anyhow::Error) -> SolveError {
+    match error.chain().find_map(|cause| cause.downcast_ref::<ManifestError>()) {
+        Some(failure) => SolveError { code: failure.code, text: format!("{}: {}", failure.file, failure.message) },
+        None => SolveError { code: "manifest_invalid", text: format!("{error:#}") },
+    }
+}
+
+/// The lock of a mutex, also after a thread that held it panicked: the caches hold finished values only.
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl NpmSource {
+    /// The source of the data directory `data` and the app `app` with the registries of `settings`.
+    ///
+    /// # Errors
+    /// A registry that cannot be made, a store that cannot be opened, no Tokio runtime.
+    pub fn new(data: &Path, app: &Path, settings: NpmSettings) -> anyhow::Result<NpmSource> {
+        let registry = HttpRegistry::new(settings.registry).map_err(|error| anyhow::anyhow!("{error}"))?;
+        NpmSource::with_registry(data, app, Arc::new(registry), settings.limits)
+    }
+
+    /// The source with a registry that the caller gives (a test makes one).
+    ///
+    /// # Errors
+    /// A store that cannot be opened, no Tokio runtime.
+    pub fn with_registry(data: &Path, app: &Path, registry: Arc<dyn Registry>, limits: UnpackLimits) -> anyhow::Result<NpmSource> {
+        let store = Store::open(data).with_context(|| format!("cannot open the npm store of {}", data.display()))?;
+        let handle = tokio::runtime::Handle::try_current().context("an npm operation needs a Tokio runtime")?;
+        Ok(NpmSource {
+            inner: Arc::new(Inner {
+                data: data.to_path_buf(),
+                app: app.to_path_buf(),
+                registry,
+                limits,
+                store,
+                handle,
+                packuments: Mutex::new(BTreeMap::new()),
+                manifests: Mutex::new(BTreeMap::new()),
+            }),
+        })
+    }
+
+    /// The data directory.
+    #[must_use]
+    pub fn data(&self) -> &Path {
+        &self.inner.data
+    }
+
+    /// The app directory.
+    #[must_use]
+    pub fn app(&self) -> &Path {
+        &self.inner.app
+    }
+
+    /// The store.
+    #[must_use]
+    pub fn store(&self) -> &Store {
+        &self.inner.store
+    }
+
+    /// The packument of `name`, read once.
+    ///
+    /// # Errors
+    /// The fetch error, or `npm_metadata` for a packument that does not read.
+    pub fn read_packument(&self, name: &NpmName) -> Result<Arc<Packument>, FetchError> {
+        if let Some(found) = locked(&self.inner.packuments).get(name.as_str()) {
+            return Ok(found.clone());
+        }
+        let bytes = self.inner.handle.block_on(self.inner.registry.packument(name))?;
+        let packument = Arc::new(Packument::parse(&bytes, name).map_err(|error| FetchError { code: error.code, message: error.message })?);
+        locked(&self.inner.packuments).insert(name.as_str().to_string(), packument.clone());
+        Ok(packument)
+    }
+
+    /// Puts the tarball of one version in the store when it is not there, and gives its directory. The integrity is
+    /// checked before a byte is written.
+    ///
+    /// # Errors
+    /// `npm_integrity_missing`, a fetch code, `npm_integrity_mismatch`, a tarball code, or `storage`.
+    pub fn put_tarball(&self, name: &NpmName, integrity: &Integrity, url: &str) -> Result<PathBuf, SolveError> {
+        if self.inner.store.contains(integrity) {
+            return Ok(self.inner.store.entry_dir(integrity));
+        }
+        let bytes = self.inner.handle.block_on(self.inner.registry.tarball(name, url)).map_err(|error| fetch_error(&error))?;
+        self.inner.store.put(integrity, &bytes, &self.inner.limits).map_err(|error| store_error(&error))
+    }
+
+    /// The manifest of one version: its tarball goes in the store, and `manifest.ts` of the entry loads (it imports only
+    /// `@ferrobase/client/manifest` and files of its package, and runs only in the pure context).
+    fn load_manifest(&self, name: &NpmName, meta: &VersionMeta) -> Result<CompiledManifest, SolveError> {
+        let key = (name.as_str().to_string(), meta.version.as_str().to_string());
+        if let Some(found) = locked(&self.inner.manifests).get(&key) {
+            return Ok(found.clone());
+        }
+        let integrity = meta.integrity(name).map_err(|error| npm_error(&error))?;
+        let dir = self.put_tarball(name, &integrity, &meta.tarball)?;
+        let label = format!("node_modules/{}/manifest.ts", name.as_str());
+        let manifest = self
+            .inner
+            .handle
+            .block_on(crate::manifest::load_manifest_dir(&self.inner.app, &dir, name.as_str(), &label))
+            .map_err(|error| manifest_error(&error))?;
+        locked(&self.inner.manifests).insert(key, manifest.clone());
+        Ok(manifest)
+    }
+}
+
+impl SolveIndex for NpmSource {
+    fn candidates(&mut self, npm: &NpmName) -> Result<Vec<NpmCandidate>, SolveError> {
+        let packument = self.read_packument(npm).map_err(|error| fetch_error(&error))?;
+        Ok(packument
+            .candidates(None)
+            .into_iter()
+            .filter_map(|meta| Some(NpmCandidate { version: meta.version.package_version()?, deprecated: meta.deprecated }))
+            .collect())
+    }
+
+    fn pick(&mut self, npm: &NpmName, request: &Request) -> Result<Option<PackageVersion>, SolveError> {
+        let packument = self.read_packument(npm).map_err(|error| fetch_error(&error))?;
+        Ok(packument.pick(request).and_then(|meta| meta.version.package_version()))
+    }
+
+    fn manifest(&mut self, npm: &NpmName, version: &PackageVersion) -> Result<CompiledManifest, SolveError> {
+        let packument = self.read_packument(npm).map_err(|error| fetch_error(&error))?;
+        let meta = packument.versions.get(version.as_str()).ok_or_else(|| SolveError {
+            code: "npm_no_version",
+            text: format!("the registry has no version {version} of {}", npm.as_str()),
+        })?;
+        self.load_manifest(npm, meta)
+    }
+}
+
+impl Metadata for NpmSource {
+    fn packument(&mut self, name: &NpmName) -> Result<Arc<Packument>, FetchError> {
+        self.read_packument(name)
+    }
+}
+
+/// The secrets of the npm settings (ruling 14): each from the process environment or the `.env` file (an empty value is
+/// set, and hides a stored secret), else from the stored secrets of the data directory, which a command with no server
+/// reads with the key file of the directory.
+///
+/// # Errors
+/// `storage` when the stored secrets cannot be read.
+pub fn npm_secrets(data: &Path, layers: &Layers, env_values: &ferrobase_auth::secrets::EnvValues) -> anyhow::Result<NpmSecrets> {
+    let from_env = |key: &str| layers.env.get(&SettingsRegistry::env_name(key)).map(|(value, _)| value.to_string());
+    let stored = |key: &str| -> anyhow::Result<Option<String>> {
+        let found =
+            ferrobase_auth::config_secrets::stored_secret_offline(data, env_values, key).map_err(|error| anyhow::anyhow!("{error}"))?;
+        Ok(found.map(|text| text.as_str().to_string()))
+    };
+    let default = match from_env(TOKEN_KEY) {
+        Some(value) => Some(value),
+        None => stored(TOKEN_KEY)?,
+    };
+    let hosts = match from_env(TOKENS_KEY) {
+        Some(value) => value.split(',').map(str::to_string).collect::<Vec<_>>(),
+        None => stored(TOKENS_KEY)?.map(|text| text.lines().map(str::to_string).collect()).unwrap_or_default(),
+    };
+    Ok(NpmSecrets {
+        default_token: default.filter(|token| !token.is_empty()).map(Zeroizing::new),
+        host_tokens: hosts.into_iter().map(|item| item.trim().to_string()).filter(|item| !item.is_empty()).map(Zeroizing::new).collect(),
+    })
+}

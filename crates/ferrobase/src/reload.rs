@@ -340,7 +340,7 @@ impl ServeSource {
             .upgrade()
             .map(|live| live.current())
             .ok_or_else(|| Refusal { code: "stopping", detail: "the server is stopping".to_string() })?;
-        let app = App::load(&self.app_dir, &self.auth.manager_roles, self.rust.clone(), &current.operator)
+        let app = App::load_in(&self.app_dir, &self.data, &self.auth.manager_roles, self.rust.clone(), &current.operator)
             .await
             .map_err(|error| Refusal::new("app", &error))?;
         let base_set = base_set_of(&app);

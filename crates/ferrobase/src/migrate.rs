@@ -607,7 +607,7 @@ pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outco
 async fn steps_pool(app: &Path, data: &Path) -> anyhow::Result<std::sync::Arc<ferrobase_js::Pool>> {
     // The operator packages of the data directory are in the set, as `serve` loads it (ruling 36 of plan 4c).
     let operator = crate::operation::record::operator_rows(data)?;
-    let app = crate::app::App::load(app, &[], crate::rust_packages::compiled_in()?, &operator).await?;
+    let app = crate::app::App::load_in(app, data, &[], crate::rust_packages::compiled_in()?, &operator).await?;
     let mut read = BTreeSet::new();
     let bundle = crate::backend::build_server(&app, &mut read).await?;
     let settings = ferrobase_js::PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..Default::default() };

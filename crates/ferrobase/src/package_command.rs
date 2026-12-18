@@ -306,7 +306,7 @@ pub async fn operate(args: OperateArgs) -> anyhow::Result<Outcome> {
     };
     let mut specs = Vec::with_capacity(args.specs.len());
     for text in &args.specs {
-        match Spec::parse(text) {
+        match Spec::parse(args.kind, text) {
             Ok(spec) => specs.push(spec),
             Err(text) => return Ok(refused(&OpRefused::of_text(&text, "invalid_spec"), args.json)),
         }

@@ -35,6 +35,7 @@ pub mod manifest;
 pub mod memory;
 pub mod migrate;
 pub mod npm_settings;
+pub mod npm_source;
 pub mod operation;
 pub mod ota;
 pub mod ota_command;
@@ -1560,7 +1561,7 @@ async fn start(
     // and 36 of plan 4c): a local operator directory that is gone stops the start with `package_source_gone`.
     let operator = seed_run::off_the_workers(|| operation::record::operator_rows(data))?;
     // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
-    let app = App::load(app_dir, &auth_inputs.settings.manager_roles, rust.clone(), &operator).await?;
+    let app = App::load_in(app_dir, data, &auth_inputs.settings.manager_roles, rust.clone(), &operator).await?;
     // Rulings 8, 9, 20 and 28 of plan 4c: the refusals of the set of packages on a read-only open (a refused start writes
     // nothing), then the marks of the operations of a process that died and the removal of the build directories that no
     // operation holds. `test-server` starts on a new directory and has none of these.

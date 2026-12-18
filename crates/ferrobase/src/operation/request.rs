@@ -1,34 +1,81 @@
 //! The request of a package operation (plan 4c, rulings 3, 4, 6 and 24): what the operator asked, and its end.
 use std::path::PathBuf;
 
-use ferrobase_packages::{grants::GrantSpec, plan::ChangeKind, version::PackageVersion};
+use ferrobase_packages::{
+    grants::GrantSpec,
+    npm::{InstallSpec, Request},
+    plan::ChangeKind,
+};
 
-/// One package of a request, as the operator wrote it (ruling 4).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One package of a request, as the operator wrote it (rulings 4 and 7 of plan 4g).
+#[derive(Debug, Clone)]
 pub enum Spec {
     /// A local operator package: a directory outside `packages/`, given by a path (a text that contains `/` or starts with
     /// `.`).
     Local(PathBuf),
     /// A bare name: an installed package, or a Rust package of the binary.
     Name(String),
-    /// `<name>@<version>` with an exact version: the stored directory must hold exactly that version (ruling 6).
+    /// `<name>@<req>` of an `upgrade` or a `downgrade`: the installed package, and what follows the `@`. A local package
+    /// needs an exact version in it (ruling 6 of plan 4c); an npm package takes a range or a tag (`downgrade`: an exact
+    /// version).
     NameAt(String, String),
+    /// An install from npm: `@scope/name[@<req>]`, `name@<req>` or `npm:name[@<req>]`.
+    Npm(InstallSpec),
 }
 
+/// The text of a request: the range as written, or the tag.
+fn request_text(request: &Request) -> &str {
+    match request {
+        Request::Range(range) => range.as_str(),
+        Request::Tag(tag) => tag,
+    }
+}
+
+impl PartialEq for Spec {
+    fn eq(&self, other: &Spec) -> bool {
+        match (self, other) {
+            (Spec::Local(a), Spec::Local(b)) => a == b,
+            (Spec::Name(a), Spec::Name(b)) => a == b,
+            (Spec::NameAt(a, version), Spec::NameAt(b, other_version)) => a == b && version == other_version,
+            (Spec::Npm(a), Spec::Npm(b)) => a.name == b.name && request_text(&a.request) == request_text(&b.request),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Spec {}
+
 impl Spec {
-    /// Reads one spec of the command line (ruling 4).
+    /// Reads one spec of the command line (ruling 7 of plan 4g), in this order: `npm:` is an npm install (`npm_spec` for
+    /// another kind); for an install, a text that starts with `@` is an npm install; a text that starts with `.` or `/`, or
+    /// that has a `/`, is a local directory; a text with an `@` after its first character is an npm install, and for the
+    /// other kinds a name with `<req>` (`NameAt`); else a bare name.
     ///
     /// # Errors
-    /// `package_source_later` for an npm name (`@scope/name`) or a range after `@` (`crm@^1.4`): sub-part 4g builds those
-    /// sources; `invalid_spec` for an empty text or a name that is not a package name.
-    pub fn parse(text: &str) -> Result<Spec, String> {
-        let later = || {
-            format!(
-                "package_source_later: {text:?} names a package of a registry, which this version cannot install; give the path of a local package directory, or the name of a Rust package of the binary"
-            )
+    /// The text of a refusal that starts with its code: `npm_spec`, `npm_name`, `npm_range`, `npm_spec_unsupported`, or
+    /// `invalid_spec` for an empty text or a name that is not a package name.
+    pub fn parse(kind: OpKind, text: &str) -> Result<Spec, String> {
+        let install = kind == OpKind::Install;
+        let npm = |text: &str| match InstallSpec::parse(text) {
+            Ok(Some(spec)) => Ok(Spec::Npm(spec)),
+            Ok(None) => Err(format!("invalid_spec: {text:?} is not an npm package, a path or a package name")),
+            Err(error) => Err(error.to_string()),
         };
+        if text.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("npm:")) {
+            if !install {
+                return Err(format!(
+                    "npm_spec: {text:?} names a package of npm, and only an install takes `npm:`; name the installed package by its package name"
+                ));
+            }
+            return npm(text);
+        }
         if text.starts_with('@') {
-            return Err(later());
+            if install {
+                return npm(text);
+            }
+            return Err(format!(
+                "invalid_spec: {text:?} is an npm name; an upgrade or a downgrade names the installed package by its package name, and a local directory that starts with `@` is written `./@…`"
+            ));
         }
         if text.contains('/') || text.starts_with('.') {
             return Ok(Spec::Local(PathBuf::from(text)));
@@ -39,14 +86,8 @@ impl Spec {
         };
         match text.split_once('@') {
             None => Ok(Spec::Name(name_of(text)?)),
-            Some((name, version)) => {
-                let name = name_of(name)?;
-                // Only an exact version names a directory that is there; a range needs a registry.
-                match PackageVersion::parse(version) {
-                    Ok(parsed) if parsed.as_str() == version => Ok(Spec::NameAt(name, version.to_string())),
-                    _ => Err(later()),
-                }
-            }
+            Some(_) if install => npm(text),
+            Some((name, request)) => Ok(Spec::NameAt(name_of(name)?, request.to_string())),
         }
     }
 }
@@ -225,16 +266,40 @@ impl std::error::Error for OpRefused {}
 mod tests {
     use super::*;
 
+    /// The forms that do not name npm (ruling 7 of plan 4g keeps those of plan 4c).
     #[test]
-    fn the_forms_of_a_spec() {
-        assert_eq!(Spec::parse("./extra"), Ok(Spec::Local(PathBuf::from("./extra"))));
-        assert_eq!(Spec::parse("/srv/extra"), Ok(Spec::Local(PathBuf::from("/srv/extra"))));
-        assert_eq!(Spec::parse("extra"), Ok(Spec::Name("extra".into())));
-        assert_eq!(Spec::parse("extra@1.0.0"), Ok(Spec::NameAt("extra".into(), "1.0.0".into())));
-        for later in ["crm@^1.4", "@acme/crm", "crm@latest"] {
-            let refused = Spec::parse(later).unwrap_err();
-            assert!(refused.starts_with("package_source_later:"), "{later}: {refused}");
+    fn the_local_forms_of_a_spec() {
+        for kind in [OpKind::Install, OpKind::Upgrade, OpKind::Uninstall] {
+            assert_eq!(Spec::parse(kind, "./extra"), Ok(Spec::Local(PathBuf::from("./extra"))));
+            assert_eq!(Spec::parse(kind, "/srv/extra"), Ok(Spec::Local(PathBuf::from("/srv/extra"))));
+            assert_eq!(Spec::parse(kind, "./@x"), Ok(Spec::Local(PathBuf::from("./@x"))));
+            assert_eq!(Spec::parse(kind, "a/b"), Ok(Spec::Local(PathBuf::from("a/b"))));
+            assert_eq!(Spec::parse(kind, "extra"), Ok(Spec::Name("extra".into())));
+            assert!(Spec::parse(kind, "Not A Name").unwrap_err().starts_with("invalid_spec:"));
         }
-        assert!(Spec::parse("Not A Name").unwrap_err().starts_with("invalid_spec:"));
+        assert_eq!(Spec::parse(OpKind::Downgrade, "extra@1.0.0"), Ok(Spec::NameAt("extra".into(), "1.0.0".into())));
+        assert_eq!(Spec::parse(OpKind::Upgrade, "extra@^2"), Ok(Spec::NameAt("extra".into(), "^2".into())));
+    }
+
+    fn npm(text: &str) -> Spec {
+        let Ok(Some(spec)) = InstallSpec::parse(text) else { panic!("{text} is an npm form") };
+        Spec::Npm(spec)
+    }
+
+    /// The forms of npm (ruling 7 of plan 4g): for an install, `npm:`, a scoped name and `name@req` are npm; for the other
+    /// kinds `npm:` and a scoped name are refused, and `name@req` names the installed package.
+    #[test]
+    fn the_npm_forms_of_a_spec() {
+        for text in ["npm:@acme/crm", "npm:crm@^1", "@acme/crm", "@acme/crm@^1.4", "crm@latest", "crm@^1.4"] {
+            assert_eq!(Spec::parse(OpKind::Install, text), Ok(npm(text)), "{text}");
+        }
+        assert_ne!(npm("crm@^1"), npm("crm@^2"));
+        assert_ne!(npm("crm@^1"), npm("other@^1"));
+        for kind in [OpKind::Upgrade, OpKind::Downgrade, OpKind::Uninstall] {
+            assert!(Spec::parse(kind, "npm:crm").unwrap_err().starts_with("npm_spec:"));
+            assert!(Spec::parse(kind, "@acme/crm").unwrap_err().starts_with("invalid_spec:"));
+        }
+        assert!(Spec::parse(OpKind::Install, "npm:").unwrap_err().starts_with("npm_spec:"));
+        assert!(Spec::parse(OpKind::Install, "npm:crm@file:../x").unwrap_err().starts_with("npm_spec_unsupported:"));
     }
 }

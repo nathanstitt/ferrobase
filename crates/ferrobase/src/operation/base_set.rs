@@ -190,6 +190,9 @@ impl BaseSetPlan {
             operator: self.operator,
             secret_keys,
             memory_need,
+            npm_source: None,
+            npm: None,
+            lock_expected: None,
         }
     }
 }

@@ -281,7 +281,7 @@ type Installed = (Arc<dyn RustPackage>, CompiledManifest);
 /// (`manifest_missing` and the others), in the order of the names; the failures of `check_set` (a `SetCheckFailed` in the chain, one line for each,
 /// with its code); an error that is not a `ManifestError` (a thread that panicked, a file that cannot be read) at once.
 pub(crate) async fn base_set(dir: &Path, read: &mut BTreeSet<PathBuf>, rust: &RustPackages) -> anyhow::Result<Vec<Package>> {
-    installed_set(dir, read, rust, &[]).await
+    installed_set(dir, read, rust, &[], None).await
 }
 
 /// The error of a local operator package whose directory is gone or holds another package (ruling 4 of plan 4c).
@@ -291,9 +291,47 @@ fn source_gone(name: &str, path: &str, why: &str) -> anyhow::Error {
     )
 }
 
+/// The operator package of an npm row: its directory is the link `<data>/packages/sources/<name>/<version>` (ruling 16 of
+/// plan 4g), which names the package directory of the module tree. A link that is gone, or a directory with another
+/// package, is `package_source_gone`.
+async fn npm_operator_package(
+    app: &Path,
+    data: Option<&Path>,
+    row: &PackageRow,
+    npm: &str,
+    name: PackageName,
+) -> anyhow::Result<(Package, CompiledManifest)> {
+    let Some(data) = data else {
+        bail!("the operator package {} comes from npm, and this load has no data directory to find its files in", row.name);
+    };
+    let link = data.join("packages").join("sources").join(&row.name).join(&row.version);
+    let shown = link.to_string_lossy().into_owned();
+    let dir = link.canonicalize().map_err(|_| source_gone(&row.name, &shown, "that link is gone"))?;
+    if !dir.join("manifest.ts").is_file() {
+        return Err(source_gone(&row.name, &shown, "that directory has no manifest.ts now"));
+    }
+    let npm =
+        NpmName::parse(npm).with_context(|| format!("the source of the package {} names {npm:?}, which is not an npm name", row.name))?;
+    let label = format!("node_modules/{}/manifest.ts", npm.as_str());
+    let manifest = crate::manifest::load_manifest_dir(app, &dir, npm.as_str(), &label).await?;
+    if manifest.name != row.name {
+        return Err(source_gone(&row.name, &shown, &format!("that directory holds the package {} now", manifest.name)));
+    }
+    let stored = Grants::parse(&row.grants)
+        .map_err(|error| anyhow::anyhow!("the column grants of the package {} is not valid: {error}", row.name))?;
+    let grants = Grants::effective(&stored, &asked_of(&manifest));
+    Ok((Package { name, source: PackageSource::Npm { dir, npm }, manifest: manifest.clone(), origin: Origin::Operator, grants }, manifest))
+}
+
 /// The packages that the operator rows of `_packages` name, with their manifests (rulings 4 and 36 of plan 4c). A Rust
-/// row whose package the binary lacks gives no package: the start refuses it with `package_unavailable` by the row.
-async fn operator_packages(app: &Path, rows: &[PackageRow], rust: &RustPackages) -> anyhow::Result<Vec<(Package, CompiledManifest)>> {
+/// row whose package the binary lacks gives no package: the start refuses it with `package_unavailable` by the row. `data`
+/// is the data directory, which an npm row needs.
+async fn operator_packages(
+    app: &Path,
+    data: Option<&Path>,
+    rows: &[PackageRow],
+    rust: &RustPackages,
+) -> anyhow::Result<Vec<(Package, CompiledManifest)>> {
     let mut found = Vec::new();
     for row in rows.iter().filter(|row| row.origin == Origin::Operator.as_str()) {
         let name = PackageName::parse(&row.name).with_context(|| format!("_packages names {:?}, which is not a package name", row.name))?;
@@ -315,6 +353,10 @@ async fn operator_packages(app: &Path, rows: &[PackageRow], rust: &RustPackages)
         }
         let source: serde_json::Value =
             serde_json::from_str(&row.source).with_context(|| format!("the source of the package {} is not JSON", row.name))?;
+        if let Some(npm) = source.get("npm").and_then(serde_json::Value::as_str) {
+            found.push(npm_operator_package(app, data, row, npm, name).await?);
+            continue;
+        }
         let Some(path) = source.get("local").and_then(serde_json::Value::as_str) else {
             bail!("the operator package {} has the source {}, which this version cannot load", row.name, row.source);
         };
@@ -388,6 +430,7 @@ pub(crate) async fn installed_set(
     read: &mut BTreeSet<PathBuf>,
     rust: &RustPackages,
     operator: &[PackageRow],
+    data: Option<&Path>,
 ) -> anyhow::Result<Vec<Package>> {
     let Scan { listed, mut failed } = scan(dir)?;
     let named = check_package_sources(dir, rust)?;
@@ -432,7 +475,7 @@ pub(crate) async fn installed_set(
     let mut js = manifests.clone();
     js.extend(npm_loaded.iter().map(|loaded| loaded.manifest.clone()));
     let installed = install_rust(&named.rust, &js, rust)?;
-    let operators = operator_packages(dir, operator, rust).await?;
+    let operators = operator_packages(dir, data, operator, rust).await?;
     let mut all = js;
     all.extend(installed.iter().map(|(_, manifest)| manifest.clone()));
     all.extend(operators.iter().map(|(_, manifest)| manifest.clone()));
@@ -660,7 +703,21 @@ impl App {
     /// `operator` is the rows of `_packages` of the data directory (rulings 4 and 36 of plan 4c): each row of origin
     /// `operator` adds its package to the set. A caller with no data directory passes `&[]`.
     pub async fn load(dir: &Path, manager_roles: &[String], rust: RustPackages, operator: &[PackageRow]) -> anyhow::Result<App> {
-        App::load_with_files(dir, &mut BTreeSet::new(), manager_roles, rust, operator).await
+        App::load_with_files(dir, &mut BTreeSet::new(), manager_roles, rust, operator, None).await
+    }
+
+    /// As `load`, with the data directory `data`: an operator row from npm has its files there (ruling 16 of plan 4g).
+    ///
+    /// # Errors
+    /// As `load`; `package_source_gone` for an npm row whose link in `<data>/packages/sources/` is gone.
+    pub async fn load_in(
+        dir: &Path,
+        data: &Path,
+        manager_roles: &[String],
+        rust: RustPackages,
+        operator: &[PackageRow],
+    ) -> anyhow::Result<App> {
+        App::load_with_files(dir, &mut BTreeSet::new(), manager_roles, rust, operator, Some(data)).await
     }
 
     /// As `load`; `read` gets each file that the schema bundles read (canonical), also when the load fails: the dev
@@ -674,8 +731,9 @@ impl App {
         manager_roles: &[String],
         rust: RustPackages,
         operator: &[PackageRow],
+        data: Option<&Path>,
     ) -> anyhow::Result<App> {
-        let packages = installed_set(dir, read, &rust, operator).await?;
+        let packages = installed_set(dir, read, &rust, operator, data).await?;
         let (schema, texts) = crate::schema::compiled_schemas_with_files(dir, &packages, read, manager_roles).await?;
         let compiled = texts.into_iter().map(|(name, json)| (name.to_string(), json)).collect();
         Ok(App { dir: dir.to_path_buf(), schema, packages, compiled, rust })
@@ -805,7 +863,7 @@ mod tests {
         std::fs::write(app.join("packages/notes/h2.ts"), "export const x = ;\n").unwrap();
         let mut read = BTreeSet::new();
         // No data directory: no operator rows.
-        assert!(App::load_with_files(&app, &mut read, &[], RustPackages::default(), &[]).await.is_err());
+        assert!(App::load_with_files(&app, &mut read, &[], RustPackages::default(), &[], None).await.is_err());
         assert!(read.contains(&app.join("packages/notes/schema.ts")), "{read:#?}");
         assert!(read.contains(&app.join("packages/notes/h2.ts")), "{read:#?}");
     }

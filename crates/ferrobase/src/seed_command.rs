@@ -172,14 +172,14 @@ async fn prepare(args: &SeedArgs) -> anyhow::Result<Prepared> {
     let (auth, env_values) = crate::load_auth_settings(layers.clone(), &registry)?;
     // The operator packages of the data directory are in the set (ruling 36 of plan 4c).
     let operator = crate::operation::record::operator_rows(&args.data)?;
-    let loaded = App::load(&args.app, &auth.manager_roles, rust.clone(), &operator).await?;
+    let loaded = App::load_in(&args.app, &args.data, &auth.manager_roles, rust.clone(), &operator).await?;
     let package_settings = crate::package_settings::resolve_package_settings(&loaded, &layers, &mut registry)?;
     for warning in &package_settings.warnings {
         tracing::warn!(code = warning.code, "{}: {}", warning.code, warning.message);
     }
     let mut secret_keys: Vec<String> = registry.secret_keys().map(String::from).collect();
     secret_keys.extend(package_settings.secret_keys);
-    let inputs = BackendInputs::load(&args.app, &auth.manager_roles, rust, package_settings.config, &operator).await?;
+    let inputs = BackendInputs::load(&args.app, &auth.manager_roles, rust, package_settings.config, &operator, Some(&args.data)).await?;
     Ok(Prepared { inputs, auth, env_values, secret_keys, restart_keys: package_settings.restart_keys, settings, plan })
 }
 

@@ -1,0 +1,422 @@
+//! The npm part of the steps of an operation with no server (plan 4g, Task 13): the plan (the solve and the resolve), the
+//! fetch of the tarballs, the module tree and the links of the build, the lock rows of the hold, and the trim at the end.
+//! Every function that blocks (a fetch, a write of the store or of the tree) runs on `spawn_blocking` or is called off the
+//! async workers.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+use ferrobase_data::{PackageName, PackageRow, package_lock::LockRow};
+use ferrobase_packages::{
+    manifest::CompiledManifest,
+    npm::{DepsInput, DepsRoot, Integrity, Modules, NpmName, NpmRange, NpmVersion, Platform, Request, Store, resolve_deps},
+    plan::PlanRefusal,
+    rust_package::RustPackages,
+    solve::{Asked, AvailableRust, Chosen, ChosenReason, Fixed, Solution, SolveInput, solve},
+    version::PackageVersion,
+};
+use serde_json::{Value, json};
+
+use super::request::{OpKind, OpRefused, OpRequest, Spec};
+use crate::{
+    app::Origin,
+    npm_source::{NpmPlan, NpmSource},
+};
+
+/// The npm name of an installed row that comes from npm, or `None` for another source.
+pub(crate) fn npm_of(row: &PackageRow) -> Option<String> {
+    let source: Value = serde_json::from_str(&row.source).ok()?;
+    source.get("npm").and_then(Value::as_str).map(str::to_string)
+}
+
+/// The stored range of an installed row that comes from npm.
+fn range_of(row: &PackageRow) -> Option<String> {
+    let source: Value = serde_json::from_str(&row.source).ok()?;
+    source.get("range").and_then(Value::as_str).map(str::to_string)
+}
+
+/// True when the row is an operator package from npm.
+pub(crate) fn is_operator_npm(row: &PackageRow) -> bool {
+    row.origin == Origin::Operator.as_str() && npm_of(row).is_some()
+}
+
+/// True when the request needs the registry, the store or the lock: an npm spec, or an upgrade, a downgrade or an uninstall
+/// of an installed package that comes from npm.
+pub(crate) fn involves_npm(request: &OpRequest, rows: &[PackageRow]) -> bool {
+    request.specs.iter().any(|spec| match spec {
+        Spec::Npm(_) => true,
+        Spec::Name(name) | Spec::NameAt(name, _) => rows.iter().any(|row| row.name == *name && npm_of(row).is_some()),
+        Spec::Local(_) => false,
+    })
+}
+
+fn refusal(code: &'static str, detail: impl Into<String>) -> PlanRefusal {
+    PlanRefusal { code, details: vec![detail.into()] }
+}
+
+/// The `OpRefused` of a refusal of the plan.
+pub(crate) fn refused_of(refusal: &PlanRefusal) -> OpRefused {
+    OpRefused { code: refusal.code.to_string(), message: refusal.details.join("; "), details: refusal.details.clone() }
+}
+
+/// What the request asks of npm: the asked packages and the packages that go away.
+struct Work {
+    asked: Vec<Asked>,
+    /// The package names that the operation changes or removes.
+    named: BTreeSet<String>,
+    removed: Vec<PackageName>,
+}
+
+/// The request that a downgrade names: an exact version.
+fn exact_request(text: &str) -> Result<Request, PlanRefusal> {
+    let needed = || {
+        refusal(
+            "npm_version_needed",
+            format!("a downgrade of a package from npm names an exact version (`downgrade <package>@<version>`), and {text:?} is not one"),
+        )
+    };
+    let version = NpmVersion::parse(text).map_err(|_| needed())?;
+    if PackageVersion::parse(text).is_err() || version.as_str() != text {
+        return Err(needed());
+    }
+    let range = NpmRange::parse(&format!("={text}")).map_err(|error| refusal(error.code, error.message))?;
+    Ok(Request::Range(range))
+}
+
+fn classify(request: &OpRequest, installed: &[PackageRow]) -> Result<Work, PlanRefusal> {
+    let mut work = Work { asked: Vec::new(), named: BTreeSet::new(), removed: Vec::new() };
+    for spec in &request.specs {
+        match (request.kind, spec) {
+            (_, Spec::Npm(install)) => {
+                if let Some(row) = installed.iter().find(|row| npm_of(row).as_deref() == Some(install.name.as_str())) {
+                    return Err(refusal(
+                        "package_installed",
+                        format!("{} is installed as the package {}; upgrade or downgrade it", install.name.as_str(), row.name),
+                    ));
+                }
+                work.asked.push(Asked { npm: install.name.clone(), request: install.request.clone(), package: None });
+            }
+            (OpKind::Uninstall, Spec::Name(name)) => {
+                if installed.iter().any(|row| row.name == *name && npm_of(row).is_some()) {
+                    work.removed.push(PackageName::parse(name).map_err(|error| refusal("invalid_spec", error.to_string()))?);
+                    work.named.insert(name.clone());
+                }
+            }
+            (OpKind::Upgrade | OpKind::Downgrade, Spec::Name(name) | Spec::NameAt(name, _)) => {
+                let Some((row, npm)) = installed.iter().find(|row| row.name == *name).and_then(|row| Some((row, npm_of(row)?))) else {
+                    continue;
+                };
+                if row.origin == Origin::App.as_str() {
+                    return Err(refusal("package_origin_app", format!("{name} comes from the app; change it with a deploy")));
+                }
+                let request = match (request.kind, spec) {
+                    (OpKind::Downgrade, Spec::NameAt(_, version)) => exact_request(version)?,
+                    (OpKind::Downgrade, _) => return Err(exact_request("").unwrap_err()),
+                    (_, Spec::NameAt(_, text)) => {
+                        Request::parse_optional(Some(text)).map_err(|error| refusal(error.code, error.message))?
+                    }
+                    _ => Request::parse_optional(range_of(row).as_deref()).map_err(|error| refusal(error.code, error.message))?,
+                };
+                let package = PackageName::parse(name).map_err(|error| refusal("invalid_spec", error.to_string()))?;
+                let npm = NpmName::parse(&npm).map_err(|error| refusal(error.code, error.message))?;
+                work.asked.push(Asked { npm, request, package: Some(package) });
+                work.named.insert(name.clone());
+            }
+            _ => {}
+        }
+    }
+    Ok(work)
+}
+
+/// The text of the stored range of a request (ruling 21): the range as it was written, a tag as the range of its version.
+fn stored_range(request: &Request, version: &str) -> String {
+    match request {
+        Request::Range(range) => range.as_str().to_string(),
+        Request::Tag(_) => peer_range(version),
+    }
+}
+
+/// The range of a package that no command named a range for: `^<version>`, and `=<version>` for a pre-release.
+fn peer_range(version: &str) -> String {
+    if NpmVersion::parse(version).is_ok_and(|parsed| parsed.is_pre_release()) { format!("={version}") } else { format!("^{version}") }
+}
+
+fn reason_text(reason: &ChosenReason) -> String {
+    match reason {
+        ChosenReason::Asked => "asked".to_string(),
+        ChosenReason::PeerOf(name) => format!("peer of {name}"),
+    }
+}
+
+/// The key of a lock row.
+fn key_of(row: &LockRow) -> (String, String) {
+    (row.name.clone(), row.version.clone())
+}
+
+fn keys_json(rows: &BTreeSet<(String, String)>) -> Value {
+    Value::Array(rows.iter().map(|(name, version)| json!([name, version])).collect())
+}
+
+/// The npm part of the plan JSON (ruling 22).
+fn plan_json(solution: &Solution, work: &Work, rows: &[LockRow], locked: &[LockRow], warnings: &[String]) -> Value {
+    let mut chosen: Vec<&Chosen> = solution.chosen.iter().collect();
+    chosen.sort_by(|a, b| a.package.cmp(&b.package));
+    let packages: Vec<Value> = chosen
+        .iter()
+        .map(|each| {
+            let version = each.version.as_str();
+            let integrity =
+                rows.iter().find(|row| row.name == each.npm.as_str() && row.version == version).map(|row| row.integrity.clone());
+            let range = match work.asked.iter().find(|asked| asked.npm == each.npm) {
+                Some(asked) => stored_range(&asked.request, version),
+                None => peer_range(version),
+            };
+            json!({
+                "package": each.package.as_str(),
+                "npm": each.npm.as_str(),
+                "version": version,
+                "integrity": integrity,
+                "range": range,
+                "reason": reason_text(&each.reason),
+            })
+        })
+        .collect();
+    let new: BTreeSet<(String, String)> = rows.iter().map(key_of).collect();
+    let old: BTreeSet<(String, String)> = locked.iter().map(key_of).collect();
+    json!({
+        "packages": packages,
+        "added": keys_json(&new.difference(&old).cloned().collect()),
+        "removed": keys_json(&old.difference(&new).cloned().collect()),
+        "warnings": warnings,
+    })
+}
+
+/// The stored manifest of an installed row.
+fn stored_manifest(row: &PackageRow) -> Result<CompiledManifest, PlanRefusal> {
+    serde_json::from_str(&row.manifest)
+        .map_err(|error| refusal("plan_internal_error", format!("the stored manifest of {} does not read: {error}", row.name)))
+}
+
+/// The rows of the lockfile and nothing else of the database, on a read-only open.
+fn read_lock(data: &Path) -> anyhow::Result<Vec<LockRow>> {
+    let Some(conn) = super::record::read_only(data)? else { return Ok(Vec::new()) };
+    if !super::record::has_table(&conn, "_package_lock")? {
+        return Ok(Vec::new());
+    }
+    Ok(ferrobase_data::package_lock::lock_rows_on(&conn)?)
+}
+
+/// The Rust packages of the binary that `rows` do not install, as the candidates of the solve.
+fn available_rust(rows: &[PackageRow], rust: &RustPackages) -> Result<Vec<AvailableRust>, PlanRefusal> {
+    let mut available = Vec::new();
+    for name in rust.names() {
+        if rows.iter().any(|row| row.name == name) {
+            continue;
+        }
+        let Some(package) = rust.find(name) else { continue };
+        let manifest = ferrobase_packages::rust::compile_rust(package.decl())
+            .map_err(|error| refusal(error.code, format!("{}: {}", error.file, error.message)))?;
+        available.push(AvailableRust { manifest });
+    }
+    Ok(available)
+}
+
+fn plan_blocking(
+    source: &NpmSource,
+    request: &OpRequest,
+    installed: &[PackageRow],
+    rust: &RustPackages,
+) -> Result<Option<NpmPlan>, PlanRefusal> {
+    let work = classify(request, installed)?;
+    if work.asked.is_empty() && work.removed.is_empty() {
+        return Ok(None);
+    }
+    let binary = PackageVersion::parse(env!("CARGO_PKG_VERSION")).map_err(|error| refusal("plan_internal_error", error.to_string()))?;
+    let removed_names: BTreeSet<&str> = work.removed.iter().map(PackageName::as_str).collect();
+    let staying: Vec<&PackageRow> =
+        installed.iter().filter(|row| !work.named.contains(&row.name) && !removed_names.contains(row.name.as_str())).collect();
+    let solution = if work.asked.is_empty() {
+        Solution { chosen: Vec::new(), rust: Vec::new(), warnings: Vec::new() }
+    } else {
+        let fixed = staying.iter().map(|row| Ok(Fixed { manifest: stored_manifest(row)? })).collect::<Result<Vec<_>, PlanRefusal>>()?;
+        let available = available_rust(installed, rust)?;
+        let input = SolveInput { binary: &binary, fixed: &fixed, available_rust: &available, asked: &work.asked, removed: &work.removed };
+        let mut index = source.clone();
+        solve(&input, &mut index).map_err(|error| PlanRefusal { code: error.code, details: vec![error.text] })?
+    };
+
+    let mut roots = Vec::with_capacity(solution.chosen.len());
+    for each in &solution.chosen {
+        let packument = source.read_packument(&each.npm).map_err(|error| refusal(error.code, error.message))?;
+        let meta = packument
+            .versions
+            .get(each.version.as_str())
+            .ok_or_else(|| refusal("npm_no_version", format!("the registry has no version {} of {}", each.version, each.npm.as_str())))?;
+        roots.push(DepsRoot { package: each.package.clone(), npm: each.npm.clone(), meta: meta.clone() });
+    }
+    let kept: Vec<PackageName> = staying
+        .iter()
+        .filter(|row| is_operator_npm(row))
+        .map(|row| PackageName::parse(&row.name).map_err(|error| refusal("plan_internal_error", error.to_string())))
+        .collect::<Result<_, _>>()?;
+    let mut package_npm_names: BTreeSet<NpmName> =
+        staying.iter().filter_map(|row| npm_of(row)).filter_map(|text| NpmName::parse(&text).ok()).collect();
+    package_npm_names.extend(solution.chosen.iter().map(|each| each.npm.clone()));
+    let manifests = staying.iter().map(|row| stored_manifest(row)).collect::<Result<Vec<_>, _>>()?;
+    for manifest in manifests.iter().chain(solution.chosen.iter().map(|each| &each.manifest)) {
+        package_npm_names.extend(manifest.peer_sources.values().filter_map(|text| NpmName::parse(text).ok()));
+    }
+    let pins = crate::app::npm_pins(source.app()).map_err(|error| refusal("plan_internal_error", format!("{error:#}")))?;
+    let locked = read_lock(source.data()).map_err(|error| refusal("storage", format!("{error:#}")))?;
+    let platform = Platform::current();
+    let input =
+        DepsInput { roots: &roots, pins: &pins, locked: &locked, kept: &kept, package_npm_names: &package_npm_names, platform: &platform };
+    let mut meta = source.clone();
+    let resolved = resolve_deps(&input, &mut meta).map_err(|error| PlanRefusal { code: error.code, details: error.details })?;
+    let mut warnings = solution.warnings.clone();
+    warnings.extend(resolved.warnings.iter().cloned());
+    warnings.sort();
+    let json = plan_json(&solution, &work, &resolved.rows, &locked, &warnings);
+    Ok(Some(NpmPlan { chosen: solution.chosen, rust: solution.rust, rows: resolved.rows, json, warnings }))
+}
+
+/// The npm part of the plan of `request`: `None` when the request has no npm work. Reads the registry and puts the tarball
+/// of each solved manifest in the store.
+///
+/// # Errors
+/// The refusal of the request (`package_installed`, `npm_version_needed`, `package_origin_app`), of the solve (`no_solution`,
+/// `package_name_taken`, `npm_integrity_mismatch`, ...) or of the resolve (`npm_peer_conflict`, `npm_platform`, ...).
+pub(crate) async fn plan_npm(
+    source: &NpmSource,
+    request: &OpRequest,
+    installed: &[PackageRow],
+    rust: &RustPackages,
+) -> Result<Option<NpmPlan>, PlanRefusal> {
+    let (source, request, installed, rust) = (source.clone(), request.clone(), installed.to_vec(), rust.clone());
+    tokio::task::spawn_blocking(move || plan_blocking(&source, &request, &installed, &rust))
+        .await
+        .map_err(|error| refusal("plan_internal_error", format!("the npm plan did not finish: {error}")))?
+}
+
+/// The directory of the module tree of the package `package` of `plan`: the link `sources/<package>/<version>`.
+fn root_rows(plan: &NpmPlan) -> Vec<(&Chosen, &LockRow)> {
+    plan.chosen
+        .iter()
+        .filter_map(|each| {
+            let row = plan.rows.iter().find(|row| row.name == each.npm.as_str() && row.version == each.version.as_str())?;
+            Some((each, row))
+        })
+        .collect()
+}
+
+/// Gives each new npm package a package directory that holds only its own files (no dependencies), and the link in
+/// `sources/`: the manifest, the schema and the migration files of the plan load from it. The build replaces it with the
+/// full tree. A link or an entry that the lock does not name is removed by the trim.
+///
+/// # Errors
+/// A store entry that is not there, or a write of the tree that fails.
+pub(crate) fn scratch_npm(source: &NpmSource, plan: &NpmPlan) -> anyhow::Result<()> {
+    let modules = Modules::open(source.data())?;
+    let alone: Vec<LockRow> = root_rows(plan)
+        .into_iter()
+        .map(|(_, row)| LockRow { dependencies: "{}".to_string(), peers: "{}".to_string(), ..row.clone() })
+        .collect();
+    modules.materialize(source.store(), &alone, source.app())?;
+    link_roots(&modules, plan)?;
+    Ok(())
+}
+
+/// The link `sources/<package>/<version>` of each new npm package, and the directories that they name.
+fn link_roots(modules: &Modules, plan: &NpmPlan) -> anyhow::Result<Vec<(PackageName, PathBuf)>> {
+    let mut linked = Vec::new();
+    for (each, _) in root_rows(plan) {
+        let version = NpmVersion::parse(each.version.as_str()).map_err(|error| anyhow::anyhow!("{error}"))?;
+        let dir = modules.package_dir(&each.npm, &version);
+        let link = modules.link_source(&each.package, each.version.as_str(), &dir)?;
+        linked.push((each.package.clone(), link));
+    }
+    Ok(linked)
+}
+
+/// Step 2: puts the tarball of each lock row of the new set in the store, with its integrity checked.
+///
+/// # Errors
+/// The code and the text of the first failure: a fetch code, `npm_integrity_mismatch`, a tarball code, `storage`.
+pub(crate) async fn fetch_npm(source: &NpmSource, plan: &NpmPlan) -> Result<(), OpRefused> {
+    let (source, rows) = (source.clone(), plan.rows.clone());
+    let fetch = move || -> Result<(), OpRefused> {
+        for row in &rows {
+            let name = NpmName::parse(&row.name).map_err(|error| OpRefused::new(error.code, error.message))?;
+            let integrity = Integrity::parse(&row.integrity).map_err(|error| OpRefused::new(error.code, error.message))?;
+            source.put_tarball(&name, &integrity, &row.resolved).map_err(|error| OpRefused::new(error.code, error.text))?;
+        }
+        Ok(())
+    };
+    tokio::task::spawn_blocking(fetch).await.map_err(|error| OpRefused::new("storage", format!("the fetch did not finish: {error}")))?
+}
+
+/// Step 3: the module tree of the new set and the links in `sources/`. Gives the package and the link of each new npm
+/// package.
+///
+/// # Errors
+/// The error of the module tree (`package_store_missing`, `npm_case_conflict`, a write that fails).
+pub(crate) async fn build_npm(source: &NpmSource, plan: &NpmPlan) -> anyhow::Result<Vec<(PackageName, PathBuf)>> {
+    let (source, plan) = (source.clone(), plan.clone());
+    let build = move || -> anyhow::Result<Vec<(PackageName, PathBuf)>> {
+        let modules = Modules::open(source.data())?;
+        modules.materialize(source.store(), &plan.rows, source.app())?;
+        link_roots(&modules, &plan)
+    };
+    tokio::task::spawn_blocking(build).await?
+}
+
+/// The lock rows that the hold writes: the rows of the plan, or `locked` when the operation has no npm plan.
+#[must_use]
+pub(crate) fn lock_rows_of(plan: Option<&NpmPlan>, locked: &[LockRow]) -> Vec<LockRow> {
+    plan.map_or_else(|| locked.to_vec(), |plan| plan.rows.clone())
+}
+
+/// The lock rows of the database of `data`, for the plan that reads them (and the hold compares them again).
+///
+/// # Errors
+/// The database cannot be read.
+pub(crate) fn locked_rows(data: &Path) -> anyhow::Result<Vec<LockRow>> {
+    read_lock(data)
+}
+
+/// The end of an operation with npm work: makes the module tree of the lock rows that the database holds now (so that
+/// after a failed operation the tree of the last good state comes back), then deletes each store entry and each module entry
+/// that no lock row names, each link in `sources/` that no operator row of `_packages` names, and the scratch directories.
+/// Blocks; the caller holds the lock of the data directory.
+///
+/// # Errors
+/// The database cannot be read; the tree cannot be made (the delete is then skipped); a delete fails.
+pub(crate) fn trim_npm(data: &Path, app: &Path) -> anyhow::Result<()> {
+    let Some(conn) = super::record::read_only(data)? else { return Ok(()) };
+    if !super::record::has_table(&conn, "_package_lock")? {
+        return Ok(());
+    }
+    let lock = ferrobase_data::package_lock::lock_rows_on(&conn)?;
+    let keep_sources: Vec<(String, String)> =
+        ferrobase_data::packages::rows_on(&conn)?.into_iter().filter(is_operator_npm).map(|row| (row.name, row.version)).collect();
+    drop(conn);
+    let store = Store::open(data)?;
+    let modules = Modules::open(data)?;
+    modules.materialize(&store, &lock, app)?;
+    let mut keep = BTreeSet::new();
+    for row in &lock {
+        keep.extend(Integrity::parse(&row.integrity).map_err(|error| anyhow::anyhow!("{error}"))?.hexes());
+    }
+    store.trim(&keep)?;
+    modules.trim(&lock, &keep_sources)?;
+    Ok(())
+}
+
+/// The sources of the new rows of an operation (ruling 21) by package name, for the changes of the planner.
+pub(crate) fn changes_of(plan: &NpmPlan) -> BTreeMap<String, (CompiledManifest, String)> {
+    plan.chosen
+        .iter()
+        .filter_map(|each| Some((each.package.as_str().to_string(), (each.manifest.clone(), plan.source_json(each.package.as_str())?))))
+        .collect()
+}

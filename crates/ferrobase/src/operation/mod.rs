@@ -3,6 +3,7 @@ pub(crate) mod base_set;
 #[cfg(feature = "test-support")]
 pub mod fault;
 pub(crate) mod live;
+pub(crate) mod npm;
 pub mod record;
 pub mod request;
 pub mod steps;

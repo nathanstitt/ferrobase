@@ -433,7 +433,7 @@ impl Operations {
         };
         let mut specs = Vec::with_capacity(arguments.specs.len());
         for text in &arguments.specs {
-            match Spec::parse(text) {
+            match Spec::parse(kind, text) {
                 Ok(spec) => specs.push(spec),
                 Err(text) => return Ok(refusal(&OpRefused::of_text(&text, "invalid_spec"))),
             }
@@ -538,7 +538,7 @@ impl Operations {
         let mut dir = self.dir();
         let (app_dir, data) = (self.parts.app_dir.clone(), self.parts.data.clone());
         let operator = context.live.current().operator.clone();
-        let app = crate::app::App::load(&app_dir, &dir.auth.manager_roles, self.parts.rust_packages.clone(), &operator)
+        let app = crate::app::App::load_in(&app_dir, &data, &dir.auth.manager_roles, self.parts.rust_packages.clone(), &operator)
             .await
             .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
         crate::rust_runtime::check_paths(&app).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "path_conflict"))?;

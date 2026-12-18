@@ -1,0 +1,741 @@
+//! Package operations from npm with no server (plan 4g, Task 13): `ferrobase package install|upgrade|downgrade|uninstall`
+//! of a package that a registry serves. Each test starts a `FakeRegistry` in the test process and runs the real binary on a
+//! copy of `tests/fixtures/ops` with `FERROBASE_PACKAGES_NPM_REGISTRY=<the fake>` (loopback http is allowed, ruling 13).
+//!
+//! The registry serves `@acme/crm` (package `crm`: collection `deals`, migration `0001`, and from 1.1.0 `0002` with a
+//! down; a route that imports `debug`; 1.0.0 depends on `debug@^4` only, 1.1.0 and 2.0.0 on `debug@^4` and `nanoid@^5`;
+//! 2.0.0 needs `calendar: ^2` with `peerSources`), `@acme/calendar` (1.0.0, 2.0.0; 2.0.0 asks `capabilities.fetch`),
+//! `@acme/todo` (a dependency on `debug@^4`), `debug` 4.0.0 (on `ms@^2`), `ms` 2.0.0 and 2.1.0, `nanoid` 5.0.0.
+//!
+//! Test rules: no sleep, no poll, no time bound, no random input, no fixed port. Data and app directories are `tempdir`s
+//! with mode 0700; a test waits on the exit of a process or the ready line.
+#[allow(dead_code, reason = "this binary uses a part of the helpers")]
+mod common;
+#[path = "common/dev.rs"]
+#[allow(dead_code, reason = "the harness of the dev session is shared; this file uses only the app copy")]
+mod dev;
+#[path = "common/dev_server.rs"]
+#[allow(dead_code, reason = "this binary uses a part of the harness of `ferrobase dev`")]
+mod dev_server;
+
+use std::{
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use common::{copy_dir, exit_output, ferrobase, start_app};
+use ferrobase_packages::npm::{
+    Integrity,
+    fake::{FakePackage, FakeRegistry, FakeVersion, RawEntry, raw_tgz},
+    store::make_writable_for_tests,
+};
+use serde_json::{Value, json};
+
+const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ops");
+
+/// A directory with mode 0700.
+fn private_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+fn bytes(text: &str) -> Vec<u8> {
+    text.as_bytes().to_vec()
+}
+
+// ---- the packages of the fake registry ----
+
+fn manifest_ts(name: &str, version: &str, peers: &str, more: &str) -> String {
+    format!(
+        "import {{ defineManifest }} from '@ferrobase/client/manifest'\n\nexport default defineManifest({{\n    name: '{name}',\n    version: '{version}',\n    description: 'A package of the npm tests',\n    peerVersions: {{ ferrobase: '*', demo: '^1'{peers} }},\n{more}}})\n"
+    )
+}
+
+const DEALS_1: &str = "import { collection, defineSchema, text } from '@ferrobase/client/schema'\nimport { and } from '@ferrobase/client/schema'\n\nexport default defineSchema({\n    deals: collection({\n        fields: { title: text({ required: true }) },\n        rules: { read: () => and(), create: () => and(), update: () => and(), delete: () => and() },\n    }),\n})\n";
+const DEALS_2: &str = "import { and, collection, defineSchema, text } from '@ferrobase/client/schema'\n\nexport default defineSchema({\n    deals: collection({\n        fields: { title: text({ required: true }), note: text() },\n        rules: { read: () => and(), create: () => and(), update: () => and(), delete: () => and() },\n    }),\n})\n";
+const INIT: &str = "-- ferrobase migration, format 1\n-- up\nCREATE TABLE \"crm_deals\" (\n    \"id\" TEXT PRIMARY KEY NOT NULL,\n    \"title\" TEXT NOT NULL,\n    \"_version\" INTEGER NOT NULL DEFAULT 1,\n    \"_seq\" INTEGER NOT NULL DEFAULT 0\n) STRICT;\nCREATE INDEX \"ix_crm_deals:_seq\" ON \"crm_deals\" (\"_seq\");\n-- down\n-- This step loses the data of: crm_deals\nDROP TABLE \"crm_deals\";\n";
+const NOTE: &str = "-- ferrobase migration, format 1\n-- up\nALTER TABLE \"crm_deals\" ADD COLUMN \"note\" TEXT;\n-- down\n-- This step loses the data of: crm_deals.note\nCREATE TABLE \"_new_crm_deals\" (\n    \"id\" TEXT PRIMARY KEY NOT NULL,\n    \"title\" TEXT NOT NULL,\n    \"_version\" INTEGER NOT NULL DEFAULT 1,\n    \"_seq\" INTEGER NOT NULL DEFAULT 0\n) STRICT;\nINSERT INTO \"_new_crm_deals\" (\"id\", \"title\", \"_version\", \"_seq\")\nSELECT \"id\", \"title\", \"_version\", \"_seq\" FROM \"crm_deals\";\nDROP TABLE \"crm_deals\";\nALTER TABLE \"_new_crm_deals\" RENAME TO \"crm_deals\";\nCREATE INDEX \"ix_crm_deals:_seq\" ON \"crm_deals\" (\"_seq\");\n";
+
+fn file(path: &str, text: &str) -> (String, Vec<u8>) {
+    (path.to_string(), bytes(text))
+}
+
+fn package_json(npm: &str, version: &str) -> (String, Vec<u8>) {
+    file("package.json", &format!("{{\"name\":\"{npm}\",\"version\":\"{version}\",\"main\":\"index.js\"}}"))
+}
+
+fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter().map(|(name, range)| ((*name).to_string(), (*range).to_string())).collect()
+}
+
+fn crm_version(version: &str) -> FakeVersion {
+    let later = version != "1.0.0";
+    let (peers, more) =
+        if version == "2.0.0" { (", calendar: '^2'", "    peerSources: { calendar: '@acme/calendar' },\n") } else { ("", "") };
+    let mut files = vec![
+        package_json("@acme/crm", version),
+        file("manifest.ts", &manifest_ts("crm", version, peers, more)),
+        file("schema.ts", if later { DEALS_2 } else { DEALS_1 }),
+        file("migrations/0001_init.sql", INIT),
+        file(
+            "server/index.ts",
+            if later {
+                "import { routes } from 'ferrobase:server'\nimport debug from 'debug'\nimport { id } from 'nanoid'\nroutes.get('/hello', async () => new Response(`crm ${debug.tag} ${id}`), { public: true })\n"
+            } else {
+                "import { routes } from 'ferrobase:server'\nimport debug from 'debug'\nroutes.get('/hello', async () => new Response(`crm ${debug.tag}`), { public: true })\n"
+            },
+        ),
+    ];
+    if later {
+        files.push(file("migrations/0002_note.sql", NOTE));
+    }
+    let dependencies = if later { pairs(&[("debug", "^4"), ("nanoid", "^5")]) } else { pairs(&[("debug", "^4")]) };
+    FakeVersion { version: version.to_string(), files, dependencies, ..FakeVersion::default() }
+}
+
+fn calendar_version(version: &str) -> FakeVersion {
+    let capabilities = if version == "2.0.0" { "    capabilities: { fetch: ['127.0.0.1'] },\n" } else { "" };
+    let files = vec![package_json("@acme/calendar", version), file("manifest.ts", &manifest_ts("calendar", version, "", capabilities))];
+    FakeVersion { version: version.to_string(), files, ..FakeVersion::default() }
+}
+
+fn plain(npm: &str, version: &str, dependencies: &[(&str, &str)], source: &str) -> FakeVersion {
+    FakeVersion {
+        version: version.to_string(),
+        files: vec![package_json(npm, version), file("index.js", source)],
+        dependencies: pairs(dependencies),
+        ..FakeVersion::default()
+    }
+}
+
+fn package(name: &str, versions: Vec<FakeVersion>, latest: &str) -> FakePackage {
+    FakePackage { name: name.to_string(), versions, dist_tags: vec![("latest".to_string(), latest.to_string())], tarball_base: None }
+}
+
+/// The package `@acme/<slug>` with a manifest named `package` and the dependencies `dependencies`.
+fn simple(slug: &str, package_name: &str, version: &str, peers: &str, dependencies: &[(&str, &str)]) -> FakePackage {
+    let npm = format!("@acme/{slug}");
+    let files = vec![package_json(&npm, version), file("manifest.ts", &manifest_ts(package_name, version, peers, ""))];
+    let latest = version.to_string();
+    let version = FakeVersion { version: latest.clone(), files, dependencies: pairs(dependencies), ..FakeVersion::default() };
+    package(&npm, vec![version], &latest)
+}
+
+fn libraries() -> Vec<FakePackage> {
+    vec![
+        package(
+            "debug",
+            vec![plain("debug", "4.0.0", &[("ms", "^2")], "import ms from 'ms'\nexport default { tag: 'debug-4.0.0+' + ms.tag }\n")],
+            "4.0.0",
+        ),
+        package(
+            "ms",
+            vec![
+                plain("ms", "2.0.0", &[], "export default { tag: 'ms-2.0.0' }\n"),
+                plain("ms", "2.1.0", &[], "export default { tag: 'ms-2.1.0' }\n"),
+            ],
+            "2.1.0",
+        ),
+        package("nanoid", vec![plain("nanoid", "5.0.0", &[], "export const id = 'nanoid-5.0.0'\n")], "5.0.0"),
+    ]
+}
+
+fn acme() -> Vec<FakePackage> {
+    vec![
+        package("@acme/crm", vec![crm_version("1.0.0"), crm_version("1.1.0"), crm_version("2.0.0")], "1.1.0"),
+        package("@acme/calendar", vec![calendar_version("1.0.0"), calendar_version("2.0.0")], "2.0.0"),
+        package(
+            "@acme/todo",
+            vec![FakeVersion {
+                version: "1.0.0".to_string(),
+                files: vec![package_json("@acme/todo", "1.0.0"), file("manifest.ts", &manifest_ts("todo", "1.0.0", "", ""))],
+                dependencies: pairs(&[("debug", "^4")]),
+                ..FakeVersion::default()
+            }],
+            "1.0.0",
+        ),
+    ]
+}
+
+async fn registry() -> FakeRegistry {
+    let mut all = libraries();
+    all.extend(acme());
+    FakeRegistry::start(all).await
+}
+
+// ---- the harness ----
+
+/// A copy of the fixture (the app and the operator directories) and a data directory where the app started once.
+struct Fixture {
+    root: tempfile::TempDir,
+    data: tempfile::TempDir,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // The store holds read-only entries; the directory must be removable.
+        let _ = make_writable_for_tests(self.data.path());
+    }
+}
+
+impl Fixture {
+    fn started() -> Fixture {
+        let root = private_dir();
+        copy_dir(Path::new(FIXTURE), root.path());
+        let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
+        std::os::unix::fs::symlink(modules, root.path().join("app/node_modules")).unwrap();
+        let fixture = Fixture { root, data: private_dir() };
+        drop(start_app(&fixture.app(), fixture.data()));
+        fixture
+    }
+
+    fn app(&self) -> PathBuf {
+        self.root.path().join("app")
+    }
+
+    fn data(&self) -> &Path {
+        self.data.path()
+    }
+
+    /// `ferrobase package <args> --app <app> --data <data> --json`, with `env` in the environment of the child.
+    fn op(&self, args: &[&str], env: &[(&str, String)]) -> Run {
+        let mut command = ferrobase(&["package"]);
+        command.args(args).arg("--app").arg(self.app()).arg("--data").arg(self.data()).arg("--json");
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        Run::of(&mut command)
+    }
+
+    /// What a refusal must leave as it was: the database file and its WAL, the rows of `_package_ops`, the lock and the
+    /// package rows.
+    fn state(&self) -> Vec<Vec<String>> {
+        let digest = |bytes: Vec<u8>| data_encoding::HEXLOWER.encode(&<sha2::Sha256 as sha2::Digest>::digest(bytes));
+        let db = digest(std::fs::read(self.data().join("db/data.sqlite")).unwrap());
+        let conn = database(self.data());
+        let mut all = vec![vec![db]];
+        all.extend(strings(&conn, "SELECT id, kind, state FROM _package_ops ORDER BY rowid", []));
+        all.extend(strings(&conn, "SELECT name, version FROM _package_lock ORDER BY name, version", []));
+        all.extend(strings(&conn, "SELECT name, version, source FROM _packages ORDER BY name", []));
+        all
+    }
+
+    /// The names of the entries of the store, of the module tree and of `sources/`: what the trim leaves.
+    fn tree(&self) -> (Vec<PathBuf>, Vec<String>, Vec<PathBuf>) {
+        let packages = self.data().join("packages");
+        let relative = |paths: Vec<PathBuf>| paths.into_iter().map(|path| path.strip_prefix(&packages).unwrap().to_path_buf()).collect();
+        let modules = std::fs::read_dir(packages.join("modules"))
+            .map(|entries| {
+                let mut names: Vec<String> = entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|name| name != "tmp" && !name.starts_with('.'))
+                    .collect();
+                names.sort();
+                names
+            })
+            .unwrap_or_default();
+        (relative(entries_below(&packages.join("store/sha512"), 3)), modules, relative(entries_below(&packages.join("sources"), 2)))
+    }
+}
+
+/// The paths `depth` levels below `dir`, sorted.
+fn entries_below(dir: &Path, depth: usize) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut found = Vec::new();
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if depth <= 1 {
+            found.push(path);
+        } else {
+            found.extend(entries_below(&path, depth - 1));
+        }
+    }
+    found.sort();
+    found
+}
+
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    fn of(command: &mut Command) -> Run {
+        let output = exit_output(command);
+        Run {
+            code: output.status.code(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+        }
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.stdout)
+            .unwrap_or_else(|e| panic!("stdout is not one JSON document ({e}): {}\nstderr: {}", self.stdout, self.stderr))
+    }
+
+    /// The JSON of an operation that ended `done`.
+    fn done(&self) -> Value {
+        let value = self.json();
+        assert_eq!((self.code, value["state"].as_str()), (Some(0), Some("done")), "{}\nstderr: {}", self.stdout, self.stderr);
+        value
+    }
+
+    /// The JSON of a refusal, whose code is `code`.
+    fn refused(&self, code: &str) -> Value {
+        let value = self.json();
+        assert_eq!((self.code, value["status"].as_str()), (Some(1), Some("error")), "{}\nstderr: {}", self.stdout, self.stderr);
+        assert_eq!(value["code"], code, "{}\nstderr: {}", self.stdout, self.stderr);
+        value
+    }
+}
+
+fn database(data: &Path) -> rusqlite::Connection {
+    ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+}
+
+fn strings(conn: &rusqlite::Connection, sql: &str, bound: impl rusqlite::Params) -> Vec<Vec<String>> {
+    let mut statement = conn.prepare(sql).unwrap();
+    let width = statement.column_count();
+    statement
+        .query_map(bound, |row| (0..width).map(|index| row.get::<_, Option<String>>(index).map(Option::unwrap_or_default)).collect())
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The (name, kind, origin, version, source) of the row of `name` in `_packages`.
+fn package_row(data: &Path, name: &str) -> Vec<Vec<String>> {
+    strings(&database(data), "SELECT name, kind, origin, version, source FROM _packages WHERE name = ?1", [name])
+}
+
+/// The `name@version` of each row of the lock.
+fn lock(data: &Path) -> Vec<String> {
+    strings(&database(data), "SELECT name || '@' || version FROM _package_lock ORDER BY name, version", [])
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect()
+}
+
+fn registry_env(registry: &FakeRegistry) -> Vec<(&'static str, String)> {
+    vec![("FERROBASE_PACKAGES_NPM_REGISTRY", registry.url()), ("FERROBASE_FETCH_ALLOW_CIDR", "127.0.0.0/8".to_string())]
+}
+
+fn columns(data: &Path, table: &str) -> Vec<String> {
+    strings(&database(data), "SELECT name FROM pragma_table_info(?1) ORDER BY name", [table])
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect()
+}
+
+// ---- N1 ----
+
+/// N1: a dry run reads the registry, prints the plan with its `npm` part, and leaves nothing: no row, no store entry, no
+/// module entry, no link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dry_run_plans_and_leaves_nothing() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    let before = fixture.state();
+    let run = fixture.op(&["install", "@acme/crm@^1", "--dry-run"], &registry_env(&registry));
+    let value = run.json();
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(value["operation"], Value::Null, "{value}");
+    let npm = &value["plan"]["npm"];
+    let integrity = npm["packages"][0]["integrity"].as_str().unwrap_or_default().to_string();
+    assert!(integrity.starts_with("sha512-"), "{value}");
+    assert_eq!(
+        npm["packages"],
+        json!([{"package": "crm", "npm": "@acme/crm", "version": "1.1.0", "integrity": integrity, "range": "^1", "reason": "asked"}]),
+        "{value}"
+    );
+    assert_eq!(npm["added"], json!([["@acme/crm", "1.1.0"], ["debug", "4.0.0"], ["ms", "2.1.0"], ["nanoid", "5.0.0"]]), "{value}");
+    assert_eq!(npm["removed"], json!([]), "{value}");
+    assert_eq!(value["plan"]["up"], json!([["crm", "0001_init"], ["crm", "0002_note"]]), "{value}");
+    assert!(!value.to_string().contains("resolved"), "the plan has no URL of a tarball: {value}");
+    assert!(!value.to_string().contains("127.0.0.1"), "{value}");
+    assert_eq!(fixture.state(), before, "a dry run writes nothing");
+    assert_eq!(fixture.tree(), (Vec::new(), Vec::new(), Vec::new()), "the trim leaves no entry that the lock does not name");
+    assert!(package_row(fixture.data(), "crm").is_empty());
+}
+
+// ---- N2 ----
+
+/// N2: an install from npm by its tag records the row, the lock and the files; the next start serves the route that
+/// imports a dependency.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_install_records_the_package_and_its_lock() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    let value = fixture.op(&["install", "@acme/crm"], &registry_env(&registry)).done();
+    assert_eq!(value["plan"]["npm"]["packages"][0]["range"], "^1.1.0", "a tag is stored as a range of its version: {value}");
+
+    let rows = package_row(fixture.data(), "crm");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0][..4], ["crm", "js", "operator", "1.1.0"]);
+    let source: Value = serde_json::from_str(&rows[0][4]).unwrap();
+    assert_eq!(source["npm"], "@acme/crm");
+    assert_eq!(source["range"], "^1.1.0");
+    assert!(source["integrity"].as_str().unwrap().starts_with("sha512-"), "{source}");
+    assert_eq!(lock(fixture.data()), ["@acme/crm@1.1.0", "debug@4.0.0", "ms@2.1.0", "nanoid@5.0.0"]);
+    let roots = strings(&database(fixture.data()), "SELECT name FROM _package_lock WHERE package IS NOT NULL", []);
+    assert_eq!(roots, [vec!["@acme/crm".to_string()]]);
+    assert_eq!(columns(fixture.data(), "crm_deals"), ["_seq", "_version", "id", "note", "title"]);
+    let ledger = strings(&database(fixture.data()), "SELECT name FROM _migrations WHERE package = 'crm' ORDER BY name", []);
+    assert_eq!(ledger, [vec!["0001_init.sql".to_string()], vec!["0002_note.sql".to_string()]]);
+
+    let (store, modules, sources) = fixture.tree();
+    assert_eq!(store.len(), 4, "one store entry for each lock row: {store:?}");
+    assert_eq!(modules.len(), 4, "one module entry for each lock row: {modules:?}");
+    assert_eq!(sources, [PathBuf::from("sources/crm/1.1.0")]);
+    assert!(fixture.data().join("packages/sources/crm/1.1.0/manifest.ts").is_file());
+    assert!(
+        !fixture.data().join("packages/ops").read_dir().is_ok_and(|mut entries| entries.next().is_some()),
+        "the build output is removed"
+    );
+
+    let server = start_app(&fixture.app(), fixture.data());
+    let answer = ureq::get(&format!("{}/api/crm/hello", server.url)).call().unwrap().into_string().unwrap();
+    assert_eq!(answer, "crm debug-4.0.0+ms-2.1.0 nanoid-5.0.0");
+}
+
+// ---- N3 ----
+
+/// N3: a version that needs a missing peer installs the peer from its `peerSources`; the peer asks a capability, so the
+/// command needs its grant. A refusal writes nothing and leaves no entry in the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_peer_is_installed_with_its_grants() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    let env = registry_env(&registry);
+    let before = fixture.state();
+    let refused = fixture.op(&["install", "@acme/crm@2"], &env).refused("grant_missing");
+    assert!(refused["details"][0].as_str().unwrap().starts_with("calendar:fetch"), "{refused}");
+    assert_eq!(fixture.state(), before);
+    assert_eq!(fixture.tree(), (Vec::new(), Vec::new(), Vec::new()), "the refusal ended with the trim");
+
+    let value = fixture.op(&["install", "@acme/crm@2", "--grant", "calendar:fetch"], &env).done();
+    let reasons: Vec<(&str, &str)> = value["plan"]["npm"]["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|each| (each["package"].as_str().unwrap(), each["reason"].as_str().unwrap()))
+        .collect();
+    assert_eq!(reasons, [("calendar", "peer of crm"), ("crm", "asked")], "{value}");
+    assert_eq!(package_row(fixture.data(), "calendar")[0][3], "2.0.0");
+    assert_eq!(package_row(fixture.data(), "crm")[0][3], "2.0.0");
+    let grants = strings(&database(fixture.data()), "SELECT grants FROM _packages WHERE name = 'calendar'", []);
+    assert!(grants[0][0].contains("127.0.0.1"), "the stored grant: {grants:?}");
+}
+
+// ---- N4 ----
+
+/// N4: `upgrade crm` takes the stored range; `upgrade crm@<req>` stores the new range; a downgrade needs an exact version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upgrade_and_a_downgrade_follow_the_stored_range() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    let env = registry_env(&registry);
+    fixture.op(&["install", "@acme/crm@1.0.0"], &env).done();
+    assert_eq!(lock(fixture.data()), ["@acme/crm@1.0.0", "debug@4.0.0", "ms@2.1.0"]);
+
+    let before = fixture.state();
+    fixture.op(&["upgrade", "crm"], &env).refused("not_an_upgrade");
+    assert_eq!(fixture.state(), before, "the stored range 1.0.0 picks the installed version");
+
+    let value = fixture.op(&["upgrade", "crm@^1"], &env).done();
+    assert_eq!(value["plan"]["up"], json!([["crm", "0002_note"]]), "{value}");
+    let source: Value = serde_json::from_str(&package_row(fixture.data(), "crm")[0][4]).unwrap();
+    assert_eq!(source["range"], "^1");
+    assert_eq!(lock(fixture.data()), ["@acme/crm@1.1.0", "debug@4.0.0", "ms@2.1.0", "nanoid@5.0.0"]);
+
+    let before = fixture.state();
+    fixture.op(&["downgrade", "crm"], &env).refused("npm_version_needed");
+    fixture.op(&["downgrade", "crm@^1.0"], &env).refused("npm_version_needed");
+    assert_eq!(fixture.state(), before);
+
+    let value = fixture.op(&["downgrade", "crm@1.0.0"], &env).done();
+    assert_eq!(value["plan"]["down"], json!([["crm", "0002_note"]]), "{value}");
+    assert_eq!(package_row(fixture.data(), "crm")[0][3], "1.0.0");
+    let source: Value = serde_json::from_str(&package_row(fixture.data(), "crm")[0][4]).unwrap();
+    assert_eq!(source["range"], "=1.0.0");
+    assert_eq!(lock(fixture.data()), ["@acme/crm@1.0.0", "debug@4.0.0", "ms@2.1.0"], "the dependency of 1.1.0 only is gone");
+    assert_eq!(columns(fixture.data(), "crm_deals"), ["_seq", "_version", "id", "title"]);
+    assert_eq!(fixture.tree().0.len(), 3, "the store holds the entries of the lock only");
+}
+
+// ---- N5 ----
+
+/// N5: a request with no solution is refused with the text of the solver; nothing changes, and the trim removes the
+/// tarball that the solver fetched for its manifest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_solution_leaves_nothing_changed() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    let env = registry_env(&registry);
+    fixture.op(&["install", "@acme/calendar@1"], &env).done();
+    let before = fixture.state();
+    let tree = fixture.tree();
+    assert_eq!(tree.0.len(), 1);
+    // calendar 1 is installed and not named, so crm 2 (which needs calendar ^2) has no solution.
+    let refused = fixture.op(&["install", "@acme/crm@2"], &env).refused("no_solution");
+    assert!(refused["message"].as_str().unwrap().contains("calendar"), "{refused}");
+    assert_eq!(fixture.state(), before, "a refusal writes nothing");
+    assert_eq!(fixture.tree(), tree, "the manifest of crm that the solver fetched is trimmed");
+}
+
+// ---- N6 ----
+
+fn hostile_registry_packages() -> Vec<FakePackage> {
+    let entry = raw_tgz(&[RawEntry::File(b"package/../escape.txt".to_vec(), b"x".to_vec())]);
+    let escape = FakeVersion {
+        version: "1.0.0".to_string(),
+        files: vec![package_json("@acme/escape", "1.0.0")],
+        integrity_override: Some(Integrity::of_bytes(&entry).to_sri()),
+        tarball_override: Some(entry),
+        ..FakeVersion::default()
+    };
+    let noint = FakeVersion {
+        version: "1.0.0".to_string(),
+        files: vec![package_json("@acme/noint", "1.0.0"), file("manifest.ts", &manifest_ts("noint", "1.0.0", "", ""))],
+        integrity_override: Some(String::new()),
+        ..FakeVersion::default()
+    };
+    vec![package("@acme/escape", vec![escape], "1.0.0"), package("@acme/noint", vec![noint], "1.0.0")]
+}
+
+/// N6: hostile bytes are refused with the codes of the npm layer, and nothing stays: a manifest tarball that is not the
+/// bytes of its integrity, an entry that leaves the package, a version with no integrity, and a dependency that is changed
+/// after the plan (the fetch step fails, the row of the operation says `failed`, and the trim runs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hostile_bytes_are_refused_and_leave_nothing() {
+    let registry = registry().await;
+    for hostile in hostile_registry_packages() {
+        registry.publish(hostile);
+    }
+    let fixture = Fixture::started();
+    let env = registry_env(&registry);
+    let before = fixture.state();
+
+    registry.replace_tarball("@acme/todo", "1.0.0", b"not the bytes of the integrity".to_vec());
+    fixture.op(&["install", "@acme/todo"], &env).refused("npm_integrity_mismatch");
+    fixture.op(&["install", "@acme/escape"], &env).refused("tarball_entry");
+    fixture.op(&["install", "@acme/noint"], &env).refused("npm_integrity_missing");
+    assert_eq!(fixture.state(), before);
+    assert_eq!(fixture.tree(), (Vec::new(), Vec::new(), Vec::new()));
+
+    // A dependency whose bytes change after its packument: the plan reads only the packuments and the manifests of the
+    // asked packages, so the failure comes in the fetch step, after the record of the operation.
+    registry.replace_tarball("ms", "2.1.0", b"changed after the plan".to_vec());
+    let run = fixture.op(&["install", "@acme/crm@1.0.0"], &env);
+    let value = run.json();
+    assert_eq!((run.code, value["state"].as_str()), (Some(1), Some("failed")), "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(value["error"]["code"], "npm_integrity_mismatch", "{value}");
+    assert_eq!(value["error"]["step"], "fetch", "{value}");
+    assert!(package_row(fixture.data(), "crm").is_empty());
+    assert!(lock(fixture.data()).is_empty());
+    assert_eq!(fixture.tree(), (Vec::new(), Vec::new(), Vec::new()), "the trim ran after the failure");
+}
+
+// ---- N7 ----
+
+/// N7: an uninstall keeps the dependencies that another package uses, and removes the rest from the lock, the store and the
+/// tree; a package that a staying package needs as a peer is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_uninstall_keeps_the_shared_dependencies() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    let env = registry_env(&registry);
+    fixture.op(&["install", "@acme/todo"], &env).done();
+    fixture.op(&["install", "@acme/crm@1"], &env).done();
+    assert_eq!(lock(fixture.data()), ["@acme/crm@1.1.0", "@acme/todo@1.0.0", "debug@4.0.0", "ms@2.1.0", "nanoid@5.0.0"]);
+
+    fixture.op(&["uninstall", "crm"], &env).done();
+    assert_eq!(lock(fixture.data()), ["@acme/todo@1.0.0", "debug@4.0.0", "ms@2.1.0"], "debug and ms are todo's too");
+    let (store, modules, sources) = fixture.tree();
+    assert_eq!(store.len(), 3, "{store:?}");
+    assert_eq!(modules.len(), 3, "{modules:?}");
+    assert_eq!(sources, [PathBuf::from("sources/todo/1.0.0")]);
+    assert!(package_row(fixture.data(), "crm").is_empty());
+    fixture.op(&["uninstall", "crm"], &env).refused("package_not_installed");
+
+    fixture.op(&["install", "@acme/crm@2", "--grant-all"], &env).done();
+    let before = fixture.state();
+    fixture.op(&["uninstall", "calendar"], &env).refused("package_required_by");
+    assert_eq!(fixture.state(), before);
+    fixture.op(&["uninstall", "todo"], &env).done();
+    assert!(!lock(fixture.data()).iter().any(|row| row.starts_with("@acme/todo")), "{:?}", lock(fixture.data()));
+}
+
+// ---- N8 ----
+
+/// N8: the name of a package is one namespace: an npm package with the name of a package of the app or of the binary is
+/// refused; an installed package is not installed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn names_are_one_namespace() {
+    let registry = registry().await;
+    // The twin of `demo` cannot have `demo` as a peer.
+    let twin = FakeVersion {
+        version: "1.0.0".to_string(),
+        files: vec![
+            package_json("@acme/demo-twin", "1.0.0"),
+            file(
+                "manifest.ts",
+                "import { defineManifest } from '@ferrobase/client/manifest'\n\nexport default defineManifest({\n    name: 'demo',\n    version: '1.0.0',\n    description: 'A package of the npm tests',\n    peerVersions: { ferrobase: '*' },\n})\n",
+            ),
+        ],
+        ..FakeVersion::default()
+    };
+    registry.publish(package("@acme/demo-twin", vec![twin], "1.0.0"));
+    registry.publish(simple("fb-twin", "fbtest", "1.0.0", "", &[]));
+    let fixture = Fixture::started();
+    let env = registry_env(&registry);
+    let before = fixture.state();
+    fixture.op(&["install", "@acme/demo-twin"], &env).refused("package_name_taken");
+    fixture.op(&["install", "@acme/fb-twin"], &env).refused("package_name_reserved_by_binary");
+    assert_eq!(fixture.state(), before);
+    assert_eq!(fixture.tree(), (Vec::new(), Vec::new(), Vec::new()));
+
+    fixture.op(&["install", "@acme/crm@1"], &env).done();
+    let before = fixture.state();
+    let requests = registry.requests().len();
+    fixture.op(&["install", "@acme/crm@1"], &env).refused("package_installed");
+    assert_eq!(registry.requests().len(), requests, "the check of an installed package comes before the registry is read");
+    assert_eq!(fixture.state(), before);
+}
+
+// ---- N9 ----
+
+/// N9: the token goes to the registry only: the tarballs come from another origin and have no `Authorization`; the token is
+/// in no output, no row of the database and no log line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_token_reaches_only_the_registry() {
+    let mut all = libraries();
+    all.extend(acme());
+    let tarballs = FakeRegistry::start(all.clone()).await;
+    let registry =
+        FakeRegistry::start(all.into_iter().map(|package| FakePackage { tarball_base: Some(tarballs.url()), ..package }).collect()).await;
+    let fixture = Fixture::started();
+    let mut env = registry_env(&registry);
+    env.push(("FERROBASE_PACKAGES_NPM_TOKEN", "test-token".to_string()));
+    let run = fixture.op(&["install", "@acme/crm@1"], &env);
+    run.done();
+    assert!(!run.stdout.contains("test-token") && !run.stderr.contains("test-token"), "{}\n{}", run.stdout, run.stderr);
+    let packuments = registry.requests();
+    assert!(!packuments.is_empty() && packuments.iter().all(|request| request.authorized), "{packuments:?}");
+    let tarball_requests = tarballs.requests();
+    assert!(!tarball_requests.is_empty() && tarball_requests.iter().all(|request| !request.any_authorization), "{tarball_requests:?}");
+    let dump = strings(&database(fixture.data()), "SELECT group_concat(plan || coalesce(error, ''), ' ') FROM _package_ops", []);
+    assert!(!dump[0][0].contains("test-token"), "{dump:?}");
+}
+
+// ---- N10 ----
+
+/// N10: `ferrobase dev` runs no package operation: the CLI shows `operations_need_serve` for an npm install too.
+#[test]
+fn dev_runs_no_npm_operation() {
+    let (dir, app, data) = dev_server::dev_copy();
+    let server = dev_server::start_dev(&app, &data, &[]);
+    let mut command = ferrobase(&["package", "install", "@acme/crm", "--json"]);
+    command.arg("--data").arg(&data);
+    Run::of(&mut command).refused("operations_need_serve");
+    drop(server);
+    drop(dir);
+}
+
+// ---- N11 ----
+
+/// N11: the packages of a scope come from the registry of the scope with the token of its host; the other packages come from
+/// the default registry and never get that token. A registry that answers 401 is `npm_auth`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_private_registry_gets_its_token() {
+    let public = FakeRegistry::start(libraries()).await;
+    let private = FakeRegistry::start(acme()).await;
+    let fixture = Fixture::started();
+    let env = vec![
+        ("FERROBASE_PACKAGES_NPM_REGISTRY", public.url()),
+        ("FERROBASE_PACKAGES_NPM_SCOPES", format!("@acme={}", private.url())),
+        ("FERROBASE_PACKAGES_NPM_TOKENS", format!("127.0.0.1:{}=test-token", private.port())),
+        ("FERROBASE_FETCH_ALLOW_CIDR", "127.0.0.0/8".to_string()),
+    ];
+    fixture.op(&["install", "@acme/crm@1"], &env).done();
+    let private_requests = private.requests();
+    assert!(!private_requests.is_empty() && private_requests.iter().all(|request| request.authorized), "{private_requests:?}");
+    let public_requests = public.requests();
+    assert!(!public_requests.is_empty() && public_requests.iter().all(|request| !request.any_authorization), "{public_requests:?}");
+
+    private.answer("/@acme%2ftodo", 401);
+    let before = fixture.state();
+    fixture.op(&["install", "@acme/todo"], &env).refused("npm_auth");
+    assert_eq!(fixture.state(), before);
+}
+
+// ---- N12 ----
+
+/// N12: the forms of a spec (ruling 7): `npm:` is npm for an install and `npm_spec` for the other kinds; a path stays a
+/// path; a text with an `@` after its first character is an npm install; a bad name or range has its own code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_forms_of_a_spec() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    let env = registry_env(&registry);
+    let before = fixture.state();
+    let refusals = [
+        (vec!["install", "npm:"], "npm_spec"),
+        (vec!["upgrade", "npm:crm"], "npm_spec"),
+        (vec!["install", "npm:@acme/crm@file:../x"], "npm_spec_unsupported"),
+        (vec!["install", "./@acme/crm"], "package_source_gone"),
+        (vec!["install", "Not A Name"], "invalid_spec"),
+        (vec!["install", "unknown-package@^1"], "npm_not_found"),
+        (vec!["upgrade", "@acme/crm"], "invalid_spec"),
+    ];
+    for (args, code) in refusals {
+        fixture.op(&args, &env).refused(code);
+        assert_eq!(fixture.state(), before, "{args:?}");
+    }
+    // `npm:` and a name with a range give the same install as the scoped form.
+    let value = fixture.op(&["install", "npm:@acme/todo@^1", "--dry-run"], &env).json();
+    assert_eq!(value["plan"]["npm"]["packages"][0]["npm"], "@acme/todo", "{value}");
+    assert_eq!(value["plan"]["npm"]["packages"][0]["range"], "^1", "{value}");
+}
+
+// ---- N13 ----
+
+/// N13: a Rust package of the binary that a version needs as a peer is installed with it (the test binary has `fbtest`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rust_peer_is_installed_with_its_dependant() {
+    let registry = registry().await;
+    registry.publish(simple("needsfb", "needsfb", "1.0.0", ", fbtest: '*'", &[]));
+    let fixture = Fixture::started();
+    let value = fixture.op(&["install", "@acme/needsfb@^1", "--grant-all"], &registry_env(&registry)).done();
+    let changes = value["plan"]["changes"].as_array().unwrap();
+    let rust = changes.iter().find(|change| change["package"] == "fbtest").unwrap_or_else(|| panic!("{value}"));
+    assert_eq!(rust["kind"], "rust", "{value}");
+    let grant = value["plan"]["grants"].as_array().unwrap().iter().find(|line| line["package"] == "fbtest");
+    assert_eq!(grant.map(|line| line["state"].clone()), Some(json!("binary")), "{value}");
+    assert_eq!(package_row(fixture.data(), "fbtest")[0][1], "rust");
+    assert_eq!(package_row(fixture.data(), "needsfb")[0][3], "1.0.0");
+}
+
+// ---- N14 ----
+
+/// N14: a token stored with `config secret set packages.npmToken` (no server running) reaches the registry of an install.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_token_reaches_the_registry() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    let mut set = ferrobase(&["config", "secret", "set", "packages.npmToken", "--value-stdin"]);
+    set.arg("--data").arg(fixture.data()).arg("--public-url").arg("http://127.0.0.1:1");
+    set.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = set.spawn().unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"test-token\n").unwrap();
+    let done = child.wait_with_output().unwrap();
+    assert!(done.status.success(), "{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+    let run = fixture.op(&["install", "@acme/crm@1"], &registry_env(&registry));
+    run.done();
+    let packuments = registry.requests();
+    assert!(!packuments.is_empty() && packuments.iter().all(|request| request.authorized), "{packuments:?}");
+}

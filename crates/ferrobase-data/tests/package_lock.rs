@@ -89,6 +89,32 @@ fn read(fx: &Fx) -> Vec<LockRow> {
     fx.db.lock_rows().unwrap()
 }
 
+/// The write needs an open transaction (the migration transaction of an operation is `BEGIN IMMEDIATE` on the
+/// connection): with none, it is refused and writes nothing; inside `BEGIN IMMEDIATE` it passes.
+#[test]
+fn a_write_needs_an_open_transaction_on_the_connection() {
+    let fx = open();
+    let rows = vec![row("debug", "4.0.0", "{}")];
+    let refused = fx.db.with_writer({
+        let rows = rows.clone();
+        move |conn| replace_lock_on(conn, &rows).map(drop)
+    });
+    assert!(matches!(refused.unwrap(), Err(rusqlite::Error::SqliteFailure(error, _)) if error.code == rusqlite::ErrorCode::ApiMisuse));
+    assert!(read(&fx).is_empty(), "a refused write leaves no row");
+    let written = fx
+        .db
+        .with_writer(move |conn| {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let change = replace_lock_on(conn, &rows)?;
+            conn.execute_batch("COMMIT")?;
+            Ok::<_, rusqlite::Error>(change)
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(written.added, [pair("debug", "4.0.0")]);
+    assert_eq!(read(&fx).len(), 1);
+}
+
 fn pair(name: &str, version: &str) -> (String, String) {
     (name.to_string(), version.to_string())
 }

@@ -13,6 +13,7 @@ use ferrobase_backup::{copy::SystemPacer, manifest::Kind, target::LocalTarget};
 use ferrobase_data::{
     CollectionName, FieldType, PackageName, PackageRow, Peers, Schema,
     grants::Grants,
+    package_lock::{LockRow, lock_rows_on, replace_lock_on},
     package_ops::{OpState, new_op_id, op_backup_on, op_begin_on, op_end_on, op_set_on},
 };
 use ferrobase_js::PoolDataSteps;
@@ -29,13 +30,18 @@ use serde_json::{Value, json};
 
 #[cfg(feature = "test-support")]
 use super::fault::{self, OpFault, TEST_GATE, hold_gate};
-use super::request::{OpKind, OpOutcome, OpRefused, OpRequest, Spec};
+use super::{
+    npm,
+    request::{OpKind, OpOutcome, OpRefused, OpRequest, Spec},
+};
 use crate::{
     AuthStart, ServerCodeFlags, Settings,
     app::{App, Origin},
     backend::{self, PRE_MIGRATION_KEEP},
     blob_source::FilesBlobSource,
     file_settings::FileSettings,
+    npm_settings::NpmSettings,
+    npm_source::{NpmPlan, NpmSource},
     seed_run::off_the_workers,
 };
 
@@ -104,9 +110,21 @@ pub(crate) struct Planned {
     pub(crate) allow_data_loss: bool,
     /// The migrations of the new set, read by the plan off the async workers: the hold runs them as its ups.
     pub(crate) migrations: Vec<PackageMigrations>,
+    /// The registry, the store and the packuments of an operation with npm work (ruling 17 of plan 4g).
+    pub(crate) npm_source: Option<NpmSource>,
+    /// The npm part of the plan: the solve, the resolve and the lock rows of the new set.
+    pub(crate) npm: Option<NpmPlan>,
+    /// The rows of the lockfile that step 1 read: the hold compares them again. `None` for an operation with no npm work.
+    pub(crate) lock_expected: Option<Vec<LockRow>>,
 }
 
 impl Planned {
+    /// The lock rows that the hold of an operation with npm work writes.
+    fn lock_change(&self) -> Option<(Vec<LockRow>, Vec<LockRow>)> {
+        let expected = self.lock_expected.as_ref()?;
+        Some((expected.clone(), npm::lock_rows_of(self.npm.as_ref(), expected)))
+    }
+
     /// The packages that the operation uninstalls.
     pub(crate) fn uninstalled(&self) -> Vec<PackageName> {
         self.removals.iter().map(|removal| removal.package.clone()).collect()
@@ -117,7 +135,7 @@ impl Planned {
         let hold =
             HoldPlan::of(&self.rows, &self.ledger, &self.downs, &self.removals, &self.new_app, &self.record_rows, self.migrations.clone());
         let loss_downs = if self.allow_data_loss { Vec::new() } else { self.downs.clone() };
-        HoldPlan { backup: self.data_change, loss_downs, ..hold }
+        HoldPlan { backup: self.data_change, loss_downs, lock: self.lock_change(), ..hold }
     }
 }
 
@@ -139,6 +157,9 @@ pub(crate) struct HoldPlan {
     /// The downs of a downgrade with no `--allow-data-loss`: the hold counts their losses again, before the backup and the
     /// first write, and refuses the operation when a row is now lost (I2 of the final review). Empty: no check.
     loss_downs: Vec<LedgerDown>,
+    /// The lock rows that the plan read and the lock rows that the transaction writes (ruling 17 of plan 4g): the
+    /// transaction compares the first with the table and replaces the table with the second. `None`: no npm work.
+    lock: Option<(Vec<LockRow>, Vec<LockRow>)>,
 }
 
 impl HoldPlan {
@@ -168,6 +189,7 @@ impl HoldPlan {
             record_rows: record_rows.to_vec(),
             backup: true,
             loss_downs: Vec::new(),
+            lock: None,
         }
     }
 }
@@ -258,25 +280,32 @@ fn operator_row(manifest: &CompiledManifest, source: String, old: Option<&Packag
 
 /// True when the files of the installed package of `row` are gone: a local directory with no manifest, or a Rust package
 /// that the binary lacks.
-fn files_gone(row: &PackageRow, rust: &RustPackages) -> bool {
+fn files_gone(row: &PackageRow, rust: &RustPackages, data: &Path) -> bool {
     match row.kind.as_str() {
         "rust" => rust.find(&row.name).is_none(),
+        _ if npm::npm_of(row).is_some() => {
+            !data.join("packages").join("sources").join(&row.name).join(&row.version).join("manifest.ts").is_file()
+        }
         _ => stored_dir(row).is_none_or(|dir| !dir.join("manifest.ts").is_file()),
     }
 }
 
 /// The asked changes of `request` (rulings 4, 5, 6).
-async fn asked(app_dir: &Path, request: &OpRequest, rows: &[PackageRow], rust: &RustPackages) -> Result<Asked, OpRefused> {
+async fn asked(app_dir: &Path, data: &Path, request: &OpRequest, rows: &[PackageRow], rust: &RustPackages) -> Result<Asked, OpRefused> {
     let mut asked = Asked { changes: Vec::new(), rows: Vec::new(), uninstall: Vec::new() };
     for spec in &request.specs {
         let installed = |name: &str| rows.iter().find(|row| row.name == name);
         match (request.kind, spec) {
+            // The npm plan gives the changes of an npm install, and of an upgrade or a downgrade of an npm package.
+            (_, Spec::Npm(_)) => {}
+            (OpKind::Upgrade | OpKind::Downgrade, Spec::Name(name) | Spec::NameAt(name, _))
+                if installed(name).is_some_and(|row| npm::npm_of(row).is_some()) => {}
             (OpKind::Uninstall, Spec::Name(name)) => {
                 let package = PackageName::parse(name).map_err(|error| OpRefused::new("invalid_spec", error.to_string()))?;
                 if let Some(row) = installed(name)
                     && row.origin == Origin::Operator.as_str()
                     && !request.files_gone
-                    && files_gone(row, rust)
+                    && files_gone(row, rust, data)
                 {
                     return Err(OpRefused::new(
                         "package_source_gone",
@@ -315,6 +344,7 @@ async fn asked(app_dir: &Path, request: &OpRequest, rows: &[PackageRow], rust: &
             }
             (kind, spec) => {
                 let (path, version) = match spec {
+                    Spec::Npm(_) => continue,
                     Spec::Local(path) => (path.clone(), None),
                     Spec::Name(name) | Spec::NameAt(name, _) => {
                         let row =
@@ -578,7 +608,26 @@ pub(crate) enum MemoryCheck {
     AtLoad,
 }
 
-/// Step 1: the plan on a read-only open, with every refusal (ruling 25). `rust` is the Rust packages of the binary.
+/// The end of an operation with npm work: the trim of the store, the module tree and the links (ruling 17 of plan 4g). A
+/// failure here is a line of the log: the operation has its end state already.
+pub(crate) fn trim_after(app_dir: &Path, data: &Path) {
+    if let Err(error) = off_the_workers(|| npm::trim_npm(data, app_dir)) {
+        tracing::warn!(error = %format!("{error:#}"), "npm_trim_failed: the store and the module tree were not trimmed");
+    }
+}
+
+/// The source of the registries of an operation: the settings of the data directory, and the tokens (ruling 14).
+fn open_npm_source(app_dir: &Path, data: &Path, dir: &DirSettings) -> Result<NpmSource, OpRefused> {
+    let secrets = crate::npm_source::npm_secrets(data, &dir.layers, &dir.env_values)
+        .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "storage"))?;
+    let settings = NpmSettings::resolve(&dir.layers, &dir.registry, secrets, dir.server_code.fetch_allow_cidr.clone())
+        .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "invalid_config"))?;
+    NpmSource::new(data, app_dir, settings).map_err(|error| OpRefused::new("plan_internal_error", format!("{error:#}")))
+}
+
+/// Step 1: the plan on a read-only open, with every refusal (ruling 25). `rust` is the Rust packages of the binary. An
+/// operation with npm work ends with the trim after a refusal and after a dry run (ruling 18 of plan 4g); after a run that
+/// goes on, `run_direct` trims at its end.
 pub(crate) async fn plan_step(
     app_dir: &Path,
     data: &Path,
@@ -586,6 +635,24 @@ pub(crate) async fn plan_step(
     dir: &mut DirSettings,
     rust: RustPackages,
     memory: MemoryCheck,
+) -> Result<Planned, OpRefused> {
+    let mut with_npm = false;
+    let planned = plan_inner(app_dir, data, request, dir, rust, memory, &mut with_npm).await;
+    if with_npm && (planned.is_err() || request.dry_run) {
+        trim_after(app_dir, data);
+    }
+    planned
+}
+
+#[expect(clippy::too_many_lines, reason = "the steps of the plan, in the order of ruling 25")]
+async fn plan_inner(
+    app_dir: &Path,
+    data: &Path,
+    request: &OpRequest,
+    dir: &mut DirSettings,
+    rust: RustPackages,
+    memory: MemoryCheck,
+    with_npm: &mut bool,
 ) -> Result<Planned, OpRefused> {
     let internal = |error: anyhow::Error| OpRefused::new("plan_internal_error", format!("{error:#}"));
     #[cfg(feature = "test-support")]
@@ -600,7 +667,23 @@ pub(crate) async fn plan_step(
         let ledger = ferrobase_migrate::ledger(&conn).map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
         Ok::<_, OpRefused>((rows, ledger))
     })?;
-    let asked = asked(app_dir, request, &rows, &rust).await?;
+    let mut asked = asked(app_dir, data, request, &rows, &rust).await?;
+    let mut npm_work: Option<(NpmSource, Option<NpmPlan>)> = None;
+    if npm::involves_npm(request, &rows) {
+        if memory == MemoryCheck::AtLoad {
+            return Err(OpRefused::new(
+                "npm_operation_later",
+                "a package operation from npm runs with no server in this version: stop the server and run the command again",
+            ));
+        }
+        let source = off_the_workers(|| open_npm_source(app_dir, data, dir))?;
+        *with_npm = true;
+        let plan = npm::plan_npm(&source, request, &rows, &rust).await.map_err(|refusal| npm::refused_of(&refusal))?;
+        npm_work = Some((source, plan));
+    }
+    if let Some((_, Some(plan))) = &npm_work {
+        npm_changes(&mut asked, plan, request.kind, &rows, &rust)?;
+    }
     let installed = installed_of(&rows)?;
     let binary = PackageVersion::parse(env!("CARGO_PKG_VERSION")).map_err(|error| internal(anyhow::anyhow!("{error}")))?;
     let input = PlanInput {
@@ -616,6 +699,7 @@ pub(crate) async fn plan_step(
         message: refusal.details.join("; "),
         details: refusal.details,
     })?;
+    plan.npm = npm_work.as_ref().and_then(|(_, found)| found.as_ref()).map(|found| found.json.clone());
     // A dry run shows each missing grant in its plan; any other run stops here, before the record, the build and the
     // backup (ruling 11 of plan 4f).
     let missing = plan.missing_grants();
@@ -636,7 +720,13 @@ pub(crate) async fn plan_step(
     let mut operator: Vec<PackageRow> =
         rows.iter().filter(|row| row.origin == Origin::Operator.as_str() && !changed.contains(row.name.as_str())).cloned().collect();
     operator.extend(asked.rows.iter().cloned());
-    let mut new_app = App::load(app_dir, &dir.auth.manager_roles, rust.clone(), &operator)
+    // The package directory of a new npm package: its files alone, so that its manifest, schema and migrations load.
+    if let Some((source, Some(found))) = &npm_work {
+        off_the_workers(|| npm::scratch_npm(source, found)).map_err(|error| {
+            OpRefused::new("plan_internal_error", format!("the module tree of the new packages cannot be made: {error:#}"))
+        })?;
+    }
+    let mut new_app = App::load_in(app_dir, data, &dir.auth.manager_roles, rust.clone(), &operator)
         .await
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
     // The bundle of the new set carries the grants after the operation (ruling 33 of plan 4f).
@@ -702,6 +792,14 @@ pub(crate) async fn plan_step(
     secret_keys.extend(package_settings.secret_keys);
     // The operator rows of the new set, with the schema of each new row.
     let operator = operator.into_iter().map(|row| new_rows.iter().find(|new| new.name == row.name).cloned().unwrap_or(row)).collect();
+    let lock_expected = match &npm_work {
+        Some(_) => Some(off_the_workers(|| npm::locked_rows(data)).map_err(internal)?),
+        None => None,
+    };
+    let (npm_source, npm_plan) = match npm_work {
+        Some((source, found)) => (Some(source), found),
+        None => (None, None),
+    };
     Ok(Planned {
         plan,
         new_app,
@@ -718,7 +816,40 @@ pub(crate) async fn plan_step(
         data_change: true,
         allow_data_loss: request.allow_data_loss,
         migrations,
+        npm_source,
+        npm: npm_plan,
+        lock_expected,
     })
+}
+
+/// Adds the changes and the new rows of the npm plan to `asked`: an install, an upgrade or a downgrade for each package
+/// that the solve chose (a package that is not installed yet is an install, a missing peer included), and an install for
+/// each Rust package of the binary that a chosen version needs.
+fn npm_changes(asked: &mut Asked, plan: &NpmPlan, kind: OpKind, rows: &[PackageRow], rust: &RustPackages) -> Result<(), OpRefused> {
+    let internal = |text: String| OpRefused::new("plan_internal_error", text);
+    let sources = npm::changes_of(plan);
+    for chosen in &plan.chosen {
+        let name = chosen.package.as_str();
+        let (manifest, source) = sources.get(name).cloned().ok_or_else(|| internal(format!("the npm plan has no source of {name}")))?;
+        let old = rows.iter().find(|row| row.name == name);
+        asked.rows.push(operator_row(&manifest, source.clone(), old)?);
+        asked.changes.push(match (old, kind) {
+            (Some(_), OpKind::Downgrade) => Change::Downgrade(manifest, source),
+            (Some(_), _) => Change::Upgrade(manifest, source),
+            (None, _) => Change::Install(manifest, source),
+        });
+    }
+    for (name, _) in &plan.rust {
+        let decl = rust
+            .find(name.as_str())
+            .map(|package| package.decl())
+            .ok_or_else(|| internal(format!("{name} is not a Rust package of this binary")))?;
+        let manifest = compile_rust(decl).map_err(|error| OpRefused::new(error.code, error.message))?;
+        let source = json!({ "builtin": decl.crate_name }).to_string();
+        asked.rows.push(operator_row(&manifest, source.clone(), None)?);
+        asked.changes.push(Change::Install(manifest, source));
+    }
+    Ok(())
 }
 
 /// The downs of the downgrades of the packages `downgraded` (back to the files of the older version in `migrations`) and
@@ -939,8 +1070,23 @@ async fn run_started(data: &Path, dir: &DirSettings, planned: &Planned, id: &str
         (OpState::Failed, Some(step_error(code, step, &message)))
     };
     let record = |step: &str| off_the_workers(|| set_step(data, id, step)).map_err(|error| format!("{error:#}"));
+    // Step 2 of an npm operation: the tarball of each new lock row goes in the store (ruling 17 of plan 4g).
+    if let (Some(source), Some(npm_plan)) = (&planned.npm_source, &planned.npm) {
+        if let Err(message) = record("fetch") {
+            return failed("storage", "fetch", message);
+        }
+        if let Err(refused) = npm::fetch_npm(source, npm_plan).await {
+            return failed(&refused.code, "fetch", refused.message);
+        }
+        step_line(id, "fetch", "ok");
+    }
     if let Err(message) = record("build") {
         return failed("storage", "build", message);
+    }
+    if let (Some(source), Some(npm_plan)) = (&planned.npm_source, &planned.npm)
+        && let Err(error) = npm::build_npm(source, npm_plan).await
+    {
+        return failed("build_failed", "build", format!("{error:#}"));
     }
     let bundle = match build_step(planned, id, ops_dir).await {
         Ok(bundle) => bundle,
@@ -1043,6 +1189,7 @@ pub(crate) fn hold_work(
         record_rows: new_rows,
         backup,
         loss_downs,
+        lock,
     } = hold;
     let source = FilesBlobSource::of_store(store, tokio::runtime::Handle::current());
     #[cfg(feature = "test-support")]
@@ -1094,6 +1241,12 @@ pub(crate) fn hold_work(
             if now_rows != expected_rows {
                 return Err("plan_stale: the installed packages changed since the plan was made".to_string());
             }
+            if let Some((expected, _)) = &lock {
+                let now_lock = lock_rows_on(conn).map_err(|error| format!("storage: {error}"))?;
+                if now_lock != *expected {
+                    return Err("plan_stale: the lockfile changed since the plan was made".to_string());
+                }
+            }
             for (package, collections, file_fields) in &removals {
                 ferrobase_data::uninstall::uninstall_on(conn, package, collections, file_fields, now)
                     .map_err(|error| format!("{}: {error}", error.code()))?;
@@ -1102,6 +1255,9 @@ pub(crate) fn hold_work(
         };
         let mut after = |conn: &rusqlite::Connection| -> Result<(), String> {
             ferrobase_data::packages::record_on(conn, &new_rows, now).map_err(|error| format!("storage: {error}"))?;
+            if let Some((_, written)) = &lock {
+                replace_lock_on(conn, written).map_err(|error| format!("storage: {error}"))?;
+            }
             ferrobase_migrate::check_shape(conn, &schema, ferrobase_auth::schema::PRIVATE_OBJECTS, &private_tables)
                 .map_err(|error| format!("shape_mismatch: {error}"))?;
             #[cfg(feature = "test-support")]
@@ -1227,6 +1383,11 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
         let conn = record_conn(data)?;
         op_end_on(&conn, &id, state, error.as_ref(), now_ms()).map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))
     })?;
+    // After the build output is gone: the trim makes the tree of the lock rows that the database holds now, so that a failed
+    // operation leaves the last good state, and deletes what no row names (ruling 17 of plan 4g).
+    if planned.npm_source.is_some() {
+        trim_after(app_dir, data);
+    }
     if let Some(error) = &error {
         tracing::error!(operation = %id, code = %error["code"].as_str().unwrap_or_default(), "operation_failed");
     }
