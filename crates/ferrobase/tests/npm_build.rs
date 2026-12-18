@@ -480,3 +480,47 @@ async fn a_css_file_of_a_one_copy_package_comes_from_the_app() {
     let all = built.files.join("\n");
     assert!(all.contains("theme-of-the-app") && !all.contains("theme-of-the-tree"), "{all}");
 }
+
+/// `react` with no edge of `crm` (a peer that the tree does not link) resolves from the app.
+#[tokio::test]
+async fn a_tree_package_with_no_react_edge_gets_the_react_of_the_app() {
+    let case = Case::new();
+    let app = client_app(&case, false);
+    let rows = [
+        case.stored("@acme/crm", "1.0.0", &[("routes/index.tsx", CRM_ROUTE)], CRM_EDGES, "{}"),
+        case.stored("dep", "1.0.0", &[("index.js", DEP)], "{}", "{}"),
+    ];
+    case.materialize(&rows);
+    assert_one_react(&web_client_build(&case, &app).await.route);
+}
+
+/// A dependency of a tree package (data outside the app) that imports `react` gets the app's copy, with and without an
+/// edge to the tree's copy.
+#[tokio::test]
+async fn a_tree_dependency_gets_the_react_of_the_app() {
+    for dep_edge in [false, true] {
+        let case = Case::new();
+        let app = client_app(&case, false);
+        case.materialize(&dep_with_react_rows(&case, dep_edge));
+        assert_one_react(&web_client_build(&case, &app).await.route);
+    }
+}
+
+/// React Compiler compiles a component of a tree package with the app's compiler runtime and JSX runtime, not the
+/// tree's.
+#[tokio::test]
+async fn the_compiler_runtime_of_a_tree_package_is_the_app_one() {
+    let case = Case::new();
+    let app = client_app(&case, true);
+    let route = "import { tag } from 'dep'\nexport default function Index({ name }: { name: string }) {\n    return <div title={name}>{tag} MARKER_CRM_INDEX</div>\n}\n";
+    let rows = [
+        case.stored("@acme/crm", "1.0.0", &[("routes/index.tsx", route)], CRM_EDGES_WITH_REACT, "{}"),
+        case.stored("dep", "1.0.0", &[("index.js", DEP)], "{}", "{}"),
+        tree_react(&case),
+    ];
+    case.materialize(&rows);
+    let built = web_client_build(&case, &app).await;
+    let all = built.files.join("\n");
+    assert!(all.contains("compiler-runtime-of-the-app") && !all.contains("compiler-runtime-of-the-tree"), "{}", built.route);
+    assert!(all.contains("jsx-of-the-app") && !all.contains("jsx-of-the-tree"), "{}", built.route);
+}
