@@ -8,6 +8,8 @@ use rusqlite::{
     hooks::{AuthContext, Authorization},
 };
 
+/// The text of a migration file is the input of the runner under test. Each test gives its SQL as a static text, and
+/// only the header and the section markers are joined to it (here and in the files below).
 const HEADER: &str = "-- ferrobase migration, format 1\n";
 
 fn name(text: &str) -> PackageName {
@@ -431,10 +433,16 @@ fn a_package_migration_does_not_write_the_rows_of_another_package() {
 
 /// The pragmas of the writer connection that a package file must not change.
 fn flags(conn: &Connection) -> Vec<i64> {
-    ["writable_schema", "trusted_schema", "recursive_triggers", "query_only", "foreign_keys"]
-        .iter()
-        .map(|flag| conn.query_row(&format!("PRAGMA {flag}"), [], |r| r.get(0)).expect(flag))
-        .collect()
+    [
+        ("writable_schema", "PRAGMA writable_schema"),
+        ("trusted_schema", "PRAGMA trusted_schema"),
+        ("recursive_triggers", "PRAGMA recursive_triggers"),
+        ("query_only", "PRAGMA query_only"),
+        ("foreign_keys", "PRAGMA foreign_keys"),
+    ]
+    .iter()
+    .map(|(flag, pragma)| conn.query_row(pragma, [], |r| r.get(0)).expect(flag))
+    .collect()
 }
 
 /// A package file sets no pragma, also behind `EXPLAIN` (a flag pragma takes effect while the statement is prepared). The

@@ -251,16 +251,14 @@ fn null_passes_each_check_of_the_canonical_ddl() {
 fn each_check_refuses_a_value_outside_its_field_type_and_names_its_constraint() {
     let conn = database(&all_statements(&every_type()));
     conn.execute_batch("INSERT INTO users (id) VALUES ('u')").expect("user");
-    for (column, value, constraint) in [
-        ("archived", "2", "ck_notes_notes_archived"),
-        ("pinned", "-1", "ck_notes_notes_pinned"),
-        ("mood", "'c'", "ck_notes_notes_mood"),
-        ("state", "'Draft'", "ck_notes_notes_state"),
-        ("data", "'{'", "ck_notes_notes_data"),
+    for (column, statement, constraint) in [
+        ("archived", "INSERT INTO notes_notes (id, title, owner, archived) VALUES ('x', 't', 'u', 2)", "ck_notes_notes_archived"),
+        ("pinned", "INSERT INTO notes_notes (id, title, owner, pinned) VALUES ('x', 't', 'u', -1)", "ck_notes_notes_pinned"),
+        ("mood", "INSERT INTO notes_notes (id, title, owner, mood) VALUES ('x', 't', 'u', 'c')", "ck_notes_notes_mood"),
+        ("state", "INSERT INTO notes_notes (id, title, owner, state) VALUES ('x', 't', 'u', 'Draft')", "ck_notes_notes_state"),
+        ("data", "INSERT INTO notes_notes (id, title, owner, data) VALUES ('x', 't', 'u', '{')", "ck_notes_notes_data"),
     ] {
-        let error = conn
-            .execute_batch(&format!("INSERT INTO notes_notes (id, title, owner, {column}) VALUES ('x', 't', 'u', {value})"))
-            .expect_err(column);
+        let error = conn.execute_batch(statement).expect_err(column);
         assert!(error.to_string().contains(constraint), "{column}: {error}");
     }
 }
@@ -342,7 +340,8 @@ fn ledgers_and_sqlite_tables_are_not_read_and_other_objects_are_listed() {
     );
 }
 
-/// The canonical SQL of `demo_things` with each `(from, to)` replaced; each `from` must occur.
+/// The canonical SQL of `demo_things` with each `(from, to)` replaced; each `from` must occur. The text is the
+/// output of the DDL generator under test, edited into the input of the shape reader under test.
 fn edited(edits: &[(&str, &str)]) -> String {
     let mut sql = create_statements(&things(), "demo_things").expect("ddl").join("\n");
     for (from, to) in edits {
@@ -486,7 +485,9 @@ fn sample(field: &ferrobase_data::Field) -> String {
 }
 
 /// `INSERT` of a row with the id `test_id(id)`: each field that cannot hold null and has no default gets its
-/// sample, then `overrides` (field name, SQL value) replace or add values.
+/// sample, then `overrides` (field name, SQL value) replace or add values. The property test runs it over random
+/// schemas, so its table and column names cannot be static; they are quoted by the production `ident` and the values
+/// are the SQL literals of the production `literal`, as the product writes them.
 fn insert(table: &str, collection: &ferrobase_data::Collection, id: &str, overrides: &[(&str, String)]) -> String {
     let mut values: Vec<(String, String)> = vec![("id".into(), literal(&ferrobase_data::Value::Text(test_id(id))).expect("literal"))];
     for (name, field) in &collection.fields {
@@ -517,7 +518,8 @@ fn error_of(conn: &Connection, sql: &str) -> String {
 
 /// Facts of the database that the canonical DDL builds, found by writes and not by `read_shape`:
 /// each default fills a row, each `NOT NULL` refuses null, each `CHECK` refuses a value outside the
-/// field type, each foreign key refuses a missing parent, and each unique index refuses a duplicate.
+/// field type, each foreign key refuses a missing parent, and each unique index refuses a duplicate. The statements
+/// are made for random schemas from the production `ident` and `literal` (see `insert`), so they are not static.
 fn assert_the_database_enforces_the_schema(conn: &Connection, schema: &Schema) {
     let on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).expect("pragma");
     assert!(on, "foreign keys are on");
