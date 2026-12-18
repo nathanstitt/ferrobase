@@ -56,10 +56,15 @@ fn member(id: &str, group_id: &str, user: &TestUser) -> Op {
 
 /// A socket of `user` that has a subscription `s1` to `fbtest/shared`; with the ids of the rows of its snapshot.
 async fn subscribed(auth: &TestAuth, user: &TestUser) -> (Client, Vec<String>) {
+    subscribed_to(auth, user, SHARED).await
+}
+
+/// A socket of `user` that has a subscription `s1` to `collection`; with the ids of the rows of its snapshot.
+async fn subscribed_to(auth: &TestAuth, user: &TestUser, collection: &str) -> (Client, Vec<String>) {
     let token = auth.sign_in(user).await.access_token;
     let (mut client, ready) = auth.socket(&token).await;
     assert_eq!(ready["t"], "ready", "{ready}");
-    client.send(json!({"t": "sub", "id": "s1", "collection": SHARED, "where": null})).await;
+    client.send(json!({"t": "sub", "id": "s1", "collection": collection, "where": null})).await;
     let snapshot = client.answer_of("s1").await;
     assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
     let ids = snapshot["rows"].as_array().expect("rows").iter().map(|row| row["id"].as_str().expect("an id").to_string()).collect();
@@ -79,9 +84,23 @@ fn count(auth: &TestAuth, table: &str) -> i64 {
     let sql = match table {
         "shared" => "SELECT count(*) FROM fbtest_shared",
         "members" => "SELECT count(*) FROM group_members",
-        _ => "SELECT count(*) FROM user_groups",
+        "groups" => "SELECT count(*) FROM user_groups",
+        other => panic!("count: unknown table {other}"),
     };
     auth.database().with_writer(|conn| conn.query_row(sql, [], |row| row.get(0))).expect("writer").expect("count")
+}
+
+/// The ids of the rows of the table `table` (a static name from the callers), sorted, read with full authority.
+fn ids(auth: &TestAuth, table: &str) -> Vec<String> {
+    let sql = match table {
+        "shared" => "SELECT id FROM fbtest_shared ORDER BY id",
+        "members" => "SELECT id FROM group_members ORDER BY id",
+        other => panic!("ids: unknown table {other}"),
+    };
+    auth.database()
+        .with_writer(|conn| conn.prepare(sql)?.query_map([], |row| row.get(0))?.collect::<Result<Vec<String>, _>>())
+        .expect("writer")
+        .expect("ids")
 }
 
 /// F1: a member of the group reads the row; a member of another group, and a user in no group, read nothing.
@@ -153,8 +172,40 @@ async fn a_deleted_group_takes_its_rows() {
     assert_eq!(result["ok"], true, "{result}");
     // The twin: the group of bob keeps its member and its row.
     assert_eq!((count(&auth, "groups"), count(&auth, "members"), count(&auth, "shared")), (1, 1, 1));
+    assert_eq!(ids(&auth, "shared"), [test_id("row-b")], "only the row of the other group stays");
+    assert_eq!(ids(&auth, "members"), [test_id("m-bob")], "only the member of the other group stays");
     let lost: Json = alice_socket.next().await;
-    assert_eq!((lost["event"].as_str(), lost["id"].as_str()), (Some("delete"), Some(test_id("row-a").as_str())), "{lost}");
+    assert_eq!((lost["t"].as_str(), lost["event"].as_str(), lost["sub"].as_str()), (Some("change"), Some("delete"), Some("s1")), "{lost}");
+    assert_eq!(lost["id"], test_id("row-a"), "{lost}");
+}
+
+/// The rule of `user_groups` through the sync socket (spec 8.6): a member's insert is `rule_denied` and a manager's insert
+/// passes; a guest's snapshot is empty and a member's snapshot has the row.
+#[tokio::test]
+async fn the_socket_applies_the_rules_of_user_groups() {
+    let auth = server().await;
+    let (admin, member_user, guest) = (auth.make_user("admin").await, auth.make_user("member").await, auth.make_user("guest").await);
+    seed(&auth, vec![group("team-a")]);
+
+    let mut member_socket = admin_socket(&auth, &member_user).await;
+    let denied = member_socket
+        .write("w1", json!([{"op": "insert", "collection": "user_groups", "row": {"id": test_id("team-m"), "name": "team-m"}}]))
+        .await;
+    assert_eq!(denied["ok"], false, "{denied}");
+    assert_eq!(denied["error"]["code"], "rule_denied", "{denied}");
+    assert_eq!(count(&auth, "groups"), 1, "the refused insert changed nothing");
+
+    let mut boss = admin_socket(&auth, &admin).await;
+    let passed = boss
+        .write("w2", json!([{"op": "insert", "collection": "user_groups", "row": {"id": test_id("team-b"), "name": "team-b"}}]))
+        .await;
+    assert_eq!(passed["ok"], true, "{passed}");
+    assert_eq!(count(&auth, "groups"), 2);
+
+    let (_member_reads, seen) = subscribed_to(&auth, &member_user, "user_groups").await;
+    assert_eq!(seen, [test_id("team-a"), test_id("team-b")], "a member reads the groups");
+    let (_guest_reads, seen) = subscribed_to(&auth, &guest, "user_groups").await;
+    assert!(seen.is_empty(), "a guest reads no group: {seen:?}");
 }
 
 /// `0003_shared.sql` is what the generator gives from the shape that the core migrations and the two first migrations of

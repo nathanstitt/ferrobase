@@ -20,6 +20,14 @@ use ferrobase_migrate::{Decisions, MigrationFile, PackageMigrations, Shape, comp
 const CORE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/core");
 const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
 
+/// A data directory is private (mode 0700).
+fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
+    dir
+}
+
 fn bless() -> bool {
     std::env::var_os("FERROBASE_BLESS").is_some()
 }
@@ -505,7 +513,7 @@ fn only_managers_write_groups() {
     let cases: [(&[&str], &[&str]); 3] = [(&["lead"], &["lead"]), (&["owner", "admin"], &["owner", "admin"]), (&[], &[])];
     for (managers, writers) in cases {
         for role in GROUP_ROLES {
-            let dir = tempfile::tempdir().expect("dir");
+            let dir = private_tempdir();
             let db = groups_database(dir.path(), managers, Arc::default());
             for (label, op) in group_writes() {
                 let result = db.write(&person(role, role), vec![op]);
@@ -536,7 +544,7 @@ fn only_managers_write_groups() {
 /// G3: a guest reads no row of either collection; a member reads each row (the twin).
 #[test]
 fn guests_do_not_read_groups() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = private_tempdir();
     let db = groups_database(dir.path(), &["owner", "admin"], Arc::default());
     for name in [groups_name(), members_name()] {
         let member = db.query(&person("member", "member"), &name, None).expect("query").rows;
@@ -567,7 +575,7 @@ fn deleted_members(commit: &Commit) -> Vec<String> {
 /// B4 and G4: a deleted user, and a deleted group, take their membership rows in the same commit.
 #[test]
 fn a_deleted_user_or_group_leaves_no_member_row() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = private_tempdir();
     let commits: Arc<Mutex<Vec<Arc<Commit>>>> = Arc::default();
     let db = groups_database(dir.path(), &["owner", "admin"], commits.clone());
     // `lead` is in `g0` (as `member` is) and in a second group `g1`; `guest` is in `g1` only.
@@ -614,7 +622,7 @@ fn a_deleted_user_or_group_leaves_no_member_row() {
 /// G5: a group name is unique (by bytes), and so is a (`group`, `user`) pair.
 #[test]
 fn a_name_and_a_pair_are_unique() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = private_tempdir();
     let db = groups_database(dir.path(), &["owner", "admin"], Arc::default());
     db.write(&person("owner", "owner"), vec![insert_group("t1", "team")]).expect("first");
     let taken = |error: ferrobase_data::WriteError, collection: CollectionName, fields: &[&str]| {
