@@ -1648,7 +1648,45 @@ FERROBASE_LISTENERS_BIND=fbtest.greet=127.0.0.1:7070/plain
 bind = ["fbtest.greet=127.0.0.1:7070/plain"]
 ```
 
-The form of a value is `<package>.<name>=<loopback address>:<port>/plain`. A TLS bind and an address that is not loopback are the error `listener_needs_tls`. Port 0 gives a port of the OS. The server binds each listener of an active package before the ready line, and the ready line has `"listeners": {"fbtest.greet": <port>}`. A bind of an inactive package is not bound; the server writes one `info` line, `listener_not_bound`. The other errors are `listener_unknown` (no installed package declares the name), `listener_port_conflict` (two binds, or a bind and `http.port`, `tls.port` or `tls.httpPort`, on one port) and `listener_bind` (the error of the OS). `ferrobase dev` and `ferrobase test-server` bind as `serve` does. The checks of the binds run before the database opens. A restart of `serve` closes the listeners: there is no socket hand-off yet. A restart of the backend of `ferrobase dev` keeps them, while the active binds stay the same.
+A value has one of three forms:
+
+| Form | Meaning |
+|---|---|
+| `<package>.<name>` | Binds each address of `tls.bind` (by default `0.0.0.0` and `::`) on the port of the declaration, in the TLS mode of the declaration |
+| `<package>.<name>=<address>:<port>` | Binds one address (any address, any port) in the TLS mode of the declaration |
+| `<package>.<name>=<loopback address>:<port>/plain` | Binds one loopback address in plain mode, with no TLS. A `StartTls` listener in this form offers no STARTTLS |
+
+A TLS form is the error `listener_needs_tls` when `tls.mode` is `off` (the text names the key and the value), and when the declaration has no TLS mode: a listener with no TLS mode takes the `/plain` form only. A `/plain` address that is not loopback is `listener_needs_tls` too. A JS package declares no listener in this version, so a name of a JS package is `listener_unknown`. Port 0 gives a port of the OS in the forms with an address; a declared port is never 0, so the short form has no free port. The two TLS forms need `tls.mode` `acme` or `files` (see "TLS"). An IPv6 address is bound with `IPV6_V6ONLY`. A host with no IPv6 refuses an IPv6 address of `listeners.bind` with `listener_bind`; the server does not skip the address (the default list of `tls.bind` does skip it). The server binds each listener of an active package before the ready line, and the ready line has `"listeners": {"fbtest.greet": <port>}`. A bind of an inactive package is not bound; the server writes one `info` line, `listener_not_bound`. The other errors are `listener_unknown` (no installed package declares the name), `listener_port_conflict` (two binds, or a bind and `http.port`, `tls.port` or `tls.httpPort`, on one port) and `listener_bind` (the error of the OS). `ferrobase dev` and `ferrobase test-server` bind each listener in plain mode, with no TLS, whatever the declaration says (the `dev` server has no TLS service for packages, so a STARTTLS client cannot be tried there: the listener answers as a listener with no STARTTLS). A TLS form of a bind there is `listener_needs_tls`. The line `listener_bound` has the mode in `tls` (`implicit`, `starttls` or `plain`). A local TLS proxy in front of a plain listener makes each client a loopback peer: the caps and class L (below) then count the proxy as one address. The checks of the binds run before the database opens. A restart of `serve` closes the listeners: there is no socket hand-off yet. A restart of the backend of `ferrobase dev` keeps them, while the active binds stay the same.
+
+**The TLS mode of a listener.** The declaration of a listener (`ListenerDecl`) has the field `tls`, with three values:
+
+- `None`: no TLS mode. The listener takes the `/plain` form only, and the package takes its one socket with `PackageContext::take_listener`.
+- `Implicit`: TLS from the first byte (SMTPS, IMAPS). The server does the handshake before the handler sees the connection.
+- `StartTls`: the connection starts plain, and the handler calls `Conn::start_tls` when its protocol says so (SMTP and IMAP STARTTLS). A listener of this mode that is bound in the `/plain` form has no TLS configuration: `Conn::can_start_tls()` is false and `start_tls` gives `NoTls`.
+
+A listener with a TLS mode gets its sockets, its mode, its TLS configuration and its throttle as a `BoundListener` (`PackageContext::take_bound`), in each form. The handler of the package is a `ferrobase_listen::Handler`, and the package starts it with `ferrobase_listen::Listener::serve` (one cap and one set of handshake places for all the sockets of one listener name). A package that wants a cap for each address calls `serve` one time for each socket.
+
+**Ports below 1024.** On Linux, a process that is not root needs the capability `CAP_NET_BIND_SERVICE` to bind a port below 1024 (25, 143, 465, 587, 993 and others). Set it on the binary (`setcap cap_net_bind_service=+ep`) or in the systemd unit (`AmbientCapabilities=CAP_NET_BIND_SERVICE`), as in "TLS". When the OS refuses the bind, the error is `listener_bind` with the error of the OS, and for a port below 1024 the text adds the hint `a port below 1024 needs CAP_NET_BIND_SERVICE`.
+
+**Limits of a listener.** The listen layer limits each listener. A connection that a limit refuses closes with no byte. The values of `ListenLimits::mail()` are the values of the mail package: the package can pass its own values.
+
+| Limit | Value | Counted as |
+|---|---|---|
+| Open connections of the listener | 1,024 | `refused_open` |
+| Open connections of one peer address (an IPv4 address, or an IPv6 /64) | 32 | `refused_peer` |
+| Connections of one peer address in 5 minutes (class L of the throttle) | 600 | `refused_throttle` |
+| Connections in a TLS handshake at one time | 256 | |
+| One handshake | 10 s | `closed_handshake` |
+| The wait for the handlers at a stop | 5 s | `closed_stop` (the connections that it aborted) |
+
+- The two caps check first, then class L. A connection that a cap refuses does not use the budget of its address in class L. Class L is a rule of the auth throttle: 600 connections in 5 minutes, by address only (an IPv6 address by its /64). It is the same rule for each listener of each package.
+- The counts (`ListenerCounts`: `open`, `accepted`, `refused_open`, `refused_peer`, `refused_throttle`, `closed_idle`, `closed_handshake`, `closed_stop`, `dropped_before_tls`) are read with `Listener::counts`.
+- **The places of the handshakes.** A listener has 256 places for handshakes, for all its sockets. An `Implicit` listener takes a place before each accept. `start_tls` of a `StartTls` connection takes a place after it wrote its reply, and it waits when each place is taken. A handshake that lasts more than 10 s closes the connection. A failed handshake is one `debug` line with a fixed reason and the peer address, and no text of the client. A silent client holds a place for 10 s at most.
+- **Idle.** The handler sets the idle limit and the closing text with `Conn::read_idle(limit, close)` (for example `421 4.4.2 idle`), and reads with `Conn::read_line(max)`. A read that waits past the limit writes the text and closes the connection. The limit is for each wait of a read: a client that sends one byte in each period keeps the connection open. A handler that cancels a raw read (`AsyncRead`) must call `read_idle` again.
+- **No log line holds a byte of a connection.** The peer address is in `debug` lines only. The server holds the log target `rustls` at `error`, because a `warn` line of `rustls` can hold text that the client sent (a server name).
+- **`stop`.** At a stop the layer stops accepting, tells each handler (`Conn::stopping`), waits 5 s, and aborts the connections that are still open. A write of the reply of `start_tls` has no time limit of its own: a client that does not read a long reply holds its connection until the stop. The caps bound the number of such connections.
+
+**STARTTLS and the injection rule.** A client can send bytes after the STARTTLS command in the same packet, and a server that keeps them reads them as commands inside TLS (the fault of CVE-2011-0411). `Conn::start_tls(reply)` stops this. The handler gives the reply of its protocol (for example `220 go\r\n`) and does not write it. The layer checks the mode (`NotStartTls`, `AlreadyTls` and `NoTls` are refusals that write nothing), then drops the bytes of the read buffer of the `Conn` and each byte that the socket has ready (at most 64 KiB), counts them in `dropped_before_tls`, then writes the reply, then runs the handshake. A byte that the client sends after it reads the reply (its ClientHello) is never dropped. The limit: the layer can see its own buffer only. A handler that reads with its own buffer, and not with `Conn::read_line`, must drop that buffer itself before it calls `start_tls`. After the handshake, the `Conn` is a TLS connection with an empty buffer, and `Conn::tls()` gives the server name, the version and the cipher suite.
 
 **Top-level paths.** A Rust package can answer at paths outside `/api/<package>/`, for example `/.well-known/caldav`. A path is `/` and 1 to 8 segments of `a-z`, `0-9`, `.`, `_` and `-`, at most 64 bytes, with no `/` at the end. A request belongs to a path when it is equal to the path or is below it. A path cannot use the core prefixes `/api`, `/ws`, `/ota`, `/.well-known/acme-challenge`, `/assets`, `/index.html`, `/manifest.json`, `/status`, `/message`, `/hot`, `/symbolicate`, `/_one` and `/__ferrobase`, the paths that `ferrobase dev` refuses for the native client, or a path of another package. Each such path stops the start with `path_conflict`. A page of the web shell at a declared path is hidden by the package.
 
@@ -3584,6 +3622,24 @@ The sockets are bound in `start`, before the ready line. With `tls.mode` on, the
 - A request on this listener has the `TlsTransport` mark, so the plain HTTP rule does not limit it for any peer.
 - At most 256 connections wait in a handshake, and a handshake has 10 s. A slow peer is cut.
 - The server uses the `ring` crypto provider only. Each HTTP client of the server has an explicit `ring` TLS configuration.
+
+### TLS for the listeners of Rust packages
+
+A Rust package listener in a TLS mode (see "Rust packages") uses the same TLS service as the HTTPS listener and the same certificates. Its TLS configuration, `ferrobase_tls::mail::mail_server_config`, differs from the HTTPS configuration:
+
+- It has no ALPN. A client that offers ALPN gets no protocol. The configuration never answers the ALPN `acme-tls/1`, so a TLS-ALPN-01 validation never gets a validation certificate on a package port.
+- A client that sends a server name gets the certificate of that name. A client that sends no server name (many SMTP clients send none) gets the certificate of the default name of the package: the first static name of the package, else the first name of `tls.domains`. A client that sends an unknown server name fails the handshake.
+- A renewal reaches the next handshake. An open connection keeps its session.
+
+**Static names.** A Rust package can give TLS names at start (`RustPackage::tls_names`, called for each active package with its settings). The server adds them to the names of `tls.domains`, after the names of the operator and with no duplicate, before the TLS service starts. A static name must be a DNS name by the rules of `tls.domains`, or the start stops with `tls_name_invalid` and the package. `tls.domains` in the configuration is not changed. In `acme` mode the service orders a certificate for each static name. In `files` mode the certificate files must cover each static name, else the start stops with the error `not_named`. The TLS service now starts before the listeners bind and before the packages start; when a later step of the start fails, the service ends and the server writes one `info` line, `tls_ended`.
+
+**Dynamic names.** A package can ask for a name while the server runs, with `PackageContext::tls()` (`request_name` and `release_name`; the handle is `None` when `tls.mode` is `off` and in `dev`).
+
+- `request_name` returns after the name is stored and its order started. It does not wait for the certificate: the answer is a watch that holds the certificate when it exists. A name that the service serves already gives its watch and writes nothing.
+- The server keeps the names in the private table `_tls_names` (`name`, `package`, `added_at`). The table holds no secret. After a restart in `acme` mode each row is served again and gets a new order task (a stored valid certificate is served at once).
+- A name must be a DNS name of 1 to 253 bytes, in lower case after the server reads it, with no `*` and not an IP address (`bad_name`). At most 1,000 names (`too_many_names`): the limits of the ACME service are lower than this number for one registered domain, so a package that asks for many names can reach them.
+- Only the package that asked for a name can release it (`not_owned` for a name of the operator, a static name, a name of another package or an unknown name). A release ends the order, removes the name from the resolver and deletes its row and its stored certificate.
+- **`files` mode has fixed names.** `request_name` gives `names_fixed` and writes no row. A row that is in `_tls_names` when the server starts in `files` mode stays, and each row gives one `warn` line, `tls_name_not_served`, with the name and the package. The next start in `acme` mode orders it again.
 
 ### HSTS
 

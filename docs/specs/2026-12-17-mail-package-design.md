@@ -1327,7 +1327,26 @@ This section lists what each part builds. Each part adds a "Built in" line and t
   - Caps: `MAX_EXPANDED_SPACES` 1 Mi, `MAX_REPEATED_BYTES` 64 MiB, `MAX_CONTEXTS` 16, `MAX_PICTURE_BYTES` 512 MiB.
   - The headers and footers of a text document are read once for each document.
   - A sheet with no name is `Sheet N`.
-- mail-1a: not built.
+- mail-1a: built in `71506ffc` (branch `mail-1a`; plan `docs/plans/2026-12-17-mail-1a.md`). Where a decision below differs from section 8, this list decides:
+  - `ListenerDecl::tls` is `ListenerTls { None, Implicit, StartTls }`. `None` is a listener with no TLS mode: it takes the `/plain` form only (ruling 2).
+  - `Listener::serve` takes `Vec<std::net::TcpListener>` (each address of one listener name) and gives `Result<Listener, ListenError>`. One cap and one set of handshake places cover all the sockets of the name (ruling 3). `Listener::stop(grace)` gives the last `ListenerCounts`; `ListenLimits` has the field `grace` (5 s in `ListenLimits::mail()`).
+  - `Conn::read_idle(limit, close)` takes the close text with the limit (ruling 4).
+  - `Conn::read_line(max)` is a buffered read of one line, and `Conn` implements `AsyncRead` and `AsyncWrite` over the same buffer. `start_tls` drops the bytes of this buffer and the bytes that the socket has ready, and counts them in `ListenerCounts::dropped_before_tls`. A handler with its own read buffer drops it itself before `start_tls` (ruling 5).
+  - `Conn::start_tls(self, reply: &[u8])`: the layer drops the bytes, then writes the reply, then runs the handshake. The handler does not write the reply (ledger decision of Task 5; it removes the race with a ClientHello that follows the reply). A refusal (`NotStartTls`, `AlreadyTls`, `NoTls`) writes nothing. `Conn::can_start_tls()` says if the handler may offer STARTTLS (ruling 6).
+  - A handshake place is a `tokio::sync::Semaphore` of `pending_handshakes` permits for each listener. An `Implicit` accept loop takes a place before each accept; `start_tls` takes one after its reply (ruling 7). A value of 0 is raised to 1.
+  - `ConnCap::try_admit` and the public `CapRefusal { Open, Peer }` in `ferrobase-tls` tell the reason of a refusal (ledger decision of Task 4).
+  - `ConnThrottle` is a trait of `ferrobase-listen`. The binary implements it over class L of the auth throttle. The caps check first, then class L (ruling 9).
+  - `default_name` of a listener is the first name that its package gave in `tls_names`, else the first name of `tls.domains` (ruling 12). The place of `mail_server_config` is `ferrobase_tls::mail` (with `MailTls`, `MailResolver` and `TlsInfo`), not `listener`.
+  - `RustPackage::tls_names(&self, settings: &BTreeMap<String, Option<serde_json::Value>>) -> Vec<String>` is a default trait method, called for each active package (ruling 13).
+  - The binary starts the TLS service before the binds and before the packages start, with `tls.domains` extended by the static names. `TlsSettings` keeps the operator's list. A failure of a later step ends the service (`tls_ended`) (ruling 14).
+  - `Tls::request_name(name, package)` checks the name, gives `NamesFixed` in `files` mode, and stores at most `MAX_DYNAMIC_NAMES` (1,000) rows (`TooManyNames`). `release_name(name, package)` is for the owner only (`NotOwned`) and also deletes the stored certificate of the name (ruling 15 and a ledger decision of Task 3).
+  - `request_name` returns the watch after the row is stored and the task started. It does not wait for the order. It is cancel-safe: the work runs in its own task (ruling 16).
+  - `_tls_names (name TEXT PRIMARY KEY, package TEXT NOT NULL, added_at INTEGER NOT NULL) STRICT` is a private table of auth beside `_tls_certs`. It holds no secret. At start in `acme` mode each row is served and gets an order task. In `files` mode the rows stay and each gives one `warn` line, `tls_name_not_served` (ruling 17).
+  - The form `<package>.<name>` binds each address of `tls.bind` on the port of the declaration. Its tests check the plan of the binds (the addresses, the port, the mode) and do not bind (ruling 19).
+  - No JS package declares a listener. A bind of a name that no Rust package declares is `listener_unknown` (ruling 21).
+  - `ferrobase_tls::listener::bind_std` is public. `bind_std` sets `FD_CLOEXEC` on each Unix host (`SOCK_CLOEXEC` on Linux and Android, `fcntl` after `socket()` on the others).
+  - `main.rs` and the log-delivery filter hold the log target `rustls` at `error`, because a `warn` line of `rustls` can hold text of the client (Task 5).
+  - `dev` and `test-server` bind each listener in plain mode with no `MailTls`, whatever the declaration says (ruling 22).
 - mail-1b: not built.
 - mail-2: not built. The measurement of risk 9 goes here.
 - mail-3: not built. The result of the `mail-auth` resolver spike goes here.
