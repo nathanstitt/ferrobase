@@ -5,6 +5,7 @@
 //! Test rules: no sleep, no poll, no time bound, no random input. Each statement is static with bound values.
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt as _;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use ferrobase_data::{
     QueryError, Row, Schema, ServerCode, User, Value, WriteError, test_id, test_user,
 };
 use ferrobase_js::{Cardinality, PackageSecretError, PackageSecrets, RegistryDecl, RegistryForm, RegistryValue, ValueFault};
-use ferrobase_packages::package_data::{CodeSource, DataError, DataParts, EntrySource, EntryValues, decl_values};
+use ferrobase_packages::package_data::{CodeSource, DataError, DataParts, EntryReader, EntrySource, EntryValues, decl_values};
 use ferrobase_packages::rust_package::PackageContext;
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -127,8 +128,13 @@ fn no_entries() -> EntrySource {
     Arc::new(|| None)
 }
 
+/// The entry values of `generation` with `access`, whose reader gives `values`.
+fn entry_values(generation: u64, access: Arc<PackageAccess>, values: Vec<RegistryValue>) -> EntryValues {
+    EntryValues { generation, access, values: Arc::new(move || values.clone()) }
+}
+
 fn fixed_entries(generation: u64, values: Vec<RegistryValue>) -> EntrySource {
-    let given = EntryValues { generation, access: access(), values };
+    let given = entry_values(generation, access(), values);
     Arc::new(move || Some(given.clone()))
 }
 
@@ -362,15 +368,43 @@ fn p5_the_walk_has_a_depth_and_a_count() {
 #[test]
 fn p5_a_new_generation_computes_the_set_again() {
     let fx = open();
-    let given = Arc::new(Mutex::new(EntryValues { generation: 1, access: access(), values: Vec::new() }));
+    let given = Arc::new(Mutex::new(entry_values(1, access(), Vec::new())));
     let source = given.clone();
     let entries: EntrySource = Arc::new(move || Some(source.lock().unwrap().clone()));
     let cx = context_with(&fx, "dav", no_server_code(), entries);
     let system = cx.system().unwrap();
     assert_eq!(system.get("crm/deals", &test_id("d-bob")).err(), Some(address("crm/deals")));
-    *given.lock().unwrap() = EntryValues { generation: 2, access: access(), values: p5_values() };
+    *given.lock().unwrap() = entry_values(2, access(), p5_values());
     let reached = system.get("crm/deals", &test_id("d-bob")).map(|row| row.is_some());
     assert_eq!(reached, Ok(true), "the entries of generation 2 name crm/deals");
+}
+
+/// A check in a generation whose entry set is cached reads no registry value; a new generation reads them one time.
+#[test]
+fn p5_a_cached_generation_reads_no_values() {
+    let fx = open();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let generation = Arc::new(AtomicU64::new(1));
+    let (counter, current) = (reads.clone(), generation.clone());
+    let entries: EntrySource = Arc::new(move || {
+        let counter = counter.clone();
+        let values: EntryReader = Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            p5_values()
+        });
+        Some(EntryValues { generation: current.load(Ordering::SeqCst), access: access(), values })
+    });
+    let system = context_with(&fx, "dav", no_server_code(), entries).system().unwrap();
+    for _ in 0..3 {
+        assert_eq!(system.get("crm/deals", &test_id("d-bob")).map(|row| row.is_some()), Ok(true));
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "one read of the values for generation 1");
+    // The twin: a new generation reads the values again, one time.
+    generation.store(2, Ordering::SeqCst);
+    for _ in 0..3 {
+        assert_eq!(system.get("crm/deals", &test_id("d-bob")).map(|row| row.is_some()), Ok(true));
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 2, "one more read for generation 2");
 }
 
 #[test]
@@ -470,7 +504,7 @@ fn p10_rule_a_uses_the_access_of_the_current_pool() {
         Arc::new(PackageAccess::new(BTreeMap::from([(package("crm"), Peers::default()), (package("dav"), peers)])))
     };
     let context = |start: bool, current: bool| {
-        let given = EntryValues { generation: 1, access: dav_needs_crm(current), values: Vec::new() };
+        let given = entry_values(1, dav_needs_crm(current), Vec::new());
         let entries: EntrySource = Arc::new(move || Some(given.clone()));
         let parts = DataParts { database: fx.db.clone(), access: dav_needs_crm(start), code: no_server_code(), entries, files: None };
         bare_context(&fx, "dav").with_data(parts)

@@ -22,16 +22,20 @@ use ferrobase_js::{RegistryDecl, RegistryError, RegistryForm, RegistryValue};
 /// The server code of the current pool, as a function: `None` while the server starts or stops (ruling 22).
 pub type CodeSource = Arc<dyn Fn() -> Option<Arc<dyn ServerCode>> + Send + Sync>;
 
-/// The values of the package's own data registries in the current pool, and the access of that pool (ruling 9).
+/// The reader of the values of the package's own data registries in one pool generation ([`decl_values`]).
+pub type EntryReader = Arc<dyn Fn() -> Vec<RegistryValue> + Send + Sync>;
+
+/// The generation and the access of the current pool, and the reader of the values of the package's own data registries
+/// in that pool (ruling 9). The handles call `values` only when the entry set of `generation` is not cached, so an address
+/// check in a known generation reads no registry.
 #[derive(Clone)]
 pub struct EntryValues {
     /// The number of the generation of the pool.
     pub generation: u64,
     /// The installed packages and their peers in that generation.
     pub access: Arc<PackageAccess>,
-    /// The values of each data registry that the decl of the package declares, each with the package that gave it
-    /// ([`decl_values`]).
-    pub values: Vec<RegistryValue>,
+    /// The values of each data registry that the decl of the package declares, each with the package that gave it.
+    pub values: EntryReader,
 }
 
 /// The entry values of the current pool, as a function: `None` while the server starts or stops (ruling 22).
@@ -231,7 +235,8 @@ impl Reach {
         Ok(collection)
     }
 
-    /// The entry set of the generation of `given`: computed one time for each generation.
+    /// The entry set of the generation of `given`: computed one time for each generation. The values are read only when
+    /// the set of that generation is not cached.
     fn entry_set(&self, given: &EntryValues) -> Arc<BTreeSet<CollectionName>> {
         let mut cached = self.cache.set.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((generation, set)) = cached.as_ref()
@@ -239,19 +244,20 @@ impl Reach {
         {
             return set.clone();
         }
-        let set = Arc::new(entry_set(&self.package, given, &self.parts.database.schema()));
+        let values = (given.values)();
+        let set = Arc::new(entry_set(&self.package, given, &values, &self.parts.database.schema()));
         *cached = Some((given.generation, set.clone()));
         set
     }
 }
 
-/// The collections that the values of `given` name for `package` (ruling 9 (b)): a string of a value, at depth 32 or
-/// less, that is the address of a collection `C` of the schema, where the package `P` that gave the value owns `C` and
-/// names `package` as a required or an optional peer. At most [`MAX_ENTRY_STRINGS`] strings are read.
-fn entry_set(package: &PackageName, given: &EntryValues, schema: &Schema) -> BTreeSet<CollectionName> {
+/// The collections that `values` (read in the pool of `given`) name for `package` (ruling 9 (b)): a string of a value, at
+/// depth 32 or less, that is the address of a collection `C` of the schema, where the package `P` that gave the value owns
+/// `C` and names `package` as a required or an optional peer. At most [`MAX_ENTRY_STRINGS`] strings are read.
+fn entry_set(package: &PackageName, given: &EntryValues, values: &[RegistryValue], schema: &Schema) -> BTreeSet<CollectionName> {
     let mut set = BTreeSet::new();
     let mut walk = Walk { budget: MAX_ENTRY_STRINGS, cut: false };
-    for entry in &given.values {
+    for entry in values {
         let consents =
             given.access.peers(&entry.package).is_some_and(|peers| peers.required.contains(package) || peers.optional.contains(package));
         if !consents {
@@ -302,7 +308,7 @@ impl Walk {
 }
 
 /// The values of the data registries that `registries` (the decl of a package) declares, read with `read` (for example
-/// `PackagePool::registry_data`): the `values` of [`EntryValues`]. A function registry is not read. A registry that `read`
+/// `PackagePool::registry_data`): what the `values` reader of [`EntryValues`] gives. A function registry is not read. A registry that `read`
 /// refuses gives no value and one `warn` line.
 pub fn decl_values(registries: &[RegistryDecl], read: impl Fn(&str) -> Result<Vec<RegistryValue>, RegistryError>) -> Vec<RegistryValue> {
     let mut values = Vec::new();

@@ -18,7 +18,7 @@ use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{Busy, Database, HookSession, Op, PackageName, Row, ServerCode, User, WriteError};
 use ferrobase_js::{PackageConfig, PackageSecrets};
 use ferrobase_packages::package_auth::PackageAuth;
-use ferrobase_packages::package_data::{CodeSource, DataParts, EntrySource, EntryValues, decl_values};
+use ferrobase_packages::package_data::{CodeSource, DataParts, EntryReader, EntrySource, EntryValues, decl_values};
 use ferrobase_packages::rust::{PackageDecl, full_key};
 use ferrobase_packages::rust_package::{PackageContext, PackageHandle, PoolSource};
 use serde_json::json;
@@ -377,13 +377,15 @@ pub(crate) fn pinned_code(read: impl Fn() -> Option<(Arc<dyn ServerCode>, u64)> 
     Arc::new(move || read().map(|(code, generation)| Arc::new(PinnedCode { code, generation }) as Arc<dyn ServerCode>))
 }
 
-/// The entry source of the package of `decl` (plan dav-1b, ruling 9 (b)): at each call, the values of the data registries
-/// that `decl` declares in the pool that `pool` gives, with the access and the generation of that pool. `None` with no pool.
+/// The entry source of the package of `decl` (plan dav-1b, ruling 9 (b)): at each call, the generation and the access of
+/// the pool that `pool` gives, and a reader of the values of the data registries that `decl` declares in that same pool.
+/// The registries are read only when the reader is called. `None` with no pool.
 fn entry_source(pool: PoolSource, decl: &'static PackageDecl) -> EntrySource {
     Arc::new(move || {
         let pool = pool()?;
-        let values = decl_values(decl.registries, |name| pool.registry_data(name));
-        Some(EntryValues { generation: pool.generation().0, access: pool.access(), values })
+        let (generation, access) = (pool.generation().0, pool.access());
+        let values: EntryReader = Arc::new(move || decl_values(decl.registries, |name| pool.registry_data(name)));
+        Some(EntryValues { generation, access, values })
     })
 }
 
