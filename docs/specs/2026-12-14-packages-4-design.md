@@ -1127,7 +1127,7 @@ Sub-part 4e (client code) made these decisions. Where one differs from the text 
 
 - Ruling 9: the module exports `packages` (also the default): each package with routes, `nav`, a settings screen or a help topic, in name order, as `{ name, version, mount, nav, settings, help }`. Settings screens and help topics are lazy imports. The type of a settings component is the app's, through `ClientTypes`.
 - Ruling 10: `ferrobase:packages/file/<name>/<path>` names a file of a package with the resolver's platform rules. A settings component that does not resolve is `settings_component_missing`.
-- Review of Task 15: the route files of an operator package (outside the app) are imported through `ferrobase:packages/file/…` in web, native and dev builds. A virtual name that the route table does not mount is refused. A dev page never sees such a name or a path outside the app.
+- Review of Task 15: the route files of an operator package (outside the app) are imported through `ferrobase:packages/file/…` in web, native and dev builds. A virtual name that the route table does not mount is refused. A dev page never sees such a name or a path outside the app. The final review of 4e makes this true for each module: the dev engines (web and native, the first build and each patch) write each module id that leaves the app as the name of the production source map (`node_modules/<package>/<path>`), or as a made-up name `@m/<n>`. A web build with no minify has no `// <path>` line at the start of a module.
 - Ruling 12: help topics are in `order`, then in topic id order; the settings screens are in manifest order. `navigation(packages)` sorts by `nav.order`, `label`, `name`.
 - Ruling 20: server code that imports `ferrobase:packages` fails the server bundle.
 

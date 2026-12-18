@@ -21,6 +21,7 @@ mod native;
 mod output;
 mod package_files;
 mod packages_module;
+mod page_ids;
 mod pnpm_patches;
 mod public;
 mod quickjs;

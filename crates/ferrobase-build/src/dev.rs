@@ -97,9 +97,10 @@ pub struct DevOptions {
 
 /// The lazy ids of files outside the app (a dynamic import of a linked workspace package), as a page sees them: the
 /// opaque token `@ext/<n>` for the n-th such id of the session (the ruling after Task 22). A page never sees the path of
-/// a file outside the app; [`DevWeb::lazy`] maps the token back through this table. A clone shares the table.
+/// a file outside the app; [`DevWeb::lazy`] maps the token back through this table. A clone shares the table. It also
+/// holds the page names of the other module ids outside the app (`crate::page_ids`, final review of 4e, I3).
 #[derive(Debug, Clone, Default)]
-pub struct ExternalIds(Arc<Mutex<Vec<String>>>);
+pub struct ExternalIds(Arc<Mutex<Vec<String>>>, crate::page_ids::PageNames);
 
 /// The start of a token of [`ExternalIds`].
 const EXTERNAL_PREFIX: &str = "@ext/";
@@ -1379,7 +1380,7 @@ fn client_update(app: &Path, external: &ExternalIds, update: ClientHmrUpdate) ->
                 map: patch.sourcemap.map(|map| page_map(&map)),
                 map_file: patch.sourcemap_filename,
                 seq: patch.seq,
-                changed_ids: patch.changed_ids,
+                changed_ids: patch.changed_ids.iter().map(|id| crate::page_ids::page_module_id(id, app, &external.1)).collect(),
             },
         },
         HmrUpdate::FullReload { reason } => ClientUpdate::FullReload { client, reason },
@@ -1442,7 +1443,14 @@ pub(crate) fn with_delivery(code: &str, file: &str, map_url: Option<&str>) -> St
 /// the token of `external` (`"@ext/<n>"`). Spaces after the literal give it the length of the old one in UTF-16 units
 /// (the columns of a source map), so that no column after it moves and the source map stays right. [`DevWeb::lazy`]
 /// maps it back.
+///
+/// Then each other module id outside the app gets its page name (`crate::page_ids::page_module_ids`).
 fn page_lazy_ids(code: &str, app: &Path, external: &ExternalIds) -> String {
+    crate::page_ids::page_module_ids(&lazy_ids(code, app, external), app, &external.1)
+}
+
+/// The lazy proxy ids of [`page_lazy_ids`].
+fn lazy_ids(code: &str, app: &Path, external: &ExternalIds) -> String {
     let prefix = format!("{}/", app.display());
     let mut out = String::with_capacity(code.len());
     // `code[..done]` is in `out`; the search goes on from `from`.

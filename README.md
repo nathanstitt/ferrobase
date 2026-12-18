@@ -1744,6 +1744,8 @@ Each other target in the directory of a package, and each file of the app outsid
 
 A build has one copy of each of these packages: `react`, `react-dom`, `react-native`, `@ferrobase/client`, `@tanstack/db` and `@tanstack/react-db`. A bare import of one of them resolves from the app's `package.json` when the importer is a file outside the app or a file of a client package (a directory of `packages/` or a companion, in the app or outside it). So a package that has its own copy below it (a dev dependency) uses the app's copy. Two copies of React break hooks, and two copies of the client give two contexts. A package that needs its own copy of one of them cannot have one. When a build still resolves two copies of one of them (for example, an npm package that holds its own copy), the build stops with `client_package_two_copies`. The error names the package and the two copies by their paths relative to the app.
 
+No output names a file by a path of this machine. A file outside the app (a linked package, a `node_modules` above the app) has the name `node_modules/<package>/<path>` in the code of `dev` (web and native, the first build and each patch) and in a source map, or the made-up name `@m/<n>`. An error names a file of an operator package `packages/<name>/<path>`.
+
 ### Help topics
 
 A topic is a file `<id>.md` directly in the help directory. `<id>` matches `^[a-z][a-z0-9-]{0,63}$`. The topic id in the app is `<package>:<id>`.

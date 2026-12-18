@@ -252,6 +252,48 @@ async fn a_linked_package_resolves_its_imports() {
     }
 }
 
+/// Final review of 4e, I3: a package linked from a directory whose path from the app climbs to `/` (the app is in the
+/// temporary directory of the system, the package below the home directory). A path relative to the app then spells
+/// each directory of the home path, so no output names a module by it: each build, and each dev output, names a file of
+/// the package by a stable name (`node_modules/<name>/<path>`, as the production map does).
+#[tokio::test]
+async fn a_package_linked_from_far_away_is_named_with_no_path_of_this_machine() {
+    let home = std::env::var("HOME").unwrap();
+    let home = Path::new(&home).canonicalize().unwrap();
+    let home_text = home.to_string_lossy().trim_start_matches('/').to_string();
+    let mut leaks = Vec::new();
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let outside = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let outside_path = outside.path().canonicalize().unwrap();
+        assert!(outside_path.starts_with(&home), "the test needs a package below the home directory: {}", outside_path.display());
+        assert!(!fixture.root.starts_with(&home), "the test needs an app outside the home directory: {}", fixture.root.display());
+        let notes = link(&fixture.root, "notes", &outside_path);
+        write(&notes, "package.json", "{\"name\": \"@acme/notes\"}");
+        write(
+            &notes,
+            "routes/index.tsx",
+            "import { helper } from '../lib/helper'\nexport default function Index() { return helper + 'MARKER_NOTES_INDEX' }\n",
+        );
+        write(&notes, "lib/helper.ts", "export const helper = 'MARKER_HELPER'\n");
+        let text = built(mode, &fixture.root, vec![package(&fixture.root, "notes", false, &[])]).await;
+        assert!(text.contains("MARKER_HELPER") && text.contains("MARKER_NOTES_INDEX"), "{mode:?}");
+        // A `../` alone is no leak: the text of a module has relative imports (`require('../runtimes')`).
+        for wanted in [home_text.as_str()] {
+            let places: Vec<String> = text
+                .match_indices(wanted)
+                .map(|(at, _)| {
+                    text[text.floor_char_boundary(at.saturating_sub(80))..text.ceil_char_boundary(at + wanted.len() + 80)].to_string()
+                })
+                .collect();
+            if !places.is_empty() {
+                leaks.push((mode, wanted.to_string(), places.len(), places.into_iter().take(3).collect::<Vec<_>>()));
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "the outputs name paths of this machine (mode, text, count, first places): {leaks:#?}");
+}
+
 /// X1: a package cannot import a file of another package, by a relative path, and (ruling 33) by its name.
 #[tokio::test]
 async fn a_package_file_cannot_import_another_package() {

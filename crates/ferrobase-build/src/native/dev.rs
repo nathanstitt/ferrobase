@@ -191,6 +191,8 @@ struct Core {
     builds: Mutex<Builds>,
     /// The lowered text of a good build, by its number: one lowering for one build.
     lowered: tokio::sync::Mutex<Option<(u64, Arc<NativeDevBundle>)>>,
+    /// The page names of the module ids outside the app, which the bundle and each patch use (final review of 4e, I3).
+    page_names: crate::page_ids::PageNames,
     /// How many times the lowering step ran for a whole chunk.
     lowerings: AtomicUsize,
     /// The CSS entries whose style module the start of the task kept (Review 11, item 2).
@@ -530,6 +532,7 @@ impl Core {
             assets: Mutex::default(),
             builds: Mutex::default(),
             lowered: tokio::sync::Mutex::default(),
+            page_names: crate::page_ids::PageNames::default(),
             lowerings: AtomicUsize::new(0),
             styles_kept: Mutex::default(),
             style_runs: AtomicUsize::new(0),
@@ -796,7 +799,7 @@ impl Core {
         let updates: Vec<ClientUpdate> = clients
             .into_iter()
             .map(|update| {
-                client_update(update, self.maps).unwrap_or_else(|(client, error)| {
+                client_update(update, self.maps, &self.app, &self.page_names).unwrap_or_else(|(client, error)| {
                     errors.extend(error.diagnostics());
                     ClientUpdate::FullReload { client, reason: format!("the patch could not be lowered: {error}") }
                 })
@@ -825,7 +828,9 @@ impl Core {
                     match chunks.as_slice() {
                         _ if !errors.is_empty() => Err(dedup(std::mem::take(&mut errors))),
                         [chunk] => Ok(NativeDevOutput {
-                            chunk: Arc::from(chunk.code.as_str()),
+                            // Each module id outside the app gets its page name here, so each reader of the chunk
+                            // (the bundle, a test) has the names that the patches use (final review of 4e, I3).
+                            chunk: Arc::from(crate::page_ids::page_module_ids(&chunk.code, &self.app, &self.page_names)),
                             map: chunk.map.as_ref().map(|map| Arc::from(map.to_json_string())),
                             assets: self.live_assets(),
                         }),
@@ -1044,11 +1049,17 @@ fn observer_update(update: ClientHmrUpdate) -> ClientUpdate {
 }
 
 /// The update of one client, with the code of a patch lowered (and the statement that reports it as run). `Err`: the
-/// client and the error of the lowering step.
-fn client_update(update: ClientHmrUpdate, maps: bool) -> Result<ClientUpdate, (String, BuildError)> {
+/// client and the error of the lowering step. Each module id outside `app` gets its page name first (`crate::page_ids`).
+fn client_update(
+    update: ClientHmrUpdate,
+    maps: bool,
+    app: &Path,
+    names: &crate::page_ids::PageNames,
+) -> Result<ClientUpdate, (String, BuildError)> {
     let client = update.client_id;
     match update.update {
-        HmrUpdate::Patch(patch) => {
+        HmrUpdate::Patch(mut patch) => {
+            patch.code = crate::page_ids::page_module_ids(&patch.code, app, names);
             // With maps (stage 3), the map of the lowered patch: the lowering step's map joined with the engine's.
             let lowered = match (maps, patch.sourcemap.as_deref()) {
                 (true, Some(engine_map)) => swc::hermes_dev_text_mapped(&patch.code, swc::HermesText::Patch).and_then(|stepped| {
@@ -1067,7 +1078,7 @@ fn client_update(update: ClientHmrUpdate, maps: bool) -> Result<ClientUpdate, (S
                         file: patch.filename,
                         map,
                         seq: patch.seq,
-                        changed_ids: patch.changed_ids,
+                        changed_ids: patch.changed_ids.iter().map(|id| crate::page_ids::page_module_id(id, app, names)).collect(),
                     },
                     client,
                 }),

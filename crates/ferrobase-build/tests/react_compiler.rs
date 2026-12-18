@@ -100,7 +100,8 @@ async fn the_lab_page_is_compiled_and_the_report_counts_it() {
     assert!(report.failed.is_empty(), "{report:?}");
     assert!(output.warnings.iter().all(|w| !w.code.starts_with("react_compiler")), "{:?}", output.warnings);
     let code = scripts(&root.path().join("out"));
-    assert!(code.contains("react/compiler-runtime") || code.contains("compiler-runtime.js"), "the runtime module is not in the bundle");
+    // The runtime's own text: the bundle has no `// <path>` line at a module (final review of 4e, I3).
+    assert!(code.contains("useMemoCache(size)"), "the runtime module is not in the bundle");
 }
 
 /// The watch of the build has each file while the compiler reads it, and reports a compile that reaches its

@@ -1004,6 +1004,10 @@ fn production_options(
             jsx: Some(Either::Right(JsxOptions { runtime: Some("automatic".into()), ..Default::default() })),
             ..Default::default()
         }),
+        // No `// <path>` line at the start of each module of an output with no minify: Rolldown writes the path relative
+        // to the app, which for a package that the app links from far away spells the directories of this machine
+        // (final review of 4e, I3). The map names each source.
+        experimental: Some(ExperimentalOptions { attach_debug_info: Some(rolldown_common::AttachDebugInfo::None), ..Default::default() }),
         ..Default::default()
     }
 }
