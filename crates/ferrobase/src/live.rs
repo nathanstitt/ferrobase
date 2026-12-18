@@ -13,6 +13,7 @@ use ferrobase_data::{Busy, Commit, HookSession, Op, PackageRow, Row, ServerCode,
 use ferrobase_js::{Bundle, Pool};
 
 use crate::backend::{BackendInputs, Ledger};
+use crate::help_values::{HelpSource, HelpValues};
 use crate::reload::DeclaredKeys;
 use crate::rust_runtime::{PackageState, RustRoutes};
 
@@ -51,6 +52,9 @@ pub(crate) struct Generation {
     pub write_stamp: u64,
     /// The runtime of the start: the drop of the last holder of the pool sends its retire there.
     pub handle: tokio::runtime::Handle,
+    /// The values of `GET /api/packages/help-values` (plan 4e, ruling 28) for the packages and the settings of `inputs`: an
+    /// operation computes them again for its set; a reload and a grant change keep them.
+    pub help_values: Arc<HelpValues>,
 }
 
 impl Generation {
@@ -73,6 +77,7 @@ impl Generation {
             reloaded: true,
             write_stamp: self.write_stamp,
             handle: self.handle.clone(),
+            help_values: self.help_values.clone(),
         }
     }
 }
@@ -98,6 +103,7 @@ impl Generation {
             // A grant change installs no schema, so the writer keeps its generation.
             write_stamp: self.write_stamp,
             handle: self.handle.clone(),
+            help_values: self.help_values.clone(),
         }
     }
 }
@@ -166,6 +172,13 @@ impl Live {
     pub(crate) fn pool_source(self: &Arc<Self>) -> Arc<dyn Fn() -> Arc<Pool> + Send + Sync> {
         let live = self.clone();
         Arc::new(move || live.current().pool.clone())
+    }
+
+    /// The help values source of the route `GET /api/packages/help-values`: the values of the current generation. It holds
+    /// the live value weakly, as the other sources of the routes do; a server that stops answers no value.
+    pub(crate) fn help_source(self: &Arc<Self>) -> HelpSource {
+        let live = Arc::downgrade(self);
+        Arc::new(move || live.upgrade().map(|live| live.current().help_values.clone()).unwrap_or_default())
     }
 
     /// Keeps a pool that an operation retired, for the test route (feature `test-support`).

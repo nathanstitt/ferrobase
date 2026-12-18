@@ -87,6 +87,15 @@ pub fn help_conditions_of(app: &std::path::Path, packages: &ClientPackages) -> B
     keys
 }
 
+/// The help values of `app` with the settings `config`, on this thread: it reads the help files, so an async caller uses
+/// [`help_values_for`].
+#[must_use]
+pub fn help_values_now(app: &App, config: &PackageConfig) -> HelpValues {
+    let packages = app.client_packages();
+    let conditions = help_conditions_of(&app.dir, &packages);
+    help_values_of(&packages, &conditions, config)
+}
+
 /// The help values of `app` with the settings `config`. The help files are read on a blocking thread.
 pub async fn help_values_for(app: &App, config: &Arc<PackageConfig>) -> HelpValues {
     let (dir, packages, config) = (app.dir.clone(), app.client_packages(), config.clone());
@@ -101,7 +110,8 @@ pub async fn help_values_for(app: &App, config: &Arc<PackageConfig>) -> HelpValu
     })
 }
 
-/// The help values that the routes answer now: the one value of a start, or the value of the backend that runs in `dev`.
+/// The help values that the routes answer now: the value of the live generation of `serve`, or the value of the backend
+/// that runs in `dev`.
 pub type HelpSource = Arc<dyn Fn() -> Arc<HelpValues> + Send + Sync>;
 
 /// What the route needs: the values, the caller source and the rule of plain HTTP.

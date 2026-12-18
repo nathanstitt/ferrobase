@@ -1379,6 +1379,8 @@ fn next_generation(
     let access = backend::access_of(&app).map_err(|error| format!("{error:#}"))?;
     let templates = backend::load_templates(&app).map_err(|error| format!("{error:#}"))?;
     let (base_set, setting_keys, schema) = (crate::reload::base_set_of(&app), crate::reload::setting_keys_of(&app), app.schema.clone());
+    // The help values of the new set (plan 4e, ruling 28): the tokens and the conditions of the packages that it has.
+    let help_values = Arc::new(crate::help_values::help_values_now(&app, &package_config));
     let inputs = backend::BackendInputs::of_build(app, server, templates, package_config).map_err(|error| format!("{error:#}"))?;
     // A Rust package installed on the running server is inactive until the next start (ruling 7).
     let removed: Vec<String> = uninstalled.iter().map(ToString::to_string).collect();
@@ -1408,6 +1410,7 @@ fn next_generation(
         reloaded: false,
         write_stamp,
         handle: old.handle.clone(),
+        help_values,
     };
     let next = ferrobase_data::NextGeneration { schema, access: Some(Arc::new(access)) };
     Ok((Arc::new(generation), next))

@@ -798,6 +798,43 @@ async fn a_live_install_gets_its_settings_and_secrets() {
     assert_eq!(get_json(&serving.url("/api/withkeys/read")), (200, json!({"color": "blue", "apiKey": "k1"})));
 }
 
+/// The help values of `serving` for the user `token` (`GET /api/packages/help-values`, plan 4e ruling 28).
+fn help_values(serving: &Serving, token: &str) -> Value {
+    let response = ureq::get(&serving.url("/api/packages/help-values")).set("Authorization", &format!("Bearer {token}")).call();
+    let response = response.unwrap_or_else(|error| panic!("help-values: {error}"));
+    serde_json::from_str(&response.into_string().unwrap()).unwrap()
+}
+
+/// S13 (plans 4c and 4e): the help values follow the live generation. A help token of a package installed on a running
+/// server is in the answer after the install, and out of it after the uninstall.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_help_values_follow_a_live_install_and_uninstall() {
+    let fixture = Arc::new(Fixture::new());
+    // The copy of `withkeys` declares a help token of its setting `color` (default `blue`).
+    let manifest = fixture.root.path().join("withkeys/manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let with_token =
+        text.replace("    secrets: {", "    client: { helpTokens: { 'withkeys-color': { setting: 'color' } } },\n    secrets: {");
+    assert_ne!(with_token, text, "the manifest of withkeys has the line that the test extends");
+    std::fs::write(&manifest, with_token).unwrap();
+    let serving = fixture.serve(&[], &[]);
+    let token = tokio::task::spawn_blocking({
+        let data = fixture.data().to_path_buf();
+        move || token_for(&data, "ann")
+    })
+    .await
+    .unwrap();
+    let none = json!({ "tokens": {}, "conditions": {} });
+    assert_eq!(help_values(&serving, &token), none, "no token before the install");
+
+    fixture.op_async(&["install", &fixture.spec("withkeys")]).await.done();
+    let installed = json!({ "tokens": { "withkeys-color": "blue" }, "conditions": {} });
+    assert_eq!(help_values(&serving, &token), installed, "the token of the installed package");
+
+    fixture.op_async(&["uninstall", "withkeys"]).await.done();
+    assert_eq!(help_values(&serving, &token), none, "no token after the uninstall");
+}
+
 /// S13 (ruling 7): a live uninstall of an active Rust package stops its services before the backup; its listener is
 /// closed after the answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

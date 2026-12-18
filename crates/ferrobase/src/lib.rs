@@ -1099,7 +1099,6 @@ where
         tls,
         rust,
         listeners,
-        help_values,
     } = tokio::select! {
         started = start => started?,
         signal = &mut stop => {
@@ -1242,7 +1241,7 @@ where
     // Ended at the stop below, before the database closes; dropped (aborted) at each other exit of this function.
     let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
     let help_routes = help_values::router(Arc::new(help_values::HelpRoutes {
-        values: Arc::new(move || help_values.clone()),
+        values: live.help_source(),
         caller: Arc::new(routes_http::AuthRouteCaller::of(&mail)),
         plain_http: http::serve_plain_http(&mail),
     }));
@@ -1438,8 +1437,6 @@ struct Started {
     /// The port of each bound listener of a Rust package, by full name (`fbtest.greet`), for the ready line. The sockets are
     /// held by the packages, which end them with their services.
     listeners: std::collections::BTreeMap<String, u16>,
-    /// The values of `GET /api/packages/help-values`, for the life of this start.
-    help_values: Arc<help_values::HelpValues>,
 }
 
 /// The `SIGHUP` signals that the first step of `main` catches (`catch_hangups`), for `serve_until` or for
@@ -1742,6 +1739,7 @@ async fn start(
         // The database is not open yet: the full generation below reads the generation of its writer.
         write_stamp: 0,
         handle: tokio::runtime::Handle::current(),
+        help_values: help_values.clone(),
     });
     let operation_timer = timer.clone();
     // The start sequence of `dev` (the backend of spec 15 of part 5d), with the hold of a test between its steps. `serve`
@@ -1892,6 +1890,7 @@ async fn start(
         // An operation of the start (a `base_set` change) can have installed a generation of the writer already.
         write_stamp: database.write_generation(),
         handle: tokio::runtime::Handle::current(),
+        help_values,
     }));
     let site = Arc::new(static_files::Site::new(site));
     // The one-run mutex of the seed runs, the operations and the reloads (ruling 2 of plan 4c).
@@ -2046,7 +2045,6 @@ async fn start(
         tls,
         rust: rust_running,
         listeners: listener_binds.ports,
-        help_values,
     })
 }
 
