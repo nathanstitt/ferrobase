@@ -1,8 +1,22 @@
 import { findSettingsScreen } from '@ferrobase/client/packages'
 import packages from 'ferrobase:packages'
 import { useParams } from 'one'
-import { lazy, Suspense, useMemo } from 'react'
+import { type ComponentType, type LazyExoticComponent, lazy, Suspense } from 'react'
 import { StyleSheet, Text, View } from 'react-native'
+
+type SettingsScreen = NonNullable<ReturnType<typeof findSettingsScreen>>
+
+// The lazy component of each settings screen, made one time: a new `lazy` at a render would load and suspend again.
+const screens = new WeakMap<SettingsScreen, LazyExoticComponent<ComponentType>>()
+
+function lazyScreen(screen: SettingsScreen): LazyExoticComponent<ComponentType> {
+    let component = screens.get(screen)
+    if (component === undefined) {
+        component = lazy(screen.load)
+        screens.set(screen, component)
+    }
+    return component
+}
 
 function MissingScreen() {
     return (
@@ -18,8 +32,8 @@ function MissingScreen() {
 export default function SettingsScreenPage() {
     const params = useParams<{ package: string; id: string }>()
     const screen = findSettingsScreen(packages, params.package ?? '', params.id ?? '')
-    const Screen = useMemo(() => (screen === undefined ? null : lazy(screen.load)), [screen])
-    if (Screen === null) return <MissingScreen />
+    if (screen === undefined) return <MissingScreen />
+    const Screen = lazyScreen(screen)
     return (
         <Suspense fallback={<Text style={styles.screen}>Loading</Text>}>
             <Screen />
