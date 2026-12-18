@@ -89,7 +89,7 @@ fn text(value: &str) -> Value {
 /// The tables of the schema, and the index that `members` declares.
 fn open(dir: &Path) -> Database {
     let db = Database::open(&dir.join("data"), schema(), Options::default()).unwrap();
-    let ddl = format!("{}CREATE INDEX dep_members_project ON dep_members (project);", support::ddl(&schema()));
+    let ddl = support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     db
 }
@@ -636,6 +636,7 @@ fn a_dependent_query_searches_the_index_of_the_dependency() {
         })
         .unwrap();
     println!("query of 500 of 5000 notes for a member of 5 of 50 projects: {elapsed:?} (again: {warm:?}); plan: {details:?}");
-    assert!(details.iter().any(|detail| detail.starts_with("SEARCH o0 USING INDEX dep_members_project")), "{details:#?}");
+    let index = format!("SEARCH o0 USING INDEX {}", ferrobase_data::index_name("dep_members", &["project".to_string()]));
+    assert!(details.iter().any(|detail| detail.starts_with(&index)), "{details:#?}");
     assert!(!details.iter().any(|detail| detail.starts_with("SCAN o0")), "{details:#?}");
 }

@@ -373,11 +373,11 @@ fn stored(server: &TestServer) -> Stored {
             let mut notes = conn.prepare("SELECT id FROM notes_notes").unwrap();
             let notes: Vec<usize> =
                 notes.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|id| name_of(&id.unwrap())[1..].parse().unwrap()).collect();
-            let pairs = |table: &str| -> Vec<(usize, usize)> {
-                let mut statement = conn.prepare(&format!("SELECT id FROM {table}")).unwrap();
+            let pairs = |sql: &str| -> Vec<(usize, usize)> {
+                let mut statement = conn.prepare(sql).unwrap();
                 statement.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|id| pair_of(&id.unwrap())).collect()
             };
-            let (members, posts) = (pairs("notes_members"), pairs("notes_threads"));
+            let (members, posts) = (pairs("SELECT id FROM notes_members"), pairs("SELECT id FROM notes_threads"));
             Stored { notes, members, posts }
         })
         .unwrap()

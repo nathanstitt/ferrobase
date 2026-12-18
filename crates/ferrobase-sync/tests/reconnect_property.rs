@@ -444,19 +444,19 @@ fn stored(server: &TestServer) -> Stored {
     server
         .database
         .with_writer(|conn| {
-            let ids = |table: &str| -> Vec<String> {
-                let mut statement = conn.prepare(&format!("SELECT id FROM {table} ORDER BY id")).unwrap();
+            let ids = |sql: &str| -> Vec<String> {
+                let mut statement = conn.prepare(sql).unwrap();
                 statement.query_map([], |row| row.get::<_, String>(0)).unwrap().map(Result::unwrap).collect()
             };
             Stored {
-                projects: ids("notes_projects").iter().map(|id| index_of(id)).collect(),
-                notes: ids("notes_notes").iter().map(|id| index_of(id)).collect(),
-                members: ids("notes_members")
+                projects: ids("SELECT id FROM notes_projects ORDER BY id").iter().map(|id| index_of(id)).collect(),
+                notes: ids("SELECT id FROM notes_notes ORDER BY id").iter().map(|id| index_of(id)).collect(),
+                members: ids("SELECT id FROM notes_members ORDER BY id")
                     .iter()
                     .map(|id| name_of(id))
                     .map(|name| (name[1..2].parse().unwrap(), name[2..3].parse().unwrap()))
                     .collect(),
-                tasks: ids("notes_tasks").iter().map(|id| index_of(id)).collect(),
+                tasks: ids("SELECT id FROM notes_tasks ORDER BY id").iter().map(|id| index_of(id)).collect(),
             }
         })
         .unwrap()

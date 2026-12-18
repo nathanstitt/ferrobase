@@ -82,15 +82,6 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-/// The indexes that the schema declares, in the form of the migration generator.
-const INDEXES: &str = r#"
-    CREATE INDEX "ix_notes_members:team" ON "notes_members" ("team");
-    CREATE INDEX "ix_notes_authors:team" ON "notes_authors" ("team");
-    CREATE INDEX "ix_notes_notes:author" ON "notes_notes" ("author");
-    CREATE INDEX "ix_notes_notes:parent" ON "notes_notes" ("parent");
-    CREATE INDEX "ix_notes_comments:note" ON "notes_comments" ("note");
-"#;
-
 pub fn schema() -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::parse("notes").unwrap(), SCHEMA).unwrap();
     schema.validate().unwrap();
@@ -121,7 +112,7 @@ pub fn name_of(id: &str) -> String {
 /// A database in `dir` with the tables and the indexes of the schema.
 pub fn open(dir: &Path) -> Database {
     let db = Database::open(&dir.join("data"), schema(), Options::default()).unwrap();
-    let ddl = format!("{}{INDEXES}", super::support::ddl(&schema()));
+    let ddl = super::support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     db
 }

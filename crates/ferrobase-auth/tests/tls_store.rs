@@ -149,10 +149,14 @@ async fn server_code_cannot_read_the_tables() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     save_cert(auth.auth(), "a.example", CHAIN, KEY, 1_000).expect("a");
     save_account(auth.auth(), DIRECTORY, CREDS).expect("an account");
-    for table in ["_tls_certs", "_acme_accounts"] {
+    let reads = [
+        ("_tls_certs", ["SELECT * FROM _tls_certs", "SELECT * FROM _TLS_CERTS"]),
+        ("_acme_accounts", ["SELECT * FROM _acme_accounts", "SELECT * FROM _ACME_ACCOUNTS"]),
+    ];
+    for (table, statements) in reads {
         assert!(PRIVATE_TABLES.contains(&table), "{table} is not private");
-        for sql in [format!("SELECT * FROM {table}"), format!("SELECT * FROM {}", table.to_uppercase())] {
-            let refused = auth.database().sql(origin(), &sql, &[]).expect_err(&sql);
+        for sql in statements {
+            let refused = auth.database().sql(origin(), sql, &[]).expect_err(sql);
             assert!(refused.message.to_lowercase().contains(table), "{sql}: {}", refused.message);
         }
     }

@@ -34,9 +34,13 @@ fn notes() -> CollectionName {
 /// A `Database` on `dir` with the schema of the test; its tables are made at the first open.
 fn open(dir: &Path, options: Options) -> Database {
     let db = Database::open(dir, schema(), options).unwrap();
-    let ddl =
-        support::ddl(&schema()).replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS").replace("CREATE INDEX", "CREATE INDEX IF NOT EXISTS");
-    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let ddl = support::ddl(&schema());
+    db.with_writer(move |conn| -> rusqlite::Result<()> {
+        let made: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'notes_notes')", [], |r| r.get(0))?;
+        if made { Ok(()) } else { conn.execute_batch(&ddl) }
+    })
+    .unwrap()
+    .unwrap();
     db
 }
 
@@ -62,7 +66,13 @@ fn the_writer_runs_with_normal_and_the_default_automatic_checkpoint() {
     let pragma = |options: Options, name: &'static str| {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path(), options);
-        db.with_writer(move |conn| conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0)).unwrap()).unwrap()
+        let sql = match name {
+            "synchronous" => "PRAGMA synchronous",
+            "wal_autocheckpoint" => "PRAGMA wal_autocheckpoint",
+            "journal_size_limit" => "PRAGMA journal_size_limit",
+            other => panic!("no pragma statement for {other}"),
+        };
+        db.with_writer(move |conn| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()).unwrap()
     };
     // 1 is NORMAL, 0 is OFF.
     assert_eq!(pragma(Options::default(), "synchronous"), 1);

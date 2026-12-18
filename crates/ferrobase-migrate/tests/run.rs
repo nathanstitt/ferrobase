@@ -786,7 +786,8 @@ fn the_start_up_check_refuses_another_tokenizer() {
     let (conn, schema) = searched_database();
     let english =
         ferrobase_migrate::search_statements(&search_schema(ferrobase_data::Analyzer::English), "notes_notes").expect("statements");
-    conn.execute_batch(&format!(r#"DROP TABLE "_notes_notes:fts"; {}"#, english[0])).expect("another tokenizer");
+    conn.execute_batch(r#"DROP TABLE "_notes_notes:fts";"#).expect("drop");
+    conn.execute_batch(&english[0]).expect("another tokenizer");
     let only = only_difference(&conn, &schema);
     assert_eq!(only.package, Some(notes_package()));
     assert!(

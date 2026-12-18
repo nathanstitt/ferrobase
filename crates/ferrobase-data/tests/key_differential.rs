@@ -204,11 +204,14 @@ struct Coverage {
 /// The key value of the item `id` as stored now, read on the writer with no rule; `None` when the row is gone.
 fn stored_key(db: &Database, field: &'static str, id: &str) -> Option<Option<String>> {
     let id = id.to_string();
-    // `field` is the constant `id` or `team`, so it is safe as a quoted identifier.
-    let text = format!("SELECT \"{field}\" FROM \"{}\" WHERE \"id\" = ?1", name("items").table());
+    let text = match field {
+        "id" => "SELECT \"id\" FROM \"demo_items\" WHERE \"id\" = ?1",
+        "team" => "SELECT \"team\" FROM \"demo_items\" WHERE \"id\" = ?1",
+        other => panic!("no key statement for {other}"),
+    };
     db.with_writer(move |conn| {
         use rusqlite::OptionalExtension;
-        conn.query_row(&text, [id], |row| row.get::<_, Option<String>>(0)).optional().unwrap()
+        conn.query_row(text, [id], |row| row.get::<_, Option<String>>(0)).optional().unwrap()
     })
     .unwrap()
 }

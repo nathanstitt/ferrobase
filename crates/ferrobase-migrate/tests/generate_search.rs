@@ -332,8 +332,11 @@ fn a_migration_that_fails_after_the_fill_leaves_the_old_index() {
     let old = notes(words());
     // The notes table with the `Words` index and 100 rows.
     let db = database(&old, None);
-    let rows: Vec<String> = (0..100).map(|n| format!("('n{n:03}', 'word{n} common', NULL)")).collect();
-    db.execute_batch(&format!(r#"INSERT INTO "notes_notes" (id, title, body) VALUES {};"#, rows.join(", "))).expect("rows");
+    let mut insert = db.prepare(r#"INSERT INTO "notes_notes" (id, title, body) VALUES (?1, ?2, NULL)"#).expect("prepare");
+    for n in 0..100 {
+        insert.execute([format!("n{n:03}"), format!("word{n} common")]).expect("rows");
+    }
+    drop(insert);
     let before = read_shape(&db).expect("read");
     let m = generated(&db, &notes(index(&["title", "body"], Analyzer::Trigram, false)), &[]).expect("generate").expect("a migration");
     let mut failing = m.up.clone();

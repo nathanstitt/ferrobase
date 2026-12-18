@@ -880,32 +880,27 @@ async fn rotate_master_key_online() {
     .expect("a certificate");
     ferrobase_auth::tls_store::save_account(auth.auth(), "https://acme.example/directory", "{}").expect("an account");
     // The sealed values of each row of WRAPPED. Each row but `_pending.secret` (no enrolment step is open) has one.
-    let sealed: Vec<(&str, i64)> = WRAPPED
+    const COUNTS: [(&str, &str, &str); 9] = [
+        ("_signing_keys", "secret", "SELECT count(*) FROM _signing_keys WHERE secret IS NOT NULL"),
+        ("_sessions", "family_key", "SELECT count(*) FROM _sessions WHERE family_key IS NOT NULL"),
+        ("_totp", "secret", "SELECT count(*) FROM _totp WHERE secret IS NOT NULL"),
+        ("_pending", "secret", "SELECT count(*) FROM _pending WHERE secret IS NOT NULL"),
+        ("_oauth_providers", "client_secret", "SELECT count(*) FROM _oauth_providers WHERE client_secret IS NOT NULL"),
+        ("_oauth_flows", "verifier", "SELECT count(*) FROM _oauth_flows WHERE verifier IS NOT NULL"),
+        ("_secrets", "value", "SELECT count(*) FROM _secrets WHERE value IS NOT NULL"),
+        ("_tls_certs", "key", "SELECT count(*) FROM _tls_certs WHERE key IS NOT NULL"),
+        ("_acme_accounts", "credentials", "SELECT count(*) FROM _acme_accounts WHERE credentials IS NOT NULL"),
+    ];
+    let sealed: Vec<(&str, i64)> = COUNTS
         .iter()
-        .map(|wrapped| {
-            let (table, column) = (wrapped.table, wrapped.value_column);
-            // The names are constants of WRAPPED, as the rotation's own statements.
-            let sql = format!("SELECT count(*) FROM {table} WHERE {column} IS NOT NULL");
-            let count = auth.database().auth_read(move |conn| conn.query_row(&sql, [], |row| row.get(0))).expect("a count");
+        .map(|&(table, _, sql)| {
+            let count = auth.database().auth_read(move |conn| conn.query_row(sql, [], |row| row.get(0))).expect("a count");
             (table, count)
         })
         .collect();
     let wrapped: Vec<(&str, &str)> = WRAPPED.iter().map(|wrapped| (wrapped.table, wrapped.value_column)).collect();
-    assert_eq!(
-        wrapped,
-        [
-            ("_signing_keys", "secret"),
-            ("_sessions", "family_key"),
-            ("_totp", "secret"),
-            ("_pending", "secret"),
-            ("_oauth_providers", "client_secret"),
-            ("_oauth_flows", "verifier"),
-            ("_secrets", "value"),
-            ("_tls_certs", "key"),
-            ("_acme_accounts", "credentials"),
-        ],
-        "the wrapped values of spec 10"
-    );
+    let counted: Vec<(&str, &str)> = COUNTS.iter().map(|(table, column, _)| (*table, *column)).collect();
+    assert_eq!(wrapped, counted, "the wrapped values of spec 10");
     for (table, count) in &sealed {
         assert!(*table == "_pending" || *count >= 1, "{table} holds no sealed value: {sealed:?}");
     }

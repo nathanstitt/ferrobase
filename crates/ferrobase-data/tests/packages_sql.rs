@@ -91,13 +91,13 @@ fn open(with_trigger: bool) -> Fx {
 }
 
 /// A database of `schema` with the SQL `extra` (triggers) after its tables.
-fn open_with(schema: Schema, extra: &str) -> Fx {
+fn open_with(schema: Schema, extra: &'static str) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let access = access_of(&schema);
     let options = Options { durability: ferrobase_data::Durability::Off, packages: Some(access.clone()), ..Options::default() };
-    let ddl = format!("{}{extra}", support::ddl(&schema));
+    let ddl = support::ddl(&schema);
     let db = Database::open(&dir.path().join("data"), schema, options).unwrap();
-    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    db.with_writer(move |conn| conn.execute_batch(&ddl).and_then(|()| conn.execute_batch(extra))).unwrap().unwrap();
     Fx { db: Arc::new(db), access, _dir: dir }
 }
 
@@ -123,7 +123,14 @@ impl Fx {
     }
 
     fn count(&self, table: &'static str) -> i64 {
-        self.db.read_for_tests(move |conn| conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))).unwrap()
+        let sql = match table {
+            "notes_items" => "SELECT count(*) FROM notes_items",
+            "crm_items" => "SELECT count(*) FROM crm_items",
+            "crm_lines" => "SELECT count(*) FROM crm_lines",
+            "sales_deals" => "SELECT count(*) FROM sales_deals",
+            other => panic!("no count statement for {other}"),
+        };
+        self.db.read_for_tests(move |conn| conn.query_row(sql, [], |row| row.get(0))).unwrap()
     }
 }
 
@@ -371,15 +378,15 @@ fn sales_peers() -> Peers {
     Peers { required: [name("crm")].into(), optional: Default::default() }
 }
 
-fn chain_fixture(search: bool, extra: &str) -> Fx {
+fn chain_fixture(search: bool, extra: &'static str) -> Fx {
     let schema = chain_schema(search);
     let packages = [(name("notes"), Peers::default()), (name("crm"), crm_peers()), (name("sales"), sales_peers())];
     let access = Arc::new(PackageAccess::new(packages.into()).with_relations_of(&schema));
     let dir = tempfile::tempdir().unwrap();
     let options = Options { durability: ferrobase_data::Durability::Off, packages: Some(access.clone()), ..Options::default() };
-    let ddl = format!("{}{extra}", support::ddl(&schema));
+    let ddl = support::ddl(&schema);
     let db = Database::open(&dir.path().join("data"), schema, options).unwrap();
-    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    db.with_writer(move |conn| conn.execute_batch(&ddl).and_then(|()| conn.execute_batch(extra))).unwrap().unwrap();
     Fx { db: Arc::new(db), access, _dir: dir }
 }
 

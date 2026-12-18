@@ -80,8 +80,8 @@ fn open() -> Fx {
         Options { durability: ferrobase_data::Durability::Off, ..Options::default() },
     )
     .expect("open");
-    let ddl = format!("{}{PRIVATE_DDL}", support::ddl(&schema));
-    db.with_writer(move |conn| conn.execute_batch(&ddl)).expect("writer").expect("tables");
+    let ddl = support::ddl(&schema);
+    db.with_writer(move |conn| conn.execute_batch(&ddl).and_then(|()| conn.execute_batch(PRIVATE_DDL))).expect("writer").expect("tables");
     db.guard_auth(GUARD).expect("guard");
     Fx { db: Arc::new(db), _dir: dir }
 }

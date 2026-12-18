@@ -183,8 +183,12 @@ impl Server {
     }
 
     fn count(&self, table: &str) -> i64 {
-        let sql = format!("SELECT count(*) FROM {table}");
-        self.db.read_for_tests(move |conn| conn.query_row(&sql, [], |row| row.get(0))).unwrap()
+        let sql = match table {
+            "_jobs" => "SELECT count(*) FROM _jobs",
+            "_kv" => "SELECT count(*) FROM _kv",
+            other => panic!("no count statement for {other}"),
+        };
+        self.db.read_for_tests(move |conn| conn.query_row(sql, [], |row| row.get(0))).unwrap()
     }
 
     fn count_notes_of(&self, owner: &str) -> i64 {

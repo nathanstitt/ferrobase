@@ -115,7 +115,12 @@ impl Scene {
 
     /// The number of rows of the table `table` of the app.
     fn count(&self, table: &'static str) -> i64 {
-        self.auth.database().read_for_tests(|conn| conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))).unwrap()
+        let sql = match table {
+            "demo_notes" => "SELECT count(*) FROM demo_notes",
+            "demo_admins" => "SELECT count(*) FROM demo_admins",
+            other => panic!("no count statement for {other}"),
+        };
+        self.auth.database().read_for_tests(|conn| conn.query_row(sql, [], |row| row.get(0))).unwrap()
     }
 
     /// A system write of `sql` with the text `id`: no auth function runs.

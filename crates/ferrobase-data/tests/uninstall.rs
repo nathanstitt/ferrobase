@@ -78,8 +78,14 @@ fn open_with(sql: &'static str, guard: bool) -> Fx {
     let schema = schema();
     let options = Options { clock: Arc::new(TestClock::at(NOW)), durability: Durability::Off, ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema.clone(), options).unwrap();
-    let ddl = format!("{}{PRIVATE_DDL}{sql}", support::ddl(&schema));
-    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let ddl = support::ddl(&schema);
+    db.with_writer(move |conn| {
+        conn.execute_batch(&ddl)?;
+        conn.execute_batch(PRIVATE_DDL)?;
+        conn.execute_batch(sql)
+    })
+    .unwrap()
+    .unwrap();
     if guard {
         db.guard_auth(GUARD).unwrap();
     }

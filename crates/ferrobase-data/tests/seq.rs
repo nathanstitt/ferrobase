@@ -178,9 +178,15 @@ fn open_clocked(dir: &Path, start: i64) -> (Database, TestClock, Arc<Mutex<Vec<A
 
 /// The `_seq` of each row of `collection`, by id.
 fn seqs(db: &Database, collection: &str) -> BTreeMap<String, i64> {
-    let sql = format!("SELECT id, _seq FROM \"{}\"", name(collection).table());
+    let sql = match collection {
+        "parents" => "SELECT id, _seq FROM \"demo_parents\"",
+        "children" => "SELECT id, _seq FROM \"demo_children\"",
+        "tags" => "SELECT id, _seq FROM \"demo_tags\"",
+        other => panic!("no seq statement for {other}"),
+    };
+    assert_eq!(name(collection).table(), format!("demo_{collection}"));
     db.with_writer(move |conn| {
-        conn.prepare(&sql).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<BTreeMap<_, _>, _>>().unwrap()
+        conn.prepare(sql).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<BTreeMap<_, _>, _>>().unwrap()
     })
     .unwrap()
 }
@@ -343,9 +349,15 @@ fn a_delete_and_a_later_insert_of_one_id_keep_the_tombstone_and_a_later_delete_r
 
 /// The `_version` of each row of `collection`, by id.
 fn versions(db: &Database, collection: &str) -> BTreeMap<String, i64> {
-    let sql = format!("SELECT id, _version FROM \"{}\"", name(collection).table());
+    let sql = match collection {
+        "parents" => "SELECT id, _version FROM \"demo_parents\"",
+        "children" => "SELECT id, _version FROM \"demo_children\"",
+        "tags" => "SELECT id, _version FROM \"demo_tags\"",
+        other => panic!("no version statement for {other}"),
+    };
+    assert_eq!(name(collection).table(), format!("demo_{collection}"));
     db.with_writer(move |conn| {
-        conn.prepare(&sql).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<BTreeMap<_, _>, _>>().unwrap()
+        conn.prepare(sql).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<BTreeMap<_, _>, _>>().unwrap()
     })
     .unwrap()
 }

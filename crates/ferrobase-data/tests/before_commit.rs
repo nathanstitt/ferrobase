@@ -217,11 +217,12 @@ struct State {
 fn state(fx: &Fx) -> State {
     let all = |collection: &str| fx.db.find_records(&Authority::Full, &name(collection), None, &[], None).unwrap();
     let count = |table: &'static str| {
-        // The table name is a constant of this test.
-        fx.db
-            .with_writer(move |conn| conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)))
-            .unwrap()
-            .unwrap()
+        let sql = match table {
+            "_writes" => "SELECT count(*) FROM _writes",
+            "_tombstones" => "SELECT count(*) FROM _tombstones",
+            other => panic!("no count statement for {other}"),
+        };
+        fx.db.with_writer(move |conn| conn.query_row(sql, [], |r| r.get::<_, i64>(0))).unwrap().unwrap()
     };
     State {
         entries: all("entries"),

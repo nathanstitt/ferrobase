@@ -122,8 +122,8 @@ pub fn open(dir: &Path, guard: bool) -> (Database, Seen) {
     };
     let schema = schema();
     let db = Database::open(&dir.join("db"), schema.clone(), options).unwrap();
-    let ddl = format!("{}{PRIVATE_DDL}", crate::support::ddl(&schema));
-    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let ddl = crate::support::ddl(&schema);
+    db.with_writer(move |conn| conn.execute_batch(&ddl).and_then(|()| conn.execute_batch(PRIVATE_DDL))).unwrap().unwrap();
     if guard {
         db.guard_auth(GUARD).unwrap();
     }

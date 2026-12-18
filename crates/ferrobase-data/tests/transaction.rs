@@ -617,14 +617,14 @@ fn on_commit_runs_after_the_commit_is_visible_to_a_reader() {
     let file = dir.path().join("data").join("data.sqlite");
     let seen: Arc<Mutex<Vec<i64>>> = Arc::default();
     let sink = seen.clone();
-    // The table name comes from a validated collection name.
-    let count = format!("SELECT count(*) FROM \"{}\"", name("notes").table());
+    assert_eq!(name("notes").table(), "demo_notes");
+    let count = "SELECT count(*) FROM \"demo_notes\"";
     let options = Options {
         hook_limits: long_limits(),
         durability: ferrobase_data::Durability::Off,
         on_commit: Box::new(move |_| {
             let reader = ferrobase_data::connection::open(&file).unwrap();
-            sink.lock().unwrap().push(reader.query_row(&count, [], |r| r.get(0)).unwrap());
+            sink.lock().unwrap().push(reader.query_row(count, [], |r| r.get(0)).unwrap());
         }),
         ..Options::default()
     };
