@@ -237,9 +237,10 @@ enum Command {
         /// last query, in ms (0 or more; 0 runs it at the first free turn of its connection).
         #[arg(long, value_name = "MS", hide = true)]
         aggregate_interval_ms: Option<u64>,
-        /// A test setting: the most rows of a snapshot and the most entries of a delta (at least 1; 10 000 when left
-        /// out). A test sets a small limit, so that it reaches the limit with a few rows.
-        #[arg(long, value_name = "ROWS", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
+        /// A test setting: the most rows of a snapshot and the most entries of a delta, from 1 to the production limit
+        /// 10 000 (`MAX_SNAPSHOT_ROWS`, `MAX_DELTA_ENTRIES`; a test pins that they are 10 000). 10 000 when left out.
+        /// A test sets a small limit, so that it reaches the limit with a few rows.
+        #[arg(long, value_name = "ROWS", hide = true, value_parser = clap::value_parser!(u64).range(1..=10_000))]
         row_limit: Option<u64>,
         /// The ceiling of the WAL file of the database, in MiB (at least 1). While a long read holds the WAL and the
         /// file grows above it, the server stops the reads that run (a client sends them again), and SQLite cuts the
@@ -2411,5 +2412,20 @@ mod tests {
     fn a_wal_ceiling_of_zero_is_refused() {
         let Err(error) = serve_args(&["--wal-ceiling-mb", "0"]) else { panic!("0 is refused") };
         assert!(error.to_string().contains("--wal-ceiling-mb"), "{error}");
+    }
+
+    #[test]
+    fn the_row_limit_is_from_1_to_the_production_limit() {
+        for refused in ["0", "10001", "18446744073709551615"] {
+            let Err(error) = serve_args(&["--row-limit", refused]) else { panic!("{refused} is refused") };
+            assert!(error.to_string().contains("--row-limit"), "{error}");
+        }
+        for accepted in ["1", "10000"] {
+            let cli = serve_args(&["--row-limit", accepted]).unwrap_or_else(|error| panic!("{accepted}: {error}"));
+            let Command::Serve { row_limit, .. } = cli.command else { panic!("a serve command") };
+            assert_eq!(row_limit.map(|rows| rows.to_string()).as_deref(), Some(accepted));
+        }
+        assert_eq!(ferrobase_data::MAX_SNAPSHOT_ROWS, 10_000);
+        assert_eq!(ferrobase_data::MAX_DELTA_ENTRIES, 10_000);
     }
 }

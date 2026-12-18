@@ -4304,6 +4304,11 @@ fn plain_source(name: &CollectionName) -> String {
     format!("\"{}\" AS {ROW_ALIAS}", name.table())
 }
 
+/// The bound value of a `LIMIT ?`. A limit above `i64::MAX` is `i64::MAX`: no table has that many rows.
+pub(super) fn sql_limit(limit: usize) -> Scalar {
+    Scalar::Int(i64::try_from(limit).unwrap_or(i64::MAX))
+}
+
 /// The rows of the condition's source (the table of `name` or a derived table of it, aliased
 /// [`ROW_ALIAS`]) for which its SQL holds, in its order, at most `limit` of them (a bound value).
 /// The statement of `select_rows` and its bound values: the columns of the collection and `_version`,
@@ -4314,7 +4319,7 @@ fn select_statement(condition: &Condition<'_>, limit: Option<usize>) -> Result<(
     let mut params = params.clone();
     let limit = match limit {
         Some(limit) => {
-            params.push(Scalar::Int(i64::try_from(limit).map_err(storage)?));
+            params.push(sql_limit(limit));
             " LIMIT ?"
         }
         None => "",
@@ -4799,7 +4804,7 @@ fn delta_statement(condition: &Condition<'_>, since: u64, limit: usize) -> Resul
     let mut values = condition_values.to_vec();
     values.extend_from_slice(source_values);
     values.push(Scalar::Int(i64::try_from(since).map_err(storage)?));
-    values.push(Scalar::Int(i64::try_from(limit).map_err(storage)?));
+    values.push(sql_limit(limit));
     let text = format!(
         "SELECT {}, {ROW_ALIAS}.\"_version\", ({sql}) AS \"__visible\" FROM {source} WHERE {ROW_ALIAS}.\"_seq\" > ? ORDER BY +{ROW_ALIAS}.\"id\" COLLATE BINARY LIMIT ?",
         columns.join(", ")
@@ -4850,7 +4855,7 @@ fn changed_rows(
 fn tombstones_after(conn: &Connection, collection: &CollectionName, since: u64, limit: usize) -> Result<Vec<RowId>, QueryError> {
     let mut statement = conn.prepare(TOMBSTONE_STATEMENT).map_err(storage)?;
     let since = i64::try_from(since).map_err(storage)?;
-    let limit = i64::try_from(limit).map_err(storage)?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let ids = statement
         .query_map(rusqlite::params![collection.to_string(), since, limit], |raw| raw.get::<_, String>(0))
         .map_err(storage)?
@@ -4918,7 +4923,7 @@ fn limited_rows(
     authority: &Authority,
     limit: usize,
 ) -> Result<Vec<Row>, QueryError> {
-    let rows = select_rows(conn, name, condition, Some(limit + 1))?;
+    let rows = select_rows(conn, name, condition, Some(limit.saturating_add(1)))?;
     if rows.len() > limit {
         return Err(QueryError::TooManyRows { limit });
     }
@@ -6308,7 +6313,7 @@ impl Database {
             // The first read of the transaction fixes its snapshot; the rows come from the same one.
             let seq = read_seq(conn)?;
             // One row more than the limit tells a full result from a result that is too large.
-            let rows = select_rows(conn, collection, &condition, Some(self.rows.snapshot_rows + 1))?;
+            let rows = select_rows(conn, collection, &condition, Some(self.rows.snapshot_rows.saturating_add(1)))?;
             Ok(Snapshot { rows: projected(condition.definition, authority, rows), seq })
         })?;
         let limit = self.rows.snapshot_rows;
@@ -6411,7 +6416,7 @@ impl Database {
         };
         let window = effective_filter(*filter, order.terms(), &end);
         let condition = Self::condition(schema, definition, authority, collection, window.as_ref(), *order)?;
-        let rows = select_rows(conn, collection, &condition, Some(self.rows.snapshot_rows + 1))?;
+        let rows = select_rows(conn, collection, &condition, Some(self.rows.snapshot_rows.saturating_add(1)))?;
         Ok((projected(definition, authority, rows), end))
     }
 
@@ -6817,12 +6822,13 @@ impl Database {
             }
             // One entry more than the limit tells a full delta from one that is too large.
             let limit = self.rows.delta_entries;
-            let (rows, other) = changed_rows(conn, collection, condition, since, limit + 1)?;
+            let (rows, other) = changed_rows(conn, collection, condition, since, limit.saturating_add(1))?;
             let changed = rows.len() + other.len();
             if changed > limit {
                 return Ok(Resume::Refused(ResumeRefusal::TooLarge));
             }
-            let tombstones = tombstones_after(conn, collection, since, limit + 1 - changed)?;
+            // `changed` is at most `limit` here, so the difference is at least 1.
+            let tombstones = tombstones_after(conn, collection, since, limit.saturating_add(1) - changed)?;
             if changed + tombstones.len() > limit {
                 return Ok(Resume::Refused(ResumeRefusal::TooLarge));
             }

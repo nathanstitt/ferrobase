@@ -438,6 +438,25 @@ fn the_row_limits_of_the_options_bound_the_delta_and_the_snapshot() {
     assert_eq!(ordered.unwrap_err(), QueryError::TooManyRows { limit: 4 });
 }
 
+/// The reads ask for one row more than the limit: the largest limit must not overflow that `+ 1`, nor the
+/// `LIMIT` of the statement.
+#[test]
+fn the_largest_row_limits_read_every_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_with(
+        dir.path(),
+        Options { row_limits: RowLimits { snapshot_rows: usize::MAX, delta_entries: usize::MAX }, ..Options::default() },
+    );
+    let alice = user(&test_id("alice"));
+    db.write(&alice, many(0, 3)).unwrap(); // seq 1
+    db.write(&alice, vec![delete(&test_id("m00000"))]).unwrap(); // seq 2
+    assert_eq!(db.query(&alice, &items(), None).unwrap().rows.len(), 2);
+    let ordered = db.query_ordered(&alice, &items(), None, &[asc_last("id")], &ferrobase_data::Extent::All);
+    assert_eq!(ordered.unwrap().rows.len(), 2);
+    let delta = delta_of(&db, &alice, 0);
+    assert_eq!((delta.rows.len(), delta.deletes.len()), (2, 1));
+}
+
 #[test]
 fn a_delta_of_more_than_10000_entries_is_refused_and_10000_is_not() {
     let dir = tempfile::tempdir().unwrap();

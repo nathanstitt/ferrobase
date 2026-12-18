@@ -10,7 +10,9 @@ use std::{
 
 use rusqlite::Connection;
 
-use super::{Condition, Database, ID_CHUNK, OrderedRead, QueryError, Snapshot, chain_text, end_value, projected, read_seq, storage};
+use super::{
+    Condition, Database, ID_CHUNK, OrderedRead, QueryError, Snapshot, chain_text, end_value, projected, read_seq, sql_limit, storage,
+};
 use crate::{
     authority::Authority,
     expr::Expr,
@@ -232,7 +234,7 @@ fn limited_search_rows(
     snippets: &[(String, SearchSql)],
     limit: usize,
 ) -> Result<Vec<Row>, QueryError> {
-    let (rows, parts) = select_search_rows(conn, collection, condition, snippets, Some(limit + 1))?;
+    let (rows, parts) = select_search_rows(conn, collection, condition, snippets, Some(limit.saturating_add(1)))?;
     if rows.len() > limit {
         return Err(QueryError::TooManyRows { limit });
     }
@@ -308,7 +310,7 @@ fn search_select(
     params.extend(condition_params.iter().cloned());
     let limit = match limit {
         Some(limit) => {
-            params.push(Scalar::Int(i64::try_from(limit).map_err(storage)?));
+            params.push(sql_limit(limit));
             " LIMIT ?"
         }
         None => "",
