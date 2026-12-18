@@ -10,6 +10,7 @@ CREATE TABLE "app_passwords" (
     "_version" INTEGER NOT NULL DEFAULT 1,
     "_seq" INTEGER NOT NULL DEFAULT 0
 ) STRICT;
+CREATE INDEX "ix_app_passwords:user" ON "app_passwords" ("user");
 CREATE INDEX "ix_app_passwords:_seq" ON "app_passwords" ("_seq");
 -- down
 -- This step loses the data of: app_passwords

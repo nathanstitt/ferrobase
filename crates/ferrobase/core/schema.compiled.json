@@ -313,7 +313,14 @@
           "required": false
         }
       },
-      "indexes": [],
+      "indexes": [
+        {
+          "fields": [
+            "user"
+          ],
+          "unique": false
+        }
+      ],
       "rules": {
         "read": {
           "user": {

@@ -1366,6 +1366,8 @@ export const core: {
         },
         // The owner reads and deletes. No client creates or updates a row: the server does (the create call, `last_used`).
         rules: { read: (row) => eq(row.user, user.id), delete: (row) => eq(row.user, user.id) },
+        // Each read rule, the cap count and the list of one user filter on `user`.
+        indexes: [{ fields: ['user'] }],
     }),
 })
 

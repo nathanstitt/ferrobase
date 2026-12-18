@@ -143,8 +143,12 @@ fn the_core_schema_has_app_passwords_that_no_client_writes() {
     assert_eq!(collection.rules.read, Some(RowRule::Pure(own.clone())));
     assert_eq!(collection.rules.delete, Some(RowRule::Pure(own)));
     assert!(collection.rules.create.is_none() && collection.rules.update.is_none());
+    // Each read rule, the cap count and the list of one user filter on `user`.
+    assert_eq!(collection.indexes, [ferrobase_data::Index { fields: vec!["user".into()], unique: false }]);
     let made = shape_after(core_files().len());
-    assert!(made.tables.contains_key("app_passwords"), "the core migrations make the table: {:?}", made.tables.keys());
+    let table = made.tables.get("app_passwords").expect("the core migrations make the table");
+    let indexed: Vec<&[String]> = table.indexes.iter().map(|index| index.columns.as_slice()).collect();
+    assert!(indexed.contains(&["user".to_string()].as_slice()), "the migration makes the index on user: {indexed:?}");
 }
 
 #[test]

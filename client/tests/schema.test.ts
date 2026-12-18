@@ -92,7 +92,7 @@ const CORE_COMPILED = {
                 created: { type: 'date', required: true },
                 last_used: { type: 'date', required: false },
             },
-            indexes: [],
+            indexes: [{ fields: ['user'], unique: false }],
             rules: { read: OWNER, create: null, update: null, delete: OWNER },
         },
     },

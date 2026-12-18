@@ -5,10 +5,11 @@
 use std::time::Duration;
 
 use ferrobase_auth::{
-    Caller,
+    Actor, Caller,
     app_passwords::{ALPHABET, CreatedAppPassword, MAX_LIVE, TEXT_CHARS, normal_text},
+    invite::InviteArgs,
     secrets::MacLabel,
-    test_support::{Reply, SettingsPatch, Signed, TestAuth, TestUser},
+    test_support::{NewTestUser, Reply, SettingsPatch, Signed, TestAuth, TestUser},
 };
 use ferrobase_data::{CollectionName, Op, UserId, WriteError};
 use ferrobase_sync::{
@@ -37,7 +38,8 @@ fn made(reply: &Reply) -> Value {
 
 /// The id of an R54 answer of 200.
 fn id_of(reply: &Reply) -> String {
-    made(reply)["id"].as_str().unwrap_or_else(|| panic!("no id: {reply:?}")).to_string()
+    // The body of a 200 holds the text: the message gives no part of it.
+    made(reply)["id"].as_str().unwrap_or_else(|| panic!("the answer of 200 has no id")).to_string()
 }
 
 /// A member and a new session of it.
@@ -106,7 +108,7 @@ const FIELDS: [&str; 7] = ["id", "user", "name", "scopes", "created", "last_used
 
 /// The keys of the JSON object `row`, sorted.
 fn keys(row: &Value) -> Vec<String> {
-    let mut keys: Vec<String> = row.as_object().unwrap_or_else(|| panic!("a row is an object: {row}")).keys().cloned().collect();
+    let mut keys: Vec<String> = row.as_object().unwrap_or_else(|| panic!("a row is not an object")).keys().cloned().collect();
     keys.sort();
     keys
 }
@@ -125,12 +127,12 @@ async fn a_new_app_password_has_the_spec_form() {
     let (user, signed) = member(&auth).await;
     let body = made(&create(&auth, &signed.access_token, &json!({"name": "My phone"})).await);
     let password = body["password"].as_str().expect("a password").to_string();
+    // A failure message gives the shape of the text, never the text (a secret).
     let groups: Vec<&str> = password.split('-').collect();
-    assert_eq!(groups.len(), 5, "{password}");
-    for group in &groups {
-        assert_eq!(group.len(), 4, "{password}");
-        assert!(group.bytes().all(|byte| ALPHABET.contains(&byte)), "{password}");
-    }
+    let lengths: Vec<usize> = groups.iter().map(|group| group.len()).collect();
+    assert_eq!(lengths, [4, 4, 4, 4, 4], "the lengths of the groups");
+    let outside = password.bytes().filter(|byte| *byte != b'-' && !ALPHABET.contains(byte)).count();
+    assert_eq!(outside, 0, "characters that are not in the alphabet");
     assert_eq!(body["scopes"], json!(["dav", "mail"]), "the default is each protocol");
     assert_eq!(body["name"], "My phone");
     assert_eq!(body["created"].as_i64(), Some(ferrobase_data::Clock::now_ms(auth.clock())));
@@ -144,10 +146,10 @@ async fn a_new_app_password_has_the_spec_form() {
     assert_eq!(hash.len(), 32);
     let normal = normal_text(&password).expect("the text has the normal form");
     assert_eq!(normal.len(), TEXT_CHARS);
-    assert_ne!(hash.as_slice(), password.as_bytes());
-    assert_ne!(hash.as_slice(), normal.as_bytes());
+    assert!(hash.as_slice() != password.as_bytes(), "the hash is the text");
+    assert!(hash.as_slice() != normal.as_bytes(), "the hash is the normal form");
     let expected = auth.auth().master().mac_key(MacLabel::AppPassword).mac(&[normal.as_bytes()]);
-    assert_eq!(hash, expected.to_vec(), "the MAC of the normal form with the app-password sub-key");
+    assert!(hash == expected.to_vec(), "the hash is not the MAC of the normal form with the app-password sub-key");
 
     // The collection row: the five fields and no other column with a value.
     let row_id = id.clone();
@@ -172,7 +174,7 @@ async fn a_new_app_password_has_the_spec_form() {
         (id.clone(), user.id.clone(), "My phone".to_string(), "dav mail".to_string(), body["created"].as_i64().unwrap_or(0), None)
     );
     let text = format!("{row:?}");
-    assert!(!text.contains(&password) && !text.contains(normal.as_str()), "{text}");
+    assert!(!text.contains(&password) && !text.contains(normal.as_str()), "the collection row holds the text");
 }
 
 /// A2: the `Debug` of the answer holds no part of the text, and no route gives the text again.
@@ -191,9 +193,10 @@ async fn the_text_is_shown_one_time() {
         created: 0,
     };
     let debug = format!("{typed:?}");
-    assert!(debug.contains(&typed.id), "the positive control: {debug}");
-    for group in password.split('-') {
-        assert!(!debug.contains(group), "{debug}");
+    // No message prints the Debug text: if it held the password, the message would too.
+    assert!(debug.contains(&typed.id), "the positive control: the Debug has no id");
+    for (index, group) in password.split('-').enumerate() {
+        assert!(!debug.contains(group), "the Debug holds group {index} of the password");
     }
     let list = auth.http().with_bearer(&signed.access_token).get("/api/auth/app-passwords").await;
     assert_eq!(answer(&list), (404, "not_found".to_string()), "there is no list route: {list:?}");
@@ -379,6 +382,54 @@ async fn step_up_and_session_kind_are_needed() {
     }
 }
 
+/// A8: an actor whose token id is the id of an app password is no API token actor: R40 (`Auth::invite`, through
+/// `check_in` and `actor_in`) refuses it with `invalid_token` and writes no user and no invite token. The twin with the
+/// id of a live personal token of the same superuser makes the invite.
+#[tokio::test]
+async fn an_app_password_id_is_no_actor_of_an_admin_call() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let admin = auth.make_user_with(NewTestUser { superuser: true, ..NewTestUser::default() }).await;
+    let signed = auth.sign_in(&admin).await;
+    let app = id_of(&create(&auth, &signed.access_token, &json!({"name": "a phone"})).await);
+    let token = auth
+        .http()
+        .with_bearer(&signed.access_token)
+        .post("/api/auth/tokens", &json!({"name": "a script", "scopes": ["admin"], "expiresInDays": 30}))
+        .await;
+    assert_eq!(token.status, 200, "{token:?}");
+    let token_id = token.json()["id"].as_str().expect("an id").to_string();
+    let written = |id: String| -> (i64, i64) {
+        auth.database()
+            .auth_read(move |conn| {
+                let users = conn.query_row("SELECT count(*) FROM users WHERE id = ?1", [&id], |row| row.get(0))?;
+                let tokens = conn.query_row("SELECT count(*) FROM _auth_tokens WHERE user = ?1", [&id], |row| row.get(0))?;
+                Ok((users, tokens))
+            })
+            .expect("the counts")
+    };
+    for (n, (session, live)) in [(app, false), (token_id, true)].into_iter().enumerate() {
+        let actor = Actor::User { id: UserId::from(admin.id.clone()), session, superuser: true, role: "member".into(), api_token: true };
+        let id = ferrobase_data::test_id(&format!("invited {n}"));
+        let args = InviteArgs {
+            id: id.clone(),
+            email: format!("invited{n}@example.test"),
+            name: None,
+            username: None,
+            role: "member".into(),
+            send_mail: false,
+        };
+        let service = auth.auth().clone();
+        let invited = tokio::task::spawn_blocking(move || service.invite(&actor, args)).await.expect("the invite ends");
+        if live {
+            assert!(invited.is_ok(), "the twin of the kind personal: {:?}", invited.err());
+            assert_eq!(written(id), (1, 1), "the twin wrote the user and its invite token");
+        } else {
+            assert_eq!(invited.err().map(|error| error.code), Some("invalid_token"));
+            assert_eq!(written(id), (0, 0), "no user and no invite token");
+        }
+    }
+}
+
 /// C2 (fact B5): the record insert of R54 reaches the owner's subscribed socket as a change of the commit, with no hash;
 /// another user's snapshot of `app_passwords` is empty.
 #[tokio::test]
@@ -397,17 +448,17 @@ async fn the_row_syncs_to_its_owner_only() {
             break message;
         }
     };
-    assert_eq!((change["sub"].as_str(), change["event"].as_str()), (Some("s1"), Some("insert")), "{change}");
+    assert_eq!((change["sub"].as_str(), change["event"].as_str()), (Some("s1"), Some("insert")), "the first change is the insert");
     let row = &change["row"];
     assert_eq!(
         (row["id"].as_str(), row["user"].as_str(), row["name"].as_str(), row["scopes"].as_str()),
         (Some(id), Some(alice.id.as_str()), Some("a phone"), Some("dav mail"))
     );
-    assert_eq!(keys(row), sorted_fields(), "{row}");
+    assert_eq!(keys(row), sorted_fields(), "the keys of the row");
     let commit = client.next().await;
     assert_eq!(commit["t"], "commit", "{commit}");
     assert_eq!(commit["seq"], change["seq"]);
-    assert!(!change.to_string().contains(password), "{change}");
+    assert!(!change.to_string().contains(password), "the change holds the text");
     let (_, bob_snapshot) = subscribed(&auth, &bob_session.access_token).await;
     assert_eq!(bob_snapshot["rows"], json!([]), "bob reads no row of alice: {bob_snapshot}");
     let (_, own) = subscribed(&auth, &alice_session.access_token).await;
@@ -449,9 +500,9 @@ async fn no_hash_reaches_a_client() {
         made(&create(&auth, &signed.access_token, &json!({"name": "a phone"})).await)["password"].as_str().expect("a password").to_string();
     let (mut client, snapshot) = subscribed(&auth, &signed.access_token).await;
     let rows = snapshot["rows"].as_array().expect("rows");
-    assert_eq!(rows.len(), 1, "{snapshot}");
-    assert_eq!(keys(&rows[0]), sorted_fields(), "{snapshot}");
-    assert!(!snapshot.to_string().contains(&password));
+    assert_eq!(rows.len(), 1, "the count of rows in the snapshot");
+    assert_eq!(keys(&rows[0]), sorted_fields(), "the keys of the row");
+    assert!(!snapshot.to_string().contains(&password), "the snapshot holds the text");
     client.send(json!({"t": "sub", "id": "s2", "collection": "_api_tokens", "where": null})).await;
     let refused = client.next().await;
     assert_eq!((refused["t"].as_str(), refused["id"].as_str()), (Some("error"), Some("s2")), "{refused}");

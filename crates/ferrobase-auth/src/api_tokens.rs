@@ -484,3 +484,46 @@ pub(crate) fn revoke_in(tx: &Transaction<'_>, user: &str, one: Option<&str>, act
     }
     Ok(revoked)
 }
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use ferrobase_data::Clock as _;
+    use serde_json::{Value, json};
+
+    use crate::test_support::{SettingsPatch, TestAuth};
+
+    /// The `last_used_at` of the secret row `id`.
+    fn last_used(auth: &TestAuth, id: &str) -> Option<i64> {
+        let id = id.to_string();
+        auth.database()
+            .auth_read(move |conn| conn.query_row("SELECT last_used_at FROM _api_tokens WHERE id = ?1", [id], |row| row.get(0)))
+            .expect("the read")
+    }
+
+    /// The id of a 200 answer of `path`.
+    async fn made(auth: &TestAuth, access: &str, path: &str, body: &Value) -> String {
+        let reply = auth.http().with_bearer(access).post(path, body).await;
+        assert_eq!(reply.status, 200, "the status of {path}");
+        reply.json()["id"].as_str().expect("an id").to_string()
+    }
+
+    /// `note_token_use` writes the time of use of a personal token only: the id of an app password (a secret row of
+    /// another kind) keeps its `last_used_at`.
+    #[tokio::test]
+    async fn the_use_of_a_token_is_noted_for_a_personal_token_only() {
+        let auth = TestAuth::start(SettingsPatch::default()).await;
+        let user = auth.make_user("member").await;
+        let signed = auth.sign_in(&user).await;
+        let app = made(&auth, &signed.access_token, "/api/auth/app-passwords", &json!({"name": "a phone"})).await;
+        let body = json!({"name": "a script", "scopes": ["read"], "expiresInDays": 30});
+        let token = made(&auth, &signed.access_token, "/api/auth/tokens", &body).await;
+        assert_eq!((last_used(&auth, &app), last_used(&auth, &token)), (None, None), "no use is noted yet");
+        let now = auth.clock().now_ms();
+        for id in [app.clone(), token.clone()] {
+            let service = auth.auth().clone();
+            tokio::task::spawn_blocking(move || service.note_token_use(&id, now)).await.expect("the write ends");
+        }
+        assert_eq!(last_used(&auth, &app), None, "the app password keeps its last use");
+        assert_eq!(last_used(&auth, &token), Some(now), "the positive control: the personal token has the time");
+    }
+}
