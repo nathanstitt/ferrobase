@@ -443,6 +443,9 @@ impl Target for ServeTarget {
         // migrations stay those of the start: `reloaded` still stops a seed run.
         if let Some(app) = &app {
             generation.inputs = Arc::new(generation.inputs.with_grants((**app).clone(), server.clone()));
+            // The help files of the new build: a reload keeps the settings, but a topic can name another condition. The
+            // install runs on a blocking thread, so it reads the files here.
+            generation.help_values = Arc::new(crate::help_values::help_values_now(app, &generation.inputs.package_config));
         }
         let next = Arc::new(generation);
         // The web files and the generation change in the last step of the swap, under the lock of the current generation of

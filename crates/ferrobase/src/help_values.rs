@@ -62,8 +62,10 @@ pub fn help_values_of(packages: &ClientPackages, conditions: &BTreeSet<String>, 
 
 /// The condition keys (`pkg.<package>.<key>`, with no `!`) that the `hiddenWhen` of the topics of `packages` name, read
 /// from the help directories of the packages under the app `app`. A topic names a setting of its own package only
-/// (ruling 29): another key is not in the set. A help directory that cannot be read gives a warning and no key (the
-/// build of the app checks the help files; a prebuilt app has none).
+/// (ruling 29): another key is not in the set. A help directory that cannot be read gives a warning
+/// (`help_unreadable`) and no key (the build of the app checks the help files; a prebuilt app has none). This fails open:
+/// with no key, the answer has no value for that condition, and the client then shows each topic that the condition
+/// would hide. A condition only hides help text, so it guards nothing.
 #[must_use]
 pub fn help_conditions_of(app: &std::path::Path, packages: &ClientPackages) -> BTreeSet<String> {
     let mut keys = BTreeSet::new();
@@ -96,14 +98,11 @@ pub fn help_values_now(app: &App, config: &PackageConfig) -> HelpValues {
     help_values_of(&packages, &conditions, config)
 }
 
-/// The help values of `app` with the settings `config`. The help files are read on a blocking thread.
+/// The help values of `app` with the settings `config`. The lookup of the companions and the help files are read on a
+/// blocking thread.
 pub async fn help_values_for(app: &App, config: &Arc<PackageConfig>) -> HelpValues {
-    let (dir, packages, config) = (app.dir.clone(), app.client_packages(), config.clone());
-    let joined = tokio::task::spawn_blocking(move || {
-        let conditions = help_conditions_of(&dir, &packages);
-        help_values_of(&packages, &conditions, &config)
-    })
-    .await;
+    let (app, config) = (app.clone(), config.clone());
+    let joined = tokio::task::spawn_blocking(move || help_values_now(&app, &config)).await;
     joined.unwrap_or_else(|error| {
         tracing::warn!(code = "help_values_unavailable", %error, "help_values_unavailable: the help values could not be read");
         HelpValues::default()

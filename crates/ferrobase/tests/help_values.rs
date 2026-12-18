@@ -326,11 +326,14 @@ async fn dev_answers_too() {
         .replace("hideTips:", "alt: { type: 'string', default: 'alt.acme.test', description: 'Another host' },\n        hideTips:");
     let change = h.write("packages/notes/manifest.ts", &changed);
     h.send_one(change);
-    loop {
-        if matches!(h.event().await, ferrobase::dev::events::Event::Backend { .. }) {
-            break;
+    let backend = async {
+        loop {
+            if matches!(h.event().await, ferrobase::dev::events::Event::Backend { .. }) {
+                break;
+            }
         }
-    }
+    };
+    tokio::time::timeout(HANG_GUARD, backend).await.expect("no backend event within the hang guard");
     let answer = h.request(get(Some(&bearer))).await;
     let body: Value = serde_json::from_str(&dev::body(answer).await).unwrap();
     assert_eq!(body, json!({ "tokens": { "notes-host": "alt.acme.test" }, "conditions": { "pkg.notes.hideTips": true } }));

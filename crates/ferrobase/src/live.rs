@@ -53,7 +53,8 @@ pub(crate) struct Generation {
     /// The runtime of the start: the drop of the last holder of the pool sends its retire there.
     pub handle: tokio::runtime::Handle,
     /// The values of `GET /api/packages/help-values` (plan 4e, ruling 28) for the packages and the settings of `inputs`: an
-    /// operation computes them again for its set; a reload and a grant change keep them.
+    /// operation computes them again for its set, and a reload for the help files of its build (the settings stay); a
+    /// grant change keeps them.
     pub help_values: Arc<HelpValues>,
 }
 

@@ -269,6 +269,53 @@ async fn a_new_description_reloads_and_a_new_type_runs_as_an_operation() {
     assert_eq!((&event["fields"]["event"], &event["fields"]["state"]), (&json!("reload_operation"), &json!("done")), "{event}");
 }
 
+/// The body of `GET /api/packages/help-values` with the bearer `token`.
+fn help_values(server: &Server, token: &str) -> Value {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    write!(
+        stream,
+        "GET /api/packages/help-values HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    serde_json::from_str(body).unwrap_or_else(|_| panic!("no JSON: {body:?}"))
+}
+
+/// Final pass (Task 12): a reload reads the help files again. A topic that the reload adds names a `bool` setting with
+/// `hiddenWhen`: after the reload, the help values hold that condition.
+#[tokio::test]
+async fn a_reload_reads_the_help_values_again() {
+    let app = example_copy();
+    let manifest = "export default { name: 'tips', version: '1.0.0', description: 'Test package tips', peerVersions: { ferrobase: '*' }, \
+         config: { hide: { type: 'bool', default: true, description: 'Hide the tips' } }, client: { help: 'help' } }\n";
+    std::fs::create_dir_all(app.path().join("packages/tips/help")).unwrap();
+    std::fs::write(app.path().join("packages/tips/manifest.ts"), manifest).unwrap();
+    std::fs::write(app.path().join("packages/tips/help/start.md"), "---\ntitle: Start\nsummary: The start\n---\nText\n").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (server, lines, _) = serve(app.path(), data.path(), &[]);
+    let token = {
+        let data = data.path().to_owned();
+        tokio::task::spawn_blocking(move || common::token_for(&data, "alice")).await.unwrap()
+    };
+    let before = help_values(&server, &token);
+    assert_eq!(before["conditions"]["pkg.tips.hide"], Value::Null, "{before}");
+
+    std::fs::write(
+        app.path().join("packages/tips/help/more.md"),
+        "---\ntitle: More\nsummary: More tips\nhiddenWhen: pkg.tips.hide\n---\nText\n",
+    )
+    .unwrap();
+    sighup(&server);
+    let event = next_event(&lines, &RELOAD_ENDS);
+    assert_eq!(event["fields"]["event"], "reloaded", "{event}");
+    let after = help_values(&server, &token);
+    assert_eq!(after["conditions"]["pkg.tips.hide"], json!(true), "{after}");
+    assert_eq!(after["tokens"], before["tokens"], "{after}");
+}
+
 /// A change of the peers of a package, with the same base set and the same schemas, is refused with its own event
 /// `peers_changed` (as `schema_changed` and `base_set_changed` have theirs), and the old build serves.
 #[tokio::test]
