@@ -578,10 +578,7 @@ fn an_uninstall_ends_the_watches_of_the_package() {
     // The closure of the uninstall can raise each horizon (ruling 16); an ended watch keeps its row, and no horizon goes down.
     let before = i64::try_from(horizon.unwrap()).unwrap();
     let after = stored_horizons(&fx.db, "demo/notes", "title");
-    assert!(
-        matches!(after.as_slice(), [(seq, 0)] if *seq >= before),
-        "an ended watch keeps its horizon: {horizon:?} then {after:?}"
-    );
+    assert!(matches!(after.as_slice(), [(seq, 0)] if *seq >= before), "an ended watch keeps its horizon: {horizon:?} then {after:?}");
     assert_eq!(fx.db.horizon_of(&address("demo/notes"), "title").unwrap(), None, "an ended watch answers no horizon");
     assert_eq!(departures_of(&fx.db, "demo/notes"), 1, "the departure of `demo/notes` stays");
     fx.db.write_as(&Authority::Full, vec![retitle("demo/notes", "n1", "two")]).unwrap();
