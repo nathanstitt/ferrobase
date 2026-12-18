@@ -43,6 +43,11 @@ impl Counters {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Adds `count` to `counter`.
+    pub(crate) fn add_many(counter: &AtomicU64, count: usize) {
+        counter.fetch_add(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
     /// The counts now, with `open` connections.
     pub(crate) fn snapshot(&self, open: usize) -> ListenerCounts {
         let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);

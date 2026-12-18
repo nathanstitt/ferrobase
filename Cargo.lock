@@ -1803,8 +1803,12 @@ dependencies = [
  "ferrobase-listen",
  "ferrobase-testlog",
  "ferrobase-tls",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 

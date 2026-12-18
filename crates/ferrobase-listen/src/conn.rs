@@ -10,42 +10,49 @@ use ferrobase_tls::conn_cap::ConnPermit;
 use ferrobase_tls::mail::{MailTls, TlsInfo};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::time::Sleep;
+use tokio_rustls::server::TlsStream;
 
 use crate::counts::Counters;
+use crate::tls::{Handshakes, drop_ready};
 use crate::{ListenError, TlsMode};
 
 /// The most bytes of one read from the socket.
 const CHUNK: usize = 4096;
 
-/// The stream of a connection. The TLS stream is added with the TLS paths (Task 5).
+/// The stream of a connection.
 enum Stream {
     Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
 }
 
 impl Stream {
     fn poll_read(&mut self, context: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         match self {
             Stream::Plain(stream) => Pin::new(stream).poll_read(context, buf),
+            Stream::Tls(stream) => Pin::new(stream.as_mut()).poll_read(context, buf),
         }
     }
 
     fn poll_write(&mut self, context: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         match self {
             Stream::Plain(stream) => Pin::new(stream).poll_write(context, buf),
+            Stream::Tls(stream) => Pin::new(stream.as_mut()).poll_write(context, buf),
         }
     }
 
     fn poll_flush(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self {
             Stream::Plain(stream) => Pin::new(stream).poll_flush(context),
+            Stream::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(context),
         }
     }
 
     fn poll_shutdown(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self {
             Stream::Plain(stream) => Pin::new(stream).poll_shutdown(context),
+            Stream::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(context),
         }
     }
 }
@@ -74,6 +81,7 @@ pub(crate) struct Parts {
     pub(crate) tls: Option<MailTls>,
     pub(crate) stopping: watch::Receiver<bool>,
     pub(crate) counters: Arc<Counters>,
+    pub(crate) handshakes: Arc<Handshakes>,
     pub(crate) permit: ConnPermit,
 }
 
@@ -92,6 +100,8 @@ pub struct Conn {
     idle: Idle,
     stopping: watch::Receiver<bool>,
     counters: Arc<Counters>,
+    /// The handshake places and the handshake limit of the listener, for `start_tls`.
+    handshakes: Arc<Handshakes>,
     _permit: ConnPermit,
 }
 
@@ -108,8 +118,35 @@ impl Conn {
             idle: Idle::default(),
             stopping: parts.stopping,
             counters: parts.counters,
+            handshakes: parts.handshakes,
             _permit: parts.permit,
         }
+    }
+
+    /// The TLS handshake of a plain connection with `tls`, in the handshake `place` that the caller took. The place
+    /// comes back when the handshake ends. The read buffer and a timer of the idle limit do not go to the TLS
+    /// connection; the idle limit does.
+    pub(crate) async fn upgrade(self, tls: &MailTls, place: OwnedSemaphorePermit) -> Result<Conn, ListenError> {
+        let Conn { stream, peer, local, mode, tls: listener_tls, idle, stopping, counters, handshakes, _permit, .. } = self;
+        let Stream::Plain(tcp) = stream else { return Err(ListenError::AlreadyTls) };
+        let secure = handshakes.handshake(tls, tcp, peer, &counters).await;
+        drop(place);
+        let secure = secure.ok_or(ListenError::Handshake)?;
+        let info = TlsInfo::of(secure.get_ref().1);
+        Ok(Conn {
+            stream: Stream::Tls(Box::new(secure)),
+            buffer: Vec::new(),
+            peer,
+            local,
+            info: Some(info),
+            mode,
+            tls: listener_tls,
+            idle: Idle { limit: idle.limit, close: idle.close, ..Idle::default() },
+            stopping,
+            counters,
+            handshakes,
+            _permit,
+        })
     }
 
     /// The address of the client.
@@ -137,20 +174,45 @@ impl Conn {
         self.mode == TlsMode::StartTls && self.tls.is_some() && self.info.is_none()
     }
 
-    /// Starts TLS on the connection and gives the TLS connection (ruling 6).
+    /// Starts TLS on the connection and gives the TLS connection (rulings 5, 6 and 7).
+    ///
+    /// Before the handshake it drops each byte that the client sent after the STARTTLS line: the bytes in the read
+    /// buffer of the connection and the bytes that the socket has ready (CVE-2011-0411). It counts them in
+    /// `dropped_before_tls`. A handler that reads with its own buffer must drop that buffer itself. Then it waits for a
+    /// handshake place and runs the handshake with the handshake limit.
     ///
     /// # Errors
-    /// `NotStartTls` when the listener is not a `StartTls` listener, `AlreadyTls` on a TLS connection, `NoTls` when the
-    /// listener has no TLS configuration. The handshake itself comes with the TLS paths (Task 5): until then a
-    /// connection that could start TLS also gives `NoTls`.
-    pub async fn start_tls(self) -> Result<Conn, ListenError> {
-        if self.info.is_some() {
-            return Err(ListenError::AlreadyTls);
-        }
+    /// `NotStartTls` when the listener is not a `StartTls` listener (an `Implicit` connection too), `AlreadyTls` on a
+    /// connection after STARTTLS, `NoTls` when the listener has no TLS configuration, `Handshake` when the handshake
+    /// fails or takes too long, `Io` for an error of the socket. After an error the connection is closed.
+    pub async fn start_tls(mut self) -> Result<Conn, ListenError> {
         if self.mode != TlsMode::StartTls {
             return Err(ListenError::NotStartTls);
         }
-        Err(ListenError::NoTls)
+        let Stream::Plain(tcp) = &self.stream else { return Err(ListenError::AlreadyTls) };
+        let Some(tls) = self.tls.clone() else { return Err(ListenError::NoTls) };
+        let ready = drop_ready(tcp).map_err(|error| ListenError::Io(error.kind()))?;
+        let dropped = self.buffer.len() + ready;
+        self.buffer.clear();
+        if dropped > 0 {
+            Counters::add_many(&self.counters.dropped_before_tls, dropped);
+            tracing::debug!(event = "listen_dropped_before_tls", peer = %self.peer, bytes = dropped, "the bytes before a STARTTLS handshake were dropped");
+        }
+        let place = self.handshakes.place().await.ok_or(ListenError::Handshake)?;
+        self.upgrade(&tls, place).await
+    }
+
+    /// Waits until the socket has bytes that the connection has not read (feature `test-support`): a test knows then
+    /// that the bytes are in the socket and not in the buffer of the connection.
+    ///
+    /// # Errors
+    /// `Io` for an error of the socket.
+    #[cfg(feature = "test-support")]
+    pub async fn wait_socket_bytes(&self) -> Result<(), ListenError> {
+        match &self.stream {
+            Stream::Plain(stream) => stream.peek(&mut [0_u8; 1]).await.map(drop).map_err(|error| ListenError::Io(error.kind())),
+            Stream::Tls(stream) => stream.get_ref().0.peek(&mut [0_u8; 1]).await.map(drop).map_err(|error| ListenError::Io(error.kind())),
+        }
     }
 
     /// Sets the idle limit of each later read: a read that waits longer than `limit` writes `close`, closes the
@@ -327,6 +389,7 @@ mod tests {
             tls: None,
             stopping: watch::channel(false).1,
             counters: Arc::new(Counters::default()),
+            handshakes: Arc::new(Handshakes::new(1, HOUR)),
             permit,
         };
         (Conn::plain(parts), client)

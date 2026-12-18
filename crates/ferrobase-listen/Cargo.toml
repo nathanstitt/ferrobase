@@ -19,8 +19,15 @@ thiserror.workspace = true
 ferrobase-tls = { path = "../ferrobase-tls" }
 # The clock that spaces the `warn` lines of the cap.
 ferrobase-data = { path = "../ferrobase-data" }
+# The TLS stream of an implicit TLS connection and of a connection after STARTTLS.
+tokio-rustls.workspace = true
 
 [dev-dependencies]
+# The tests make a CA and a leaf from the fixed keys of `tests/fixtures` (ruling 23) and connect with a TLS client.
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls.workspace = true
 # The unit test of the idle timer moves a paused clock (`tokio::time::advance`): no real time passes.
 tokio = { workspace = true, features = ["test-util"] }
 ferrobase-listen = { path = ".", features = ["test-support"] }

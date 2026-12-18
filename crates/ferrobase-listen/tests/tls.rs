@@ -1,0 +1,442 @@
+//! The TLS connections of the listen layer (Task 5 of plan mail-1a, tests S1-S6): the handshake places, the handshake
+//! limit, the drop of the bytes before a STARTTLS handshake, the refusals of `start_tls`, implicit TLS, and the log line
+//! of a failed handshake. The certificates are made with rcgen from the fixed keys of `tests/fixtures` (ruling 23): a
+//! test CA and a leaf of `a.test`. Each socket binds `127.0.0.1:0`. No test sleeps: each waits on an event of the
+//! handler, of a probe, or of the client stream. `HANG_GUARD` bounds a wait on a failure path only.
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrobase_listen::{Conn, ConnThrottle, Handler, ListenError, ListenLimits, Listener, MailTls, TlsMode};
+use ferrobase_tls::certified::{key_from_pem, parse_chain_and_key};
+use ferrobase_tls::resolver::CertResolver;
+use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+
+/// The longest wait of a step; a test that passes never reaches it.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// The fixed keys of the tests (ruling 23), made one time with `openssl genpkey`; they guard nothing.
+const CA_KEY: &str = include_str!("fixtures/ca.key");
+const LEAF_KEY: &str = include_str!("fixtures/leaf.key");
+
+/// The result of `future`, or `None` when it did not end within `HANG_GUARD` (a failure path only).
+async fn within<T>(future: impl Future<Output = T>) -> Option<T> {
+    tokio::time::timeout(HANG_GUARD, future).await.ok()
+}
+
+/// The TLS of the server (a leaf of `a.test` signed by the test CA) and a client configuration that trusts the test CA.
+fn pki() -> (MailTls, Arc<ClientConfig>) {
+    // The validity of rcgen's default (1975 to 4096) is fixed, and so are the serials: no random input.
+    let ca_key = rcgen::KeyPair::from_pem(CA_KEY).unwrap();
+    let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca.distinguished_name.push(rcgen::DnType::CommonName, "ferrobase-listen test CA");
+    ca.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::DigitalSignature];
+    ca.serial_number = Some(rcgen::SerialNumber::from(1_u64));
+    let ca_cert = ca.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::new(ca, ca_key);
+
+    let leaf_key = rcgen::KeyPair::from_pem(LEAF_KEY).unwrap();
+    let mut leaf = rcgen::CertificateParams::new(vec!["a.test".to_owned()]).unwrap();
+    leaf.serial_number = Some(rcgen::SerialNumber::from(2_u64));
+    let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
+
+    let chain = format!("{}{}", leaf_cert.pem(), ca_cert.pem());
+    let certified = parse_chain_and_key(chain.as_bytes(), key_from_pem(LEAF_KEY.as_bytes()).unwrap()).unwrap();
+    let resolver = CertResolver::new(vec!["a.test".to_owned()]);
+    assert!(resolver.set("a.test", certified));
+    let tls = MailTls::new(resolver, "a.test").unwrap();
+
+    let mut roots = RootCertStore::empty();
+    roots.add(ca_cert.der().clone()).unwrap();
+    let client = ClientConfig::builder_with_provider(ferrobase_tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    (tls, Arc::new(client))
+}
+
+/// What a test handler tells the test.
+#[derive(Debug, PartialEq)]
+enum Seen {
+    /// The handler got a connection.
+    Started { server_name: Option<String>, can_start_tls: bool },
+    /// A line that the handler read.
+    Line(Vec<u8>),
+    /// `start_tls` gave a TLS connection.
+    Tls { server_name: Option<String>, can_start_tls: bool },
+    /// The error of a `start_tls`.
+    Refused(ListenError),
+    /// The handler ended.
+    Ended,
+}
+
+fn server_name(conn: &Conn) -> Option<String> {
+    conn.tls().and_then(|info| info.server_name.clone())
+}
+
+/// A handler that echoes each line.
+struct Echo {
+    events: mpsc::UnboundedSender<Seen>,
+}
+
+impl Handler for Echo {
+    fn serve(&self, mut conn: Conn) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let events = self.events.clone();
+        Box::pin(async move {
+            let _ = events.send(Seen::Started { server_name: server_name(&conn), can_start_tls: conn.can_start_tls() });
+            while let Ok(Some(line)) = conn.read_line(1024).await {
+                if conn.write_all(&line).await.is_err() {
+                    break;
+                }
+            }
+            drop(conn);
+            let _ = events.send(Seen::Ended);
+        })
+    }
+}
+
+/// A handler of a STARTTLS exchange: it reads one line, writes `220 go`, starts TLS, reads one line in TLS and writes
+/// `250 ok`, then calls `start_tls` a second time. When `wait_socket` is true, it waits for bytes in the socket before
+/// it writes `220 go`: the bytes that the client sent after the first line are in the socket, not in the buffer of
+/// `Conn`.
+struct StartTls {
+    events: mpsc::UnboundedSender<Seen>,
+    wait_socket: bool,
+}
+
+impl Handler for StartTls {
+    fn serve(&self, mut conn: Conn) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let events = self.events.clone();
+        let wait_socket = self.wait_socket;
+        Box::pin(async move {
+            let _ = events.send(Seen::Started { server_name: server_name(&conn), can_start_tls: conn.can_start_tls() });
+            let Ok(Some(line)) = conn.read_line(1024).await else { return };
+            let _ = events.send(Seen::Line(line));
+            if wait_socket && conn.wait_socket_bytes().await.is_err() {
+                return;
+            }
+            if conn.write_all(b"220 go\r\n").await.is_err() {
+                return;
+            }
+            let mut tls = match conn.start_tls().await {
+                Ok(tls) => tls,
+                Err(error) => {
+                    let _ = events.send(Seen::Refused(error));
+                    return;
+                }
+            };
+            let _ = events.send(Seen::Tls { server_name: server_name(&tls), can_start_tls: tls.can_start_tls() });
+            let Ok(Some(line)) = tls.read_line(1024).await else { return };
+            let _ = events.send(Seen::Line(line));
+            if tls.write_all(b"250 ok\r\n").await.is_err() || tls.flush().await.is_err() {
+                return;
+            }
+            if let Err(error) = tls.start_tls().await {
+                let _ = events.send(Seen::Refused(error));
+            }
+        })
+    }
+}
+
+/// A handler that calls `start_tls` at once.
+struct Probe {
+    events: mpsc::UnboundedSender<Seen>,
+}
+
+impl Handler for Probe {
+    fn serve(&self, conn: Conn) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let events = self.events.clone();
+        Box::pin(async move {
+            let _ = events.send(Seen::Started { server_name: server_name(&conn), can_start_tls: conn.can_start_tls() });
+            if let Err(error) = conn.start_tls().await {
+                let _ = events.send(Seen::Refused(error));
+            }
+        })
+    }
+}
+
+struct AdmitAll;
+
+impl ConnThrottle for AdmitAll {
+    fn admit(&self, _: SocketAddr) -> bool {
+        true
+    }
+}
+
+fn limits(pending_handshakes: usize, handshake: Duration) -> ListenLimits {
+    ListenLimits { max_open: 1024, max_per_peer: 1024, pending_handshakes, handshake, ..ListenLimits::mail() }
+}
+
+/// A listener on one loopback socket; the stop sender stays with the test.
+fn serve(
+    mode: TlsMode,
+    tls: Option<MailTls>,
+    limits: ListenLimits,
+    handler: Arc<dyn Handler>,
+) -> (Listener, SocketAddr, watch::Sender<bool>) {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (stop, watched) = watch::channel(false);
+    let listener = Listener::serve(vec![socket], mode, tls, limits, Arc::new(AdmitAll), handler, watched).unwrap();
+    let address = listener.local_addrs()[0];
+    (listener, address, stop)
+}
+
+fn events() -> (mpsc::UnboundedSender<Seen>, mpsc::UnboundedReceiver<Seen>) {
+    mpsc::unbounded_channel()
+}
+
+async fn connect(address: SocketAddr) -> TcpStream {
+    within(TcpStream::connect(address)).await.unwrap().unwrap()
+}
+
+/// A TLS handshake with the server name `sni` over `tcp`.
+async fn handshake(client: &Arc<ClientConfig>, sni: &str, tcp: TcpStream) -> std::io::Result<TlsStream<TcpStream>> {
+    let name = ServerName::try_from(sni.to_owned()).unwrap();
+    within(TlsConnector::from(client.clone()).connect(name, tcp)).await.expect("the handshake ended")
+}
+
+/// A TLS handshake for `a.test` over `tcp` that must pass.
+async fn tls_client(client: &Arc<ClientConfig>, tcp: TcpStream) -> TlsStream<TcpStream> {
+    let result = handshake(client, "a.test", tcp).await;
+    assert!(result.is_ok(), "the TLS handshake failed: {:?}", result.as_ref().err());
+    result.unwrap()
+}
+
+/// The bytes of `stream` until the end of the stream (an error of the stream also ends it).
+async fn read_all(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
+    let bytes = within(async {
+        let mut bytes = Vec::new();
+        let _ = stream.read_to_end(&mut bytes).await;
+        bytes
+    })
+    .await;
+    assert!(bytes.is_some(), "the stream did not end");
+    bytes.unwrap()
+}
+
+/// Exactly `count` bytes of `stream`, or fewer at the end of the stream.
+async fn read_some(stream: &mut (impl AsyncRead + Unpin), count: usize) -> Vec<u8> {
+    within(async {
+        let mut bytes = vec![0_u8; count];
+        let mut filled = 0;
+        while filled < count {
+            match stream.read(&mut bytes[filled..]).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => filled += read,
+            }
+        }
+        bytes.truncate(filled);
+        bytes
+    })
+    .await
+    .expect("the bytes")
+}
+
+/// A line sent and its echo.
+async fn echo(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), line: &[u8]) -> Vec<u8> {
+    stream.write_all(line).await.unwrap();
+    stream.flush().await.unwrap();
+    read_some(stream, line.len()).await
+}
+
+async fn next(seen: &mut mpsc::UnboundedReceiver<Seen>) -> Seen {
+    within(seen.recv()).await.flatten().expect("an event of the handler")
+}
+
+/// Waits until `watched` is at least `count`, and gives its value.
+async fn reaches(watched: &mut watch::Receiver<usize>, count: usize) -> usize {
+    let value = within(watched.wait_for(|value| *value >= count)).await.and_then(|value| value.ok().map(|value| *value));
+    assert!(value.is_some(), "the count did not reach {count}: {}", *watched.borrow());
+    value.unwrap()
+}
+
+#[tokio::test]
+async fn places_bound_the_handshakes() {
+    let (tls, _) = pki();
+    let (sender, _seen) = events();
+    let (listener, address, _stop) = serve(TlsMode::Implicit, Some(tls), limits(256, HOUR), Arc::new(Echo { events: sender }));
+    let mut started = listener.handshakes_started();
+    let mut waiting = listener.waiting_for_place();
+
+    let mut silent = Vec::new();
+    for _ in 0..256 {
+        silent.push(connect(address).await);
+    }
+    assert_eq!(reaches(&mut started, 256).await, 256);
+
+    let _late = connect(address).await;
+    // The accept loop waits for a place; with no place it would start the 257th handshake.
+    let (started_now, waiting_now) = within(async {
+        tokio::select! {
+            _ = waiting.wait_for(|count| *count > 0) => {}
+            _ = started.wait_for(|count| *count > 256) => {}
+        }
+        (*started.borrow(), *waiting.borrow())
+    })
+    .await
+    .expect("a wait for a place or a 257th handshake");
+    assert_eq!(started_now, 256, "a handshake started with no place");
+    assert!(waiting_now > 0, "no accept waits for a place");
+
+    // One client closes: its handshake fails, its place comes back, and the 257th handshake starts.
+    drop(silent.pop());
+    assert_eq!(reaches(&mut started, 257).await, 257);
+    assert_eq!(listener.counts().closed_handshake, 1);
+}
+
+#[tokio::test]
+async fn the_handshake_limit_cuts_a_silent_client() {
+    let (tls, client) = pki();
+    let (sender, mut seen) = events();
+    let (listener, address, _stop) =
+        serve(TlsMode::Implicit, Some(tls.clone()), limits(8, Duration::ZERO), Arc::new(Echo { events: sender }));
+    let mut silent = connect(address).await;
+    assert_eq!(read_all(&mut silent).await, b"", "the end with no byte");
+    let counts = listener.counts();
+    assert_eq!((counts.accepted, counts.closed_handshake), (1, 1), "{counts:?}");
+    assert!(seen.try_recv().is_err(), "no handler call");
+
+    // The twin: one hour. The client connects, then does its handshake later, and its line comes back.
+    let (sender, mut seen) = events();
+    let (listener, address, _stop) = serve(TlsMode::Implicit, Some(tls), limits(8, HOUR), Arc::new(Echo { events: sender }));
+    let tcp = connect(address).await;
+    let mut started = listener.handshakes_started();
+    assert_eq!(reaches(&mut started, 1).await, 1);
+    let mut stream = tls_client(&client, tcp).await;
+    assert_eq!(echo(&mut stream, b"later\r\n").await, b"later\r\n");
+    assert_eq!(next(&mut seen).await, Seen::Started { server_name: Some("a.test".to_owned()), can_start_tls: false });
+    assert_eq!(listener.counts().closed_handshake, 0);
+}
+
+/// A STARTTLS exchange whose client sends `first` (with the STARTTLS line), then `later` after the handler read the
+/// line; it gives the line that the handler reads in TLS and the count of dropped bytes.
+async fn injection(first: &[u8], later: &[u8], wait_socket: bool) -> (Seen, u64) {
+    let (tls, client) = pki();
+    let (sender, mut seen) = events();
+    let handler = Arc::new(StartTls { events: sender, wait_socket });
+    let (listener, address, _stop) = serve(TlsMode::StartTls, Some(tls), limits(8, HOUR), handler);
+    let mut tcp = connect(address).await;
+    tcp.write_all(first).await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: true });
+    assert_eq!(next(&mut seen).await, Seen::Line(b"STARTTLS\r\n".to_vec()));
+    if !later.is_empty() {
+        tcp.write_all(later).await.unwrap();
+    }
+    assert_eq!(read_some(&mut tcp, 8).await, b"220 go\r\n");
+    let mut stream = tls_client(&client, tcp).await;
+    stream.write_all(b"NOOP\r\n").await.unwrap();
+    stream.flush().await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Tls { server_name: Some("a.test".to_owned()), can_start_tls: false });
+    let line = next(&mut seen).await;
+    assert_eq!(read_some(&mut stream, 8).await, b"250 ok\r\n");
+    (line, listener.counts().dropped_before_tls)
+}
+
+#[tokio::test]
+async fn bytes_before_the_handshake_are_dropped() {
+    // One write: the injected line is in the buffer of `Conn` (or still in the socket) when the handler starts TLS.
+    let (line, dropped) = injection(b"STARTTLS\r\nRCPT TO:<x>\r\n", b"", false).await;
+    assert_eq!(line, Seen::Line(b"NOOP\r\n".to_vec()), "the injected line reached the handler");
+    assert_eq!(dropped, b"RCPT TO:<x>\r\n".len() as u64);
+
+    // The injected line is in the socket only: `try_read` (fact B3) drops it.
+    let (line, dropped) = injection(b"STARTTLS\r\n", b"RCPT TO:<x>\r\n", true).await;
+    assert_eq!(line, Seen::Line(b"NOOP\r\n".to_vec()), "the injected line reached the handler");
+    assert_eq!(dropped, b"RCPT TO:<x>\r\n".len() as u64);
+
+    // The twin: a client that sends nothing before the handshake has nothing dropped.
+    let (line, dropped) = injection(b"STARTTLS\r\n", b"", false).await;
+    assert_eq!(line, Seen::Line(b"NOOP\r\n".to_vec()));
+    assert_eq!(dropped, 0);
+}
+
+#[tokio::test]
+async fn a_second_starttls_is_refused() {
+    let (tls, client) = pki();
+
+    // A STARTTLS connection: TLS starts once; the second `start_tls` is `AlreadyTls`.
+    let (sender, mut seen) = events();
+    let (_listener, address, _stop) =
+        serve(TlsMode::StartTls, Some(tls.clone()), limits(8, HOUR), Arc::new(StartTls { events: sender, wait_socket: false }));
+    let mut tcp = connect(address).await;
+    tcp.write_all(b"STARTTLS\r\n").await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: true });
+    assert_eq!(next(&mut seen).await, Seen::Line(b"STARTTLS\r\n".to_vec()));
+    assert_eq!(read_some(&mut tcp, 8).await, b"220 go\r\n");
+    let mut stream = tls_client(&client, tcp).await;
+    stream.write_all(b"NOOP\r\n").await.unwrap();
+    stream.flush().await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Tls { server_name: Some("a.test".to_owned()), can_start_tls: false });
+    assert_eq!(next(&mut seen).await, Seen::Line(b"NOOP\r\n".to_vec()));
+    assert_eq!(next(&mut seen).await, Seen::Refused(ListenError::AlreadyTls));
+
+    // An `Implicit` connection is TLS, but its listener is not a STARTTLS listener.
+    let (sender, mut seen) = events();
+    let (_listener, address, _stop) = serve(TlsMode::Implicit, Some(tls), limits(8, HOUR), Arc::new(Probe { events: sender }));
+    let _stream = tls_client(&client, connect(address).await).await;
+    assert_eq!(next(&mut seen).await, Seen::Started { server_name: Some("a.test".to_owned()), can_start_tls: false });
+    assert_eq!(next(&mut seen).await, Seen::Refused(ListenError::NotStartTls));
+
+    // A `StartTls` listener with no `MailTls` offers no STARTTLS.
+    let (sender, mut seen) = events();
+    let (_listener, address, _stop) = serve(TlsMode::StartTls, None, limits(8, HOUR), Arc::new(Probe { events: sender }));
+    let _tcp = connect(address).await;
+    assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: false });
+    assert_eq!(next(&mut seen).await, Seen::Refused(ListenError::NoTls));
+}
+
+#[tokio::test]
+async fn implicit_tls_reaches_the_handler() {
+    let (tls, client) = pki();
+    let (sender, mut seen) = events();
+    let (listener, address, _stop) = serve(TlsMode::Implicit, Some(tls), limits(8, HOUR), Arc::new(Echo { events: sender }));
+
+    // A plain client: its text is not a TLS handshake.
+    let mut plain = connect(address).await;
+    plain.write_all(b"EHLO plain\r\n").await.unwrap();
+    let _ = read_all(&mut plain).await;
+    let counts = listener.counts();
+    assert_eq!((counts.accepted, counts.closed_handshake), (1, 1), "{counts:?}");
+    assert!(seen.try_recv().is_err(), "a plain client reached the handler");
+
+    // The twin: a TLS client reaches the handler, which sees the server name.
+    let mut stream = tls_client(&client, connect(address).await).await;
+    assert_eq!(echo(&mut stream, b"EHLO tls\r\n").await, b"EHLO tls\r\n");
+    assert_eq!(next(&mut seen).await, Seen::Started { server_name: Some("a.test".to_owned()), can_start_tls: false });
+    assert_eq!(listener.counts().closed_handshake, 1);
+}
+
+#[tokio::test]
+async fn a_failed_handshake_is_one_debug_line() {
+    ferrobase_testlog::keep_call_sites_open();
+    let log = ferrobase_testlog::Capturing::start();
+    let (tls, client) = pki();
+    let (sender, mut seen) = events();
+    let (listener, address, _stop) = serve(TlsMode::Implicit, Some(tls), limits(8, HOUR), Arc::new(Echo { events: sender }));
+
+    // `c.test` has no certificate: the handshake aborts.
+    assert!(handshake(&client, "c.test", connect(address).await).await.is_err());
+    assert_eq!(listener.counts().closed_handshake, 1);
+    assert!(seen.try_recv().is_err());
+
+    let events = log.all();
+    assert!(!events.is_empty());
+    let failed: Vec<_> = events.iter().filter(|event| event.field("event") == Some("listen_handshake_failed")).collect();
+    assert_eq!(failed.len(), 1, "{events:?}");
+    assert_eq!(failed[0].level, tracing::Level::DEBUG);
+    for event in &events {
+        assert!(!format!("{event:?}").contains("c.test"), "a text of the client in a log line: {event:?}");
+        assert!(event.level != tracing::Level::WARN && event.level != tracing::Level::ERROR, "a line above debug: {event:?}");
+    }
+}

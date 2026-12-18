@@ -4,6 +4,12 @@
 //! The order of the checks of one accepted connection is: the caps (`ConnCap`), then the throttle (ruling 9). A
 //! connection that a check refuses is closed with no byte, with one `debug` line that tells the reason. No log line
 //! holds a byte of a connection; a peer address is in `debug` lines only.
+//!
+//! TLS (rulings 5-7): a listener has `pending_handshakes` handshake places for all its sockets. An `Implicit` listener
+//! takes a place before each accept, and its handler gets only a connection whose handshake passed. A STARTTLS
+//! handshake ([`Conn::start_tls`]) drops the bytes that the client sent before it, then waits for a place. Each
+//! handshake has the limit `handshake`; a handshake that fails or takes too long counts in `closed_handshake` and writes
+//! one `debug` line with no text of the client.
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::Duration;
@@ -12,6 +18,7 @@ mod accept;
 mod conn;
 mod counts;
 mod listener;
+mod tls;
 
 pub use accept::Accept;
 pub use conn::Conn;

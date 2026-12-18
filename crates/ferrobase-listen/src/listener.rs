@@ -9,12 +9,13 @@ use std::time::Duration;
 use ferrobase_data::database::SystemClock;
 use ferrobase_tls::conn_cap::{CapRefusal, ConnCap};
 use ferrobase_tls::mail::MailTls;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::accept::Accept;
 use crate::conn::{Conn, Parts};
 use crate::counts::{Counters, ListenerCounts};
+use crate::tls::Handshakes;
 use crate::{ConnThrottle, Handler, ListenError, ListenLimits, TlsMode};
 
 /// The wait after an accept error that is not an error of one connection (for example no free file descriptor), so the
@@ -27,6 +28,8 @@ struct Shared {
     tls: Option<MailTls>,
     /// One cap for all the sockets of the listener (ruling 3).
     cap: ConnCap,
+    /// The handshake places and the handshake limit, for all the sockets and each STARTTLS (ruling 7).
+    handshakes: Arc<Handshakes>,
     throttle: Arc<dyn ConnThrottle>,
     handler: Arc<dyn Handler>,
     counters: Arc<Counters>,
@@ -103,6 +106,7 @@ impl Listener {
             mode,
             tls,
             cap: ConnCap::logged("listen", Arc::new(SystemClock), limits.max_open, limits.max_per_peer),
+            handshakes: Arc::new(Handshakes::new(limits.pending_handshakes, limits.handshake)),
             throttle,
             handler,
             counters: Arc::new(Counters::default()),
@@ -136,6 +140,21 @@ impl Listener {
     #[must_use]
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
         self.local.clone()
+    }
+
+    /// A watch of the count of TLS handshakes that started, implicit and STARTTLS (feature `test-support`, ruling 24).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn handshakes_started(&self) -> watch::Receiver<usize> {
+        self.shared.handshakes.probes().started.subscribe()
+    }
+
+    /// A watch of the count of the waits for a handshake place that have not ended (feature `test-support`, ruling 24):
+    /// a count above 0 shows that each place is taken and that a waiting connection has no handshake yet.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn waiting_for_place(&self) -> watch::Receiver<usize> {
+        self.shared.handshakes.probes().waiting.subscribe()
     }
 
     /// Stops the accepts, sets `stopping` of each connection, waits `grace` for the handlers to end, then aborts the
@@ -207,9 +226,19 @@ fn one_connection(error: &io::Error) -> bool {
 }
 
 /// Accepts connections until the stop aborts it. Each connection goes through the caps, then the throttle (ruling 9);
-/// one that both admit gets a task of the handler.
+/// one that both admit gets a task of the handler. An `Implicit` loop takes a handshake place before each accept, as
+/// `TlsListener` (ruling 7): while each place is taken, no connection is accepted and no handshake starts. The place
+/// comes back when the handshake ends, or at once when a check refuses the connection.
 async fn accept_loop(mut accept: Box<dyn Accept>, shared: Arc<Shared>) {
     loop {
+        let place = if shared.mode == TlsMode::Implicit {
+            match shared.handshakes.place().await {
+                Some(place) => Some(place),
+                None => return,
+            }
+        } else {
+            None
+        };
         let (stream, peer) = match accept.accept().await {
             Ok(accepted) => accepted,
             Err(error) if one_connection(&error) => continue,
@@ -239,12 +268,6 @@ async fn accept_loop(mut accept: Box<dyn Accept>, shared: Arc<Shared>) {
         }
         Counters::add(&shared.counters.accepted);
         tracing::debug!(event = "listen_conn_accepted", %peer, "a connection was accepted");
-        if shared.mode == TlsMode::Implicit {
-            // The TLS handshake of an implicit TLS listener comes with the TLS paths (Task 5); until then the connection
-            // closes as a failed handshake.
-            Counters::add(&shared.counters.closed_handshake);
-            continue;
-        }
         if let Err(error) = stream.set_nodelay(true) {
             tracing::debug!(%error, "cannot set TCP_NODELAY on a connection");
         }
@@ -263,18 +286,38 @@ async fn accept_loop(mut accept: Box<dyn Accept>, shared: Arc<Shared>) {
             tls: shared.tls.clone(),
             stopping: shared.stopping.subscribe(),
             counters: shared.counters.clone(),
+            handshakes: shared.handshakes.clone(),
             permit,
         });
-        spawn_conn(&shared, conn);
+        spawn_conn(&shared, conn, place);
     }
 }
 
-/// Starts the task of the handler for `conn` and keeps its abort handle until it ends.
-fn spawn_conn(shared: &Arc<Shared>, conn: Conn) {
+/// Starts the task of `conn` and keeps its abort handle until it ends. With a handshake `place` (an `Implicit`
+/// listener), the task runs the TLS handshake first, and the handler gets only a connection whose handshake passed.
+fn spawn_conn(shared: &Arc<Shared>, conn: Conn, place: Option<OwnedSemaphorePermit>) {
     let id = shared.next_task.fetch_add(1, Ordering::Relaxed);
     shared.running.send_modify(|count| *count += 1);
     let guard = TaskGuard { shared: shared.clone(), id };
-    let serving = shared.handler.serve(conn);
+    let handler = shared.handler.clone();
+    let tls = shared.tls.clone();
+    let counters = shared.counters.clone();
+    let serving = async move {
+        let conn = match (place, tls) {
+            (None, _) => conn,
+            (Some(place), Some(tls)) => match conn.upgrade(&tls, place).await {
+                Ok(conn) => conn,
+                // `upgrade` counted the failure and wrote its line.
+                Err(_) => return,
+            },
+            // `serve` refuses an `Implicit` listener with no TLS; `serve_from` takes one, and it has no handshake.
+            (Some(_), None) => {
+                Counters::add(&counters.closed_handshake);
+                return;
+            }
+        };
+        handler.serve(conn).await;
+    };
     // The lock is held over the spawn: a task that ends at once removes its entry only after the entry is in.
     let mut tasks = shared.tasks.lock().unwrap_or_else(PoisonError::into_inner);
     let task = tokio::spawn(async move {
