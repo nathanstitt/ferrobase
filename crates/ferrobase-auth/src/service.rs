@@ -286,6 +286,8 @@ pub struct Auth {
     pub(crate) hasher: Hasher,
     /// The last `basic_signin` event of each credential and protocol (plan dav-1a, ruling 16).
     pub(crate) basic_events: crate::basic::BasicEvents,
+    /// The credential cache of the Basic verify handle (plan dav-1a, rulings 2-6).
+    pub(crate) basic_cache: crate::basic::CredentialCache,
     pub(crate) throttle: Arc<Throttle>,
     pub(crate) ended: EndedSet,
     /// The `iss` of the access tokens: the origin of the public URL.
@@ -439,6 +441,7 @@ impl Auth {
             keys,
             hasher,
             basic_events: crate::basic::BasicEvents::default(),
+            basic_cache: crate::basic::CredentialCache::default(),
             throttle,
             ended: EndedSet::default(),
             issuer,

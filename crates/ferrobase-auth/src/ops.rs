@@ -1082,7 +1082,11 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
         Ok(rewrapped)
     });
     let rewrapped = match committed {
-        Ok((_, rewrapped)) => rewrapped,
+        Ok((_, rewrapped)) => {
+            // The keys and the keyed hashes of the credential cache are of the old key (plan dav-1a, ruling 2).
+            auth.clear_basic_cache();
+            rewrapped
+        }
         Err(error) => {
             // A commit that failed after the swap: the old key comes back.
             if Arc::ptr_eq(&auth.master(), &new) {

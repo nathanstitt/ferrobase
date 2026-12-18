@@ -372,11 +372,14 @@ async fn a_full_queue_is_busy() {
     let before = auth.auth().hasher().hashes_run();
     let (done_tx, mut done) = tokio::sync::mpsc::unbounded_channel();
     for n in 0..34_u8 {
-        // Calls 0 and 1 have one name; each other call has a name of its own. Each call has its own address.
+        // Calls 0 and 1 have one name; each other call has a name of its own. Each call has its own address and its own
+        // wrong password: one name and one password are one key of the credential cache, whose second call waits on
+        // the flight of the first and takes no place in the queue (Task 5).
         let name = if n < 2 { "twice@example.test".to_string() } else { format!("nobody{n}@example.test") };
         let (service, done_tx) = (auth.auth().clone(), done_tx.clone());
         tokio::spawn(async move {
-            let _ = done_tx.send(service.verify_basic(&name, WRONG, BasicProtocol::Dav, ip(n + 1)).await);
+            let password = format!("{WRONG} {n}");
+            let _ = done_tx.send(service.verify_basic(&name, &password, BasicProtocol::Dav, ip(n + 1)).await);
         });
     }
     drop(done_tx);
@@ -387,7 +390,7 @@ async fn a_full_queue_is_busy() {
     assert_eq!((auth.auth().hasher().running(), auth.auth().hasher().waiting()), (2, 32));
     let (busy, hashes) = counted(&auth, "another@example.test", WRONG, ip(100)).await;
     assert_eq!((busy, hashes), (Err(BasicRefusal::Busy { retry_after: 2 }), 0), "a full queue");
-    let (third, hashes) = counted(&auth, "twice@example.test", WRONG, ip(101)).await;
+    let (third, hashes) = counted(&auth, "twice@example.test", &format!("{WRONG} 2"), ip(101)).await;
     assert_eq!((third, hashes), (Err(BasicRefusal::Throttled { retry_after: 2 }), 0), "a third call of one name");
     hold.open();
     let mut ended = 0;
