@@ -53,17 +53,33 @@ fn bad_request(message: &str) -> Response {
     failure(StatusCode::BAD_REQUEST, "fbtest_bad_request", message)
 }
 
-/// The handle of the user that `user` and `role` name: `system()` when `user` is `None`. `None` when the context has no data
-/// parts.
-fn handle(cx: &PackageContext, user: Option<&str>, role: Option<&str>) -> Option<PackageData> {
-    match user {
+/// The handle of the user that `user` and `role` name: `system()` when `user` is `None`. An empty user id is a bad request:
+/// a rule that compares a relation with the user's id would match each row whose relation is empty. A context with no data
+/// parts is 503.
+fn handle(cx: &PackageContext, user: Option<&str>, role: Option<&str>) -> Result<PackageData, NoHandle> {
+    let data = match user {
         None => cx.system(),
+        Some("") => return Err(NoHandle::EmptyUser),
         Some(id) => cx.as_user(User::server(UserId::from(id), role.unwrap_or("member").to_string())),
-    }
+    };
+    data.ok_or(NoHandle::NoData)
 }
 
-fn no_data() -> Response {
-    failure(StatusCode::SERVICE_UNAVAILABLE, "fbtest_no_data", "the binary gave this package no data parts")
+/// Why a route has no handle.
+enum NoHandle {
+    /// The request names a user with an empty id.
+    EmptyUser,
+    /// The binary gave the package no data parts.
+    NoData,
+}
+
+impl NoHandle {
+    fn answer(&self) -> Response {
+        match self {
+            NoHandle::EmptyUser => failure(StatusCode::BAD_REQUEST, "fbtest_empty_user", "the user id is empty"),
+            NoHandle::NoData => failure(StatusCode::SERVICE_UNAVAILABLE, "fbtest_no_data", "the binary gave this package no data parts"),
+        }
+    }
 }
 
 /// The user of a body: its text `user` (`null` or absent is the system) and its text `role`.
@@ -109,7 +125,10 @@ async fn answer<T: Send + 'static>(work: impl FnOnce() -> Result<T, DataError> +
 /// of an insert or an update.
 pub(crate) async fn write(State(cx): State<Arc<PackageContext>>, Json(body): Json<Value>) -> Response {
     let (user, role) = body_user(&body);
-    let Some(data) = handle(&cx, user, role) else { return no_data() };
+    let data = match handle(&cx, user, role) {
+        Ok(data) => data,
+        Err(refusal) => return refusal.answer(),
+    };
     let op = match data_op(&body) {
         Ok(op) => op,
         Err(message) => return bad_request(&message),
@@ -121,7 +140,10 @@ pub(crate) async fn write(State(cx): State<Arc<PackageContext>>, Json(body): Jso
 /// "row"?}`. The row of `create` is the new row, of `update` the changed fields. Answers `{"allowed": bool}`.
 pub(crate) async fn can(State(cx): State<Arc<PackageContext>>, Json(body): Json<Value>) -> Response {
     let (user, role) = body_user(&body);
-    let Some(data) = handle(&cx, user, role) else { return no_data() };
+    let data = match handle(&cx, user, role) {
+        Ok(data) => data,
+        Err(refusal) => return refusal.answer(),
+    };
     let (check, collection, id, row) = match can_args(&body) {
         Ok(parsed) => parsed,
         Err(message) => return bad_request(&message),
@@ -148,7 +170,10 @@ fn can_args(body: &Value) -> Result<(String, String, String, Row), String> {
 
 /// `GET /api/fbtest/data/get?user=&role=&collection=&id=`: no `user` is the system. Answers `{"row": row | null}`.
 pub(crate) async fn get(State(cx): State<Arc<PackageContext>>, Query(query): Query<HashMap<String, String>>) -> Response {
-    let Some(data) = handle(&cx, query.get("user").map(String::as_str), query.get("role").map(String::as_str)) else { return no_data() };
+    let data = match handle(&cx, query.get("user").map(String::as_str), query.get("role").map(String::as_str)) {
+        Ok(data) => data,
+        Err(refusal) => return refusal.answer(),
+    };
     let (Some(collection), Some(id)) = (query.get("collection").cloned(), query.get("id").cloned()) else {
         return bad_request("the query needs collection and id");
     };

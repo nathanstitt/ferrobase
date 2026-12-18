@@ -1859,7 +1859,10 @@ async fn start(
         Arc::new(move || live.upgrade().map(|live| live.current().pool.clone()))
     };
     // A write of a data handle runs on the pool of the live generation and names the writer generation of that pool, as a
-    // write of the hub does (`LiveCode`): the writer refuses it when an operation installed another generation since.
+    // write of the hub does (`LiveCode`): the writer refuses it when an operation installed another generation since. The
+    // first generation was made before the database opened, so it gets the writer's generation now, before a package's
+    // `start` can write.
+    live.replace(Arc::new(live.current().with_write_stamp(database.write_generation())));
     let code_of_live = {
         let live = Arc::downgrade(&live);
         rust_runtime::pinned_code(move || {

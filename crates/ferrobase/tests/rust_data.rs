@@ -132,7 +132,7 @@ struct Running {
     server: Server,
     lines: Receiver<String>,
     data: tempfile::TempDir,
-    _app: tempfile::TempDir,
+    app: tempfile::TempDir,
 }
 
 impl Running {
@@ -153,8 +153,22 @@ impl Running {
 
 /// Starts `ferrobase-test serve` of the app with the token of `fbtest` (so it is active), and makes alice and bob.
 fn start() -> Running {
-    let app = app();
-    let data = private_dir();
+    let running = launch(app(), private_dir());
+    for name in ["alice", "bob"] {
+        let email = format!("{name}@example.test");
+        let created = auth_json(
+            running.data.path(),
+            &["create-user", "--id", &test_id(name), "--email", &email, "--role", "member", "--password-stdin"],
+            "a long password of a test user\n",
+        );
+        assert_eq!(created["ok"], true, "{created}");
+    }
+    running
+}
+
+/// Starts `ferrobase-test serve` of `app` on `data` with the token of `fbtest`, and waits for its ready line. A start that
+/// fails panics with its stderr.
+fn launch(app: tempfile::TempDir, data: tempfile::TempDir) -> Running {
     let mut command = ferrobase_test(&[
         "serve",
         "--app",
@@ -187,17 +201,7 @@ fn start() -> Running {
     });
     assert_eq!(ready["event"], "ready", "{ready}");
     let server = Server { child, url: ready["url"].as_str().unwrap().to_string() };
-    let running = Running { server, lines, data, _app: app };
-    for name in ["alice", "bob"] {
-        let email = format!("{name}@example.test");
-        let created = auth_json(
-            running.data.path(),
-            &["create-user", "--id", &test_id(name), "--email", &email, "--role", "member", "--password-stdin"],
-            "a long password of a test user\n",
-        );
-        assert_eq!(created["ok"], true, "{created}");
-    }
-    running
+    Running { server, lines, data, app }
 }
 
 fn answer(result: Result<ureq::Response, ureq::Error>) -> (u16, Value) {
@@ -372,4 +376,61 @@ fn the_entry_collection_is_reachable_and_others_are_not() {
     assert_eq!((body["error"]["kind"].as_str(), body["error"]["code"].as_str()), (Some("address"), Some("collection_not_addressable")));
     let (status, body) = insert(&running, None, "other/stuff", json!({ "id": test_id("k5-stuff"), "title": "s" }));
     assert_eq!((status, body["error"]["kind"].as_str()), (403, Some("address")), "{body}");
+}
+
+/// Sets `ferrobase.packages` of the `package.json` of `app` to `names`.
+fn name_packages(app: &Path, names: &[&str]) {
+    let file = app.join("package.json");
+    let mut package: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    package["ferrobase"]["packages"] = json!(names);
+    std::fs::write(file, package.to_string()).unwrap();
+}
+
+/// The row that `fbstartprobe` writes at its start (`ferrobase_pkg_fbtest::START_ROW`).
+const START_ROW: &str = "01KSTARTPR0BE0000000000000";
+
+/// K6 (fix round 1): a Rust package writes through `system()` in its `start`, on a start that changed the set of packages
+/// (a `base_set` operation). The write passes, so the server starts and the row is stored.
+#[test]
+fn a_package_writes_in_its_start_after_a_set_change() {
+    let app = example_copy();
+    name_packages(app.path(), &["fbtest"]);
+    let first = launch(app, private_dir());
+    let Running { server, data, app, .. } = first;
+    drop(server);
+
+    name_packages(app.path(), &["fbtest", "fbstartprobe"]);
+    let running = launch(app, data);
+    running.wait_for("base_set_done");
+    running.wait_for(&format!("fbstartprobe_wrote {START_ROW}"));
+    let (status, body) = get(&running, None, "fbtest/items", START_ROW);
+    assert_eq!((status, &body["row"]["title"]), (200, &json!("start")), "{body}");
+}
+
+/// K7 (fix round 1): an empty user id is a bad request in each route; it never reaches `as_user`. The twin: the id of a
+/// user passes.
+#[test]
+fn an_empty_user_id_is_refused() {
+    let running = start();
+    let id = test_id("k7-deal");
+    let (status, body) =
+        write(&running, Some("alice"), json!({ "type": "insert", "collection": "crm/deals", "row": deal("alice", "k7-deal", "a") }), None);
+    assert_eq!(status, 200, "{body}");
+
+    let row = deal("alice", "k7-other", "b");
+    let (status, body) =
+        post(&running, "/api/fbtest/data/write", &json!({ "user": "", "op": { "type": "insert", "collection": "crm/deals", "row": row } }));
+    assert_eq!((status, body["error"]["code"].as_str()), (400, Some("fbtest_empty_user")), "{body}");
+    assert_eq!(get(&running, None, "crm/deals", &test_id("k7-other")).1["row"], Value::Null, "no row is written");
+
+    let (status, body) =
+        post(&running, "/api/fbtest/data/can", &json!({ "user": "", "check": "read", "collection": "crm/deals", "id": id }));
+    assert_eq!((status, body["error"]["code"].as_str()), (400, Some("fbtest_empty_user")), "{body}");
+
+    let query = ureq::get(&running.url("/api/fbtest/data/get")).query("collection", "crm/deals").query("id", &id).query("user", "");
+    let (status, body) = answer(query.call());
+    assert_eq!((status, body["error"]["code"].as_str()), (400, Some("fbtest_empty_user")), "{body}");
+
+    // The twin: alice's id reads her deal.
+    assert_eq!(get(&running, Some("alice"), "crm/deals", &id).1["row"]["title"], "A");
 }
