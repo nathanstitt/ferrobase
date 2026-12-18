@@ -112,6 +112,19 @@ pub(crate) fn dir_label(app: &Path, dir: &Path) -> String {
     relative.replace('\\', "/")
 }
 
+/// The name of the directory `dir` of the package `name` in an error, a warning or a dev overlay: [`dir_label`], but
+/// `packages/<name>` for a directory that the app reaches by no link (an operator package, final review of 4e, M4). Its
+/// path from the app would climb out of the app and spell the directories of this machine. A label that climbs only to
+/// a `node_modules` above the app (a hoisted companion) stays.
+pub(crate) fn shown_dir_label(app: &Path, dir: &Path, name: &str) -> String {
+    let label = dir_label(app, dir);
+    if label.starts_with("../") && !label.trim_start_matches("../").starts_with("node_modules/") {
+        format!("packages/{name}")
+    } else {
+        label
+    }
+}
+
 /// The place of the companion `npm` where Node's lookup from the app directory `dir` finds it: the link path
 /// `<dir or a directory above>/node_modules/<npm>`, never the canonical place in a store (rulings 38 and 39). `None` when
 /// no `node_modules` has it.
@@ -170,7 +183,7 @@ pub(crate) fn check_client_packages(app: &Path, packages: &[ClientPackage]) -> R
 fn check_companion_dir(app: &Path, package: &ClientPackage, canonical: &[(&ClientPackage, PathBuf)]) -> Result<(), BuildError> {
     let refused = |other: &str| BuildError::RustClientDir { package: package.name.clone(), other: other.to_string() };
     let Some((_, dir)) = canonical.iter().find(|(known, _)| known.name == package.name) else {
-        return Err(io("read", dir_label(app, &package.dir))(std::io::Error::from(std::io::ErrorKind::NotFound)));
+        return Err(io("read", shown_dir_label(app, &package.dir, &package.name))(std::io::Error::from(std::io::ErrorKind::NotFound)));
     };
     if app.starts_with(dir) {
         return Err(refused(THE_APP));
@@ -270,10 +283,11 @@ impl ClientOwners {
         let mut owners = ClientOwners { app: app.to_path_buf(), ..ClientOwners::default() };
         for package in packages {
             let label = dir_label(app, &package.dir);
+            let shown = shown_dir_label(app, &package.dir, &package.name);
             let dir = match package.dir.canonicalize() {
                 Ok(dir) => dir,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(io("read", label.as_str())(error)),
+                Err(error) => return Err(io("read", shown.as_str())(error)),
             };
             if let Some(schema) = &package.schema {
                 owners.schema_graphs.insert(package.name.clone(), crate::server_module::schema_graph(&dir, schema)?);
@@ -286,7 +300,7 @@ impl ClientOwners {
                 owners.links.push(normalized);
             }
             owners.links.push(link);
-            owners.labels.insert(package.name.clone(), label);
+            owners.labels.insert(package.name.clone(), shown);
             owners.packages.push((package.name.clone(), dir, package.required_peers.clone()));
         }
         owners.packages.sort_by(|a, b| a.0.cmp(&b.0));
@@ -562,5 +576,18 @@ mod companion_tests {
         assert_eq!(owners.labels["x"], format!("../node_modules/{NPM}"));
         assert_eq!(owners.links, [root.join("node_modules").join(NPM), app.join("../node_modules").join(NPM)]);
         assert!(owners.under_link(&root.join("node_modules").join(NPM).join("routes/index.tsx")));
+    }
+
+    /// Final review of 4e, M4: an operator package (a directory outside the app with no link in it) is named
+    /// `packages/<name>/…` in errors, never by a path that climbs out of the app.
+    #[test]
+    fn an_operator_package_is_named_by_its_package() {
+        let (_dir, root, app) = workspace("store/x");
+        write(&root, "data/packages/extra/routes/index.tsx");
+        let extra = package("extra", root.join("data/packages/extra"), false);
+        let owners = ClientOwners::new(&app, &[extra]).unwrap();
+        let file = root.join("data/packages/extra/routes/index.tsx");
+        assert_eq!(owners.name_outside_app(&file).as_deref(), Some("packages/extra/routes/index.tsx"));
+        assert_eq!(shown_dir_label(&app, &root.join("data/packages/extra"), "extra"), "packages/extra");
     }
 }

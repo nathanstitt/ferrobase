@@ -72,10 +72,12 @@ pub struct HelpRead {
 /// (`help_image_invalid`); `BuildError::Io` for a directory that cannot be read.
 pub fn read_help_topics(app: &Path, package: &str, dir: &Path, help: &str) -> Result<HelpRead, BuildError> {
     let help_dir = dir.join(help);
-    // Through the package's link path, whatever the form of `dir` is: no path of this machine in an error.
-    let base = format!("{}/{}", crate::client_packages::dir_label(app, dir), help.trim_end_matches('/'));
+    // Through the package's link path, whatever the form of `dir` is, or `packages/<name>` for a package that the app
+    // reaches by no link: no path of this machine and no path that climbs out of the app in an error.
+    let label = crate::client_packages::shown_dir_label(app, dir, package);
+    let base = format!("{label}/{}", help.trim_end_matches('/'));
     let shown = |relative: &str| if relative.is_empty() { base.clone() } else { format!("{base}/{relative}") };
-    let package_dir = dir.canonicalize().map_err(io("read", crate::client_packages::dir_label(app, dir)))?;
+    let package_dir = dir.canonicalize().map_err(io("read", label.as_str()))?;
     let root = help_dir.canonicalize().map_err(io("read", base.as_str()))?;
     if !in_package_source(&package_dir, &root) {
         return Err(BuildError::HelpTopic {

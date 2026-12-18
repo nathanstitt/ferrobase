@@ -181,3 +181,22 @@ fn image_links_are_checked() {
         assert!(error.to_string().contains("packages/notes/help/a.md"), "{error}");
     }
 }
+
+/// Final review of 4e, M4: the help files of an operator package (a directory outside the app, with no link in it) are
+/// named in errors by the package-relative form `packages/<name>/…`, never by a path that climbs out of the app. Twin: a
+/// directory that cannot be read is named the same way.
+#[test]
+fn an_operator_package_is_named_by_its_package() {
+    let (_dir, root) = app();
+    let app = root.join("app");
+    write(&app, "package.json", "{}");
+    let extra = root.join("data/packages/extra");
+    write(&extra, "help/a.md", "no front matter");
+    let error = failure(read_help_topics(&app, "extra", &extra, "help"));
+    assert_eq!(error.code(), "help_topic_invalid", "{error}");
+    let message = error.to_string();
+    assert!(message.contains("packages/extra/help/a.md") && !message.contains("../"), "{message}");
+    let error = failure(read_help_topics(&app, "extra", &root.join("data/packages/gone"), "help"));
+    let message = error.to_string();
+    assert!(message.contains("packages/extra") && !message.contains("../"), "{message}");
+}
