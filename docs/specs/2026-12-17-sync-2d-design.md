@@ -21,7 +21,8 @@ One WebSocket for each client carries all live traffic: queries, writes, RPC cal
 |---|---|
 | Shards: rooms, channels and calls across processes | Sub-project 9. In 2d all state belongs to the app object (section 21) |
 | The tinycld migration tool (checkpoints and files into Ferrobase documents) | The tinycld port. 2d only proves with spike S5 that real tinycld checkpoints load (section 19) |
-| Converters (docx, xlsx, rtf to and from Yjs) | The packages that own the formats (Text, Calc, Drive). 2d gives the hooks (section 15) |
+| Converters for Yjs layouts that core does not define | The packages that own them. 2d gives the hooks (section 15). Core gives built-in omnidoc converters for two documented layouts only (section 15.2) |
+| omnidoc for thumbnails, previews and PDF | Sub-project 6 (`2026-11-30-ferrobase-design.md:303`, `:589`). 2d-3 brings omnidoc forward for the converters of section 15.2 only (ruling 40) |
 | WebDAV | The `dav` Rust package (packages-4 line 24). It uses the export URL and the conditional upload of section 16 |
 | Per-field access inside a document | Not planned. Section 14.3 |
 | Comments | A normal collection of the package. Section 14.4 |
@@ -70,6 +71,23 @@ One WebSocket for each client carries all live traffic: queries, writes, RPC cal
 | The client package is `@ferrobase/client`; a write resolves when the stream reaches its `seq` | `client/package.json`; `client/src/connection.ts` (`MAX_WRITE_WAIT_MS` at line 324) |
 | A vendored crate lives in `vendor/` with its own workspace | `vendor/Cargo.toml:1-14`; `Cargo.toml:4-8` |
 | No `yrs` in any `Cargo.toml`; no share links anywhere in the code | `Cargo.lock`; a search of `crates/` |
+| No omnidoc dependency yet. The main design plans "document parsing (a Rust port of omnidoc)" for sub-project 6 | `2026-11-30-ferrobase-design.md:303`, `:589` |
+| The toolchain is Rust 1.100.1; the TLS provider of the workspace is `ring` | `rust-toolchain.toml`; `Cargo.toml:147-148` |
+
+omnidoc (the owner's MIT Rust document toolkit, `github.com/nathanstitt/omnidoc`, read at main commit `7ad27e80211d028bd6afd9856107b3643bc2aec1`; the tag `v1.3.0` is the old Go library, and the Rust toolkit has no release tag yet):
+
+| Fact | Source |
+|---|---|
+| Reads and writes pdf, docx, xlsx, pptx, epub, rtf, html, md, txt, csv, tsv and images; any pair converts | `README.md` "Fifteen formats" |
+| Not on crates.io; each crate is version `0.0.0`; the README says to use a git dependency | `crates/omnidoc/Cargo.toml:3`, `crates/xlsx/Cargo.toml:3`, `crates/docx/Cargo.toml:3`; `README.md` "Quick start" |
+| Needs Rust 1.92 or later; no `unsafe`; no native code except `ring` (through `rustls` of its HTTP loader) | `README.md` "Quick start", "Why?"; `SECURITY.md` "Protections in the code" |
+| `omnidoc-xlsx` `File::edit` opens a workbook for changes; `File::save` writes each part that no edit touched with its stored bytes, so the parts and the XML that the editor does not know stay as they were | `crates/xlsx/src/edit/mod.rs:1-4`, `:63`, `:157` |
+| `omnidoc-docx` is a model: `Document::open_bytes` reads, `Document::to_bytes` writes. Unknown elements are dropped | `crates/docx/src/lib.rs:1-7`, `:77-89` |
+| Round-trip tests: `crates/docx/tests/office_roundtrip.rs` (independently authored Word documents) and the editor tests in `crates/xlsx/src/edit/` | omnidoc repository |
+| Opens bytes with no file name (`Document::open_bytes_as`, `open_reader`), for a host that receives uploads | `README.md` "Quick start" |
+| Parser limits (depth limits, `MAX_NESTING` 64 for DOCX, 512 MB for each decoded PDF stream, a total limit for the parts of a DOCX archive); no fuzz targets in the Rust workspace yet | `SECURITY.md` "Protections in the code"; `crates/docx/src/lib.rs:70-73` |
+| No cancellation: no token, no deadline | `README.md` "Quick start" |
+| Conversions degrade and do not fail; each degradation is a `tracing` WARN event | `README.md` "Fifteen formats", "Quick start" |
 
 ## 5. Terms
 
@@ -95,7 +113,7 @@ One WebSocket for each client carries all live traffic: queries, writes, RPC cal
 |---|---|---|---|
 | 2d-1 | RPC | `rpc.define`; `call` and `callResult` frames; the call context; commit sequence in the answer; limits; client `call`; typed stubs in `ferrobase types`; protocol 8 envelope (`ready.limits` additions) | 2a, 3b, 4a |
 | 2d-2 | Channels | `channels.define`, `channels.publish`; `chsub`, `chunsub`, `chpub`, `chready`, `chmsg`, `chgap`, `chclosed` frames; rules; limits; client `channel` | 2a, 3b, 4a. Shares the protocol 8 envelope with 2d-1 |
-| 2d-3 | Yjs | Spikes S1 to S7 first (section 19). Then: the `yjs` field type; the four tables; the room; binary frames; chunks; awareness; access and protected keys; share credentials; compaction; versions; exports and imports; text for FTS; the client provider and its local store | 2a, 2c, 1d, 1e, 3b, 4a. The spikes need nothing of 2d-1 or 2d-2 |
+| 2d-3 | Yjs | Spikes S1 to S7 first (section 19), and the omnidoc items before the tasks that need them (section 21.3). Then: the `yjs` field type; the four tables; the room; binary frames; chunks; awareness; access and protected keys; share credentials; compaction; versions; exports and imports; text for FTS; the client provider and its local store | 2a, 2c, 1d, 1e, 3b, 4a. The spikes need nothing of 2d-1 or 2d-2 |
 
 - 2d-1 and 2d-2 can run in parallel. Both add JSON frames under protocol 8. The first part that merges sets `PROTOCOL_VERSION` and `MIN_PROTOCOL_VERSION` to 8 and adds the `ready.limits` keys of section 18. The second part adds only its frames.
 - 2d-3 starts with its spike task. Its build starts after the owner reads the spike results, because a spike can change a ruling (S1, S4 and S6 can change the storage layout).
@@ -596,6 +614,8 @@ Ferrobase has no share links today. 2d-3 adds the smallest part that a share lin
 
 ## 15. Server API for documents
 
+### 15.1 The API
+
 ```ts
 import { yjs } from 'ferrobase:server'
 
@@ -626,16 +646,54 @@ const token = await yjs.shareToken({ ... })
 - `target` is `{ collection, id, field }`.
 - `yjs.handlers('<collection>.<field>', handlers)` registers at load, for a `yjs` field of the package. One registration for each field.
 - `converter` is a text that changes when the exporter's output changes. It is part of the export inputs.
-- `extractText` is a built-in Rust extractor (`text:<root>`, `xmlFragment:<root>`, `map:<root>` for a map of text cells) or an async JS function `(state) => string`. Built-ins run without the JS pool; a JS extractor runs as a job.
-- `export`, `import` and `restore` run as jobs of 3b on the shared threads, with the job call limit (`serverCode.callLimitMs`). A package with large files raises that limit or uses a Rust package. Server code gets the bytes as `Uint8Array` and uses the `yjs` npm package in its bundle.
+- `extractText` is one of:
+  - a built-in root extractor: `text:<root>`, `xmlFragment:<root>`, `map:<root>` (a map of text cells). It walks the `yrs` document. It needs no document parser, because the text is already in the document;
+  - `builtin`: the plain text of the built-in converter of section 15.2. The server maps the document to the omnidoc model and writes `txt` with omnidoc (for a sheet: the cached values, not the formulas). It runs in the converter process (section 15.3);
+  - an async JS function `(state) => string`, run as a job.
+- `export`, `import` and `restore` are JS hooks, or `builtin` (section 15.2). JS hooks run as jobs of 3b on the shared threads, with the job call limit (`serverCode.callLimitMs`), and get the bytes as `Uint8Array`; server code uses the `yjs` npm package in its bundle and parses an uploaded file in the JS sandbox. A Rust package can call omnidoc directly; it runs its conversion in the converter process too.
 - `dependsOn` names collections whose rows the exporter reads (comments). A change of a row of such a collection whose relation points at the row of the document makes the export stale (section 16.2).
 - `yjs.apply` appends through the same write path, with the server's client id, in the caller's transaction when there is one.
+
+### 15.2 Built-in converters (omnidoc)
+
+Core cannot read a Yjs document whose layout it does not know. So core gives converters for two documented layouts. A package that uses one of them writes `builtin` in place of its hooks:
+
+```ts
+yjs.handlers('text/docs.body', { converter: 'builtin', layout: 'richText:prosemirror', format: 'docx', extractText: 'builtin' })
+yjs.handlers('calc/sheets.book', { converter: 'builtin', layout: 'sheet:workbook', format: 'xlsx', extractText: 'builtin' })
+```
+
+| Layout | Yjs shape (documented in the 2d-3 plan) | Formats | Export | Import |
+|---|---|---|---|---|
+| `richText:<root>` | A `Y.XmlFragment` in the y-prosemirror form, with a fixed node and mark set (paragraph, heading 1-6, list, table, image by asset id, hard break, page break; bold, italic, underline, strike, link, code) | docx (`omnidoc-docx`); rtf, html, md, txt through `omnidoc` | Patch the source in place (section 16.1) or, with no source, write a new package from the model. Images come from the assets by id | Read the file with omnidoc; map the model to a target fragment; diff the target against the live fragment; the diff is the update |
+| `sheet:<root>` | A `Y.Map` of sheets; each sheet a `Y.Map` of cells keyed `A1`; each cell a map of value, formula and style id | xlsx (`omnidoc-xlsx`); csv, tsv through `omnidoc` | `File::edit(source)`, write each cell that differs from the source, `File::save` (section 16.1). With no source: `File::new` | Read with `omnidoc-xlsx`; diff the cells against the live map; the diff is the update |
+
+- The converter version of a built-in is `builtin:<omnidoc commit>:<layout version>`. A new omnidoc commit makes each export stale, so the next read makes it again.
+- An import diff reuses asset ids when the bytes of an image equal the bytes of an asset (record 9.2: 32 bytes against 2,060,024).
+- A construct that omnidoc drops on import is a degradation (an omnidoc WARN event). The server logs it and lists it on the version of kind `before_import`. The upload is not refused for it.
+- `exact: true` (section 16.4) is set only when the export of the new state gives a model equal to the model of the uploaded file.
+- Fidelity: 2d trusts omnidoc's own round-trip tests (`crates/docx/tests/office_roundtrip.rs`, the editor tests in `crates/xlsx/src/edit/`). 2d tests only its own maps between Yjs and the omnidoc models.
+- **Where omnidoc lacks a feature, the change is made in omnidoc, not worked around in Ferrobase.** omnidoc is the owner's library. Each such change is an omnidoc dependency item that comes before the 2d-3 task that needs it (section 21.3). After the omnidoc change merges, Ferrobase moves its git pin to that main commit.
+
+### 15.3 The converter process
+
+Each conversion of a built-in converter and each parse of an uploaded file runs in a separate, limited process, not in the server:
+
+- The binary has a hidden command, `ferrobase convert-worker`. The server starts it for each job, with an empty environment, no open file other than its pipes, and a private temp directory.
+- The worker sets its own limits first, before it reads a byte: address space `yjs.convertMemoryMb` (1,024), CPU time `yjs.convertCpuMs` (60,000), file size (the output limit). The limits come from the worker, so the server needs no `pre_exec` and no `unsafe` code.
+- The worker has no network. It uses only the byte APIs of omnidoc (`open_bytes`, `open_bytes_as`), never `open_url`. On Linux it installs a seccomp filter that refuses `socket` and `connect`.
+- Input and output go through the pipes, in frames with a length. The server kills the worker after `yjs.convertTimeoutMs` (120,000) of wall time. omnidoc has no cancellation, so a kill is the only stop.
+- At most `yjs.convertWorkers` (2) workers run at once. A job waits for a place. A stale GET waits within `yjs.exportWaitMs`.
+- A crash, a kill or a limit gives the job the error `convert_failed`. The document does not change. An upload gets 422 `convert_failed`.
+- This is the model of the mail package for hostile MIME. No such process exists on `main` yet, so 2d-3 builds the worker command, and the mail package uses it too.
 
 ## 16. Exports, imports and the stable URL
 
 ### 16.1 The source and the assets
 
 - `source` holds the native file that the document was imported from. It stays when edits happen: Calc patches the original workbook to keep drawings, themes and styles (record 9.2, `calc/server/persist.go:69-93`). The exporter gets it.
+- **xlsx: patch in place.** `omnidoc-xlsx` can patch an existing workbook now: `File::edit` keeps the stored bytes of each part that no edit touched, and the XML that it does not know (`crates/xlsx/src/edit/mod.rs:1-4`). The built-in export opens the source and writes only the cells that differ. Drawings, themes and styles of the source stay.
+- **docx: patch in place, after an omnidoc change.** `omnidoc-docx` cannot patch today: its reader drops unknown elements (`crates/docx/src/lib.rs:4-5`). Omnidoc item O1 (section 21.3) adds a docx editor that keeps untouched parts and unknown XML, as the xlsx editor does. The built-in docx export uses it. Until O1 merges, the docx export task does not start. The source stays in the `source` field and in each version in all cases.
 - Assets are files whose ids are keys of the `assets` root map. When an append adds a key, the server attaches the file to the place `('_yjs_documents', <id>, 'asset:<file id>')` with the owner check of `attach_new` (1e ruling 11). A file that the user does not own and that is not free is refused (`invalid_update`, the refusal of 1e that does not tell why). A removed key frees the reference.
 - A matching asset id keeps an import small: the record measured 2,060,024 bytes when images were embedded and 32 bytes when the importer reused the Drive references (record 9.2). The importer gets the asset map so that it can reuse ids.
 
@@ -725,6 +783,10 @@ Keys follow the configuration registry of 1e-1. Each is a deployment value with 
 | `yjs.exportDelayMs` | 30 000 | Pause before a background export |
 | `yjs.exportWaitMs` | 60 000 | Longest wait of a GET for a stale export |
 | `yjs.textDelayMs` | 10 000 | Pause before text extraction |
+| `yjs.convertWorkers` | 2 | Converter processes at once |
+| `yjs.convertMemoryMb` | 1 024 | Address space of one converter process |
+| `yjs.convertCpuMs` | 60 000 | CPU time of one converter process |
+| `yjs.convertTimeoutMs` | 120 000 | Wall time before the server kills a converter process |
 
 Client constants: `CALL_WAIT_MS` (call limit + 5 s), `UPDATE_BATCH_MS` 30, `AWARENESS_MS` 100; `RATE_RETRY_MS` and the back-off of 2a.
 
@@ -809,6 +871,10 @@ const lost = await connection.yjs.recoverable()
 - `ferrobase-data`: the `yjs` field type and its options; `derived` text fields (no wire, server write only); the four tables; internal file places; delete cascade; the append transaction without a commit sequence.
 - `ferrobase-sync`: binary frames, chunks, the binary bucket, rooms, awareness, the Yjs writer task, compaction, park, access recompute, share connections.
 - `ferrobase-js`: the `yjs` module (handlers, state, apply, versions, restore, shareToken, export); exports and imports as jobs; the single-flight table.
+- A new crate `ferrobase-convert`: the two layouts of section 15.2 and their maps to and from the omnidoc models, the import diffs, the `convert-worker` command and its limits, the frame format of its pipes. It depends on `omnidoc`, `omnidoc-docx` and `omnidoc-xlsx` through the git pin of ruling 40.
+- Omnidoc dependency items, each merged in omnidoc before the task that needs it:
+  - **O1**, before the docx export task: an `omnidoc-docx` editor that patches an existing package (keeps untouched parts and unknown XML; writes only changed parts), as `omnidoc-xlsx` `File::edit` does.
+  - Any other read or write feature that the maps of section 15.2 need and omnidoc lacks becomes an item O2, O3, … in the 2d-3 plan, with the same rule.
 - `ferrobase`: the HTTP routes of section 16.3, the reserved name `yjs`, the settings.
 - Client: the provider, the local Yjs store in IndexedDB and SQLite, recoverable work, `useYjsDocument`.
 - Tests: the write path (ack after commit, rollback rebuild), protected keys, read-only drop, chunk limits and order, awareness leave on a socket cut, compaction during constant typing, the export rules (no overwrite by a slower job, shared job), If-Match 412, replace and copy, restore as forward edits, offline creation, reconnect after server restart with offline edits (the record 9.1 test end to end), backup and restore (S2 as a test).
@@ -850,12 +916,16 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a rulin
 31. Ruling: the stable URL is `/api/yjs/<package>/<collection>/<record>/<field>/file` with a strong ETag; `yjs` is reserved **[hard]** — owner decision 6; core must not name a package — Drive links show a long path.
 32. Ruling: PUT needs `If-Match` and refuses `*`; the check runs inside the import's commit — record 9.2 ("check external writes at commit"); owner decision 6 — a client with no ETag must GET first.
 33. Ruling: a conflict copy is the package's `onConflict`; core gives only 409 and the explicit replacement — core cannot know what a copy is (a new Drive item) — a package without the handler gives only replacement.
-34. Ruling: export, import, restore and JS text extraction run as 3b jobs; built-in Rust text extractors exist for common roots — conversion is package code; JS for 50,000 cells can be slow (record 9.2: 4.2 s in Go) — a slow converter makes a stale GET wait; risk 3.
+34. Ruling: core gives built-in omnidoc converters for two documented layouts, `richText` (docx, rtf, html, md) and `sheet` (xlsx, csv), and built-in text extractors (root walks of `yrs` with no parser, and `builtin` text through omnidoc's `txt` writer); JS hooks stay for other layouts and run as 3b jobs — core cannot read a layout that it does not know; Text and Calc get fast Rust converters with no JS (record 9.2: 4.2 s in Go for the workbook) — a package with another layout writes its own converter, and a change of a documented layout is a format change.
 35. Ruling: the export is current only when its input fingerprint equals the fingerprint of now; a slower job never overwrites a newer `export_seq` — record 9.2 — an input that the fingerprint misses gives a stale file; `dependsOn` must be complete.
 36. Ruling: the derived text is written after 10 s of no edits and at park, with `text_seq` — record 9.4; churn of row changes — search lags by 10 s.
 37. Ruling: the client local Yjs store uses the scope and deletion rules of `QueueStorage`, and survives a database id change — owner decision 9; a CRDT merge is safe where a queued write is not — none known.
 38. Ruling: no new close code in protocol 8; all new refusals are frames — a refused call, channel or document must not end the other traffic of the socket — none known.
 39. Ruling: `yrs` 0.28.2 is vendored in `vendor/yrs` with its own workspace — owner decision 9; the record tested that version; a local fix is possible — upgrades are manual.
+40. Ruling: Ferrobase depends on omnidoc (`omnidoc`, `omnidoc-docx`, `omnidoc-xlsx`) as a git dependency on `github.com/nathanstitt/omnidoc`, pinned to main commit `7ad27e80211d028bd6afd9856107b3643bc2aec1`, moved whenever an omnidoc change is needed, and moved to the v2.0 tag or a crates.io version when one is released (the same pin as the mail spec); only `ferrobase-convert` uses it; this brings omnidoc forward from sub-project 6 for converters only — the crates are `0.0.0` and have no release, so the commit is the pin; the owner keeps omnidoc, so a vendored copy adds no control — a build needs GitHub or the cargo cache, and `cargo deny` must allow the git source.
+41. Ruling: each built-in conversion and each parse of an uploaded file runs in a separate `ferrobase convert-worker` process that limits itself (memory, CPU, file size), has no network, and is killed after a wall time — omnidoc parses hostile files, has no fuzz targets in Rust yet, and has no cancellation (`SECURITY.md`; `README.md`); a crash or a hang must not stop the server; the same model as the mail package — a process start for each job and a copy of the bytes through a pipe.
+42. Ruling: exports patch the native source in place: xlsx with `omnidoc-xlsx` `File::edit` now; docx with an editor that omnidoc item O1 adds first; a missing omnidoc feature is always a change in omnidoc, never a workaround in Ferrobase (owner direction) — the source keeps what the model does not hold (Calc's drawings and themes, record 9.2); omnidoc is the owner's library — the docx export task waits for O1.
+43. Ruling: 2d trusts omnidoc's round-trip tests and adds no fidelity spike (owner direction) — omnidoc tests its own reader and writer (`crates/docx/tests/office_roundtrip.rs`, `crates/xlsx/src/edit/`) — a fidelity defect is found in use and fixed in omnidoc.
 
 ## 23. Error codes
 
@@ -879,6 +949,7 @@ New codes. "JSON" means an `error` frame with the id, or the error of a `callRes
 | `invalid_update` | Binary `error` | The update does not decode, or names an asset that the user may not attach |
 | `update_too_large` | Binary `error` | Over `yjs.maxUpdateBytes` outside the first diff |
 | `transfer_too_large` | Binary `error` | Over `yjs.maxTransferBytes` |
+| `convert_failed` | Job error; HTTP 422 for an upload | The converter process crashed, was killed, or passed a limit (section 15.3) |
 | `transfer_order` | Binary `error` | A chunk out of order, a changed header, a second transfer, or a stalled one |
 | `document_too_large` | Binary `error` | The state would pass `yjs.maxStateBytes` |
 | `replaced` | Binary `closed` with `replacedBy` | The document was replaced |
@@ -897,7 +968,7 @@ Close codes: no new code (ruling 38). 4001 for a `hello` of protocol 7. 1009 sta
 
 1. **Writer contention.** Appends, compactions, exports, text writes and row writes share one writer. S4 measures it. If p99 passes 100 ms, the fallback is a separate SQLite file for the Yjs tables, registered with `BackupParts::register` (record 9.3). That needs the owner, because it splits the transaction of row and document.
 2. **Power loss.** `synchronous=NORMAL` can lose acknowledged edits on a power loss or an OS crash (`database.rs:409-416`). The client drops an update at its ack. S6 gives the cost of `FULL`. A middle path: the client keeps acknowledged updates until a later durable mark (2c section 15, "a sequence number up to which commits are on disk").
-3. **Conversion in JS.** QuickJS for a 50,000-cell workbook can be much slower than Go (4.2-4.9 s in Go, record 9.2). A stale GET then waits up to `yjs.exportWaitMs`. Calc can need a Rust package for its converter.
+3. **Conversion speed.** The built-in omnidoc converters run in a process for each job; their time on the record 9.2 workbook is not known. A JS hook in QuickJS for a 50,000-cell workbook can be much slower than Go (4.2-4.9 s, record 9.2). A stale GET waits up to `yjs.exportWaitMs`.
 4. **GC does not bound size.** Record 9.1 shows growth with many client ids. `maxStateBytes` stops a document; it does not shrink one. A shrink needs a new document (an explicit replacement), which loses offline work of old clients except as recoverable.
 5. **Import fidelity.** The record proved a small ProseMirror schema only. Moved images, complex formatting and general Office fidelity are not proved (record 9.2). An import with poor fidelity gives large updates and lost intent.
 6. **Rule recompute cost.** Each open document and each `row` channel adds a rule recompute after relevant commits, as live subscriptions do. Many rooms on one hot table can cost much. The bounds of 32 documents and 64 channels for each connection limit it.
@@ -905,6 +976,8 @@ Close codes: no new code (ruling 38). 4001 for a `hello` of protocol 7. 1009 sta
 8. **The append without a commit sequence.** The writer today may give each transaction a sequence. The build must add a transaction kind that takes none, without a gap or a reuse in `_seq` (2a section 7).
 9. **Share credential scope.** A share connection is a new kind of identity in the hub. Each new frame kind of later parts must refuse it by default.
 10. **Real WebDAV clients** (record 9.4) are not tested by 2d. The `dav` package tests If-Match with real clients.
+11. **omnidoc item O1.** The docx export task waits for the docx editor in omnidoc. A delay of O1 delays docx export, not the rest of 2d-3.
+12. **omnidoc on hostile input.** omnidoc has no fuzz targets in Rust yet (`SECURITY.md`). The converter process contains a crash or a hang, but a parser defect can still give a wrong document. Fuzz targets for the docx and xlsx readers are an omnidoc item to add before 2d-3 ships.
 
 ## 25. Spike results
 
