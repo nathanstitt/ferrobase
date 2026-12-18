@@ -250,16 +250,19 @@ async fn a_fault_of_the_recheck_refuses_the_write_and_keeps_the_socket() {
     use ferrobase_sync::auth::AuthRefusal;
 
     let scene = Scene::usual().await;
-    let faulty = session_of("faulty");
-    let mut client = scene.connect_with(&faulty).await;
-    client.send(call("c1", "notes.slow", &json!({ "gate": "faulty", "title": "unread" }))).await;
-    scene.at_gate("faulty").await;
-    scene.built.server.authenticator.refuse(&faulty, AuthRefusal::Storage("the read failed".to_string()));
-    scene.open("faulty");
-    let (answer, _) = result_of(&mut client, "c1").await;
-    assert_eq!(error_code(&answer), "server_busy", "{answer}");
-    assert_eq!(scene.rows("unread"), 0, "a write that could not check its caller does not happen");
-    client.expect_nothing_before_pong().await;
+    // A storage fault, and a read that a stop round of the WAL ceiling stopped (`Busy`): both say nothing of the caller.
+    for (gate, fault) in [("faulty", AuthRefusal::Storage("the read failed".to_string())), ("busy", AuthRefusal::Busy)] {
+        let token = session_of(gate);
+        let mut client = scene.connect_with(&token).await;
+        client.send(call("c1", "notes.slow", &json!({ "gate": gate, "title": "unread" }))).await;
+        scene.at_gate(gate).await;
+        scene.built.server.authenticator.refuse(&token, fault);
+        scene.open(gate);
+        let (answer, _) = result_of(&mut client, "c1").await;
+        assert_eq!(error_code(&answer), "server_busy", "{gate}: {answer}");
+        assert_eq!(scene.rows("unread"), 0, "{gate}: a write that could not check its caller does not happen");
+        client.expect_nothing_before_pong().await;
+    }
 }
 
 /// L1: the call limit ends a call that writes and then loops: `timeout` with the `seq` of the write, and the row stays. The

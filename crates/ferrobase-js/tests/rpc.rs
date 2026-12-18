@@ -19,7 +19,7 @@ use ferrobase_data::{Authority, CollectionName, Database, Durability, Options, P
 use ferrobase_js::rpc::{FunctionScope, RpcAnswer, RpcFailure, RpcRequest};
 use ferrobase_js::{
     Bundle, CallError, CallerCheck, CallerGone, LoadError, Pool, PoolSettings, RawRegistration, Recheck, Registrations, RouteIdentity,
-    RouteLimits, RouteScopes, RuntimeSettings, RuntimeThread,
+    RouteLimits, RouteScopes, RuntimeSettings, RuntimeThread, TokenKey,
 };
 use serde_json::{Value as Json, json};
 use support::{HANG_GUARD, TestTimer, bundle, collect_events, shared_settings, tokio_runtime_with, wait_for};
@@ -53,7 +53,7 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-const PRELUDE: &str = "import { rpc, reject, db, kv, jobs } from 'ferrobase:server'
+const PRELUDE: &str = "import { rpc, reject, db, kv, jobs, codes } from 'ferrobase:server'
 ";
 
 fn schema() -> Schema {
@@ -101,6 +101,7 @@ fn server_with(code: &str, settings: PoolSettings) -> Server {
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let options = Options {
         durability: Durability::Off,
         hook_timer: timer.clone(),
@@ -112,8 +113,32 @@ fn server_with(code: &str, settings: PoolSettings) -> Server {
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     let db = Arc::new(db);
     pool.attach(db.clone());
+    pool.attach_token_key(Arc::new(FixedKey));
     let runtime = tokio_runtime_with(&events);
     Server { _dir: dir, db, pool, runtime, _events: events }
+}
+
+/// The keys of `codes` and `tokens`: a keyed hash with fixed keys.
+struct FixedKey;
+
+fn mac_of(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    use hmac::{KeyInit, Mac};
+    let mut mac = <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key).unwrap();
+    for part in parts {
+        mac.update(&u64::try_from(part.len()).unwrap().to_be_bytes());
+        mac.update(part);
+    }
+    mac.finalize().into_bytes().into()
+}
+
+impl TokenKey for FixedKey {
+    fn token_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], ferrobase_data::DbError> {
+        Ok(mac_of(b"test token key", parts))
+    }
+
+    fn code_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], ferrobase_data::DbError> {
+        Ok(mac_of(b"test code key", parts))
+    }
 }
 
 fn request(args: Json, identity: RouteIdentity) -> RpcRequest {
@@ -181,6 +206,8 @@ impl Server {
         let sql = match table {
             "_jobs" => "SELECT count(*) FROM _jobs",
             "_kv" => "SELECT count(*) FROM _kv",
+            "_route_codes" => "SELECT count(*) FROM _route_codes",
+            "used codes" => "SELECT count(*) FROM _route_codes WHERE used_at IS NOT NULL",
             other => panic!("no count statement for {other}"),
         };
         self.db.read_for_tests(move |conn| conn.query_row(sql, [], |row| row.get(0))).unwrap()
@@ -621,35 +648,82 @@ rpc.define('notes.enqueueAfterGate', async (args) => {
 })
 ";
 
-/// G5: the recheck runs before a raw statement, an enqueue and a KV write too: a caller that is gone cannot make any of
-/// them, and nothing is written. The twin: a caller who stays makes the raw write.
-#[test]
-fn a_caller_that_is_gone_cannot_write_by_sql_enqueue_or_kv() {
-    let server = server(OTHER_WRITES);
-    let (_, identity) = watched();
-    let task = server.spawn_call("notes.rawAfterGate", json!({ "gate": "twin", "id": test_id("r0") }), identity);
-    server.wait_at("twin");
-    server.pool.open_for_tests("twin");
-    server.finish(task).unwrap();
-    assert_eq!(server.count(&alice_id()), 1);
-    for (name, gate) in [
-        ("notes.rawAfterGate", "raw"),
-        ("notes.kvSetAfterGate", "kvset"),
-        ("notes.kvDeleteAfterGate", "kvdelete"),
-        ("notes.enqueueAfterGate", "enqueue"),
-    ] {
+impl Server {
+    /// A call of `name` that waits at the gate `gate` before its write; when `gone`, the caller is gone when the gate opens.
+    fn gated(&self, name: &str, gate: &str, gone: bool) -> Result<RpcAnswer, RpcFailure> {
         let (switch, identity) = watched();
-        let task = server.spawn_call(name, json!({ "gate": gate, "id": test_id("r1") }), identity);
-        server.wait_at(gate);
-        switch.gone.store(true, Ordering::SeqCst);
-        server.pool.open_for_tests(gate);
-        let failure = server.finish(task).unwrap_err();
+        let task = self.spawn_call(name, json!({ "gate": gate, "id": test_id(gate) }), identity);
+        self.wait_at(gate);
+        switch.gone.store(gone, Ordering::SeqCst);
+        self.pool.open_for_tests(gate);
+        self.finish(task)
+    }
+
+    /// The same for a caller that is gone: the call must fail with `session_ended` and no commit.
+    fn gated_gone(&self, name: &str, gate: &str) {
+        let failure = match self.gated(name, gate, true) {
+            Ok(answer) => panic!("{name}: a caller that is gone must be refused; the call gave {answer:?}"),
+            Err(failure) => failure,
+        };
         assert_eq!(code_of(&failure), "session_ended", "{name}");
         assert_eq!(failure.seq, None, "{name}");
     }
+}
+
+/// G5: the recheck runs before a raw statement, an enqueue and a KV write too: a caller that is gone cannot make any of
+/// them, and nothing is written. Each has a twin: a caller who stays makes the write.
+#[test]
+fn a_caller_that_is_gone_cannot_write_by_sql_enqueue_or_kv() {
+    let server = server(OTHER_WRITES);
+    server.gated("notes.rawAfterGate", "raw-stays", false).unwrap();
+    assert_eq!(server.count(&alice_id()), 1, "the twin makes the raw write");
+    server.gated_gone("notes.rawAfterGate", "raw-gone");
     assert_eq!(server.count(&alice_id()), 1, "the raw write of the gone caller left no row");
-    assert_eq!(server.table_count("_kv"), 0, "no KV write");
-    assert_eq!(server.table_count("_jobs"), 0, "no job");
+
+    server.gated("notes.kvSetAfterGate", "kvset-stays", false).unwrap();
+    assert_eq!(server.table_count("_kv"), 1, "the twin sets the key");
+    server.gated_gone("notes.kvDeleteAfterGate", "kvdel-gone");
+    assert_eq!(server.table_count("_kv"), 1, "the gone caller does not delete the key");
+    server.gated("notes.kvDeleteAfterGate", "kvdel-stays", false).unwrap();
+    assert_eq!(server.table_count("_kv"), 0, "the twin deletes the key");
+    server.gated_gone("notes.kvSetAfterGate", "kvset-gone");
+    assert_eq!(server.table_count("_kv"), 0, "the gone caller does not set the key");
+
+    server.gated("notes.enqueueAfterGate", "enq-stays", false).unwrap();
+    assert_eq!(server.table_count("_jobs"), 1, "the twin enqueues a job");
+    server.gated_gone("notes.enqueueAfterGate", "enq-gone");
+    assert_eq!(server.table_count("_jobs"), 1, "the gone caller enqueues no job");
+}
+
+const CODE_WRITES: &str = "
+rpc.define('notes.issueAfterGate', async (args) => {
+    await __test.wait(args.gate)
+    return codes.issue({ purpose: 'login', subject: 'alice', ttl: 60000 })
+})
+rpc.define('notes.redeemAfterGate', async (args) => {
+    const issued = await codes.issue({ purpose: 'login', subject: 'alice', ttl: 60000 })
+    await __test.wait(args.gate)
+    return codes.redeem({ id: issued.id, code: issued.code, purpose: 'login' })
+})
+";
+
+/// G5, the codes: `codes.issue` and `codes.redeem` write the table of the codes, so the recheck runs before each. A caller
+/// that is gone cannot issue a code or use one. Each has a twin: a caller who stays issues a code, and uses one.
+#[test]
+fn a_caller_that_is_gone_cannot_issue_or_redeem_a_code() {
+    let server = server(CODE_WRITES);
+    let issued = server.gated("notes.issueAfterGate", "issue-stays", false).unwrap();
+    assert!(issued.value["id"].is_string() && issued.value["code"].is_string(), "{issued:?}");
+    assert_eq!(server.table_count("_route_codes"), 1, "the twin issues a code");
+    server.gated_gone("notes.issueAfterGate", "issue-gone");
+    assert_eq!(server.table_count("_route_codes"), 1, "the gone caller issues no code");
+
+    let redeemed = server.gated("notes.redeemAfterGate", "redeem-stay", false).unwrap();
+    assert_eq!(redeemed.value, json!("alice"), "the redeem gives the subject of the code");
+    assert_eq!(server.table_count("used codes"), 1, "the twin uses its code");
+    server.gated_gone("notes.redeemAfterGate", "redeem-gone");
+    assert_eq!(server.table_count("_route_codes"), 3, "each redeem call issued its code before the gate");
+    assert_eq!(server.table_count("used codes"), 1, "the gone caller does not use its code");
 }
 
 /// G6: a function found before a swap runs on the generation that it was found in (spec 8.2 step 9), and a function found

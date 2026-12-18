@@ -618,17 +618,21 @@ fn caller_check(request: &mut Request, caller: &User) {
     }
 }
 
-/// The caller of a route call as it is now, for a request that writes (a record, a raw statement, an enqueue, a KV write), begins or commits: the identity that
-/// [`RouteIdentity::recheck`] reads again. A caller that is gone (its session ended, its user disabled, its actor demoted,
-/// its token ended) gets `session_ended`. `None` for a request that needs no check, and for a call with no caller.
+/// The caller of a route call as it is now, for a request that writes (a record, a raw statement, an enqueue, a KV write,
+/// a one-time code), begins or commits: the identity that [`RouteIdentity::recheck`] reads again. A caller that is gone
+/// (its session ended, its user disabled, its actor demoted, its token ended) gets `session_ended`. `None` for a request
+/// that needs no check, and for a call with no caller.
 async fn fresh_caller(outside: &Outside, parsed: &Parsed) -> Result<Option<RouteIdentity>, DbError> {
     let recheck = outside.route.as_ref().and_then(|route| route.caller.as_ref()).and_then(|caller| caller.recheck.clone());
-    // Each request that may change data: a record write, a begin, a commit, a raw statement (it may write), an enqueue and
-    // a KV write. A caller that is gone makes none of them, in any view that acts in the call of that caller.
+    // Each request that may change data: a record write, a begin, a commit, a raw statement (it may write), an enqueue, a
+    // KV write, and the issue or the use of a one-time code (each writes the table of the codes). A caller that is gone
+    // makes none of them, in any view that acts in the call of that caller. `tokens.sign` and `tokens.verify` write
+    // nothing.
     let needs = matches!(
         parsed.request,
         Request::Begin
             | Request::Commit
+            | Request::Secret(Secret::Issue { .. } | Secret::Redeem { .. })
             | Request::Data(
                 TxRequest::Write { .. }
                     | TxRequest::Sql { .. }

@@ -921,6 +921,25 @@ mod tests {
 
     use super::*;
 
+    /// The recheck of a caller (of a route and of a socket call): a fault of the read (`storage`, and `server_busy` of a
+    /// stop round) is a fault, so the write is refused with `server_busy` and no session ends. Each other refusal is a
+    /// caller that is gone.
+    #[test]
+    fn a_read_fault_of_the_recheck_is_no_caller_that_is_gone() {
+        let cases = [
+            (AuthRefusal::Busy, CallerGone::Fault),
+            (AuthRefusal::Storage("the read failed".to_string()), CallerGone::Fault),
+            (AuthRefusal::InvalidToken, CallerGone::Ended),
+            (AuthRefusal::TokenExpired, CallerGone::Ended),
+            (AuthRefusal::SessionEnded, CallerGone::Ended),
+            (AuthRefusal::UserDisabled, CallerGone::Ended),
+        ];
+        assert!(!cases.is_empty());
+        for (refusal, gone) in cases {
+            assert_eq!(gone_of(refusal.clone()), gone, "{refusal:?}");
+        }
+    }
+
     fn service() -> Arc<RouteService> {
         Arc::new(RouteService::new(
             Box::new(|| None),
