@@ -1134,7 +1134,7 @@ fn missing_key_file(path: &Path) -> AuthError {
         "the master key file {} is missing, and the database of this data directory holds secrets that only that key \
          opens; no new key was made. Restore {SECRET_KEY_FILE} from the backup of this data directory that holds this \
          database, or give its key in {SECRET_KEY_ENV}. Only as a last resort: `ferrobase auth reset-secrets` deletes the \
-         TOTP and provider secrets, the stored configuration secrets, the signing keys and each session, and starts again \
+         TOTP and provider secrets, the app passwords, the stored configuration secrets, the signing keys and each session, and starts again \
          with a new key",
         path.display()
     ))

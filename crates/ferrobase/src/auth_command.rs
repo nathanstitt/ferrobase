@@ -199,7 +199,8 @@ pub enum AuthCommand {
         #[command(flatten)]
         common: Common,
     },
-    /// Make a new master key: each wrapped value is sealed again, and the key file is written (spec 10).
+    /// Make a new master key: each wrapped value is sealed again, each app password is deleted (each device needs a new
+    /// one), and the key file is written (spec 10).
     RotateMasterKey {
         /// The data directory and the output.
         #[command(flatten)]

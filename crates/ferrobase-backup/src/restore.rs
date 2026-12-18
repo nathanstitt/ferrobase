@@ -56,7 +56,7 @@ const LIST_PAGE: usize = 1_000;
 /// What a restore with another master key loses (ruling 19). The restore prints it; it holds no secret.
 pub const KEY_LOSS_WARNING: &str = "A set holds no master key. The start of this data directory needs the master key of the deployment that made \
 the set (FERROBASE_SECRET_KEY, or the file secret.key). With another master key, `ferrobase auth reset-secrets --yes` \
-starts again with a new key. It loses each TOTP enrolment and recovery code, each provider secret, each stored \
+starts again with a new key. It loses each TOTP enrolment and recovery code, each provider secret, each app password, each stored \
 configuration secret (the table _secrets), the TLS certificates and the ACME account (the next start orders the \
 certificates again), and it ends each session.";
 
