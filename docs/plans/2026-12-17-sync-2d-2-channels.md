@@ -30,6 +30,10 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`.
 14. Ruling: a share connection (spec 14.5) is 2d-3's; 2d-2 refuses `chsub` and `chpub` before `hello` (`not_ready`) as each frame, and 2d-3 adds the share refusal — spec 25 risk 9 — 2d-3's plan must name it.
 15. Ruling: `chpub` frames take a token of the message bucket, as each JSON frame; `chunsub` is free, as `unsub` (spec 9.2 step 4) — spec 7.1 — none.
 16. Ruling: the channel subscriptions of a connection end with its socket; the hub's table holds `Weak` links to each connection's queue, and a publish removes a dead link — no leak when a connection drops with no `chunsub` — none.
+17. Ruling (controller, owner rule "never skip features"): Rust packages define and publish channels. `RustPackage` gets a default method `fn channels(&self) -> Vec<RustChannel>` (the name, the `subscribe` and `publish` rules, `max_bytes`, `publish_per_second`); a rule is `RustChannelRule::{SignedIn, Row { collection, can }, Function(handler)}` with the same meaning and checks as JS; `PackageContext::channels()` gives a `PackageChannels` handle with `publish(channel, key, data)` — one model for both kinds of package — none known.
+18. Ruling: a Rust `publish` goes out at once; a Rust package that writes and then publishes calls `publish` after its `PackageDb::write` returns (the write is committed then), so "wait for the commit" (spec 9.1) holds by order, with no held list — a Rust write is one closure with no open transaction across an `.await` — none.
+19. Ruling: a Rust function rule runs as a tokio task under the route call limit (`serverCode.callLimitMs`), as a Rust function of 2d-1 (its ruling 15); a timeout, a panic or an `Err` is `false` with a log line (as ruling 12) — no JS place is needed — a rule that blocks a thread is not stopped (`spawn_blocking` is the documented way).
+20. Ruling: the same name and option checks as JS (`channel_name_taken`, `channel_name_package`, the bounds of `maxBytes` and `publishPerSecond`, a row collection that exists) run at the start of the Rust package and stop it with that code — spec 9.1 — none.
 
 ### Owner questions
 
@@ -52,7 +56,7 @@ None open.
 - **Known-breakable files.** Each task names, in its step "Run", the existing test files that its change can turn red, and fixes each.
 - No backward compatibility and no upgrade path: the product is not live.
 - **The last commands of each task, and each must pass:** `cargo test` for the crates and test targets that the task touched (named in its step "Run"); `CARGO_HOME=$HOME/code/vendor/cargo cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo clippy --workspace --all-targets --features ferrobase/test-support,ferrobase-auth/test-support,ferrobase-backup/test-support,ferrobase-build/test-support,ferrobase-config/test-support,ferrobase-data/test-support,ferrobase-js/test-support,ferrobase-log/test-support,ferrobase-mail/test-support,ferrobase-packages/test-support,ferrobase-push/test-support,ferrobase-react-compiler/test-support,ferrobase-s3/test-support,ferrobase-sync/test-support,ferrobase-tls/test-support -- -D warnings`; `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --lib --bins -- -D warnings`; `CARGO_BUILD_WARNINGS=deny cargo test --workspace --no-run`. A task that changes `client/` also runs `pnpm --dir client exec tsc --noEmit` and the vitest files that it names.
-- **Full suites only at the end of the plan** (Task 8), run by the controller on the Linux machine.
+- **Full suites only at the end of the plan** (Task 9), run by the controller on the Linux machine.
 - Documents, comments, messages and commit messages use ASD-STE100 Simplified Technical English.
 - A commit message names no AI tool. One commit for each task at least. Do not push. An implementer dispatches no subagent and deletes each scratch directory that it makes.
 - **Security review.** A task marked **[Security]** is reviewed on the strongest model after the task and before the next task starts. The implementer lists in the commit body each check that keeps a message from a user who may not read it (the subscribe rule, the recheck after a commit, the publish rule, the `from` stamp) with the test that holds it.
@@ -64,6 +68,7 @@ None open.
 3. **A slow reader with 300 queued messages on one channel and a write that it subscribed to.** It gets the newest 256 messages after one `chgap` with `dropped: 44`; the `commit` of the write is not delayed by the channel queue and the socket stays open. [Task 3: Q1, Q2]
 4. **`channels.publish` inside a `db.transaction` that throws, and one that commits.** No subscriber gets the message of the rollback; the message of the commit arrives after the `commit` frame of its write. [Task 6: T1, T2]
 5. **A function rule that throws, and a `publish` function rule while three `chpub` frames arrive.** The throw refuses the `chsub` with `not_allowed`; the three messages arrive in their order after the rule passes. [Task 5: F2, F3]
+6. **A Rust package's channel with a row rule, a Rust function rule that panics, and a Rust publish after a write.** The row rule refuses and closes as for JS; the panic refuses the `chsub`; the subscriber gets the `commit` of the write before the `chmsg`. [Task 8: V1-V4]
 
 ## File Map
 
@@ -76,7 +81,8 @@ None open.
 | 5 | `crates/ferrobase-js/src/channels.rs`, `crates/ferrobase-js/tests/channels.rs` | `crates/ferrobase-js/src/{lib.rs,table.rs,shared.rs,call.rs,pool.rs,server_module.js}`, `client/src/server.d.ts` |
 | 6 | — | `crates/ferrobase-js/src/{primitives.rs,channels.rs,server_module.js}`, `crates/ferrobase-js/tests/channels.rs` |
 | 7 | `crates/ferrobase/src/channel_service.rs`, `crates/ferrobase/src/channel_settings.rs`, `crates/ferrobase/tests/channels.rs`, `crates/ferrobase/tests/fixtures/channels/` | `crates/ferrobase/src/{lib.rs,backend.rs,serve_settings.rs,config_command.rs,main.rs}` |
-| 8 | `client/src/channel.ts`, `client/tests/channel.test.ts` | `client/src/{connection.ts,index.ts}`, `README.md`, `client/README.md`, `docs/specs/2026-12-17-sync-2d-design.md`, this plan |
+| 8 | `crates/ferrobase-packages/src/package_channels.rs`, `crates/ferrobase-pkg-fbtest/src/channels.rs`, `crates/ferrobase/tests/rust_channels.rs` | `crates/ferrobase-packages/src/{lib.rs,rust_package.rs}` (the default method `channels`; `PackageContext::{with_channels, channels}` in its own `impl` block at the end), `crates/ferrobase-pkg-fbtest/src/lib.rs` (one `mod` line, `channels`), `crates/ferrobase/src/{channel_service.rs,rust_runtime.rs}` (the table of Rust channels; `.with_channels(…)` in the chain at :399-406) |
+| 9 | `client/src/channel.ts`, `client/tests/channel.test.ts` | `client/src/{connection.ts,index.ts}`, `README.md`, `client/README.md`, `docs/specs/2026-12-17-sync-2d-design.md`, this plan |
 
 ## Where the parts meet
 
@@ -88,6 +94,7 @@ None open.
 - `crates/ferrobase-js/src/{table.rs,shared.rs,call.rs,primitives.rs,pool.rs,lib.rs,server_module.js}`: `RegistrationKind::Channel`, `Registrations::channels`, `TopTarget::ChannelRule`, `CallTarget::ChannelRule`, `Request::Publish`, `Pool::{find_channel, channel_rule, attach_channels}`, `channels` in `bind()`, `runCall` kind `channelRule`.
 - `client/src/{protocol.ts,connection.ts,server.d.ts}`, `README.md` sections "Sync protocol", exports, "Limits and flags", "Sync errors".
 - `crates/ferrobase/src/{serve_settings.rs,config_command.rs,main.rs,lib.rs,backend.rs}`: the chain of `ChannelSettings` beside 2d-1's `rpc.maxInFlight` and 2d-4's `ConvertSettings`.
+- `crates/ferrobase-packages/src/rust_package.rs`, `crates/ferrobase/src/rust_runtime.rs:399-406`, `crates/ferrobase-pkg-fbtest/src/lib.rs`: 2d-2 adds the default method `RustPackage::channels`, the field `channels: Option<PackageChannels>` after the last field of `PackageContext`, `with_channels`/`channels` in its own `impl` block at the end of the file, one `.with_channels(…)` in the chain, and `mod channels;` in fbtest. 2d-1 (`RustPackage::functions`, `mod rpc;`), 2d-4 (`with_convert`) and the dav parts (dav-1a, dav-1b, dav-1c) change the same files in their own blocks. A rebase is an adjacent-line merge.
 
 ## Names that the tasks share
 
@@ -98,8 +105,9 @@ None open.
 | `Connection::channel_subs` (the live channel subscriptions with their rule, bucket and publish state) | Tasks 2, 3 | 4 |
 | `RegistrationKind::Channel`, `Registrations::channels`, `ferrobase_js::channels::{ChannelEntry, ChannelRuleSpec, AppChannels, PublishError}`, `Pool::{find_channel, channel_rule, attach_channels}`, `TopTarget::ChannelRule` | Task 5 | 6, 7 |
 | `Request::Publish` | Task 6 | 7 |
-| `channel_service::{LiveChannels, HubChannels}`, `channel_settings::{ChannelSettings, KEYS, FLAGS}` | Task 7 | 8 |
-| `Connection.channel(name, key, handlers)`, `ChannelHandle { publish, close }` | Task 8 | — |
+| `channel_service::{LiveChannels, HubChannels}`, `channel_settings::{ChannelSettings, KEYS, FLAGS}` | Task 7 | 8, 9 |
+| `ferrobase_packages::package_channels::{RustChannel, RustChannelRule, RustRuleCall, PackageChannels, ChannelPublisher}`, `RustPackage::channels`, `PackageContext::{with_channels, channels}` | Task 8 | 9 |
+| `Connection.channel(name, key, handlers)`, `ChannelHandle { publish, close }` | Task 9 | — |
 
 ## Facts of the built code
 
@@ -110,6 +118,7 @@ Checked at `6a95f738` (`origin/main`) on 2026-12-17. A fact that turns out diffe
 - **A18.** `crates/ferrobase-sync/src/server.rs:3741` `commit_scope(database, commit, dependents) -> (touched, affected)`: `touched` is the collections of the commit's changes, `affected` the `schema.dependents_of` each (the collections whose rules read them). `requery_for` (:3754) is the model of the scope rule of ruling 10.
 - **A19.** `crates/ferrobase-sync/src/test_support.rs`: `TestClock::{at, advance, set}` (:279-292), `start_with_clock(schema_json, clock, tombstone_retention)` (:1229), `TestServer::{add_users, write_as, write_full}` (:379-423).
 - **A20.** `crates/ferrobase-js/src/web/files.js:45-46`: `files.put` calls `checkTimers('files.put')`, which throws at the load, in a hook and in a transaction (the reason of ruling 5).
+- **A22.** Rust packages: as fact A17 of `docs/plans/2026-12-17-sync-2d-1-rpc.md` (`RustPackage` :359-375 with the default method `seed`; `PackageContext` :99-120; `PackageDb::write`; `Fbtest` :150; `rust_runtime.rs:399`; `crates/ferrobase/tests/rust_packages.rs`).
 - **A21.** `crates/ferrobase-js/src/side.rs:20-67` `SideKind` (the side requests); `crates/ferrobase-js/src/mail.rs` is the model of a service trait that the pool calls (`AppMail`), attached with `Pool::attach_mail` (`pool.rs:1249`).
 
 ## Facts to verify (Part B)
@@ -120,6 +129,7 @@ Each is answered by a test before the code that depends on it. The implementer w
 - **B2 (Task 4).** `on_commit` gets every commit of the hub, also one that touches none of the connection's query subscriptions, so a channel-only connection sees the commit of a rule change. Test **W4 `a_channel_only_connection_sees_a_rule_change`**.
 - **B3 (Task 5).** A function rule can run as a top-level call of the class `Route` with `TopTarget::ChannelRule` and no `RouteChannels` (as 2d-1's B3 for `Rpc`). Test **F1**.
 - **B4 (Task 5).** The load error code of a bad registration option (the code that `routes.get` with a bad option gives). The implementer names it below this item and uses it for a bad channel option and a row rule of an unknown collection (ruling 11). Test **D4**.
+- **B6 (Task 8).** A Rust `PackageDb::write` has committed when it returns, so a publish after it reaches a subscriber after the `commit` frame of the write. Test **V3**.
 - **B5 (Task 2).** The hub has a clock that a test controls (`TestClock` through `start_with_clock`) and that the connection reads for `at` and for the publish buckets. Test **P2** uses it.
 
 ---
@@ -403,7 +413,67 @@ git add crates/ferrobase
 git commit -m "serve: the channel service over the live pool and the channels settings"
 ```
 
-### Task 8: The client `channel()`, docs and the full suites
+### Task 8: Channels of Rust packages **[Security]**
+
+**Files:** see the File Map.
+
+**Interfaces:**
+- Consumes: Tasks 2-7; facts A17, A22; B6.
+- Produces:
+
+```rust
+// crates/ferrobase-packages/src/package_channels.rs
+/// One channel of a Rust package (ruling 17). `name` is the short name; the full name is "<package>.<name>".
+pub struct RustChannel { pub name: &'static str, pub subscribe: RustChannelRule, pub publish: Option<RustChannelRule>, pub max_bytes: Option<usize>, pub publish_per_second: Option<u32> }
+pub enum RustChannelRule {
+    SignedIn,
+    Row { collection: &'static str /* "<package>/<collection>" */, can: CheckOperation /* Read | Update */ },
+    /// Server code decides (ruling 19). Use `spawn_blocking` for blocking work.
+    Function(Arc<dyn Fn(RustRuleCall) -> PackageFuture<'static, Result<bool, PackageError>> + Send + Sync>),
+}
+/// What a function rule gets: the user, the key, and a `CallerDb` that acts for the user (2d-1 Task 8 when it merged first;
+/// else a read-only view through `Database::get_record(&Authority::User(user), …)` with the same name).
+pub struct RustRuleCall { /* user, key, cx, db */ }
+/// The publish side that the binary gives a Rust package (over `Hub::publish`).
+pub trait ChannelPublisher: Send + Sync { fn publish(&self, channel: &str, key: Option<&str>, data: serde_json::Value); }
+/// The handle of `PackageContext::channels()`.
+#[derive(Clone)] pub struct PackageChannels { /* package, Arc<dyn ChannelPublisher>, the table of its channels */ }
+impl PackageChannels {
+    /// Publishes to a channel of this package (ruling 18). Refusals: `unknown_channel`, `channel_name_package`,
+    /// `invalid_channel_key`, `message_too_large` (as `channels.publish` of JS, Task 6).
+    pub fn publish(&self, channel: &str, key: Option<&str>, data: serde_json::Value) -> Result<(), PackageError>;
+}
+// rust_package.rs: RustPackage gets `fn channels(&self) -> Vec<RustChannel> { Vec::new() }`; PackageContext gets
+// `channels: Option<PackageChannels>` and, in its own impl block, `with_channels(self, PackageChannels) -> PackageContext`
+// and `channels(&self) -> Option<&PackageChannels>`.
+// channel_service.rs: LiveChannels also holds the table of Rust channels of the active packages; HubChannels implements
+// ChannelPublisher.
+```
+
+**Rules:**
+- Rulings 17-20. `LiveChannels::channel(name)` reads the JS table first, then the Rust table; `decide` runs a Rust function rule with `tokio::time::timeout(call_limit, …)` on a spawned task.
+- A Rust row rule maps to `ChannelRule::Row` and gets the recheck of Task 4 with no other code.
+- A Rust channel of an inactive package does not exist (`unknown_channel`).
+- fbtest gets the channels `fbtest.feed` (`SignedIn` both ways), `fbtest.notes` (`Row` on its collection, `Read`), `fbtest.gated` (a `Function` rule that returns `true` for the key `open`, `false` for `shut`, and panics for `boom`), and a route `POST /api/fbtest/feed` that writes one row and then publishes `{ id }` to `fbtest.feed`.
+
+- [ ] **Step 1: Write the failing tests** in `crates/ferrobase/tests/rust_channels.rs` (an app with `fbtest`, as `crates/ferrobase/tests/rust_packages.rs`):
+  - **V1 `a_rust_row_rule_refuses_and_closes`** (alice subscribes to `fbtest.notes:<her row>`; bob's `chsub` to the same is `not_allowed`; a write that takes alice's read right gives her `chclosed` `not_allowed`).
+  - **V2 `a_rust_function_rule_decides`** (`open` gets `chready`; `shut` and `boom` get `not_allowed`; the server keeps serving after the panic: a `ping` gets `pong`).
+  - **V3 `a_rust_publish_after_a_write`** (B6: alice subscribes to `fbtest.feed` and to the fbtest collection; the route writes and publishes; alice reads the `commit` of the write before the `chmsg` with `from: null`).
+  - **V4 `client_publishes_to_a_rust_channel`** (two clients on `fbtest.feed`: no echo, `from` stamped).
+  - **V5 `rust_publish_refusals`** (an unknown channel, a channel of another package, a key of 129 bytes, data over `max_bytes`: each its code; twin: a valid publish passes).
+  - In `crates/ferrobase-packages/tests/rust_packages.rs`: **V6 `bad_channel_declarations_stop_the_start`** (two `feed` channels: `channel_name_taken`; `max_bytes: Some(65_537)` and `publish_per_second: Some(51)`: B4's code; a `Row` on `fbtest/none`; twins at 65,536 and 50 start).
+- [ ] **Step 2: Wrong bodies** (`LiveChannels` reads no Rust table; `PackageChannels::publish` does nothing); run `cargo test -p ferrobase --features test-support --test rust_channels` and `cargo test -p ferrobase-packages --features test-support --test rust_packages` — Expected: FAIL on the assertions.
+- [ ] **Step 3: Implement** by the rules. Mutation-check V1 (no row check), V2 (a panic taken as `true`), V5, V6.
+- [ ] **Step 4: Run** `cargo test -p ferrobase --features test-support --test rust_channels --test rust_packages --test channels`, `cargo test -p ferrobase-packages --features test-support` — Expected: PASS. Known-breakable: tests that list the routes or parts of `fbtest`; tests that build a `PackageContext` field by field. Then the last commands.
+- [ ] **Step 5: Commit**
+
+```bash
+git add crates/ferrobase-packages crates/ferrobase-pkg-fbtest crates/ferrobase
+git commit -m "packages: Rust packages define and publish channels with the same rules as JS"
+```
+
+### Task 9: The client `channel()`, docs and the full suites
 
 **Files:** see the File Map.
 
@@ -427,8 +497,8 @@ export interface ChannelHandle { publish(data: unknown): Promise<void>; close():
 - [ ] **Step 1: Write the failing tests** in `client/tests/channel.test.ts` (fake socket): **C1 `messages_and_gaps_reach_the_handlers`**; **C2 `a_reconnect_subscribes_again`** (a new `chsub` with a new id after `ready`); **C3 `chclosed_calls_on_close_once`**; **C4 `publish_rejects_with_the_server_code`**; **C5 `close_sends_chunsub_and_stops_handlers`**; and **E1 `two_clients_talk_through_a_channel`** against `startServer()` (the fixture gets `channels.define('notes.feed', { subscribe: 'signedIn', publish: 'signedIn' })`).
 - [ ] **Step 2: Wrong body** (`channel()` sends nothing); run `pnpm --dir client exec vitest run tests/channel.test.ts` — Expected: FAIL on the assertions.
 - [ ] **Step 3: Implement.** Mutation-check C2, C5.
-- [ ] **Step 4: Docs.** `README.md`: "Sync protocol" (the channel frames and examples of spec 7.2, delivery rules of 9.3), exports (`channels.define`, `channels.publish`, the rule kinds, the recheck), "Limits and flags" (the four keys and flags), "Sync errors" (the codes of this part, the load errors). `client/README.md`: `channel()`. `docs/specs/2026-12-17-sync-2d-design.md`: under 22.2 "Built (plan `docs/plans/2026-12-17-sync-2d-2-channels.md`)" and rulings 3-16 of this plan in a short list. This plan: the answers of B1-B5.
-- [ ] **Step 5: Run** `pnpm --dir client exec tsc --noEmit`, `pnpm --dir client exec vitest run tests/channel.test.ts tests/connection.test.ts tests/reconnect.test.ts`, then the full suites on the Linux machine (the controller): `CARGO_BUILD_WARNINGS=deny cargo test --workspace --features ferrobase/test-support,ferrobase-sync/test-support,ferrobase-js/test-support`, `pnpm --dir client test`, and the last commands of the Global Constraints. Expected: PASS.
+- [ ] **Step 4: Docs.** `README.md`: "Sync protocol" (the channel frames and examples of spec 7.2, delivery rules of 9.3), exports (`channels.define`, `channels.publish`, the rule kinds, the recheck), "Limits and flags" (the four keys and flags), "Sync errors" (the codes of this part, the load errors), the Rust package part (`RustPackage::channels`, `RustChannelRule`, `PackageContext::channels()`, publish after a write). `client/README.md`: `channel()`. `docs/specs/2026-12-17-sync-2d-design.md`: under 22.2 "Built (plan `docs/plans/2026-12-17-sync-2d-2-channels.md`)" and rulings 3-20 of this plan in a short list. This plan: the answers of B1-B6.
+- [ ] **Step 5: Run** `pnpm --dir client exec tsc --noEmit`, `pnpm --dir client exec vitest run tests/channel.test.ts tests/connection.test.ts tests/reconnect.test.ts`, then the full suites on the Linux machine (the controller): `CARGO_BUILD_WARNINGS=deny cargo test --workspace --features ferrobase/test-support,ferrobase-sync/test-support,ferrobase-js/test-support,ferrobase-packages/test-support`, `pnpm --dir client test`, and the last commands of the Global Constraints. Expected: PASS.
 - [ ] **Step 6: Commit**
 
 ```bash
@@ -438,7 +508,7 @@ git commit -m "client: channel() with resubscribe; docs of channels (2d-2)"
 
 ## Self-review
 
-- **Spec coverage (sections 7, 9, 19, 22.2, 24 for 2d-2):** frames and limit keys (Task 1); 9.2 step 1, the three rule kinds at subscribe, 7.3 shared id space, the 64 bound (Task 2); 9.2 steps 2-4, 9.3 queue, gap, order, no echo, size and rate (Task 3); 9.2 step 5 (Task 4); 9.1 define and function rules (Task 5); 9.1 publish and ruling 11 of the spec (Task 6); settings of 19 and the app object (Task 7); the client of 21 and resubscribe (Task 8). 22.2 tests: the three rule kinds (S1-S8, F1-F4), no echo (D2), size and rate (P2, P3), gap (Q1), `chclosed` after a rule change and a delete (W1, W2), the 64 bound (S6). The share refusal is 2d-3's (ruling 14).
+- **Spec coverage (sections 7, 9, 19, 22.2, 24 for 2d-2):** frames and limit keys (Task 1); 9.2 step 1, the three rule kinds at subscribe, 7.3 shared id space, the 64 bound (Task 2); 9.2 steps 2-4, 9.3 queue, gap, order, no echo, size and rate (Task 3); 9.2 step 5 (Task 4); 9.1 define and function rules (Task 5); 9.1 publish and ruling 11 of the spec (Task 6); settings of 19 and the app object (Task 7); channels of Rust packages with the same rules (Task 8, by the controller ruling, owner rule "never skip features"); the client of 21 and resubscribe (Task 9). 22.2 tests: the three rule kinds (S1-S8, F1-F4), no echo (D2), size and rate (P2, P3), gap (Q1), `chclosed` after a rule change and a delete (W1, W2), the 64 bound (S6). The share refusal is 2d-3's (ruling 14).
 - **Placeholders:** none in the steps; B4 names the one load error code that the implementer reads from the code.
 - **Type consistency:** `ChannelRule` (sync) and `ChannelRuleSpec` (js) are separate by design (the binary maps them, ruling 4); `RuleUse`, `ChannelDef`, `ChannelEntry`, `AppChannels` are the same in each task.
-- **Review Focus:** each line has its tests (W1-W3; P2-P4; Q1, Q2; T1, T2; F2, P6).
+- **Review Focus:** each line has its tests (W1-W3; P2-P4; Q1, Q2; T1, T2; F2, P6; V1-V4).

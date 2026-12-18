@@ -33,6 +33,7 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`.
 17. Ruling: the model formats are `docx` and `xlsx` only; another format in `read` or `write` is `unsupported_format` — spec 18.3 — none.
 18. Ruling: the hidden worker has test operations (`test.alloc`, `test.spin`, `test.hang`, `test.connect`, `test.fds`, `test.crash`) only in a build with the feature `test-support` — a limit test needs a worker that passes the limit on purpose; a production binary has none — none.
 19. Ruling: Rust packages get the service through `PackageContext::with_convert` and `PackageContext::convert()` in their own `impl` block, as dav-1a adds `with_auth` (shared file, see "Where the parts meet") — spec 18.3 "Rust code (core and Rust packages)" — `ferrobase-packages` depends on `ferrobase-convert` and so on omnidoc.
+21. Ruling (controller; spec risk 12): 2d-4 does not ship before omnidoc item O4 (fuzz targets for each parser that the worker runs on hostile input) is merged in omnidoc and its first fuzz run found no open crash. Task 10 is the ship gate: it moves the pin to the merge commit that holds O4 and records the O4 result — the worker contains a crash or a hang, but a parser defect can still give a wrong document — 2d-4 waits for O4.
 20. Ruling: the mail package's use of the worker (spec 18.2, last bullet) is not in 2d-4: no mail package exists on `main` — spec 18.2 says the mail package "uses it too" — the mail plan reuses `Convert` or the worker command.
 
 ### Owner questions
@@ -83,7 +84,7 @@ None open. Ruling 5 (a new dependency, `seccompiler`) and ruling 15 (omnidoc ite
 | 7 (after O2, O3) | — | `Cargo.toml` (`rev`), `Cargo.lock`, `crates/ferrobase-convert/{Cargo.toml,src/worker.rs,src/request.rs}`, `crates/ferrobase/tests/convert.rs` |
 | 8 (after O1, O2) | — | `Cargo.toml` (`rev`), `Cargo.lock`, `crates/ferrobase-convert/src/worker.rs`, `crates/ferrobase/tests/convert.rs` |
 | 9 | `crates/ferrobase-packages/src/package_convert.rs` | `crates/ferrobase-packages/{Cargo.toml,src/lib.rs,src/rust_package.rs}`, `crates/ferrobase/src/rust_runtime.rs`, `crates/ferrobase-packages/tests/rust_packages.rs` |
-| 10 | — | `README.md` ("Limits and flags", the exports of `ferrobase:server`, a new part "Convert", "Dependencies"), `docs/specs/2026-12-17-sync-2d-design.md`, this plan |
+| 10 (after O4) | — | `Cargo.toml` (`rev`), `Cargo.lock`, `README.md` ("Limits and flags", the exports of `ferrobase:server`, a new part "Convert", "Dependencies"), `docs/specs/2026-12-17-sync-2d-design.md`, this plan |
 
 ## Where the parts meet
 
@@ -94,7 +95,8 @@ None open. Ruling 5 (a new dependency, `seccompiler`) and ruling 15 (omnidoc ite
 - `crates/ferrobase/src/{serve_settings.rs,config_command.rs,main.rs,lib.rs,backend.rs}`: `ConvertSettings` chained beside the others; the hidden command in `main.rs`.
 - `README.md`: "Limits and flags", the exports, and a new part "Convert".
 - `crates/ferrobase-packages/src/rust_package.rs` and `crates/ferrobase/src/rust_runtime.rs:399-406`: the dav parts (dav-1a, dav-1b, dav-1c, plans in `/Users/nas/code/ferrobase-dav/docs/plans/`) also add a field and a builder there; 2d-4 adds `convert: Option<PackageConvert>` after the last field and `with_convert`/`convert` in its own `impl` block at the end of the file, and one `.with_convert(…)` in the chain. A rebase is an adjacent-line merge.
-- The omnidoc repository: items O1, O2 and O3 merge there first (plan `docs/plans/2026-12-17-omnidoc-o1-o2.md`). Tasks 1-6 and 9 need none of them; Task 7 needs O2 and O3; Task 8 needs O1 and O2. When an item is late, Tasks 7 and 8 wait and the rest merges (the model functions then answer `unsupported_format`, which Task 6's tests pin until Task 7 changes them).
+- The omnidoc repository: items O1, O2, O3 and O4 merge there first (plan `docs/plans/2026-12-17-omnidoc-o1-o2.md`). Tasks 1-6 and 9 need none of them; Task 7 needs O2 and O3; Task 8 needs O1 and O2; Task 10, the ship gate, needs O4 (ruling 21). 2d-4 merges only after Task 10.
+- 2d-1 (`RustPackage::functions`, `mod rpc;` in fbtest) and 2d-2 (`RustPackage::channels`, `with_channels`, `mod channels;`) also change `rust_package.rs`, `rust_runtime.rs` and `crates/ferrobase-pkg-fbtest/src/lib.rs`, each in its own block. When an item is late, Tasks 7 and 8 wait and the rest merges (the model functions then answer `unsupported_format`, which Task 6's tests pin until Task 7 changes them).
 
 ## Names that the tasks share
 
@@ -481,12 +483,21 @@ git add crates/ferrobase-packages crates/ferrobase/src/rust_runtime.rs
 git commit -m "packages: Rust packages get the convert service"
 ```
 
-### Task 10: Docs, the spec and the full suites
+### Task 10: The ship gate (omnidoc O4), docs, the spec and the full suites — needs omnidoc O4
 
 **Files:** see the File Map.
 
+**Gate (ruling 21; spec risk 12):** start only when omnidoc item O4 (fuzz targets for the docx, xlsx, xls, pptx, pdf, rtf, html, epub, csv, tsv, md, txt and image readers that the worker runs) is merged on omnidoc `main`, and the O4 PR body gives a fuzz run of each target with no open crash. 2d-4 does not ship (merge) before this task ends.
+
+- [ ] **Step 0:** Move `rev` of the omnidoc crates to the merge commit that holds O4 (and O1-O3). Run `cargo test -p ferrobase-convert` and `cargo test -p ferrobase --features test-support --test convert --test convert_worker` on the Mac and on the Linux machine — Expected: PASS. Write the `rev` and the O4 result (the targets and the run length that the PR body gives) below this step. Commit:
+
+```bash
+git add Cargo.toml Cargo.lock docs/plans/2026-12-17-sync-2d-4-convert.md
+git commit -m "convert: pin omnidoc at the commit with the parser fuzz targets (O4)"
+```
+
 - [ ] **Step 1:** `README.md`: a new part "Convert" (what it does, the four functions with their options and answers, the degradations list, the limits and what each does on Linux and on macOS (ruling 6), the failure codes, that a hook and a transaction cannot convert (ruling 14), the frame bounds of 256 MiB); "Limits and flags" (the five keys and flags); the exports of `ferrobase:server` (`convert`); "Dependencies" (the omnidoc git pin, `seccompiler`, ruling 3's note on a future `deny.toml`).
-- [ ] **Step 2:** `docs/specs/2026-12-17-sync-2d-design.md`: under 22.4 "Built (plan `docs/plans/2026-12-17-sync-2d-4-convert.md`)", the final omnidoc `rev`, and rulings 2-20 of this plan in one short list (O3 named as an omnidoc item of 18.5). This plan: the answers of B1-B6.
+- [ ] **Step 2:** `docs/specs/2026-12-17-sync-2d-design.md`: under 22.4 "Built (plan `docs/plans/2026-12-17-sync-2d-4-convert.md`)", the final omnidoc `rev`, and rulings 2-21 of this plan in one short list (O3 and O4 named as omnidoc items of 18.5; risk 12 closed by O4). This plan: the answers of B1-B6.
 - [ ] **Step 3: Run** the full suites on the Linux machine (the controller): `CARGO_BUILD_WARNINGS=deny cargo test --workspace --features ferrobase/test-support,ferrobase-convert/test-support,ferrobase-js/test-support,ferrobase-packages/test-support`, `pnpm --dir client test`, and the last commands of the Global Constraints. Also the Mac: `cargo test -p ferrobase --features test-support --test convert --test convert_worker`. Expected: PASS.
 - [ ] **Step 4: Commit**
 
@@ -497,7 +508,7 @@ git commit -m "docs: the convert service (2d-4)"
 
 ## Self-review
 
-- **Spec coverage (sections 18, 19, 22.4, 24 for 2d-4):** the crate and the pin (Task 1, rulings 2-4); 18.2 the worker command, its self-applied limits, byte APIs only, the frames (Task 2); seccomp on Linux (Task 3); the places, the wait, the kill, `convert_failed`, `unsupported_format`, `server_busy` (Task 4); the settings and the app object (Task 5); 18.3 the four functions in `ferrobase:server` and the degradations list (Task 6); `read`/`write` and the xlsx patch (Task 7, O2 and O3); the docx patch (Task 8, O1 and O2); Rust code (Task 9). 22.4 tests: each function on small fixtures (K0, J7, X1, D1), memory, CPU and wall time (L1, L2, K3), a zip bomb (K1), no network (N1), the place limit (K2), the xlsx patch byte for byte (X2), the docx patch (D2). Not here: the mail package's use (ruling 20); fuzz targets of omnidoc (spec risk 12, an omnidoc item to add before 2d-4 ships; the omnidoc plan records it).
+- **Spec coverage (sections 18, 19, 22.4, 24 for 2d-4):** the crate and the pin (Task 1, rulings 2-4); 18.2 the worker command, its self-applied limits, byte APIs only, the frames (Task 2); seccomp on Linux (Task 3); the places, the wait, the kill, `convert_failed`, `unsupported_format`, `server_busy` (Task 4); the settings and the app object (Task 5); 18.3 the four functions in `ferrobase:server` and the degradations list (Task 6); `read`/`write` and the xlsx patch (Task 7, O2 and O3); the docx patch (Task 8, O1 and O2); Rust code (Task 9). 22.4 tests: each function on small fixtures (K0, J7, X1, D1), memory, CPU and wall time (L1, L2, K3), a zip bomb (K1), no network (N1), the place limit (K2), the xlsx patch byte for byte (X2), the docx patch (D2). Spec risk 12: omnidoc item O4 (fuzz targets) is the ship gate of Task 10 (ruling 21). Not here: the mail package's use (ruling 20).
 - **Placeholders:** none in the steps. Four choices are left to the implementer and named by what they do (the zip writer of K1, the gate op of K2, the settings test file, the Rust package test file).
 - **Type consistency:** `ModelFormat`, `Degradation`, `ConvertError`, `Converted*`, `AppConvert`, `ConvertCall`, `ConvertReply`, `PackageConvert` are the same in each task.
 - **Review Focus:** each line has its tests (K1, K3, L1, L2; N1, N2, L4, K6; K2; F2, K4; X2).
