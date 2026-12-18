@@ -571,7 +571,7 @@ async fn a_sub_with_search_and_since_on_a_resumed_connection_gets_a_snapshot() {
 
 #[tokio::test]
 async fn too_many_rows_ends_a_live_search() {
-    let server = serve_with(Limits { queried_rows: 3, ..Limits::default() }).await;
+    let server = serve_with(Limits { snapshot_rows: 3, ..Limits::default() }).await;
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     let snapshot = client.sub_search("s1", NOTES, Value::Null, json!({"text": "fox"}), id_desc(), 10).await;
     assert_eq!(snapshot["rows"], json!([]), "{snapshot}");
@@ -591,9 +591,9 @@ async fn too_many_rows_ends_a_live_search() {
     let seq = commit(&server, &bob(), json!([note("n5", "fox")]));
     assert_eq!(until_commit(&mut client, seq).await, [json!({"t": "commit", "seq": seq})]);
     client.expect_nothing_before_pong().await;
-    // A snapshot of more rows than the limit is refused too.
+    // A snapshot of more rows than the limit is refused too: the database refuses the answer.
     let refused = client.sub_search("s2", NOTES, Value::Null, json!({"text": "fox"}), id_desc(), 10).await;
-    assert_eq!((refused["code"].as_str(), refused["limit"].as_str()), (Some("too_many_rows"), Some("subscription")), "{refused}");
+    assert_eq!((refused["code"].as_str(), refused["limit"].as_str()), (Some("too_many_rows"), Some("answer")), "{refused}");
 }
 
 /// Commits `count` notes of the title `title` as bob, in batches of 500, with ids `<prefix><number>`.

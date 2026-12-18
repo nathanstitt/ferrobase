@@ -100,8 +100,9 @@ pub struct Limits {
     /// dirty aggregate at the first free turn of its connection's loop.
     pub aggregate_interval: Duration,
     /// The bounds of one `expanded` (spec section 10.4): the most children of one parent in a back node
-    /// ([`ferrobase_data::MAX_BACK_RELATION_ROWS`]), the most rows of one node and the most bytes of all nodes
+    /// ([`ferrobase_data::MAX_BACK_RELATION_ROWS`]) and the most bytes of all nodes
     /// ([`ferrobase_data::ExpandLimits::default`]). A node above a bound is left out. Tests use small bounds.
+    /// A node has at most `snapshot_rows` rows, or `node_rows` when it is smaller ([`Limits::expand_limits`]).
     pub expand: ferrobase_data::ExpandLimits,
     /// When false, no frame has `expanded`: the server reads no related rows, and the client gets them
     /// through its key subscriptions. The paths of a `sub` are still checked.
@@ -114,13 +115,12 @@ pub struct Limits {
     pub key_set_bytes: usize,
     /// The most key values of all key subscriptions of one connection ([`MAX_CONNECTION_KEY_VALUES`]).
     pub connection_key_values: usize,
-    /// The most rows that one subscription of a dependent collection holds
-    /// ([`ferrobase_data::MAX_SNAPSHOT_ROWS`]): the rows of its snapshot, and the rows that its `keyed`
-    /// answers and its change feed add. A subscription with `search` holds at most as many. Tests use a small limit.
-    pub queried_rows: usize,
     /// The most rows of one snapshot ([`ferrobase_data::MAX_SNAPSHOT_ROWS`]); `ready` tells it as `maxSnapshotRows`.
     /// The database refuses a larger answer with its own `RowLimits` (`ferrobase_data::Options::row_limits`): give
     /// it [`Limits::row_limits`]. A test server takes a small limit, so that its tests reach it with a few rows.
+    /// It also bounds the rows that one subscription of a dependent collection holds (the rows of its snapshot, and
+    /// the rows that its `keyed` answers and its change feed add; a subscription with `search` the same), and the
+    /// rows of one node of an `expanded`.
     pub snapshot_rows: usize,
     /// The most entries of a delta ([`ferrobase_data::MAX_DELTA_ENTRIES`]); a larger one falls back to a snapshot. As
     /// `snapshot_rows`, the database applies it.
@@ -155,7 +155,6 @@ impl Default for Limits {
             key_values: MAX_KEY_VALUES,
             key_set_bytes: MAX_KEY_SET_BYTES,
             connection_key_values: MAX_CONNECTION_KEY_VALUES,
-            queried_rows: ferrobase_data::MAX_SNAPSHOT_ROWS,
             snapshot_rows: ferrobase_data::MAX_SNAPSHOT_ROWS,
             delta_entries: ferrobase_data::MAX_DELTA_ENTRIES,
             search_subscriptions: MAX_SEARCH_SUBSCRIPTIONS,
@@ -169,6 +168,13 @@ impl Limits {
     #[must_use]
     pub fn row_limits(&self) -> ferrobase_data::RowLimits {
         ferrobase_data::RowLimits { snapshot_rows: self.snapshot_rows, delta_entries: self.delta_entries }
+    }
+
+    /// The bounds of one `expanded`: those of `expand`, with at most `snapshot_rows` rows in one node. A test can
+    /// give `expand.node_rows` a smaller bound of its own, to leave out nodes while the roots stay under the limit.
+    #[must_use]
+    pub fn expand_limits(&self) -> ferrobase_data::ExpandLimits {
+        ferrobase_data::ExpandLimits { node_rows: self.expand.node_rows.min(self.snapshot_rows), ..self.expand }
     }
 }
 

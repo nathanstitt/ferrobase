@@ -1516,7 +1516,7 @@ enum Tracking {
     InMemory { masked_filter: Option<Expr> },
     /// A dependent collection: the rows are queried again after each commit that can change them.
     /// `sent` holds the id of each row that the client holds, with the `fingerprint` of the row as
-    /// sent; `Limits::queried_rows` bounds it. For a key subscription, `held` gives the key value of each row
+    /// sent; `Limits::snapshot_rows` bounds it. For a key subscription, `held` gives the key value of each row
     /// of `sent`, so that a `remove` drops the rows of its values from `sent` at once (the client drops
     /// them itself); it is empty for any other subscription.
     Queried { sent: BTreeMap<RowId, u64>, held: BTreeMap<RowId, String> },
@@ -3044,7 +3044,7 @@ impl Connection {
             since,
             resume_from,
             dependent,
-            plan: plan.clone().map(|plan| (plan, self.hub.limits.expand)),
+            plan: plan.clone().map(|plan| (plan, self.hub.limits.expand_limits())),
             keys: keys.clone(),
             search: search.clone(),
             search_ops: self.hub.limits.search_ops,
@@ -3080,7 +3080,7 @@ impl Connection {
                 return vec![failure];
             }
         };
-        let expand = self.hub.limits.expand;
+        let expand = self.hub.limits.expand_limits();
         let Some(session) = self.session.as_mut() else { return Vec::new() };
         let (last_commit, user, key_values) = (session.last_commit, session.user.clone(), session.key_values);
         let resume_from = session.resume_from(since);
@@ -3188,7 +3188,7 @@ impl Connection {
     /// frame's `n`. The new values join the set with the answer's `seq` and its rows (`KeySet::join`). On an
     /// error they join nothing, and the subscription stays live with its set (the frame's remove stays
     /// applied): also on `too_many_rows`, when the rows would take the connection past
-    /// `MAX_CONNECTION_ROWS`, or a subscription of a dependent collection past `Limits::queried_rows`. The
+    /// `MAX_CONNECTION_ROWS`, or a subscription of a dependent collection past `Limits::snapshot_rows`. The
     /// rows of `expanded` do not count.
     fn finish_keys(&mut self, pending: PendingKeys, result: KeysResult) -> Vec<ServerMessage> {
         let PendingKeys { sub, n, values, span, .. } = pending;
@@ -3226,8 +3226,8 @@ impl Connection {
         {
             // A row of the answer can be in `sent` already: it moved from a value of the set into a new one.
             let held_after = sent.len() + rows.iter().filter(|row| !sent.contains_key(&id_of(row))).count();
-            if held_after > self.hub.limits.queried_rows {
-                let failure = QueryError::TooManyRows { limit: self.hub.limits.queried_rows };
+            if held_after > self.hub.limits.snapshot_rows {
+                let failure = QueryError::TooManyRows { limit: self.hub.limits.snapshot_rows };
                 return refuse_keys(failure.code(), failure.to_string(), sub, n, Some(Limit::Subscription));
             }
             for row in &rows {
@@ -3381,8 +3381,8 @@ impl Connection {
         }
         // A dependent collection and a search never take a delta: `sent` holds exactly the rows of the snapshot.
         let queried = dependent || search.is_some();
-        if queried && rows.len() > self.hub.limits.queried_rows {
-            let failure = QueryError::TooManyRows { limit: self.hub.limits.queried_rows };
+        if queried && rows.len() > self.hub.limits.snapshot_rows {
+            let failure = QueryError::TooManyRows { limit: self.hub.limits.snapshot_rows };
             return refuse(failure.code(), failure.to_string(), &id, Some(Limit::Subscription));
         }
         let Some(session) = self.session.as_mut() else { return Vec::new() };
@@ -3695,7 +3695,7 @@ impl Connection {
                             keys: subscription.keys.as_ref(),
                             search: subscription.search.as_ref(),
                             search_ops: hub.limits.search_ops,
-                            rows_limit: hub.limits.queried_rows,
+                            rows_limit: hub.limits.snapshot_rows,
                             counters: &hub.counters,
                             permits: &hub.feed_permits,
                             permit: &mut permit,
@@ -3849,7 +3849,7 @@ async fn prefetch(
         tracing::debug!(reads = reads.len(), "no free feed permit: the change frames go out without expanded");
         return;
     };
-    let (database, user, limits, counters) = (database.clone(), user.clone(), hub.limits.expand, hub.counters.clone());
+    let (database, user, limits, counters) = (database.clone(), user.clone(), hub.limits.expand_limits(), hub.counters.clone());
     let mut reads = reads;
     reads.sort_by_key(|read| read.frames.first().copied());
     // The reads take one byte budget too, in frame order, so that the rows held at once stay bounded: each
@@ -3958,7 +3958,7 @@ struct Query<'a> {
     search: Option<&'a CheckedSearch>,
     /// The budget of each query of a search (`Limits::search_ops`).
     search_ops: u64,
-    /// The most rows that the subscription holds (`Limits::queried_rows`).
+    /// The most rows that the subscription holds (`Limits::snapshot_rows`).
     rows_limit: usize,
     counters: &'a Arc<Counters>,
     /// The permit of the commit, which each query of the commit uses in turn (`handle_commit`).
@@ -3979,7 +3979,7 @@ struct Query<'a> {
 ///
 /// # Errors
 ///
-/// `Ended` when the query fails, or when the subscription would hold more than `Limits::queried_rows`
+/// `Ended` when the query fails, or when the subscription would hold more than `Limits::snapshot_rows`
 /// rows (`too_many_rows`; no frame of this diff goes out then). A `storage` failure is also logged; the caller then closes the connection.
 async fn follow(
     query: Query<'_>,
