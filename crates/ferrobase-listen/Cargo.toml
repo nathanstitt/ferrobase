@@ -17,7 +17,7 @@ tracing.workspace = true
 thiserror.workspace = true
 # The cap of open connections (`ConnCap`) and the TLS of a mail listener (`MailTls`, `TlsInfo`).
 ferrobase-tls = { path = "../ferrobase-tls" }
-# The clock that spaces the `warn` lines of the cap.
+# The clock that spaces the `warn` lines of the cap and of the throttle.
 ferrobase-data = { path = "../ferrobase-data" }
 # The TLS stream of an implicit TLS connection and of a connection after STARTTLS.
 tokio-rustls.workspace = true
@@ -35,6 +35,8 @@ tokio-rustls.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 ferrobase-listen = { path = ".", features = ["test-support"] }
 ferrobase-testlog = { path = "../ferrobase-testlog" }
+# The test clock (`TestClock`) of the unit test of the throttle summary: it moves a minute with no real time.
+ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 
 [lints]
 workspace = true

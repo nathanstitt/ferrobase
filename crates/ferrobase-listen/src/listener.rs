@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use ferrobase_data::Clock;
 use ferrobase_data::database::SystemClock;
 use ferrobase_tls::conn_cap::{CapRefusal, ConnCap};
 use ferrobase_tls::mail::MailTls;
@@ -22,6 +23,49 @@ use crate::{ConnThrottle, Handler, ListenError, ListenLimits, TlsMode};
 /// loop does not spin.
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_secs(1);
 
+/// The time between two `warn` lines of the throttle summary of one listener (as the caps).
+const LINE_SPACING_MS: i64 = 60_000;
+
+/// The `warn` summary of the refusals of the throttle (class L) of one listener: at most one line a minute, with the
+/// count since the last line and no address, as the summary of the caps (`ConnCap::logged`). Each refusal also has a
+/// `debug` line with the peer address.
+struct ThrottleLog {
+    /// Spaces the lines.
+    clock: Arc<dyn Clock>,
+    /// The refusals since the last line, and the time of the last line.
+    state: Mutex<(u64, Option<i64>)>,
+}
+
+impl ThrottleLog {
+    fn new(clock: Arc<dyn Clock>) -> ThrottleLog {
+        ThrottleLog { clock, state: Mutex::new((0, None)) }
+    }
+
+    /// Counts one refusal. When the last line is a minute old (or there is none), writes the line with the count since
+    /// the last one and starts a new count.
+    fn refused(&self) {
+        let due = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.0 += 1;
+            let now = self.clock.now_ms();
+            if state.1.is_some_and(|last| now.saturating_sub(last) < LINE_SPACING_MS) {
+                None
+            } else {
+                state.1 = Some(now);
+                Some(std::mem::take(&mut state.0))
+            }
+        };
+        if let Some(count) = due {
+            tracing::warn!(
+                event = "listen_conn_refused",
+                reason = "throttle",
+                count,
+                "connections were refused by the throttle since the last line"
+            );
+        }
+    }
+}
+
 /// What the accept loops and the connection tasks of one listener share.
 struct Shared {
     mode: TlsMode,
@@ -31,6 +75,8 @@ struct Shared {
     /// The handshake places and the handshake limit, for all the sockets and each STARTTLS (ruling 7).
     handshakes: Arc<Handshakes>,
     throttle: Arc<dyn ConnThrottle>,
+    /// The `warn` summary of the refusals of the throttle.
+    throttle_log: ThrottleLog,
     handler: Arc<dyn Handler>,
     counters: Arc<Counters>,
     /// Turns true when the listener stops; each connection has a receiver.
@@ -108,6 +154,7 @@ impl Listener {
             cap: ConnCap::logged("listen", Arc::new(SystemClock), limits.max_open, limits.max_per_peer),
             handshakes: Arc::new(Handshakes::new(limits.pending_handshakes, limits.handshake)),
             throttle,
+            throttle_log: ThrottleLog::new(Arc::new(SystemClock)),
             handler,
             counters: Arc::new(Counters::default()),
             stopping: watch::channel(false).0,
@@ -264,6 +311,7 @@ async fn accept_loop(mut accept: Box<dyn Accept>, shared: Arc<Shared>) {
         if !shared.throttle.admit(peer) {
             Counters::add(&shared.counters.refused_throttle);
             tracing::debug!(event = "listen_conn_refused", reason = "throttle", %peer, "the throttle refused a connection");
+            shared.throttle_log.refused();
             continue;
         }
         Counters::add(&shared.counters.accepted);
@@ -337,5 +385,53 @@ impl Drop for TaskGuard {
     fn drop(&mut self) {
         self.shared.tasks.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.id);
         self.shared.running.send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The summary of the throttle refusals, as the summary of the caps is tested (`ferrobase-tls/tests/conn_cap.rs`): one
+    //! `warn` line a minute of the test clock, with the count and no address. No test sleeps.
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use ferrobase_data::TestClock;
+    use ferrobase_testlog::{Capturing, Event};
+
+    use super::ThrottleLog;
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    fn warns(log: &Capturing) -> Vec<Event> {
+        log.all()
+            .into_iter()
+            .filter(|line| line.level == tracing::Level::WARN && line.field("event") == Some("listen_conn_refused"))
+            .collect()
+    }
+
+    #[test]
+    fn throttle_refusals_are_one_warn_line_a_minute_with_the_count_only() {
+        ferrobase_testlog::keep_call_sites_open();
+        let log = Capturing::start();
+        let clock = TestClock::at(1_000_000);
+        let summary = ThrottleLog::new(Arc::new(clock.clone()));
+
+        // The first refusal writes its line at once; the next two in the same minute add to the count only.
+        summary.refused();
+        let lines = warns(&log);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].field("count"), Some("1"));
+        assert_eq!(lines[0].field("reason"), Some("throttle"));
+        summary.refused();
+        summary.refused();
+        assert_eq!(warns(&log).len(), 1, "no second line in the same minute");
+
+        // A minute later, the next refusal writes the line with the count since the last one: the two and itself.
+        clock.advance(MINUTE);
+        summary.refused();
+        let lines = warns(&log);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].field("count"), Some("3"));
+        assert!(lines.iter().all(|line| line.field("peer").is_none()), "no address at warn: {lines:?}");
     }
 }
