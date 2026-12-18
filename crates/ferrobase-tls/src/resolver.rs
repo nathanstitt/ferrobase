@@ -1,6 +1,6 @@
 //! The resolver of the TLS listener (ruling 12): the certificate of a handshake from the server name and the ALPN list.
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -16,10 +16,33 @@ pub(crate) fn normalise(name: &str) -> String {
     name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
 }
 
-/// The managed names in order, a watch of the certificate of each, and the validation certificates that are live.
+/// The managed names in order and a watch of the certificate of each. A name that is added or removed changes it.
+struct Names {
+    list: Vec<String>,
+    certificates: HashMap<String, watch::Sender<Option<Certified>>>,
+}
+
+impl Names {
+    /// Adds the normalised `name` with no certificate; `false` when it is there already.
+    fn add(&mut self, name: String) -> bool {
+        if self.certificates.contains_key(&name) {
+            return false;
+        }
+        self.certificates.insert(name.clone(), watch::channel(None).0);
+        self.list.push(name);
+        true
+    }
+
+    /// Removes the normalised `name`; its watchers see the end of the channel.
+    fn remove(&mut self, name: &str) -> bool {
+        self.list.retain(|managed| managed != name);
+        self.certificates.remove(name).is_some()
+    }
+}
+
+/// The managed names, and the validation certificates that are live.
 struct Inner {
-    names: Vec<String>,
-    certificates: Vec<watch::Sender<Option<Certified>>>,
+    names: RwLock<Names>,
     challenges: Mutex<HashMap<String, Arc<CertifiedKey>>>,
 }
 
@@ -34,9 +57,11 @@ impl CertResolver {
     /// certificate yet.
     #[must_use]
     pub fn new(names: Vec<String>) -> CertResolver {
-        let names: Vec<String> = names.iter().map(|name| normalise(name)).collect();
-        let certificates = names.iter().map(|_| watch::channel(None).0).collect();
-        CertResolver { inner: Arc::new(Inner { names, certificates, challenges: Mutex::default() }) }
+        let mut managed = Names { list: Vec::new(), certificates: HashMap::new() };
+        for name in &names {
+            managed.add(normalise(name));
+        }
+        CertResolver { inner: Arc::new(Inner { names: RwLock::new(managed), challenges: Mutex::default() }) }
     }
 
     /// A resolver that serves one certificate for each name of `names` (the files mode).
@@ -47,16 +72,19 @@ impl CertResolver {
         resolver
     }
 
-    /// The place of `name` in the list of managed names.
-    fn slot(&self, name: &str) -> Option<&watch::Sender<Option<Certified>>> {
-        let name = normalise(name);
-        let index = self.inner.names.iter().position(|managed| *managed == name)?;
-        self.inner.certificates.get(index)
+    /// The managed names. The lock is never held across an `await`.
+    fn names_read(&self) -> RwLockReadGuard<'_, Names> {
+        self.inner.names.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The managed names, to change them. The lock is never held across an `await`.
+    fn names_write(&self) -> RwLockWriteGuard<'_, Names> {
+        self.inner.names.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Serves `certified` for `name` from the next handshake on. `false` for a name that is not managed.
     pub fn set(&self, name: &str, certified: Certified) -> bool {
-        match self.slot(name) {
+        match self.names_read().certificates.get(&normalise(name)) {
             Some(slot) => {
                 slot.send_replace(Some(certified));
                 true
@@ -67,7 +95,7 @@ impl CertResolver {
 
     /// Replaces the one certificate of a resolver of `single` (the files reload).
     pub fn set_all(&self, certified: Certified) {
-        for slot in &self.inner.certificates {
+        for slot in self.names_read().certificates.values() {
             slot.send_replace(Some(certified.clone()));
         }
     }
@@ -75,13 +103,13 @@ impl CertResolver {
     /// The certificate of `name` that is served now.
     #[must_use]
     pub fn current(&self, name: &str) -> Option<Certified> {
-        self.slot(name)?.borrow().clone()
+        self.names_read().certificates.get(&normalise(name))?.borrow().clone()
     }
 
     /// A watch of the certificate of `name`; `None` for a name that is not managed.
     #[must_use]
     pub fn watch(&self, name: &str) -> Option<watch::Receiver<Option<Certified>>> {
-        Some(self.slot(name)?.subscribe())
+        Some(self.names_read().certificates.get(&normalise(name))?.subscribe())
     }
 
     /// Puts the validation certificate of a TLS-ALPN-01 challenge of `name` (until `withdraw`).
@@ -97,7 +125,27 @@ impl CertResolver {
     /// The managed names, in order.
     #[must_use]
     pub fn names(&self) -> Vec<String> {
-        self.inner.names.clone()
+        self.names_read().list.clone()
+    }
+
+    /// Adds `name` with no certificate; `false` when it is already managed.
+    pub fn add(&self, name: &str) -> bool {
+        self.names_write().add(normalise(name))
+    }
+
+    /// Removes `name` and its certificate; `false` when it is not managed.
+    pub fn remove(&self, name: &str) -> bool {
+        let name = normalise(name);
+        let removed = self.names_write().remove(&name);
+        // A validation certificate of a name that is gone must not outlive it.
+        self.challenges().remove(&name);
+        removed
+    }
+
+    /// True when `name` is managed.
+    #[must_use]
+    pub fn manages(&self, name: &str) -> bool {
+        self.names_read().certificates.contains_key(&normalise(name))
     }
 
     /// The live validation certificates. The lock is never held across an `await`.
@@ -114,14 +162,14 @@ impl ResolvesServerCert for CertResolver {
         if alpn == [ACME_TLS_ALPN] {
             return self.challenges().get(&name?).cloned();
         }
-        let name = name.or_else(|| self.inner.names.first().cloned())?;
+        let name = name.or_else(|| self.names_read().list.first().cloned())?;
         self.current(&name).map(|certified| certified.key)
     }
 }
 
 impl std::fmt::Debug for CertResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CertResolver").field("names", &self.inner.names).finish_non_exhaustive()
+        f.debug_struct("CertResolver").field("names", &self.names()).finish_non_exhaustive()
     }
 }
 
