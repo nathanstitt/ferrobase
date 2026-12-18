@@ -3420,6 +3420,8 @@ pub struct Database {
     life: Arc<WriterLife>,
     /// The wake of the job runner: the writer raises it (`Tools::wake_jobs`).
     wake: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The commit watch (`Database::commit_wake`): the writer sets it to the `_meta.seq` of a commit after `on_commit`.
+    commit_wake: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 /// See `Database::use_state`.
@@ -3786,13 +3788,13 @@ fn trim_when_due(conn: &mut Connection, last_trim: &mut Option<i64>, now: i64, r
     }
 }
 
-/// Sends the commit `seq` of the capture's changes to `on_commit`. The commit is done: a failing listener must not
-/// turn it into an error.
+/// Sends the commit `seq` of the capture's changes to `on_commit`, then moves the commit watch to `seq`. The commit
+/// is done: a failing listener must not turn it into an error, and the watch moves also after a panic of the listener.
 fn publish(
     capture: &Capture,
     feed: &Feed<'_>,
     schema: &Schema,
-    on_commit: &(dyn Fn(Arc<Commit>) + Send),
+    (on_commit, commit_wake): (&(dyn Fn(Arc<Commit>) + Send), &tokio::sync::watch::Sender<u64>),
     (seq, generation): (u64, Option<u64>),
     origin: &Origin,
 ) {
@@ -3802,6 +3804,7 @@ fn publish(
     if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))) {
         tracing::error!(seq, panic = %panic_message(payload), "the on_commit callback panicked");
     }
+    commit_wake.send_replace(seq);
 }
 
 /// After a batch or a transaction the connection must have no open transaction: each end rolls back or commits,
@@ -3825,6 +3828,8 @@ struct WriterSide {
     again: Arc<AtomicBool>,
     /// The cell of `Database::served`: an operation replaces its values before the swap.
     served: Arc<Served>,
+    /// The sender of `Database::commit_wake`.
+    commit_wake: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 fn writer_loop(
@@ -3836,7 +3841,7 @@ fn writer_loop(
     wake: &tokio::sync::watch::Sender<u64>,
     side: WriterSide,
 ) -> WriterEnd {
-    let WriterSide { mut wal, scope, again, served } = side;
+    let WriterSide { mut wal, scope, again, served, commit_wake } = side;
     #[cfg(any(test, feature = "test-support"))]
     let Options {
         on_commit,
@@ -3979,7 +3984,7 @@ fn writer_loop(
                     Ok((Applied::Committed(seq), records)) => {
                         // The session lives until the listeners have the commit: its generation is still held when
                         // the `after` hooks of the commit are queued.
-                        publish(&capture, &feed, &schema, &*on_commit, (seq, generation), &origin);
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, generation), &origin);
                         wal.after_commit();
                         Ok(Written { seq, records })
                     }
@@ -4104,7 +4109,7 @@ fn writer_loop(
                     Ended::Committed { seq, reply } => {
                         // Published before the answer, as for a batch: the owner sees the commit after `on_commit` ran.
                         // The session lives until then, as for a batch.
-                        publish(&capture, &feed, &schema, &*on_commit, (seq, generation), &origin);
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, generation), &origin);
                         wal.after_commit();
                         drop(session);
                         let _ = reply.send(TxReply::Committed(seq));
@@ -4153,7 +4158,7 @@ fn writer_loop(
                 }
                 let answer = match result {
                     Ok((Some(seq), rows)) => {
-                        publish(&capture, &feed, &schema, &*on_commit, (seq, None), &command.origin);
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), &command.origin);
                         wal.after_commit();
                         Ok(rows)
                     }
@@ -4273,7 +4278,7 @@ fn writer_loop(
                 let answer = match ran {
                     Ok(Ok((seq, committed))) => {
                         if committed {
-                            publish(&capture, &feed, &schema, &*on_commit, (seq, None), &plain_origin(None));
+                            publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), &plain_origin(None));
                             wal.after_commit();
                         } else {
                             capture.clear();
@@ -5221,6 +5226,8 @@ impl Database {
         let writer_life = life.clone();
         let wake = Arc::new(tokio::sync::watch::Sender::new(0_u64));
         let writer_wake = wake.clone();
+        let commit_wake = Arc::new(tokio::sync::watch::Sender::new(0_u64));
+        let writer_commit_wake = commit_wake.clone();
         let writer_thread = std::thread::Builder::new()
             .name("ferrobase-writer".into())
             .spawn(move || {
@@ -5242,7 +5249,7 @@ impl Database {
                     Ok((conn, columns)) => {
                         let _ = ready_tx.send(Ok(()));
                         let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            let side = WriterSide { wal, scope, again: writer_again, served: writer_served };
+                            let side = WriterSide { wal, scope, again: writer_again, served: writer_served, commit_wake: writer_commit_wake };
                             writer_loop(conn, writer_schema, columns, commands, options, &writer_wake, side)
                         }));
                         let end = match run {
@@ -5287,6 +5294,7 @@ impl Database {
             seed,
             life,
             wake,
+            commit_wake,
         })
     }
 
@@ -5687,6 +5695,14 @@ impl Database {
     #[must_use]
     pub fn job_wake(&self) -> tokio::sync::watch::Receiver<u64> {
         self.wake.subscribe()
+    }
+
+    /// A receiver of the `_meta.seq` of the newest commit that published changes (0 before the first commit since
+    /// this open). A rolled-back write does not change it. The value moves after the commit is durable and after
+    /// `on_commit` returned.
+    #[must_use]
+    pub fn commit_wake(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.commit_wake.subscribe()
     }
 
     /// Claims the next due job (spec 11.3): the waiting job with the lowest `run_at` (then id) whose `run_at` is at or
