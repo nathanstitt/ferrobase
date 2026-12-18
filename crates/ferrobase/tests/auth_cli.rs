@@ -110,6 +110,73 @@ fn get_with(url: &str, token: &str) -> (u16, Value) {
     (status, serde_json::from_str(&response.into_string().expect("a body")).expect("JSON"))
 }
 
+/// The id of a new app password (R54) of the session `access`. The body of the answer holds the text: no message
+/// gives it.
+fn new_app_password(url: &str, access: &str, name: &str) -> String {
+    let answer = ureq::post(&format!("{url}/api/auth/app-passwords"))
+        .set("Content-Type", "application/json")
+        .set("Authorization", &format!("Bearer {access}"))
+        .send_string(&json!({"name": name}).to_string());
+    let response = match answer {
+        Ok(response) => response,
+        Err(ureq::Error::Status(status, _)) => panic!("R54 answers {status}"),
+        Err(error) => panic!("R54: {error}"),
+    };
+    let body: Value = serde_json::from_str(&response.into_string().expect("a body")).expect("JSON");
+    body["id"].as_str().unwrap_or_else(|| panic!("the answer of R54 has no id")).to_string()
+}
+
+/// The ids of the rows of an answer of `app-password list`.
+fn listed_ids(result: &Value) -> Vec<String> {
+    let rows = result["appPasswords"].as_array().unwrap_or_else(|| panic!("a list: {result}"));
+    rows.iter().filter_map(|row| row["id"].as_str().map(ToString::to_string)).collect()
+}
+
+/// The count of the app password secrets of the database of `data` that have a time of revoke.
+fn revoked_secrets(data: &Path) -> i64 {
+    read_db(data)
+        .query_row("SELECT count(*) FROM _api_tokens WHERE kind = 'app_password' AND revoked_at > 0", [], |row| row.get(0))
+        .expect("a count")
+}
+
+/// R7 (plan dav-1a, Task 3, ruling 13): `auth app-password list` beside a server and with no server gives the rows of
+/// the user, oldest first, with no secret; `revoke --id` and `revoke --all` give `{"revoked": n}` and revoke the
+/// secrets; `revoke` with neither flag, or with both, exits 2.
+#[test]
+fn app_password_cli_lists_and_revokes() {
+    let data = tempfile::tempdir().expect("data");
+    let server = start_app(Path::new(EXAMPLE), data.path());
+    create(data.path(), "alice@example.test", "member");
+    let (status, body) = post(&format!("{}/api/auth/sign-in", server.url), &json!({"name": "alice@example.test", "password": PASSWORD}));
+    assert_eq!(status, 200, "{body}");
+    let access = body["accessToken"].as_str().expect("accessToken").to_string();
+    let first = new_app_password(&server.url, &access, "a phone");
+    let second = new_app_password(&server.url, &access, "a laptop");
+    let list = ["app-password", "list", "--user", "alice@example.test", "--json"];
+    let beside = auth(data.path(), &list, "");
+    assert!(!String::from_utf8_lossy(&beside.stdout).contains("hash"), "no secret in the list");
+    // Two creates can have the same millisecond: the order is the test of R3, here the set of ids.
+    let mut ids = listed_ids(&ok(&beside));
+    ids.sort();
+    let mut made = vec![first.clone(), second.clone()];
+    made.sort();
+    assert_eq!(ids, made, "beside a server");
+    let one = ok(&auth(data.path(), &["app-password", "revoke", "--user", "alice@example.test", "--id", &first, "--json"], ""));
+    assert_eq!(one, json!({"revoked": 1}));
+    drop(server);
+    assert_eq!(listed_ids(&ok(&auth(data.path(), &list, ""))), std::slice::from_ref(&second), "with no server");
+    let each = ok(&auth(data.path(), &["app-password", "revoke", "--user", "alice@example.test", "--all", "--json"], ""));
+    assert_eq!(each, json!({"revoked": 1}));
+    assert!(listed_ids(&ok(&auth(data.path(), &list, ""))).is_empty(), "no row is left");
+    assert_eq!(revoked_secrets(data.path()), 2, "each secret has the time of its revoke");
+    for args in [
+        &["app-password", "revoke", "--user", "alice@example.test", "--json"][..],
+        &["app-password", "revoke", "--user", "alice@example.test", "--id", &second, "--all", "--json"][..],
+    ] {
+        assert_eq!(auth(data.path(), args, "").status.code(), Some(2), "{args:?}");
+    }
+}
+
 /// Spec 26.1 and spec 28 `cli_without_server`: `create-user`, `disable` and `settings set` with no server. The rows
 /// have `_seq` and a tombstone as a system write gives; the events have the actor `cli`; a server that starts then
 /// serves the result.

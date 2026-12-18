@@ -212,8 +212,9 @@ pub enum AuthCommand {
         #[arg(long)]
         key_out: Option<PathBuf>,
     },
-    /// For a lost master key, with no server: a new master key and signing key; each TOTP enrolment, recovery code
-    /// and provider secret, and the TLS certificates and the ACME account, are deleted, and each session ends.
+    /// For a lost master key, with no server: a new master key and signing key; each TOTP enrolment, recovery code,
+    /// provider secret and app password, and the TLS certificates and the ACME account, are deleted, and each session
+    /// ends.
     ResetSecrets {
         /// The data directory and the output.
         #[command(flatten)]
@@ -227,6 +228,12 @@ pub enum AuthCommand {
         /// Set, remove or list.
         #[command(subcommand)]
         command: ProviderCommand,
+    },
+    /// List or revoke the app passwords of a user.
+    AppPassword {
+        /// List or revoke.
+        #[command(subcommand)]
+        command: AppPasswordCommand,
     },
     /// Read or change the org settings.
     Settings {
@@ -272,6 +279,36 @@ pub enum SettingsCommand {
         key: String,
         /// A JSON value (true, false, a number) or a text.
         value: String,
+    },
+}
+
+/// The commands of `ferrobase auth app-password`.
+#[derive(Debug, Subcommand)]
+pub enum AppPasswordCommand {
+    /// Print the app passwords of a user, oldest first, with no secret.
+    List {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+    },
+    /// Delete one app password of a user (--id) or each one (--all). The device that used it is refused at once.
+    #[command(group(ArgGroup::new("which").required(true).args(["id", "all"])))]
+    Revoke {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+        /// The id of the app password.
+        #[arg(long)]
+        id: Option<String>,
+        /// Each app password of the user.
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -365,6 +402,7 @@ impl AuthCommand {
             | AuthCommand::RotateMasterKey { common, .. }
             | AuthCommand::ResetSecrets { common, .. }
             | AuthCommand::Events { common, .. }
+            | AuthCommand::AppPassword { command: AppPasswordCommand::List { common, .. } | AppPasswordCommand::Revoke { common, .. } }
             | AuthCommand::Settings { command: SettingsCommand::Get { common } | SettingsCommand::Set { common, .. } }
             | AuthCommand::Provider {
                 command: ProviderCommand::Set { common, .. } | ProviderCommand::Remove { common, .. } | ProviderCommand::List { common },
@@ -483,6 +521,15 @@ fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
         AuthCommand::RotateMasterKey { to_env, .. } => Ok(("key.rotate_master".into(), json!({"toEnv": to_env}))),
         AuthCommand::ResetSecrets { .. } => Err(anyhow::anyhow!("reset-secrets is not an op of the control socket")),
         AuthCommand::Provider { command } => provider_request(command),
+        AuthCommand::AppPassword { command: AppPasswordCommand::List { user, .. } } => user_op("app_password.list", user),
+        AuthCommand::AppPassword { command: AppPasswordCommand::Revoke { user, id, .. } } => {
+            // `--all` sends no id: the op then deletes each row of the user. Clap takes exactly one of the two flags.
+            let mut args = json!({"user": user});
+            if let Some(id) = id {
+                args["id"] = Value::from(id.as_str());
+            }
+            Ok(("app_password.revoke".into(), args))
+        }
         AuthCommand::Settings { command: SettingsCommand::Get { .. } } => Ok(("settings.get".into(), json!({}))),
         AuthCommand::Settings { command: SettingsCommand::Set { key, value, .. } } => {
             let value = serde_json::from_str(value).unwrap_or_else(|_| Value::from(value.as_str()));
@@ -749,7 +796,7 @@ async fn reset_secrets(common: &Common, yes: bool) -> Value {
     if !yes {
         return failure(
             "invalid_request",
-            "reset-secrets deletes each TOTP enrolment, recovery code, provider secret and stored configuration secret, and the TLS certificates and the ACME account, and ends each session: give --yes",
+            "reset-secrets deletes each TOTP enrolment, recovery code, provider secret, stored configuration secret and app password, and the TLS certificates and the ACME account, and ends each session: give --yes",
         );
     }
     let lock = match control::reach(&common.data) {

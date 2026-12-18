@@ -641,8 +641,9 @@ impl Auth {
 
     /// R14 (spec 15.4, 29a): the new password of a reset token. Each session of the user ends, and each pending step;
     /// the TOTP enrolment, the recovery codes and the API tokens stay; nobody is signed in. The use of the token, the
-    /// password and the event `password.reset` commit together; then a notice mail. A disabled user is refused in the
-    /// transaction before any write, and the token stays (the ruling after Task 22).
+    /// password, the delete of each app password of the user and the event `password.reset` commit together; then a
+    /// notice mail. A disabled user is refused in the transaction before any write, and the token stays (the ruling after
+    /// Task 22).
     ///
     /// # Errors
     ///
@@ -682,6 +683,9 @@ impl Auth {
                         mail_tokens::revoke_all(tx, &user)?;
                         // As in R5: a phone that a thief registered must not outlive the take-back of the account.
                         tx.execute("DELETE FROM _push_devices WHERE user = ?1", [&user])?;
+                        // The take-back ends the app passwords too (plan dav-1a, ruling 14): each row goes, as a change
+                        // that the clients see, and the trigger revokes each secret in this transaction.
+                        tx.execute("DELETE FROM app_passwords WHERE user = ?1", [&user])?;
                         let ended = service.end_all_in(tx, &UserId::from(user.clone()), "password_reset", now)?;
                         let fields = EventFields {
                             at: now,

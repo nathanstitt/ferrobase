@@ -210,6 +210,20 @@ impl Auth {
                     let enabled: Option<bool> = tx
                         .query_row("SELECT \"disabled\" = 0 FROM \"users\" WHERE \"id\" = ?1", [user.as_str()], |row| row.get(0))
                         .optional()?;
+                    // A disable deletes the user's app passwords (plan dav-1a, ruling 14): the delete is the revoke of
+                    // each row, a change that the clients see, and the path that writes the time of each secret that
+                    // the disable trigger marked. When the user is enabled again by now, only the rows whose secret the
+                    // disable marked go: an app password made after the enable stays, as a session made then does
+                    // (review 16, item 6). A delete of the user took the rows already by the cascade.
+                    if enabled == Some(true) {
+                        tx.execute(
+                            "DELETE FROM app_passwords WHERE user = ?1 AND id IN \
+                             (SELECT id FROM _api_tokens WHERE user = ?1 AND kind = 'app_password' AND revoked_at = ?2)",
+                            params![user.as_str(), DISABLE_REVOKED],
+                        )?;
+                    } else {
+                        tx.execute("DELETE FROM app_passwords WHERE user = ?1", [user.as_str()])?;
+                    }
                     if reason == "disabled"
                         && enabled == Some(true)
                         && let Some(upto) = upto
@@ -281,8 +295,8 @@ impl Auth {
         Ok(enabled == Some(true))
     }
 
-    /// One system write: the delete of the row of `change`, and the ends of `end` (which gets the row's `upto`: the
-    /// last number of the session sequence at a disable); then the ended-session set and the sockets.
+    /// One system write: the ends of `end` (which gets the row's `upto`: the last number of the session sequence at a
+    /// disable) and the delete of the row of `change`; then the ended-session set and the sockets.
     fn end_with_row(
         &self,
         change: &UserChange,
@@ -307,8 +321,13 @@ impl Auth {
                 let Some(upto) = upto else {
                     return Ok(Vec::new());
                 };
+                // The effect runs before the delete of the row: an effect can add a change row (the delete of the app
+                // passwords at a disable sets off their trigger). `n` has no AUTOINCREMENT, so after a delete of the
+                // last row a new row takes its `n` again, and the writer, which gives the rows above the last `n` before
+                // this write, would not give it.
+                let ended = end(&auth, tx, now, upto)?;
                 tx.execute("DELETE FROM _auth_changes WHERE n = ?1 AND user = ?2 AND kind = ?3", params![n, user, kind])?;
-                end(&auth, tx, now, upto)
+                Ok(ended)
             })
             .map_err(storage)?;
         self.after_end(ended);

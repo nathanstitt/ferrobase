@@ -86,6 +86,9 @@ const LATER_ROUTES: [(&str, &str, &str); 1] = [("R54", "POST", "/app-passwords")
 /// The events that a later spec adds to the names of spec 23 (the spec of the DAV package, section 8.1).
 const LATER_EVENTS: [&str; 2] = ["app_password.created", "app_password.revoked"];
 
+/// The control ops that a later spec adds to the 22 of spec 26.2 (plan dav-1a, ruling 13).
+const LATER_OPS: [&str; 2] = ["app_password.list", "app_password.revoke"];
+
 /// Spec 12 and plan Task 36 `routes_table_is_the_spec`: `ROUTES` has 54 rows, R1 to R54: the method and the path of
 /// spec 12 for R1 to R53, and of [`LATER_ROUTES`] for R54.
 #[test]
@@ -172,13 +175,14 @@ fn spec_events() -> BTreeSet<String> {
     section(&spec, "## 23.", "## 24.").iter().filter(|line| line.starts_with("| `")).flat_map(|line| quoted(&cells(line)[0])).collect()
 }
 
-/// Spec 26.2 and plan Task 36 `ops_table_is_the_spec`: `OPS` equals the 22 ops of spec 26.2.
+/// Spec 26.2 and plan Task 36 `ops_table_is_the_spec`: `OPS` equals the 22 ops of spec 26.2 and [`LATER_OPS`].
 #[test]
 fn ops_table_is_the_spec() {
     let spec = spec();
     let rows = section(&spec, "### 26.2", "### 26.3");
-    let names: BTreeSet<String> = rows.iter().filter(|line| line.starts_with("| `")).flat_map(|line| quoted(&cells(line)[0])).collect();
+    let mut names: BTreeSet<String> = rows.iter().filter(|line| line.starts_with("| `")).flat_map(|line| quoted(&cells(line)[0])).collect();
     assert_eq!(names.len(), 22, "spec 26.2 has 22 ops: {names:?}");
+    names.extend(LATER_OPS.iter().map(ToString::to_string));
     let code: BTreeSet<String> = OPS.iter().map(ToString::to_string).collect();
     assert_eq!(OPS.len(), code.len(), "no op two times");
     assert_eq!(code, names, "OPS and spec 26.2");
