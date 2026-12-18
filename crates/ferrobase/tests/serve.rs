@@ -171,17 +171,19 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    // The tables of the database itself (the open makes `_jobs`, `_kv`, `_cron`, `_route_codes`, `_packages`, the record of
+    // The tables of the database itself (the open makes `_jobs`, `_kv`, `_cron`, `_route_codes`, `_packages`, `_departures`, `_horizons`, the record of
     // seeding and the tables of files too), and none of a migration.
     assert_eq!(
         tables,
         [
             "_cron",
+            "_departures",
             "_file_refs",
             "_file_store",
             "_file_thumbs",
             "_file_trash",
             "_files",
+            "_horizons",
             "_jobs",
             "_kv",
             "_meta",
