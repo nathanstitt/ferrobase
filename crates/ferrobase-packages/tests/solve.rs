@@ -73,6 +73,14 @@ fn manifest(package: &str, at: &str, spec: &Spec<'_>) -> CompiledManifest {
 struct Index {
     packages: BTreeMap<String, Vec<(PackageVersion, bool, CompiledManifest)>>,
     loads: usize,
+    /// When true, `candidates` lists the versions from the lowest, not in the order of ruling 10.
+    ascending: bool,
+    /// The versions that `candidates` leaves out (a pre-release that a dist-tag names).
+    hidden: Vec<String>,
+    /// The version that `candidates` marks as the `latest` tag, by npm name.
+    latest: BTreeMap<String, String>,
+    /// The dist-tags that `pick` reads: tag to version. A tag that is not here picks the first version.
+    tags: BTreeMap<String, String>,
 }
 
 impl Index {
@@ -95,13 +103,26 @@ impl Index {
 impl SolveIndex for Index {
     fn candidates(&mut self, npm_name: &NpmName) -> Result<Vec<NpmCandidate>, SolveError> {
         let versions = self.packages.get(npm_name.as_str()).map(Vec::as_slice).unwrap_or_default();
-        Ok(versions.iter().map(|(at, deprecated, _)| NpmCandidate { version: at.clone(), deprecated: *deprecated }).collect())
+        let latest = self.latest.get(npm_name.as_str());
+        let mut listed: Vec<NpmCandidate> = versions
+            .iter()
+            .filter(|(at, _, _)| !self.hidden.iter().any(|hidden| hidden == at.as_str()))
+            .map(|(at, deprecated, _)| NpmCandidate {
+                version: at.clone(),
+                deprecated: *deprecated,
+                latest: latest.is_some_and(|latest| latest == at.as_str()),
+            })
+            .collect();
+        if self.ascending {
+            listed.reverse();
+        }
+        Ok(listed)
     }
 
     fn pick(&mut self, npm_name: &NpmName, request: &Request) -> Result<Option<PackageVersion>, SolveError> {
         let versions = self.packages.get(npm_name.as_str()).map(Vec::as_slice).unwrap_or_default();
         let picked = versions.iter().find(|(at, _, _)| match request {
-            Request::Tag(_) => true,
+            Request::Tag(tag) => self.tags.get(tag).is_none_or(|tagged| tagged == at.as_str()),
             Request::Range(range) => range.satisfies(&NpmVersion::parse(at.as_str()).unwrap()),
         });
         Ok(picked.map(|(at, _, _)| at.clone()))
@@ -479,7 +500,8 @@ fn a_removed_package_is_not_a_candidate() {
     let crm = fixed("crm", "1.0.0", &Spec { peers: &[("calendar", "^2")], sources: &[("calendar", "@acme/calendar")], ..Spec::default() });
     let error = run(&mut index, std::slice::from_ref(&crm), &[], &[asked("@acme/todo", "^1")], &[name("calendar")]).unwrap_err();
     assert_eq!(error.code, "no_solution", "{error}");
-    assert!(error.text.contains("calendar"), "{error}");
+    assert!(error.text.contains("the operation uninstalls calendar"), "{error}");
+    assert!(error.text.contains("crm") && error.text.contains("^2"), "{error}");
 
     // The twin: calendar stays installed.
     let installed = [crm, fixed("calendar", "2.0.0", &Spec::default())];
@@ -542,4 +564,200 @@ fn the_step_budget_stops_the_solve() {
     let expected: Vec<String> = (0..20).map(|package| format!("p{package:02}@1.0.{package}")).collect();
     assert_eq!(versions, expected);
     assert!(index.loads > 64, "{} loads", index.loads);
+}
+
+/// Final pass (Task 8 minors): the solver puts the candidates in the order of ruling 10 itself, so an index that lists them
+/// from the lowest still gives the newest peer; the `latest` version goes first, a deprecated one last.
+#[test]
+fn the_solver_orders_the_candidates() {
+    let crm = Spec { peers: &[("calendar", "^2")], sources: &[("calendar", "@acme/calendar")], ..Spec::default() };
+    let mut index = Index { ascending: true, ..Index::default() };
+    index.add_all("@acme/crm", "crm", &["1.0.0"], &crm).add_all("@acme/calendar", "calendar", &CALENDAR, &Spec::default());
+    let solution = run(&mut index, &[], &[], &[asked("@acme/crm", "^1")], &[]).unwrap();
+    assert_eq!(chosen(&solution)[0].2, "2.1.0");
+
+    // The `latest` tag wins over a higher version.
+    index.latest.insert("@acme/calendar".to_owned(), "2.0.0".to_owned());
+    let solution = run(&mut index, &[], &[], &[asked("@acme/crm", "^1")], &[]).unwrap();
+    assert_eq!(chosen(&solution)[0].2, "2.0.0");
+
+    // A deprecated version is the last choice, also when it is the highest.
+    index.latest.clear();
+    for entry in index.packages.get_mut("@acme/calendar").unwrap().iter_mut().filter(|entry| entry.0.as_str() == "2.1.0") {
+        entry.1 = true;
+    }
+    let solution = run(&mut index, &[], &[], &[asked("@acme/crm", "^1")], &[]).unwrap();
+    assert_eq!(chosen(&solution)[0].2, "2.0.0");
+}
+
+/// Final pass: the same input gives the same answer, whatever the order that the index lists its versions in, and whatever
+/// the order of the asked packages (the answer is a sorted list; the error text has no order of work).
+#[test]
+fn the_answer_does_not_depend_on_the_order_of_work() {
+    let crm = Spec { peers: &[("calendar", "^2")], sources: &[("calendar", "@acme/calendar")], ..Spec::default() };
+    let build = |ascending: bool| {
+        let mut index = Index { ascending, ..Index::default() };
+        index.add_all("@acme/crm", "crm", &CRM, &crm).add_all("@acme/todo", "todo", &["1.0.0", "1.1.0"], &Spec::default()).add_all(
+            "@acme/calendar",
+            "calendar",
+            &CALENDAR,
+            &Spec::default(),
+        );
+        index
+    };
+    let forward = [asked("@acme/crm", "^1"), asked("@acme/todo", "^1")];
+    let backward = [asked("@acme/todo", "^1"), asked("@acme/crm", "^1")];
+    let first = run(&mut build(false), &[], &[], &forward, &[]).unwrap();
+    assert_eq!(chosen(&first).len(), 3);
+    for (ascending, wanted) in [(true, &forward), (false, &backward), (true, &backward)] {
+        let other = run(&mut build(ascending), &[], &[], wanted, &[]).unwrap();
+        assert_eq!(chosen(&other), chosen(&first));
+        assert_eq!(other.warnings, first.warnings);
+    }
+
+    // The same conflict gives the same text each time.
+    let tight = Spec { peers: &[("calendar", "^3")], sources: &[("calendar", "@acme/calendar")], ..Spec::default() };
+    let conflict = |ascending: bool| {
+        let mut index = Index { ascending, ..Index::default() };
+        index.add_all("@acme/crm", "crm", &CRM, &tight).add_all("@acme/calendar", "calendar", &["2.0.0", "3.0.0"], &Spec::default());
+        let installed = [fixed("calendar", "2.0.0", &Spec::default())];
+        run(&mut index, &installed, &[], &[asked("@acme/crm", "^1")], &[]).unwrap_err()
+    };
+    let one = conflict(false);
+    assert_eq!(one.code, "no_solution");
+    assert_eq!(conflict(true), one);
+}
+
+/// Final pass: two dependants that give two npm names for one peer give one text, whichever the solve reads first; the text
+/// names the two dependants in name order.
+#[test]
+fn package_name_taken_does_not_depend_on_the_order_of_work() {
+    let build = |crm_calendar: &'static str, todo_calendar: &'static str| {
+        let mut index = Index::default();
+        index
+            .add_all(
+                "@acme/crm",
+                "crm",
+                &["1.0.0"],
+                &Spec { peers: &[("calendar", "^2")], sources: &[("calendar", crm_calendar)], ..Spec::default() },
+            )
+            .add_all(
+                "@acme/todo",
+                "todo",
+                &["1.0.0"],
+                &Spec { peers: &[("calendar", "^2")], sources: &[("calendar", todo_calendar)], ..Spec::default() },
+            )
+            .add_all("@acme/calendar", "calendar", &["2.0.0"], &Spec::default())
+            .add_all("@other/calendar", "calendar", &["2.0.0"], &Spec::default());
+        index
+    };
+    let forward = [asked("@acme/crm", "^1"), asked("@acme/todo", "^1")];
+    let backward = [asked("@acme/todo", "^1"), asked("@acme/crm", "^1")];
+    for (crm, todo) in [("@acme/calendar", "@other/calendar"), ("@other/calendar", "@acme/calendar")] {
+        let one = run(&mut build(crm, todo), &[], &[], &forward, &[]).unwrap_err();
+        let two = run(&mut build(crm, todo), &[], &[], &backward, &[]).unwrap_err();
+        assert_eq!(one.code, "package_name_taken", "{one}");
+        assert_eq!(one, two);
+        let crm_at = one.text.find(&format!("peerSources of crm gives the npm package {crm}"));
+        let todo_at = one.text.find(&format!("peerSources of todo gives {todo}"));
+        assert!(crm_at.is_some() && crm_at < todo_at, "{one}");
+    }
+
+    // Two asked packages with one package name: the same text in both orders.
+    let mut index = Index::default();
+    index.add_all("@acme/calendar", "calendar", &["2.0.0"], &Spec::default()).add_all(
+        "@other/calendar",
+        "calendar",
+        &["2.0.0"],
+        &Spec::default(),
+    );
+    let one = run(&mut index, &[], &[], &[asked("@acme/calendar", "^2"), asked("@other/calendar", "^2")], &[]).unwrap_err();
+    let two = run(&mut index, &[], &[], &[asked("@other/calendar", "^2"), asked("@acme/calendar", "^2")], &[]).unwrap_err();
+    assert_eq!(one.code, "package_name_taken", "{one}");
+    assert_eq!(one, two);
+}
+
+/// Final pass: a dist-tag that names a version that the index does not list as a candidate (a pre-release) installs it.
+#[test]
+fn a_dist_tag_pick_outside_the_candidates_installs() {
+    let mut index = Index::default();
+    index.add_all("@acme/crm", "crm", &["1.0.0", "2.0.0-beta.1"], &Spec::default());
+    index.hidden.push("2.0.0-beta.1".to_owned());
+    index.tags.insert("beta".to_owned(), "2.0.0-beta.1".to_owned());
+    let tagged = Asked { npm: npm("@acme/crm"), request: Request::Tag("beta".to_owned()), package: None };
+    let solution = run(&mut index, &[], &[], &[tagged], &[]).unwrap();
+    assert_eq!(chosen(&solution), [("crm".to_owned(), "@acme/crm".to_owned(), "2.0.0-beta.1".to_owned(), ChosenReason::Asked)]);
+
+    // The twin: a tag that names a listed version works as before.
+    index.hidden.clear();
+    let tagged = Asked { npm: npm("@acme/crm"), request: Request::Tag("beta".to_owned()), package: None };
+    let solution = run(&mut index, &[], &[], &[tagged], &[]).unwrap();
+    assert_eq!(chosen(&solution)[0].2, "2.0.0-beta.1");
+}
+
+/// Final pass: a version whose manifest gives another package name is skipped with one warning, and the warning names only
+/// versions above the chosen one (a lower version is never read in an ordinary solve, and a warning for it would depend on
+/// the order of work).
+#[test]
+fn a_changed_name_warns_for_the_versions_above_the_chosen_one() {
+    // 1.3.0 needs a calendar that does not exist, so the solve goes down to 1.2.0 (another name) and then to 1.1.0.
+    let needs_calendar = Spec { peers: &[("calendar", "^3")], sources: &[("calendar", "@acme/calendar")], ..Spec::default() };
+    let mut index = Index::default();
+    index
+        .add("@acme/crm", "1.3.0", manifest("crm", "1.3.0", &needs_calendar))
+        .add("@acme/crm", "1.2.0", manifest("other", "1.2.0", &Spec::default()))
+        .add("@acme/crm", "1.1.0", manifest("crm", "1.1.0", &Spec::default()))
+        .add("@acme/crm", "1.0.0", manifest("legacy", "1.0.0", &Spec::default()))
+        .add_all("@acme/calendar", "calendar", &["2.0.0"], &Spec::default());
+    let solution = run(&mut index, &[], &[], &[asked("@acme/crm", "^1")], &[]).unwrap();
+    assert_eq!(chosen(&solution)[0].2, "1.1.0");
+    assert_eq!(solution.warnings.len(), 1, "{:?}", solution.warnings);
+    assert!(solution.warnings[0].starts_with("npm_name_changed: ") && solution.warnings[0].contains("1.2.0"), "{:?}", solution.warnings);
+}
+
+/// Final pass: the text of a refusal clips what the manifest gave.
+#[test]
+fn a_refusal_text_is_clipped() {
+    let long = "y".repeat(240);
+    let mut index = Index::default();
+    index.add_all("@acme/crm", "crm", &["1.0.0"], &Spec { peers: &[("ferrobase", long.as_str())], ..Spec::default() });
+    let error = run(&mut index, &[], &[], &[asked("@acme/crm", "^1")], &[]).unwrap_err();
+    assert_eq!(error.code, "no_solution", "{error}");
+    assert!(error.text.contains("manifest_range"), "{error}");
+    assert!(!error.text.contains(&"y".repeat(130)), "{error}");
+
+    // The twin: a short bad range is in the text whole.
+    let mut index = Index::default();
+    index.add_all("@acme/crm", "crm", &["1.0.0"], &Spec { peers: &[("ferrobase", "not a range")], ..Spec::default() });
+    let error = run(&mut index, &[], &[], &[asked("@acme/crm", "^1")], &[]).unwrap_err();
+    assert!(error.text.contains("not a range"), "{error}");
+}
+
+/// Final pass: a bad peer name and a bad `peerSources` value in one version's manifest make only that version unavailable
+/// (`manifest_peers`, `manifest_peer_sources`); the solve takes an older version, and the text names the code when none is left.
+#[test]
+fn a_bad_peer_name_or_source_skips_the_version() {
+    let bad_name = Spec { peers: &[("Not A Name", "^1")], ..Spec::default() };
+    let bad_source = Spec { peers: &[("calendar", "^2")], sources: &[("calendar", "not an npm name!")], ..Spec::default() };
+    let good = || manifest("crm", "1.2.0", &Spec::default());
+    for bad in [&bad_name, &bad_source] {
+        let mut index = Index::default();
+        index.add("@acme/crm", "1.3.0", manifest("crm", "1.3.0", bad)).add("@acme/crm", "1.2.0", good()).add_all(
+            "@acme/calendar",
+            "calendar",
+            &CALENDAR,
+            &Spec::default(),
+        );
+        let solution = run(&mut index, &[], &[], &[asked("@acme/crm", "^1")], &[]).unwrap();
+        assert_eq!(chosen(&solution)[0].2, "1.2.0");
+    }
+
+    // With no good version, the explanation holds each code.
+    for (bad, code) in [(&bad_name, "manifest_peers"), (&bad_source, "manifest_peer_sources")] {
+        let mut index = Index::default();
+        index.add("@acme/crm", "1.3.0", manifest("crm", "1.3.0", bad));
+        let error = run(&mut index, &[], &[], &[asked("@acme/crm", "^1")], &[]).unwrap_err();
+        assert_eq!(error.code, "no_solution", "{error}");
+        assert!(error.text.contains(code), "{error}");
+    }
 }

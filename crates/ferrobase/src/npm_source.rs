@@ -234,10 +234,17 @@ impl NpmSource {
 impl SolveIndex for NpmSource {
     fn candidates(&mut self, npm: &NpmName) -> Result<Vec<NpmCandidate>, SolveError> {
         let packument = self.read_packument(npm).map_err(|error| fetch_error(&error))?;
+        let latest = packument.dist_tags.get("latest");
         Ok(packument
             .candidates(None)
             .into_iter()
-            .filter_map(|meta| Some(NpmCandidate { version: meta.version.package_version()?, deprecated: meta.deprecated }))
+            .filter_map(|meta| {
+                Some(NpmCandidate {
+                    version: meta.version.package_version()?,
+                    deprecated: meta.deprecated,
+                    latest: latest.is_some_and(|latest| latest == meta.version.as_str()),
+                })
+            })
             .collect())
     }
 
