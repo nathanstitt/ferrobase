@@ -25,7 +25,10 @@ tokio-rustls.workspace = true
 [dev-dependencies]
 # The tests make a CA and a leaf from the fixed keys of `tests/fixtures` (ruling 23) and connect with a TLS client.
 rcgen.workspace = true
-rustls.workspace = true
+# `logging`: the binary gets it through lettre, so the test of a failed handshake sees the log lines of rustls too.
+rustls = { workspace = true, features = ["logging"] }
+# The log filter of the test of a failed handshake, and the bridge of the `log` records of rustls.
+tracing-subscriber.workspace = true
 rustls-pki-types.workspace = true
 tokio-rustls.workspace = true
 # The unit test of the idle timer moves a paused clock (`tokio::time::advance`): no real time passes.

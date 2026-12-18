@@ -1467,10 +1467,13 @@ impl<S, F: tracing_subscriber::layer::Filter<S>> tracing_subscriber::layer::Filt
     }
 }
 
-/// `filter` with the target `rustls` held at `info`, also under `RUST_LOG=debug` or `RUST_LOG=rustls=trace`: its debug
-/// records of a handshake hold the host name of the SMTP server (plan 1e-3, Task 4).
+/// `filter` with the target `rustls` held at `error`, also under `RUST_LOG=debug` or `RUST_LOG=rustls=trace`. Its debug
+/// records of a handshake hold the host name of the SMTP server (plan 1e-3, Task 4), and its `warn` records of a failed
+/// server handshake hold bytes of the client (an illegal SNI host name; spec 8.1: a failed handshake of a package
+/// listener is one `debug` line of the listen layer). Its `error` records (rustls 0.23.48: "traffic keys exhausted")
+/// hold no byte of a connection.
 fn capped(filter: tracing_subscriber::EnvFilter) -> tracing_subscriber::EnvFilter {
-    match "rustls=info".parse::<tracing_subscriber::filter::Directive>() {
+    match "rustls=error".parse::<tracing_subscriber::filter::Directive>() {
         Ok(directive) => filter.add_directive(directive),
         Err(_) => filter,
     }
@@ -2014,6 +2017,8 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             tracing::debug!(target: "rustls::client::hs", "rustls-debug-marker");
             tracing::info!(target: "rustls::client::hs", "rustls-info-marker");
+            tracing::warn!(target: "rustls::msgs::handshake", "rustls-warn-marker");
+            tracing::error!(target: "rustls::common_state", "rustls-error-marker");
             tracing::debug!(target: "other", "other-debug-marker");
         });
         buffer.text()
@@ -2044,16 +2049,20 @@ mod tests {
         }
     }
 
-    /// Task 7: the debug records of `rustls` hold the host name, so no `RUST_LOG` shows them; the other targets keep
-    /// the level that `RUST_LOG` gives (the twin: without the cap the debug record is written).
+    /// Task 7 of 1e-3 and Task 5 of mail-1a: the debug records of `rustls` hold the host name and its warn records hold
+    /// bytes of a client, so no `RUST_LOG` shows them; its error records pass; the other targets keep the level that
+    /// `RUST_LOG` gives (the twin: without the cap the debug and warn records are written).
     #[test]
-    fn rustls_is_held_at_info() {
+    fn rustls_is_held_at_error() {
         let uncapped = written_with(tracing_subscriber::EnvFilter::new("debug"));
         assert!(uncapped.contains("rustls-debug-marker"), "the twin sees the debug record: {uncapped}");
-        for given in ["debug", "trace", "rustls=trace,debug", "rustls=debug"] {
+        assert!(uncapped.contains("rustls-warn-marker"), "the twin sees the warn record: {uncapped}");
+        for given in ["debug", "trace", "info", "warn", "rustls=trace,debug", "rustls=debug", "rustls=warn"] {
             let text = written_with(capped(tracing_subscriber::EnvFilter::new(given)));
             assert!(!text.contains("rustls-debug-marker"), "{given}: {text}");
-            assert!(text.contains("rustls-info-marker"), "{given}: {text}");
+            assert!(!text.contains("rustls-info-marker"), "{given}: {text}");
+            assert!(!text.contains("rustls-warn-marker"), "{given}: {text}");
+            assert!(text.contains("rustls-error-marker"), "{given}: {text}");
         }
         let other = written_with(capped(tracing_subscriber::EnvFilter::new("debug")));
         assert!(other.contains("other-debug-marker"), "{other}");
@@ -2248,7 +2257,8 @@ mod tests {
         assert_eq!(stored(data.path()).iter().filter(|row| *row == "site-m5").count(), 1);
     }
 
-    /// The twin of M4 for a record of the `log` bridge, the form in which `rustls` logs: its `debug` record is in no output.
+    /// The twin of M4 for a record of the `log` bridge, the form in which `rustls` logs: its `debug`, `info` and `warn`
+    /// records are in no output; its `error` record is.
     #[test]
     fn rustls_debug_through_the_log_bridge_reaches_no_output() {
         fn bridged(level: tracing_log::log::Level, target: &str, args: std::fmt::Arguments<'_>) {
@@ -2258,13 +2268,17 @@ mod tests {
         let (text, rows) = new_output(ferrobase::LogFormat::Text, "debug", Some(tracing::level_filters::LevelFilter::TRACE), || {
             bridged(tracing_log::log::Level::Debug, "rustls::client::hs", format_args!("host-bridge"));
             bridged(tracing_log::log::Level::Info, "rustls::client::hs", format_args!("info-bridge"));
+            bridged(tracing_log::log::Level::Warn, "rustls::msgs::handshake", format_args!("warn-bridge"));
+            bridged(tracing_log::log::Level::Error, "rustls::common_state", format_args!("error-bridge"));
             bridged(tracing_log::log::Level::Debug, "other", format_args!("other-bridge"));
         });
-        assert!(!text.contains("host-bridge"), "{text}");
-        assert!(text.contains("info-bridge"), "{text}");
+        for held in ["host-bridge", "info-bridge", "warn-bridge"] {
+            assert!(!text.contains(held), "{held}: {text}");
+            assert!(!rows.iter().any(|row| row == held), "{held}: {rows:?}");
+        }
+        assert!(text.contains("error-bridge"), "{text}");
         assert!(text.contains("other-bridge"), "the twin: another target at debug is written: {text}");
-        assert!(!rows.iter().any(|row| row == "host-bridge"), "{rows:?}");
-        assert!(rows.iter().any(|row| row == "info-bridge"), "{rows:?}");
+        assert!(rows.iter().any(|row| row == "error-bridge"), "{rows:?}");
         assert!(rows.iter().any(|row| row == "other-bridge"), "{rows:?}");
     }
 
@@ -2324,7 +2338,7 @@ mod tests {
         }
     }
 
-    /// M4: no output shows a `debug` record of `rustls`; the `info` record of the same target is in both.
+    /// M4: no output shows a `debug`, `info` or `warn` record of `rustls`; its `error` record is in both.
     #[test]
     fn rustls_debug_reaches_no_output() {
         ferrobase_testlog::keep_call_sites_open();
@@ -2337,15 +2351,19 @@ mod tests {
             delivery.open_database(data.path(), database(tracing::level_filters::LevelFilter::TRACE)).expect("the log database opens");
             tracing::debug!(target: "rustls::client::hs", "host-m4");
             tracing::info!(target: "rustls::client::hs", "info-m4");
+            tracing::warn!(target: "rustls::msgs::handshake", "warn-m4");
+            tracing::error!(target: "rustls::common_state", "error-m4");
             delivery.flush();
         });
         delivery.stop();
         let text = buffer.text();
-        assert!(!text.contains("host-m4"), "{text}");
-        assert!(text.contains("info-m4"), "{text}");
         let rows = stored(data.path());
-        assert!(!rows.iter().any(|row| row == "host-m4"), "{rows:?}");
-        assert!(rows.iter().any(|row| row == "info-m4"), "{rows:?}");
+        for held in ["host-m4", "info-m4", "warn-m4"] {
+            assert!(!text.contains(held), "{held}: {text}");
+            assert!(!rows.iter().any(|row| row == held), "{held}: {rows:?}");
+        }
+        assert!(text.contains("error-m4"), "{text}");
+        assert!(rows.iter().any(|row| row == "error-m4"), "{rows:?}");
     }
 
     /// The environment variable that makes [`a_filter_query_with_no_event_loses_no_line`] run its child part.

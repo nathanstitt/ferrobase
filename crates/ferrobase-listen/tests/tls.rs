@@ -496,26 +496,107 @@ async fn implicit_tls_reaches_the_handler() {
     assert_eq!(listener.counts().closed_handshake, 1);
 }
 
+/// The directive of the binary for the target `rustls` (`capped` in crates/ferrobase/src/main.rs, and the delivery
+/// filter of ferrobase-log): rustls writes `warn` lines with bytes of the client.
+const BINARY_FILTER: &str = "trace,rustls=error";
+
+/// A shared buffer that the log subscriber of a test writes to.
+#[derive(Clone, Default)]
+struct Buffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Buffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The log lines of `work` under the filter `filter`. The `log` records of rustls reach the subscriber through the
+/// bridge that `try_init` installs (the binary installs it the same way). The test runtime has one thread, so each
+/// task of the listener writes to this subscriber.
+async fn logged<T>(filter: &str, work: impl Future<Output = T>) -> (Vec<String>, T) {
+    use tracing_subscriber::util::SubscriberInitExt;
+    let _ = tracing_subscriber::registry().try_init();
+    ferrobase_testlog::keep_call_sites_open();
+    let buffer = Buffer::default();
+    let writer = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let output = work.await;
+    drop(guard);
+    let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    (text.lines().map(str::to_owned).collect(), output)
+}
+
+/// The ClientHello of a client for `name` with the bytes of the name changed to `sent` (of the same length): a client
+/// can send a server name that is not a DNS name. The ClientHello has no MAC, so the change keeps it whole.
+fn client_hello(client: &Arc<ClientConfig>, name: &str, sent: &str) -> Vec<u8> {
+    assert_eq!(name.len(), sent.len());
+    let mut connection = rustls::ClientConnection::new(client.clone(), ServerName::try_from(name.to_owned()).unwrap()).unwrap();
+    let mut hello = Vec::new();
+    while connection.wants_write() {
+        connection.write_tls(&mut hello).unwrap();
+    }
+    let at: Vec<usize> = hello.windows(name.len()).enumerate().filter(|(_, window)| *window == name.as_bytes()).map(|(at, _)| at).collect();
+    assert_eq!(at.len(), 1, "the name is in the ClientHello one time");
+    hello[at[0]..at[0] + name.len()].copy_from_slice(sent.as_bytes());
+    hello
+}
+
+/// A client that sends `hello` and closes its side; it gives the count of failed handshakes after the server closed.
+async fn send_hello(listener: &Listener, address: SocketAddr, hello: &[u8]) -> u64 {
+    let mut tcp = connect(address).await;
+    tcp.write_all(hello).await.unwrap();
+    let _ = tcp.shutdown().await;
+    let _ = read_all(&mut tcp).await;
+    listener.counts().closed_handshake
+}
+
+/// The checks of spec 8.1 on the lines of one failed handshake: one `debug` line of the layer, no line above `debug`,
+/// and no line that holds `client_text`.
+fn one_debug_line(lines: &[String], client_text: &str) {
+    assert!(!lines.is_empty());
+    let failed: Vec<_> = lines.iter().filter(|line| line.contains("listen_handshake_failed")).collect();
+    assert_eq!(failed.len(), 1, "{lines:#?}");
+    assert!(failed[0].contains("DEBUG"), "{}", failed[0]);
+    for line in lines {
+        assert!(!line.contains(client_text), "a text of the client in a log line: {line}");
+        assert!(!line.contains(" WARN ") && !line.contains(" ERROR "), "a line above debug: {line}");
+    }
+}
+
 #[tokio::test]
 async fn a_failed_handshake_is_one_debug_line() {
-    ferrobase_testlog::keep_call_sites_open();
-    let log = ferrobase_testlog::Capturing::start();
     let (tls, client) = pki();
     let (sender, mut seen) = events();
     let (listener, address, _stop) = serve(TlsMode::Implicit, Some(tls), limits(8, HOUR), Arc::new(Echo { events: sender }));
 
     // `c.test` has no certificate: the handshake aborts.
-    assert!(handshake(&client, "c.test", connect(address).await).await.is_err());
-    assert_eq!(listener.counts().closed_handshake, 1);
-    assert!(seen.try_recv().is_err());
+    let (lines, failed) = logged(BINARY_FILTER, async {
+        assert!(handshake(&client, "c.test", connect(address).await).await.is_err());
+        listener.counts().closed_handshake
+    })
+    .await;
+    assert_eq!(failed, 1);
+    one_debug_line(&lines, "c.test");
 
-    let events = log.all();
-    assert!(!events.is_empty());
-    let failed: Vec<_> = events.iter().filter(|event| event.field("event") == Some("listen_handshake_failed")).collect();
-    assert_eq!(failed.len(), 1, "{events:?}");
-    assert_eq!(failed[0].level, tracing::Level::DEBUG);
-    for event in &events {
-        assert!(!format!("{event:?}").contains("c.test"), "a text of the client in a log line: {event:?}");
-        assert!(event.level != tracing::Level::WARN && event.level != tracing::Level::ERROR, "a line above debug: {event:?}");
-    }
+    // A server name that is not a DNS name: rustls writes it in a `warn` line, which the filter of the binary holds.
+    let hello = client_hello(&client, "abcdefghij.test", "sni!marker!test");
+    let (lines, failed) = logged(BINARY_FILTER, send_hello(&listener, address, &hello)).await;
+    assert_eq!(failed, 2);
+    one_debug_line(&lines, "sni!marker");
+
+    // The twin: with no filter for rustls, its `warn` line holds the name that the client sent.
+    let (lines, failed) = logged("trace", send_hello(&listener, address, &hello)).await;
+    assert_eq!(failed, 3);
+    assert!(lines.iter().any(|line| line.contains(" WARN ") && line.contains("sni!marker")), "{lines:#?}");
+    assert!(seen.try_recv().is_err(), "a failed handshake reached the handler");
 }

@@ -99,17 +99,20 @@ impl Handshakes {
     ) -> Option<TlsStream<TcpStream>> {
         #[cfg(feature = "test-support")]
         self.probes.started.send_modify(|count| *count += 1);
-        // The future holds the stream until the end of this function, so the count comes before the close.
+        // The socket stays open until the count is done, so a client that sees the close also sees the count: after a
+        // timeout the pinned future holds the stream until the end of this function, and after an error `failed`
+        // holds it.
         let mut handshake = pin!(tokio::time::timeout(self.limit, tls.acceptor().accept(stream).into_fallible()));
-        let reason = match handshake.as_mut().await {
+        let (reason, failed) = match handshake.as_mut().await {
             Ok(Ok(stream)) => return Some(stream),
-            Ok(Err((error, _stream))) => failure(&error),
-            Err(_) => "timeout",
+            Ok(Err((error, stream))) => (failure(&error), Some(stream)),
+            Err(_) => ("timeout", None),
         };
         Counters::add(&counters.closed_handshake);
         // The error text of rustls can name a value that the client sent (a server name); the line holds the reason
         // only.
         tracing::debug!(event = "listen_handshake_failed", %peer, reason, "a TLS handshake failed");
+        drop(failed);
         None
     }
 }

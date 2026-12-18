@@ -447,10 +447,15 @@ fn d10_rustls_is_capped() {
     let got = run(LevelFilter::TRACE, || {
         tracing::debug!(target: "rustls::client::hs", "host-marker-d10");
         tracing::info!(target: "rustls::client::hs", "info-marker-d10");
+        // A `warn` record of a failed server handshake can hold bytes of the client (plan mail-1a, Task 5).
+        tracing::warn!(target: "rustls::msgs::handshake", "warn-marker-d10");
+        tracing::error!(target: "rustls::common_state", "error-marker-d10");
         tracing::debug!(target: "other", "other-marker-d10");
     });
     assert!(marked(&got, "host-marker-d10").is_empty());
-    assert_eq!(marked(&got, "info-marker-d10").len(), 1);
+    assert!(marked(&got, "info-marker-d10").is_empty());
+    assert!(marked(&got, "warn-marker-d10").is_empty());
+    assert_eq!(marked(&got, "error-marker-d10").len(), 1);
     assert_eq!(marked(&got, "other-marker-d10").len(), 1);
 }
 
