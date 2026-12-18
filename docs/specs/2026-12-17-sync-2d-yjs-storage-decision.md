@@ -242,3 +242,65 @@ Before the 2d spec is final, prove these items (all unverified now):
 1. `yrs` GC and snapshot merge keep the doc identity and accept a client with an old state vector.
 2. An import diff of a whole docx upload gives a correct doc and an acceptable update size.
 3. The export time of a large docx and a large xlsx on a stale read.
+
+## 9. Investigation findings, 2026-12-17
+
+**Recommend Option A for collaborative fields, with two changes.** Preserve the original native file and any assets needed to reproduce features outside the editor's model. Give whole-file uploads and restores an explicit conflict policy. The main reason to choose A is that an editor can reconnect after the room closes or the server restarts and still refer to the same Yjs items. Drive can refresh the file independently of acknowledging edits.
+
+These findings qualify sections 3–8. The decision remains open. The tests used Ferrobase `4ff7f57a`, tinycld core `0f72c64c`, Text `38ec152`, Calc `4c0f5c1`, Drive `0410f6e`, Yjs 13.6.33, `yrs` 0.28.2 and y-tiptap 3.0.9.
+
+### 9.1 Reconnect, compaction and versions
+
+The first test in section 8 passed for a text edit. A JS client started with `ABC` and inserted `!` after `B` offline. The server deleted `B`, ran GC, encoded the full state, reopened it in `yrs` and replayed an append of `D`. Both peers converged on `A!CD`, even with duplicate delivery. Re-seeding `ABC` left the incremental edit pending. Sending the old client's full missing history to that new seed duplicated the base text.
+
+Three limits matter for sections 4.5 and 4.8.
+
+- **Convergence does not guarantee a visible edit.** After one peer replaced a paragraph, both peers showed the replacement. The other peer's offline edit to the deleted paragraph disappeared from view. Applying an older state to the current document also failed to undo later edits. Imports and restores need new edits to the live document's content.
+- **A checkpoint must stand alone.** A [`yrs::Snapshot`](https://docs.rs/yrs/0.28.2/yrs/struct.Snapshot.html) holds a state vector and a deletion set. Historical encoding from that marker failed with GC enabled. Store a full encoded update for each retained version, with its source file and asset references. [Full state encoding](https://docs.rs/yrs/0.28.2/yrs/trait.ReadTxn.html#method.encode_state_as_update_v1) preserved pending updates in the test. A plain diff omitted them. A deletion changed the content without advancing the state vector, so track acknowledgments separately.
+- **GC gives no fixed size bound.** After 100, 1,000 and 10,000 distinct client IDs each inserted and deleted one character, the visibly empty document occupied 1,502, 16,750 and 169,750 bytes respectively. [Merging binary updates alone skips GC](https://docs.yjs.dev/api/document-updates).
+
+### 9.2 Drive imports and exports
+
+The other two tests in section 8 used synthetic documents on macOS arm64. The tinycld Go converters read inputs from memory. Export includes extracting editor content and serializing it. The timings exclude cold room loading, blob storage, network, previews and queue delay.
+
+| Workload | Native file bytes | Full Yjs v1 bytes | Encode full state | Export |
+|---|---:|---:|---:|---:|
+| DOCX, 300 paragraphs, 49 page breaks, 10 cached JPEGs, 6 runs | 1,551,666 | 114,455 | 0.075–0.095 ms | 3.10–4.03 ms |
+| XLSX, 50,000 long string cells, one changed cell, 4 runs | 5,109,888 | 17,231,848 | 23.7–27.0 ms | 4.17–4.85 s |
+
+**Import size depends on asset identity.** A five-character change to the exported DOCX produced a 2,060,024-byte update when the parser replaced Drive image references with embedded data URLs. Reusing the ten matching Drive references reduced it to 32 bytes. The edited tree matched the target and the update replayed on a second peer. This test used a small ProseMirror schema and matched images by position and bytes. Moved images, complex formatting and general Office fidelity remain unverified.
+
+- **Keep the native source.** Calc patches the original workbook to preserve drawings, themes and style details. It also loads comments separately (`calc/server/persist.go:69–93,737–746`). Conversely, DOCX cannot preserve all Text authorship metadata (`text/server/register.go:132–137`). A version needs all inputs required for its export.
+- **Refresh expensive exports after a pause.** Share work across readers of the same revision. Check the document sequence, source, assets, comments and converter version before publishing a result. A slow export must never overwrite a newer one. Mark an upload current only if its bytes represent the accepted revision.
+- **Check external writes at commit.** Use a strong [`If-Match` validator](https://www.rfc-editor.org/rfc/rfc9110#section-13.1.1) or equivalent locking. Reject stale conditional writes with HTTP 412. Preserve an incompatible upload as a conflict copy or an explicit replacement with a new document ID. Keep old offline work recoverable.
+- **Plan for large reconnects.** The workbook exceeded tinycld's 4 MiB eviction threshold before any edit. Support transfers larger than the proposed 256 KiB update cap and the [1 MiB inbound message limit](../../crates/ferrobase-sync/src/server.rs#L1417) with bounded chunks, reassembly limits and backpressure.
+
+### 9.3 SQLite storage and acknowledgment
+
+Start in the main database so row lifetime, access checks and updates share a transaction and the [database backup](../../crates/ferrobase-backup/src/copy.rs) includes the Yjs tables. Keep source files and assets attached through [file references](../../crates/ferrobase-data/src/files/refs.rs). Reconsider a separate store if measurements show unacceptable writer contention or backup cost.
+
+| Proposed internal table | Contents |
+|---|---|
+| `_yjs_documents` | Stable document ID, owning collection, row and field, current sequence |
+| `_yjs_updates` | Binary updates keyed by document ID and sequence |
+| `_yjs_checkpoints` | Full encoded state and the last sequence it covers |
+| `_yjs_versions` | Independently recoverable versions and their file and asset references |
+
+An isolated single-writer test used Ferrobase's `rusqlite` 0.37.0 and bundled SQLite 3.50.2 with WAL and `synchronous=NORMAL`. The 1,000 spreadsheet edits totaled 63,023 bytes. Automatic WAL checkpointing was disabled to measure WAL growth before Yjs compaction.
+
+| Layout | Edits per commit | WAL bytes |
+|---|---:|---:|
+| Current sequence and full state in one row | 1 | 44,219,992 |
+| Separate sequence and checkpoint rows | 1 | 9,393,632 |
+| Separate sequence and checkpoint rows | 10 | 1,639,792 |
+
+Installing a checkpoint through edit 900 and pruning only that prefix in one transaction added 17.3 MB of WAL. Reopening and applying the remaining 100 edits reproduced all 50,000 cells in both separate layouts. Keep the sequence row small. Batch waiting edits within a latency limit. Base compaction on log bytes and replay cost, even if a room never becomes idle.
+
+Serialize writes per document. Validate the update and current access, append the bytes and advance the sequence atomically. Acknowledge and broadcast only after commit. Rebuild speculative in-memory state on rollback. [Ferrobase's default](../../crates/ferrobase-data/src/database.rs#L413) protects committed edits against process failure. A power loss or OS crash can roll back recent commits under [SQLite WAL with `synchronous=NORMAL`](https://www.sqlite.org/pragma.html#pragma_synchronous). Measure `FULL` if acknowledgments must cover those failures.
+
+### 9.4 Corrections and remaining checks
+
+- **P3 and P4.** The teardown incident affected a record-backed board. Option A still needs room lifecycle tests. Current tinycld checkpoints on read-only entry, keeps sockets open and defers saves (`core/server/realtime/lifecycle.go:18–30`). Edits during the pause can still exist only in memory. Eight lifecycle, checkpoint and teardown tests passed. The ten-minute idle timer triggers optional Drive version creation (`drive/server/auto_versions.go:18–52`).
+- **Migration.** A failed flush can leave a checkpoint ahead of the file (`core/server/realtime/park.go:181–188`). Both synthetic Go states survived a round trip through `yrs` with matching JS cell maps and XML. Validate real checkpoints, fingerprints and pending updates before discarding anything.
+- **Search.** Debounced indexing lags edits. Track the indexed sequence separately. [FTS rejects fields with a read rule](../../crates/ferrobase-data/src/search.rs#L167), so the searchable text must be readable by everyone who can read the row.
+- **Before finalizing 2d**, test rollback and crash recovery, backup restore, concurrent writes during import and export, real WebDAV clients, and writer latency under mixed workloads with normal WAL checkpointing.
