@@ -123,6 +123,8 @@ struct Inner {
 struct FakeState {
     url: String,
     bearer: String,
+    /// True for a private registry (`start_private`): a request without the token gets 401.
+    private: bool,
     inner: Mutex<Inner>,
 }
 
@@ -160,11 +162,21 @@ impl FakeRegistry {
 
     /// As `start`, with the expected token `token`.
     pub async fn start_with_token(packages: Vec<FakePackage>, token: &str) -> FakeRegistry {
+        FakeRegistry::start_with(packages, token, false).await
+    }
+
+    /// As `start`, but a request that has not the token `test-token` gets 401, as a private registry answers.
+    pub async fn start_private(packages: Vec<FakePackage>) -> FakeRegistry {
+        FakeRegistry::start_with(packages, "test-token", true).await
+    }
+
+    async fn start_with(packages: Vec<FakePackage>, token: &str, private: bool) -> FakeRegistry {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("a port for the fake registry");
         let port = listener.local_addr().expect("the address of the fake registry").port();
         let state = Arc::new(FakeState {
             url: format!("http://127.0.0.1:{port}/"),
             bearer: format!("Bearer {token}"),
+            private,
             inner: Mutex::new(Inner::default()),
         });
         let registry = FakeRegistry { port, state: state.clone(), task: tokio::spawn(serve(listener, state)) };
@@ -274,11 +286,15 @@ async fn answer(State(state): State<Arc<FakeState>>, request: Request) -> Respon
         authorized: authorization.is_some_and(|value| value.as_bytes() == state.bearer.as_bytes()),
         any_authorization: authorization.is_some(),
     };
+    let refused = state.private && !record.authorized;
     let hold = {
         let mut inner = state.inner();
         inner.requests.push(record);
         inner.holds.remove(&path)
     };
+    if refused {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     if let Some(hold) = hold {
         hold.reached.notify_one();
         // A dropped gate lets the answer go too.
