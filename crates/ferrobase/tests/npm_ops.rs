@@ -1066,8 +1066,11 @@ async fn local_and_npm_packages_of_one_command_are_peers() {
 
     let optional = fixture.root.path().join("localopt");
     std::fs::create_dir_all(&optional).unwrap();
-    std::fs::write(optional.join("manifest.ts"), manifest_ts("localopt", "1.0.0", ", calendar: '^1'", "    optionalPeers: ['calendar'],\n"))
-        .unwrap();
+    std::fs::write(
+        optional.join("manifest.ts"),
+        manifest_ts("localopt", "1.0.0", ", calendar: '^1'", "    optionalPeers: ['calendar'],\n"),
+    )
+    .unwrap();
     fixture.op(&["install", optional.to_str().unwrap(), "@acme/calendar"], &env).refused("no_solution");
     fixture.op(&["install", optional.to_str().unwrap(), "@acme/calendar@^1"], &env).done();
     assert_eq!(package_row(fixture.data(), "localopt")[0][3], "1.0.0");

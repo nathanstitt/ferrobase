@@ -265,8 +265,7 @@ fn plan_blocking(
     let solution = if work.asked.is_empty() {
         Solution { chosen: Vec::new(), rust: Vec::new(), warnings: Vec::new() }
     } else {
-        let mut fixed =
-            staying.iter().map(|row| Ok(Fixed { manifest: stored_manifest(row)? })).collect::<Result<Vec<_>, PlanRefusal>>()?;
+        let mut fixed = staying.iter().map(|row| Ok(Fixed { manifest: stored_manifest(row)? })).collect::<Result<Vec<_>, PlanRefusal>>()?;
         fixed.extend(other.manifests.iter().map(|manifest| Fixed { manifest: manifest.clone() }));
         let mut available = available_rust(installed, rust)?;
         available.retain(|candidate| !replaced.contains(candidate.manifest.name.as_str()));

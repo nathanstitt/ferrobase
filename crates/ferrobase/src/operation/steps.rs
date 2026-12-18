@@ -1387,9 +1387,8 @@ pub(crate) fn tree_of_the_lock(data: &Path, app_dir: &Path) -> anyhow::Result<()
     if !has_tree {
         return Ok(());
     }
-    npm::trim_npm(data, app_dir).context(
-        "the module tree of the npm packages is not the tree of the lock and cannot be made again; run `ferrobase package fetch`",
-    )
+    npm::trim_npm(data, app_dir)
+        .context("the module tree of the npm packages is not the tree of the lock and cannot be made again; run `ferrobase package fetch`")
 }
 
 /// The trim at the end of an operation with no server that goes on after its plan (ruling 17 of plan 4g): its drop trims,
@@ -1583,10 +1582,7 @@ mod tests {
             .unwrap();
         let registry = ferrobase_packages::npm::fake::FakeRegistry::start(Vec::new()).await;
         let gate = registry.hold("/@acme%2fcrm");
-        let flags = vec![
-            ("packages.npmRegistry".to_string(), registry.url()),
-            ("fetch.allowCidr".to_string(), "127.0.0.0/8".to_string()),
-        ];
+        let flags = vec![("packages.npmRegistry".to_string(), registry.url()), ("fetch.allowCidr".to_string(), "127.0.0.0/8".to_string())];
         let mut dir = dir_settings_with(&app, &data, flags).unwrap();
         let request = OpRequest {
             kind: OpKind::Install,
