@@ -421,8 +421,10 @@ fn check_listeners(ctx: &Ctx, decl: &PackageDecl) -> Checked<()> {
     Ok(())
 }
 
-/// Ruling 13: `/` and 1 to 8 segments of `[a-z0-9._-]`, none of them `.` or `..`, at most 64 bytes, no `/` at the end.
-fn is_top_level_path(path: &str) -> bool {
+/// Ruling 13: `/` and 1 to 8 segments of `[a-z0-9._-]`, none of them `.` or `..`, at most 64 bytes, no `/` at the end. The
+/// binary checks a claimed path (a shared path) with the same rule.
+#[must_use]
+pub fn is_top_level_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix('/') else { return false };
     let segments: Vec<&str> = rest.split('/').collect();
     path.len() <= MAX_PATH_BYTES

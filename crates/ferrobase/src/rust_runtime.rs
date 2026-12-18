@@ -63,12 +63,12 @@ pub struct RustRoutes {
 pub type RoutesSource = Arc<dyn Fn() -> RustRoutes + Send + Sync>;
 
 /// True when `path` is `declared` or lies below it (ruling 13).
-fn belongs(path: &str, declared: &str) -> bool {
+pub(crate) fn belongs(path: &str, declared: &str) -> bool {
     path.strip_prefix(declared).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// True when one of the paths belongs to the other.
-fn overlaps(a: &str, b: &str) -> bool {
+pub(crate) fn overlaps(a: &str, b: &str) -> bool {
     belongs(a, b) || belongs(b, a)
 }
 

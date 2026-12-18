@@ -13,6 +13,7 @@ pub mod blob_source;
 pub mod build_command;
 pub mod build_native_command;
 pub mod calls_service;
+pub mod claims;
 pub mod config_command;
 pub mod core_package;
 pub mod data_command;

@@ -22,6 +22,7 @@ use crate::package_data::{DataParts, EntryCache, PackageChanges, PackageData, Pa
 use crate::package_rpc::RustFunction;
 use crate::package_tls::PackageTls;
 use crate::rust::{PackageDecl, compile_rust};
+use crate::shared_path::SharedPath;
 
 /// A boxed future that is `Send`.
 pub type PackageFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -444,6 +445,13 @@ pub trait RustPackage: Send + Sync + 'static {
 
     /// The routes below `/api/<name>/` and the declared top-level paths, with full paths.
     fn router(&self, cx: &Arc<PackageContext>) -> axum::Router;
+
+    /// The top-level paths that the package claims from its data, shared with the web shell (spec 8.5). The binary checks
+    /// each one as it checks a declared path and keeps the accepted ones for the generation of `pool`. The default claims
+    /// none.
+    fn claimed_paths(&self, _pool: &PackagePool) -> Vec<SharedPath> {
+        Vec::new()
+    }
 
     /// Starts the services of an active package.
     fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>>;

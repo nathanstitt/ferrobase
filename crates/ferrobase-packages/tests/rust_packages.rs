@@ -16,7 +16,7 @@ use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_rpc::{RustFunction, RustRpcError, check_functions};
 use ferrobase_packages::rust::{CapabilitiesDecl, PackageDecl};
 use ferrobase_packages::rust_package::{
-    BoundListener, PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, RustPackages,
+    BoundListener, PackageContext, PackageError, PackageFuture, PackageHandle, PackagePool, RustPackage, RustPackages,
 };
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -171,6 +171,20 @@ fn context_of(name: &str, dir: &tempfile::TempDir) -> PackageContext {
         Arc::new(Secrets),
         BTreeMap::new(),
     )
+}
+
+/// K5 (plan dav-1c, ruling 4): a package that does not override `claimed_paths` claims no path.
+#[test]
+fn the_default_claims_nothing() {
+    let settings = ferrobase_js::PoolSettings {
+        write_runtimes: 2,
+        shared_threads: 0,
+        server_sessions: ferrobase_js::default_server_sessions(2),
+        ..ferrobase_js::PoolSettings::default()
+    };
+    let pool = ferrobase_js::Pool::start(ferrobase_js::Bundle::empty(), Arc::new(Schema::default()), settings).expect("the pool starts");
+    let claims = Demo.claimed_paths(&PackagePool::of(pool));
+    assert!(claims.is_empty());
 }
 
 /// A package reads its own secrets only: the context names its own package in each read, and the pool gives no reader of
