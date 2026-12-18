@@ -258,8 +258,21 @@ fn native_lines(
         };
         for (fingerprint, line) in found.iter().filter(|(_, line)| line.active) {
             let (native, _) = store.verify_update(&line.current).map_err(|error| refused(&error))?;
-            // A fingerprint that cannot be computed is no match: the line is judged by its release.
-            let own = crate::ota::app_fingerprint(app, *platform, &native).is_ok_and(|own| own == *fingerprint);
+            // A fingerprint that cannot be computed is no match: the line is judged by its release. The log says why, so
+            // an operator who sees an unexpected `native_modules_changed` can find the cause.
+            let own = match crate::ota::app_fingerprint(app, *platform, &native) {
+                Ok(own) => own == *fingerprint,
+                Err(error) => {
+                    tracing::warn!(
+                        %platform,
+                        fingerprint = %fingerprint,
+                        code = error.code(),
+                        reason = %ferrobase_build::printable(&error.to_string()),
+                        "native check: the fingerprint of this app's {platform} binary is not known, so the line {fingerprint} is judged by the native modules of its current release"
+                    );
+                    false
+                }
+            };
             let added = if own { Vec::new() } else { ferrobase_packages::native::added_native_modules(&native.native_modules, new) };
             lines.push(ferrobase_packages::plan::NativeLine {
                 platform: platform.as_str().to_string(),

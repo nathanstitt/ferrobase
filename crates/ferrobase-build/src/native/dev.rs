@@ -466,7 +466,8 @@ impl Core {
             Some(entry) => {
                 let first = if fast_refresh { dev_stubs::preamble_import() } else { "" };
                 let code = format!("{first}import {};\n", serde_json::Value::String(app.join(entry).to_string_lossy().into_owned()));
-                NativeEntry { code, ..NativeEntry::default() }
+                // The packages of the watch still own their files: the guards name them as a build does.
+                NativeEntry { code, owners: crate::client_packages::ClientOwners::new(&app, &client)?, ..NativeEntry::default() }
             }
         };
         let entry_code = Arc::new(Mutex::new(entry));

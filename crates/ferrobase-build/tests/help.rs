@@ -63,7 +63,8 @@ fn a_topic_has_its_file() {
     assert_eq!(found.topics[0].file, "packages/notes/docs/help/a.md");
 }
 
-/// Ruling 31: a hidden file or a file in a hidden directory is ignored with a warning, also a `.md` file.
+/// Ruling 31: a hidden file is ignored with a warning, also a `.md` file. A hidden directory and a `node_modules`
+/// directory are not walked: one warning for the directory, none for its files (final pass of Task 7).
 #[test]
 fn a_hidden_file_is_ignored() {
     let (_dir, app) = app();
@@ -71,6 +72,8 @@ fn a_hidden_file_is_ignored() {
     write(&app, "packages/notes/help/.draft.md", "not a topic");
     write(&app, "packages/notes/help/.cache/b.md", "not a topic");
     write(&app, "packages/notes/help/.cache/c.png", "png");
+    write(&app, "packages/notes/help/images/node_modules/x/d.png", "png");
+    write(&app, "packages/notes/help/images/node_modules/x/e.png", "png");
     let found = read(&app).unwrap();
     let ids: Vec<_> = found.topics.iter().map(|t| t.topic.as_str()).collect();
     assert_eq!(ids, ["a"]);
@@ -79,11 +82,13 @@ fn a_hidden_file_is_ignored() {
     assert_eq!(
         warnings,
         [
-            ("help_file_ignored", Some("packages/notes/help/.cache/b.md")),
-            ("help_file_ignored", Some("packages/notes/help/.cache/c.png")),
+            ("help_file_ignored", Some("packages/notes/help/.cache")),
             ("help_file_ignored", Some("packages/notes/help/.draft.md")),
+            ("help_file_ignored", Some("packages/notes/help/images/node_modules")),
         ]
     );
+    let messages: Vec<_> = found.warnings.iter().map(|w| w.message.as_str()).collect();
+    assert!(messages[0].contains("directory") && messages[1].contains("file"), "{messages:?}");
 }
 
 #[test]

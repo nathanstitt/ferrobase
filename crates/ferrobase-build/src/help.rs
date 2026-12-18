@@ -83,7 +83,7 @@ pub fn read_help_topics(app: &Path, package: &str, dir: &Path, help: &str) -> Re
             reason: "the help directory is outside its package or under node_modules".to_string(),
         });
     }
-    let found = walk(&root)?;
+    let found = walk(&root, &base)?;
     let mut image_files = Vec::new();
     for relative in &found.images {
         let path = root.join(relative);
@@ -111,8 +111,13 @@ pub fn read_help_topics(app: &Path, package: &str, dir: &Path, help: &str) -> Re
     let mut warnings: Vec<Diagnostic> = found
         .ignored
         .iter()
-        .map(|relative| {
-            Diagnostic::new("help_file_ignored", "this file is no help topic and no image, so it is ignored").in_file(shown(relative))
+        .map(|(relative, directory)| {
+            let message = if *directory {
+                "this directory is hidden or a node_modules directory, so it and its files are ignored"
+            } else {
+                "this file is no help topic and no image, so it is ignored"
+            };
+            Diagnostic::new("help_file_ignored", message).in_file(shown(relative))
         })
         .collect();
     if topics.is_empty() {
@@ -127,26 +132,42 @@ struct Found {
     /// (topic id, path) of each `.md` file directly in the directory.
     topics: Vec<(String, String)>,
     images: Vec<String>,
-    ignored: Vec<String>,
+    /// (path, is a directory) of each ignored entry.
+    ignored: Vec<(String, bool)>,
 }
 
-/// Lists the files of `root` (canonical). A link is a file here, and is never followed: the read rule judges it later.
-/// A directory gives no warning (ruling 52), only its files do.
-fn walk(root: &Path) -> Result<Found, BuildError> {
+/// A hidden name or `node_modules` (ruling 31): such an entry never reaches a bundle.
+fn is_hidden_name(name: &str) -> bool {
+    name.starts_with('.') || name == "node_modules"
+}
+
+/// Lists the files of `root` (canonical; `label` names it in an error). A link is a file here, and is never followed:
+/// the read rule judges it later. A plain directory gives no warning (ruling 52), only its files do; a hidden directory
+/// and a `node_modules` directory are not walked and give one warning each.
+fn walk(root: &Path, label: &str) -> Result<Found, BuildError> {
     let mut found = Found { topics: Vec::new(), images: Vec::new(), ignored: Vec::new() };
-    for entry in walkdir::WalkDir::new(root).min_depth(1).follow_links(false).sort_by_file_name() {
+    let relative_of = |path: &Path| path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+    let mut entries = walkdir::WalkDir::new(root).min_depth(1).follow_links(false).sort_by_file_name().into_iter();
+    while let Some(entry) = entries.next() {
         let entry = entry.map_err(|error| {
-            let path = error.path().map_or_else(|| root.to_path_buf(), Path::to_path_buf);
+            // The label, not the canonical path: no path of this machine in an error.
+            let path = match error.path().map(relative_of) {
+                Some(relative) if !relative.is_empty() && Path::new(&relative).is_relative() => format!("{label}/{relative}"),
+                _ => label.to_string(),
+            };
             io("read", path)(std::io::Error::from(error))
         })?;
+        let relative = relative_of(entry.path());
+        let name = entry.file_name().to_string_lossy().into_owned();
         if entry.file_type().is_dir() {
+            if is_hidden_name(&name) {
+                found.ignored.push((relative, true));
+                entries.skip_current_dir();
+            }
             continue;
         }
-        let relative = entry.path().strip_prefix(root).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
-        let name = entry.file_name().to_string_lossy().into_owned();
-        // Ruling 31: a hidden file, a file of a hidden directory and a file under `node_modules` never reach a bundle.
-        if relative.split('/').any(|part| part.starts_with('.') || part == "node_modules") {
-            found.ignored.push(relative);
+        if is_hidden_name(&name) {
+            found.ignored.push((relative, false));
             continue;
         }
         let is_image = Path::new(&name)
@@ -156,7 +177,7 @@ fn walk(root: &Path) -> Result<Found, BuildError> {
         match name.strip_suffix(".md") {
             Some(id) if entry.depth() == 1 => found.topics.push((id.to_string(), relative)),
             _ if is_image => found.images.push(relative),
-            _ => found.ignored.push(relative),
+            _ => found.ignored.push((relative, false)),
         }
     }
     found.images.sort();
@@ -170,7 +191,7 @@ fn read_topic_file(app: &Path, package_dir: &Path, path: &Path, file: &str) -> R
     let canonical = check_package_file(app, package_dir, path).map_err(|refusal| refuse(format!("the file {}", refusal.reason)))?;
     let mut bytes = Vec::new();
     let limit = u64::try_from(MAX_BYTES).unwrap_or(u64::MAX).saturating_add(1);
-    std::fs::File::open(&canonical).and_then(|opened| opened.take(limit).read_to_end(&mut bytes)).map_err(io("read", &canonical))?;
+    std::fs::File::open(&canonical).and_then(|opened| opened.take(limit).read_to_end(&mut bytes)).map_err(io("read", file))?;
     if bytes.len() > MAX_BYTES {
         return Err(refuse("the file is more than 256 KiB".to_string()));
     }

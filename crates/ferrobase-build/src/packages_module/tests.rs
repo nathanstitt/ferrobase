@@ -20,8 +20,11 @@ fn ids() -> PackageIds {
     }
 }
 
+/// The request of a file: the list imports a settings component, the help module `notes/start` an image.
 fn file(package: &str, path: &str, setting: Option<&str>) -> Option<Step> {
+    let importer = if setting.is_some() { "ferrobase:packages" } else { "ferrobase:packages/help/notes/start" };
     Some(Step::File(FileRequest {
+        importer: importer.into(),
         package: package.into(),
         path: path.into(),
         dir: PathBuf::from("/app/packages/x"),
@@ -108,6 +111,55 @@ fn the_lazy_id_of_a_help_module_is_read_from_its_literal() {
     ] {
         assert_eq!(lazy_virtual_id(other), None, "{other}");
     }
+}
+
+/// Final pass (Task 7): the cross-package refusal of a help image names the help module that imports it, and the
+/// refusal of the settings component names `ferrobase:packages`. Twin: an image of the package's own help directory
+/// passes.
+#[test]
+fn a_cross_package_refusal_names_the_importing_module() {
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path().canonicalize().unwrap();
+    for file in ["packages/notes/help/a.png", "packages/extra/help/b.png", "packages/extra/x.tsx"] {
+        std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        std::fs::write(root.join(file), "x").unwrap();
+    }
+    let package = |name: &str| ClientPackage {
+        name: name.into(),
+        version: "1.0.0".into(),
+        dir: root.join("packages").join(name),
+        companion: None,
+        companion_missing: None,
+        routes: None,
+        nav: None,
+        settings: Vec::new(),
+        help: Some("help".into()),
+        native_modules: Vec::new(),
+        schema: None,
+        required_peers: Vec::new(),
+        help_tokens: BTreeMap::new(),
+        config_bools: Vec::new(),
+    };
+    let owners = ClientOwners::new(&root, &[package("notes"), package("extra")]).unwrap();
+    let ids = ids();
+    let request = |importer: &str, setting: Option<&str>| FileRequest {
+        importer: importer.into(),
+        package: "notes".into(),
+        path: "help/a.png".into(),
+        dir: root.join("packages/notes"),
+        companion: false,
+        setting: setting.map(String::from),
+    };
+    let help = request("ferrobase:packages/help/notes/start", None);
+    let target = root.join("packages/extra/help/b.png").display().to_string();
+    let Err(FileRefusal::Cross(error)) = ids.check(&root, &owners, &help, &target) else { panic!("the image of extra passed") };
+    assert!(error.to_string().contains(": ferrobase:packages/help/notes/start (package notes) imports"), "{error}");
+    let list = request("ferrobase:packages", Some("general"));
+    let target = root.join("packages/extra/x.tsx").display().to_string();
+    let Err(FileRefusal::Cross(error)) = ids.check(&root, &owners, &list, &target) else { panic!("the file of extra passed") };
+    assert!(error.to_string().contains(": ferrobase:packages (package notes) imports"), "{error}");
+    let own = root.join("packages/notes/help/a.png").display().to_string();
+    assert!(ids.check(&root, &owners, &help, &own).is_ok());
 }
 
 #[test]

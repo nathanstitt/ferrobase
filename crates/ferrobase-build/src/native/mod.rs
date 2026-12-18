@@ -778,11 +778,11 @@ impl Plugin for NativePlugin {
             return Err(self.refuse_as(NO_IMPORTER.to_string(), &shown()));
         }
         if is_hidden_without_extension(Path::new(file)) {
+            let shown = shown();
             let refusal = Refusal {
-                path: display(&self.app, Path::new(file)),
+                path: shown.clone(),
                 reason: "is a hidden file with no extension; it is no script and no import may load it".into(),
             };
-            let shown = shown();
             return Err(self.refused_file_as(NO_IMPORTER.to_string(), shown.clone(), &shown, refusal));
         }
         let ext = extension(file);

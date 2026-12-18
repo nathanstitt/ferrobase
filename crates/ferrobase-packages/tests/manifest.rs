@@ -131,8 +131,7 @@ fn help_tokens_name_a_string_setting() {
         "secure": {"type": "bool", "description": "x"},
     });
     let secrets = json!({"apiKey": {"description": "x"}});
-    let tokens =
-        |value: Value| with(&[("config", config.clone()), ("secrets", secrets.clone()), ("client", json!({"helpTokens": value}))]);
+    let tokens = |value: Value| with(&[("config", config.clone()), ("secrets", secrets.clone()), ("client", json!({"helpTokens": value}))]);
     let manifest = ok(&tokens(json!({"mail-host": {"setting": "mailHost"}})));
     let json = manifest.to_json().expect("json");
     assert!(json.contains(r#""helpTokens":{"mail-host":{"setting":"mailHost"}}}"#), "{json}");

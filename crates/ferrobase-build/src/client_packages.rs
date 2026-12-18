@@ -296,8 +296,8 @@ impl ClientOwners {
     }
 
     /// The name of the package at `index`.
-    pub(crate) fn name_at(&self, index: usize) -> &str {
-        self.packages.get(index).map_or("", |(name, _, _)| name.as_str())
+    pub(crate) fn name_at(&self, index: usize) -> Option<&str> {
+        self.packages.get(index).map(|(name, _, _)| name.as_str())
     }
 
     /// Ruling 7: whether the file `importer` (canonical) of package `from` may read `canonical`, which `specifier`

@@ -244,16 +244,9 @@ impl OneEntryPlugin {
         anyhow::anyhow!(error)
     }
 
-    /// The route file (as the table imports it) when `importer` is the lazy proxy of a file of the route table and
-    /// `specifier` is the source of that same file (`RouteState::source_of`: a file of a package outside the app has
-    /// its source outside the app).
+    /// See [`RouteState::lazy_route_file`].
     fn lazy_route_file(&self, importer: &str, specifier: &str) -> Option<String> {
-        let proxy = importer.strip_suffix(rolldown_common::LAZY_PROXY_QUERY)?;
-        if proxy != specifier {
-            return None;
-        }
-        let routes = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        routes.files.iter().find(|file| routes.source_of(&self.app, file) == Path::new(specifier)).cloned()
+        self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).lazy_route_file(&self.app, importer, specifier)
     }
 
     /// The module id of the route file `file` that the entry imports: the server-code guard first, then the rule of
@@ -704,11 +697,12 @@ impl Plugin for OneEntryPlugin {
         let ext = extension(file);
         // The second line of the read rule: no hidden file with no extension is ever loaded.
         if !args.id.starts_with('\0') && is_hidden_without_extension(Path::new(file)) {
+            let name = self.load_name(args.id);
             return Err(self.refused_file_as(
                 NO_IMPORTER.to_string(),
-                &self.load_name(args.id),
+                &name,
                 Refusal {
-                    path: display(&self.app, Path::new(file)),
+                    path: name.clone(),
                     reason: "is a hidden file with no extension; it is no script and no import may load it".into(),
                 },
             ));
@@ -1248,6 +1242,17 @@ impl RouteState {
     /// import of the file resolves to.
     pub(crate) fn source_of(&self, app: &Path, file: &str) -> PathBuf {
         crate::routes::route_source(app, &self.outside, Path::new(file))
+    }
+
+    /// The route file (as the table imports it) when `importer` is the lazy proxy of a file of the route table and
+    /// `specifier` is the source of that same file (a file of a package outside the app has its source outside the
+    /// app, [`RouteState::source_of`]); else `None`.
+    pub(crate) fn lazy_route_file(&self, app: &Path, importer: &str, specifier: &str) -> Option<String> {
+        let proxy = importer.strip_suffix(rolldown_common::LAZY_PROXY_QUERY)?;
+        if proxy != specifier {
+            return None;
+        }
+        self.files.iter().find(|file| self.source_of(app, file) == Path::new(specifier)).cloned()
     }
 }
 
@@ -1875,6 +1880,52 @@ fn canonical(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Final pass (Task 15): the lazy proxy of a route file maps to the file as the table imports it: a file of the
+    /// shell, and the `ferrobase:packages/file/…` name of a file of a package outside the app (its source is outside the
+    /// app). A proxy of another module, or a specifier that is not the proxy's own file, maps to nothing.
+    #[test]
+    fn the_lazy_proxy_of_a_route_file_maps_to_the_file_of_the_table() {
+        let app = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        for (root, file) in [(app.path(), "app/index.tsx"), (elsewhere.path(), "notes/routes/index.tsx")] {
+            std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            std::fs::write(root.join(file), "export default function X() { return null }\n").unwrap();
+        }
+        let notes = ClientPackage {
+            name: "notes".into(),
+            version: "1.0.0".into(),
+            dir: elsewhere.path().join("notes"),
+            companion: None,
+            companion_missing: None,
+            routes: Some("routes".into()),
+            nav: None,
+            settings: Vec::new(),
+            help: None,
+            native_modules: Vec::new(),
+            schema: None,
+            required_peers: Vec::new(),
+            help_tokens: BTreeMap::new(),
+            config_bools: Vec::new(),
+        };
+        let packages = [notes];
+        let scan = crate::routes::scan_routes_with(app.path(), ClientTarget::Web, &packages).unwrap();
+        let state = RouteState::of(app.path(), &scan, &packages).unwrap();
+        let proxy = |id: &str| format!("{id}{}", rolldown_common::LAZY_PROXY_QUERY);
+
+        let shell = app.path().join("app/index.tsx").display().to_string();
+        assert_eq!(state.lazy_route_file(app.path(), &proxy(&shell), &shell).as_deref(), Some("app/index.tsx"));
+        let foreign = elsewhere.path().join("notes/routes/index.tsx").display().to_string();
+        assert_eq!(
+            state.lazy_route_file(app.path(), &proxy(&foreign), &foreign).as_deref(),
+            Some("ferrobase:packages/file/notes/routes/index.tsx")
+        );
+        // The twins: no proxy, a proxy of another file, and a proxy of a file that is no route.
+        assert_eq!(state.lazy_route_file(app.path(), &shell, &shell), None);
+        assert_eq!(state.lazy_route_file(app.path(), &proxy(&foreign), &shell), None);
+        let other = app.path().join("lib/x.tsx").display().to_string();
+        assert_eq!(state.lazy_route_file(app.path(), &proxy(&other), &other), None);
+    }
 
     #[test]
     fn clear_output_removes_old_assets_and_the_index_only() {
