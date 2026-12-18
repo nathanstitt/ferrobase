@@ -164,6 +164,8 @@ fn the_derived_table_keeps_the_search_by_id_and_the_index_of_an_exists() {
     let filter = expr(json!({ "f": { "_in": [1, 2] } }));
     let sql = schema.collections[&items()].filter_sql("demo_items", &filter, &alice());
     assert!(sql.source.starts_with("(SELECT m.*,"), "{}", sql.source);
+    // Allowed text built from a variable: the statement joins the source and the condition that the filter compiler
+    // under test generates, to read the plan of the product's own statement.
     let plan = |rule: &str| -> Vec<String> {
         let text = format!(
             "EXPLAIN QUERY PLAN SELECT r.\"f\", r.\"_version\" FROM {} WHERE ({rule}) AND ({}) AND r.\"id\" IN (?, ?) ORDER BY r.\"id\" COLLATE BINARY",

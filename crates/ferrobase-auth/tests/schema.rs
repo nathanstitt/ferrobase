@@ -353,6 +353,8 @@ fn guard_survives_a_table_rebuild() {
     drop(db);
     let (db, _) = open_bare(dir.path());
     // The generator's rebuild sequence for `users`: a new table, a copy, a drop and a rename. The drop takes the triggers.
+    // Allowed text built from a variable: the new table's DDL is the database's own `users` DDL, read back from
+    // `sqlite_schema`, with the table renamed.
     let create: String = db
         .auth_read(|conn| conn.query_row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'users'", [], |r| r.get(0)))
         .expect("users DDL");

@@ -872,9 +872,9 @@ fn vacuum_into_a_file_is_refused_and_writes_no_file() {
     let target = fx._dir.path().join("copy.sqlite");
     let path = target.to_str().unwrap().to_string();
     let texts = [
-        ("VACUUM INTO lower(?)".to_string(), vec![SqlValue::Text(path.clone())]),
-        (format!("VACUUM INTO trim('{path}')"), Vec::new()),
-        (format!(" -- a comment\n /* and one more */ ; vacuum main INTO trim('{path}')"), Vec::new()),
+        ("VACUUM INTO lower(?)", vec![SqlValue::Text(path.clone())]),
+        ("VACUUM INTO trim(?)", vec![SqlValue::Text(path.clone())]),
+        (" -- a comment\n /* and one more */ ; vacuum main INTO trim(?)", vec![SqlValue::Text(path)]),
     ];
     for (text, params) in &texts {
         let error = fx.refused(text, params);
@@ -1101,6 +1101,9 @@ fn each_function_of_sqlite_is_in_the_allow_list_or_the_deny_list() {
     for (function, statement) in probes {
         let error = fx.refused(statement, &[]);
         assert_eq!(error.code, "forbidden_sql", "{function}: {}", error.message);
+        // The refusal is for the function, not for a wrong count of arguments.
+        assert!(!error.message.contains("wrong number of arguments"), "{function}: {}", error.message);
+        assert!(error.message.contains(function), "{function}: {}", error.message);
     }
 }
 

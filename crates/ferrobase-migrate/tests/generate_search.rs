@@ -358,6 +358,7 @@ fn a_migration_that_fails_after_the_fill_leaves_the_old_index() {
     db.execute_batch(&engine().names("notes_notes").check).expect("check");
     let q = ferrobase_data::read_text("word42", false).expect("text");
     let condition = engine().condition("notes_notes", &words().expect("index"), &q, ferrobase_data::Scope::All);
+    // Allowed text built from a variable: the condition is the SQL that the search engine under test generates.
     let found: String = db
         .query_row(
             &format!(r#"SELECT r."id" FROM "notes_notes" AS r WHERE {}"#, condition.text),

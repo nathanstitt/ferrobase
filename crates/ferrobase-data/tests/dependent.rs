@@ -622,6 +622,8 @@ fn a_dependent_query_searches_the_index_of_the_dependency() {
     let schema = schema();
     let rule = schema.collections[&notes()].rules.read.clone().unwrap();
     let (condition, params) = rule.to_sql(&schema, &notes(), &alice);
+    // Allowed text built from a variable: the condition is the SQL that the rule compiler under test generates, and the
+    // plan of the product's own statement is what the test reads.
     let sql = format!(
         "EXPLAIN QUERY PLAN SELECT r.\"id\", r.\"owner\", r.\"project\", r.\"title\", r.\"_version\" FROM \"dep_notes\" AS r WHERE ({condition}) ORDER BY r.\"id\" COLLATE BINARY LIMIT 10001"
     );

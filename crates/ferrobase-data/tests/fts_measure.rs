@@ -129,7 +129,7 @@ fn build(conn: &Connection) {
 
     let started = Instant::now();
     conn.execute_batch("BEGIN").expect("begin");
-    conn.execute_batch(&index_sql(TOKENIZE_WORDS, Some("2 3"))).expect("index");
+    conn.execute_batch(index_sql(TOKENIZE_WORDS, Some("2 3"))).expect("index");
     conn.execute(r#"INSERT INTO "_t:fts"("_t:fts") VALUES ('rebuild')"#, []).expect("fill");
     conn.execute_batch("COMMIT").expect("commit");
     let fill = started.elapsed();

@@ -16,3 +16,9 @@
 # A `RUSTFLAGS` environment variable replaces this setting; then add the flag to it.
 [target.aarch64-apple-darwin]
 rustflags = ["-C", "force-unwind-tables=no"]
+
+# No random input in tests: every proptest `Config::default()` (also in `proptest!` blocks and in each
+# `TestRunner::new(config)`) reads this seed, so a run draws the same cases each time. A test can still pick
+# another fixed seed in its own config. The tests that already use `deterministic_rng` are not changed.
+[env]
+PROPTEST_RNG_SEED = "1"

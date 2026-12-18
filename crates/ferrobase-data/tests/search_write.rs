@@ -56,7 +56,7 @@ fn a_replace_in_a_closure_keeps_an_index_equal() {
     let (rows, intact) = db
         .with_writer(|conn| -> rusqlite::Result<(i64, rusqlite::Result<usize>)> {
             conn.execute_batch(TABLE)?;
-            conn.execute_batch(&index_sql(TOKENIZE_WORDS, None))?;
+            conn.execute_batch(index_sql(TOKENIZE_WORDS, None))?;
             conn.execute(r#"INSERT INTO "t"("id", "title", "body") VALUES ('a', 'old words', NULL)"#, [])?;
             conn.execute(r#"INSERT OR REPLACE INTO "t"("id", "title", "body") VALUES ('a', 'new words', NULL)"#, [])?;
             let rows = conn.query_row(r#"SELECT count(*) FROM "t""#, [], |r| r.get(0))?;
@@ -73,7 +73,7 @@ fn a_replace_in_a_closure_keeps_an_index_equal() {
 fn with_index(db: &Database) {
     db.with_writer(|conn| -> rusqlite::Result<()> {
         conn.execute_batch(TABLE)?;
-        conn.execute_batch(&index_sql(TOKENIZE_WORDS, None))?;
+        conn.execute_batch(index_sql(TOKENIZE_WORDS, None))?;
         conn.execute(r#"INSERT INTO "t"("id", "title", "body") VALUES ('a', 'quick fox', NULL)"#, [])?;
         Ok(())
     })

@@ -40,7 +40,7 @@ const DROP_INDEX: &str = r#"
 fn setup(conn: &Connection, tokenize: &str, prefix: Option<&str>) {
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON").expect("pragmas");
     conn.execute_batch(TABLES).expect("tables");
-    conn.execute_batch(&index_sql(tokenize, prefix)).expect("index");
+    conn.execute_batch(index_sql(tokenize, prefix)).expect("index");
 }
 
 /// An in-memory database with the tables `p` and `t`, the index `_t:fts` and its three triggers.
@@ -114,7 +114,7 @@ fn f1_fts5_is_compiled_in_and_the_three_tokenizers_make_a_table() {
     // An unknown tokenizer fails, so the loop above proves the three names.
     let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch(TABLES).expect("tables");
-    let error = conn.execute_batch(&index_sql("nosuch", None)).expect_err("an unknown tokenizer fails");
+    let error = conn.execute_batch(index_sql("nosuch", None)).expect_err("an unknown tokenizer fails");
     println!("unknown tokenizer: {error}");
 }
 
@@ -315,19 +315,20 @@ fn f8_the_doc_layout_behaves_as_the_id_primary_key() {
 /// The rebuild of `t` that a migration makes: a new table, a copy, a drop and a rename. The copy names
 /// `_doc` when `keep_doc` is true.
 fn rebuild_t(conn: &Connection, keep_doc: bool) {
-    let columns = if keep_doc {
-        r#""id", "title", "body", "p", "_version", "_seq", "_doc""#
-    } else {
-        r#""id", "title", "body", "p", "_version", "_seq""#
-    };
-    conn.execute_batch(&format!(
+    let rebuild = if keep_doc {
         r#"CREATE TABLE "t_new" ("id" TEXT NOT NULL UNIQUE, "title" TEXT, "body" TEXT, "p" TEXT REFERENCES "p"("id") ON DELETE CASCADE,
                "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0, "_doc" INTEGER PRIMARY KEY) STRICT;
-           INSERT INTO "t_new"({columns}) SELECT {columns} FROM "t" ORDER BY "_doc";
+           INSERT INTO "t_new"("id", "title", "body", "p", "_version", "_seq", "_doc") SELECT "id", "title", "body", "p", "_version", "_seq", "_doc" FROM "t" ORDER BY "_doc";
            DROP TABLE "t";
            ALTER TABLE "t_new" RENAME TO "t";"#
-    ))
-    .expect("rebuild");
+    } else {
+        r#"CREATE TABLE "t_new" ("id" TEXT NOT NULL UNIQUE, "title" TEXT, "body" TEXT, "p" TEXT REFERENCES "p"("id") ON DELETE CASCADE,
+               "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0, "_doc" INTEGER PRIMARY KEY) STRICT;
+           INSERT INTO "t_new"("id", "title", "body", "p", "_version", "_seq") SELECT "id", "title", "body", "p", "_version", "_seq" FROM "t" ORDER BY "_doc";
+           DROP TABLE "t";
+           ALTER TABLE "t_new" RENAME TO "t";"#
+    };
+    conn.execute_batch(rebuild).expect("rebuild");
 }
 
 fn schema_objects(conn: &Connection) -> Vec<String> {
@@ -376,7 +377,7 @@ fn f10_the_objects_are_made_filled_and_dropped_in_one_transaction() {
     conn.execute_batch(r#"INSERT INTO "t"("id", "title") VALUES ('a', 'red fox'), ('b', 'blue cat')"#).expect("rows");
 
     conn.execute_batch("BEGIN").expect("begin");
-    conn.execute_batch(&index_sql(TOKENIZE_WORDS, Some("2 3"))).expect("create");
+    conn.execute_batch(index_sql(TOKENIZE_WORDS, Some("2 3"))).expect("create");
     conn.execute_batch(r#"CREATE TABLE "between" ("id" TEXT PRIMARY KEY NOT NULL) STRICT"#).expect("create table");
     conn.execute_batch(r#"INSERT INTO "_t:fts"("_t:fts") VALUES ('rebuild')"#).expect("rebuild");
     assert!(intact(&conn));
@@ -386,7 +387,7 @@ fn f10_the_objects_are_made_filled_and_dropped_in_one_transaction() {
     assert_eq!(schema_objects(&conn), ["table:between", "table:p", "table:t"]);
 
     conn.execute_batch("BEGIN").expect("begin");
-    conn.execute_batch(&index_sql(TOKENIZE_WORDS, Some("2 3"))).expect("create");
+    conn.execute_batch(index_sql(TOKENIZE_WORDS, Some("2 3"))).expect("create");
     conn.execute_batch(r#"INSERT INTO "_t:fts"("_t:fts") VALUES ('rebuild')"#).expect("rebuild");
     conn.execute_batch("COMMIT").expect("the commit passes");
     assert!(intact(&conn));

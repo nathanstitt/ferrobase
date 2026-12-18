@@ -323,15 +323,26 @@ fn foreign_keys_on_with_only_a_set_null_child_nulls_the_column_and_the_commit_su
 /// Sequence 1 with foreign keys on and one referencing table: the rows vanish or turn null, and the commit succeeds.
 fn assert_single_child_rebuild(action: &str) {
     let conn = ferrobase_data::connection::open_in_memory().expect("open");
-    conn.execute_batch(&format!(
-        "PRAGMA foreign_keys = ON;
+    let setup = match action {
+        "ON DELETE CASCADE" => {
+            "PRAGMA foreign_keys = ON;
          CREATE TABLE parent(id TEXT PRIMARY KEY, v TEXT);
-         CREATE TABLE child(id TEXT PRIMARY KEY, parent TEXT REFERENCES parent(id) {action});
+         CREATE TABLE child(id TEXT PRIMARY KEY, parent TEXT REFERENCES parent(id) ON DELETE CASCADE);
          INSERT INTO parent VALUES ('p1', 'a');
          INSERT INTO child VALUES ('c1', 'p1');
          BEGIN; PRAGMA defer_foreign_keys = ON;"
-    ))
-    .expect("setup");
+        }
+        "ON DELETE SET NULL" => {
+            "PRAGMA foreign_keys = ON;
+         CREATE TABLE parent(id TEXT PRIMARY KEY, v TEXT);
+         CREATE TABLE child(id TEXT PRIMARY KEY, parent TEXT REFERENCES parent(id) ON DELETE SET NULL);
+         INSERT INTO parent VALUES ('p1', 'a');
+         INSERT INTO child VALUES ('c1', 'p1');
+         BEGIN; PRAGMA defer_foreign_keys = ON;"
+        }
+        other => panic!("no static setup for {other}"),
+    };
+    conn.execute_batch(setup).expect("setup");
     plain_rebuild(&conn);
     let after_rebuild = strings(&conn, "SELECT id || '/' || ifnull(parent, 'NULL') FROM child");
     if action.contains("CASCADE") {
