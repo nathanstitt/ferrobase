@@ -1,0 +1,28 @@
+[package]
+name = "ferrobase-listen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "The listen layer of the package protocols: plain and TLS connections, the caps, the throttle, the idle limit and the stop."
+
+[features]
+# The probes of the handshakes (`handshakes_started`, `waiting_for_place`) go behind this feature (ruling 24).
+test-support = []
+
+[dependencies]
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+# The cap of open connections (`ConnCap`) and the TLS of a mail listener (`MailTls`, `TlsInfo`).
+ferrobase-tls = { path = "../ferrobase-tls" }
+# The clock that spaces the `warn` lines of the cap.
+ferrobase-data = { path = "../ferrobase-data" }
+
+[dev-dependencies]
+ferrobase-listen = { path = ".", features = ["test-support"] }
+ferrobase-testlog = { path = "../ferrobase-testlog" }
+
+[lints]
+workspace = true

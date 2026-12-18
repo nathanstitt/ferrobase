@@ -1796,6 +1796,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrobase-listen"
+version = "0.0.1"
+dependencies = [
+ "ferrobase-data",
+ "ferrobase-listen",
+ "ferrobase-testlog",
+ "ferrobase-tls",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ferrobase-log"
 version = "0.0.1"
 dependencies = [
