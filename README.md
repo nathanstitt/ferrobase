@@ -364,7 +364,7 @@ The dev output can hold absolute paths of your machine. It never leaves the mach
 - One build at a time and one backend procedure at a time.
 - At most 32 dev sockets. The server keeps the last 64 updates; a page that asks for an older one reloads.
 - No time limit and no memory limit for a dev build; `ferrobase build` has them.
-- A change in `node_modules` that the lock file does not show, a change of a package that is a link in `node_modules`, and a change of the Ferrobase binary need a new start.
+- A change in `node_modules` that the lock file does not show, a change of a package that is a link in `node_modules`, and a change of the Ferrobase binary need a new start. A link that you make by hand in `node_modules` (for example to the client companion of a Rust package) is not watched: `dev` sees it only when `package.json` changes, so restart `dev` after you make it.
 - A page that was open during a restart of `ferrobase dev` reloads when its socket connects again.
 - Fast Refresh does not keep the state of the page through a change of the root layout, of a module that the entry imports with no component file between, of a file whose importers lead to the entry with no boundary (for example a route file that exports a component and another value), or of the module that opens the sync connection: these reload the page. A change of the hooks of a component starts the state of that component again.
 - A change of a module runs it again: a side effect at load (a timer, a global listener) runs again too, unless the module removes it in `import.meta.hot.dispose`.

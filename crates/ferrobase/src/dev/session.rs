@@ -924,6 +924,8 @@ pub struct DevSession {
     watch_control: Arc<dyn WatchControl>,
     /// The directories that the watcher watches besides the app: the linked packages and the companions that are roots.
     held: BTreeSet<PathBuf>,
+    /// A wanted directory is not in `held` (its `add_root` failed): the next batch scans the roots again.
+    roots_pending: bool,
     /// The schema version of the last backend that started (it stays when no backend runs after a failure): a new
     /// backend with another version is rule 3 of spec 10 (review of Task 24).
     last_version: String,
@@ -1528,6 +1530,7 @@ impl DevSession {
             client_moved: false,
             watch_control,
             held,
+            roots_pending: false,
             inputs,
             settings,
             auth,
@@ -2260,7 +2263,8 @@ impl DevSession {
         let started = Instant::now();
         // Before the merge: the merge turns the `Delete` of a link to a package into the `Delete` of each module below
         // it, and the link itself is the change that the re-scan needs.
-        let rescan = self.rescan_wanted(waiting.iter().flatten());
+        // A directory that the watcher could not watch is tried again by the next batch, whatever its change.
+        let rescan = self.roots_pending || self.rescan_wanted(waiting.iter().flatten());
         let changes = merge(waiting, &self.known());
         let classified: Vec<(FileChange, Classes)> = changes
             .into_iter()
@@ -2298,10 +2302,14 @@ impl DevSession {
             Some(new) => self.restart(new).await,
             None => false,
         };
-        // After the restart, which would replace the event: the batch is a batch error of the kind `backend` that names the
-        // directory. The directory is not held, so the next re-scan tries it again.
+        // The batch is a batch error of the kind `backend` that names the directory. The event of the restart (if any) is
+        // kept: both are emitted, the failure last. The directory is not held, so the next batch tries it again.
+        let mut watch_event = None;
         if let Some(message) = watch_failure {
+            let restart_event = self.backend_event.take();
             self.backend_failed_with(message);
+            watch_event = self.backend_event.take();
+            self.backend_event = restart_event;
         }
         match web {
             Ok((task, css_changed)) => self.good(changed.clone(), classes, task.as_ref(), css_changed, schema_changed, started).await,
@@ -2309,6 +2317,9 @@ impl DevSession {
         }
         // The event of the web task first, then that of the backend procedure (the order of the steps of spec 15).
         if let Some(event) = self.backend_event.take() {
+            self.emit(event);
+        }
+        if let Some(event) = watch_event {
             self.emit(event);
         }
         // The tasks of the native engines (5e) run in their worker, after the web frames and the backend procedure
@@ -2341,7 +2352,11 @@ impl DevSession {
     /// The re-scan of ruling 17: the roots of the package set now (`WatchRoots::of_set` over the client packages of the
     /// last good load), the difference with the roots that the watcher holds, and the layout of the classes. One `info`
     /// line `linked_packages_changed` for a scan that changed the roots. A directory that cannot be watched is an error
-    /// that names it; it is not held, so the next re-scan tries it again.
+    /// that names it; it is not held, so the next batch (of any kind) tries it again.
+    ///
+    /// A companion that cannot be watched when the session starts fails the start of `dev` (the first re-scan returns the
+    /// error): there is no running session whose error screen could say it, and the person fixes the directory and starts
+    /// again. In a running session the same failure is a batch error and the session goes on.
     ///
     /// # Errors
     ///
@@ -2384,6 +2399,7 @@ impl DevSession {
                 "linked_packages_changed: the watched package directories changed"
             );
         }
+        self.roots_pending = failure.is_some();
         failure.map_or(Ok(()), Err)
     }
 
@@ -2823,7 +2839,9 @@ impl DevSession {
                 let links = self.layout.link_map();
                 let changes: Vec<FileChange> = classified
                     .iter()
-                    .map(|(change, c)| (FileChange { path: links.module_path(&change.path, &modules), kind: change.kind }, c))
+                    .flat_map(|(change, c)| {
+                        links.module_paths(&change.path, &modules).into_iter().map(move |path| (FileChange { path, kind: change.kind }, c))
+                    })
                     .filter(|(change, c)| {
                         c.web
                             && (modules.contains(&change.path) || (change.kind != ChangeKind::Delete && !DevWeb::native_only(&change.path)))

@@ -718,7 +718,9 @@ impl NativeWorker {
                 .iter()
                 // A file of a package that comes from outside the app is a module under its path through the link or
                 // under its real path: the change goes under the id that the engine has.
-                .map(|(change, c)| (FileChange { path: links.module_path(&change.path, &modules), kind: change.kind }, c))
+                .flat_map(|(change, c)| {
+                    links.module_paths(&change.path, &modules).into_iter().map(move |path| (FileChange { path, kind: change.kind }, c))
+                })
                 // A file of `public/` is also of the class Web (web code can import it), but no work of a native engine
                 // unless the engine's graph has it.
                 .filter(|(change, c)| {

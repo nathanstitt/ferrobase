@@ -37,6 +37,10 @@ pub struct CompanionRoot {
     pub npm: String,
     /// The name of the package that the companion serves (its entry in [`Layout::client`]).
     pub package: String,
+    /// The real directory is inside the app: the app watch has its files, so no root is added. Its files still get the
+    /// client rules (a new route file is a Routes change), as those of a link to a place inside the app do
+    /// ([`Layout::inside`]).
+    pub inside: bool,
 }
 
 /// What the session knows about the app's files, for the classes.
@@ -114,21 +118,16 @@ impl LinkMap {
     /// The path of the file `path` as an engine's graph names its module. A file that a package brings from a directory
     /// outside the app (a linked package, a companion that is a root) has the module id of its path through the link when
     /// the entry imports it, and its real path when another file of the package imports it by a relative path. A change
-    /// event has the real path: the id in `modules` that names the file, else `path`.
+    /// event has the real path: each id in `modules` that names the file (a file can be a module under both ids, and both
+    /// must change), else `path`.
     #[must_use]
-    pub fn module_path(&self, path: &Path, modules: &BTreeSet<PathBuf>) -> PathBuf {
-        if modules.contains(path) {
-            return path.to_path_buf();
+    pub fn module_paths(&self, path: &Path, modules: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+        let through_links = self.0.iter().filter_map(|(dir, link)| path.strip_prefix(dir).ok().map(|rest| link.join(rest)));
+        let mut ids: Vec<PathBuf> = std::iter::once(path.to_path_buf()).chain(through_links).filter(|id| modules.contains(id)).collect();
+        if ids.is_empty() {
+            ids.push(path.to_path_buf());
         }
-        for (dir, link) in &self.0 {
-            if let Ok(rest) = path.strip_prefix(dir) {
-                let through_link = link.join(rest);
-                if modules.contains(&through_link) {
-                    return through_link;
-                }
-            }
-        }
-        path.to_path_buf()
+        ids
     }
 }
 
@@ -374,6 +373,7 @@ mod tests {
                 link: "/w/app/node_modules/@acme/notes-client".into(),
                 npm: "@acme/notes-client".into(),
                 package: "notes".into(),
+                inside: false,
             }],
             app: "/w/app".into(),
             linked: vec![("/w/linked/notes".into(), "notes".into())],
@@ -728,14 +728,19 @@ mod tests {
         let through_link = PathBuf::from("/w/app/packages/notes/routes/x.tsx");
         let by_link: BTreeSet<PathBuf> = [through_link.clone()].into();
         let by_real: BTreeSet<PathBuf> = [real_route.clone()].into();
-        assert_eq!(layout.module_path(&real_route, &by_link), through_link);
-        assert_eq!(layout.module_path(&real_route, &by_real), real_route);
-        assert_eq!(layout.module_path(&real_route, &BTreeSet::new()), real_route, "no module: the path as it is");
+        assert_eq!(layout.module_paths(&real_route, &by_link), std::slice::from_ref(&through_link));
+        assert_eq!(layout.module_paths(&real_route, &by_real), std::slice::from_ref(&real_route));
+        let both: BTreeSet<PathBuf> = [through_link.clone(), real_route.clone()].into();
+        assert_eq!(layout.module_paths(&real_route, &both), [real_route.clone(), through_link], "both modules change");
+        assert_eq!(layout.module_paths(&real_route, &BTreeSet::new()), [real_route], "no module: the path as it is");
         let companion = PathBuf::from("/w/companion/notes-client/routes/x.tsx");
         let linked_companion: BTreeSet<PathBuf> = [PathBuf::from("/w/app/node_modules/@acme/notes-client/routes/x.tsx")].into();
-        assert_eq!(layout.module_path(&companion, &linked_companion), PathBuf::from("/w/app/node_modules/@acme/notes-client/routes/x.tsx"));
+        assert_eq!(
+            layout.module_paths(&companion, &linked_companion),
+            [PathBuf::from("/w/app/node_modules/@acme/notes-client/routes/x.tsx")]
+        );
         let elsewhere = PathBuf::from("/w/app/lib/a.ts");
-        assert_eq!(layout.module_path(&elsewhere, &by_link), elsewhere);
+        assert_eq!(layout.module_paths(&elsewhere, &by_link), [elsewhere]);
     }
 
     #[test]

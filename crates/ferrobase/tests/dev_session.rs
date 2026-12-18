@@ -1526,7 +1526,11 @@ async fn a_help_edit_rebuilds_the_module() {
     ]]);
     assert_eq!(next_action(&mut h).await, Action::Reload);
     let text = packages_text(&mut h).await;
-    assert!(text.contains("HELP_BODY_THREE") && text.contains("pixel"), "{text}");
+    assert!(text.contains("HELP_BODY_THREE"), "{text}");
+    // The markdown source names `images/pixel.png`; the asset is what the build emits for the file.
+    let asset = text.split('"').find(|part| part.contains("/assets/pixel")).unwrap_or_else(|| panic!("no asset URL in {text}"));
+    let (status, _) = h.get(asset).await;
+    assert_eq!(status, 200, "{asset}");
     h.stop().await;
 }
 
@@ -1667,10 +1671,11 @@ async fn a_root_that_cannot_be_watched_is_a_backend_error_and_the_next_batch_tri
     assert!(message.contains(real.to_str().unwrap()), "{message}");
     assert_eq!(h.watch.take(), [WatchCall::Add(real.clone())]);
     h.watch.fail_add(&real, false);
-    let package = h.read("package.json");
-    h.send_one(h.write("package.json", &format!("{package}\n")));
+    // A plain file change is no re-scan batch, and it still tries the directory again.
+    let env = h.read("lib/env.ts");
+    h.send_one(h.write("lib/env.ts", &format!("{env}\n")));
     next_action(&mut h).await;
-    assert_eq!(h.watch.take(), [WatchCall::Add(real)], "the next re-scan tries the directory again");
+    assert_eq!(h.watch.take(), [WatchCall::Add(real)], "the next batch tries the directory again");
     h.stop().await;
 }
 
@@ -1695,7 +1700,9 @@ const FBCLIENT_PACKAGE_JSON: &str =
     r#"{ "name": "fixture-dev", "private": true, "version": "0.0.0", "type": "module", "ferrobase": { "packages": ["fbclient"] } }"#;
 
 /// A session whose app has a `node_modules/@ferrobase` of its own (the copy links the example's, which a test must not
-/// write into), a sibling directory that holds the companion of `fbclient`, and no link to it yet.
+/// write into), `fbclient` in the package set, a copy of its companion in `node_modules` (a store: no root, so the session
+/// starts with the package set that has `fbclient` and no watched companion), and a sibling directory with the companion
+/// that a test links in place of the copy.
 async fn start_with_companion() -> (Harness, PathBuf, PathBuf) {
     let (dir, app, data) = dev::copy_app(&fixture(), &client_added());
     let scope = app.join("node_modules/@ferrobase");
@@ -1709,8 +1716,12 @@ async fn start_with_companion() -> (Harness, PathBuf, PathBuf) {
     let sibling = dev::private_tempdir();
     copy_companion(sibling.path());
     let real = sibling.path().canonicalize().unwrap();
+    let link = app.join("node_modules/@ferrobase/fbclient-client");
+    copy_companion(&link);
+    std::fs::write(app.join("package.json"), FBCLIENT_PACKAGE_JSON).unwrap();
     let h = web_only(Harness::start_on(&app, &data, vec![dir, sibling], |options| options.fast_refresh = true).await);
     let link = h.path("node_modules/@ferrobase/fbclient-client");
+    assert_eq!(h.watch.take(), [], "a companion in a store is no root");
     (h, link, real)
 }
 
@@ -1724,15 +1735,17 @@ async fn a_linked_companion_is_picked_up() {
     use ferrobase::dev::change::{ChangeKind, FileChange};
 
     let (mut h, link, real) = start_with_companion().await;
+    // The person replaces the copy by a link: no event, as nothing under `node_modules` is watched.
+    std::fs::remove_dir_all(&link).unwrap();
     std::os::unix::fs::symlink(&real, &link).unwrap();
-    // The twin: a change of a file that is no input of the package set.
+    // The twin: `fbclient` is in the package set, so a session that looked again at each batch would add the root now.
     let env = h.read("lib/env.ts");
     h.send_one(h.write("lib/env.ts", &format!("{env}\n")));
     next_action(&mut h).await;
     assert_eq!(h.watch.take(), [], "a link with no change of package.json is not picked up");
 
-    h.send_one(h.write("package.json", FBCLIENT_PACKAGE_JSON));
-    assert_eq!(next_action(&mut h).await, Action::Reload);
+    h.send_one(h.write("package.json", &format!("{FBCLIENT_PACKAGE_JSON}\n")));
+    next_action(&mut h).await;
     assert_eq!(h.watch.take(), [WatchCall::Add(real.clone())]);
     let (_, entry) = h.get("/assets/entry.js").await;
     assert!(entry.contains("\"/app/fbclient/index.tsx\""), "{entry}");

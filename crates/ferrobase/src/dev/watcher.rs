@@ -83,7 +83,7 @@ impl WatchRoots {
     /// As [`WatchRoots::of`].
     pub fn of_set(app: &Path, data: &Path, client: &[ferrobase_build::ClientPackage]) -> anyhow::Result<WatchRoots> {
         let mut roots = WatchRoots::of(app, data)?;
-        roots.companions = companion_roots(&roots.app, client).into_iter().map(|companion| companion.dir).collect();
+        roots.companions = companion_roots(&roots.app, client).into_iter().filter(|c| !c.inside).map(|companion| companion.dir).collect();
         Ok(roots)
     }
 
@@ -94,9 +94,10 @@ impl WatchRoots {
     }
 }
 
-/// The real directory of each installed companion of `client` that a person can edit: not inside the app (the app root
-/// has the watch) and not below a `node_modules` (a store changes only by an install, which changes `package.json` or
-/// the lockfile). A companion that cannot be made canonical is left out: the build says why.
+/// The real directory of each installed companion of `client` that a person can edit: not below a `node_modules` (a store
+/// changes only by an install, which changes `package.json` or the lockfile). One inside the app is listed with
+/// `inside` (the app root has the watch, so it is no added root, but its files get the client rules). A companion that
+/// cannot be made canonical is left out: the build says why.
 pub(crate) fn companion_roots(app: &Path, client: &[ferrobase_build::ClientPackage]) -> Vec<CompanionRoot> {
     let mut roots: Vec<CompanionRoot> = client
         .iter()
@@ -104,8 +105,9 @@ pub(crate) fn companion_roots(app: &Path, client: &[ferrobase_build::ClientPacka
         .filter_map(|package| {
             let npm = package.companion.clone()?;
             let dir = package.dir.canonicalize().ok()?;
-            let watched = !dir.starts_with(app) && !dir.components().any(|part| part.as_os_str() == "node_modules");
-            watched.then(|| CompanionRoot { dir, link: package.dir.clone(), npm, package: package.name.clone() })
+            let editable = !dir.components().any(|part| part.as_os_str() == "node_modules");
+            let inside = dir.starts_with(app);
+            editable.then(|| CompanionRoot { dir, link: package.dir.clone(), npm, package: package.name.clone(), inside })
         })
         .collect();
     roots.sort_by(|a, b| a.dir.cmp(&b.dir));
@@ -236,7 +238,9 @@ impl WatchControl for Roots {
             handler.files.retain(|file, _| !file.starts_with(dir));
             handler.tagged.retain(|tagged, _| !tagged.starts_with(dir));
         }
-        // The library watcher joins its thread when it is dropped; the handler lock is free by then.
+        // Dropping the watcher stops its stream and joins the stream thread. The debouncer thread is only told to stop: it
+        // can still call the handler once, and the root filter of the handler leaves that event out. The handler lock is
+        // free here.
         drop(watcher);
         Ok(())
     }
@@ -744,12 +748,15 @@ mod tests {
             client_package("js", app.join("packages/js"), None, false),
         ];
         let roots = companion_roots(&app, &client);
-        assert_eq!(roots.len(), 1, "{roots:?}");
+        // Sorted by directory: the one inside the app has the app's client rules but is no added root.
+        assert_eq!(roots.len(), 2, "{roots:?}");
+        let (inside_root, developed_root) = if roots[0].inside { (&roots[0], &roots[1]) } else { (&roots[1], &roots[0]) };
+        assert_eq!((inside_root.package.as_str(), inside_root.inside), ("inside", true));
         assert_eq!(
-            (roots[0].dir.clone(), roots[0].npm.as_str(), roots[0].package.as_str()),
-            (developed.clone(), "@acme/developed", "developed")
+            (developed_root.dir.clone(), developed_root.npm.as_str(), developed_root.package.as_str(), developed_root.inside),
+            (developed.clone(), "@acme/developed", "developed", false)
         );
-        assert_eq!(roots[0].link, app.join("node_modules/@acme/developed"));
+        assert_eq!(developed_root.link, app.join("node_modules/@acme/developed"));
         std::fs::create_dir_all(app.join("packages")).unwrap();
         let set = WatchRoots::of_set(&app, &base.join("data"), &client).unwrap();
         assert_eq!(set.held(), BTreeSet::from([developed.clone()]));
