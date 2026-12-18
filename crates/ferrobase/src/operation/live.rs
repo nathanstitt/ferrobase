@@ -1419,3 +1419,49 @@ fn drain_limit() -> Duration {
     }
     DRAIN_LIMIT
 }
+
+#[cfg(test)]
+mod tests {
+    use ferrobase_packages::npm::{Integrity, Store, UnpackLimits, fake::tgz};
+
+    use super::*;
+
+    /// The `RunGuard` of an operation task that its runtime drops when it shuts down: the trim runs with no panic and no
+    /// wait on the runtime, and the one-run mutex is free after it; on a multi-thread runtime and on a current-thread one.
+    #[test]
+    fn a_run_guard_dropped_while_the_runtime_shuts_down_trims() {
+        for multi in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+            let (data, app) = (dir.path().join("data"), dir.path().join("app"));
+            std::fs::create_dir_all(data.join("db")).unwrap();
+            std::fs::create_dir_all(&app).unwrap();
+            ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap().execute_batch("CREATE TABLE other (x INTEGER)").unwrap();
+            let store = Store::open(&data).unwrap();
+            let bytes = tgz(&[(String::from("package.json"), br#"{"name":"x","version":"1.0.0"}"#.to_vec())]);
+            let integrity = Integrity::of_bytes(&bytes);
+            store.put(&integrity, &bytes, &UnpackLimits { max_bytes: 1 << 20, max_entries: 100 }).unwrap();
+
+            let runtime = if multi {
+                tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+            } else {
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+            };
+            let one_run = OneRun::new();
+            let mut guard = RunGuard::new(one_run.try_take(HOLDER_OPERATION).unwrap());
+            guard.trim = Some((app.clone(), data.clone()));
+            let (held, holding) = tokio::sync::oneshot::channel();
+            runtime.spawn(async move {
+                let _guard = guard;
+                let _ = held.send(());
+                std::future::pending::<()>().await;
+            });
+            runtime.block_on(holding).unwrap();
+            assert!(store.contains(&integrity), "multi {multi}: the guard is held");
+            assert!(one_run.try_take(HOLDER_OPERATION).is_err(), "multi {multi}: the mutex is held");
+            drop(runtime);
+            assert!(!store.contains(&integrity), "multi {multi}: the guard trimmed as the runtime shut down");
+            assert!(one_run.try_take(HOLDER_OPERATION).is_ok(), "multi {multi}: the mutex is free after the trim");
+        }
+    }
+}

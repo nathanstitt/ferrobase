@@ -1494,6 +1494,30 @@ mod tests {
         assert!(!store.contains(&integrity), "the dropped plan trims the entry that no lock row names");
     }
 
+    /// A guard that a task holds when its runtime shuts down (the drop of the runtime drops the task) trims, with no panic
+    /// and no wait on the runtime: on a multi-thread runtime and on a current-thread one.
+    #[test]
+    fn a_guard_dropped_while_the_runtime_shuts_down_trims() {
+        for multi in [true, false] {
+            let (_dir, data, app, store, integrity) = data_with_a_fetched_entry();
+            let runtime = if multi {
+                tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+            } else {
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+            };
+            let (held, holding) = tokio::sync::oneshot::channel();
+            runtime.spawn(async move {
+                let _trim = PlanTrim { app_dir: &app, data: &data, with_npm: true, goes_on: false };
+                let _ = held.send(());
+                std::future::pending::<()>().await;
+            });
+            runtime.block_on(holding).unwrap();
+            assert!(store.contains(&integrity), "multi {multi}: the guard is held");
+            drop(runtime);
+            assert!(!store.contains(&integrity), "multi {multi}: the guard trimmed as the runtime shut down");
+        }
+    }
+
     /// `plan_step` itself: its future is dropped while the registry holds the first request of the plan (the packument of
     /// the asked package), and the drop trims the store entry that no lock row names. So the guard exists before the plan's
     /// first await on the registry.
