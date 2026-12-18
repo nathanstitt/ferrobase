@@ -2761,7 +2761,14 @@ impl Connection {
             record_failure("result_too_large", &body.message);
             ServerMessage::CallResult { id: id.clone(), ok: false, value: None, seq: None, error: Some(body) }
         };
-        let waits_for = seq.filter(|seq| self.session.as_ref().is_some_and(|session| *seq > session.last_commit));
+        // The caller of the call is gone (the recheck before a write failed): the connection closes with 4003 after this
+        // answer (spec 8.2 step 6), also when no revoke reached the hub. The answer does not wait for its commit frame: this
+        // connection closes, and the client stops with its session.
+        let session_ended = matches!(&frame, ServerMessage::CallResult { error: Some(body), .. } if body.code == "session_ended");
+        if session_ended {
+            self.close_with = Some((CLOSE_SESSION_ENDED, "session_ended"));
+        }
+        let waits_for = seq.filter(|seq| !session_ended && self.session.as_ref().is_some_and(|session| *seq > session.last_commit));
         let out = match (waits_for, self.session.as_mut()) {
             (Some(seq), Some(session)) => {
                 // The call stays in flight (its id and its place) until `release_held` queues the answer.

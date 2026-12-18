@@ -257,6 +257,30 @@ async fn an_impersonation_call_whose_actor_ended_is_refused() {
     assert_eq!(calls.requests().len(), 1);
 }
 
+/// A session that ends while a call runs, with no revoke message to the hub: the call service answers `session_ended`
+/// (its recheck failed), and the hub closes the connection with 4003 after the answer (spec 8.2 step 6). The twin: another
+/// failure of a function does not close the connection.
+#[tokio::test]
+async fn a_call_that_ends_with_session_ended_closes_the_connection() {
+    let calls = FakeCalls::new();
+    let gone = CallAnswer { outcome: Err(ErrorBody::new("session_ended", "the session has ended".into())), seq: None };
+    calls.answer("notes.gone", FunctionScope::Write, gone);
+    let failed = CallAnswer { outcome: Err(ErrorBody::new("rejected", "no".into())), seq: None };
+    calls.answer("notes.fail", FunctionScope::Write, failed);
+    let server = serve(&calls).await;
+    let mut twin = Client::connect(server.port, &test_id("alice")).await;
+    twin.send(call("c1", "notes.fail")).await;
+    assert_eq!(refusal(&twin.next().await, "c1"), "rejected");
+    twin.send(call("c2", "notes.fail")).await;
+    assert_eq!(refusal(&twin.next().await, "c2"), "rejected", "the connection stays open after a failed call");
+
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    client.send(call("c1", "notes.gone")).await;
+    assert_eq!(refusal(&client.next().await, "c1"), "session_ended");
+    // A ping that gets a pong shows an open connection: the assertion fails at once, with no wait for a close.
+    assert_eq!(client.close_before_pong().await, Some(4003), "the connection closes");
+}
+
 const ONE_NOTE: &str = "n0";
 
 fn insert_note(name: &str) -> Value {

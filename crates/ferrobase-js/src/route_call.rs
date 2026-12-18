@@ -391,8 +391,9 @@ fn server_error() -> RouteResponse {
     error_response(500, "server_error", SERVER_ERROR_MESSAGE, None, None)
 }
 
-/// The answer of ruling 13 for a call that ended with `error` and no head.
-pub(crate) fn answer_of(error: &CallError) -> RouteResponse {
+/// The answer of ruling 13 for a call that ended with `error` and no head: the one map of the codes that a client may see.
+/// The call service of the sync socket reads the same map, and drops the status.
+pub fn answer_of(error: &CallError) -> RouteResponse {
     let (code, reason, field, message) = match error {
         CallError::Thrown { code: Some(code), reason, field, message, .. } => (code, reason, field, message),
         // The thread of a call that is pinned to its generation ended before the call started, and a table that does not

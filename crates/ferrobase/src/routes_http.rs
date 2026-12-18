@@ -227,10 +227,16 @@ impl RouteCaller for AuthRouteCaller {
                 }
             };
             // The call reads the caller again before each write: the check holds the token for the life of the call.
-            let recheck = Recheck(Arc::new(TokenCheck { authenticator: self.authenticator.clone(), token: Zeroizing::new(token_text) }));
+            let recheck = recheck_of(self.authenticator.clone(), Zeroizing::new(token_text));
             Ok(route_identity(identity, Some(recheck)))
         })
     }
+}
+
+/// The recheck of the caller of `token`, as a route runs it before each write. A function that a socket calls uses it too,
+/// with the `hello` token of the connection.
+pub(crate) fn recheck_of(authenticator: Arc<dyn Authenticator>, token: Zeroizing<String>) -> Recheck {
+    Recheck(Arc::new(TokenCheck { authenticator, token }))
 }
 
 fn route_identity(identity: Identity, recheck: Option<Recheck>) -> RouteIdentity {
