@@ -1351,6 +1351,80 @@ mod tests {
         assert_eq!(claim_answer(&top, "GET", "127.0.0.1:50000", false).await, None, "the predicate refuses a GET");
     }
 
+    /// The routes of the one package `claimer` (`package`), with the router of `Claimer::router`.
+    fn claimer_routes(package: Arc<dyn RustPackage>) -> RustRoutes {
+        RustRoutes {
+            by_name: Arc::new(BTreeMap::from([(
+                "claimer".to_string(),
+                RustRoute::Active(axum::Router::new().fallback(|| async { "claimed" })),
+            )])),
+            top_level: Arc::new(Vec::new()),
+            claimers: Arc::new(vec![("claimer".to_string(), package)]),
+        }
+    }
+
+    /// A top-level dispatch of `routes`, with claims on `pool` and a cache of its own.
+    fn dispatch_of(routes: RustRoutes, pool: &Arc<Pool>) -> TopLevel {
+        let pool = pool.clone();
+        TopLevel::new(Arc::new(move || routes.clone()), Arc::new(routes_http::NoCallers), PlainHttpPeers::loopback_only())
+            .with_claims(Arc::new(move || Some(pool.clone())))
+    }
+
+    /// Ruling 9: an operation that removes a package removes its claims, and the request goes on to the web shell;
+    /// `stopped` keeps them. The twin: before the operation the claim serves.
+    #[tokio::test]
+    async fn an_operation_that_removes_a_package_removes_its_claims() {
+        let pool = empty_pool().await;
+        let routes = claimer_routes(Arc::new(Claimer { panics: false }));
+        let names = |routes: &RustRoutes| routes.claimers().iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&routes.stopped("claimer")), ["claimer"]);
+        let after = routes.after_operation(&[], &["claimer".to_string()]);
+        assert!(names(&after).is_empty(), "{:?}", names(&after));
+        let before = dispatch_of(routes, &pool);
+        assert_eq!(claim_answer(&before, "PROPFIND", "127.0.0.1:50000", false).await, Some((200, "claimed".to_string())));
+        assert_eq!(claim_answer(&dispatch_of(after, &pool), "PROPFIND", "127.0.0.1:50000", false).await, None);
+    }
+
+    /// Ruling 8: the clones of one `TopLevel` (the listeners of one `dev` session) share one claim cache: the claims are
+    /// computed one time for a generation. The twin: two `TopLevel` values with their own caches compute them two times.
+    #[tokio::test]
+    async fn the_clones_of_a_top_level_share_the_claims() {
+        let pool = empty_pool().await;
+        let calls = Arc::new(Mutex::new(0_usize));
+        let routes = claimer_routes(Arc::new(Counting(calls.clone())));
+        let first = dispatch_of(routes.clone(), &pool);
+        for top in [first.clone(), first.clone(), first] {
+            assert_eq!(claim_answer(&top, "PROPFIND", "127.0.0.1:50000", false).await, Some((200, "claimed".to_string())));
+        }
+        assert_eq!(*calls.lock().unwrap(), 1, "one computation for the clones");
+        for top in [dispatch_of(routes.clone(), &pool), dispatch_of(routes, &pool)] {
+            assert_eq!(claim_answer(&top, "PROPFIND", "127.0.0.1:50000", false).await, Some((200, "claimed".to_string())));
+        }
+        assert_eq!(*calls.lock().unwrap(), 3, "each new TopLevel has its own cache");
+    }
+
+    /// A package that claims `/fbalias` (each request) and counts the calls of `claimed_paths`.
+    struct Counting(Arc<Mutex<usize>>);
+
+    impl RustPackage for Counting {
+        fn decl(&self) -> &'static PackageDecl {
+            &CLAIMER
+        }
+
+        fn router(&self, _cx: &Arc<PackageContext>) -> axum::Router {
+            axum::Router::new()
+        }
+
+        fn start(&self, _cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+            Box::pin(async { Ok(PackageHandle::none()) })
+        }
+
+        fn claimed_paths(&self, _pool: &PackagePool) -> Vec<SharedPath> {
+            *self.0.lock().unwrap() += 1;
+            vec![SharedPath { path: "/fbalias".to_string(), predicate: Arc::new(|_, _| true) }]
+        }
+    }
+
     /// A predicate that panics does not take down the dispatch: the request goes on to the web shell, and the next request
     /// is answered the same way.
     #[tokio::test]

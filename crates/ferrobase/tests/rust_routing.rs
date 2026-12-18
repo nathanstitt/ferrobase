@@ -86,12 +86,13 @@ struct Logged {
 }
 
 impl Logged {
-    /// The next event whose field `event` is `name`. `HANG_GUARD` is a failure path only.
-    fn next_event(&self, name: &str) -> Value {
+    /// The next event whose field `event` is `name`, and each line before it. `HANG_GUARD` is a failure path only.
+    fn next_event(&self, name: &str) -> (Value, Vec<Value>) {
+        let mut before = Vec::new();
         loop {
             match self.lines.recv_timeout(HANG_GUARD) {
-                Ok(line) if line["fields"]["event"] == name => return line,
-                Ok(_) => {}
+                Ok(line) if line["fields"]["event"] == name => return (line, before),
+                Ok(line) => before.push(line),
                 Err(error) => panic!("no event {name} on stderr in {HANG_GUARD:?}: {error}"),
             }
         }
@@ -293,15 +294,16 @@ fn a_reload_changes_the_claims() {
     assert_eq!(status, 405, "/fbother is not claimed before the reload");
     std::fs::write(app.path().join("packages/crm/server/index.ts"), server_code("crm", &["/fbother", "/api", "plain"])).unwrap();
     sighup(&logged.server);
-    let event = logged.next_event("reloaded");
+    let (event, before) = logged.next_event("reloaded");
     assert_eq!(event["level"], "INFO", "{event}");
+    assert_eq!(refused_lines(&before, "/api"), [("fbtest", "core_path")], "one line for the first generation");
     for _ in 0..2 {
         assert_eq!(json_of(send(&logged.server, "PROPFIND", "/fbother/x", None)), claimed("/fbother/x", "PROPFIND"));
         let (status, body) = send(&logged.server, "PROPFIND", "/fbalias/x", None);
         assert_eq!(status, 405, "the old path goes to the web shell: {body}");
     }
     let lines = logged.stop();
-    // The line of the first generation came before the reload event, which `next_event` read: only the new one is here.
+    // The line of the first generation came before the reload event: only the line of the new one is here.
     assert_eq!(refused_lines(&lines, "/api"), [("fbtest", "core_path")], "one line for the new generation");
 }
 
