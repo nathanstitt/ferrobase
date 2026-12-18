@@ -782,3 +782,31 @@ async fn a_sighup_with_no_change_of_the_data_keeps_the_socket_and_takes_no_backu
     let backup = strings(&database(fixture.data()), "SELECT coalesce(backup, '') FROM _package_ops", []);
     assert_eq!(backup, [vec![String::new()]], "the row names no backup");
 }
+
+/// A database at core migration 0004 (no group tables) that starts with a change of the package set: the hold opens
+/// the database and runs `install` before the core migrations make the group tables. The start ends `done`, the core
+/// migration 0005 is in the ledger, and both name triggers of `user_groups` exist.
+#[test]
+fn a_database_before_the_group_tables_starts_with_a_base_set_change() {
+    let fixture = Fixture::new().started();
+    ferrobase_data::connection::open(fixture.data().join("db/data.sqlite"))
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE group_members; DROP TABLE user_groups; DELETE FROM _migrations WHERE package = 'core' AND name = '0005_groups.sql';",
+        )
+        .unwrap();
+    let groups = |data: &Path| objects(data, "user_groups");
+    assert!(groups(fixture.data()).is_empty(), "the database is at core 0004");
+    fixture.add_package("more", "more");
+    let serving = fixture.serve(&[], &[]);
+    assert_eq!(get(&serving.url("/api/more/hello")), (200, b"more 1.0.0".to_vec()));
+    drop(serving);
+    assert_eq!(ops_rows(fixture.data()), [vec!["base_set".to_string(), "done".into(), "start".into()]]);
+    let ledger = strings(&database(fixture.data()), "SELECT name FROM _migrations WHERE package = 'core' AND name = '0005_groups.sql'", []);
+    assert_eq!(ledger.len(), 1, "core 0005 ran");
+    assert_eq!(
+        groups(fixture.data()),
+        ["user_groups", "user_groups_name_check_insert", "user_groups_name_check_update"],
+        "the table and both name triggers"
+    );
+}

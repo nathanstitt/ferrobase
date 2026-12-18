@@ -1032,7 +1032,12 @@ fn open_database_with(
     server: Option<ServerCallbacks>,
     patch: &SettingsPatch,
 ) -> Database {
-    let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).expect("the core schema");
+    // The server puts the roles of `auth.managerRoles` in place of the marker at start; so does this test server, from the
+    // patch (a later flag wins). With no flag the list is empty and no role is a manager.
+    let managers = patch.flags.iter().rev().find(|(key, _)| key == "auth.managerRoles").map_or("", |(_, value)| value.as_str());
+    let roles: Vec<String> = managers.split(',').map(str::trim).filter(|role| !role.is_empty()).map(|role| format!("\"{role}\"")).collect();
+    let core = CORE_SCHEMA.replace("\"$managerRoles\"", &roles.join(","));
+    let mut schema = Schema::from_compiled(&PackageName::core(), &core).expect("the core schema");
     // One app collection that each signed-in user writes, for the tests of the writes of a socket (the commit marks of
     // impersonation, spec 21): `demo/notes` with a text `title` and rules that allow each user. A patch can give the
     // schema of the package `demo` instead.

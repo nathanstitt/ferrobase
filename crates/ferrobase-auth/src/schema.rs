@@ -243,6 +243,11 @@ pub const PRIVATE_OBJECTS: &[&str] = &[
     "user_groups_name_check_update",
 ];
 
+/// The triggers of [`TRIGGERS`] on a core table that a core migration makes (after `users`): the trigger and its table.
+/// [`install`] makes such a trigger only when its table exists.
+const CORE_TABLE_TRIGGERS: &[(&str, &str)] =
+    &[("user_groups_name_check_insert", "user_groups"), ("user_groups_name_check_update", "user_groups")];
+
 /// The guard of the writer and the readers (spec 5.5).
 pub const AUTH_GUARD: AuthGuard = AuthGuard {
     private_tables: PRIVATE_TABLES,
@@ -301,6 +306,16 @@ pub fn install(db: &Database) -> AuthResult<()> {
         tx.execute_batch(TABLES)?;
         drop_unlisted_triggers(tx)?;
         for (name, text) in TRIGGERS {
+            // A start-time change of the package set opens the database and runs `install` before the hold runs the core
+            // migrations, so a database that is older than the table has none yet. The migration makes the table, and the
+            // `install` of the normal start, which runs after the migrations, makes the trigger.
+            if let Some((_, table)) = CORE_TABLE_TRIGGERS.iter().find(|(trigger, _)| trigger == name) {
+                let made: bool =
+                    tx.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)", [table], |r| r.get(0))?;
+                if !made {
+                    continue;
+                }
+            }
             let stored: Option<Option<String>> = tx
                 .query_row("SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?1 COLLATE NOCASE", [name], |r| r.get(0))
                 .optional()?;
