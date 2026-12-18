@@ -7,6 +7,7 @@ mod scripted;
 mod support;
 
 use std::{
+    os::unix::fs::PermissionsExt,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -43,6 +44,13 @@ const CORE: &str = r#"{
         }
     }
 }"#;
+
+/// A data directory is private (mode 0700).
+fn private_tempdir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
 
 type Wake = tokio::sync::watch::Receiver<u64>;
 
@@ -81,7 +89,7 @@ fn member(short: &str, group_short: &str) -> Op {
 
 /// Opens with an `on_commit` that records each commit and then runs `after`. The user `u1` is there.
 fn open_with(after: impl Fn() + Send + 'static) -> Fx {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
     let options = Options {
@@ -184,6 +192,17 @@ async fn a_reopen_starts_at_the_stored_seq() {
     let reopened = Database::open(&dir, schema(), options).unwrap();
     assert_eq!(reopened.seq().unwrap(), stored);
     assert_eq!(*reopened.commit_wake().borrow(), stored);
+}
+
+#[tokio::test]
+async fn a_negative_stored_seq_is_refused_at_open() {
+    let fx = open();
+    fx.db.with_writer(|conn| conn.execute("UPDATE _meta SET value = -1 WHERE key = 'seq'", [])).unwrap().unwrap();
+    fx.db.close().unwrap();
+    let dir = fx._dir.path().join("data");
+    let options = Options { durability: ferrobase_data::Durability::Off, ..Options::default() };
+    let opened = Database::open(&dir, schema(), options);
+    assert!(matches!(opened, Err(ferrobase_data::OpenError::Setup { .. })), "a negative stored seq must be refused");
 }
 
 fn origin(request_id: &str) -> Origin {

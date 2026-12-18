@@ -5243,10 +5243,18 @@ impl Database {
                     }
                     set_disk(&conn, durability, wal_ceiling)?;
                     let columns = load_columns(&conn, &writer_schema).map_err(OpenError::Columns)?;
-                    Ok((conn, columns))
+                    // No command reached the writer yet, so the stored number is the one of the newest commit. The
+                    // seed is set here, before the writer loop starts: the writer is the one sender of the watch.
+                    let stored: i64 = conn
+                        .query_row("SELECT value FROM _meta WHERE key = 'seq'", [], |r| r.get(0))
+                        .map_err(|source| OpenError::Setup { path: data_dir.clone(), source })?;
+                    let seq = u64::try_from(stored)
+                        .map_err(|_| OpenError::Setup { path: data_dir.clone(), source: rusqlite::Error::IntegralValueOutOfRange(0, stored) })?;
+                    Ok((conn, columns, seq))
                 });
                 match opened {
-                    Ok((conn, columns)) => {
+                    Ok((conn, columns, seq)) => {
+                        writer_commit_wake.send_replace(seq);
                         let _ = ready_tx.send(Ok(()));
                         let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
                             let side = WriterSide { wal, scope, again: writer_again, served: writer_served, commit_wake: writer_commit_wake };
@@ -5275,12 +5283,6 @@ impl Database {
         let writer_thread_id = writer_thread.thread().id();
         ready_rx.recv().map_err(|_| OpenError::WriterStopped)??;
         let readers = (0..READERS).map(|_| open_reader(dir)).collect::<Result<Vec<_>, _>>()?;
-        // No command reached the writer yet, so the stored number is the one of the newest commit.
-        let stored: i64 = readers[0]
-            .conn
-            .query_row("SELECT value FROM _meta WHERE key = 'seq'", [], |r| r.get(0))
-            .map_err(|source| OpenError::Setup { path: dir.to_path_buf(), source })?;
-        commit_wake.send_replace(u64::try_from(stored).unwrap_or_default());
         Ok(Database {
             dir: dir.to_path_buf(),
             served,
@@ -5705,7 +5707,8 @@ impl Database {
 
     /// A receiver of the `_meta.seq` of the newest commit that published changes (at open, the stored
     /// `_meta.seq`). A rolled-back write does not change it. The value moves after the commit is durable and after
-    /// `on_commit` returned.
+    /// `on_commit` returned. When the database closes, the sender drops and `changed()` returns `Err`: a follower
+    /// treats that as the end of the stream.
     #[must_use]
     pub fn commit_wake(&self) -> tokio::sync::watch::Receiver<u64> {
         self.commit_wake.subscribe()
