@@ -496,7 +496,7 @@ pub enum ResumeRefusal {
     AboveSeq,
     /// The collection's read rule has `exists`: a row can become visible or hidden with no change of its own.
     Dependent,
-    /// The delta has more than [`MAX_DELTA_ENTRIES`] entries.
+    /// The delta has more entries than the delta limit of [`Options::row_limits`] ([`MAX_DELTA_ENTRIES`] by default).
     TooLarge,
     /// The subscription has a search: the feed follows it by query and needs the ids that a snapshot sent (1d spec 10.3).
     Search,
@@ -542,7 +542,8 @@ pub enum QueryError {
     /// The filter does not pass `Collection::check_filter` for the collection and the user.
     #[error("invalid filter: {0}")]
     InvalidExpression(ExprError),
-    /// The query has more than `limit` rows (`MAX_SNAPSHOT_ROWS`); the client must narrow its filter
+    /// The query has more than `limit` rows (the snapshot limit of [`Options::row_limits`], or a node or
+    /// subscription limit); the client must narrow its filter
     /// or page with an order and a limit.
     #[error("the result has more than {limit} rows; a filter or a limit must narrow it")]
     TooManyRows {
@@ -6268,8 +6269,8 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// An unknown collection, a filter that `Collection::check_filter` refuses, more than
-    /// [`MAX_SNAPSHOT_ROWS`] rows (`QueryError::TooManyRows`), or a SQLite failure.
+    /// An unknown collection, a filter that `Collection::check_filter` refuses, more rows than the snapshot
+    /// limit of [`Options::row_limits`] (`QueryError::TooManyRows`), or a SQLite failure.
     pub fn query(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>) -> Result<Snapshot, QueryError> {
         self.query_with(&Authority::User(user.clone()), collection, filter, None)
     }
@@ -6334,14 +6335,16 @@ impl Database {
     ///
     /// Two statements: the end value (`LIMIT 1 OFFSET limit - 1`, ordered by the first term), then the
     /// rows of the filter AND [`crate::window_range`] of the end value, in the order, at most
-    /// [`MAX_SNAPSHOT_ROWS`] + 1 of them. The second reads the tie with the window: no second pass.
+    /// the snapshot limit of [`Options::row_limits`] + 1 of them. The second reads the tie with the window: no
+    /// second pass.
     ///
     /// # Errors
     ///
     /// An unknown collection; a filter that `Collection::check_filter` refuses, or, for a `Limit` or an
     /// `Until` (which can add a range; `All` never does), that with the range of a window would pass the
     /// node limit of a tree or the bound-value budget (`QueryError::InvalidExpression`); an order that `Collection::check_order` refuses
-    /// (`QueryError::InvalidOrder`); more than [`MAX_SNAPSHOT_ROWS`] rows (`QueryError::TooManyRows`); or a
+    /// (`QueryError::InvalidOrder`); more rows than the snapshot limit of [`Options::row_limits`]
+    /// (`QueryError::TooManyRows`); or a
     /// SQLite failure.
     pub fn query_ordered(
         &self,
@@ -6400,7 +6403,7 @@ impl Database {
     }
 
     /// The rows of the window of `read` and its end, in the read transaction of `conn`: the end value,
-    /// then at most the snapshot row limit of this server + 1 rows, projected for `authority`.
+    /// then at most the snapshot limit of [`Options::row_limits`] + 1 rows, projected for `authority`.
     fn read_window(
         &self,
         conn: &Connection,
@@ -6525,7 +6528,8 @@ impl Database {
     /// # Errors
     ///
     /// The checks and errors of `query` (no `order`) or of `query_ordered` (with an `order`) for the root,
-    /// also more than [`MAX_SNAPSHOT_ROWS`] root rows (`QueryError::TooManyRows`); a plan whose nodes do
+    /// also more root rows than the snapshot limit of [`Options::row_limits`] (`QueryError::TooManyRows`); a
+    /// plan whose nodes do
     /// not fit the schema and `collection` (`QueryError::InvalidExpand`); or a SQLite failure.
     pub fn query_expanded(
         &self,
@@ -6634,7 +6638,8 @@ impl Database {
     /// # Errors
     ///
     /// A key that does not pass `Schema::key_field` for this database's schema (`QueryError::InvalidKey`),
-    /// more than [`MAX_SNAPSHOT_ROWS`] rows (`QueryError::TooManyRows`), or a SQLite failure.
+    /// more rows than the snapshot limit of [`Options::row_limits`] (`QueryError::TooManyRows`), or a SQLite
+    /// failure.
     pub fn query_keys(&self, user: &User, key: &KeyField, values: &[RowId]) -> Result<Snapshot, QueryError> {
         let authority = &Authority::User(user.clone());
         let schema = self.schema();
@@ -6685,7 +6690,8 @@ impl Database {
     /// above `since` (each with whether it matches now), and the tombstones of the collection above
     /// `since`. The refusals: `since < H` ([`ResumeRefusal::BelowHorizon`]), `since > S`
     /// ([`ResumeRefusal::AboveSeq`]), a read rule with `exists` ([`ResumeRefusal::Dependent`]), and more
-    /// than [`MAX_DELTA_ENTRIES`] changed rows and tombstones together ([`ResumeRefusal::TooLarge`]; a
+    /// changed rows and tombstones together than the delta limit of [`Options::row_limits`]
+    /// ([`ResumeRefusal::TooLarge`]; a
     /// tombstone of an id that is also a changed row counts too).
     ///
     /// # Errors
@@ -6758,7 +6764,7 @@ impl Database {
     /// `since` and is in the set now is a row; a row that changed and is not in the set (it left the set,
     /// the user may not read it, or it was never in the set) and a tombstone of the collection are deletes.
     /// So a changed row outside the set comes back as a delete id and counts toward
-    /// [`MAX_DELTA_ENTRIES`] (spec section 20).
+    /// the delta limit of [`Options::row_limits`] (spec section 20).
     ///
     /// # Errors
     ///

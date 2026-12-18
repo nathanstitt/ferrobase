@@ -2100,7 +2100,7 @@ pub(crate) fn with_limit(mut frame: ServerMessage, limit: Option<Limit>) -> Serv
 
 /// The limit of a query that failed: `limit` for `too_many_rows` of rows, `Limit::Search` for `too_many_rows` of a
 /// search's budget (1d spec 8.7), none for every other failure. The answer to a frame passes `Limit::Answer`; a query
-/// of the change feed passes `Limit::Subscription`, as there the rows of a live subscription grew past `MAX_SNAPSHOT_ROWS`.
+/// of the change feed passes `Limit::Subscription`, as there the rows of a live subscription grew past `Limits::snapshot_rows`.
 pub(crate) fn query_limit(failure: &QueryError, limit: Limit) -> Option<Limit> {
     match failure {
         QueryError::TooManyRows { .. } => Some(limit),
