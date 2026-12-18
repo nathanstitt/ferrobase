@@ -432,6 +432,8 @@ fn s8_each_key_of_files_refuses_a_value_out_of_its_range() {
 #[test]
 fn s15_rpc_max_in_flight_is_a_key_with_a_range() {
     let dir = tempfile::tempdir().unwrap();
+    // The umask of the Linux build machine is 002: a data directory must be private.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let registry = serve_settings::registry().unwrap();
     let resolve = |text: &str, given: &ServeGiven| {
         let start = config(dir.path(), text);

@@ -521,6 +521,7 @@ impl Backend {
         drop(files);
         // No connection is left; the hub gives the pool back, so that the drop below is its last.
         hub.attach_server_code(Arc::new(ferrobase_data::NoServerCode));
+        hub.attach_calls(Arc::new(ferrobase_sync::calls::NoCalls));
         // The runner stops first, so that it claims no job; a run that it cuts stays `running`, and the next start
         // recovers it (spec 11.5 of part 3). The scheduler stops before it: it only enqueues jobs.
         drop(cron);
@@ -645,7 +646,14 @@ pub(crate) fn start_backend_with(
     // `dev` always uses the local store (plan 1e-5, ruling 18): a dev run never needs a bucket, whatever the env holds.
     let files = FileSettings { store: StoreChoice::Local, s3_keys_unused: false, ..settings.files.clone() };
     // `dev` always captures its push (plan 1e-7, ruling 7), as its mail.
-    finish_backend(opened_backend, inputs, auth, &files, &MailSettings::default(), &PushSettings::default(), None)
+    let backend = finish_backend(opened_backend, inputs, auth, &files, &MailSettings::default(), &PushSettings::default(), None)?;
+    // A `call` frame of a dev socket runs a function of this backend, as on `serve`. A rebuild starts a new backend with its
+    // own hub and pool, so the source is the pool of this one.
+    let pool = backend.pool.clone();
+    let source: crate::calls_service::PoolSource = Arc::new(move || Some(pool.clone()));
+    let authenticator = Arc::new(ferrobase_auth::AuthAuthenticator::new(backend.auth.clone()));
+    backend.hub.attach_calls(Arc::new(crate::calls_service::LiveCalls::new(source, authenticator, &settings.server_code.routes())));
+    Ok(backend)
 }
 
 /// A backend whose database is open and has not run its migrations ([`open_backend`]).

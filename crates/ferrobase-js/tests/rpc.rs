@@ -529,7 +529,7 @@ struct Switch {
 
 impl CallerCheck for Switch {
     fn check(&self) -> Result<RouteIdentity, CallerGone> {
-        if self.gone.load(Ordering::SeqCst) { Err(CallerGone) } else { Ok(self.identity.clone()) }
+        if self.gone.load(Ordering::SeqCst) { Err(CallerGone::Ended) } else { Ok(self.identity.clone()) }
     }
 }
 

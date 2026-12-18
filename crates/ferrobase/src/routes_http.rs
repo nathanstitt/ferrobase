@@ -253,7 +253,17 @@ struct TokenCheck {
 
 impl CallerCheck for TokenCheck {
     fn check(&self) -> Result<RouteIdentity, CallerGone> {
-        self.authenticator.authenticate(&self.token).map(|identity| route_identity(identity, None)).map_err(|_| CallerGone)
+        self.authenticator.authenticate(&self.token).map(|identity| route_identity(identity, None)).map_err(|refusal| match refusal {
+            // A fault of the read says nothing about the caller: the write is refused, and the session is not ended.
+            AuthRefusal::Storage(detail) => {
+                tracing::error!(%detail, "the recheck of the caller could not read its session");
+                CallerGone::Fault
+            }
+            AuthRefusal::Busy => CallerGone::Fault,
+            AuthRefusal::InvalidToken | AuthRefusal::TokenExpired | AuthRefusal::SessionEnded | AuthRefusal::UserDisabled => {
+                CallerGone::Ended
+            }
+        })
     }
 }
 

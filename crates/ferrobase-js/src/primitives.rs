@@ -639,7 +639,10 @@ async fn fresh_caller(outside: &Outside, parsed: &Parsed) -> Result<Option<Route
     let (Some(recheck), true) = (recheck, needs && parsed.view != View::Global) else { return Ok(None) };
     let name = parsed.name.clone();
     blocking(move || {
-        recheck.0.check().map_err(|CallerGone| error("session_ended", format!("{name}: the session of this request has ended")))
+        recheck.0.check().map_err(|gone| match gone {
+            CallerGone::Ended => error("session_ended", format!("{name}: the session of this request has ended")),
+            CallerGone::Fault => error("server_busy", format!("{name}: the session of this request could not be read; send it again")),
+        })
     })
     .await
     .map(Some)

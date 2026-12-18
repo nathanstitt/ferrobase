@@ -33,9 +33,16 @@ pub struct RouteIdentity {
     pub recheck: Option<Recheck>,
 }
 
-/// The caller of a call is gone: its session ended, its user is disabled, or the actor of an impersonation may no longer act.
+/// Why the caller of a call may not go on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CallerGone;
+pub enum CallerGone {
+    /// The caller is gone: its session ended, its user is disabled, its token is not valid, or the actor of an
+    /// impersonation may no longer act. The write fails with `session_ended`.
+    Ended,
+    /// The check could not read the session (a storage fault or a stop round): the caller may still be there. The write is
+    /// refused with `server_busy`, and no connection closes.
+    Fault,
+}
 
 /// Who the caller is now (the check of 1c's `check_actor`, with the role and the scopes of now). It reads the database:
 /// the call runs it on a blocking thread.

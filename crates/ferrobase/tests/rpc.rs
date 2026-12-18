@@ -242,6 +242,26 @@ async fn a_session_that_ends_during_a_call() {
     assert_eq!(client.close_before_pong().await, Some(4003), "the socket closes with 4003");
 }
 
+/// S3, the fault twin: the recheck of a write cannot read the session (a storage fault of the authenticator). That says
+/// nothing about the caller, so the write is refused with `server_busy`, nothing is written, and the socket stays open: a
+/// ping after the answer gets its pong. A close with 4003 would end a session that the client does not reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fault_of_the_recheck_refuses_the_write_and_keeps_the_socket() {
+    use ferrobase_sync::auth::AuthRefusal;
+
+    let scene = Scene::usual().await;
+    let faulty = session_of("faulty");
+    let mut client = scene.connect_with(&faulty).await;
+    client.send(call("c1", "notes.slow", &json!({ "gate": "faulty", "title": "unread" }))).await;
+    scene.at_gate("faulty").await;
+    scene.built.server.authenticator.refuse(&faulty, AuthRefusal::Storage("the read failed".to_string()));
+    scene.open("faulty");
+    let (answer, _) = result_of(&mut client, "c1").await;
+    assert_eq!(error_code(&answer), "server_busy", "{answer}");
+    assert_eq!(scene.rows("unread"), 0, "a write that could not check its caller does not happen");
+    client.expect_nothing_before_pong().await;
+}
+
 /// L1: the call limit ends a call that writes and then loops: `timeout` with the `seq` of the write, and the row stays. The
 /// limit is a setting of the scene (50 ms of the clock of the limits); the test moves that clock and measures no time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -316,9 +336,11 @@ async fn rpc_max_in_flight_is_a_setting() {
     for n in 0..3 {
         client.send(call(&format!("c{n}"), "notes.hold", &json!({ "gate": "m1" }))).await;
     }
-    // The first frame is the refusal of the third call: the first two have no answer.
-    let (answer, _) = result_of(&mut client, "c2").await;
+    // The first frame is the refusal of the third call: the first two were accepted (they wait at the gate, with no
+    // answer). With a limit of 1, the refusal of c1 would come before it.
+    let (answer, before) = result_of(&mut client, "c2").await;
     assert_eq!(error_code(&answer), "too_many_calls");
+    assert!(before.is_empty(), "c0 and c1 were accepted, so no frame comes before the refusal of c2: {before:?}");
     drop(client);
     drop(server);
 

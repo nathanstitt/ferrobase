@@ -112,6 +112,35 @@ fn generate_args(h: &Harness, package: &str, name: &str) -> ferrobase::migrate::
     }
 }
 
+/// Plan 2d-1, Task 5, fix round 1: a socket of `dev` calls a function of its server code, as one of `serve` does. A backend
+/// with no call service would answer `unknown_function`. The twin: a name that no code defines is `unknown_function`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_socket_call_on_a_dev_server_runs_the_function() {
+    let server =
+        "import { rpc } from 'ferrobase:server'\nrpc.define('notes.ping', async (args: { word: string }) => `pong ${args.word}`)\n";
+    let h = Harness::start(&example(), &[(SERVER, server)], |_| {}).await;
+    let (mut client, ready) = alice(&h).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    client.send(json!({"t": "call", "id": "c1", "name": "notes.ping", "args": {"word": "dev"}})).await;
+    let answer = call_result(&mut client, "c1").await;
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["value"], "pong dev", "{answer}");
+
+    client.send(json!({"t": "call", "id": "c2", "name": "notes.nothing", "args": null})).await;
+    let answer = call_result(&mut client, "c2").await;
+    assert_eq!(answer["error"]["code"], "unknown_function", "{answer}");
+}
+
+/// The `callResult` of `id`.
+async fn call_result(client: &mut Client, id: &str) -> Value {
+    loop {
+        let frame = client.next().await;
+        if frame["t"] == "callResult" && frame["id"] == id {
+            return frame;
+        }
+    }
+}
+
 /// The HTTP status of a refused upgrade of `/ws` (`None` when it was let in). A wait for the answer is a hang, which
 /// the guard ends.
 async fn ws_refusal(h: &Harness) -> Option<u16> {
