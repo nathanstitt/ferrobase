@@ -829,6 +829,8 @@ impl Hub {
             key_values: self.limits.key_values,
             key_set_bytes: self.limits.key_set_bytes,
             connection_key_values: self.limits.connection_key_values,
+            call_limit_ms: u64::try_from(self.limits.call_limit.as_millis()).unwrap_or(u64::MAX),
+            max_calls_in_flight: self.limits.max_calls_in_flight,
         }
     }
 
@@ -2222,7 +2224,13 @@ fn write_failure_body(failure: &WriteError, request_id: &str) -> ErrorBody {
         return ErrorBody::of(failure);
     };
     tracing::error!(code = failure.code(), request_id, detail, "a write failed on the server");
-    ErrorBody { code: failure.code().to_string(), message: message.to_string(), field: None, reason: failure.reason().map(str::to_string) }
+    ErrorBody {
+        code: failure.code().to_string(),
+        message: message.to_string(),
+        field: None,
+        reason: failure.reason().map(str::to_string),
+        seq: None,
+    }
 }
 
 /// A failed read before the write: a read that the writer stopped is `server_busy`, which is not stored (spec 8.10).
@@ -2463,6 +2471,7 @@ impl Connection {
         | ClientMessage::Agg { id, .. }
         | ClientMessage::Unsub { id }
         | ClientMessage::Write { id, .. }
+        | ClientMessage::Call { id, .. }
         | ClientMessage::Token { id }
         | ClientMessage::Keys { sub: id, .. } = &message
             && id.len() > MAX_ID_BYTES
@@ -2480,6 +2489,7 @@ impl Connection {
         | ClientMessage::Agg { id, .. }
         | ClientMessage::Unsub { id }
         | ClientMessage::Write { id, .. }
+        | ClientMessage::Call { id, .. }
         | ClientMessage::Keys { sub: id, .. } = &message
             && id.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
         {
@@ -2496,6 +2506,7 @@ impl Connection {
                 | ClientMessage::Agg { id, .. }
                 | ClientMessage::Unsub { id }
                 | ClientMessage::Write { id, .. }
+                | ClientMessage::Call { id, .. }
                 | ClientMessage::Token { id }
                 | ClientMessage::Keys { sub: id, .. } => Some(id.clone()),
                 ClientMessage::Hello { .. } | ClientMessage::Ping {} => None,
@@ -2617,6 +2628,15 @@ impl Connection {
                 // The key is never logged; the id is the client's text, which the text log quotes and escapes.
                 let span = tracing::debug_span!("write", id = %id, ops = ops.len(), request_id = Empty, seq = Empty, code = Empty);
                 self.write(id, key, ops).instrument(span).await
+            }
+            ClientMessage::Call { id, .. } => {
+                vec![ServerMessage::CallResult {
+                    id,
+                    ok: false,
+                    value: None,
+                    seq: None,
+                    error: Some(ErrorBody::new("unknown_function", "this server has no function with that name".into())),
+                }]
             }
         }
     }
@@ -2806,6 +2826,7 @@ impl Connection {
             ClientMessage::Sub { id, .. }
             | ClientMessage::Agg { id, .. }
             | ClientMessage::Write { id, .. }
+            | ClientMessage::Call { id, .. }
             | ClientMessage::Keys { sub: id, .. } => id.clone(),
             ClientMessage::Hello { .. } | ClientMessage::Token { .. } | ClientMessage::Ping {} | ClientMessage::Unsub { .. } => {
                 return None;

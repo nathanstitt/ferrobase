@@ -288,12 +288,12 @@ async fn socket_ignores_cookie() {
     let access = signed.json()["accessToken"].as_str().expect("accessToken").to_string();
     let headers = [("Cookie", cookie.as_str())];
     let mut client = Client::connect_raw_with_headers(auth.port(), &headers).await;
-    client.send(json!({"t": "hello", "protocol": 7})).await;
+    client.send(json!({"t": "hello", "protocol": 8})).await;
     let answer = client.next().await;
     assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("invalid_message")), "{answer}");
     client.send(json!({"t": "ping"})).await;
     assert_eq!(client.next().await["code"], "not_ready", "no ready came");
     let mut client = Client::connect_raw_with_headers(auth.port(), &headers).await;
-    client.send(json!({"t": "hello", "protocol": 7, "token": access})).await;
+    client.send(json!({"t": "hello", "protocol": 8, "token": access})).await;
     assert_ready(&client.next().await, &user.id);
 }

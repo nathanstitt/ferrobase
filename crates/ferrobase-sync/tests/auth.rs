@@ -118,17 +118,17 @@ async fn hello_needs_token() {
     let alice = test_id("alice");
     let token = TestAuthenticator::token(&alice);
     for hello in [
-        json!({"t": "hello", "protocol": 7, "userId": alice}),
-        json!({"t": "hello", "protocol": 7, "token": token, "userId": alice}),
-        json!({"t": "hello", "protocol": 7}),
-        json!({"t": "hello", "protocol": 7, "token": null}),
+        json!({"t": "hello", "protocol": 8, "userId": alice}),
+        json!({"t": "hello", "protocol": 8, "token": token, "userId": alice}),
+        json!({"t": "hello", "protocol": 8}),
+        json!({"t": "hello", "protocol": 8, "token": null}),
     ] {
         let mut client = Client::connect_raw(server.port).await;
         client.send(hello.clone()).await;
         let answer = client.next().await;
         assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("invalid_message")), "{hello}: {answer}");
         still_open_with_no_ready(&mut client).await;
-        client.send(json!({"t": "hello", "protocol": 7, "token": token})).await;
+        client.send(json!({"t": "hello", "protocol": 8, "token": token})).await;
         assert_eq!(client.next().await["t"], "ready", "the positive control on the same socket");
     }
 }

@@ -259,7 +259,7 @@ describe('the token source of connect', () => {
         connections.push(script)
         expect(made).toHaveLength(1)
         made[0]?.fireOpen()
-        expect(made[0]?.frames()[0]).toEqual({ t: 'hello', protocol: 7, token: 'a-token', schemaVersion: null, build: null, platform: null })
+        expect(made[0]?.frames()[0]).toEqual({ t: 'hello', protocol: 8, token: 'a-token', schemaVersion: null, build: null, platform: null })
         const auth = createAuth({ url: server.url, storage: memoryStorage(), plainStorage: memoryStorage() })
         await auth.signIn('alice@example.test', PASSWORD)
         const signedIn = connect({ url: 'wss://fake.test/ws', auth, webSocketFactory: factory })

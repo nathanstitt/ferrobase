@@ -2446,7 +2446,8 @@ export function connect(options: ConnectOptions): Connection {
             report(new FerrobaseError('invalid_message', `The server sent a frame that is not valid: ${text.slice(0, 200)}`))
             return
         }
-        if ('seq' in message && message.t !== 'ready') {
+        // A `callResult` has a `seq` too, but it is the commit of a call, which the stream tells before the answer.
+        if ('seq' in message && message.t !== 'ready' && message.t !== 'callResult') {
             socketSeq = Math.max(socketSeq, message.seq)
         }
         settleRemoveOnlyFrames(message)

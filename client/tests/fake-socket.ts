@@ -133,6 +133,8 @@ export const LIMITS = {
     writeKeyRetentionSeconds: 604_800,
     ratePerSecond: 50,
     rateBurst: 200,
+    callLimitMs: 10_000,
+    maxCallsInFlight: 16,
 }
 
 /** The server's clock in the `ready` of `ready()` (ms since the Unix epoch). */

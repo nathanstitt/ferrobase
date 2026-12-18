@@ -184,7 +184,8 @@ async fn ready_tells_the_limits_of_the_server() {
         json!({
             "maxFrameBytes": 4096, "maxLimit": 1000, "maxSnapshotRows": 25, "maxSubscriptions": 100,
             "writeKeyRetentionSeconds": 172_800, "ratePerSecond": 7, "rateBurst": 30,
-            "keyValues": 10_000, "keySetBytes": 1_048_576, "connectionKeyValues": 100_000
+            "keyValues": 10_000, "keySetBytes": 1_048_576, "connectionKeyValues": 100_000,
+            "callLimitMs": 10_000, "maxCallsInFlight": 16
         }),
     );
 }
@@ -263,7 +264,7 @@ async fn the_connection_of_a_user_over_the_limit_gets_an_error_and_1013_and_anot
     let alice_id = UserId::from(test_id("alice"));
     assert_eq!(server.hub.user_connections(&alice_id), 3);
     let mut fourth = Client::connect_raw(server.port).await;
-    fourth.send(json!({"t": "hello", "protocol": 7, "token": token("alice")})).await;
+    fourth.send(json!({"t": "hello", "protocol": 8, "token": token("alice")})).await;
     let refusal = fourth.next().await;
     assert_eq!((refusal["t"].as_str(), refusal["code"].as_str()), (Some("error"), Some("too_many_connections")), "{refusal}");
     assert_eq!(fourth.read_close().await.map(|(code, _)| code), Some(CLOSE_TRY_AGAIN));
@@ -315,17 +316,17 @@ async fn a_client_that_read_its_close_frame_connects_again_at_once_at_the_edge_o
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     // The refused socket is the second of two places.
     let mut refused = Client::connect_raw(server.port).await;
-    refused.send(json!({"t": "hello", "protocol": 7, "token": token("alice")})).await;
+    refused.send(json!({"t": "hello", "protocol": 8, "token": token("alice")})).await;
     assert_eq!(refused.next().await["code"], "too_many_connections");
     assert_eq!(refused.read_close().await.map(|(code, _)| code), Some(CLOSE_TRY_AGAIN));
     let mut bob = Client::try_connect_raw(server.port, None).await.expect("the refused socket held its place after its close frame");
-    bob.send(json!({"t": "hello", "protocol": 7, "token": token("bob")})).await;
+    bob.send(json!({"t": "hello", "protocol": 8, "token": token("bob")})).await;
     assert_eq!(bob.next().await["t"], "ready");
     // Both limits are full now. The server closes alice's connection; alice connects again at once.
     alice.send_text("x".repeat(4097)).await;
     assert_eq!(alice.read_close().await.map(|(code, _)| code), Some(CLOSE_FRAME_TOO_LARGE));
     let mut again = Client::try_connect_raw(server.port, None).await.expect("the closed socket held its place after its close frame");
-    again.send(json!({"t": "hello", "protocol": 7, "token": token("alice")})).await;
+    again.send(json!({"t": "hello", "protocol": 8, "token": token("alice")})).await;
     assert_eq!(again.next().await["t"], "ready", "the closed connection held alice's place after its close frame");
 }
 
@@ -359,7 +360,7 @@ async fn every_way_out_of_a_connection_gives_its_places_back_exactly_once() {
         // A refused hello (the user's limit), then a frame over the limit after hello.
         let mut holder = Client::connect(server.port, &test_id("alice")).await;
         let mut refused = Client::connect_raw(server.port).await;
-        refused.send(hello(&token("alice"), 7)).await;
+        refused.send(hello(&token("alice"), 8)).await;
         assert_eq!(refused.next().await["code"], "too_many_connections");
         assert_eq!(refused.read_close().await.map(|(code, _)| code), Some(CLOSE_TRY_AGAIN));
         assert_eq!(counts(), (1, 1, 1), "round {round}: a refused hello");
@@ -375,8 +376,8 @@ async fn every_way_out_of_a_connection_gives_its_places_back_exactly_once() {
         // the authenticator cannot read.
         for (hello, code, close) in [
             (hello(&token("alice"), 999), "unsupported_protocol", CLOSE_UNSUPPORTED_PROTOCOL),
-            (hello(&token("nobody"), 7), "invalid_token", CLOSE_AUTH),
-            (hello("not-a-token", 7), "invalid_token", CLOSE_AUTH),
+            (hello(&token("nobody"), 8), "invalid_token", CLOSE_AUTH),
+            (hello("not-a-token", 8), "invalid_token", CLOSE_AUTH),
         ] {
             let mut raw = Client::connect_raw(server.port).await;
             raw.send(hello).await;
@@ -656,7 +657,7 @@ async fn an_invalid_token_gets_the_error_and_then_close_4002_at_once() {
     // The pre-hello time and the idle time are long: the close comes from the refusal.
     let server = serve(Limits::default()).await;
     let mut refused = Client::connect_raw(server.port).await;
-    refused.send(json!({"t": "hello", "protocol": 7, "token": token("nobody")})).await;
+    refused.send(json!({"t": "hello", "protocol": 8, "token": token("nobody")})).await;
     assert_eq!(refused.next().await["code"], "invalid_token");
     assert_eq!(refused.read_close().await, Some((CLOSE_AUTH, "invalid_token".to_string())));
     until("the socket is gone", || server.hub.open_sockets() == 0).await;
@@ -675,7 +676,7 @@ async fn before_hello_every_message_takes_a_token_also_ping_and_unsub() {
     }
     client.send(json!({"t": "ping"})).await;
     client.send(json!({"t": "unsub", "id": "s3"})).await;
-    client.send(json!({"t": "hello", "protocol": 7, "token": token("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 8, "token": token("alice")})).await;
     for _ in 0..3 {
         assert_eq!(client.next().await["code"], "rate_limited");
     }
