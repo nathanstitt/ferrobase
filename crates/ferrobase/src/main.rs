@@ -1124,6 +1124,18 @@ enum PackageCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Fill the store of the npm packages with no server: fetch each tarball that the lockfile of the database names and
+    /// the store lacks (after a restore to a new machine), check it against its integrity, and make the module tree again.
+    /// A start of `serve` does the same; a running server is refused (`server_running`).
+    Fetch {
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long, default_value = ".")]
+        app: PathBuf,
+        /// Print one JSON document: `{"fetched": ["<name>@<version>", ...], "warnings": [...]}`, or `{"status": "error", "code", ...}`.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the record of the package operations, newest first, or the one operation with its plan.
     Ops {
         /// The id of one operation.
@@ -1235,6 +1247,7 @@ impl Command {
                 PackageCommand::List { json, .. }
                 | PackageCommand::Check { json, .. }
                 | PackageCommand::Ops { json, .. }
+                | PackageCommand::Fetch { json, .. }
                 | PackageCommand::Grants { json, .. }
                 | PackageCommand::Revoke { json, .. }
                 | PackageCommand::Grant { json, .. } => *json,
@@ -1928,6 +1941,7 @@ async fn run(
                 ferrobase::package_command::operate(op.into_args(kind, names, files_gone, GrantFlags::default())).await
             }
             PackageCommand::Ops { id, data, json } => ferrobase::package_command::ops(&data, id.as_deref(), json).await,
+            PackageCommand::Fetch { data, app, json } => ferrobase::package_command::fetch(&data, &app, json).await,
             PackageCommand::Grants { name, data, json } => ferrobase::package_command::grants(&data, &name, json).await,
             PackageCommand::Revoke { grant, data, json } => {
                 ferrobase::package_command::change(&data, &grant, ferrobase::grants_command::GrantChange::Revoke, json).await

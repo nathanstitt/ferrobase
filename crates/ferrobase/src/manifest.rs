@@ -11,6 +11,10 @@ use ferrobase_packages::manifest::{CompiledManifest, ManifestError, compile_js};
 /// The longest text of an evaluation error that a message repeats.
 const MAX_MESSAGE_CHARS: usize = 120;
 
+/// The longest package name that an error of [`load_manifest_dir`] repeats: an npm name has up to 214 bytes; a
+/// directory name is cut at 40 characters, as before.
+const MAX_PACKAGE_CHARS: usize = 214;
+
 /// Bundles, evaluates and validates `packages/<directory>/manifest.ts`. `read` gets each file that the bundle read. A
 /// missing file is `manifest_missing`; an evaluation that throws or is not pure is `manifest_eval`; a refused import is
 /// `manifest_import`; a file that is a link to a file outside the package is `manifest_path`; a bundle that does not build
@@ -92,9 +96,31 @@ pub async fn load_manifest(app: &Path, directory: &str, read: &mut BTreeSet<Path
 /// `manifest_missing` when the directory has no `manifest.ts`; `manifest_bundle_failed` when it does not build;
 /// `manifest_eval` when it throws; `manifest_name` when its `name` is not a package name; the errors of `compile_js`.
 pub async fn load_manifest_at(app: &Path, package_dir: &Path) -> anyhow::Result<CompiledManifest> {
-    let label = package_dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let label: String = label.chars().take(40).flat_map(char::escape_debug).collect();
     let file = format!("{}/manifest.ts", package_dir.display());
+    load_labeled(app, package_dir, &file, None).await
+}
+
+/// As [`load_manifest_at`], for a package directory that the caller names with `package` (the name that the errors
+/// give, for example the npm name `@acme/crm`) and `label` (the file that the errors name, for example
+/// `node_modules/@acme/crm/manifest.ts`): an npm package of the base set or of the module tree (plan 4g). The name
+/// check of `compile_js` uses the manifest's own name.
+///
+/// # Errors
+/// As [`load_manifest_at`]; each `ManifestError` names `package` and `label`.
+pub async fn load_manifest_dir(app: &Path, dir: &Path, package: &str, label: &str) -> anyhow::Result<CompiledManifest> {
+    load_labeled(app, dir, label, Some(package)).await
+}
+
+/// The load of [`load_manifest_at`] and [`load_manifest_dir`]: `file` is the file that the errors of the load name, and
+/// `package` the package that they name (`None`: the name of the directory). With a `package`, the errors of
+/// `compile_js` name both too (else they keep their `packages/<name>/manifest.ts` and the manifest's name).
+async fn load_labeled(app: &Path, package_dir: &Path, file: &str, package: Option<&str>) -> anyhow::Result<CompiledManifest> {
+    let (label, limit) = match package {
+        Some(package) => (package.to_string(), MAX_PACKAGE_CHARS),
+        None => (package_dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(), 40),
+    };
+    let label: String = label.chars().take(limit).flat_map(char::escape_debug).collect();
+    let file = file.to_string();
     let error = |code: &'static str, message: String| {
         anyhow::Error::new(ManifestError {
             code,
@@ -120,7 +146,13 @@ pub async fn load_manifest_at(app: &Path, package_dir: &Path) -> anyhow::Result<
         .and_then(|value| value.get("name").and_then(serde_json::Value::as_str).map(str::to_string))
         .filter(|name| ferrobase_build::is_package_directory(name))
         .ok_or_else(|| error("manifest_name", "the manifest has no name of the form ^[a-z][a-z0-9]{0,31}$".into()))?;
-    Ok(compile_js(package_dir, &name, &json)?)
+    compile_js(package_dir, &name, &json).map_err(|mut failure| {
+        if package.is_some() {
+            failure.file.clone_from(&file);
+            failure.package.clone_from(&label);
+        }
+        anyhow::Error::new(failure)
+    })
 }
 
 /// A build error that has no code of its own (the app directory, a file operation, the bundler options): the manifest did

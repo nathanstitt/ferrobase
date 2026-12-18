@@ -271,8 +271,9 @@ impl BackendInputs {
         rust: RustPackages,
         package_config: Arc<PackageConfig>,
         operator: &[PackageRow],
+        data: Option<&Path>,
     ) -> anyhow::Result<BackendInputs> {
-        BackendInputs::load_reading(app_dir, &mut BTreeSet::new(), manager_roles, rust, package_config, operator).await
+        BackendInputs::load_reading(app_dir, &mut BTreeSet::new(), manager_roles, rust, package_config, operator, data).await
     }
 
     /// As [`BackendInputs::load`]; `read` gets each file that the bundles read, also when the load fails (the dev
@@ -289,11 +290,12 @@ impl BackendInputs {
         rust: RustPackages,
         package_config: Arc<PackageConfig>,
         operator: &[PackageRow],
+        data: Option<&Path>,
     ) -> anyhow::Result<BackendInputs> {
         // Watched also when a later step fails, so that the fix of a template loads the backend again.
         let (watched, mail_files) = mail_files(app_dir);
         read.extend(watched);
-        let app = App::load_with_files(app_dir, read, manager_roles, rust, operator).await?;
+        let app = App::load_with_files(app_dir, read, manager_roles, rust, operator, data).await?;
         let bundle = build_server(&app, read).await?;
         let migrations = migrations_of(&app)?;
         let templates = load_templates(&app)?;
@@ -1587,13 +1589,13 @@ mod tests {
     /// the field module, so a change of the fields of a schema needs it.
     async fn write_types(app: &Path) {
         // No data directory: no operator rows.
-        crate::types_command::write_types(&App::load(app, &[], RustPackages::default(), &[]).await.unwrap()).unwrap();
+        crate::types_command::write_types(&App::load(app, &[], RustPackages::default()).await.unwrap()).unwrap();
     }
 
     /// The inputs of [`BackendInputs::load`] with no manager roles. These tests make their data directories fresh, so
     /// they hold no operator rows.
     async fn load(app: &Path) -> anyhow::Result<BackendInputs> {
-        BackendInputs::load(app, &[], RustPackages::default(), Arc::default(), &[]).await
+        BackendInputs::load(app, &[], RustPackages::default(), Arc::default(), &[], None).await
     }
 
     /// The auth inputs of a backend on `data`: a public URL on localhost and a master key from the environment, so that

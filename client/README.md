@@ -10,7 +10,28 @@ The TypeScript client of Ferrobase. The main README (`../README.md`) has the ful
 | `@ferrobase/client/schema` | `defineSchema`, `collection`, the field types and the rule builders: the `schema.ts` of a package |
 | `@ferrobase/client/filter` | The builder functions of a filter (`and`, `or`, `not`, `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `isNull`, `inList`) and the field references. Server code uses them for `where` of `db.find` |
 | `@ferrobase/client/testing` | `startServer`: starts `ferrobase test-server` for the tests of an app (see "Tests" below) |
+| `@ferrobase/client/manifest` | `defineManifest` and the types of a manifest: the `manifest.ts` of a package (see "The manifest" below) |
 | `@ferrobase/client/server` | The types of the module `ferrobase:server` (`hooks`, `jobs`, `db`, `can`, `authorize`, `reject`, `log`, `newId`, `routes`, `kv`, `cron`, `tokens`, `codes`) for server code. `ferrobase types --app <dir>` writes the declaration file that adds the schemas of the app. Server code does not import this path: it imports `ferrobase:server` |
+
+## The manifest
+
+`manifest.ts` of a package default-exports `defineManifest({ ... })`. The main README ("Packages") has each field. One field is for packages from npm:
+
+- `peerSources` is `Record<string, string>`: the key is a key of `peerVersions` (not `ferrobase`), and the value is the npm name of the package that the server can install when the peer is missing. There are at most 256 entries, and a bad one is the error `manifest_peer_sources`. The server looks for a missing peer first in the installed packages, the Rust packages of the binary and the packages of the same command, then in `peerSources`.
+
+```ts
+import { defineManifest } from '@ferrobase/client/manifest'
+
+export default defineManifest({
+    name: 'crm',
+    version: '1.4.0',
+    description: 'Customers and deals',
+    peerVersions: { ferrobase: '>=0.1 <1', calendar: '^2' },
+    peerSources: { calendar: '@acme/ferrobase-calendar' },
+})
+```
+
+The main README has the section "Packages from npm".
 
 ## Errors
 

@@ -35,6 +35,7 @@ pub mod manifest;
 pub mod memory;
 pub mod migrate;
 pub mod npm_settings;
+pub mod npm_source;
 pub mod operation;
 pub mod ota;
 pub mod ota_command;
@@ -1559,8 +1560,17 @@ async fn start(
     // The operator packages that `_packages` names (a read-only open, before any write) load with the base set (rulings 4
     // and 36 of plan 4c): a local operator directory that is gone stops the start with `package_source_gone`.
     let operator = seed_run::off_the_workers(|| operation::record::operator_rows(data))?;
+    // Ruling 19 of plan 4g: before the first write and before the app loads, each tarball that `_package_lock` names and
+    // the store lacks (a restore to a new machine) is fetched, and the module tree and the links of the npm packages are made
+    // again. A failure stops the start with nothing written to the database.
+    let npm_settings =
+        || npm_source::settings_of(data, &package_layers, &registry, auth_inputs.env(), settings.server_code.fetch_allow_cidr.clone());
+    let refilled = npm_source::refill_store(data, app_dir, npm_settings).await?;
+    if !refilled.fetched.is_empty() {
+        tracing::info!(count = refilled.fetched.len(), "npm_store_refilled: the store had no entry of {}", refilled.fetched.join(", "));
+    }
     // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
-    let app = App::load(app_dir, &auth_inputs.settings.manager_roles, rust.clone(), &operator).await?;
+    let app = App::load_in(app_dir, data, &auth_inputs.settings.manager_roles, rust.clone(), &operator).await?;
     // Rulings 8, 9, 20 and 28 of plan 4c: the refusals of the set of packages on a read-only open (a refused start writes
     // nothing), then the marks of the operations of a process that died and the removal of the build directories that no
     // operation holds. `test-server` starts on a new directory and has none of these.
@@ -1919,6 +1929,8 @@ async fn start(
                     registry: base_registry.clone(),
                     auth: auth_inputs.settings.clone(),
                     env_values: auth_inputs.env().clone(),
+                    // `Operations` gives each plan the receiver of its own stop.
+                    stop: None,
                 },
                 rust_packages: rust.clone(),
                 source_maps,
@@ -2186,7 +2198,7 @@ mod tests {
         let log = crate::test_log::Capture::start();
         let _bounds = ferrobase_build::compiler_bounds::zero_bounds();
         // A build of a fresh app: no data directory, so no operator rows.
-        let loaded = crate::app::App::load(app.path(), &[], Default::default(), &[]).await.unwrap();
+        let loaded = crate::app::App::load(app.path(), &[], Default::default()).await.unwrap();
         super::build_web(
             &loaded,
             Default::default(),

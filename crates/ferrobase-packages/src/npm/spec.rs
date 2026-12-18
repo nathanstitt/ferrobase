@@ -48,8 +48,12 @@ impl Request {
         }
     }
 
-    /// The request of an optional text: none, and an empty text, is the tag `latest`.
-    fn parse_optional(text: Option<&str>) -> Result<Request, NpmError> {
+    /// The request of an optional text: none, and an empty text, is the tag `latest`. The binary reads the text after the
+    /// `@` of `upgrade crm@<req>` with it.
+    ///
+    /// # Errors
+    /// `npm_spec_unsupported` (a spec such as `file:..`), `npm_range` (a text that is no range and no tag).
+    pub fn parse_optional(text: Option<&str>) -> Result<Request, NpmError> {
         match text {
             None | Some("") => Ok(Request::Tag("latest".to_owned())),
             Some(text) => Request::parse(text),

@@ -21,13 +21,16 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, bail};
 use ferrobase_data::{CollectionName, FieldType, PackageName, Peers};
 
-use crate::{app::App, migrate::Outcome};
+use crate::{
+    app::{App, Origin, Package},
+    migrate::Outcome,
+};
 
 /// The declaration file, relative to a package.
 pub const ENV_FILE: &str = "server/ferrobase-env.d.ts";
@@ -198,6 +201,65 @@ fn collections(app: &App, visible: &BTreeSet<String>) -> anyhow::Result<Vec<(Str
     Ok(all)
 }
 
+/// The import path of the schema of `peer` in the generated files of `owner` (they are in `<owner dir>/server/`). Two
+/// packages of `packages/` give `../../<peer>/schema`. A package from another directory (an npm package in
+/// `node_modules`, a local operator package) gives the relative path from the owner's `server` directory to the peer's
+/// own directory. Both ends are lexical paths (no link is resolved), as TypeScript resolves an import from the path of
+/// the importer: the app directory as given, made absolute; an npm package of the app as `<app>/node_modules/<npm name>`;
+/// a local operator package by its stored path, made absolute; an npm package that the operator installed by its
+/// directory in the module tree of the data directory (its files are not in `<app>/node_modules`). So the import names a
+/// file that exists also when the app is reached through a link.
+fn schema_import(app: &App, owner: &PackageName, peer: &PackageName) -> String {
+    let beside = format!("../../{peer}/schema");
+    let find = |name: &PackageName| app.packages.iter().find(|package| &package.name == name);
+    let (Some(from), Some(to)) = (find(owner), find(peer)) else { return beside };
+    let in_packages = |package: &Package| package.origin == Origin::App && package.npm().is_none();
+    if in_packages(from) && in_packages(to) {
+        return beside;
+    }
+    let Ok(root) = std::path::absolute(&app.dir) else { return beside };
+    let location = |package: &Package| -> Option<PathBuf> {
+        if in_packages(package) {
+            return Some(root.join("packages").join(package.name.as_str()));
+        }
+        if let (Some(npm), Origin::App) = (package.npm(), package.origin) {
+            let mut dir = root.join("node_modules");
+            dir.extend(npm.path_parts());
+            return Some(dir);
+        }
+        std::path::absolute(package.local_dir()?).ok()
+    };
+    let (Some(from), Some(to)) = (location(from), location(to)) else { return beside };
+    relative_path(&from.join("server"), &to.join("schema")).unwrap_or(beside)
+}
+
+/// The path from the directory `from` to `to`, both absolute, with `/` between the parts: `..` for each part of `from`
+/// below the parts that the two share, then the rest of `to`, with `./` before it when it does not start with `../`.
+/// A `..` in either path takes off the part before it (lexically). `None` for a part that is not UTF-8.
+fn relative_path(from: &Path, to: &Path) -> Option<String> {
+    let parts = |path: &Path| -> Option<Vec<String>> {
+        let mut parts = Vec::new();
+        for part in path.components() {
+            match part {
+                Component::Normal(name) => parts.push(name.to_str()?.to_string()),
+                Component::ParentDir => {
+                    parts.pop();
+                }
+                Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
+            }
+        }
+        Some(parts)
+    };
+    let (from, to) = (parts(from)?, parts(to)?);
+    let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut path: Vec<String> = from[shared..].iter().map(|_| "..".to_string()).collect();
+    if path.is_empty() {
+        path.push(".".to_string());
+    }
+    path.extend(to[shared..].iter().cloned());
+    Some(path.join("/"))
+}
+
 /// The text of `ferrobase-env.d.ts` and of `ferrobase-fields.ts` of `package`: its own schema, the schema of core, and the
 /// schemas of its required peers and of its optional peers that are installed (and have a schema).
 ///
@@ -232,9 +294,8 @@ fn generated_for(app: &App, package: &PackageName, peers: &Peers) -> anyhow::Res
         .map(|(name, _)| PackageName::parse(name))
         .collect::<Result<_, _>>()?;
     let mut env = format!("{HEADER}/// <reference types=\"@ferrobase/client/server\" />\n");
-    for package in &packages {
-        // The file is in `packages/<name>/server/`, so a schema is two directories up and then the package.
-        env.push_str(&format!("import type {} from {}\n", binding(package), quote(&format!("../../{package}/schema"))));
+    for peer in &packages {
+        env.push_str(&format!("import type {} from {}\n", binding(peer), quote(&schema_import(app, package, peer))));
     }
     if packages.is_empty() {
         // A module, as with imports: the block below then adds to the declarations, and does not declare them again.
@@ -272,10 +333,13 @@ fn is_rust(app: &App, name: &PackageName) -> bool {
 
 /// The packages of the app that have a `server` directory, with that directory: the packages that the generated files are
 /// for. A package without one has no server code, and nothing is written for it; a Rust package has no directory. (A
-/// manifest that names a `server` entry needs the directory: the app does not load without it.)
+/// manifest that names a `server` entry needs the directory: the app does not load without it.) An npm package of the base
+/// set is the work of its author and of the package manager of the app: nothing is written into `node_modules`
+/// (ruling 20 of plan 4g).
 fn server_dirs(app: &App) -> Vec<(&PackageName, PathBuf)> {
     app.packages
         .iter()
+        .filter(|package| package.npm().is_none())
         .filter_map(|package| Some((&package.name, package.local_dir()?.join("server"))))
         .filter(|(_, dir)| dir.is_dir())
         .collect()
@@ -447,7 +511,18 @@ pub(crate) fn write_types_for_serve(app: &App) -> ServeTypes {
 pub async fn run(app_dir: &Path) -> anyhow::Result<Outcome> {
     // The types follow the fields; the manager roles change only rules (1c spec 5.1).
     // `ferrobase types` has no data directory, so no operator rows: it writes the files of the packages of the app.
-    let app = App::load(app_dir, &[], crate::rust_packages::compiled_in()?, &[]).await?;
+    let app = App::load(app_dir, &[], crate::rust_packages::compiled_in()?).await?;
+    for package in &app.packages {
+        if let Some(npm) = package.npm() {
+            tracing::info!(
+                package = %package.name,
+                npm = %npm.as_str(),
+                "types_npm_package: the package {} comes from node_modules/{}; ferrobase types writes no file there",
+                package.name,
+                npm.as_str()
+            );
+        }
+    }
     let written = write_types(&app)?;
     let stdout: String = written.iter().map(|path| format!("{}\n", path.display())).collect();
     Ok(Outcome { code: 0, stdout, stderr: String::new() })

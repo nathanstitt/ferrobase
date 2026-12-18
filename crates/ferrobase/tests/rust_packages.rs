@@ -242,7 +242,8 @@ fn names_of_the_binary() {
     assert_eq!((code, codes(&value)), (Some(1), vec!["package_unavailable".to_string()]), "{value}");
     name_packages(app.path(), &["@acme/x"]);
     let (code, value) = check_failures(app.path());
-    assert_eq!((code, codes(&value)), (Some(1), vec!["package_source_later".to_string()]), "{value}");
+    // An npm name that `node_modules` lacks (plan 4g, ruling 20).
+    assert_eq!((code, codes(&value)), (Some(1), vec!["npm_package_missing".to_string()]), "{value}");
 
     // The twin: the name of a package of the binary passes, and it is in the order.
     name_packages(app.path(), &["fbtest"]);

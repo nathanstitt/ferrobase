@@ -67,11 +67,14 @@ pub struct NpmCandidate {
     pub version: PackageVersion,
     /// True when the registry marks the version deprecated.
     pub deprecated: bool,
+    /// True for the version of the `latest` tag: ruling 10 puts it before the others.
+    pub latest: bool,
 }
 
 /// What the solver reads (Task 13 fetches; a test gives a fixture index).
 pub trait SolveIndex: Send {
-    /// The versions of `npm` that are package versions (ruling 10 order).
+    /// The versions of `npm` that are package versions, with the marks that decide ruling 10's order (the solver puts them
+    /// in that order itself).
     ///
     /// # Errors
     /// The code of the fetch.
@@ -263,7 +266,9 @@ struct State<'a, 'b> {
     present: BTreeSet<PackageName>,
     /// The range text that each dependant wrote for each dependency, in this round (pre-flight F21).
     edges: BTreeMap<(Node, PackageVersion, Node), String>,
-    warnings: BTreeSet<String>,
+    /// The versions that the solve skipped because their manifest gives another package name: package, version and the
+    /// clipped other name. `solution` warns for those above the chosen version only.
+    renamed: BTreeSet<(PackageName, PackageVersion, String)>,
 }
 
 impl<'a, 'b> State<'a, 'b> {
@@ -282,7 +287,7 @@ impl<'a, 'b> State<'a, 'b> {
             manifests: BTreeMap::new(),
             present: BTreeSet::new(),
             edges: BTreeMap::new(),
-            warnings: BTreeSet::new(),
+            renamed: BTreeSet::new(),
         };
         state.candidates.insert(Node::Root, vec![input.binary.clone()]);
         state.candidates.insert(Node::Binary, vec![input.binary.clone()]);
@@ -316,13 +321,12 @@ impl<'a, 'b> State<'a, 'b> {
                 }
             };
             if let Some(source) = self.sources.get(&package) {
-                let holder = match source {
-                    Source::Npm { npm: other, .. } => format!("the npm package {}", other.as_str()),
-                    Source::Fixed(_) | Source::Rust(_) | Source::Removed => "an installed package".to_owned(),
-                };
-                return Err(SolveError {
-                    code: "package_name_taken",
-                    text: format!("the npm package {} is the package {package}, and {holder} has that name", npm.as_str()),
+                return Err(match source {
+                    Source::Npm { npm: other, by, .. } => name_taken(&package, (by, other), ("the command", npm)),
+                    Source::Fixed(_) | Source::Rust(_) | Source::Removed => SolveError {
+                        code: "package_name_taken",
+                        text: format!("the npm package {} is the package {package}, and an installed package has that name", npm.as_str()),
+                    },
                 });
             }
             if input.available_rust.iter().any(|rust| rust.manifest.name == package.as_str()) {
@@ -333,6 +337,7 @@ impl<'a, 'b> State<'a, 'b> {
             }
             self.sources.insert(package.clone(), Source::Npm { npm: npm.clone(), by: "the command".to_owned(), asked: true });
             self.npm_candidates(&package, npm)?;
+            self.list_picked(&package, &picked);
             let candidates = self.candidates.get(&Node::Package(package.clone())).map(Vec::as_slice).unwrap_or_default();
             let (set, text) = match &asked.request {
                 Request::Range(range) => {
@@ -367,8 +372,18 @@ impl<'a, 'b> State<'a, 'b> {
         for candidate in listed.iter().filter(|candidate| candidate.deprecated) {
             self.deprecated.insert((package.clone(), candidate.version.clone()));
         }
-        self.candidates.insert(node, listed.into_iter().map(|candidate| candidate.version).collect());
+        self.candidates.insert(node, in_pick_order(listed));
         Ok(())
+    }
+
+    /// A dist-tag can name a version that the index leaves out of its candidates (a pre-release): the version that the
+    /// command asked for is a candidate, first.
+    fn list_picked(&mut self, package: &PackageName, picked: &PackageVersion) {
+        if let Some(candidates) = self.candidates.get_mut(&Node::Package(package.clone()))
+            && !candidates.contains(picked)
+        {
+            candidates.insert(0, picked.clone());
+        }
     }
 
     /// The source of the peer `peer` of `dependant` (ruling 6): an installed package, an asked package or a known npm
@@ -379,14 +394,7 @@ impl<'a, 'b> State<'a, 'b> {
             if let (Source::Npm { npm, by, .. }, Some(other)) = (source, &named)
                 && npm != other
             {
-                return Err(SolveError {
-                    code: "package_name_taken",
-                    text: format!(
-                        "{peer}: {by} gives the npm package {}, and peerSources of {dependant} gives {}",
-                        npm.as_str(),
-                        other.as_str()
-                    ),
-                });
+                return Err(name_taken(peer, (by, npm), (&format!("peerSources of {dependant}"), other)));
             }
             return Ok(());
         }
@@ -424,13 +432,17 @@ impl<'a, 'b> State<'a, 'b> {
     ) -> Result<Vec<(Node, Set)>, SolveError> {
         let mut dependencies = Vec::new();
         for (peer, text) in &manifest.peer_versions {
-            let range = VersionRange::parse(text)
-                .map_err(|error| SolveError { code: error.code(), text: format!("{dependant}: peerVersions.{peer}: {error}") })?;
+            let range = VersionRange::parse(text).map_err(|error| SolveError {
+                code: error.code(),
+                text: format!("{dependant}: peerVersions.{}: {}", clip(peer), clip(&error.to_string())),
+            })?;
             let node = if peer == "ferrobase" {
                 Node::Binary
             } else {
-                let peer = PackageName::parse(peer)
-                    .map_err(|error| SolveError { code: "manifest_peers", text: format!("{dependant}: peerVersions: {error}") })?;
+                let peer = PackageName::parse(peer).map_err(|error| SolveError {
+                    code: "manifest_peers",
+                    text: format!("{dependant}: peerVersions: {}", clip(&error.to_string())),
+                })?;
                 let optional = manifest.optional_peers.iter().any(|optional| optional == peer.as_str());
                 if optional && !self.present.contains(&peer) {
                     continue;
@@ -490,7 +502,7 @@ impl<'a, 'b> State<'a, 'b> {
                 if manifest.name != package.as_str() {
                     let other = clip(&manifest.name);
                     if asked {
-                        self.warnings.insert(format!("npm_name_changed: {}@{version} is the package {other}, not {package}", npm.as_str()));
+                        self.renamed.insert((package.clone(), version.clone(), other.clone()));
                         return Ok(Dependencies::Unavailable(format!("is the package {other}")));
                     }
                     return Err(SolveError {
@@ -553,7 +565,15 @@ impl<'a, 'b> State<'a, 'b> {
     fn solution(&self, selected: &BTreeMap<PackageName, PackageVersion>) -> Result<Solution, SolveError> {
         let mut chosen = Vec::new();
         let mut rust = Vec::new();
-        let mut warnings = self.warnings.clone();
+        let mut warnings = BTreeSet::new();
+        for (package, other_version, other) in &self.renamed {
+            // Only a version above the chosen one was passed over for its name: a lower one is not a fact of this answer.
+            if let (Some(chosen), Some(Source::Npm { npm, .. })) = (selected.get(package), self.sources.get(package))
+                && other_version > chosen
+            {
+                warnings.insert(format!("npm_name_changed: {}@{other_version} is the package {other}, not {package}", npm.as_str()));
+            }
+        }
         for (package, version) in selected {
             let reason = || match self.dependant_of(package, selected) {
                 Some(dependant) => Ok(ChosenReason::PeerOf(dependant)),
@@ -830,6 +850,36 @@ fn union_of(mut versions: Vec<PackageVersion>) -> Set {
     versions.sort();
     versions.dedup();
     build(&versions)
+}
+
+/// The candidates in the order of ruling 10: the `latest` version, then the others that are not deprecated from the
+/// highest, then the deprecated ones from the highest. The solver sorts them itself, so a list of another order, or with a
+/// version twice, gives the same answer.
+fn in_pick_order(mut listed: Vec<NpmCandidate>) -> Vec<PackageVersion> {
+    listed.sort_by(|left, right| {
+        (Reverse(left.latest), left.deprecated, Reverse(&left.version)).cmp(&(
+            Reverse(right.latest),
+            right.deprecated,
+            Reverse(&right.version),
+        ))
+    });
+    let mut versions: Vec<PackageVersion> = listed.into_iter().map(|candidate| candidate.version).collect();
+    // The text is the key: a `PackageVersion` has interior mutability, so it is no key of a set.
+    let mut seen = BTreeSet::new();
+    versions.retain(|version| seen.insert(version.to_string()));
+    versions
+}
+
+/// `package_name_taken` for two sources that give two npm names for one package name. The two parties come in the order of
+/// their labels, so the text is the same whichever the solve read first.
+fn name_taken(package: &PackageName, first: (&str, &NpmName), second: (&str, &NpmName)) -> SolveError {
+    let mut parties = [(first.0, first.1.as_str()), (second.0, second.1.as_str())];
+    parties.sort_unstable();
+    let [(by_low, npm_low), (by_high, npm_high)] = parties;
+    SolveError {
+        code: "package_name_taken",
+        text: format!("{package}: {by_low} gives the npm package {npm_low}, and {by_high} gives {npm_high}"),
+    }
 }
 
 /// The `no_solution` error of a budget.

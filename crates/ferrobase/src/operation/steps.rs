@@ -13,6 +13,7 @@ use ferrobase_backup::{copy::SystemPacer, manifest::Kind, target::LocalTarget};
 use ferrobase_data::{
     CollectionName, FieldType, PackageName, PackageRow, Peers, Schema,
     grants::Grants,
+    package_lock::{LockRow, lock_rows_on, replace_lock_on},
     package_ops::{OpState, new_op_id, op_backup_on, op_begin_on, op_end_on, op_set_on},
 };
 use ferrobase_js::PoolDataSteps;
@@ -20,6 +21,7 @@ use ferrobase_migrate::{LedgerDown, LedgerEntry, OperationWork, PackageMigration
 use ferrobase_packages::{
     grants::GrantInput,
     manifest::{CompiledManifest, PackageKind},
+    npm::ModulesError,
     plan::{Change, Installed, Plan, PlanInput},
     rust::compile_rust,
     rust_package::RustPackages,
@@ -29,13 +31,18 @@ use serde_json::{Value, json};
 
 #[cfg(feature = "test-support")]
 use super::fault::{self, OpFault, TEST_GATE, hold_gate};
-use super::request::{OpKind, OpOutcome, OpRefused, OpRequest, Spec};
+use super::{
+    npm,
+    request::{OpKind, OpOutcome, OpRefused, OpRequest, Spec},
+};
 use crate::{
     AuthStart, ServerCodeFlags, Settings,
     app::{App, Origin},
     backend::{self, PRE_MIGRATION_KEEP},
     blob_source::FilesBlobSource,
     file_settings::FileSettings,
+    npm_settings::NpmSettings,
+    npm_source::{NpmPlan, NpmSource},
     seed_run::off_the_workers,
 };
 
@@ -104,9 +111,21 @@ pub(crate) struct Planned {
     pub(crate) allow_data_loss: bool,
     /// The migrations of the new set, read by the plan off the async workers: the hold runs them as its ups.
     pub(crate) migrations: Vec<PackageMigrations>,
+    /// The registry, the store and the packuments of an operation with npm work (ruling 17 of plan 4g).
+    pub(crate) npm_source: Option<NpmSource>,
+    /// The npm part of the plan: the solve, the resolve and the lock rows of the new set.
+    pub(crate) npm: Option<NpmPlan>,
+    /// The rows of the lockfile that step 1 read: the hold compares them again. `None` for an operation with no npm work.
+    pub(crate) lock_expected: Option<Vec<LockRow>>,
 }
 
 impl Planned {
+    /// The lock rows that the hold of an operation with npm work writes.
+    fn lock_change(&self) -> Option<(Vec<LockRow>, Vec<LockRow>)> {
+        let expected = self.lock_expected.as_ref()?;
+        Some((expected.clone(), npm::lock_rows_of(self.npm.as_ref(), expected)))
+    }
+
     /// The packages that the operation uninstalls.
     pub(crate) fn uninstalled(&self) -> Vec<PackageName> {
         self.removals.iter().map(|removal| removal.package.clone()).collect()
@@ -117,7 +136,7 @@ impl Planned {
         let hold =
             HoldPlan::of(&self.rows, &self.ledger, &self.downs, &self.removals, &self.new_app, &self.record_rows, self.migrations.clone());
         let loss_downs = if self.allow_data_loss { Vec::new() } else { self.downs.clone() };
-        HoldPlan { backup: self.data_change, loss_downs, ..hold }
+        HoldPlan { backup: self.data_change, loss_downs, lock: self.lock_change(), ..hold }
     }
 }
 
@@ -139,6 +158,9 @@ pub(crate) struct HoldPlan {
     /// The downs of a downgrade with no `--allow-data-loss`: the hold counts their losses again, before the backup and the
     /// first write, and refuses the operation when a row is now lost (I2 of the final review). Empty: no check.
     loss_downs: Vec<LedgerDown>,
+    /// The lock rows that the plan read and the lock rows that the transaction writes (ruling 17 of plan 4g): the
+    /// transaction compares the first with the table and replaces the table with the second. `None`: no npm work.
+    lock: Option<(Vec<LockRow>, Vec<LockRow>)>,
 }
 
 impl HoldPlan {
@@ -168,6 +190,7 @@ impl HoldPlan {
             record_rows: record_rows.to_vec(),
             backup: true,
             loss_downs: Vec::new(),
+            lock: None,
         }
     }
 }
@@ -182,12 +205,24 @@ pub(crate) struct DirSettings {
     pub(crate) registry: ferrobase_config::Registry,
     pub(crate) auth: ferrobase_auth::settings::AuthSettings,
     pub(crate) env_values: ferrobase_auth::secrets::EnvValues,
+    /// The stop of `serve` (ruling 51 of plan 4c): an npm fetch of the plan and of step 2 ends at it. `None` with no server.
+    pub(crate) stop: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
-fn dir_settings(app_dir: &Path, data: &Path) -> anyhow::Result<DirSettings> {
+/// The settings of the data directory `data` with the app `app_dir`, as an operation with no server reads them.
+///
+/// # Errors
+/// A setting that does not read or is refused.
+pub(crate) fn dir_settings(app_dir: &Path, data: &Path) -> anyhow::Result<DirSettings> {
+    dir_settings_with(app_dir, data, Vec::new())
+}
+
+/// As [`dir_settings`], with the settings `flags` as flags of the command (a unit test names its registry so).
+fn dir_settings_with(app_dir: &Path, data: &Path, mut flags: Vec<(String, String)>) -> anyhow::Result<DirSettings> {
     let registry = crate::serve_settings::registry()?;
     // An operation sends no mail and makes no link: the auth service of the hold needs a public URL, and no answer has it.
-    let start = AuthStart { flags: vec![("http.publicUrl".to_string(), "http://127.0.0.1:1".to_string())], ..AuthStart::default() };
+    flags.push(("http.publicUrl".to_string(), "http://127.0.0.1:1".to_string()));
+    let start = AuthStart { flags, ..AuthStart::default() };
     let layers = crate::serve_settings::layers(data, Some(app_dir), None, &start)?;
     crate::serve_settings::check(&layers, &registry)?;
     let mut flags = ServerCodeFlags::default();
@@ -199,7 +234,7 @@ fn dir_settings(app_dir: &Path, data: &Path) -> anyhow::Result<DirSettings> {
     };
     let (auth, env_values) = crate::load_auth_settings(layers.clone(), &registry)?;
     let timer = crate::hook_timer(&settings);
-    Ok(DirSettings { server_code: settings.server_code, files: settings.files, timer, layers, registry, auth, env_values })
+    Ok(DirSettings { server_code: settings.server_code, files: settings.files, timer, layers, registry, auth, env_values, stop: None })
 }
 
 /// The Rust packages of the binary. With the feature `test-support`, `FERROBASE_TEST_WITHOUT_RUST_PACKAGE` (read at each
@@ -258,25 +293,32 @@ fn operator_row(manifest: &CompiledManifest, source: String, old: Option<&Packag
 
 /// True when the files of the installed package of `row` are gone: a local directory with no manifest, or a Rust package
 /// that the binary lacks.
-fn files_gone(row: &PackageRow, rust: &RustPackages) -> bool {
+fn files_gone(row: &PackageRow, rust: &RustPackages, data: &Path) -> bool {
     match row.kind.as_str() {
         "rust" => rust.find(&row.name).is_none(),
+        _ if npm::npm_of(row).is_some() => {
+            !data.join("packages").join("sources").join(&row.name).join(&row.version).join("manifest.ts").is_file()
+        }
         _ => stored_dir(row).is_none_or(|dir| !dir.join("manifest.ts").is_file()),
     }
 }
 
 /// The asked changes of `request` (rulings 4, 5, 6).
-async fn asked(app_dir: &Path, request: &OpRequest, rows: &[PackageRow], rust: &RustPackages) -> Result<Asked, OpRefused> {
+async fn asked(app_dir: &Path, data: &Path, request: &OpRequest, rows: &[PackageRow], rust: &RustPackages) -> Result<Asked, OpRefused> {
     let mut asked = Asked { changes: Vec::new(), rows: Vec::new(), uninstall: Vec::new() };
     for spec in &request.specs {
         let installed = |name: &str| rows.iter().find(|row| row.name == name);
         match (request.kind, spec) {
+            // The npm plan gives the changes of an npm install, and of an upgrade or a downgrade of an npm package.
+            (_, Spec::Npm(_)) => {}
+            (OpKind::Upgrade | OpKind::Downgrade, Spec::Name(name) | Spec::NameAt(name, _))
+                if installed(name).is_some_and(|row| npm::npm_of(row).is_some()) => {}
             (OpKind::Uninstall, Spec::Name(name)) => {
                 let package = PackageName::parse(name).map_err(|error| OpRefused::new("invalid_spec", error.to_string()))?;
                 if let Some(row) = installed(name)
                     && row.origin == Origin::Operator.as_str()
                     && !request.files_gone
-                    && files_gone(row, rust)
+                    && files_gone(row, rust, data)
                 {
                     return Err(OpRefused::new(
                         "package_source_gone",
@@ -310,11 +352,14 @@ async fn asked(app_dir: &Path, request: &OpRequest, rows: &[PackageRow], rust: &
             (OpKind::Install, Spec::Name(name) | Spec::NameAt(name, _)) => {
                 return Err(OpRefused::new(
                     "package_source_later",
-                    format!("{name} is not a Rust package of this binary; give the path of a local package directory"),
+                    format!(
+                        "{name} is not a Rust package of this binary; give the path of a local package directory, or `npm:{name}` or `{name}@latest` for the npm package {name}"
+                    ),
                 ));
             }
             (kind, spec) => {
                 let (path, version) = match spec {
+                    Spec::Npm(_) => continue,
                     Spec::Local(path) => (path.clone(), None),
                     Spec::Name(name) | Spec::NameAt(name, _) => {
                         let row =
@@ -578,7 +623,35 @@ pub(crate) enum MemoryCheck {
     AtLoad,
 }
 
-/// Step 1: the plan on a read-only open, with every refusal (ruling 25). `rust` is the Rust packages of the binary.
+/// The end of an operation with npm work: the trim of the store, the module tree and the links (ruling 17 of plan 4g). A
+/// failure here is a line of the log: the operation has its end state already.
+pub(crate) fn trim_after(app_dir: &Path, data: &Path) {
+    if let Err(error) = off_the_workers(|| npm::trim_npm(data, app_dir)) {
+        tracing::warn!(error = %format!("{error:#}"), "npm_trim_failed: the store and the module tree were not trimmed");
+    }
+}
+
+/// The source of the registries of an operation: the settings of the data directory, and the tokens (ruling 14).
+fn open_npm_source(app_dir: &Path, data: &Path, dir: &DirSettings) -> Result<NpmSource, OpRefused> {
+    let settings = npm_settings(data, dir).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "invalid_config"))?;
+    let source = NpmSource::new(data, app_dir, settings).map_err(|error| OpRefused::new("plan_internal_error", format!("{error:#}")))?;
+    if let Some(stop) = &dir.stop {
+        source.stop_at(stop.clone());
+    }
+    Ok(source)
+}
+
+/// The npm settings of the data directory `data` with the settings `dir` (ruling 14 of plan 4g).
+///
+/// # Errors
+/// The stored secrets cannot be read, or a setting is refused.
+pub(crate) fn npm_settings(data: &Path, dir: &DirSettings) -> anyhow::Result<NpmSettings> {
+    crate::npm_source::settings_of(data, &dir.layers, &dir.registry, &dir.env_values, dir.server_code.fetch_allow_cidr.clone())
+}
+
+/// Step 1: the plan on a read-only open, with every refusal (ruling 25). `rust` is the Rust packages of the binary. An
+/// operation with npm work ends with the trim after a refusal and after a dry run (ruling 18 of plan 4g); after a run that
+/// goes on, `run_direct` trims at its end.
 pub(crate) async fn plan_step(
     app_dir: &Path,
     data: &Path,
@@ -586,6 +659,43 @@ pub(crate) async fn plan_step(
     dir: &mut DirSettings,
     rust: RustPackages,
     memory: MemoryCheck,
+) -> Result<Planned, OpRefused> {
+    // The guard is made before the plan: a future that is dropped in the plan (a request whose client is gone, a task that
+    // is cancelled) trims too, as a refusal and a dry run do.
+    let mut trim = PlanTrim { app_dir, data, with_npm: false, goes_on: false };
+    let planned = plan_inner(app_dir, data, request, dir, rust, memory, &mut trim.with_npm).await;
+    trim.goes_on = planned.is_ok() && !request.dry_run;
+    planned
+}
+
+/// The trim at the end of a plan with npm work, also when the future of the plan is dropped. After a plan that goes on, the
+/// run trims at its end (`run_direct`, the `RunGuard` of a live operation), so the guard does nothing then.
+struct PlanTrim<'a> {
+    app_dir: &'a Path,
+    data: &'a Path,
+    /// True when the plan read npm (set by the plan before its first fetch).
+    with_npm: bool,
+    /// True when the plan ended well and the request is not a dry run.
+    goes_on: bool,
+}
+
+impl Drop for PlanTrim<'_> {
+    fn drop(&mut self) {
+        if self.with_npm && !self.goes_on {
+            trim_after(self.app_dir, self.data);
+        }
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "the steps of the plan, in the order of ruling 25")]
+async fn plan_inner(
+    app_dir: &Path,
+    data: &Path,
+    request: &OpRequest,
+    dir: &mut DirSettings,
+    rust: RustPackages,
+    memory: MemoryCheck,
+    with_npm: &mut bool,
 ) -> Result<Planned, OpRefused> {
     let internal = |error: anyhow::Error| OpRefused::new("plan_internal_error", format!("{error:#}"));
     #[cfg(feature = "test-support")]
@@ -600,7 +710,29 @@ pub(crate) async fn plan_step(
         let ledger = ferrobase_migrate::ledger(&conn).map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
         Ok::<_, OpRefused>((rows, ledger))
     })?;
-    let asked = asked(app_dir, request, &rows, &rust).await?;
+    let mut asked = asked(app_dir, data, request, &rows, &rust).await?;
+    let mut npm_work: Option<(NpmSource, Option<NpmPlan>)> = None;
+    // On a running server the caller holds the one-run mutex from here to the trim (rulings 17 and 18 of plan 4g), also for
+    // a dry run; the hold compares the lock rows that the plan read (`NpmPlan::locked`) with the table.
+    if npm::involves_npm(request, &rows) {
+        let source = off_the_workers(|| open_npm_source(app_dir, data, dir))?;
+        *with_npm = true;
+        // The packages of the command from another source are in the new set of the solve (a peer of either side).
+        let mut other = npm::OtherChanges::default();
+        for change in &asked.changes {
+            match change {
+                Change::Install(manifest, _) | Change::Upgrade(manifest, _) | Change::Downgrade(manifest, _) => {
+                    other.manifests.push(manifest.clone());
+                }
+                Change::Uninstall(name) => other.uninstalled.push(name.clone()),
+            }
+        }
+        let plan = npm::plan_npm(&source, request, &rows, &rust, &other).await.map_err(|refusal| npm::refused_of(&refusal))?;
+        npm_work = Some((source, plan));
+    }
+    if let Some((_, Some(plan))) = &npm_work {
+        npm_changes(&mut asked, plan, request.kind, &rows, &rust)?;
+    }
     let installed = installed_of(&rows)?;
     let binary = PackageVersion::parse(env!("CARGO_PKG_VERSION")).map_err(|error| internal(anyhow::anyhow!("{error}")))?;
     let input = PlanInput {
@@ -616,6 +748,7 @@ pub(crate) async fn plan_step(
         message: refusal.details.join("; "),
         details: refusal.details,
     })?;
+    plan.npm = npm_work.as_ref().and_then(|(_, found)| found.as_ref()).map(|found| found.json.clone());
     // A dry run shows each missing grant in its plan; any other run stops here, before the record, the build and the
     // backup (ruling 11 of plan 4f).
     let missing = plan.missing_grants();
@@ -636,7 +769,13 @@ pub(crate) async fn plan_step(
     let mut operator: Vec<PackageRow> =
         rows.iter().filter(|row| row.origin == Origin::Operator.as_str() && !changed.contains(row.name.as_str())).cloned().collect();
     operator.extend(asked.rows.iter().cloned());
-    let mut new_app = App::load(app_dir, &dir.auth.manager_roles, rust.clone(), &operator)
+    // The package directory of a new npm package: its files alone, so that its manifest, schema and migrations load.
+    if let Some((source, Some(found))) = &npm_work {
+        off_the_workers(|| npm::scratch_npm(source, found)).map_err(|error| {
+            OpRefused::new("plan_internal_error", format!("the module tree of the new packages cannot be made: {error:#}"))
+        })?;
+    }
+    let mut new_app = App::load_in(app_dir, data, &dir.auth.manager_roles, rust.clone(), &operator)
         .await
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
     // The bundle of the new set carries the grants after the operation (ruling 33 of plan 4f).
@@ -702,6 +841,12 @@ pub(crate) async fn plan_step(
     secret_keys.extend(package_settings.secret_keys);
     // The operator rows of the new set, with the schema of each new row.
     let operator = operator.into_iter().map(|row| new_rows.iter().find(|new| new.name == row.name).cloned().unwrap_or(row)).collect();
+    // The rows that the resolve used, not a second read: the hold compares these with the table.
+    let lock_expected = npm_work.as_ref().and_then(|(_, found)| found.as_ref()).map(|found| found.locked.clone());
+    let (npm_source, npm_plan) = match npm_work {
+        Some((source, found)) => (Some(source), found),
+        None => (None, None),
+    };
     Ok(Planned {
         plan,
         new_app,
@@ -718,7 +863,40 @@ pub(crate) async fn plan_step(
         data_change: true,
         allow_data_loss: request.allow_data_loss,
         migrations,
+        npm_source,
+        npm: npm_plan,
+        lock_expected,
     })
+}
+
+/// Adds the changes and the new rows of the npm plan to `asked`: an install, an upgrade or a downgrade for each package
+/// that the solve chose (a package that is not installed yet is an install, a missing peer included), and an install for
+/// each Rust package of the binary that a chosen version needs.
+fn npm_changes(asked: &mut Asked, plan: &NpmPlan, kind: OpKind, rows: &[PackageRow], rust: &RustPackages) -> Result<(), OpRefused> {
+    let internal = |text: String| OpRefused::new("plan_internal_error", text);
+    let sources = npm::changes_of(plan);
+    for chosen in &plan.chosen {
+        let name = chosen.package.as_str();
+        let (manifest, source) = sources.get(name).cloned().ok_or_else(|| internal(format!("the npm plan has no source of {name}")))?;
+        let old = rows.iter().find(|row| row.name == name);
+        asked.rows.push(operator_row(&manifest, source.clone(), old)?);
+        asked.changes.push(match (old, kind) {
+            (Some(_), OpKind::Downgrade) => Change::Downgrade(manifest, source),
+            (Some(_), _) => Change::Upgrade(manifest, source),
+            (None, _) => Change::Install(manifest, source),
+        });
+    }
+    for (name, _) in &plan.rust {
+        let decl = rust
+            .find(name.as_str())
+            .map(|package| package.decl())
+            .ok_or_else(|| internal(format!("{name} is not a Rust package of this binary")))?;
+        let manifest = compile_rust(decl).map_err(|error| OpRefused::new(error.code, error.message))?;
+        let source = json!({ "builtin": decl.crate_name }).to_string();
+        asked.rows.push(operator_row(&manifest, source.clone(), None)?);
+        asked.changes.push(Change::Install(manifest, source));
+    }
+    Ok(())
 }
 
 /// The downs of the downgrades of the packages `downgraded` (back to the files of the older version in `migrations`) and
@@ -939,14 +1117,33 @@ async fn run_started(data: &Path, dir: &DirSettings, planned: &Planned, id: &str
         (OpState::Failed, Some(step_error(code, step, &message)))
     };
     let record = |step: &str| off_the_workers(|| set_step(data, id, step)).map_err(|error| format!("{error:#}"));
+    // Step 2 of an npm operation: the tarball of each new lock row goes in the store (ruling 17 of plan 4g).
+    if let (Some(source), Some(npm_plan)) = (&planned.npm_source, &planned.npm) {
+        if let Err(message) = record("fetch") {
+            return failed("storage", "fetch", message);
+        }
+        if let Err(refused) = npm::fetch_npm(source, npm_plan).await {
+            return failed(&refused.code, "fetch", refused.message);
+        }
+        step_line(id, "fetch", "ok");
+    }
     if let Err(message) = record("build") {
         return failed("storage", "build", message);
+    }
+    if let (Some(source), Some(npm_plan)) = (&planned.npm_source, &planned.npm)
+        && let Err(error) = npm::build_npm(source, npm_plan).await
+    {
+        return failed("build_failed", "build", format!("{error:#}"));
     }
     let bundle = match build_step(planned, id, ops_dir).await {
         Ok(bundle) => bundle,
         Err((code, message)) => return failed(&code, "build", message),
     };
     step_line(id, "build", "ok");
+    #[cfg(feature = "test-support")]
+    if fault::is(OpFault::PanicAfterBuild) {
+        std::panic::panic_any("the operation panics after its build (test fault)");
+    }
 
     // Step 4: the load of the pool of the new set (the memory check ran in step 1, once).
     if let Err(message) = record("load") {
@@ -1043,6 +1240,7 @@ pub(crate) fn hold_work(
         record_rows: new_rows,
         backup,
         loss_downs,
+        lock,
     } = hold;
     let source = FilesBlobSource::of_store(store, tokio::runtime::Handle::current());
     #[cfg(feature = "test-support")]
@@ -1094,6 +1292,12 @@ pub(crate) fn hold_work(
             if now_rows != expected_rows {
                 return Err("plan_stale: the installed packages changed since the plan was made".to_string());
             }
+            if let Some((expected, _)) = &lock {
+                let now_lock = lock_rows_on(conn).map_err(|error| format!("storage: {error}"))?;
+                if now_lock != *expected {
+                    return Err("plan_stale: the lockfile changed since the plan was made".to_string());
+                }
+            }
             for (package, collections, file_fields) in &removals {
                 ferrobase_data::uninstall::uninstall_on(conn, package, collections, file_fields, now)
                     .map_err(|error| format!("{}: {error}", error.code()))?;
@@ -1102,6 +1306,9 @@ pub(crate) fn hold_work(
         };
         let mut after = |conn: &rusqlite::Connection| -> Result<(), String> {
             ferrobase_data::packages::record_on(conn, &new_rows, now).map_err(|error| format!("storage: {error}"))?;
+            if let Some((_, written)) = &lock {
+                replace_lock_on(conn, written).map_err(|error| format!("storage: {error}"))?;
+            }
             ferrobase_migrate::check_shape(conn, &schema, ferrobase_auth::schema::PRIVATE_OBJECTS, &private_tables)
                 .map_err(|error| format!("shape_mismatch: {error}"))?;
             #[cfg(feature = "test-support")]
@@ -1145,11 +1352,14 @@ pub(crate) fn now_ms() -> i64 {
 /// Ends each `planned` or `running` row of `_package_ops` with the rule of ruling 28 (`committed` → `done_with_errors`,
 /// else `interrupted`) and removes the build directory of each. The caller holds the exclusive lock of the data directory,
 /// which `serve` holds too, so such a row belongs to a process that died. A database with no such row is not opened for
-/// writing.
-pub(crate) fn mark_crashed(data: &Path) -> anyhow::Result<()> {
+/// writing. Before the marks, the module tree, the store and the links are made the tree of the lock again
+/// ([`tree_of_the_lock`]): a process that died after its build left the entries of its new set; a trim that fails leaves
+/// the rows unmarked, so the next start tries again. True when it made the tree (there was a row to mark).
+pub(crate) fn mark_crashed(data: &Path, app_dir: &Path) -> anyhow::Result<bool> {
     if !super::record::has_active_op(data)? {
-        return Ok(());
+        return Ok(false);
     }
+    tree_of_the_lock(data, app_dir)?;
     let conn = record_conn(data)?;
     let ids =
         ferrobase_data::package_ops::interrupt_ops_on(&conn, now_ms()).map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
@@ -1161,7 +1371,47 @@ pub(crate) fn mark_crashed(data: &Path) -> anyhow::Result<()> {
             std::fs::remove_dir_all(&build).with_context(|| format!("cannot remove {}", build.display()))?;
         }
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Makes the module tree and the links of the lock rows that the database holds, and deletes each store entry, module entry
+/// and link that no row names (`trim_npm`), before a command with no server loads the app or plans: a process that died, or
+/// a trim that did not end, can leave a tree that is not the tree of the lock, and code would load from it. A data directory
+/// with no npm package and no store or module tree is not touched. The caller holds the lock of the data directory. Blocks.
+///
+/// # Errors
+/// `package_store_missing` (with the hint `ferrobase package fetch`) when a store entry that a lock row needs is gone; each
+/// other failure (the database cannot be read, a write fails, `npm_case_conflict`, ...) with its own text.
+pub(crate) fn tree_of_the_lock(data: &Path, app_dir: &Path) -> anyhow::Result<()> {
+    let packages = data.join("packages");
+    let has_tree = ["store", "modules", "sources"].iter().any(|name| std::fs::symlink_metadata(packages.join(name)).is_ok());
+    if !has_tree {
+        return Ok(());
+    }
+    tracing::info!(event = "npm_tree_of_the_lock", "npm_tree_of_the_lock: the module tree is made from the lock before the load");
+    npm::trim_npm(data, app_dir).map_err(|error| match error.downcast_ref::<ModulesError>() {
+        Some(ModulesError::StoreMissing(name, version)) => anyhow::anyhow!(
+            "package_store_missing: {name}@{version} is in the lockfile and not in the store, so the module tree of the lock cannot be made and nothing was changed; run `ferrobase package fetch` (or start `serve`), which fetches it again"
+        ),
+        _ => error,
+    })
+}
+
+/// The trim at the end of an operation with no server that goes on after its plan (ruling 17 of plan 4g): its drop trims,
+/// also when a step panics, before the lock of the data directory goes (the lock is declared first, so it drops last).
+struct RunTrim<'a> {
+    app_dir: &'a Path,
+    data: &'a Path,
+    /// True when the operation has npm work.
+    armed: bool,
+}
+
+impl Drop for RunTrim<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            trim_after(self.app_dir, self.data);
+        }
+    }
 }
 
 /// Steps 1 to 6 on a data directory that this process holds (no server; ruling 25). A refusal of the plan is an
@@ -1176,8 +1426,18 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
         crate::check_data_dir(data, false)?;
         crate::lock_data_dir(data)
     })?;
-    if !request.dry_run {
-        off_the_workers(|| mark_crashed(data))?;
+    // The plan runs on the tree of the lock: the marks make it when there is a row to mark; else (and for a dry run, which
+    // marks nothing) it is made here. One trim either way.
+    // A failure whose text leads with its code (`package_store_missing`, `npm_case_conflict`, ...) is a refusal with that
+    // code: nothing of the operation was written. Another failure (an I/O error) stays as it is.
+    let refused = |error: anyhow::Error| {
+        let text = format!("{error:#}");
+        let refusal = OpRefused::of_text(&text, "");
+        if refusal.code.is_empty() { error } else { anyhow::Error::from(refusal) }
+    };
+    let repaired = !request.dry_run && off_the_workers(|| mark_crashed(data, app_dir)).map_err(refused)?;
+    if !repaired {
+        off_the_workers(|| tree_of_the_lock(data, app_dir)).map_err(refused)?;
     }
     let mut dir = off_the_workers(|| dir_settings(app_dir, data))?;
     let rust = rust_packages()?;
@@ -1191,10 +1451,16 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
     if request.dry_run {
         return Ok(OpOutcome { operation: None, plan: planned.plan, state: OpState::Planned.as_str().to_string(), error: None });
     }
+    // From here each end of the operation trims, a panic of a step too (`plan_step` trimmed after a refusal and a dry run).
+    let trim = RunTrim { app_dir, data, armed: planned.npm_source.is_some() };
 
     // Step 2: the record.
     let id = new_op_id(now_ms());
-    off_the_workers(|| -> anyhow::Result<()> {
+    let begun = off_the_workers(|| -> anyhow::Result<()> {
+        #[cfg(feature = "test-support")]
+        if fault::is(OpFault::Begin) {
+            anyhow::bail!("storage: the record of the operation cannot be written (test fault)");
+        }
         let conn = record_conn(data)?;
         op_begin_on(&conn, &id, request.kind.as_str(), &planned.plan, &request.actor.text(), now_ms())
             .map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
@@ -1213,11 +1479,14 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
             conn.execute("UPDATE _packages SET version = '0.0.1' WHERE name = 'demo'", [])?;
         }
         Ok(())
-    })?;
+    });
+    // The plan already put the manifests of the new packages in the store: a record that fails must not leave them (the
+    // drop of `trim` removes them).
+    begun?;
     let ops_dir = data.join("packages").join("ops").join(&id);
     let ended = run_started(data, &dir, &planned, &id, &ops_dir).await;
     let (state, error) = ended;
-    off_the_workers(|| -> anyhow::Result<()> {
+    let end_written = off_the_workers(|| -> anyhow::Result<()> {
         // The build output of the operation goes with its end.
         if let Err(error) = std::fs::remove_dir_all(&ops_dir)
             && error.kind() != std::io::ErrorKind::NotFound
@@ -1225,8 +1494,17 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
             tracing::warn!(operation = %id, error = %error, "the build directory of the operation was not removed");
         }
         let conn = record_conn(data)?;
+        #[cfg(feature = "test-support")]
+        if fault::is(OpFault::End) {
+            anyhow::bail!("storage: the end of the operation cannot be written (test fault)");
+        }
         op_end_on(&conn, &id, state, error.as_ref(), now_ms()).map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))
-    })?;
+    });
+    // After the build output is gone: the trim makes the tree of the lock rows that the database holds now, so that a failed
+    // operation leaves the last good state, and deletes what no row names (ruling 17 of plan 4g). It runs also when the end
+    // cannot be written.
+    drop(trim);
+    end_written?;
     if let Some(error) = &error {
         tracing::error!(operation = %id, code = %error["code"].as_str().unwrap_or_default(), "operation_failed");
     }
@@ -1236,7 +1514,112 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
 
 #[cfg(test)]
 mod tests {
+    use ferrobase_packages::npm::{Integrity, Store, UnpackLimits, fake::tgz};
+    use futures_util::FutureExt as _;
+
     use super::*;
+
+    /// A data directory with a database, and one store entry that no lock row names.
+    fn data_with_a_fetched_entry() -> (tempfile::TempDir, PathBuf, PathBuf, Store, Integrity) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let (data, app) = (dir.path().join("data"), dir.path().join("app"));
+        std::fs::create_dir_all(data.join("db")).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap().execute_batch("CREATE TABLE other (x INTEGER)").unwrap();
+        let store = Store::open(&data).unwrap();
+        let bytes = tgz(&[(String::from("package.json"), br#"{"name":"x","version":"1.0.0"}"#.to_vec())]);
+        let integrity = Integrity::of_bytes(&bytes);
+        store.put(&integrity, &bytes, &UnpackLimits { max_bytes: 1 << 20, max_entries: 100 }).unwrap();
+        (dir, data, app, store, integrity)
+    }
+
+    /// A plan whose future is dropped while it waits (a cancelled request task) trims what it fetched (final pass of Task
+    /// 14). The future has the shape of `plan_step`: the guard is made before the first await.
+    #[test]
+    fn a_dropped_plan_trims_what_it_fetched() {
+        let (_dir, data, app, store, integrity) = data_with_a_fetched_entry();
+        let waits = |with_npm: bool, goes_on: bool| {
+            let (data, app) = (data.clone(), app.clone());
+            async move {
+                let mut trim = PlanTrim { app_dir: &app, data: &data, with_npm: false, goes_on: false };
+                trim.with_npm = with_npm;
+                trim.goes_on = goes_on;
+                std::future::pending::<()>().await;
+            }
+        };
+        // The twins first: no npm work, and a plan that goes on (the run trims at its end), keep the entry.
+        assert!(waits(false, false).now_or_never().is_none());
+        assert!(store.contains(&integrity), "a plan with no npm work does not trim");
+        assert!(waits(true, true).now_or_never().is_none());
+        assert!(store.contains(&integrity), "a plan that goes on is trimmed by the run, not by the guard");
+
+        assert!(waits(true, false).now_or_never().is_none());
+        assert!(!store.contains(&integrity), "the dropped plan trims the entry that no lock row names");
+    }
+
+    /// A guard that a task holds when its runtime shuts down (the drop of the runtime drops the task) trims, with no panic
+    /// and no wait on the runtime: on a multi-thread runtime and on a current-thread one.
+    #[test]
+    fn a_guard_dropped_while_the_runtime_shuts_down_trims() {
+        for multi in [true, false] {
+            let (_dir, data, app, store, integrity) = data_with_a_fetched_entry();
+            let runtime = if multi {
+                tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+            } else {
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+            };
+            let (held, holding) = tokio::sync::oneshot::channel();
+            runtime.spawn(async move {
+                let _trim = PlanTrim { app_dir: &app, data: &data, with_npm: true, goes_on: false };
+                let _ = held.send(());
+                std::future::pending::<()>().await;
+            });
+            runtime.block_on(holding).unwrap();
+            assert!(store.contains(&integrity), "multi {multi}: the guard is held");
+            drop(runtime);
+            assert!(!store.contains(&integrity), "multi {multi}: the guard trimmed as the runtime shut down");
+        }
+    }
+
+    /// `plan_step` itself: its future is dropped while the registry holds the first request of the plan (the packument of
+    /// the asked package), and the drop trims the store entry that no lock row names. So the guard exists before the plan's
+    /// first await on the registry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plan_step_trims_when_its_future_is_dropped_at_the_first_request() {
+        let (_dir, data, app, store, integrity) = data_with_a_fetched_entry();
+        ferrobase_data::connection::open(data.join("db/data.sqlite"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE _packages (name TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, origin TEXT NOT NULL, version TEXT NOT NULL, source TEXT NOT NULL, manifest TEXT NOT NULL, schema TEXT, grants TEXT NOT NULL, installed_at INTEGER NOT NULL, updated_at INTEGER NOT NULL) STRICT",
+            )
+            .unwrap();
+        let registry = ferrobase_packages::npm::fake::FakeRegistry::start(Vec::new()).await;
+        let gate = registry.hold("/@acme%2fcrm");
+        let flags = vec![("packages.npmRegistry".to_string(), registry.url()), ("fetch.allowCidr".to_string(), "127.0.0.0/8".to_string())];
+        let mut dir = dir_settings_with(&app, &data, flags).unwrap();
+        let request = OpRequest {
+            kind: OpKind::Install,
+            specs: vec![Spec::parse(OpKind::Install, "@acme/crm@^1").unwrap()],
+            dry_run: false,
+            allow_data_loss: false,
+            files_gone: false,
+            skip_memory_check: false,
+            keep_prebuilt_native: false,
+            grants: Vec::new(),
+            grant_all: false,
+            actor: super::super::request::Actor::Cli,
+        };
+        let mut plan = Box::pin(plan_step(&app, &data, &request, &mut dir, RustPackages::default(), MemoryCheck::InPlan));
+        tokio::select! {
+            ended = &mut plan => panic!("the plan ended while the registry held its request: {:?}", ended.err()),
+            () = gate.reached() => {}
+        }
+        assert!(store.contains(&integrity), "the plan trims nothing while it waits");
+        drop(plan);
+        assert!(!store.contains(&integrity), "the dropped plan trims the entry that no lock row names");
+        drop(gate);
+    }
 
     /// The down of a column drop as `migrate generate` writes it (the fixture `extra-1.1.0`, 0002).
     const GENERATED: &str = "-- This step loses the data of: extra_items.pinned\n\

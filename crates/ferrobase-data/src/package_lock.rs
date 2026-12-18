@@ -5,7 +5,7 @@
 //! strings, so a reused row is checked against the platform with no fetch.
 use std::{collections::BTreeMap, fmt};
 
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, params};
 
 /// The table of the lockfile.
 pub const PACKAGE_LOCK_DDL: &str = "CREATE TABLE IF NOT EXISTS _package_lock (name TEXT NOT NULL, version TEXT NOT NULL, \
@@ -108,13 +108,21 @@ pub fn lock_rows_on(conn: &Connection) -> rusqlite::Result<Vec<LockRow>> {
 }
 
 /// Makes the table hold exactly `rows`: deletes the rows that `rows` lacks, inserts the new ones, updates a row whose
-/// columns differ. It takes the caller's transaction, so a failure rolls the whole set back. `LockChange.added` and
-/// `removed` are both in key order (name, then version).
+/// columns differ. It takes the connection of the caller's open transaction (a `Transaction` derefs to it; the migration
+/// transaction of an operation is `BEGIN IMMEDIATE` on the connection), so a failure rolls the whole set back.
+/// `LockChange.added` and `removed` are both in key order (name, then version).
 ///
 /// # Errors
-/// A constraint error (`SQLITE_CONSTRAINT_PRIMARYKEY`) before any write when two rows of `rows` have one
-/// `(name, version)`; else the error of SQLite.
-pub fn replace_lock_on(tx: &Transaction<'_>, rows: &[LockRow]) -> rusqlite::Result<LockChange> {
+/// `SQLITE_MISUSE` when the connection has no open transaction (the write would commit alone); a constraint error
+/// (`SQLITE_CONSTRAINT_PRIMARYKEY`) before any write when two rows of `rows` have one `(name, version)`; else the error of
+/// SQLite.
+pub fn replace_lock_on(conn: &Connection, rows: &[LockRow]) -> rusqlite::Result<LockChange> {
+    if conn.is_autocommit() {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISUSE),
+            Some("the lockfile is written inside a transaction".to_string()),
+        ));
+    }
     let mut wanted_by_key: BTreeMap<(&str, &str), &LockRow> = BTreeMap::new();
     for row in rows {
         if wanted_by_key.insert((row.name.as_str(), row.version.as_str()), row).is_some() {
@@ -125,8 +133,7 @@ pub fn replace_lock_on(tx: &Transaction<'_>, rows: &[LockRow]) -> rusqlite::Resu
         }
     }
     let stored: BTreeMap<(String, String), LockRow> =
-        lock_rows_on(tx)?.into_iter().map(|row| ((row.name.clone(), row.version.clone()), row)).collect();
-    let conn: &Connection = tx;
+        lock_rows_on(conn)?.into_iter().map(|row| ((row.name.clone(), row.version.clone()), row)).collect();
     let mut change = LockChange::default();
     for (name, version) in stored.keys() {
         if !wanted_by_key.contains_key(&(name.as_str(), version.as_str())) {

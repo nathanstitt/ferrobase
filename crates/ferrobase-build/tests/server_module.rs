@@ -196,6 +196,96 @@ async fn a_node_builtin_fails_and_names_the_module_and_the_chain() {
     assert!(sources(&module.map).contains(&"node_modules/events/events.js".to_string()), "{:?}", sources(&module.map));
 }
 
+/// The runtime has no Node built-ins, so a package that has a Node entry (`main`, which reads `tty`) and a `browser` entry
+/// (as `debug` has) builds from its `browser` entry. A `module` entry still wins over `browser`.
+#[tokio::test]
+async fn a_package_with_a_browser_entry_builds_from_it() {
+    let dir = app(&[
+        (
+            "packages/notes/server/index.ts",
+            "import tag from 'dual'\nimport lib from 'esm-and-browser'\nimport { other } from './other'\nexport const out = tag + lib + other\n",
+        ),
+        ("node_modules/dual/package.json", "{\"name\": \"dual\", \"main\": \"./node.js\", \"browser\": \"./browser.js\"}"),
+        ("node_modules/dual/node.js", "module.exports = require('tty').isatty(1) ? 'node' : 'node'\n"),
+        ("node_modules/dual/browser.js", "module.exports = 'dual-browser'\n"),
+        (
+            "node_modules/esm-and-browser/package.json",
+            "{\"name\": \"esm-and-browser\", \"main\": \"./main.js\", \"module\": \"./module.js\", \"browser\": \"./browser.js\"}",
+        ),
+        ("node_modules/esm-and-browser/main.js", "module.exports = 'main-entry'\n"),
+        ("node_modules/esm-and-browser/module.js", "export default 'module-entry'\n"),
+        ("node_modules/esm-and-browser/browser.js", "module.exports = 'lib-browser'\n"),
+        // An `exports` map with a `browser` condition before `default` (as `nanoid` has).
+        ("packages/notes/server/other.ts", "import id from 'mapped'\nexport const other = id\n"),
+        (
+            "node_modules/mapped/package.json",
+            "{\"name\": \"mapped\", \"exports\": {\".\": {\"browser\": \"./web.js\", \"default\": \"./node.js\"}}}",
+        ),
+        ("node_modules/mapped/node.js", "import { randomBytes } from 'node:crypto'\nexport default randomBytes\n"),
+        ("node_modules/mapped/web.js", "export default 'mapped-browser'\n"),
+    ]);
+    let module = build(dir.path()).await;
+    assert!(module.code.contains("dual-browser") && !module.code.contains("tty"), "{}", module.code);
+    assert!(module.code.contains("mapped-browser"), "{}", module.code);
+    assert!(
+        module.code.contains("module-entry") && !module.code.contains("main-entry") && !module.code.contains("lib-browser"),
+        "{}",
+        module.code
+    );
+}
+
+/// The object form of the `browser` field: a path that is remapped to another path, a bare module that is remapped to a
+/// path, and a module that is stubbed with `false` (an empty module, so a Node built-in there is no error).
+#[tokio::test]
+async fn the_object_form_of_the_browser_field_remaps_and_stubs() {
+    let dir = app(&[
+        ("packages/notes/server/index.ts", "import remap from 'remap'\nexport const out = remap\n"),
+        (
+            "node_modules/remap/package.json",
+            "{\"name\": \"remap\", \"main\": \"./index.js\", \"browser\": {\"./lib.js\": \"./lib-web.js\", \"fs\": false, \"./native.js\": false, \"shimmed\": \"./shim.js\"}}",
+        ),
+        (
+            "node_modules/remap/index.js",
+            "const lib = require('./lib.js')\nconst fs = require('fs')\nconst native = require('./native.js')\nconst shimmed = require('shimmed')\nmodule.exports = [lib, typeof fs, typeof native, shimmed].join()\n",
+        ),
+        ("node_modules/remap/lib.js", "module.exports = require('node:crypto') && 'lib-node'\n"),
+        ("node_modules/remap/lib-web.js", "module.exports = 'lib-web'\n"),
+        ("node_modules/remap/native.js", "module.exports = require('tty') && 'native-node'\n"),
+        ("node_modules/remap/shim.js", "module.exports = 'shim-web'\n"),
+    ]);
+    let module = build(dir.path()).await;
+    assert!(module.code.contains("lib-web") && module.code.contains("shim-web"), "{}", module.code);
+    assert!(!module.code.contains("lib-node") && !module.code.contains("native-node"), "{}", module.code);
+}
+
+/// A remap of the `browser` field gets no way around the read rule: a target outside the package, and a file of another
+/// package, are refused and the error names the path.
+#[tokio::test]
+async fn a_browser_remap_that_leaves_the_package_is_refused() {
+    let escaping = app(&[
+        ("packages/notes/server/index.ts", "import esc from 'esc'\nexport const out = esc\n"),
+        ("node_modules/esc/package.json", "{\"name\": \"esc\", \"main\": \"./index.js\", \"browser\": {\"./a.js\": \"../../outside.js\"}}"),
+        ("node_modules/esc/index.js", "module.exports = require('./a.js')\n"),
+        ("node_modules/esc/a.js", "module.exports = 'a-node'\n"),
+        ("outside.js", "module.exports = 'outside-file'\n"),
+    ]);
+    let error = build_error(escaping.path()).await;
+    let text = error.to_string();
+    assert!(text.contains("outside.js") && text.contains("outside the importing package's root"), "{error:?}: {text}");
+
+    let crossing = app(&[
+        ("packages/notes/server/index.ts", "import cross from 'cross'\nexport const out = cross\n"),
+        ("node_modules/cross/package.json", "{\"name\": \"cross\", \"main\": \"./index.js\", \"browser\": {\"./x.js\": \"other-pkg\"}}"),
+        ("node_modules/cross/index.js", "module.exports = require('./x.js')\n"),
+        ("node_modules/cross/x.js", "module.exports = 'x-node'\n"),
+        ("node_modules/other-pkg/package.json", "{\"name\": \"other-pkg\", \"main\": \"./index.js\"}"),
+        ("node_modules/other-pkg/index.js", "module.exports = 'other-file'\n"),
+    ]);
+    let error = build_error(crossing.path()).await;
+    let text = error.to_string();
+    assert!(text.contains("node_modules/other-pkg/index.js") && text.contains("outside the importing package's root"), "{error:?}: {text}");
+}
+
 #[tokio::test]
 async fn each_of_the_five_addon_checks_fails_with_its_name() {
     let cases = [

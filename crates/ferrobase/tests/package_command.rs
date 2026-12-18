@@ -198,7 +198,7 @@ fn check_gives_the_load_failures_and_the_later_source_with_their_codes() {
     assert_eq!(codes, [("manifest_missing", "crm"), ("manifest_name", "my_b")]);
 
     let later = example_copy();
-    for (name, code) in [("@acme/mail", "package_source_later"), ("mail", "package_unavailable")] {
+    for (name, code) in [("@acme/mail", "npm_package_missing"), ("mail", "package_unavailable")] {
         std::fs::write(later.path().join("package.json"), format!(r#"{{"ferrobase": {{"packages": ["{name}"]}}}}"#)).unwrap();
         let failed = run(&["package", "check", "--app", text(later.path()), "--json"]);
         failed.assert_code(1);

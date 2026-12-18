@@ -51,6 +51,13 @@ pub enum OpFault {
     StopFail,
     /// The task of a live operation panics before its steps (`task-panic`).
     TaskPanic,
+    /// The record of the operation (step 2) cannot be written (`begin`).
+    Begin,
+    /// The end of the operation cannot be written (`end`), after the steps ran.
+    End,
+    /// An operation with no server panics after its build (step 3), when the module tree of the new set is made
+    /// (`panic-after-build`).
+    PanicAfterBuild,
 }
 
 impl OpFault {
@@ -75,6 +82,9 @@ impl OpFault {
             "panic-after-commit" => OpFault::PanicAfterCommit,
             "stop-fail" => OpFault::StopFail,
             "task-panic" => OpFault::TaskPanic,
+            "begin" => OpFault::Begin,
+            "end" => OpFault::End,
+            "panic-after-build" => OpFault::PanicAfterBuild,
             _ => return None,
         })
     }

@@ -1135,7 +1135,7 @@ Commands:
 - `ferrobase package list --data <dir>` prints the installed packages that the database holds: name, kind, origin, version, source, `capabilities` and `grants`. It reads the database and does not lock it. `--json` prints one JSON document.
 - `ferrobase migrate status` prints the errors of the set, and exits with code 1, when the set fails its check.
 
-At each start the server writes one row of `_packages` for each package. A package that the record holds and that the app no longer has stops the start (`package_removed`). `ferrobase.packages` in `package.json` names the Rust packages that the binary has (see "Rust packages"). A name that has `@` or `/` is a source that is not supported yet and stops the load (`package_source_later`).
+At each start the server writes one row of `_packages` for each package. A package that the record holds and that the app no longer has stops the start (`package_removed`). `ferrobase.packages` in `package.json` names the Rust packages that the binary has (see "Rust packages"). A name that has `@` or `/` is an npm package that the package manager of the app installed into `node_modules` (see "Packages from npm"). A value that is not a list of names is the error `package_list`.
 
 ## Packages: operations
 
@@ -1151,9 +1151,9 @@ ferrobase package ops --data /var/lib/ferrobase
 
 ### The commands
 
-- A spec is a path (it contains `/` or starts with `.`) to a local package directory, or the bare name of a Rust package that the binary has. The source of a local package is stored as its absolute canonical path. A spec with `@` before a range, or an npm name, is `package_source_later`. A version text that does not parse is `invalid_version`. The same package twice in one call is `package_twice`.
+- A spec is a path (it starts with `.` or `/`, or contains `/` and is not an npm name) to a local package directory, the bare name of a Rust package that the binary has, or an npm package (see "Packages from npm"). The source of a local package is stored as its absolute canonical path. A bare name that is not a Rust package of the binary is `package_source_later`; its text names `npm:<name>` and `<name>@latest`, the npm forms of the name. A version text that does not parse is `invalid_version`. The same package twice in one call is `package_twice`.
 - `install <spec>...`, `upgrade <spec>...`, `downgrade <spec>...` and `uninstall <name>...` take `--data <dir>`, `--app <dir>`, `--dry-run`, `--allow-data-loss`, `--skip-memory-check`, `--keep-prebuilt-native`, `--json` and `--no-wait`. `install`, `upgrade` and `downgrade` also take `--grant` and `--grant-all` (see "Capabilities and grants"). `uninstall` also takes `--files-gone`.
-- `upgrade <name>` reads the stored directory again. `downgrade <name>@<version>` needs a stored directory that holds exactly that version (`downgrade_version_mismatch`). `downgrade <path>` uses the directory as it is now.
+- `upgrade <name>` reads the stored directory again. `downgrade <name>@<version>` needs a stored directory that holds exactly that version (`downgrade_version_mismatch`). `downgrade <path>` uses the directory as it is now. For a package from npm, `upgrade` and `downgrade` ask npm (see "Packages from npm").
 - `--dry-run` prints the plan and writes nothing. The plan has the changes, the order, the files that run up and down, the objects that an uninstall removes (with row counts), the data loss, the memory need and warnings. With `--json` it is one JSON document.
 - `--allow-data-loss` accepts the data loss that the plan lists. Without it, a down that drops a column or a table that holds rows is `data_loss_needs_permission`, with the list. A destructive statement that the scan does not see (for example a `DELETE`) is not in the list: the backup holds the data.
 - `--files-gone` is for an operator package whose source directory is gone. It uninstalls from the stored down text only.
@@ -1280,6 +1280,175 @@ An app package (origin `app`) gets each capability that its manifest asks for. I
 - A package that changes a shared global or prototype runs its code in every package's calls, with their grants.
 - A migration of an operator package (an SQL file or a data step) runs raw SQL with no grant. It can read the tables of the core collections and of its peers.
 - A call in flight (a held stream route included) keeps the old grant until it ends. A restart stops it at once.
+
+## Packages from npm
+
+An operator can install a Ferrobase package from npm. The server reads the npm metadata and the tarballs itself, in Rust. It needs no `npm` program and no `node`. This part tells how to ask for a package, how to set a registry, what the server checks, and what it does not do.
+
+### Install, upgrade and downgrade
+
+```bash
+ferrobase package install @acme/ferrobase-crm@^1.4 --grant crm:fetch --data /var/lib/ferrobase
+ferrobase package install npm:crm --data /var/lib/ferrobase
+ferrobase package upgrade crm --data /var/lib/ferrobase
+ferrobase package upgrade crm@^2 --data /var/lib/ferrobase
+ferrobase package downgrade crm@1.4.0 --allow-data-loss --data /var/lib/ferrobase
+```
+
+- **Install.** These forms name an npm package: `@scope/name`, `@scope/name@<request>`, `name@<request>` and `npm:<name>[@<request>]`. `<request>` is a range in the syntax of npm (`^1.4`, `1.x`, `>=1 <2`, `*`), an exact version, or a dist-tag (`latest`, `next`). With no request, or with `name@` and nothing after it, the request is the tag `latest`. A bare name with no `@` is a Rust package of the binary: to install an unscoped npm package at `latest`, write `name@latest` or `npm:name`. The name is the real name of the package. A form with an alias (`npm:a@npm:b`) is `npm_spec`.
+- **A local directory whose name starts with `@`** is written `./@name`. Without the `./`, the text is read as an npm name.
+- **The name of the package** comes from its `manifest.ts`, not from the npm name. A package that has the name of another installed package is `package_name_taken`. A package that has the name of a Rust package of the binary is `package_name_reserved_by_binary`. An npm package that is installed already is `package_installed`.
+- **The stored range.** An install stores the asked range. A tag, or no request, stores `^<the picked version>` (`=<version>` for a pre-release), as `npm install` writes `package.json`.
+- **`upgrade <name>`** with no range picks the highest version that the stored range accepts. When there is none, the error is `not_an_upgrade`. **`upgrade <name>@<range>`** picks in the new range and stores it. A pre-release is a candidate only when the range names a pre-release of the same `major.minor.patch`.
+- **`downgrade <name>@<version>`** needs an exact version (`npm_version_needed`). It stores `=<version>`, so a later `upgrade <name>` with no range is `not_an_upgrade`. Give a range to move up again.
+- **The pick of a version** follows `npm-pick-manifest`. For a tag, it is the version of the tag. For a range, it is the `latest` version when that version fits, else the highest version that fits and is not deprecated, else the highest that fits. When no version fits, the error is `npm_no_version`.
+- The flags of the other operations apply: `--dry-run`, `--grant`, `--grant-all`, `--allow-data-loss`, `--json`. A package from npm of origin `operator` needs a grant for each capability, as any operator package. A peer that the server adds needs one too.
+- `ferrobase dev` and `test-server` run no operation, so they refuse an install from npm (`operations_need_serve`).
+
+### The solve
+
+An install, an upgrade or a downgrade solves the versions of the Ferrobase packages. The solver is `pubgrub`: each package name has one version. The installed packages that the command does not name keep their version. The base set and the Rust packages of the binary are never changed by the solve.
+
+- A package says where to find a missing peer in the field `peerSources` of its manifest (see "`peerSources`" below). The solver looks for a missing peer in this order: an installed package, an available Rust package of the binary (the plan then installs it), a package of the same command (an npm package, a local package directory or a Rust package), then `peerSources`. With no source the error is `peer_missing`, with the name of the dependant. An optional peer is never installed by the solver.
+- When no set of versions works, the error is `no_solution`. Its text is the explanation of `pubgrub`: it names the packages and the ranges as the authors wrote them. Nothing is written. To fix it, upgrade the installed package first, or name it in the same command.
+- A version whose peers have no source, or whose manifest has a bad range, a bad peer name or a bad `peerSources` value, is skipped. The solve takes an older version, and the `no_solution` text names the reason when no version is left.
+- A version whose manifest has another package name than the first one that the solve read is skipped, with the warning `npm_name_changed` for each skipped version that is higher than the chosen one.
+- Two sources that give two npm names for one package name are `package_name_taken`. The text names both sources in a fixed order. A package whose manifest name is not the name that a dependant expected is `npm_name_mismatch`.
+- The solve is a function of its input: the same registry answers give the same plan, whatever the order of the answers.
+- The budgets are fixed: one solve reads at most 64 manifests and runs at most 100 000 steps, and then ends with `no_solution` ("the solve stopped after n steps"). One resolve of npm dependencies reads at most 2 000 npm names and makes at most 10 000 lock rows, and one packument holds at most 10 000 versions (`npm_too_large`).
+- An `uninstall` runs no solve. It runs the check of 4c: a package that another package needs is `package_required_by`.
+
+### `peerSources`
+
+A manifest can name the npm package of each peer. The key is a key of `peerVersions` (not `ferrobase`). The value is an npm name. There are at most 256 entries. A bad entry is `manifest_peer_sources`.
+
+```ts
+export default defineManifest({
+    name: 'crm',
+    version: '1.4.0',
+    description: 'Customers and deals',
+    peerVersions: { ferrobase: '>=0.1 <1', calendar: '^2' },
+    peerSources: { calendar: '@acme/ferrobase-calendar' },
+})
+```
+
+Without the field, the server cannot find a missing peer on npm. Two dependants that give two npm names for one peer are `package_name_taken`.
+
+### The settings
+
+The settings of the registries replace the lines of an `.npmrc`. Ferrobase does not read an `.npmrc`: the settings of the operator decide.
+
+| Key | What it is | Replaces |
+|---|---|---|
+| `packages.npmRegistry` | The default registry URL. Default `https://registry.npmjs.org/` | `registry=` |
+| `packages.npmScopes` | One item for each scope, `@<scope>=<registry URL>`. A scope that is given twice is `invalid_config` | `@scope:registry=` |
+| `packages.npmToken` | A secret: the token of the default registry | `//host/:_authToken=` of the default registry |
+| `packages.npmTokens` | A secret: one item for each host, `<host>[:<port>]=<token>` | `//host/:_authToken=` |
+| `packages.maxUnpackedMb` | The most megabytes of one unpacked tarball (1 to 4096, default 256) | none |
+
+An example: the scope `@acme` comes from a private registry, and each other package comes from public npm.
+
+```toml
+# <data>/ferrobase.toml
+[packages]
+npmScopes = ["@acme=https://npm.acme.example/"]
+```
+
+```bash
+printf '%s\n' 'npm.acme.example=s3cret-token' | ferrobase config secret set packages.npmTokens --value-stdin --data /var/lib/ferrobase
+ferrobase config secret remove packages.npmTokens npm.acme.example --data /var/lib/ferrobase
+```
+
+The first command stores one item. A `set` of an item for a host that is stored replaces it. `remove` with a host removes the item of that host; with no host it removes the whole list. In the environment, a list key is one value with the items split on `,` (`FERROBASE_PACKAGES_NPM_SCOPES`, `FERROBASE_PACKAGES_NPM_TOKENS`). The other keys are `FERROBASE_PACKAGES_NPM_REGISTRY`, `FERROBASE_PACKAGES_NPM_TOKEN` and `FERROBASE_PACKAGES_MAX_UNPACKED_MB`. A token is never in a log line, a plan, an error or a backup set.
+
+The registry of a package is the registry of its scope when the scope has one, else the default registry.
+
+### What the server protects
+
+- **TLS only.** A registry URL must be `https`. The exception is a loopback host (`127.0.0.1`, `[::1]`, `localhost`), which tests use. Another `http` URL is `npm_registry_not_tls`.
+- **A token goes only to its own host.** The token of a request depends on the URL of that request: the item of `packages.npmTokens` for that host and port, else `packages.npmToken` when the URL has the origin of the default registry, else none. A redirect is followed by hand (at most 5 hops). Each hop gets its token again from its own URL, so a hop to another host never carries the token of the first one. A tarball URL on another host than its registry is fetched with no token.
+- **No request to a private address.** The server refuses a host that resolves to a loopback, private, link-local or other special address (`npm_fetch_failed`). The exception is the origin of a registry that the operator configured: it can be on a private network. `fetch.allowCidr` (`--fetch-allow-cidr`) widens the rule for other ranges. A tarball URL that has another scheme, or an `http` URL for a registry that is not loopback, is `npm_tarball_url`.
+- **Integrity.** A tarball must have a `sha512` integrity value in the metadata. A version that has only a `sha1` value, or a `sha256` value, or none, is `npm_integrity_missing`: install a newer version. The server compares the SHA-512 of the bytes with the metadata value in constant time. A mismatch is `npm_integrity_mismatch`, and no byte is written.
+- **A hostile tarball.** The unpack refuses (`tarball_entry`) a hard link, a device, a FIFO, a sparse entry, an absolute path, a `..` part, a control character in a path, a path of more than 1024 bytes or 64 parts, two paths that are equal after lower case, a path that goes through a link of the same tarball, and a link that leaves the package. A link whose path or target is not ASCII is refused. More than 100 000 entries, or more bytes than `packages.maxUnpackedMb`, is `tarball_too_large`. A stream that is not a gzip tar is `tarball_format`. Each file is written with mode 0444 and each directory with 0555.
+- **A file system that does not fold Unicode.** The server compares the names of two entries after lower case only. It does not compare the NFC and NFD forms of a name. On macOS, where a file system can treat two such names as one, a tarball with two such paths is not refused. Ferrobase servers run on Linux in production.
+- **No install script runs.** Nothing from a package runs on the host when it is installed. A dependency that has an install script gets the warning `npm_install_script_skipped`. A package that needs its script does not work. A package with a native addon (`.node`, `binding.gyp`, `prebuilds`) is refused by the check of the build (`server_native_addon`).
+- **Limits of the network.** A packument is read as a stream and stops at 64 MiB. A tarball stops at `packages.maxUnpackedMb` (`npm_too_large`). At most 8 packument requests and 2 tarball requests run at one time. A request has 30 s to connect and 300 s to end.
+
+### The subset of npm
+
+The server reads the dependencies of an npm package with a named subset of the rules of npm. Each item here is on purpose.
+
+- A dependency is a range of npm, a dist-tag, or an alias `npm:<name>[@<range or tag>]` (the key of the entry is the directory name, the target is fetched). An alias of an alias is `npm_spec_unsupported`.
+- `workspace:`, `file:`, `link:`, `git+...`, `git://`, `github:`, `user/repo`, `http(s)://` tarballs, `catalog:` and `jsr:` are `npm_spec_unsupported`. A package that uses one cannot be installed until its author publishes a range.
+- `devDependencies` are never read. `engines` is ignored.
+- An `optionalDependencies` entry that does not resolve, does not fetch, or does not fit the platform (`os`, `cpu`, `libc` of the server) is skipped with the warning `npm_optional_skipped`. A required dependency that does not fit the platform is `npm_platform`.
+- `bundleDependencies` are not resolved: their files come in the tarball.
+- `overrides`, `resolutions`, `pnpm` and `npm-shrinkwrap.json` of a package are ignored, with the warning `npm_overrides_ignored`.
+- A version that the registry marks deprecated gets the warning `npm_deprecated` when it is chosen.
+- A malformed entry of an old version in a packument is skipped, with a warning in the log. The rest of the packument works.
+- No `bin` link is made.
+- Two versions of one npm name can live in one install, as npm allows. The peers are the exception.
+
+**Peers of npm packages** have one version for each name, as the hoisted `node_modules` of an app has. Each peer edge resolves in this order:
+
+1. To a **framework pin**: a name in `dependencies` of the `package.json` of the app that `<app>/node_modules/<name>` holds. A pin outside the range is the warning `npm_peer_range_unmet`.
+2. To the one version that the set has for the name and that fits each peer range on the name: the highest version that a row already has, else a new row (the `latest` version when it fits, else the highest that is not deprecated). When the set has rows of that name outside the ranges, the warning is `npm_peer_unmet`. When no version fits each range, the error is `npm_peer_conflict` with each range and its dependant.
+
+An optional peer with no pin and no other dependant is not installed. A name in both `dependencies` and `peerDependencies` of one version gives one edge, the regular one. A regular dependency whose name is a pin uses the pin when its version fits, else its own copy with the warning `npm_duplicate_of_app`. A dependency or a peer that is the npm name of a Ferrobase package is not an npm edge: packages meet through collections, not imports. A `dependencies` edge to one is `npm_dependency_is_package`. Two operator packages whose dependencies need two versions of one peer, with no pin, cannot be installed together.
+
+### The base set: `ferrobase.packages`
+
+An entry of `ferrobase.packages` with `@` or `/` is an npm package that the package manager of the app installed. Its directory is `<app>/node_modules/<name>` (made canonical). A directory that does not exist, or that has no `package.json` with that `name`, is `npm_package_missing`. A directory with no `manifest.ts` is `npm_not_a_package`. The package name comes from the manifest. The package has the origin `app`, and its `source` is `{"npm": "<name>", "integrity": null}`: the lockfile of the app holds its integrity. It has no lock row, no store entry and no fetch. `ferrobase types` writes no file into `node_modules` and logs one `info` line, `types_npm_package`. A name that `NpmName` refuses is `npm_name`.
+
+### The store, the module tree and the lockfile
+
+The server keeps three things in `<data>/packages/`. The **store** (`store/sha512/<aa>/<bb>/<hex>/`) holds one unpacked tarball for each integrity value, read-only. The **module tree** (`modules/<name>@<version>/node_modules/...`) holds a hard link of each file of a store entry, with a link to each dependency, so a resolver finds the dependencies of a package. The **lockfile** is the table `_package_lock`: one row for each npm package that an operator package reaches, with its integrity, its `resolved` URL and its edges. An operation writes the rows in its transaction. A row that no installed package reaches goes away. A row that a range of the new set still accepts is reused as it is, so a shared dependency does not change under a package that the operation does not name.
+
+The end of each operation with npm work trims: it makes the module tree of the rows that the database holds, and deletes each store entry, module entry and `sources/` link that no row names. These ends trim: a refusal, a dry run, a failure, a panic of a step (with or without a server), a stop of `serve`, and a request that ends in the plan (also when its client goes away). A process that dies (a kill, a crash, a power cut) cannot trim. So these commands make the tree of the lock again before they load code from it:
+
+- The next start of `serve`. The fill of the store makes the tree of the lock before the load (see **At start** below). After the load, when the database has an operation that a process left `running` or `planned`, the start trims again before it marks the operation. This also applies when the database has no lock row and no npm package.
+- Each `ferrobase package` operation with no server (a dry run too), before its plan. When it marks an operation of a process that died, that trim is the only one.
+- `ferrobase seed`, `ferrobase migrate down` with a data step, and the start of `ferrobase dev`, before they load the app or its server code.
+
+When a store entry that the lock needs is gone, these commands (not the start of `serve`, which fetches it) stop with `package_store_missing` and write nothing. `ferrobase package fetch` or a start of `serve` fetches the entry again. Other failures of this step (the database cannot be read, a write fails, `npm_case_conflict`) keep their own code and text.
+
+The `resolved` URL of a row stays in the database as the registry gave it. It is never in a plan, a log line or an error. **A registry that signs its tarball URLs (a URL with a short-lived query) puts that URL in the database and in its backups.** Keep the backups private.
+
+### Live operations, start and `ferrobase package fetch`
+
+- On a running server, an install, an upgrade, a downgrade or an uninstall of an npm package runs through the server. The server holds the one-run mutex from the plan to the trim. A dry run with npm work takes it too: beside a running operation, it is `operation_running` (or `seed_running`). A stop of `serve` cancels the fetch.
+- **At start,** the order is: read the operator rows, fill the store, load the app, then the checks of the start of 4c. The start reads `_package_lock`. For each row whose store entry is not there, it fetches the tarball from the `resolved` URL (the token comes from the URL), and checks the integrity of the row. Then it makes the module tree and the `sources/` links again. This is the start after a restore of a backup to a new machine: the database has the rows and the new machine has no store. The start needs the registry then. When the registry does not give an entry, the start stops with `package_store_missing`, with each name, version and fetch code, before it writes anything. A pin of the app that is gone is `npm_pin_missing`. A pin outside the range of an edge is a warning line. The fill is the first step because the load needs the `sources/` links that it makes. A start that a check then refuses can have written files of the store: nothing in the database.
+- **`ferrobase package fetch --data <dir> --app <dir>`** does the same with no server, so an operator can fill the store before the first start. With a server on the directory it is `server_running`. It prints each entry that it fetched, or `--json` gives `{fetched, warnings}`.
+- **`migrate` and `seed` with no server** load the app. After a restore they need `ferrobase package fetch` (or a start) first. With no store, module tree or `sources/` directory, they give `package_source_gone`. When some of these exist and a store entry that the lock needs is gone, they give `package_store_missing`.
+
+### How the build reads an npm package
+
+A package from npm builds like a local one: its server code, its schema and its migrations are in the module tree. The server code that imports an npm library resolves it with these rules, because the server runtime has no Node built-ins:
+
+- The main fields are `module`, `browser`, `main`, in that order. The conditions are `browser`, `import`, `default`.
+- The object form of `browser` is read: it remaps a file or a bare module to another path, or stubs it with `false` (an empty module).
+- A remap that leaves the package, or that goes to a file of another package, is refused.
+- A bare import resolves inside the module tree only. A name that the package does not list as a dependency or a peer never resolves to a file of the app, or to a directory above the data directory.
+
+### Codes
+
+| Code | Meaning |
+|---|---|
+| `npm_name`, `npm_version`, `npm_range`, `npm_spec` | A name, a version, a range or a spec that does not parse |
+| `npm_spec_unsupported` | A dependency of a form that the subset does not read (git, file, workspace, URL, alias of an alias) |
+| `npm_registry_not_tls`, `npm_tarball_url` | A registry URL or a tarball URL that is not allowed |
+| `npm_not_found`, `npm_no_version`, `npm_auth`, `npm_fetch_failed`, `npm_too_large`, `npm_metadata` | The registry has no such package or version, refuses the token, fails, sends too much, or sends metadata that is not valid |
+| `npm_integrity_missing`, `npm_integrity_mismatch` | No `sha512` value, or bytes that do not match it |
+| `tarball_entry`, `tarball_too_large`, `tarball_format` | The tarball fails a check of the unpack |
+| `npm_peer_conflict`, `npm_platform`, `npm_case_conflict`, `npm_dependency_is_package` | The resolve of the dependencies fails |
+| `npm_not_a_package`, `npm_package_missing`, `npm_name_mismatch`, `npm_version_needed`, `npm_pin_missing` | An npm package of the app, or a request, fails its check |
+| `npm_lock_edge`, `npm_lock_duplicate` | The lockfile is not consistent (an edge to a row that is not there, or two rows for one version) |
+| `package_store_missing` | A start or a build needs an entry that the store lacks and the registry did not give |
+| `manifest_peer_sources` | A bad `peerSources` field |
+| `package_list` | `ferrobase.packages` is not a list of names |
+| `no_solution`, `peer_missing`, `package_name_taken`, `package_name_reserved_by_binary` | The solve fails |
+
+The warnings are `npm_overrides_ignored`, `npm_install_script_skipped`, `npm_peer_range_unmet`, `npm_peer_unmet`, `npm_duplicate_of_app`, `npm_optional_skipped`, `npm_deprecated` and `npm_name_changed`. A plan shows them in `npm.warnings`. The key `npm` of the plan JSON is `null` with no npm work, else `{packages, added, removed, warnings}`; each package has its npm name, version, integrity, range and reason (`asked`, or `peer of <name>`), each list is sorted, and no `resolved` URL is in it.
 
 ## Seed data
 

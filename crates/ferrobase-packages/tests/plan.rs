@@ -222,9 +222,11 @@ fn the_plan_json_has_its_fields() {
     let object = json.as_object().expect("object");
     let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["changes", "dataLoss", "down", "grants", "kind", "memory", "order", "removes", "up", "warnings"]);
+    assert_eq!(keys, ["changes", "dataLoss", "down", "grants", "kind", "memory", "npm", "order", "removes", "up", "warnings"]);
     assert_eq!(object["kind"], "install");
     assert_eq!(object["memory"], serde_json::Value::Null);
+    // Ruling 22 of plan 4g: `null` with no npm work; the binary sets it.
+    assert_eq!(object["npm"], serde_json::Value::Null);
     let change = &object["changes"][0];
     assert_eq!(change["package"], "extra");
     assert_eq!(change["kind"], "js");

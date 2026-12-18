@@ -11,6 +11,7 @@ use ferrobase_js::{Catalogue, CatalogueError, PoolSettings};
 use ferrobase_packages::{
     grants::asked_of,
     manifest::{CompiledManifest, ManifestError},
+    npm::{AppPin, NpmName},
     rust::compile_rust,
     rust_package::{RustPackage, RustPackages},
     set::check_set,
@@ -27,6 +28,13 @@ pub enum PackageSource {
     },
     /// A Rust package of the binary.
     Rust(Arc<dyn RustPackage>),
+    /// An npm package of the base set that the package manager of the app installed (ruling 20 of plan 4g).
+    Npm {
+        /// The canonical package directory `<app>/node_modules/<npm name>`.
+        dir: PathBuf,
+        /// The npm name that `ferrobase.packages` gives.
+        npm: NpmName,
+    },
 }
 
 /// Who installed a package (ruling 42 of plan 4c): the app (its base set, `packages/` and `ferrobase.packages`), or an
@@ -76,15 +84,26 @@ impl Package {
             (PackageSource::Rust(rust), _) => serde_json::json!({ "builtin": rust.decl().crate_name }),
             (PackageSource::Local { .. }, Origin::App) => serde_json::json!({ "local": format!("packages/{}", self.name) }),
             (PackageSource::Local { dir }, Origin::Operator) => serde_json::json!({ "local": dir.to_string_lossy() }),
+            // Ruling 21 of plan 4g: the package manager of the app owns the integrity of what it installed.
+            (PackageSource::Npm { npm, .. }, _) => serde_json::json!({ "npm": npm.as_str(), "integrity": null }),
         }
     }
 
-    /// The directory of a local package; `None` for a Rust package.
+    /// The directory of a JS package (local or npm); `None` for a Rust package.
     #[must_use]
     pub fn local_dir(&self) -> Option<&Path> {
         match &self.source {
-            PackageSource::Local { dir } => Some(dir),
+            PackageSource::Local { dir } | PackageSource::Npm { dir, .. } => Some(dir),
             PackageSource::Rust(_) => None,
+        }
+    }
+
+    /// The npm name of an npm package; `None` for another source.
+    #[must_use]
+    pub fn npm(&self) -> Option<&NpmName> {
+        match &self.source {
+            PackageSource::Npm { npm, .. } => Some(npm),
+            PackageSource::Local { .. } | PackageSource::Rust(_) => None,
         }
     }
 
@@ -92,7 +111,7 @@ impl Package {
     #[must_use]
     pub fn rust(&self) -> Option<&Arc<dyn RustPackage>> {
         match &self.source {
-            PackageSource::Local { .. } => None,
+            PackageSource::Local { .. } | PackageSource::Npm { .. } => None,
             PackageSource::Rust(package) => Some(package),
         }
     }
@@ -248,18 +267,21 @@ pub(crate) fn packages(dir: &Path) -> anyhow::Result<Vec<PackageDir>> {
 /// An installed Rust package and its compiled manifest.
 type Installed = (Arc<dyn RustPackage>, CompiledManifest);
 
-/// The base set of the app in `dir`: each directory of `packages/` with its manifest, and each installed Rust package
-/// of `rust` (ruling 8), checked as a set, in dependency order. `read` gets each file that the manifest bundles read.
+/// The base set of the app in `dir`: each directory of `packages/` with its manifest, each npm package that
+/// `ferrobase.packages` names (from `node_modules`, ruling 20 of plan 4g), and each installed Rust package of `rust`
+/// (ruling 8), checked as a set, in dependency order. `read` gets each file that the manifest bundles of `packages/` read.
 ///
 /// # Errors
 /// `package_unavailable` (a `ManifestError`) for a bare name in `package.json` at `ferrobase.packages` that `rust` lacks;
-/// `package_source_later` for a name of a source that is not built; a [`PackageLoadFailed`] with each directory that is not
-/// a package directory (`manifest_name`, `manifest_path`), each directory that has the name of a package of the binary
-/// (`package_name_reserved_by_binary`) and each error of `load_manifest` of a manifest (`manifest_missing` and the
-/// others), in the order of the names; the failures of `check_set` (a `SetCheckFailed` in the chain, one line for each,
+/// `npm_name` for a name with `@` or `/` that is not an npm name; `package_list` for a value that is not a list of
+/// texts; a [`PackageLoadFailed`] with each directory that is not a package directory (`manifest_name`, `manifest_path`),
+/// each directory or npm package that has the name of a package of the binary (`package_name_reserved_by_binary`), each
+/// npm package that is not in `node_modules` (`npm_package_missing`) or has no manifest (`npm_not_a_package`), each name
+/// that a directory and an npm package both give (`package_name_taken`), and each error of the load of a manifest
+/// (`manifest_missing` and the others), in the order of the names; the failures of `check_set` (a `SetCheckFailed` in the chain, one line for each,
 /// with its code); an error that is not a `ManifestError` (a thread that panicked, a file that cannot be read) at once.
 pub(crate) async fn base_set(dir: &Path, read: &mut BTreeSet<PathBuf>, rust: &RustPackages) -> anyhow::Result<Vec<Package>> {
-    installed_set(dir, read, rust, &[]).await
+    installed_set(dir, read, rust, &[], None).await
 }
 
 /// The error of a local operator package whose directory is gone or holds another package (ruling 4 of plan 4c).
@@ -269,9 +291,52 @@ fn source_gone(name: &str, path: &str, why: &str) -> anyhow::Error {
     )
 }
 
+/// The operator package of an npm row: its directory is the link `<data>/packages/sources/<name>/<version>` (ruling 16 of
+/// plan 4g), which names the package directory of the module tree. A link that is gone, or a directory with another
+/// package, is `package_source_gone`.
+async fn npm_operator_package(
+    app: &Path,
+    data: Option<&Path>,
+    row: &PackageRow,
+    npm: &str,
+    name: PackageName,
+) -> anyhow::Result<(Package, CompiledManifest)> {
+    let Some(data) = data else {
+        bail!("the operator package {} comes from npm, and this load has no data directory to find its files in", row.name);
+    };
+    let link = data.join("packages").join("sources").join(&row.name).join(&row.version);
+    let shown = link.to_string_lossy().into_owned();
+    let dir = link.canonicalize().map_err(|_| source_gone(&row.name, &shown, "that link is gone"))?;
+    // A link that someone changed must not make the server load code from outside the module tree.
+    let tree = data.join("packages").join("modules").canonicalize();
+    if !tree.is_ok_and(|tree| dir.starts_with(tree)) {
+        return Err(source_gone(&row.name, &shown, "that link leaves the module tree"));
+    }
+    if !dir.join("manifest.ts").is_file() {
+        return Err(source_gone(&row.name, &shown, "that directory has no manifest.ts now"));
+    }
+    let npm =
+        NpmName::parse(npm).with_context(|| format!("the source of the package {} names {npm:?}, which is not an npm name", row.name))?;
+    let label = format!("node_modules/{}/manifest.ts", npm.as_str());
+    let manifest = crate::manifest::load_manifest_dir(app, &dir, npm.as_str(), &label).await?;
+    if manifest.name != row.name {
+        return Err(source_gone(&row.name, &shown, &format!("that directory holds the package {} now", manifest.name)));
+    }
+    let stored = Grants::parse(&row.grants)
+        .map_err(|error| anyhow::anyhow!("the column grants of the package {} is not valid: {error}", row.name))?;
+    let grants = Grants::effective(&stored, &asked_of(&manifest));
+    Ok((Package { name, source: PackageSource::Npm { dir, npm }, manifest: manifest.clone(), origin: Origin::Operator, grants }, manifest))
+}
+
 /// The packages that the operator rows of `_packages` name, with their manifests (rulings 4 and 36 of plan 4c). A Rust
-/// row whose package the binary lacks gives no package: the start refuses it with `package_unavailable` by the row.
-async fn operator_packages(app: &Path, rows: &[PackageRow], rust: &RustPackages) -> anyhow::Result<Vec<(Package, CompiledManifest)>> {
+/// row whose package the binary lacks gives no package: the start refuses it with `package_unavailable` by the row. `data`
+/// is the data directory, which an npm row needs.
+async fn operator_packages(
+    app: &Path,
+    data: Option<&Path>,
+    rows: &[PackageRow],
+    rust: &RustPackages,
+) -> anyhow::Result<Vec<(Package, CompiledManifest)>> {
     let mut found = Vec::new();
     for row in rows.iter().filter(|row| row.origin == Origin::Operator.as_str()) {
         let name = PackageName::parse(&row.name).with_context(|| format!("_packages names {:?}, which is not a package name", row.name))?;
@@ -293,6 +358,10 @@ async fn operator_packages(app: &Path, rows: &[PackageRow], rust: &RustPackages)
         }
         let source: serde_json::Value =
             serde_json::from_str(&row.source).with_context(|| format!("the source of the package {} is not JSON", row.name))?;
+        if let Some(npm) = source.get("npm").and_then(serde_json::Value::as_str) {
+            found.push(npm_operator_package(app, data, row, npm, name).await?);
+            continue;
+        }
         let Some(path) = source.get("local").and_then(serde_json::Value::as_str) else {
             bail!("the operator package {} has the source {}, which this version cannot load", row.name, row.source);
         };
@@ -315,6 +384,47 @@ async fn operator_packages(app: &Path, rows: &[PackageRow], rust: &RustPackages)
     Ok(found)
 }
 
+/// An npm package of the base set with its loaded manifest.
+struct NpmLoaded {
+    npm: NpmName,
+    dir: PathBuf,
+    manifest: CompiledManifest,
+}
+
+/// The rules of a local package's name, for the names that the manifests of the npm packages give (ruling 20 of plan
+/// 4g): the name of a Rust package of the binary is `package_name_reserved_by_binary`; a name that a directory of
+/// `packages/` or another npm package also gives is `package_name_taken`, naming both sources.
+fn npm_name_failures(local: &[PackageDir], npm: &[NpmLoaded], rust: &RustPackages) -> Vec<ManifestError> {
+    let mut failures = Vec::new();
+    for (index, loaded) in npm.iter().enumerate() {
+        let name = loaded.manifest.name.as_str();
+        let source = format!("node_modules/{}", loaded.npm.as_str());
+        let failure = |code: &'static str, message: String| ManifestError {
+            code,
+            package: name.to_string(),
+            file: format!("{source}/manifest.ts"),
+            field: String::new(),
+            message,
+        };
+        if rust.find(name).is_some() {
+            let message = format!("the package {source} has the name {name}, which is the name of a Rust package of the binary");
+            failures.push(failure("package_name_reserved_by_binary", message));
+            continue;
+        }
+        let other = local.iter().find(|entry| entry.name.as_str() == name).map(|entry| format!("packages/{}", entry.name)).or_else(|| {
+            npm[..index]
+                .iter()
+                .find(|earlier| earlier.manifest.name == loaded.manifest.name)
+                .map(|earlier| format!("node_modules/{}", earlier.npm.as_str()))
+        });
+        if let Some(other) = other {
+            let message = format!("the package name {name} is given by {other} and by {source}");
+            failures.push(failure("package_name_taken", message));
+        }
+    }
+    failures
+}
+
 /// The installed set: the base set of the app in `dir` ([`base_set`]) and the operator packages that `operator` (the rows
 /// of `_packages`) names, checked as one set, in dependency order.
 ///
@@ -325,6 +435,7 @@ pub(crate) async fn installed_set(
     read: &mut BTreeSet<PathBuf>,
     rust: &RustPackages,
     operator: &[PackageRow],
+    data: Option<&Path>,
 ) -> anyhow::Result<Vec<Package>> {
     let Scan { listed, mut failed } = scan(dir)?;
     let named = check_package_sources(dir, rust)?;
@@ -346,13 +457,31 @@ pub(crate) async fn installed_set(
             Err(error) => failed.push(error.downcast::<ManifestError>()?),
         }
     }
+    let mut npm_loaded = Vec::with_capacity(named.npm.len());
+    for npm in &named.npm {
+        let package_dir = match npm_package_dir(dir, npm) {
+            Ok(package_dir) => package_dir,
+            Err(failure) => {
+                failed.push(failure);
+                continue;
+            }
+        };
+        let label = format!("node_modules/{}/manifest.ts", npm.as_str());
+        match crate::manifest::load_manifest_dir(dir, &package_dir, npm.as_str(), &label).await {
+            Ok(manifest) => npm_loaded.push(NpmLoaded { npm: npm.clone(), dir: package_dir, manifest }),
+            Err(error) => failed.push(error.downcast::<ManifestError>()?),
+        }
+    }
+    failed.extend(npm_name_failures(&loaded, &npm_loaded, rust));
     if !failed.is_empty() {
         failed.sort_by(|a, b| a.package.cmp(&b.package));
         return Err(PackageLoadFailed(failed).into());
     }
-    let installed = install_rust(&named, &manifests, rust)?;
-    let operators = operator_packages(dir, operator, rust).await?;
-    let mut all = manifests.clone();
+    let mut js = manifests.clone();
+    js.extend(npm_loaded.iter().map(|loaded| loaded.manifest.clone()));
+    let installed = install_rust(&named.rust, &js, rust)?;
+    let operators = operator_packages(dir, data, operator, rust).await?;
+    let mut all = js;
     all.extend(installed.iter().map(|(_, manifest)| manifest.clone()));
     all.extend(operators.iter().map(|(_, manifest)| manifest.clone()));
     let binary =
@@ -364,6 +493,16 @@ pub(crate) async fn installed_set(
         by_name.insert(
             manifest.name.clone(),
             Package { name: entry.name, source: PackageSource::Local { dir: entry.dir }, manifest, origin: Origin::App, grants },
+        );
+    }
+    for NpmLoaded { npm, dir: package_dir, manifest } in npm_loaded {
+        // `compile_js` checked the name of the manifest.
+        let name =
+            PackageName::parse(&manifest.name).with_context(|| format!("the npm package {} has no valid package name", npm.as_str()))?;
+        let grants = asked_of(&manifest);
+        by_name.insert(
+            manifest.name.clone(),
+            Package { name, source: PackageSource::Npm { dir: package_dir, npm }, manifest, origin: Origin::App, grants },
         );
     }
     for (package, manifest) in installed {
@@ -412,19 +551,28 @@ fn install_rust(named: &[String], js: &[CompiledManifest], rust: &RustPackages) 
     Ok(installed)
 }
 
+/// The names of `ferrobase.packages`, by source.
+#[derive(Default)]
+struct Named {
+    /// The bare names: Rust packages of the binary.
+    rust: Vec<String>,
+    /// The names with `@` or `/`: npm packages in `node_modules` of the app (ruling 20 of plan 4g).
+    npm: Vec<NpmName>,
+}
+
 /// `ferrobase.packages` of `package.json` names packages that come from a source (ruling 12 of plan 4a-1): a bare name is
-/// a Rust package of the binary and a name with `@` or `/` is an npm package, which no version builds yet. The result is
-/// the bare names; an empty list is fine.
-fn check_package_sources(dir: &Path, rust: &RustPackages) -> anyhow::Result<Vec<String>> {
+/// a Rust package of the binary and a name with `@` or `/` is an npm package that the package manager of the app
+/// installed (ruling 20 of plan 4g). An empty list is fine.
+fn check_package_sources(dir: &Path, rust: &RustPackages) -> anyhow::Result<Named> {
     let file = dir.join("package.json");
     let text = match std::fs::read_to_string(&file) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Named::default()),
         Err(error) => return Err(error).with_context(|| format!("cannot read {}", file.display())),
     };
     let json: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("{} is not JSON", file.display()))?;
     let Some(packages) = json.get("ferrobase").and_then(|ferrobase| ferrobase.get("packages")) else {
-        return Ok(Vec::new());
+        return Ok(Named::default());
     };
     let refuse = |code: &'static str, package: &str, message: String| {
         anyhow::Error::new(ManifestError {
@@ -435,31 +583,117 @@ fn check_package_sources(dir: &Path, rust: &RustPackages) -> anyhow::Result<Vec<
             message,
         })
     };
-    let later = |package: &str| {
+    let not_a_list = || {
         refuse(
-            "package_source_later",
-            package,
-            "ferrobase.packages names a package from a source, which this version cannot load; name a package of the binary, or make the package a directory of packages/"
+            "package_list",
+            "",
+            "ferrobase.packages must be a list of package names: the name of a Rust package of the binary, or an npm name (@scope/name)"
                 .to_string(),
         )
     };
     let Some(list) = packages.as_array() else {
-        return Err(later(""));
+        return Err(not_a_list());
     };
-    let mut names = Vec::with_capacity(list.len());
+    let mut named = Named::default();
     for item in list {
-        let Some(name) = item.as_str() else { return Err(later("")) };
+        let Some(name) = item.as_str() else { return Err(not_a_list()) };
         let shown: String = name.chars().take(40).flat_map(char::escape_debug).collect();
         if name.contains('@') || name.contains('/') {
-            return Err(later(&shown));
+            let npm = NpmName::parse(name).map_err(|error| refuse(error.code, &shown, error.message))?;
+            if !named.npm.contains(&npm) {
+                named.npm.push(npm);
+            }
+            continue;
         }
         if rust.find(name).is_none() {
             let message = format!("ferrobase.packages names {shown}, which is not a Rust package of this binary");
             return Err(refuse("package_unavailable", &shown, message));
         }
-        names.push(name.to_string());
+        named.rust.push(name.to_string());
     }
-    Ok(names)
+    Ok(named)
+}
+
+/// A failure of the npm package `npm` of the base set, named by the file `node_modules/<npm>/manifest.ts`.
+fn npm_failure(code: &'static str, npm: &NpmName, message: String) -> ManifestError {
+    ManifestError {
+        code,
+        package: npm.as_str().to_string(),
+        file: format!("node_modules/{}/manifest.ts", npm.as_str()),
+        field: String::new(),
+        message,
+    }
+}
+
+/// The canonical package directory of the npm package `npm` of the base set (ruling 20 of plan 4g):
+/// `<app>/node_modules/<npm>`, whose `package.json` has the name `npm` (`npm_package_missing` else) and which holds a
+/// `manifest.ts` (`npm_not_a_package` else).
+fn npm_package_dir(app: &Path, npm: &NpmName) -> Result<PathBuf, ManifestError> {
+    let shown = format!("node_modules/{}", npm.as_str());
+    let missing = |why: &str| {
+        npm_failure(
+            "npm_package_missing",
+            npm,
+            format!("ferrobase.packages names {}, and {shown} {why}; install it with the package manager of the app", npm.as_str()),
+        )
+    };
+    let mut linked = app.join("node_modules");
+    for part in npm.path_parts() {
+        linked.push(part);
+    }
+    let Ok(dir) = linked.canonicalize() else { return Err(missing("does not exist")) };
+    let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else { return Err(missing("has no package.json")) };
+    let name = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|json| json.get("name").and_then(serde_json::Value::as_str).map(str::to_string));
+    if name.as_deref() != Some(npm.as_str()) {
+        return Err(missing("has a package.json of another package"));
+    }
+    if !dir.join("manifest.ts").is_file() {
+        return Err(npm_failure(
+            "npm_not_a_package",
+            npm,
+            format!("{shown} has no manifest.ts: it is an npm package, not a Ferrobase package"),
+        ));
+    }
+    Ok(dir)
+}
+
+/// The framework pins of the app in `app` (ruling 5 of plan 4g): each name of `dependencies` of the root `package.json`
+/// that `<app>/node_modules/<name>/package.json` holds, with the version there, in name order. A key that is not an npm
+/// name, a package that is not in `node_modules`, or a version that is not a version is no pin.
+///
+/// # Errors
+/// A root `package.json` that cannot be read or is not JSON.
+pub fn npm_pins(app: &Path) -> anyhow::Result<Vec<AppPin>> {
+    let file = app.join("package.json");
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", file.display())),
+    };
+    let json: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("{} is not JSON", file.display()))?;
+    let Some(dependencies) = json.get("dependencies").and_then(serde_json::Value::as_object) else {
+        return Ok(Vec::new());
+    };
+    let mut pins = Vec::new();
+    for key in dependencies.keys() {
+        let Ok(name) = NpmName::parse(key) else { continue };
+        let mut path = app.join("node_modules");
+        for part in name.path_parts() {
+            path.push(part);
+        }
+        let Ok(installed) = std::fs::read_to_string(path.join("package.json")) else { continue };
+        let version = serde_json::from_str::<serde_json::Value>(&installed)
+            .ok()
+            .and_then(|json| json.get("version").and_then(serde_json::Value::as_str).map(str::to_string))
+            .and_then(|text| ferrobase_packages::npm::NpmVersion::parse(&text).ok());
+        if let Some(version) = version {
+            pins.push(AppPin { name, version });
+        }
+    }
+    pins.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(pins)
 }
 
 impl App {
@@ -471,10 +705,25 @@ impl App {
     /// An app directory that is not there; each error of `base_set`; a schema that does not build, is not valid or cannot
     /// be merged (the error names the file).
     ///
-    /// `operator` is the rows of `_packages` of the data directory (rulings 4 and 36 of plan 4c): each row of origin
-    /// `operator` adds its package to the set. A caller with no data directory passes `&[]`.
-    pub async fn load(dir: &Path, manager_roles: &[String], rust: RustPackages, operator: &[PackageRow]) -> anyhow::Result<App> {
-        App::load_with_files(dir, &mut BTreeSet::new(), manager_roles, rust, operator).await
+    /// The base set only: a load with the operator rows of `_packages` (rulings 4 and 36 of plan 4c) goes through
+    /// `load_in`, which has the data directory that those rows need.
+    pub async fn load(dir: &Path, manager_roles: &[String], rust: RustPackages) -> anyhow::Result<App> {
+        App::load_with_files(dir, &mut BTreeSet::new(), manager_roles, rust, &[], None).await
+    }
+
+    /// As `load`, with the data directory `data` and the rows `operator` of `_packages`: each row of origin `operator`
+    /// adds its package to the set, and one from npm has its files in the data directory (ruling 16 of plan 4g).
+    ///
+    /// # Errors
+    /// As `load`; `package_source_gone` for an npm row whose link in `<data>/packages/sources/` is gone.
+    pub async fn load_in(
+        dir: &Path,
+        data: &Path,
+        manager_roles: &[String],
+        rust: RustPackages,
+        operator: &[PackageRow],
+    ) -> anyhow::Result<App> {
+        App::load_with_files(dir, &mut BTreeSet::new(), manager_roles, rust, operator, Some(data)).await
     }
 
     /// As `load`; `read` gets each file that the schema bundles read (canonical), also when the load fails: the dev
@@ -488,8 +737,9 @@ impl App {
         manager_roles: &[String],
         rust: RustPackages,
         operator: &[PackageRow],
+        data: Option<&Path>,
     ) -> anyhow::Result<App> {
-        let packages = installed_set(dir, read, &rust, operator).await?;
+        let packages = installed_set(dir, read, &rust, operator, data).await?;
         let (schema, texts) = crate::schema::compiled_schemas_with_files(dir, &packages, read, manager_roles).await?;
         let compiled = texts.into_iter().map(|(name, json)| (name.to_string(), json)).collect();
         Ok(App { dir: dir.to_path_buf(), schema, packages, compiled, rust })
@@ -585,9 +835,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let managers = vec!["owner".to_string(), "admin".to_string()];
         // No data directory: no operator rows.
-        let none = App::load(dir.path(), &[], RustPackages::default(), &[]).await.expect("app");
-        let owners = App::load(dir.path(), &managers, RustPackages::default(), &[]).await.expect("app");
-        let again = App::load(dir.path(), &managers, RustPackages::default(), &[]).await.expect("app");
+        let none = App::load(dir.path(), &[], RustPackages::default()).await.expect("app");
+        let owners = App::load(dir.path(), &managers, RustPackages::default()).await.expect("app");
+        let again = App::load(dir.path(), &managers, RustPackages::default()).await.expect("app");
         let version = |app: &App| schema_version(&app.compiled, &[]);
         assert_ne!(version(&none), version(&owners));
         assert_eq!(version(&owners), version(&again));
@@ -619,7 +869,7 @@ mod tests {
         std::fs::write(app.join("packages/notes/h2.ts"), "export const x = ;\n").unwrap();
         let mut read = BTreeSet::new();
         // No data directory: no operator rows.
-        assert!(App::load_with_files(&app, &mut read, &[], RustPackages::default(), &[]).await.is_err());
+        assert!(App::load_with_files(&app, &mut read, &[], RustPackages::default(), &[], None).await.is_err());
         assert!(read.contains(&app.join("packages/notes/schema.ts")), "{read:#?}");
         assert!(read.contains(&app.join("packages/notes/h2.ts")), "{read:#?}");
     }

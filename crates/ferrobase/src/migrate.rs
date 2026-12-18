@@ -605,9 +605,10 @@ pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outco
 /// no database. It has two write runtimes and a server session, because the pool refuses a bundle with jobs or `after`
 /// hooks when it has none (as `backend::check_load`).
 async fn steps_pool(app: &Path, data: &Path) -> anyhow::Result<std::sync::Arc<ferrobase_js::Pool>> {
-    // The operator packages of the data directory are in the set, as `serve` loads it (ruling 36 of plan 4c).
+    // The operator packages of the data directory are in the set, as `serve` loads it (ruling 36 of plan 4c); the npm ones
+    // load from the tree of the lock, which `down` made before it opened the database.
     let operator = crate::operation::record::operator_rows(data)?;
-    let app = crate::app::App::load(app, &[], crate::rust_packages::compiled_in()?, &operator).await?;
+    let app = crate::app::App::load_in(app, data, &[], crate::rust_packages::compiled_in()?, &operator).await?;
     let mut read = BTreeSet::new();
     let bundle = crate::backend::build_server(&app, &mut read).await?;
     let settings = ferrobase_js::PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..Default::default() };
@@ -665,13 +666,20 @@ pub async fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) 
     let file = database_file(data)?;
     let _lock = crate::lock_data_dir(data)?;
     let migrations = migrations_of(&package)?;
+    let has_steps = migrations.files.iter().any(|file| file.data.is_some());
+    // A data step loads the server code of the set, whose npm packages load from the tree of the lock: an operation with no
+    // server that died can leave another tree. It is made again under the lock, before the database is opened, so a stop
+    // (`package_store_missing`) changes nothing.
+    if has_steps {
+        crate::seed_run::off_the_workers(|| crate::operation::steps::tree_of_the_lock(data, app))?;
+    }
     let mut conn = connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("cannot open {}", file.display()))?;
     refuse_while_required(app, &conn, &package).await?;
     // No pragma here: `ferrobase_migrate::down` writes only in the runner's transaction procedure, which turns
     // recursive triggers on (test: `the_connection_of_down_has_recursive_triggers_on`).
     let target = if to == "none" { None } else { Some(to.to_string()) };
-    let reversed = if migrations.files.iter().any(|file| file.data.is_some()) {
+    let reversed = if has_steps {
         let pool = steps_pool(app, data).await?;
         let limit = ServerCodeSettings::default().migration_step_limit;
         // The runner waits for the lease of a runtime: it runs on a blocking thread, and so does the drop of the pool.

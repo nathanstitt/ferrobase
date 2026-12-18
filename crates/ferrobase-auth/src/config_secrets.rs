@@ -389,6 +389,38 @@ impl fmt::Debug for Secrets {
     }
 }
 
+/// The stored value of `key` in the data directory `data` with no server and no write: a read-only connection, and the
+/// master key of the directory (`env` may give it). `None` when the database, the table or the row is not there. The
+/// master key is read only when the row exists, so a directory with no stored value makes no key file. The value is the
+/// stored text as it is: the items of a list key are separated by a new line. It does not read the env value of `key`.
+///
+/// # Errors
+///
+/// `storage` when the database cannot be read or the stored value does not open with the master key.
+pub fn stored_secret_offline(data: &Path, env: &EnvValues, key: &str) -> AuthResult<Option<Zeroizing<String>>> {
+    let file = ferrobase_data::database_file(&data.join(crate::secrets::DATABASE_DIR));
+    let failed = |error: &dyn fmt::Display| AuthError::storage(format!("the database {} cannot be read: {error}", file.display()));
+    match std::fs::symlink_metadata(&file) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(&error)),
+    }
+    // No `no_follow`: the data directory of this command may sit behind a link.
+    let conn = ferrobase_data::connection::open_unchanged(&file, false).map_err(|error| failed(&error))?;
+    let exists: bool = conn
+        .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)", [TABLE], |row| row.get(0))
+        .map_err(|error| failed(&error))?;
+    if !exists {
+        return Ok(None);
+    }
+    let sealed: Option<Vec<u8>> =
+        conn.query_row("SELECT value FROM _secrets WHERE key = ?1", [key], |row| row.get(0)).optional().map_err(|error| failed(&error))?;
+    let Some(sealed) = sealed else { return Ok(None) };
+    let (master, _) = crate::secrets::MasterKey::load_offline(data, env)?;
+    let plain = master.wrap_key(WrapLabel::ConfigSecret).open(TABLE, key.as_bytes(), &sealed).map_err(|_| does_not_open(key))?;
+    text_of(plain, key).map(Some)
+}
+
 /// [`list_offline`], with a row marked `unknown` when its key is not in `keys` (the secret keys of the server).
 ///
 /// # Errors

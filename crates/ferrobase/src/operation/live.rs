@@ -27,9 +27,10 @@ use serde_json::{Value, json};
 
 #[cfg(feature = "test-support")]
 use super::fault::{self, OpFault, TEST_GATE};
+use super::npm;
 use super::request::{Actor, OpKind, OpRefused, OpRequest, Spec, parse_grants};
 use super::steps::{
-    DirSettings, MemoryCheck, OPS_LIST_LIMIT, Planned, free_memory, hold_work, memory_check, plan_step, step_error, step_line,
+    DirSettings, MemoryCheck, OPS_LIST_LIMIT, Planned, free_memory, hold_work, memory_check, plan_step, step_error, step_line, trim_after,
 };
 use crate::{
     backend::{self, Services},
@@ -114,8 +115,33 @@ struct Task {
     id: String,
     request: OpRequest,
     dir: DirSettings,
-    guard: OneRunGuard,
+    guard: RunGuard,
     native: NativePlan,
+}
+
+/// The one-run mutex of a live operation, and the trim of its npm work (rulings 17 and 18 of plan 4g). The drop trims the
+/// store, the module tree and the links to the lock rows that the database holds, before the mutex goes: each end of the
+/// operation after its plan (a refusal of the native plan, a stop, a record that fails, the end of the task, a panic of the
+/// task) leaves only what the lockfile names, and no other run starts before the trim ended.
+struct RunGuard {
+    /// The app and the data directory of the trim; `None` with no npm work (or when the plan trimmed already).
+    trim: Option<(PathBuf, PathBuf)>,
+    _guard: OneRunGuard,
+}
+
+impl RunGuard {
+    fn new(guard: OneRunGuard) -> RunGuard {
+        RunGuard { trim: None, _guard: guard }
+    }
+}
+
+impl Drop for RunGuard {
+    // The fields drop after this body: the trim ends before the mutex goes.
+    fn drop(&mut self) {
+        if let Some((app_dir, data)) = self.trim.take() {
+            trim_after(&app_dir, &data);
+        }
+    }
 }
 
 /// The arguments of `package.install|upgrade|downgrade|uninstall` (ruling 25).
@@ -407,6 +433,7 @@ impl Operations {
             registry: dir.registry.clone(),
             auth: dir.auth.clone(),
             env_values: dir.env_values.clone(),
+            stop: Some(self.stop.subscribe()),
         }
     }
 
@@ -433,7 +460,7 @@ impl Operations {
         };
         let mut specs = Vec::with_capacity(arguments.specs.len());
         for text in &arguments.specs {
-            match Spec::parse(text) {
+            match Spec::parse(kind, text) {
                 Ok(spec) => specs.push(spec),
                 Err(text) => return Ok(refusal(&OpRefused::of_text(&text, "invalid_spec"))),
             }
@@ -454,13 +481,19 @@ impl Operations {
             return Err(stopping());
         }
         // Held from step 1 to the end of step 7 (Global Constraints); a refusal names the holder (ruling 2).
-        let guard = self.parts.one_run.try_take(HOLDER_OPERATION)?;
+        let mut guard = RunGuard::new(self.parts.one_run.try_take(HOLDER_OPERATION)?);
         let context = self.context().ok_or_else(stopping)?;
         let mut dir = self.dir();
         let (app_dir, data) = (self.parts.app_dir.clone(), self.parts.data.clone());
         let planned = plan_step(&app_dir, &data, &request, &mut dir, self.parts.rust_packages.clone(), MemoryCheck::AtLoad).await;
         let planned = match planned {
-            Ok(planned) => self.native_plan(planned, &context, request.keep_prebuilt_native).await,
+            Ok(planned) => {
+                // `plan_step` trimmed after a refusal and a dry run; from here each end trims when the guard drops.
+                if planned.npm_source.is_some() && !request.dry_run {
+                    guard.trim = Some((app_dir.clone(), data.clone()));
+                }
+                self.native_plan(planned, &context, request.keep_prebuilt_native).await
+            }
             Err(refused) => Err(refused),
         };
         let (planned, native) = match planned {
@@ -478,9 +511,17 @@ impl Operations {
             return Err(stopping());
         }
         let (database, plan, kind_text, actor_text) = (context.database.clone(), planned.plan.clone(), request.kind.as_str(), actor.text());
-        let id = blocking(move || database.op_begin(kind_text, &plan, &actor_text))
-            .await?
-            .map_err(|error| AuthError::new(error.code(), 409, error.to_string()))?;
+        let id = blocking(move || {
+            #[cfg(feature = "test-support")]
+            if fault::is(OpFault::Begin) {
+                return Err(ferrobase_data::database::WriteError::Storage(
+                    "the record of the operation cannot be written (test fault)".to_string(),
+                ));
+            }
+            database.op_begin(kind_text, &plan, &actor_text)
+        })
+        .await?
+        .map_err(|error| AuthError::new(error.code(), 409, error.to_string()))?;
         step_line(&id, "plan", "ok");
         let answer = json!({ "operation": id, "plan": planned.plan, "state": OpState::Planned.as_str() });
         let task = self.spawn_task(Task { context, planned, id, request, dir, guard, native }, None);
@@ -538,7 +579,7 @@ impl Operations {
         let mut dir = self.dir();
         let (app_dir, data) = (self.parts.app_dir.clone(), self.parts.data.clone());
         let operator = context.live.current().operator.clone();
-        let app = crate::app::App::load(&app_dir, &dir.auth.manager_roles, self.parts.rust_packages.clone(), &operator)
+        let app = crate::app::App::load_in(&app_dir, &data, &dir.auth.manager_roles, self.parts.rust_packages.clone(), &operator)
             .await
             .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
         crate::rust_runtime::check_paths(&app).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "path_conflict"))?;
@@ -589,6 +630,7 @@ impl Operations {
         };
         // The task of the operation is the one that a stop of `serve` waits for (ruling 51); the reload waits for its end.
         let (ended, end) = tokio::sync::oneshot::channel();
+        let guard = RunGuard::new(guard);
         let task = self.spawn_task(Task { context, planned, id: id.clone(), request, dir, guard, native }, Some(ended));
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
         // The task sends at its end, also after a panic of the operation; only a runtime that ends drops it unsent.
@@ -681,6 +723,9 @@ impl Operations {
         if let Some(error) = &error {
             tracing::error!(operation = %id, code = %error["code"].as_str().unwrap_or_default(), "operation_failed");
         }
+        // The trim of npm work runs here, after the end of the row and the drain of the old pool, before the mutex goes
+        // (ruling 17 of plan 4g): the tree of the lock rows that the database holds now comes back (the last good state after
+        // a failure), then what no row names is deleted. A panic of the task drops the guard too, so it trims as well.
         drop(guard);
         drop(context);
         self.ends.send_modify(|count| *count += 1);
@@ -729,9 +774,37 @@ impl Operations {
             }
         };
 
+        // Step 2 of an npm operation (ruling 17 of plan 4g): the tarball of each new lock row goes in the store, then the
+        // module tree and the links of the new set are made. The source ends a fetch at the stop of `serve` (ruling 51 of
+        // plan 4c). Neither runs as a future that the stop drops: a blocking write of the store or of the tree that went on
+        // after the stop could run beside the trim at the end of the task. The module tree is the first part of step 3, so
+        // the step `build` is recorded here and not again below.
+        let npm_work = planned.npm_source.is_some() && planned.npm.is_some();
+        if let (Some(source), Some(npm_plan)) = (&planned.npm_source, &planned.npm) {
+            if let Err(message) = record("fetch").await {
+                return failed("storage", "fetch", message);
+            }
+            let fetched = npm::fetch_npm(source, npm_plan).await;
+            if *self.stop.borrow() {
+                return failed("stopped", "fetch", "the server stopped during the operation".to_string());
+            }
+            if let Err(refused) = fetched {
+                return failed(&refused.code, "fetch", refused.message);
+            }
+            step_line(id, "fetch", "ok");
+            if let Err(message) = record("build").await {
+                return failed("storage", "build", message);
+            }
+            if let Err(error) = npm::build_npm(source, npm_plan).await {
+                return failed("build_failed", "build", format!("{error:#}"));
+            }
+        }
+
         // Step 3: the web files and the server bundle of the new set.
         let built = self.until_stop("build", async {
-            record("build").await.map_err(|message| failed("storage", "build", message))?;
+            if !npm_work {
+                record("build").await.map_err(|message| failed("storage", "build", message))?;
+            }
             #[cfg(feature = "test-support")]
             if fault::is(OpFault::BuildGate) {
                 fault::build_gate(&self.parts.data.join(TEST_GATE))
@@ -1345,4 +1418,50 @@ fn drain_limit() -> Duration {
         return Duration::from_millis(ms);
     }
     DRAIN_LIMIT
+}
+
+#[cfg(test)]
+mod tests {
+    use ferrobase_packages::npm::{Integrity, Store, UnpackLimits, fake::tgz};
+
+    use super::*;
+
+    /// The `RunGuard` of an operation task that its runtime drops when it shuts down: the trim runs with no panic and no
+    /// wait on the runtime, and the one-run mutex is free after it; on a multi-thread runtime and on a current-thread one.
+    #[test]
+    fn a_run_guard_dropped_while_the_runtime_shuts_down_trims() {
+        for multi in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+            let (data, app) = (dir.path().join("data"), dir.path().join("app"));
+            std::fs::create_dir_all(data.join("db")).unwrap();
+            std::fs::create_dir_all(&app).unwrap();
+            ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap().execute_batch("CREATE TABLE other (x INTEGER)").unwrap();
+            let store = Store::open(&data).unwrap();
+            let bytes = tgz(&[(String::from("package.json"), br#"{"name":"x","version":"1.0.0"}"#.to_vec())]);
+            let integrity = Integrity::of_bytes(&bytes);
+            store.put(&integrity, &bytes, &UnpackLimits { max_bytes: 1 << 20, max_entries: 100 }).unwrap();
+
+            let runtime = if multi {
+                tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+            } else {
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+            };
+            let one_run = OneRun::new();
+            let mut guard = RunGuard::new(one_run.try_take(HOLDER_OPERATION).unwrap());
+            guard.trim = Some((app.clone(), data.clone()));
+            let (held, holding) = tokio::sync::oneshot::channel();
+            runtime.spawn(async move {
+                let _guard = guard;
+                let _ = held.send(());
+                std::future::pending::<()>().await;
+            });
+            runtime.block_on(holding).unwrap();
+            assert!(store.contains(&integrity), "multi {multi}: the guard is held");
+            assert!(one_run.try_take(HOLDER_OPERATION).is_err(), "multi {multi}: the mutex is held");
+            drop(runtime);
+            assert!(!store.contains(&integrity), "multi {multi}: the guard trimmed as the runtime shut down");
+            assert!(one_run.try_take(HOLDER_OPERATION).is_ok(), "multi {multi}: the mutex is free after the trim");
+        }
+    }
 }

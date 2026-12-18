@@ -106,6 +106,9 @@ pub struct Plan {
     pub warnings: Vec<String>,
     /// One line for each capability that each changed package asks, in the order of `order`.
     pub grants: Vec<GrantLine>,
+    /// The npm part of the plan (ruling 22 of plan 4g): `null` with no npm work. The binary sets it; no `resolved` URL is
+    /// in it.
+    pub npm: Option<serde_json::Value>,
     /// The stored grants of each changed package that is not uninstalled, after the operation.
     #[serde(skip)]
     pub new_grants: BTreeMap<String, Grants>,
@@ -301,6 +304,7 @@ pub fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanRefusal> {
         memory: None,
         warnings: Vec::new(),
         grants: grants.lines,
+        npm: None,
         new_grants: grants.new_grants,
     })
 }
