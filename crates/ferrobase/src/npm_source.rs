@@ -37,6 +37,8 @@ pub struct NpmPlan {
     pub rust: Vec<(ferrobase_data::PackageName, ChosenReason)>,
     /// The lock rows of the new set, sorted.
     pub rows: Vec<LockRow>,
+    /// The lock rows that the resolve read (the rows of the database at the plan): the hold compares them again.
+    pub locked: Vec<LockRow>,
     /// The `npm` key of the plan JSON (ruling 22). It has no URL of a tarball.
     pub json: serde_json::Value,
     /// The warnings of the solve and of the resolve.
@@ -239,22 +241,21 @@ impl Metadata for NpmSource {
 /// # Errors
 /// `storage` when the stored secrets cannot be read.
 pub fn npm_secrets(data: &Path, layers: &Layers, env_values: &ferrobase_auth::secrets::EnvValues) -> anyhow::Result<NpmSecrets> {
-    let from_env = |key: &str| layers.env.get(&SettingsRegistry::env_name(key)).map(|(value, _)| value.to_string());
-    let stored = |key: &str| -> anyhow::Result<Option<String>> {
-        let found =
-            ferrobase_auth::config_secrets::stored_secret_offline(data, env_values, key).map_err(|error| anyhow::anyhow!("{error}"))?;
-        Ok(found.map(|text| text.as_str().to_string()))
+    // Each token goes straight into a `Zeroizing`: no plain `String` holds one (the env value is the layer's own).
+    let from_env = |key: &str| layers.env.get(&SettingsRegistry::env_name(key)).map(|(value, _)| value);
+    let stored = |key: &str| -> anyhow::Result<Option<Zeroizing<String>>> {
+        ferrobase_auth::config_secrets::stored_secret_offline(data, env_values, key).map_err(|error| anyhow::anyhow!("{error}"))
     };
     let default = match from_env(TOKEN_KEY) {
-        Some(value) => Some(value),
+        Some(value) => Some(Zeroizing::new(value.to_string())),
         None => stored(TOKEN_KEY)?,
     };
-    let hosts = match from_env(TOKENS_KEY) {
-        Some(value) => value.split(',').map(str::to_string).collect::<Vec<_>>(),
-        None => stored(TOKENS_KEY)?.map(|text| text.lines().map(str::to_string).collect()).unwrap_or_default(),
+    let tokens_of = |text: &str, separator: char| -> Vec<Zeroizing<String>> {
+        text.split(separator).map(str::trim).filter(|item| !item.is_empty()).map(|item| Zeroizing::new(item.to_string())).collect()
     };
-    Ok(NpmSecrets {
-        default_token: default.filter(|token| !token.is_empty()).map(Zeroizing::new),
-        host_tokens: hosts.into_iter().map(|item| item.trim().to_string()).filter(|item| !item.is_empty()).map(Zeroizing::new).collect(),
-    })
+    let host_tokens = match from_env(TOKENS_KEY) {
+        Some(value) => tokens_of(value, ','),
+        None => stored(TOKENS_KEY)?.map(|text| tokens_of(&text, '\n')).unwrap_or_default(),
+    };
+    Ok(NpmSecrets { default_token: default.filter(|token| !token.is_empty()), host_tokens })
 }

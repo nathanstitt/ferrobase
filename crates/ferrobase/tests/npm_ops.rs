@@ -230,14 +230,67 @@ impl Fixture {
             .map(|entries| {
                 let mut names: Vec<String> = entries
                     .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                    .filter(|name| name != "tmp" && !name.starts_with('.'))
+                    .filter(|name| !name.starts_with('.'))
                     .collect();
                 names.sort();
                 names
             })
             .unwrap_or_default();
-        (relative(entries_below(&packages.join("store/sha512"), 3)), modules, relative(entries_below(&packages.join("sources"), 2)))
+        // `modules/tmp` and `store/tmp` are listed too: they must be empty (a name `tmp` then shows only when it is not).
+        let modules =
+            modules.into_iter().filter(|name| name != "tmp" || !entries_below(&packages.join("modules/tmp"), 1).is_empty()).collect();
+        let mut store = entries_below(&packages.join("store/sha512"), 3);
+        store.extend(entries_below(&packages.join("store/tmp"), 1));
+        (relative(store), modules, relative(entries_below(&packages.join("sources"), 2)))
     }
+
+    /// Each path of the module tree with its link target (a name `tmp` and the marker are left out): what a failed
+    /// operation must leave as the last good state had it.
+    fn module_tree(&self) -> Vec<String> {
+        fn walk(root: &Path, dir: &Path, found: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            let mut paths: Vec<PathBuf> = entries.map(|entry| entry.unwrap().path()).collect();
+            paths.sort();
+            for path in paths {
+                let shown = path.strip_prefix(root).unwrap().display().to_string();
+                let metadata = std::fs::symlink_metadata(&path).unwrap();
+                if metadata.file_type().is_symlink() {
+                    found.push(format!("{shown} -> {}", std::fs::read_link(&path).unwrap().display()));
+                } else if metadata.is_dir() {
+                    found.push(format!("{shown}/"));
+                    walk(root, &path, found);
+                } else {
+                    found.push(shown);
+                }
+            }
+        }
+        let root = self.data().join("packages/modules");
+        let mut found = Vec::new();
+        walk(&root, &root, &mut found);
+        found.retain(|line| !line.starts_with("tmp") && !line.starts_with('.'));
+        found
+    }
+}
+
+/// The inode of a file.
+fn inode(path: &Path) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(path).unwrap())
+}
+
+/// The files named `name` below `dir` (not through links).
+fn files_named(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else { return found };
+    for entry in entries {
+        let path = entry.unwrap().path();
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        if metadata.is_dir() {
+            found.extend(files_named(&path, name));
+        } else if metadata.is_file() && path.file_name().is_some_and(|file| file == name) {
+            found.push(path);
+        }
+    }
+    found
 }
 
 /// The paths `depth` levels below `dir`, sorted.
@@ -428,7 +481,14 @@ async fn a_missing_peer_is_installed_with_its_grants() {
     assert_eq!(package_row(fixture.data(), "calendar")[0][3], "2.0.0");
     assert_eq!(package_row(fixture.data(), "crm")[0][3], "2.0.0");
     let grants = strings(&database(fixture.data()), "SELECT grants FROM _packages WHERE name = 'calendar'", []);
-    assert!(grants[0][0].contains("127.0.0.1"), "the stored grant: {grants:?}");
+    assert_eq!(grants[0][0], r#"{"fetch":["127.0.0.1"],"sql":false,"listen":[]}"#, "the stored grant");
+
+    // F24: a later install keeps the grants that calendar has stored (it is not asked again, and not reset).
+    fixture.op(&["install", "@acme/todo@^1"], &env).done();
+    let after =
+        strings(&database(fixture.data()), "SELECT name, grants FROM _packages WHERE name IN ('calendar', 'crm') ORDER BY name", []);
+    assert_eq!(after[0], ["calendar".to_string(), grants[0][0].clone()], "{after:?}");
+    assert_eq!(after[1][0], "crm");
 }
 
 // ---- N4 ----
@@ -465,6 +525,19 @@ async fn an_upgrade_and_a_downgrade_follow_the_stored_range() {
     assert_eq!(lock(fixture.data()), ["@acme/crm@1.0.0", "debug@4.0.0", "ms@2.1.0"], "the dependency of 1.1.0 only is gone");
     assert_eq!(columns(fixture.data(), "crm_deals"), ["_seq", "_version", "id", "title"]);
     assert_eq!(fixture.tree().0.len(), 3, "the store holds the entries of the lock only");
+
+    // An upgrade to a range that needs a missing peer installs the peer, and stores the range.
+    let value = fixture.op(&["upgrade", "crm@^2", "--grant-all"], &env).done();
+    let reasons: Vec<(&str, &str)> = value["plan"]["npm"]["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|each| (each["package"].as_str().unwrap(), each["reason"].as_str().unwrap()))
+        .collect();
+    assert_eq!(reasons, [("calendar", "peer of crm"), ("crm", "asked")], "{value}");
+    assert_eq!(package_row(fixture.data(), "calendar")[0][3], "2.0.0");
+    let source: Value = serde_json::from_str(&package_row(fixture.data(), "crm")[0][4]).unwrap();
+    assert_eq!((package_row(fixture.data(), "crm")[0][3].as_str(), source["range"].as_str()), ("2.0.0", Some("^2")));
 }
 
 // ---- N5 ----
@@ -476,15 +549,25 @@ async fn no_solution_leaves_nothing_changed() {
     let registry = registry().await;
     let fixture = Fixture::started();
     let env = registry_env(&registry);
-    fixture.op(&["install", "@acme/calendar@1"], &env).done();
+    fixture.op(&["install", "@acme/calendar@2", "--grant", "calendar:fetch"], &env).done();
+    fixture.op(&["downgrade", "calendar@1.0.0"], &env).done();
     let before = fixture.state();
     let tree = fixture.tree();
     assert_eq!(tree.0.len(), 1);
-    // calendar 1 is installed and not named, so crm 2 (which needs calendar ^2) has no solution.
+    let backups = || entries_below(&fixture.data().join("backups"), 3);
+    let backups_before = backups();
+    // calendar =1.0.0 is installed and not named, so crm 2 (which needs calendar ^2) has no solution.
     let refused = fixture.op(&["install", "@acme/crm@2"], &env).refused("no_solution");
-    assert!(refused["message"].as_str().unwrap().contains("calendar"), "{refused}");
+    let text = refused["message"].as_str().unwrap();
+    assert!(text.contains("crm") && text.contains("^2") && text.contains("=1.0.0"), "{refused}");
     assert_eq!(fixture.state(), before, "a refusal writes nothing");
     assert_eq!(fixture.tree(), tree, "the manifest of crm that the solver fetched is trimmed");
+    assert_eq!(backups(), backups_before, "a refusal takes no backup");
+
+    // F13: naming calendar in the same request makes a solution; so does the upgrade of calendar first.
+    fixture.op(&["upgrade", "calendar@^2", "--grant", "calendar:fetch"], &env).done();
+    fixture.op(&["install", "@acme/crm@^2"], &env).done();
+    assert_eq!(package_row(fixture.data(), "crm")[0][3], "2.0.0");
 }
 
 // ---- N6 ----
@@ -504,7 +587,18 @@ fn hostile_registry_packages() -> Vec<FakePackage> {
         integrity_override: Some(String::new()),
         ..FakeVersion::default()
     };
-    vec![package("@acme/escape", vec![escape], "1.0.0"), package("@acme/noint", vec![noint], "1.0.0")]
+    // Only a sha1 value (the weak form that a registry may still give): as good as none.
+    let weak = FakeVersion {
+        version: "1.0.0".to_string(),
+        files: vec![package_json("@acme/weak", "1.0.0"), file("manifest.ts", &manifest_ts("weak", "1.0.0", "", ""))],
+        integrity_override: Some("sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=".to_string()),
+        ..FakeVersion::default()
+    };
+    vec![
+        package("@acme/escape", vec![escape], "1.0.0"),
+        package("@acme/noint", vec![noint], "1.0.0"),
+        package("@acme/weak", vec![weak], "1.0.0"),
+    ]
 }
 
 /// N6: hostile bytes are refused with the codes of the npm layer, and nothing stays: a manifest tarball that is not the
@@ -524,20 +618,105 @@ async fn hostile_bytes_are_refused_and_leave_nothing() {
     fixture.op(&["install", "@acme/todo"], &env).refused("npm_integrity_mismatch");
     fixture.op(&["install", "@acme/escape"], &env).refused("tarball_entry");
     fixture.op(&["install", "@acme/noint"], &env).refused("npm_integrity_missing");
+    fixture.op(&["install", "@acme/weak"], &env).refused("npm_integrity_missing");
     assert_eq!(fixture.state(), before);
-    assert_eq!(fixture.tree(), (Vec::new(), Vec::new(), Vec::new()));
+    assert_eq!(fixture.tree(), (Vec::new(), Vec::new(), Vec::new()), "no store entry, no module entry, and `store/tmp` is empty");
+    let outside = fixture.data().parent().unwrap();
+    assert!(!outside.join("escape.txt").exists() && !fixture.data().join("packages/escape.txt").exists(), "no file outside the package");
 
     // A dependency whose bytes change after its packument: the plan reads only the packuments and the manifests of the
     // asked packages, so the failure comes in the fetch step, after the record of the operation.
-    registry.replace_tarball("ms", "2.1.0", b"changed after the plan".to_vec());
+    registry.replace_tarball("debug", "4.0.0", b"changed after the plan".to_vec());
     let run = fixture.op(&["install", "@acme/crm@1.0.0"], &env);
     let value = run.json();
     assert_eq!((run.code, value["state"].as_str()), (Some(1), Some("failed")), "{}\n{}", run.stdout, run.stderr);
     assert_eq!(value["error"]["code"], "npm_integrity_mismatch", "{value}");
+    assert!(value["error"]["message"].as_str().unwrap().contains("debug@4.0.0"), "the package is named: {value}");
     assert_eq!(value["error"]["step"], "fetch", "{value}");
     assert!(package_row(fixture.data(), "crm").is_empty());
     assert!(lock(fixture.data()).is_empty());
     assert_eq!(fixture.tree(), (Vec::new(), Vec::new(), Vec::new()), "the trim ran after the failure");
+}
+
+// ---- N6b ----
+
+/// F25: an operation that fails after its build leaves the module tree as the last good state had it, and the trim
+/// makes the tree of the lock again when an entry of it is damaged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_install_leaves_the_last_good_tree() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    let env = registry_env(&registry);
+    fixture.op(&["install", "@acme/todo"], &env).done();
+    let tree = fixture.module_tree();
+    let rows = lock(fixture.data());
+    assert_eq!(rows, ["@acme/todo@1.0.0", "debug@4.0.0", "ms@2.1.0"]);
+
+    let mut failing = env.clone();
+    failing.push(("FERROBASE_TEST_OP_FAULT", "migrate".to_string()));
+    let run = fixture.op(&["install", "@acme/crm@1"], &failing);
+    assert_eq!(run.json()["state"], "failed", "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(fixture.module_tree(), tree, "the entries of crm and nanoid went with the failure");
+    assert_eq!(lock(fixture.data()), rows);
+    assert_eq!(fixture.tree().0.len(), 3);
+
+    // A damaged entry (a leftover of a crash) comes back with the next operation that ends: here a refusal.
+    std::fs::remove_dir_all(fixture.data().join("packages/modules/ms@2.1.0")).unwrap();
+    assert_ne!(fixture.module_tree(), tree);
+    fixture.op(&["install", "@acme/crm@2"], &env).refused("grant_missing");
+    assert_eq!(fixture.module_tree(), tree, "the trim made the tree of the lock again");
+}
+
+/// F5: a record that cannot be written, and an end that cannot be written, still end with the trim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_trim_runs_when_the_record_fails() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    let env = registry_env(&registry);
+    for fault in ["begin", "end"] {
+        let mut failing = env.clone();
+        failing.push(("FERROBASE_TEST_OP_FAULT", fault.to_string()));
+        let run = fixture.op(&["install", "@acme/todo"], &failing);
+        assert_ne!(run.code, Some(0), "{fault}: {}\n{}", run.stdout, run.stderr);
+        let (store, _, sources) = fixture.tree();
+        if fault == "begin" {
+            assert_eq!((store, sources), (Vec::new(), Vec::new()), "begin: the manifest of the plan is trimmed");
+        } else {
+            // The operation committed before its end could not be written: its tree stands, and the trim kept it.
+            assert_eq!(lock(fixture.data()), ["@acme/todo@1.0.0", "debug@4.0.0", "ms@2.1.0"]);
+            assert_eq!(store.len(), 3);
+        }
+    }
+}
+
+/// F11: an operation that ends before anything is written leaves the live entry of a root as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_leaves_the_live_entries() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    let env = registry_env(&registry);
+    fixture.op(&["install", "@acme/crm@1.0.0"], &env).done();
+    let tree = fixture.module_tree();
+    fixture.op(&["upgrade", "crm"], &env).refused("not_an_upgrade");
+    assert_eq!(fixture.module_tree(), tree);
+}
+
+/// F9: a link of `sources/` that someone points outside the module tree is not followed: the load refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_link_outside_the_tree_is_refused() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    let env = registry_env(&registry);
+    fixture.op(&["install", "@acme/todo"], &env).done();
+    let outside = private_dir();
+    std::fs::write(outside.path().join("manifest.ts"), manifest_ts("todo", "1.0.0", "", "")).unwrap();
+    let link = fixture.data().join("packages/sources/todo/1.0.0");
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    let run = fixture.op(&["install", "@acme/calendar@2", "--grant", "calendar:fetch"], &env);
+    let value = run.json();
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    assert!(value.to_string().contains("package_source_gone") && value.to_string().contains("leaves the module tree"), "{value}");
 }
 
 // ---- N7 ----
@@ -550,8 +729,26 @@ async fn an_uninstall_keeps_the_shared_dependencies() {
     let fixture = Fixture::started();
     let env = registry_env(&registry);
     fixture.op(&["install", "@acme/todo"], &env).done();
+    let tarballs = |registry: &FakeRegistry, name: &str| {
+        registry.requests().iter().filter(|request| request.path.starts_with(&format!("/-/t/{name}/"))).count()
+    };
+    let (debug_before, ms_before) = (tarballs(&registry, "debug"), tarballs(&registry, "ms"));
+    assert_eq!((debug_before, ms_before), (1, 1));
     fixture.op(&["install", "@acme/crm@1"], &env).done();
+    assert_eq!(
+        (tarballs(&registry, "debug"), tarballs(&registry, "ms")),
+        (debug_before, ms_before),
+        "the store has debug and ms: the second install does not fetch them again"
+    );
     assert_eq!(lock(fixture.data()), ["@acme/crm@1.1.0", "@acme/todo@1.0.0", "debug@4.0.0", "ms@2.1.0", "nanoid@5.0.0"]);
+    // One entry of debug and one of ms serve both packages, and their files are the store's files (one inode).
+    let packages = fixture.data().join("packages");
+    for (entry, file_name) in [("debug@4.0.0/node_modules/debug", "index.js"), ("ms@2.1.0/node_modules/ms", "index.js")] {
+        let module_file = packages.join("modules").join(entry).join(file_name);
+        let in_store =
+            files_named(&packages.join("store/sha512"), file_name).into_iter().filter(|path| inode(path) == inode(&module_file)).count();
+        assert_eq!(in_store, 1, "{entry} shares its inode with the store");
+    }
 
     fixture.op(&["uninstall", "crm"], &env).done();
     assert_eq!(lock(fixture.data()), ["@acme/todo@1.0.0", "debug@4.0.0", "ms@2.1.0"], "debug and ms are todo's too");
@@ -561,10 +758,15 @@ async fn an_uninstall_keeps_the_shared_dependencies() {
     assert_eq!(sources, [PathBuf::from("sources/todo/1.0.0")]);
     assert!(package_row(fixture.data(), "crm").is_empty());
     fixture.op(&["uninstall", "crm"], &env).refused("package_not_installed");
+    // After a restart the remaining package loads, with its dependencies in the tree.
+    let server = start_app(&fixture.app(), fixture.data());
+    drop(server);
 
     fixture.op(&["install", "@acme/crm@2", "--grant-all"], &env).done();
     let before = fixture.state();
     fixture.op(&["uninstall", "calendar"], &env).refused("package_required_by");
+    // The app's own package is refused for its origin (a deploy removes it), before anything asks who needs it.
+    fixture.op(&["uninstall", "demo"], &env).refused("package_origin_app");
     assert_eq!(fixture.state(), before);
     fixture.op(&["uninstall", "todo"], &env).done();
     assert!(!lock(fixture.data()).iter().any(|row| row.starts_with("@acme/todo")), "{:?}", lock(fixture.data()));
@@ -598,6 +800,17 @@ async fn names_are_one_namespace() {
     fixture.op(&["install", "@acme/fb-twin"], &env).refused("package_name_reserved_by_binary");
     assert_eq!(fixture.state(), before);
     assert_eq!(fixture.tree(), (Vec::new(), Vec::new(), Vec::new()));
+
+    // An operator package from a directory has the name too.
+    let local = fixture.root.path().join("local-calendar");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("manifest.ts"), manifest_ts("calendar", "1.0.0", "", "")).unwrap();
+    fixture.op(&["install", local.to_str().unwrap()], &env).done();
+    let before = fixture.state();
+    fixture.op(&["install", "@acme/calendar@^2"], &env).refused("package_name_taken");
+    assert_eq!(fixture.state(), before);
+    assert_eq!(fixture.tree(), (Vec::new(), Vec::new(), Vec::new()));
+    fixture.op(&["uninstall", "calendar"], &env).done();
 
     fixture.op(&["install", "@acme/crm@1"], &env).done();
     let before = fixture.state();
@@ -653,16 +866,28 @@ fn dev_runs_no_npm_operation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scoped_private_registry_gets_its_token() {
     let public = FakeRegistry::start(libraries()).await;
-    let private = FakeRegistry::start(acme()).await;
+    let private = FakeRegistry::start_private(acme()).await;
     let fixture = Fixture::started();
-    let env = vec![
+    let mut env = vec![
         ("FERROBASE_PACKAGES_NPM_REGISTRY", public.url()),
         ("FERROBASE_PACKAGES_NPM_SCOPES", format!("@acme={}", private.url())),
-        ("FERROBASE_PACKAGES_NPM_TOKENS", format!("127.0.0.1:{}=test-token", private.port())),
         ("FERROBASE_FETCH_ALLOW_CIDR", "127.0.0.0/8".to_string()),
     ];
-    fixture.op(&["install", "@acme/crm@1"], &env).done();
-    let private_requests = private.requests();
+    // No token configured: the private registry answers 401 by itself.
+    let before = fixture.state();
+    fixture.op(&["install", "@acme/crm@1"], &env).refused("npm_auth");
+    assert_eq!(fixture.state(), before);
+    assert!(private.requests().iter().all(|request| !request.authorized), "no token was sent");
+
+    env.push(("FERROBASE_PACKAGES_NPM_TOKENS", format!("127.0.0.1:{}=test-token", private.port())));
+    let run = fixture.op(&["install", "@acme/crm@1"], &env);
+    run.done();
+    let dump = strings(&database(fixture.data()), "SELECT group_concat(plan || coalesce(error, ''), ' ') FROM _package_ops", []);
+    assert!(
+        ![&run.stdout, &run.stderr, &dump[0][0]].iter().any(|text| text.contains("test-token")),
+        "the token is in no output, no plan and no log line"
+    );
+    let private_requests = private.requests().split_off(1);
     assert!(!private_requests.is_empty() && private_requests.iter().all(|request| request.authorized), "{private_requests:?}");
     let public_requests = public.requests();
     assert!(!public_requests.is_empty() && public_requests.iter().all(|request| !request.any_authorization), "{public_requests:?}");

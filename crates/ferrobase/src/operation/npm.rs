@@ -68,17 +68,19 @@ struct Work {
     removed: Vec<PackageName>,
 }
 
+/// The refusal of a downgrade that does not name an exact version.
+fn version_needed(text: &str) -> PlanRefusal {
+    refusal(
+        "npm_version_needed",
+        format!("a downgrade of a package from npm names an exact version (`downgrade <package>@<version>`), and {text:?} is not one"),
+    )
+}
+
 /// The request that a downgrade names: an exact version.
 fn exact_request(text: &str) -> Result<Request, PlanRefusal> {
-    let needed = || {
-        refusal(
-            "npm_version_needed",
-            format!("a downgrade of a package from npm names an exact version (`downgrade <package>@<version>`), and {text:?} is not one"),
-        )
-    };
-    let version = NpmVersion::parse(text).map_err(|_| needed())?;
+    let version = NpmVersion::parse(text).map_err(|_| version_needed(text))?;
     if PackageVersion::parse(text).is_err() || version.as_str() != text {
-        return Err(needed());
+        return Err(version_needed(text));
     }
     let range = NpmRange::parse(&format!("={text}")).map_err(|error| refusal(error.code, error.message))?;
     Ok(Request::Range(range))
@@ -112,7 +114,7 @@ fn classify(request: &OpRequest, installed: &[PackageRow]) -> Result<Work, PlanR
                 }
                 let request = match (request.kind, spec) {
                     (OpKind::Downgrade, Spec::NameAt(_, version)) => exact_request(version)?,
-                    (OpKind::Downgrade, _) => return Err(exact_request("").unwrap_err()),
+                    (OpKind::Downgrade, _) => return Err(version_needed("")),
                     (_, Spec::NameAt(_, text)) => {
                         Request::parse_optional(Some(text)).map_err(|error| refusal(error.code, error.message))?
                     }
@@ -278,7 +280,7 @@ fn plan_blocking(
     warnings.extend(resolved.warnings.iter().cloned());
     warnings.sort();
     let json = plan_json(&solution, &work, &resolved.rows, &locked, &warnings);
-    Ok(Some(NpmPlan { chosen: solution.chosen, rust: solution.rust, rows: resolved.rows, json, warnings }))
+    Ok(Some(NpmPlan { chosen: solution.chosen, rust: solution.rust, rows: resolved.rows, locked, json, warnings }))
 }
 
 /// The npm part of the plan of `request`: `None` when the request has no npm work. Reads the registry and puts the tarball
@@ -318,8 +320,12 @@ fn root_rows(plan: &NpmPlan) -> Vec<(&Chosen, &LockRow)> {
 /// A store entry that is not there, or a write of the tree that fails.
 pub(crate) fn scratch_npm(source: &NpmSource, plan: &NpmPlan) -> anyhow::Result<()> {
     let modules = Modules::open(source.data())?;
+    // An entry that is there already is the live one (or an earlier scratch): nothing is replaced before the checks pass.
     let alone: Vec<LockRow> = root_rows(plan)
         .into_iter()
+        .filter(|(each, _)| {
+            NpmVersion::parse(each.version.as_str()).is_ok_and(|version| !modules.package_dir(&each.npm, &version).exists())
+        })
         .map(|(_, row)| LockRow { dependencies: "{}".to_string(), peers: "{}".to_string(), ..row.clone() })
         .collect();
     modules.materialize(source.store(), &alone, source.app())?;
@@ -349,7 +355,9 @@ pub(crate) async fn fetch_npm(source: &NpmSource, plan: &NpmPlan) -> Result<(), 
         for row in &rows {
             let name = NpmName::parse(&row.name).map_err(|error| OpRefused::new(error.code, error.message))?;
             let integrity = Integrity::parse(&row.integrity).map_err(|error| OpRefused::new(error.code, error.message))?;
-            source.put_tarball(&name, &integrity, &row.resolved).map_err(|error| OpRefused::new(error.code, error.text))?;
+            source
+                .put_tarball(&name, &integrity, &row.resolved)
+                .map_err(|error| OpRefused::new(error.code, format!("{}@{}: {}", row.name, row.version, error.text)))?;
         }
         Ok(())
     };
@@ -377,14 +385,6 @@ pub(crate) fn lock_rows_of(plan: Option<&NpmPlan>, locked: &[LockRow]) -> Vec<Lo
     plan.map_or_else(|| locked.to_vec(), |plan| plan.rows.clone())
 }
 
-/// The lock rows of the database of `data`, for the plan that reads them (and the hold compares them again).
-///
-/// # Errors
-/// The database cannot be read.
-pub(crate) fn locked_rows(data: &Path) -> anyhow::Result<Vec<LockRow>> {
-    read_lock(data)
-}
-
 /// The end of an operation with npm work: makes the module tree of the lock rows that the database holds now (so that
 /// after a failed operation the tree of the last good state comes back), then deletes each store entry and each module entry
 /// that no lock row names, each link in `sources/` that no operator row of `_packages` names, and the scratch directories.
@@ -394,12 +394,14 @@ pub(crate) fn locked_rows(data: &Path) -> anyhow::Result<Vec<LockRow>> {
 /// The database cannot be read; the tree cannot be made (the delete is then skipped); a delete fails.
 pub(crate) fn trim_npm(data: &Path, app: &Path) -> anyhow::Result<()> {
     let Some(conn) = super::record::read_only(data)? else { return Ok(()) };
-    if !super::record::has_table(&conn, "_package_lock")? {
-        return Ok(());
-    }
-    let lock = ferrobase_data::package_lock::lock_rows_on(&conn)?;
-    let keep_sources: Vec<(String, String)> =
-        ferrobase_data::packages::rows_on(&conn)?.into_iter().filter(is_operator_npm).map(|row| (row.name, row.version)).collect();
+    // A database with no lock table yet still has store entries of the operation to remove.
+    let lock =
+        if super::record::has_table(&conn, "_package_lock")? { ferrobase_data::package_lock::lock_rows_on(&conn)? } else { Vec::new() };
+    let keep_sources: Vec<(String, String)> = if super::record::has_table(&conn, "_packages")? {
+        ferrobase_data::packages::rows_on(&conn)?.into_iter().filter(is_operator_npm).map(|row| (row.name, row.version)).collect()
+    } else {
+        Vec::new()
+    };
     drop(conn);
     let store = Store::open(data)?;
     let modules = Modules::open(data)?;

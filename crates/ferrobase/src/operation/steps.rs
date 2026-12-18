@@ -792,10 +792,8 @@ async fn plan_inner(
     secret_keys.extend(package_settings.secret_keys);
     // The operator rows of the new set, with the schema of each new row.
     let operator = operator.into_iter().map(|row| new_rows.iter().find(|new| new.name == row.name).cloned().unwrap_or(row)).collect();
-    let lock_expected = match &npm_work {
-        Some(_) => Some(off_the_workers(|| npm::locked_rows(data)).map_err(internal)?),
-        None => None,
-    };
+    // The rows that the resolve used, not a second read: the hold compares these with the table.
+    let lock_expected = npm_work.as_ref().and_then(|(_, found)| found.as_ref()).map(|found| found.locked.clone());
     let (npm_source, npm_plan) = match npm_work {
         Some((source, found)) => (Some(source), found),
         None => (None, None),
@@ -1350,7 +1348,11 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
 
     // Step 2: the record.
     let id = new_op_id(now_ms());
-    off_the_workers(|| -> anyhow::Result<()> {
+    let begun = off_the_workers(|| -> anyhow::Result<()> {
+        #[cfg(feature = "test-support")]
+        if fault::is(OpFault::Begin) {
+            anyhow::bail!("storage: the record of the operation cannot be written (test fault)");
+        }
         let conn = record_conn(data)?;
         op_begin_on(&conn, &id, request.kind.as_str(), &planned.plan, &request.actor.text(), now_ms())
             .map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
@@ -1369,11 +1371,18 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
             conn.execute("UPDATE _packages SET version = '0.0.1' WHERE name = 'demo'", [])?;
         }
         Ok(())
-    })?;
+    });
+    // The plan already put the manifests of the new packages in the store: a record that fails must not leave them.
+    if let Err(error) = begun {
+        if planned.npm_source.is_some() {
+            trim_after(app_dir, data);
+        }
+        return Err(error);
+    }
     let ops_dir = data.join("packages").join("ops").join(&id);
     let ended = run_started(data, &dir, &planned, &id, &ops_dir).await;
     let (state, error) = ended;
-    off_the_workers(|| -> anyhow::Result<()> {
+    let end_written = off_the_workers(|| -> anyhow::Result<()> {
         // The build output of the operation goes with its end.
         if let Err(error) = std::fs::remove_dir_all(&ops_dir)
             && error.kind() != std::io::ErrorKind::NotFound
@@ -1381,13 +1390,19 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
             tracing::warn!(operation = %id, error = %error, "the build directory of the operation was not removed");
         }
         let conn = record_conn(data)?;
+        #[cfg(feature = "test-support")]
+        if fault::is(OpFault::End) {
+            anyhow::bail!("storage: the end of the operation cannot be written (test fault)");
+        }
         op_end_on(&conn, &id, state, error.as_ref(), now_ms()).map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))
-    })?;
+    });
     // After the build output is gone: the trim makes the tree of the lock rows that the database holds now, so that a failed
-    // operation leaves the last good state, and deletes what no row names (ruling 17 of plan 4g).
+    // operation leaves the last good state, and deletes what no row names (ruling 17 of plan 4g). It runs also when the end
+    // cannot be written.
     if planned.npm_source.is_some() {
         trim_after(app_dir, data);
     }
+    end_written?;
     if let Some(error) = &error {
         tracing::error!(operation = %id, code = %error["code"].as_str().unwrap_or_default(), "operation_failed");
     }
