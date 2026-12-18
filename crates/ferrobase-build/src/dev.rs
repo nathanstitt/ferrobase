@@ -1124,14 +1124,16 @@ impl Core {
 
     /// The body of [`DevWeb::lazy_ids`].
     fn lazy_ids(&self) -> Vec<String> {
-        let files = lock(&self.state.routes).files.clone();
-        files
+        let routes = lock(&self.state.routes);
+        routes
+            .files
             .iter()
             .map(|file| match page_file(file) {
                 Some(file) => format!("{file}{LAZY_PROXY_QUERY}"),
-                // A route file of a companion above the app (`../node_modules/<npm>/…`): a page sees a token, as for any
-                // file outside the app (`page_lazy_ids`).
-                None => self.external.token(&format!("{}/{file}{LAZY_PROXY_QUERY}", self.app.display())),
+                // A route file of a companion above the app (`../node_modules/<npm>/…`) or of a package outside the app
+                // (`ferrobase:packages/file/…`, whose source is outside the app): a page sees a token of its source, as
+                // for any file outside the app (`page_lazy_ids`).
+                None => self.external.token(&format!("{}{LAZY_PROXY_QUERY}", routes.source_of(&self.app, file).display())),
             })
             .collect()
     }
@@ -1521,7 +1523,11 @@ fn engine_lazy_id(app: &Path, external: &ExternalIds, page_id: &str) -> Option<S
 
 /// `file` (relative to the app) when a page may name it as it is: normal parts only. A route file of a companion above
 /// the app (`../node_modules/<npm>/…`) is no such file: the page gets a token for it, as `engine_lazy_id` refuses `..`.
+/// A `ferrobase:packages/file/…` name of a package outside the app is none either: its source is outside the app.
 fn page_file(file: &str) -> Option<&str> {
+    if file.starts_with(crate::packages_module::FILE_PREFIX) {
+        return None;
+    }
     let path = Path::new(file.split_once('?').map_or(file, |(path, _)| path));
     path.components().all(|part| matches!(part, std::path::Component::Normal(_))).then_some(file)
 }

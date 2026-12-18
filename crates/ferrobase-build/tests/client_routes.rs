@@ -385,6 +385,59 @@ async fn a_linked_package_route_compiles_in_dev() {
     dev.close().await.unwrap();
 }
 
+/// The package `notes` with its directory `<outside>/notes`, outside the app and not linked into it (an operator
+/// package, ruling 49 of plan 4e), with its two routes.
+fn operator_notes(app: &Path, outside: &Path) -> ClientPackage {
+    let dir = outside.join("notes");
+    write_notes_routes(&dir, "routes");
+    ClientPackage { dir, ..notes(app, "routes") }
+}
+
+/// Ruling 49 of plan 4e, dev web: each route of an operator package has a token in `lazy_ids()` (no path of the machine
+/// and no `ferrobase:packages/file/…` name, which no page may ask for), and the lazy compile of each gives a chunk with
+/// the route's text.
+#[tokio::test]
+async fn an_operator_package_route_compiles_in_dev() {
+    let (_dir, app) = web_app();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_dir = outside.path().canonicalize().unwrap();
+    let watch = CompileWatch::default().with_client_packages(vec![operator_notes(&app, &outside_dir)]);
+    let (dev, first) = DevWeb::start(&app, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
+    assert!(first.build.is_ok(), "{:#?}", first.build.as_ref().err());
+    let ids = dev.lazy_ids();
+    assert!(ids.iter().all(|id| !id.contains(outside_dir.to_str().unwrap()) && !id.contains("ferrobase:")), "{ids:?}");
+    let tokens: Vec<&String> = ids.iter().filter(|id| id.starts_with("@ext/")).collect();
+    assert_eq!(tokens.len(), 2, "{ids:?}");
+    dev.register_client("c1").await;
+    let mut code = String::new();
+    for id in tokens {
+        let lazy = dev.lazy(id, "c1").await.unwrap_or_else(|error| panic!("the lazy compile of {id} failed: {error:#?}"));
+        code.push_str(&lazy.code);
+    }
+    assert!(code.contains("MARKER_NOTES_INDEX") && code.contains("MARKER_NOTES_ID"), "{code}");
+    assert!(!code.contains(outside_dir.to_str().unwrap()), "{code}");
+    dev.close().await.unwrap();
+}
+
+/// The twin of native dev: the bundle of the dev engine has the mount and the text of the routes of an operator package,
+/// and no path of its directory.
+#[tokio::test]
+async fn an_operator_package_route_loads_in_dev_native() {
+    let app = App::new();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_dir = outside.path().canonicalize().unwrap();
+    // The native fixture has a package `notes` of its own.
+    std::fs::remove_dir_all(app.root.join("packages/notes")).ok();
+    let watch = CompileWatch::default().with_client_packages(vec![operator_notes(&app.root, &outside_dir)]);
+    let (dev, first) = DevNative::start(&app.root, ferrobase_build::NativeDevOptions { watch, ..options(Platform::Ios) }).await.unwrap();
+    let chunk = &first.build.as_ref().unwrap_or_else(|errors| panic!("{errors:#?}")).chunk;
+    assert!(chunk.contains("\"/app/notes/index.tsx\""), "the first build has no mount");
+    let text = dev.bundle().await.unwrap().build_text.clone();
+    assert!(text.contains("MARKER_NOTES_INDEX") && text.contains("MARKER_NOTES_ID"), "the route text is not in the bundle");
+    assert!(!text.contains(outside_dir.to_str().unwrap()), "the bundle names the outside directory");
+    dev.close().await.unwrap();
+}
+
 /// E7: the entry of the native dev engine has the mount; a package that the watch gets later is mounted by the next
 /// full build.
 #[tokio::test]

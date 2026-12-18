@@ -125,8 +125,14 @@ impl RouteScan {
     /// module id that the entry's import of the file resolves to.
     #[must_use]
     pub fn source_of(&self, app: &Path, file: &Path) -> PathBuf {
-        outside_source(&self.outside, file).unwrap_or_else(|| app.join(file))
+        route_source(app, &self.outside, file)
     }
+}
+
+/// The source of the route file `file` of a table whose packages outside the app are `outside` (see
+/// [`RouteScan::source_of`]).
+pub(crate) fn route_source(app: &Path, outside: &BTreeMap<String, PathBuf>, file: &Path) -> PathBuf {
+    outside_source(outside, file).unwrap_or_else(|| app.join(file))
 }
 
 /// The source of a route file `ferrobase:packages/file/<package>/<path>` of a package of `outside`; `None` for any other
@@ -472,7 +478,7 @@ impl RouteMounts {
     ///
     /// [`EntryRefusal`].
     pub(crate) fn check(&self, app: &Path, file: &str, is_server: impl Fn(&str) -> bool) -> Result<String, EntryRefusal> {
-        let target = outside_source(&self.outside, Path::new(file)).unwrap_or_else(|| app.join(file));
+        let target = route_source(app, &self.outside, Path::new(file));
         let id = target.display().to_string();
         if is_server(&id) {
             return Err(EntryRefusal::Server);

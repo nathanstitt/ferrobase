@@ -244,16 +244,16 @@ impl OneEntryPlugin {
         anyhow::anyhow!(error)
     }
 
-    /// The route file (relative to the app) when `importer` is the lazy proxy of a file of the route table and
-    /// `specifier` is the path of that same file.
+    /// The route file (as the table imports it) when `importer` is the lazy proxy of a file of the route table and
+    /// `specifier` is the source of that same file (`RouteState::source_of`: a file of a package outside the app has
+    /// its source outside the app).
     fn lazy_route_file(&self, importer: &str, specifier: &str) -> Option<String> {
         let proxy = importer.strip_suffix(rolldown_common::LAZY_PROXY_QUERY)?;
         if proxy != specifier {
             return None;
         }
-        let file = Path::new(specifier).strip_prefix(&self.app).ok()?.to_string_lossy().replace('\\', "/");
         let routes = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        routes.files.binary_search(&file).is_ok().then_some(file)
+        routes.files.iter().find(|file| routes.source_of(&self.app, file) == Path::new(specifier)).cloned()
     }
 
     /// The module id of the route file `file` that the entry imports: the server-code guard first, then the rule of
@@ -1183,8 +1183,12 @@ pub(crate) struct RouteState {
     pub(crate) entry_code: String,
     /// The ids that the import order of the CSS starts from: the entry, then each route file in route order.
     pub(crate) roots: Vec<String>,
-    /// The files of the route table, relative to the app, sorted: the lazy routes of dev mode.
+    /// The files of the route table as the table imports them (relative to the app, or a `ferrobase:packages/file/…`
+    /// name), sorted: the lazy routes of dev mode.
     pub(crate) files: Vec<String>,
+    /// The directory of each package outside the app, whose route files are `ferrobase:packages/file/…` names (ruling 49
+    /// of plan 4e): [`RouteState::source_of`] maps them.
+    pub(crate) outside: BTreeMap<String, PathBuf>,
     /// The ids of the root layout (its file and the file without a platform suffix): no dev footer. One calls the root
     /// layout as a function and keeps its first module, so a hot update cannot reach it; with no footer it is no
     /// component module, and its change reloads the page (spec 11, the table).
@@ -1227,6 +1231,7 @@ impl RouteState {
                 .map(|f| scan.source_of(app, f).display().to_string())
                 .collect(),
             files: route_table_files(&scan.routes),
+            outside: scan.outside.clone(),
             entry_code: route_table_module(&scan.routes),
             roots: std::iter::once(ENTRY_RESOLVED.to_string())
                 .chain(
@@ -1237,6 +1242,12 @@ impl RouteState {
                 )
                 .collect(),
         })
+    }
+
+    /// The source of the route file `file` of the table (see [`RouteScan::source_of`]): the module id that the entry's
+    /// import of the file resolves to.
+    pub(crate) fn source_of(&self, app: &Path, file: &str) -> PathBuf {
+        crate::routes::route_source(app, &self.outside, Path::new(file))
     }
 }
 
