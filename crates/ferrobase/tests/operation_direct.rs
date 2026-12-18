@@ -332,7 +332,7 @@ fn a_rust_package_with_its_feature_off_uninstalls_with_files_gone() {
     assert_eq!(refused["code"], "package_source_gone", "{refused}");
 
     let value = fixture.op_with(&["uninstall", "fbtest", "--files-gone"], &without).done();
-    assert_eq!(value["plan"]["down"], json!([["fbtest", "0002_tokens"], ["fbtest", "0001_items"]]), "{value}");
+    assert_eq!(value["plan"]["down"], json!([["fbtest", "0003_shared"], ["fbtest", "0002_tokens"], ["fbtest", "0001_items"]]), "{value}");
     assert_eq!(objects(fixture.data(), "fbtest_"), Vec::<String>::new());
     assert_eq!(objects(fixture.data(), "_fbtest_"), Vec::<String>::new());
     assert!(package_row(fixture.data(), "fbtest").is_empty());
