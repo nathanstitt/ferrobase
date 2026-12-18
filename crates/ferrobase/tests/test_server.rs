@@ -68,6 +68,9 @@ fn harness() -> &'static Harness {
             .unwrap();
         // The harness code hooks `kinds/words`, so `notes` needs `kinds` as a peer: a hook reaches only the collections of
         // its peers.
+        // The manifest below has no client part, so the example's help goes too: it uses the token `notes-host` and the
+        // setting `hideTips`, which only the client part of the example's manifest declares.
+        std::fs::remove_dir_all(app.join("packages/notes/help")).unwrap();
         std::fs::write(
             app.join("packages/notes/manifest.ts"),
             "export default { name: 'notes', version: '1.0.0', description: 'Notes of the harness', peerVersions: { ferrobase: '*', kinds: '*' }, server: 'server/index.ts' }\n",

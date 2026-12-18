@@ -289,8 +289,10 @@ fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
     let app = example_copy();
     let journal = app.path().join("packages/journal");
     copy_dir(&app.path().join("packages/notes"), &journal);
-    // The copy has no server code of its own: its routes would conflict with those of `notes`.
+    // The copy has no server code of its own: its routes would conflict with those of `notes`. Nor has it the help of
+    // `notes`: the help uses the token and the setting that only the client part of the notes manifest declares.
     std::fs::remove_dir_all(journal.join("server")).unwrap();
+    std::fs::remove_dir_all(journal.join("help")).unwrap();
     common::manifest::write_manifest(app.path(), "journal", &[]);
     for table in ["notes", "authors"] {
         rename_tables(&journal, &format!("notes_{table}"), &format!("journal_{table}"));
@@ -988,8 +990,10 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
     let app = example_copy();
     let journal = app.path().join("packages/journal");
     copy_dir(&app.path().join("packages/notes"), &journal);
-    // The copy has no server code of its own: its routes would conflict with those of `notes`.
+    // The copy has no server code of its own: its routes would conflict with those of `notes`. Nor has it the help of
+    // `notes`: the help uses the token and the setting that only the client part of the notes manifest declares.
     std::fs::remove_dir_all(journal.join("server")).unwrap();
+    std::fs::remove_dir_all(journal.join("help")).unwrap();
     common::manifest::write_manifest(app.path(), "journal", &[]);
     for table in ["notes", "authors"] {
         rename_tables(&journal, &format!("notes_{table}"), &format!("journal_{table}"));

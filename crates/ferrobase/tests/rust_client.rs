@@ -627,7 +627,9 @@ async fn a_companion_cannot_import_server_code() {
 /// `notes` mounts `pages/`, so that its `routes/index.tsx` reaches a bundle only through a refused import.
 fn mount_notes_pages(app: &Path) {
     let manifest = std::fs::read_to_string(app.join("packages/notes/manifest.ts")).unwrap();
-    let mounted = manifest.replace("server: 'server/index.ts',", "server: 'server/index.ts',\n    client: { routes: 'pages' },");
+    // The example's manifest has a client part already (its routes are in the default `routes/`): a second `client`
+    // key would lose to it.
+    let mounted = manifest.replace("client: {", "client: {\n        routes: 'pages',");
     assert_ne!(mounted, manifest);
     write(app, "packages/notes/manifest.ts", &mounted);
     write(app, "packages/notes/pages/index.tsx", "export default function N() { return null }\n");
