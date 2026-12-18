@@ -7,9 +7,10 @@
 //! current pool, and (b) a collection that a data registry value names, when the package that gave the value owns the
 //! collection and names this package as a peer. Raw SQL of the package ([`ferrobase_data::package_scope::PackageDb`])
 //! does not get (b).
+use std::any::Any;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use ferrobase_data::departures::{ScopeChanges, Watch, WatchError};
 use ferrobase_data::files::{BlobStream, ByteRange, FileRecord, Files, PutError, PutFile};
@@ -25,12 +26,19 @@ pub type CodeSource = Arc<dyn Fn() -> Option<Arc<dyn ServerCode>> + Send + Sync>
 /// The reader of the values of the package's own data registries in one pool generation ([`decl_values`]).
 pub type EntryReader = Arc<dyn Fn() -> Vec<RegistryValue> + Send + Sync>;
 
-/// The generation and the access of the current pool, and the reader of the values of the package's own data registries
-/// in that pool (ruling 9). The handles call `values` only when the entry set of `generation` is not cached, so an address
-/// check in a known generation reads no registry.
+/// The identity of the pool that gave the entry values: a weak reference to it, compared by address. The weak reference
+/// keeps the allocation, so no later pool can take the same address while the cache holds it.
+pub type EntryOwner = Weak<dyn Any + Send + Sync>;
+
+/// The identity, the generation and the access of the current pool, and the reader of the values of the package's own
+/// data registries in that pool (ruling 9). The handles call `values` only when the entry set of (`owner`, `generation`)
+/// is not cached, so an address check in a known generation of a known pool reads no registry.
 #[derive(Clone)]
 pub struct EntryValues {
-    /// The number of the generation of the pool.
+    /// The pool that gave the values. Each new pool counts its generations from 0, so the generation alone does not name
+    /// one pool generation in the process.
+    pub owner: EntryOwner,
+    /// The number of the generation of the pool, local to `owner`.
     pub generation: u64,
     /// The installed packages and their peers in that generation.
     pub access: Arc<PackageAccess>,
@@ -198,11 +206,14 @@ const MAX_ENTRY_STRINGS: usize = 10_000;
 /// The deepest place of a string in a value that the walk reads: the value itself is depth 1 (ruling 9 (b)).
 const MAX_ENTRY_DEPTH: usize = 32;
 
-/// The set of the collections that the entries of a pool generation name (ruling 9 (b)), and the request counter of the
-/// writes: one of each for each context, shared by its handles.
+/// The entry set of one pool generation: the pool, its local generation and the set.
+type CachedSet = (EntryOwner, u64, Arc<BTreeSet<CollectionName>>);
+
+/// The set of the collections that the entries of a pool generation name (ruling 9 (b)), keyed by the pool and its local
+/// generation (ruling F-key), and the request counter of the writes: one of each for each context, shared by its handles.
 #[derive(Default)]
 pub(crate) struct EntryCache {
-    set: Mutex<Option<(u64, Arc<BTreeSet<CollectionName>>)>>,
+    set: Mutex<Option<CachedSet>>,
     requests: AtomicU64,
 }
 
@@ -235,18 +246,20 @@ impl Reach {
         Ok(collection)
     }
 
-    /// The entry set of the generation of `given`: computed one time for each generation. The values are read only when
-    /// the set of that generation is not cached.
+    /// The entry set of the pool generation of `given`: computed one time for each (pool, generation). The values are read
+    /// only when the set of that pool generation is not cached. The pool is compared by identity, not by its number: a new
+    /// pool counts its generations from 0 again.
     fn entry_set(&self, given: &EntryValues) -> Arc<BTreeSet<CollectionName>> {
         let mut cached = self.cache.set.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((generation, set)) = cached.as_ref()
+        if let Some((owner, generation, set)) = cached.as_ref()
+            && Weak::ptr_eq(owner, &given.owner)
             && *generation == given.generation
         {
             return set.clone();
         }
         let values = (given.values)();
         let set = Arc::new(entry_set(&self.package, given, &values, &self.parts.database.schema()));
-        *cached = Some((given.generation, set.clone()));
+        *cached = Some((given.owner.clone(), given.generation, set.clone()));
         set
     }
 }
@@ -468,7 +481,8 @@ impl PackageData {
         self.database().check(user, operation, &collection, record, set).map_err(write_error)
     }
 
-    /// Whether the handle may read the row `id`: `false` also for no row.
+    /// Whether the handle may read the row `id`: for a user, `false` also for no row. A `system()` handle gives `true` after
+    /// the address check and reads no row, so it gives `true` also for no row.
     ///
     /// # Errors
     /// `Address`, `Validation` (a bad id), `Busy`, `Storage`.
@@ -484,7 +498,9 @@ impl PackageData {
         self.check(collection, CheckOperation::Create, row, None)
     }
 
-    /// Whether the handle may update the row `id` with `set`: `false` also for no row and for a row that it cannot read.
+    /// Whether the handle may update the row `id` with `set`: for a user, `false` also for no row and for a row that it
+    /// cannot read. A `system()` handle gives `true` after the address check and reads no row, so it gives `true` also for
+    /// no row.
     ///
     /// # Errors
     /// `Address`, `Validation` (a bad id, `set` with an `id`), `Busy`, `Storage`.
@@ -492,7 +508,8 @@ impl PackageData {
         self.check(collection, CheckOperation::Update, &id_row(id), Some(set))
     }
 
-    /// Whether the handle may delete the row `id`: `false` also for no row and for a row that it cannot read.
+    /// Whether the handle may delete the row `id`: for a user, `false` also for no row and for a row that it cannot read. A
+    /// `system()` handle gives `true` after the address check and reads no row, so it gives `true` also for no row.
     ///
     /// # Errors
     /// `Address`, `Validation` (a bad id), `Busy`, `Storage`.

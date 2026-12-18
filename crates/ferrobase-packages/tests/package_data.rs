@@ -3,6 +3,7 @@
 //! package may address the collection (ruling 9), also the calls of `changes`.
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input. Each statement is static with bound values.
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -16,7 +17,9 @@ use ferrobase_data::{
     QueryError, Row, Schema, ServerCode, User, Value, WriteError, test_id, test_user,
 };
 use ferrobase_js::{Cardinality, PackageSecretError, PackageSecrets, RegistryDecl, RegistryForm, RegistryValue, ValueFault};
-use ferrobase_packages::package_data::{CodeSource, DataError, DataParts, EntryReader, EntrySource, EntryValues, decl_values};
+use ferrobase_packages::package_data::{
+    CodeSource, DataError, DataParts, EntryOwner, EntryReader, EntrySource, EntryValues, PackageData, decl_values,
+};
 use ferrobase_packages::rust_package::PackageContext;
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -128,9 +131,24 @@ fn no_entries() -> EntrySource {
     Arc::new(|| None)
 }
 
-/// The entry values of `generation` with `access`, whose reader gives `values`.
+/// A new pool identity: no other owner of the test has its address.
+fn new_owner() -> Arc<dyn Any + Send + Sync> {
+    Arc::new(())
+}
+
+/// The entry values of `owner` at `generation` with `access`, whose reader gives `values`.
+fn owned_values(
+    owner: &Arc<dyn Any + Send + Sync>,
+    generation: u64,
+    access: Arc<PackageAccess>,
+    values: Vec<RegistryValue>,
+) -> EntryValues {
+    EntryValues { owner: Arc::downgrade(owner) as EntryOwner, generation, access, values: Arc::new(move || values.clone()) }
+}
+
+/// The entry values of `generation` of a new pool with `access`, whose reader gives `values`.
 fn entry_values(generation: u64, access: Arc<PackageAccess>, values: Vec<RegistryValue>) -> EntryValues {
-    EntryValues { generation, access, values: Arc::new(move || values.clone()) }
+    owned_values(&new_owner(), generation, access, values)
 }
 
 fn fixed_entries(generation: u64, values: Vec<RegistryValue>) -> EntrySource {
@@ -386,13 +404,15 @@ fn p5_a_cached_generation_reads_no_values() {
     let reads = Arc::new(AtomicUsize::new(0));
     let generation = Arc::new(AtomicU64::new(1));
     let (counter, current) = (reads.clone(), generation.clone());
+    let pool = new_owner();
     let entries: EntrySource = Arc::new(move || {
         let counter = counter.clone();
         let values: EntryReader = Arc::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
             p5_values()
         });
-        Some(EntryValues { generation: current.load(Ordering::SeqCst), access: access(), values })
+        let owner = Arc::downgrade(&pool) as EntryOwner;
+        Some(EntryValues { owner, generation: current.load(Ordering::SeqCst), access: access(), values })
     });
     let system = context_with(&fx, "dav", no_server_code(), entries).system().unwrap();
     for _ in 0..3 {
@@ -405,6 +425,27 @@ fn p5_a_cached_generation_reads_no_values() {
         assert_eq!(system.get("crm/deals", &test_id("d-bob")).map(|row| row.is_some()), Ok(true));
     }
     assert_eq!(reads.load(Ordering::SeqCst), 2, "one more read for generation 2");
+}
+
+/// Ruling F-key: a new pool counts its generations from 0 again, so a new pool with the same local generation number
+/// computes the entry set again. An entry that the new pool no longer has is refused.
+#[test]
+fn p5_a_new_pool_with_the_same_generation_computes_the_set_again() {
+    let fx = open();
+    let first = new_owner();
+    let given = Arc::new(Mutex::new(owned_values(&first, 0, access(), p5_values())));
+    let source = given.clone();
+    let entries: EntrySource = Arc::new(move || Some(source.lock().unwrap().clone()));
+    let system = context_with(&fx, "dav", no_server_code(), entries).system().unwrap();
+    let reached = |system: &PackageData| system.get("crm/deals", &test_id("d-bob")).map(|row| row.is_some());
+    assert_eq!(reached(&system), Ok(true), "the entries of the first pool name crm/deals");
+    // The twin: the same pool at the same generation keeps its cached set, also when the reader would now give nothing.
+    *given.lock().unwrap() = owned_values(&first, 0, access(), Vec::new());
+    assert_eq!(reached(&system), Ok(true), "a known (pool, generation) uses its cached set");
+    // A new pool at generation 0 has no entry that names crm/deals.
+    let second = new_owner();
+    *given.lock().unwrap() = owned_values(&second, 0, access(), Vec::new());
+    assert_eq!(reached(&system), Err(address("crm/deals")), "the withdrawn entry of the old pool grants nothing");
 }
 
 #[test]
