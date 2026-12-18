@@ -289,7 +289,8 @@ mod tests {
     // K2 twin: a path that only starts with the letters of a core path is accepted.
     #[test]
     fn a_path_that_starts_like_a_core_path_is_accepted() {
-        for path in ["/apis", "/statuses", "/jsonx"] {
+        // `/fb..bad` is a plain segment (plan ruling 5), not the `/__ferrobase` or `..` form: it is accepted.
+        for path in ["/apis", "/statuses", "/jsonx", "/fb..bad"] {
             let table = check_claims(&declared(), vec![("dav".to_string(), claim(path))]);
             assert!(table.refused.is_empty(), "{path}: {:?}", refusals(&table));
             assert_eq!(table.accepted.len(), 1, "{path}");

@@ -493,7 +493,8 @@ const TYPES_INTERFACE: &str = "interface Registries {";
 /// Checks the registry types `text` of `decl` (ruling 13): after optional lines of `//` comments it starts with
 /// [`TYPES_MODULE`], it holds [`TYPES_INTERFACE`] with its closing `}` on a line of its own, and each member inside (a
 /// trimmed line that starts with `'`) is named for a registry of `decl`. A member type must not have a line that is only
-/// `}`: the scan takes such a line as the end of the interface.
+/// `}`: the scan takes such a line as the end of the interface. After the interface only blank lines, `//` lines and the
+/// one closing `}` of the module are allowed, and that `}` is required.
 fn check_registry_types(decl: &PackageDecl, text: &str) -> Result<(), ManifestError> {
     let refuse = |message: String| ManifestError {
         code: "manifest_registry_types",
@@ -521,6 +522,19 @@ fn check_registry_types(decl: &PackageDecl, text: &str) -> Result<(), ManifestEr
     }
     if !closed {
         return Err(refuse(format!("the text must hold `{TYPES_INTERFACE}` and its closing `}}`")));
+    }
+    let mut module_closed = false;
+    for line in lines {
+        let allowed = line.is_empty() || line.starts_with("//") || (line == "}" && !module_closed);
+        if !allowed {
+            return Err(refuse(format!(
+                "after the interface only the closing `}}` of `{TYPES_MODULE}`, blank lines and `//` lines are allowed, not `{line}`"
+            )));
+        }
+        module_closed |= line == "}";
+    }
+    if !module_closed {
+        return Err(refuse(format!("the text must close `{TYPES_MODULE}` with a `}}` line")));
     }
     Ok(())
 }

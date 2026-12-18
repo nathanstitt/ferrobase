@@ -245,6 +245,17 @@ fn a_wrong_types_text_is_refused() {
     let no_interface = "declare module 'ferrobase:server' {\n    interface Other {\n        'typed.labels': string\n    }\n}\n";
     assert_eq!(code_of(no_interface), Some("manifest_registry_types"));
 
+    // A second `Registries` block that names another registry is refused; the twin: a closing text with comments and
+    // blank lines after the interface passes.
+    let second_block = "declare module 'ferrobase:server' {\n    interface Registries {\n        'typed.labels': string\n    }\n    interface Registries {\n        'other.reg': string\n    }\n}\n";
+    assert_eq!(code_of(second_block), Some("manifest_registry_types"));
+    let quiet_tail = "declare module 'ferrobase:server' {\n    interface Registries {\n        'typed.labels': string\n    }\n\n    // end\n}\n\n// done\n";
+    assert_eq!(code_of(quiet_tail), None);
+
+    // The closing `}` of the `declare module` block is required.
+    let open_module = "declare module 'ferrobase:server' {\n    interface Registries {\n        'typed.labels': string\n    }\n";
+    assert_eq!(code_of(open_module), Some("manifest_registry_types"));
+
     let error = RustPackages::new(vec![Arc::new(Typed(foreign))]).err().expect("refused");
     assert_eq!((error.package.as_str(), error.field.as_str()), ("typed", "registryTypes"));
     assert!(error.message.contains("other.thing"), "{}", error.message);
