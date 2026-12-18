@@ -338,8 +338,7 @@ async fn the_client_routes_of_a_tree_package_build_with_one_react() {
 }
 
 /// The route of `crm` in the client tests: it imports `dep` and `react`.
-const CRM_ROUTE: &str =
-    "import { tag } from 'dep'\nimport { version } from 'react'\nexport default function Index() { return 'MARKER_CRM_INDEX' + tag + version }\n";
+const CRM_ROUTE: &str = "import { tag } from 'dep'\nimport { version } from 'react'\nexport default function Index() { return 'MARKER_CRM_INDEX' + tag + version }\n";
 /// The edges of `crm` to `dep` and to the tree's own copy of `react`.
 const CRM_EDGES_WITH_REACT: &str = r#"{"dep":{"range":"^1","to":"1.0.0"},"react":{"range":"^19","to":"19.0.0"}}"#;
 /// The edge of `crm` to `dep` only.
@@ -374,10 +373,16 @@ fn client_app(case: &Case, compiler: bool) -> PathBuf {
     fs::write(one.join("index.js"), "export function createApp() {}\nexport function registerPreloadedRoute() {}\n").expect("one");
     let react = app.join("node_modules/react");
     fs::write(react.join("theme.css"), ".theme-of-the-app { color: blue }\n").expect("theme.css");
-    fs::write(react.join("compiler-runtime.js"), "export function c(size) { return new Array(size).fill('compiler-runtime-of-the-app') }\n")
-        .expect("compiler-runtime.js");
-    fs::write(react.join("jsx-runtime.js"), "export const jsx = (type, props) => [type, props, 'jsx-of-the-app']\nexport const jsxs = jsx\nexport const Fragment = 'f'\n")
-        .expect("jsx-runtime.js");
+    fs::write(
+        react.join("compiler-runtime.js"),
+        "export function c(size) { return new Array(size).fill('compiler-runtime-of-the-app') }\n",
+    )
+    .expect("compiler-runtime.js");
+    fs::write(
+        react.join("jsx-runtime.js"),
+        "export const jsx = (type, props) => [type, props, 'jsx-of-the-app']\nexport const jsxs = jsx\nexport const Fragment = 'f'\n",
+    )
+    .expect("jsx-runtime.js");
     let package = serde_json::json!({ "name": "tiny", "ferrobase": { "reactCompiler": compiler } });
     fs::write(app.join("package.json"), package.to_string()).expect("package.json");
     fs::create_dir_all(app.join("app")).expect("app dir");

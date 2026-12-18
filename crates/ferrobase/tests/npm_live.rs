@@ -77,7 +77,8 @@ fn crm_with(version: &str, dependencies: &[(&str, &str)]) -> FakeVersion {
     let (peers, sources) =
         if version == "2.0.0" { (", calendar: '^2'", "    peerSources: { calendar: '@acme/calendar' },\n") } else { ("", "") };
     let more = format!("{sources}{CRM_CLIENT}");
-    let page = format!("import debug from 'debug'\nexport default function Index() {{ return 'MARKER_CRM_INDEX_{version} ' + debug.tag }}\n");
+    let page =
+        format!("import debug from 'debug'\nexport default function Index() {{ return 'MARKER_CRM_INDEX_{version} ' + debug.tag }}\n");
     let route = if dependencies.iter().any(|(name, _)| *name == "nanoid") {
         format!(
             "import {{ routes }} from 'ferrobase:server'\nimport debug from 'debug'\nimport {{ id }} from 'nanoid'\nroutes.get('/hello', async () => new Response(`crm {version} ${{debug.tag}} ${{id}}`), {{ public: true }})\n"
@@ -605,11 +606,8 @@ async fn the_client_part_of_an_operator_npm_package_is_in_the_tree() {
     // A first start makes the database; the install runs with no server.
     drop(fixture.serve(&registry_env(&registry)));
     fixture.op(&["install", "@acme/crm@^1"], &registry_env(&registry)).done();
-    let rows: Vec<ferrobase_data::PackageRow> = ferrobase_data::packages::rows_on(&database(fixture.data()))
-        .unwrap()
-        .into_iter()
-        .filter(|row| row.origin == "operator")
-        .collect();
+    let rows: Vec<ferrobase_data::PackageRow> =
+        ferrobase_data::packages::rows_on(&database(fixture.data())).unwrap().into_iter().filter(|row| row.origin == "operator").collect();
     let rust = ferrobase::rust_packages::compiled_in().unwrap();
     let loaded = ferrobase::app::App::load_in(&fixture.app, fixture.data(), &[], rust, &rows).await.unwrap();
     let packages = loaded.client_packages();
