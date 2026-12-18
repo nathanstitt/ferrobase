@@ -7,6 +7,7 @@ import {
     findSettingsScreen,
     helpLinkTarget,
     helpTopics,
+    helpValuesLoader,
     isApplePlatform,
     navigation,
     resolveHelpImage,
@@ -163,6 +164,43 @@ describe('visibility and values', () => {
         expect(await fetchHelpValues('https://a.test', () => 'tok', unauthorized)).toEqual(empty)
         expect(await fetchHelpValues('https://a.test', () => 'tok', broken)).toEqual(empty)
         expect(await fetchHelpValues('https://a.test', () => null, async () => Response.json({ tokens: { a: 'b' }, conditions: {} }))).toEqual(empty)
+    })
+
+    test('helpValuesLoader keeps an answer, gives a failure as empty values once, and asks again after retry', async () => {
+        const empty = { tokens: {}, conditions: {} }
+        const answers: (() => Promise<Response>)[] = [
+            async () => new Response('down', { status: 503 }),
+            async () => {
+                throw new TypeError('network')
+            },
+            async () => Response.json({ tokens: { host: 'h' }, conditions: {} }),
+        ]
+        let requests = 0
+        const fetcher: typeof fetch = () => {
+            const answer = answers[requests]
+            requests += 1
+            if (answer === undefined) throw new Error('no answer left')
+            return answer()
+        }
+        const loader = helpValuesLoader('https://a.test', () => 'tok', fetcher)
+        const first = loader.load()
+        // One promise until the next retry: a page that renders again with `use` gets the same one.
+        expect(loader.load()).toBe(first)
+        expect(await first).toEqual(empty)
+        expect(loader.load()).toBe(first)
+        expect(requests).toBe(1)
+        // A failure is not kept for the session: after a retry the next load asks again.
+        loader.retry()
+        expect(await loader.load()).toEqual(empty)
+        expect(requests).toBe(2)
+        loader.retry()
+        const answered = loader.load()
+        expect(await answered).toEqual({ tokens: { host: 'h' }, conditions: {} })
+        expect(requests).toBe(3)
+        // An answer is kept: a retry after it asks nothing.
+        loader.retry()
+        expect(loader.load()).toBe(answered)
+        expect(requests).toBe(3)
     })
 })
 

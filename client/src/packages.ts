@@ -141,16 +141,56 @@ function parseHelpValues(json: unknown): HelpValues {
 /** Gets the help values of the server at `baseUrl` with the bearer token of `auth('connect')` (ruling 57); a failure
  *  gives empty maps. */
 export async function fetchHelpValues(baseUrl: string, auth: TokenSource, fetcher: typeof fetch = fetch): Promise<HelpValues> {
+    // The values only fill tokens and hide topics; the help works without them (ruling 23 gives each token a fallback).
+    return (await requestHelpValues(baseUrl, auth, fetcher)) ?? parseHelpValues(null)
+}
+
+/** The help values, or null when the server did not give them (no token, an error status, a network error). */
+async function requestHelpValues(baseUrl: string, auth: TokenSource, fetcher: typeof fetch): Promise<HelpValues | null> {
     try {
         const token = await auth('connect')
-        if (token === null) return parseHelpValues(null)
+        if (token === null) return null
         const response = await fetcher(`${baseUrl.replace(/\/+$/, '')}/api/packages/help-values`, {
             headers: { authorization: `Bearer ${token}` },
         })
-        return response.ok ? parseHelpValues(await response.json()) : parseHelpValues(null)
+        return response.ok ? parseHelpValues(await response.json()) : null
     } catch {
-        // The values only fill tokens and hide topics; the help works without them (ruling 23 gives each token a fallback).
-        return parseHelpValues(null)
+        return null
+    }
+}
+
+/** The help values of one signed-in user, asked when a page first needs them. */
+export interface HelpValuesLoader {
+    /** The values: the same promise until a retry after a failure. */
+    load(): Promise<HelpValues>
+    /** Asks again at the next `load` when the last answer failed. */
+    retry(): void
+}
+
+/**
+ * A {@link HelpValuesLoader} of the server at `baseUrl`. An answer is kept for the session. A failure fails open: the
+ * help shows with empty values (each token its fallback, each topic shown), and the failure is kept only until the
+ * next `retry`, so that a server that comes back gives its values to the next page that loads them. A failure is not
+ * asked again at once: a page that reads the values with `use` renders again after the answer, and it must get the
+ * same promise.
+ */
+export function helpValuesLoader(baseUrl: string, auth: TokenSource, fetcher: typeof fetch = fetch): HelpValuesLoader {
+    let values: Promise<HelpValues> | null = null
+    let failed = false
+    return {
+        load() {
+            if (values === null) {
+                failed = false
+                values = requestHelpValues(baseUrl, auth, fetcher).then(answer => {
+                    failed = answer === null
+                    return answer ?? parseHelpValues(null)
+                })
+            }
+            return values
+        },
+        retry() {
+            if (failed) values = null
+        },
     }
 }
 

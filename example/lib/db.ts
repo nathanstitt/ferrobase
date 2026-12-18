@@ -1,5 +1,5 @@
 import { connect, ferrobaseAggregate, type FerrobaseRow, ferrobaseSearch } from '@ferrobase/client'
-import { fetchHelpValues, type HelpValues } from '@ferrobase/client/packages'
+import { type HelpValues, helpValuesLoader } from '@ferrobase/client/packages'
 import { createFerrobaseContext } from '@ferrobase/client/react'
 import { createCollection } from '@tanstack/react-db'
 import { coreSchema, eq } from '@ferrobase/client/schema'
@@ -65,13 +65,13 @@ function openDb(userId: string) {
     // of the other rows.
     const usersCollection = context.collection({ collection: coreSchema.users })
 
-    // The help values of the server (the help tokens and the conditions of hidden topics): asked one time for each
-    // signed-in user, when a help page first needs them. The answer never rejects (a failure gives empty values).
-    let helpValues: Promise<HelpValues> | null = null
-    const loadHelpValues = () => {
-        helpValues ??= fetchHelpValues(serverUrl, () => auth.accessToken())
-        return helpValues
-    }
+    // The help values of the server (the help tokens and the conditions of hidden topics), asked when a help page first
+    // needs them. The answer never rejects. A failure fails open: the help shows with empty values (each token its
+    // fallback, each topic shown). The loader keeps an answer for the session, and a failure only until the next `ready`
+    // of the connection (a reconnect, or a new token): then the next help page asks again. A new sign-in opens a new Db.
+    const helpValues = helpValuesLoader(serverUrl, () => auth.accessToken())
+    connection.onReady?.(() => helpValues.retry())
+    const loadHelpValues = (): Promise<HelpValues> => helpValues.load()
 
     // The live search of the search box: the notes whose title holds every term of the text, newest first. The last term
     // is also a prefix, so the list follows the user's typing. The empty first text sends nothing: the list starts empty.
