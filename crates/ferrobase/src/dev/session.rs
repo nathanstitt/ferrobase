@@ -1106,6 +1106,7 @@ async fn start_rust(
     // The lock is not held across an `await`: the sockets are clones, taken here.
     let sockets = listeners.lock().unwrap_or_else(PoisonError::into_inner).sockets(&inputs.app, &states)?;
     let pool = Arc::downgrade(&backend.pool);
+    let code_pool = pool.clone();
     let running = crate::rust_runtime::start_rust_packages(crate::rust_runtime::RustStart {
         app: &inputs.app,
         layers,
@@ -1116,6 +1117,10 @@ async fn start_rust(
         config: &inputs.package_config,
         secrets: Arc::new(crate::package_secrets::AuthPackageSecrets::new(&backend.auth, &inputs.app)),
         listeners: sockets,
+        // The pool of this backend, as its hub has it: `dev` installs no other generation while a backend runs (a change
+        // starts a new backend), so a write names no generation.
+        code: Arc::new(move || code_pool.upgrade().map(|pool| pool as Arc<dyn ferrobase_data::ServerCode>)),
+        files: Some(backend.files.clone()),
     })
     .await?;
     backend.rust = Some(running);

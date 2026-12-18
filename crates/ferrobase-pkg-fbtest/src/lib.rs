@@ -1,6 +1,7 @@
 //! The test package of Ferrobase (plan 4b). It has one collection, one private table, two registries, a setting, a
 //! secret, a listener and a top-level path, so that each part of a Rust package has a test that runs on a real binary.
-//! No product build holds it: the binary lists it only under the cargo feature `pkg-fbtest`.
+//! No product build holds it: the binary lists it only under the cargo feature `pkg-fbtest`. Its data routes (`data.rs`)
+//! take the user from the request, with no sign-in, for the tests of the data handles.
 
 mod basic;
 
@@ -26,6 +27,8 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tracing::Instrument;
 use zeroize::Zeroizing;
+
+mod data;
 
 /// The most bytes of a token and of a label.
 const MAX_TEXT_BYTES: usize = 64;
@@ -199,6 +202,9 @@ impl RustPackage for Fbtest {
             .route("/api/fbtest/tokens", axum::routing::post(add_token))
             .route("/api/fbtest/echo", get(echo))
             .route("/api/fbtest/labels", get(labels))
+            .route("/api/fbtest/data/write", axum::routing::post(data::write))
+            .route("/api/fbtest/data/can", axum::routing::post(data::can))
+            .route("/api/fbtest/data/get", get(data::get))
             .route("/.well-known/fbtest", get(well_known))
             .route("/.well-known/fbtest/{*rest}", get(well_known))
             .with_state(cx.clone())
