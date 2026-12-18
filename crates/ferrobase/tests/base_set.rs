@@ -173,14 +173,20 @@ async fn ferrobase_packages_names_the_binary_or_a_later_source() {
     std::fs::write(app.path().join("package.json"), r#"{"ferrobase": {"packages": ["mail"]}}"#).unwrap();
     let message = error_of(app.path()).await;
     assert!(message.contains("package_unavailable"), "{message}");
-    // A name of a source that no version builds yet.
+    // An npm name that `node_modules` lacks (plan 4g, ruling 20).
     std::fs::write(app.path().join("package.json"), r#"{"ferrobase": {"packages": ["@acme/mail"]}}"#).unwrap();
     let message = error_of(app.path()).await;
-    assert!(message.contains("package_source_later"), "{message}");
+    assert!(message.contains("npm_package_missing"), "{message}");
+    let error = App::load(app.path(), &[], rust(), NO_DATA).await.err().unwrap();
+    let failed = error.downcast_ref::<PackageLoadFailed>().unwrap_or_else(|| panic!("no PackageLoadFailed in {error:#}"));
+    let listed: Vec<(&str, &str)> = failed.0.iter().map(|failure| (failure.code, failure.file.as_str())).collect();
+    assert_eq!(listed, [("npm_package_missing", "node_modules/@acme/mail/manifest.ts")]);
+    // A name with `/` that is not an npm name is refused at `package.json`.
+    std::fs::write(app.path().join("package.json"), r#"{"ferrobase": {"packages": ["@acme/../mail"]}}"#).unwrap();
     let error = App::load(app.path(), &[], rust(), NO_DATA).await.err().unwrap();
     let typed =
         error.chain().find_map(|cause| cause.downcast_ref::<ManifestError>()).unwrap_or_else(|| panic!("no ManifestError in {error:#}"));
-    assert_eq!((typed.code, typed.file.as_str(), typed.field.as_str()), ("package_source_later", "package.json", "ferrobase.packages"));
+    assert_eq!((typed.code, typed.file.as_str(), typed.field.as_str()), ("npm_name", "package.json", "ferrobase.packages"));
 
     // The twin: a name of the binary installs the Rust package, in the order of the set.
     std::fs::write(app.path().join("package.json"), r#"{"ferrobase": {"packages": ["fbtest"]}}"#).unwrap();

@@ -1,0 +1,7 @@
+{
+    "name": "npm-base-set-app",
+    "private": true,
+    "ferrobase": {
+        "packages": ["@acme/ferrobase-notes2"]
+    }
+}

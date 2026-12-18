@@ -272,10 +272,13 @@ fn is_rust(app: &App, name: &PackageName) -> bool {
 
 /// The packages of the app that have a `server` directory, with that directory: the packages that the generated files are
 /// for. A package without one has no server code, and nothing is written for it; a Rust package has no directory. (A
-/// manifest that names a `server` entry needs the directory: the app does not load without it.)
+/// manifest that names a `server` entry needs the directory: the app does not load without it.) An npm package of the base
+/// set is the work of its author and of the package manager of the app: nothing is written into `node_modules`
+/// (ruling 20 of plan 4g).
 fn server_dirs(app: &App) -> Vec<(&PackageName, PathBuf)> {
     app.packages
         .iter()
+        .filter(|package| package.npm().is_none())
         .filter_map(|package| Some((&package.name, package.local_dir()?.join("server"))))
         .filter(|(_, dir)| dir.is_dir())
         .collect()
@@ -448,6 +451,17 @@ pub async fn run(app_dir: &Path) -> anyhow::Result<Outcome> {
     // The types follow the fields; the manager roles change only rules (1c spec 5.1).
     // `ferrobase types` has no data directory, so no operator rows: it writes the files of the packages of the app.
     let app = App::load(app_dir, &[], crate::rust_packages::compiled_in()?, &[]).await?;
+    for package in &app.packages {
+        if let Some(npm) = package.npm() {
+            tracing::info!(
+                package = %package.name,
+                npm = %npm.as_str(),
+                "types_npm_package: the package {} comes from node_modules/{}; ferrobase types writes no file there",
+                package.name,
+                npm.as_str()
+            );
+        }
+    }
     let written = write_types(&app)?;
     let stdout: String = written.iter().map(|path| format!("{}\n", path.display())).collect();
     Ok(Outcome { code: 0, stdout, stderr: String::new() })

@@ -92,9 +92,26 @@ pub async fn load_manifest(app: &Path, directory: &str, read: &mut BTreeSet<Path
 /// `manifest_missing` when the directory has no `manifest.ts`; `manifest_bundle_failed` when it does not build;
 /// `manifest_eval` when it throws; `manifest_name` when its `name` is not a package name; the errors of `compile_js`.
 pub async fn load_manifest_at(app: &Path, package_dir: &Path) -> anyhow::Result<CompiledManifest> {
+    let file = format!("{}/manifest.ts", package_dir.display());
+    load_labeled(app, package_dir, &file, false).await
+}
+
+/// As [`load_manifest_at`], for a package directory that the caller names with `label` (the file that the errors name,
+/// for example `node_modules/@acme/crm/manifest.ts`): an npm package of the base set or of the module tree (plan 4g).
+/// The name check of `compile_js` uses the manifest's own name.
+///
+/// # Errors
+/// As [`load_manifest_at`]; each `ManifestError` names `label` as its file.
+pub async fn load_manifest_dir(app: &Path, dir: &Path, label: &str) -> anyhow::Result<CompiledManifest> {
+    load_labeled(app, dir, label, true).await
+}
+
+/// The load of [`load_manifest_at`] and [`load_manifest_dir`]: `file` is the file that the errors of the load name; with
+/// `relabel`, the errors of `compile_js` name it too (else they keep their `packages/<name>/manifest.ts`).
+async fn load_labeled(app: &Path, package_dir: &Path, file: &str, relabel: bool) -> anyhow::Result<CompiledManifest> {
     let label = package_dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let label: String = label.chars().take(40).flat_map(char::escape_debug).collect();
-    let file = format!("{}/manifest.ts", package_dir.display());
+    let file = file.to_string();
     let error = |code: &'static str, message: String| {
         anyhow::Error::new(ManifestError {
             code,
@@ -120,7 +137,12 @@ pub async fn load_manifest_at(app: &Path, package_dir: &Path) -> anyhow::Result<
         .and_then(|value| value.get("name").and_then(serde_json::Value::as_str).map(str::to_string))
         .filter(|name| ferrobase_build::is_package_directory(name))
         .ok_or_else(|| error("manifest_name", "the manifest has no name of the form ^[a-z][a-z0-9]{0,31}$".into()))?;
-    Ok(compile_js(package_dir, &name, &json)?)
+    compile_js(package_dir, &name, &json).map_err(|mut failure| {
+        if relabel {
+            failure.file.clone_from(&file);
+        }
+        anyhow::Error::new(failure)
+    })
 }
 
 /// A build error that has no code of its own (the app directory, a file operation, the bundler options): the manifest did

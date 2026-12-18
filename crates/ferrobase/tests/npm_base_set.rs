@@ -1,0 +1,239 @@
+//! npm packages of the base set (plan 4g, Task 12, ruling 20): an entry of `ferrobase.packages` with `@` or `/` names a
+//! Ferrobase package that the package manager of the app installed into `node_modules`. Its manifest loads from that
+//! directory, its name goes through each rule of a local package, `record_base_set` writes the source
+//! `{"npm": <name>, "integrity": null}`, and `ferrobase types` writes nothing into `node_modules`.
+//!
+//! The fixture is `tests/fixtures/npm/app`: `packages/demo` and `node_modules/@acme/ferrobase-notes2` (the package
+//! `notes2`, peer `demo: ^1`, a schema, a migration and one route). Each test copies it into a private directory and
+//! links `node_modules/@ferrobase/client` to the client of the repository.
+//!
+//! Test rules: no sleep, no poll, no time bound, no random input, no network, no fixed port.
+#[allow(dead_code, reason = "this binary uses a part of the helpers")]
+mod common;
+
+use std::{
+    collections::BTreeSet,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+};
+
+use common::{EXAMPLE, copy_dir, exit_output, ferrobase, start_app};
+use serde_json::{Value, json};
+
+const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/npm/app");
+const NOTES2: &str = "node_modules/@acme/ferrobase-notes2";
+
+fn private_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+/// A copy of the fixture app. Each entry of the example's `node_modules` (`@ferrobase/client` and what the web build
+/// needs) is linked beside the fixture's `@acme` scope.
+fn app() -> tempfile::TempDir {
+    let app = private_dir();
+    copy_dir(Path::new(FIXTURE), app.path());
+    let example = Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap();
+    for entry in std::fs::read_dir(&example).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert_ne!(name, "@acme", "the example has no @acme scope");
+        std::os::unix::fs::symlink(example.join(&name), app.path().join("node_modules").join(&name)).unwrap();
+    }
+    app
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+/// `ferrobase package check --app <app> --json`: the exit code and the JSON document.
+fn check(app: &Path) -> (Option<i32>, Value) {
+    let output = exit_output(&mut ferrobase(&["package", "check", "--app", text(app), "--json"]));
+    let value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!("not JSON ({error}): {}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))
+    });
+    (output.status.code(), value)
+}
+
+fn name_packages(app: &Path, names: &[&str]) {
+    std::fs::write(app.join("package.json"), json!({ "ferrobase": { "packages": names } }).to_string()).unwrap();
+}
+
+/// Each file below `dir`, relative to it, sorted.
+fn files_below(dir: &Path) -> BTreeSet<PathBuf> {
+    let mut found = BTreeSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        for entry in std::fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                stack.push(path);
+            } else {
+                found.insert(path.strip_prefix(dir).unwrap().to_path_buf());
+            }
+        }
+    }
+    found
+}
+
+/// Q6 (B6): the manifest of a package directory of the module tree (`<data>/packages/modules/<dir>@<v>/node_modules/
+/// <name>/`, outside the app) loads with the app's `@ferrobase/client`; the name comes from the manifest, and an error
+/// names the label that the caller gives.
+#[tokio::test]
+async fn a_manifest_loads_from_a_module_tree_directory() {
+    let app = app();
+    let data = private_dir();
+    let dir = data.path().join("packages/modules/@acme+ferrobase-notes2@1.0.0/node_modules/@acme/ferrobase-notes2");
+    copy_dir(&app.path().join(NOTES2), &dir);
+    let label = "modules/@acme+ferrobase-notes2@1.0.0/manifest.ts";
+    let manifest = ferrobase::manifest::load_manifest_dir(app.path(), &dir, label).await.unwrap();
+    assert_eq!((manifest.name.as_str(), manifest.version.as_str()), ("notes2", "1.0.0"));
+    assert_eq!(manifest.peer_versions.get("demo").map(String::as_str), Some("^1"));
+
+    std::fs::write(dir.join("manifest.ts"), "export default {\n").unwrap();
+    let error = ferrobase::manifest::load_manifest_dir(app.path(), &dir, label).await.unwrap_err();
+    let typed = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ferrobase_packages::manifest::ManifestError>())
+        .unwrap_or_else(|| panic!("no ManifestError in {error:#}"));
+    assert_eq!((typed.code, typed.file.as_str()), ("manifest_bundle_failed", label), "{typed:?}");
+}
+
+/// Q7 (B7): the schema of a package under `<app>/node_modules` and under `<data>/packages/modules` resolves
+/// `@ferrobase/client/schema` from the app root.
+#[tokio::test]
+async fn an_npm_package_schema_builds() {
+    let app = app();
+    let data = private_dir();
+    let modules = data.path().join("packages/modules/@acme+ferrobase-notes2@1.0.0/node_modules/@acme/ferrobase-notes2");
+    copy_dir(&app.path().join(NOTES2), &modules);
+    for dir in [app.path().join(NOTES2), modules] {
+        let bundle = ferrobase_build::build_schema_bundle_at(&dir.join("schema.ts"), app.path())
+            .await
+            .unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
+        let json = ferrobase_js::evaluate_pure(&bundle, ferrobase_js::LOAD_LIMIT).unwrap();
+        assert!(json.contains("\"notes\""), "{json}");
+    }
+}
+
+/// BS1: the npm name of the base set loads in order after its peer, serves its route, and `_packages` has its row with
+/// origin `app`, the npm source with no integrity, and the grants that its manifest asks (4f ruling 10).
+#[test]
+fn an_npm_name_of_the_base_set_loads() {
+    let app = app();
+    let (code, value) = check(app.path());
+    assert_eq!(code, Some(0), "{value}");
+    assert_eq!(value["order"], json!(["demo", "notes2"]), "{value}");
+    let notes2 = value["packages"].as_array().unwrap().iter().find(|package| package["name"] == "notes2").cloned();
+    assert_eq!(notes2, Some(json!({"name": "notes2", "kind": "js", "source": {"npm": "@acme/ferrobase-notes2", "integrity": null}})));
+
+    let data = private_dir();
+    let server = start_app(app.path(), data.path());
+    let response = ureq::get(&format!("{}/api/notes2/sql", server.url)).call().unwrap();
+    let answer: Value = serde_json::from_str(&response.into_string().unwrap()).unwrap();
+    assert_eq!(answer, json!({ "n": 1 }), "the route of the npm package answers, with its sql grant");
+
+    let output = exit_output(&mut ferrobase(&["package", "list", "--data", text(data.path()), "--json"]));
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let list: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = list["packages"].as_array().unwrap();
+    assert!(!rows.is_empty(), "{list}");
+    let row = rows.iter().find(|row| row["name"] == "notes2").unwrap_or_else(|| panic!("no row notes2: {list}"));
+    assert_eq!(row["origin"], "app", "{row}");
+    assert_eq!(row["kind"], "js", "{row}");
+    assert_eq!(row["source"], json!({"npm": "@acme/ferrobase-notes2", "integrity": null}), "{row}");
+    assert_eq!(row["grants"], json!({"fetch": [], "sql": true, "listen": []}), "{row}");
+    // The twin: the local package keeps its local source.
+    let demo = rows.iter().find(|row| row["name"] == "demo").unwrap_or_else(|| panic!("no row demo: {list}"));
+    assert_eq!(demo["source"], json!({"local": "packages/demo"}), "{demo}");
+    drop(server);
+}
+
+/// BS2: the refusals of an npm name of the base set, each with its code through `package check --json`. BS1 is the
+/// twin that passes.
+#[test]
+fn refusals_of_the_base_set() {
+    let failure = |app: &Path| {
+        let (code, value) = check(app);
+        assert_eq!(code, Some(1), "{value}");
+        let failures = value["failures"].as_array().unwrap().clone();
+        assert_eq!(failures.len(), 1, "{value}");
+        failures[0].clone()
+    };
+
+    let missing = app();
+    name_packages(missing.path(), &["@acme/missing"]);
+    let refused = failure(missing.path());
+    assert_eq!((refused["code"].as_str(), refused["package"].as_str()), (Some("npm_package_missing"), Some("@acme/missing")), "{refused}");
+
+    let not_a_package = app();
+    std::fs::remove_file(not_a_package.path().join(NOTES2).join("manifest.ts")).unwrap();
+    let refused = failure(not_a_package.path());
+    assert_eq!(refused["code"], "npm_not_a_package", "{refused}");
+    assert!(refused["message"].as_str().unwrap().contains("node_modules/@acme/ferrobase-notes2"), "{refused}");
+
+    let other_name = app();
+    let package_json = other_name.path().join(NOTES2).join("package.json");
+    std::fs::write(&package_json, r#"{"name": "@acme/other", "version": "1.0.0"}"#).unwrap();
+    let refused = failure(other_name.path());
+    assert_eq!(refused["code"], "npm_package_missing", "a package.json with another name: {refused}");
+
+    let taken = app();
+    let manifest = taken.path().join(NOTES2).join("manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let renamed = text.replace("name: 'notes2'", "name: 'demo'").replace(", demo: '^1'", "");
+    assert_ne!(text, renamed);
+    std::fs::write(&manifest, renamed).unwrap();
+    let refused = failure(taken.path());
+    assert_eq!((refused["code"].as_str(), refused["package"].as_str()), (Some("package_name_taken"), Some("demo")), "{refused}");
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("packages/demo") && message.contains("node_modules/@acme/ferrobase-notes2"), "{refused}");
+
+    let reserved = app();
+    let manifest = reserved.path().join(NOTES2).join("manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, text.replace("name: 'notes2'", "name: 'fbtest'")).unwrap();
+    let refused = failure(reserved.path());
+    assert_eq!(refused["code"], "package_name_reserved_by_binary", "{refused}");
+
+    let bad_name = app();
+    name_packages(bad_name.path(), &["@acme/../x"]);
+    let refused = failure(bad_name.path());
+    assert_eq!(refused["code"], "npm_name", "{refused}");
+}
+
+/// BS4: `ferrobase types` writes nothing under `node_modules`, and logs one `types_npm_package` line. The twin: the
+/// local package with server code gets its files.
+#[test]
+fn types_skip_an_npm_package() {
+    let app = app();
+    std::fs::create_dir_all(app.path().join("packages/demo/server")).unwrap();
+    std::fs::write(app.path().join("packages/demo/server/index.ts"), "import {} from 'ferrobase:server'\n").unwrap();
+    let before = files_below(&app.path().join(NOTES2));
+    assert!(!before.is_empty());
+    let mut command = ferrobase(&["types", "--app", text(app.path())]);
+    let output = exit_output(command.env("RUST_LOG", "ferrobase=info"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(files_below(&app.path().join(NOTES2)), before, "no file was written into node_modules");
+    let lines: Vec<&str> = stderr.lines().filter(|line| line.contains("types_npm_package")).collect();
+    assert_eq!(lines.len(), 1, "{stderr}");
+    assert!(lines[0].contains("notes2"), "{}", lines[0]);
+    assert!(app.path().join("packages/demo/server/ferrobase-env.d.ts").is_file(), "the twin: demo got its files");
+}
+
+/// The framework pins (ruling 5): the names of `dependencies` of the root `package.json` that `node_modules` holds,
+/// with the version there.
+#[test]
+fn the_pins_are_the_root_dependencies_that_node_modules_holds() {
+    let app = app();
+    let package_json = json!({
+        "dependencies": { "@acme/ferrobase-notes2": "^1", "left-pad": "^1" },
+        "ferrobase": { "packages": ["@acme/ferrobase-notes2"] },
+    });
+    std::fs::write(app.path().join("package.json"), package_json.to_string()).unwrap();
+    let pins = ferrobase::app::npm_pins(app.path()).unwrap();
+    let found: Vec<(&str, &str)> = pins.iter().map(|pin| (pin.name.as_str(), pin.version.as_str())).collect();
+    assert_eq!(found, [("@acme/ferrobase-notes2", "1.0.0")]);
+}

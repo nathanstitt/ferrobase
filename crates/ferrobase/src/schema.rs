@@ -55,7 +55,10 @@ pub(crate) async fn compiled_schemas_with_files(
                 if !dir.join("schema.ts").is_file() {
                     continue;
                 }
-                let file = format!("packages/{}/schema.ts", package.name);
+                let file = match package.npm() {
+                    Some(npm) => format!("node_modules/{}/schema.ts", npm.as_str()),
+                    None => format!("packages/{}/schema.ts", package.name),
+                };
                 (evaluate(app, package, &file, read).await?, format!("the schema {file}"))
             }
             // The schema of a Rust package is compiled into the binary (ruling 4).
@@ -90,10 +93,11 @@ pub(crate) fn peers_of(package: &Package) -> anyhow::Result<Peers> {
 /// Builds and evaluates one package's `schema.ts`; the result is the compiled schema's JSON text. `read` gets the
 /// files that the bundle read, also when it fails.
 async fn evaluate(app: &Path, package: &Package, file: &str, read: &mut BTreeSet<PathBuf>) -> anyhow::Result<String> {
-    let bundle = match (package.origin, package.local_dir()) {
-        // An operator package is outside `packages/`: its schema builds from its own directory, with the builder of the
-        // app (ruling 4 of plan 4c).
-        (Origin::Operator, Some(dir)) => ferrobase_build::build_schema_bundle_at(&dir.join("schema.ts"), app).await?,
+    let outside = package.origin == Origin::Operator || package.npm().is_some();
+    let bundle = match (outside, package.local_dir()) {
+        // An operator package and an npm package are outside `packages/`: the schema builds from the package's own
+        // directory, with the builder of the app (ruling 4 of plan 4c, fact B7 of plan 4g).
+        (true, Some(dir)) => ferrobase_build::build_schema_bundle_at(&dir.join("schema.ts"), app).await?,
         _ => {
             let (bundle, files) = ferrobase_build::build_schema_bundle_with_files(app, package.name.as_str()).await;
             read.extend(files);
