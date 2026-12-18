@@ -6,7 +6,7 @@ use ferrobase_sync::{
     auth::SessionKind,
     calls::{CallAnswer, FunctionScope},
     protocol::ErrorBody,
-    test_support::{Client, FakeCalls, TestAuthenticator, TestServer, start_with_calls, test_id},
+    test_support::{Client, FakeCalls, HANG_GUARD, TestAuthenticator, TestServer, start_with_calls, test_id},
 };
 use serde_json::{Value, json};
 
@@ -423,7 +423,14 @@ async fn a_held_call_counts_in_flight() {
 async fn a_held_answer_waits_for_a_commit_that_the_busy_connection_queued() {
     let calls = FakeCalls::new();
     let server = serve(&calls).await;
-    calls.act("notes.add", FunctionScope::Write, writes(&server, "n1"));
+    let write = writes(&server, "n1");
+    let written = Arc::new(tokio::sync::Notify::new());
+    let signal = written.clone();
+    calls.act("notes.add", FunctionScope::Write, move || {
+        let answer = write();
+        signal.notify_one();
+        answer
+    });
     let gate = calls.gate("notes.add");
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     client.send(call("c1", "notes.add")).await;
@@ -434,9 +441,10 @@ async fn a_held_answer_waits_for_a_commit_that_the_busy_connection_queued() {
     client.send(json!({"t": "ping"})).await;
     assert_eq!(client.next().await["t"], "pong", "the sub is read: the connection waits for its permit");
 
+    // The write is done and its commit is in the feed while the permits are held, so the connection is busy for it.
     gate.release();
-    client.send(json!({"t": "ping"})).await;
-    assert_eq!(client.next().await["t"], "pong", "the write committed and the call ended while the connection was busy");
+    let waited = tokio::time::timeout(HANG_GUARD, written.notified()).await;
+    assert!(waited.is_ok(), "the call did not write");
     drop(permits);
 
     let mut frames = Vec::new();
