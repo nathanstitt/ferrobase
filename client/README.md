@@ -11,6 +11,8 @@ The TypeScript client of Ferrobase. The main README (`../README.md`) has the ful
 | `@ferrobase/client/filter` | The builder functions of a filter (`and`, `or`, `not`, `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `isNull`, `inList`) and the field references. Server code uses them for `where` of `db.find` |
 | `@ferrobase/client/testing` | `startServer`: starts `ferrobase test-server` for the tests of an app (see "Tests" below) |
 | `@ferrobase/client/manifest` | `defineManifest` and the types of a manifest: the `manifest.ts` of a package (see "The manifest" below) |
+| `@ferrobase/client/packages` | Pure helpers over the list of the module `ferrobase:packages` (the packages with client code): `navigation`, `helpTopics`, `findHelpTopic`, `findSettingsScreen`, `searchHelpTopics`, `helpLinkTarget`, `fetchHelpValues`, `helpValuesLoader`, `substituteHelpTokens`, `visibleHelpTopics`, `resolveHelpImage`, `translateShortcutGlyphs`, `isApplePlatform`. It also declares the module `ferrobase:packages` and its augmentation point `ClientTypes`. No React and no React Native |
+| `@ferrobase/client/react` | `createFerrobaseContext`, `FerrobaseProvider`, `useFerrobase`, `useFerrobaseCollection`, `usePackage`: the connection of the shell for the code of packages. React is an optional peer; this path needs it |
 | `@ferrobase/client/server` | The types of the module `ferrobase:server` (`hooks`, `jobs`, `db`, `can`, `authorize`, `reject`, `log`, `newId`, `routes`, `kv`, `cron`, `tokens`, `codes`) for server code. `ferrobase types --app <dir>` writes the declaration file that adds the schemas of the app. Server code does not import this path: it imports `ferrobase:server` |
 
 ## The manifest
@@ -83,6 +85,32 @@ const connection = connect({
 ```
 
 An update id that the store does not know (the embedded bundle of a store binary) is not stale.
+
+## Packages with client code
+
+The main README ("Packages: client code") has the full guide. In short:
+
+```tsx
+// app/_layout.tsx of the shell: one value for each user and each connection.
+import { createFerrobaseContext, FerrobaseProvider } from '@ferrobase/client/react'
+
+const value = createFerrobaseContext(connection, userId)
+// <FerrobaseProvider value={value}>…</FerrobaseProvider>
+```
+
+```tsx
+// A route of the package `notes`.
+import { useFerrobaseCollection } from '@ferrobase/client/react'
+import schema from '../schema.ts'
+
+const notes = useFerrobaseCollection({ package: 'notes', collection: schema.notes })
+```
+
+- `useFerrobase()` outside a provider throws `FerrobaseError` with the code `ferrobase_provider_missing`.
+- With no `package`, `useFerrobaseCollection` gives a core collection. `package: 'core'` throws `invalid_request`.
+- A new `Connection` (a reconnect with a new object, a reload after 4005) needs a new value from `createFerrobaseContext`.
+- `fetchHelpValues(baseUrl, auth)` reads `GET /api/packages/help-values`. With no token, an error status or a network error, `helpValuesLoader` gives empty values and asks again after `retry()`.
+- `translateShortcutGlyphs(markdown, apple)` changes `⌘`, `⇧` and `⌥` to `Ctrl+`, `Shift+` and `Alt+` outside code when `apple` is false.
 
 ## Server code: routes, globals, KV, cron, tests
 

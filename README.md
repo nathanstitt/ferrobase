@@ -1640,6 +1640,195 @@ Package boundaries stop mistakes. They are not a security boundary against code 
 
 A data directory made before this version has a `_jobs` table with no package: delete it.
 
+## Packages: client code
+
+A package can have client code: routes, a navigation entry, settings screens and help topics. The app (the shell) shows them. The shell names no package: it reads the list of the packages from the module `ferrobase:packages`.
+
+```
+packages/notes/
+    manifest.ts
+    routes/index.tsx, routes/about.tsx, routes/_layout.tsx
+    settings/general.tsx
+    help/getting-started.md, help/sharing.md, help/images/note.png, help/images/note.dark.png
+```
+
+The `client` field of the manifest:
+
+```ts
+client: {
+    nav: { label: 'Notes', icon: 'notebook', order: 10 },
+    settings: [{ id: 'general', label: 'General', component: 'settings/general' }],
+    helpTokens: { 'notes-host': { setting: 'host' } },
+},
+nativeModules: ['react-native-mmkv'],
+```
+
+- `client.routes` is the directory of the routes. The default is `routes`, when that directory exists.
+- `client.help` is the directory of the help topics. The default is `help`, when that directory exists.
+- A path of `client` (`routes`, `help`, a settings `component`) with a part that starts with `.` or that is `node_modules` is the error `manifest_client`.
+- `ferrobase package check` does not run the client checks. Each client build runs them: an error in a help file shows at the first build.
+
+### The mount
+
+The routes of the package `p` mount at `/<p>/`. The file `packages/p/routes/about.tsx` is the page `/p/about`. The `_layout` of the package wraps its routes, and the root layout of the shell wraps the package. No file is written into `app/`.
+
+- A route of the shell whose first segment (after the groups) is the name of a package that mounts routes is the build error `route_conflict_package`. Examples: `app/notes.tsx`, `app/notes/x.tsx` and `app/(g)/notes/_layout.tsx` beside a package `notes` with routes. A package with no routes reserves no name.
+- A package that mounts routes cannot have the name `index`, `status`, `message`, `hot` or `symbolicate` (`route_conflict_package`, with a reason). The shell's home page or `dev` would hide that mount.
+- The walk of a routes directory ignores each hidden file or directory and each `node_modules`, with one warning `route_file_ignored` for each.
+- A dynamic segment cannot use a param name that React Navigation reserves: `screen`, `params`, `initial`, `state`, `path` and `pop`. Such a route file is the error `invalid_route_file`, in the shell and in a package.
+- Open the routes of a package through the router only. A route file that another file imports by a relative path can become two modules when the package is a link.
+
+### The module `ferrobase:packages`
+
+The build gives the virtual module `ferrobase:packages`. Its export `packages` (also the default export) is an array, in package name order. It holds each package that has routes, a navigation entry, a settings screen or a help topic. A package with `client.help` and no topic gives the warning `help_empty` and is not in the list for its help.
+
+```ts
+{
+    name: 'notes', version: '1.0.0',
+    mount: '/notes',                       // null when the package mounts no routes
+    nav: { label: 'Notes', icon: 'notebook', order: 10 },   // or null
+    settings: [{ id: 'general', label: 'General', load: () => import(...) }],
+    help: [{ id: 'notes:sharing', topic: 'sharing', title, summary, tags, order, hiddenWhen, load: () => import(...) }],
+}
+```
+
+- Each settings screen and each help topic is a lazy import. On the web, they are not in the first chunk.
+- The help topics of a package are in `order` (the topics with an order first, ascending), then in topic id order. The settings screens are in manifest order.
+- The import of a settings component and of a route of an operator package uses the name `ferrobase:packages/file/<package>/<path>`. It holds no path of this machine. In web, native and dev builds, this name gives the file of that package. A name that the route table does not mount is refused.
+- A settings `component` that does not resolve is `settings_component_missing`.
+- Server code that imports `ferrobase:packages` fails the server bundle.
+
+The type of a settings component is the app's. The app adds it to the interface `ClientTypes`:
+
+```ts
+declare module 'ferrobase:packages' {
+    interface ClientTypes {
+        settingsComponent: ComponentType
+    }
+}
+```
+
+### `@ferrobase/client/packages`
+
+Pure helpers over the list. They import no React and no React Native, so the shell can call them in any renderer:
+
+- `navigation(packages)`: the navigation entries, sorted by `nav.order`, then `label`, then `name`.
+- `helpTopics`, `findHelpTopic`, `findSettingsScreen`: find a topic or a screen.
+- `searchHelpTopics(topics, query, bodies?)`: the search of the help. A body counts only for a topic whose loaded body you give.
+- `helpLinkTarget(href)`: the topic id of a `help://` link, or `null`.
+- `fetchHelpValues`, `helpValuesLoader`: the help values of the server (see below).
+- `substituteHelpTokens`, `visibleHelpTopics`, `resolveHelpImage`, `translateShortcutGlyphs`, `isApplePlatform`.
+
+### `@ferrobase/client/react`
+
+The connection of the shell, for the code of packages:
+
+- `createFerrobaseContext(connection, userId)` makes the value. It holds the connection, the user id and one collection for each (package, collection).
+- `FerrobaseProvider` gives the value to the routes and screens below it. The shell mounts it in `app/_layout.tsx`.
+- `useFerrobase()` gives the value. Outside a provider, it throws `FerrobaseError` with the code `ferrobase_provider_missing`.
+- `useFerrobaseCollection({ package, collection })` gives the collection `<package>/<name>`. With no `package`, it gives a core collection. `package: 'core'` is refused.
+- `usePackage(name)` binds one package: `usePackage('notes').collection(schema.notes)`.
+
+The value holds one connection. When the shell makes a new `Connection` (a reconnect with a new object, a reload after 4005), it makes a new value and gives it to the provider. React is an optional peer of `@ferrobase/client`.
+
+### What a client file of a package can import
+
+A file of a package (not hidden, not under a `node_modules` of the package) is app code: the checks of app code apply to it. This is also true for a package that is a link to a directory outside the app, and for a companion of a Rust package. A file of package A can import:
+
+- a file of A;
+- a file of an npm package, by a bare name (`@ferrobase/client`, `@ferrobase/client/react` and `@ferrobase/client/packages` included);
+- the schema of a required peer B (B's `schema` file and each file that it imports inside B).
+
+Each other target in the directory of a package, and each file of the app outside `packages/`, is the error `client_cross_package_import`. This is true for a relative path, a bare name and a link. A package gets the connection of the shell through the provider, not through a file of the shell. The shell can import each file of the app.
+
+A build has one copy of each of these packages: `react`, `react-dom`, `react-native`, `@ferrobase/client`, `@tanstack/db` and `@tanstack/react-db`. A bare import of one of them from a file outside the app resolves from the app's `package.json`. So a linked package that has its own copy below it (a dev dependency) uses the app's copy. Two copies of React break hooks, and two copies of the client give two contexts. A linked package that needs its own copy of one of them cannot have one.
+
+### Help topics
+
+A topic is a file `<id>.md` directly in the help directory. `<id>` matches `^[a-z][a-z0-9-]{0,63}$`. The topic id in the app is `<package>:<id>`.
+
+```markdown
+---
+title: Getting started
+summary: Write your first note
+tags: [notes, "first steps"]
+order: 1
+hiddenWhen: pkg.notes.hideTips
+---
+Press ⌘S to save. See [sharing](help://notes:sharing).
+
+![A note](images/note.png)
+
+The server is `{{server-host}}`. The notes site is {{notes-host}}.
+```
+
+- The file is UTF-8, at most 256 KiB. It can have a BOM and CRLF lines.
+- The front matter starts and ends with a line `---`. The keys: `title` (required, 1 to 120 characters), `summary` (required, 1 to 300 characters), `tags` (at most 16, each 1 to 40 characters), `order` (an integer from −1 000 000 to 1 000 000) and `hiddenWhen`. A value can be in single or double quotes, with no escapes. An empty line and a line that starts with `#` are skipped.
+- An unknown key, a repeated key, a missing `---` or a value out of its rule is `help_topic_invalid`.
+- An image can be anywhere below the help directory. Each other file, and a directory with no image, is ignored with one warning `help_file_ignored` for each file.
+- The help reader ignores a hidden directory and a `node_modules` directory, with one warning for each.
+
+**Cross-links.** A link `[label](help://<package>:<topic>)` must name a topic of the set, else `help_link_unknown`. A link in a code span or a fenced block is not checked. A cross-link to a hidden topic opens it.
+
+**Images.** A topic links an image by a path relative to the help directory (`images/note.png` or `./images/note.png`). The extensions are `.png`, `.jpg`, `.jpeg`, `.webp` and `.gif`. A path with `..`, or a path that names no file, is `help_image_invalid`. A link with a scheme or a leading `/` stays as it is. The dark twin is `<name>.dark.<ext>`: `resolveHelpImage(images, ref, 'dark')` gives it when it exists. The web build makes each image a hashed asset, and the native build makes it a platform asset.
+
+**Tokens.** `{{server-host}}` is built in. A package declares more tokens in `client.helpTokens`. A token name matches `^[a-z][a-z0-9-]{0,31}$` and is not `server-host`. Its `setting` is a `string` key of the package's own `config`, never a secret. Two packages that declare one token name stop the build with `help_token_taken`. A topic can use the token of each package of the set. Each other `{{<name>}}` is `help_token_unknown`, also in code. `substituteHelpTokens` replaces each token in the whole body, code included. A token with no value becomes `your-<token>` (`your-ferrobase-hostname` for `{{server-host}}`).
+
+**`hiddenWhen`.** The value is `pkg.<package>.<key>` or `!pkg.<package>.<key>`. The key must be a `bool` key of the `config` of the topic's own package, else `help_condition_unknown`. `visibleHelpTopics(topics, conditions)` leaves out each topic whose condition is true (with `!`: false). A topic whose condition the server did not give is shown. `hiddenWhen` is no access control: the body of a hidden topic is in the public bundle. Do not hide private text with it.
+
+**Shortcut glyphs.** Write keyboard shortcuts with the Mac glyphs `⌘`, `⇧` and `⌥`. When `isApplePlatform(os, userAgent)` is false, `translateShortcutGlyphs(markdown, false)` gives `Ctrl`, `Shift` and `Alt` with `+` between them (`⌘⇧S` gives `Ctrl+Shift+S`). Code spans (also with two or more backticks), fenced blocks (```` ``` ```` and `~~~`) and indented code blocks keep their glyphs.
+
+### `GET /api/packages/help-values`
+
+A token value and a condition are per deployment, so the bundle does not hold them. The client asks the server:
+
+```json
+{ "tokens": { "notes-host": "notes.example.com" }, "conditions": { "pkg.notes.hideTips": false } }
+```
+
+- The route is a core route of `serve`, `serve --prebuilt` and `dev`. It answers a signed-in user, and `401 invalid_token` with no session. The answer has `cache-control: no-store`.
+- `tokens` holds each declared token with the value of its setting, or `null`. `conditions` holds each `bool` setting that a `hiddenWhen` of a topic of its package names.
+- The values come from the settings that the server resolved. A secret is never in the answer.
+- The values follow the live generation of `serve`: an operation computes them again for its set, and a `SIGHUP` reload for the help files of its build. `dev` computes them again at each backend load.
+- When the server cannot read a help directory, it logs `help_unreadable` and the answer has no condition of that package. The topics then show.
+
+> **Warning:** each signed-in user can read a setting that a help token or a `hiddenWhen` names. Never name a setting with private data.
+
+### Native modules
+
+`nativeModules` lists the npm names of the native modules that the client code of the package needs. At the start of each client build (web, native, dev web, dev native), each name must be a key of `dependencies`, `peerDependencies` or `devDependencies` of the app's `package.json`, and be installed. A module that a parent `node_modules` holds (a hoisted install), or that is a link, is installed. Else the build stops with `native_module_missing` and the reason `not_listed` or `not_installed`. An app `package.json` that is not JSON is `package_json_invalid`.
+
+The native build writes the sorted list in `native.json` as `nativeModules`. With no native module, the key is absent and the bundle id does not change.
+
+**An operation.** On a running `serve`, an operation that adds a native module that the binary of a native line does not have is refused with `native_modules_changed`. The details name each module and each line. The step 1 of the operation decides which lines change:
+
+- A line whose fingerprint is the one that the app gives a bundle of the line has a binary of the app's native tree. That binary links each module of the new set (`native_module_missing` makes sure). This line is not changed, it needs no flag, and the operation never retires it, also when its release fails.
+- Each other line is judged by the `nativeModules` of its current release.
+
+Give `--new-store-binary` (control op `newStoreBinary`) to go on: after the release, the operation retires each changed line, so a phone with that binary gets 426 `update_app`. With no `--native`, and on the direct path with no server, the check is skipped with one `info` line `native_check_skipped`. The plan JSON has `"nativeModules": {"new": [...], "lines": [{"platform", "fingerprint", "added": [...]}]}`, or `null`.
+
+### The client parts of a Rust package
+
+A Rust package can have client parts. They are in a companion npm package, which the decl names (`ClientDecl::npm`). The decl gives `routes`, `help`, `nav`, `settings`, `native_modules` and `help_tokens`. The paths are relative to the root of the companion.
+
+- Add the companion to the app's `package.json`. When the Rust package is installed and the companion is not, each client build stops with `rust_client_missing`.
+- The build finds the companion where Node's lookup finds it: in the app's `node_modules`, or in a `node_modules` above the app (a hoisted workspace). The names in the output go through that link, never through the store path.
+- A `routes` or `help` path that is not a plain relative path to a directory inside the companion is `rust_client_path`.
+- A companion must be a directory of its own: not the app, not a directory that holds the app, and not the directory of another package (or a directory inside it or around it). Else `rust_client_dir`.
+- When the companion is now at another place than when the packages were read (the install changed), the build stops with `rust_client_moved`. Build again.
+- An inactive Rust package mounts its client parts. Its API answers 503 `package_inactive`.
+
+### Client code in `ferrobase dev`
+
+- A Create or a Delete of a route file under the routes directory of a package, each change under its help directory, and a Create or a Delete of a settings component make a full build of the routes.
+- A package that you link under `packages/`, or a companion that you add through `package.json` during a session, is picked up with no restart. The watched roots follow: the app, each package that is a link to a place outside the app, and each companion that is a link to a directory outside `node_modules`. Each change of the roots writes one `info` line `linked_packages_changed`.
+- `dev` watches nothing under `node_modules`. A link that you make by hand in `node_modules`, with no change of `package.json` or of the lockfile, needs a restart of `dev`.
+- An edit of a help text makes a full build (a few seconds in a large app).
+
+### The limits of a sync read
+
+A snapshot holds at most 10 000 rows and a delta at most 10 000 entries. Each server has its own limits. The hidden test flag `serve --row-limit <rows>` (1 to 10 000) sets a smaller limit, so a test reaches the limit with a few rows.
+
 ## Use a collection in the app
 
 The app imports a package's `schema.ts` for its types. Client code has no generated type files.
