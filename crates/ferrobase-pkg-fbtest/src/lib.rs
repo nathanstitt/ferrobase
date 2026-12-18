@@ -7,6 +7,8 @@ mod basic;
 mod rpc;
 mod secure;
 
+pub use rpc::Probes;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
@@ -229,6 +231,15 @@ fn check_label(value: &Value) -> Result<(), ValueFault> {
 #[derive(Debug, Default)]
 pub struct Fbtest {
     gate: Arc<rpc::Gate>,
+    probes: Arc<Probes>,
+}
+
+impl Fbtest {
+    /// What a test reads from the work that the functions detached.
+    #[must_use]
+    pub fn probes(&self) -> Arc<Probes> {
+        self.probes.clone()
+    }
 }
 
 impl RustPackage for Fbtest {
@@ -237,7 +248,7 @@ impl RustPackage for Fbtest {
     }
 
     fn functions(&self) -> Vec<RustFunction> {
-        rpc::functions(&self.gate)
+        rpc::functions(&self.gate, &self.probes)
     }
 
     fn router(&self, cx: &Arc<PackageContext>) -> Router {

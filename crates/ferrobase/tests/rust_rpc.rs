@@ -26,9 +26,9 @@ use ferrobase_data::{
 };
 use ferrobase_js::{PackageSecretError, PackageSecrets};
 use ferrobase_packages::rust_package::{PackageContext, RustPackage};
-use ferrobase_pkg_fbtest::{DECL, Fbtest};
+use ferrobase_pkg_fbtest::{DECL, Fbtest, Probes};
 use ferrobase_sync::auth::SessionKind;
-use ferrobase_sync::test_support::{Client, TestAuthenticator, TestServer, start_with_schemas, test_id};
+use ferrobase_sync::test_support::{Client, HANG_GUARD, TestAuthenticator, TestServer, start_with_schemas, test_id};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -111,6 +111,7 @@ struct Held {
 struct Scene {
     server: TestServer,
     held: Option<Held>,
+    probes: Arc<Probes>,
 }
 
 impl Scene {
@@ -137,12 +138,13 @@ impl Scene {
             BTreeMap::new(),
         ));
         let functions = RustFunctions::default();
-        functions.install(&name, &cx, Fbtest::default().functions());
+        let fbtest = Fbtest::default();
+        functions.install(&name, &cx, fbtest.functions());
         let source: PoolSource = Arc::new(|| None);
         let settings = RouteSettings::standard(call_limit);
         let calls = LiveCalls::new(source, server.authenticator.clone(), &settings).with_rust(functions).with_code(code);
         server.hub.attach_calls(Arc::new(calls));
-        Scene { server, held: Some(Held { started, release }) }
+        Scene { server, held: Some(Held { started, release }), probes: fbtest.probes() }
     }
 
     /// Waits until the write of a `HELD` item is in the writer, inside its `before` hook.
@@ -495,20 +497,37 @@ async fn a_guard_refuses_a_caller_write() {
 
 /// Fix 2: the limit ends a call while its write is in the writer (inside a `before` hook). The write has begun, so the end
 /// waits for it: no answer comes while the write waits, the write commits before the answer, and the answer has its `seq`.
-/// The wait of 2.5 s is real time (the limit is 1 s) and only proves that no answer came; it does not bound a success.
+/// The test waits on events only: the hook tells that the write began (`until_held`), and a detached watcher of the call
+/// tells that the call is over (`over_seen`: the limit dropped the handler and `end` ran). Only then does the test release
+/// the write. A call that answered without waiting would answer before the release, with no `seq`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_that_began_at_the_limit_commits_before_the_answer() {
     let mut scene = Scene::start(Duration::from_secs(1)).await;
     let mut alice = scene.alice().await;
-    alice.send(call("c1", "fbtest.addNote", &note("n1", HELD))).await;
+    alice.send(call("c1", "fbtest.watchNote", &note("n1", HELD))).await;
     scene.until_held().await;
-    let early = tokio::time::timeout(Duration::from_millis(2500), result_of(&mut alice, "c1")).await;
-    assert!(early.is_err(), "the answer waits for the write that began");
+    tokio::time::timeout(HANG_GUARD, scene.probes.over_seen()).await.expect("the call ends at its limit");
     scene.release();
     let (answer, _) = result_of(&mut alice, "c1").await;
     assert_eq!(error_code(&answer), "timeout", "{answer}");
     assert_eq!(scene.rows(HELD), 1, "the write that began committed");
     assert_eq!(answer["error"]["seq"], scene.server.database.seq().unwrap(), "the answer has the sequence of that commit: {answer}");
+}
+
+/// A clone of the call that a handler detached writes after the answer: the write is refused and nothing commits, with the
+/// `seq` of the answer unchanged. The twin: a write of the call itself, before its end, commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_detached_write_after_the_answer_does_not_commit() {
+    let scene = Scene::usual().await;
+    let mut alice = scene.alice().await;
+    let answer = ok_of(&mut alice, "c1", "fbtest.lateNote", &note("n1", "late")).await;
+    assert!(answer["seq"].is_null(), "the call itself wrote nothing: {answer}");
+    let outcome = tokio::time::timeout(HANG_GUARD, scene.probes.late_outcome()).await.expect("the detached write ends");
+    assert_eq!(outcome, "server_error", "the write after the end is refused");
+    assert_eq!(scene.rows("late"), 0, "nothing committed after the answer");
+
+    ok_of(&mut alice, "c2", "fbtest.addNote", &note("n2", "inline")).await;
+    assert_eq!(scene.rows("inline"), 1, "the twin writes before the end");
 }
 
 /// Fix 3: arguments that do not fit give `invalid_request` from the service itself, and a handler that returns that code is

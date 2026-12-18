@@ -39,6 +39,65 @@ impl Gate {
     }
 }
 
+/// What a test reads from the work that a function detached (`tokio::spawn` of a clone of its call). Each value of the
+/// package has its own.
+#[derive(Debug)]
+pub struct Probes {
+    over_seen: Semaphore,
+    late_done: Semaphore,
+    late_code: std::sync::Mutex<String>,
+}
+
+impl Default for Probes {
+    fn default() -> Probes {
+        Probes { over_seen: Semaphore::new(0), late_done: Semaphore::new(0), late_code: std::sync::Mutex::new(String::new()) }
+    }
+}
+
+impl Probes {
+    /// Resolves when the detached watcher of `fbtest.watchNote` saw its call end.
+    pub async fn over_seen(&self) {
+        if let Ok(permit) = self.over_seen.acquire().await {
+            permit.forget();
+        }
+    }
+
+    /// Resolves with `ok` or the error code of the write that `fbtest.lateNote` made after its call ended.
+    pub async fn late_outcome(&self) -> String {
+        if let Ok(permit) = self.late_done.acquire().await {
+            permit.forget();
+        }
+        self.late_code.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+}
+
+/// One write for the caller, then a detached watcher that tells the test when the call is over.
+async fn watch_note(call: RustCall, probes: Arc<Probes>, note: Note) -> Result<Made, RustRpcError> {
+    let watcher = call.clone();
+    tokio::spawn(async move {
+        watcher.over().await;
+        probes.over_seen.add_permits(1);
+    });
+    insert_for_caller(&call, &note.id, &note.title).await?;
+    Ok(Made { id: note.id })
+}
+
+/// A detached write: the function answers at once, and a clone of its call writes after the call is over. That write must
+/// be refused.
+async fn late_note(call: RustCall, probes: Arc<Probes>, note: Note) -> Result<(), RustRpcError> {
+    let late = call.clone();
+    tokio::spawn(async move {
+        late.over().await;
+        let code = match insert_for_caller(&late, &note.id, &note.title).await {
+            Ok(()) => "ok".to_string(),
+            Err(error) => error.code,
+        };
+        *probes.late_code.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = code;
+        probes.late_done.add_permits(1);
+    });
+    Ok(())
+}
+
 #[derive(Deserialize, Serialize)]
 struct Echo {
     text: String,
@@ -130,10 +189,21 @@ async fn refuse(_call: RustCall, args: Refuse) -> Result<(), RustRpcError> {
 }
 
 /// The functions of `fbtest`.
-pub(crate) fn functions(gate: &Arc<Gate>) -> Vec<RustFunction> {
+pub(crate) fn functions(gate: &Arc<Gate>, probes: &Arc<Probes>) -> Vec<RustFunction> {
     let slow_gate = gate.clone();
     let release_gate = gate.clone();
+    let (watch_probes, late_probes) = (probes.clone(), probes.clone());
     vec![
+        RustFunction::typed(
+            "watchNote",
+            FunctionScope::Write,
+            "{ id: string; title: string }",
+            "{ id: string }",
+            move |call, note: Note| watch_note(call, watch_probes.clone(), note),
+        ),
+        RustFunction::typed("lateNote", FunctionScope::Write, "{ id: string; title: string }", "null", move |call, note: Note| {
+            late_note(call, late_probes.clone(), note)
+        }),
         RustFunction::typed("echo", FunctionScope::Read, "{ text: string }", "{ text: string }", echo),
         RustFunction::typed("addNote", FunctionScope::Write, "{ id: string; title: string }", "{ id: string }", add_note),
         RustFunction::typed("adminNote", FunctionScope::Write, "{ id: string; title: string }", "{ id: string }", admin_note),

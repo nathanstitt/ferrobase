@@ -94,32 +94,59 @@ struct Pending {
 /// No write commits after the call ended (spec 8.9): the service calls [`CallRecord::end`] when the handler ends or the
 /// limit drops it. A write that the writer has not begun then does not run, and a write that it has begun is waited for, so
 /// that [`CallRecord::seq`] after `end` covers each commit of the call.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct CallRecord {
     seq: CallSeq,
     ended: AtomicBool,
-    pending: Mutex<Vec<Pending>>,
+    pending: Mutex<Pendings>,
+    /// True once the call is over ([`CallRecord::end`] or [`CallRecord::abandon`] ran); [`RustCall::over`] waits on it.
+    over: tokio::sync::watch::Sender<bool>,
+}
+
+/// The writes that are not settled, and whether the call is over: one lock holds both, so a write that opens after the end
+/// sees the end.
+#[derive(Debug, Default)]
+struct Pendings {
+    writes: Vec<Pending>,
+    over: bool,
 }
 
 impl CallRecord {
     /// A record with no commit.
     #[must_use]
     pub fn new() -> Arc<CallRecord> {
-        Arc::new(CallRecord::default())
+        Arc::new(CallRecord {
+            seq: CallSeq::default(),
+            ended: AtomicBool::new(false),
+            pending: Mutex::new(Pendings::default()),
+            over: tokio::sync::watch::channel(false).0,
+        })
     }
 
     /// Opens the claim of one write. The write keeps the sender until its blocking closure ends.
     fn open(&self) -> (Arc<WriteClaim>, tokio::sync::oneshot::Sender<()>) {
         let claim = WriteClaim::new();
         let (done_tx, done) = tokio::sync::oneshot::channel();
-        self.pending.lock().unwrap_or_else(PoisonError::into_inner).push(Pending { claim: claim.clone(), done });
+        let mut state = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.over {
+            // The call is over, so nothing gives this claim up later: it starts given up, and the write does not run.
+            claim.give_up();
+        } else {
+            state.writes.push(Pending { claim: claim.clone(), done });
+        }
         (claim, done_tx)
     }
 
     /// The end of the call (the handler ended or the limit dropped it): a write that the writer has not begun is given up
-    /// and does not run; a write that it has begun is waited for (the hook limits bound the wait).
+    /// and does not run; a write that it has begun is waited for (the hook limits bound the wait). A write that opens
+    /// after this (work that a handler detached) is given up at once.
     pub async fn end(&self) {
-        let pending = std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner));
+        let pending = {
+            let mut state = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            state.over = true;
+            std::mem::take(&mut state.writes)
+        };
+        self.over.send_replace(true);
         for write in pending {
             if !write.claim.give_up() {
                 let _ = write.done.await;
@@ -128,11 +155,16 @@ impl CallRecord {
     }
 
     /// The end of a call that cannot wait (its future was dropped): a write that the writer has not begun does not run, and
-    /// a begun one rolls back at its commit step.
+    /// a begun one rolls back at its commit step. A write that opens after this is given up at once.
     pub fn abandon(&self) {
-        for write in self.pending.lock().unwrap_or_else(PoisonError::into_inner).iter() {
-            write.claim.abandon();
+        {
+            let mut state = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            state.over = true;
+            for write in &state.writes {
+                write.claim.abandon();
+            }
         }
+        self.over.send_replace(true);
     }
 
     /// The largest sequence of the commits of the call; `None` when it made none.
@@ -234,6 +266,14 @@ impl RustCall {
     #[must_use]
     pub fn args(&self) -> &Value {
         &self.inner.args
+    }
+
+    /// Resolves when the call is over: its handler ended or the limit dropped it, or its connection went away. Work that a
+    /// handler detached (`tokio::spawn` of a clone of this call) waits on it to stop; a write that it starts after this is
+    /// refused, as a write must not commit after its call ended.
+    pub async fn over(&self) {
+        let mut over = self.inner.record.over.subscribe();
+        let _ = over.wait_for(|over| *over).await;
     }
 
     /// A setting of the package. A function has no handle of the whole `PackageContext`: its `db()` writes have no recheck of
