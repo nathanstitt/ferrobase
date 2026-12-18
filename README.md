@@ -61,7 +61,7 @@ The client module is `@ferrobase/client/auth`: `createAuth({ url, storage })` gi
 
 **Safari and local web development.** WebKit refuses the `__Host-fb_refresh` cookie from `http://localhost` and from `http://127.0.0.1`, although the page is a secure context (fact B14 of `docs/plans/2026-12-10-auth-1c-facts.md`, with WebKit of Playwright on Linux). Chromium and Firefox keep it. So on Safari a session does not live through a reload on a plain HTTP server: local web development on Safari needs dev TLS. Real Safari was not checked; WebKit's result makes the same refusal likely. The browser tests run on Chromium only.
 
-The commands below run while the server of the quick start runs; they go through the control socket. `token` prints an access token for a script, `set-role` changes a role (the user's sockets close with 4004 and connect again), `end-sessions` ends each session of a user (the sockets close with 4003), and `events` prints the audit events, newest first, `app-password list` prints the app passwords of a user (with no secret), and `app-password revoke` deletes one (`--id <id>`) or each one (`--all`) of a user.
+The commands below run while the server of the quick start runs; they go through the control socket. `token` prints an access token for a script, `set-role` changes a role (the user's sockets close with 4004 and connect again), `end-sessions` ends each session of a user (the sockets close with 4003), and `events` prints the audit events, newest first. `app-password list` prints the app passwords of a user (with no secret), and `app-password revoke` deletes one (`--id <id>`) or each one (`--all`) of a user.
 
 <!-- test: auth-commands -->
 ```bash
@@ -3429,7 +3429,7 @@ The restore writes nothing to the backup target. Before the first rename, it wri
 When the restore ends, it prints the id of the new database and:
 
 - The old directory or prefix belongs to the deployment that made the sets: give the restored deployment a new `backup.dir` or `backup.s3.prefix`. The old local sets of `<dir>/backups/` are in `replaced/`.
-- The master key. A set holds no master key. The start of the restored directory needs the master key of the deployment that made the set (`FERROBASE_SECRET_KEY`, or the file `secret.key`). The restore compares the key of the directory with the database and says if it fits. With another master key, `ferrobase auth reset-secrets --yes` starts again with a new key and loses each TOTP enrolment and recovery code, each provider secret, each stored configuration secret (`_secrets`), the TLS certificates and the ACME account (the next start orders the certificates again), and each session.
+- The master key. A set holds no master key. The start of the restored directory needs the master key of the deployment that made the set (`FERROBASE_SECRET_KEY`, or the file `secret.key`). The restore compares the key of the directory with the database and says if it fits. With another master key, `ferrobase auth reset-secrets --yes` starts again with a new key and loses each TOTP enrolment and recovery code, each provider secret, each app password, each stored configuration secret (`_secrets`), the TLS certificates and the ACME account (the next start orders the certificates again), and each session.
 
 A restore from `--from pre-migration` is the way back from a migration that went wrong: it holds the database only, so the blobs of the files stay as they are in `<dir>/files`.
 
