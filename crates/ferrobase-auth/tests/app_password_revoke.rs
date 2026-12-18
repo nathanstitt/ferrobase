@@ -444,8 +444,16 @@ async fn a_disable_removes_them_and_an_enable_does_not_bring_them_back() {
     set_disabled(true).await.expect("the disable ends").expect("the disable");
     auth.user_changes_settled().await;
     assert_removed(&auth, &alice.id, &ids, "the disable");
-    let tokens: Vec<TestEvent> = auth.events().into_iter().filter(|event| event.event == "api_token.revoked").collect();
-    assert!(tokens.iter().all(|event| ids.iter().all(|id| !event.detail.to_string().contains(id.as_str()))), "{tokens:?}");
+    // Each event of alice that names an app password: its create and exactly one `app_password.revoked`; no
+    // `api_token.revoked` and no other event names it.
+    let events: Vec<TestEvent> = auth.events().into_iter().filter(|event| event.user.as_deref() == Some(alice.id.as_str())).collect();
+    assert!(!events.is_empty(), "alice has events");
+    for id in &ids {
+        let mut names: Vec<&str> =
+            events.iter().filter(|event| event.detail.to_string().contains(id.as_str())).map(|event| event.event.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["app_password.created", "app_password.revoked"], "the events that name {id}");
+    }
     set_disabled(false).await.expect("the enable ends").expect("the enable");
     auth.user_changes_settled().await;
     assert_eq!(count(&auth, "SELECT count(*) FROM app_passwords WHERE user = ?1", &alice.id), 0, "the enable brings back no row");
@@ -482,6 +490,45 @@ async fn a_late_disable_effect_keeps_a_new_app_password() {
     assert_eq!(count(&auth, "SELECT count(*) FROM app_passwords WHERE id = ?1", &old), 0, "the marked row goes");
     assert!(revoked_at(&auth, &old).flatten().is_some_and(|at| at > DISABLE_REVOKED), "the marked secret gets its time");
     assert_eq!(events_of(&auth, &old), 1, "one event for the marked secret");
+    assert_kept(&auth, &[new], "an app password made after the enable");
+}
+
+/// R2c (plan Task 3, fix round 1, M2): a delete of one app password whose change runs before a late disable effect
+/// writes the time of each marked secret of the user, also of a secret that the disable marked. The late effect (the
+/// user is enabled by now) still deletes each row whose secret is revoked; an app password made after the enable stays.
+/// The hold seam gives the order: the worker holds on the change of the delete while the disable and the enable commit.
+#[tokio::test]
+async fn a_late_disable_effect_after_a_revoke_leaves_no_dead_row() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let (alice, signed) = member(&auth).await;
+    let (deleted, marked) = (app_password(&auth, &signed).await, app_password(&auth, &signed).await);
+    let set_disabled = |disabled: bool| {
+        let (service, user) = (auth.auth().clone(), alice.id.clone());
+        tokio::task::spawn_blocking(move || ferrobase_auth::ops::user_set_disabled(&service, &CLI, &user, disabled))
+    };
+    let (reached, release) = auth.auth().hold_user_change_end();
+    let delete = ferrobase_data::Op::Delete {
+        collection: ferrobase_data::CollectionName::parse("app_passwords").expect("name"),
+        id: deleted.clone().into(),
+    };
+    let database = auth.database().clone();
+    tokio::task::spawn_blocking(move || database.system_write(vec![delete], |_| Ok::<(), WriteError>(())))
+        .await
+        .expect("the write ends")
+        .expect("the delete");
+    let held = tokio::task::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends");
+    assert!(held.is_ok(), "the worker holds on the change of the delete");
+    set_disabled(true).await.expect("the disable ends").expect("the disable");
+    set_disabled(false).await.expect("the enable ends").expect("the enable");
+    assert_eq!(revoked_at(&auth, &marked), Some(Some(DISABLE_REVOKED)), "the disable marked the other secret");
+    let new = app_password(&auth, &auth.sign_in(&alice).await).await;
+    release.send(()).expect("the release");
+    auth.user_changes_settled().await;
+    for id in [&deleted, &marked] {
+        assert_eq!(count(&auth, "SELECT count(*) FROM app_passwords WHERE id = ?1", id), 0, "no dead row is left: {id}");
+        assert!(revoked_at(&auth, id).flatten().is_some_and(|at| at > DISABLE_REVOKED), "the secret {id} has its time");
+        assert_eq!(events_of(&auth, id), 1, "one event for {id}");
+    }
     assert_kept(&auth, &[new], "an app password made after the enable");
 }
 
@@ -527,6 +574,12 @@ async fn the_ops_list_and_revoke() {
     assert_eq!(unknown["error"]["code"], "not_found", "{unknown}");
     let unknown = auth.control(&json!({"v": 1, "op": "app_password.revoke", "args": {"user": "nobody@example.test"}})).await;
     assert_eq!(unknown["error"]["code"], "not_found", "{unknown}");
+    // An id of another user's app password: the revoke for alice deletes nothing, and bob's row and secret stay.
+    let bobs = app_password(&auth, &bob_signed).await;
+    let cross = auth.control(&json!({"v": 1, "op": "app_password.revoke", "args": {"user": alice.id, "id": bobs}})).await;
+    assert_eq!(cross["result"], json!({"revoked": 0}), "{cross}");
+    auth.user_changes_settled().await;
+    assert_kept(&auth, std::slice::from_ref(&bobs), "the id of another user");
     let one = auth.control(&json!({"v": 1, "op": "app_password.revoke", "args": {"user": alice.id, "id": first}})).await;
     assert_eq!(one["result"], json!({"revoked": 1}), "{one}");
     auth.user_changes_settled().await;

@@ -212,14 +212,16 @@ impl Auth {
                         .optional()?;
                     // A disable deletes the user's app passwords (plan dav-1a, ruling 14): the delete is the revoke of
                     // each row, a change that the clients see, and the path that writes the time of each secret that
-                    // the disable trigger marked. When the user is enabled again by now, only the rows whose secret the
-                    // disable marked go: an app password made after the enable stays, as a session made then does
-                    // (review 16, item 6). A delete of the user took the rows already by the cascade.
+                    // the disable trigger marked. When the user is enabled again by now, only the rows whose secret is
+                    // revoked go: an app password made after the enable stays live, as a session made then does
+                    // (review 16, item 6). The test is "revoked", not "marked": the change of an app password delete
+                    // that ran first wrote the time of each marked secret of the user, also of those that the disable
+                    // marked, and their rows must not stay. A delete of the user took the rows already by the cascade.
                     if enabled == Some(true) {
                         tx.execute(
                             "DELETE FROM app_passwords WHERE user = ?1 AND id IN \
-                             (SELECT id FROM _api_tokens WHERE user = ?1 AND kind = 'app_password' AND revoked_at = ?2)",
-                            params![user.as_str(), DISABLE_REVOKED],
+                             (SELECT id FROM _api_tokens WHERE user = ?1 AND kind = 'app_password' AND revoked_at IS NOT NULL)",
+                            [user.as_str()],
                         )?;
                     } else {
                         tx.execute("DELETE FROM app_passwords WHERE user = ?1", [user.as_str()])?;
