@@ -157,10 +157,8 @@ impl BasicEvents {
 /// A live secret row of an app password: its id, its keyed hash and its scopes.
 type SecretRow = (String, Vec<u8>, String);
 
-/// The state of a known user that steps 3 and 4 read, in one read.
-struct UserState {
-    /// The live app passwords of the user (read only for a text in the form of an app password).
-    secrets: Vec<SecretRow>,
+/// The second-factor state of a known user that step 4 reads.
+struct Factors {
     /// The user has a confirmed TOTP.
     enrolled: bool,
     /// The org setting `requireMfa` is on.
@@ -233,15 +231,11 @@ impl Auth {
         if name.len() > MAX_NAME_BYTES || password.len() > MAX_PASSWORD_BYTES {
             return Err(self.basic_refused(&lookup, user.as_deref(), Reason::WrongPassword, protocol, &source).await);
         }
-        let normal = normal_text(password);
-        let state = match &user {
-            Some(user) => Some(self.basic_state(user, normal.is_some()).await.map_err(refusal_of)?),
-            None => None,
-        };
-        let matched = match (&state, &normal) {
-            (Some(state), Some(normal)) => {
+        let matched = match (&user, normal_text(password)) {
+            (Some(user), Some(normal)) => {
+                let secrets = self.basic_secrets(user).await.map_err(refusal_of)?;
                 let mac = self.master().mac_key(MacLabel::AppPassword).mac(&[normal.as_bytes()]);
-                matched_row(&state.secrets, mac.as_slice())
+                matched_row(&secrets, mac.as_slice())
             }
             _ => None,
         };
@@ -249,15 +243,21 @@ impl Auth {
             Some((id, scopes)) if scopes.split(' ').any(|scope| scope == protocol.as_str()) => Ok(BasicMethod::AppPassword { id }),
             Some(_) => Err(Reason::WrongScope),
             None => {
+                // The place in the queue comes first, before the read of the factors, so a full queue answers at once.
+                // The read of the secrets comes before it: a call that matches an app password takes no place.
+                let keys = QueueKeys { name: Some(lookup.name_hash), address: Some(lookup.address) };
+                let ticket = self.hasher.admit(&keys).map_err(refusal_of)?;
+                let factors = match &user {
+                    Some(user) => Some(self.basic_factors(user).await.map_err(refusal_of)?),
+                    None => None,
+                };
                 // Ruling 7 and fact A7: one hash in each case; the account password only with no second factor.
-                let (target, reason) = match &state {
-                    Some(state) if state.enrolled => (None, Reason::SecondFactor),
-                    Some(state) if state.require_mfa => (None, Reason::MfaRequired),
+                let (target, reason) = match &factors {
+                    Some(factors) if factors.enrolled => (None, Reason::SecondFactor),
+                    Some(factors) if factors.require_mfa => (None, Reason::MfaRequired),
                     Some(_) if phc.is_none() => (None, Reason::NoPassword),
                     _ => (phc.as_deref(), Reason::WrongPassword),
                 };
-                let keys = QueueKeys { name: Some(lookup.name_hash), address: Some(lookup.address) };
-                let ticket = self.hasher.admit(&keys).map_err(refusal_of)?;
                 match self.hasher.verify_with(ticket, password, target).await.map_err(refusal_of)? {
                     Verified::Right { .. } => Ok(BasicMethod::Password),
                     Verified::Wrong => Err(reason),
@@ -315,24 +315,29 @@ impl Auth {
         BasicRefusal::Invalid
     }
 
-    /// The state of `user` for steps 3 and 4, in one read: its live app passwords (when `with_secrets`), its TOTP and
-    /// `requireMfa`.
-    async fn basic_state(&self, user: &str, with_secrets: bool) -> AuthResult<UserState> {
+    /// Step 3: the live app passwords of `user`, in one read.
+    async fn basic_secrets(&self, user: &str) -> AuthResult<Vec<SecretRow>> {
         let user = user.to_string();
         self.blocking(move |auth| {
             auth.db
                 .auth_read(move |conn| {
-                    let secrets = if with_secrets {
-                        conn.prepare(
-                            "SELECT id, hash, scopes FROM _api_tokens WHERE user = ?1 AND kind = 'app_password' AND revoked_at IS NULL",
-                        )?
-                        .query_map([&user], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                        .collect::<rusqlite::Result<Vec<SecretRow>>>()?
-                    } else {
-                        Vec::new()
-                    };
-                    Ok(UserState { secrets, enrolled: mfa::enrolled_in(conn, &user)?, require_mfa: mfa::require_mfa_in(conn)? })
+                    conn.prepare(
+                        "SELECT id, hash, scopes FROM _api_tokens WHERE user = ?1 AND kind = 'app_password' AND revoked_at IS NULL",
+                    )?
+                    .query_map([&user], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<SecretRow>>>()
                 })
+                .map_err(storage)
+        })
+        .await
+    }
+
+    /// Step 4 (fact A7): the second-factor state of `user`, in one read on one connection.
+    async fn basic_factors(&self, user: &str) -> AuthResult<Factors> {
+        let user = user.to_string();
+        self.blocking(move |auth| {
+            auth.db
+                .auth_read(move |conn| Ok(Factors { enrolled: mfa::enrolled_in(conn, &user)?, require_mfa: mfa::require_mfa_in(conn)? }))
                 .map_err(storage)
         })
         .await

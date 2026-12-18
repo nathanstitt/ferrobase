@@ -1199,12 +1199,7 @@ impl Auth {
     ///
     /// `storage`.
     pub(crate) async fn sign_in_lookup(&self, name: &str, ip: std::net::IpAddr) -> AuthResult<SignInLookup> {
-        let form = match self.settings.sign_in_with {
-            SignInWith::Email => names::email(name).ok(),
-            SignInWith::Username => names::username(name).ok(),
-        };
-        let key_text = form.clone().unwrap_or_else(|| names::normal(name));
-        let name_hash = self.master().mac_key(MacLabel::Throttle).mac(&[b"name", key_text.as_bytes()]);
+        let SignInName { form, key_text, name_hash } = self.sign_in_name(name);
         let by_email = self.settings.sign_in_with == SignInWith::Email;
         let found = match form {
             Some(form) => {
@@ -1228,6 +1223,19 @@ impl Auth {
         let name_key = if found.is_some() { ThrottleKey::Name(name_hash) } else { ThrottleKey::UnknownName(name_hash) };
         let address = limit_key(ip);
         Ok(SignInLookup { key_text, name_hash, found, name_key, address, address_key: ThrottleKey::Address(address) })
+    }
+
+    /// The class A name of `text` as R2, R22 and the Basic verify handle read it (one sign-in name rule): the normal
+    /// form for the sign-in mode (an email or a username, spec 5.3), or the plain normal form of a text that is
+    /// neither, and its keyed hash with the throttle label, the key of the throttle maps.
+    pub(crate) fn sign_in_name(&self, text: &str) -> SignInName {
+        let form = match self.settings.sign_in_with {
+            SignInWith::Email => names::email(text).ok(),
+            SignInWith::Username => names::username(text).ok(),
+        };
+        let key_text = form.clone().unwrap_or_else(|| names::normal(text));
+        let name_hash = self.master().mac_key(MacLabel::Throttle).mac(&[b"name", key_text.as_bytes()]);
+        SignInName { form, key_text, name_hash }
     }
 
     /// The log line of a failed sign-in of a name of no user (spec 23): the keyed hash of `key_text` (the normal form of
@@ -1264,6 +1272,16 @@ impl Auth {
             window_ms: i64::from(self.settings.throttle_window_minutes) * 60 * 1000,
         }
     }
+}
+
+/// What [`Auth::sign_in_name`] gives.
+pub(crate) struct SignInName {
+    /// The normal form for the sign-in mode; `None` for a text that is not a valid email or username.
+    pub(crate) form: Option<String>,
+    /// `form`, or the plain normal form of a text that has no valid form.
+    pub(crate) key_text: String,
+    /// The keyed hash of `key_text` with the throttle label.
+    pub(crate) name_hash: [u8; 32],
 }
 
 /// What [`Auth::sign_in_lookup`] gives. It has no `Debug`: it holds the stored PHC text.

@@ -149,17 +149,6 @@ fn well_formed(otp_id: &str, code: &str) -> bool {
 }
 
 impl Auth {
-    /// The class A name of `text` as R2 reads it: the normal form for the sign-in mode (an email or a username), or
-    /// the plain normal form of a text that is neither; and its keyed hash, the key of the throttle maps.
-    fn sign_in_name(&self, text: &str) -> (Option<String>, [u8; 32]) {
-        let form = match self.settings.sign_in_with {
-            SignInWith::Email => names::email(text).ok(),
-            SignInWith::Username => names::username(text).ok(),
-        };
-        let key_text = form.clone().unwrap_or_else(|| names::normal(text));
-        (form, self.master().mac_key(MacLabel::Throttle).mac(&[b"name", key_text.as_bytes()]))
-    }
-
     /// R22 (spec 14.1, 17): a new `otpId` and its end, made before any read of the user, and a receiver that fires
     /// when the task after the answer ends. Class M counts the request by the client address and by the address first.
     /// The task stores a row for each request (review 27, item 1): for a user who exists, is not disabled and has
@@ -178,7 +167,7 @@ impl Auth {
         let normal = names::email(email).ok();
         let allowed = self.mail_limit(request.ip, normal.as_deref()).is_ok();
         let mail_to = normal.filter(|_| allowed);
-        let (form, name_key) = self.sign_in_name(email);
+        let crate::sessions::SignInName { form, name_hash: name_key, .. } = self.sign_in_name(email);
         let expires_at = issued.expires_at;
         let receiver = self.after_answer(request.ip, move |auth| {
             auth.otp_lookup_step();

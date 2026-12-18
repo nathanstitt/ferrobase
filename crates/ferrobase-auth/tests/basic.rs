@@ -475,3 +475,63 @@ async fn a_live_secret_with_no_row_is_refused() {
     let (passed, _) = counted(&auth, &alice.email, &alice.password, ip(1)).await;
     assert_eq!(passed.map(|verified| verified.method), Ok(BasicMethod::Password));
 }
+
+/// Ruling 23: a password of more than 256 bytes and a name of more than 320 bytes are `Invalid` with no hash; the
+/// password of a known user writes one `sign_in.failed`. The twin: a wrong password of 256 bytes runs one hash.
+#[tokio::test]
+async fn a_long_name_or_password_runs_no_hash() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let member = auth.make_user("member").await;
+    let (long, hashes) = counted(&auth, &member.email, &"x".repeat(257), ip(1)).await;
+    assert_eq!((long, hashes), (Err(BasicRefusal::Invalid), 0), "a password of 257 bytes");
+    let reasons: Vec<(Option<String>, Value)> =
+        events_named(&auth, "sign_in.failed").into_iter().map(|row| (row.user, row.detail["reason"].clone())).collect();
+    assert_eq!(reasons, [(Some(member.id.clone()), json!("wrong_password"))], "one event for the known user");
+    let name = format!("{}@example.test", "n".repeat(321 - "@example.test".len()));
+    assert_eq!(name.len(), 321);
+    let (long, hashes) = counted(&auth, &name, WRONG, ip(1)).await;
+    assert_eq!((long, hashes), (Err(BasicRefusal::Invalid), 0), "a name of 321 bytes");
+    let (twin, hashes) = counted(&auth, &member.email, &"x".repeat(256), ip(1)).await;
+    assert_eq!((twin, hashes), (Err(BasicRefusal::Invalid), 1), "the twin: a wrong password of 256 bytes");
+}
+
+/// The read of the secrets takes only live ones (`revoked_at IS NULL`). A disable marks each secret of the user at its
+/// commit; its rows stay until the change worker deletes them. With the worker held, an enable makes the user active
+/// again while the row of the app password is still there and its secret is revoked: the app password is `Invalid`
+/// with one hash (the account check) and a `wrong_password` event. The twin: an app password made after the enable
+/// passes.
+#[tokio::test]
+async fn a_revoked_secret_with_its_row_is_refused() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let alice = auth.make_user("member").await;
+    let (id, password) = app_password(&auth, &alice, None).await;
+    let set_disabled = |disabled: bool| {
+        let (service, user) = (auth.auth().clone(), alice.id.clone());
+        tokio::task::spawn_blocking(move || {
+            ferrobase_auth::ops::user_set_disabled(&service, &ferrobase_auth::Actor::Cli { uid: 0 }, &user, disabled)
+        })
+    };
+    let (reached, release) = auth.auth().hold_user_change_end();
+    set_disabled(true).await.expect("the disable ends").expect("the disable");
+    let held = tokio::task::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends");
+    assert!(held.is_ok(), "the worker holds on the effect of the disable");
+    set_disabled(false).await.expect("the enable ends").expect("the enable");
+    assert_eq!(row_count(&auth, &id), 1, "the row of the app password is still there");
+    let (refused, hashes) = counted(&auth, &alice.email, &password, ip(1)).await;
+    assert_eq!((refused, hashes), (Err(BasicRefusal::Invalid), 1), "a revoked secret runs the account check");
+    let reasons: Vec<Value> = events_named(&auth, "sign_in.failed").iter().map(|row| row.detail["reason"].clone()).collect();
+    assert_eq!(reasons, [json!("wrong_password")]);
+    let (new, new_password) = app_password(&auth, &alice, None).await;
+    let passed = auth.auth().verify_basic(&alice.email, &new_password, BasicProtocol::Dav, ip(1)).await;
+    assert_eq!(passed.map(|verified| verified.method), Ok(BasicMethod::AppPassword { id: new }), "the twin");
+    release.send(()).expect("the release");
+    auth.user_changes_settled().await;
+}
+
+/// The count of rows of `app_passwords` with the id `id`.
+fn row_count(auth: &TestAuth, id: &str) -> i64 {
+    let id = id.to_string();
+    auth.database()
+        .auth_read(move |conn| conn.query_row("SELECT count(*) FROM app_passwords WHERE id = ?1", [id], |row| row.get(0)))
+        .expect("the count")
+}
