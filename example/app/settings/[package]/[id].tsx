@@ -13,9 +13,11 @@ function MissingScreen() {
 }
 
 // A settings screen of a package, loaded only when it opens (its code is a lazy import of `ferrobase:packages`).
+// The param is `id`, not `screen`: React Navigation reserves the params `screen` and `params` for nested navigators,
+// and a link to `[screen]` lost its value (`/settings/notes/undefined`).
 export default function SettingsScreenPage() {
-    const params = useParams<{ package: string; screen: string }>()
-    const screen = findSettingsScreen(packages, params.package ?? '', params.screen ?? '')
+    const params = useParams<{ package: string; id: string }>()
+    const screen = findSettingsScreen(packages, params.package ?? '', params.id ?? '')
     const Screen = useMemo(() => (screen === undefined ? null : lazy(screen.load)), [screen])
     if (Screen === null) return <MissingScreen />
     return (
