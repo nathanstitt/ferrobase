@@ -1484,8 +1484,14 @@ enum Statement {
     Delete,
 }
 
-/// The messages of trigger checks that are a refusal of the row, not a fault of the store.
-pub(crate) const CHECK_TRIGGER_MESSAGES: &[&str] = &["group_name_length"];
+/// The messages of trigger checks that are a refusal of the row, not a fault of the store, each with the field at fault.
+pub(crate) const CHECK_TRIGGER_MESSAGES: &[(&str, &str)] = &[("group_name_length", "name")];
+
+/// The field at fault of a trigger message on the list `CHECK_TRIGGER_MESSAGES`; `None` for any other message.
+fn check_trigger_field(message: Option<&str>) -> Option<&'static str> {
+    let text = message?;
+    CHECK_TRIGGER_MESSAGES.iter().find(|(known, _)| *known == text).map(|(_, field)| *field)
+}
 
 /// Maps a constraint failure to the client's code; any other failure is `storage`.
 /// `spec` is the collection's definition, for the fields of a unique index that SQLite names by its index name.
@@ -1515,9 +1521,11 @@ fn sqlite_error(name: &CollectionName, id: &RowId, spec: Option<&Collection>, st
             field: None,
         },
         // A named check of a trigger is a refusal of the row, not a fault of the store.
-        rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER if message.as_deref().is_some_and(|text| CHECK_TRIGGER_MESSAGES.contains(&text)) => {
-            WriteError::InvalidRow { collection: name.clone(), message: format!("row \"{id}\": {}", detail()), field: None }
-        }
+        rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER if check_trigger_field(message.as_deref()).is_some() => WriteError::InvalidRow {
+            collection: name.clone(),
+            message: format!("row \"{id}\": {}", detail()),
+            field: check_trigger_field(message.as_deref()).map(str::to_string),
+        },
         rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL | rusqlite::ffi::SQLITE_CONSTRAINT_CHECK | rusqlite::ffi::SQLITE_CONSTRAINT_DATATYPE => {
             WriteError::InvalidRow { collection: name.clone(), message: format!("row \"{id}\": {}", detail()), field: None }
         }
@@ -7699,6 +7707,23 @@ mod tests {
             assert_eq!(error.code(), code, "{sql}: {error}");
             assert!(error.to_string().contains(text), "{sql}: {error}");
         }
+    }
+
+    /// A named check of a trigger is a refusal of the row, and the length check of a group name names its field;
+    /// a trigger message that is not on the list stays a storage error.
+    #[test]
+    fn a_check_trigger_message_names_its_field() {
+        let name = CollectionName::parse("user_groups").unwrap();
+        let id = RowId::from(crate::test_id("g1").as_str());
+        let trigger = |message: &str| {
+            let failure = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER);
+            let error = rusqlite::Error::SqliteFailure(failure, Some(message.to_string()));
+            sqlite_error(&name, &id, None, Statement::Insert, error)
+        };
+        let refused = trigger("group_name_length");
+        assert_eq!(refused.code(), "invalid_row");
+        assert_eq!(refused.field(), Some("name"));
+        assert_eq!(trigger("another_trigger_message").code(), "storage");
     }
 
     /// A UNIQUE failure names the fields of its index and no row: from SQLite's column list, or from the index name
