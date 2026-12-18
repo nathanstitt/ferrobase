@@ -13,10 +13,10 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior};
 
 use crate::{
-    database::{Database, QueryError, WriterCommand, storage},
+    database::{Database, QueryError, WriterCommand, millis, storage},
     names::{CollectionName, PackageName},
     schema::{FieldType, Schema},
 };
@@ -142,6 +142,11 @@ impl WatchSet {
         self.0.get(collection).map_or(&[], Vec::as_slice)
     }
 
+    /// Each live-watched collection, with its live scope columns and their retention.
+    fn iter(&self) -> impl Iterator<Item = (&CollectionName, &[(String, Duration)])> {
+        self.0.iter().map(|(collection, columns)| (collection, columns.as_slice()))
+    }
+
     /// The live watches of `_horizons`.
     pub(crate) fn load(conn: &Connection) -> rusqlite::Result<WatchSet> {
         let mut set: BTreeMap<CollectionName, Vec<(String, Duration)>> = BTreeMap::new();
@@ -259,6 +264,103 @@ fn replace(
     WatchSet::load(tx)
 }
 
+/// What [`trim`] removed.
+pub(crate) struct Trimmed {
+    /// The seq of each removed tombstone.
+    pub(crate) tombstones: Vec<i64>,
+    /// The number of removed departures.
+    pub(crate) departures: usize,
+}
+
+/// The tombstones and departures of the trim (ruling 17), in the transaction `tx` of the trim. A tombstone of a
+/// live-watched collection stays for the longest of the core retention and of the retentions of its live watches; a
+/// departure of a live watch for the longer of the core retention and of its watch's retention; each other tombstone
+/// and departure (of an unwatched collection, or of a watch that ended) for the core retention. Each removal raises its
+/// horizons in the same transaction (ruling 16): a tombstone each horizon of its collection, a departure the horizon of
+/// its column. `_meta.horizon` is the caller's.
+pub(crate) fn trim(tx: &Connection, now: i64, core: Duration, watched: &WatchSet) -> rusqlite::Result<Trimmed> {
+    let before = |retention: Duration| now.saturating_sub(millis(core.max(retention)));
+    let mut trimmed = Trimmed { tombstones: Vec::new(), departures: 0 };
+    let mut raised_collections: BTreeMap<String, i64> = BTreeMap::new();
+    let mut raised_columns: BTreeMap<(String, String), i64> = BTreeMap::new();
+    for (collection, columns) in watched.iter() {
+        let address = collection.to_string();
+        let longest = columns.iter().map(|(_, retention)| *retention).max().unwrap_or(Duration::ZERO);
+        let removed: Vec<i64> = tx
+            .prepare_cached("DELETE FROM _tombstones WHERE collection = ?1 AND at < ?2 RETURNING seq")?
+            .query_map(rusqlite::params![address, before(longest)], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for seq in removed {
+            raise(&mut raised_collections, address.clone(), seq);
+            trimmed.tombstones.push(seq);
+        }
+        for (column, retention) in columns {
+            let removed: Vec<i64> = tx
+                .prepare_cached("DELETE FROM _departures WHERE collection = ?1 AND scope_column = ?2 AND at < ?3 RETURNING seq")?
+                .query_map(rusqlite::params![address, column, before(*retention)], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            trimmed.departures += removed.len();
+            for seq in removed {
+                raise(&mut raised_columns, (address.clone(), column.clone()), seq);
+            }
+        }
+        // A column of the collection whose watch ended, while another column stays live: the core retention.
+        let live_columns = json_array(columns.iter().map(|(column, _)| column.as_str()))?;
+        let removed: Vec<(String, i64)> = tx
+            .prepare_cached(
+                "DELETE FROM _departures WHERE collection = ?1 AND at < ?2
+                 AND scope_column NOT IN (SELECT value FROM json_each(?3)) RETURNING scope_column, seq",
+            )?
+            .query_map(rusqlite::params![address, before(Duration::ZERO), live_columns], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        trimmed.departures += removed.len();
+        for (column, seq) in removed {
+            raise(&mut raised_columns, (address.clone(), column), seq);
+        }
+    }
+    let watched_names = json_array(watched.iter().map(|(collection, _)| collection.to_string()))?;
+    let removed: Vec<(String, i64)> = tx
+        .prepare_cached(
+            "DELETE FROM _tombstones WHERE at < ?1 AND collection NOT IN (SELECT value FROM json_each(?2)) RETURNING collection, seq",
+        )?
+        .query_map(rusqlite::params![before(Duration::ZERO), watched_names], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (collection, seq) in removed {
+        raise(&mut raised_collections, collection, seq);
+        trimmed.tombstones.push(seq);
+    }
+    let removed: Vec<(String, String, i64)> = tx
+        .prepare_cached(
+            "DELETE FROM _departures WHERE at < ?1 AND collection NOT IN (SELECT value FROM json_each(?2))
+             RETURNING collection, scope_column, seq",
+        )?
+        .query_map(rusqlite::params![before(Duration::ZERO), watched_names], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    trimmed.departures += removed.len();
+    for (collection, column, seq) in removed {
+        raise(&mut raised_columns, (collection, column), seq);
+    }
+    for (collection, seq) in raised_collections {
+        tx.prepare_cached("UPDATE _horizons SET seq = max(seq, ?2) WHERE collection = ?1")?.execute(rusqlite::params![collection, seq])?;
+    }
+    for ((collection, column), seq) in raised_columns {
+        tx.prepare_cached("UPDATE _horizons SET seq = max(seq, ?2) WHERE collection = ?1 AND scope_column = ?3")?
+            .execute(rusqlite::params![collection, seq, column])?;
+    }
+    Ok(trimmed)
+}
+
+/// Keeps the largest removed seq of `key`.
+fn raise<K: Ord>(raised: &mut BTreeMap<K, i64>, key: K, seq: i64) {
+    let largest = raised.entry(key).or_insert(seq);
+    *largest = (*largest).max(seq);
+}
+
+/// A JSON array of texts, for a bound `json_each` (no name goes into the text of a statement).
+fn json_array<T: serde::Serialize>(items: impl Iterator<Item = T>) -> rusqlite::Result<String> {
+    serde_json::to_string(&items.collect::<Vec<_>>()).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+}
+
 impl Database {
     /// Replaces the live watches of `package` (rulings 15, 16 and 18): one writer command, all or nothing. `can_address`
     /// is the package's address check (ruling 9), given by the caller. From the commit of the call on, each commit writes
@@ -289,5 +391,25 @@ impl Database {
     /// A SQLite failure.
     pub fn watches(&self) -> Result<Vec<(PackageName, Watch)>, QueryError> {
         self.with_reader(|conn| live_watches(conn).map_err(storage))
+    }
+
+    /// The horizon of the watch `(collection, scope_column)` (ruling 16): `None` when it has no row in `_horizons`.
+    ///
+    /// # Errors
+    ///
+    /// A SQLite failure.
+    pub fn horizon_of(&self, collection: &CollectionName, scope_column: &str) -> Result<Option<u64>, QueryError> {
+        let address = collection.to_string();
+        self.with_reader(|conn| {
+            let seq: Option<i64> = conn
+                .query_row(
+                    "SELECT seq FROM _horizons WHERE collection = ?1 AND scope_column = ?2",
+                    rusqlite::params![address, scope_column],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(storage)?;
+            seq.map(|seq| u64::try_from(seq).map_err(|e| storage(format!("the horizon {seq} is out of range: {e}")))).transpose()
+        })
     }
 }

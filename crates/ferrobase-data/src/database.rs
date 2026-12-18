@@ -430,6 +430,8 @@ pub const DEFAULT_WAL_CEILING: u64 = 256 * 1024 * 1024;
 pub struct TrimReport {
     /// The number of tombstones removed.
     pub tombstones: usize,
+    /// The number of departures removed (plan dav-1b, ruling 17).
+    pub departures: usize,
     /// The number of write keys removed.
     pub write_keys: usize,
     /// The horizon after the trim: a reconnect from a lower sequence number takes a snapshot.
@@ -2988,20 +2990,19 @@ fn plain_origin(caller: Option<&User>) -> Origin {
 }
 
 /// A duration in milliseconds, at most `i64::MAX`.
-fn millis(duration: Duration) -> i64 {
+pub(crate) fn millis(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// The trim of spec section 7, in its own transaction: the tombstones and write keys older than their
 /// retention go, and the horizon becomes at least the largest sequence number of a removed tombstone.
 /// The horizon is a sequence number, not a time, so a clock that goes back can only make a reconnect
-/// take a snapshot, never make a delta incomplete.
-fn trim(conn: &mut Connection, now: i64, retention: &Retention) -> rusqlite::Result<TrimReport> {
+/// take a snapshot, never make a delta incomplete. The tombstones and departures of a live watch stay for the
+/// retention of the watch, and each removal raises its horizons of `_horizons` (`crate::departures::trim`, plan
+/// dav-1b, rulings 16 and 17).
+fn trim(conn: &mut Connection, now: i64, retention: &Retention, watched: &WatchSet) -> rusqlite::Result<TrimReport> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let deleted: Vec<i64> = tx
-        .prepare_cached("DELETE FROM _tombstones WHERE at < ?1 RETURNING seq")?
-        .query_map([now.saturating_sub(millis(retention.tombstones))], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let crate::departures::Trimmed { tombstones: deleted, departures } = crate::departures::trim(&tx, now, retention.tombstones, watched)?;
     if let Some(largest) = deleted.iter().max() {
         tx.execute("UPDATE _meta SET value = max(value, ?1) WHERE key = 'horizon'", [largest])?;
     }
@@ -3020,8 +3021,8 @@ fn trim(conn: &mut Connection, now: i64, retention: &Retention) -> rusqlite::Res
     }
     let horizon = read_meta(&tx, "horizon")?;
     tx.commit()?;
-    tracing::debug!(tombstones = deleted.len(), write_keys, horizon, "trim");
-    Ok(TrimReport { tombstones: deleted.len(), write_keys, horizon })
+    tracing::debug!(tombstones = deleted.len(), departures, write_keys, horizon, "trim");
+    Ok(TrimReport { tombstones: deleted.len(), departures, write_keys, horizon })
 }
 
 /// A value of `_meta` as a sequence number.
@@ -3046,9 +3047,13 @@ fn end_closure(conn: &mut Connection, raise: bool) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-/// Sets the horizon to the current sequence number; it never goes down.
+/// Sets the horizon, and each horizon of `_horizons` (plan dav-1b, ruling 16), to the current sequence number; none
+/// goes down. Each path that raises the horizon after changes with no stamp (a `with_writer` closure, an operation, an
+/// open after a closure that did not end, `Database::raise_horizon`) comes here, so no departure that such a change
+/// did not write can be missed by a scope read from below it.
 fn raise_horizon(conn: &Connection) -> rusqlite::Result<u64> {
     conn.execute("UPDATE _meta SET value = max(value, (SELECT value FROM _meta WHERE key = 'seq')) WHERE key = 'horizon'", [])?;
+    conn.execute("UPDATE _horizons SET seq = max(seq, (SELECT value FROM _meta WHERE key = 'seq'))", [])?;
     read_meta(conn, "horizon")
 }
 
@@ -3834,12 +3839,23 @@ struct Retention {
     failed_jobs: Duration,
 }
 
+/// Reads the watch set of `_horizons` again after a closure or an operation, which can change the table (an uninstall
+/// deletes the watches of the package's collections and ends its other watches): a stale set would keep making the
+/// departures and the retention floors of a removed watch. When the read fails, the writer keeps the set that it has: a
+/// stale set keeps rows longer and makes more departures, and loses none.
+fn reload_watches(conn: &Connection, watched: &mut Arc<WatchSet>) {
+    match WatchSet::load(conn) {
+        Ok(set) => *watched = Arc::new(set),
+        Err(error) => tracing::error!(error = %error, "the watch set cannot be read again after a closure; the writer keeps its set"),
+    }
+}
+
 /// Trims at most once in the interval, before a write. A clock that went back trims at once (harmless: the
 /// horizon only rises).
-fn trim_when_due(conn: &mut Connection, last_trim: &mut Option<i64>, now: i64, retention: &Retention) {
+fn trim_when_due(conn: &mut Connection, last_trim: &mut Option<i64>, now: i64, retention: &Retention, watched: &WatchSet) {
     if last_trim.is_none_or(|last| now < last || now - last >= millis(TRIM_INTERVAL)) {
         *last_trim = Some(now);
-        if let Err(error) = trim(conn, now, retention) {
+        if let Err(error) = trim(conn, now, retention, watched) {
             // The write still runs: a late trim keeps old tombstones longer, which is safe.
             tracing::error!(error = %error, "the trim failed");
         }
@@ -4002,7 +4018,7 @@ fn writer_loop(
                     continue;
                 }
                 let now = clock.now_ms();
-                trim_when_due(&mut conn, &mut last_trim, now, &retention);
+                trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
                 let feed = Feed {
@@ -4170,7 +4186,7 @@ fn writer_loop(
                 let TransactionCommand { origin, mut session, requests, begun, ended, span } = *command;
                 let _entered = span.enter();
                 let now = clock.now_ms();
-                trim_when_due(&mut conn, &mut last_trim, now, &retention);
+                trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
                 capture.clear();
                 let feed = Feed {
                     capture: &capture,
@@ -4222,7 +4238,7 @@ fn writer_loop(
                     continue;
                 }
                 let now = clock.now_ms();
-                trim_when_due(&mut conn, &mut last_trim, now, &retention);
+                trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
                 capture.clear();
                 let feed = Feed {
                     capture: &capture,
@@ -4275,6 +4291,7 @@ fn writer_loop(
                     // The closure may have made or changed tables, also when it panicked after that.
                     ClosureEnd::Ran { ran, raised } => closure_status(ran, raised, load_columns(&conn, &schema), &mut columns),
                 };
+                reload_watches(&conn, &mut watched);
                 let _ = done.send(status);
             }
             WriterCommand::Operation { job, next, swap, span, done } => {
@@ -4327,13 +4344,14 @@ fn writer_loop(
                     // does not run.
                     ClosureEnd::Ran { ran, raised } => closure_status(ran, raised, load_columns(&conn, &schema), &mut columns),
                 };
+                reload_watches(&conn, &mut watched);
                 let _ = done.send(status);
             }
             WriterCommand::Trim { span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 last_trim = Some(now);
-                let _ = reply.send(trim(&mut conn, now, &retention).map_err(WriterError::Storage));
+                let _ = reply.send(trim(&mut conn, now, &retention, &watched).map_err(WriterError::Storage));
             }
             WriterCommand::System { in_scope, quiet_unchanged, first, ops, also, span, reply } => {
                 let _entered = span.enter();
@@ -7572,7 +7590,9 @@ impl Database {
 
     /// Runs the trim at once, on the writer thread: the tombstones older than
     /// [`Options::tombstone_retention`] and the write keys older than [`Options::write_key_retention`]
-    /// go, and the horizon becomes at least the largest sequence number of a removed tombstone. The
+    /// go, and the horizon becomes at least the largest sequence number of a removed tombstone. A
+    /// tombstone or a departure of a live watch stays for the retention of the watch when it is longer,
+    /// and each removal raises its horizons of `_horizons` (`Database::horizon_of`). The
     /// writer also runs it before a write batch when [`TRIM_INTERVAL`] has passed since the last trim.
     ///
     /// # Errors

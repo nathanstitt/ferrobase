@@ -5,11 +5,13 @@
 //! Test rules: no sleep, no poll, no time bound, no random input. Each statement is a static text with bound values.
 mod support;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
+use ferrobase_data::departures::Watch;
 use ferrobase_data::uninstall::{UninstallError, count_rows_on, file_blobs_on, owned_names_on, owned_on, uninstall_on};
 use ferrobase_data::{
-    AuthGuard, CollectionName, Database, Durability, Options, PackageName, PackageRow, Schema, SearchIndex, TestClock, engine,
+    AuthGuard, Authority, CollectionName, Database, Durability, Op, Options, PackageName, PackageRow, Schema, SearchIndex, TestClock,
+    Value, engine,
 };
 use rusqlite::{Connection, params};
 
@@ -455,4 +457,119 @@ fn a_collection_of_another_package_is_refused() {
             assert_eq!(count(conn, "SELECT count(*) FROM _file_refs"), 4);
         })
         .unwrap();
+}
+
+/// Departures and horizons of `extra/items` (two columns) and of `demo/notes`, as the stamping pass and `watch` write
+/// them (plan dav-1b, rulings 14 and 15).
+fn fill_watches(conn: &Connection) -> rusqlite::Result<()> {
+    for (collection, column, package) in
+        [("extra/items", "title", "extra"), ("extra/items", "body", "extra"), ("demo/notes", "title", "demo")]
+    {
+        conn.execute(
+            "INSERT INTO _departures (collection, scope_column, scope, id, seq, at) VALUES (?1, ?2, 's', 'gone', 1, 0)",
+            params![collection, column],
+        )?;
+        conn.execute(
+            "INSERT INTO _horizons (collection, scope_column, seq, package, retention_ms, live) VALUES (?1, ?2, 1, ?3, 86400000, 1)",
+            params![collection, column, package],
+        )?;
+    }
+    Ok(())
+}
+
+fn watch(collection: &str, column: &str) -> Watch {
+    Watch { collection: address(collection), scope_column: column.into(), retention: Duration::from_secs(30 * 24 * 3600) }
+}
+
+fn retitle(collection: &str, id: &str, title: &str) -> Op {
+    let set = [("title".to_string(), Value::Text(title.into()))].into_iter().collect();
+    Op::Update { collection: address(collection), id: id.into(), set }
+}
+
+/// The departures of `collection`.
+fn departures_of(db: &Database, collection: &'static str) -> i64 {
+    db.read_for_tests(move |conn| conn.query_row("SELECT count(*) FROM _departures WHERE collection = ?1", [collection], |r| r.get(0)))
+        .unwrap()
+}
+
+/// T5 (plan dav-1b, ruling 20): `owned_on` counts the departures and the horizons of the package's collections, and
+/// `uninstall_on` deletes them; the rows of another package stay.
+#[test]
+fn an_uninstall_removes_departures_and_horizons() {
+    let fx = full();
+    fx.db.with_writer(|conn| fill_watches(conn)).unwrap().unwrap();
+    let extra = name("extra");
+    let owned = fx.db.read_for_tests(|conn| Ok(owned_on(conn, &extra, &collections()))).unwrap().unwrap();
+    assert_eq!(owned.core_rows.get("_departures"), Some(&2), "{:?}", owned.core_rows);
+    assert_eq!(owned.core_rows.get("_horizons"), Some(&2), "{:?}", owned.core_rows);
+    let collections = collections();
+    let report = fx
+        .db
+        .with_writer(move |conn| {
+            let tx = conn.transaction().unwrap();
+            let report = uninstall_on(&tx, &extra, &collections, &[], NOW).unwrap();
+            tx.commit().unwrap();
+            report
+        })
+        .unwrap();
+    assert_eq!(report.deleted.get("_departures"), Some(&2), "{:?}", report.deleted);
+    assert_eq!(report.deleted.get("_horizons"), Some(&2), "{:?}", report.deleted);
+    fx.db
+        .with_writer(|conn| {
+            assert_eq!(count(conn, "SELECT count(*) FROM _departures WHERE collection = 'extra/items'"), 0);
+            assert_eq!(count(conn, "SELECT count(*) FROM _horizons WHERE collection = 'extra/items'"), 0);
+            assert_eq!(count(conn, "SELECT count(*) FROM _departures WHERE collection = 'demo/notes'"), 1, "a row of `demo` stays");
+            assert_eq!(count(conn, "SELECT count(*) FROM _horizons WHERE collection = 'demo/notes'"), 1, "a row of `demo` stays");
+        })
+        .unwrap();
+}
+
+/// After an uninstall deletes the horizons of a package, the writer holds the watch set of the table: a stale set does
+/// not keep making departures of the removed watch.
+#[test]
+fn the_writer_forgets_the_watches_of_an_uninstall() {
+    let fx = full();
+    let extra = name("extra");
+    fx.db.watch(&extra, vec![watch("extra/items", "title")], &|_| true).unwrap();
+    fx.db.write_as(&Authority::Full, vec![retitle("extra/items", "i1", "uno")]).unwrap();
+    assert_eq!(departures_of(&fx.db, "extra/items"), 1, "the twin: the live watch makes a departure");
+    let collections = collections();
+    fx.db
+        .with_writer(move |conn| {
+            let tx = conn.transaction().unwrap();
+            uninstall_on(&tx, &extra, &collections, &[], NOW).unwrap();
+            tx.commit().unwrap();
+        })
+        .unwrap();
+    assert!(fx.db.watches().unwrap().is_empty());
+    fx.db.write_as(&Authority::Full, vec![retitle("extra/items", "i1", "eins")]).unwrap();
+    assert_eq!(departures_of(&fx.db, "extra/items"), 0, "no departure of a removed watch");
+}
+
+/// The uninstall ends each live watch of the package on a collection of another package; the watch keeps its horizon,
+/// and makes no more departures.
+#[test]
+fn an_uninstall_ends_the_watches_of_the_package() {
+    let fx = full();
+    let extra = name("extra");
+    fx.db.watch(&extra, vec![watch("demo/notes", "title")], &|_| true).unwrap();
+    let horizon = fx.db.horizon_of(&address("demo/notes"), "title").unwrap();
+    assert!(horizon.is_some(), "the watch has a horizon");
+    fx.db.write_as(&Authority::Full, vec![retitle("demo/notes", "n1", "one")]).unwrap();
+    assert_eq!(departures_of(&fx.db, "demo/notes"), 1, "the twin: the live watch makes a departure");
+    let collections = collections();
+    fx.db
+        .with_writer(move |conn| {
+            let tx = conn.transaction().unwrap();
+            uninstall_on(&tx, &extra, &collections, &[], NOW).unwrap();
+            tx.commit().unwrap();
+        })
+        .unwrap();
+    assert!(fx.db.watches().unwrap().is_empty(), "the watch ended");
+    // The closure of the uninstall can raise each horizon (ruling 16); an ended watch keeps its row, and no horizon goes down.
+    let after = fx.db.horizon_of(&address("demo/notes"), "title").unwrap();
+    assert!(after.is_some() && after >= horizon, "an ended watch keeps its horizon: {horizon:?} then {after:?}");
+    assert_eq!(departures_of(&fx.db, "demo/notes"), 1, "the departure of `demo/notes` stays");
+    fx.db.write_as(&Authority::Full, vec![retitle("demo/notes", "n1", "two")]).unwrap();
+    assert_eq!(departures_of(&fx.db, "demo/notes"), 1, "no departure of an ended watch");
 }
