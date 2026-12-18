@@ -4,9 +4,11 @@
 use std::{future::Future, pin::Pin};
 
 use ferrobase_data::{CommitMark, User};
-use zeroize::Zeroizing;
 
-use crate::{auth::Scopes, protocol::ErrorBody};
+use crate::{
+    auth::{Binding, Scopes},
+    protocol::ErrorBody,
+};
 
 /// The scope that a function needs (spec 8.1 `options.scope`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,7 +21,8 @@ pub enum FunctionScope {
 
 /// One call of a function, for the call service.
 ///
-/// `Debug` leaves out `token` and `args`: the token is a secret and the arguments are the user's data.
+/// `Debug` leaves out `args` and `binding`: the arguments are the user's data, and the log does not need the id of a
+/// session.
 pub struct CallRequest {
     /// The full name of the function, such as `notes.add`.
     pub name: String,
@@ -35,8 +38,9 @@ pub struct CallRequest {
     pub scopes: Option<Scopes>,
     /// The mark of the commits of an impersonation session; `None` for another session.
     pub mark: Option<CommitMark>,
-    /// The `hello` token of the connection, for the recheck of the caller before each write.
-    pub token: Zeroizing<String>,
+    /// What the connection is bound to (the session or the API token of its `hello`): the recheck of the caller before
+    /// each write reads the row of the binding, not the `hello` token, which can end before the socket does.
+    pub binding: Binding,
 }
 
 impl std::fmt::Debug for CallRequest {

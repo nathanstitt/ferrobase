@@ -18,7 +18,7 @@ use ferrobase_sync::auth::Authenticator;
 use ferrobase_sync::calls::{CallAnswer, CallFuture, CallRequest, Calls, FunctionScope};
 use ferrobase_sync::protocol::ErrorBody;
 
-use crate::routes_http::{RouteSettings, recheck_of};
+use crate::routes_http::{RouteSettings, binding_recheck_of};
 
 /// Where the service reads the pool of now: the pool of the live generation; `None` when the server stops.
 pub type PoolSource = Arc<dyn Fn() -> Option<Arc<Pool>> + Send + Sync>;
@@ -152,14 +152,14 @@ async fn call_rust(
     (authenticator, code): (Arc<dyn Authenticator>, Arc<dyn ServerCode>),
     limit: Duration,
 ) -> CallAnswer {
-    let CallRequest { args, call_id, request_id, user, scopes, mark, token, .. } = request;
+    let CallRequest { args, call_id, request_id, user, scopes, mark, binding, .. } = request;
     // Arguments that do not fit the type of the function are the client's mistake: the answer is `invalid_request`, and the
     // handler does not run. It is no throw of server code, so it does not go through the whitelist of a route.
     if !(entry.function.args_fit)(&args) {
         return refusal("invalid_request", "the arguments do not fit this function");
     }
     let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
-    let identity = RouteIdentity { user, scopes, mark, recheck: Some(recheck_of(authenticator, token)) };
+    let identity = RouteIdentity { user, scopes, mark, recheck: Some(binding_recheck_of(authenticator, binding)) };
     let record = CallRecord::new();
     let call = RustCall::new(identity, call_id, request_id, args, entry.cx, (record.clone(), code));
     // A call whose connection went away drops this future: a write that the writer has not begun then does not run, and a
@@ -197,9 +197,9 @@ async fn call_js(
     authenticator: Arc<dyn Authenticator>,
     limits: RouteLimits,
 ) -> CallAnswer {
-    let CallRequest { args, call_id, request_id, user, scopes, mark, token, .. } = request;
+    let CallRequest { args, call_id, request_id, user, scopes, mark, binding, .. } = request;
     let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
-    let identity = RouteIdentity { user, scopes, mark, recheck: Some(recheck_of(authenticator, token)) };
+    let identity = RouteIdentity { user, scopes, mark, recheck: Some(binding_recheck_of(authenticator, binding)) };
     match pool.rpc(found, RpcRequest { args, call_id, request_id, identity }, limits).await {
         Ok(answer) => CallAnswer { outcome: Ok(answer.value), seq: answer.seq },
         // The hub puts the sequence of a failed call into the error body.

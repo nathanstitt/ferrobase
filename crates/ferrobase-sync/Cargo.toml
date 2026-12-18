@@ -28,8 +28,6 @@ ferrobase-migrate = { path = "../ferrobase-migrate", optional = true }
 ferrobase-js = { path = "../ferrobase-js", optional = true }
 # The random part of the request id of a write (a ULID). Cargo.lock pins the version.
 getrandom = { version = "0.3.4", features = ["std"] }
-# The token of the connection, kept in `Zeroizing` for the recheck of the caller of a call (plan 2d-1, ruling 4).
-zeroize.workspace = true
 
 [dev-dependencies]
 ferrobase-sync = { path = ".", features = ["test-support"] }

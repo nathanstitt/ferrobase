@@ -297,9 +297,26 @@ impl Auth {
         self.api_token_find(text, true).map(|found| found.identity)
     }
 
+    /// The identity of the API token `id` from its row now, for the recheck of a connection that the token opened (spec 2d
+    /// 8.2 step 6): the checks of [`Auth::api_token_check`] but the hash of the text, which the `hello` checked. The use
+    /// is written as for a check.
+    ///
+    /// # Errors
+    ///
+    /// As [`Auth::api_token_check`].
+    pub fn api_token_recheck(&self, id: &str) -> Result<Identity, AuthRefusal> {
+        self.api_token_row(id, None, true).map(|found| found.identity)
+    }
+
     /// [`Auth::api_token_check`], with the superuser flag of the user; `note_use` writes the use.
     pub(crate) fn api_token_find(&self, text: &str, note_use: bool) -> Result<FoundToken, AuthRefusal> {
         let Some((id, text)) = parse(&self.settings.api_token_prefix, text) else { return Err(AuthRefusal::InvalidToken) };
+        self.api_token_row(id, Some(text), note_use)
+    }
+
+    /// The token `id` from its row: `text`, when given, must match the hash of the row (in constant time); the token must
+    /// not be revoked or expired, and its user must exist and not be disabled.
+    fn api_token_row(&self, id: &str, text: Option<&str>, note_use: bool) -> Result<FoundToken, AuthRefusal> {
         let now = self.timer.now_ms();
         let row_id = id.to_string();
         type Row = (Vec<u8>, String, String, Option<i64>, bool, Option<i64>, Option<(String, bool, bool)>);
@@ -322,8 +339,8 @@ impl Auth {
             })
             .map_err(|error| AuthRefusal::of_read("the API token cannot be read", &error))?;
         let Some((hash, user, scopes, expires_at, revoked, last_used_at, account)) = row else { return Err(AuthRefusal::InvalidToken) };
-        let expected = random::sha256(text);
-        if !bool::from(expected.as_slice().ct_eq(hash.as_slice())) || revoked || expires_at.is_some_and(|end| end <= now) {
+        let text_fits = text.is_none_or(|text| bool::from(random::sha256(text).as_slice().ct_eq(hash.as_slice())));
+        if !text_fits || revoked || expires_at.is_some_and(|end| end <= now) {
             return Err(AuthRefusal::InvalidToken);
         }
         let Some((role, disabled, superuser)) = account else { return Err(AuthRefusal::InvalidToken) };

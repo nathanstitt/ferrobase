@@ -188,6 +188,13 @@ impl Authenticator for TestAuthenticator {
         Ok(Identity { user: session_user(user.into(), role, kind, mfa), kind, mfa, scopes, binding, expires_at: None, mark })
     }
 
+    /// The binding of a test token is the token text, so its row is the state of that text.
+    fn recheck(&self, binding: &Binding) -> Result<Identity, AuthRefusal> {
+        match binding {
+            Binding::Session(token) | Binding::ApiToken(token) => self.authenticate(token),
+        }
+    }
+
     fn check_actor(&self, mark: &ferrobase_data::CommitMark) -> Result<(), AuthRefusal> {
         if self.state().actors_gone.contains(&mark.session) { Err(AuthRefusal::SessionEnded) } else { Ok(()) }
     }

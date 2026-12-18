@@ -115,7 +115,8 @@ pub struct SettingsPatch {
     /// collections that its server code uses.
     pub app_schema: Option<String>,
     /// The name of the package of [`SettingsPatch::app_schema`] in place of `demo`: a test of the rules of a real package
-    /// gives the name that the package has in an app.
+    /// gives the name that the package has in an app, and a test of a fixture app gives the package that its server code
+    /// writes.
     pub app_package: Option<String>,
     /// The directory of the mail templates of the app (`<app>/mail/`), over the defaults.
     pub mail_dir: Option<std::path::PathBuf>,
@@ -160,6 +161,12 @@ impl SettingsPatch {
     pub fn app_package(mut self, name: &str) -> SettingsPatch {
         self.app_package = Some(name.to_string());
         self
+    }
+
+    /// The patch with `schema` (compiled JSON) as the package `package`.
+    #[must_use]
+    pub fn app_package_schema(self, package: &str, schema: &str) -> SettingsPatch {
+        self.app_package(package).app_schema(schema)
     }
 
     /// The patch with one more flag.
@@ -1105,7 +1112,7 @@ fn open_database_with(
     let mut schema = Schema::from_compiled(&PackageName::core(), &core).expect("the core schema");
     // One app collection that each signed-in user writes, for the tests of the writes of a socket (the commit marks of
     // impersonation, spec 21): `demo/notes` with a text `title` and rules that allow each user. A patch can give the
-    // schema of the package `demo` instead.
+    // schema of the package `demo` (or of the package that it names) instead.
     let app_schema = patch.app_schema.as_deref().unwrap_or(APP_SCHEMA);
     let package = PackageName::parse(patch.app_package.as_deref().unwrap_or("demo")).expect("a package name");
     let app = Schema::from_compiled(&package, app_schema).expect("the app schema");

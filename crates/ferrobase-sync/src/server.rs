@@ -72,7 +72,6 @@ use tokio_tungstenite::{
     },
 };
 use tracing::{Instrument, Span, field::Empty};
-use zeroize::Zeroizing;
 
 use crate::{
     aggregates::{LiveAggregate, Rerun, rerun_result},
@@ -1790,15 +1789,14 @@ pub(crate) struct Session {
     pub(crate) user: User,
     /// The kind of the session of the `hello` token.
     pub(crate) kind: SessionKind,
-    /// The session or the API token of the `hello` token.
+    /// The session or the API token of the `hello` token. A call takes it for the recheck of the caller before each of its
+    /// writes: the recheck reads the row of the binding, which lives as long as the socket (the `hello` token can end
+    /// first).
     pub(crate) binding: Binding,
     /// The scopes of an API token; `None` for a session (1c spec section 9.2).
     pub(crate) scopes: Option<Scopes>,
     /// The mark of each write of an impersonation session (1c spec section 21); `None` else.
     pub(crate) mark: Option<CommitMark>,
-    /// The `hello` token. The socket closes at the token's expiry, so it is valid for the life of the connection: a call
-    /// takes it for the recheck of the caller before each of its writes (the check of the routes).
-    pub(crate) token: Zeroizing<String>,
     /// The highest commit number that this connection has seen or that `ready` covered.
     pub(crate) last_commit: u64,
     /// The sequence number of `ready`. A `since` at or above it came from a frame of this connection, so it
@@ -2714,7 +2712,7 @@ impl Connection {
             user: session.user.clone(),
             scopes: session.scopes,
             mark: session.mark.clone(),
-            token: session.token.clone(),
+            binding: session.binding.clone(),
         };
         // A panic of the call future is caught here: the client gets `server_error` with a fixed message.
         let running = std::panic::AssertUnwindSafe(calls.call(request)).catch_unwind();
@@ -2836,7 +2834,6 @@ impl Connection {
         // A revoke between the read of the session and the join of the index finds no connection: the count of revokes,
         // read before the session and again at the join, shows it (1c spec section 9.4).
         let revokes = self.hub.revokes();
-        let kept_token = Zeroizing::new(token.clone());
         let (mut user, mut kind, mut mfa, mut scopes, binding, mut expires_at, mut mark) = match self.identity_of(token.clone()).await {
             Ok(identity) => identity_parts(identity),
             Err(refusal) => return refusal,
@@ -2908,7 +2905,6 @@ impl Connection {
             binding,
             scopes,
             mark,
-            token: kept_token,
             last_commit: seq,
             ready_seq: seq,
             resumed,

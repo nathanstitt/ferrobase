@@ -35,7 +35,7 @@ use ferrobase_js::{
     BodyEnd, CHUNK_BYTES, CallerCheck, CallerGone, Pool, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest,
     RouteResponse, RouteResponseBody, RouteScopes,
 };
-use ferrobase_sync::auth::{AuthRefusal, Authenticator, Identity};
+use ferrobase_sync::auth::{AuthRefusal, Authenticator, Binding, Identity};
 use futures_util::StreamExt;
 use http_body_util::{BodyStream, StreamBody};
 use hyper::body::Frame;
@@ -233,10 +233,16 @@ impl RouteCaller for AuthRouteCaller {
     }
 }
 
-/// The recheck of the caller of `token`, as a route runs it before each write. A function that a socket calls uses it too,
-/// with the `hello` token of the connection.
-pub(crate) fn recheck_of(authenticator: Arc<dyn Authenticator>, token: Zeroizing<String>) -> Recheck {
+/// The recheck of the caller of `token`, as a route runs it before each write.
+fn recheck_of(authenticator: Arc<dyn Authenticator>, token: Zeroizing<String>) -> Recheck {
     Recheck(Arc::new(TokenCheck { authenticator, token }))
+}
+
+/// The recheck of the caller of a socket connection that is bound to `binding`, before each write of a function that the
+/// connection calls. It reads the row of the binding ([`Authenticator::recheck`]), not the `hello` token: the socket lives
+/// for the session row (or the API token row), and the access token can end before it.
+pub(crate) fn binding_recheck_of(authenticator: Arc<dyn Authenticator>, binding: Binding) -> Recheck {
+    Recheck(Arc::new(BindingCheck { authenticator, binding }))
 }
 
 fn route_identity(identity: Identity, recheck: Option<Recheck>) -> RouteIdentity {
@@ -253,17 +259,33 @@ struct TokenCheck {
 
 impl CallerCheck for TokenCheck {
     fn check(&self) -> Result<RouteIdentity, CallerGone> {
-        self.authenticator.authenticate(&self.token).map(|identity| route_identity(identity, None)).map_err(|refusal| match refusal {
-            // A fault of the read says nothing about the caller: the write is refused, and the session is not ended.
-            AuthRefusal::Storage(detail) => {
-                tracing::error!(%detail, "the recheck of the caller could not read its session");
-                CallerGone::Fault
-            }
-            AuthRefusal::Busy => CallerGone::Fault,
-            AuthRefusal::InvalidToken | AuthRefusal::TokenExpired | AuthRefusal::SessionEnded | AuthRefusal::UserDisabled => {
-                CallerGone::Ended
-            }
-        })
+        self.authenticator.authenticate(&self.token).map(|identity| route_identity(identity, None)).map_err(gone_of)
+    }
+}
+
+/// The caller of a socket connection as it is now, from the row of its binding. Each refusal is a caller that is gone, as
+/// for [`TokenCheck`].
+struct BindingCheck {
+    authenticator: Arc<dyn Authenticator>,
+    binding: Binding,
+}
+
+impl CallerCheck for BindingCheck {
+    fn check(&self) -> Result<RouteIdentity, CallerGone> {
+        self.authenticator.recheck(&self.binding).map(|identity| route_identity(identity, None)).map_err(gone_of)
+    }
+}
+
+/// Why a recheck refused the caller: a fault of the read says nothing about the caller (the write is refused, and the
+/// session is not ended); each other refusal is a caller that is gone.
+fn gone_of(refusal: AuthRefusal) -> CallerGone {
+    match refusal {
+        AuthRefusal::Storage(detail) => {
+            tracing::error!(%detail, "the recheck of the caller could not read its session");
+            CallerGone::Fault
+        }
+        AuthRefusal::Busy => CallerGone::Fault,
+        AuthRefusal::InvalidToken | AuthRefusal::TokenExpired | AuthRefusal::SessionEnded | AuthRefusal::UserDisabled => CallerGone::Ended,
     }
 }
 
