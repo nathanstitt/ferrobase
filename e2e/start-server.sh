@@ -56,6 +56,8 @@ status=0
 # The invite link opens the example's invite page (e2e/invite.spec.ts). A mail template has the origin of the public
 # URL (1c spec 15.2).
 set -- --set "auth.urls.invite=http://127.0.0.1:$PORT/invite#token={token}" "$@"
-env -i HOME="$TEST_HOME" XDG_RUNTIME_DIR="$TEST_HOME/run" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --public-url "http://127.0.0.1:$PORT" "$@" || status=$?
+# The settings of the package notes that its help reads (e2e/packages.spec.ts): the value of the help token
+# `{{notes-host}}`, and the condition that hides the topic `Tips`.
+env -i HOME="$TEST_HOME" XDG_RUNTIME_DIR="$TEST_HOME/run" PATH="$EMPTY" FERROBASE_PKG_NOTES_HOST=notes.e2e.test FERROBASE_PKG_NOTES_HIDE_TIPS=true "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --public-url "http://127.0.0.1:$PORT" "$@" || status=$?
 echo "error: the server exited with status $status ($ROOT/target/release/ferrobase)" >&2
 exit "$status"

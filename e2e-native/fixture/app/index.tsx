@@ -67,6 +67,9 @@ export default function Home() {
             <Link testID="go-queue" href="/queue">
                 <Text>Queue</Text>
             </Link>
+            <Link testID="go-packages" href="/packages">
+                <Text>Packages</Text>
+            </Link>
         </View>
     )
 }

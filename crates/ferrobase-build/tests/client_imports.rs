@@ -512,3 +512,68 @@ async fn a_missing_export_of_a_linked_package_is_an_error() {
         assert!(errors.iter().any(|d| d.code == "missing_export"), "{mode:?}: {errors:#?}");
     }
 }
+
+/// A stand-in `react` (and `react-dom`) in `dir/node_modules` whose exports are the markers `MARKER_<who>_…`.
+fn fake_react(dir: &Path, who: &str) {
+    let modules = dir.join("node_modules");
+    write(
+        &modules,
+        "react/package.json",
+        "{\"name\": \"react\", \"version\": \"19.3.0\", \"exports\": {\".\": \"./index.js\", \"./jsx-runtime\": \"./jsx-runtime.js\", \"./compiler-runtime\": \"./compiler-runtime.js\"}}",
+    );
+    // React Compiler is on by default, and it needs this module of the app's React.
+    write(&modules, "react/compiler-runtime.js", "export function c(size) { return new Array(size) }\n");
+    write(&modules, "react/index.js", &format!("export const version = 'MARKER_{who}_REACT'\n"));
+    write(&modules, "react/jsx-runtime.js", &format!("export const jsx = 'MARKER_{who}_JSX'\n"));
+    write(&modules, "react-dom/package.json", "{\"name\": \"react-dom\", \"version\": \"19.3.0\", \"main\": \"index.js\"}");
+    write(&modules, "react-dom/index.js", &format!("export const version = 'MARKER_{who}_DOM'\n"));
+}
+
+/// One copy of React: an npm package that the app links from a directory outside the app (a client linked from its
+/// source, with its dev dependencies installed) has a `react` of its own; its imports of `react`, `react/jsx-runtime`
+/// and `react-dom` get the app's packages, as a file of the app does. A second copy would break each hook of the
+/// package (its `useContext` has no renderer). The web fixture has stand-ins; the native fixture has the real React.
+#[tokio::test]
+async fn a_linked_package_gets_the_react_of_the_app() {
+    // Each mode runs, so a failure names every engine that has two copies.
+    let mut two_copies = Vec::new();
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        let web = matches!(mode, Mode::Web | Mode::DevWeb);
+        if web {
+            fake_react(root, "APP");
+        }
+        let outside = tempfile::tempdir().unwrap();
+        let widget = outside.path().canonicalize().unwrap().join("widget");
+        fake_react(&widget, "OWN_COPY");
+        write(&widget, "package.json", "{\"name\": \"widget\", \"main\": \"index.js\"}");
+        // The native fixture's `react-dom` is the real one, which a native bundle does not take.
+        let dom = if web { "import { version as dom } from 'react-dom'\n" } else { "const dom = ''\n" };
+        write(
+            &widget,
+            "index.js",
+            &format!(
+                "import {{ version }} from 'react'\nimport {{ jsx }} from 'react/jsx-runtime'\n{dom}export const widget = [version, jsx, dom, 'MARKER_WIDGET']\n"
+            ),
+        );
+        std::os::unix::fs::symlink(&widget, root.join("node_modules/widget")).unwrap();
+        write(
+            root,
+            "packages/notes/routes/index.tsx",
+            "import { widget } from 'widget'\nexport default function Index() { return String(widget) }\n",
+        );
+        let text = built(mode, root, vec![package(root, "notes", false, &[])]).await;
+        assert!(text.contains("MARKER_WIDGET"), "{mode:?}: the package is not in the output");
+        if text.contains("MARKER_OWN_COPY") {
+            two_copies.push(mode);
+            continue;
+        }
+        if web {
+            for marker in ["MARKER_APP_REACT", "MARKER_APP_JSX", "MARKER_APP_DOM"] {
+                assert!(text.contains(marker), "{mode:?}: {marker} is not in the output");
+            }
+        }
+    }
+    assert!(two_copies.is_empty(), "the output has the package's own copy of React: {two_copies:?}");
+}

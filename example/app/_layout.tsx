@@ -1,8 +1,10 @@
+import { FerrobaseProvider } from '@ferrobase/client/react'
 import { Slot, usePathname } from 'one'
 import { useSyncExternalStore } from 'react'
 import { StyleSheet, Text, View } from 'react-native'
 import { auth } from '../lib/auth'
-import { DbContext, dbFor } from '../lib/db'
+import { type Db, DbContext, dbFor } from '../lib/db'
+import { PackageNav } from '../lib/package-nav'
 import SignIn from './sign-in'
 
 // The lab page of React Compiler reads no data, so it shows with no user (e2e/react-compiler.spec.ts). The invite page
@@ -40,9 +42,18 @@ export default function Layout() {
     if (OPEN_PATHS.has(pathname)) return <Slot />
     if (signingOut) return <SigningOut />
     if (userId === null) return <SignIn />
+    return <SignedIn db={dbFor(userId)} />
+}
+
+// The pages of a signed-in user: the shell's pages read the `Db`; the routes and screens of the packages read the
+// provider's value (the same connection and collections). The nav bar is on each of these pages.
+function SignedIn({ db }: { db: Db }) {
     return (
-        <DbContext value={dbFor(userId)}>
-            <Slot />
+        <DbContext value={db}>
+            <FerrobaseProvider value={db.context}>
+                <PackageNav />
+                <Slot />
+            </FerrobaseProvider>
         </DbContext>
     )
 }

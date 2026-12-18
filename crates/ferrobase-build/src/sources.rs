@@ -142,6 +142,22 @@ pub(crate) fn package_name(specifier: &str) -> Option<&str> {
     }
 }
 
+/// The packages of which a client build has one copy: React and its renderers. Two copies of React break each hook
+/// of the code that imports the second one (its `useContext` has no renderer).
+const ONE_COPY_PACKAGES: [&str; 3] = ["react", "react-dom", "react-native"];
+
+/// The importer from which a build resolves `specifier`, so that it has one copy of React: `<app>/package.json` for a
+/// bare import of `react`, `react-dom` or `react-native` (or a path in one, `react/jsx-runtime`) from a real file
+/// outside the app. Such a file is in a package that the app links from another directory (a client linked from its
+/// source, a package directory or a companion in a sibling repository), which can have its own copy below it, as
+/// a dev dependency. `None` for each other import: it resolves from its importer.
+pub(crate) fn one_copy_origin(app: &Path, importer: &str, specifier: &str) -> Option<String> {
+    let file = importer.split_once('?').map_or(importer, |(file, _)| file);
+    let outside = !file.starts_with('\0') && Path::new(file).is_absolute() && !Path::new(file).starts_with(app);
+    let one_copy = package_name(specifier).is_some_and(|name| ONE_COPY_PACKAGES.contains(&name));
+    (outside && one_copy).then(|| app.join("package.json").display().to_string())
+}
+
 /// Why a client build refuses an import of a virtual module (`virtual_importer`).
 pub(crate) const VIRTUAL_IMPORTER_REASON: &str =
     "an import inside a virtual module would skip the read rule; put the code in a file of the app and import it from there";

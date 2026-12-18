@@ -593,20 +593,24 @@ impl Plugin for OneEntryPlugin {
         let (path, query) = split_query(args.specifier);
         let url_form = query == "url" && (extension(path) == "css" || is_asset_extension(&extension(path)));
         let specifier = if url_form { path } else { args.specifier };
-        let mut resolution = ctx.resolve(specifier, Some(importer), Some(options)).await?;
+        // One copy of React: a file outside the app gets the app's `react`, `react-dom` and `react-native`.
+        let one_copy = crate::sources::one_copy_origin(&self.app, importer, specifier);
+        let mut resolution = ctx.resolve(specifier, Some(one_copy.as_deref().unwrap_or(importer)), Some(options)).await?;
         // Ruling 8: a file of a package that is a link to a place outside the app has no `node_modules` above it, so its
         // bare imports resolve from the app, as they do for a file of the app. The plugin then gives the result itself,
         // because Rolldown would resolve the import from the importer again and fail.
-        let from_app = resolution.is_err()
+        let retry = one_copy.is_none()
+            && resolution.is_err()
             && app_code
             && !Path::new(importer).starts_with(&self.app)
             && crate::sources::package_name(specifier).is_some();
-        if from_app {
+        if retry {
             let origin = self.app.join("package.json").display().to_string();
             let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
             resolution = ctx.resolve(specifier, Some(&origin), Some(options)).await?;
         }
-        let from_app = from_app && resolution.is_ok();
+        // The plugin gives each result that it resolved from the app itself.
+        let from_app = (retry || one_copy.is_some()) && resolution.is_ok();
         if let Ok(resolved) = &resolution {
             self.record(importer, args.specifier, resolved.id.as_str());
         }

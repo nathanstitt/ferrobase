@@ -1,0 +1,26 @@
+# The client parts of the fixture's package `notes` (plan 4e, Task 14; app/packages.tsx): the nav entry of
+# `ferrobase:packages`, the first help topic (its title, its image, and its body with `{{server-host}}` replaced by
+# ${HOST}, the host of the runner's server as the device reaches it), and the package's route `/notes/hello` inside the
+# root layout, which reads the provider of `@ferrobase/client/react`.
+appId: ${APP_ID}
+---
+- clearState
+- runFlow: open.yaml
+- tapOn:
+    id: "go-packages"
+- assertVisible:
+    id: "help-title"
+    text: "Intro"
+- assertVisible:
+    id: "help-image-0"
+- assertVisible:
+    id: "help-host"
+    text: "Server: ${HOST}\\."
+- tapOn:
+    id: "nav-notes"
+- assertVisible:
+    id: "notes-hello"
+- assertVisible:
+    id: "notes-hello-user"
+    text: "no user"
+- runFlow: mark.yaml

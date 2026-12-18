@@ -651,8 +651,14 @@ impl Plugin for NativePlugin {
             return Err(self.fail(format!("{file}\0{}", args.specifier), BuildError::NativeAsset { file, reason }));
         }
         // uniwind's Metro wrapper resolves each `uniwind` request from the app (`uniwind::native_resolve`).
-        let pinned = self.uniwind.is_some() && is_uniwind_request(args.specifier);
-        let pinned_origin = pinned.then(|| Uniwind::request_origin(&self.app).display().to_string());
+        let uniwind_pinned = self.uniwind.is_some() && is_uniwind_request(args.specifier);
+        // One copy of React: a file outside the app gets the app's `react`, `react-dom` and `react-native`.
+        let pinned_origin = if uniwind_pinned {
+            Some(Uniwind::request_origin(&self.app).display().to_string())
+        } else {
+            crate::sources::one_copy_origin(&self.app, importer, args.specifier)
+        };
+        let pinned = pinned_origin.is_some();
         let origin = pinned_origin.as_deref().unwrap_or(importer);
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
         let resolution = match ctx.resolve(args.specifier, Some(origin), Some(options)).await? {
@@ -706,7 +712,7 @@ impl Plugin for NativePlugin {
                 // Rolldown would resolve the request again from the importer, not from the app.
                 Ok((pinned || from_app).then(|| HookResolveIdOutput::from_resolved_id(resolved)))
             }
-            Err(error) if pinned && !self.is_client_code(importer) => Err(self.fail(
+            Err(error) if uniwind_pinned && !self.is_client_code(importer) => Err(self.fail(
                 format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier),
                 BuildError::Uniwind {
                     reason: format!(

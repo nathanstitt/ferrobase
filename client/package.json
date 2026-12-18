@@ -40,10 +40,14 @@
     "peerDependencies": {
         "@tanstack/db": "1.0.0-rc.1.6",
         "react": "19.3.0",
+        "react-dom": "19.3.0",
         "react-native-keychain": "11.0.0"
     },
     "peerDependenciesMeta": {
         "react": {
+            "optional": true
+        },
+        "react-dom": {
             "optional": true
         },
         "react-native-keychain": {
