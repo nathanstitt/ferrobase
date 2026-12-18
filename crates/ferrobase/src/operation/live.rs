@@ -27,9 +27,10 @@ use serde_json::{Value, json};
 
 #[cfg(feature = "test-support")]
 use super::fault::{self, OpFault, TEST_GATE};
+use super::npm;
 use super::request::{Actor, OpKind, OpRefused, OpRequest, Spec, parse_grants};
 use super::steps::{
-    DirSettings, MemoryCheck, OPS_LIST_LIMIT, Planned, free_memory, hold_work, memory_check, plan_step, step_error, step_line,
+    DirSettings, MemoryCheck, OPS_LIST_LIMIT, Planned, free_memory, hold_work, memory_check, plan_step, step_error, step_line, trim_after,
 };
 use crate::{
     backend::{self, Services},
@@ -407,6 +408,7 @@ impl Operations {
             registry: dir.registry.clone(),
             auth: dir.auth.clone(),
             env_values: dir.env_values.clone(),
+            stop: Some(self.stop.subscribe()),
         }
     }
 
@@ -663,6 +665,7 @@ impl Operations {
     async fn run_task(&self, task: Task) {
         let Task { context, planned, id, request, dir, guard, native } = task;
         let ops_dir = self.ops_dir(&id);
+        let npm_work = planned.npm_source.is_some();
         let (state, error) = self.steps(&context, planned, &id, &request, &dir, native).await;
         // Only an operation whose swap did not run (`failed`) leaves its build output unused: after the swap (`done`, and
         // `done_with_errors` after the commit) the live site serves from it and owns it (I2 of the review of Task 12).
@@ -680,6 +683,11 @@ impl Operations {
         }
         if let Some(error) = &error {
             tracing::error!(operation = %id, code = %error["code"].as_str().unwrap_or_default(), "operation_failed");
+        }
+        // Under the one-run mutex, after the drain of the old pool (ruling 17 of plan 4g): the tree of the lock rows that the
+        // database holds now comes back (the last good state after a failure), then what no row names is deleted.
+        if npm_work {
+            trim_after(&self.parts.app_dir, &self.parts.data);
         }
         drop(guard);
         drop(context);
@@ -728,6 +736,30 @@ impl Operations {
                 }
             }
         };
+
+        // Step 2 of an npm operation (ruling 17 of plan 4g): the tarball of each new lock row goes in the store, then the
+        // module tree and the links of the new set are made. The source ends a fetch at the stop of `serve` (ruling 51 of
+        // plan 4c). Neither runs as a future that the stop drops: a blocking write of the store or of the tree that went on
+        // after the stop could run beside the trim at the end of the task.
+        if let (Some(source), Some(npm_plan)) = (&planned.npm_source, &planned.npm) {
+            if let Err(message) = record("fetch").await {
+                return failed("storage", "fetch", message);
+            }
+            let fetched = npm::fetch_npm(source, npm_plan).await;
+            if *self.stop.borrow() {
+                return failed("stopped", "fetch", "the server stopped during the operation".to_string());
+            }
+            if let Err(refused) = fetched {
+                return failed(&refused.code, "fetch", refused.message);
+            }
+            step_line(id, "fetch", "ok");
+            if let Err(message) = record("build").await {
+                return failed("storage", "build", message);
+            }
+            if let Err(error) = npm::build_npm(source, npm_plan).await {
+                return failed("build_failed", "build", format!("{error:#}"));
+            }
+        }
 
         // Step 3: the web files and the server bundle of the new set.
         let built = self.until_stop("build", async {

@@ -204,9 +204,15 @@ pub(crate) struct DirSettings {
     pub(crate) registry: ferrobase_config::Registry,
     pub(crate) auth: ferrobase_auth::settings::AuthSettings,
     pub(crate) env_values: ferrobase_auth::secrets::EnvValues,
+    /// The stop of `serve` (ruling 51 of plan 4c): an npm fetch of the plan and of step 2 ends at it. `None` with no server.
+    pub(crate) stop: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
-fn dir_settings(app_dir: &Path, data: &Path) -> anyhow::Result<DirSettings> {
+/// The settings of the data directory `data` with the app `app_dir`, as an operation with no server reads them.
+///
+/// # Errors
+/// A setting that does not read or is refused.
+pub(crate) fn dir_settings(app_dir: &Path, data: &Path) -> anyhow::Result<DirSettings> {
     let registry = crate::serve_settings::registry()?;
     // An operation sends no mail and makes no link: the auth service of the hold needs a public URL, and no answer has it.
     let start = AuthStart { flags: vec![("http.publicUrl".to_string(), "http://127.0.0.1:1".to_string())], ..AuthStart::default() };
@@ -221,7 +227,7 @@ fn dir_settings(app_dir: &Path, data: &Path) -> anyhow::Result<DirSettings> {
     };
     let (auth, env_values) = crate::load_auth_settings(layers.clone(), &registry)?;
     let timer = crate::hook_timer(&settings);
-    Ok(DirSettings { server_code: settings.server_code, files: settings.files, timer, layers, registry, auth, env_values })
+    Ok(DirSettings { server_code: settings.server_code, files: settings.files, timer, layers, registry, auth, env_values, stop: None })
 }
 
 /// The Rust packages of the binary. With the feature `test-support`, `FERROBASE_TEST_WITHOUT_RUST_PACKAGE` (read at each
@@ -618,11 +624,20 @@ pub(crate) fn trim_after(app_dir: &Path, data: &Path) {
 
 /// The source of the registries of an operation: the settings of the data directory, and the tokens (ruling 14).
 fn open_npm_source(app_dir: &Path, data: &Path, dir: &DirSettings) -> Result<NpmSource, OpRefused> {
-    let secrets = crate::npm_source::npm_secrets(data, &dir.layers, &dir.env_values)
-        .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "storage"))?;
-    let settings = NpmSettings::resolve(&dir.layers, &dir.registry, secrets, dir.server_code.fetch_allow_cidr.clone())
-        .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "invalid_config"))?;
-    NpmSource::new(data, app_dir, settings).map_err(|error| OpRefused::new("plan_internal_error", format!("{error:#}")))
+    let settings = npm_settings(data, dir).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "invalid_config"))?;
+    let source = NpmSource::new(data, app_dir, settings).map_err(|error| OpRefused::new("plan_internal_error", format!("{error:#}")))?;
+    if let Some(stop) = &dir.stop {
+        source.stop_at(stop.clone());
+    }
+    Ok(source)
+}
+
+/// The npm settings of the data directory `data` with the settings `dir` (ruling 14 of plan 4g).
+///
+/// # Errors
+/// The stored secrets cannot be read, or a setting is refused.
+pub(crate) fn npm_settings(data: &Path, dir: &DirSettings) -> anyhow::Result<NpmSettings> {
+    crate::npm_source::settings_of(data, &dir.layers, &dir.registry, &dir.env_values, dir.server_code.fetch_allow_cidr.clone())
 }
 
 /// Step 1: the plan on a read-only open, with every refusal (ruling 25). `rust` is the Rust packages of the binary. An
@@ -669,13 +684,9 @@ async fn plan_inner(
     })?;
     let mut asked = asked(app_dir, data, request, &rows, &rust).await?;
     let mut npm_work: Option<(NpmSource, Option<NpmPlan>)> = None;
+    // On a running server the caller holds the one-run mutex from here to the trim (rulings 17 and 18 of plan 4g), also for
+    // a dry run; the hold compares the lock rows that the plan read (`NpmPlan::locked`) with the table.
     if npm::involves_npm(request, &rows) {
-        if memory == MemoryCheck::AtLoad {
-            return Err(OpRefused::new(
-                "npm_operation_later",
-                "a package operation from npm runs with no server in this version: stop the server and run the command again",
-            ));
-        }
         let source = off_the_workers(|| open_npm_source(app_dir, data, dir))?;
         *with_npm = true;
         let plan = npm::plan_npm(&source, request, &rows, &rust).await.map_err(|refusal| npm::refused_of(&refusal))?;

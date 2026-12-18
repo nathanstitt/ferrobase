@@ -4,17 +4,17 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
 use anyhow::Context;
 use ferrobase_config::{Layers, Registry as SettingsRegistry};
-use ferrobase_data::package_lock::LockRow;
+use ferrobase_data::{PackageName, package_lock::LockRow};
 use ferrobase_packages::{
     manifest::{CompiledManifest, ManifestError},
     npm::{
-        FetchError, HttpRegistry, Integrity, Metadata, NpmError, NpmName, Packument, Registry, Request, Store, StoreError, UnpackLimits,
-        VersionMeta,
+        EdgeTarget, FetchError, HttpRegistry, Integrity, Metadata, Modules, NpmError, NpmName, NpmRange, NpmVersion, Packument, Registry,
+        Request, Store, StoreError, UnpackLimits, VersionMeta, parse_edges,
     },
     solve::{Chosen, ChosenReason, NpmCandidate, SolveError, SolveIndex},
     version::PackageVersion,
@@ -69,7 +69,12 @@ struct Inner {
     handle: tokio::runtime::Handle,
     packuments: Mutex<BTreeMap<String, Arc<Packument>>>,
     manifests: Mutex<BTreeMap<(String, String), CompiledManifest>>,
+    /// The stop of `serve`: a fetch that runs when it comes ends with `stopped` (ruling 51 of plan 4c).
+    stop: OnceLock<tokio::sync::watch::Receiver<bool>>,
 }
+
+/// The code of a fetch that the stop of `serve` ended.
+pub(crate) const STOPPED: &str = "stopped";
 
 impl std::fmt::Debug for NpmSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -134,7 +139,30 @@ impl NpmSource {
                 handle,
                 packuments: Mutex::new(BTreeMap::new()),
                 manifests: Mutex::new(BTreeMap::new()),
+                stop: OnceLock::new(),
             }),
+        })
+    }
+
+    /// From now on, a fetch of this source (and of each clone) ends with the code `stopped` when `stop` turns true: the
+    /// stop of `serve` cancels the plan and the fetch step of a live operation (ruling 51 of plan 4c). A second call keeps
+    /// the first receiver.
+    pub fn stop_at(&self, stop: tokio::sync::watch::Receiver<bool>) {
+        let _ = self.inner.stop.set(stop);
+    }
+
+    /// Waits for `work` on the runtime of the source, or for the stop of `serve`, whichever comes first. Blocks.
+    fn fetch<T>(&self, work: impl Future<Output = Result<T, FetchError>>) -> Result<T, FetchError> {
+        let Some(stop) = self.inner.stop.get() else { return self.inner.handle.block_on(work) };
+        let mut stop = stop.clone();
+        self.inner.handle.block_on(async move {
+            tokio::select! {
+                biased;
+                Ok(_) = stop.wait_for(|stopped| *stopped) => {
+                    Err(FetchError { code: STOPPED, message: "the server stopped during the fetch".to_string() })
+                }
+                done = work => done,
+            }
         })
     }
 
@@ -164,7 +192,7 @@ impl NpmSource {
         if let Some(found) = locked(&self.inner.packuments).get(name.as_str()) {
             return Ok(found.clone());
         }
-        let bytes = self.inner.handle.block_on(self.inner.registry.packument(name))?;
+        let bytes = self.fetch(self.inner.registry.packument(name))?;
         let packument = Arc::new(Packument::parse(&bytes, name).map_err(|error| FetchError { code: error.code, message: error.message })?);
         locked(&self.inner.packuments).insert(name.as_str().to_string(), packument.clone());
         Ok(packument)
@@ -179,7 +207,7 @@ impl NpmSource {
         if self.inner.store.contains(integrity) {
             return Ok(self.inner.store.entry_dir(integrity));
         }
-        let bytes = self.inner.handle.block_on(self.inner.registry.tarball(name, url)).map_err(|error| fetch_error(&error))?;
+        let bytes = self.fetch(self.inner.registry.tarball(name, url)).map_err(|error| fetch_error(&error))?;
         self.inner.store.put(integrity, &bytes, &self.inner.limits).map_err(|error| store_error(&error))
     }
 
@@ -232,6 +260,157 @@ impl Metadata for NpmSource {
     fn packument(&mut self, name: &NpmName) -> Result<Arc<Packument>, FetchError> {
         self.read_packument(name)
     }
+}
+
+/// What a refill of the store did (ruling 19 of plan 4g).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RefillReport {
+    /// The `name@version` of each lock row whose tarball the refill put in the store, in the order of the lock.
+    pub fetched: Vec<String>,
+    /// The warnings of the check of the pins: an `app` edge whose pin is outside the range of the edge.
+    pub warnings: Vec<String>,
+}
+
+/// The npm settings of a data directory: the settings of `layers` and the tokens (ruling 14).
+///
+/// # Errors
+/// `storage` when the stored secrets cannot be read; the refusal of a setting (`npm_registry_not_tls`, ...).
+pub(crate) fn settings_of(
+    data: &Path,
+    layers: &Layers,
+    registry: &SettingsRegistry,
+    env_values: &ferrobase_auth::secrets::EnvValues,
+    allow: Vec<ipnet::IpNet>,
+) -> anyhow::Result<NpmSettings> {
+    let secrets = npm_secrets(data, layers, env_values)?;
+    NpmSettings::resolve(layers, registry, secrets, allow)
+}
+
+/// The refill of the store at a start and in `ferrobase package fetch` (ruling 19 of plan 4g). On a read-only open, it reads
+/// `_package_lock` and the operator rows from npm; it puts the tarball of each lock row whose store entry is not there in
+/// the store (from the `resolved` URL of the row, checked against the integrity of the row, with the token that the URL
+/// chooses); then it makes the module tree of the lock and the link `sources/<package>/<version>` of each operator row from
+/// npm again, and checks each `app` edge against the pins of the app. It writes nothing to the database. `settings` is called
+/// only when a tarball must be fetched. The caller holds the lock of the data directory, before any write of the start.
+///
+/// # Errors
+/// `package_store_missing` with each name, version and fetch code; `npm_pin_missing`; a tree that cannot be made; a
+/// database that cannot be read.
+pub(crate) async fn refill_store(
+    data: &Path,
+    app: &Path,
+    settings: impl FnOnce() -> anyhow::Result<NpmSettings>,
+) -> anyhow::Result<RefillReport> {
+    let (data, app) = (data.to_path_buf(), app.to_path_buf());
+    let read = data.clone();
+    let (lock, operator) = tokio::task::spawn_blocking(move || installed_npm(&read)).await??;
+    if lock.is_empty() && operator.is_empty() {
+        return Ok(RefillReport::default());
+    }
+    let open = data.clone();
+    let store = tokio::task::spawn_blocking(move || Store::open(&open)).await??;
+    let missing: Vec<LockRow> =
+        lock.iter().filter(|row| !Integrity::parse(&row.integrity).is_ok_and(|integrity| store.contains(&integrity))).cloned().collect();
+    let mut report = RefillReport::default();
+    if !missing.is_empty() {
+        let source = NpmSource::new(&data, &app, settings()?)?;
+        report.fetched = tokio::task::spawn_blocking(move || fetch_missing(&source, &missing)).await??;
+    }
+    report.warnings = tokio::task::spawn_blocking(move || make_tree(&data, &app, &lock, &operator)).await??;
+    Ok(report)
+}
+
+/// An operator package from npm: its package name, its npm name and its version.
+type NpmOperator = (PackageName, NpmName, NpmVersion);
+
+/// The rows of `_package_lock` and the operator rows of `_packages` from npm, on a read-only open. Blocks.
+fn installed_npm(data: &Path) -> anyhow::Result<(Vec<LockRow>, Vec<NpmOperator>)> {
+    use crate::operation::record::{has_table, read_only};
+    let Some(conn) = read_only(data)? else { return Ok((Vec::new(), Vec::new())) };
+    let lock = if has_table(&conn, "_package_lock")? { ferrobase_data::package_lock::lock_rows_on(&conn)? } else { Vec::new() };
+    let rows = if has_table(&conn, "_packages")? { ferrobase_data::packages::rows_on(&conn)? } else { Vec::new() };
+    let mut operator = Vec::new();
+    for row in rows.iter().filter(|row| crate::operation::npm::is_operator_npm(row)) {
+        let npm = crate::operation::npm::npm_of(row).unwrap_or_default();
+        let parsed = (PackageName::parse(&row.name).ok(), NpmName::parse(&npm).ok(), NpmVersion::parse(&row.version).ok());
+        let (Some(package), Some(npm), Some(version)) = parsed else {
+            anyhow::bail!("the operator row of {:?} names {:?} at {:?}, which is not an npm package version", row.name, npm, row.version);
+        };
+        operator.push((package, npm, version));
+    }
+    Ok((lock, operator))
+}
+
+/// Puts the tarball of each row of `missing` in the store, with its integrity checked. Gives the `name@version` of each.
+/// Blocks.
+///
+/// # Errors
+/// `package_store_missing`, with each row that failed and its code.
+fn fetch_missing(source: &NpmSource, missing: &[LockRow]) -> anyhow::Result<Vec<String>> {
+    let (mut fetched, mut failures) = (Vec::new(), Vec::new());
+    for row in missing {
+        let label = format!("{}@{}", row.name, row.version);
+        let put = NpmName::parse(&row.name)
+            .and_then(|name| Ok((name, Integrity::parse(&row.integrity)?)))
+            .map_err(|error| npm_error(&error))
+            .and_then(|(name, integrity)| source.put_tarball(&name, &integrity, &row.resolved));
+        match put {
+            Ok(_) => {
+                tracing::info!(name = %row.name, version = %row.version, "npm_store_refill");
+                fetched.push(label);
+            }
+            Err(error) => failures.push(format!("{label}: {}: {}", error.code, error.text)),
+        }
+    }
+    if !failures.is_empty() {
+        anyhow::bail!(
+            "package_store_missing: the store has no entry of the npm packages that the lockfile names, and the registry did not give them, so nothing was written: {}",
+            failures.join("; ")
+        );
+    }
+    Ok(fetched)
+}
+
+/// The module tree of the lock rows, the link `sources/<package>/<version>` of each operator package from npm, and the
+/// check of each `app` edge against the pins of the app: a pin that is gone stops (`npm_pin_missing`), a pin outside the
+/// range of its edge is a warning. Blocks.
+///
+/// # Errors
+/// The error of the module tree (`npm_pin_missing`, `package_store_missing`, a write that fails), or of a link.
+fn make_tree(data: &Path, app: &Path, lock: &[LockRow], operator: &[NpmOperator]) -> anyhow::Result<Vec<String>> {
+    let store = Store::open(data)?;
+    let modules = Modules::open(data)?;
+    modules.materialize(&store, lock, app).map_err(|error| anyhow::anyhow!("{error}"))?;
+    for (package, npm, version) in operator {
+        modules.link_source(package, version.as_str(), &modules.package_dir(npm, version))?;
+    }
+    let pins = crate::app::npm_pins(app)?;
+    let mut warnings = Vec::new();
+    for row in lock {
+        for text in [&row.dependencies, &row.peers] {
+            for (key, edge) in parse_edges(text).map_err(|error| anyhow::anyhow!("{error}"))? {
+                let target = edge.target(&key);
+                let Some(pin) = pins.iter().find(|pin| edge.to == EdgeTarget::App && pin.name.as_str() == target) else { continue };
+                if NpmRange::parse(&edge.range).is_ok_and(|range| !range.satisfies(&pin.version)) {
+                    let warning = format!(
+                        "npm_pin_out_of_range: {}@{} needs {target} {}, and the app has {target} {}",
+                        row.name,
+                        row.version,
+                        clipped(&edge.range),
+                        pin.version.as_str()
+                    );
+                    tracing::warn!("{warning}");
+                    warnings.push(warning);
+                }
+            }
+        }
+    }
+    Ok(warnings)
+}
+
+/// A text of the database that came from a registry, escaped and clipped to 120 characters for a message.
+fn clipped(text: &str) -> String {
+    text.escape_debug().take(120).collect()
 }
 
 /// The secrets of the npm settings (ruling 14): each from the process environment or the `.env` file (an empty value is

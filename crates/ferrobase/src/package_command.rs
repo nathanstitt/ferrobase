@@ -514,6 +514,56 @@ pub async fn change(data: &Path, grant: &str, kind: crate::grants_command::Grant
     Ok(Outcome { code: 0, stdout, stderr: String::new() })
 }
 
+/// `ferrobase package fetch --data <dir> --app <dir> [--json]` (ruling 19 of plan 4g): the refill of the store that a start
+/// runs, with no server, under the lock of the data directory: each tarball that `_package_lock` names and the store lacks
+/// is fetched (its integrity checked), and the module tree and the links of the npm packages are made again. A server that
+/// holds the directory is `server_running`. Exit 0 with `{fetched, warnings}`; exit 1 for a refusal.
+///
+/// # Errors
+/// A server that does not answer, a data directory that cannot be locked, a setting that does not read.
+pub async fn fetch(data: &Path, app: &Path, json: bool) -> anyhow::Result<Outcome> {
+    use crate::operation::OpRefused;
+    match ferrobase_auth::control::reach(data) {
+        // The lock of every other command: the plain lock goes first, as a second lock of the same file from this process
+        // would not be granted.
+        Ok(ferrobase_auth::control::Reach::Direct(plain)) => drop(plain),
+        Ok(ferrobase_auth::control::Reach::Socket(_)) => {
+            let refusal = OpRefused::new(
+                "server_running",
+                "a server runs on this data directory: its start fills the store; stop it to fetch with no server",
+            );
+            return Ok(refusal_outcome(&refusal, json));
+        }
+        Ok(ferrobase_auth::control::Reach::Unreachable { cause }) => {
+            let cause = cause.map(|text| format!(": {text}")).unwrap_or_default();
+            anyhow::bail!("server_unreachable: a server holds the data directory and its control socket does not answer{cause}")
+        }
+        Err(error) => anyhow::bail!("{}: {}", error.code, error.message),
+    }
+    // Held to the end: no server and no other command runs on the directory while the store and the tree change.
+    let lock = crate::seed_run::off_the_workers(|| {
+        crate::check_data_dir(data, false)?;
+        crate::lock_data_dir(data)
+    })?;
+    let dir = crate::seed_run::off_the_workers(|| crate::operation::steps::dir_settings(app, data))?;
+    let refilled = crate::npm_source::refill_store(data, app, || crate::operation::steps::npm_settings(data, &dir)).await;
+    drop(lock);
+    let report = match refilled {
+        Ok(report) => report,
+        Err(error) => return Ok(refusal_outcome(&OpRefused::of_text(&format!("{error:#}"), "package_store_missing"), json)),
+    };
+    if json {
+        return Ok(Outcome { code: 0, stdout: document(&serde_json::to_value(&report)?), stderr: String::new() });
+    }
+    let mut stdout = String::new();
+    for entry in &report.fetched {
+        stdout.push_str(&format!("fetched {}\n", ferrobase_build::printable(entry)));
+    }
+    stdout.push_str(&format!("{} entries fetched\n", report.fetched.len()));
+    let stderr: String = report.warnings.iter().map(|warning| format!("warning: {}\n", ferrobase_build::printable(warning))).collect();
+    Ok(Outcome { code: 0, stdout, stderr })
+}
+
 /// `ferrobase package ops [id] --data <dir> [--json]`: the record of the operations, through the server or read-only
 /// with no server. With an id: that row with its plan; else the newest rows, newest first.
 ///

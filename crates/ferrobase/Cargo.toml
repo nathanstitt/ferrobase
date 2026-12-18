@@ -46,6 +46,11 @@ required-features = ["test-support"]
 name = "npm_ops"
 required-features = ["test-support"]
 
+# It runs `ferrobase serve` and `ferrobase package` against a `FakeRegistry`, with the faults of the test binary.
+[[test]]
+name = "npm_live"
+required-features = ["test-support"]
+
 [dependencies]
 tracing.workspace = true
 # `json`: `serve --log-format json` (spec 12.2 item 7).
