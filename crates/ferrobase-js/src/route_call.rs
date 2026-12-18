@@ -392,7 +392,7 @@ fn server_error() -> RouteResponse {
 }
 
 /// The answer of ruling 13 for a call that ended with `error` and no head.
-fn answer_of(error: &CallError) -> RouteResponse {
+pub(crate) fn answer_of(error: &CallError) -> RouteResponse {
     let (code, reason, field, message) = match error {
         CallError::Thrown { code: Some(code), reason, field, message, .. } => (code, reason, field, message),
         // The thread of a call that is pinned to its generation ended before the call started, and a table that does not
@@ -433,13 +433,13 @@ fn busy(code: &str, message: &str) -> RouteResponse {
 
 /// True when the end of a call is an answer that the client sees as a fixed text, though the cause is on the server: it
 /// is logged with its full text.
-fn is_server_error(error: &CallError) -> bool {
+pub(crate) fn is_server_error(error: &CallError) -> bool {
     matches!(error, CallError::Recreated(_) | CallError::UnknownJob(_))
         || matches!(answer_of(error), RouteResponse::Error { status: 500, .. })
 }
 
 /// The `error` event of a call that ended with a failure that the client does not see. Its span is the one of the call.
-fn report(error: &CallError) {
+pub(crate) fn report(error: &CallError) {
     let (what, detail, stack) = match error {
         CallError::Thrown { code, message, stack, .. } => {
             ("threw", format!("{}{message}", code.as_deref().map_or(String::new(), |code| format!("{code}: "))), stack.as_str())

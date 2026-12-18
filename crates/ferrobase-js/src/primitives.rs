@@ -618,12 +618,24 @@ fn caller_check(request: &mut Request, caller: &User) {
     }
 }
 
-/// The caller of a route call as it is now, for a request that writes, begins or commits: the identity that
+/// The caller of a route call as it is now, for a request that writes (a record, a raw statement, an enqueue, a KV write), begins or commits: the identity that
 /// [`RouteIdentity::recheck`] reads again. A caller that is gone (its session ended, its user disabled, its actor demoted,
 /// its token ended) gets `session_ended`. `None` for a request that needs no check, and for a call with no caller.
 async fn fresh_caller(outside: &Outside, parsed: &Parsed) -> Result<Option<RouteIdentity>, DbError> {
     let recheck = outside.route.as_ref().and_then(|route| route.caller.as_ref()).and_then(|caller| caller.recheck.clone());
-    let needs = matches!(parsed.request, Request::Begin | Request::Commit | Request::Data(TxRequest::Write { .. }));
+    // Each request that may change data: a record write, a begin, a commit, a raw statement (it may write), an enqueue and
+    // a KV write. A caller that is gone makes none of them, in any view that acts in the call of that caller.
+    let needs = matches!(
+        parsed.request,
+        Request::Begin
+            | Request::Commit
+            | Request::Data(
+                TxRequest::Write { .. }
+                    | TxRequest::Sql { .. }
+                    | TxRequest::Enqueue(_)
+                    | TxRequest::Kv(KvOp::Set { .. } | KvOp::Delete { .. })
+            )
+    );
     let (Some(recheck), true) = (recheck, needs && parsed.view != View::Global) else { return Ok(None) };
     let name = parsed.name.clone();
     blocking(move || {

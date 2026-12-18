@@ -53,7 +53,7 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-const PRELUDE: &str = "import { rpc, reject, db } from 'ferrobase:server'
+const PRELUDE: &str = "import { rpc, reject, db, kv, jobs } from 'ferrobase:server'
 ";
 
 fn schema() -> Schema {
@@ -175,6 +175,15 @@ impl Server {
         self.db
             .read_for_tests(move |conn| conn.query_row("SELECT count(*) FROM \"notes_notes\" WHERE owner = ?1", [owner], |row| row.get(0)))
             .unwrap()
+    }
+
+    fn table_count(&self, table: &str) -> i64 {
+        let sql = match table {
+            "_jobs" => "SELECT count(*) FROM _jobs",
+            "_kv" => "SELECT count(*) FROM _kv",
+            other => panic!("no count statement for {other}"),
+        };
+        self.db.read_for_tests(move |conn| conn.query_row(sql, [], |row| row.get(0))).unwrap()
     }
 }
 
@@ -329,11 +338,40 @@ fn a_throw_is_server_error() {
     let (code, reason, field, message) = thrown(&server.failed("notes.throws", Json::Null));
     assert_eq!(code.as_deref(), Some("server_error"));
     assert_eq!((reason, field), (None, None));
-    assert_eq!(message, "the server could not answer this call");
+    assert_eq!(message, "the server could not answer this request");
     assert!(!message.contains("secret"));
 }
 
-/// R2: `reject` keeps its reason and field; another code keeps its code, and loses reason and field.
+const LEAKS: &str = "
+rpc.define('notes.badSql', async (args, ctx) => { await ctx.admin.db.sql`SELECT * FROM secret_table_name` })
+rpc.define('notes.storage', () => { throw __test.fail('storage', 'disk I/O error at /var/secret/path') })
+rpc.define('notes.denied', () => { throw __test.fail('rule_denied', 'the rule of vault hides this', { field: 'vault' }) })
+rpc.define('notes.unknownCode', () => { throw __test.fail('weird_code', 'internal detail') })
+";
+
+/// R5: an error of the data layer that a function does not catch is `server_error` with the fixed message: no SQLite text,
+/// no table name and no path reaches the client. The same answer as a route gives (one whitelist).
+#[test]
+fn an_uncaught_data_error_is_server_error() {
+    let server = server(LEAKS);
+    for name in ["notes.badSql", "notes.storage", "notes.unknownCode"] {
+        let (code, reason, field, message) = thrown(&server.failed(name, Json::Null));
+        assert_eq!(code.as_deref(), Some("server_error"), "{name}");
+        assert_eq!((reason, field), (None, None), "{name}");
+        assert_eq!(message, "the server could not answer this request", "{name}");
+    }
+}
+
+/// R6: `rule_denied` has the fixed message of a route; the text of the rule does not reach the client.
+#[test]
+fn rule_denied_has_the_fixed_message() {
+    let server = server(LEAKS);
+    let (code, _, _, message) = thrown(&server.failed("notes.denied", Json::Null));
+    assert_eq!(code.as_deref(), Some("rule_denied"));
+    assert_eq!(message, "this request is not permitted");
+}
+
+/// R2: `reject` keeps its reason and field.
 #[test]
 fn reject_keeps_reason_and_field() {
     let server = server(RESULTS);
@@ -342,8 +380,8 @@ fn reject_keeps_reason_and_field() {
         (code.as_deref(), reason.as_deref(), field.as_deref(), message.as_str()),
         (Some("rejected"), Some("min_length"), Some("title"), "too short")
     );
-    let (code, reason, field, _) = thrown(&server.failed("notes.appCode", Json::Null));
-    assert_eq!((code.as_deref(), reason, field), (Some("conflict"), None, None));
+    let (code, reason, field, message) = thrown(&server.failed("notes.appCode", Json::Null));
+    assert_eq!((code.as_deref(), reason.as_deref(), field.as_deref(), message.as_str()), (Some("conflict"), Some("y"), Some("x"), "taken"));
 }
 
 /// R3: `undefined` is `null`.
@@ -360,7 +398,7 @@ fn a_bigint_result_is_server_error() {
     for name in ["notes.bigint", "notes.cycle"] {
         let (code, _, _, message) = thrown(&server.failed(name, Json::Null));
         assert_eq!(code.as_deref(), Some("server_error"), "{name}");
-        assert_eq!(message, "the server could not answer this call", "{name}");
+        assert_eq!(message, "the server could not answer this request", "{name}");
     }
 }
 
@@ -561,6 +599,84 @@ fn a_caller_that_is_gone_cannot_write_as_admin() {
     let failure = server.finish(task).unwrap_err();
     assert_eq!(code_of(&failure), "session_ended");
     assert_eq!(server.count(&alice_id()), 0);
+}
+
+const OTHER_WRITES: &str = "
+jobs.define('noop', () => null)
+rpc.define('notes.rawAfterGate', async (args, ctx) => {
+    await __test.wait(args.gate)
+    await ctx.admin.db.sql`INSERT INTO notes_notes (id, title, owner) VALUES (${args.id}, 'raw', ${ctx.user.id})`
+})
+rpc.define('notes.kvSetAfterGate', async (args) => {
+    await __test.wait(args.gate)
+    await kv.set('k', 1)
+})
+rpc.define('notes.kvDeleteAfterGate', async (args) => {
+    await __test.wait(args.gate)
+    await kv.delete('k')
+})
+rpc.define('notes.enqueueAfterGate', async (args) => {
+    await __test.wait(args.gate)
+    await jobs.enqueue('noop', {})
+})
+";
+
+/// G5: the recheck runs before a raw statement, an enqueue and a KV write too: a caller that is gone cannot make any of
+/// them, and nothing is written. The twin: a caller who stays makes the raw write.
+#[test]
+fn a_caller_that_is_gone_cannot_write_by_sql_enqueue_or_kv() {
+    let server = server(OTHER_WRITES);
+    let (_, identity) = watched();
+    let task = server.spawn_call("notes.rawAfterGate", json!({ "gate": "twin", "id": test_id("r0") }), identity);
+    server.wait_at("twin");
+    server.pool.open_for_tests("twin");
+    server.finish(task).unwrap();
+    assert_eq!(server.count(&alice_id()), 1);
+    for (name, gate) in [
+        ("notes.rawAfterGate", "raw"),
+        ("notes.kvSetAfterGate", "kvset"),
+        ("notes.kvDeleteAfterGate", "kvdelete"),
+        ("notes.enqueueAfterGate", "enqueue"),
+    ] {
+        let (switch, identity) = watched();
+        let task = server.spawn_call(name, json!({ "gate": gate, "id": test_id("r1") }), identity);
+        server.wait_at(gate);
+        switch.gone.store(true, Ordering::SeqCst);
+        server.pool.open_for_tests(gate);
+        let failure = server.finish(task).unwrap_err();
+        assert_eq!(code_of(&failure), "session_ended", "{name}");
+        assert_eq!(failure.seq, None, "{name}");
+    }
+    assert_eq!(server.count(&alice_id()), 1, "the raw write of the gone caller left no row");
+    assert_eq!(server.table_count("_kv"), 0, "no KV write");
+    assert_eq!(server.table_count("_jobs"), 0, "no job");
+}
+
+/// G6: a function found before a swap runs on the generation that it was found in (spec 8.2 step 9), and a function found
+/// after the swap runs the new code.
+#[test]
+fn a_function_found_before_a_swap_runs_on_the_held_generation() {
+    let server = server("rpc.define('notes.which', () => 'one')");
+    let old = server.pool.find_function("notes.which").unwrap();
+    server.pool.swap(bundle(&format!("{PRELUDE}rpc.define('notes.which', () => 'two')"))).unwrap();
+    let answer = server.runtime.block_on(server.pool.clone().rpc(old, request(Json::Null, alice()), limits())).unwrap();
+    assert_eq!(answer.value, json!("one"));
+    assert_eq!(server.ok("notes.which", Json::Null).value, json!("two"));
+}
+
+/// G7: the call fails closed when the entry does not match the table of the generation that it runs on: a found function
+/// with the index of another function never runs that function.
+#[test]
+fn an_entry_that_is_not_in_the_table_never_runs_another_function() {
+    let server = server(
+        "rpc.define('notes.a', () => 'a')
+rpc.define('notes.b', async (args, ctx) => { await ctx.db.create('notes/notes', { owner: ctx.user.id, title: 'b ran' }); return 'b' })",
+    );
+    let mut found = server.pool.find_function("notes.a").unwrap();
+    found.entry.index = server.pool.find_function("notes.b").unwrap().entry.index;
+    let failure = server.runtime.block_on(server.pool.clone().rpc(found, request(Json::Null, alice()), limits())).unwrap_err();
+    assert_eq!(code_of(&failure), "server_busy");
+    assert_eq!(server.count(&alice_id()), 0, "the function b did not run");
 }
 
 /// G2: the recheck also runs before a begin and before a commit; a caller that is gone at either end gets

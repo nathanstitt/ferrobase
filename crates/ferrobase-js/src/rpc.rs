@@ -13,15 +13,12 @@ use serde_json::{Value, json};
 
 use crate::TraceContext;
 use crate::pool::{Pool, RouteHold};
-use crate::route_call::{RouteChannels, RouteIdentity, RouteLimits};
+use crate::route_call::{RouteChannels, RouteIdentity, RouteLimits, RouteResponse, answer_of, is_server_error, report};
 use crate::shared::{CallError, TopCall, TopTarget};
 use crate::trace::{Outcome, record_end, route_span};
 
 /// The longest short name of a function, in characters. A short name matches `^[a-z][a-zA-Z0-9]{0,63}$`.
 pub const MAX_FUNCTION_NAME_CHARS: usize = 64;
-
-/// The fixed message of a function that threw with no code: the client never sees the message or the stack of a throw.
-pub const SERVER_ERROR_MESSAGE: &str = "the server could not answer this call";
 
 /// What a function may do (spec 8.1): a `Read` function can be called with a token that may only read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,9 +124,11 @@ pub struct RpcAnswer {
 /// The answer of a call that failed. `seq` is the largest sequence of the commits that the call made before it failed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RpcFailure {
-    /// Why the call failed. A throw is normalized: a throw with no code is `server_error` with a fixed message; a throw
-    /// with the code `rejected` keeps `reason` and `field`; each other thrown code keeps its code and message only. A
-    /// call that got no place is a throw with the code `server_busy`, and a retired pool `pool_retired`.
+    /// Why the call failed. A throw is normalized with the whitelist of a route (`answer_of`): `rejected`, `invalid_row`,
+    /// `invalid_code`, the 401 codes, `insufficient_scope`, `not_found`, `conflict`, `too_large`, `rate_limited`,
+    /// `server_busy` and `hook_timeout` keep their message (and `rejected` its reason and field); `rule_denied` has the fixed
+    /// message of a route; each other code is `server_error` with a fixed message. A call that got no place is a throw with
+    /// the code `server_busy`, and a retired pool `pool_retired`.
     ///
     /// Boxed, so that the `Err` of `Pool::rpc` stays small.
     pub error: Box<CallError>,
@@ -150,27 +149,28 @@ fn refusal(code: &str, message: &str) -> RpcFailure {
     }
 }
 
-/// The error of a call as the client may see it (see [`RpcFailure::error`]). The full text of a throw with no code goes
-/// to the log, never to the client.
+/// The error of a call as the client may see it (see [`RpcFailure::error`]). It is the answer of a route (`answer_of`, the one
+/// whitelist of codes): each other code, and each failure of the server (a lost thread, a table that has no entry), gives a
+/// fixed text, and the detail goes to the log. The ends that carry no text (a time-out, the memory, a promise that never
+/// ends, an abandoned thread) stay as they are, for the caller of `Pool::rpc` to name.
 fn normalized(error: CallError) -> CallError {
-    match error {
-        CallError::Thrown { code: Some(code), reason, field, message, stack } if code == "rejected" => {
-            CallError::Thrown { code: Some(code), reason, field, message, stack }
+    if matches!(error, CallError::Timeout(_) | CallError::OutOfMemory | CallError::NeverEnds | CallError::Abandoned) {
+        return error;
+    }
+    if is_server_error(&error) {
+        report(&error);
+    }
+    match answer_of(&error) {
+        RouteResponse::Error { code, message, field, reason, .. } => {
+            CallError::Thrown { code: Some(code), reason, field, message, stack: String::new() }
         }
-        CallError::Thrown { code: Some(code), message, stack, .. } => {
-            CallError::Thrown { code: Some(code), reason: None, field: None, message, stack }
-        }
-        CallError::Thrown { code: None, message, stack, .. } => {
-            tracing::error!(error = %message, stack, "rpc_failed: a function threw with no code");
-            CallError::Thrown {
-                code: Some("server_error".to_string()),
-                reason: None,
-                field: None,
-                message: SERVER_ERROR_MESSAGE.to_string(),
-                stack: String::new(),
-            }
-        }
-        other => other,
+        RouteResponse::Head { .. } => CallError::Thrown {
+            code: Some("server_error".to_string()),
+            reason: None,
+            field: None,
+            message: "the server could not answer this request".to_string(),
+            stack: String::new(),
+        },
     }
 }
 
