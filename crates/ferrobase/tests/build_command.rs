@@ -137,12 +137,6 @@ fn ferrobase_build_mounts_the_routes() {
     let app = example_copy();
     write(app.path(), "packages/notes/routes/index.tsx", "export default function Index() { return 'MARKER_NOTES_INDEX' }\n");
     write(app.path(), "packages/notes/routes/[id].tsx", "export default function Note() { return 'MARKER_NOTES_ID' }\n");
-    let manifest = std::fs::read_to_string(app.path().join("packages/notes/manifest.ts")).unwrap();
-    write(
-        app.path(),
-        "packages/notes/manifest.ts",
-        &manifest.replace("server: 'server/index.ts',", "server: 'server/index.ts',\n    client: { routes: 'routes' },"),
-    );
     let out = tempfile::tempdir().unwrap();
     let output = build(app.path(), &out.path().join("web"), &["--json"]);
     assert_eq!(output.status.code(), Some(0), "stdout: {}\nstderr: {}", stdout(&output), stderr(&output));
@@ -156,8 +150,9 @@ fn ferrobase_build_mounts_the_routes() {
     let manifest: Value = serde_json::from_slice(&std::fs::read(out.path().join("web/build.json")).unwrap()).unwrap();
     assert_eq!(manifest["routes"], *routes);
 
-    // The twin: a package with no `routes` directory and no `client` mounts nothing.
+    // The twin: a package with no `routes` directory mounts nothing.
     let plain = example_copy();
+    std::fs::remove_dir_all(plain.path().join("packages/notes/routes")).unwrap();
     let output = build(plain.path(), &out.path().join("plain"), &["--json"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(json(&output)["routes"].as_object().unwrap().keys().all(|route| !route.starts_with("/notes")));

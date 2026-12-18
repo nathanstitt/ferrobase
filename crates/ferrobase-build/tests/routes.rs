@@ -224,8 +224,22 @@ fn the_example_app_keeps_the_route_keys_of_the_thin_slice() {
     let module = route_table_module(&routes);
     let keys: Vec<&str> = module.lines().filter_map(|l| l.trim().strip_prefix('"')?.split('"').next()).collect();
     // What `entry_code` wrote before the route scanner, the React Compiler lab page (e2e/react-compiler.spec.ts), and the
-    // auth pages of part 1c: the invite page (plan Task 23, e2e/invite.spec.ts) and the sign-in page (plan Task 18).
-    assert_eq!(keys, ["/app/_layout.tsx", "/app/index.tsx", "/app/invite.tsx", "/app/memo.tsx", "/app/sign-in.tsx"]);
+    // auth pages of part 1c: the invite page (plan Task 23, e2e/invite.spec.ts) and the sign-in page (plan Task 18), and
+    // the help and settings pages of the package shell (4e Task 14, e2e/packages.spec.ts).
+    assert_eq!(
+        keys,
+        [
+            "/app/_layout.tsx",
+            "/app/help/[package]/[topic].tsx",
+            "/app/help/index.tsx",
+            "/app/index.tsx",
+            "/app/invite.tsx",
+            "/app/memo.tsx",
+            "/app/settings/[package]/[id].tsx",
+            "/app/settings/index.tsx",
+            "/app/sign-in.tsx",
+        ]
+    );
 }
 
 // The web build of `tests/fixture-routes`.
