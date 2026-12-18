@@ -168,6 +168,11 @@ impl Conn {
     /// `LineTooLong` when `max` bytes hold no `\n` (the bytes stay in the buffer: close the connection), `Closed` when
     /// the client closed the connection in a line, `Idle` past the idle limit, `Io` for an error of the socket.
     pub async fn read_line(&mut self, max: usize) -> Result<Option<Vec<u8>>, ListenError> {
+        // Each line gets the full idle limit: a read that the caller cancelled (`select!`, its own timeout) leaves its
+        // timer, which must not shorten this read.
+        if self.idle.closing.is_none() {
+            self.idle.timer = None;
+        }
         loop {
             let window = &self.buffer[..self.buffer.len().min(max)];
             if let Some(end) = window.iter().position(|byte| *byte == b'\n') {
@@ -260,6 +265,8 @@ fn io_error(error: ListenError) -> io::Error {
     io::Error::new(kind, error)
 }
 
+/// A raw read has the idle limit too. `AsyncRead` has no start of a read: a raw read that the caller cancels and calls
+/// again keeps the timer of the first call. A read that ended gives the next read a full limit.
 impl AsyncRead for Conn {
     fn poll_read(self: Pin<&mut Self>, context: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
@@ -288,5 +295,67 @@ impl AsyncWrite for Conn {
 
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.get_mut().stream.poll_shutdown(context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+
+    use ferrobase_tls::conn_cap::ConnCap;
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+
+    const MINUTE: Duration = Duration::from_secs(60);
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// A connection over a loopback pair; the client end stays with the test and sends nothing.
+    fn pair() -> (Conn, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, peer) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let stream = TcpStream::from_std(server).unwrap();
+        let local = stream.local_addr().unwrap();
+        let permit = ConnCap::new(1, 1).admit(peer).unwrap();
+        let parts = Parts {
+            stream,
+            peer,
+            local,
+            mode: TlsMode::Plain,
+            tls: None,
+            stopping: watch::channel(false).1,
+            counters: Arc::new(Counters::default()),
+            permit,
+        };
+        (Conn::plain(parts), client)
+    }
+
+    /// One poll of `future`.
+    async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+        std::future::poll_fn(|context| Poll::Ready(future.as_mut().poll(context))).await
+    }
+
+    /// The clock is paused and moves only by `advance`: the test waits for no real time.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_read_does_not_shorten_the_next_read() {
+        let (mut conn, _client) = pair();
+        // The write waits until the socket is writable, so the close text later needs no turn of the IO driver.
+        conn.write_all(b"ready\r\n").await.unwrap();
+        conn.read_idle(HOUR, b"421 idle\r\n");
+        {
+            let cancelled = pin!(conn.read_line(64));
+            assert!(poll_once(cancelled).await.is_pending());
+        }
+        tokio::time::advance(59 * MINUTE).await;
+        let mut read = pin!(conn.read_line(64));
+        assert!(poll_once(read.as_mut()).await.is_pending());
+        // Past the end of the cancelled read's hour, inside the hour of this read.
+        tokio::time::advance(2 * MINUTE).await;
+        assert!(poll_once(read.as_mut()).await.is_pending(), "the timer of the cancelled read closed the next read");
+        // The twin: past the hour of this read, the limit closes it.
+        tokio::time::advance(HOUR).await;
+        assert_eq!(poll_once(read.as_mut()).await, Poll::Ready(Err(ListenError::Idle)));
     }
 }

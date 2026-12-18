@@ -38,20 +38,26 @@ struct Shared {
     next_task: AtomicU64,
     /// The count of the connection tasks that have not ended.
     running: watch::Sender<usize>,
+    /// The accept loops, until a stop takes them.
+    accepts: Mutex<Vec<JoinHandle<()>>>,
+    /// Lets one stop run at a time: the stop watch of the owner and [`Listener::stop`] can both start one.
+    stopping_lock: tokio::sync::Mutex<()>,
 }
 
 /// One listener name: its sockets, its counts and its stop.
 pub struct Listener {
     shared: Arc<Shared>,
-    accepts: Vec<JoinHandle<()>>,
+    /// The task that waits for the stop watch of the owner.
+    watcher: JoinHandle<()>,
     local: Vec<SocketAddr>,
 }
 
 impl Listener {
     /// Serves each socket of one listener name with one cap for all of them (ruling 3). Call it inside a Tokio runtime.
     ///
-    /// When `stop` turns true, the accepts end and `stopping` of each connection turns true; [`Listener::stop`] then
-    /// waits for the handlers and aborts the rest. A dropped listener aborts its accepts and its connections at once.
+    /// When `stop` turns true, the listener stops as [`Listener::stop`] with the grace time `limits.grace`: the accepts
+    /// end, `stopping` of each connection turns true, the handlers get the grace time to end, and the layer aborts the
+    /// rest. A dropped listener aborts its accepts and its connections at once.
     ///
     /// # Errors
     /// `Socket` when there is no runtime or a socket cannot be used; `NoTls` for an `Implicit` listener with no `MailTls`.
@@ -104,10 +110,20 @@ impl Listener {
             tasks: Mutex::new(HashMap::new()),
             next_task: AtomicU64::new(0),
             running: watch::channel(0).0,
+            accepts: Mutex::new(Vec::new()),
+            stopping_lock: tokio::sync::Mutex::new(()),
         });
         let local = accepts.iter().filter_map(|accept| accept.local_addr().ok()).collect();
-        let accepts = accepts.into_iter().map(|accept| tokio::spawn(accept_loop(accept, shared.clone(), stop.clone()))).collect();
-        Listener { shared, accepts, local }
+        let loops: Vec<JoinHandle<()>> = accepts.into_iter().map(|accept| tokio::spawn(accept_loop(accept, shared.clone()))).collect();
+        *shared.accepts.lock().unwrap_or_else(PoisonError::into_inner) = loops;
+        let watched = shared.clone();
+        let grace = limits.grace;
+        let watcher = tokio::spawn(async move {
+            let mut stop = stop;
+            stopped(&mut stop).await;
+            watched.stop(grace).await;
+        });
+        Listener { shared, watcher, local }
     }
 
     /// The counts so far.
@@ -124,24 +140,8 @@ impl Listener {
 
     /// Stops the accepts, sets `stopping` of each connection, waits `grace` for the handlers to end, then aborts the
     /// rest (each counted in `closed_stop`). It returns when each connection task has ended, with the last counts.
-    pub async fn stop(mut self, grace: Duration) -> ListenerCounts {
-        let accepts = std::mem::take(&mut self.accepts);
-        for accept in &accepts {
-            accept.abort();
-        }
-        // An accept loop can spawn a connection task until its abort takes effect; after this no new task starts.
-        for accept in accepts {
-            let _ = accept.await;
-        }
-        self.shared.stopping.send_replace(true);
-        let mut running = self.shared.running.subscribe();
-        if tokio::time::timeout(grace, running.wait_for(|count| *count == 0)).await.is_err() {
-            let aborted = self.shared.abort_all();
-            tracing::info!(event = "listen_stopped", aborted, "the listener aborted the connections that did not end in the grace time");
-            // An aborted task ends at its next poll and drops its connection; the sender lives in `shared`, so the wait
-            // ends.
-            let _ = running.wait_for(|count| *count == 0).await;
-        }
+    pub async fn stop(self, grace: Duration) -> ListenerCounts {
+        self.shared.stop(grace).await;
         self.counts()
     }
 }
@@ -149,7 +149,8 @@ impl Listener {
 impl Drop for Listener {
     /// A dropped listener serves nothing: its accept loops and its connections end.
     fn drop(&mut self) {
-        for accept in &self.accepts {
+        self.watcher.abort();
+        for accept in self.shared.accepts.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
             accept.abort();
         }
         self.shared.stopping.send_replace(true);
@@ -158,6 +159,28 @@ impl Drop for Listener {
 }
 
 impl Shared {
+    /// The stop of [`Listener::stop`] and of the stop watch of the owner: one path for both.
+    async fn stop(&self, grace: Duration) {
+        let _one = self.stopping_lock.lock().await;
+        let accepts = std::mem::take(&mut *self.accepts.lock().unwrap_or_else(PoisonError::into_inner));
+        for accept in &accepts {
+            accept.abort();
+        }
+        // An accept loop can spawn a connection task until its abort takes effect; after this no new task starts.
+        for accept in accepts {
+            let _ = accept.await;
+        }
+        self.stopping.send_replace(true);
+        let mut running = self.running.subscribe();
+        if tokio::time::timeout(grace, running.wait_for(|count| *count == 0)).await.is_err() {
+            let aborted = self.abort_all();
+            tracing::info!(event = "listen_stopped", aborted, "the listener aborted the connections that did not end in the grace time");
+            // An aborted task ends at its next poll and drops its connection; the sender lives in `self`, so the wait
+            // ends.
+            let _ = running.wait_for(|count| *count == 0).await;
+        }
+    }
+
     /// Aborts each connection task that has not ended, counts each in `closed_stop`, and gives their count.
     fn abort_all(&self) -> u64 {
         let tasks: Vec<AbortHandle> = self.tasks.lock().unwrap_or_else(PoisonError::into_inner).drain().map(|(_, task)| task).collect();
@@ -183,25 +206,17 @@ fn one_connection(error: &io::Error) -> bool {
     matches!(error.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused)
 }
 
-/// Accepts connections until the listener stops. Each connection goes through the caps, then the throttle (ruling 9);
+/// Accepts connections until the stop aborts it. Each connection goes through the caps, then the throttle (ruling 9);
 /// one that both admit gets a task of the handler.
-async fn accept_loop(mut accept: Box<dyn Accept>, shared: Arc<Shared>, mut stop: watch::Receiver<bool>) {
+async fn accept_loop(mut accept: Box<dyn Accept>, shared: Arc<Shared>) {
     loop {
-        let accepted = tokio::select! {
-            biased;
-            () = stopped(&mut stop) => break,
-            accepted = accept.accept() => accepted,
-        };
-        let (stream, peer) = match accepted {
+        let (stream, peer) = match accept.accept().await {
             Ok(accepted) => accepted,
             Err(error) if one_connection(&error) => continue,
             Err(error) => {
                 tracing::warn!(event = "listen_accept_failed", %error, "an accept failed; the listener waits and goes on");
-                tokio::select! {
-                    biased;
-                    () = stopped(&mut stop) => break,
-                    () = tokio::time::sleep(ACCEPT_ERROR_PAUSE) => continue,
-                }
+                tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
+                continue;
             }
         };
         // The caps first: a connection over a cap does not spend the throttle budget of its address. `ConnCap` writes
@@ -252,7 +267,6 @@ async fn accept_loop(mut accept: Box<dyn Accept>, shared: Arc<Shared>, mut stop:
         });
         spawn_conn(&shared, conn);
     }
-    shared.stopping.send_replace(true);
 }
 
 /// Starts the task of the handler for `conn` and keeps its abort handle until it ends.

@@ -41,13 +41,19 @@ pub struct ListenLimits {
     pub pending_handshakes: usize,
     /// The longest time of one TLS handshake.
     pub handshake: Duration,
+    /// The time that the handlers get to end at a stop by the stop watch of the owner (spec 8.1), before the layer
+    /// aborts them.
+    pub grace: Duration,
 }
+
+/// The grace time of a stop (spec 8.1).
+pub const DEFAULT_GRACE: Duration = Duration::from_secs(5);
 
 impl ListenLimits {
     /// The limits of a mail listener (spec 25.4, ruling 8). A package that reads its own settings gives its own values.
     #[must_use]
     pub fn mail() -> ListenLimits {
-        ListenLimits { max_open: 1024, max_per_peer: 32, pending_handshakes: 256, handshake: Duration::from_secs(10) }
+        ListenLimits { max_open: 1024, max_per_peer: 32, pending_handshakes: 256, handshake: Duration::from_secs(10), grace: DEFAULT_GRACE }
     }
 }
 

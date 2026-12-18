@@ -327,15 +327,49 @@ async fn the_stop_waits_for_grace() {
     let counts = within(listener.stop(Duration::ZERO)).await;
     assert_eq!(counts.map(|counts| (counts.closed_stop, counts.open)), Some((1, 0)), "aborted, and its place came back");
     assert_eq!(read_all(&mut client).await.as_deref(), Some(&b""[..]));
+}
 
-    // The stop watch of the owner sets `stopping` of each connection too.
+/// A connection after the stop: the accepts ended, so no handler gets it.
+async fn not_served(address: SocketAddr, listener: &Listener, seen: &mut mpsc::UnboundedReceiver<Seen>, accepted: u64) {
+    // The closed socket refuses the connect; a connect that a backlog took ends with no byte.
+    if let Ok(mut late) = within(TcpStream::connect(address)).await.expect("the connect ended") {
+        assert_eq!(read_all(&mut late).await.as_deref(), Some(&b""[..]), "a connection after the stop was served");
+    }
+    assert_eq!(listener.counts().accepted, accepted);
+    assert!(seen.try_recv().is_err(), "no handler started after the stop");
+}
+
+#[tokio::test]
+async fn the_stop_watch_of_the_owner_waits_for_grace() {
+    // One hour of grace: the handler ends at the stop and writes `bye`; nothing is aborted.
     let (handler, mut seen) = Waiter::handler(false);
-    let (listener, stop) = serve(vec![bound()], limits(8, 8), Arc::new(AdmitAll), handler);
-    let mut client = connect(listener.local_addrs()[0]).await;
+    let (listener, stop) = serve(vec![bound()], ListenLimits { grace: HOUR, ..limits(8, 8) }, Arc::new(AdmitAll), handler);
+    let address = listener.local_addrs()[0];
+    let mut client = connect(address).await;
     started(&mut seen).await;
     stop.send_replace(true);
     assert_eq!(read_all(&mut client).await.as_deref(), Some(&b"bye\r\n"[..]));
     assert_eq!(ended(&mut seen).await, Ok(()));
+    assert_eq!(listener.counts().closed_stop, 0);
+    not_served(address, &listener, &mut seen, 1).await;
+
+    // A grace of zero: a handler that never ends is aborted, and its client reads the end with no byte.
+    let (handler, mut seen) = Waiter::handler(true);
+    let (listener, stop) = serve(vec![bound()], ListenLimits { grace: Duration::ZERO, ..limits(8, 8) }, Arc::new(AdmitAll), handler);
+    let address = listener.local_addrs()[0];
+    let mut client = connect(address).await;
+    started(&mut seen).await;
+    stop.send_replace(true);
+    assert_eq!(read_all(&mut client).await.as_deref(), Some(&b""[..]), "aborted");
+    let counts = listener.counts();
+    assert_eq!((counts.closed_stop, counts.open), (1, 0), "{counts:?}");
+    not_served(address, &listener, &mut seen, 1).await;
+}
+
+#[test]
+fn the_default_grace_is_five_seconds() {
+    assert_eq!(ListenLimits::mail().grace, Duration::from_secs(5));
+    assert_eq!(ferrobase_listen::DEFAULT_GRACE, Duration::from_secs(5));
 }
 
 #[tokio::test]
