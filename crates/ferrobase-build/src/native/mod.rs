@@ -652,7 +652,7 @@ impl Plugin for NativePlugin {
         }
         // uniwind's Metro wrapper resolves each `uniwind` request from the app (`uniwind::native_resolve`).
         let uniwind_pinned = self.uniwind.is_some() && is_uniwind_request(args.specifier);
-        // One copy of React: a file outside the app gets the app's `react`, `react-dom` and `react-native`.
+        // One copy of React, the client and TanStack DB: a file outside the app gets the app's (`sources::one_copy_origin`).
         let pinned_origin = if uniwind_pinned {
             Some(Uniwind::request_origin(&self.app).display().to_string())
         } else {

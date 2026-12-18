@@ -593,7 +593,7 @@ impl Plugin for OneEntryPlugin {
         let (path, query) = split_query(args.specifier);
         let url_form = query == "url" && (extension(path) == "css" || is_asset_extension(&extension(path)));
         let specifier = if url_form { path } else { args.specifier };
-        // One copy of React: a file outside the app gets the app's `react`, `react-dom` and `react-native`.
+        // One copy of React, the client and TanStack DB: a file outside the app gets the app's (`sources::one_copy_origin`).
         let one_copy = crate::sources::one_copy_origin(&self.app, importer, specifier);
         let mut resolution = ctx.resolve(specifier, Some(one_copy.as_deref().unwrap_or(importer)), Some(options)).await?;
         // Ruling 8: a file of a package that is a link to a place outside the app has no `node_modules` above it, so its

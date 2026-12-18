@@ -142,13 +142,15 @@ pub(crate) fn package_name(specifier: &str) -> Option<&str> {
     }
 }
 
-/// The packages of which a client build has one copy: React and its renderers. Two copies of React break each hook
-/// of the code that imports the second one (its `useContext` has no renderer).
-const ONE_COPY_PACKAGES: [&str; 3] = ["react", "react-dom", "react-native"];
+/// The packages of which a client build has one copy: React and its renderers, the sync client and TanStack DB. Two
+/// copies of React break each hook of the code that imports the second one (its `useContext` has no renderer); two
+/// copies of the client give two `FerrobaseContext`s (a package's `useFerrobase` does not see the shell's provider);
+/// two copies of TanStack DB give collections that the queries of the other copy do not know.
+const ONE_COPY_PACKAGES: [&str; 6] = ["react", "react-dom", "react-native", "@ferrobase/client", "@tanstack/db", "@tanstack/react-db"];
 
-/// The importer from which a build resolves `specifier`, so that it has one copy of React: `<app>/package.json` for a
-/// bare import of `react`, `react-dom` or `react-native` (or a path in one, `react/jsx-runtime`) from a real file
-/// outside the app. Such a file is in a package that the app links from another directory (a client linked from its
+/// The importer from which a build resolves `specifier`, so that it has one copy of each package of
+/// [`ONE_COPY_PACKAGES`]: `<app>/package.json` for a bare import of one (or a path in one, `react/jsx-runtime`) from a
+/// real file outside the app. Such a file is in a package that the app links from another directory (a client linked from its
 /// source, a package directory or a companion in a sibling repository), which can have its own copy below it, as
 /// a dev dependency. `None` for each other import: it resolves from its importer.
 pub(crate) fn one_copy_origin(app: &Path, importer: &str, specifier: &str) -> Option<String> {

@@ -577,3 +577,89 @@ async fn a_linked_package_gets_the_react_of_the_app() {
     }
     assert!(two_copies.is_empty(), "the output has the package's own copy of React: {two_copies:?}");
 }
+
+/// A stand-in npm package `name` in `dir/node_modules` whose module exports the marker `marker`.
+fn fake_package(dir: &Path, name: &str, marker: &str) {
+    let root = dir.join("node_modules").join(name);
+    write(&root, "package.json", &format!("{{\"name\": \"{name}\", \"exports\": {{\".\": \"./index.js\"}}}}"));
+    write(&root, "index.js", &format!("export const marker = '{marker}'\n"));
+}
+
+/// The one-copy packages of the app other than React and React DOM: `react-native` (on the web, its alias
+/// `react-native-web`), the sync client `@ferrobase/client` (one `FerrobaseContext`) and TanStack DB
+/// (`@tanstack/db`, `@tanstack/react-db`). A package that the app links from outside gets the app's copy of each. Its
+/// imports of packages with near names (`react-native-foo`, `react-is`) still resolve from the package. The web
+/// fixture has stand-ins for all; the native fixture has the real `react-native`, client and `@tanstack/db`, and a
+/// stand-in `@tanstack/react-db`.
+#[tokio::test]
+async fn a_linked_package_gets_the_one_copy_packages_of_the_app() {
+    const ONE_COPY: [(&str, &str); 4] =
+        [("react-native", "RN"), ("@ferrobase/client", "CLIENT"), ("@tanstack/db", "DB"), ("@tanstack/react-db", "REACT_DB")];
+    let mut two_copies = Vec::new();
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        let web = matches!(mode, Mode::Web | Mode::DevWeb);
+        if web {
+            fake_react(root, "APP");
+            fake_package(root, "react-native-web", "MARKER_APP_RN");
+            // The fixture's client has `./schema` only.
+            write(
+                root,
+                "node_modules/@ferrobase/client/package.json",
+                "{\"name\": \"@ferrobase/client\", \"exports\": {\".\": \"./index.js\", \"./schema\": \"./schema.js\"}}",
+            );
+            write(root, "node_modules/@ferrobase/client/index.js", "export const marker = 'MARKER_APP_CLIENT'\n");
+            fake_package(root, "@tanstack/db", "MARKER_APP_DB");
+        } else {
+            // The fixture's `@tanstack` is a link to the fixture's own directory: a directory of links here, so that the
+            // stand-in does not go into the fixture.
+            let tanstack = root.join("node_modules/@tanstack");
+            let real = std::fs::canonicalize(&tanstack).unwrap();
+            std::fs::remove_file(&tanstack).unwrap();
+            std::fs::create_dir(&tanstack).unwrap();
+            for entry in std::fs::read_dir(&real).unwrap() {
+                let entry = entry.unwrap();
+                std::os::unix::fs::symlink(entry.path(), tanstack.join(entry.file_name())).unwrap();
+            }
+        }
+        fake_package(root, "@tanstack/react-db", "MARKER_APP_REACT_DB");
+        let outside = tempfile::tempdir().unwrap();
+        let widget = outside.path().canonicalize().unwrap().join("widget");
+        for (name, _) in ONE_COPY {
+            fake_package(&widget, name, "MARKER_OWN_COPY");
+        }
+        fake_package(&widget, "react-native-web", "MARKER_OWN_COPY");
+        fake_package(&widget, "react-native-foo", "MARKER_WIDGET_FOO");
+        fake_package(&widget, "react-is", "MARKER_WIDGET_IS");
+        write(&widget, "package.json", "{\"name\": \"widget\", \"main\": \"index.js\"}");
+        write(
+            &widget,
+            "index.js",
+            "import * as rn from 'react-native'\nimport * as client from '@ferrobase/client'\nimport * as db from '@tanstack/db'\n\
+             import * as reactDb from '@tanstack/react-db'\nimport * as foo from 'react-native-foo'\nimport * as is from 'react-is'\n\
+             export const widget = [rn, client, db, reactDb, foo, is, 'MARKER_WIDGET']\n",
+        );
+        std::os::unix::fs::symlink(&widget, root.join("node_modules/widget")).unwrap();
+        write(
+            root,
+            "packages/notes/routes/index.tsx",
+            "import { widget } from 'widget'\nexport default function Index() { return String(widget.length) }\n",
+        );
+        let text = built(mode, root, vec![package(root, "notes", false, &[])]).await;
+        assert!(text.contains("MARKER_WIDGET"), "{mode:?}: the package is not in the output");
+        for marker in ["MARKER_WIDGET_FOO", "MARKER_WIDGET_IS"] {
+            assert!(text.contains(marker), "{mode:?}: {marker}: a near name did not resolve from the package");
+        }
+        if text.contains("MARKER_OWN_COPY") {
+            two_copies.push(mode);
+            continue;
+        }
+        let app_markers: &[&str] =
+            if web { &["MARKER_APP_RN", "MARKER_APP_CLIENT", "MARKER_APP_DB", "MARKER_APP_REACT_DB"] } else { &["MARKER_APP_REACT_DB"] };
+        for marker in app_markers {
+            assert!(text.contains(marker), "{mode:?}: {marker} is not in the output");
+        }
+    }
+    assert!(two_copies.is_empty(), "the output has the package's own copy of a one-copy package: {two_copies:?}");
+}
