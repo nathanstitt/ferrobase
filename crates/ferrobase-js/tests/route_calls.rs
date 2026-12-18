@@ -13,6 +13,7 @@ mod support;
 mod data_support;
 
 use std::io;
+use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -110,7 +111,7 @@ fn server_with(code: &str, settings: PoolSettings) -> Server {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
     let options = Options {
         durability: Durability::Off,
         hook_timer: timer.clone(),
