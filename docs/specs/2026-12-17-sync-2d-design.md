@@ -1,9 +1,9 @@
-# Sync, part 2d: RPC, channels and Yjs documents: design
+# Sync, part 2d: RPC, channels, Yjs documents and the convert service: design
 
 Date: 2026-12-17
-Status: Draft for the owner. The owner decisions of 2026-12-17 (section 3) are binding. Each other decision is a ruling in section 22, with its reason and its cost if it is wrong. The owner can veto a ruling.
+Status: Draft for the owner. The owner decisions of 2026-12-17 (section 3) are binding. Each other decision is a ruling in section 23, with its reason and its cost if it is wrong. The owner can veto a ruling.
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 5 ("Transport", "RPC and channels", "Yjs") and the row of 2d in section 12. Builds on part 2a (`docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md`: the envelope, the limits, the close codes), part 2c (`docs/specs/2026-12-07-sync-2c-offline-design.md`: the offline queue, `QueueStorage`), part 1d (`docs/specs/2026-12-07-data-core-1d-fts-design.md`: FTS), part 1e (`docs/specs/2026-12-12-services-1e-design.md`: files, file references, backups), part 3b (`docs/specs/2026-12-06-js-runtime-3-design.md`: routes, jobs, limits) and sub-project 4 (`docs/specs/2026-12-14-packages-4-design.md`: the names `<package>.<name>`, ruling 17).
-Decision record: `docs/specs/2026-12-17-sync-2d-yjs-storage-decision.md` (called "the record" below). The Yjs part follows its option A with the two changes of its section 9.
+Decision record: `docs/specs/2026-12-17-sync-2d-yjs-storage-decision.md` (called "the record" below). The Yjs part follows its option A with the two changes of its section 9, as the owner ruling of decision 10 narrows them: core Yjs holds the CRDT document only, and files are the packages' concern.
 
 The mark **[hard]** shows a decision that is hard to reverse: a stored format, a wire format, or a public name.
 
@@ -13,17 +13,19 @@ One WebSocket for each client carries all live traffic: queries, writes, RPC cal
 
 - A client calls a server function of a package by name over the socket. When the call wrote data, the answer arrives after the client's live queries show the write.
 - A package declares named channels. Users who may subscribe get the messages that server code or other allowed clients publish. Nothing is stored.
-- A collection can have a field that holds a Yjs document. Many users edit it at the same time. Each acknowledged edit is durable in the main database. A client that was offline merges its edits when it comes back. A native file (docx, xlsx) is an export of the document, at a stable URL.
+- A collection can have a field that holds a Yjs document. Many users edit it at the same time. Each acknowledged edit is durable in the main database. A client that was offline merges its edits when it comes back. Packages read the document, apply edits to it and react to edits through a server API.
+- A small core service, `convert`, converts files between formats and between a file and omnidoc's document model, in a limited process. Packages use it to make and read native files (docx, xlsx).
 
 ## 2. Not in part 2d
 
 | Item | Where it goes |
 |---|---|
-| Shards: rooms, channels and calls across processes | Sub-project 9. In 2d all state belongs to the app object (section 21) |
-| The tinycld migration tool (checkpoints and files into Ferrobase documents) | The tinycld port. 2d only proves with spike S5 that real tinycld checkpoints load (section 19) |
-| Converters for Yjs layouts that core does not define | The packages that own them. 2d gives the hooks (section 15). Core gives built-in omnidoc converters for two documented layouts only (section 15.2) |
-| omnidoc for thumbnails, previews and PDF | Sub-project 6 (`2026-11-30-ferrobase-design.md:303`, `:589`). 2d-3 brings omnidoc forward for the converters of section 15.2 only (ruling 40) |
-| WebDAV | The `dav` Rust package (packages-4 line 24). It uses the export URL and the conditional upload of section 16 |
+| Shards: rooms, channels and calls across processes | Sub-project 9. In 2d all state belongs to the app object |
+| The tinycld migration tool (checkpoints and files into Ferrobase documents) | The tinycld port. 2d only proves with spike S5 that real tinycld checkpoints load (section 20) |
+| Files of a document: the link to a `file` field, exports, a stable file URL, uploads with `If-Match`, conflict copies, replacement, the native source, asset files | The packages (Drive, Text, Calc). Section 16 gives the reference design with the core API |
+| The map between a package's Yjs layout and omnidoc's model | The package that owns the layout (section 18.4) |
+| omnidoc for thumbnails, previews and PDF | Sub-project 6 (`2026-11-30-ferrobase-design.md:303`, `:589`). 2d-4 brings omnidoc forward for the `convert` service only (ruling 40) |
+| WebDAV | The `dav` Rust package (packages-4 line 24). It uses the file routes of the package that owns the files |
 | Per-field access inside a document | Not planned. Section 14.3 |
 | Comments | A normal collection of the package. Section 14.4 |
 | Share links as a product feature (a table of links, a screen) | The package that has them (Drive). 2d gives the share credential of a socket (section 14.5) |
@@ -32,15 +34,16 @@ One WebSocket for each client carries all live traffic: queries, writes, RPC cal
 
 ## 3. Owner decisions (binding)
 
-1. One spec, three parts, three plans: 2d-1 RPC, 2d-2 channels, 2d-3 Yjs. One WebSocket for each client multiplexes all of them. The protocol version goes from 7 to 8. A client of version 7 is refused; Ferrobase is not live, so there are no old clients.
+1. One spec and one plan for each part: 2d-1 RPC, 2d-2 channels, 2d-3 Yjs, 2d-4 convert (decision 10 added the fourth). One WebSocket for each client multiplexes RPC, channels and Yjs. The protocol version goes from 7 to 8. A client of version 7 is refused; Ferrobase is not live, so there are no old clients.
 2. RPC: `rpc.define('<package>.<name>', handler)` with the 3b route context and the 3b limits; client `call(name, args)` with a correlation id; the answer carries the commit sequence of the call's writes; typed client stubs from `ferrobase types`; calls are not queued offline (2c section 15, line 530); HTTP routes stay for uploads, downloads and public endpoints.
 3. Channels: `channels.define('<package>.<name>', { subscribe: rule, publish?: rule })`; a keyed subscribe `<package>.<name>:<key>`; server publish `channels.publish`; a client publishes only when allowed, checked, limited in size and rate for each channel, with the sender's user id stamped by the server; multiplexed with `chsub` and `chunsub` frames; at most 64 channel subscriptions for each connection (a setting). Nothing is stored.
-4. Yjs storage: record option A with the two changes of its section 9. A `yjs` field type. The primary store is the main SQLite database in four internal tables (`_yjs_documents`, `_yjs_updates`, `_yjs_checkpoints`, `_yjs_versions`, record section 9.3). Small sequence rows; edits batched within a latency limit; compaction by log bytes and replay cost, also when a room never becomes idle. A version is a full encoded state plus its native source file and its assets (file references). Writes are serialized for each document: validate the update and the current access, append, advance the sequence in one transaction, acknowledge and broadcast only after the commit, rebuild the speculative memory state after a rollback.
+4. Yjs storage: record option A with the two changes of its section 9. A `yjs` field type. The primary store is the main SQLite database in four internal tables (`_yjs_documents`, `_yjs_updates`, `_yjs_checkpoints`, `_yjs_versions`, record section 9.3). Small sequence rows; edits batched within a latency limit; compaction by log bytes and replay cost, also when a room never becomes idle. Writes are serialized for each document: validate the update and the current access, append, advance the sequence in one transaction, acknowledge and broadcast only after the commit, rebuild the speculative memory state after a rollback. (Decision 10 changes "a version is a full encoded state plus its native source file and its assets": a core version is the full encoded state only.)
 5. Yjs wire: a binary frame type (header: frame kind, document id, sequence; then the raw Yjs bytes); chunked transfer for large states with a reassembly limit and backpressure (states can be larger than 17 MB, record section 9.2); JSON stays for queries, writes, RPC and channels. Awareness travels in binary Yjs frames, with a synthetic leave when a socket ends with no close.
-6. Drive file: a derived export at a STABLE URL (a raw `_files` URL is not stable). It is refreshed after a pause, shared by all readers of one revision, checked against the document sequence, source, assets, comments and converter version, and never overwrites a newer export. The native source file and the assets stay (Calc patches the original workbook). An outside upload or a restore becomes new edits on the live document. A stale outside write fails `If-Match` with 412. An incompatible upload becomes a conflict copy or an explicit replacement with a new document id. Old offline work stays recoverable.
+6. **Superseded by decision 10.** (Drive file as a derived export at a stable URL, with If-Match uploads and conflict copies.) These rules now apply to the packages. Section 16 keeps them as the reference design.
 7. Access: the row's rules (read rule: read the document; update rule: edit it; updates of read-only connections are dropped), and a declared list of protected root keys for each `yjs` field that only server code writes (tinycld parity). No per-field ACL inside a document. Comments go in their own collection.
 8. Search: the extracted text is indexed, with its own indexed sequence (debounced). The searchable text must be readable by everyone who can read the row: FTS refuses a field with a read rule (`crates/ferrobase-data/src/search.rs:173-178`).
-9. Controller rulings (accepted): share-link visitors may join a room with the role of the share; idle rooms park after 30 min with a checkpoint at park; durability stays SQLite `synchronous=NORMAL` (the power-loss caveat is documented; a spike measures `FULL`); spikes before the build: crash recovery, backup restore, concurrent writes during import and export, writer latency under mixed load with normal WAL checkpointing, import of real tinycld checkpoints (fingerprints and pending updates). No process-wide state: rooms belong to the app object. Backups include the Yjs tables (main database) and the file references. 2c offline: the client merges offline Yjs updates and sends them again at reconnect (a state-vector diff). The server Yjs library is `yrs`, the version that the record tested (0.28.2), vendored.
+9. Controller rulings (accepted): share-link visitors may join a room with the role of the share; idle rooms park after 30 min with a checkpoint at park; durability stays SQLite `synchronous=NORMAL` (the power-loss caveat is documented; a spike measures `FULL`); spikes before the build: crash recovery, backup restore, concurrent writes during import and export, writer latency under mixed load with normal WAL checkpointing, import of real tinycld checkpoints (fingerprints and pending updates). No process-wide state: rooms belong to the app object. Backups include the Yjs tables (main database). 2c offline: the client merges offline Yjs updates and sends them again at reconnect (a state-vector diff). The server Yjs library is `yrs`, the version that the record tested (0.28.2), vendored.
+10. **Owner ruling of 2026-12-17: "Yjs should not own files. It has nothing to do with files."** Core `yjs` keeps only the CRDT document: the field type, the tables, rooms on the sync socket, awareness, access and protected keys, share credentials, compaction, versions of the Yjs state, text for FTS by root walks of `yrs`, the client provider and local store, and a server API (read the state or the state at a sequence; apply an update as new edits with an expected-sequence check; restore a version as new edits; a debounced after-append trigger). Files, exports, stable URLs, uploads, conflict copies, replacement, native sources and asset files are package code built on that API. Converters are a separate core service, `convert` (crate `ferrobase-convert`): the omnidoc worker process, file format to file format, and file to omnidoc's model.
 
 ## 4. What exists (read in the code on `main`)
 
@@ -74,6 +77,8 @@ One WebSocket for each client carries all live traffic: queries, writes, RPC cal
 | No omnidoc dependency yet. The main design plans "document parsing (a Rust port of omnidoc)" for sub-project 6 | `2026-11-30-ferrobase-design.md:303`, `:589` |
 | The toolchain is Rust 1.100.1; the TLS provider of the workspace is `ring` | `rust-toolchain.toml`; `Cargo.toml:147-148` |
 
+tinycld Drive serves its own file routes, which section 16 takes as its example: `GET /api/drive/items/{id}/file`, `GET /api/drive/versions/{id}/file`, `POST /api/drive/export-token` and `GET /api/drive/export` (`drive/server/register.go:224-258`).
+
 omnidoc (the owner's MIT Rust document toolkit, `github.com/nathanstitt/omnidoc`, read at main commit `7ad27e80211d028bd6afd9856107b3643bc2aec1`; the tag `v1.3.0` is the old Go library, and the Rust toolkit has no release tag yet):
 
 | Fact | Source |
@@ -83,6 +88,7 @@ omnidoc (the owner's MIT Rust document toolkit, `github.com/nathanstitt/omnidoc`
 | Needs Rust 1.92 or later; no `unsafe`; no native code except `ring` (through `rustls` of its HTTP loader) | `README.md` "Quick start", "Why?"; `SECURITY.md` "Protections in the code" |
 | `omnidoc-xlsx` `File::edit` opens a workbook for changes; `File::save` writes each part that no edit touched with its stored bytes, so the parts and the XML that the editor does not know stay as they were | `crates/xlsx/src/edit/mod.rs:1-4`, `:63`, `:157` |
 | `omnidoc-docx` is a model: `Document::open_bytes` reads, `Document::to_bytes` writes. Unknown elements are dropped | `crates/docx/src/lib.rs:1-7`, `:77-89` |
+| The models have no serialized form (no `serde`) | `crates/docx/Cargo.toml`, `crates/xlsx/Cargo.toml` |
 | Round-trip tests: `crates/docx/tests/office_roundtrip.rs` (independently authored Word documents) and the editor tests in `crates/xlsx/src/edit/` | omnidoc repository |
 | Opens bytes with no file name (`Document::open_bytes_as`, `open_reader`), for a host that receives uploads | `README.md` "Quick start" |
 | Parser limits (depth limits, `MAX_NESTING` 64 for DOCX, 512 MB for each decoded PDF stream, a total limit for the parts of a DOCX archive); no fuzz targets in the Rust workspace yet | `SECURITY.md` "Protections in the code"; `crates/docx/src/lib.rs:70-73` |
@@ -100,12 +106,11 @@ omnidoc (the owner's MIT Rust document toolkit, `github.com/nathanstitt/omnidoc`
 | Room | The live state of one open document in the server: the `yrs` document, the connections that opened it, the awareness states, the pending batch |
 | Document sequence | A counter for each document, one step for each committed batch of updates. It is not the database commit sequence |
 | Checkpoint | A full encoded state of a document (`encode_state_as_update_v1`) and the document sequence that it covers |
-| Version | A checkpoint that is kept on purpose, with copies of its native source file, its assets and (optional) its export |
-| Export | The native file that an exporter makes from a document, at the stable URL |
-| Source | The native file that a document was imported from. Calc patches it at export |
-| Asset | A file that the document refers to (an image). Its id is in a declared root map of the document |
+| Version | A full encoded state that is kept on purpose, with its document sequence |
 | Protected root key | A root type of a document that only server code may change |
 | Share credential | A signed token that lets a visitor with no account open one document with one role |
+| Converter process | A `ferrobase convert-worker` process that runs one conversion with limits (section 18.2) |
+| Model | omnidoc's in-memory form of a docx document or an xlsx workbook, in the serialized form of section 18.3 |
 
 ## 6. The parts
 
@@ -113,11 +118,13 @@ omnidoc (the owner's MIT Rust document toolkit, `github.com/nathanstitt/omnidoc`
 |---|---|---|---|
 | 2d-1 | RPC | `rpc.define`; `call` and `callResult` frames; the call context; commit sequence in the answer; limits; client `call`; typed stubs in `ferrobase types`; protocol 8 envelope (`ready.limits` additions) | 2a, 3b, 4a |
 | 2d-2 | Channels | `channels.define`, `channels.publish`; `chsub`, `chunsub`, `chpub`, `chready`, `chmsg`, `chgap`, `chclosed` frames; rules; limits; client `channel` | 2a, 3b, 4a. Shares the protocol 8 envelope with 2d-1 |
-| 2d-3 | Yjs | Spikes S1 to S7 first (section 19), and the omnidoc items before the tasks that need them (section 21.3). Then: the `yjs` field type; the four tables; the room; binary frames; chunks; awareness; access and protected keys; share credentials; compaction; versions; exports and imports; text for FTS; the client provider and its local store | 2a, 2c, 1d, 1e, 3b, 4a. The spikes need nothing of 2d-1 or 2d-2 |
+| 2d-3 | Yjs | Spikes S1 to S7 first (section 20). Then: the `yjs` field type; the four tables; the room; binary frames; chunks; awareness; access and protected keys; share credentials; compaction; versions; the server API (state, apply with expected sequence, restore, after-append trigger); text for FTS; the client provider and its local store | 2a, 2c, 1d, 3b, 4a. The spikes need nothing of 2d-1, 2d-2 or 2d-4 |
+| 2d-4 | Convert | The `convert` service (crate `ferrobase-convert`): the `convert-worker` process and its limits; file to file; file to model and model to file; in-place patch of a source file; plain text; the `convert` server API. Omnidoc items O1 and O2 before the tasks that need them | 3b, 4a; omnidoc at the pin of ruling 40 |
 
-- 2d-1 and 2d-2 can run in parallel. Both add JSON frames under protocol 8. The first part that merges sets `PROTOCOL_VERSION` and `MIN_PROTOCOL_VERSION` to 8 and adds the `ready.limits` keys of section 18. The second part adds only its frames.
-- 2d-3 starts with its spike task. Its build starts after the owner reads the spike results, because a spike can change a ruling (S1, S4 and S6 can change the storage layout).
-- 2d-3 uses the RPC of 2d-1 nowhere. A package can give version and restore functions to its client with RPC, but core does not need that.
+- 2d-1, 2d-2 and 2d-4 can run in parallel. 2d-1 and 2d-2 both add JSON frames under protocol 8. The first of them that merges sets `PROTOCOL_VERSION` and `MIN_PROTOCOL_VERSION` to 8 and adds the `ready.limits` keys of section 19. The second adds only its frames.
+- 2d-3 starts with its spike task. Its build starts after the owner reads the spike results, because a spike can change a ruling (S1, S4 and S6 can change the storage layout). 2d-3 needs nothing of 2d-4.
+- 2d-4 needs nothing of 2d-1 to 2d-3. Its tasks that read or write a model wait for omnidoc item O2; its docx patch task waits for O1 (section 18.5).
+- The package work of section 16 (Drive, Text, Calc) comes after 2d-3 and 2d-4. It is not part of 2d.
 
 ## 7. Protocol 8
 
@@ -127,7 +134,7 @@ omnidoc (the owner's MIT Rust document toolkit, `github.com/nathanstitt/omnidoc`
 - Binary frames are new. Each binary frame is one Yjs frame (section 12). Before a valid `hello`, a binary frame gets `error` `invalid_message`, as now (`server.rs:4439`).
 - `PROTOCOL_VERSION` 8 and `MIN_PROTOCOL_VERSION` 8. A `hello` with 7 gets `unsupported_protocol` and the close 4001.
 - `hello` gets one optional field, `share` (section 14.5). A `hello` has exactly one of `token` and `share`.
-- `ready.limits` gets the keys of section 18.
+- `ready.limits` gets the keys of section 19.
 - The message rate (2a section 10) counts each JSON frame, as now. Binary frames have their own bucket (section 12.6).
 
 ### 7.2 The frame catalogue
@@ -205,7 +212,7 @@ export const mergeContacts = rpc.define(
 - `handler(args, ctx)`:
   - `args`: the JSON value of the frame.
   - `ctx`: `{ user, db, admin: { db }, call: { id } }`. `user` is `{ id, role }`. `ctx.db` acts for the caller and `ctx.admin.db` has full authority, as for a route (`web/route.js:74-85`). `ctx.db.transaction` is the transaction of 3b.
-  - The module imports (`kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `config`, `secrets`, `tokens`, `log`, `channels`, `yjs`) work as in a route.
+  - The module imports (`kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `config`, `secrets`, `tokens`, `log`, `channels`, `yjs`, `convert`) work as in a route.
 - The return value is the `value` of the answer. It must be JSON (`JSON.stringify` gives text). `undefined` gives `null`.
 - `reject(code, message, { field, reason })` gives `ok: false` with that `ErrorBody` (3a).
 - `options`: `{ scope?: 'read' | 'write' }`, default `write`. An API token with no `write` scope cannot call a `write` function (`not_allowed`). A `read` function can still not write through `ctx.db` with a read token: the scopes of the caller hold for each write (`route_call.rs:67-74`).
@@ -326,7 +333,7 @@ await channels.publish('boards.cursors:' + boardId, { kind: 'reset' })
 ### 10.1 Schema
 
 ```ts
-import { collection, defineSchema, file, text, relation, user, eq, yjs } from '@ferrobase/client/schema'
+import { collection, defineSchema, text, relation, user, eq, yjs } from '@ferrobase/client/schema'
 
 export default defineSchema({
     docs: collection({
@@ -335,14 +342,9 @@ export default defineSchema({
             owner: relation('users', { required: true }),
             body: yjs({
                 protectedKeys: ['clientAuthors', 'editEvents'],
-                assets: 'assets',
-                text: 'body_text',
-                file: 'file',
-                source: 'source',
+                text: { field: 'body_text', from: 'xmlFragment:prosemirror' },
             }),
             body_text: text({ derived: true }),
-            file: file({ types: ['application/vnd.openxmlformats-officedocument.wordprocessingml.document'] }),
-            source: file(),
         },
         rules: {
             read: (doc) => eq(doc.owner, user.id),
@@ -356,16 +358,14 @@ export default defineSchema({
 | Option | Meaning |
 |---|---|
 | `protectedKeys` | Root names that only server code may change. At most 32 names |
-| `assets` | The name of a root `Y.Map` whose keys are file ids of assets. Optional |
-| `text` | The name of a `text` field of the same collection with `derived: true`. The server writes the extracted text there (section 17) |
-| `file` | The name of a `file` field of the same collection that holds the current export (section 16) |
-| `source` | The name of a `file` field that holds the native source file (section 16.1) |
+| `text` | `field`: a `text` field of the same collection with `derived: true`; `from`: a root extractor, `text:<root>`, `xmlFragment:<root>` or `map:<root>` (a map of text cells). The server writes the extracted text there (section 17) |
 
 - The value of a `yjs` field in a row is the document id: a ULID text. A rule can compare it as a relation. It is never null after the insert.
-- **The document id is fixed.** An insert can give it (a ULID that the client made, for offline creation, section 13.3) or leave it out; then the server makes one. An update of the field by a client is `invalid_row`. Only the explicit replacement of section 16.4 changes it.
+- **The document id is fixed for the life of the row.** An insert can give it (a ULID that the client made, for offline creation, section 13.3) or leave it out; then the server makes one. An update of the field is `invalid_row`, also from server code. A package that wants a new document makes a new row.
 - A `yjs` field cannot have a field rule (`yjs_field_rule`), cannot be in an index, and cannot be in a search index. Section 14 gives the access.
 - A `text` field with `derived: true` is written only by the server. Clients cannot write it (`invalid_row`). It is not sent in rows (not in `snapshot`, `delta`, `change`, `keyed`), but FTS indexes it and sends its snippets. It cannot have a read rule (`search.rs:173-178`). Section 17 gives the reason.
-- The insert of a row creates its `_yjs_documents` row in the same transaction. The delete of a row deletes its documents, updates, checkpoints, versions and their file references in the same transaction.
+- The insert of a row creates its `_yjs_documents` row in the same transaction. The delete of a row deletes its documents, updates, checkpoints and versions in the same transaction.
+- Core `yjs` holds no file id and no file reference (decision 10).
 
 ### 10.2 The four tables **[hard]**
 
@@ -373,35 +373,31 @@ Core tables, made by the DDL of the data core at open, as `_files` (`files/rows.
 
 ```sql
 CREATE TABLE IF NOT EXISTS _yjs_documents (
-    id TEXT PRIMARY KEY,                -- ULID, the value of the field
-    collection TEXT NOT NULL,           -- '<package>/<collection>'
+    id TEXT PRIMARY KEY,                    -- ULID, the value of the field
+    collection TEXT NOT NULL,               -- '<package>/<collection>'
     record TEXT NOT NULL,
     field TEXT NOT NULL,
-    seq INTEGER NOT NULL DEFAULT 0,     -- the document sequence
+    seq INTEGER NOT NULL DEFAULT 0,         -- the document sequence
     checkpoint_seq INTEGER NOT NULL DEFAULT 0,
     log_bytes INTEGER NOT NULL DEFAULT 0,   -- bytes of _yjs_updates after checkpoint_seq
     log_rows INTEGER NOT NULL DEFAULT 0,
     text_seq INTEGER NOT NULL DEFAULT 0,    -- the seq that the derived text holds
-    export_seq INTEGER,                     -- the seq of the current export, null: none
-    export_inputs TEXT,                     -- the input fingerprint of the current export (section 16.2)
-    replaced_by TEXT,                       -- the new document id after an explicit replacement
-    created_at INTEGER NOT NULL
+    notified_seq INTEGER NOT NULL DEFAULT 0, -- the seq up to which the after-append trigger ran (section 15.3)
+    created_at INTEGER NOT NULL,
+    UNIQUE (collection, record, field)
 ) STRICT, WITHOUT ROWID;
--- One live document for each field of a row; a replaced document keeps its row (section 16.4).
-CREATE UNIQUE INDEX IF NOT EXISTS _yjs_documents_place
-    ON _yjs_documents (collection, record, field) WHERE replaced_by IS NULL;
 
 CREATE TABLE IF NOT EXISTS _yjs_updates (
     document TEXT NOT NULL,
     seq INTEGER NOT NULL,
-    data BLOB NOT NULL,                 -- the updates of one batch, merged with yrs merge_updates_v1
+    data BLOB NOT NULL,                     -- the updates of one batch, merged with yrs merge_updates_v1
     PRIMARY KEY (document, seq)
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS _yjs_checkpoints (
     document TEXT PRIMARY KEY,
-    seq INTEGER NOT NULL,               -- the last seq that the state covers
-    state BLOB NOT NULL,                -- encode_state_as_update_v1 of the document
+    seq INTEGER NOT NULL,                   -- the last seq that the state covers
+    state BLOB NOT NULL,                    -- encode_state_as_update_v1 of the document
     created_at INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 
@@ -409,10 +405,9 @@ CREATE TABLE IF NOT EXISTS _yjs_versions (
     id TEXT PRIMARY KEY,
     document TEXT NOT NULL,
     seq INTEGER NOT NULL,
-    state BLOB NOT NULL,                -- a full encoded state, never a yrs Snapshot (record 9.1)
-    kind TEXT NOT NULL CHECK (kind IN ('manual', 'auto', 'before_import', 'before_restore', 'replaced')),
+    state BLOB NOT NULL,                    -- a full encoded state, never a yrs Snapshot (record 9.1)
+    kind TEXT NOT NULL CHECK (kind IN ('manual', 'auto', 'before_apply', 'before_restore')),
     label TEXT,
-    converter TEXT,                     -- the converter version of the export of the version, if any
     created_by TEXT,
     created_at INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
@@ -420,19 +415,7 @@ CREATE TABLE IF NOT EXISTS _yjs_versions (
 
 - The sequence row is small (`_yjs_documents`); the full state is in its own row. The record measured 44 MB of WAL for 1,000 edits when the state and the sequence share a row, and 9.4 MB (1.6 MB with 10 edits for each commit) when they do not (record 9.3).
 - `_yjs_updates` holds one row for each committed batch, not one for each client update.
-- Versions keep their files through file references (section 16.3). The `_yjs_versions` row holds no file id column: the references name the version.
-
-### 10.3 File references of internal rows
-
-`_file_refs` gives each file one place `(collection, record, field)` (`files/rows.rs:26-32`). 2d-3 uses internal places:
-
-| Place | Files |
-|---|---|
-| `('_yjs_documents', <document id>, 'asset:<file id>')` | Each asset that the `assets` map of the live document names |
-| `('_yjs_versions', <version id>, 'source')`, `('_yjs_versions', <version id>, 'export')`, `('_yjs_versions', <version id>, 'asset:<n>')` | The copies of a version |
-
-- A version holds **copies**: new `_files` rows with the same hash, so the blob is shared (the store is content-addressed, 1e). A file has only one place, so a version cannot point at the live file.
-- The settle step of `refs.rs` runs on the change capture of collections. Internal places are settled by the Yjs code in its own transactions; `sweep_refs` learns the two internal collections.
+- A package that keeps files with a version (an export, the native source) keeps them in its own collection, with the version id (section 16.5).
 
 ## 11. The room
 
@@ -448,16 +431,17 @@ any ──replay or commit fails──► broken (connections get error storage;
 - Rooms live in a table of the hub, which belongs to the app object. No `static`, no global cache (owner decision 9).
 - A load reads the checkpoint and the updates after it in one read transaction and applies them to a new `yrs::Doc` with GC on.
 - `yjs.maxOpenDocuments` (1,000) bounds the rooms of the server. At the bound, an open parks the idle room that was used least recently. When no room is idle, the open gets `server_busy`.
-- Park writes a checkpoint when the log has rows (owner decision 9), then frees the memory. Durability never depends on park: each acknowledged batch is already in the log.
+- Park writes a checkpoint when the log has rows (owner decision 9), then frees the memory. Before park, a pending after-append trigger runs (section 15.3). Durability never depends on park: each acknowledged batch is already in the log.
+- Server code (`yjs.state`, `yjs.apply`, `yjs.restore`) opens a room for its call when none is open, and the room parks after the idle time as any room.
 
 ### 11.2 The write path
 
 For each document, one batch at a time:
 
-1. An `update` frame arrives (whole or reassembled, section 12.4). The server checks the connection's role for the document (section 14). Read-only: the update is dropped, and the first drop for each document sends one `error` frame `read_only` (section 14.1).
+1. An `update` frame arrives (whole or reassembled, section 12.4), or server code calls `yjs.apply`. The server checks the connection's role for the document (section 14). Read-only: the update is dropped, and the first drop for each document sends one `error` frame `read_only` (section 14.1).
 2. It decodes the update (`Update::decode_v1`). A decode failure is `invalid_update`.
-3. It applies the update to the room's document in a `yrs` transaction and reads the changed root types. A change of a protected root key is `protected_key`: the update is refused and the room rebuilds its state (step 7).
-4. The update joins the pending batch. The batch closes after `yjs.batchWindowMs` (20 ms) from its first update, or at `yjs.batchMaxBytes` (1 MiB).
+3. It applies the update to the room's document in a `yrs` transaction and reads the changed root types. A change of a protected root key by a client is `protected_key`: the update is refused and the room rebuilds its state (step 7).
+4. The update joins the pending batch. The batch closes after `yjs.batchWindowMs` (20 ms) from its first update, or at `yjs.batchMaxBytes` (1 MiB). An update of server code closes the batch at once and goes in its own batch.
 5. **One append transaction for many documents.** One Yjs writer task of the app collects the closed batches of all rooms and commits them in one writer transaction. In it, for each batch: it checks the update rule of the row again for each distinct user of the batch; it inserts one `_yjs_updates` row with the merged updates; it advances `seq`, `log_bytes` and `log_rows`. A batch whose user lost the update right is removed from the transaction, and its connections get `not_allowed`.
 6. After the commit: each sender gets an `ack` frame for each of its updates, with the new document sequence. Each other connection of the room gets one `update` frame with the merged bytes and the sequence. The ack and the broadcast never go out before the commit.
 7. On a rollback or a refusal: the room drops its document and loads it again from the database, then applies the updates of the batches that were not part of the failed transaction. The client of a refused update keeps it; the client of a rolled-back update gets `error` `storage` and sends its state-vector diff again after a new state request.
@@ -507,18 +491,18 @@ offset  size  field
 | `0x01` | `update` | s→c | The document sequence of the batch | The merged updates of the batch |
 | `0x02` | `state_request` | c→s | The last document sequence that the client applied, or 0 | The client's state vector (v1). It opens the room for this connection |
 | `0x03` | `state_reply` | s→c | The document sequence that the reply covers | `flags` (u8: bit 0 read-only; the other bits are 0 in protocol 8), `sv_len` (u32), the server's state vector, then the diff (v1 update) |
-| `0x04` | `awareness` | both | 0 from a client; from the server, 0 | One y-protocols awareness update, at most `yjs.awarenessBytes` (16 KiB) |
+| `0x04` | `awareness` | both | 0 | One y-protocols awareness update, at most `yjs.awarenessBytes` (16 KiB) |
 | `0x05` | `chunk` | both | The `seq` of the frame that the chunks make | `inner_kind` (u8), `transfer` (u32), `index` (u32), `count` (u32), `total_bytes` (u64), then at most `yjs.chunkBytes` (256 KiB) of the inner payload |
 | `0x06` | `ack` | s→c | The client counter of the update | `doc_seq` (u64): the document sequence that holds it |
 | `0x07` | `chunk_ack` | both | 0 | `transfer` (u32), `index` (u32): the highest chunk received in order |
 | `0x08` | `error` | s→c | The client counter of the update, or 0 | UTF-8 JSON `{"code": "...", "message": "..."}` |
 | `0x09` | `close` | c→s | 0 | Empty. The connection leaves the room |
-| `0x09` | `closed` | s→c | 0 | UTF-8 JSON `{"code": "...", "message": "...", "replacedBy": "<ulid>"?}`. The server removed the connection from the room |
+| `0x09` | `closed` | s→c | 0 | UTF-8 JSON `{"code": "...", "message": "..."}`. The server removed the connection from the room |
 
 ### 12.3 Open, sync and leave
 
 1. The client sends `state_request` with its state vector (empty for a new local document) and its last `seq`.
-2. The server finds the document (`unknown_document` when no `_yjs_documents` row has the id), checks the read rule (`not_allowed`) and the count (`yjs.maxDocumentsPerConnection`, 32; `too_many_documents`). It sends `state_reply`. A replaced document gets `closed` with `replacedBy` (section 16.4).
+2. The server finds the document (`unknown_document` when no `_yjs_documents` row has the id), checks the read rule (`not_allowed`) and the count (`yjs.maxDocumentsPerConnection`, 32; `too_many_documents`). It sends `state_reply`.
 3. The client applies the diff, then sends its own diff against the server's state vector as `update` frames (whole or chunked). This is the offline merge (section 13).
 4. After the reply, the connection gets each committed `update` of the room, in sequence order.
 5. `close`, a socket end, or an access loss removes the connection from the room. Its awareness states get a synthetic leave (section 12.5).
@@ -565,7 +549,7 @@ offset  size  field
 
 - At reconnect, the provider sends `state_request` with its state vector. It sends its diff against the server's state vector (section 12.3), not the old raw updates. Because the document keeps its identity (no re-seed), the diff always applies (record 9.1).
 - An update that got an `ack` is removed from the unacknowledged list. A state vector does not tell that the server holds a deletion (record 9.1), so the client tracks acks, not state vectors.
-- A change of the database id (a restore, 2c section 12) needs nothing more: the client sends its diff, and the server merges it. A document that is gone (`unknown_document`) or replaced keeps its local state as **recoverable** (section 13.4).
+- A change of the database id (a restore, 2c section 12) needs nothing more: the client sends its diff, and the server merges it. A document that is gone (`unknown_document`) keeps its local state as **recoverable** (section 13.4).
 
 ### 13.3 Offline creation
 
@@ -575,7 +559,7 @@ offset  size  field
 
 ### 13.4 Recoverable work
 
-- The provider keeps the local state of a document that is gone, replaced or refused for good, under its id. The app reads the list with `connection.yjs.recoverable()` and can export it, merge it into the new document by its own logic, or discard it.
+- The provider keeps the local state of a document that is gone or refused for good, under its id. The app reads the list with `connection.yjs.recoverable()` and can export it, merge it into another document by its own logic, or discard it.
 - Convergence does not mean that every offline edit stays visible: an edit inside a paragraph that another peer replaced disappears from view (record 9.1). This is CRDT behavior, not a fault. The app shows versions so that a user can find the text.
 
 ## 14. Access
@@ -586,11 +570,12 @@ offset  size  field
 - Edit: the update rule of the row. The room keeps the result for each connection and recomputes it after each commit that changes a table that the rule reads (as live subscriptions do, 1b). The append transaction checks it again (section 11.2, step 5).
 - A connection that can read and not edit is read-only. `state_reply` says so (flag bit 0). Its updates are dropped; the first drop for each document sends `error` `read_only`. The client keeps the updates and sends them when the role changes (a new `state_reply` without the flag after a recompute). This is the fix of tinycld problem P4 (record section 3.4).
 - A connection that loses the read right gets `closed` (`not_allowed`).
+- Server code acts with the authority of its view: `yjs` calls through `ctx.db`'s user check the row rules of that user; calls in a job, a hook or through `ctx.admin.db` have full authority (section 15.1).
 
 ### 14.2 Protected root keys
 
 - `protectedKeys` names root types that only server code changes (tinycld: `clientAuthors`, `clientFirstSeen`, `editEvents`; record section 3.3). A client update that changes one is refused whole with `protected_key` (section 11.2, step 3).
-- Server code changes them with `yjs.apply` (section 15). An import may change them.
+- Server code changes them with `yjs.apply` (section 15).
 
 ### 14.3 No ACL inside a document
 
@@ -598,7 +583,7 @@ A document is one unit of access. A package that needs parts with other access s
 
 ### 14.4 Comments
 
-Comments are rows of a collection of the package, with their own rules. A comment anchors to the document with a Yjs relative position, stored as `json`. The exporter can read the comments (section 16.2 counts them as an input).
+Comments are rows of a collection of the package, with their own rules. A comment anchors to the document with a Yjs relative position, stored as `json`.
 
 ### 14.5 Share credentials
 
@@ -611,145 +596,181 @@ Ferrobase has no share links today. 2d-3 adds the smallest part that a share lin
 - The room checks that the share row exists at open and in each append transaction, in place of the row rules. An edit role still obeys protected keys.
 - Share connections count against `MAX_CONNECTIONS_PER_USER` under the key `share:<share row id>`.
 - An expired token gets close 4002, as an expired access token.
+- A package that serves files to a share visitor checks the same token in its own route (section 16.3).
 
-## 15. Server API for documents
+## 15. Server API for documents (2d-3)
 
 ### 15.1 The API
 
 ```ts
 import { yjs } from 'ferrobase:server'
 
-yjs.handlers('docs/docs.body', {
-    converter: 'docx-3',
-    extractText: 'xmlFragment:prosemirror',
-    async export({ state, source, assets, comments }) {
-        return { bytes, type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', name: 'doc.docx' }
-    },
-    async import({ state, file, assets }) {
-        return { update, exact: false }    // new edits on the live document; exact: the file round-trips
-        // or return { incompatible: 'the file has tracked changes' }
-    },
-    async restore({ state, version }) {
-        return { update }                  // optional; else import of the version's source
-    },
-    dependsOn: ['docs/comments'],
-})
+const target = { collection: 'docs/docs', id: row.id, field: 'body' }
 
-const state = await yjs.state(target)       // full encoded state
-await yjs.apply(target, update)             // server client id; may change protected keys
+const { state, seq } = await yjs.state(target)            // the current full encoded state
+const old = await yjs.state(target, { seq: 120 })         // the state at a sequence, when it is kept
+const { seq: next } = await yjs.apply(target, update, { expectSeq: seq, version: 'Before upload' })
 const v = await yjs.createVersion(target, { label: 'Before review' })
 const list = await yjs.versions(target)
-await yjs.restore(target, v.id)
-const token = await yjs.shareToken({ ... })
+await yjs.deleteVersion(target, v.id)
+await yjs.restore(target, v.id, { expectSeq: next })
+
+yjs.onAppend('docs/docs.body', async ({ target, seq, fromSeq }) => {
+    // a debounced job: export a file, update asset references, make an auto version
+}, { delayMs: 30_000 })
+
+const token = await yjs.shareToken({ document: target, role: 'read', share: { collection: 'docs/links', id }, expiresAt })
 ```
 
-- `target` is `{ collection, id, field }`.
-- `yjs.handlers('<collection>.<field>', handlers)` registers at load, for a `yjs` field of the package. One registration for each field.
-- `converter` is a text that changes when the exporter's output changes. It is part of the export inputs.
-- `extractText` is one of:
-  - a built-in root extractor: `text:<root>`, `xmlFragment:<root>`, `map:<root>` (a map of text cells). It walks the `yrs` document. It needs no document parser, because the text is already in the document;
-  - `builtin`: the plain text of the built-in converter of section 15.2. The server maps the document to the omnidoc model and writes `txt` with omnidoc (for a sheet: the cached values, not the formulas). It runs in the converter process (section 15.3);
-  - an async JS function `(state) => string`, run as a job.
-- `export`, `import` and `restore` are JS hooks, or `builtin` (section 15.2). JS hooks run as jobs of 3b on the shared threads, with the job call limit (`serverCode.callLimitMs`), and get the bytes as `Uint8Array`; server code uses the `yjs` npm package in its bundle and parses an uploaded file in the JS sandbox. A Rust package can call omnidoc directly; it runs its conversion in the converter process too.
-- `dependsOn` names collections whose rows the exporter reads (comments). A change of a row of such a collection whose relation points at the row of the document makes the export stale (section 16.2).
-- `yjs.apply` appends through the same write path, with the server's client id, in the caller's transaction when there is one.
+| Function | Meaning |
+|---|---|
+| `yjs.state(target, { seq? })` | The full encoded state (`Uint8Array`, `encode_state_as_update_v1`) and its document sequence. With `seq`: the state at that sequence. It is available when `seq` ≥ `checkpoint_seq` (the checkpoint plus the log rows up to `seq`) or when a version has exactly that sequence; else `not_retained` |
+| `yjs.apply(target, update, { expectSeq?, version? })` | Appends one Yjs update as new edits, with the server's client id, through the write path of section 11.2. With `expectSeq`: the append commits only when the document sequence equals it at the commit; else it throws `stale_revision` with the current `seq`. With `version`: a version of kind `before_apply` with that label is written in the same transaction, before the update. Returns the new sequence. Protected keys may change |
+| `yjs.createVersion(target, { label?, kind? })` | Encodes the full state and writes a `_yjs_versions` row (`manual` or `auto`). Returns `{ id, seq }` |
+| `yjs.versions(target)`, `yjs.deleteVersion(target, id)` | Lists (id, seq, kind, label, created_by, created_at) and deletes versions |
+| `yjs.restore(target, versionId, { expectSeq? })` | Writes a version of kind `before_restore`, then appends new edits that make the content of each root type equal to its content in the version (section 15.2). `expectSeq` as for `apply` |
+| `yjs.onAppend('<collection>.<field>', handler, { delayMs })` | The after-append trigger (section 15.3) |
+| `yjs.shareToken(...)` | Section 14.5 |
 
-### 15.2 Built-in converters (omnidoc)
+- `target` is `{ collection, id, field }` of a `yjs` field. A field of another package is refused unless the package names the owner as a required peer (packages-4 section 7.2).
+- In a route or a function, `yjs` calls check the row rules of the caller (read for `state` and `versions`; update for `apply`, `restore` and versions that write). In a job, a hook, an `onAppend` handler or a registry entry, they have full authority. A share connection never reaches server code.
+- `apply` and `restore` inside `db.transaction` join that transaction: the append commits or rolls back with the rows of the transaction. This lets a package write its own rows (an export record, a version file) in the same commit as the edit.
+- Server code builds updates with the `yjs` npm package in its bundle, from the state that `yjs.state` gives. A Rust package uses `yrs` directly.
 
-Core cannot read a Yjs document whose layout it does not know. So core gives converters for two documented layouts. A package that uses one of them writes `builtin` in place of its hooks:
+### 15.2 Restore as new edits
+
+- A restore never loads the old state as the document: an older state applied to the current document does not undo later edits (record 9.1).
+- Core restore is generic: in one `yrs` transaction with the server's client id, for each root type of the version, it deletes the current content of the root and inserts a deep copy of the version's content. Clients keep their ids and their offline edits; an offline edit to content that the restore deleted disappears from view, as in record 9.1.
+- A package that wants a smaller diff (a ProseMirror tree diff, a cell diff) computes the update itself and calls `yjs.apply` with `expectSeq` and `version`.
+
+### 15.3 The after-append trigger
+
+- `yjs.onAppend` registers one handler for a `yjs` field of the package, at load. A second one is a load error (`yjs_trigger_taken`).
+- After an append, when no append comes for `delayMs` (default `yjs.appendDelayMs`, 30 s; at least 1 s), and before a park, the server enqueues one job of 3b with `{ target, seq, fromSeq }`. `fromSeq` is `notified_seq`; `seq` is the sequence at the enqueue.
+- One job at a time for each document. Appends during the job make one more job after it ends.
+- When the job ends with no error, the server sets `notified_seq` to its `seq`. So a restart, or a job that failed for good, still leaves the document with `seq` > `notified_seq`, and the server enqueues a job again at the next start and at each start after that, until one succeeds. The trigger is at least once.
+- The handler reads the state itself (`yjs.state`). It may call `yjs.apply`; its own append does not trigger it again when the append is from the handler's job (the server sets `notified_seq` past it).
+
+## 16. Files of a document: reference design for packages
+
+This section is not core code. It shows how a package (Drive, Text and Calc in tinycld) builds files on the API of section 15 and the `convert` service of section 18. tinycld Drive serves the same routes today (`drive/server/register.go:224-258`). The rules come from record section 9.2 and from the owner's decision 6, which decision 10 moved here.
+
+### 16.1 The rows
 
 ```ts
-yjs.handlers('text/docs.body', { converter: 'builtin', layout: 'richText:prosemirror', format: 'docx', extractText: 'builtin' })
-yjs.handlers('calc/sheets.book', { converter: 'builtin', layout: 'sheet:workbook', format: 'xlsx', extractText: 'builtin' })
+items: collection({
+    fields: {
+        name: text({ required: true }),
+        doc: yjs({ protectedKeys: ['clientAuthors'], text: { field: 'body_text', from: 'xmlFragment:prosemirror' } }),
+        body_text: text({ derived: true }),
+        file: file(),                  // the last export
+        source: file(),                // the native file that the document came from
+        export_seq: int(),             // the document sequence of `file`
+        export_inputs: text(),         // the input fingerprint of `file`
+    },
+    fieldRules: { file: { write: () => or() }, source: { write: () => or() }, export_seq: { write: () => or() }, export_inputs: { write: () => or() } },
+}),
+assets: collection({ fields: { item: relation('items', { onDelete: 'cascade' }), file: file() } }),
+versions: collection({ fields: { item: relation('items', { onDelete: 'cascade' }), yjs_version: text(), file: file(), source: file() } }),
 ```
 
-| Layout | Yjs shape (documented in the 2d-3 plan) | Formats | Export | Import |
-|---|---|---|---|---|
-| `richText:<root>` | A `Y.XmlFragment` in the y-prosemirror form, with a fixed node and mark set (paragraph, heading 1-6, list, table, image by asset id, hard break, page break; bold, italic, underline, strike, link, code) | docx (`omnidoc-docx`); rtf, html, md, txt through `omnidoc` | Patch the source in place (section 16.1) or, with no source, write a new package from the model. Images come from the assets by id | Read the file with omnidoc; map the model to a target fragment; diff the target against the live fragment; the diff is the update |
-| `sheet:<root>` | A `Y.Map` of sheets; each sheet a `Y.Map` of cells keyed `A1`; each cell a map of value, formula and style id | xlsx (`omnidoc-xlsx`); csv, tsv through `omnidoc` | `File::edit(source)`, write each cell that differs from the source, `File::save` (section 16.1). With no source: `File::new` | Read with `omnidoc-xlsx`; diff the cells against the live map; the diff is the update |
-
-- The converter version of a built-in is `builtin:<omnidoc commit>:<layout version>`. A new omnidoc commit makes each export stale, so the next read makes it again.
-- An import diff reuses asset ids when the bytes of an image equal the bytes of an asset (record 9.2: 32 bytes against 2,060,024).
-- A construct that omnidoc drops on import is a degradation (an omnidoc WARN event). The server logs it and lists it on the version of kind `before_import`. The upload is not refused for it.
-- `exact: true` (section 16.4) is set only when the export of the new state gives a model equal to the model of the uploaded file.
-- Fidelity: 2d trusts omnidoc's own round-trip tests (`crates/docx/tests/office_roundtrip.rs`, the editor tests in `crates/xlsx/src/edit/`). 2d tests only its own maps between Yjs and the omnidoc models.
-- **Where omnidoc lacks a feature, the change is made in omnidoc, not worked around in Ferrobase.** omnidoc is the owner's library. Each such change is an omnidoc dependency item that comes before the 2d-3 task that needs it (section 21.3). After the omnidoc change merges, Ferrobase moves its git pin to that main commit.
-
-### 15.3 The converter process
-
-Each conversion of a built-in converter and each parse of an uploaded file runs in a separate, limited process, not in the server:
-
-- The binary has a hidden command, `ferrobase convert-worker`. The server starts it for each job, with an empty environment, no open file other than its pipes, and a private temp directory.
-- The worker sets its own limits first, before it reads a byte: address space `yjs.convertMemoryMb` (1,024), CPU time `yjs.convertCpuMs` (60,000), file size (the output limit). The limits come from the worker, so the server needs no `pre_exec` and no `unsafe` code.
-- The worker has no network. It uses only the byte APIs of omnidoc (`open_bytes`, `open_bytes_as`), never `open_url`. On Linux it installs a seccomp filter that refuses `socket` and `connect`.
-- Input and output go through the pipes, in frames with a length. The server kills the worker after `yjs.convertTimeoutMs` (120,000) of wall time. omnidoc has no cancellation, so a kill is the only stop.
-- At most `yjs.convertWorkers` (2) workers run at once. A job waits for a place. A stale GET waits within `yjs.exportWaitMs`.
-- A crash, a kill or a limit gives the job the error `convert_failed`. The document does not change. An upload gets 422 `convert_failed`.
-- This is the model of the mail package for hostile MIME. No such process exists on `main` yet, so 2d-3 builds the worker command, and the mail package uses it too.
-
-## 16. Exports, imports and the stable URL
-
-### 16.1 The source and the assets
-
-- `source` holds the native file that the document was imported from. It stays when edits happen: Calc patches the original workbook to keep drawings, themes and styles (record 9.2, `calc/server/persist.go:69-93`). The exporter gets it.
-- **xlsx: patch in place.** `omnidoc-xlsx` can patch an existing workbook now: `File::edit` keeps the stored bytes of each part that no edit touched, and the XML that it does not know (`crates/xlsx/src/edit/mod.rs:1-4`). The built-in export opens the source and writes only the cells that differ. Drawings, themes and styles of the source stay.
-- **docx: patch in place, after an omnidoc change.** `omnidoc-docx` cannot patch today: its reader drops unknown elements (`crates/docx/src/lib.rs:4-5`). Omnidoc item O1 (section 21.3) adds a docx editor that keeps untouched parts and unknown XML, as the xlsx editor does. The built-in docx export uses it. Until O1 merges, the docx export task does not start. The source stays in the `source` field and in each version in all cases.
-- Assets are files whose ids are keys of the `assets` root map. When an append adds a key, the server attaches the file to the place `('_yjs_documents', <id>, 'asset:<file id>')` with the owner check of `attach_new` (1e ruling 11). A file that the user does not own and that is not free is refused (`invalid_update`, the refusal of 1e that does not tell why). A removed key frees the reference.
-- A matching asset id keeps an import small: the record measured 2,060,024 bytes when images were embedded and 32 bytes when the importer reused the Drive references (record 9.2). The importer gets the asset map so that it can reuse ids.
+- Only server code writes `file`, `source`, `export_seq` and `export_inputs` (a field write rule that no user passes, as `note_count` in `example/packages/notes/schema.ts`).
+- Files stay attached through the normal file references of 1e: one file in each `file` field.
 
 ### 16.2 The export
 
-- **Inputs.** An export depends on: the document sequence, the source file id, the set of asset ids, the highest `_seq` of the rows of `dependsOn` that point at the row, and `converter`. Their SHA-256 is the input fingerprint.
-- **When.** After the last append, when no append comes for `yjs.exportDelayMs` (30 s) and the fingerprint differs from `export_inputs`, the server enqueues one export job. A read of a stale export (section 16.3) also starts one.
-- **One job for each revision.** The app object keeps a table of running exports by document and fingerprint. A second request for the same fingerprint waits for the same job. Readers of one revision share it.
-- **Publish.** The job ends in a writer transaction that:
-  1. reads the current `export_seq`. If the job's document sequence is lower, the result is dropped: a slow export never overwrites a newer one;
-  2. stores the bytes as a new file and sets the row's `file` field to it (a normal row write, so subscribers see the new file id);
-  3. sets `export_seq` and `export_inputs` to the job's values.
-- **Current or not.** The export is **current** when its fingerprint equals the fingerprint of now. The stable URL serves only a current export, or waits for one (section 16.3).
-- The row's `file` field changes only when an export is published, not on each edit (record problem P6).
+- The `onAppend` handler of the field enqueues the package's export job (or is it).
+- **Inputs.** The fingerprint is a SHA-256 over the document sequence, the source file id, the asset file ids, the highest `_seq` of the comment rows of the item, and the converter version of the package. It is the package's choice which inputs count.
+- **Convert.** The job reads `yjs.state`, maps the Yjs layout to omnidoc's model (package code, section 18.4), and calls `convert.write(model, { format, source })`. With `source`, the service patches the source in place (section 18.3).
+- **One job for each revision.** The package keeps the running job for each fingerprint (for example in `kv` or in a job key) so that two readers of one revision share it.
+- **Publish.** In one `ctx.admin.db` transaction: read `export_seq`; if the job's sequence is lower, drop the result (a slow export never overwrites a newer one); else write `file`, `export_seq` and `export_inputs`.
+- The `file` field changes only at a publish, not on each edit (record problem P6).
 
-### 16.3 The stable URL **[hard]**
+### 16.3 The stable URL
 
-```
-GET  /api/yjs/<package>/<collection>/<record>/<field>/file
-PUT  /api/yjs/<package>/<collection>/<record>/<field>/file
-```
+- The package serves a route of its own, for example `routes.get('/items/:id/file', …)` at `/api/drive/items/:id/file`, as tinycld does (`drive/server/register.go:224-226`). The URL does not change while the row exists (record problem P7). A raw `/api/files/<id>` URL changes at each export.
+- The route checks the row's read rule (or a share token of section 14.5), and serves the export when its fingerprint equals the fingerprint of now; else it waits for the shared job for a bounded time, then answers 503 with `Retry-After`.
+- It sends `ETag: "<doc id>.<seq>.<first 16 hex of the fingerprint>"` (a strong validator) and answers `If-None-Match` with 304.
 
-- `yjs` becomes a reserved first segment of `/api/` (packages-4 section 6.1).
-- **GET.** The caller needs the read rule of the row, or a share credential of the document (in `Authorization: Share <token>`). The server:
-  - serves the current export, with `ETag: "<doc id>.<export_seq>.<first 16 hex of the fingerprint>"` (a strong validator), `Cache-Control: no-cache`, and the type and name of the export;
-  - when the export is stale, waits for the shared job, at most `yjs.exportWaitMs` (60 s). After that, it answers 503 `server_busy` with `Retry-After`.
-  - `If-None-Match` with the current tag gives 304.
-- The URL never changes while the row and field exist. It is the address that Drive, WebDAV and copies use (tinycld problem P7). A raw `/api/files/<id>` URL changes at each export.
-- A reader that reads the `file` field directly (server code, another package) sees the last published export, which can be stale (record 4.9). Such code calls `yjs.export(target)`, which waits for a current one.
+### 16.4 Uploads with `If-Match`
 
-### 16.4 Uploads and restores
+- `routes.put('/items/:id/file', …, { stream: true })` takes the new file. It requires `If-Match` (428 without it; `*` refused).
+- It parses the sequence from the tag, then: `convert.read(bytes, { format })`; maps the model to the target Yjs layout; diffs it against `yjs.state` to make an update (reusing asset ids when image bytes match: record 9.2 measured 32 bytes against 2,060,024); and calls `yjs.apply(target, update, { expectSeq, version: 'Before upload' })` in a transaction that also sets `source` to the uploaded file.
+- `stale_revision` from `yjs.apply` becomes 412 with the current tag. The check runs at the commit, so it cannot race (record 9.2, "check external writes at commit").
+- A file that the package cannot express as edits gives 409. The caller then asks for a **conflict copy** (a new item, so a new document) or an **explicit replacement** (a new item that takes the old item's place; the old item and its document stay as a version or in the trash). The document id of a row never changes (ruling 12), so old offline work of the old document stays on its row or as recoverable (section 13.4).
+- The uploaded bytes become the current export only when the export of the new state gives the same model (they then represent the accepted revision, record 9.2).
 
-- **PUT** takes the new file as the body (limit: the `file` field's `maxBytes`, else the upload limit of 1e). `If-Match` is required (428 `precondition_required` without it). `If-Match: *` is refused (428).
-- The current tag is the tag of the inputs of now: `"<doc id>.<seq>.<first 16 hex of the fingerprint of now>"`. A GET of a current export gives the same text. The server compares `If-Match` with it **in the writer transaction that commits the import**:
-  - **Equal**: the server writes a version of kind `before_import`, runs the `import` handler with the current state, and appends its update as new edits on the live document. Clients keep their ids, their offline edits and their undo history (record 4.4). The source becomes the new file. The uploaded bytes become the current export only when the handler answers `{ update, exact: true }`: then they represent the accepted revision (record 9.2). Otherwise the server makes a new export after the pause.
-  - **Not equal**: 412 `stale_revision`, with the current tag in `ETag`. Nothing changes.
-  - **The handler answers `incompatible`**: 409 `import_incompatible`. Nothing changes.
-- After a 412 or a 409 the caller chooses:
-  - `PUT …/file?mode=copy`: the server calls the package's `onConflict` handler (in `yjs.handlers`), which creates a conflict copy (a new row, so a new document). Without the handler: 409 `no_conflict_handler`.
-  - `PUT …/file?mode=replace` with the current tag in `If-Match`: an **explicit replacement**. The server writes a version of kind `replaced` of the old document, makes a new document from the file (the `import` handler with an empty state), sets the field to the new id, and sets `replaced_by` on the old row. Open connections of the old document get `closed` with `replacedBy`. Their providers keep their local state as recoverable (section 13.4).
-- **Restore** of a version (`yjs.restore`): the server writes a version of kind `before_restore`, then runs `restore` (or `import` of the version's source when `restore` is absent) against the current state, and appends the update as new edits. It never loads the old state as the document: an older state applied to the current document does not undo later edits (record 9.1).
+### 16.5 Versions with files
 
-### 16.5 Versions
+- The package calls `yjs.createVersion` and, in the same transaction, writes a `versions` row with the version id and copies of the files that it wants to keep (the export, the source). Calc keeps the source of each version, because it patches the original workbook (record 9.2, `calc/server/persist.go:69-93`).
+- A restore is `yjs.restore` (or the package's own diff and `yjs.apply`), plus the package's own choice for `source`.
+- tinycld serves a version's file at `GET /api/drive/versions/{id}/file` (`drive/server/register.go:228-230`).
 
-- `yjs.createVersion` encodes the full state of the room (or of the database state when no room is open), copies the source, the assets and the current export (when it is current), and writes one `_yjs_versions` row. A version stands alone: it can be read and exported without the log or the checkpoint.
-- `kind: 'auto'` versions are for a package's timer (tinycld makes one after 10 min idle, record 9.4). Core does not make them.
-- Retention is the package's choice: `yjs.deleteVersion(target, id)`. A row delete deletes all versions.
+### 16.6 Assets
+
+- Asset ids live in a root map of the package's layout. The `onAppend` handler reads the map and attaches new file ids to `assets` rows of the item, and deletes the rows of ids that left the map. The owner check of 1e (`attach_new`, ruling 11) applies to the attach. Core `yjs` never reads the map.
 
 ## 17. Search
 
-- The `text` option names a `text` field with `derived: true`. After the last append, when no append comes for `yjs.textDelayMs` (10 s), and at park, the server runs the extractor and writes the text into the field with a normal row write. `text_seq` takes the document sequence that the text holds. The index lags edits by the delay (record 9.4).
+- The `text` option names a `text` field with `derived: true` and a root extractor. After the last append, when no append comes for `yjs.textDelayMs` (10 s), and at park, the server walks the root of the `yrs` document and writes the text into the field with a normal row write. `text_seq` takes the document sequence that the text holds. The index lags edits by the delay (record 9.4). No document parser runs: the text is in the document.
 - The text is readable by each reader of the row, because each reader of the row may open the document. FTS refuses a field with a read rule, since a match would tell what a hidden field holds (`search.rs:173-178`); a derived field has no read rule and needs none.
 - The derived field is not sent in rows: a large document would else go to each list subscription. Snippets of a search are sent, as for any FTS field (1d).
 - The text write is a row change: it bumps the row's `_version` and sends a `change` to subscribers of the row (with no derived field in it). The 10 s delay bounds that to about 6 changes a minute while a user types.
+- A package whose text needs a format (the cached values of a workbook) writes its own derived field from an `onAppend` handler, with `convert.text` when it has a file.
 
-## 18. Settings, constants and `ready.limits`
+## 18. The `convert` service (2d-4)
+
+### 18.1 What it is
+
+A small core service in the crate `ferrobase-convert`. It converts files with omnidoc, in a limited process. It knows nothing of Yjs, rows or packages.
+
+### 18.2 The converter process
+
+- The binary has a hidden command, `ferrobase convert-worker`. The service starts it for each conversion, with an empty environment, no open file other than its pipes, and a private temp directory.
+- The worker sets its own limits first, before it reads a byte: address space `convert.memoryMb` (1,024), CPU time `convert.cpuMs` (60,000), file size (the output limit). The limits come from the worker, so the server needs no `pre_exec` and no `unsafe` code.
+- The worker has no network. It uses only the byte APIs of omnidoc (`open_bytes`, `open_bytes_as`), never `open_url`. On Linux it installs a seccomp filter that refuses `socket` and `connect`.
+- Input and output go through the pipes, in frames with a length. The service kills the worker after `convert.timeoutMs` (120,000) of wall time. omnidoc has no cancellation, so a kill is the only stop.
+- At most `convert.workers` (2) workers run at once. A call waits for a place, at most `convert.waitMs` (30,000); then `server_busy`.
+- A crash, a kill or a limit gives `convert_failed`. A format that omnidoc cannot read or write gives `unsupported_format`.
+- This is the model of the mail package for hostile MIME. No such process exists on `main` yet, so 2d-4 builds the worker command, and the mail package uses it too.
+
+### 18.3 The API
+
+```ts
+import { convert } from 'ferrobase:server'
+
+const pdf = await convert.file(docxBytes, { from: 'docx', to: 'pdf' })
+const model = await convert.read(xlsxBytes, { format: 'xlsx' })
+const bytes = await convert.write(model, { format: 'xlsx', source: sourceBytes })
+const text = await convert.text(bytes, { format: 'docx' })
+```
+
+| Function | Meaning |
+|---|---|
+| `convert.file(bytes, { from, to })` | One omnidoc conversion between two of its formats |
+| `convert.read(bytes, { format })` | A docx or xlsx file to omnidoc's model, in its serialized form (omnidoc item O2) |
+| `convert.write(model, { format, source? })` | The model to a file. With `source`: an in-place patch of the source, which keeps each part and the XML that the model does not change. xlsx: `omnidoc-xlsx` `File::edit` and `File::save` (`crates/xlsx/src/edit/mod.rs:1-4`). docx: the editor of omnidoc item O1 |
+| `convert.text(bytes, { format })` | Plain text through omnidoc's `txt` writer |
+
+- Rust code (core and Rust packages) calls the same functions through `ferrobase_convert::Convert`, which the app object owns.
+- The degradations of omnidoc (WARN events) come back as a list with the result, so a package can show what did not convert.
+- Fidelity: 2d trusts omnidoc's own round-trip tests (`crates/docx/tests/office_roundtrip.rs`, the editor tests in `crates/xlsx/src/edit/`). 2d-4 tests only its process, its limits and its pipe format.
+
+### 18.4 What stays in the package
+
+- The map between the package's Yjs layout and omnidoc's model (for example ProseMirror nodes to `omnidoc-docx` paragraphs, or a map of cells to sheet cells), and the diff of an import, are package code. Core defines no Yjs layout.
+
+### 18.5 omnidoc items
+
+**Where omnidoc lacks a feature, the change is made in omnidoc, not worked around in Ferrobase.** omnidoc is the owner's library. Each item merges in omnidoc before the 2d-4 task that needs it. After the merge, Ferrobase moves its git pin to that main commit (ruling 40).
+
+| Item | Change in omnidoc | Before the task |
+|---|---|---|
+| O1 | An `omnidoc-docx` editor that patches an existing package: it keeps untouched parts and unknown XML and writes only changed parts, as `omnidoc-xlsx` `File::edit` does. Today the docx reader drops unknown elements (`crates/docx/src/lib.rs:4-5`) | `convert.write` with a docx `source` |
+| O2 | A stable serialized form (serde, JSON) of the `omnidoc-docx` document model and the `omnidoc-xlsx` workbook model, so a model can cross the pipe and reach JS. The models have none today | `convert.read`, `convert.write` |
+| O3, … | Any other read or write feature that a 2d-4 task needs | That task |
+
+## 19. Settings, constants and `ready.limits`
 
 Keys follow the configuration registry of 1e-1. Each is a deployment value with a flag `--<kebab>`.
 
@@ -780,13 +801,13 @@ Keys follow the configuration registry of 1e-1. Each is a deployment value with 
 | `yjs.compactRatio` | 0.25 | Compaction when the log passes this part of the checkpoint |
 | `yjs.compactMaxRows` | 2 000 | Compaction by replay cost |
 | `yjs.parkAfterMs` | 1 800 000 | Idle time before park (owner decision 9) |
-| `yjs.exportDelayMs` | 30 000 | Pause before a background export |
-| `yjs.exportWaitMs` | 60 000 | Longest wait of a GET for a stale export |
+| `yjs.appendDelayMs` | 30 000 | Default pause before an after-append job |
 | `yjs.textDelayMs` | 10 000 | Pause before text extraction |
-| `yjs.convertWorkers` | 2 | Converter processes at once |
-| `yjs.convertMemoryMb` | 1 024 | Address space of one converter process |
-| `yjs.convertCpuMs` | 60 000 | CPU time of one converter process |
-| `yjs.convertTimeoutMs` | 120 000 | Wall time before the server kills a converter process |
+| `convert.workers` | 2 | Converter processes at once |
+| `convert.waitMs` | 30 000 | Longest wait for a converter place |
+| `convert.memoryMb` | 1 024 | Address space of one converter process |
+| `convert.cpuMs` | 60 000 | CPU time of one converter process |
+| `convert.timeoutMs` | 120 000 | Wall time before the service kills a converter process |
 
 Client constants: `CALL_WAIT_MS` (call limit + 5 s), `UPDATE_BATCH_MS` 30, `AWARENESS_MS` 100; `RATE_RETRY_MS` and the back-off of 2a.
 
@@ -794,21 +815,23 @@ Client constants: `CALL_WAIT_MS` (call limit + 5 s), `UPDATE_BATCH_MS` 30, `AWAR
 
 Durability: commits use `synchronous = NORMAL` (`database.rs:409-416`). An acknowledged Yjs batch survives a process crash. A power loss or an OS crash can roll back the last commits, also acknowledged ones. The client keeps an update until its ack, not until a durable mark, so such a loss can drop an acknowledged edit. Spike S6 measures `FULL`. The docs of 2d-3 state this.
 
-## 19. Spikes (the first task of 2d-3)
+## 20. Spikes (the first task of 2d-3)
 
-Each spike writes its numbers into section 25 of this spec. A spike whose result breaks a ruling stops the plan for the owner.
+Each spike writes its numbers into section 26 of this spec. A spike whose result breaks a ruling stops the plan for the owner.
 
 | # | Spike | Pass when |
 |---|---|---|
-| S1 | Crash recovery: kill the process during append, compaction, export publish and version write, 1,000 times each at random points | Each acknowledged update is in the reloaded document; no half compaction (the checkpoint and the prune are one transaction); the room loads |
-| S2 | Backup restore: copy online (`copy.rs`) during heavy appends; restore; reconnect clients with newer local state | The restored database loads; the file references of assets and versions resolve; clients merge their diffs with no loss of their own edits |
-| S3 | Concurrent writes during import and export: appends while a 5 MB xlsx export and a docx import run | No append waits more than the batch window plus 50 ms beyond its baseline; a slow export never replaces a newer one; an import commits its If-Match check atomically |
+| S1 | Crash recovery: kill the process during append, compaction, `apply` with `expectSeq`, version write and the `notified_seq` update, 1,000 times each at random points | Each acknowledged update is in the reloaded document; no half compaction (the checkpoint and the prune are one transaction); the room loads; a trigger that did not finish runs again |
+| S2 | Backup restore: copy online (`copy.rs`) during heavy appends; restore; reconnect clients with newer local state | The restored database loads; clients merge their diffs with no loss of their own edits |
+| S3 | Concurrent writes during the work of a package import and export: client appends while server code reads `yjs.state` of a 17 MB document and appends a 5 MB update with `expectSeq` | No client append waits more than the batch window plus 50 ms beyond its baseline; `expectSeq` refuses a stale apply atomically |
 | S4 | Writer latency under mixed load with normal WAL checkpointing: 100 open documents typing, row writes at 200 a second, FTS writes, one compaction of a 17 MB state | p99 append latency ≤ 100 ms; WAL size stays under the ceiling of `database.rs` (256 MiB) |
 | S5 | Import of real tinycld checkpoints: `realtime_doc_checkpoints` rows of Text, Calc and Boards (base64 state, `Epoch`, `Fingerprint`) | Each loads in `yrs` 0.28.2; the fingerprint matches the file or the mismatch is reported; pending updates stay pending and apply when their dependencies come |
 | S6 | `synchronous=FULL` cost on the append path, on the Linux machine and on the Mac | A number for the owner; no change unless the owner decides |
-| S7 | Vendoring `yrs` 0.28.2 into `vendor/yrs` with its workspace (as `vendor/oxc_react_compiler`); GC on; `encode_state_as_update_v1` with a state vector; `merge_updates_v1`; awareness | The four record 9.1 tests pass again in Rust (reconnect after GC, full-state encoding keeps pending updates, duplicate delivery) |
+| S7 | Vendoring `yrs` 0.28.2 into `vendor/yrs` with its workspace (as `vendor/oxc_react_compiler`); GC on; `encode_state_as_update_v1` with a state vector; `merge_updates_v1`; awareness; the generic restore of section 15.2 | The four record 9.1 tests pass again in Rust (reconnect after GC, full-state encoding keeps pending updates, duplicate delivery); a restore converges on two peers |
 
-## 20. Client API sketch (`@ferrobase/client`)
+No spike for omnidoc fidelity: 2d trusts omnidoc's round-trip tests (ruling 43).
+
+## 21. Client API sketch (`@ferrobase/client`)
 
 ```ts
 import { connect } from '@ferrobase/client'
@@ -836,7 +859,7 @@ const awareness = new Awareness(doc)
 const provider = connection.yjs.open(row.body, doc, { awareness })
 provider.status            // 'loading' | 'synced' | 'offline' | 'readOnly' | 'closed'
 provider.on('status', (s) => {})
-provider.on('closed', ({ code, replacedBy }) => {})
+provider.on('closed', ({ code }) => {})
 await provider.synced      // the first state_reply is applied
 provider.close()
 const lost = await connection.yjs.recoverable()
@@ -845,43 +868,48 @@ const lost = await connection.yjs.recoverable()
 - `connection.yjs.open` loads the local store first, so the document shows offline.
 - The provider owns the subscription to `doc.on('update')`, the batching, the ack list, the chunks and the awareness pacing. A React hook `useYjsDocument(row.body)` wraps it.
 - A web app and a native app use the same provider. Storage differs as in 2c.
+- The client has no file API for documents: a package gives its own routes and functions (section 16).
 
-## 21. What is built
+## 22. What is built
 
-### 21.1 2d-1 RPC
+### 22.1 2d-1 RPC
 
 - `ferrobase-sync`: protocol 8; the frames `call` and `callResult`; `ErrorBody.seq`; `ready.limits` keys; the in-flight bound; the answer after the commit frames up to its `seq`.
 - `ferrobase-js`: `rpc.define`, the function table of a generation, the `Rpc` call kind on the route places, the commit sequences of a call; `RpcFunction` handle.
 - `ferrobase`: the call service between hub and pool; `rpc.maxInFlight`.
 - `ferrobase types`: `ferrobase-rpc.ts` for each package.
 - Client: `call`, `RpcMap`, `offline` and `unknown_outcome` rules, send queue pacing.
-- Tests: protocol tests (each code of section 23); an e2e test that a write of a call shows in a live query before `call()` resolves; tests of the call limit and of a swap during a call.
+- Tests: protocol tests (each code of section 24); an e2e test that a write of a call shows in a live query before `call()` resolves; tests of the call limit and of a swap during a call.
 
-### 21.2 2d-2 Channels
+### 22.2 2d-2 Channels
 
 - `ferrobase-sync`: the channel table of the hub (app object); the frames; the queue and `chgap`; rule recompute for `row` rules.
 - `ferrobase-js`: `channels.define`, `channels.publish` (after commit in a transaction).
 - Client: `channel(...)`, resubscribe at reconnect.
 - Tests: rules of the three kinds, no echo, size and rate, gap, `chclosed` after a rule change and after a delete, 64 bound.
 
-### 21.3 2d-3 Yjs
+### 22.3 2d-3 Yjs
 
 - Spikes S1 to S7.
 - `vendor/yrs` 0.28.2 with `VENDORED.md`.
-- `ferrobase-data`: the `yjs` field type and its options; `derived` text fields (no wire, server write only); the four tables; internal file places; delete cascade; the append transaction without a commit sequence.
-- `ferrobase-sync`: binary frames, chunks, the binary bucket, rooms, awareness, the Yjs writer task, compaction, park, access recompute, share connections.
-- `ferrobase-js`: the `yjs` module (handlers, state, apply, versions, restore, shareToken, export); exports and imports as jobs; the single-flight table.
-- A new crate `ferrobase-convert`: the two layouts of section 15.2 and their maps to and from the omnidoc models, the import diffs, the `convert-worker` command and its limits, the frame format of its pipes. It depends on `omnidoc`, `omnidoc-docx` and `omnidoc-xlsx` through the git pin of ruling 40.
-- Omnidoc dependency items, each merged in omnidoc before the task that needs it:
-  - **O1**, before the docx export task: an `omnidoc-docx` editor that patches an existing package (keeps untouched parts and unknown XML; writes only changed parts), as `omnidoc-xlsx` `File::edit` does.
-  - Any other read or write feature that the maps of section 15.2 need and omnidoc lacks becomes an item O2, O3, … in the 2d-3 plan, with the same rule.
-- `ferrobase`: the HTTP routes of section 16.3, the reserved name `yjs`, the settings.
+- `ferrobase-data`: the `yjs` field type and its options; `derived` text fields (no wire, server write only); the four tables; delete cascade; the append transaction without a commit sequence.
+- `ferrobase-sync`: binary frames, chunks, the binary bucket, rooms, awareness, the Yjs writer task, compaction, park, access recompute, share connections, root text extractors.
+- `ferrobase-js`: the `yjs` module (state, apply with `expectSeq`, versions, restore, `onAppend`, `shareToken`); the trigger jobs and `notified_seq`.
 - Client: the provider, the local Yjs store in IndexedDB and SQLite, recoverable work, `useYjsDocument`.
-- Tests: the write path (ack after commit, rollback rebuild), protected keys, read-only drop, chunk limits and order, awareness leave on a socket cut, compaction during constant typing, the export rules (no overwrite by a slower job, shared job), If-Match 412, replace and copy, restore as forward edits, offline creation, reconnect after server restart with offline edits (the record 9.1 test end to end), backup and restore (S2 as a test).
+- Tests: the write path (ack after commit, rollback rebuild), protected keys, read-only drop, chunk limits and order, awareness leave on a socket cut, compaction during constant typing, `expectSeq` and `stale_revision`, `apply` inside a transaction, restore as forward edits, the trigger (debounce, one job at a time, again after a restart), offline creation, reconnect after server restart with offline edits (the record 9.1 test end to end), backup and restore (S2 as a test).
+- A reference package in `example/` that exports a file and takes an upload with `If-Match` through sections 15, 16 and 18. It proves the API; it is not core.
 
-## 22. Rulings
+### 22.4 2d-4 Convert
 
-Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a ruling that is hard to reverse.
+- omnidoc items O1 and O2 in omnidoc first (section 18.5), and the git pin of ruling 40.
+- A new crate `ferrobase-convert`: the `convert-worker` command, its self-applied limits and seccomp filter, the pipe frame format, the place limit, the kill at the wall time; `Convert` on the app object.
+- `ferrobase-js`: the `convert` module of `ferrobase:server`.
+- `ferrobase`: the hidden command and the settings.
+- Tests: each function on small fixtures; a worker that passes its memory limit, its CPU limit and its wall time; a hostile zip bomb; no network from the worker; the place limit and `server_busy`; xlsx patch keeps untouched parts byte for byte; docx patch after O1.
+
+## 23. Rulings
+
+Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a ruling that is hard to reverse. "Withdrawn" marks a ruling that the owner ruling of decision 10 removed; its number stays so that references do not move.
 
 1. Ruling: a function's context is the route context (`user`, `db`, `admin.db`) plus `call.id`; the other primitives are module imports as in a route — one model for server code; `web/route.js:74-85` already exists — none known.
 2. Ruling: functions share the route places and wait (`routes.calls`, `routes.waitMs`) and the route call limit — one bound for all user-started calls on the shared threads — RPC traffic can starve HTTP routes; a later setting can split them.
@@ -894,18 +922,18 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a rulin
 9. Ruling: no echo of a client publish to its own subscription; other connections of the user get it — a sender already knows its message — an app that wants the echo publishes through a function.
 10. Ruling: channels drop the oldest messages of a full queue and send `chgap` — channels are not stored; a slow client must not slow the server — an app must handle gaps.
 11. Ruling: `channels.publish` inside a transaction waits for its commit — a message must not tell about a write that rolled back — a message comes a little later.
-12. Ruling: a `yjs` field holds the document id (ULID), fixed for the life of the field except an explicit replacement **[hard]** — the document identity is the point of option A (record 9) — a package that wants a new document makes a new row.
+12. Ruling (revised by decision 10): a `yjs` field holds the document id (ULID), fixed for the life of the row, with no replacement **[hard]** — the document identity is the point of option A (record 9); with no files in core, nothing needs a replacement — a package that wants a new document makes a new row.
 13. Ruling: a client may give the document id at insert — offline creation (2c) needs it — a client can take an id that another client wanted; that is a `conflict` as for any id.
 14. Ruling: a `yjs` field has no field rule and no index — access is the row's (owner decision 7) — a package splits a document to vary access.
 15. Ruling: `derived` text fields are server-written and not sent in rows **[hard]** — a large text must not go to each list; FTS refuses read rules (`search.rs:173-178`) — a client that wants the text opens the document or uses snippets.
-16. Ruling: the four tables of record 9.3, with export and text state as columns of `_yjs_documents` and no fifth table **[hard]** — owner decision 4 names four tables — a later need for export history needs a migration.
+16. Ruling (revised by decision 10): the four tables of record 9.3, with the text state and the trigger state as columns of `_yjs_documents`; no file or export column **[hard]** — owner decisions 4 and 10 — a later need needs a migration.
 17. Ruling: `_yjs_updates` holds one row for each committed batch (merged updates), not each client update **[hard]** — fewer rows and less WAL (record 9.3: 10 edits a commit gave 1.6 MB against 9.4 MB) — a client's single update cannot be found again; nothing needs it.
 18. Ruling: one Yjs writer task of the app commits the batches of all rooms in one transaction — the single writer of SQLite is the bottleneck; one commit for many documents divides its cost — a refusal in one batch makes the transaction more complex (it is removed before the commit).
 19. Ruling: the append transaction takes no database commit sequence and sends no `commit` frame — a batch every 20 ms for each active document would flood each socket — the Yjs tables are outside the change feed, so 2a resume and deltas do not cover them; the state vector does.
 20. Ruling: the update rule is checked inside the append transaction for each distinct user of the batch, in addition to the kept result — owner decision 4 ("validate … current access") — one rule query for each user and batch.
 21. Ruling: compaction by `log_bytes` with a floor and a ratio, and by `log_rows`; GC on — record 9.3; a ratio keeps a 17 MB state from compacting each 1 MiB — a document with many small deletes grows (record 9.1); `maxStateBytes` stops it.
-22. Ruling: a version is a full encoded state with copies of its source, assets and export, never a `yrs::Snapshot` **[hard]** — record 9.1: snapshot encoding failed with GC on — more storage for each version.
-23. Ruling: file copies (new `_files` rows on the same blob) for versions — a file has one place (`files/rows.rs:26-32`) — more `_files` rows; the trash must count rows of a hash (S2 checks it).
+22. Ruling (revised by decision 10): a core version is a full encoded state, never a `yrs::Snapshot`; files of a version are the package's **[hard]** — record 9.1: snapshot encoding failed with GC on — more storage for each version.
+23. Withdrawn (decision 10): file copies for versions in core.
 24. Ruling: binary header of 25 bytes (kind, 16-byte ULID, u64 seq) for all kinds **[hard]** — owner decision 5; one parser — 24 bytes of overhead on each small update.
 25. Ruling: chunks of 256 KiB with a window of 8 and an ack — fits in `MAX_FRAME_BYTES`; bounds memory on both sides — a 17 MB state needs about 68 chunks and 9 round trips.
 26. Ruling: large client updates only as the first update after a `state_reply` — the offline diff is the only legitimate large client update — an app that pastes a huge block must let Yjs split it (it does, by transaction).
@@ -913,23 +941,28 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a rulin
 28. Ruling: the server keeps awareness to send synthetic leaves, and a connection may change only its own awareness ids — owner decision 5; no ghost cursors; no spoofing — a little memory for each room.
 29. Ruling: read-only updates are dropped with one `read_only` error, and the client keeps them — owner decision 7; tinycld problem P4 — none known.
 30. Ruling: share credentials are 3b tokens bound to a package share row; a share connection opens only its document and has no queries, calls or channels **[hard]** — owner decision 9 allows share visitors; Ferrobase has no share links (section 4) — a share page that needs row data uses a public HTTP route.
-31. Ruling: the stable URL is `/api/yjs/<package>/<collection>/<record>/<field>/file` with a strong ETag; `yjs` is reserved **[hard]** — owner decision 6; core must not name a package — Drive links show a long path.
-32. Ruling: PUT needs `If-Match` and refuses `*`; the check runs inside the import's commit — record 9.2 ("check external writes at commit"); owner decision 6 — a client with no ETag must GET first.
-33. Ruling: a conflict copy is the package's `onConflict`; core gives only 409 and the explicit replacement — core cannot know what a copy is (a new Drive item) — a package without the handler gives only replacement.
-34. Ruling: core gives built-in omnidoc converters for two documented layouts, `richText` (docx, rtf, html, md) and `sheet` (xlsx, csv), and built-in text extractors (root walks of `yrs` with no parser, and `builtin` text through omnidoc's `txt` writer); JS hooks stay for other layouts and run as 3b jobs — core cannot read a layout that it does not know; Text and Calc get fast Rust converters with no JS (record 9.2: 4.2 s in Go for the workbook) — a package with another layout writes its own converter, and a change of a documented layout is a format change.
-35. Ruling: the export is current only when its input fingerprint equals the fingerprint of now; a slower job never overwrites a newer `export_seq` — record 9.2 — an input that the fingerprint misses gives a stale file; `dependsOn` must be complete.
+31. Withdrawn (decision 10): the core stable URL `/api/yjs/…`. A package serves its own route (section 16.3).
+32. Withdrawn from core (decision 10): uploads with `If-Match`. They are the package reference design of section 16.4, built on ruling 44.
+33. Withdrawn (decision 10): conflict copies and replacement in core. They are the package's (section 16.4).
+34. Ruling (revised by decision 10): core `yjs` extracts text only by root walks of `yrs`; it has no converter and no Yjs layout; converters are the `convert` service, and the map between a Yjs layout and omnidoc's model is package code — "Yjs has nothing to do with files"; core cannot read a layout that it does not know — each package writes its own map.
+35. Withdrawn (decision 10): export fingerprints in core. They are the package's (section 16.2).
 36. Ruling: the derived text is written after 10 s of no edits and at park, with `text_seq` — record 9.4; churn of row changes — search lags by 10 s.
 37. Ruling: the client local Yjs store uses the scope and deletion rules of `QueueStorage`, and survives a database id change — owner decision 9; a CRDT merge is safe where a queued write is not — none known.
 38. Ruling: no new close code in protocol 8; all new refusals are frames — a refused call, channel or document must not end the other traffic of the socket — none known.
 39. Ruling: `yrs` 0.28.2 is vendored in `vendor/yrs` with its own workspace — owner decision 9; the record tested that version; a local fix is possible — upgrades are manual.
-40. Ruling: Ferrobase depends on omnidoc (`omnidoc`, `omnidoc-docx`, `omnidoc-xlsx`) as a git dependency on `github.com/nathanstitt/omnidoc`, pinned to main commit `7ad27e80211d028bd6afd9856107b3643bc2aec1`, moved whenever an omnidoc change is needed, and moved to the v2.0 tag or a crates.io version when one is released (the same pin as the mail spec); only `ferrobase-convert` uses it; this brings omnidoc forward from sub-project 6 for converters only — the crates are `0.0.0` and have no release, so the commit is the pin; the owner keeps omnidoc, so a vendored copy adds no control — a build needs GitHub or the cargo cache, and `cargo deny` must allow the git source.
-41. Ruling: each built-in conversion and each parse of an uploaded file runs in a separate `ferrobase convert-worker` process that limits itself (memory, CPU, file size), has no network, and is killed after a wall time — omnidoc parses hostile files, has no fuzz targets in Rust yet, and has no cancellation (`SECURITY.md`; `README.md`); a crash or a hang must not stop the server; the same model as the mail package — a process start for each job and a copy of the bytes through a pipe.
-42. Ruling: exports patch the native source in place: xlsx with `omnidoc-xlsx` `File::edit` now; docx with an editor that omnidoc item O1 adds first; a missing omnidoc feature is always a change in omnidoc, never a workaround in Ferrobase (owner direction) — the source keeps what the model does not hold (Calc's drawings and themes, record 9.2); omnidoc is the owner's library — the docx export task waits for O1.
+40. Ruling: `ferrobase-convert` depends on omnidoc (`omnidoc`, `omnidoc-docx`, `omnidoc-xlsx`) as a git dependency on `github.com/nathanstitt/omnidoc`, pinned to main commit `7ad27e80211d028bd6afd9856107b3643bc2aec1`, moved whenever an omnidoc change is needed, and moved to the v2.0 tag or a crates.io version when one is released (the same pin as the mail spec); no other crate uses it; this brings omnidoc forward from sub-project 6 for `convert` only — the crates are `0.0.0` and have no release, so the commit is the pin; the owner keeps omnidoc, so a vendored copy adds no control — a build needs GitHub or the cargo cache, and `cargo deny` must allow the git source.
+41. Ruling: each conversion of the `convert` service runs in a separate `ferrobase convert-worker` process that limits itself (memory, CPU, file size), has no network, and is killed after a wall time — omnidoc parses hostile files, has no fuzz targets in Rust yet, and has no cancellation (`SECURITY.md`; `README.md`); a crash or a hang must not stop the server; the same model as the mail package — a process start for each conversion and a copy of the bytes through a pipe.
+42. Ruling: `convert.write` with a `source` patches the source in place: xlsx with `omnidoc-xlsx` `File::edit` now; docx with the editor of omnidoc item O1; a missing omnidoc feature is always a change in omnidoc, never a workaround in Ferrobase (owner direction) — the source keeps what the model does not hold (Calc's drawings and themes, record 9.2); omnidoc is the owner's library — the docx patch waits for O1.
 43. Ruling: 2d trusts omnidoc's round-trip tests and adds no fidelity spike (owner direction) — omnidoc tests its own reader and writer (`crates/docx/tests/office_roundtrip.rs`, `crates/xlsx/src/edit/`) — a fidelity defect is found in use and fixed in omnidoc.
+44. Ruling: `yjs.apply` and `yjs.restore` take `expectSeq`, checked at the commit; a mismatch throws `stale_revision` with the current sequence — the package's `If-Match` (record 9.2, "check external writes at commit") needs an atomic check in core — none known.
+45. Ruling: the after-append trigger is one debounced 3b job for each document at a time, at least once, with `notified_seq` in `_yjs_documents` — packages must react to edits (export, assets, auto versions) without a timer of their own, also after a restart — a handler must be safe to run twice.
+46. Ruling: core restore replaces the content of each root type with the version's content as new edits; a package that wants a smaller diff uses `yjs.apply` — core knows no layout, and a generic restore is always correct (record 9.1) — a generic restore shows as one large edit in the undo history of clients.
+47. Ruling: the model of `convert.read` and `convert.write` is omnidoc's own model in its serialized form (O2), not a Ferrobase model — one model, kept by the owner in omnidoc — a change of omnidoc's model changes package maps; the git pin moves only on purpose.
+48. Ruling: `convert` is its own part, 2d-4, with no dependency on 2d-1 to 2d-3 — decision 10 makes it a separate service — none known.
 
-## 23. Error codes
+## 24. Error codes
 
-New codes. "JSON" means an `error` frame with the id, or the error of a `callResult`. "Binary" means a Yjs `error` (`0x08`) or `closed` (`0x09`) frame. "HTTP" means the stable URL.
+New codes. "JSON" means an `error` frame with the id, or the error of a `callResult`. "Binary" means a Yjs `error` (`0x08`) or `closed` (`0x09`) frame. "Server" means an error that server code gets from a `yjs` or `convert` call.
 
 | Code | Sent as | Meaning |
 |---|---|---|
@@ -942,43 +975,44 @@ New codes. "JSON" means an `error` frame with the id, or the error of a `callRes
 | `too_many_channels` | JSON (`chsub`) | `channels.maxSubscriptions` |
 | `not_subscribed` | JSON (`chpub`) | The id is not a live channel subscription |
 | `message_too_large` | JSON (`chpub`) | `data` is larger than `maxBytes` |
-| `unknown_document` | Binary `closed` | No document has the id |
+| `unknown_document` | Binary `closed`; Server | No document has the id |
 | `too_many_documents` | Binary `closed` | `yjs.maxDocumentsPerConnection` |
 | `read_only` | Binary `error` | The connection may read and not edit; updates are dropped |
-| `protected_key` | Binary `error` | The update changes a protected root key |
-| `invalid_update` | Binary `error` | The update does not decode, or names an asset that the user may not attach |
+| `protected_key` | Binary `error` | A client update changes a protected root key |
+| `invalid_update` | Binary `error`; Server | The update does not decode |
 | `update_too_large` | Binary `error` | Over `yjs.maxUpdateBytes` outside the first diff |
 | `transfer_too_large` | Binary `error` | Over `yjs.maxTransferBytes` |
-| `convert_failed` | Job error; HTTP 422 for an upload | The converter process crashed, was killed, or passed a limit (section 15.3) |
 | `transfer_order` | Binary `error` | A chunk out of order, a changed header, a second transfer, or a stalled one |
-| `document_too_large` | Binary `error` | The state would pass `yjs.maxStateBytes` |
-| `replaced` | Binary `closed` with `replacedBy` | The document was replaced |
+| `document_too_large` | Binary `error`; Server | The state would pass `yjs.maxStateBytes` |
 | `slow_client` | Binary `closed` | The client did not acknowledge chunks in time |
-| `precondition_required` | HTTP 428 | PUT with no `If-Match`, or with `*` |
-| `stale_revision` | HTTP 412 | `If-Match` is not the current tag |
-| `import_incompatible` | HTTP 409 | The importer cannot express the file as edits |
-| `no_conflict_handler` | HTTP 409 | `mode=copy` and the package has no `onConflict` |
-| `rpc_name_taken`, `rpc_name_package`, `channel_name_taken`, `channel_name_package`, `yjs_field_rule`, `yjs_handlers_field` | Load or schema errors | Section 8.1, 9.1, 10.1, 15 |
+| `stale_revision` | Server (`yjs.apply`, `yjs.restore`), with `seq` | The document sequence is not `expectSeq` |
+| `not_retained` | Server (`yjs.state` with `seq`) | No checkpoint, log or version holds that sequence |
+| `convert_failed` | Server (`convert`) | The converter process crashed, was killed, or passed a limit |
+| `unsupported_format` | Server (`convert`) | omnidoc cannot read or write the format |
+| `rpc_name_taken`, `rpc_name_package`, `channel_name_taken`, `channel_name_package`, `yjs_field_rule`, `yjs_trigger_taken` | Load or schema errors | Sections 8.1, 9.1, 10.1, 15.3 |
 
 Codes that keep their meaning: `not_allowed`, `not_found`, `rate_limited`, `server_busy`, `timeout`, `rejected`, `server_error`, `storage`, `invalid_message`, `offline`, `unknown_outcome`, `session_ended`.
 
+Removed by decision 10: `replaced`, `precondition_required`, `import_incompatible`, `no_conflict_handler`, and the HTTP form of `stale_revision`. A package that serves files chooses its own HTTP answers (section 16.4 suggests 428, 412 and 409).
+
 Close codes: no new code (ruling 38). 4001 for a `hello` of protocol 7. 1009 stays for a frame over `MAX_FRAME_BYTES`.
 
-## 24. Open risks
+## 25. Open risks
 
-1. **Writer contention.** Appends, compactions, exports, text writes and row writes share one writer. S4 measures it. If p99 passes 100 ms, the fallback is a separate SQLite file for the Yjs tables, registered with `BackupParts::register` (record 9.3). That needs the owner, because it splits the transaction of row and document.
+1. **Writer contention.** Appends, compactions, text writes, package writes from triggers and row writes share one writer. S4 measures it. If p99 passes 100 ms, the fallback is a separate SQLite file for the Yjs tables, registered with `BackupParts::register` (record 9.3). That needs the owner, because it splits the transaction of row and document (and the `apply` inside `db.transaction` of section 15.1).
 2. **Power loss.** `synchronous=NORMAL` can lose acknowledged edits on a power loss or an OS crash (`database.rs:409-416`). The client drops an update at its ack. S6 gives the cost of `FULL`. A middle path: the client keeps acknowledged updates until a later durable mark (2c section 15, "a sequence number up to which commits are on disk").
-3. **Conversion speed.** The built-in omnidoc converters run in a process for each job; their time on the record 9.2 workbook is not known. A JS hook in QuickJS for a 50,000-cell workbook can be much slower than Go (4.2-4.9 s, record 9.2). A stale GET waits up to `yjs.exportWaitMs`.
-4. **GC does not bound size.** Record 9.1 shows growth with many client ids. `maxStateBytes` stops a document; it does not shrink one. A shrink needs a new document (an explicit replacement), which loses offline work of old clients except as recoverable.
-5. **Import fidelity.** The record proved a small ProseMirror schema only. Moved images, complex formatting and general Office fidelity are not proved (record 9.2). An import with poor fidelity gives large updates and lost intent.
+3. **Conversion speed.** A conversion runs in a process for each call; its time on the record 9.2 workbook (4.2-4.9 s in Go) is not known for omnidoc. A package route that waits for an export can make a client wait.
+4. **GC does not bound size.** Record 9.1 shows growth with many client ids. `maxStateBytes` stops a document; it does not shrink one. A shrink needs a new row, which loses offline work of old clients except as recoverable.
+5. **Import fidelity is package work.** Each package writes its map from omnidoc's model to its Yjs layout and its import diff. The record proved only a small ProseMirror schema (record 9.2). The reference package of section 22.3 is the first proof.
 6. **Rule recompute cost.** Each open document and each `row` channel adds a rule recompute after relevant commits, as live subscriptions do. Many rooms on one hot table can cost much. The bounds of 32 documents and 64 channels for each connection limit it.
 7. **Memory.** 1,000 rooms of large documents plus 512 MiB of reassembly can pass the memory of a small server. The settings must be lowered there; S4 measures room memory.
-8. **The append without a commit sequence.** The writer today may give each transaction a sequence. The build must add a transaction kind that takes none, without a gap or a reuse in `_seq` (2a section 7).
+8. **The append without a commit sequence.** The writer today may give each transaction a sequence. The build must add a transaction kind that takes none, without a gap or a reuse in `_seq` (2a section 7). An `apply` inside `db.transaction` mixes both kinds in one commit; the build must handle that.
 9. **Share credential scope.** A share connection is a new kind of identity in the hub. Each new frame kind of later parts must refuse it by default.
-10. **Real WebDAV clients** (record 9.4) are not tested by 2d. The `dav` package tests If-Match with real clients.
-11. **omnidoc item O1.** The docx export task waits for the docx editor in omnidoc. A delay of O1 delays docx export, not the rest of 2d-3.
-12. **omnidoc on hostile input.** omnidoc has no fuzz targets in Rust yet (`SECURITY.md`). The converter process contains a crash or a hang, but a parser defect can still give a wrong document. Fuzz targets for the docx and xlsx readers are an omnidoc item to add before 2d-3 ships.
+10. **Real WebDAV clients** (record 9.4) are not tested by 2d. The `dav` package tests `If-Match` with real clients against the package routes.
+11. **omnidoc items O1 and O2.** The docx patch waits for O1; `convert.read` and `convert.write` wait for O2. A delay delays 2d-4 and the package work, not 2d-1 to 2d-3.
+12. **omnidoc on hostile input.** omnidoc has no fuzz targets in Rust yet (`SECURITY.md`). The converter process contains a crash or a hang, but a parser defect can still give a wrong document. Fuzz targets for the docx and xlsx readers are an omnidoc item to add before 2d-4 ships.
+13. **Generic restore.** Core restore deletes and inserts each root's content. On a large document this is a large update and a large undo step for clients. A package that cares uses its own diff (ruling 46).
 
-## 25. Spike results
+## 26. Spike results
 
 Empty until the spike task of 2d-3 runs.
