@@ -15,6 +15,39 @@
         "update": null,
         "delete": null
       }
+    },
+    "shared": {
+      "fields": {
+        "group_id": {
+          "type": "relation",
+          "target": "user_groups",
+          "onDelete": "cascade",
+          "required": true
+        },
+        "title": {
+          "type": "text",
+          "required": false
+        }
+      },
+      "indexes": [],
+      "rules": {
+        "read": {
+          "_exists": {
+            "_collection": "core/group_members",
+            "_on": {
+              "group_id": {
+                "_field": "group_id"
+              },
+              "user": {
+                "_user": "id"
+              }
+            }
+          }
+        },
+        "create": null,
+        "update": null,
+        "delete": null
+      }
     }
   }
 }

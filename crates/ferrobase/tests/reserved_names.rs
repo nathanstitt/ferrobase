@@ -156,3 +156,29 @@ fn each_core_path_word_that_a_package_can_take_is_a_reserved_mount() {
         assert!(PackageName::parse(mount).is_ok(), "{mount} is a reserved name of the core already; it needs no reserved mount");
     }
 }
+
+/// R5 (plan core-groups): the table `group_members` would belong to a package `group`, and `user_groups` to a package
+/// `user`, so a package of either name could drop or collide with a core table. `groups` is reserved for the
+/// collection name that a package would take. The twin: a name that no core table uses passes.
+#[test]
+fn group_names_are_reserved() {
+    for name in ["group", "groups", "user"] {
+        assert_eq!(PackageName::parse(name), Err(NameError::ReservedPackage(name.to_string())), "{name}");
+    }
+    assert!(PackageName::parse("grouper").is_ok());
+}
+
+/// R6 (plan core-groups): the first word of each public core table that has an underscore (`user_groups`,
+/// `group_members`) is a reserved package name, because the owner of a table is read from that word. R1 checks only
+/// the `_` tables, so a new public core table with a free word fails here.
+#[test]
+fn each_public_core_table_word_is_reserved() {
+    let schema = ferrobase::core_package::schema(&[]).expect("valid");
+    let mut checked = Vec::new();
+    for name in schema.collections.keys() {
+        let Some((word, _)) = name.to_string().split_once('_').map(|(word, rest)| (word.to_string(), rest.to_string())) else { continue };
+        assert_eq!(PackageName::parse(&word), Err(NameError::ReservedPackage(word.clone())), "{name}");
+        checked.push(word);
+    }
+    assert_eq!(checked, ["group", "user"]);
+}

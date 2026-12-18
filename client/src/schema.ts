@@ -22,6 +22,7 @@ import {
     isMadeExpression,
     made,
     madeOperand,
+    ne,
     or,
     type OtherRef,
     type RuleExpr,
@@ -1239,6 +1240,16 @@ function userOrManager(row: { readonly id: FieldRef<'ordered', string> }): RuleE
     return or(eq(row.id, user.id), inList(user.role, [MANAGER_ROLES_MARKER]))
 }
 
+/** The read rule of the group collections: a signed-in user whose role is not `guest`. */
+function notAGuest(): RuleExpr {
+    return ne(user.role, 'guest')
+}
+
+/** The write rule of the group collections: a manager, as the server setting `auth.managerRoles` names them. */
+function managersOnly(): RuleExpr {
+    return inList(user.role, [MANAGER_ROLES_MARKER])
+}
+
 /**
  * The core collections, which every app has. `core.users` is the collection definition of `users`, for `exists`
  * in an app's rule; in an app's compiled schema it is named `core/users`. Each signed-in user reads each row's
@@ -1268,6 +1279,16 @@ export const core: {
         never,
         never
     >
+    readonly user_groups: CollectionDefinition<{ name: TextSpec<true, false>; description: TextSpec<false, false> }, never, never, never>
+    readonly group_members: CollectionDefinition<
+        {
+            group_id: FieldSpec<string, true, false, 'equality'> & RelationSpec<'user_groups'>
+            user: FieldSpec<string, true, false, 'equality'> & RelationSpec<'users'>
+        },
+        never,
+        never,
+        never
+    >
 } = Object.freeze({
     users: collection({
         fields: {
@@ -1290,6 +1311,31 @@ export const core: {
             email_verified: { read: userOrManager },
             disabled: { read: userOrManager },
             superuser: { read: userOrManager },
+        },
+    }),
+    user_groups: collection({
+        fields: {
+            name: text({ required: true, unique: true }),
+            description: text(),
+        },
+        rules: {
+            read: notAGuest,
+            create: managersOnly,
+            update: managersOnly,
+            delete: managersOnly,
+        },
+    }),
+    group_members: collection({
+        fields: {
+            group_id: relation('user_groups', { required: true, onDelete: 'cascade' }),
+            user: relation('users', { required: true, onDelete: 'cascade' }),
+        },
+        indexes: [{ fields: ['group_id', 'user'], unique: true }, { fields: ['user'] }],
+        rules: {
+            read: notAGuest,
+            create: managersOnly,
+            update: managersOnly,
+            delete: managersOnly,
         },
     }),
 })

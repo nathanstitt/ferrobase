@@ -1484,6 +1484,15 @@ enum Statement {
     Delete,
 }
 
+/// The messages of trigger checks that are a refusal of the row, not a fault of the store, each with the field at fault.
+pub(crate) const CHECK_TRIGGER_MESSAGES: &[(&str, &str)] = &[("group_name_length", "name")];
+
+/// The field at fault of a trigger message on the list `CHECK_TRIGGER_MESSAGES`; `None` for any other message.
+fn check_trigger_field(message: Option<&str>) -> Option<&'static str> {
+    let text = message?;
+    CHECK_TRIGGER_MESSAGES.iter().find(|(known, _)| *known == text).map(|(_, field)| *field)
+}
+
 /// Maps a constraint failure to the client's code; any other failure is `storage`.
 /// `spec` is the collection's definition, for the fields of a unique index that SQLite names by its index name.
 fn sqlite_error(name: &CollectionName, id: &RowId, spec: Option<&Collection>, statement: Statement, error: rusqlite::Error) -> WriteError {
@@ -1510,6 +1519,12 @@ fn sqlite_error(name: &CollectionName, id: &RowId, spec: Option<&Collection>, st
             collection: name.clone(),
             message: format!("row \"{id}\": a relation points to a row that does not exist ({})", detail()),
             field: None,
+        },
+        // A named check of a trigger is a refusal of the row, not a fault of the store.
+        rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER if check_trigger_field(message.as_deref()).is_some() => WriteError::InvalidRow {
+            collection: name.clone(),
+            message: format!("row \"{id}\": {}", detail()),
+            field: check_trigger_field(message.as_deref()).map(str::to_string),
         },
         rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL | rusqlite::ffi::SQLITE_CONSTRAINT_CHECK | rusqlite::ffi::SQLITE_CONSTRAINT_DATATYPE => {
             WriteError::InvalidRow { collection: name.clone(), message: format!("row \"{id}\": {}", detail()), field: None }
@@ -3413,6 +3428,8 @@ pub struct Database {
     life: Arc<WriterLife>,
     /// The wake of the job runner: the writer raises it (`Tools::wake_jobs`).
     wake: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The commit watch (`Database::commit_wake`): the writer sets it to the `_meta.seq` of a commit after `on_commit`.
+    commit_wake: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 /// See `Database::use_state`.
@@ -3660,6 +3677,8 @@ struct ClosureSide<'a> {
     scope: &'a ScopeFlag,
     again: &'a AtomicBool,
     on_user_changes: &'a (dyn Fn(Vec<UserChange>) + Send),
+    /// The wake of the job runner (`Database::job_wake`).
+    wake: &'a tokio::sync::watch::Sender<u64>,
 }
 
 /// How the closure path ended.
@@ -3675,15 +3694,17 @@ enum ClosureEnd<R> {
 /// The closure path of the writer (`Database::with_writer`, `Database::operation`): `job` runs with change capture off,
 /// between the marker of a closure and its end. `in_scope` runs `job` in the auth scope (an operation). After `job`, also
 /// when it panicked, the connection is restored (`restore_writer`), the horizon rises when `job` changed a row, the chain
-/// of the authorizer is set again, and the changes of `users` that `job` wrote go out. The caller reads the columns.
+/// of the authorizer is set again, the changes of `users` that `job` wrote go out, and the job runner wakes when `job`
+/// wrote `_jobs`. The caller reads the columns.
 fn closure_path<R>(conn: &mut Connection, side: &ClosureSide<'_>, in_scope: bool, job: impl FnOnce(&mut Connection) -> R) -> ClosureEnd<R> {
-    let ClosureSide { capture, guard, scope, again, on_user_changes } = *side;
+    let ClosureSide { capture, guard, scope, again, on_user_changes, wake } = *side;
     let auth = Auth { guard: guard.as_ref(), scope, again };
     // The closure's writes are not changes of clients: capture is off while it runs, and
     // anything recorded before it is dropped.
     capture.clear();
     capture.set_enabled(false);
     capture.take_unrecorded();
+    capture.take_jobs_unrecorded();
     // The marker, in its own transaction before the closure: a crash before `end_closure`
     // leaves it, and the next open raises the horizon.
     if let Err(error) = conn.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES (?1, 1)", [DIRTY]) {
@@ -3733,6 +3754,11 @@ fn closure_path<R>(conn: &mut Connection, side: &ClosureSide<'_>, in_scope: bool
     }
     // Raw SQL makes no commit, so the changes of `users` that its triggers wrote go now (ruling R-f).
     changes_after(conn, auth, mark, on_user_changes);
+    // The runner finds a new row only after a wake, and raw SQL does not count the jobs that it adds: a closure that
+    // wrote `_jobs` wakes it, also when the change rolled back (a wake with nothing due costs one claim).
+    if capture.take_jobs_unrecorded() > 0 {
+        wake.send_modify(|count| *count += 1);
+    }
     ClosureEnd::Ran { ran, raised }
 }
 
@@ -3779,13 +3805,13 @@ fn trim_when_due(conn: &mut Connection, last_trim: &mut Option<i64>, now: i64, r
     }
 }
 
-/// Sends the commit `seq` of the capture's changes to `on_commit`. The commit is done: a failing listener must not
-/// turn it into an error.
+/// Sends the commit `seq` of the capture's changes to `on_commit`, then moves the commit watch to `seq`. The commit
+/// is done: a failing listener must not turn it into an error, and the watch moves also after a panic of the listener.
 fn publish(
     capture: &Capture,
     feed: &Feed<'_>,
     schema: &Schema,
-    on_commit: &(dyn Fn(Arc<Commit>) + Send),
+    (on_commit, commit_wake): (&(dyn Fn(Arc<Commit>) + Send), &tokio::sync::watch::Sender<u64>),
     (seq, generation): (u64, Option<u64>),
     origin: &Origin,
 ) {
@@ -3795,6 +3821,7 @@ fn publish(
     if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))) {
         tracing::error!(seq, panic = %panic_message(payload), "the on_commit callback panicked");
     }
+    commit_wake.send_replace(seq);
 }
 
 /// After a batch or a transaction the connection must have no open transaction: each end rolls back or commits,
@@ -3818,6 +3845,8 @@ struct WriterSide {
     again: Arc<AtomicBool>,
     /// The cell of `Database::served`: an operation replaces its values before the swap.
     served: Arc<Served>,
+    /// The sender of `Database::commit_wake`.
+    commit_wake: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 fn writer_loop(
@@ -3829,7 +3858,7 @@ fn writer_loop(
     wake: &tokio::sync::watch::Sender<u64>,
     side: WriterSide,
 ) -> WriterEnd {
-    let WriterSide { mut wal, scope, again, served } = side;
+    let WriterSide { mut wal, scope, again, served, commit_wake } = side;
     #[cfg(any(test, feature = "test-support"))]
     let Options {
         on_commit,
@@ -3972,7 +4001,7 @@ fn writer_loop(
                     Ok((Applied::Committed(seq), records)) => {
                         // The session lives until the listeners have the commit: its generation is still held when
                         // the `after` hooks of the commit are queued.
-                        publish(&capture, &feed, &schema, &*on_commit, (seq, generation), &origin);
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, generation), &origin);
                         wal.after_commit();
                         Ok(Written { seq, records })
                     }
@@ -4097,7 +4126,7 @@ fn writer_loop(
                     Ended::Committed { seq, reply } => {
                         // Published before the answer, as for a batch: the owner sees the commit after `on_commit` ran.
                         // The session lives until then, as for a batch.
-                        publish(&capture, &feed, &schema, &*on_commit, (seq, generation), &origin);
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, generation), &origin);
                         wal.after_commit();
                         drop(session);
                         let _ = reply.send(TxReply::Committed(seq));
@@ -4146,7 +4175,7 @@ fn writer_loop(
                 }
                 let answer = match result {
                     Ok((Some(seq), rows)) => {
-                        publish(&capture, &feed, &schema, &*on_commit, (seq, None), &command.origin);
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), &command.origin);
                         wal.after_commit();
                         Ok(rows)
                     }
@@ -4164,7 +4193,7 @@ fn writer_loop(
             }
             WriterCommand::Run { job, span, done } => {
                 let _entered = span.enter();
-                let side = ClosureSide { capture: &capture, guard, scope: &scope, again: &again, on_user_changes: &*on_user_changes };
+                let side = ClosureSide { capture: &capture, guard, scope: &scope, again: &again, on_user_changes: &*on_user_changes, wake };
                 let status = match closure_path(&mut conn, &side, false, job) {
                     ClosureEnd::NotRun(error) => Err(error),
                     ClosureEnd::Died => {
@@ -4179,7 +4208,7 @@ fn writer_loop(
             }
             WriterCommand::Operation { job, next, swap, span, done } => {
                 let _entered = span.enter();
-                let side = ClosureSide { capture: &capture, guard, scope: &scope, again: &again, on_user_changes: &*on_user_changes };
+                let side = ClosureSide { capture: &capture, guard, scope: &scope, again: &again, on_user_changes: &*on_user_changes, wake };
                 let status = match closure_path(&mut conn, &side, true, job) {
                     ClosureEnd::NotRun(error) => Err(error),
                     ClosureEnd::Died => {
@@ -4266,7 +4295,7 @@ fn writer_loop(
                 let answer = match ran {
                     Ok(Ok((seq, committed))) => {
                         if committed {
-                            publish(&capture, &feed, &schema, &*on_commit, (seq, None), &plain_origin(None));
+                            publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), &plain_origin(None));
                             wal.after_commit();
                         } else {
                             capture.clear();
@@ -5214,6 +5243,8 @@ impl Database {
         let writer_life = life.clone();
         let wake = Arc::new(tokio::sync::watch::Sender::new(0_u64));
         let writer_wake = wake.clone();
+        let commit_wake = Arc::new(tokio::sync::watch::Sender::new(0_u64));
+        let writer_commit_wake = commit_wake.clone();
         let writer_thread = std::thread::Builder::new()
             .name("ferrobase-writer".into())
             .spawn(move || {
@@ -5229,13 +5260,21 @@ impl Database {
                     }
                     set_disk(&conn, durability, wal_ceiling)?;
                     let columns = load_columns(&conn, &writer_schema).map_err(OpenError::Columns)?;
-                    Ok((conn, columns))
+                    // No command reached the writer yet, so the stored number is the one of the newest commit. The
+                    // seed is set here, before the writer loop starts: the writer is the one sender of the watch.
+                    let stored: i64 = conn
+                        .query_row("SELECT value FROM _meta WHERE key = 'seq'", [], |r| r.get(0))
+                        .map_err(|source| OpenError::Setup { path: data_dir.clone(), source })?;
+                    let seq = u64::try_from(stored)
+                        .map_err(|_| OpenError::Setup { path: data_dir.clone(), source: rusqlite::Error::IntegralValueOutOfRange(0, stored) })?;
+                    Ok((conn, columns, seq))
                 });
                 match opened {
-                    Ok((conn, columns)) => {
+                    Ok((conn, columns, seq)) => {
+                        writer_commit_wake.send_replace(seq);
                         let _ = ready_tx.send(Ok(()));
                         let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            let side = WriterSide { wal, scope, again: writer_again, served: writer_served };
+                            let side = WriterSide { wal, scope, again: writer_again, served: writer_served, commit_wake: writer_commit_wake };
                             writer_loop(conn, writer_schema, columns, commands, options, &writer_wake, side)
                         }));
                         let end = match run {
@@ -5280,6 +5319,7 @@ impl Database {
             seed,
             life,
             wake,
+            commit_wake,
         })
     }
 
@@ -5675,11 +5715,21 @@ impl Database {
         answer.recv().map_err(|_| DbError::from(&writer_gone()))?
     }
 
-    /// A receiver whose value goes up by one after each commit that added a job, and after each enqueue outside a
-    /// transaction that added one: the wake of the job runner. A rolled-back transaction does not change it.
+    /// A receiver whose value goes up by one after each commit that added a job, after each enqueue outside a
+    /// transaction that added one, and after each closure of [`Database::with_writer`] or [`Database::operation`] that
+    /// wrote `_jobs`: the wake of the job runner. A rolled-back transaction does not change it.
     #[must_use]
     pub fn job_wake(&self) -> tokio::sync::watch::Receiver<u64> {
         self.wake.subscribe()
+    }
+
+    /// A receiver of the `_meta.seq` of the newest commit that published changes (at open, the stored
+    /// `_meta.seq`). A rolled-back write does not change it. The value moves after the commit is durable and after
+    /// `on_commit` returned. When the database closes, the sender drops and `changed()` returns `Err`: a follower
+    /// treats that as the end of the stream.
+    #[must_use]
+    pub fn commit_wake(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.commit_wake.subscribe()
     }
 
     /// Claims the next due job (spec 11.3): the waiting job with the lowest `run_at` (then id) whose `run_at` is at or
@@ -5899,7 +5949,7 @@ impl Database {
     /// number, do not reach `on_commit`, and leave nothing for the next commit. Afterwards, also when
     /// `work` panicked, the writer rolls back a transaction that `work` left open, turns foreign keys and
     /// recursive triggers on again if `work` turned them off, and reads the table columns again, for the tables that `work`
-    /// made or changed.
+    /// made or changed. When `work` wrote `_jobs`, the job runner wakes (`Database::job_wake`) before the call returns.
     ///
     /// # Errors
     ///
@@ -7667,6 +7717,23 @@ mod tests {
             assert_eq!(error.code(), code, "{sql}: {error}");
             assert!(error.to_string().contains(text), "{sql}: {error}");
         }
+    }
+
+    /// A named check of a trigger is a refusal of the row, and the length check of a group name names its field;
+    /// a trigger message that is not on the list stays a storage error.
+    #[test]
+    fn a_check_trigger_message_names_its_field() {
+        let name = CollectionName::parse("user_groups").unwrap();
+        let id = RowId::from(crate::test_id("g1").as_str());
+        let trigger = |message: &str| {
+            let failure = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER);
+            let error = rusqlite::Error::SqliteFailure(failure, Some(message.to_string()));
+            sqlite_error(&name, &id, None, Statement::Insert, error)
+        };
+        let refused = trigger("group_name_length");
+        assert_eq!(refused.code(), "invalid_row");
+        assert_eq!(refused.field(), Some("name"));
+        assert_eq!(trigger("another_trigger_message").code(), "storage");
     }
 
     /// A UNIQUE failure names the fields of its index and no row: from SQLite's column list, or from the index name

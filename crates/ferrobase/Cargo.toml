@@ -51,6 +51,11 @@ required-features = ["test-support"]
 name = "npm_live"
 required-features = ["test-support"]
 
+# It runs a `TestAuth` server with the schema of the test package `fbtest`.
+[[test]]
+name = "rust_groups"
+required-features = ["test-support"]
+
 [dependencies]
 tracing.workspace = true
 # `json`: `serve --log-format json` (spec 12.2 item 7).

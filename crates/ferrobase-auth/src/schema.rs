@@ -216,9 +216,21 @@ BEGIN
  "family_key" = NULL WHERE "user" = OLD."id";
 END"#,
     ),
+    // The length of a group name (1 to 100 characters, counted in characters): the schema builder has no length option.
+    // The refusal is `invalid_row` (`CHECK_TRIGGER_MESSAGES` in `ferrobase-data`).
+    (
+        "user_groups_name_check_insert",
+        r#"CREATE TRIGGER "user_groups_name_check_insert" BEFORE INSERT ON "user_groups"
+BEGIN SELECT RAISE(ABORT, 'group_name_length') WHERE length(NEW."name") NOT BETWEEN 1 AND 100; END"#,
+    ),
+    (
+        "user_groups_name_check_update",
+        r#"CREATE TRIGGER "user_groups_name_check_update" BEFORE UPDATE OF "name" ON "user_groups"
+BEGIN SELECT RAISE(ABORT, 'group_name_length') WHERE length(NEW."name") NOT BETWEEN 1 AND 100; END"#,
+    ),
 ];
 
-/// The names of the triggers on `users` that [`install`] makes (ruling R-g); the names of [`TRIGGERS`].
+/// The names of the triggers that [`install`] makes (ruling R-g); the names of [`TRIGGERS`].
 pub const PRIVATE_OBJECTS: &[&str] = &[
     "users_last_superuser_update",
     "users_last_superuser_delete",
@@ -227,7 +239,14 @@ pub const PRIVATE_OBJECTS: &[&str] = &[
     "users_auth_change_disabled",
     "users_auth_change_superuser",
     "users_auth_change_delete",
+    "user_groups_name_check_insert",
+    "user_groups_name_check_update",
 ];
+
+/// The triggers of [`TRIGGERS`] on a core table that a core migration makes (after `users`): the trigger and its table.
+/// [`install`] makes such a trigger only when its table exists.
+const CORE_TABLE_TRIGGERS: &[(&str, &str)] =
+    &[("user_groups_name_check_insert", "user_groups"), ("user_groups_name_check_update", "user_groups")];
 
 /// The guard of the writer and the readers (spec 5.5).
 pub const AUTH_GUARD: AuthGuard = AuthGuard {
@@ -262,8 +281,8 @@ fn drop_unlisted_triggers(tx: &rusqlite::Transaction<'_>) -> Result<(), WriteErr
     Ok(())
 }
 
-/// Makes the private tables, their indexes and the triggers on `users`, makes again each trigger that is missing or
-/// changed, and then sets the guard. All of it is one system write with no op: it makes no commit number. A second call
+/// Makes the private tables, their indexes and the triggers on `users` and on `user_groups`, makes again each trigger
+/// that is missing or changed, and then sets the guard. All of it is one system write with no op: it makes no commit number. A second call
 /// changes nothing.
 ///
 /// # Errors
@@ -279,7 +298,7 @@ pub fn install(db: &Database) -> AuthResult<()> {
             let found: Option<(String, String)> = other.query_row([name], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             if let Some((kind, name)) = found {
                 return Err(WriteError::Storage(format!(
-                    "the database has a {kind} named {name}, the name of an auth trigger on users; drop it with a migration"
+                    "the database has a {kind} named {name}, the name of an auth trigger on users or user_groups; drop it with a migration"
                 )));
             }
         }
@@ -287,13 +306,24 @@ pub fn install(db: &Database) -> AuthResult<()> {
         tx.execute_batch(TABLES)?;
         drop_unlisted_triggers(tx)?;
         for (name, text) in TRIGGERS {
+            // A database that is older than the table has none yet when `install` runs before the core migrations: at a
+            // start-time change of the package set (the hold runs the migrations after `install`) and at a direct CLI
+            // operation that applies the migrations. The migration makes the table, and the `install` of the next normal
+            // start, which runs after the migrations, makes the trigger.
+            if let Some((_, table)) = CORE_TABLE_TRIGGERS.iter().find(|(trigger, _)| trigger == name) {
+                let made: bool =
+                    tx.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)", [table], |r| r.get(0))?;
+                if !made {
+                    continue;
+                }
+            }
             let stored: Option<Option<String>> = tx
                 .query_row("SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?1 COLLATE NOCASE", [name], |r| r.get(0))
                 .optional()?;
             match stored {
                 Some(Some(sql)) if sql == *text => continue,
                 Some(_) => {
-                    tracing::warn!(trigger = name, "an auth trigger on users has another text; it is made again");
+                    tracing::warn!(trigger = name, "an auth trigger on users or user_groups has another text; it is made again");
                     // The name is a constant of this module.
                     tx.execute_batch(&format!("DROP TRIGGER \"{name}\""))?;
                 }

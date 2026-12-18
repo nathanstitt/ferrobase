@@ -81,6 +81,9 @@ pub struct SettingsPatch {
     /// The compiled schema of the package `demo` in place of [`APP_SCHEMA`]: a test of the routes of an app gives the
     /// collections that its server code uses.
     pub app_schema: Option<String>,
+    /// The name of the package of [`SettingsPatch::app_schema`] in place of `demo`: a test of the rules of a real package
+    /// gives the name that the package has in an app.
+    pub app_package: Option<String>,
     /// The directory of the mail templates of the app (`<app>/mail/`), over the defaults.
     pub mail_dir: Option<std::path::PathBuf>,
     /// The secret keys of a package, with true for a key that a `required` list names (the secrets of the test registry
@@ -116,6 +119,13 @@ impl SettingsPatch {
     #[must_use]
     pub fn app_schema(mut self, schema: &str) -> SettingsPatch {
         self.app_schema = Some(schema.to_string());
+        self
+    }
+
+    /// The patch with `name` as the name of the package of the app schema.
+    #[must_use]
+    pub fn app_package(mut self, name: &str) -> SettingsPatch {
+        self.app_package = Some(name.to_string());
         self
     }
 
@@ -1032,12 +1042,18 @@ fn open_database_with(
     server: Option<ServerCallbacks>,
     patch: &SettingsPatch,
 ) -> Database {
-    let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).expect("the core schema");
+    // The server puts the roles of `auth.managerRoles` in place of the marker at start; so does this test server, from the
+    // patch (a later flag wins). With no flag the list is empty and no role is a manager.
+    let managers = patch.flags.iter().rev().find(|(key, _)| key == "auth.managerRoles").map_or("", |(_, value)| value.as_str());
+    let roles: Vec<String> = managers.split(',').map(str::trim).filter(|role| !role.is_empty()).map(|role| format!("\"{role}\"")).collect();
+    let core = CORE_SCHEMA.replace("\"$managerRoles\"", &roles.join(","));
+    let mut schema = Schema::from_compiled(&PackageName::core(), &core).expect("the core schema");
     // One app collection that each signed-in user writes, for the tests of the writes of a socket (the commit marks of
     // impersonation, spec 21): `demo/notes` with a text `title` and rules that allow each user. A patch can give the
     // schema of the package `demo` instead.
     let app_schema = patch.app_schema.as_deref().unwrap_or(APP_SCHEMA);
-    let app = Schema::from_compiled(&PackageName::parse("demo").expect("a package name"), app_schema).expect("the app schema");
+    let package = PackageName::parse(patch.app_package.as_deref().unwrap_or("demo")).expect("a package name");
+    let app = Schema::from_compiled(&package, app_schema).expect("the app schema");
     schema.merge(app).expect("the schemas merge");
     schema.validate().expect("a valid core schema");
     let (forward, on_commit) = match server {

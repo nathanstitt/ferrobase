@@ -164,6 +164,129 @@
         "update": null,
         "delete": null
       }
+    },
+    "user_groups": {
+      "fields": {
+        "name": {
+          "type": "text",
+          "required": true
+        },
+        "description": {
+          "type": "text",
+          "required": false
+        }
+      },
+      "indexes": [
+        {
+          "fields": [
+            "name"
+          ],
+          "unique": true
+        }
+      ],
+      "rules": {
+        "read": {
+          "_user": {
+            "role": {
+              "_neq": "guest"
+            }
+          }
+        },
+        "create": {
+          "_user": {
+            "role": {
+              "_in": [
+                "$managerRoles"
+              ]
+            }
+          }
+        },
+        "update": {
+          "_user": {
+            "role": {
+              "_in": [
+                "$managerRoles"
+              ]
+            }
+          }
+        },
+        "delete": {
+          "_user": {
+            "role": {
+              "_in": [
+                "$managerRoles"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "group_members": {
+      "fields": {
+        "group_id": {
+          "type": "relation",
+          "target": "user_groups",
+          "onDelete": "cascade",
+          "required": true
+        },
+        "user": {
+          "type": "relation",
+          "target": "users",
+          "onDelete": "cascade",
+          "required": true
+        }
+      },
+      "indexes": [
+        {
+          "fields": [
+            "group_id",
+            "user"
+          ],
+          "unique": true
+        },
+        {
+          "fields": [
+            "user"
+          ],
+          "unique": false
+        }
+      ],
+      "rules": {
+        "read": {
+          "_user": {
+            "role": {
+              "_neq": "guest"
+            }
+          }
+        },
+        "create": {
+          "_user": {
+            "role": {
+              "_in": [
+                "$managerRoles"
+              ]
+            }
+          }
+        },
+        "update": {
+          "_user": {
+            "role": {
+              "_in": [
+                "$managerRoles"
+              ]
+            }
+          }
+        },
+        "delete": {
+          "_user": {
+            "role": {
+              "_in": [
+                "$managerRoles"
+              ]
+            }
+          }
+        }
+      }
     }
   }
 }

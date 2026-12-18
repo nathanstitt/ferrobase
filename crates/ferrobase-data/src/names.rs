@@ -132,6 +132,8 @@ pub const RESERVED_PACKAGE_NAMES: &[&str] = &[
     "ferrobase",
     "file",
     "files",
+    "group",
+    "groups",
     "health",
     "impersonation",
     "jobs",
@@ -165,6 +167,7 @@ pub const RESERVED_PACKAGE_NAMES: &[&str] = &[
     "tls",
     "tombstones",
     "totp",
+    "user",
     "writes",
     "ws",
 ];

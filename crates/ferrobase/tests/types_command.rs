@@ -43,8 +43,10 @@ import { fieldRefs } from '@ferrobase/client/filter'
 import type { Address, Fields } from 'ferrobase:server'
 
 export const fields = {
+    group_members: fieldRefs('group_members', ['id', 'group_id', 'user']),
     'notes/authors': fieldRefs('notes/authors', ['id', 'name', 'user', 'note_count']),
     'notes/notes': fieldRefs('notes/notes', ['id', 'title', 'private', 'owner', 'author']),
+    user_groups: fieldRefs('user_groups', ['id', 'name', 'description']),
     users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser']),
 } as unknown as { readonly [A in Address]: Fields<A> }
 ";

@@ -76,7 +76,13 @@ pub struct Capture {
     /// The row changes of tables that are not bookkeeping (a name that does not start with `_`; the
     /// core collections such as `users` count) that the hook saw while recording was off.
     unrecorded: Arc<AtomicUsize>,
+    /// The row changes of `_jobs` that the hook saw while recording was off: a closure that adds a job must wake the
+    /// job runner, which finds a new row only after a wake.
+    jobs_unrecorded: Arc<AtomicUsize>,
 }
+
+/// The table of the jobs (`crate::jobs::JOBS_DDL`).
+const JOBS_TABLE: &str = "_jobs";
 
 impl Default for Capture {
     fn default() -> Self {
@@ -85,6 +91,7 @@ impl Default for Capture {
             enabled: Arc::new(AtomicBool::new(true)),
             raw: Arc::new(AtomicBool::new(false)),
             unrecorded: Arc::new(AtomicUsize::new(0)),
+            jobs_unrecorded: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -120,8 +127,12 @@ impl Capture {
         let enabled = self.enabled.clone();
         let raw = self.raw.clone();
         let unrecorded = self.unrecorded.clone();
+        let jobs_unrecorded = self.jobs_unrecorded.clone();
         conn.preupdate_hook(Some(move |_action, _db: &str, table: &str, case: &PreUpdateCase| {
             if table.starts_with('_') {
+                if table == JOBS_TABLE && !enabled.load(Ordering::SeqCst) {
+                    jobs_unrecorded.fetch_add(1, Ordering::SeqCst);
+                }
                 return;
             }
             if !enabled.load(Ordering::SeqCst) {
@@ -163,6 +174,12 @@ impl Capture {
     /// since the last call; the count starts again at 0.
     pub fn take_unrecorded(&self) -> usize {
         self.unrecorded.swap(0, Ordering::SeqCst)
+    }
+
+    /// The number of row changes of `_jobs` that the hook saw while recording was off, since the last call; the count
+    /// starts again at 0.
+    pub fn take_jobs_unrecorded(&self) -> usize {
+        self.jobs_unrecorded.swap(0, Ordering::SeqCst)
     }
 
     /// The number of changes recorded since the last `clear` or `take`.

@@ -26,7 +26,8 @@ fn users() -> ferrobase_data::CollectionName {
 
 type Changes = Arc<Mutex<Vec<UserChange>>>;
 
-/// The database in `dir` with the core `users` table as the generator makes it; `install` is not run.
+/// The database in `dir` with the core tables (`users` and the two group tables) as the generator makes them;
+/// `install` is not run.
 fn open_bare(dir: &Path) -> (Database, Changes) {
     let changes = Changes::default();
     let seen = changes.clone();
@@ -37,12 +38,14 @@ fn open_bare(dir: &Path) -> (Database, Changes) {
     };
     let schema = schema();
     let db = Database::open(&dir.join("db"), schema.clone(), options).expect("open");
-    let statements = create_statements(&schema, "users").expect("ddl");
+    let tables = ["users", "user_groups", "group_members"].map(|table| (table, create_statements(&schema, table).expect("ddl")));
     db.with_writer(move |conn| -> rusqlite::Result<()> {
-        let made: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'users')", [], |r| r.get(0))?;
-        if !made {
-            for statement in statements {
-                conn.execute_batch(&statement)?;
+        for (table, statements) in tables {
+            let made: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = ?1)", [table], |r| r.get(0))?;
+            if !made {
+                for statement in statements {
+                    conn.execute_batch(&statement)?;
+                }
             }
         }
         Ok(())
@@ -168,7 +171,7 @@ fn install_makes_each_table() {
         let wanted: BTreeSet<(bool, String)> = wanted.iter().map(|(unique, columns)| (*unique, (*columns).to_string())).collect();
         assert_eq!(indexes(&db, table), wanted, "{table}");
     }
-    assert_eq!(PRIVATE_OBJECTS.len(), 7);
+    assert_eq!(PRIVATE_OBJECTS.len(), 9);
     assert_eq!(triggers(&db), PRIVATE_OBJECTS.iter().map(|name| (*name).to_string()).collect());
     // A second install changes nothing: the same objects with the same text, and no new commit number.
     let (before, seq) = (objects(&db), db.seq().expect("seq"));
@@ -370,7 +373,9 @@ fn guard_survives_a_table_rebuild() {
     db.with_writer(move |conn| conn.execute_batch(&rebuild).map_err(|error| explain_denied(error).to_string()))
         .expect("writer")
         .expect("rebuild");
-    assert!(triggers(&db).is_empty(), "{:?}", triggers(&db));
+    // The drop takes the triggers on `users`; the two triggers on `user_groups` stay.
+    let kept: BTreeSet<String> = ["user_groups_name_check_insert", "user_groups_name_check_update"].map(String::from).into();
+    assert_eq!(triggers(&db), kept);
     install(&db).expect("install");
     assert_eq!(triggers(&db), PRIVATE_OBJECTS.iter().map(|name| (*name).to_string()).collect());
     last_superuser(system(&db, vec![delete("root")]));

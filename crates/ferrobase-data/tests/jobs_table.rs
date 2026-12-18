@@ -272,3 +272,27 @@ fn a_commit_that_added_a_job_wakes_the_runner_and_a_rollback_does_not() {
     assert!(wake.has_changed().unwrap());
     assert_eq!(*wake.borrow_and_update(), start + 2);
 }
+
+/// The runner finds a new row only after a wake, so a closure of `with_writer` that writes `_jobs` with raw SQL wakes it;
+/// a closure that only reads `_jobs` does not. Mutation: no wake after the closure → a runner that waits sleeps past the
+/// due row that the closure added.
+#[test]
+fn a_closure_that_writes_a_job_row_wakes_the_runner_and_a_read_does_not() {
+    let fx = open();
+    let mut wake = fx.db.job_wake();
+    let start = *wake.borrow_and_update();
+    assert!(rows(&fx).is_empty());
+    assert!(!wake.has_changed().unwrap(), "a closure that only read `_jobs` woke the runner");
+    fx.db
+        .with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+                 VALUES (?1, 'app', 'raw', '{}', NULL, 'waiting', 0, 0, NULL, 0, 0)",
+                [test_id("raw")],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert!(wake.has_changed().unwrap(), "a closure that added a due job did not wake the runner");
+    assert_eq!(*wake.borrow_and_update(), start + 1);
+}

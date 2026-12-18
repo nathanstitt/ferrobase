@@ -61,6 +61,7 @@ pub const DECL: PackageDecl = PackageDecl {
     migrations: &[
         EmbeddedMigration { name: "0001_items.sql", sql: include_str!("../migrations/0001_items.sql") },
         EmbeddedMigration { name: "0002_tokens.sql", sql: include_str!("../migrations/0002_tokens.sql") },
+        EmbeddedMigration { name: "0003_shared.sql", sql: include_str!("../migrations/0003_shared.sql") },
     ],
     private_tables: &["_fbtest_tokens"],
     registries: &[ECHO, LABELS],

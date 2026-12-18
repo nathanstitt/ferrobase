@@ -154,9 +154,10 @@ fn a_named_rust_package_is_installed() {
     );
     assert_eq!(
         rows(data.path(), "SELECT package, name FROM _migrations WHERE package = 'fbtest' ORDER BY name"),
-        [["fbtest", "0001_items.sql"], ["fbtest", "0002_tokens.sql"]].map(|row| row.map(String::from).to_vec())
+        [["fbtest", "0001_items.sql"], ["fbtest", "0002_tokens.sql"], ["fbtest", "0003_shared.sql"]]
+            .map(|row| row.map(String::from).to_vec())
     );
-    assert!(has_table(data.path(), "fbtest_items") && has_table(data.path(), "_fbtest_tokens"));
+    assert!(has_table(data.path(), "fbtest_items") && has_table(data.path(), "_fbtest_tokens") && has_table(data.path(), "fbtest_shared"));
 
     let twin = app_naming(&[]);
     let twin_data = private_dir();

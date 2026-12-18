@@ -36,7 +36,9 @@ fn open_bare(dir: &Path) -> (Database, Changes) {
     };
     let schema = schema();
     let db = Database::open(&dir.join("db"), schema.clone(), options).expect("open");
-    let statements = create_statements(&schema, "users").expect("ddl");
+    // `install` makes triggers on `user_groups`, so the core tables of the groups are made too.
+    let statements: Vec<String> =
+        ["users", "user_groups", "group_members"].into_iter().flat_map(|table| create_statements(&schema, table).expect("ddl")).collect();
     db.with_writer(move |conn| -> rusqlite::Result<()> {
         let made: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'users')", [], |r| r.get(0))?;
         if !made {
