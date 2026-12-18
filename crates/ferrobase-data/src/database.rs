@@ -7181,7 +7181,8 @@ impl Database {
     }
 
     /// A record write (as [`Database::write_keyed_with`] with no key) where `expect[i]` is the `_version` that the caller
-    /// read for the update or delete at `i`. `expect` is empty (no check) or has one item for each op; an insert has `None`.
+    /// read for the update or delete at `i`. `expect` is empty (no check) or has one item for each op; an insert has `None`
+    /// (an insert with a version is `invalid_row`).
     /// `decided` is the generation of the server code whose session and guards the caller used (`ServerCode::pinned`), as
     /// the hub gives it: when the writer's generation is another one, the write is refused as `server_busy` and nothing is
     /// written. `None`: no check.
@@ -7209,6 +7210,14 @@ impl Database {
                 message: format!("{} expected versions for {} ops", expect.len(), ops.len()),
                 field: None,
             });
+        }
+        // An insert has no row to compare, so a version for it is a fault of the caller, not a check to skip.
+        let versioned_insert = ops.iter().zip(&expect).find_map(|(op, want)| match (op, want) {
+            (Op::Insert { collection, .. }, Some(_)) => Some(collection.clone()),
+            _ => None,
+        });
+        if let Some(collection) = versioned_insert {
+            return Err(WriteError::InvalidRow { collection, message: String::from("an insert has no expected version"), field: None });
         }
         let authority = authority.clone();
         let answer = self.enqueue(|reply| WriteCommand {
