@@ -196,9 +196,8 @@ async fn the_socket_applies_the_rules_of_user_groups() {
     assert_eq!(count(&auth, "groups"), 1, "the refused insert changed nothing");
 
     let mut boss = admin_socket(&auth, &admin).await;
-    let passed = boss
-        .write("w2", json!([{"op": "insert", "collection": "user_groups", "row": {"id": test_id("team-b"), "name": "team-b"}}]))
-        .await;
+    let passed =
+        boss.write("w2", json!([{"op": "insert", "collection": "user_groups", "row": {"id": test_id("team-b"), "name": "team-b"}}])).await;
     assert_eq!(passed["ok"], true, "{passed}");
     assert_eq!(count(&auth, "groups"), 2);
 
