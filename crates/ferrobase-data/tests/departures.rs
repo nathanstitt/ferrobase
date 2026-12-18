@@ -489,6 +489,13 @@ fn two_scope_columns_of_one_collection() {
     let same = fx.write(vec![delete("events", "e3")]);
     assert_eq!(fx.departed("calendar").last(), Some(&departure("calendar", "A", "e3", same)));
     assert_eq!(fx.departed("list").last(), Some(&departure("list", "A", "e3", same)));
+    // The twin of the static SELECT above: `Database::departed` reads the same rows, by column (ruling P1).
+    let read = |column: &str, scope: &str| fx.db.departed(&name("events"), column, &test_id(scope).as_str().into(), 0, 100).unwrap();
+    let e3: ferrobase_data::RowId = test_id("e3").as_str().into();
+    assert!(read("calendar", "A").contains(&(e3.clone(), same)));
+    assert!(read("list", "A").contains(&(e3.clone(), same)));
+    assert!(read("list", "L").iter().all(|(id, _)| *id != e3), "a calendar departure is not in the list scope");
+    assert!(read("calendar", "L").is_empty(), "no calendar departure has the scope L");
 
     let before = fx.horizons();
     let error = fx.watch(vec![events_by_calendar(), events_by_calendar()]).unwrap_err();

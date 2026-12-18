@@ -24,7 +24,7 @@ use crate::{
     authority::{Authority, authorize_delete, authorize_insert, authorize_update, merged_row, visible_to},
     authorizer,
     capture::{Capture, Stored, has_net_change, id_in, load_columns, raw_id, record_changes, table_names, to_changes},
-    departures::{DEPARTURES_DDL, HORIZONS_DDL, Watch, WatchError, WatchSet},
+    departures::{DEPARTURES_DDL, HORIZONS_DDL, ScopeChanges, Watch, WatchError, WatchSet},
     expand::{ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
     guard::{AuthGuard, Denied, ScopeFlag},
@@ -5001,6 +5001,88 @@ fn changed_rows(
         matching.push(row);
     }
     Ok((matching, other))
+}
+
+/// The collection's definition, when `column` is one of its fields (a scope column): `UnknownCollection` or
+/// `InvalidExpression`. So the column is a name of the schema before it is a bound value or a part of a condition.
+pub(crate) fn scope_definition<'a>(schema: &'a Schema, collection: &CollectionName, column: &str) -> Result<&'a Collection, QueryError> {
+    let definition = definition_in(schema, collection)?;
+    if !definition.fields.contains_key(column) {
+        return Err(QueryError::InvalidExpression(ExprError::UnknownField(column.to_string())));
+    }
+    Ok(definition)
+}
+
+/// The condition of the live rows of one scope, from the compiler with full authority and the filter `{column: scope}`
+/// (ruling 19). The scope is a bound value.
+fn scope_condition<'a>(schema: &'a Schema, collection: &CollectionName, column: &str, scope: &RowId) -> Result<Condition<'a>, QueryError> {
+    let definition = scope_definition(schema, collection, column)?;
+    let filter = Expr::Eq(Box::new(Expr::Field(column.to_string())), Box::new(Expr::Value(Scalar::Text(scope.to_string()))));
+    definition.check_filter_for(&filter, &Authority::Full).map_err(QueryError::InvalidExpression)?;
+    condition_in(schema, definition, &Authority::Full, collection, Some(&filter), CheckedOrder::ID)
+}
+
+/// The statement of a scope read and its bound values: the id and `_seq` of each row of the condition whose `_seq` is above
+/// `after`, ordered by `_seq` then id, at most `limit`. The order is on `_seq` so that SQLite reads the index of `_seq` in
+/// order and stops at the limit. Only this text is new; the source, the rule and the filter are the compiler's.
+fn scope_statement(condition: &Condition<'_>, after: u64, limit: usize) -> Result<(String, Vec<Scalar>), QueryError> {
+    let Condition { source, sql, params, .. } = condition;
+    let mut values = params.clone();
+    values.push(Scalar::Int(i64::try_from(after).map_err(storage)?));
+    values.push(sql_limit(limit));
+    let text = format!(
+        "SELECT {ROW_ALIAS}.\"id\", {ROW_ALIAS}.\"_seq\" FROM {source} WHERE {sql} AND {ROW_ALIAS}.\"_seq\" > ? ORDER BY {ROW_ALIAS}.\"_seq\", {ROW_ALIAS}.\"id\" COLLATE BINARY LIMIT ?"
+    );
+    Ok((text, values))
+}
+
+/// Runs a scope statement and gives its rows and the steps of full table scan that it took.
+fn scope_rows(conn: &Connection, text: &str, params: &[Scalar]) -> Result<(Vec<(RowId, u64)>, i32), QueryError> {
+    let mut statement = conn.prepare(text).map_err(storage)?;
+    let mut rows = Vec::new();
+    {
+        let mut result = statement.query(rusqlite::params_from_iter(params.iter())).map_err(storage)?;
+        while let Some(raw) = result.next().map_err(storage)? {
+            let id: String = raw.get(0).map_err(storage)?;
+            let seq: i64 = raw.get(1).map_err(storage)?;
+            let seq = u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}")))?;
+            rows.push((RowId::from(id.as_str()), seq));
+        }
+    }
+    Ok((rows, statement.get_status(rusqlite::StatementStatus::FullscanStep)))
+}
+
+/// The live rows of one scope after `after`, with `newest`, on `conn` (a reader's transaction): `newest` is read first, so
+/// that it fixes the snapshot of the rows (`Database::scope_changes`). The second value is the steps of full table scan.
+pub(crate) fn scope_changes_on(
+    conn: &Connection,
+    schema: &Schema,
+    collection: &CollectionName,
+    column: &str,
+    scope: &RowId,
+    after: u64,
+    limit: usize,
+) -> Result<(ScopeChanges, i32), QueryError> {
+    let condition = scope_condition(schema, collection, column, scope)?;
+    let (text, params) = scope_statement(&condition, after, limit)?;
+    let newest = read_seq(conn)?;
+    let (rows, scans) = scope_rows(conn, &text, &params)?;
+    Ok((ScopeChanges { newest, rows }, scans))
+}
+
+/// The largest `_seq` of the live rows of one scope, or 0 with none.
+pub(crate) fn newest_row_in_scope(
+    conn: &Connection,
+    schema: &Schema,
+    collection: &CollectionName,
+    column: &str,
+    scope: &RowId,
+) -> Result<u64, QueryError> {
+    let condition = scope_condition(schema, collection, column, scope)?;
+    let Condition { source, sql, params, .. } = &condition;
+    let text = format!("SELECT max({ROW_ALIAS}.\"_seq\") FROM {source} WHERE {sql}");
+    let newest: Option<i64> = conn.query_row(&text, rusqlite::params_from_iter(params.iter()), |r| r.get(0)).map_err(storage)?;
+    newest.map_or(Ok(0), |seq| u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}"))))
 }
 
 /// The ids of the tombstones of `collection` (its address) after `since`, at most `limit` of them.

@@ -16,8 +16,8 @@ use std::{
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior};
 
 use crate::{
-    database::{Database, QueryError, WriterCommand, millis, storage},
-    names::{CollectionName, PackageName},
+    database::{Database, QueryError, WriterCommand, millis, newest_row_in_scope, scope_changes_on, scope_definition, storage},
+    names::{CollectionName, PackageName, RowId},
     schema::{FieldType, Schema},
 };
 
@@ -45,6 +45,18 @@ pub(crate) const HORIZONS_DDL: &str = "
 pub(crate) const DEPARTURE_STATEMENT: &str =
     "INSERT INTO _departures (collection, scope_column, scope, id, seq, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
      ON CONFLICT (collection, scope_column, scope, id) DO UPDATE SET seq = excluded.seq, at = excluded.at";
+
+/// The changes of one scope (ruling 19).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeChanges {
+    /// The sequence number of the database when the read began; each row is at or below it.
+    pub newest: u64,
+    /// The ids of the live rows of the scope and their sequence numbers, in the order of the numbers.
+    pub rows: Vec<(RowId, u64)>,
+}
+
+/// The most ids that one read of a scope gives.
+pub const MAX_SCOPE_READ: usize = 1000;
 
 /// The shortest retention of a watch (ruling 18).
 const MIN_RETENTION: Duration = Duration::from_secs(24 * 3600);
@@ -410,6 +422,107 @@ impl Database {
                 .optional()
                 .map_err(storage)?;
             seq.map(|seq| u64::try_from(seq).map_err(|e| storage(format!("the horizon {seq} is out of range: {e}")))).transpose()
+        })
+    }
+
+    /// The rows of one scope that changed after `after` (ruling 19), in the order of their sequence numbers.
+    ///
+    /// # Errors
+    ///
+    /// `QueryError::UnknownCollection`, or `QueryError::InvalidExpression` for a column that is not a field; a SQLite
+    /// failure.
+    pub fn scope_changes(
+        &self,
+        collection: &CollectionName,
+        scope_column: &str,
+        scope: &RowId,
+        after: u64,
+        limit: usize,
+    ) -> Result<ScopeChanges, QueryError> {
+        let schema = self.schema();
+        let limit = limit.min(MAX_SCOPE_READ);
+        self.with_reader(|conn| scope_changes_on(conn, &schema, collection, scope_column, scope, after, limit).map(|(changes, _)| changes))
+    }
+
+    /// The departures from one scope after `after` (ruling 19), in the order of their sequence numbers.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::scope_changes`].
+    pub fn departed(
+        &self,
+        collection: &CollectionName,
+        scope_column: &str,
+        scope: &RowId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<(RowId, u64)>, QueryError> {
+        let schema = self.schema();
+        scope_definition(&schema, collection, scope_column)?;
+        let (address, scope) = (collection.to_string(), scope.to_string());
+        let after = i64::try_from(after).map_err(storage)?;
+        let limit = i64::try_from(limit.min(MAX_SCOPE_READ)).map_err(storage)?;
+        self.with_reader(|conn| {
+            let mut statement = conn
+                .prepare(
+                    "SELECT id, seq FROM _departures WHERE collection = ?1 AND scope_column = ?2 AND scope = ?3 AND seq > ?4
+                     ORDER BY seq, id LIMIT ?5",
+                )
+                .map_err(storage)?;
+            let rows = statement
+                .query_map(rusqlite::params![address, scope_column, scope, after, limit], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(storage)?;
+            rows.map(|row| {
+                let (id, seq) = row.map_err(storage)?;
+                let seq = u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}")))?;
+                Ok((RowId::from(id.as_str()), seq))
+            })
+            .collect()
+        })
+    }
+
+    /// The largest sequence number of a row or a departure of one scope (ruling 19); 0 when it has none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::scope_changes`].
+    pub fn newest_in_scope(&self, collection: &CollectionName, scope_column: &str, scope: &RowId) -> Result<u64, QueryError> {
+        let schema = self.schema();
+        let (address, scope_text) = (collection.to_string(), scope.to_string());
+        // One reader transaction, so that the rows and the departures are of one snapshot.
+        self.with_reader(|conn| {
+            let rows = newest_row_in_scope(conn, &schema, collection, scope_column, scope)?;
+            let departed: Option<i64> = conn
+                .query_row(
+                    "SELECT max(seq) FROM _departures WHERE collection = ?1 AND scope_column = ?2 AND scope = ?3",
+                    rusqlite::params![address, scope_column, scope_text],
+                    |r| r.get(0),
+                )
+                .map_err(storage)?;
+            let departed = departed
+                .map_or(Ok(0), |seq| u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}"))))?;
+            Ok(rows.max(departed))
+        })
+    }
+
+    /// The rows that `scope_changes` reads, and how many steps of full table scan its statement took.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::scope_changes`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn scope_changes_full_scans(
+        &self,
+        collection: &CollectionName,
+        scope_column: &str,
+        scope: &RowId,
+    ) -> Result<(Vec<(RowId, u64)>, i32), QueryError> {
+        let schema = self.schema();
+        self.with_reader(|conn| {
+            scope_changes_on(conn, &schema, collection, scope_column, scope, 0, MAX_SCOPE_READ)
+                .map(|(changes, scans)| (changes.rows, scans))
         })
     }
 }

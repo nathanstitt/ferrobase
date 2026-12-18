@@ -462,6 +462,18 @@ const ENTRIES: &[(&str, Bound)] = &[
     ),
     ("departures::Database::watches", Bound::NoRows),
     ("departures::Database::horizon_of", Bound::NoRows),
+    (
+        "departures::Database::scope_changes",
+        Bound::Unruled(
+            "ids and sequence numbers of the rows of one scope; the server reads them with full authority and the caller reads the rows again as the user",
+        ),
+    ),
+    ("departures::Database::scope_changes_full_scans", Bound::NoRows),
+    ("departures::Database::departed", Bound::NoRows),
+    (
+        "departures::Database::newest_in_scope",
+        Bound::Unruled("a sequence number of one scope, read with full authority; it holds no row value"),
+    ),
     ("database::Database::schema", Bound::NoRows),
     ("database::Database::access", Bound::NoRows),
     ("database::Database::served", Bound::NoRows),
