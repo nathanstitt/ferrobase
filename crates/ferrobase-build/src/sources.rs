@@ -153,14 +153,20 @@ const ONE_COPY_PACKAGES: [&str; 6] = ["react", "react-dom", "react-native", "@fe
 /// The importer from which a build resolves `specifier`, so that it has one copy of each package of
 /// [`ONE_COPY_PACKAGES`]: `<app>/package.json` for a bare import of one (or a path in one, `react/jsx-runtime`) from a
 /// real file outside the app, or from a file of a client package (`package_file`: a package directory or a companion,
-/// in the app or outside it). Such a file can have its own copy below it, as a dev dependency. `None` for each other
-/// import: it resolves from its importer.
+/// in the app or outside it). Such a file can have its own copy below it, as a dev dependency. A file of a module tree
+/// (below a directory with [`MODULE_TREE_MARKER`]) counts as outside the app, also when the data directory is inside
+/// it: the dependencies of an operator package from npm are no package files. `None` for each other import: it resolves
+/// from its importer.
 pub(crate) fn one_copy_origin(app: &Path, importer: &str, specifier: &str, package_file: bool) -> Option<String> {
     let file = importer.split_once('?').map_or(importer, |(file, _)| file);
     let real = !file.starts_with('\0') && Path::new(file).is_absolute();
-    let outside = real && !Path::new(file).starts_with(app);
     let one_copy = package_name(specifier).is_some_and(|name| ONE_COPY_PACKAGES.contains(&name));
-    ((outside || (real && package_file)) && one_copy).then(|| app.join("package.json").display().to_string())
+    if !(real && one_copy) {
+        return None;
+    }
+    let path = Path::new(file);
+    let outside = !path.starts_with(app) || path.ancestors().skip(1).any(|dir| dir.join(MODULE_TREE_MARKER).is_file());
+    (outside || package_file).then(|| app.join("package.json").display().to_string())
 }
 
 /// The backstop of the one-copy rule: the canonical root of each package of [`ONE_COPY_PACKAGES`] that a build

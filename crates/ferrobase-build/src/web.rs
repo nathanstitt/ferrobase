@@ -460,9 +460,17 @@ impl OneEntryPlugin {
     /// canonical target must be one that the importer may read, and its type (judged on the canonical
     /// name, so a symlink cannot rename a file) must be one that the build copies or bundles. Returns the
     /// module id: the canonical path, with the query of `resolved`.
-    fn checked_file(&self, importer: &str, specifier: &str, resolved: &str, client: Option<PathBuf>) -> Result<String, anyhow::Error> {
+    fn checked_file(
+        &self,
+        importer: &str,
+        one_copy: Option<&str>,
+        specifier: &str,
+        resolved: &str,
+        client: Option<PathBuf>,
+    ) -> Result<String, anyhow::Error> {
         let (file, query) = split_query(resolved);
-        let (importer_file, _) = split_query(importer);
+        // A file of a one-copy package is judged from the app, where the build resolved it (as a script is).
+        let (importer_file, _) = split_query(one_copy.unwrap_or(importer));
         let specifier_path = split_query(specifier).0;
         // A file that ruling 7 let a package read is judged already (`client_rule`).
         let canonical = match client {
@@ -647,7 +655,7 @@ impl Plugin for OneEntryPlugin {
         match resolution {
             Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
             Ok(resolved) if !importer.starts_with('\0') && !resolved.id.starts_with('\0') && !is_script(resolved.id.as_str()) => {
-                let id = self.checked_file(importer, args.specifier, resolved.id.as_str(), client)?;
+                let id = self.checked_file(importer, one_copy.as_deref(), args.specifier, resolved.id.as_str(), client)?;
                 Ok(Some(with_facts(&resolved, if url_form { format!("{}?url", split_query(&id).0) } else { id })))
             }
             Ok(resolved) if url_form => Ok(Some(with_facts(&resolved, format!("{}?url", resolved.id)))),
