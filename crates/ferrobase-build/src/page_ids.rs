@@ -59,7 +59,8 @@ pub(crate) fn page_module_id(id: &str, app: &Path, names: &PageNames) -> String 
 }
 
 /// `code` with each module id outside `app` written by its page name: the ids in string literals (`"../…"`, as
-/// `registerGraph`, `registerFactory` and the loads name a module) and after `//#region ` and `//#endregion `. Only a
+/// `registerGraph`, `registerFactory` and the loads name a module) and after `//#region `, `//#endregion ` and a line
+/// that starts with `// `. A query of an id (`?rolldown-lazy=1`) follows its page name. Only a
 /// path that leaves the app and names an existing file is an id: a relative import in the text of a module
 /// (`require('../runtimes')`) names no file from the app. Spaces after a literal give it the length of the old one in
 /// UTF-16 units (the columns of a source map), so no column after it moves; a made-up name is never longer.
@@ -76,10 +77,15 @@ pub(crate) fn page_module_ids(code: &str, app: &Path, names: &PageNames) -> Stri
         from = start + 3;
         let Some(end) = id_end(code, start) else { continue };
         let id = &code[start..end];
-        if !is_outside_file(app, id) {
+        // A lazy proxy id has a query (`?rolldown-lazy=1`): the file is named, and the query stays.
+        let (file, query) = id.split_once('?').map_or((id, None), |(file, query)| (file, Some(query)));
+        if !is_outside_file(app, file) {
             continue;
         }
-        let name = names.name(app, id);
+        let name = match query {
+            Some(query) => format!("{}?{query}", names.name(app, file)),
+            None => names.name(app, file),
+        };
         out.push_str(&code[done..start]);
         out.push_str(&name);
         if matches!(code.as_bytes().get(end), Some(b'"' | b'\'')) {
@@ -106,7 +112,8 @@ fn id_end(code: &str, start: usize) -> Option<usize> {
     }
     let line_start = before.rfind('\n').map_or(0, |at| at + 1);
     let head = &before[line_start..];
-    if head.ends_with("//#region ") || head.ends_with("//#endregion ") {
+    // Rolldown also heads the code of a module with a plain `// <id>` line (a lazy proxy module).
+    if head.ends_with("//#region ") || head.ends_with("//#endregion ") || head == "// " {
         return Some(code[start..].find('\n').map_or(code.len(), |at| start + at));
     }
     None
@@ -166,5 +173,22 @@ mod tests {
         let out = page_module_ids("[\"../node_modules/x/a.js\"]", &app, &names);
         assert!(out.starts_with("[\"@m/0\""), "{out}");
         assert_eq!(out.len(), "[\"../node_modules/x/a.js\"]".len());
+    }
+
+    /// The plain `// <id>` line that heads a lazy proxy module, with its query, gets the page name and keeps the query.
+    #[test]
+    fn the_head_line_of_a_lazy_proxy_module_gets_its_page_name() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(root.join("notes/routes")).unwrap();
+        std::fs::write(root.join("notes/routes/index.tsx"), "").unwrap();
+        let code = "x();\n// ../notes/routes/index.tsx?rolldown-lazy=1\ny('../other');\n";
+        let out = page_module_ids(code, &app, &PageNames::default());
+        assert!(!out.contains("../notes"), "{out}");
+        let head = out.lines().nth(1).unwrap();
+        assert!(head.starts_with("// ") && head.ends_with("?rolldown-lazy=1") && !head.contains(".."), "{out}");
+        assert!(out.contains("y('../other')"), "{out}");
     }
 }
