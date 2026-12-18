@@ -234,6 +234,30 @@ async fn a_package_with_a_browser_entry_builds_from_it() {
     );
 }
 
+/// The object form of the `browser` field: a path that is remapped to another path, a bare module that is remapped to a
+/// path, and a module that is stubbed with `false` (an empty module, so a Node built-in there is no error).
+#[tokio::test]
+async fn the_object_form_of_the_browser_field_remaps_and_stubs() {
+    let dir = app(&[
+        ("packages/notes/server/index.ts", "import remap from 'remap'\nexport const out = remap\n"),
+        (
+            "node_modules/remap/package.json",
+            "{\"name\": \"remap\", \"main\": \"./index.js\", \"browser\": {\"./lib.js\": \"./lib-web.js\", \"fs\": false, \"./native.js\": false, \"shimmed\": \"./shim.js\"}}",
+        ),
+        (
+            "node_modules/remap/index.js",
+            "const lib = require('./lib.js')\nconst fs = require('fs')\nconst native = require('./native.js')\nconst shimmed = require('shimmed')\nmodule.exports = [lib, typeof fs, typeof native, shimmed].join()\n",
+        ),
+        ("node_modules/remap/lib.js", "module.exports = require('node:crypto') && 'lib-node'\n"),
+        ("node_modules/remap/lib-web.js", "module.exports = 'lib-web'\n"),
+        ("node_modules/remap/native.js", "module.exports = require('tty') && 'native-node'\n"),
+        ("node_modules/remap/shim.js", "module.exports = 'shim-web'\n"),
+    ]);
+    let module = build(dir.path()).await;
+    assert!(module.code.contains("lib-web") && module.code.contains("shim-web"), "{}", module.code);
+    assert!(!module.code.contains("lib-node") && !module.code.contains("native-node"), "{}", module.code);
+}
+
 #[tokio::test]
 async fn each_of_the_five_addon_checks_fails_with_its_name() {
     let cases = [

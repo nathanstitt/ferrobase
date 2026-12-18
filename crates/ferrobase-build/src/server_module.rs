@@ -283,6 +283,8 @@ fn server_graph(package: &Path, start: &ServerStart) -> Result<BTreeSet<PathBuf>
 /// input of the build resolves to it (a source that names it is an unresolved import).
 const ENTRY_PREFIX: &str = "virtual:ferrobase-server-entry/";
 const ENTRY_PREFIX_RESOLVED: &str = "\0virtual:ferrobase-server-entry/";
+/// The id that Rolldown gives a module that a `browser` field maps to `false`.
+const EMPTY_MODULE_PREFIX: &str = "\0rolldown/empty.js";
 /// The prefix of the name of the instance of `ferrobase:server` of a package.
 const INSTANCE_PREFIX: &str = "ferrobase:server/";
 /// The end of the name of a data step file, and the directory of the migrations of a package.
@@ -612,6 +614,10 @@ impl Plugin for ServerModulePlugin {
             // A URL: Rolldown keeps it as an import of the output. The runtime loads no module but its own.
             self.seen().externals.push((importer.to_string(), specifier.to_string()));
             return Self::external(specifier);
+        }
+        // A module that a `browser` field stubs with `false`: Rolldown makes it empty, and it holds no code to check.
+        if id.starts_with(EMPTY_MODULE_PREFIX) {
+            return Ok(None);
         }
         if id.starts_with('\0') {
             anyhow::bail!("{}", unknown_virtual(&id, specifier));
@@ -1160,7 +1166,9 @@ fn bundle_error<D: std::borrow::Borrow<BuildDiagnostic>>(diagnostics: &[D], app:
 /// The output is ES modules with code splitting and no minify. TypeScript types are removed (`import type` only: an unused
 /// value import stays, so a wrong path in it is an error). Bare imports resolve from `<app>/node_modules` with the
 /// conditions `browser`, `import` and `default` and the main fields `module`, `browser` and `main` (the runtime has no
-/// Node built-ins, so a package's browser build is the one that can run); `process.env.NODE_ENV` is `"production"`.
+/// Node built-ins, so a package's browser build is the one that can run) and the object form of the `browser` field (a
+/// path or a bare module remapped to a path, or stubbed with `false` as an empty module); `process.env.NODE_ENV` is
+/// `"production"`.
 /// The source maps have no `sourcesContent`, and their sources are relative to the app (`packages/<name>/…` for a file of a
 /// package, also a package that the app links from outside it). The function writes no file, and the same app gives the
 /// same bytes wherever it is.
@@ -1491,6 +1499,8 @@ async fn build_in_span(
             // one that can run here.
             condition_names: Some(["browser", "import", "default"].map(String::from).to_vec()),
             main_fields: Some(["module", "browser", "main"].map(String::from).to_vec()),
+            // The object form of the field: a path or a bare module remapped to a path, or stubbed with `false`.
+            alias_fields: Some(vec![vec!["browser".to_string()]]),
             ..Default::default()
         }),
         // Keep an unused value import: TypeScript's default drops it before it is resolved, so a wrong path in it
