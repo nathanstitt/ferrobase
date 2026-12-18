@@ -133,7 +133,8 @@ pub struct NativeLine {
     pub platform: String,
     /// The fingerprint of the binaries of the line.
     pub fingerprint: String,
-    /// The modules of the new set that the current release of the line does not have, sorted
+    /// The modules of the new set that the binaries of the line do not have, sorted: none for a line of the app's own
+    /// fingerprint (ruling 19a of plan 4e), else the modules that its current release does not have
     /// ([`crate::native::added_native_modules`]).
     pub added: Vec<String>,
 }

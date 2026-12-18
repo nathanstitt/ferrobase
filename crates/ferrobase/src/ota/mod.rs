@@ -8,6 +8,7 @@ mod http;
 pub mod patch;
 mod store;
 
+pub(crate) use at_start::app_fingerprint;
 pub use at_start::{
     BuiltNative, NativeBuildInputs, StartUpdate, build_native_for, compiler_refusal, import_built, prebuilt_platforms, release_at_start,
     release_built,

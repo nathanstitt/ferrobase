@@ -163,8 +163,32 @@ impl Fixture {
 
     /// Starts `ferrobase serve` with the native arguments `native`.
     fn serve(&self, native: &[&str]) -> Serving {
+        self.serve_with(native, &[])
+    }
+
+    /// The number of rows of `_package_ops` (read only, beside the server).
+    fn op_rows(&self) -> i64 {
+        let conn =
+            ferrobase_data::connection::open_with_flags(self.data().join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        conn.query_row("SELECT count(*) FROM _package_ops", [], |row| row.get(0)).unwrap()
+    }
+
+    /// Each file below `backups/pre-migration/` of the data directory, where an operation keeps its backup (none when it
+    /// does not exist).
+    fn backup_files(&self) -> Vec<PathBuf> {
+        let dir = self.data().join("backups/pre-migration");
+        if !dir.exists() {
+            return Vec::new();
+        }
+        files_below(&dir).into_iter().map(|(path, _)| path).collect()
+    }
+
+    /// Starts `ferrobase serve` with the native arguments `native` and the environment `env`.
+    fn serve_with(&self, native: &[&str], env: &[(&str, &str)]) -> Serving {
         let mut command = ferrobase(&["serve", "--app", text(&self.app()), "--data", text(self.data())]);
         command.args(["--port", "0", "--public-url", PUBLIC_URL, "--test-held-limits"]).args(native).env("RUST_LOG", "info");
+        command.envs(env.iter().copied());
         Serving::start(command)
     }
 
@@ -316,16 +340,18 @@ fn files_below(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     found
 }
 
-/// O1: an install whose package needs a native module that the current release of the line does not have is refused in
-/// step 1 with `native_modules_changed`, naming the module and the line; `_packages` and the update store stay as they
-/// were. The twin: `--dry-run` shows the plan with `nativeModules`, the line and the added module.
+/// O1: an install whose package needs a native module that the binary of the line does not have (the binary is of an app
+/// that did not list the module; the app lists it now) is refused in step 1 with `native_modules_changed`, naming the
+/// module and the line; `_packages`, `_package_ops`, `backups/` and the update store stay as they were. The twin:
+/// `--dry-run` shows the plan with `nativeModules`, the line and the added module.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_native_module_is_refused() {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::new(false);
     let fingerprint = fixture.register_ios();
     let serving = fixture.serve(&["--native", "ios"]);
     let (old, line) = serving.ios_update();
     assert_eq!(line, fingerprint, "{}", serving.ready);
+    fixture.list_module(true);
     let packages_before = fixture.packages();
     let store_before = fixture.index_bytes();
     let spec = fixture.spec();
@@ -343,6 +369,8 @@ async fn a_new_native_module_is_refused() {
     let details = value["details"].to_string();
     assert!(details.contains(MODULE) && details.contains(&fingerprint) && details.contains("ios"), "{value}");
     assert_eq!(fixture.packages(), packages_before, "no package row changed");
+    assert_eq!(fixture.op_rows(), 0, "a refusal of step 1 writes no operation row");
+    assert!(fixture.backup_files().is_empty(), "a refusal of step 1 makes no backup: {:?}", fixture.backup_files());
     assert_eq!(fixture.index_bytes(), store_before, "the update store is the one of before");
     assert_eq!(fixture.ios_line(&fingerprint)["current"], old.as_str());
 }
@@ -410,7 +438,9 @@ async fn no_native_no_check() {
 
 /// O4 (ruling 49): the native bundle that an operation releases has the routes and the native modules of its operator
 /// package: the bundle has the route key `/app/extra/index.tsx` and its `native.json` has the module; the web build of the
-/// operation has the route `/extra/index`. No file of either holds the path of the operator package's directory.
+/// operation has the route `/extra/index`. No file of either holds the path of the operator package's directory. The line
+/// of the binary has the fingerprint of the app, whose `package.json` lists the module (ruling 19a), so it is not changed:
+/// the operation needs no `--new-store-binary`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_operation_bundle_has_the_client_parts() {
     let fixture = Fixture::new(true);
@@ -418,9 +448,11 @@ async fn an_operation_bundle_has_the_client_parts() {
     let serving = fixture.serve(&["--native", "ios"]);
     let (old, _) = serving.ios_update();
 
-    let run = fixture.op_async(&["install", &fixture.spec(), "--new-store-binary"]).await;
+    let run = fixture.op_async(&["install", &fixture.spec()]).await;
     let value = run.json();
     assert_eq!((run.code, value["state"].as_str()), (Some(0), Some("done")), "{value}\n{}", run.stderr);
+    let lines = &value["plan"]["nativeModules"]["lines"];
+    assert_eq!(lines, &json!([{"platform": "ios", "fingerprint": fingerprint, "added": []}]), "{value}");
     let operation = value["operation"].as_str().unwrap().to_string();
 
     // The operation released to the line of the app's binary, which links the module: that line stays active.
@@ -446,4 +478,24 @@ async fn an_operation_bundle_has_the_client_parts() {
             assert!(!has_text(bytes, text(dir)), "{} holds the path {}", path.display(), dir.display());
         }
     }
+}
+
+/// O5 (ruling 19a): a line whose fingerprint is the app's own (the app lists the module, so its binary links it) is not
+/// changed, also with `--new-store-binary` and when the release to it fails (the fault `publish`): the operation ends
+/// `done_with_errors` with `release_failed`, and the line stays active with its update of before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_line_of_the_apps_fingerprint_is_never_retired() {
+    let fixture = Fixture::new(true);
+    let fingerprint = fixture.register_ios();
+    let serving = fixture.serve_with(&["--native", "ios"], &[("FERROBASE_TEST_OP_FAULT", "publish")]);
+    let (old, _) = serving.ios_update();
+
+    let run = fixture.op_async(&["install", &fixture.spec(), "--new-store-binary"]).await;
+    let value = run.json();
+    assert_eq!((run.code, value["state"].as_str()), (Some(1), Some("done_with_errors")), "{value}\n{}", run.stderr);
+    assert_eq!((&value["error"]["step"], &value["error"]["code"]), (&json!("publish"), &json!("release_failed")), "{value}");
+    let lines = &value["plan"]["nativeModules"]["lines"];
+    assert_eq!(lines, &json!([{"platform": "ios", "fingerprint": fingerprint, "added": []}]), "{value}");
+    let line = fixture.ios_line(&fingerprint);
+    assert_eq!((&line["active"], &line["current"]), (&json!(true), &json!(old)), "{line}");
 }

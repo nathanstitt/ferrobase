@@ -21,7 +21,7 @@ fn start_error(what: &str, error: &OtaError) -> anyhow::Error {
 
 /// The fingerprint that the app gives a bundle of `platform` with the link set of `manifest` (iOS) — the value of a
 /// `serve --native` build of the bundle — or the reason that it cannot be computed.
-fn app_fingerprint(app: &Path, platform: Platform, manifest: &ferrobase_build::NativeManifest) -> Result<String, BuildError> {
+pub(crate) fn app_fingerprint(app: &Path, platform: Platform, manifest: &ferrobase_build::NativeManifest) -> Result<String, BuildError> {
     let version = ferrobase_build::BYTECODE_VERSION;
     match (platform, &manifest.ios_link_set) {
         (Platform::Ios, Some(set)) => ferrobase_build::update_fingerprint(app, platform, version, set),
