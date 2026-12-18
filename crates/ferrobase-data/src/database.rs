@@ -5275,6 +5275,12 @@ impl Database {
         let writer_thread_id = writer_thread.thread().id();
         ready_rx.recv().map_err(|_| OpenError::WriterStopped)??;
         let readers = (0..READERS).map(|_| open_reader(dir)).collect::<Result<Vec<_>, _>>()?;
+        // No command reached the writer yet, so the stored number is the one of the newest commit.
+        let stored: i64 = readers[0]
+            .conn
+            .query_row("SELECT value FROM _meta WHERE key = 'seq'", [], |r| r.get(0))
+            .map_err(|source| OpenError::Setup { path: dir.to_path_buf(), source })?;
+        commit_wake.send_replace(u64::try_from(stored).unwrap_or_default());
         Ok(Database {
             dir: dir.to_path_buf(),
             served,
@@ -5697,8 +5703,8 @@ impl Database {
         self.wake.subscribe()
     }
 
-    /// A receiver of the `_meta.seq` of the newest commit that published changes (0 before the first commit since
-    /// this open). A rolled-back write does not change it. The value moves after the commit is durable and after
+    /// A receiver of the `_meta.seq` of the newest commit that published changes (at open, the stored
+    /// `_meta.seq`). A rolled-back write does not change it. The value moves after the commit is durable and after
     /// `on_commit` returned.
     #[must_use]
     pub fn commit_wake(&self) -> tokio::sync::watch::Receiver<u64> {

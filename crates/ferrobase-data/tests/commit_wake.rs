@@ -1,6 +1,9 @@
 //! The commit watch (`Database::commit_wake`, ruling 9 and 10 of core-groups): it moves to the `seq` of a commit
 //! after `on_commit` returned, and a rolled-back write does not move it. Each test waits on the watch or on the
 //! commit; no test sleeps.
+#[allow(dead_code, reason = "this binary uses a part of the scripted session")]
+#[path = "support/scripted.rs"]
+mod scripted;
 mod support;
 
 use std::{
@@ -8,7 +11,10 @@ use std::{
     time::Duration,
 };
 
-use ferrobase_data::{Authority, CollectionName, Commit, Database, Op, Options, PackageName, Row, Schema, Value, WriteError, test_id};
+use ferrobase_data::{
+    Authority, CollectionName, Commit, Database, Op, Options, Origin, PackageName, Row, Schema, SqlValue, TxReply, TxRequest, Value,
+    WriteError, test_id,
+};
 
 /// A wait for an event that does not come within this time is a hang: the test fails. It is not a limit of the code.
 const HANG_GUARD: Duration = Duration::from_secs(60);
@@ -164,4 +170,62 @@ async fn the_wake_follows_on_commit() {
     assert!(new > old);
     let recorded = recorded.lock().unwrap();
     assert_eq!(*recorded, vec![old], "on_commit must see the value before the wake");
+}
+
+#[tokio::test]
+async fn a_reopen_starts_at_the_stored_seq() {
+    let fx = open();
+    fx.db.write_as(&Authority::Full, vec![group("g1", "staff")]).unwrap();
+    let stored = fx.db.seq().unwrap();
+    assert!(stored > 1);
+    fx.db.close().unwrap();
+    let dir = fx._dir.path().join("data");
+    let options = Options { durability: ferrobase_data::Durability::Off, ..Options::default() };
+    let reopened = Database::open(&dir, schema(), options).unwrap();
+    assert_eq!(reopened.seq().unwrap(), stored);
+    assert_eq!(*reopened.commit_wake().borrow(), stored);
+}
+
+fn origin(request_id: &str) -> Origin {
+    Origin { request_id: request_id.into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+}
+
+#[tokio::test]
+async fn a_transaction_commit_moves_the_wake() {
+    let fx = open();
+    let mut rx = fx.db.commit_wake();
+    rx.mark_unchanged();
+    let session = scripted::Scripted::boxed(ferrobase_data::HookTable::default(), Vec::new()).0;
+    let tx = fx.db.transaction(origin("tx-wake"), session).unwrap();
+    let reply = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![group("g1", "staff")] });
+    assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
+    assert!(!rx.has_changed().unwrap(), "the wake moves at the commit, not at the write");
+    let seq = match tx.request(TxRequest::Commit { key: None }) {
+        TxReply::Committed(seq) => seq,
+        other => panic!("expected a commit, got {other:?}"),
+    };
+    assert_eq!(moved(&mut rx).await, seq);
+    assert_eq!(seq, fx.db.seq().unwrap());
+}
+
+#[tokio::test]
+async fn a_system_write_moves_the_wake() {
+    let fx = open();
+    let mut rx = fx.db.commit_wake();
+    rx.mark_unchanged();
+    let (seq, ()) = fx.db.system_write(vec![group("g1", "staff")], |_| Ok(())).unwrap();
+    assert_eq!(moved(&mut rx).await, seq);
+    assert_eq!(seq, fx.db.seq().unwrap());
+}
+
+#[tokio::test]
+async fn a_raw_sql_write_moves_the_wake() {
+    let fx = open();
+    let mut rx = fx.db.commit_wake();
+    rx.mark_unchanged();
+    let params = [SqlValue::Text(test_id("g1")), SqlValue::Text("staff".into())];
+    fx.db.sql(origin("sql-wake"), r#"INSERT INTO "user_groups" ("id", "name") VALUES (?, ?)"#, &params).unwrap();
+    assert_eq!(moved(&mut rx).await, fx.db.seq().unwrap());
+    let commits = fx.commits.lock().unwrap();
+    assert!(commits.last().unwrap().changes.iter().any(|change| change.collection == collection("user_groups")));
 }
