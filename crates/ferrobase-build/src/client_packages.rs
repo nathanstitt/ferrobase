@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    error::{BuildError, CrossPackageImport, io},
+    error::{BuildError, CrossPackageImport, NativeModuleReason, io},
     sources::{
         Refusal, check_package_file, display, in_installed_package, in_package_source, node_package_link, node_package_root, path_from,
     },
@@ -190,7 +190,8 @@ fn is_directory_inside(dir: &Path, path: &str) -> bool {
 ///
 /// # Errors
 /// `BuildError::NativeModuleMissing { package, module, reason }` (`native_module_missing`; reason `not_listed` or
-/// `not_installed`), the first in (package, module) order; `BuildError::Io` for a `package.json` that cannot be read.
+/// `not_installed`), the first in (package, module) order; `BuildError::Io` for a `package.json` that cannot be read, and
+/// `BuildError::AppPackageJson` (`package_json_invalid`) for one that is not JSON.
 pub(crate) fn native_modules_of(app: &Path, packages: &[ClientPackage]) -> Result<Vec<String>, BuildError> {
     let needed: BTreeSet<(&str, &str)> =
         packages.iter().flat_map(|package| package.native_modules.iter().map(|module| (package.name.as_str(), module.as_str()))).collect();
@@ -201,11 +202,11 @@ pub(crate) fn native_modules_of(app: &Path, packages: &[ClientPackage]) -> Resul
     for (package, module) in &needed {
         let missing = |reason| BuildError::NativeModuleMissing { package: (*package).to_string(), module: (*module).to_string(), reason };
         if !listed.contains(*module) {
-            return Err(missing("not_listed"));
+            return Err(missing(NativeModuleReason::NotListed));
         }
         let installed = node_package_root(app, module).map_err(|(path, source)| io("read", path_from(app, &path))(source))?;
         if installed.is_none() {
-            return Err(missing("not_installed"));
+            return Err(missing(NativeModuleReason::NotInstalled));
         }
     }
     let union: BTreeSet<&str> = needed.iter().map(|(_, module)| *module).collect();
@@ -218,7 +219,7 @@ fn listed_dependencies(app: &Path) -> Result<BTreeSet<String>, BuildError> {
     let file = Path::new("package.json");
     let text = std::fs::read_to_string(app.join(file)).map_err(io("read", file))?;
     let package: serde_json::Value =
-        serde_json::from_str(&text).map_err(|error| io("read", file)(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))?;
+        serde_json::from_str(&text).map_err(|error| BuildError::AppPackageJson { reason: error.to_string() })?;
     let names = ["dependencies", "peerDependencies", "devDependencies"]
         .into_iter()
         .filter_map(|field| package.get(field).and_then(serde_json::Value::as_object))
@@ -439,8 +440,8 @@ mod native_module_tests {
         }]
     }
 
-    /// A `package.json` that is absent or not JSON is an error that names the file by its relative path, and a set with no
-    /// module reads no file.
+    /// A `package.json` that is absent is an io error, and one that is not JSON is `package_json_invalid`; each names the
+    /// file by its relative path, and a set with no module reads no file.
     #[test]
     fn an_unreadable_package_json_is_an_io_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -449,7 +450,8 @@ mod native_module_tests {
         assert!(matches!(&error, BuildError::Io { action: "read", path, .. } if path == Path::new("package.json")), "{error:?}");
         std::fs::write(app.join("package.json"), "{ not json").unwrap();
         let error = native_modules_of(app, &needing("m")).unwrap_err();
-        assert!(matches!(&error, BuildError::Io { action: "read", path, .. } if path == Path::new("package.json")), "{error:?}");
+        assert_eq!(error.code(), "package_json_invalid", "{error:?}");
+        assert!(error.to_string().starts_with("package.json: "), "{error}");
         assert!(!error.to_string().contains(app.to_str().unwrap()), "{error}");
         assert_eq!(native_modules_of(app, &[]).unwrap(), Vec::<String>::new());
     }

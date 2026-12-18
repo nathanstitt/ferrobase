@@ -19,6 +19,36 @@ pub struct CrossPackageImport {
     pub other: String,
 }
 
+/// Why a native module of a package is missing (`BuildError::NativeModuleMissing`, ruling 13 of plan 4e).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeModuleReason {
+    /// No `dependencies`, `peerDependencies` or `devDependencies` of the app's `package.json` lists the module.
+    NotListed,
+    /// The app lists the module, and its `node_modules` does not have it.
+    NotInstalled,
+}
+
+impl NativeModuleReason {
+    /// The reason as a text: `not_listed` or `not_installed`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NativeModuleReason::NotListed => "not_listed",
+            NativeModuleReason::NotInstalled => "not_installed",
+        }
+    }
+
+    /// What is wrong and what to do, after "which".
+    fn text(self) -> &'static str {
+        match self {
+            NativeModuleReason::NotListed => {
+                "the app's package.json does not list in dependencies, peerDependencies or devDependencies; add it and build the store binary again"
+            }
+            NativeModuleReason::NotInstalled => "the app's node_modules does not have; install it and build the store binary again",
+        }
+    }
+}
+
 /// Why `build_web`, `build_server_bundle_with_files` or `build_schema_bundle` failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -93,20 +123,20 @@ pub enum BuildError {
     },
     /// A native module that a package needs (spec 14.3, ruling 13) is not in the app's `package.json` or is not
     /// installed.
-    #[error(
-        "native_module_missing: the package {package} needs the native module {module}, which {}",
-        match *reason {
-            "not_installed" => "the app's node_modules does not have; install it and build the store binary again",
-            _ => "the app's package.json does not list in dependencies, peerDependencies or devDependencies; add it and build the store binary again",
-        }
-    )]
+    #[error("native_module_missing: the package {package} needs the native module {module}, which {}", reason.text())]
     NativeModuleMissing {
         /// The package that needs the module.
         package: String,
         /// The module.
         module: String,
-        /// `not_listed` or `not_installed`.
-        reason: &'static str,
+        /// Not listed or not installed.
+        reason: NativeModuleReason,
+    },
+    /// The app's `package.json` is not a JSON object, so the build cannot read the modules that it lists.
+    #[error("package.json: {reason}")]
+    AppPackageJson {
+        /// What is wrong.
+        reason: String,
     },
     /// The app installs a Rust package whose client parts are in a companion npm package that the app does not have
     /// (plan 4e, rulings 3 and 39).
@@ -760,6 +790,7 @@ impl BuildError {
             BuildError::RouteConflict { .. } => "route_conflict",
             BuildError::RouteConflictPackage { .. } => "route_conflict_package",
             BuildError::NativeModuleMissing { .. } => "native_module_missing",
+            BuildError::AppPackageJson { .. } => "package_json_invalid",
             BuildError::RustClientMissing { .. } => "rust_client_missing",
             BuildError::RustClientPath { .. } => "rust_client_path",
             BuildError::RustClientDir { .. } => "rust_client_dir",
@@ -875,7 +906,7 @@ impl BuildError {
             BuildError::PackageFileOutside { package, file } => vec![whole(Some(&format!("packages/{package}/{file}")))],
             // The component names no file: the diagnostic names the file that declares the screen.
             BuildError::SettingsComponentMissing { file, .. } => vec![whole(Some(file.as_ref()))],
-            BuildError::RustClientMissing { .. } => vec![whole(Some("package.json"))],
+            BuildError::RustClientMissing { .. } | BuildError::AppPackageJson { .. } => vec![whole(Some("package.json"))],
             BuildError::ServerNodeBuiltin { chain, .. }
             | BuildError::ServerNativeAddon { chain, .. }
             | BuildError::ServerExternalImport { chain, .. }
@@ -1026,7 +1057,8 @@ mod tests {
             BuildError::ServerRequire { call: text(), chain: vec![] },
             BuildError::RouteConflict { pattern: text(), first: text(), second: text() },
             BuildError::RouteConflictPackage { package: text(), file: text(), reason: text() },
-            BuildError::NativeModuleMissing { package: text(), module: text(), reason: "not_listed" },
+            BuildError::NativeModuleMissing { package: text(), module: text(), reason: NativeModuleReason::NotListed },
+            BuildError::AppPackageJson { reason: text() },
             BuildError::RustClientMissing { package: text(), npm: text() },
             BuildError::RustClientPath { package: text(), field: "routes" },
             BuildError::RustClientDir { package: text(), other: text() },
@@ -1107,6 +1139,7 @@ mod tests {
                 | BuildError::RouteConflict { .. }
                 | BuildError::RouteConflictPackage { .. }
                 | BuildError::NativeModuleMissing { .. }
+                | BuildError::AppPackageJson { .. }
                 | BuildError::RustClientMissing { .. }
                 | BuildError::RustClientPath { .. }
                 | BuildError::RustClientDir { .. }

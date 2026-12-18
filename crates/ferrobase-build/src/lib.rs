@@ -40,7 +40,7 @@ mod web;
 pub use client_packages::{ClientNav, ClientPackage, ClientPackages, ClientSettings, companion_link};
 pub use diagnostic::{Diagnostic, hides_text, printable};
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
-pub use error::{BuildError, CrossPackageImport, FailedBuild};
+pub use error::{BuildError, CrossPackageImport, FailedBuild, NativeModuleReason};
 pub use fingerprint::{
     FINGERPRINT_MAX_DEPTH, FINGERPRINT_MAX_FILES, Fingerprint, InstalledPackage, NativePackage, debug_fingerprint, fingerprint,
     installed_package, update_fingerprint,

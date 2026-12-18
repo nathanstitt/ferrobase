@@ -108,7 +108,7 @@ async fn web_result(app: &Path, packages: Vec<ClientPackage>) -> Result<(), Buil
 fn assert_missing(error: &BuildError, package: &str, module: &str, reason: &str) {
     match error {
         BuildError::NativeModuleMissing { package: p, module: m, reason: r } => {
-            assert_eq!((p.as_str(), m.as_str(), *r), (package, module, reason));
+            assert_eq!((p.as_str(), m.as_str(), r.as_str()), (package, module, reason));
         }
         other => panic!("expected native_module_missing, got {other:#}"),
     }
@@ -133,6 +133,46 @@ async fn a_listed_and_installed_module_passes() {
     assert_eq!(value["nativeModules"], serde_json::json!([MODULE, "native-probe-b"]), "{text}");
     let manifest = read_native_manifest(&out.path().join("native")).unwrap();
     assert_eq!(manifest.native_modules, [MODULE, "native-probe-b"]);
+}
+
+/// The twin of N1 for a workspace (final pass of Task 10): a module that a hoisted install puts in the `node_modules` of
+/// a directory above the app, and a module that is a link (as pnpm makes it), are installed. Both builds pass; with the
+/// hoisted module gone, the web build stops with `not_installed`.
+#[tokio::test]
+async fn a_hoisted_or_linked_module_is_installed() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let store = root.join("store/native-probe-b");
+    write(&store, "package.json", "{\"name\": \"native-probe-b\", \"version\": \"1.0.0\"}");
+    write(&root, &format!("node_modules/{MODULE}/package.json"), &format!("{{\"name\": \"{MODULE}\", \"version\": \"1.0.0\"}}"));
+    let both = [MODULE, "native-probe-b"];
+    let link_b = |app: &Path| {
+        hold(app, "native-probe-b", Hold { listed: true, installed: false });
+        std::fs::create_dir_all(app.join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(&store, app.join("node_modules/native-probe-b")).unwrap();
+    };
+
+    // The web app is a directory of the workspace: the module `native-probe-a` is hoisted to the workspace root.
+    let web = root.join("web");
+    write(&web, "package.json", "{\"name\": \"tiny\"}");
+    write(&web, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
+    write(&web, "node_modules/one/index.js", "export function createApp() {}\nexport function registerPreloadedRoute() {}\n");
+    write(&web, "app/index.tsx", "export default function Page() { return 'MARKER_SHELL_HOME' }\n");
+    hold(&web, MODULE, Hold { listed: true, installed: false });
+    link_b(&web);
+    web_result(&web, vec![package(&web, "notes", &both)]).await.unwrap();
+
+    // The native fixture is in a temporary directory of its own (its parent is shared, so nothing is hoisted there):
+    // the linked module.
+    let app = App::new();
+    link_b(&app.root);
+    let (_out, text) = native_json(&app.root, vec![package(&app.root, "notes", &["native-probe-b"])]).await.unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["nativeModules"], serde_json::json!(["native-probe-b"]), "{text}");
+
+    std::fs::remove_dir_all(root.join("node_modules")).unwrap();
+    let error = web_result(&web, vec![package(&web, "notes", &both)]).await.unwrap_err();
+    assert_missing(&error, "notes", MODULE, "not_installed");
 }
 
 /// N2: each build refuses a module that is not listed or not installed. Twin: N1.
