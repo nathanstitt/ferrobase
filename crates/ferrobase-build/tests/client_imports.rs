@@ -279,19 +279,17 @@ async fn a_package_linked_from_far_away_is_named_with_no_path_of_this_machine() 
         let text = built(mode, &fixture.root, vec![package(&fixture.root, "notes", false, &[])]).await;
         assert!(text.contains("MARKER_HELPER") && text.contains("MARKER_NOTES_INDEX"), "{mode:?}");
         // A `../` alone is no leak: the text of a module has relative imports (`require('../runtimes')`).
-        for wanted in [home_text.as_str()] {
-            let places: Vec<String> = text
-                .match_indices(wanted)
-                .map(|(at, _)| {
-                    text[text.floor_char_boundary(at.saturating_sub(80))..text.ceil_char_boundary(at + wanted.len() + 80)].to_string()
-                })
-                .collect();
-            if !places.is_empty() {
-                leaks.push((mode, wanted.to_string(), places.len(), places.into_iter().take(3).collect::<Vec<_>>()));
-            }
+        let places: Vec<String> = text
+            .match_indices(home_text.as_str())
+            .map(|(at, _)| {
+                text[text.floor_char_boundary(at.saturating_sub(80))..text.ceil_char_boundary(at + home_text.len() + 80)].to_string()
+            })
+            .collect();
+        if !places.is_empty() {
+            leaks.push((mode, places.len(), places.into_iter().take(3).collect::<Vec<_>>()));
         }
     }
-    assert!(leaks.is_empty(), "the outputs name paths of this machine (mode, text, count, first places): {leaks:#?}");
+    assert!(leaks.is_empty(), "the outputs name the home directory {home_text} (mode, count, first places): {leaks:#?}");
 }
 
 /// X1: a package cannot import a file of another package, by a relative path, and (ruling 33) by its name.

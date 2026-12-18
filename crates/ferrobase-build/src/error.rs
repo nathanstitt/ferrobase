@@ -153,15 +153,14 @@ pub enum BuildError {
     /// TanStack DB): an npm package that holds its own copy, for example. Each copy is named by its link path relative
     /// to the app.
     #[error(
-        "client_package_two_copies: the build has two copies of {package}: {first} and {second} (imported by {importer}); a client build has one copy of React, the client and TanStack DB: remove the second copy"
+        "client_package_two_copies: the build has two copies of {package}: {copies} (imported by {importer}); a client build has one copy of React, the client and TanStack DB: remove the second copy"
     )]
     ClientPackageTwoCopies {
         /// The npm name.
         package: String,
-        /// The copy that the build resolved first.
-        first: String,
-        /// The other copy.
-        second: String,
+        /// The copy that the build resolved first and the other copy: `<first> and <second>` (one field, so that the error
+        /// type stays small).
+        copies: String,
         /// The file whose import resolved to the other copy.
         importer: String,
     },
@@ -1093,7 +1092,7 @@ mod tests {
             BuildError::AppPackageJson { reason: text() },
             BuildError::RustClientMissing { package: text(), npm: text() },
             BuildError::RustClientMoved { package: text(), npm: text() },
-            BuildError::ClientPackageTwoCopies { package: text(), first: text(), second: text(), importer: text() },
+            BuildError::ClientPackageTwoCopies { package: text(), copies: text(), importer: text() },
             BuildError::RustClientPath { package: text(), field: "routes" },
             BuildError::RustClientDir { package: text(), other: text() },
             BuildError::InvalidRouteFile { file: text(), reason: text() },

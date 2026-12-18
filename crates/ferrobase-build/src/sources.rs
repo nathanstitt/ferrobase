@@ -199,8 +199,7 @@ impl OneCopyRoots {
             Some((known, _)) if known == root => Ok(()),
             Some((_, first)) => Err(BuildError::ClientPackageTwoCopies {
                 package: name.to_string(),
-                first: first.clone(),
-                second: label,
+                copies: format!("{first} and {label}"),
                 importer: import_label(app, importer),
             }),
         }
