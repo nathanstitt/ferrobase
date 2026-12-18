@@ -46,8 +46,9 @@ pub struct AuthGuard {
     /// of this name.
     pub triggers: &'static [&'static str],
     /// The tables other than `users` and the private tables that hold a trigger of [`AuthGuard::triggers`] (the core
-    /// table `app_passwords`). Outside the scope no statement drops, renames or alters one: a drop fires no delete
-    /// trigger, and a rebuild drops the trigger. Their rows stay open to the normal writes.
+    /// table `app_passwords`). Outside the scope no statement drops, renames or alters one, or makes a trigger on one:
+    /// a drop fires no delete trigger, a rebuild drops the trigger, and another trigger can make a delete a no-op.
+    /// Their rows stay open to the normal writes.
     pub trigger_tables: &'static [&'static str],
 }
 
@@ -179,7 +180,8 @@ fn denied(table: &str, column: Option<&str>) -> Result<(), Denied> {
 ///   table is not server code's to set;
 /// - each schema change of `users` or of a private table: alter, rename, drop, and each index or trigger on it (a
 ///   trigger on `users` with any name), and a view with the name of a listed trigger;
-/// - a drop of a listed trigger, and a drop, rename or alter of a table of [`AuthGuard::trigger_tables`];
+/// - a drop of a listed trigger, and a drop, rename or alter of a table of [`AuthGuard::trigger_tables`], or a new
+///   trigger on one;
 /// - each pragma that is not a read on the lists of this module.
 ///
 /// In the scope it lets each action pass for a direct statement (no accessor) and for a listed trigger. A statement of
@@ -260,9 +262,14 @@ pub(crate) fn decide(guard: &AuthGuard, in_scope: bool, context: &AuthContext<'_
         {
             denied(table_name, None)
         }
-        // A table that holds a listed trigger (plan dav-1a, Task 2, review I1): a drop fires no delete trigger, and a
-        // rename or a rebuild can take the trigger away. Its rows, its indexes and other triggers stay open.
-        AuthAction::DropTable { table_name } | AuthAction::DropTempTable { table_name } | AuthAction::AlterTable { table_name, .. }
+        // A table that holds a listed trigger (plan dav-1a, Task 2, review I1): a drop fires no delete trigger, a rename
+        // or a rebuild can take the trigger away, and another trigger can make a delete a no-op (`RAISE(IGNORE)`). Its
+        // rows and its indexes stay open.
+        AuthAction::DropTable { table_name }
+        | AuthAction::DropTempTable { table_name }
+        | AuthAction::AlterTable { table_name, .. }
+        | AuthAction::CreateTrigger { table_name, .. }
+        | AuthAction::CreateTempTrigger { table_name, .. }
             if any_name(guard.trigger_tables, table_name) =>
         {
             denied(table_name, None)

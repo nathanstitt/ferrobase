@@ -642,17 +642,25 @@ fn app_password_triggers(db: &Database) -> Vec<String> {
     .expect("read")
 }
 
-/// Plan dav-1a, Task 2, review I1: outside the scope no statement drops the trigger `app_passwords_revoke`, or drops,
+/// Plan dav-1a, Task 2, review I1: outside the scope no statement drops the trigger `app_passwords_revoke`, drops,
 /// renames or alters the table that holds it (a dropped table fires no delete trigger, so each secret would stay
-/// live). The twins: a drop of an unlisted trigger on the same table, DDL on an app table, and raw row writes of
-/// `app_passwords` (the delete runs the trigger) pass.
+/// live), or makes another trigger on that table (a `BEFORE DELETE` trigger with `RAISE(IGNORE)` would make each
+/// delete of a row a no-op). The twins: a drop of an unlisted trigger on the same table (made in the scope, as a
+/// migration would), a trigger and DDL on an app table, and raw row writes of `app_passwords` (the delete runs the
+/// trigger) pass.
 #[test]
 fn the_app_password_trigger_and_its_table_are_kept_outside_the_scope() {
     let dir = tempfile::tempdir().expect("dir");
     let (db, _) = open(dir.path());
-    raw_batch(&db, "CREATE TRIGGER app_passwords_other AFTER INSERT ON app_passwords BEGIN SELECT 1; END").expect("an app trigger");
+    db.system_write(Vec::new(), |tx| {
+        tx.execute_batch("CREATE TRIGGER app_passwords_other AFTER INSERT ON app_passwords BEGIN SELECT 1; END").map_err(WriteError::from)
+    })
+    .expect("a trigger made in the scope");
     assert_eq!(app_password_triggers(&db), ["app_passwords_other", "app_passwords_revoke"]);
     for (sql, name) in [
+        ("CREATE TRIGGER app_passwords_keep BEFORE DELETE ON app_passwords BEGIN SELECT RAISE(IGNORE); END", "app_passwords"),
+        ("CREATE TRIGGER app_passwords_seen AFTER INSERT ON \"APP_PASSWORDS\" BEGIN SELECT 1; END", "app_passwords"),
+        ("CREATE TEMP TRIGGER app_passwords_temp BEFORE DELETE ON main.app_passwords BEGIN SELECT RAISE(IGNORE); END", "app_passwords"),
         ("DROP TRIGGER app_passwords_revoke", "app_passwords_revoke"),
         ("DROP TRIGGER \"APP_PASSWORDS_REVOKE\"", "app_passwords_revoke"),
         ("DROP TRIGGER IF EXISTS main.app_passwords_revoke", "app_passwords_revoke"),
@@ -671,6 +679,7 @@ fn the_app_password_trigger_and_its_table_are_kept_outside_the_scope() {
     raw_batch(&db, "DROP TRIGGER app_passwords_other").expect("a drop of an unlisted trigger");
     raw_batch(&db, "CREATE TABLE notes (x TEXT); ALTER TABLE notes ADD COLUMN y TEXT; ALTER TABLE notes RENAME TO old_notes")
         .expect("DDL on an app table");
+    raw_batch(&db, "CREATE TRIGGER notes_seen AFTER INSERT ON old_notes BEGIN SELECT 1; END").expect("a trigger on an app table");
     raw_batch(&db, "DROP TABLE old_notes").expect("a drop of an app table");
     raw(&db, "INSERT INTO app_passwords (id, user, name, scopes, created) VALUES ('ap1', ?1, 'a phone', 'dav', 1)", &[&id("mallory")])
         .expect("a raw insert of a row");
