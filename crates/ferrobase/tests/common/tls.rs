@@ -192,9 +192,17 @@ impl StderrLog {
 /// Starts `serve` of `app` on `data` for the public URL [`PUBLIC_URL`] with the keys `toml` in `<data>/ferrobase.toml` (mode
 /// 0600) and `args`, `RUST_LOG=info`, and waits for its ready line. A stop (the drop of the server) is SIGTERM.
 pub fn serve_tls(app: &Path, data: &Path, toml: &str, args: &[&str]) -> (Server, serde_json::Value, StderrLog) {
+    serve_tls_with(app, data, toml, args, &[])
+}
+
+/// [`serve_tls`] with the env values `env` (for example the secret that makes a package active).
+pub fn serve_tls_with(app: &Path, data: &Path, toml: &str, args: &[&str], env: &[(&str, &str)]) -> (Server, serde_json::Value, StderrLog) {
     write_private(&data.join("ferrobase.toml"), toml.as_bytes());
     let mut command = serve_command_public(app, data, PUBLIC_URL);
     command.arg("--test-held-limits").args(args).env("RUST_LOG", "info");
+    for (name, value) in env {
+        command.env(name, value);
+    }
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let stderr = BufReader::new(child.stderr.take().unwrap());
     let lines = Arc::new(std::sync::Mutex::new(Vec::new()));

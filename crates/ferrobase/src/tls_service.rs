@@ -10,7 +10,7 @@ use axum::{
     serve::{Listener, TapIo},
 };
 use ferrobase_auth::{http::PlainHttpPeers, service::Auth};
-use ferrobase_data::Clock;
+use ferrobase_data::{Clock, PackageName};
 use ferrobase_tls::{
     TlsError,
     acme::AcmeConfig,
@@ -198,18 +198,48 @@ fn port_of(listeners: &[TcpListener]) -> anyhow::Result<u16> {
     Ok(first.local_addr().map(|address: SocketAddr| address.port())?)
 }
 
-/// Starts the service and binds the listeners (rulings 7, 9 and 11). Called in `start` after the auth service opened and
-/// before the ready line. The sockets are bound before the service starts, so a validation of the first order finds a
-/// listening port. `None` when `tls.mode` is off.
+/// The names of the TLS service (mail-1a, ruling 14): the names of `tls.domains` (the operator's), then each static name
+/// of a package that the list does not hold yet, in lower case. A static name must be a DNS name by the rule of
+/// `tls.domains`: a package cannot make the service order or check a name of another form.
 ///
 /// # Errors
-/// A bind failure (the address), the checks of the files (the path and the rule), the store.
+/// `tls_name_invalid` with the package and the name.
+pub fn merged_domains(operator: &[String], extra: &[(PackageName, Vec<String>)]) -> anyhow::Result<Vec<String>> {
+    let mut domains = operator.to_vec();
+    for (package, names) in extra {
+        for name in names {
+            let name = name.to_ascii_lowercase();
+            if !crate::tls_settings::is_domain(&name) {
+                anyhow::bail!(
+                    "tls_name_invalid: the package {package} gives the TLS name {name:?}, which is not a DNS name (lower case, 1 to 253 bytes, at least two labels of a-z, 0-9 and -, no `*` and no IP address)"
+                );
+            }
+            if !domains.contains(&name) {
+                domains.push(name);
+            }
+        }
+    }
+    Ok(domains)
+}
+
+/// Starts the service and binds the listeners (rulings 7, 9 and 11). Called in `start` after the auth service opened,
+/// before the listeners of the packages bind and before the packages start (mail-1a, ruling 14). The sockets are bound
+/// before the service starts, so a validation of the first order finds a listening port. `None` when `tls.mode` is off.
+///
+/// The service serves the names of `tls.domains` and the static names of the active packages (`extra_names`), merged by
+/// [`merged_domains`]; `settings` keeps the operator's list (the redirect of port 80 reads it). In files mode the files
+/// must cover each name (`NotNamed`).
+///
+/// # Errors
+/// A bad static name, a bind failure (the address), the checks of the files (the path and the rule), the store.
 pub async fn start_tls(
     settings: &TlsSettings,
+    extra_names: &[(PackageName, Vec<String>)],
     auth: &Arc<Auth>,
     clock: Arc<dyn Clock>,
     roots: Roots,
 ) -> anyhow::Result<Option<TlsStarted>> {
+    let domains = merged_domains(&settings.domains, extra_names)?;
     let (mode, http_port) = match &settings.mode {
         TlsModeSetting::Off => return Ok(None),
         TlsModeSetting::Acme { directory, email, challenge, http_port } => {
@@ -239,7 +269,7 @@ pub async fn start_tls(
         }
         None => None,
     };
-    let (tls, guard) = Tls::start(TlsConfig { domains: settings.domains.clone(), mode, clock }).await?;
+    let (tls, guard) = Tls::start(TlsConfig { domains, mode, clock }).await?;
     let config = server_config(tls.resolver())?;
     let listener = TlsListener::new(tcp, config, ListenerLimits::serve());
     Ok(Some(TlsStarted { tls, guard, listener, tls_port, http01 }))
@@ -495,5 +525,24 @@ mod tests {
         assert!(answer.starts_with("HTTP/1.1 404"), "the twin gets its answer: {answer}");
         open.abort();
         open_guard.end().await;
+    }
+
+    /// Ruling 14: the static names come after the operator's names, in lower case, each one time. A name that is not a
+    /// DNS name is `tls_name_invalid` with the package; the twin, a good name, passes.
+    #[test]
+    fn the_static_names_follow_the_operator_names() {
+        let operator = vec!["a.test".to_owned(), "b.test".to_owned()];
+        let mail = PackageName::parse("mail").unwrap();
+        let dav = PackageName::parse("dav").unwrap();
+        let extra = vec![
+            (mail.clone(), vec!["Mail.A.Test".to_owned(), "b.test".to_owned()]),
+            (dav, vec!["mail.a.test".to_owned(), "dav.a.test".to_owned()]),
+        ];
+        assert_eq!(merged_domains(&operator, &extra).unwrap(), ["a.test", "b.test", "mail.a.test", "dav.a.test"]);
+        assert_eq!(merged_domains(&operator, &[]).unwrap(), operator, "no static name keeps the operator's list");
+        for bad in ["127.0.0.1", "*.a.test", "single", "bad name.test", ""] {
+            let error = merged_domains(&operator, &[(mail.clone(), vec![bad.to_owned()])]).unwrap_err().to_string();
+            assert!(error.contains("tls_name_invalid") && error.contains("mail"), "{bad}: {error}");
+        }
     }
 }

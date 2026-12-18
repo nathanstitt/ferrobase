@@ -1121,6 +1121,9 @@ async fn start_rust(
         // starts a new backend), so a write names no generation.
         code: Arc::new(move || code_pool.upgrade().map(|pool| pool as Arc<dyn ferrobase_data::ServerCode>)),
         files: Some(backend.files.clone()),
+        // `dev` has no TLS service (ruling 22): `KeptListeners` binds each listener with a TLS mode in the `/plain` form.
+        tls: None,
+        throttle: Arc::new(crate::listen_throttle::AuthConnThrottle::new(backend.auth.throttle().clone())),
     })
     .await?;
     backend.rust = Some(running);

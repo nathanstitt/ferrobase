@@ -162,6 +162,6 @@ fn package_list_shows_the_capabilities() {
     for packages in [&with_server, &offline] {
         assert_eq!(row(packages, "demo")["capabilities"], json!({ "fetch": ["127.0.0.1"], "sql": true, "listen": [] }));
         assert_eq!(row(packages, "plain")["capabilities"], json!({ "fetch": [], "sql": false, "listen": [] }));
-        assert_eq!(row(packages, "fbtest")["capabilities"], json!({ "fetch": [], "sql": false, "listen": ["greet"] }));
+        assert_eq!(row(packages, "fbtest")["capabilities"], json!({ "fetch": [], "sql": false, "listen": ["greet", "secure"] }));
     }
 }

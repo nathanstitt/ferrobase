@@ -279,6 +279,10 @@ enum Command {
         #[cfg(feature = "test-support")]
         #[arg(long, value_name = "PATH", hide = true)]
         test_acme_root: Option<PathBuf>,
+        /// A test setting (feature `test-support`): the limit of class L for the package listeners, in place of 600.
+        #[cfg(feature = "test-support")]
+        #[arg(long, value_name = "N", hide = true)]
+        test_listen_limit: Option<u32>,
         /// Build the native bundle of the app for this platform (ios or android) at start, with the Hermes compiler of
         /// this binary, and release it to the update store. Any number of times. An iOS bundle is imported only when
         /// the store has the link-set record of its fingerprint (`ferrobase ota register`).
@@ -1766,6 +1770,8 @@ async fn run(
             test_panic_at_stop,
             #[cfg(feature = "test-support")]
             test_acme_root,
+            #[cfg(feature = "test-support")]
+            test_listen_limit,
             native,
             native_channel,
             prebuilt_native,
@@ -1859,6 +1865,7 @@ async fn run(
                     acme_root: test_acme_root,
                     without_rust: Vec::new(),
                     hold_seed: false,
+                    listen_limit: test_listen_limit,
                 },
             };
             ferrobase::serve(&app, &data, values.port, values.source_maps, prebuilt.as_deref(), settings).await.map(done)

@@ -17,11 +17,13 @@ use ferrobase_data::files::Files;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{Busy, Database, HookSession, Op, PackageName, Row, ServerCode, User, WriteError};
 use ferrobase_js::{PackageConfig, PackageSecrets};
-use ferrobase_listen::{ConnThrottle, TlsMode};
+use ferrobase_listen::{ConnThrottle, MailTls, TlsMode};
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_data::{CodeSource, DataParts, EntryOwner, EntryReader, EntrySource, EntryValues, decl_values};
+use ferrobase_packages::package_tls::PackageTls;
 use ferrobase_packages::rust::{ListenerTls, PackageDecl, full_key};
 use ferrobase_packages::rust_package::{BoundListener, PackageContext, PackageHandle, PoolSource};
+use ferrobase_tls::service::Tls;
 use serde_json::json;
 use tower::ServiceExt as _;
 
@@ -343,6 +345,11 @@ pub struct RustStart<'a> {
     pub code: CodeSource,
     /// The files service, for `PackageContext::files` (spec 8.3).
     pub files: Option<Arc<Files>>,
+    /// The TLS service, `None` when `tls.mode` is off (and in `dev`, ruling 22). A listener with a TLS mode gets a
+    /// `MailTls` over its resolver, and each active package gets the names handle (`PackageContext::tls`).
+    pub tls: Option<Arc<Tls>>,
+    /// The throttle of the new connections of each bound listener: class L of the auth throttle (ruling 9).
+    pub throttle: Arc<dyn ConnThrottle>,
 }
 
 /// Server code with the generation of the writer that it belongs to: its `pinned` gives both (plan dav-1b, ruling
@@ -397,15 +404,34 @@ fn entry_source(pool: PoolSource, decl: &'static PackageDecl) -> EntrySource {
     })
 }
 
-/// The stand-in throttle of mail-1a Task 7: it admits each connection. No production path reaches it yet: a listener with
-/// a TLS mode has no `MailTls` and no serving code before Task 8, which gives each `BoundListener` the throttle of class L
-/// (`listen_throttle.rs`) and takes this type away.
-struct AdmitAll;
+/// The settings of the package of `decl` as its context gets them: each declared key with its resolved value.
+fn settings_of(decl: &PackageDecl, package: &PackageName, config: &PackageConfig) -> BTreeMap<String, Option<serde_json::Value>> {
+    decl.config.iter().map(|key| (key.key.to_owned(), config.get(package, key.key).flatten().cloned())).collect()
+}
 
-impl ConnThrottle for AdmitAll {
-    fn admit(&self, _peer: SocketAddr) -> bool {
-        true
+/// The default name of the TLS listeners of a package (ruling 12): its first static name, else the first name of the TLS
+/// service (the first of `tls.domains`). `None` when there is no name at all.
+fn default_name(own: &[String], domains: &[String]) -> Option<String> {
+    own.first().or_else(|| domains.first()).map(|name| name.to_ascii_lowercase())
+}
+
+/// The static TLS names of each active Rust package (ruling 13), called with the settings that its context gets. An
+/// inactive package gives none. `tls_service::start_tls` adds them to the names of `tls.domains` (ruling 14).
+#[must_use]
+pub fn static_tls_names(app: &App, config: &PackageConfig, states: &[PackageState]) -> Vec<(PackageName, Vec<String>)> {
+    let mut names = Vec::new();
+    for package in &app.packages {
+        let Some(rust) = package.rust() else { continue };
+        let active = states.iter().any(|state| state.package == package.name.to_string() && state.state == Activity::Active);
+        if !active {
+            continue;
+        }
+        let own = rust.tls_names(&settings_of(rust.decl(), &package.name, config));
+        if !own.is_empty() {
+            names.push((package.name.clone(), own));
+        }
     }
+    names
 }
 
 /// The two kinds of listener that a context holds: a listener with no TLS mode gives its one socket (`take_listener`); a
@@ -413,7 +439,17 @@ impl ConnThrottle for AdmitAll {
 /// `MailTls`). The decl decides, not the form of the bind.
 type Split = (BTreeMap<String, TcpListener>, BTreeMap<String, BoundListener>);
 
-fn split_listeners(decl: &PackageDecl, sockets: BTreeMap<String, (Vec<TcpListener>, TlsMode)>) -> anyhow::Result<Split> {
+/// What each bound listener of one package gets: the TLS of its mode (`None` when TLS is off) and the throttle.
+struct BoundParts<'a> {
+    tls: Option<&'a MailTls>,
+    throttle: &'a Arc<dyn ConnThrottle>,
+}
+
+fn split_listeners(
+    decl: &PackageDecl,
+    sockets: BTreeMap<String, (Vec<TcpListener>, TlsMode)>,
+    parts: &BoundParts<'_>,
+) -> anyhow::Result<Split> {
     let (mut plain, mut bound) = (BTreeMap::new(), BTreeMap::new());
     for (name, (mut owned, mode)) in sockets {
         let Some(listener) = decl.listeners.iter().find(|listener| listener.name == name) else {
@@ -424,11 +460,27 @@ fn split_listeners(decl: &PackageDecl, sockets: BTreeMap<String, (Vec<TcpListene
                 bail!("listener_bind: the listener {}.{name} has no TLS mode: it takes one plain socket", decl.name);
             };
             plain.insert(name, socket);
-        } else {
-            bound.insert(name, BoundListener { sockets: owned, mode, tls: None, throttle: Arc::new(AdmitAll) });
+            continue;
         }
+        // A bind in a TLS form needs the TLS service (`check_binds` refuses it with TLS off); the `/plain` form gets no TLS.
+        let tls = match (mode, parts.tls) {
+            (TlsMode::Plain, _) => None,
+            (_, Some(tls)) => Some(tls.clone()),
+            (_, None) => bail!("listener_needs_tls: the listener {}.{name} is bound in a TLS form, and tls.mode is off", decl.name),
+        };
+        bound.insert(name, BoundListener { sockets: owned, mode, tls, throttle: Arc::clone(parts.throttle) });
     }
     Ok((plain, bound))
+}
+
+/// The `MailTls` of the listeners of the package of `decl` (rulings 11 and 12), `None` when TLS is off.
+fn mail_tls_of(tls: Option<&Arc<Tls>>, own: &[String], package: &PackageName) -> anyhow::Result<Option<MailTls>> {
+    let Some(tls) = tls else { return Ok(None) };
+    let resolver = tls.resolver();
+    let Some(name) = default_name(own, &resolver.names()) else {
+        bail!("listener_needs_tls: the TLS service of the package {package} has no name");
+    };
+    MailTls::new(resolver, &name).map(Some).map_err(|error| anyhow::anyhow!("the TLS of the listeners of {package}: {error}"))
 }
 
 /// The full keys of the required keys of `decl` that have no value now.
@@ -463,7 +515,7 @@ pub fn package_states(app: &App, layers: &Layers, registry: &Registry, auth: &Ar
 /// # Errors
 /// `package_start_failed`: a package that is active did not start. The packages that started are stopped.
 pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRunning> {
-    let RustStart { app, layers, registry, auth, database, pool, config, secrets, mut listeners, code, files } = start;
+    let RustStart { app, layers, registry, auth, database, pool, config, secrets, mut listeners, code, files, tls, throttle } = start;
     let access = Arc::new(app.access()?);
     let mut states = Vec::new();
     let mut by_name = BTreeMap::new();
@@ -490,34 +542,42 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                 private_tables: decl.private_tables.iter().map(|table| table.to_ascii_lowercase()).collect::<BTreeSet<_>>(),
                 access: access.clone(),
             };
-            let settings =
-                decl.config.iter().map(|key| (key.key.to_owned(), config.get(&package.name, key.key).flatten().cloned())).collect();
-            let (plain, bound) = match split_listeners(decl, listeners.remove(&package.name).unwrap_or_default()) {
+            let settings = settings_of(decl, &package.name, config);
+            let sockets = listeners.remove(&package.name).unwrap_or_default();
+            // A `MailTls` only for a package that has a listener in a TLS mode: its default name is the package's first
+            // static name (ruling 12), from the same settings as the names that the TLS service serves.
+            let needs_tls = sockets.values().any(|(_, mode)| *mode != TlsMode::Plain);
+            let mail = if needs_tls { mail_tls_of(tls.as_ref(), &rust.tls_names(&settings), &package.name) } else { Ok(None) };
+            let split = mail.and_then(|mail| split_listeners(decl, sockets, &BoundParts { tls: mail.as_ref(), throttle: &throttle }));
+            let (plain, bound) = match split {
                 Ok(split) => split,
                 Err(error) => {
                     RustRunning { states: Vec::new(), routes: RustRoutes::default(), handles: Mutex::new(handles) }.stop().await;
                     return Err(error);
                 }
             };
-            let cx = Arc::new(
-                PackageContext::new(
-                    package.name.clone(),
-                    PackageDb::new(database.clone(), scope),
-                    pool.clone(),
-                    settings,
-                    secrets.clone(),
-                    plain,
-                )
-                .with_auth(PackageAuth::new(auth.clone()))
-                .with_data(DataParts {
-                    database: database.clone(),
-                    access: access.clone(),
-                    code: code.clone(),
-                    entries: entry_source(pool.clone(), decl),
-                    files: files.clone(),
-                })
-                .with_bound(bound),
-            );
+            let context = PackageContext::new(
+                package.name.clone(),
+                PackageDb::new(database.clone(), scope),
+                pool.clone(),
+                settings,
+                secrets.clone(),
+                plain,
+            )
+            .with_auth(PackageAuth::new(auth.clone()))
+            .with_data(DataParts {
+                database: database.clone(),
+                access: access.clone(),
+                code: code.clone(),
+                entries: entry_source(pool.clone(), decl),
+                files: files.clone(),
+            })
+            .with_bound(bound);
+            let context = match &tls {
+                Some(tls) => context.with_tls(PackageTls::new(package.name.clone(), Arc::clone(tls))),
+                None => context,
+            };
+            let cx = Arc::new(context);
             let router = rust.router(&cx);
             match rust.start(cx).await {
                 Ok(handle) => {
@@ -602,7 +662,13 @@ mod tests {
     use axum::response::IntoResponse as _;
     use ferrobase_auth::http::PlainHttpPeers;
 
-    use super::{Activity, RoutesSource, RustRoute, RustRoutes, RustRunning, RustStart, TopLevel, check_paths, start_rust_packages};
+    use ferrobase_listen::{ConnThrottle, TlsMode};
+    use ferrobase_packages::rust::{ListenerDecl, ListenerTls};
+    use ferrobase_tls::service::{Mode, Tls, TlsConfig, TlsGuard};
+
+    use super::{
+        Activity, RoutesSource, RustRoute, RustRoutes, RustRunning, RustStart, TopLevel, check_paths, default_name, start_rust_packages,
+    };
     use crate::app::App;
     use crate::routes_http::{self, CallerRefusal, RouteCaller};
 
@@ -721,6 +787,8 @@ mod tests {
             listeners: BTreeMap::new(),
             code: Arc::new(|| None),
             files: None,
+            tls: None,
+            throttle: Arc::new(AdmitAll),
         })
         .await;
         (result, ends)
@@ -737,6 +805,118 @@ mod tests {
 
         let none = super::pinned_code(|| None);
         assert!(none().is_none());
+    }
+
+    /// A throttle of the tests that admits each connection.
+    struct AdmitAll;
+
+    impl ConnThrottle for AdmitAll {
+        fn admit(&self, _peer: SocketAddr) -> bool {
+            true
+        }
+    }
+
+    /// What the start of a package saw in its context: the names handle, and the mode and the TLS of `secure`.
+    type Seen = Arc<Mutex<Option<(bool, Option<(TlsMode, bool)>)>>>;
+
+    /// A package with the listener `secure` (STARTTLS) that records what its context holds.
+    struct Holder {
+        seen: Seen,
+    }
+
+    const HOLDER: PackageDecl =
+        PackageDecl { listeners: &[ListenerDecl { name: "secure", port: 7071, tls: ListenerTls::StartTls }], ..decl("holder", &[]) };
+
+    impl RustPackage for Holder {
+        fn decl(&self) -> &'static PackageDecl {
+            &HOLDER
+        }
+
+        fn router(&self, _cx: &Arc<PackageContext>) -> axum::Router {
+            axum::Router::new()
+        }
+
+        fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+            let bound = cx.take_bound("secure").map(|bound| (bound.mode, bound.tls.is_some()));
+            *self.seen.lock().unwrap() = Some((cx.tls().is_some(), bound));
+            Box::pin(async { Ok(PackageHandle::none()) })
+        }
+    }
+
+    /// The TLS service in files mode for `a.test`, from the fixed keys of the tests.
+    async fn files_tls() -> (Arc<Tls>, TlsGuard) {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+
+        let ca_key = KeyPair::from_pem(include_str!("../tests/fixtures/tls/test-only-ca.pem")).unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let root = params.self_signed(&ca_key).unwrap().der().clone();
+        let issuer = Issuer::from_ca_cert_der(&root, ca_key).unwrap();
+        let key = KeyPair::from_pem(include_str!("../tests/fixtures/tls/test-only-leaf.pem")).unwrap();
+        let chain = CertificateParams::new(vec!["a.test".to_owned()]).unwrap().signed_by(&key, &issuer).unwrap().pem().into_bytes();
+        let key = key.serialize_pem().into_bytes();
+        let source = Box::new(move || Ok((zeroize::Zeroizing::new(chain.clone()), zeroize::Zeroizing::new(key.clone()))));
+        let store = Arc::new(ferrobase_tls::store::MemoryStore::default());
+        let config = TlsConfig {
+            domains: vec!["a.test".to_owned()],
+            mode: Mode::Files { source, store },
+            clock: Arc::new(ferrobase_data::SystemClock),
+        };
+        Tls::start(config).await.unwrap()
+    }
+
+    /// Starts `Holder` with one socket of `secure` in `mode`, and the TLS service `tls`; gives what its start saw.
+    async fn holder_start(mode: TlsMode, tls: Option<Arc<Tls>>) -> Option<(bool, Option<(TlsMode, bool)>)> {
+        let seen: Seen = Arc::default();
+        let (_dir, app) = app_of(vec![Arc::new(Holder { seen: seen.clone() })]).await;
+        let auth = TestAuth::start(SettingsPatch::default()).await;
+        let (layers, registry, config) = (Layers::default(), Registry::new([]).unwrap(), PackageConfig::default());
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let holder = PackageName::parse("holder").unwrap();
+        let listeners = BTreeMap::from([(holder, BTreeMap::from([("secure".to_owned(), (vec![socket], mode))]))]);
+        let running = start_rust_packages(RustStart {
+            app: &app,
+            layers: &layers,
+            registry: &registry,
+            auth: auth.auth(),
+            database: auth.database(),
+            pool: Arc::new(|| None),
+            config: &config,
+            secrets: Arc::new(NoSecrets),
+            listeners,
+            code: Arc::new(|| None),
+            files: None,
+            tls,
+            throttle: Arc::new(AdmitAll),
+        })
+        .await
+        .expect("the package starts");
+        running.stop().await;
+        seen.lock().unwrap().take()
+    }
+
+    /// With the TLS service, a package gets the names handle (`with_tls`: `PackageContext::tls` is `Some`) and its
+    /// STARTTLS listener gets a `MailTls`. The twins: with TLS off there is no handle and the `/plain` bind has no TLS; with
+    /// the service, a `/plain` bind still has no TLS (ruling 22, R3).
+    #[tokio::test]
+    async fn the_tls_service_reaches_the_context_and_the_listener() {
+        let (tls, guard) = files_tls().await;
+        assert_eq!(holder_start(TlsMode::StartTls, Some(tls.clone())).await, Some((true, Some((TlsMode::StartTls, true)))));
+        assert_eq!(holder_start(TlsMode::Plain, Some(tls)).await, Some((true, Some((TlsMode::Plain, false)))));
+        guard.end().await;
+        assert_eq!(holder_start(TlsMode::Plain, None).await, Some((false, Some((TlsMode::Plain, false)))));
+    }
+
+    /// Ruling 12: the default name of a listener is the package's first static name, else the first name of the TLS
+    /// service; none with no name at all.
+    #[test]
+    fn the_default_name_is_the_first_static_name() {
+        let domains = vec!["a.test".to_owned(), "b.test".to_owned()];
+        let own = vec!["Mail.A.Test".to_owned(), "imap.a.test".to_owned()];
+        assert_eq!(default_name(&own, &domains).as_deref(), Some("mail.a.test"));
+        assert_eq!(default_name(&[], &domains).as_deref(), Some("a.test"));
+        assert_eq!(default_name(&[], &[]), None);
     }
 
     /// An active package that does not start stops the start with `package_start_failed`, which names it, and the packages

@@ -231,6 +231,19 @@ impl Throttle {
         Throttle { timer, rules, maps }
     }
 
+    /// The same counters with the limit `limit` for each rule of `class` (feature `test-support`): a test of a server
+    /// reaches a limit with a few requests. The window and the kind of count of each rule stay.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_rule(mut self, class: LimitClass, limit: u32) -> Throttle {
+        for ((rule_class, _), rule) in &mut self.rules {
+            if *rule_class == class {
+                rule.limit = limit;
+            }
+        }
+        self
+    }
+
     /// `Ok` when `key` is below the limit of `class`. For a class that counts each request (M, G), a request that
     /// passes is counted. A key of a kind that the class does not count has no limit.
     ///

@@ -318,8 +318,8 @@ fn files_data() -> tempfile::TempDir {
 
 /// K8: with `tls.mode` files, the address form of a listener with a TLS mode binds a public address (`0.0.0.0`) with a free
 /// port: the ready line names the port, the line `listener_bound` names the mode, and a client on `127.0.0.1` connects.
-/// The protocol is tried in `rust_listen_tls.rs` (Task 8): the package has no serving code for `secure` yet, so this test
-/// checks the bind and the connect only. The twin: the same bind with TLS off is `listener_needs_tls` (a plain start of the
+/// This test checks the bind and the connect only; `rust_listen_tls.rs` (mail-1a, Task 8) tries the protocol of `secure`
+/// (STARTTLS and the handshake). The twin: the same bind with TLS off is `listener_needs_tls` (a plain start of the
 /// same app is `an_active_package_gets_its_listener`).
 #[test]
 fn a_public_address_with_tls_binds() {

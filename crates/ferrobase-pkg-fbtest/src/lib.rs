@@ -4,8 +4,9 @@
 //! take the user from the request, with no sign-in, for the tests of the data handles.
 
 mod basic;
+mod secure;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -70,12 +71,20 @@ pub const DECL: PackageDecl = PackageDecl {
     ],
     private_tables: &["_fbtest_tokens"],
     registries: &[ECHO, LABELS],
-    config: &[KeyDecl {
-        key: "greeting",
-        key_type: ConfigType::String,
-        default: Some("\"hello\""),
-        description: "The text that the listener writes to each connection",
-    }],
+    config: &[
+        KeyDecl {
+            key: "greeting",
+            key_type: ConfigType::String,
+            default: Some("\"hello\""),
+            description: "The text that the listener writes to each connection",
+        },
+        KeyDecl {
+            key: "tlsName",
+            key_type: ConfigType::String,
+            default: None,
+            description: "The TLS name that the package gives to the TLS service (the default name of its listener secure)",
+        },
+    ],
     secrets: &[KeyDecl {
         key: "token",
         key_type: ConfigType::String,
@@ -83,7 +92,7 @@ pub const DECL: PackageDecl = PackageDecl {
         description: "The secret that makes the package active",
     }],
     required: &["token"],
-    // `secure` has no serving code until Task 8 of mail-1a: its socket is bound and held, and nothing accepts on it.
+    // `greet` writes its greeting; `secure` serves the line protocol of `secure.rs`, with STARTTLS.
     listeners: &[
         ListenerDecl { name: "greet", port: 7070, tls: ListenerTls::None },
         ListenerDecl { name: "secure", port: 7071, tls: ListenerTls::StartTls },
@@ -134,6 +143,16 @@ pub const SERIAL_PROBE_DECL: PackageDecl = PackageDecl {
 pub const STOP_PROBE_DECL: PackageDecl = PackageDecl {
     name: "fbstopprobe",
     description: "The seed of this package never ends, to test that the run stops its blocking work",
+    ..PUT_PROBE_DECL
+};
+
+/// The declaration of `fbfailprobe`: a package that is always active and never starts, to test the end of a start that a
+/// package stops (`package_start_failed`) after the TLS service started (mail-1a, E7).
+pub const FAIL_PROBE_DECL: PackageDecl = PackageDecl {
+    name: "fbfailprobe",
+    description: "The start of this package always fails, to test the stop of a start after a failed package",
+    peer_versions: &[],
+    has_seed: false,
     ..PUT_PROBE_DECL
 };
 
@@ -233,22 +252,66 @@ impl RustPackage for Fbtest {
 
     fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
         Box::pin(async move {
-            let Some(socket) = cx.take_listener("greet") else {
-                return Ok(PackageHandle::none());
+            let mut task = match cx.take_listener("greet") {
+                Some(socket) => {
+                    let fault = |error: std::io::Error| PackageError { code: "fbtest_listener", message: error.to_string() };
+                    socket.set_nonblocking(true).map_err(fault)?;
+                    let listener = tokio::net::TcpListener::from_std(socket).map_err(fault)?;
+                    let greeting = cx.setting("greeting").and_then(Value::as_str).unwrap_or_default().to_string();
+                    Some(AbortOnDrop(tokio::spawn(greet(listener, greeting).instrument(cx.span()))))
+                }
+                None => None,
             };
-            let fault = |error: std::io::Error| PackageError { code: "fbtest_listener", message: error.to_string() };
-            socket.set_nonblocking(true).map_err(fault)?;
-            let listener = tokio::net::TcpListener::from_std(socket).map_err(fault)?;
-            let greeting = cx.setting("greeting").and_then(Value::as_str).unwrap_or_default().to_string();
-            let mut task = AbortOnDrop(tokio::spawn(greet(listener, greeting).instrument(cx.span())));
+            let secure = match cx.take_bound("secure") {
+                Some(bound) => {
+                    Some(secure::serve(bound).map_err(|error| PackageError { code: "fbtest_listener", message: error.to_string() })?)
+                }
+                None => None,
+            };
+            if task.is_none() && secure.is_none() {
+                return Ok(PackageHandle::none());
+            }
             Ok(PackageHandle::new(move || {
                 Box::pin(async move {
-                    task.0.abort();
-                    // The task ends by the abort; its result is a cancellation.
-                    let _ = (&mut task.0).await;
+                    if let Some(task) = &mut task {
+                        task.0.abort();
+                        // The task ends by the abort; its result is a cancellation.
+                        let _ = (&mut task.0).await;
+                    }
+                    if let Some(listener) = secure {
+                        listener.stop(ferrobase_listen::DEFAULT_GRACE).await;
+                    }
                 })
             }))
         })
+    }
+
+    fn tls_names(&self, settings: &BTreeMap<String, Option<Value>>) -> Vec<String> {
+        settings
+            .get("tlsName")
+            .and_then(Option::as_ref)
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .into_iter()
+            .collect()
+    }
+}
+
+/// The test package whose start always fails.
+pub struct FailProbe;
+
+impl RustPackage for FailProbe {
+    fn decl(&self) -> &'static PackageDecl {
+        &FAIL_PROBE_DECL
+    }
+
+    fn router(&self, _cx: &Arc<PackageContext>) -> Router {
+        Router::new()
+    }
+
+    fn start(&self, _cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+        Box::pin(async { Err(PackageError { code: "fbfailprobe_start", message: "the probe never starts".to_string() }) })
     }
 }
 

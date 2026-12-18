@@ -1924,6 +1924,7 @@ dependencies = [
  "ferrobase-build",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-listen",
  "ferrobase-packages",
  "rusqlite",
  "serde_json",

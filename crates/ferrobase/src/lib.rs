@@ -24,6 +24,7 @@ pub mod grants_command;
 pub mod help_values;
 pub mod hermesc;
 mod http;
+pub mod listen_throttle;
 pub mod listener_settings;
 pub(crate) mod live;
 pub mod log_format;
@@ -608,6 +609,9 @@ pub struct TestSeams {
     /// `--test-hold-seed`: a seed run of the control op `seed.run` logs `seed_run_held` after it took the lock of the run,
     /// and waits for a line on stdin (the test of `seed_running`).
     pub hold_seed: bool,
+    /// `--test-listen-limit <n>`: the package listeners get a throttle of class L of their own with the limit `n`
+    /// (`Throttle::with_rule`), so that a test reaches the limit with a few connections (mail-1a, Task 8).
+    pub listen_limit: Option<u32>,
 }
 
 #[cfg(feature = "test-support")]
@@ -623,6 +627,7 @@ impl std::fmt::Debug for TestSeams {
             .field("acme_root", &self.acme_root)
             .field("without_rust", &self.without_rust)
             .field("hold_seed", &self.hold_seed)
+            .field("listen_limit", &self.listen_limit)
             .finish()
     }
 }
@@ -1507,6 +1512,29 @@ pub(crate) fn hook_timer(settings: &Settings) -> Arc<dyn HookTimer> {
     Arc::new(SystemTimer)
 }
 
+/// The throttle of the new connections of the package listeners of `serve` (mail-1a, ruling 9): class L of the auth
+/// throttle. With the feature `test-support`, the seam `--test-listen-limit <n>` gives a throttle of its own, on the timer
+/// of auth, with the limit `n` for class L, so that a test reaches the limit with a few connections.
+#[cfg_attr(not(feature = "test-support"), expect(unused_variables, reason = "only the test seams read the settings"))]
+fn listen_throttle_of(auth: &Arc<Auth>, settings: &Settings, inputs: &AuthInputs) -> Arc<dyn ferrobase_listen::ConnThrottle> {
+    #[cfg(feature = "test-support")]
+    if let Some(limit) = settings.test.listen_limit {
+        let throttle = ferrobase_auth::throttle::Throttle::new(&inputs.settings, inputs.timer.clone())
+            .with_rule(ferrobase_auth::throttle::LimitClass::L, limit);
+        return Arc::new(listen_throttle::AuthConnThrottle::new(Arc::new(throttle)));
+    }
+    Arc::new(listen_throttle::AuthConnThrottle::new(auth.throttle().clone()))
+}
+
+/// Ends the TLS service of a start that failed after it started (mail-1a, ruling 14): its tasks end and its store closes
+/// before the start returns its error. The line `tls_ended` says so.
+async fn end_tls(tls: Option<tls_service::TlsStarted>) {
+    if let Some(started) = tls {
+        started.guard.end().await;
+        tracing::info!(event = "tls_ended", "tls_ended: the start failed, and the TLS service ended");
+    }
+}
+
 /// The Rust packages that this binary holds, for a start of `serve` or `dev`: with the feature `test-support`, without the
 /// packages that the seam `--test-without-rust-package` names.
 #[cfg_attr(not(feature = "test-support"), expect(unused_variables, reason = "only the test seams read the settings"))]
@@ -1852,11 +1880,10 @@ async fn start(
     // The sockets of the listeners bind here: the state of a package needs its secrets, which the backend has opened. They
     // are not blocking, and the packages take them in `start`.
     let states = rust_runtime::package_states(&inputs.app, &package_layers, &registry, &auth)?;
-    let listener_binds = listener_settings::bind(&inputs.app, &requested_binds, &states, port, &settings.tls)?;
-    // The Rust packages reach the pool of the current generation, not the pool of the start (row 55 of the pre-flight).
-    let pool_of_live = {
-        let live = Arc::downgrade(&live);
-        Arc::new(move || live.upgrade().map(|live| live.current().pool.clone()))
+    // The clock of the files and of the TLS service: the system clock, or the shifted clock of `ferrobase test-server`.
+    let clock: Arc<dyn ferrobase_data::Clock> = match &settings.harness {
+        Some(harness) => harness.clock.clone(),
+        None => Arc::new(ferrobase_data::SystemClock),
     };
     // A write of a data handle runs on the pool of the live generation and names the writer generation of that pool, as a
     // write of the hub does (`LiveCode`): the writer refuses it when an operation installed another generation since. The
@@ -1870,8 +1897,20 @@ async fn start(
             Some((current.pool.clone() as Arc<dyn ferrobase_data::ServerCode>, current.write_stamp))
         })
     };
-    let rust_running = Arc::new(
-        rust_runtime::start_rust_packages(rust_runtime::RustStart {
+    // The TLS service starts before the listeners of the packages bind and before the packages start (mail-1a, ruling 14):
+    // a listener with a TLS mode needs its resolver, and it serves the static names of the active packages too. A failure
+    // stops the start before the ready line, with the message of the error. Each later failure of the start ends it.
+    let static_names = rust_runtime::static_tls_names(&inputs.app, &inputs.package_config, &states);
+    let tls = tls_service::start_tls(&settings.tls, &static_names, &auth, clock, acme_roots(&settings)?).await?;
+    let conn_throttle = listen_throttle_of(&auth, &settings, &auth_inputs);
+    let packages_started = async {
+        let listener_binds = listener_settings::bind(&inputs.app, &requested_binds, &states, port, &settings.tls)?;
+        // The Rust packages reach the pool of the current generation, not the pool of the start (row 55 of the pre-flight).
+        let pool_of_live = {
+            let live = Arc::downgrade(&live);
+            Arc::new(move || live.upgrade().map(|live| live.current().pool.clone()))
+        };
+        let running = rust_runtime::start_rust_packages(rust_runtime::RustStart {
             app: &inputs.app,
             layers: &package_layers,
             registry: &registry,
@@ -1883,9 +1922,20 @@ async fn start(
             listeners: listener_binds.sockets,
             code: code_of_live,
             files: Some(files.clone()),
+            tls: tls.as_ref().map(|started| started.tls.clone()),
+            throttle: conn_throttle,
         })
-        .await?,
-    );
+        .await?;
+        anyhow::Ok((Arc::new(running), listener_binds.ports))
+    }
+    .await;
+    let (rust_running, listener_ports) = match packages_started {
+        Ok(started) => started,
+        Err(error) => {
+            end_tls(tls).await;
+            return Err(error);
+        }
+    };
     // The full first generation: the ledger, the routes and the states of the start.
     live.replace(Arc::new(live::Generation {
         pool: live.current().pool.clone(),
@@ -1990,20 +2040,14 @@ async fn start(
         let control = backend::start_control(auth.clone(), data).await?;
         let listener =
             tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
-        // The clock of the files and of the TLS service: the system clock, or the shifted clock of `ferrobase test-server`.
-        let clock: Arc<dyn ferrobase_data::Clock> = match &settings.harness {
-            Some(harness) => harness.clock.clone(),
-            None => Arc::new(ferrobase_data::SystemClock),
-        };
-        // A failure stops the start before the ready line, with the message of the error.
-        let tls = tls_service::start_tls(&settings.tls, &auth, clock, acme_roots(&settings)?).await?;
-        anyhow::Ok((backup, control, listener, tls, operations))
+        anyhow::Ok((backup, control, listener, operations))
     }
     .await;
-    let (backup, control, listener, tls, operations) = match after_packages {
+    let (backup, control, listener, operations) = match after_packages {
         Ok(started) => started,
         Err(error) => {
             rust_running.stop().await;
+            end_tls(tls).await;
             return Err(error);
         }
     };
@@ -2058,7 +2102,7 @@ async fn start(
         control,
         tls,
         rust: rust_running,
-        listeners: listener_binds.ports,
+        listeners: listener_ports,
     })
 }
 
