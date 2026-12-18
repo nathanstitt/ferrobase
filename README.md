@@ -1398,7 +1398,7 @@ An optional peer with no pin and no other dependant is not installed. A name in 
 
 ### The base set: `ferrobase.packages`
 
-An entry of `ferrobase.packages` with `@` or `/` is an npm package that the package manager of the app installed. Its directory is `<app>/node_modules/<name>` (made canonical). The directory must hold `package.json` with that `name` (`npm_not_a_package`) and `manifest.ts` (`npm_package_missing`). The package name comes from the manifest. The package has the origin `app`, and its `source` is `{"npm": "<name>", "integrity": null}`: the lockfile of the app holds its integrity. It has no lock row, no store entry and no fetch. `ferrobase types` writes no file into `node_modules` and logs one `info` line, `types_npm_package`. A name that `NpmName` refuses is `npm_name`.
+An entry of `ferrobase.packages` with `@` or `/` is an npm package that the package manager of the app installed. Its directory is `<app>/node_modules/<name>` (made canonical). A directory that does not exist, or that has no `package.json` with that `name`, is `npm_package_missing`. A directory with no `manifest.ts` is `npm_not_a_package`. The package name comes from the manifest. The package has the origin `app`, and its `source` is `{"npm": "<name>", "integrity": null}`: the lockfile of the app holds its integrity. It has no lock row, no store entry and no fetch. `ferrobase types` writes no file into `node_modules` and logs one `info` line, `types_npm_package`. A name that `NpmName` refuses is `npm_name`.
 
 ### The store, the module tree and the lockfile
 
