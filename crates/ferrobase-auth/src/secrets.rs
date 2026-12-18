@@ -423,11 +423,24 @@ pub enum MacLabel {
     /// The keyed hash of a one-time code of a public route (`codes.issue`, plan 3b ruling 23). A master key rotation makes
     /// each live code invalid, as it does for OTP codes (their stored hash is not sealed again).
     RouteCode,
+    /// The MAC of the normal form of an app password text (plan dav-1a, ruling 9), stored in `_api_tokens.hash`. A
+    /// master key rotation makes each stored MAC invalid.
+    AppPassword,
+    /// The key of an entry of the credential cache of HTTP Basic (plan dav-1a, ruling 4). Nothing stored uses it.
+    BasicCache,
 }
 
 impl MacLabel {
-    const ALL: [MacLabel; 6] =
-        [MacLabel::Code, MacLabel::Throttle, MacLabel::FileUrl, MacLabel::LogName, MacLabel::RouteToken, MacLabel::RouteCode];
+    const ALL: [MacLabel; 8] = [
+        MacLabel::Code,
+        MacLabel::Throttle,
+        MacLabel::FileUrl,
+        MacLabel::LogName,
+        MacLabel::RouteToken,
+        MacLabel::RouteCode,
+        MacLabel::AppPassword,
+        MacLabel::BasicCache,
+    ];
 
     fn index(self) -> usize {
         match self {
@@ -437,6 +450,8 @@ impl MacLabel {
             MacLabel::LogName => 3,
             MacLabel::RouteToken => 4,
             MacLabel::RouteCode => 5,
+            MacLabel::AppPassword => 6,
+            MacLabel::BasicCache => 7,
         }
     }
 
@@ -450,6 +465,8 @@ impl MacLabel {
             MacLabel::LogName => "ferrobase/1/mac/log-name",
             MacLabel::RouteToken => "ferrobase/1/mac/route-token",
             MacLabel::RouteCode => "ferrobase/1/mac/route-code",
+            MacLabel::AppPassword => "ferrobase/1/mac/app-password",
+            MacLabel::BasicCache => "ferrobase/1/mac/basic-cache",
         }
     }
 }
@@ -1226,6 +1243,10 @@ mod tests {
         assert!(MacLabel::ALL.contains(&MacLabel::RouteToken) && MacLabel::ALL.contains(&MacLabel::RouteCode));
         assert_eq!(MacLabel::RouteToken.text(), "ferrobase/1/mac/route-token");
         assert_eq!(MacLabel::RouteCode.text(), "ferrobase/1/mac/route-code");
+        // The two labels of HTTP Basic (plan dav-1a, rulings 4 and 9).
+        assert_eq!(MacLabel::ALL.len(), 8);
+        assert_eq!(MacLabel::AppPassword.text(), "ferrobase/1/mac/app-password");
+        assert_eq!(MacLabel::BasicCache.text(), "ferrobase/1/mac/basic-cache");
         for (index, label) in MacLabel::ALL.iter().enumerate() {
             assert_eq!(label.index(), index, "{label:?}: the index is the place in the table");
         }

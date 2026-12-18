@@ -117,8 +117,11 @@ describe('ExpandPath', () => {
     })
 
     it('stops at a core collection: core has only its own relations and no back-relation into a package', () => {
-        // `group_members.user` is a relation inside core, so `users` has that back-relation (and what is behind it).
+        // `group_members.user` and `app_passwords.user` are relations inside core, so `users` has those
+        // back-relations (and what is behind them).
         expectTypeOf<'group_members_via_user'>().toExtend<ExpandPath<typeof coreSchema.users>>()
+        expectTypeOf<'app_passwords_via_user'>().toExtend<ExpandPath<typeof coreSchema.users>>()
+        expectTypeOf<'user'>().toExtend<ExpandPath<typeof coreSchema.app_passwords>>()
         typeOnly(() => {
             // @ts-expect-error users is core: a back-relation from it cannot name a package collection
             paths(schema.notes, 'owner.notes_via_owner')

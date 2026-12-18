@@ -79,18 +79,26 @@ fn spec_routes() -> BTreeSet<(String, String, String)> {
         .collect()
 }
 
-/// Spec 12 and plan Task 36 `routes_table_is_the_spec`: `ROUTES` has 53 rows, R1 to R53, each with the method and the
-/// path of spec 12.
+/// The routes that a later spec adds after the 53 of spec 12: the create of an app password (the spec of the DAV
+/// package, section 8.1; plan dav-1a, ruling 12).
+const LATER_ROUTES: [(&str, &str, &str); 1] = [("R54", "POST", "/app-passwords")];
+
+/// The events that a later spec adds to the names of spec 23 (the spec of the DAV package, section 8.1).
+const LATER_EVENTS: [&str; 1] = ["app_password.created"];
+
+/// Spec 12 and plan Task 36 `routes_table_is_the_spec`: `ROUTES` has 54 rows, R1 to R54: the method and the path of
+/// spec 12 for R1 to R53, and of [`LATER_ROUTES`] for R54.
 #[test]
 fn routes_table_is_the_spec() {
-    let spec = spec_routes();
+    let mut spec = spec_routes();
     assert_eq!(spec.len(), 53, "spec 12 has 53 routes: {spec:?}");
+    spec.extend(LATER_ROUTES.iter().map(|(id, method, path)| ((*id).to_string(), (*method).to_string(), (*path).to_string())));
     let code: BTreeSet<(String, String, String)> =
         ROUTES.iter().map(|route| (route.id.to_string(), route.method.as_str().to_string(), route.path.to_string())).collect();
-    assert_eq!(ROUTES.len(), 53, "one row for each route");
-    let expected: BTreeSet<String> = (1..=53).map(|n| format!("R{n}")).collect();
+    assert_eq!(ROUTES.len(), 54, "one row for each route");
+    let expected: BTreeSet<String> = (1..=54).map(|n| format!("R{n}")).collect();
     let ids: BTreeSet<String> = code.iter().map(|(id, _, _)| id.clone()).collect();
-    assert_eq!(ids, expected, "R1 to R53");
+    assert_eq!(ids, expected, "R1 to R54");
     let missing: Vec<_> = spec.difference(&code).collect();
     let extra: Vec<_> = code.difference(&spec).collect();
     assert!(missing.is_empty() && extra.is_empty(), "missing in ROUTES: {missing:?}; not in spec 12: {extra:?}");
@@ -99,15 +107,17 @@ fn routes_table_is_the_spec() {
 /// The messages of the router's own 404 answers: no route has the path, or the path has no such method.
 const NO_ROUTE: [&str; 2] = ["no route has this path", "no route has this method and path"];
 
-/// Review 36, item 6: the router that the server serves has each route of spec 12, with its method and path; `ROUTES`
+/// Review 36, item 6: the router that the server serves has each route of spec 12 and of [`LATER_ROUTES`], with its
+/// method and path; `ROUTES`
 /// alone could name a route that no handler serves. Each request has no bearer and an empty JSON body: an answer of the
 /// route itself (an error of its own) shows that the router took it. The positive control: a path of no route gets the
 /// router's own answer.
 #[tokio::test]
 async fn the_router_serves_each_route_of_the_spec() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
-    let routes = spec_routes();
+    let mut routes = spec_routes();
     assert_eq!(routes.len(), 53);
+    routes.extend(LATER_ROUTES.iter().map(|(id, method, path)| ((*id).to_string(), (*method).to_string(), (*path).to_string())));
     let message = |reply: &Reply| serde_json::from_slice::<Value>(&reply.body).unwrap_or(Value::Null)["error"]["message"].clone();
     let mut unserved = Vec::new();
     for (id, method, path) in &routes {
@@ -608,6 +618,14 @@ async fn scripted_run() -> (TestAuth, Seen) {
     let token_id = made.json()["id"].as_str().expect("an id").to_string();
     assert_eq!(seen.send(&bearer, "DELETE", &format!("/api/auth/tokens/{token_id}"), Value::Null).await.status, 204);
 
+    // An app password (app_password.created; plan dav-1a) of the same fresh session. Its text and the normal form are
+    // secrets.
+    let app = seen.post(&bearer, "/api/auth/app-passwords", json!({"name": "marked phone"})).await;
+    assert_eq!(app.status, 200, "{app:?}");
+    let app_password = app.json()["password"].as_str().expect("a password").to_string();
+    seen.secret(&app_password);
+    seen.secret(ferrobase_auth::app_passwords::normal_text(&app_password).expect("the normal form").as_str());
+
     // Impersonation (impersonation.start, impersonation.stop).
     let started = seen.post(&root, "/api/auth/impersonate", json!({"user": member_id})).await;
     assert_eq!(started.status, 200, "{started:?}");
@@ -720,11 +738,12 @@ async fn scripted_run() -> (TestAuth, Seen) {
 }
 
 /// Spec 23 and plan Task 36 `events_table_is_the_spec`: a scripted run of each flow writes each event of `EVENTS`, and
-/// no other; `EVENTS` equals the names of spec 23.
+/// no other; `EVENTS` equals the names of spec 23 and [`LATER_EVENTS`].
 #[tokio::test]
 async fn events_table_is_the_spec() {
-    let names = spec_events();
+    let mut names = spec_events();
     assert!(names.len() > 40, "{names:?}");
+    names.extend(LATER_EVENTS.iter().map(ToString::to_string));
     let code: BTreeSet<String> = EVENTS.iter().map(ToString::to_string).collect();
     assert_eq!(EVENTS.len(), code.len(), "no event two times");
     assert_eq!(code, names, "EVENTS and spec 23");

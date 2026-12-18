@@ -411,7 +411,9 @@ impl Auth {
                 let mut revoked = Vec::new();
                 if api_tokens {
                     let tokens: Vec<(String, String, String)> = tx
-                        .prepare("SELECT id, name, scopes FROM _api_tokens WHERE user = ?1 AND revoked_at IS NULL ORDER BY id")?
+                        .prepare(
+                            "SELECT id, name, scopes FROM _api_tokens WHERE user = ?1 AND kind = 'personal' AND revoked_at IS NULL ORDER BY id",
+                        )?
                         .query_map([user.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                         .collect::<rusqlite::Result<_>>()?;
                     for (id, name, scopes) in tokens {

@@ -3,6 +3,7 @@ import { fieldRefs } from '@ferrobase/client/filter'
 import type { Address, Fields } from 'ferrobase:server'
 
 export const fields = {
+    app_passwords: fieldRefs('app_passwords', ['id', 'user', 'name', 'scopes', 'created', 'last_used']),
     'notes/cards': fieldRefs('notes/cards', ['id', 'project', 'title', 'number', 'slug', 'secret']),
     'notes/entries': fieldRefs('notes/entries', ['id', 'project', 'posted', 'total']),
     'notes/folders': fieldRefs('notes/folders', ['id', 'project', 'parent', 'name']),

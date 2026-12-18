@@ -139,7 +139,8 @@ pub(crate) fn actor_in(tx: &Connection, actor: &Actor, now: i64) -> AuthResult<A
         // ruling after Task 28).
         tx.query_row(
             "SELECT u.role, u.superuser, u.disabled FROM _api_tokens t JOIN users u ON u.id = t.user \
-             WHERE t.id = ?1 AND t.user = ?2 AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?3)",
+             WHERE t.id = ?1 AND t.user = ?2 AND t.kind = 'personal' AND t.revoked_at IS NULL \
+             AND (t.expires_at IS NULL OR t.expires_at > ?3)",
             params![session, id.as_str(), now],
             read,
         )

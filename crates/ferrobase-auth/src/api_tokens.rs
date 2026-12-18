@@ -251,7 +251,8 @@ impl Auth {
                     }
                 }
                 let live: i64 = tx.query_row(
-                    "SELECT count(*) FROM _api_tokens WHERE user = ?1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)",
+                    "SELECT count(*) FROM _api_tokens \
+                     WHERE user = ?1 AND kind = 'personal' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)",
                     params![user, now],
                     |row| row.get(0),
                 )?;
@@ -307,7 +308,7 @@ impl Auth {
             .auth_read(move |conn| {
                 conn.query_row(
                     "SELECT t.hash, t.user, t.scopes, t.expires_at, t.revoked_at IS NOT NULL, t.last_used_at, u.role, u.disabled, \
-                     u.superuser FROM _api_tokens t LEFT JOIN users u ON u.id = t.user WHERE t.id = ?1",
+                     u.superuser FROM _api_tokens t LEFT JOIN users u ON u.id = t.user WHERE t.id = ?1 AND t.kind = 'personal'",
                     [row_id],
                     |row| {
                         let role: Option<String> = row.get(6)?;
@@ -350,7 +351,8 @@ impl Auth {
         let id = id.to_string();
         let written = self.db.system_write(Vec::new(), move |tx| {
             tx.execute(
-                "UPDATE _api_tokens SET last_used_at = ?1 WHERE id = ?2 AND (last_used_at IS NULL OR last_used_at <= ?3 OR last_used_at > ?1)",
+                "UPDATE _api_tokens SET last_used_at = ?1 \
+                 WHERE id = ?2 AND kind = 'personal' AND (last_used_at IS NULL OR last_used_at <= ?3 OR last_used_at > ?1)",
                 params![now, id, now.saturating_sub(LAST_USED_MS)],
             )?;
             Ok::<(), WriteError>(())
@@ -372,7 +374,8 @@ impl Auth {
             .auth_read(move |conn| {
                 conn.query_row(
                     "SELECT u.superuser, u.role FROM _api_tokens t JOIN users u ON u.id = t.user \
-                     WHERE t.id = ?1 AND t.user = ?2 AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?3)",
+                     WHERE t.id = ?1 AND t.user = ?2 AND t.kind = 'personal' AND t.revoked_at IS NULL \
+                     AND (t.expires_at IS NULL OR t.expires_at > ?3)",
                     params![id, user, now],
                     |row| {
                         Ok(Actor::User {
@@ -425,7 +428,8 @@ impl Auth {
             .auth_read(move |conn| {
                 conn.prepare(
                     "SELECT id, name, scopes, created_at, expires_at, last_used_at FROM _api_tokens \
-                     WHERE user = ?1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2) ORDER BY created_at, id",
+                     WHERE user = ?1 AND kind = 'personal' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2) \
+                     ORDER BY created_at, id",
                 )?
                 .query_map(params![user, now], |row| {
                     let scopes: String = row.get(2)?;
@@ -452,7 +456,10 @@ impl Auth {
 /// The error of a statement.
 pub(crate) fn revoke_in(tx: &Transaction<'_>, user: &str, one: Option<&str>, actor: &Actor, now: i64) -> Result<Vec<String>, WriteError> {
     let tokens: Vec<(String, String, String)> = tx
-        .prepare("SELECT id, name, scopes FROM _api_tokens WHERE user = ?1 AND revoked_at IS NULL AND (?2 IS NULL OR id = ?2) ORDER BY id")?
+        .prepare(
+            "SELECT id, name, scopes FROM _api_tokens \
+             WHERE user = ?1 AND kind = 'personal' AND revoked_at IS NULL AND (?2 IS NULL OR id = ?2) ORDER BY id",
+        )?
         .query_map(params![user, one], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let session = match actor {
