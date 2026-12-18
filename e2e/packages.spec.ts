@@ -112,7 +112,12 @@ test('the help hub shows a topic', async ({ open }) => {
     await expect(image).toHaveJSProperty('complete', true)
     expect(await image.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBeGreaterThan(0)
 
-    await page.getByTestId('help-link-notes:sharing').click()
+    // The body links the topic `sharing` two times: each link shows, and the second one opens the topic.
+    const links = page.getByTestId('help-link-notes:sharing')
+    await expect(links).toHaveCount(2)
+    await expect(links.nth(0)).toHaveText('Sharing')
+    await expect(links.nth(1)).toHaveText('Sharing')
+    await links.nth(1).click()
     await expect(page.getByTestId('help-title')).toHaveText('Sharing')
     await expect(page).toHaveURL(/\/help\/notes\/sharing$/)
     await expect(page.getByTestId('help-body')).toContainText('notes.e2e.test')

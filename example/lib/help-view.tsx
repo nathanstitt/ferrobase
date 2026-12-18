@@ -74,7 +74,8 @@ export function HelpView({ topic }: { topic: PackageHelpTopic }) {
     const images = [...body.matchAll(IMAGE)].map(([, ref = ''], index) => (
         <HelpImage key={`${index}:${ref}`} index={index} source={imageSource(resolveHelpImage(module.images, ref, 'light'))} />
     ))
-    const links = helpLinks(body).map((link) => <HelpLink key={link.id} link={link} />)
+    // A body can link one topic more than one time: the key holds the place of the link.
+    const links = helpLinks(body).map((link, index) => <HelpLink key={`${index}:${link.id}`} link={link} />)
     return (
         <View style={styles.view}>
             <Text style={styles.title} testID="help-title">

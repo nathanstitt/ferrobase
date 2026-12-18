@@ -11,3 +11,5 @@ The app talks to the server at `{{server-host}}`.
 ![a note](images/note.png)
 
 To give a note to other users, see [Sharing](help://notes:sharing).
+
+To stop sharing a note, see [Sharing](help://notes:sharing) again.
