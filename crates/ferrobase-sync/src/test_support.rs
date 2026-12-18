@@ -57,6 +57,10 @@ struct AuthState {
     ended: BTreeSet<String>,
     disabled: BTreeSet<String>,
     refusals: BTreeMap<String, AuthRefusal>,
+    /// The tokens whose identity carries a commit mark ([`TestAuthenticator::mark_session`]).
+    marked: BTreeSet<String>,
+    /// The sessions whose actor may no longer act ([`TestAuthenticator::end_actor`]).
+    actors_gone: BTreeSet<String>,
     issued: Vec<(String, i64)>,
 }
 
@@ -96,6 +100,17 @@ impl TestAuthenticator {
     /// Ends the session (or the API token) of `token`: `session_ended`.
     pub fn end_session(&self, token: &str) {
         self.state().ended.insert(token.to_string());
+    }
+
+    /// From now on, the identity of `token` carries a commit mark (its session is `token`), so the hub runs the actor check
+    /// before each frame of its connection. Call it before the `hello`.
+    pub fn mark_session(&self, token: &str) {
+        self.state().marked.insert(token.to_string());
+    }
+
+    /// The actor of the marked session `token` may no longer act: the actor check refuses with `session_ended`.
+    pub fn end_actor(&self, token: &str) {
+        self.state().actors_gone.insert(token.to_string());
     }
 
     /// Disables `user`: each token of it is `user_disabled`.
@@ -163,8 +178,18 @@ impl Authenticator for TestAuthenticator {
             SessionKind::ApiToken => (Some(Scopes { read: true, write, admin: false }), Binding::ApiToken(token.to_string())),
             SessionKind::User | SessionKind::Impersonation => (None, Binding::Session(token.to_string())),
         };
-        // The sync tests have no auth guard, so a test identity carries no commit mark (a marked write needs the guard).
-        Ok(Identity { user: session_user(user.into(), role, kind, mfa), kind, mfa, scopes, binding, expires_at: None, mark: None })
+        // The sync tests have no auth guard, so a test identity carries no commit mark (a marked write needs the guard),
+        // unless the test asked for one with `mark_session` (for the actor check only).
+        let mark = self.state().marked.contains(token).then(|| ferrobase_data::CommitMark {
+            session: token.to_string(),
+            actor: test_id("admin").into(),
+            user: user.into(),
+        });
+        Ok(Identity { user: session_user(user.into(), role, kind, mfa), kind, mfa, scopes, binding, expires_at: None, mark })
+    }
+
+    fn check_actor(&self, mark: &ferrobase_data::CommitMark) -> Result<(), AuthRefusal> {
+        if self.state().actors_gone.contains(&mark.session) { Err(AuthRefusal::SessionEnded) } else { Ok(()) }
     }
 
     fn access_token(&self, binding: &Binding) -> Result<(String, i64), AuthRefusal> {
@@ -1223,6 +1248,132 @@ pub async fn start_with_aggregate_interval(schema_json: &str, interval: Duration
 pub async fn start_with_back_relation_rows(schema_json: &str, cap: usize) -> TestServer {
     let limits = Limits { expand: ExpandLimits { back_relation_rows: cap, ..ExpandLimits::default() }, ..Limits::default() };
     start_with_config(schema_json, HubConfig { limits, ..HubConfig::default() }).await
+}
+
+/// A gate that holds the calls of one function name of a [`FakeCalls`]: a call that reaches it waits until a test
+/// lets it pass. A test waits on the gate (an event), never on a time.
+#[derive(Clone)]
+pub struct Gate {
+    permits: Arc<tokio::sync::Semaphore>,
+    reached: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+impl Gate {
+    fn new() -> Gate {
+        Gate { permits: Arc::new(tokio::sync::Semaphore::new(0)), reached: Arc::new(tokio::sync::watch::Sender::new(0)) }
+    }
+
+    /// Lets one waiting call pass (or the next one to come).
+    pub fn release(&self) {
+        self.permits.add_permits(1);
+    }
+
+    /// Lets each call pass, those that wait and those that come.
+    pub fn open(&self) {
+        self.permits.add_permits(tokio::sync::Semaphore::MAX_PERMITS / 2);
+    }
+
+    /// Waits until `n` calls have reached the gate (with `HANG_GUARD` as the limit of a hang).
+    ///
+    /// # Panics
+    ///
+    /// When they do not come within `HANG_GUARD`.
+    pub async fn wait_reached(&self, n: usize) {
+        let mut reached = self.reached.subscribe();
+        let waiting = reached.wait_for(|count| *count >= n);
+        if tokio::time::timeout(HANG_GUARD, waiting).await.is_err() {
+            panic!("{n} calls did not reach the gate");
+        }
+    }
+
+    async fn pass(&self) {
+        self.reached.send_modify(|count| *count += 1);
+        if let Ok(permit) = self.permits.acquire().await {
+            permit.forget();
+        }
+    }
+}
+
+/// The record of a [`FakeCalls`]: one entry for each call it ran.
+#[derive(Default)]
+struct FakeState {
+    answers: BTreeMap<String, (crate::calls::FunctionScope, crate::calls::CallAnswer)>,
+    gates: BTreeMap<String, Gate>,
+    requests: Vec<(String, String, Value)>,
+    users: Vec<String>,
+}
+
+/// A call service for tests: a function has a name, a scope and a fixed answer, and can have a [`Gate`]. It records each
+/// request that it runs, without the token.
+#[derive(Default)]
+pub struct FakeCalls {
+    state: Mutex<FakeState>,
+}
+
+impl FakeCalls {
+    /// A service with no function.
+    #[must_use]
+    pub fn new() -> Arc<FakeCalls> {
+        Arc::new(FakeCalls::default())
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, FakeState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Makes the function `name` with `scope`, which answers `answer` to each call.
+    pub fn answer(&self, name: &str, scope: crate::calls::FunctionScope, answer: crate::calls::CallAnswer) {
+        self.state().answers.insert(name.to_string(), (scope, answer));
+    }
+
+    /// The gate of the function `name`: its calls wait at it, after they are recorded.
+    #[must_use]
+    pub fn gate(&self, name: &str) -> Gate {
+        self.state().gates.entry(name.to_string()).or_insert_with(Gate::new).clone()
+    }
+
+    /// Each request that ran: (name, call id, args), in order.
+    #[must_use]
+    pub fn requests(&self) -> Vec<(String, String, Value)> {
+        self.state().requests.clone()
+    }
+
+    /// The user id of each request that ran, in the order of [`FakeCalls::requests`].
+    #[must_use]
+    pub fn request_users(&self) -> Vec<String> {
+        self.state().users.clone()
+    }
+}
+
+impl crate::calls::Calls for FakeCalls {
+    fn function(&self, name: &str) -> Option<crate::calls::FunctionScope> {
+        self.state().answers.get(name).map(|(scope, _)| *scope)
+    }
+
+    fn call(&self, request: crate::calls::CallRequest) -> crate::calls::CallFuture {
+        let (gate, answer) = {
+            let mut state = self.state();
+            state.requests.push((request.name.clone(), request.call_id.clone(), request.args.clone()));
+            state.users.push(request.user.id.as_str().to_string());
+            (state.gates.get(&request.name).cloned(), state.answers.get(&request.name).map(|(_, answer)| answer.clone()))
+        };
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.pass().await;
+            }
+            answer.unwrap_or_else(|| crate::calls::CallAnswer {
+                outcome: Err(crate::protocol::ErrorBody::new("unknown_function", "this server has no function with that name".into())),
+                seq: None,
+            })
+        })
+    }
+}
+
+/// Like `start`, with `calls` as the call service of the hub.
+pub async fn start_with_calls(schema_json: &str, calls: Arc<dyn crate::calls::Calls>) -> TestServer {
+    let server = start(schema_json).await;
+    server.hub.attach_calls(calls);
+    server
 }
 
 /// Like `start`, with the writer's clock `clock` and the tombstone retention `tombstone_retention`, for a

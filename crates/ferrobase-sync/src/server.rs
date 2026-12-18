@@ -72,12 +72,14 @@ use tokio_tungstenite::{
     },
 };
 use tracing::{Instrument, Span, field::Empty};
+use zeroize::Zeroizing;
 
 use crate::{
     aggregates::{LiveAggregate, Rerun, rerun_result},
     auth::{
         AuthRefusal, Authenticator, Binding, CLOSE_AUTH, CLOSE_SESSION_CHANGED, CLOSE_SESSION_ENDED, Identity, Scopes, SessionKind, Sockets,
     },
+    calls::{CallAnswer, CallRequest, Calls, FunctionScope, NoCalls},
     expand::{changed_links, expanded, split},
     keys::{FIELD_NAME_MESSAGE, KeySet, Refused, SetLimits, check_lists, field_name_ok, parse_values},
     limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
@@ -544,6 +546,8 @@ pub struct Hub {
     /// The server code of the app: the guards and hooks of a client batch run on it. `NoServerCode` until
     /// `attach_server_code`.
     server_code: RwLock<Arc<dyn ServerCode>>,
+    /// The call service: it finds a function and runs a `call`. `NoCalls` until `attach_calls`.
+    calls: RwLock<Arc<dyn Calls>>,
     /// The closing budget: one permit for each socket that sends its close frame or drains
     /// (`Limits::max_closing_sockets`). A socket that finds none is dropped at once.
     close_places: Arc<Semaphore>,
@@ -756,6 +760,7 @@ impl Hub {
             authenticator: OnceLock::new(),
             timer: OnceLock::new(),
             server_code: RwLock::new(Arc::new(NoServerCode)),
+            calls: RwLock::new(Arc::new(NoCalls)),
             stop: watch::Sender::new(None),
             tasks: Mutex::new(JoinSet::new()),
         })
@@ -765,6 +770,17 @@ impl Hub {
     /// server code that it had.
     pub fn attach_server_code(&self, code: Arc<dyn ServerCode>) {
         *self.server_code.write().unwrap_or_else(std::sync::PoisonError::into_inner) = code;
+    }
+
+    /// The call service of this hub. With none, no function exists and each `call` is `unknown_function`. A call that
+    /// started before the change keeps the service that it had.
+    pub fn attach_calls(&self, calls: Arc<dyn Calls>) {
+        *self.calls.write().unwrap_or_else(std::sync::PoisonError::into_inner) = calls;
+    }
+
+    /// The call service now.
+    fn calls(&self) -> Arc<dyn Calls> {
+        self.calls.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// The server code now.
@@ -1767,6 +1783,9 @@ pub(crate) struct Session {
     pub(crate) scopes: Option<Scopes>,
     /// The mark of each write of an impersonation session (1c spec section 21); `None` else.
     pub(crate) mark: Option<CommitMark>,
+    /// The `hello` token. The socket closes at the token's expiry, so it is valid for the life of the connection: a call
+    /// takes it for the recheck of the caller before each of its writes (the check of the routes).
+    pub(crate) token: Zeroizing<String>,
     /// The highest commit number that this connection has seen or that `ready` covered.
     pub(crate) last_commit: u64,
     /// The sequence number of `ready`. A `since` at or above it came from a frame of this connection, so it
@@ -2076,6 +2095,11 @@ pub(crate) struct Connection {
     pub(crate) closing: bool,
     /// Set when the task must send a close frame with this code and reason after its frames, and then end.
     close_with: Option<(u16, &'static str)>,
+    /// The calls in flight, each with its call id. The drop of the connection drops the set, which aborts them: the
+    /// answer is lost, and the writes that committed stay (spec 8.2 step 9).
+    calls: JoinSet<(String, CallAnswer)>,
+    /// The ids of the calls in `calls`: an id is in use until its answer is taken.
+    call_ids: HashSet<String>,
     /// The places of the connection in the limits: the socket's from the upgrade, the user's from `hello`.
     places: Places,
     /// The place of the closing budget, from the close frame until the socket is dropped (`close`).
@@ -2629,16 +2653,98 @@ impl Connection {
                 let span = tracing::debug_span!("write", id = %id, ops = ops.len(), request_id = Empty, seq = Empty, code = Empty);
                 self.write(id, key, ops).instrument(span).await
             }
-            ClientMessage::Call { id, .. } => {
-                vec![ServerMessage::CallResult {
-                    id,
-                    ok: false,
-                    value: None,
-                    seq: None,
-                    error: Some(ErrorBody::new("unknown_function", "this server has no function with that name".into())),
-                }]
+            ClientMessage::Call { id, name, args } => {
+                // The arguments are never logged; the id and the name are the client's text, cut and quoted.
+                let span = tracing::debug_span!("call", id = %id, name = %shown(&name), request_id = Empty, code = Empty);
+                span.in_scope(|| self.call(id, name, args))
             }
         }
+    }
+
+    /// The refusal of a `call` after the checks of the frame, as a `callResult` with `ok: false` and the call's id.
+    fn call_refusal(id: String, code: &str, message: &str) -> Vec<ServerMessage> {
+        record_failure(code, message);
+        vec![ServerMessage::CallResult { id, ok: false, value: None, seq: None, error: Some(ErrorBody::new(code, message.to_string())) }]
+    }
+
+    /// A `call` (spec 8.2 steps 1-4, plan rulings 3 and 13): the id must be free, the function must exist, the scopes of
+    /// the connection must allow its scope, and fewer than `max_calls_in_flight` calls may run; then the call service
+    /// runs it, and its answer comes through `serve`. The scope check comes before a place is taken. The connection does
+    /// not wait for the call: it stays free for other frames.
+    fn call(&mut self, id: String, name: String, args: serde_json::Value) -> Vec<ServerMessage> {
+        let Some(session) = self.session.as_ref() else {
+            return vec![error("not_ready", "send hello first", Some(id))];
+        };
+        if self.call_ids.contains(&id) {
+            return Connection::call_refusal(id, "id_in_use", "a call with this id has no answer yet");
+        }
+        let calls = self.hub.calls();
+        let Some(scope) = calls.function(&name) else {
+            return Connection::call_refusal(id, "unknown_function", "this server has no function with that name");
+        };
+        if scope == FunctionScope::Write && session.scopes.is_some_and(|scopes| !scopes.write) {
+            return Connection::call_refusal(id, "not_allowed", "the API token of this connection has no scope write");
+        }
+        if self.call_ids.len() >= self.hub.limits.max_calls_in_flight {
+            return Connection::call_refusal(id, "too_many_calls", "too many calls are running: wait for an answer");
+        }
+        let request_id = request_id();
+        Span::current().record("request_id", request_id.as_str());
+        let request = CallRequest {
+            name,
+            args,
+            call_id: id.clone(),
+            request_id,
+            user: session.user.clone(),
+            scopes: session.scopes,
+            mark: session.mark.clone(),
+            token: session.token.clone(),
+        };
+        // A panic of the call future is caught here: the client gets `server_error` with a fixed message.
+        let running = std::panic::AssertUnwindSafe(calls.call(request)).catch_unwind();
+        self.call_ids.insert(id.clone());
+        self.calls.spawn(
+            async move {
+                let answer = running.await.unwrap_or_else(|_| {
+                    tracing::error!(call = %shown(&id), "the future of a call panicked");
+                    CallAnswer { outcome: Err(ErrorBody::new("server_error", "the function failed".into())), seq: None }
+                });
+                (id, answer)
+            }
+            .in_current_span(),
+        );
+        Vec::new()
+    }
+
+    /// The `callResult` of a call that ended: the answer of the call service, or `result_too_large` when the frame is over
+    /// `max_frame_bytes` (the commit sequence stays in the error: the call wrote).
+    fn call_result(&mut self, ended: Result<(String, CallAnswer), tokio::task::JoinError>) -> Vec<ServerMessage> {
+        let (id, answer) = match ended {
+            Ok(ended) => ended,
+            Err(failure) => {
+                // Only an abort ends a task with no answer, and only the drop of the set aborts: the call future's own
+                // panic is caught in `call`. The id is not known here.
+                tracing::error!(cancelled = failure.is_cancelled(), "a call task ended with no answer");
+                return Vec::new();
+            }
+        };
+        self.call_ids.remove(&id);
+        let seq = answer.seq;
+        let frame = match answer.outcome {
+            Ok(value) => ServerMessage::CallResult { id: id.clone(), ok: true, value: Some(value), seq, error: None },
+            Err(mut body) => {
+                body.seq = seq;
+                ServerMessage::CallResult { id: id.clone(), ok: false, value: None, seq: None, error: Some(body) }
+            }
+        };
+        let size = serde_json::to_string(&frame).map_or(usize::MAX, |text| text.len());
+        if size <= self.hub.limits.max_frame_bytes {
+            return vec![frame];
+        }
+        let mut body = ErrorBody::new("result_too_large", "the answer of the function does not fit in a frame".into());
+        body.seq = seq;
+        record_failure("result_too_large", &body.message);
+        vec![ServerMessage::CallResult { id, ok: false, value: None, seq: None, error: Some(body) }]
     }
 
     /// The connection joins the hub before it reads the sequence number, so no commit can fall in
@@ -2675,6 +2781,7 @@ impl Connection {
         // A revoke between the read of the session and the join of the index finds no connection: the count of revokes,
         // read before the session and again at the join, shows it (1c spec section 9.4).
         let revokes = self.hub.revokes();
+        let kept_token = Zeroizing::new(token.clone());
         let (mut user, mut kind, mut mfa, mut scopes, binding, mut expires_at, mut mark) = match self.identity_of(token.clone()).await {
             Ok(identity) => identity_parts(identity),
             Err(refusal) => return refusal,
@@ -2746,6 +2853,7 @@ impl Connection {
             binding,
             scopes,
             mark,
+            token: kept_token,
             last_commit: seq,
             ready_seq: seq,
             resumed,
@@ -2841,10 +2949,17 @@ impl Connection {
             Ok(Err(refusal)) => refusal,
             Err(failure) => AuthRefusal::Storage(failure.to_string()),
         };
-        let mut answer = self.refuse_auth(&refusal, Some(id));
+        let mut answer = self.refuse_auth(&refusal, Some(id.clone()));
+        let is_call = matches!(message, ClientMessage::Call { .. });
         for frame in &mut answer {
-            if let ServerMessage::Error { n, .. } = frame {
-                *n = keys_n;
+            match frame {
+                // A refused `call` is a `callResult`, as each refusal after the checks of the frame (plan 2d-1 rulings).
+                ServerMessage::Error { code, message, .. } if is_call => {
+                    let body = ErrorBody::new(code, std::mem::take(message));
+                    *frame = ServerMessage::CallResult { id: id.clone(), ok: false, value: None, seq: None, error: Some(body) };
+                }
+                ServerMessage::Error { n, .. } => *n = keys_n,
+                _ => {}
             }
         }
         Some(answer)
@@ -4322,6 +4437,8 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         queued_frames: VecDeque::new(),
         closing: false,
         close_with: None,
+        calls: JoinSet::new(),
+        call_ids: HashSet::new(),
         places: Places { socket: Some(slot), user: None },
         close_place: None,
         expiry: None,
@@ -4460,6 +4577,9 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
                     Some(Ok(Message::Binary(_))) => vec![error("invalid_message", "send text frames", None)],
                     Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
                 }
+            }
+            Some(ended) = connection.calls.join_next(), if !connection.calls.is_empty() => {
+                connection.call_result(ended)
             }
             Some(commit) = next_commit(&mut connection.commits) => {
                 // `Hub::unread_commits` changed.
