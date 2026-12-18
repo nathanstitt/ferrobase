@@ -273,6 +273,8 @@ pub const AUTH_GUARD: AuthGuard = AuthGuard {
     triggers: PRIVATE_OBJECTS,
     // The table of the trigger `app_passwords_revoke` (plan dav-1a, ruling 11; review I1 of Task 2).
     trigger_tables: &["app_passwords"],
+    // The trigger matches the secret by the id of the row, and the change by its user (review R2-1 of Task 2).
+    trigger_columns: &[("app_passwords", "id"), ("app_passwords", "user")],
 };
 
 /// Drops each trigger on a private table: `install` makes none, so a migration made it, and it would run with the rights

@@ -422,6 +422,7 @@ const GUARD: ferrobase_data::AuthGuard = ferrobase_data::AuthGuard {
     marks_table: "_marks",
     triggers: &[],
     trigger_tables: &[],
+    trigger_columns: &[],
 };
 
 /// Ruling 3 of the merge of 3a into 1c: the writes of an `after` hook of an impersonation write carry its mark, so

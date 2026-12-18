@@ -24,6 +24,7 @@ const GUARD: AuthGuard = AuthGuard {
     marks_table: "_marks",
     triggers: &[],
     trigger_tables: &[],
+    trigger_columns: &[],
 };
 
 const PRIVATE_DDL: &str = r#"

@@ -687,6 +687,104 @@ fn the_app_password_trigger_and_its_table_are_kept_outside_the_scope() {
     assert_eq!(app_password_triggers(&db), ["app_passwords_revoke"]);
 }
 
+/// The id of a row of `app_passwords` in the tests of review R2-1: a ULID, as raw SQL wants.
+const AP1: &str = "01HF7YAT00K0JMG9N5V0GNNAP1";
+
+/// The `user` of the row [`AP1`] of `app_passwords`, `None` when the row is gone.
+fn ap1_user(db: &Database) -> Option<String> {
+    db.auth_read(|c| {
+        use rusqlite::OptionalExtension as _;
+        c.query_row("SELECT user FROM app_passwords WHERE id = ?1", [AP1], |r| r.get(0)).optional()
+    })
+    .expect("read")
+}
+
+/// Plan dav-1a, Task 2, review R2-1: outside the scope no statement sets `app_passwords.id` or `app_passwords.user`.
+/// The trigger matches the secret by the id of the deleted row: a row whose id changed would leave the old secret live
+/// with no row to delete. Refused for `with_writer` and for raw SQL of server code (`db.sql`), also through an upsert.
+/// The twins: an update of the other columns passes on both paths, and a system write (the scope) sets `last_used`.
+#[test]
+fn the_id_and_user_of_an_app_password_are_fixed_outside_the_scope() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    let (mallory, root) = (id("mallory"), id("root"));
+    raw(&db, "INSERT INTO app_passwords (id, user, name, scopes, created) VALUES (?1, ?2, 'a phone', 'dav', 1)", &[AP1, &mallory])
+        .expect("a raw insert of a row");
+    let writer: [(&'static str, Vec<&str>, &str); 4] = [
+        ("UPDATE app_passwords SET id = '01HF7YAT00K0JMG9N5V0GNNAP2' WHERE id = ?1", vec![AP1], "app_passwords.id"),
+        ("UPDATE \"APP_PASSWORDS\" SET \"ID\" = '01HF7YAT00K0JMG9N5V0GNNAP2' WHERE id = ?1", vec![AP1], "app_passwords.id"),
+        ("UPDATE app_passwords SET user = ?1 WHERE id = ?2", vec![root.as_str(), AP1], "app_passwords.user"),
+        (
+            "INSERT INTO app_passwords (id, user, name, scopes, created) VALUES (?1, ?2, 'x', 'dav', 1) \
+             ON CONFLICT (id) DO UPDATE SET id = '01HF7YAT00K0JMG9N5V0GNNAP3'",
+            vec![AP1, mallory.as_str()],
+            "app_passwords.id",
+        ),
+    ];
+    for (sql, params, name) in writer {
+        let error = raw(&db, sql, &params).err().unwrap_or_default().to_ascii_lowercase();
+        assert!(error.contains("auth guard") && error.contains(name), "{sql} is refused: {error:?}");
+    }
+    // Raw SQL: the raw layer refuses a change of the id of any collection row already; the guard refuses `user`.
+    for (sql, params, refusal) in [
+        (
+            "UPDATE app_passwords SET id = '01HF7YAT00K0JMG9N5V0GNNAP2' WHERE id = ?",
+            vec![AP1],
+            "raw sql cannot update the column \"id\" of \"app_passwords\"",
+        ),
+        (
+            "UPDATE app_passwords SET user = ? WHERE id = ?",
+            vec![root.as_str(), AP1],
+            "the auth guard refuses the use of app_passwords.user",
+        ),
+    ] {
+        let error = server_sql(&db, sql, &params).err().unwrap_or_default().to_ascii_lowercase();
+        assert!(error.contains(refusal), "raw SQL {sql} is refused: {error:?}");
+    }
+    assert_eq!(ap1_user(&db), Some(mallory.clone()), "the row keeps its id and its user");
+    // The twins.
+    raw(&db, "UPDATE app_passwords SET name = 'renamed', last_used = 5 WHERE id = ?1", &[AP1]).expect("an update of other columns");
+    assert_eq!(server_sql(&db, "UPDATE app_passwords SET name = 'again' WHERE id = ?", &[AP1]), Ok(0), "raw SQL sets the name");
+    let op = Op::Update {
+        collection: ferrobase_data::CollectionName::parse("app_passwords").expect("name"),
+        id: AP1.to_string().into(),
+        set: [("last_used".to_string(), Value::Int(9))].into_iter().collect(),
+    };
+    db.system_write(vec![op], |_| Ok::<(), WriteError>(())).expect("the scope sets last_used");
+    let (name, used): (String, i64) = db
+        .auth_read(|c| c.query_row("SELECT name, last_used FROM app_passwords WHERE id = ?1", [AP1], |r| Ok((r.get(0)?, r.get(1)?))))
+        .expect("read");
+    assert_eq!((name.as_str(), used), ("again", 9));
+}
+
+/// Plan dav-1a, Task 2, review R2-2: outside the scope no statement makes a temp table or a view with the name of a
+/// table of `trigger_tables`: an unqualified read or delete on the writer would then use it, not the table of the
+/// trigger. The twins: a temp table and a view with other names pass.
+#[test]
+fn no_object_takes_the_name_of_app_passwords_outside_the_scope() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    for sql in [
+        "CREATE TEMP TABLE app_passwords (id TEXT, user TEXT)",
+        "CREATE TEMP TABLE \"APP_PASSWORDS\" (id TEXT)",
+        "CREATE TEMP VIEW app_passwords AS SELECT 1 AS id",
+        "CREATE VIEW temp.app_passwords AS SELECT 1 AS id",
+    ] {
+        let error = raw_batch(&db, sql).err().unwrap_or_default().to_ascii_lowercase();
+        assert!(error.contains("auth guard") && error.contains("app_passwords"), "{sql} is refused: {error:?}");
+    }
+    // Temp objects belong to one connection: the writer's.
+    let temp: i64 = db
+        .with_writer(|c| {
+            c.query_row("SELECT count(*) FROM sqlite_temp_schema WHERE name = 'app_passwords' COLLATE NOCASE", [], |r| r.get(0))
+        })
+        .expect("writer")
+        .expect("read");
+    assert_eq!(temp, 0, "no temp object has the name");
+    raw_batch(&db, "CREATE TEMP TABLE scratch (x TEXT); CREATE TEMP VIEW scratch_view AS SELECT 1 AS x").expect("other names pass");
+    raw_batch(&db, "DROP VIEW scratch_view; DROP TABLE scratch").expect("the clean-up");
+}
+
 /// Review 7, items 2 and 3: each name compare of the guard ignores ASCII case, as SQLite's names do.
 #[test]
 fn the_guard_compares_names_in_any_letter_case() {

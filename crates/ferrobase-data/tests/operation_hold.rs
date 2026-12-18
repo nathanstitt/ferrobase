@@ -80,6 +80,7 @@ const GUARD: AuthGuard = AuthGuard {
     marks_table: "_marks",
     triggers: &[],
     trigger_tables: &[],
+    trigger_columns: &[],
 };
 
 /// The migration of Q1: each step that B1 names, in the system scope after the guard.

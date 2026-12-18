@@ -35,6 +35,7 @@ const GUARD: AuthGuard = AuthGuard {
     marks_table: "_marks",
     triggers: &[],
     trigger_tables: &[],
+    trigger_columns: &[],
 };
 
 fn name(text: &str) -> PackageName {
