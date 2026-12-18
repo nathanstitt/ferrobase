@@ -642,9 +642,17 @@ async fn fresh_caller(outside: &Outside, parsed: &Parsed) -> Result<Option<Route
     );
     let (Some(recheck), true) = (recheck, needs && parsed.view != View::Global) else { return Ok(None) };
     let name = parsed.name.clone();
+    // A function call marks its record: the hub closes the socket of a caller that is gone also when the function catches
+    // the refusal and answers with a value.
+    let record = outside.seq.clone();
     blocking(move || {
         recheck.0.check().map_err(|gone| match gone {
-            CallerGone::Ended => error("session_ended", format!("{name}: the session of this request has ended")),
+            CallerGone::Ended => {
+                if let Some(record) = &record {
+                    record.mark_caller_gone();
+                }
+                error("session_ended", format!("{name}: the session of this request has ended"))
+            }
             CallerGone::Fault => error("server_busy", format!("{name}: the session of this request could not be read; send it again")),
         })
     })

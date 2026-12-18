@@ -63,6 +63,18 @@ pub struct CallAnswer {
     pub outcome: Result<serde_json::Value, ErrorBody>,
     /// The largest commit sequence of the call; `None` when it wrote nothing.
     pub seq: Option<u64>,
+    /// True when a recheck of the call found its caller gone: the hub closes the connection with 4003 after the answer.
+    /// The hub reads this mark, not the error code: a function can catch the refusal and answer a value, and it can throw
+    /// the code `session_ended` itself.
+    pub session_ended: bool,
+}
+
+impl CallAnswer {
+    /// The answer of a call whose caller is still there: `outcome` with the sequence `seq`.
+    #[must_use]
+    pub fn of(outcome: Result<serde_json::Value, ErrorBody>, seq: Option<u64>) -> CallAnswer {
+        CallAnswer { outcome, seq, session_ended: false }
+    }
 }
 
 /// The future of a call.
@@ -88,7 +100,7 @@ impl Calls for NoCalls {
 
     fn call(&self, _request: CallRequest) -> CallFuture {
         Box::pin(async {
-            CallAnswer { outcome: Err(ErrorBody::new("unknown_function", "this server has no function with that name".into())), seq: None }
+            CallAnswer::of(Err(ErrorBody::new("unknown_function", "this server has no function with that name".into())), None)
         })
     }
 }

@@ -2721,7 +2721,7 @@ impl Connection {
             async move {
                 let answer = running.await.unwrap_or_else(|_| {
                     tracing::error!(call = %shown(&id), "the future of a call panicked");
-                    CallAnswer { outcome: Err(ErrorBody::new("server_error", "the function failed".into())), seq: None }
+                    CallAnswer::of(Err(ErrorBody::new("server_error", "the function failed".into())), None)
                 });
                 (id, answer)
             }
@@ -2742,7 +2742,7 @@ impl Connection {
                 return Vec::new();
             }
         };
-        let seq = answer.seq;
+        let (seq, session_ended) = (answer.seq, answer.session_ended);
         let frame = match answer.outcome {
             Ok(value) => ServerMessage::CallResult { id: id.clone(), ok: true, value: Some(value), seq, error: None },
             Err(mut body) => {
@@ -2759,10 +2759,11 @@ impl Connection {
             record_failure("result_too_large", &body.message);
             ServerMessage::CallResult { id: id.clone(), ok: false, value: None, seq: None, error: Some(body) }
         };
-        // The caller of the call is gone (the recheck before a write failed): the connection closes with 4003 after this
-        // answer (spec 8.2 step 6), also when no revoke reached the hub. The answer does not wait for its commit frame: this
-        // connection closes, and the client stops with its session.
-        let session_ended = matches!(&frame, ServerMessage::CallResult { error: Some(body), .. } if body.code == "session_ended");
+        // The caller of the call is gone (a recheck before a write failed): the connection closes with 4003 after this
+        // answer (spec 8.2 step 6), also when no revoke reached the hub, and whatever the answer is (the function can catch
+        // the refusal, and its answer can be too large). The mark decides, not the code: a function can throw the code
+        // `session_ended` itself. The answer does not wait for its commit frame: this connection closes, and the client
+        // stops with its session.
         if session_ended {
             self.close_with = Some((CLOSE_SESSION_ENDED, "session_ended"));
         }

@@ -1361,7 +1361,7 @@ impl FakeCalls {
         action: impl Fn() -> crate::calls::CallAnswer + Send + Sync + 'static,
     ) {
         let mut state = self.state();
-        state.answers.insert(name.to_string(), (scope, crate::calls::CallAnswer { outcome: Ok(Value::Null), seq: None }));
+        state.answers.insert(name.to_string(), (scope, crate::calls::CallAnswer::of(Ok(Value::Null), None)));
         state.actions.insert(name.to_string(), Arc::new(action));
     }
 
@@ -1407,9 +1407,9 @@ impl crate::calls::Calls for FakeCalls {
             if let Some(action) = action {
                 return action();
             }
-            answer.unwrap_or_else(|| crate::calls::CallAnswer {
-                outcome: Err(crate::protocol::ErrorBody::new("unknown_function", "this server has no function with that name".into())),
-                seq: None,
+            answer.unwrap_or_else(|| {
+                let refusal = crate::protocol::ErrorBody::new("unknown_function", "this server has no function with that name".into());
+                crate::calls::CallAnswer::of(Err(refusal), None)
             })
         })
     }

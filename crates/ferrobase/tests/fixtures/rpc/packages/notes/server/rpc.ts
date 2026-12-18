@@ -29,6 +29,27 @@ rpc.define('notes.slow', async (args: { gate: string; title: string }, ctx) => {
     return { id: row.id }
 })
 
+// Waits at the gate, then writes and ignores a refusal of the write: a caller that is gone at the gate gets no row, and
+// the function answers with a value all the same.
+rpc.define('notes.swallow', async (args: { gate: string; title: string }, ctx) => {
+    await __test.wait(args.gate)
+    try {
+        await ctx.db.create('notes/notes', { title: args.title })
+    } catch {
+        // The refusal is ignored on purpose.
+    }
+    return 'swallowed'
+})
+
+// Throws an error with the code `session_ended` itself, with no recheck that failed: the caller is still there. The error
+// has the name of an error of the runtime, so its code reaches the answer.
+rpc.define('notes.throwEnded', async () => {
+    const error = new Error('a function can throw this code') as Error & { code: string }
+    error.name = 'FerrobaseError'
+    error.code = 'session_ended'
+    throw error
+})
+
 // Waits at the gate, and has no write: it answers after the gate opens.
 rpc.define('notes.hold', async (args: { gate: string }) => {
     await __test.wait(args.gate)

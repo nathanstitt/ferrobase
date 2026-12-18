@@ -242,6 +242,45 @@ async fn a_session_that_ends_during_a_call() {
     assert_eq!(client.close_before_pong().await, Some(4003), "the socket closes with 4003");
 }
 
+/// S3, the swallow twin: a function that catches the refusal of its write and returns a value cannot keep the socket of a
+/// caller that is gone. The recheck marks the call, the answer is `session_ended`, nothing is written, and the socket closes
+/// with 4003. The twin: with a session that stays, the same function writes, answers its value, and the socket stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_function_that_swallows_session_ended_does_not_keep_the_socket() {
+    let scene = Scene::usual().await;
+    let (stays, leaves) = (session_of("sw-stays"), session_of("sw-leaves"));
+    let mut twin = scene.connect_with(&stays).await;
+    twin.send(call("t1", "notes.swallow", &json!({ "gate": "sw-stays", "title": "kept" }))).await;
+    scene.at_gate("sw-stays").await;
+    scene.open("sw-stays");
+    let (answer, _) = result_of(&mut twin, "t1").await;
+    assert_eq!((answer["ok"].as_bool(), &answer["value"]), (Some(true), &json!("swallowed")), "{answer}");
+    assert_eq!(scene.rows("kept"), 1);
+    twin.expect_nothing_before_pong().await;
+
+    let mut client = scene.connect_with(&leaves).await;
+    client.send(call("c1", "notes.swallow", &json!({ "gate": "sw-leaves", "title": "swallowed" }))).await;
+    scene.at_gate("sw-leaves").await;
+    scene.built.server.authenticator.end_session(&leaves);
+    scene.open("sw-leaves");
+    let (answer, _) = result_of(&mut client, "c1").await;
+    assert_eq!(error_code(&answer), "session_ended", "{answer}");
+    assert_eq!(scene.rows("swallowed"), 0, "a caller that is gone cannot write");
+    assert_eq!(client.close_before_pong().await, Some(4003), "the socket closes with 4003");
+}
+
+/// The close follows the recheck, not the code: a function that throws `session_ended` itself, while its caller is still
+/// there, gets that error as its answer, and the socket stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_function_that_throws_session_ended_keeps_the_socket() {
+    let scene = Scene::usual().await;
+    let mut alice = scene.alice().await;
+    alice.send(call("c1", "notes.throwEnded", &json!(null))).await;
+    let (answer, _) = result_of(&mut alice, "c1").await;
+    assert_eq!(error_code(&answer), "session_ended", "{answer}");
+    alice.expect_nothing_before_pong().await;
+}
+
 /// S3, the fault twin: the recheck of a write cannot read the session (a storage fault of the authenticator). That says
 /// nothing about the caller, so the write is refused with `server_busy`, nothing is written, and the socket stays open: a
 /// ping after the answer gets its pong. A close with 4003 would end a session that the client does not reconnect.

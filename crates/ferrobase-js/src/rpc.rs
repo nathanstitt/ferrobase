@@ -5,7 +5,7 @@
 //! (step 9). `ctx.db` acts for the caller and each write, begin and commit of the call runs the caller's recheck, as a
 //! route does. The commit sequence of the call (step 7) is the largest sequence of each commit that the call made.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use ferrobase_data::{Origin, PackageName};
@@ -71,11 +71,15 @@ pub struct FunctionFound {
     pub hold: Option<Arc<RouteHold>>,
 }
 
-/// The commit sequence of one call: the largest sequence of each commit that the call made (spec 8.2 step 7). The call
-/// holds one `Arc` of it, so it is no state of the process. Each sequence that it records is one of a commit that the
-/// writer published, so the hub sends the commit frame of it to each connection.
+/// The record of one call: its commit sequence, the largest sequence of each commit that the call made (spec 8.2 step 7),
+/// and the mark of a caller that a recheck found gone. The call holds one `Arc` of it, so it is no state of the process.
+/// Each sequence that it records is one of a commit that the writer published, so the hub sends the commit frame of it to
+/// each connection.
 #[derive(Debug, Default)]
-pub struct CallSeq(AtomicU64);
+pub struct CallSeq {
+    seq: AtomicU64,
+    caller_gone: AtomicBool,
+}
 
 impl CallSeq {
     /// A record with no commit.
@@ -86,16 +90,27 @@ impl CallSeq {
 
     /// Records the sequence of a commit of the call.
     pub fn record(&self, seq: u64) {
-        self.0.fetch_max(seq, Ordering::SeqCst);
+        self.seq.fetch_max(seq, Ordering::SeqCst);
     }
 
     /// The largest sequence recorded; `None` when the call made no commit. A commit never has the sequence 0.
     #[must_use]
     pub fn get(&self) -> Option<u64> {
-        match self.0.load(Ordering::SeqCst) {
+        match self.seq.load(Ordering::SeqCst) {
             0 => None,
             seq => Some(seq),
         }
+    }
+
+    /// Marks the caller of the call as gone: a recheck before a write found that its session ended.
+    pub fn mark_caller_gone(&self) {
+        self.caller_gone.store(true, Ordering::SeqCst);
+    }
+
+    /// True when a recheck of the call found its caller gone ([`CallSeq::mark_caller_gone`]).
+    #[must_use]
+    pub fn caller_gone(&self) -> bool {
+        self.caller_gone.load(Ordering::SeqCst)
     }
 }
 
@@ -119,6 +134,8 @@ pub struct RpcAnswer {
     pub value: Value,
     /// The largest sequence of the commits of the call; `None` when the call made none.
     pub seq: Option<u64>,
+    /// True when a recheck of the call found its caller gone: the function caught the refusal and returned a value.
+    pub session_ended: bool,
 }
 
 /// The answer of a call that failed. `seq` is the largest sequence of the commits that the call made before it failed.
@@ -135,6 +152,9 @@ pub struct RpcFailure {
     pub error: Box<CallError>,
     /// The largest sequence of the commits of the call.
     pub seq: Option<u64>,
+    /// True when a recheck of the call found its caller gone, whatever error the function threw. The error code alone does
+    /// not tell it: a function can throw the code `session_ended` itself.
+    pub session_ended: bool,
 }
 
 fn refusal(code: &str, message: &str) -> RpcFailure {
@@ -147,6 +167,7 @@ fn refusal(code: &str, message: &str) -> RpcFailure {
             stack: String::new(),
         }),
         seq: None,
+        session_ended: false,
     }
 }
 
@@ -181,7 +202,7 @@ fn normalized(error: CallError) -> CallError {
 #[must_use]
 pub fn thrown_failure(code: &str, message: &str, field: Option<String>, reason: Option<String>, seq: Option<u64>) -> RpcFailure {
     let thrown = CallError::Thrown { code: Some(code.to_string()), reason, field, message: message.to_string(), stack: String::new() };
-    RpcFailure { error: Box::new(normalized(thrown)), seq }
+    RpcFailure { error: Box::new(normalized(thrown)), seq, session_ended: false }
 }
 
 impl Pool {
@@ -236,18 +257,18 @@ impl Pool {
         let started = Instant::now();
         let result = trace.instrument(place.run(call)).await;
         record_end(&span, started, Outcome::of_result(&result));
-        let seq = seq.get();
+        let (session_ended, seq) = (seq.caller_gone(), seq.get());
         match result {
             Ok(text) => match serde_json::from_str::<Value>(&text) {
-                Ok(value) => Ok(RpcAnswer { value, seq }),
+                Ok(value) => Ok(RpcAnswer { value, seq, session_ended }),
                 Err(cause) => {
                     tracing::error!(error = %cause, "rpc_failed: the result of a function is not JSON");
                     let thrown =
                         CallError::Thrown { code: None, reason: None, field: None, message: cause.to_string(), stack: String::new() };
-                    Err(RpcFailure { error: Box::new(normalized(thrown)), seq })
+                    Err(RpcFailure { error: Box::new(normalized(thrown)), seq, session_ended })
                 }
             },
-            Err(error) => Err(RpcFailure { error: Box::new(normalized(error)), seq }),
+            Err(error) => Err(RpcFailure { error: Box::new(normalized(error)), seq, session_ended }),
         }
     }
 }

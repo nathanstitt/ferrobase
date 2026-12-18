@@ -107,7 +107,7 @@ fn scope_of(scope: JsScope) -> FunctionScope {
 }
 
 fn refusal(code: &str, message: &str) -> CallAnswer {
-    CallAnswer { outcome: Err(ErrorBody::new(code, message.to_string())), seq: None }
+    CallAnswer::of(Err(ErrorBody::new(code, message.to_string())), None)
 }
 
 /// The text of the answer of a call that ran out of its limit.
@@ -172,21 +172,28 @@ async fn call_rust(
     // the writer has begun is waited for, so `seq` covers each commit of the call (spec 8.9).
     record.end().await;
     let seq = record.seq();
+    // A caller that a recheck found gone ends the call whatever the handler returned: a handler that swallowed the refusal
+    // cannot keep the socket open (the hub closes it for the mark of the answer).
+    if record.caller_gone() {
+        return gone_answer(seq);
+    }
     let failure = match ended {
-        // A caller that a recheck found gone ends the call whatever the handler returned: a handler that swallowed the
-        // refusal cannot keep the socket open (the hub closes it for this code).
-        _ if record.session_ended() => thrown_failure("session_ended", "the session of this call has ended", None, None, seq),
-        Ok(Ok(Ok(value))) => return CallAnswer { outcome: Ok(value), seq },
+        Ok(Ok(Ok(value))) => return CallAnswer::of(Ok(value), seq),
         Ok(Ok(Err(error))) => thrown_failure(&error.code, &error.message, error.field, error.reason, seq),
-        Ok(Err(_)) => {
-            return CallAnswer { outcome: Err(ErrorBody::new("timeout", TIMEOUT_MESSAGE.to_string())), seq };
-        }
+        Ok(Err(_)) => return CallAnswer::of(Err(ErrorBody::new("timeout", TIMEOUT_MESSAGE.to_string())), seq),
         Err(error) => {
             tracing::error!(%error, "rpc_failed: the task of a function of a Rust package did not end");
             thrown_failure("server_error", "the task of the function did not end", None, None, seq)
         }
     };
-    CallAnswer { outcome: Err(error_of(&failure)), seq }
+    CallAnswer::of(Err(error_of(&failure)), seq)
+}
+
+/// The answer of a call whose caller a recheck found gone: `session_ended`, with the mark that closes the connection, and
+/// the sequence of the commits that the call made before.
+fn gone_answer(seq: Option<u64>) -> CallAnswer {
+    let failure = thrown_failure("session_ended", "the session of this call has ended", None, None, seq);
+    CallAnswer { outcome: Err(error_of(&failure)), seq, session_ended: true }
 }
 
 /// Runs the function `found` of a JS package on `pool`.
@@ -201,9 +208,12 @@ async fn call_js(
     let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
     let identity = RouteIdentity { user, scopes, mark, recheck: Some(binding_recheck_of(authenticator, binding)) };
     match pool.rpc(found, RpcRequest { args, call_id, request_id, identity }, limits).await {
-        Ok(answer) => CallAnswer { outcome: Ok(answer.value), seq: answer.seq },
+        // A caller that a recheck found gone ends the call whatever the function returned or threw, as for a Rust function.
+        Ok(answer) if answer.session_ended => gone_answer(answer.seq),
+        Err(failure) if failure.session_ended => gone_answer(failure.seq),
+        Ok(answer) => CallAnswer::of(Ok(answer.value), answer.seq),
         // The hub puts the sequence of a failed call into the error body.
-        Err(failure) => CallAnswer { outcome: Err(error_of(&failure)), seq: failure.seq },
+        Err(failure) => CallAnswer::of(Err(error_of(&failure)), failure.seq),
     }
 }
 

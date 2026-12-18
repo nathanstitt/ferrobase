@@ -10,7 +10,6 @@
 //! records its commit sequence into the call.
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ferrobase_data::{CollectionName, Op, Origin, QueryError, Row, RowId, ServerCode, User, WriteClaim, WriteError, condition_from_str};
@@ -96,8 +95,8 @@ struct Pending {
 /// that [`CallRecord::seq`] after `end` covers each commit of the call.
 #[derive(Debug)]
 pub struct CallRecord {
+    /// The commit sequence of the call, and the mark of a caller that a recheck found gone.
     seq: CallSeq,
-    ended: AtomicBool,
     pending: Mutex<Pendings>,
     /// True once the call is over ([`CallRecord::end`] or [`CallRecord::abandon`] ran); [`RustCall::over`] waits on it.
     over: tokio::sync::watch::Sender<bool>,
@@ -117,7 +116,6 @@ impl CallRecord {
     pub fn new() -> Arc<CallRecord> {
         Arc::new(CallRecord {
             seq: CallSeq::default(),
-            ended: AtomicBool::new(false),
             pending: Mutex::new(Pendings::default()),
             over: tokio::sync::watch::channel(false).0,
         })
@@ -174,10 +172,10 @@ impl CallRecord {
     }
 
     /// True when a recheck of the caller found it gone. The service then answers `session_ended` whatever the handler
-    /// returned, so that a handler that swallows the refusal cannot keep the socket open.
+    /// returned, and marks the answer, so that a handler that swallows the refusal cannot keep the socket open.
     #[must_use]
-    pub fn session_ended(&self) -> bool {
-        self.ended.load(Ordering::SeqCst)
+    pub fn caller_gone(&self) -> bool {
+        self.seq.caller_gone()
     }
 }
 
@@ -200,7 +198,7 @@ impl CallInner {
         match tokio::task::spawn_blocking(move || recheck.0.check()).await {
             Ok(Ok(identity)) => Ok(identity),
             Ok(Err(CallerGone::Ended)) => {
-                self.record.ended.store(true, Ordering::SeqCst);
+                self.record.seq.mark_caller_gone();
                 Err(RustRpcError::new("session_ended", "the session of this call has ended"))
             }
             Ok(Err(CallerGone::Fault)) => {

@@ -22,7 +22,7 @@ const SCHEMA: &str = r#"{
 }"#;
 
 fn ok(value: Value, seq: Option<u64>) -> CallAnswer {
-    CallAnswer { outcome: Ok(value), seq }
+    CallAnswer::of(Ok(value), seq)
 }
 
 async fn serve(calls: &Arc<FakeCalls>) -> TestServer {
@@ -68,7 +68,7 @@ async fn a_call_gets_its_answer() {
 async fn an_ok_answer_carries_its_seq_and_a_failed_one_carries_it_in_the_error() {
     let calls = FakeCalls::new();
     calls.answer("notes.add", FunctionScope::Write, ok(json!(null), Some(7)));
-    let failed = CallAnswer { outcome: Err(ErrorBody::new("rejected", "no".into())), seq: Some(8) };
+    let failed = CallAnswer::of(Err(ErrorBody::new("rejected", "no".into())), Some(8));
     calls.answer("notes.fail", FunctionScope::Write, failed);
     let server = serve(&calls).await;
     // Commits 1 to 8 are seen before the connection starts, so no answer waits for a later commit.
@@ -257,28 +257,42 @@ async fn an_impersonation_call_whose_actor_ended_is_refused() {
     assert_eq!(calls.requests().len(), 1);
 }
 
-/// A session that ends while a call runs, with no revoke message to the hub: the call service answers `session_ended`
-/// (its recheck failed), and the hub closes the connection with 4003 after the answer (spec 8.2 step 6). The twin: another
-/// failure of a function does not close the connection.
+/// A session that ends while a call runs, with no revoke message to the hub: the call service marks the answer
+/// (`session_ended`: its recheck failed), and the hub closes the connection with 4003 after the answer (spec 8.2 step 6).
+/// The mark decides, not the answer: a marked answer with a value (a function that caught the refusal) and a marked answer
+/// too large for a frame close too. The twins: another failure of a function, and the code `session_ended` with no mark
+/// (a function threw it itself), do not close the connection.
 #[tokio::test]
-async fn a_call_that_ends_with_session_ended_closes_the_connection() {
+async fn a_call_whose_caller_is_gone_closes_the_connection() {
     let calls = FakeCalls::new();
-    let gone = CallAnswer { outcome: Err(ErrorBody::new("session_ended", "the session has ended".into())), seq: None };
-    calls.answer("notes.gone", FunctionScope::Write, gone);
-    let failed = CallAnswer { outcome: Err(ErrorBody::new("rejected", "no".into())), seq: None };
-    calls.answer("notes.fail", FunctionScope::Write, failed);
+    let marked = |outcome| CallAnswer { session_ended: true, ..CallAnswer::of(outcome, None) };
+    calls.answer("notes.gone", FunctionScope::Write, marked(Err(ErrorBody::new("session_ended", "the session has ended".into()))));
+    calls.answer("notes.swallowed", FunctionScope::Write, marked(Ok(json!("a value"))));
+    calls.answer("notes.large", FunctionScope::Write, marked(Ok(json!("x".repeat(2 * 1024 * 1024)))));
+    calls.answer("notes.fail", FunctionScope::Write, CallAnswer::of(Err(ErrorBody::new("rejected", "no".into())), None));
+    let thrown = CallAnswer::of(Err(ErrorBody::new("session_ended", "thrown by the function".into())), None);
+    calls.answer("notes.thrown", FunctionScope::Write, thrown);
     let server = serve(&calls).await;
     let mut twin = Client::connect(server.port, &test_id("alice")).await;
     twin.send(call("c1", "notes.fail")).await;
     assert_eq!(refusal(&twin.next().await, "c1"), "rejected");
-    twin.send(call("c2", "notes.fail")).await;
-    assert_eq!(refusal(&twin.next().await, "c2"), "rejected", "the connection stays open after a failed call");
+    twin.send(call("c2", "notes.thrown")).await;
+    assert_eq!(refusal(&twin.next().await, "c2"), "session_ended");
+    twin.send(call("c3", "notes.fail")).await;
+    assert_eq!(refusal(&twin.next().await, "c3"), "rejected", "the connection stays open after a failed call");
 
-    let mut client = Client::connect(server.port, &test_id("alice")).await;
-    client.send(call("c1", "notes.gone")).await;
-    assert_eq!(refusal(&client.next().await, "c1"), "session_ended");
-    // A ping that gets a pong shows an open connection: the assertion fails at once, with no wait for a close.
-    assert_eq!(client.close_before_pong().await, Some(4003), "the connection closes");
+    for (name, answered) in [("notes.gone", "session_ended"), ("notes.swallowed", "ok"), ("notes.large", "result_too_large")] {
+        let mut client = Client::connect(server.port, &test_id("alice")).await;
+        client.send(call("c1", name)).await;
+        let answer = client.next().await;
+        if answered == "ok" {
+            passed(&answer, "c1");
+        } else {
+            assert_eq!(refusal(&answer, "c1"), answered, "{name}");
+        }
+        // A ping that gets a pong shows an open connection: the assertion fails at once, with no wait for a close.
+        assert_eq!(client.close_before_pong().await, Some(4003), "{name}: the connection closes");
+    }
 }
 
 const ONE_NOTE: &str = "n0";
