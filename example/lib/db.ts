@@ -70,7 +70,7 @@ function openDb(userId: string) {
     // fallback, each topic shown). The loader keeps an answer for the session, and a failure only until the next `ready`
     // of the connection (a reconnect, or a new token): then the next help page asks again. A new sign-in opens a new Db.
     const helpValues = helpValuesLoader(serverUrl, () => auth.accessToken())
-    connection.onReady?.(() => helpValues.retry())
+    const stopHelpRetry = connection.onReady?.(() => helpValues.retry())
     const loadHelpValues = (): Promise<HelpValues> => helpValues.load()
 
     // The live search of the search box: the notes whose title holds every term of the text, newest first. The last term
@@ -92,7 +92,13 @@ function openDb(userId: string) {
         })
     )
 
-    return { userId, connection, context, loadHelpValues, writeQueue, notesCollection, authorsCollection, usersCollection, notesSearchCollection, publicCountCollection }
+    // Ends the Db: the listener of `ready` goes, then the connection closes.
+    const close = () => {
+        stopHelpRetry?.()
+        connection.close()
+    }
+
+    return { userId, connection, close, context, loadHelpValues, writeQueue, notesCollection, authorsCollection, usersCollection, notesSearchCollection, publicCountCollection }
 }
 
 let current: Db | null = null
@@ -103,14 +109,14 @@ let current: Db | null = null
  */
 export function dbFor(userId: string): Db {
     if (current?.userId === userId) return current
-    current?.connection.close()
+    current?.close()
     current = openDb(userId)
     return current
 }
 
 auth.subscribe(() => {
     if (auth.state !== 'signedOut' || current === null) return
-    current.connection.close()
+    current.close()
     current = null
 })
 
