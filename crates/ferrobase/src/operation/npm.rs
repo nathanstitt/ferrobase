@@ -302,12 +302,20 @@ pub(crate) async fn plan_npm(
 }
 
 /// The directory of the module tree of the package `package` of `plan`: the link `sources/<package>/<version>`.
-fn root_rows(plan: &NpmPlan) -> Vec<(&Chosen, &LockRow)> {
+///
+/// # Errors
+/// A chosen package that has no lock row, or a version that does not parse: never a silent skip.
+fn root_rows(plan: &NpmPlan) -> anyhow::Result<Vec<(&Chosen, &LockRow, NpmVersion)>> {
     plan.chosen
         .iter()
-        .filter_map(|each| {
-            let row = plan.rows.iter().find(|row| row.name == each.npm.as_str() && row.version == each.version.as_str())?;
-            Some((each, row))
+        .map(|each| {
+            let row = plan
+                .rows
+                .iter()
+                .find(|row| row.name == each.npm.as_str() && row.version == each.version.as_str())
+                .ok_or_else(|| anyhow::anyhow!("the plan has no lock row for {}@{}", each.npm.as_str(), each.version.as_str()))?;
+            let version = NpmVersion::parse(each.version.as_str()).map_err(|error| anyhow::anyhow!("{error}"))?;
+            Ok((each, row, version))
         })
         .collect()
 }
@@ -321,12 +329,10 @@ fn root_rows(plan: &NpmPlan) -> Vec<(&Chosen, &LockRow)> {
 pub(crate) fn scratch_npm(source: &NpmSource, plan: &NpmPlan) -> anyhow::Result<()> {
     let modules = Modules::open(source.data())?;
     // An entry that is there already is the live one (or an earlier scratch): nothing is replaced before the checks pass.
-    let alone: Vec<LockRow> = root_rows(plan)
+    let alone: Vec<LockRow> = root_rows(plan)?
         .into_iter()
-        .filter(|(each, _)| {
-            NpmVersion::parse(each.version.as_str()).is_ok_and(|version| !modules.package_dir(&each.npm, &version).exists())
-        })
-        .map(|(_, row)| LockRow { dependencies: "{}".to_string(), peers: "{}".to_string(), ..row.clone() })
+        .filter(|(each, _, version)| !modules.package_dir(&each.npm, version).exists())
+        .map(|(_, row, _)| LockRow { dependencies: "{}".to_string(), peers: "{}".to_string(), ..row.clone() })
         .collect();
     modules.materialize(source.store(), &alone, source.app())?;
     link_roots(&modules, plan)?;
@@ -336,8 +342,7 @@ pub(crate) fn scratch_npm(source: &NpmSource, plan: &NpmPlan) -> anyhow::Result<
 /// The link `sources/<package>/<version>` of each new npm package, and the directories that they name.
 fn link_roots(modules: &Modules, plan: &NpmPlan) -> anyhow::Result<Vec<(PackageName, PathBuf)>> {
     let mut linked = Vec::new();
-    for (each, _) in root_rows(plan) {
-        let version = NpmVersion::parse(each.version.as_str()).map_err(|error| anyhow::anyhow!("{error}"))?;
+    for (each, _, version) in root_rows(plan)? {
         let dir = modules.package_dir(&each.npm, &version);
         let link = modules.link_source(&each.package, each.version.as_str(), &dir)?;
         linked.push((each.package.clone(), link));
@@ -532,5 +537,55 @@ mod tests {
         assert_eq!(std::fs::metadata(&top).unwrap().ino(), top_ino, "the live entry was replaced");
         assert_eq!(std::fs::read_link(&link).unwrap(), target, "the live entry lost its dependency link");
         assert!(data.join("packages/sources/crmlib/1.0.0").exists(), "the source link is made");
+    }
+
+    fn private_tree() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        std::fs::create_dir_all(dir.path().join("app")).unwrap();
+        dir
+    }
+
+    /// A chosen package that the lock rows lack is an error: the scratch step never skips it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_root_with_no_lock_row_is_an_error() {
+        let dir = private_tree();
+        let limits = UnpackLimits { max_bytes: 1 << 20, max_entries: 100 };
+        let source = NpmSource::with_registry(&dir.path().join("data"), &dir.path().join("app"), Arc::new(Nowhere), limits).unwrap();
+        let chosen = Chosen {
+            package: PackageName::parse("crmlib").unwrap(),
+            npm: NpmName::parse("crm-lib").unwrap(),
+            version: PackageVersion::parse("1.0.0").unwrap(),
+            manifest: manifest(),
+            reason: ChosenReason::Asked,
+        };
+        let plan = NpmPlan {
+            chosen: vec![chosen],
+            rust: Vec::new(),
+            rows: Vec::new(),
+            locked: Vec::new(),
+            json: Value::Null,
+            warnings: Vec::new(),
+        };
+        let error = scratch_npm(&source, &plan).unwrap_err();
+        assert!(format!("{error:#}").contains("no lock row for crm-lib@1.0.0"), "{error:#}");
+    }
+
+    /// A database with no `_package_lock` table yet: the trim still removes the store entries that the operation fetched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_trim_works_with_no_lock_table() {
+        let dir = private_tree();
+        let (data, app) = (dir.path().join("data"), dir.path().join("app"));
+        std::fs::create_dir_all(data.join("db")).unwrap();
+        ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap().execute_batch("CREATE TABLE other (x INTEGER)").unwrap();
+        let limits = UnpackLimits { max_bytes: 1 << 20, max_entries: 100 };
+        let store = Store::open(&data).unwrap();
+        let bytes = tgz(&[(String::from("package.json"), br#"{"name":"x","version":"1.0.0"}"#.to_vec())]);
+        let integrity = Integrity::of_bytes(&bytes);
+        store.put(&integrity, &bytes, &limits).unwrap();
+        assert!(store.contains(&integrity));
+        trim_npm(&data, &app).unwrap();
+        assert!(!store.contains(&integrity), "the fetched entry is removed");
     }
 }

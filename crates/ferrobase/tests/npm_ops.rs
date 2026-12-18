@@ -150,7 +150,14 @@ fn acme() -> Vec<FakePackage> {
             "@acme/todo",
             vec![FakeVersion {
                 version: "1.0.0".to_string(),
-                files: vec![package_json("@acme/todo", "1.0.0"), file("manifest.ts", &manifest_ts("todo", "1.0.0", "", ""))],
+                files: vec![
+                    package_json("@acme/todo", "1.0.0"),
+                    file("manifest.ts", &manifest_ts("todo", "1.0.0", "", "")),
+                    file(
+                        "server/index.ts",
+                        "import { routes } from 'ferrobase:server'\nimport debug from 'debug'\nroutes.get('/hello', async () => new Response(`todo ${debug.tag}`), { public: true })\n",
+                    ),
+                ],
                 dependencies: pairs(&[("debug", "^4")]),
                 ..FakeVersion::default()
             }],
@@ -270,6 +277,18 @@ impl Fixture {
         found.retain(|line| !line.starts_with("tmp") && !line.starts_with('.'));
         found
     }
+}
+
+/// The count of the files below `dir` (not through links).
+fn count_files(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            if metadata.is_dir() { count_files(&path) } else { 1 }
+        })
+        .sum()
 }
 
 /// The inode of a file.
@@ -554,7 +573,7 @@ async fn no_solution_leaves_nothing_changed() {
     let before = fixture.state();
     let tree = fixture.tree();
     assert_eq!(tree.0.len(), 1);
-    let backups = || entries_below(&fixture.data().join("backups"), 3);
+    let backups = || count_files(&fixture.data().join("backups"));
     let backups_before = backups();
     // calendar =1.0.0 is installed and not named, so crm 2 (which needs calendar ^2) has no solution.
     let refused = fixture.op(&["install", "@acme/crm@2"], &env).refused("no_solution");
@@ -566,8 +585,12 @@ async fn no_solution_leaves_nothing_changed() {
 
     // F13: naming calendar in the same request makes a solution; so does the upgrade of calendar first.
     fixture.op(&["upgrade", "calendar@^2", "--grant", "calendar:fetch"], &env).done();
+    // The positive twin: an operation that runs does take a backup, so the counts above are not blind to one.
+    assert!(backups() > backups_before, "the backup of the upgrade is a file below <data>/backups");
+    let after_upgrade = backups();
     fixture.op(&["install", "@acme/crm@^2"], &env).done();
     assert_eq!(package_row(fixture.data(), "crm")[0][3], "2.0.0");
+    assert!(backups() > after_upgrade, "the backup of the install is a file below <data>/backups");
 }
 
 // ---- N6 ----
@@ -760,6 +783,8 @@ async fn an_uninstall_keeps_the_shared_dependencies() {
     fixture.op(&["uninstall", "crm"], &env).refused("package_not_installed");
     // After a restart the remaining package loads, with its dependencies in the tree.
     let server = start_app(&fixture.app(), fixture.data());
+    let answer = ureq::get(&format!("{}/api/todo/hello", server.url)).call().unwrap().into_string().unwrap();
+    assert_eq!(answer, "todo debug-4.0.0+ms-2.1.0", "todo still serves, with debug and ms from the shared entries");
     drop(server);
 
     fixture.op(&["install", "@acme/crm@2", "--grant-all"], &env).done();
