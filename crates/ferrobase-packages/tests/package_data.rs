@@ -1,0 +1,451 @@
+//! The data handles of a Rust package (plan dav-1b, Task 6; rulings 2-11 and 22): `as_user` and `system` read and write
+//! through the rules of the core, the checks dry-run them, a version makes a write exact, and each call checks that the
+//! package may address the collection (ruling 9), also the calls of `changes`.
+//!
+//! Test rules: no sleep, no poll, no time bound, no random input. Each statement is static with bound values.
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::PermissionsExt as _;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ferrobase_data::departures::WatchError;
+use ferrobase_data::package_scope::{PackageDb, PackageScope};
+use ferrobase_data::{
+    Authority, CollectionName, Database, Durability, NoServerCode, Op, Options, PackageAccess, PackageName, Peers, QueryError, Row, Schema,
+    ServerCode, User, Value, test_id, test_user,
+};
+use ferrobase_js::{Cardinality, PackageSecretError, PackageSecrets, RegistryDecl, RegistryForm, RegistryValue, ValueFault};
+use ferrobase_packages::package_data::{CodeSource, DataError, DataParts, EntrySource, EntryValues, decl_values};
+use ferrobase_packages::rust_package::PackageContext;
+use serde_json::json;
+use zeroize::Zeroizing;
+
+const CORE: &str = r#"{"formatVersion":6,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+
+/// `crm/deals`: a user reads, creates, updates and deletes the deals that they own.
+const CRM: &str = r#"{"formatVersion":6,"collections":{"deals":{
+    "fields":{"owner":{"type":"text","required":true},"title":{"type":"text","required":true}},
+    "indexes":[{"fields":["owner"],"unique":false}],
+    "rules":{
+        "read":{"owner":{"_eq":{"_user":"id"}}},
+        "create":{"owner":{"_eq":{"_user":"id"}}},
+        "update":{"owner":{"_eq":{"_user":"id"}}},
+        "delete":{"owner":{"_eq":{"_user":"id"}}}
+    }}}}"#;
+
+const NOTES: &str =
+    r#"{"formatVersion":6,"collections":{"notes":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{}}}}"#;
+
+const OTHER: &str = r#"{"formatVersion":6,"collections":{"things":{
+    "fields":{"owner":{"type":"text","required":true},"title":{"type":"text","required":false}},
+    "indexes":[],"rules":{}}}}"#;
+
+const DAY: Duration = Duration::from_secs(24 * 3600);
+
+fn package(name: &str) -> PackageName {
+    PackageName::parse(name).unwrap()
+}
+
+fn schema() -> Schema {
+    let mut schema = Schema::from_compiled(&PackageName::core(), CORE).unwrap();
+    for (name, text) in [("crm", CRM), ("notes", NOTES), ("other", OTHER)] {
+        schema.merge(Schema::from_compiled(&package(name), text).unwrap()).unwrap();
+    }
+    schema.validate().unwrap();
+    schema
+}
+
+/// `crm` names `dav` as a required peer; `notes` and `other` name no peer.
+fn access() -> Arc<PackageAccess> {
+    let dav_peer = Peers { required: BTreeSet::from([package("dav")]), optional: BTreeSet::new() };
+    Arc::new(PackageAccess::new(BTreeMap::from([
+        (package("crm"), dav_peer),
+        (package("dav"), Peers::default()),
+        (package("notes"), Peers::default()),
+        (package("other"), Peers::default()),
+    ])))
+}
+
+fn alice() -> User {
+    test_user(test_id("alice"), "member")
+}
+
+fn bob() -> User {
+    test_user(test_id("bob"), "member")
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.into())
+}
+
+fn row(pairs: &[(&str, Value)]) -> Row {
+    pairs.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect()
+}
+
+fn deal(name: &str, owner: &User) -> Row {
+    row(&[("id", text(&test_id(name))), ("owner", text(owner.id.as_str())), ("title", text(name))])
+}
+
+struct Fx {
+    db: Arc<Database>,
+    _dir: tempfile::TempDir,
+}
+
+/// A database with alice's deal `d-alice` and bob's deal `d-bob`.
+fn open() -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let schema = schema();
+    let db =
+        Database::open(&dir.path().join("data"), schema.clone(), Options { durability: Durability::Off, ..Options::default() }).unwrap();
+    let mut ddl = Vec::new();
+    for name in schema.collections.keys() {
+        ddl.extend(ferrobase_migrate::create_statements(&schema, &name.table()).unwrap());
+    }
+    let ddl = ddl.join("\n");
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let deals = CollectionName::parse("crm/deals").unwrap();
+    let ops =
+        [deal("d-alice", &alice()), deal("d-bob", &bob())].into_iter().map(|row| Op::Insert { collection: deals.clone(), row }).collect();
+    db.write_as(&Authority::Full, ops).unwrap();
+    Fx { db: Arc::new(db), _dir: dir }
+}
+
+struct NoSecrets;
+
+impl PackageSecrets for NoSecrets {
+    fn get(&self, _package: &PackageName, _key: &str) -> Result<Option<Zeroizing<String>>, PackageSecretError> {
+        Ok(None)
+    }
+}
+
+fn no_server_code() -> CodeSource {
+    Arc::new(|| Some(Arc::new(NoServerCode) as Arc<dyn ServerCode>))
+}
+
+fn no_entries() -> EntrySource {
+    Arc::new(|| None)
+}
+
+fn fixed_entries(generation: u64, values: Vec<RegistryValue>) -> EntrySource {
+    let given = EntryValues { generation, access: access(), values };
+    Arc::new(move || Some(given.clone()))
+}
+
+fn scope(name: &str) -> PackageScope {
+    PackageScope { package: package(name), private_tables: BTreeSet::new(), access: access() }
+}
+
+fn bare_context(fx: &Fx, name: &str) -> PackageContext {
+    PackageContext::new(
+        package(name),
+        PackageDb::new(fx.db.clone(), scope(name)),
+        Arc::new(|| None),
+        BTreeMap::new(),
+        Arc::new(NoSecrets),
+        BTreeMap::new(),
+    )
+}
+
+fn context_with(fx: &Fx, name: &str, code: CodeSource, entries: EntrySource) -> PackageContext {
+    bare_context(fx, name).with_data(DataParts { database: fx.db.clone(), access: access(), code, entries, files: None })
+}
+
+/// A context of `crm`, which addresses its own collections by rule (a).
+fn crm_context(fx: &Fx) -> PackageContext {
+    context_with(fx, "crm", no_server_code(), no_entries())
+}
+
+fn address(collection: &str) -> DataError {
+    DataError::Address { collection: collection.to_string() }
+}
+
+fn titles(rows: &[Row]) -> Vec<String> {
+    rows.iter()
+        .map(|row| match row.get("title") {
+            Some(Value::Text(title)) => title.clone(),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn p1_reads_follow_the_read_rule() {
+    let fx = open();
+    let cx = crm_context(&fx);
+    let data = cx.as_user(alice()).unwrap();
+    let rows = data.find("crm/deals", None, &[], None).unwrap();
+    assert_eq!(titles(&rows), ["d-alice"], "alice reads her own deals only");
+    assert_eq!(data.get("crm/deals", &test_id("d-alice")).unwrap().map(|row| titles(&[row])), Some(vec!["d-alice".to_string()]));
+    assert_eq!(data.get("crm/deals", &test_id("d-bob")).unwrap(), None, "bob's deal is hidden from alice");
+    let system = cx.system().unwrap();
+    assert!(system.get("crm/deals", &test_id("d-bob")).unwrap().is_some(), "the system reads each row");
+    assert_eq!(titles(&system.find("crm/deals", None, &[], None).unwrap()).len(), 2);
+}
+
+#[test]
+fn p2_writes_follow_the_write_rules() {
+    let fx = open();
+    let cx = crm_context(&fx);
+    let data = cx.as_user(alice()).unwrap();
+    assert_eq!(data.insert("crm/deals", deal("d-2", &bob())).err(), Some(DataError::Rule), "alice cannot give a deal to bob");
+    assert_eq!(fx.db.get_record(&Authority::Full, &CollectionName::parse("crm/deals").unwrap(), &test_id("d-2").into()).unwrap(), None);
+    let written = data.insert("crm/deals", deal("d-3", &alice())).unwrap();
+    assert_eq!(written.get("owner"), Some(&text(alice().id.as_str())));
+    let written = cx.system().unwrap().insert("crm/deals", deal("d-4", &bob())).unwrap();
+    assert_eq!(written.get("owner"), Some(&text(bob().id.as_str())), "the system writes with no rule");
+}
+
+#[test]
+fn p3_the_checks_dry_run_the_rules() {
+    let fx = open();
+    let cx = crm_context(&fx);
+    let data = cx.as_user(alice()).unwrap();
+    let before = fx.db.seq().unwrap();
+    let (mine, bobs) = (test_id("d-alice"), test_id("d-bob"));
+    let to_bob = row(&[("owner", text(bob().id.as_str()))]);
+    let retitle = row(&[("title", text("new"))]);
+    assert!(data.can_create("crm/deals", &deal("d-5", &alice())).unwrap());
+    assert!(!data.can_create("crm/deals", &deal("d-5", &bob())).unwrap());
+    assert!(!data.can_update("crm/deals", &bobs, &retitle).unwrap(), "bob's row is hidden");
+    assert!(!data.can_update("crm/deals", &mine, &to_bob).unwrap(), "alice cannot give her row away");
+    assert!(data.can_update("crm/deals", &mine, &retitle).unwrap());
+    assert!(data.can_delete("crm/deals", &mine).unwrap());
+    assert!(!data.can_delete("crm/deals", &bobs).unwrap());
+    assert!(data.can_read("crm/deals", &mine).unwrap());
+    assert!(!data.can_read("crm/deals", &bobs).unwrap());
+    assert_eq!(fx.db.seq().unwrap(), before, "a check writes nothing");
+    assert_eq!(
+        fx.db
+            .get_record(&Authority::Full, &CollectionName::parse("crm/deals").unwrap(), &mine.clone().into())
+            .unwrap()
+            .map(|r| titles(&[r])),
+        Some(vec!["d-alice".to_string()])
+    );
+
+    // The system passes each rule and reads no row: a row that does not exist, and a collection that the schema lacks,
+    // are true too.
+    let system = cx.system().unwrap();
+    let nothing = test_id("nothing");
+    assert!(system.can_read("crm/deals", &nothing).unwrap());
+    assert!(system.can_create("crm/deals", &deal("d-6", &bob())).unwrap());
+    assert!(system.can_update("crm/deals", &nothing, &to_bob).unwrap());
+    assert!(system.can_delete("crm/absent", &nothing).unwrap());
+    assert_eq!(fx.db.seq().unwrap(), before);
+}
+
+#[test]
+fn p4_a_version_makes_a_write_exact() {
+    let fx = open();
+    let cx = crm_context(&fx);
+    let data = cx.as_user(alice()).unwrap();
+    let mine = test_id("d-alice");
+    let Some(Value::Int(old)) = data.get("crm/deals", &mine).unwrap().and_then(|row| row.get("_version").cloned()) else {
+        panic!("alice's deal has a version")
+    };
+    cx.system().unwrap().update("crm/deals", &mine, row(&[("title", text("web"))]), None).unwrap();
+    let refused = data.update("crm/deals", &mine, row(&[("title", text("mine"))]), Some(old));
+    assert_eq!(refused.err(), Some(DataError::Stale));
+    let Some(Value::Int(new)) = data.get("crm/deals", &mine).unwrap().and_then(|row| row.get("_version").cloned()) else {
+        panic!("alice's deal has a version")
+    };
+    assert_ne!(new, old);
+    let written = data.update("crm/deals", &mine, row(&[("title", text("mine"))]), Some(new)).unwrap();
+    assert_eq!(written.get("title"), Some(&text("mine")));
+    assert_eq!(data.delete("crm/deals", &mine, Some(new)).err(), Some(DataError::Stale), "the update raised the version");
+    data.delete("crm/deals", &mine, Some(new + 1)).unwrap();
+    assert_eq!(data.get("crm/deals", &mine).unwrap(), None);
+}
+
+fn value(from: &str, value: serde_json::Value) -> RegistryValue {
+    RegistryValue { package: package(from), value }
+}
+
+/// The entries of P5: `crm` names its own `crm/deals` (in an object), `other/things` (owned by `other`) and `crm/absent`
+/// (not in the schema); `other`, which does not name `dav` as a peer, names its own `other/things`.
+fn p5_values() -> Vec<RegistryValue> {
+    vec![
+        value("crm", json!({"objects": {"collection": "crm/deals"}})),
+        value("crm", json!("other/things")),
+        value("other", json!("other/things")),
+        value("crm", json!(["crm/absent"])),
+    ]
+}
+
+#[test]
+fn p5_an_entry_names_only_its_own_collections() {
+    let fx = open();
+    let cx = context_with(&fx, "dav", no_server_code(), fixed_entries(1, p5_values()));
+    let system = cx.system().unwrap();
+    assert!(system.get("crm/deals", &test_id("d-bob")).unwrap().is_some(), "crm named its own collection, and dav is its peer");
+    assert_eq!(cx.as_user(alice()).unwrap().find("crm/deals", None, &[], None).map(|rows| titles(&rows)), Ok(vec!["d-alice".to_string()]));
+    let refused = Some(address("other/things"));
+    assert_eq!(
+        system.get("other/things", &test_id("t")).err(),
+        refused,
+        "crm does not own other/things, and other does not name dav as a peer"
+    );
+    assert_eq!(system.find("other/things", None, &[], None).err(), refused);
+    assert_eq!(system.insert("other/things", row(&[("id", text(&test_id("t")))])).err(), refused);
+    assert_eq!(system.can_read("other/things", &test_id("t")).err(), refused);
+    assert_eq!(system.get("notes/notes", &test_id("n")).err(), Some(address("notes/notes")), "no entry names notes");
+    assert_eq!(system.get("crm/absent", &test_id("a")).err(), Some(address("crm/absent")), "the schema has no crm/absent");
+    assert!(system.find("users", None, &[], None).is_ok(), "a core collection is reachable by rule (a)");
+    assert_eq!(address("other/things").code(), "collection_not_addressable");
+
+    // The raw SQL of `dav` does not get the entries (ruling 9); the twin: `crm` reads its own table.
+    let count = |db: &PackageDb| db.read(|conn| conn.query_row("SELECT count(*) FROM crm_deals", [], |r| r.get::<_, i64>(0)));
+    let refused = count(&PackageDb::new(fx.db.clone(), scope("dav")));
+    assert_eq!(refused.as_ref().err().map(QueryError::code), Some("package_scope"), "{refused:?}");
+    assert_eq!(count(&PackageDb::new(fx.db.clone(), scope("crm"))).unwrap(), 2);
+}
+
+fn any_value(_: &serde_json::Value) -> Result<(), ValueFault> {
+    Ok(())
+}
+
+const fn registry(name: &'static str, form: RegistryForm) -> RegistryDecl {
+    RegistryDecl {
+        name,
+        form,
+        cardinality: Cardinality::Many,
+        check: any_value,
+        limit: Duration::ZERO,
+        max_entries: 10,
+        failure: "the entry is skipped",
+    }
+}
+
+/// The values of the decl are the values of its data registries only (ruling 9 (b), "a data registry that the package's
+/// own decl declares").
+#[test]
+fn p5_the_values_are_of_the_data_registries_of_the_decl() {
+    let decl = [registry("dav.objects", RegistryForm::Data), registry("dav.calls", RegistryForm::Function)];
+    let asked = Mutex::new(Vec::new());
+    let values = decl_values(&decl, |name| {
+        asked.lock().unwrap().push(name.to_string());
+        Ok(vec![value("crm", json!(format!("{name}:crm/deals")))])
+    });
+    assert_eq!(values, vec![value("crm", json!("dav.objects:crm/deals"))]);
+    assert_eq!(*asked.lock().unwrap(), ["dav.objects"], "a function registry is not read as data");
+}
+
+/// A value nested `depth` arrays deep around the string `text`.
+fn nested(depth: usize, text: &str) -> serde_json::Value {
+    (0..depth).fold(json!(text), |inner, _| json!([inner]))
+}
+
+#[test]
+fn p5_the_walk_has_a_depth_and_a_count() {
+    let fx = open();
+    // The top value is depth 1: 31 arrays put the string at depth 32, which is walked; 32 arrays put it at 33.
+    let reached = |values| {
+        let cx = context_with(&fx, "dav", no_server_code(), fixed_entries(1, values));
+        cx.system().unwrap().get("crm/deals", &test_id("d-bob")).map(|row| row.is_some())
+    };
+    assert_eq!(reached(vec![value("crm", nested(31, "crm/deals"))]), Ok(true));
+    assert_eq!(reached(vec![value("crm", nested(32, "crm/deals"))]), Err(address("crm/deals")));
+    // 10,000 strings are walked; the next one is not, and one line says so.
+    let mut filler: Vec<serde_json::Value> = (0..9_999).map(|_| json!("label")).collect();
+    filler.push(json!("crm/deals"));
+    let (log, answer) = ferrobase_testlog::capture(|| reached(vec![value("crm", serde_json::Value::Array(filler.clone()))]));
+    assert_eq!(answer, Ok(true));
+    assert!(log.events_named("entry_walk_cut").is_empty());
+    filler.insert(0, json!("label"));
+    let (log, answer) = ferrobase_testlog::capture(|| reached(vec![value("crm", serde_json::Value::Array(filler))]));
+    assert_eq!(answer, Err(address("crm/deals")));
+    let cut = log.events_named("entry_walk_cut");
+    assert_eq!(cut.len(), 1, "one line for the generation");
+    assert_eq!(cut.first().and_then(|event| event.field("package")), Some("dav"));
+}
+
+#[test]
+fn p5_a_new_generation_computes_the_set_again() {
+    let fx = open();
+    let given = Arc::new(Mutex::new(EntryValues { generation: 1, access: access(), values: Vec::new() }));
+    let source = given.clone();
+    let entries: EntrySource = Arc::new(move || Some(source.lock().unwrap().clone()));
+    let cx = context_with(&fx, "dav", no_server_code(), entries);
+    let system = cx.system().unwrap();
+    assert_eq!(system.get("crm/deals", &test_id("d-bob")).err(), Some(address("crm/deals")));
+    *given.lock().unwrap() = EntryValues { generation: 2, access: access(), values: p5_values() };
+    let reached = system.get("crm/deals", &test_id("d-bob")).map(|row| row.is_some());
+    assert_eq!(reached, Ok(true), "the entries of generation 2 name crm/deals");
+}
+
+#[test]
+fn p6_no_pool_is_busy_for_a_write_only() {
+    let fx = open();
+    let cx = context_with(&fx, "crm", Arc::new(|| None), no_entries());
+    let data = cx.as_user(alice()).unwrap();
+    assert_eq!(data.insert("crm/deals", deal("d-7", &alice())).err(), Some(DataError::Busy));
+    assert_eq!(cx.system().unwrap().delete("crm/deals", &test_id("d-bob"), None).err(), Some(DataError::Busy));
+    assert!(data.get("crm/deals", &test_id("d-alice")).unwrap().is_some(), "a read needs no pool");
+    assert_eq!(DataError::Busy.code(), "server_busy");
+}
+
+#[test]
+fn p7_changes_follow_the_address_check() {
+    let fx = open();
+    let cx = context_with(&fx, "dav", no_server_code(), fixed_entries(1, p5_values()));
+    let changes = cx.changes().unwrap();
+    let refused = changes.watch(vec![("other/things".into(), "owner".into(), 30 * DAY)]);
+    assert_eq!(refused.as_ref().err().map(WatchError::code), Some("collection_not_addressable"), "{refused:?}");
+    assert_eq!(fx.db.watches().unwrap(), Vec::new(), "a refused watch changes no row");
+    let refused = changes.watch(vec![("not an address".into(), "owner".into(), 30 * DAY)]);
+    assert_eq!(refused.as_ref().err().map(WatchError::code), Some("unknown_collection"), "{refused:?}");
+
+    changes.watch(vec![("crm/deals".into(), "owner".into(), 30 * DAY)]).unwrap();
+    assert_eq!(fx.db.watches().unwrap().len(), 1);
+    let alice_scope = alice().id.as_str().to_string();
+    cx.system().unwrap().delete("crm/deals", &test_id("d-alice"), None).unwrap();
+    let departed = changes.departed("crm/deals", "owner", &alice_scope, 0, 10).unwrap();
+    assert_eq!(departed.iter().map(|(id, _)| id.to_string()).collect::<Vec<_>>(), [test_id("d-alice")]);
+    assert_eq!(departed.first().map(|(_, seq)| *seq), Some(changes.newest_seq().unwrap()));
+
+    // The twin of each read: a collection that `dav` may not address is refused, and an addressable one passes.
+    let bob_scope = bob().id.as_str().to_string();
+    let refused = Some(address("other/things"));
+    assert_eq!(changes.changed("other/things", "owner", &bob_scope, 0, 10).err(), refused);
+    let changed = changes.changed("crm/deals", "owner", &bob_scope, 0, 10).unwrap();
+    assert_eq!(changed.rows.iter().map(|(id, _)| id.to_string()).collect::<Vec<_>>(), [test_id("d-bob")]);
+    assert_eq!(changes.departed("other/things", "owner", &bob_scope, 0, 10).err(), refused);
+    assert_eq!(changes.newest_in_scope("other/things", "owner", &bob_scope).err(), refused);
+    assert!(changes.newest_in_scope("crm/deals", "owner", &alice_scope).unwrap() > 0);
+    assert_eq!(changes.horizon("other/things", "owner").err(), refused);
+    assert!(changes.horizon("crm/deals", "owner").unwrap().is_some());
+    assert!(changes.database_id().is_ok());
+}
+
+#[test]
+fn p8_a_context_with_no_parts_gives_none() {
+    let fx = open();
+    let cx = bare_context(&fx, "crm");
+    assert!(cx.as_user(alice()).is_none());
+    assert!(cx.system().is_none());
+    assert!(cx.files().is_none());
+    assert!(cx.changes().is_none());
+    // The twin: with the parts, each but `files` (the parts have no files service) is there.
+    let cx = crm_context(&fx);
+    assert!(cx.as_user(alice()).is_some() && cx.system().is_some() && cx.changes().is_some());
+    assert!(cx.files().is_none());
+}
+
+#[test]
+fn the_codes_of_the_refusals() {
+    let cases = [
+        (DataError::NotFound, "not_found"),
+        (DataError::Rule, "rule_denied"),
+        (DataError::Hook { code: "crm_no".into(), field: None }, "crm_no"),
+        (DataError::HookFailed { code: "hook_timeout" }, "hook_timeout"),
+        (DataError::Conflict, "conflict"),
+        (DataError::Validation { field: None, message: "m".into() }, "invalid_row"),
+        (DataError::Stale, "stale"),
+        (DataError::Busy, "server_busy"),
+        (address("x/y"), "collection_not_addressable"),
+        (DataError::Storage("s".into()), "storage"),
+    ];
+    for (error, code) in cases {
+        assert_eq!(error.code(), code, "{error:?}");
+    }
+}

@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::manifest::ManifestError;
 use crate::package_auth::PackageAuth;
+use crate::package_data::{DataParts, EntryCache, PackageChanges, PackageData, PackageFiles};
 use crate::rust::{PackageDecl, compile_rust};
 
 /// A boxed future that is `Send`.
@@ -105,6 +106,8 @@ pub struct PackageContext {
     secrets: Arc<dyn PackageSecrets>,
     listeners: Mutex<BTreeMap<String, TcpListener>>,
     auth: Option<PackageAuth>,
+    data: Option<DataParts>,
+    entries: Arc<EntryCache>,
 }
 
 impl PackageContext {
@@ -118,7 +121,17 @@ impl PackageContext {
         secrets: Arc<dyn PackageSecrets>,
         listeners: BTreeMap<String, TcpListener>,
     ) -> PackageContext {
-        PackageContext { package, db, pool, settings, secrets, listeners: Mutex::new(listeners), auth: None }
+        PackageContext {
+            package,
+            db,
+            pool,
+            settings,
+            secrets,
+            listeners: Mutex::new(listeners),
+            auth: None,
+            data: None,
+            entries: Arc::new(EntryCache::default()),
+        }
     }
 
     /// The package.
@@ -449,5 +462,44 @@ impl PackageContext {
     #[must_use]
     pub fn auth(&self) -> Option<&PackageAuth> {
         self.auth.as_ref()
+    }
+}
+
+/// The data handles of a context (plan dav-1b, ruling 22). Each is `None` when the binary gave no parts.
+impl PackageContext {
+    /// The context with the data parts of the binary.
+    #[must_use]
+    pub fn with_data(self, parts: DataParts) -> PackageContext {
+        PackageContext { data: Some(parts), ..self }
+    }
+
+    /// A handle that reads and writes as `user`: the rules, the field rules, the guards and the hooks apply (ruling 2).
+    #[must_use]
+    pub fn as_user(&self, user: User) -> Option<PackageData> {
+        let parts = self.data.clone()?;
+        Some(PackageData::new(self.package.clone(), parts, self.entries.clone(), ferrobase_data::Authority::User(user)))
+    }
+
+    /// A handle with full authority: no rule and no guard runs; the hooks run (rulings 2, 4 and 10). Use it only where the
+    /// package has its own access logic for the write, and put a comment at each call that says what is skipped and why it
+    /// is safe.
+    #[must_use]
+    pub fn system(&self) -> Option<PackageData> {
+        let parts = self.data.clone()?;
+        Some(PackageData::new(self.package.clone(), parts, self.entries.clone(), ferrobase_data::Authority::Full))
+    }
+
+    /// The files service (spec 8.3); `None` also when the binary has no files service.
+    #[must_use]
+    pub fn files(&self) -> Option<PackageFiles> {
+        let files = self.data.as_ref()?.files.clone()?;
+        Some(PackageFiles(files))
+    }
+
+    /// The change-sequence handle (spec 8.4).
+    #[must_use]
+    pub fn changes(&self) -> Option<PackageChanges> {
+        let parts = self.data.clone()?;
+        Some(PackageChanges::new(self.package.clone(), parts, self.entries.clone()))
     }
 }

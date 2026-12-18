@@ -1,0 +1,638 @@
+//! The data handles of a Rust package (spec 8.2, 8.3, 8.4; rulings 2-12 and 22 of plan dav-1b): [`PackageData`] reads
+//! and writes records as a user or as the system, [`PackageFiles`] stores files, and [`PackageChanges`] watches scopes and
+//! reads their changes.
+//!
+//! Each call of [`PackageData`] and [`PackageChanges`] first checks that the package may address each collection that it
+//! names (ruling 9), at the time of the call: (a) what [`PackageAccess::can_address`] allows, with the access of the
+//! current pool, and (b) a collection that a data registry value names, when the package that gave the value owns the
+//! collection and names this package as a peer. Raw SQL of the package ([`ferrobase_data::package_scope::PackageDb`])
+//! does not get (b).
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ferrobase_data::departures::{ScopeChanges, Watch, WatchError};
+use ferrobase_data::files::{BlobStream, ByteRange, FileRecord, Files, PutError, PutFile};
+use ferrobase_data::{
+    Authority, CheckOperation, CollectionName, Database, DbError, Expr, Op, OrderTerm, Origin, PackageAccess, PackageName, QueryError, Row,
+    RowId, Schema, ServerCode, UserId, Value, WriteError,
+};
+use ferrobase_js::{RegistryDecl, RegistryError, RegistryForm, RegistryValue};
+
+/// The server code of the current pool, as a function: `None` while the server starts or stops (ruling 22).
+pub type CodeSource = Arc<dyn Fn() -> Option<Arc<dyn ServerCode>> + Send + Sync>;
+
+/// The values of the package's own data registries in the current pool, and the access of that pool (ruling 9).
+#[derive(Clone)]
+pub struct EntryValues {
+    /// The number of the generation of the pool.
+    pub generation: u64,
+    /// The installed packages and their peers in that generation.
+    pub access: Arc<PackageAccess>,
+    /// The values of each data registry that the decl of the package declares, each with the package that gave it
+    /// ([`decl_values`]).
+    pub values: Vec<RegistryValue>,
+}
+
+/// The entry values of the current pool, as a function: `None` while the server starts or stops (ruling 22).
+pub type EntrySource = Arc<dyn Fn() -> Option<EntryValues> + Send + Sync>;
+
+/// What the binary gives `with_data` (ruling 22).
+#[derive(Clone)]
+pub struct DataParts {
+    /// The database.
+    pub database: Arc<Database>,
+    /// The access of the start, used when no pool exists.
+    pub access: Arc<PackageAccess>,
+    /// The server code of the current pool.
+    pub code: CodeSource,
+    /// The entry values of the current pool.
+    pub entries: EntrySource,
+    /// The files service, when the binary has one.
+    pub files: Option<Arc<Files>>,
+}
+
+/// One write of a batch.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DataOp {
+    /// Adds a row. The caller gives its `id` (a ULID), as a client does: the handle makes no id.
+    Insert {
+        /// The address of the collection.
+        collection: String,
+        /// The whole row, with its `id`.
+        row: Row,
+    },
+    /// Changes some fields of a row.
+    Update {
+        /// The address of the collection.
+        collection: String,
+        /// The id of the row.
+        id: String,
+        /// The fields to change and their new values.
+        set: Row,
+        /// The `_version` that the caller read; `None`: no check.
+        version: Option<i64>,
+    },
+    /// Removes a row.
+    Delete {
+        /// The address of the collection.
+        collection: String,
+        /// The id of the row.
+        id: String,
+        /// The `_version` that the caller read; `None`: no check.
+        version: Option<i64>,
+    },
+}
+
+/// A refusal of a read, a write or a check (ruling 7).
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum DataError {
+    /// No row has this id, or the user cannot read it (the same answer: no existence oracle).
+    #[error("no such row")]
+    NotFound,
+    /// A rule or a field write rule refused the write.
+    #[error("a rule refused this write")]
+    Rule,
+    /// A guard or a hook refused the write with the app's code. The core gives no HTTP status for it.
+    #[error("a hook refused this write: {code}")]
+    Hook {
+        /// The app's code.
+        code: String,
+        /// The field at fault, when one is.
+        field: Option<String>,
+    },
+    /// Server code failed (`server_error`) or did not end in time (`hook_timeout`).
+    #[error("server code failed: {code}")]
+    HookFailed {
+        /// `server_error` or `hook_timeout`.
+        code: &'static str,
+    },
+    /// A row with this id exists, another row holds a unique value, or a restrict relation points to the row.
+    #[error("the write conflicts with another row")]
+    Conflict,
+    /// A value or an argument is not valid: a bad row, an address or an id that does not parse, a collection or a field
+    /// that the schema does not have.
+    #[error("not valid: {message}")]
+    Validation {
+        /// The field at fault, when one is.
+        field: Option<String>,
+        /// What is wrong.
+        message: String,
+    },
+    /// The row changed after the caller read it.
+    #[error("the row changed after it was read")]
+    Stale,
+    /// The server is busy (no pool, no free runtime, or a stopped read); the caller can try again.
+    #[error("the server is busy")]
+    Busy,
+    /// The package may not address the collection (ruling 9).
+    #[error("the package may not address the collection \"{collection}\"")]
+    Address {
+        /// The address of the collection.
+        collection: String,
+    },
+    /// The database failed.
+    #[error("storage: {0}")]
+    Storage(String),
+}
+
+impl DataError {
+    /// The stable code of the refusal: the code of the core for each kind (ruling 7), `collection_not_addressable` for
+    /// `Address`, and the app's code for `Hook`.
+    #[must_use]
+    pub fn code(&self) -> &str {
+        match self {
+            DataError::NotFound => "not_found",
+            DataError::Rule => "rule_denied",
+            DataError::Hook { code, .. } => code,
+            DataError::HookFailed { code } => code,
+            DataError::Conflict => "conflict",
+            DataError::Validation { .. } => "invalid_row",
+            DataError::Stale => "stale",
+            DataError::Busy => "server_busy",
+            DataError::Address { .. } => "collection_not_addressable",
+            DataError::Storage(_) => "storage",
+        }
+    }
+}
+
+/// The map of ruling 7, by the code of the core.
+fn write_error(error: WriteError) -> DataError {
+    match error.code() {
+        "rule_denied" => DataError::Rule,
+        "rejected" => DataError::Hook { code: error.reason().unwrap_or("rejected").to_string(), field: error.field().map(str::to_string) },
+        "hook_timeout" => DataError::HookFailed { code: "hook_timeout" },
+        "server_error" => DataError::HookFailed { code: "server_error" },
+        "conflict" => DataError::Conflict,
+        "invalid_row" | "unknown_collection" => {
+            DataError::Validation { field: error.field().map(str::to_string), message: error.to_string() }
+        }
+        "stale" => DataError::Stale,
+        "not_found" => DataError::NotFound,
+        "server_busy" => DataError::Busy,
+        _ => DataError::Storage(error.to_string()),
+    }
+}
+
+/// The map of a failed read: a stopped read is busy, a bad argument is `Validation`, the rest is storage.
+fn query_error(error: QueryError) -> DataError {
+    match error {
+        QueryError::Stopped => DataError::Busy,
+        QueryError::Storage(_) | QueryError::Internal(_) | QueryError::PackageScope(_) => DataError::Storage(error.to_string()),
+        _ => DataError::Validation { field: None, message: error.to_string() },
+    }
+}
+
+/// The collection of `address`: a text that is not an address is `Validation`.
+fn parse_address(address: &str) -> Result<CollectionName, DataError> {
+    CollectionName::parse(address).map_err(|error| DataError::Validation { field: None, message: error.to_string() })
+}
+
+/// The most strings that the walk of the entries reads for one pool generation (ruling 9 (b)).
+const MAX_ENTRY_STRINGS: usize = 10_000;
+
+/// The deepest place of a string in a value that the walk reads: the value itself is depth 1 (ruling 9 (b)).
+const MAX_ENTRY_DEPTH: usize = 32;
+
+/// The set of the collections that the entries of a pool generation name (ruling 9 (b)), and the request counter of the
+/// writes: one of each for each context, shared by its handles.
+#[derive(Default)]
+pub(crate) struct EntryCache {
+    set: Mutex<Option<(u64, Arc<BTreeSet<CollectionName>>)>>,
+    requests: AtomicU64,
+}
+
+/// What each handle of a context shares: the package, the parts and the cache of the entry set.
+#[derive(Clone)]
+struct Reach {
+    package: PackageName,
+    parts: DataParts,
+    cache: Arc<EntryCache>,
+}
+
+impl Reach {
+    /// The address check of ruling 9, at the time of the call.
+    fn check(&self, collection: &CollectionName) -> Result<(), DataError> {
+        let given = (self.parts.entries)();
+        let access = given.as_ref().map_or_else(|| self.parts.access.clone(), |given| given.access.clone());
+        if access.can_address(&self.package, collection.package()) {
+            return Ok(());
+        }
+        match given {
+            Some(given) if self.entry_set(&given).contains(collection) => Ok(()),
+            _ => Err(DataError::Address { collection: collection.to_string() }),
+        }
+    }
+
+    /// The parsed address of `address`, after the address check.
+    fn address(&self, address: &str) -> Result<CollectionName, DataError> {
+        let collection = parse_address(address)?;
+        self.check(&collection)?;
+        Ok(collection)
+    }
+
+    /// The entry set of the generation of `given`: computed one time for each generation.
+    fn entry_set(&self, given: &EntryValues) -> Arc<BTreeSet<CollectionName>> {
+        let mut cached = self.cache.set.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((generation, set)) = cached.as_ref()
+            && *generation == given.generation
+        {
+            return set.clone();
+        }
+        let set = Arc::new(entry_set(&self.package, given, &self.parts.database.schema()));
+        *cached = Some((given.generation, set.clone()));
+        set
+    }
+}
+
+/// The collections that the values of `given` name for `package` (ruling 9 (b)): a string of a value, at depth 32 or
+/// less, that is the address of a collection `C` of the schema, where the package `P` that gave the value owns `C` and
+/// names `package` as a required or an optional peer. At most [`MAX_ENTRY_STRINGS`] strings are read.
+fn entry_set(package: &PackageName, given: &EntryValues, schema: &Schema) -> BTreeSet<CollectionName> {
+    let mut set = BTreeSet::new();
+    let mut walk = Walk { budget: MAX_ENTRY_STRINGS, cut: false };
+    for entry in &given.values {
+        let consents =
+            given.access.peers(&entry.package).is_some_and(|peers| peers.required.contains(package) || peers.optional.contains(package));
+        if !consents {
+            continue;
+        }
+        walk.strings(&entry.value, 1, &mut |text| {
+            if let Ok(collection) = CollectionName::parse(text)
+                && collection.package() == Some(&entry.package)
+                && schema.collections.contains_key(&collection)
+            {
+                set.insert(collection);
+            }
+        });
+    }
+    if walk.cut {
+        tracing::warn!(package = %package, generation = given.generation, limit = MAX_ENTRY_STRINGS, "entry_walk_cut");
+    }
+    set
+}
+
+/// The walk of the strings of the entry values, with its budget.
+struct Walk {
+    budget: usize,
+    cut: bool,
+}
+
+impl Walk {
+    /// Gives each string of `value` (at `depth`) to `found`, while the budget lasts.
+    fn strings(&mut self, value: &serde_json::Value, depth: usize, found: &mut dyn FnMut(&str)) {
+        if depth > MAX_ENTRY_DEPTH {
+            return;
+        }
+        match value {
+            serde_json::Value::String(text) => {
+                if self.budget == 0 {
+                    self.cut = true;
+                    return;
+                }
+                self.budget = self.budget.saturating_sub(1);
+                found(text);
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|item| self.strings(item, depth + 1, found)),
+            serde_json::Value::Object(members) => members.values().for_each(|member| self.strings(member, depth + 1, found)),
+            _ => {}
+        }
+    }
+}
+
+/// The values of the data registries that `registries` (the decl of a package) declares, read with `read` (for example
+/// `PackagePool::registry_data`): the `values` of [`EntryValues`]. A function registry is not read. A registry that `read`
+/// refuses gives no value and one `warn` line.
+pub fn decl_values(registries: &[RegistryDecl], read: impl Fn(&str) -> Result<Vec<RegistryValue>, RegistryError>) -> Vec<RegistryValue> {
+    let mut values = Vec::new();
+    for registry in registries.iter().filter(|registry| registry.form == RegistryForm::Data) {
+        match read(registry.name) {
+            Ok(mut more) => values.append(&mut more),
+            Err(error) => tracing::warn!(registry = registry.name, %error, "entry_registry_unread"),
+        }
+    }
+    values
+}
+
+/// The id of each op's row, for `Database::stored_rows`: an insert names the id of its row (or an empty id, which no stored
+/// row has).
+fn op_ids(ops: &[Op]) -> Vec<(CollectionName, RowId)> {
+    ops.iter()
+        .map(|op| match op {
+            Op::Insert { collection, row } => {
+                let id = match row.get("id") {
+                    Some(Value::Text(id)) => id.clone(),
+                    _ => String::new(),
+                };
+                (collection.clone(), RowId::from(id))
+            }
+            Op::Update { collection, id, .. } | Op::Delete { collection, id } => (collection.clone(), id.clone()),
+        })
+        .collect()
+}
+
+/// The act-as-user handle (spec 8.2; ruling 2): [`crate::rust_package::PackageContext::as_user`] gives one with the rules
+/// of a user, [`crate::rust_package::PackageContext::system`] one with full authority. Its calls block: run them in
+/// `spawn_blocking`.
+///
+/// A read is the read of the core with the handle's authority (ruling 3): a row that the read rule hides is absent, a
+/// field that a field read rule hides is absent from the row. A write takes the path of a client write (ruling 4): the
+/// server code of the current pool gives a session; with a user, the guards run before the transaction; then one writer
+/// command runs the rules, the `before` hooks, the commit and the `after` hooks. With full authority no guard and no rule
+/// runs; the hooks run.
+#[derive(Clone)]
+pub struct PackageData {
+    reach: Reach,
+    authority: Authority,
+}
+
+impl PackageData {
+    pub(crate) fn new(package: PackageName, parts: DataParts, cache: Arc<EntryCache>, authority: Authority) -> PackageData {
+        PackageData { reach: Reach { package, parts, cache }, authority }
+    }
+
+    fn database(&self) -> &Database {
+        &self.reach.parts.database
+    }
+
+    /// The row `id` of `collection` as the handle may read it; `None` for no row and for a row that the read rule hides.
+    ///
+    /// # Errors
+    /// `Address`, `Validation`, `Busy` (a stopped read), `Storage`.
+    pub fn get(&self, collection: &str, id: &str) -> Result<Option<Row>, DataError> {
+        let collection = self.reach.address(collection)?;
+        self.database().get_record(&self.authority, &collection, &RowId::from(id)).map_err(query_error)
+    }
+
+    /// The rows of `collection` that match `filter`, in `order`, at most `limit`, as the handle may read them.
+    ///
+    /// # Errors
+    /// `Address`, `Validation` (also a bad filter or order), `Busy` (a stopped read), `Storage`.
+    pub fn find(&self, collection: &str, filter: Option<&Expr>, order: &[OrderTerm], limit: Option<usize>) -> Result<Vec<Row>, DataError> {
+        let collection = self.reach.address(collection)?;
+        self.database().find_records(&self.authority, &collection, filter, order, limit).map_err(query_error)
+    }
+
+    /// Inserts `row`, which holds its `id`; gives the stored row.
+    ///
+    /// # Errors
+    /// Each refusal of ruling 7; `Busy` when no pool exists.
+    pub fn insert(&self, collection: &str, row: Row) -> Result<Row, DataError> {
+        self.one(DataOp::Insert { collection: collection.to_string(), row })
+    }
+
+    /// Updates the row `id` with `set`; with `version`, only when the row still has that `_version`. Gives the stored row.
+    ///
+    /// # Errors
+    /// Each refusal of ruling 7 (`Stale` for another version); `Busy` when no pool exists.
+    pub fn update(&self, collection: &str, id: &str, set: Row, version: Option<i64>) -> Result<Row, DataError> {
+        self.one(DataOp::Update { collection: collection.to_string(), id: id.to_string(), set, version })
+    }
+
+    /// Deletes the row `id`; with `version`, only when the row still has that `_version`.
+    ///
+    /// # Errors
+    /// Each refusal of ruling 7 (`Stale` for another version); `Busy` when no pool exists.
+    pub fn delete(&self, collection: &str, id: &str, version: Option<i64>) -> Result<(), DataError> {
+        self.write(vec![DataOp::Delete { collection: collection.to_string(), id: id.to_string(), version }]).map(|_| ())
+    }
+
+    /// Writes `ops` in one writer command, all or nothing (ruling 11), with the guards of each op before it. Gives the stored
+    /// row of each insert and update, in op order.
+    ///
+    /// # Errors
+    /// Each refusal of ruling 7; `Busy` when no pool exists.
+    pub fn batch(&self, ops: Vec<DataOp>) -> Result<Vec<Row>, DataError> {
+        self.write(ops)
+    }
+
+    /// One insert or update, and its stored row.
+    fn one(&self, op: DataOp) -> Result<Row, DataError> {
+        self.write(vec![op])?.into_iter().next().ok_or_else(|| DataError::Storage("the write gave no stored row".to_string()))
+    }
+
+    /// The path of a client write (ruling 4).
+    fn write(&self, data_ops: Vec<DataOp>) -> Result<Vec<Row>, DataError> {
+        let mut ops = Vec::with_capacity(data_ops.len());
+        let mut expect = Vec::with_capacity(data_ops.len());
+        for op in data_ops {
+            let (op, version) = match op {
+                DataOp::Insert { collection, row } => (Op::Insert { collection: self.reach.address(&collection)?, row }, None),
+                DataOp::Update { collection, id, set, version } => {
+                    (Op::Update { collection: self.reach.address(&collection)?, id: RowId::from(id), set }, version)
+                }
+                DataOp::Delete { collection, id, version } => {
+                    (Op::Delete { collection: self.reach.address(&collection)?, id: RowId::from(id) }, version)
+                }
+            };
+            ops.push(op);
+            expect.push(version);
+        }
+        // A write needs the hooks of the current pool; with no pool the write is busy (ruling 5).
+        let current = (self.reach.parts.code)().ok_or(DataError::Busy)?;
+        let pinned = current.pinned();
+        let code: &dyn ServerCode = match &pinned {
+            Some((pinned, _)) => pinned.as_ref(),
+            None => current.as_ref(),
+        };
+        let mut session = code.session(&ops).map_err(|_| DataError::Busy)?;
+        let number = self.reach.cache.requests.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let request_id = format!("{}:{number}", self.reach.package);
+        if let (Some(held), Authority::User(user)) = (session.as_mut(), &self.authority) {
+            // The guards get the stored rows as the user knows them: `None` for no row and for a hidden row (no existence
+            // oracle), and `None` for an insert.
+            let stored = self.database().stored_rows(user, &op_ids(&ops)).map_err(query_error)?;
+            let old: Vec<Option<Row>> =
+                ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
+            code.guard(held.as_mut(), user, &request_id, &ops, &old).map_err(write_error)?;
+        }
+        let origin = Origin { request_id, caller: self.authority.user().cloned(), depth: 0, chain: Vec::new(), mark: None };
+        let written = self.database().write_checked(&self.authority, origin, ops, expect, session).map_err(write_error)?;
+        Ok(written.records)
+    }
+
+    /// The check of `operation` for the handle's user (ruling 8): the rules run on a reader and nothing is written. A
+    /// `system()` handle passes each rule and reads no row.
+    fn check(&self, collection: &str, operation: CheckOperation, record: &Row, set: Option<&Row>) -> Result<bool, DataError> {
+        let collection = self.reach.address(collection)?;
+        let Authority::User(user) = &self.authority else { return Ok(true) };
+        self.database().check(user, operation, &collection, record, set).map_err(write_error)
+    }
+
+    /// Whether the handle may read the row `id`: `false` also for no row.
+    ///
+    /// # Errors
+    /// `Address`, `Validation` (a bad id), `Busy`, `Storage`.
+    pub fn can_read(&self, collection: &str, id: &str) -> Result<bool, DataError> {
+        self.check(collection, CheckOperation::Read, &id_row(id), None)
+    }
+
+    /// Whether the handle may insert `row`.
+    ///
+    /// # Errors
+    /// `Address`, `Validation`, `Busy`, `Storage`.
+    pub fn can_create(&self, collection: &str, row: &Row) -> Result<bool, DataError> {
+        self.check(collection, CheckOperation::Create, row, None)
+    }
+
+    /// Whether the handle may update the row `id` with `set`: `false` also for no row and for a row that it cannot read.
+    ///
+    /// # Errors
+    /// `Address`, `Validation` (a bad id, `set` with an `id`), `Busy`, `Storage`.
+    pub fn can_update(&self, collection: &str, id: &str, set: &Row) -> Result<bool, DataError> {
+        self.check(collection, CheckOperation::Update, &id_row(id), Some(set))
+    }
+
+    /// Whether the handle may delete the row `id`: `false` also for no row and for a row that it cannot read.
+    ///
+    /// # Errors
+    /// `Address`, `Validation` (a bad id), `Busy`, `Storage`.
+    pub fn can_delete(&self, collection: &str, id: &str) -> Result<bool, DataError> {
+        self.check(collection, CheckOperation::Delete, &id_row(id), None)
+    }
+}
+
+/// A record with the id `id` only: a check reads the stored row by it.
+fn id_row(id: &str) -> Row {
+    Row::from([("id".to_string(), Value::Text(id.to_string()))])
+}
+
+/// The files service for a package (spec 8.3).
+#[derive(Clone)]
+pub struct PackageFiles(pub(crate) Arc<Files>);
+
+impl PackageFiles {
+    /// Stores an upload with the limit `min(limit, files.maxUploadMb)` (ruling 12): the caller gives the `maxBytes` of its
+    /// field as `limit`. The new file is unattached until a row names it.
+    ///
+    /// # Errors
+    /// [`PutError`], also `NoSpace` when the disk or the quota of the store is full.
+    pub async fn put(
+        &self,
+        owner: Option<&UserId>,
+        name: &str,
+        claimed_type: Option<&str>,
+        body: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>,
+        limit: Option<u64>,
+    ) -> Result<FileRecord, PutError> {
+        self.0.put_limited(PutFile { owner, name, claimed_type }, body, limit).await
+    }
+
+    /// The row of a file.
+    ///
+    /// # Errors
+    /// The database failed.
+    pub fn get(&self, id: &str) -> Result<Option<FileRecord>, DbError> {
+        self.0.get(id)
+    }
+
+    /// Opens the bytes of a file, or one range of them.
+    ///
+    /// # Errors
+    /// The blob cannot be opened.
+    pub async fn open(&self, record: &FileRecord, range: Option<ByteRange>) -> std::io::Result<BlobStream> {
+        self.0.open_blob(record, range).await
+    }
+
+    /// A new unattached row of the blob of `record`, with a new id (ruling 12).
+    ///
+    /// # Errors
+    /// `not_found` when the source row is gone; `storage`.
+    pub fn duplicate(&self, record: &FileRecord) -> Result<FileRecord, DbError> {
+        self.0.duplicate(record)
+    }
+}
+
+/// The change-sequence handle (spec 8.4). Each call checks the address of its collection at the time of the call
+/// (ruling 9), also when a watch of the collection is stored. The reads have full authority: a package reads the rows
+/// again as the user (`PackageData`) before it shows them. Its calls block: run them in `spawn_blocking`.
+#[derive(Clone)]
+pub struct PackageChanges {
+    reach: Reach,
+}
+
+impl PackageChanges {
+    pub(crate) fn new(package: PackageName, parts: DataParts, cache: Arc<EntryCache>) -> PackageChanges {
+        PackageChanges { reach: Reach { package, parts, cache } }
+    }
+
+    /// Replaces the live watches of the package (rulings 15 and 18): each item is (collection, scope column, retention).
+    /// All or nothing.
+    ///
+    /// # Errors
+    /// [`WatchError`]: `collection_not_addressable` for a collection that the package may not address, `unknown_collection`
+    /// for a text that is not an address, and the refusals of `Database::watch`.
+    pub fn watch(&self, watches: Vec<(String, String, std::time::Duration)>) -> Result<(), WatchError> {
+        let watches = watches
+            .into_iter()
+            .map(|(address, scope_column, retention)| {
+                let collection = CollectionName::parse(&address).map_err(|_| WatchError::BadAddress(address))?;
+                Ok(Watch { collection, scope_column, retention })
+            })
+            .collect::<Result<Vec<_>, WatchError>>()?;
+        self.reach.parts.database.watch(&self.reach.package, watches, &|collection| self.reach.check(collection).is_ok())
+    }
+
+    /// The sequence number of the database.
+    ///
+    /// # Errors
+    /// A failed read.
+    pub fn newest_seq(&self) -> Result<u64, QueryError> {
+        self.reach.parts.database.seq()
+    }
+
+    /// The live rows of one scope that changed after `after`, in the order of their sequence numbers (ruling 19), with
+    /// the sequence number of the database when the read began. A page never splits one commit: when `limit` ends inside
+    /// the rows of one commit, the page holds all of them, so it can pass `limit` by the rows of that commit.
+    ///
+    /// # Errors
+    /// `Address`, `Validation` (an unknown collection or column), `Busy`, `Storage`.
+    pub fn changed(&self, collection: &str, scope_column: &str, scope: &str, after: u64, limit: usize) -> Result<ScopeChanges, DataError> {
+        let collection = self.reach.address(collection)?;
+        self.reach.parts.database.scope_changes(&collection, scope_column, &RowId::from(scope), after, limit).map_err(query_error)
+    }
+
+    /// The rows that left one scope after `after` (ruling 19), in the order of their sequence numbers. A page never splits
+    /// one commit, as [`PackageChanges::changed`].
+    ///
+    /// # Errors
+    /// `Address`, `Validation` (an unknown collection or column), `Busy`, `Storage`.
+    pub fn departed(
+        &self,
+        collection: &str,
+        scope_column: &str,
+        scope: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<(RowId, u64)>, DataError> {
+        let collection = self.reach.address(collection)?;
+        self.reach.parts.database.departed(&collection, scope_column, &RowId::from(scope), after, limit).map_err(query_error)
+    }
+
+    /// The largest sequence number of a row or a departure of one scope (ruling 19); 0 when it has none.
+    ///
+    /// # Errors
+    /// `Address`, `Validation` (an unknown collection or column), `Busy`, `Storage`.
+    pub fn newest_in_scope(&self, collection: &str, scope_column: &str, scope: &str) -> Result<u64, DataError> {
+        let collection = self.reach.address(collection)?;
+        self.reach.parts.database.newest_in_scope(&collection, scope_column, &RowId::from(scope)).map_err(query_error)
+    }
+
+    /// The horizon of the watch (collection, scope column) (ruling 16): a token at or below it is not valid. `None` when the
+    /// pair was never watched.
+    ///
+    /// # Errors
+    /// `Address`, `Validation`, `Busy`, `Storage`.
+    pub fn horizon(&self, collection: &str, scope_column: &str) -> Result<Option<u64>, DataError> {
+        let collection = self.reach.address(collection)?;
+        self.reach.parts.database.horizon_of(&collection, scope_column).map_err(query_error)
+    }
+
+    /// The id of the database.
+    ///
+    /// # Errors
+    /// A failed read.
+    pub fn database_id(&self) -> Result<u64, QueryError> {
+        self.reach.parts.database.database_id()
+    }
+}

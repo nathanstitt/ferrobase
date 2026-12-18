@@ -87,6 +87,10 @@ pub enum WatchError {
     /// The package may not address the collection.
     #[error("the package may not address the collection \"{0}\"")]
     NotAddressable(CollectionName),
+    /// The text is not the address of a collection (`<package>/<collection>` or `<collection>`), so it names no
+    /// collection of the schema. Its code is `unknown_collection`.
+    #[error("\"{0}\" is not the address of a collection")]
+    BadAddress(String),
     /// The scope column is not a `relation` or a `text` field of the collection, or it is `id`.
     #[error("the field \"{column}\" of \"{collection}\" cannot be a scope: a scope is a relation or a text field, not id")]
     BadColumn {
@@ -133,7 +137,7 @@ impl WatchError {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
-            WatchError::UnknownCollection(_) => "unknown_collection",
+            WatchError::UnknownCollection(_) | WatchError::BadAddress(_) => "unknown_collection",
             WatchError::NotAddressable(_) => "collection_not_addressable",
             WatchError::BadColumn { .. } => "watch_column",
             WatchError::BadRetention { .. } => "watch_retention",
