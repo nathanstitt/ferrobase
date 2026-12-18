@@ -20,10 +20,14 @@ use rusqlite::{
 };
 
 use crate::{
+    authority::Authority,
     authorizer,
-    database::{Database, QueryError, WriteError, storage},
-    names::PackageName,
+    database::{CommitMark, Database, Op, QueryError, WriteError, storage},
+    expr::Expr,
+    names::{CollectionName, PackageName, RowId},
     packages::PackageAccess,
+    scalar::{Row, User},
+    session::{Origin, Written},
 };
 
 /// What the SQL of one Rust package can reach (ruling 11).
@@ -180,6 +184,58 @@ impl PackageDb {
         // The layer is pushed inside the closure, which runs on the writer: the capture of the writer is not judged.
         let (_, value) = self.database.package_write(move |tx| scope.write_in(tx, work))?;
         Ok(value)
+    }
+
+    /// [`PackageDb::write`] that also gives the sequence of the commit (the call of a function records it, so that the
+    /// answer waits until the hub has sent the commit). `None` when the writer gave no sequence (0: nothing was ever
+    /// committed).
+    ///
+    /// # Errors
+    /// As [`PackageDb::write`].
+    pub fn write_with_seq<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(Option<u64>, T), WriteError> {
+        let scope = self.scope.clone();
+        let (seq, value) = self.database.package_write(move |tx| scope.write_in(tx, work))?;
+        Ok(((seq != 0).then_some(seq), value))
+    }
+
+    /// True when the package may not name `collection`: it is installed, and it is not this package, a peer of it or the
+    /// core (the same rule as a hook of the table). A collection that is not installed is not refused here: the read or the
+    /// write says `unknown_collection`.
+    #[must_use]
+    pub fn refuses_collection(&self, collection: &CollectionName) -> bool {
+        let access = &self.scope.access;
+        collection.package().is_some_and(|owner| access.is_installed(owner.as_str()))
+            && !access.can_address(&self.scope.package, collection.package())
+    }
+
+    /// One row as `user` sees it: the read rule and the field read rules of `user` hold. It is the read of the caller of a
+    /// function (`RustCall::db`). Blocking.
+    ///
+    /// # Errors
+    /// `QueryError` of the read.
+    pub fn get_for_user(&self, user: &User, collection: &CollectionName, id: &RowId) -> Result<Option<Row>, QueryError> {
+        self.database.get_record(&Authority::User(user.clone()), collection, id)
+    }
+
+    /// The rows of `collection` that match `filter` and that `user` may read. Blocking.
+    ///
+    /// # Errors
+    /// `QueryError` of the read.
+    pub fn find_for_user(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>) -> Result<Vec<Row>, QueryError> {
+        self.database.find_records(&Authority::User(user.clone()), collection, filter, &[], None)
+    }
+
+    /// A write that `user` makes: the rules of `user` hold, as for a client write. `origin` names the request and
+    /// `mark` is the impersonation mark of the session of `user`. It is the write of the caller of a function
+    /// (`RustCall::db`). Blocking.
+    ///
+    /// # Errors
+    /// `WriteError` of the write.
+    pub fn write_for_user(&self, user: &User, origin: Origin, ops: Vec<Op>, mark: Option<CommitMark>) -> Result<Written, WriteError> {
+        self.database.write_keyed_marked_with(&Authority::User(user.clone()), origin, None, ops, None, mark)
     }
 
     /// The scope of the package: [`Database::seed_put`] takes it to push the layer around the work of a seed.

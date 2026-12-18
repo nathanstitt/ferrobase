@@ -1,13 +1,19 @@
-//! The call service of the sync socket (plan 2d-1, Task 5; spec 2d section 8): a `call` frame runs a function of the
-//! live generation on the pool, as a route runs, with the caller of the connection.
+//! The call service of the sync socket (plan 2d-1, Tasks 5 and 8; spec 2d section 8): a `call` frame runs a function of the
+//! live generation on the pool, as a route runs, with the caller of the connection. A function of a Rust package runs
+//! as a task of the runtime of the binary, with the same scope, limit, recheck and commit sequence.
 //!
 //! The pool comes from a source, as for the route service (`RouteService::pool`): `serve` gives the pool of the live
 //! generation, which holds the live value weakly (the hub is held by the start, and the live value holds the pool, which
 //! holds the database whose commits reach the hub).
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 
-use ferrobase_js::rpc::{FunctionScope as JsScope, RpcFailure, RpcRequest};
+use ferrobase_data::PackageName;
+use ferrobase_js::rpc::{FunctionFound, FunctionScope as JsScope, RpcFailure, RpcRequest, thrown_failure};
 use ferrobase_js::{CallError, Pool, RouteIdentity, RouteLimits, RouteResponse, RouteScopes, answer_of};
+use ferrobase_packages::package_rpc::{CallRecord, RustCall, RustFunction};
+use ferrobase_packages::rust_package::PackageContext;
 use ferrobase_sync::auth::Authenticator;
 use ferrobase_sync::calls::{CallAnswer, CallFuture, CallRequest, Calls, FunctionScope};
 use ferrobase_sync::protocol::ErrorBody;
@@ -17,11 +23,55 @@ use crate::routes_http::{RouteSettings, recheck_of};
 /// Where the service reads the pool of now: the pool of the live generation; `None` when the server stops.
 pub type PoolSource = Arc<dyn Fn() -> Option<Arc<Pool>> + Send + Sync>;
 
+/// One function of an active Rust package, with the context of its package.
+#[derive(Clone)]
+struct RustEntry {
+    function: RustFunction,
+    cx: Arc<PackageContext>,
+}
+
+/// The functions of the active Rust packages, by full name (`<package>.<name>`). The start of the Rust packages fills it
+/// ([`RustFunctions::install`]) and the stop of a package empties its part ([`RustFunctions::remove`]); the call service
+/// reads it. A clone shares the table: it is a field of the backend, not a state of the process.
+#[derive(Clone, Default)]
+pub struct RustFunctions {
+    table: Arc<RwLock<BTreeMap<String, RustEntry>>>,
+}
+
+impl RustFunctions {
+    /// Adds the functions of the active package `package`. The names were checked
+    /// ([`ferrobase_packages::package_rpc::check_functions`]).
+    pub fn install(&self, package: &PackageName, cx: &Arc<PackageContext>, functions: Vec<RustFunction>) {
+        let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
+        for function in functions {
+            let name = format!("{package}.{}", function.name);
+            table.insert(name, RustEntry { function, cx: cx.clone() });
+        }
+    }
+
+    /// Takes away the functions of the package `package`: a package that stopped has no function.
+    pub fn remove(&self, package: &str) {
+        let prefix = format!("{package}.");
+        self.table.write().unwrap_or_else(PoisonError::into_inner).retain(|name, _| !name.starts_with(&prefix));
+    }
+
+    /// The scope of the function `name` (`<package>.<name>`); `None` when no active package has it.
+    #[must_use]
+    pub fn scope(&self, name: &str) -> Option<JsScope> {
+        self.find(name).map(|entry| entry.function.scope)
+    }
+
+    fn find(&self, name: &str) -> Option<RustEntry> {
+        self.table.read().unwrap_or_else(PoisonError::into_inner).get(name).cloned()
+    }
+}
+
 /// `Calls` over the pool of the live generation, with the limits of a route call and the route caller check.
 pub struct LiveCalls {
     pool: PoolSource,
     authenticator: Arc<dyn Authenticator>,
     limits: RouteLimits,
+    rust: RustFunctions,
 }
 
 impl LiveCalls {
@@ -29,7 +79,14 @@ impl LiveCalls {
     /// `settings` gives the call limit and the wait for a place (a function is a route call: spec 8.2 steps 4 and 5).
     #[must_use]
     pub fn new(pool: PoolSource, authenticator: Arc<dyn Authenticator>, settings: &RouteSettings) -> LiveCalls {
-        LiveCalls { pool, authenticator, limits: settings.limits }
+        LiveCalls { pool, authenticator, limits: settings.limits, rust: RustFunctions::default() }
+    }
+
+    /// The service with the functions of the Rust packages in `rust`: it reads the JS table first, then this one.
+    #[must_use]
+    pub fn with_rust(mut self, rust: RustFunctions) -> LiveCalls {
+        self.rust = rust;
+        self
     }
 }
 
@@ -44,11 +101,14 @@ fn refusal(code: &str, message: &str) -> CallAnswer {
     CallAnswer { outcome: Err(ErrorBody::new(code, message.to_string())), seq: None }
 }
 
+/// The text of the answer of a call that ran out of its limit.
+const TIMEOUT_MESSAGE: &str = "the function did not end in time";
+
 /// The error of a failed call, as the client sees it: the code map of a route (`answer_of`) without the status. The
 /// message is a fixed text for each code that the map does not keep, so no text of the server code leaves here.
 fn error_of(failure: &RpcFailure) -> ErrorBody {
     match &*failure.error {
-        CallError::Timeout(_) => ErrorBody::new("timeout", "the function did not end in time".to_string()),
+        CallError::Timeout(_) => ErrorBody::new("timeout", TIMEOUT_MESSAGE.to_string()),
         other => match answer_of(other) {
             RouteResponse::Error { code, message, field, reason, .. } => ErrorBody { code, message, field, reason, seq: None },
             RouteResponse::Head { .. } => ErrorBody::new("server_error", "the server could not answer this request".to_string()),
@@ -56,28 +116,92 @@ fn error_of(failure: &RpcFailure) -> ErrorBody {
     }
 }
 
+/// A task that ends when its guard drops: a call whose connection went away stops at its next `.await`.
+struct Aborting<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for Aborting<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runs the function of `entry` as a task under `limit` (spec 2d, ruling 15): the limit drops the handler at an `.await`
+/// (each write that committed before stays), a panic of the task is `server_error` with a log line, and the commit
+/// sequence is the largest one that the call recorded.
+async fn call_rust(entry: RustEntry, request: CallRequest, authenticator: Arc<dyn Authenticator>, limit: Duration) -> CallAnswer {
+    let CallRequest { args, call_id, request_id, user, scopes, mark, token, .. } = request;
+    let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
+    let identity = RouteIdentity { user, scopes, mark, recheck: Some(recheck_of(authenticator, token)) };
+    let record = CallRecord::new();
+    let call = RustCall::new(identity, call_id, request_id, args, entry.cx, record.clone());
+    let handler = entry.function.handler.clone();
+    let mut task = Aborting(tokio::spawn(async move { tokio::time::timeout(limit, handler(call)).await }));
+    let ended = (&mut task.0).await;
+    let seq = record.seq();
+    let failure = match ended {
+        // A caller that a recheck found gone ends the call whatever the handler returned: a handler that swallowed the
+        // refusal cannot keep the socket open (the hub closes it for this code).
+        _ if record.session_ended() => thrown_failure("session_ended", "the session of this call has ended", None, None, seq),
+        Ok(Ok(Ok(value))) => return CallAnswer { outcome: Ok(value), seq },
+        Ok(Ok(Err(error))) => thrown_failure(&error.code, &error.message, error.field, error.reason, seq),
+        Ok(Err(_)) => {
+            return CallAnswer { outcome: Err(ErrorBody::new("timeout", TIMEOUT_MESSAGE.to_string())), seq };
+        }
+        Err(error) => {
+            tracing::error!(%error, "rpc_failed: the task of a function of a Rust package did not end");
+            thrown_failure("server_error", "the task of the function did not end", None, None, seq)
+        }
+    };
+    CallAnswer { outcome: Err(error_of(&failure)), seq }
+}
+
+/// Runs the function `found` of a JS package on `pool`.
+async fn call_js(
+    pool: Arc<Pool>,
+    found: FunctionFound,
+    request: CallRequest,
+    authenticator: Arc<dyn Authenticator>,
+    limits: RouteLimits,
+) -> CallAnswer {
+    let CallRequest { args, call_id, request_id, user, scopes, mark, token, .. } = request;
+    let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
+    let identity = RouteIdentity { user, scopes, mark, recheck: Some(recheck_of(authenticator, token)) };
+    match pool.rpc(found, RpcRequest { args, call_id, request_id, identity }, limits).await {
+        Ok(answer) => CallAnswer { outcome: Ok(answer.value), seq: answer.seq },
+        // The hub puts the sequence of a failed call into the error body.
+        Err(failure) => CallAnswer { outcome: Err(error_of(&failure)), seq: failure.seq },
+    }
+}
+
 impl Calls for LiveCalls {
     fn function(&self, name: &str) -> Option<FunctionScope> {
+        // The JS table first, then the table of the Rust packages (a name belongs to one package, and a package is one kind).
         // The hold on the generation ends with the `FunctionFound`: `call` finds the function again, and a swap in between
         // is `unknown_function` there (plan ruling 3).
-        let found = (self.pool)()?.find_function(name)?;
-        Some(scope_of(found.entry.scope))
+        let js = (self.pool)().and_then(|pool| pool.find_function(name)).map(|found| found.entry.scope);
+        js.or_else(|| self.rust.scope(name)).map(scope_of)
     }
 
     fn call(&self, request: CallRequest) -> CallFuture {
-        let Some(pool) = (self.pool)() else { return Box::pin(async { refusal("server_busy", "the server is stopping") }) };
         let (authenticator, limits) = (self.authenticator.clone(), self.limits);
+        let pool = (self.pool)();
+        let js = pool.clone().and_then(|pool| {
+            let found = pool.find_function(&request.name)?;
+            Some((pool, found))
+        });
+        if let Some((pool, found)) = js {
+            return Box::pin(call_js(pool, found, request, authenticator, limits));
+        }
+        if let Some(entry) = self.rust.find(&request.name) {
+            return Box::pin(call_rust(entry, request, authenticator, limits.call));
+        }
+        // A pool that is gone is a server that stops; a pool with no such function is a swap that took it away.
+        let stopping = pool.is_none();
         Box::pin(async move {
-            let CallRequest { name, args, call_id, request_id, user, scopes, mark, token } = request;
-            let Some(found) = pool.find_function(&name) else {
-                return refusal("unknown_function", "this server has no function with that name");
-            };
-            let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
-            let identity = RouteIdentity { user, scopes, mark, recheck: Some(recheck_of(authenticator, token)) };
-            match pool.rpc(found, RpcRequest { args, call_id, request_id, identity }, limits).await {
-                Ok(answer) => CallAnswer { outcome: Ok(answer.value), seq: answer.seq },
-                // The hub puts the sequence of a failed call into the error body.
-                Err(failure) => CallAnswer { outcome: Err(error_of(&failure)), seq: failure.seq },
+            if stopping {
+                refusal("server_busy", "the server is stopping")
+            } else {
+                refusal("unknown_function", "this server has no function with that name")
             }
         })
     }

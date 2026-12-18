@@ -31,6 +31,7 @@ use ferrobase_mail::templates::Templates;
 use crate::{
     Settings,
     app::{App, Package},
+    calls_service::RustFunctions,
     core_package,
     file_settings::{FileSettings, StoreChoice},
     files_http::MasterFileKey,
@@ -424,6 +425,10 @@ pub(crate) struct Backend {
     /// The Rust packages that run on this backend. `None` from [`finish_backend`]: `dev` starts them after the backend
     /// (they start asynchronously), and its stop ends them before the pool, the jobs and the database. `serve` keeps its own.
     pub rust: Option<RustRunning>,
+    /// The functions of the Rust packages that a client calls over the socket. The call service of the hub reads this table;
+    /// the start of the Rust packages (of `serve` and of `dev`) fills it. It is a field of the backend, so a new backend of
+    /// `dev` starts with no function of the old one.
+    pub rust_functions: RustFunctions,
     /// The cell whose pool gets each commit: the swap of an operation of `serve` replaces its pool.
     pub commit: Arc<CommitCell>,
 }
@@ -652,7 +657,10 @@ pub(crate) fn start_backend_with(
     let pool = backend.pool.clone();
     let source: crate::calls_service::PoolSource = Arc::new(move || Some(pool.clone()));
     let authenticator = Arc::new(ferrobase_auth::AuthAuthenticator::new(backend.auth.clone()));
-    backend.hub.attach_calls(Arc::new(crate::calls_service::LiveCalls::new(source, authenticator, &settings.server_code.routes())));
+    backend.hub.attach_calls(Arc::new(
+        crate::calls_service::LiveCalls::new(source, authenticator, &settings.server_code.routes())
+            .with_rust(backend.rust_functions.clone()),
+    ));
     Ok(backend)
 }
 
@@ -919,7 +927,24 @@ pub(crate) fn finish_backend(
     });
     match started {
         Ok((schema_version, ledger, seq, jobs, cron, auth, files, mail, push)) => {
-            Ok(Backend { hub, database, pool, jobs, cron, schema_version, ledger, seq, auth, files, mail, push, rust: None, commit })
+            let rust_functions = RustFunctions::default();
+            Ok(Backend {
+                hub,
+                database,
+                pool,
+                jobs,
+                cron,
+                schema_version,
+                ledger,
+                seq,
+                auth,
+                files,
+                mail,
+                push,
+                rust: None,
+                rust_functions,
+                commit,
+            })
         }
         Err(failure) => {
             // The hub can hold the pool, and the pool the database: neither is used again.

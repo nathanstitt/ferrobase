@@ -62,7 +62,7 @@ async fn send(router: &axum::Router, method: Method, uri: &str, body: &str) -> (
 #[tokio::test]
 async fn a_token_sent_two_times_is_a_client_error_with_a_code() {
     let fixture = fixture(None);
-    let router = Fbtest.router(&fixture.cx);
+    let router = Fbtest::default().router(&fixture.cx);
 
     let (first, _) = send(&router, Method::POST, "/api/fbtest/tokens", "abc").await;
     assert_eq!(first, StatusCode::NO_CONTENT);
@@ -82,7 +82,7 @@ async fn a_handle_that_drops_without_stop_ends_the_listener_task() {
     let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let address = socket.local_addr().expect("addr");
     let fixture = fixture(Some(socket));
-    let handle = Fbtest.start(fixture.cx.clone()).await.expect("start");
+    let handle = Fbtest::default().start(fixture.cx.clone()).await.expect("start");
 
     // The twin: while the handle lives, the task greets.
     let mut stream = tokio::net::TcpStream::connect(address).await.expect("connect");

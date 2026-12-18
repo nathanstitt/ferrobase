@@ -174,6 +174,15 @@ fn normalized(error: CallError) -> CallError {
     }
 }
 
+/// The failure of a call of a function of a Rust package that refused with `code`: the same normal form as a throw of a JS
+/// function (the whitelist of a route, a fixed text for each other code, a log line for a failure of the server), so that a
+/// client cannot tell the two kinds of package apart. `seq` is the largest sequence of the commits of the call.
+#[must_use]
+pub fn thrown_failure(code: &str, message: &str, field: Option<String>, reason: Option<String>, seq: Option<u64>) -> RpcFailure {
+    let thrown = CallError::Thrown { code: Some(code.to_string()), reason, field, message: message.to_string(), stack: String::new() };
+    RpcFailure { error: Box::new(normalized(thrown)), seq }
+}
+
 impl Pool {
     /// The function `name` (`<package>.<name>`) of the current generation, with a hold on that generation (as
     /// `find_route`). `None` when the generation defines no such function.

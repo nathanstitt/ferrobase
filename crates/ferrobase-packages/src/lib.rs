@@ -7,6 +7,7 @@ pub mod native;
 pub mod npm;
 pub mod package_auth;
 pub mod package_data;
+pub mod package_rpc;
 pub mod package_tls;
 pub mod plan;
 pub mod rust;

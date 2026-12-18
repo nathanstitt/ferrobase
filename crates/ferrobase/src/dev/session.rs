@@ -1124,6 +1124,7 @@ async fn start_rust(
         // `dev` has no TLS service (ruling 22): `KeptListeners` binds each listener with a TLS mode in the `/plain` form.
         tls: None,
         throttle: Arc::new(crate::listen_throttle::AuthConnThrottle::new(backend.auth.throttle().clone())),
+        functions: backend.rust_functions.clone(),
     })
     .await?;
     backend.rust = Some(running);

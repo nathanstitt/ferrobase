@@ -22,7 +22,7 @@ fn packages() -> Vec<Arc<dyn RustPackage>> {
     let packages = [
         packages,
         vec![
-            Arc::new(ferrobase_pkg_fbtest::Fbtest) as Arc<dyn RustPackage>,
+            Arc::new(ferrobase_pkg_fbtest::Fbtest::default()) as Arc<dyn RustPackage>,
             // The seed-only packages of the seed tests (plan 4d, U4, U5, the serial place and the end of a Rust seed): an app
             // installs them by name only.
             Arc::new(ferrobase_pkg_fbtest::put_probe()),

@@ -1927,6 +1927,7 @@ dependencies = [
  "ferrobase-listen",
  "ferrobase-packages",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

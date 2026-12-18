@@ -1,6 +1,8 @@
-import { and, collection, core, defineSchema, eq, exists, relation, text, user } from '@ferrobase/client/schema'
+import { and, collection, core, defineSchema, eq, exists, ne, relation, text, user } from '@ferrobase/client/schema'
 
-// The collections of the test package. A signed-in user reads `items`; no rule lets a client write either collection.
+// The collections of the test package. A signed-in user reads `items`. A user creates an item whose title is not `locked`:
+// the function `fbtest.addNote` writes with the rules of its caller, and the title `locked` is the write that the rule
+// refuses. No rule lets a client change or delete an item, or write `shared`.
 export default defineSchema({
     items: collection({
         fields: {
@@ -8,6 +10,7 @@ export default defineSchema({
         },
         rules: {
             read: () => and(),
+            create: (item) => ne(item.title, 'locked'),
         },
     }),
     // A row of a group. Its read rule is the rule of a package that reads `group_members`: a member of the group reads it.

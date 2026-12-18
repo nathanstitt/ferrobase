@@ -20,6 +20,7 @@ use ferrobase_js::{PackageConfig, PackageSecrets};
 use ferrobase_listen::{ConnThrottle, MailTls, TlsMode};
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_data::{CodeSource, DataParts, EntryOwner, EntryReader, EntrySource, EntryValues, decl_values};
+use ferrobase_packages::package_rpc::{RustFunction, check_functions};
 use ferrobase_packages::package_tls::PackageTls;
 use ferrobase_packages::rust::{ListenerTls, PackageDecl, full_key};
 use ferrobase_packages::rust_package::{BoundListener, PackageContext, PackageHandle, PoolSource};
@@ -28,6 +29,7 @@ use serde_json::json;
 use tower::ServiceExt as _;
 
 use crate::app::App;
+use crate::calls_service::RustFunctions;
 use crate::dev::native::{is_bundle_path, is_refused_path};
 use crate::files_http;
 use crate::http::CORE_PATH_PREFIXES;
@@ -241,17 +243,21 @@ pub struct RustRunning {
     /// The handles of the started packages. A handle is `Send` and not `Sync`; the lock makes this value `Sync`, so that a
     /// reference to a backend that holds it can cross an `await` (the dev session does so). It is taken one time, at the stop.
     handles: Mutex<Vec<(PackageName, PackageHandle)>>,
+    /// The functions of the started packages, in the table that the call service reads.
+    functions: RustFunctions,
 }
 
 impl RustRunning {
     /// Stops the services of the package `name` (plan 4c, ruling 7: a live uninstall stops them before the backup) and
-    /// logs `package_stopped`. False when the package has no started services.
+    /// logs `package_stopped`. False when the package has no started services. A package that stopped has no function: a
+    /// call of it is `unknown_function`.
     pub async fn stop_one(&self, name: &PackageName) -> bool {
         let handle = {
             let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(index) = handles.iter().position(|(package, _)| package == name) else { return false };
             handles.remove(index).1
         };
+        self.functions.remove(name.as_str());
         handle.stop().await;
         tracing::info!(event = "package_stopped", package = %name, "package_stopped: the services of the package {name} ended");
         true
@@ -261,6 +267,7 @@ impl RustRunning {
     pub async fn stop(&self) {
         let handles = std::mem::take(&mut *self.handles.lock().unwrap_or_else(PoisonError::into_inner));
         for (package, handle) in handles.into_iter().rev() {
+            self.functions.remove(package.as_str());
             handle.stop().await;
             tracing::info!(event = "package_stopped", package = %package, "package_stopped: the services of the package {package} ended");
         }
@@ -350,6 +357,8 @@ pub struct RustStart<'a> {
     pub tls: Option<Arc<Tls>>,
     /// The throttle of the new connections of each bound listener: class L of the auth throttle (ruling 9).
     pub throttle: Arc<dyn ConnThrottle>,
+    /// The table of the functions that a client calls: each package that starts adds its functions to it.
+    pub functions: RustFunctions,
 }
 
 /// Server code with the generation of the writer that it belongs to: its `pinned` gives both (plan dav-1b, ruling
@@ -515,7 +524,17 @@ pub fn package_states(app: &App, layers: &Layers, registry: &Registry, auth: &Ar
 /// # Errors
 /// `package_start_failed`: a package that is active did not start. The packages that started are stopped.
 pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRunning> {
-    let RustStart { app, layers, registry, auth, database, pool, config, secrets, mut listeners, code, files, tls, throttle } = start;
+    let RustStart { app, layers, registry, auth, database, pool, config, secrets, mut listeners, code, files, tls, throttle, functions } =
+        start;
+    // The names of the functions are checked before any package starts (ruling 17), for each installed package, active or
+    // not: a wrong name stops the start with nothing to stop.
+    let mut declared: BTreeMap<PackageName, Vec<RustFunction>> = BTreeMap::new();
+    for package in &app.packages {
+        let Some(rust) = package.rust() else { continue };
+        let list = rust.functions();
+        check_functions(rust.decl().name, &list).map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
+        declared.insert(package.name.clone(), list);
+    }
     let access = Arc::new(app.access()?);
     let mut states = Vec::new();
     let mut by_name = BTreeMap::new();
@@ -552,7 +571,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
             let (plain, bound) = match split {
                 Ok(split) => split,
                 Err(error) => {
-                    RustRunning { states: Vec::new(), routes: RustRoutes::default(), handles: Mutex::new(handles) }.stop().await;
+                    RustRunning { states: Vec::new(), routes: RustRoutes::default(), handles: Mutex::new(handles), functions }.stop().await;
                     return Err(error);
                 }
             };
@@ -579,13 +598,15 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
             };
             let cx = Arc::new(context);
             let router = rust.router(&cx);
-            match rust.start(cx).await {
+            match rust.start(cx.clone()).await {
                 Ok(handle) => {
                     by_name.insert(package.name.to_string(), RustRoute::Active(router));
                     handles.push((package.name.clone(), handle));
+                    // Only an active package that started has functions: a call of another is `unknown_function`.
+                    functions.install(&package.name, &cx, declared.remove(&package.name).unwrap_or_default());
                 }
                 Err(error) => {
-                    RustRunning { states: Vec::new(), routes: RustRoutes::default(), handles: Mutex::new(handles) }.stop().await;
+                    RustRunning { states: Vec::new(), routes: RustRoutes::default(), handles: Mutex::new(handles), functions }.stop().await;
                     return Err(anyhow::anyhow!("package_start_failed: the package {} did not start: {error}", package.name));
                 }
             }
@@ -595,7 +616,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
         states.push(state);
     }
     let routes = RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level) };
-    Ok(RustRunning { states, routes, handles: Mutex::new(handles) })
+    Ok(RustRunning { states, routes, handles: Mutex::new(handles), functions })
 }
 
 /// The state of each Rust row of `rows`, computed with no server (ruling 23): the process env, the `.env` file and the
@@ -666,6 +687,7 @@ mod tests {
     use ferrobase_packages::rust::{ListenerDecl, ListenerTls};
     use ferrobase_tls::service::{Mode, Tls, TlsConfig, TlsGuard};
 
+    use super::RustFunctions;
     use super::{
         Activity, RoutesSource, RustRoute, RustRoutes, RustRunning, RustStart, TopLevel, check_paths, default_name, start_rust_packages,
     };
@@ -756,6 +778,71 @@ mod tests {
         }
     }
 
+    /// A package with two functions of the same name.
+    struct Twins;
+
+    impl RustPackage for Twins {
+        fn decl(&self) -> &'static PackageDecl {
+            &TWINS
+        }
+
+        fn router(&self, _cx: &Arc<PackageContext>) -> axum::Router {
+            axum::Router::new()
+        }
+
+        fn start(&self, _cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+            Box::pin(async { Ok(PackageHandle::none()) })
+        }
+
+        fn functions(&self) -> Vec<ferrobase_packages::package_rpc::RustFunction> {
+            let one = || {
+                ferrobase_packages::package_rpc::RustFunction::typed(
+                    "same",
+                    ferrobase_js::rpc::FunctionScope::Read,
+                    "unknown",
+                    "unknown",
+                    |_call, args: serde_json::Value| async move { Ok::<serde_json::Value, ferrobase_packages::package_rpc::RustRpcError>(args) },
+                )
+            };
+            vec![one(), one()]
+        }
+    }
+
+    const TWINS: PackageDecl = decl("twins", &[]);
+
+    /// Two functions with one name stop the start with `rpc_name_taken` before any package starts (the first package of
+    /// the list would otherwise be running when the second is refused), and nothing is installed.
+    #[tokio::test]
+    async fn a_duplicate_function_name_stops_the_start() {
+        let ends: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let first = Arc::new(Probe { decl: &FIRST, ends: ends.clone(), fails: false }) as Arc<dyn RustPackage>;
+        let (_dir, app) = app_of(vec![first, Arc::new(Twins)]).await;
+        let auth = TestAuth::start(SettingsPatch::default()).await;
+        let (layers, registry, config) = (Layers::default(), Registry::new([]).unwrap(), PackageConfig::default());
+        let functions = RustFunctions::default();
+        let result = start_rust_packages(RustStart {
+            app: &app,
+            layers: &layers,
+            registry: &registry,
+            auth: auth.auth(),
+            database: auth.database(),
+            pool: Arc::new(|| None),
+            config: &config,
+            secrets: Arc::new(NoSecrets),
+            listeners: BTreeMap::new(),
+            code: Arc::new(|| None),
+            files: None,
+            tls: None,
+            throttle: Arc::new(AdmitAll),
+            functions: functions.clone(),
+        })
+        .await;
+        let text = format!("{:#}", result.err().expect("the start fails"));
+        assert!(text.contains("rpc_name_taken") && text.contains("twins.same"), "{text}");
+        assert!(functions.scope("twins.same").is_none(), "no function is installed");
+        assert!(ends.lock().unwrap().is_empty(), "no package started, so none ended");
+    }
+
     struct NoSecrets;
 
     impl PackageSecrets for NoSecrets {
@@ -789,6 +876,7 @@ mod tests {
             files: None,
             tls: None,
             throttle: Arc::new(AdmitAll),
+            functions: RustFunctions::default(),
         })
         .await;
         (result, ends)
@@ -890,6 +978,7 @@ mod tests {
             files: None,
             tls,
             throttle: Arc::new(AdmitAll),
+            functions: RustFunctions::default(),
         })
         .await
         .expect("the package starts");

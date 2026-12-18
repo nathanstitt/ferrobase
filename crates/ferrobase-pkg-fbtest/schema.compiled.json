@@ -11,7 +11,11 @@
       "indexes": [],
       "rules": {
         "read": {},
-        "create": null,
+        "create": {
+          "title": {
+            "_neq": "locked"
+          }
+        },
         "update": null,
         "delete": null
       }

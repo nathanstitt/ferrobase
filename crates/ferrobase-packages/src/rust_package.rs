@@ -19,6 +19,7 @@ use ferrobase_listen::{ConnThrottle, MailTls, TlsMode};
 use crate::manifest::ManifestError;
 use crate::package_auth::PackageAuth;
 use crate::package_data::{DataParts, EntryCache, PackageChanges, PackageData, PackageFiles};
+use crate::package_rpc::RustFunction;
 use crate::package_tls::PackageTls;
 use crate::rust::{PackageDecl, compile_rust};
 
@@ -437,6 +438,13 @@ pub trait RustPackage: Send + Sync + 'static {
     /// The binary calls it for an active package with the settings that the context gets. The first name is the default
     /// name of the listeners of the package.
     fn tls_names(&self, _settings: &BTreeMap<String, Option<serde_json::Value>>) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The functions that a client calls over the sync socket (plan 2d-1, ruling 10). The binary reads the list at the start of
+    /// each installed package, active or not, and checks the names ([`crate::package_rpc::check_functions`]); only an active
+    /// package gets its functions in the table. It takes no context, so `ferrobase types` can read it with no started package.
+    fn functions(&self) -> Vec<RustFunction> {
         Vec::new()
     }
 }

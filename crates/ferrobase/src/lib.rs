@@ -1814,6 +1814,7 @@ async fn start(
         mail: mailer,
         push,
         rust: _,
+        rust_functions,
         commit,
     } = backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, push_settings, pre_migration.as_ref())
         .map_err(StartFailure::into_error)?;
@@ -1832,11 +1833,14 @@ async fn start(
         let live = Arc::downgrade(&live);
         Arc::new(move || live.upgrade().map(|live| live.current().pool.clone()))
     };
-    hub.attach_calls(Arc::new(calls_service::LiveCalls::new(
-        calls_pool,
-        Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())),
-        &settings.server_code.routes(),
-    )));
+    hub.attach_calls(Arc::new(
+        calls_service::LiveCalls::new(
+            calls_pool,
+            Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())),
+            &settings.server_code.routes(),
+        )
+        .with_rust(rust_functions.clone()),
+    ));
     // A web client sends the client build id of its page: the hub refuses a page of another build with 4005.
     hub.set_generation(version.clone(), client_build_id.clone());
     // A native client sends the update id of its bundle: the hub refuses an update that the store holds on a line whose
@@ -1942,6 +1946,7 @@ async fn start(
             files: Some(files.clone()),
             tls: tls.as_ref().map(|started| started.tls.clone()),
             throttle: conn_throttle,
+            functions: rust_functions,
         })
         .await?;
         anyhow::Ok((Arc::new(running), listener_binds.ports))

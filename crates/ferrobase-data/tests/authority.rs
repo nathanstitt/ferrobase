@@ -431,6 +431,12 @@ const ENTRIES: &[(&str, Bound)] = &[
             "the SQL of a Rust package, which the binary links: a system write (no rules, no hooks, capture on) under the statement layer of its scope, outside the auth scope",
         ),
     ),
+    (
+        "package_scope::write_with_seq",
+        Bound::Unruled(
+            "`package_scope::write` that also gives the commit sequence, for the call of a function of a Rust package: the same system write under the statement layer of its scope",
+        ),
+    ),
     ("database::Database::user_changes_again", Bound::NoRows),
     (
         "database::Database::auth_read",
