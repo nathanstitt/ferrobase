@@ -166,6 +166,19 @@ describe('visibility and values', () => {
         expect(await fetchHelpValues('https://a.test', () => null, async () => Response.json({ tokens: { a: 'b' }, conditions: {} }))).toEqual(empty)
     })
 
+    test('K10 an answer of a wrong shape keeps only its valid entries', async () => {
+        const answer = (body: string): typeof fetch => async () => new Response(body, { status: 200, headers: { 'content-type': 'application/json' } })
+        const values = (body: string) => fetchHelpValues('https://a.test', () => 'tok', answer(body))
+        expect(await values('{"tokens":{"a":1,"b":"x","c":null,"d":[]},"conditions":{"p":"x","q":true,"r":0}}')).toEqual({
+            tokens: { b: 'x', c: null },
+            conditions: { q: true },
+        })
+        expect(await values('{"tokens":["x"],"conditions":"y"}')).toEqual({ tokens: {}, conditions: {} })
+        expect(await values('[1,2]')).toEqual({ tokens: {}, conditions: {} })
+        expect(await values('null')).toEqual({ tokens: {}, conditions: {} })
+        expect(await values('not json')).toEqual({ tokens: {}, conditions: {} })
+    })
+
     test('helpValuesLoader keeps an answer, gives a failure as empty values once, and asks again after retry', async () => {
         const empty = { tokens: {}, conditions: {} }
         const answers: (() => Promise<Response>)[] = [
@@ -222,8 +235,28 @@ describe('glyphs', () => {
     const text = 'Press ⌘⇧S or ⌥A. `⌘K` stays.\n```\n⌘\n```'
 
     test('K8 glyphs', () => {
-        expect(translateShortcutGlyphs(text, false)).toBe('Press CtrlShiftS or AltA. `⌘K` stays.\n```\n⌘\n```')
+        expect(translateShortcutGlyphs(text, false)).toBe('Press Ctrl+Shift+S or Alt+A. `⌘K` stays.\n```\n⌘\n```')
         expect(translateShortcutGlyphs(text, true)).toBe(text)
+        // A glyph with no key after it is the name alone.
+        expect(translateShortcutGlyphs('Hold ⌥ and drag.', false)).toBe('Hold Alt and drag.')
+    })
+
+    test('K8 every form of code keeps its glyph', () => {
+        const forms = [
+            'A ``span with ` and ⌘`` stays.',
+            '~~~\n⌘C\n~~~',
+            '````\n```\n⌘C\n````',
+            'Text:\n\n    ⌘C in an indented block\n\tand ⇧ in a tab line',
+            '```\nnever closed ⌘',
+        ]
+        for (const form of forms) expect(translateShortcutGlyphs(form, false)).toBe(form)
+        // The text around each form is translated.
+        expect(translateShortcutGlyphs('⌘A\n~~~\n⌘B\n~~~\n⌘C', false)).toBe('Ctrl+A\n~~~\n⌘B\n~~~\nCtrl+C')
+        expect(translateShortcutGlyphs('⌘A ``⌘B`` ⌘C', false)).toBe('Ctrl+A ``⌘B`` Ctrl+C')
+        // A line with four spaces that continues a paragraph is text, not an indented block.
+        expect(translateShortcutGlyphs('Press\n    ⌘S', false)).toBe('Press\n    Ctrl+S')
+        // A tilde line does not close a backtick fence.
+        expect(translateShortcutGlyphs('```\n~~~\n⌘B\n```\n⌘C', false)).toBe('```\n~~~\n⌘B\n```\nCtrl+C')
     })
 
     test('K8 platforms', () => {

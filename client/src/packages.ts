@@ -27,7 +27,8 @@ export function navigation(packages: readonly ClientPackageEntry[]): NavigationE
     return entries.map(({ entry }) => entry)
 }
 
-/** Each help topic, by package name, then the order of the package. */
+/** Each help topic: the packages by name, and the topics of a package in the order of the build (ruling 12: by `order`,
+ *  the topics with an order first and ascending, then by topic id). */
 export function helpTopics(packages: readonly ClientPackageEntry[]): PackageHelpTopic[] {
     return [...packages].sort((a, b) => compareText(a.name, b.name)).flatMap(entry => entry.help)
 }
@@ -232,22 +233,63 @@ export function resolveHelpImage(images: HelpModule['images'], ref: string, them
     return asset ?? EMPTY_IMAGE_URI
 }
 
-// A fenced block (also one that the text never closes) or an inline code span: tinycld translates text tokens only, so
-// a code span keeps its glyph.
-const CODE = /```[\s\S]*?(?:```|$)|`[^`\n]+`/g
+// tinycld translates text tokens only, so each form of Markdown code keeps its glyph: a fenced block (``` or ~~~, also
+// one that the text never closes), an indented block (four spaces or a tab after a blank line), and an inline code span
+// (a run of backticks closed by a run of the same length).
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/
+const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/
+const INDENTED = /^( {4}|\t)/
+const INLINE_CODE = /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g
 const GLYPHS: Readonly<Record<string, string>> = { '⌘': 'Ctrl', '⇧': 'Shift', '⌥': 'Alt' }
 
-/** Ruling 25: `⌘`, `⇧`, `⌥` → `Ctrl`, `Shift`, `Alt` when `apple` is false, outside code spans and fenced blocks. */
-export function translateShortcutGlyphs(markdown: string, apple: boolean): string {
-    if (apple) return markdown
-    const translate = (text: string) => text.replace(/[⌘⇧⌥]/g, glyph => GLYPHS[glyph] ?? glyph)
+/** A glyph becomes its name, with `+` before a key that follows it: `⌘⇧S` → `Ctrl+Shift+S`. */
+function translateGlyphs(text: string): string {
+    return text.replace(/[⌘⇧⌥](?=(\S)?)/g, (glyph, next: string | undefined) => (GLYPHS[glyph] ?? glyph) + (next === undefined ? '' : '+'))
+}
+
+/** `text` (no block code) with the glyphs translated outside its inline code spans. */
+function translateText(text: string): string {
     let out = ''
     let from = 0
-    for (const code of markdown.matchAll(CODE)) {
-        out += translate(markdown.slice(from, code.index)) + code[0]
+    for (const code of text.matchAll(INLINE_CODE)) {
+        out += translateGlyphs(text.slice(from, code.index)) + code[0]
         from = code.index + code[0].length
     }
-    return out + translate(markdown.slice(from))
+    return out + translateGlyphs(text.slice(from))
+}
+
+/** Ruling 25: `⌘`, `⇧`, `⌥` → `Ctrl`, `Shift`, `Alt` (with `+` before a key) when `apple` is false, outside each form of
+ *  Markdown code. */
+export function translateShortcutGlyphs(markdown: string, apple: boolean): string {
+    if (apple) return markdown
+    let out = ''
+    let text = ''
+    // The fence that is open: its character and its length.
+    let fence: string | null = null
+    let previousBlank = true
+    let previousIndented = false
+    for (const line of markdown.split(/(?<=\n)/)) {
+        const content = line.replace(/\r?\n$/, '')
+        if (fence !== null) {
+            out += line
+            const close = FENCE_CLOSE.exec(content)?.[1]
+            if (close !== undefined && close[0] === fence[0] && close.length >= fence.length) fence = null
+            continue
+        }
+        const blank = content.trim() === ''
+        const open = FENCE_OPEN.exec(content)?.[1]
+        const indented: boolean = !blank && INDENTED.test(content) && (previousBlank || previousIndented)
+        if (open !== undefined || indented) {
+            out += translateText(text) + line
+            text = ''
+            fence = open ?? null
+        } else {
+            text += line
+        }
+        previousIndented = indented || (previousIndented && blank)
+        previousBlank = blank
+    }
+    return out + translateText(text)
 }
 
 /** Ruling 25: `ios`, `macos`, and `web` with `Mac|iPhone|iPad|iPod` in the user agent. */

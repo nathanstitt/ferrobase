@@ -103,7 +103,7 @@ test('the help hub shows a topic', async ({ open }) => {
     if (apple) {
         await expect(body).toContainText('Press ⌘S to save.')
     } else {
-        await expect(body).toContainText('Press Ctrl')
+        await expect(body).toContainText('Press Ctrl+S to save.')
         await expect(body).not.toContainText('⌘')
     }
 
