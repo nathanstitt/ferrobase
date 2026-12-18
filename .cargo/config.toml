@@ -17,8 +17,7 @@
 [target.aarch64-apple-darwin]
 rustflags = ["-C", "force-unwind-tables=no"]
 
-# No random input in tests: every proptest `Config::default()` (also in `proptest!` blocks and in each
-# `TestRunner::new(config)`) reads this seed, so a run draws the same cases each time. A test can still pick
-# another fixed seed in its own config. The tests that already use `deterministic_rng` are not changed.
-[env]
-PROPTEST_RNG_SEED = "1"
+# Random input is allowed in unit, integration, property and fuzz tests: a proptest run draws new cases each
+# time, and a failure is a defect to fix at its cause (proptest prints the case and keeps it in
+# `proptest-regressions/`). Only the end-to-end tests (Playwright, and the native e2e flows) must be
+# deterministic, so that they are never flaky. A test can still fix its own seed (`deterministic_rng`).
