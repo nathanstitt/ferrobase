@@ -616,16 +616,20 @@ mod tests {
     #[test]
     fn bind_std_sets_v6only() {
         use ferrobase_tls::listener::bind_std;
+        use nix::errno::Errno;
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
         let any: SocketAddr = "[::]:0".parse().unwrap();
         match bind_std(any) {
             Ok(six) => {
                 let port = six.local_addr().unwrap().port();
                 let four = bind_std(SocketAddr::new(IpAddr::from([0, 0, 0, 0]), port)).expect("V6ONLY leaves the port free for IPv4");
                 assert_eq!(four.local_addr().unwrap().port(), port);
-                assert!(six.set_nonblocking(true).is_ok());
+                let status = OFlag::from_bits_truncate(fcntl(&six, FcntlArg::F_GETFL).unwrap());
+                assert!(status.contains(OFlag::O_NONBLOCK), "bind_std gives a non-blocking socket: {status:?}");
             }
             Err(error) => {
-                assert!(matches!(error.raw_os_error(), Some(97 | 99 | 47 | 49)), "not a host with no IPv6: {error}");
+                let no_ipv6 = [Errno::EAFNOSUPPORT, Errno::EADDRNOTAVAIL].iter().any(|errno| error.raw_os_error() == Some(*errno as i32));
+                assert!(no_ipv6, "not a host with no IPv6: {error}");
                 assert!(bind_std("0.0.0.0:0".parse().unwrap()).is_ok());
             }
         }

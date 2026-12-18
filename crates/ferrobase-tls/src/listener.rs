@@ -95,12 +95,15 @@ pub fn bind_std(address: SocketAddr) -> std::io::Result<std::net::TcpListener> {
     use std::os::fd::AsRawFd as _;
 
     let family = if address.is_ipv4() { AddressFamily::Inet } else { AddressFamily::Inet6 };
-    // `SOCK_CLOEXEC` exists on Linux only; elsewhere a child process of the server can inherit the socket.
+    // `SOCK_CLOEXEC` exists on Linux only; on another Unix host the flag is set after the socket call (a child process
+    // started between the two calls can inherit the socket; the server starts no child while it binds).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let flags = SockFlag::SOCK_CLOEXEC;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let flags = SockFlag::empty();
     let fd = socket(family, SockType::Stream, flags, None).map_err(std::io::Error::from)?;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    nix::fcntl::fcntl(&fd, nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC)).map_err(std::io::Error::from)?;
     if address.is_ipv6() {
         setsockopt(&fd, sockopt::Ipv6V6Only, &true).map_err(std::io::Error::from)?;
     }
@@ -110,7 +113,7 @@ pub fn bind_std(address: SocketAddr) -> std::io::Result<std::net::TcpListener> {
         SocketAddr::V6(address) => bind(fd.as_raw_fd(), &SockaddrIn6::from(address)),
     }
     .map_err(std::io::Error::from)?;
-    // A host whose `SOMAXCONN` is below 1024 (macOS: 128) refuses the number, so the largest backlog that it takes is used.
+    // `Backlog::new` refuses a number above `SOMAXCONN` of the host (macOS: 128), so then the largest backlog is used.
     listen(&fd, Backlog::new(1024).unwrap_or(Backlog::MAXCONN)).map_err(std::io::Error::from)?;
     let socket = std::net::TcpListener::from(fd);
     socket.set_nonblocking(true)?;
