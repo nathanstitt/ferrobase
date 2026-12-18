@@ -651,12 +651,31 @@ pub(crate) async fn plan_step(
     rust: RustPackages,
     memory: MemoryCheck,
 ) -> Result<Planned, OpRefused> {
-    let mut with_npm = false;
-    let planned = plan_inner(app_dir, data, request, dir, rust, memory, &mut with_npm).await;
-    if with_npm && (planned.is_err() || request.dry_run) {
-        trim_after(app_dir, data);
-    }
+    // The guard is made before the plan: a future that is dropped in the plan (a request whose client is gone, a task that
+    // is cancelled) trims too, as a refusal and a dry run do.
+    let mut trim = PlanTrim { app_dir, data, with_npm: false, goes_on: false };
+    let planned = plan_inner(app_dir, data, request, dir, rust, memory, &mut trim.with_npm).await;
+    trim.goes_on = planned.is_ok() && !request.dry_run;
     planned
+}
+
+/// The trim at the end of a plan with npm work, also when the future of the plan is dropped. After a plan that goes on, the
+/// run trims at its end (`run_direct`, the `RunGuard` of a live operation), so the guard does nothing then.
+struct PlanTrim<'a> {
+    app_dir: &'a Path,
+    data: &'a Path,
+    /// True when the plan read npm (set by the plan before its first fetch).
+    with_npm: bool,
+    /// True when the plan ended well and the request is not a dry run.
+    goes_on: bool,
+}
+
+impl Drop for PlanTrim<'_> {
+    fn drop(&mut self) {
+        if self.with_npm && !self.goes_on {
+            trim_after(self.app_dir, self.data);
+        }
+    }
 }
 
 #[expect(clippy::too_many_lines, reason = "the steps of the plan, in the order of ruling 25")]
@@ -1423,7 +1442,49 @@ pub async fn run_direct(app_dir: &Path, data: &Path, request: OpRequest) -> anyh
 
 #[cfg(test)]
 mod tests {
+    use ferrobase_packages::npm::{Integrity, Store, UnpackLimits, fake::tgz};
+    use futures_util::FutureExt as _;
+
     use super::*;
+
+    /// A data directory with a database, and one store entry that no lock row names.
+    fn data_with_a_fetched_entry() -> (tempfile::TempDir, PathBuf, PathBuf, Store, Integrity) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let (data, app) = (dir.path().join("data"), dir.path().join("app"));
+        std::fs::create_dir_all(data.join("db")).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap().execute_batch("CREATE TABLE other (x INTEGER)").unwrap();
+        let store = Store::open(&data).unwrap();
+        let bytes = tgz(&[(String::from("package.json"), br#"{"name":"x","version":"1.0.0"}"#.to_vec())]);
+        let integrity = Integrity::of_bytes(&bytes);
+        store.put(&integrity, &bytes, &UnpackLimits { max_bytes: 1 << 20, max_entries: 100 }).unwrap();
+        (dir, data, app, store, integrity)
+    }
+
+    /// A plan whose future is dropped while it waits (a cancelled request task) trims what it fetched (final pass of Task
+    /// 14). The future has the shape of `plan_step`: the guard is made before the first await.
+    #[test]
+    fn a_dropped_plan_trims_what_it_fetched() {
+        let (_dir, data, app, store, integrity) = data_with_a_fetched_entry();
+        let waits = |with_npm: bool, goes_on: bool| {
+            let (data, app) = (data.clone(), app.clone());
+            async move {
+                let mut trim = PlanTrim { app_dir: &app, data: &data, with_npm: false, goes_on: false };
+                trim.with_npm = with_npm;
+                trim.goes_on = goes_on;
+                std::future::pending::<()>().await;
+            }
+        };
+        // The twins first: no npm work, and a plan that goes on (the run trims at its end), keep the entry.
+        assert!(waits(false, false).now_or_never().is_none());
+        assert!(store.contains(&integrity), "a plan with no npm work does not trim");
+        assert!(waits(true, true).now_or_never().is_none());
+        assert!(store.contains(&integrity), "a plan that goes on is trimmed by the run, not by the guard");
+
+        assert!(waits(true, false).now_or_never().is_none());
+        assert!(!store.contains(&integrity), "the dropped plan trims the entry that no lock row names");
+    }
 
     /// The down of a column drop as `migrate generate` writes it (the fixture `extra-1.1.0`, 0002).
     const GENERATED: &str = "-- This step loses the data of: extra_items.pinned\n\
