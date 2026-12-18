@@ -27,13 +27,15 @@ use ferrobase_packages::package_rpc::RustFunction;
 use ferrobase_packages::rust::{
     CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl, SettingsDecl,
 };
-use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, SeedContext};
+use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, PackagePool, RustPackage, SeedContext};
+use ferrobase_packages::shared_path::SharedPath;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tracing::Instrument;
 use zeroize::Zeroizing;
 
 mod data;
+mod routing;
 
 /// The most bytes of a token and of a label.
 const MAX_TEXT_BYTES: usize = 64;
@@ -264,6 +266,11 @@ impl RustPackage for Fbtest {
             .route("/.well-known/fbtest/{*rest}", get(well_known))
             .with_state(cx.clone())
             .merge(basic::routes(cx))
+            .merge(routing::routes(cx))
+    }
+
+    fn claimed_paths(&self, pool: &PackagePool) -> Vec<SharedPath> {
+        routing::claims(pool)
     }
 
     fn seed(&self, cx: SeedContext) -> Option<PackageFuture<'static, Result<(), PackageError>>> {

@@ -30,6 +30,7 @@ use tower::ServiceExt as _;
 
 use crate::app::App;
 use crate::calls_service::RustFunctions;
+use crate::claims::{ClaimCache, Claimers};
 use crate::dev::native::{is_bundle_path, is_refused_path};
 use crate::files_http;
 use crate::http::CORE_PATH_PREFIXES;
@@ -57,6 +58,9 @@ pub struct RustRoutes {
     by_name: Arc<BTreeMap<String, RustRoute>>,
     /// Each declared top-level path with the package that declared it.
     top_level: Arc<Vec<(String, String)>>,
+    /// Each installed Rust package of the start, active or inactive, in dependency order: the packages whose claimed paths
+    /// the top-level dispatch reads (plan dav-1c, ruling 9).
+    claimers: Arc<Claimers>,
 }
 
 /// The routes of now, as a function: `dev` replaces its backend, and with it the routers that hold its database.
@@ -91,6 +95,16 @@ impl RustRoutes {
         self.top_level.iter().find(|(declared, _)| belongs(path, declared)).map(|(_, package)| package.as_str())
     }
 
+    /// The packages whose claims these routes serve.
+    pub(crate) fn claimers(&self) -> &Arc<Claimers> {
+        &self.claimers
+    }
+
+    /// Each declared top-level path with the package that declared it.
+    pub(crate) fn declared(&self) -> &[(String, String)] {
+        &self.top_level
+    }
+
     /// Sends `request` to `route`: a router gets it with its full path; an inactive package answers 503.
     pub async fn answer(route: &RustRoute, package: &str, request: Request) -> Response {
         match route {
@@ -103,7 +117,8 @@ impl RustRoutes {
     }
 
     /// These routes after an operation (plan 4c, ruling 7): each package of `installed` (with its declared top-level paths)
-    /// is inactive with `restart_needed` until the next start, and each package of `removed` has no route.
+    /// is inactive with `restart_needed` until the next start, and each package of `removed` has no route and no claim. A
+    /// package of `installed` claims no path until the next start (plan dav-1c, ruling 9).
     #[must_use]
     pub fn after_operation(&self, installed: &[(String, Vec<String>)], removed: &[String]) -> RustRoutes {
         let mut by_name: BTreeMap<String, RustRoute> =
@@ -115,17 +130,19 @@ impl RustRoutes {
             top_level.retain(|(_, package)| package != name);
             top_level.extend(paths.iter().map(|path| (path.clone(), name.clone())));
         }
-        RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level) }
+        let claimers: Claimers = self.claimers.iter().filter(|(name, _)| !removed.contains(name)).cloned().collect();
+        RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level), claimers: Arc::new(claimers) }
     }
 
-    /// These routes with the package `name` inactive with `restart_needed` (a package that an operation stopped).
+    /// These routes with the package `name` inactive with `restart_needed` (a package that an operation stopped). Its
+    /// claims stay: a request that a claim admits gets 503 `package_inactive`.
     #[must_use]
     pub fn stopped(&self, name: &str) -> RustRoutes {
         let mut by_name: BTreeMap<String, RustRoute> = self.by_name.iter().map(|(key, route)| (key.clone(), route.clone())).collect();
         if by_name.contains_key(name) {
             by_name.insert(name.to_string(), RustRoute::Inactive { missing: Vec::new(), restart_needed: true });
         }
-        RustRoutes { by_name: Arc::new(by_name), top_level: self.top_level.clone() }
+        RustRoutes { by_name: Arc::new(by_name), top_level: self.top_level.clone(), claimers: self.claimers.clone() }
     }
 }
 
@@ -144,20 +161,34 @@ fn inactive_answer(package: &str, missing: &[String], restart_needed: bool) -> R
     routes_http::error_answer(503, &error, None)
 }
 
-/// What the fallback of the app router needs to answer a declared top-level path: the same rules as the routes below
-/// `/api/<package>/` (the throttle, the rule of plain HTTP for a bearer, the headers of the answer).
+/// The claims of the top-level dispatch: the pool whose generation they follow, and their cache (plan dav-1c, ruling 8).
+struct ClaimSource {
+    pool: PoolSource,
+    cache: ClaimCache,
+}
+
+/// What the fallback of the app router needs to answer a declared top-level path and a claimed path: the same rules as
+/// the routes below `/api/<package>/` (the throttle, the rule of plain HTTP for a bearer, the headers of the answer).
 #[derive(Clone)]
 pub struct TopLevel {
     routes: RoutesSource,
     caller: Arc<dyn RouteCaller>,
     plain_http: PlainHttpPeers,
+    /// `None`: no claim serves (`TopLevel::new` with no `with_claims`).
+    claims: Option<Arc<ClaimSource>>,
 }
 
 impl TopLevel {
-    /// The paths of `routes`, throttled by `caller` and judged by `plain_http`.
+    /// The paths of `routes`, throttled by `caller` and judged by `plain_http`. No claim serves until `with_claims`.
     #[must_use]
     pub fn new(routes: RoutesSource, caller: Arc<dyn RouteCaller>, plain_http: PlainHttpPeers) -> TopLevel {
-        TopLevel { routes, caller, plain_http }
+        TopLevel { routes, caller, plain_http, claims: None }
+    }
+
+    /// The routes with claims (ruling 8): each request reads the claims of the current generation of `pool`.
+    #[must_use]
+    pub fn with_claims(self, pool: PoolSource) -> TopLevel {
+        TopLevel { claims: Some(Arc::new(ClaimSource { pool, cache: ClaimCache::default() })), ..self }
     }
 
     /// No Rust package: no path is declared.
@@ -166,14 +197,59 @@ impl TopLevel {
         TopLevel::new(Arc::new(RustRoutes::default), Arc::new(NoCallers), PlainHttpPeers::loopback_only())
     }
 
-    /// The answer for a request to a declared top-level path, or the request itself when no package declared its path.
+    /// The answer for a request to a declared top-level path or to a claimed path that the claim admits, or the request
+    /// itself for the web shell (ruling 10: the declared paths first, then the claims).
     ///
     /// # Errors
     /// The request (boxed: it is large), for the static site.
     pub async fn dispatch(&self, request: Request) -> Result<Response, Box<Request>> {
         let routes = (self.routes)();
+        let request = match self.declared(&routes, request).await {
+            Ok(response) => return Ok(response),
+            Err(request) => *request,
+        };
+        self.claimed(&routes, request).await
+    }
+
+    /// The answer for a request to a declared top-level path, or the request itself. `dev` calls it before its native
+    /// paths, and [`TopLevel::dispatch_claimed`] after them.
+    ///
+    /// # Errors
+    /// The request, when no package declared its path.
+    pub async fn dispatch_declared(&self, request: Request) -> Result<Response, Box<Request>> {
+        self.declared(&(self.routes)(), request).await
+    }
+
+    /// The answer for a request to a claimed path that the claim admits, or the request itself. `dev` calls it after its
+    /// native paths: a request path that ends with `.bundle` below a claimed path is the native client's.
+    ///
+    /// # Errors
+    /// The request, when no claim admits it.
+    pub async fn dispatch_claimed(&self, request: Request) -> Result<Response, Box<Request>> {
+        self.claimed(&(self.routes)(), request).await
+    }
+
+    async fn declared(&self, routes: &RustRoutes, request: Request) -> Result<Response, Box<Request>> {
         let path = request.uri().path().to_owned();
         let (Some(route), Some(package)) = (routes.top_level(&path), routes.top_level_owner(&path)) else { return Err(Box::new(request)) };
+        Ok(self.serve(route, package, request).await)
+    }
+
+    /// Step 2 of ruling 10: a claim whose path the request path belongs to and whose predicate admits the request. A
+    /// request that no claim admits is not throttled here.
+    async fn claimed(&self, routes: &RustRoutes, request: Request) -> Result<Response, Box<Request>> {
+        let Some(claims) = &self.claims else { return Err(Box::new(request)) };
+        let Some(table) = claims.cache.current(routes, &claims.pool) else { return Err(Box::new(request)) };
+        let Some(claim) = table.claim_of(request.uri().path()) else { return Err(Box::new(request)) };
+        if !claim.admits(request.method(), request.headers()) {
+            return Err(Box::new(request));
+        }
+        let Some(route) = routes.package(&claim.package) else { return Err(Box::new(request)) };
+        Ok(self.serve(route, &claim.package, request).await)
+    }
+
+    /// The answer of `route` for `request`, after the throttle and the transport rule (`admit_request`).
+    async fn serve(&self, route: &RustRoute, package: &str, request: Request) -> Response {
         let refusal = match request.extensions().get::<ConnectInfo<SocketAddr>>() {
             None => Some(routes_http::refuse(500, "server_error", "the server could not answer this request")),
             Some(ConnectInfo(peer)) => self.refusal(&request, peer.ip()),
@@ -187,7 +263,7 @@ impl TopLevel {
             }
             None => RustRoutes::answer(route, package, request).await,
         };
-        Ok(routes_http::finish(response).await)
+        routes_http::finish(response).await
     }
 
     fn refusal(&self, request: &Request, peer: IpAddr) -> Option<Response> {
@@ -539,10 +615,13 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
     let mut states = Vec::new();
     let mut by_name = BTreeMap::new();
     let mut top_level = Vec::new();
+    let mut claimers: Claimers = Vec::new();
     let mut handles: Vec<(PackageName, PackageHandle)> = Vec::new();
     for package in &app.packages {
         let Some(rust) = package.rust() else { continue };
         let decl = rust.decl();
+        // Active or inactive: the claim of an inactive package answers 503 `package_inactive` (ruling 9).
+        claimers.push((package.name.to_string(), rust.clone()));
         let state = PackageState::of(&package.name, missing_of(decl, layers, registry, auth)?);
         tracing::info!(
             event = "package_state",
@@ -615,7 +694,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
         }
         states.push(state);
     }
-    let routes = RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level) };
+    let routes = RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level), claimers: Arc::new(claimers) };
     Ok(RustRunning { states, routes, handles: Mutex::new(handles), functions })
 }
 
@@ -671,9 +750,14 @@ mod tests {
     use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
     use ferrobase_config::{Layers, Registry};
     use ferrobase_data::PackageName;
+    use ferrobase_data::schema::Schema;
+    use ferrobase_js::{Bundle, Pool, PoolSettings};
     use ferrobase_js::{PackageConfig, PackageSecretError, PackageSecrets};
     use ferrobase_packages::rust::{CapabilitiesDecl, PackageDecl};
-    use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, RustPackages};
+    use ferrobase_packages::rust_package::{
+        PackageContext, PackageError, PackageFuture, PackageHandle, PackagePool, RustPackage, RustPackages,
+    };
+    use ferrobase_packages::shared_path::{SharedPath, SharedPredicate};
     use serde_json::json;
 
     use std::future::IntoFuture as _;
@@ -1120,6 +1204,7 @@ mod tests {
         let routes = RustRoutes {
             by_name: Arc::new(BTreeMap::from([("crm".to_string(), RustRoute::Active(axum::Router::new()))])),
             top_level: Arc::new(vec![("/hook".to_string(), "crm".to_string())]),
+            ..Default::default()
         };
         let source: RoutesSource = Arc::new(move || routes.clone());
         let caller: Arc<dyn RouteCaller> = Arc::new(Throttled);
@@ -1159,6 +1244,123 @@ mod tests {
         };
         tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, read).await.expect("the answer did not come");
         answer.to_ascii_lowercase()
+    }
+
+    const CLAIMER: PackageDecl = decl("claimer", &[]);
+
+    /// A package that claims `/fbalias` and answers each request with `claimed`. Its predicate admits each method but `GET`,
+    /// or panics when `panics`.
+    struct Claimer {
+        panics: bool,
+    }
+
+    impl RustPackage for Claimer {
+        fn decl(&self) -> &'static PackageDecl {
+            &CLAIMER
+        }
+
+        fn router(&self, _cx: &Arc<PackageContext>) -> axum::Router {
+            axum::Router::new().fallback(|| async { "claimed" })
+        }
+
+        fn start(&self, _cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+            Box::pin(async { Ok(PackageHandle::none()) })
+        }
+
+        fn claimed_paths(&self, _pool: &PackagePool) -> Vec<SharedPath> {
+            let panics = self.panics;
+            let predicate: SharedPredicate = Arc::new(move |method, _headers| {
+                if panics {
+                    panic!("a test panic of a predicate");
+                }
+                method != axum::http::Method::GET
+            });
+            vec![SharedPath { path: "/fbalias".to_string(), predicate }]
+        }
+    }
+
+    /// A pool with no server code: the claims need its generation only.
+    async fn empty_pool() -> Arc<Pool> {
+        let settings = PoolSettings {
+            write_runtimes: 2,
+            server_sessions: 1,
+            shared_threads: 1,
+            shared_call_memory_bytes: 16 << 20,
+            shared_thread_memory_bytes: 8 * (16 << 20),
+            ..PoolSettings::default()
+        };
+        let bundle = Bundle::single(PackageName::parse("crm").unwrap(), "", None, "b1");
+        tokio::task::spawn_blocking(move || {
+            Pool::start_with_timer(bundle, Arc::new(Schema::default()), settings, Arc::new(ferrobase_data::FrozenTimer::new()))
+        })
+        .await
+        .unwrap()
+        .unwrap_or_else(|error| panic!("the pool did not start: {error}"))
+    }
+
+    /// The top-level dispatch of the one package `claimer`, with claims on `pool`.
+    fn claim_dispatch(claimer: Claimer, caller: Arc<dyn RouteCaller>, pool: &Arc<Pool>) -> TopLevel {
+        let package: Arc<dyn RustPackage> = Arc::new(claimer);
+        // The router of `Claimer::router`, which needs no context.
+        let router = axum::Router::new().fallback(|| async { "claimed" });
+        let routes = RustRoutes {
+            by_name: Arc::new(BTreeMap::from([("claimer".to_string(), RustRoute::Active(router))])),
+            top_level: Arc::new(Vec::new()),
+            claimers: Arc::new(vec![("claimer".to_string(), package)]),
+        };
+        let pool = pool.clone();
+        TopLevel::new(Arc::new(move || routes.clone()), caller, PlainHttpPeers::loopback_only())
+            .with_claims(Arc::new(move || Some(pool.clone())))
+    }
+
+    /// The answer of `top` to `PROPFIND /fbalias/x` (or `method`) from `peer`, with Basic credentials when `basic`. `None`:
+    /// the request went on to the web shell.
+    async fn claim_answer(top: &TopLevel, method: &str, peer: &str, basic: bool) -> Option<(u16, String)> {
+        let mut builder = Request::builder().method(method).uri("/fbalias/x");
+        if basic {
+            builder = builder.header("authorization", "Basic dTpw");
+        }
+        let mut request = builder.body(axum::body::Body::empty()).unwrap();
+        request.extensions_mut().insert(axum::extract::ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        let response = top.dispatch(request).await.ok()?;
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        Some((status, String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    /// C3 (the transport rule on a claimed path, fact R7): a request that the claim admits, with Basic credentials over
+    /// plain HTTP from a peer that is not loopback, is 403 `insecure_transport`, and the package does not answer. The twin:
+    /// the same request from loopback gets the package's answer.
+    #[tokio::test]
+    async fn the_transport_rule_holds_on_a_claimed_path() {
+        let pool = empty_pool().await;
+        let top = claim_dispatch(Claimer { panics: false }, Arc::new(routes_http::NoCallers), &pool);
+        let (status, body) = claim_answer(&top, "PROPFIND", "10.9.9.8:50000", true).await.expect("the claim admits it");
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains("insecure_transport") && !body.contains("claimed"), "{body}");
+        assert_eq!(claim_answer(&top, "PROPFIND", "127.0.0.1:50000", true).await, Some((200, "claimed".to_string())));
+    }
+
+    /// Ruling 10: the throttle of class R counts a request that a claim admits, and not one that its predicate refuses
+    /// (that one goes on to the web shell).
+    #[tokio::test]
+    async fn the_throttle_counts_only_a_request_that_the_claim_admits() {
+        let pool = empty_pool().await;
+        let top = claim_dispatch(Claimer { panics: false }, Arc::new(Throttled), &pool);
+        assert_eq!(claim_answer(&top, "PROPFIND", "127.0.0.1:50000", false).await.map(|(status, _)| status), Some(429));
+        assert_eq!(claim_answer(&top, "GET", "127.0.0.1:50000", false).await, None, "the predicate refuses a GET");
+    }
+
+    /// A predicate that panics does not take down the dispatch: the request goes on to the web shell, and the next request
+    /// is answered the same way.
+    #[tokio::test]
+    async fn a_predicate_that_panics_sends_the_request_to_the_web_shell() {
+        let pool = empty_pool().await;
+        let top = claim_dispatch(Claimer { panics: true }, Arc::new(routes_http::NoCallers), &pool);
+        assert_eq!(claim_answer(&top, "PROPFIND", "127.0.0.1:50000", false).await, None);
+        assert_eq!(claim_answer(&top, "PROPFIND", "127.0.0.1:50000", false).await, None);
+        let good = claim_dispatch(Claimer { panics: false }, Arc::new(routes_http::NoCallers), &pool);
+        assert_eq!(claim_answer(&good, "PROPFIND", "127.0.0.1:50000", false).await, Some((200, "claimed".to_string())));
     }
 
     /// A refusal of the throttle (429) before the body of a Rust route or a top-level path closes the connection, as the

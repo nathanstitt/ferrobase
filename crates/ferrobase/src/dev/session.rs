@@ -1734,8 +1734,13 @@ impl DevSession {
             .with_plain_http(shared.plain_http.clone())
             .with_rust(shared.rust_source()),
         ));
-        // The top-level paths of the Rust packages: the same throttle and rule of plain HTTP as their routes.
-        let top_level = TopLevel::new(shared.rust_source(), shared.callers.clone(), shared.plain_http.clone());
+        // The top-level paths of the Rust packages: the same throttle and rule of plain HTTP as their routes. The claimed paths
+        // follow the pool of the backend that runs now (plan dav-1c, ruling 8).
+        let backend_pool: ferrobase_packages::rust_package::PoolSource = {
+            let pool = shared.pool.clone();
+            Arc::new(move || pool.read().unwrap_or_else(PoisonError::into_inner).clone())
+        };
+        let top_level = TopLevel::new(shared.rust_source(), shared.callers.clone(), shared.plain_http.clone()).with_claims(backend_pool);
         // The rule of plain HTTP of `/api/auth` holds for the file routes too.
         let file_routes = files_http::router(Arc::new(
             files_http::FileService::new(
@@ -1865,7 +1870,7 @@ impl DevSession {
                     let top_level = top_level.clone();
                     async move {
                         // A declared top-level path of a Rust package is not a path of the web app or of a native engine.
-                        let request = match top_level.dispatch(request).await {
+                        let request = match top_level.dispatch_declared(request).await {
                             Ok(response) => return response,
                             Err(request) => request,
                         };
@@ -1873,11 +1878,17 @@ impl DevSession {
                         if phones_only && read_site(&site).is_web_payload(uri.path()) {
                             return StatusCode::FORBIDDEN.into_response();
                         }
-                        // The stock React Native paths first (spec 7 of 5e), then the site.
+                        // The stock React Native paths first (spec 7 of 5e), then the claimed paths, then the site. The native
+                        // paths must come before the claims: a bundle path is known by its last segment only, so
+                        // `/<claimed>/x.bundle` is the native client's, not the package's.
                         if let Some(answer) = native.answer(&method, &uri, &headers, peer.ip()).await {
                             return answer;
                         }
-                        read_site(&site).respond(&method, &uri, &headers, &secret)
+                        let request = match top_level.dispatch_claimed(*request).await {
+                            Ok(response) => return response,
+                            Err(request) => request,
+                        };
+                        read_site(&site).respond(request.method(), request.uri(), request.headers(), &secret)
                     }
                 }
             })

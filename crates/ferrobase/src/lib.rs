@@ -13,7 +13,7 @@ pub mod blob_source;
 pub mod build_command;
 pub mod build_native_command;
 pub mod calls_service;
-pub mod claims;
+mod claims;
 pub mod config_command;
 pub mod core_package;
 pub mod data_command;
@@ -1228,7 +1228,14 @@ where
     )
     .with_plain_http(plain_http.clone())
     .with_rust(rust_source.clone());
-    let top_level = rust_runtime::TopLevel::new(rust_source, Arc::new(routes_http::AuthRouteCaller::of(&mail)), plain_http.clone());
+    // The claimed paths of the Rust packages follow the pool of the live generation (plan dav-1c, ruling 8): a reload or an
+    // operation that changes the pool generation changes the claims at the next request.
+    let pool_of_live: ferrobase_packages::rust_package::PoolSource = {
+        let live = Arc::downgrade(&live);
+        Arc::new(move || live.upgrade().map(|live| live.current().pool.clone()))
+    };
+    let top_level = rust_runtime::TopLevel::new(rust_source, Arc::new(routes_http::AuthRouteCaller::of(&mail)), plain_http.clone())
+        .with_claims(pool_of_live);
     let routes = routes_http::router(Arc::new(route_service));
     // The files service is one value of the start: no generation replaces it, and the pool of an operation gets it in its
     // step 4 (`backend::attach_services`).
