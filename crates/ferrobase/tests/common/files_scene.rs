@@ -19,7 +19,7 @@ use ferrobase::files_http::{FileService, MasterFileKey, router};
 use ferrobase::routes_http::{AuthRouteCaller, RouteCaller};
 use ferrobase_auth::http::PlainHttpPeers;
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
-use ferrobase_data::files::Files;
+use ferrobase_data::files::{BlobStore, Files};
 use ferrobase_data::scalar::test_user;
 use ferrobase_data::{Clock, CollectionName, Op, Row, RowId, Value as Cell, test_id};
 use ferrobase_s3::test_server::S3Server;
@@ -181,14 +181,24 @@ impl Held {
 
 impl Scene {
     pub async fn start(settings: FileSettings) -> Scene {
+        Scene::start_with_store(settings, |_root| None).await
+    }
+
+    /// The scene with the store that `make_store` gives for the files root (`None`: the local store).
+    pub async fn start_with_store(
+        settings: FileSettings,
+        make_store: impl FnOnce(&std::path::Path) -> Option<Arc<dyn BlobStore>>,
+    ) -> Scene {
         let auth = TestAuth::start(SettingsPatch::default().app_schema(SCHEMA)).await;
         let root = auth.data_dir().join("files");
         let key = Arc::new(MasterFileKey::of(auth.auth()));
-        let files = Arc::new(
-            Files::open(&root, auth.database().clone(), key, settings.limits(), auth.auth().settings().public_origin())
-                .unwrap_or_else(|error| panic!("the files service does not open: {error}"))
-                .with_upload_slots(settings.uploads),
-        );
+        let mut opened = Files::open(&root, auth.database().clone(), key, settings.limits(), auth.auth().settings().public_origin())
+            .unwrap_or_else(|error| panic!("the files service does not open: {error}"))
+            .with_upload_slots(settings.uploads);
+        if let Some(store) = make_store(&root) {
+            opened = opened.with_store(store);
+        }
+        let files = Arc::new(opened);
         let (waits_in, waits) = mpsc::unbounded_channel();
         let clock: Arc<dyn Clock> = Arc::new(WatchedClock { inner: auth.clock().clone(), waits: waits_in });
         let current = files.clone();

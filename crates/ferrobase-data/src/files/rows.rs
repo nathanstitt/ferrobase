@@ -125,6 +125,14 @@ impl FileRecord {
 pub enum FilesOp {
     /// A writer op: makes the row; `created_at` is the clock of the writer.
     Create(NewFile),
+    /// A writer op: reads the row of `source` and inserts a new unattached row `id` with its hash, size, type, name and
+    /// owner; `not_found` when the source row is gone.
+    Duplicate {
+        /// The id of the row to copy.
+        source: String,
+        /// The id of the new row.
+        id: String,
+    },
     /// A reader op: the row of `id` with its place.
     Get {
         /// The id of the file.
@@ -420,6 +428,22 @@ fn create(conn: &Connection, file: &NewFile, now_ms: i64) -> Result<FileRecord, 
     get(conn, &file.id)?.ok_or_else(|| fail("storage", format!("the new file {} has no row", file.id)))
 }
 
+/// Inserts the unattached row `id` from the row of `source`, in the one statement that reads it: a source that is gone
+/// inserts no row, so the new row never names a blob that no row held.
+fn duplicate(conn: &Connection, source: &str, id: &str, now_ms: i64) -> Result<FileRecord, DbError> {
+    let inserted = conn
+        .prepare_cached(
+            "INSERT INTO _files (id, hash, size, type, name, owner, public, created_at) \
+             SELECT ?1, hash, size, type, name, owner, 0, ?2 FROM _files WHERE id = ?3",
+        )
+        .and_then(|mut statement| statement.execute(rusqlite::params![id, now_ms, source]))
+        .map_err(|error| storage(&error))?;
+    if inserted == 0 {
+        return Err(fail("not_found", format!("no file {source}")));
+    }
+    get(conn, id)?.ok_or_else(|| fail("storage", format!("the new file {id} has no row")))
+}
+
 fn get(conn: &Connection, id: &str) -> Result<Option<FileRecord>, DbError> {
     let mut statement = conn
         .prepare_cached(
@@ -500,6 +524,7 @@ fn trim(conn: &Connection, before: i64, now_ms: i64) -> Result<usize, DbError> {
 pub(crate) fn apply_on(conn: &Connection, op: &FilesOp, now_ms: i64) -> Result<FilesAnswer, DbError> {
     match op {
         FilesOp::Create(file) => create(conn, file, now_ms).map(FilesAnswer::Created),
+        FilesOp::Duplicate { source, id } => duplicate(conn, source, id, now_ms).map(FilesAnswer::Created),
         FilesOp::Get { id } => get(conn, id).map(FilesAnswer::Found),
         FilesOp::DeleteUnattached { id } => delete_unattached(conn, id, now_ms),
         FilesOp::Intent { hash } => {

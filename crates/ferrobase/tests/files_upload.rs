@@ -80,6 +80,59 @@ fn big_chunks() -> Body {
     Body::from_stream(futures_util::stream::iter(chunks))
 }
 
+/// A store that is full: its `put` fails with `StorageFull`; each other call goes to the local store.
+#[derive(Debug)]
+struct FullStore(ferrobase_data::files::LocalBlobs);
+
+impl ferrobase_data::files::BlobStore for FullStore {
+    fn put<'a>(&'a self, _hash: &'a str, _temp: ferrobase_data::files::TempBlob) -> ferrobase_data::files::StoreFuture<'a, ()> {
+        Box::pin(async { Err(std::io::Error::from(std::io::ErrorKind::StorageFull)) })
+    }
+
+    fn open<'a>(
+        &'a self,
+        hash: &'a str,
+        range: Option<ferrobase_data::files::ByteRange>,
+    ) -> ferrobase_data::files::StoreFuture<'a, ferrobase_data::files::BlobStream> {
+        ferrobase_data::files::BlobStore::open(&self.0, hash, range)
+    }
+
+    fn delete<'a>(&'a self, hash: &'a str) -> ferrobase_data::files::StoreFuture<'a, bool> {
+        ferrobase_data::files::BlobStore::delete(&self.0, hash)
+    }
+
+    fn exists<'a>(&'a self, hash: &'a str) -> ferrobase_data::files::StoreFuture<'a, bool> {
+        ferrobase_data::files::BlobStore::exists(&self.0, hash)
+    }
+
+    fn presign_get<'a>(
+        &'a self,
+        hash: &'a str,
+        get: ferrobase_data::files::PresignGet<'a>,
+    ) -> ferrobase_data::files::StoreFuture<'a, Option<String>> {
+        self.0.presign_get(hash, get)
+    }
+
+    fn identity(&self) -> ferrobase_data::files::StoreIdentity {
+        self.0.identity()
+    }
+}
+
+/// F5: an upload to a full store is `507 no_space` and leaves no row. The twin is U1 (the same upload to a store with room).
+#[tokio::test]
+async fn a_client_upload_to_a_full_store_is_507() {
+    let scene = Scene::start_with_store(settings(), |root| {
+        let local = ferrobase_data::files::LocalBlobs::at(root).unwrap_or_else(|error| panic!("the local store does not open: {error}"));
+        Some(Arc::new(FullStore(local)))
+    })
+    .await;
+    let (_user, token) = scene.member().await;
+    let (status, body) = scene.upload(&token, "a.txt", "text/plain", b"hello").await;
+    assert_eq!(status, 507, "{body}");
+    assert_eq!(body["error"]["code"], "no_space", "{body}");
+    assert_eq!(scene.file_rows(), 0);
+}
+
 /// U1: a member's upload gives its row, owned by the member and not attached.
 #[tokio::test]
 async fn an_upload_gives_its_row() {

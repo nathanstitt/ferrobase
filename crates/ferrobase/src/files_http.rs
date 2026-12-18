@@ -343,6 +343,7 @@ async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, 
         }
         Err(PutError::Cut) => closing(refuse(400, "upload_cut", "the upload was cut before its end")),
         Err(PutError::Invalid(message)) => refuse(400, "invalid_request", &message),
+        Err(PutError::NoSpace) => refuse(507, "no_space", "the file store has no space left"),
         Err(PutError::Storage(detail)) => {
             let request = request_id("upload");
             tracing::error!(%request, %detail, "an upload could not be stored");
