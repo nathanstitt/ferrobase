@@ -143,6 +143,20 @@ fn is_group(segment: &str) -> bool {
     segment.len() > 2 && segment.starts_with('(') && segment.ends_with(')')
 }
 
+/// The route params that React Navigation reads as its own: a nested navigator's `screen` and `params`, and
+/// `initial`, `state`, `path` and `pop` (`@react-navigation/core` `getActionFromState.js` and
+/// `getStateFromRouteParams.js`; One's `findRouteNode.mjs`). A dynamic segment with one of these names loses its
+/// value: a link to `/settings/notes/[screen]` opens `/settings/notes/undefined`.
+const RESERVED_PARAMS: [&str; 6] = ["screen", "params", "initial", "state", "path", "pop"];
+
+/// The reserved param name of a dynamic segment (`[x]`, `[...x]`, `[[...x]]`), if it has one.
+fn reserved_param(segment: &str) -> Option<&'static str> {
+    let inner = segment.strip_prefix("[[").and_then(|s| s.strip_suffix("]]"));
+    let inner = inner.or_else(|| segment.strip_prefix('[').and_then(|s| s.strip_suffix(']')))?;
+    let name = inner.strip_prefix("...").unwrap_or(inner);
+    RESERVED_PARAMS.into_iter().find(|reserved| *reserved == name)
+}
+
 /// A route file as One's `getFileMeta` sees it.
 struct Candidate {
     /// One's key of the route in the table, without the first `/`: `app/notes/[id].tsx`.
@@ -219,6 +233,15 @@ fn candidate(target: ClientTarget, key: String, file: String, warnings: &mut Vec
     }
     let stem = platform.map_or(bare, |p| bare.strip_suffix(&format!(".{p}")).unwrap_or(bare));
     let mut route: Vec<&str> = dirs.iter().map(|d| render_mode(d).map_or(*d, |(rest, _)| rest)).collect();
+    if let Some(name) = route.iter().chain([&stem]).find_map(|segment| reserved_param(segment)) {
+        return Err(BuildError::InvalidRouteFile {
+            file,
+            reason: format!(
+                "the dynamic segment uses the param name `{name}`, which React Navigation reserves ({}); rename the segment",
+                RESERVED_PARAMS.join(", ")
+            ),
+        });
+    }
     let kind = if stem.starts_with("_layout") {
         RouteKind::Layout
     } else if stem == "+not-found" {
@@ -932,6 +955,32 @@ mod tests {
 
     fn files_of(scan: &RouteScan) -> Vec<(&str, &str)> {
         scan.routes.iter().map(|r| (r.key.as_str(), r.file.to_str().unwrap_or_default())).collect()
+    }
+
+    /// A dynamic segment whose param name React Navigation reserves is refused, in the shell and in a package, as a
+    /// file name and as a directory name, in each form (`[x]`, `[...x]`, `[[...x]]`). A near name is a route.
+    #[test]
+    fn a_dynamic_segment_with_a_reserved_param_name_is_refused() {
+        for name in ["screen", "params", "initial", "state", "path", "pop"] {
+            for form in [format!("[{name}]"), format!("[...{name}]"), format!("[[...{name}]]")] {
+                for (file, packages) in [
+                    (format!("app/{form}.tsx"), false),
+                    (format!("app/a/{form}/index.tsx"), false),
+                    (format!("packages/notes/routes/{form}.tsx"), true),
+                    (format!("packages/notes/routes/{form}/edit.tsx"), true),
+                ] {
+                    let app = app_with(&["app/index.tsx", &file]);
+                    let mounted = if packages { vec![package(app.path(), "notes", Some("routes"))] } else { Vec::new() };
+                    let error = scan_routes_with(app.path(), ClientTarget::Web, &mounted).unwrap_err();
+                    let BuildError::InvalidRouteFile { file: refused, reason } = &error else { panic!("{file}: {error:?}") };
+                    assert_eq!(refused, &file);
+                    assert!(reason.contains(&format!("`{name}`")) && reason.contains("React Navigation"), "{file}: {reason}");
+                }
+            }
+        }
+        let app = app_with(&["app/index.tsx", "app/[screenId].tsx", "app/[paths]/x.tsx", "packages/notes/routes/[stateful].tsx"]);
+        let scan = scan_routes_with(app.path(), ClientTarget::Web, &[package(app.path(), "notes", Some("routes"))]).unwrap();
+        assert_eq!(scan.routes.len(), 4, "{:?}", files_of(&scan));
     }
 
     /// R1.
