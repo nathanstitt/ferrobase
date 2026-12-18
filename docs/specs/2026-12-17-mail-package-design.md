@@ -303,12 +303,13 @@ The Ferrobase core has no groups today. Owner answer 4 (section 5.1) makes them 
 
 | Collection | Fields | Indexes | Read rule | Write rule |
 |---|---|---|---|---|
-| `groups` **[hard]** | `name` (text, 1 to 100 characters), `description` (text) | `name` unique | Each signed-in user who is not a guest | An admin (`owner` or `admin` role) |
-| `group_members` **[hard]** | `group` (relation `groups`, `onDelete: cascade`), `user` (relation `users`, `onDelete: cascade`) | (`group`, `user`) unique; `user` | Each signed-in user who is not a guest | An admin |
+| `user_groups` **[hard]** | `name` (text, 1 to 100 characters), `description` (text) | `name` unique | Each signed-in user who is not a guest | An admin (a role of `auth.managerRoles`) |
+| `group_members` **[hard]** | `group_id` (relation `user_groups`, `onDelete: cascade`), `user` (relation `users`, `onDelete: cascade`) | (`group_id`, `user`) unique; `user` | Each signed-in user who is not a guest | An admin |
 
+- The names `user_groups` and `group_id` differ from the words "groups" and "group" in the rest of this spec: `GROUP` and `GROUPS` are SQLite keywords, and the one name gate for SQL text refuses them. Read "`groups`" as `user_groups` and a field `group` as `group_id` in this spec.
 - The collections are core collections, as `users` and `app_passwords`. They come with a core migration after the migration of dav-1a (`0005_app_passwords.sql`), made by the generator.
 - A package can name them in its relations and rules. A rule tests membership with a subquery on `group_members`.
-- `PackageContext::follow()` (section 8.4) also gives the changes of `groups` and `group_members`, so a package reacts to a membership change at once.
+- `PackageContext::follow()` (section 8.4) also gives the changes of `user_groups` and `group_members`, so a package reacts to a membership change at once.
 - A user who is deleted leaves each group (`onDelete: cascade`).
 - Tests are core tests with `fbtest`: the rules (a member cannot write, an admin can), the cascade, a rule of `fbtest` that reads `group_members`.
 
@@ -321,10 +322,10 @@ Each collection is `mail/<name>` in JS and `mail_<name>` in SQL. Columns `id`, `
 | Collection | Fields | Unique and other indexes | Read rule | Client writes |
 |---|---|---|---|---|
 | `domains` | `name` (text, lower case, punycode), `status` (`pending`, `active`, `failing`), `checks` (json: section 20.2), `checked_at` (date), `coverage` (`everyone`, `groups`, `manual`), `inbound` (bool, default true), `outbound` (bool, default true) | `name` | Each signed-in user | Admin: create, delete, `coverage`. Server: the rest |
-| `domain_groups` | `domain`, `group` (a relation to the core collection `groups`) | (`domain`, `group`) | Each signed-in user | Admin |
+| `domain_groups` | `domain`, `group_id` (a relation to the core collection `user_groups`) | (`domain`, `group_id`) | Each signed-in user | Admin |
 | `mailboxes` | `kind` (`personal`, `shared`), `name`, `display_name`, `owner` (users; personal only; `onDelete: cascade`), `quota_bytes` (int, null: the default), `used_bytes` (int), `message_count` (int) | `owner` | A member (section 9.2) | Admin: create and delete of a shared mailbox, `name`, `display_name`, `quota_bytes`. Server: the rest |
-| `members` | `mailbox`, `user` (nullable), `group` (nullable), `role` (`owner`, `member`, `reader`) | (`mailbox`, `user`, `group`); exactly one of `user`, `group` | A member of the mailbox | Admin, or an `owner` of the mailbox |
-| `addresses` | `local_part` (text, lower case; `*` is the catch-all), `domain`, `mailbox` (nullable), `group` (nullable), `source` (`manual`, `rule`) | (`local_part`, `domain`); exactly one of `mailbox`, `group` | Each signed-in user | Admin; an `owner` of a shared mailbox for its own addresses. Server: `source = 'rule'` rows |
+| `members` | `mailbox`, `user` (nullable), `group_id` (nullable), `role` (`owner`, `member`, `reader`) | (`mailbox`, `user`, `group_id`); exactly one of `user`, `group_id` | A member of the mailbox | Admin, or an `owner` of the mailbox |
+| `addresses` | `local_part` (text, lower case; `*` is the catch-all), `domain`, `mailbox` (nullable), `group_id` (nullable), `source` (`manual`, `rule`) | (`local_part`, `domain`); exactly one of `mailbox`, `group_id` | Each signed-in user | Admin; an `owner` of a shared mailbox for its own addresses. Server: `source = 'rule'` rows |
 | `profiles` | `user` (`onDelete: cascade`), `email_name`, `inbox` (mailbox), `default_identity`, `notify` (`all`, `off`) | `user`; `email_name` | The user; an admin | The user: `default_identity`, `notify`. Admin: `email_name`. Server: the rest |
 | `identities` | `user`, `address`, `display_name` | (`user`, `address`) | The user | The user (the rule checks that the address belongs to a mailbox where the user is `owner` or `member`) |
 | `folders` | `user`, `mailbox`, `name`, `special` (`inbox`, `sent`, `drafts`, `archive`, `junk`, `trash`, or null), `subscribed` (bool) | (`user`, `mailbox`, `name`); (`user`, `mailbox`, `special`) | The user | The user: create, rename and delete of a folder with no `special`. Server: the special folders |
@@ -335,7 +336,7 @@ Each collection is `mail/<name>` in JS and `mail_<name>` in SQL. Columns `id`, `
 | `deliveries` | `message`, `recipient` (text), `status` (`queued`, `sent`, `delivered`, `deferred`, `bounced`, `complaint`, `refused`), `code` (text, the enhanced status code), `detail` (text, at most 500 characters), `attempts`, `next_at`, `updated_at` | (`message`, `recipient`) | A member of the message's mailbox | Server |
 
 - A collection rule is in `schema.ts` of the crate. The app cannot change a rule of a collection that it does not own. It adds its own collections and its own hooks on these collections (packages-4, section 10.3).
-- `group` fields (`members.group`, `addresses.group`, `domain_groups.group`) are relations to the core collection `groups` of the part `core-groups` (section 8.6), with `onDelete: cascade`.
+- `group_id` fields (`members.group_id`, `addresses.group_id`, `domain_groups.group_id`) are relations to the core collection `user_groups` of the part `core-groups` (section 8.6), with `onDelete: cascade`.
 - The `admin` test in rules is the core role test (`_user.role` is `owner` or `admin`).
 - A `reader` member can read and change only its own `states` rows. It cannot send and cannot change mailbox data (ruling 9).
 
@@ -1308,7 +1309,17 @@ No crate with an AGPL, GPL or LGPL licence; `viaspf` (GPL) is refused. No Stalwa
 
 This section lists what each part builds. Each part adds a "Built in" line and the decisions that its plan made, as packages-4, section 26 does. Where a decision differs from the text above, this section decides.
 
-- core-groups: not built.
+- core-groups: built in branch `core-groups` (merge commit: the controller fills it in later). Decisions:
+  - Names (differ from sections 8.6 and 9): the collection is `user_groups` and the relation field is `group_id`, because `GROUP` and `GROUPS` are SQLite keywords and the name gate refuses them. The gate stays closed. The migration is `0005_groups.sql` as built (dav-1a is not merged); it is renumbered at the rebase when dav-1a merges first.
+  - Reserved package names: `group`, `groups` and `user` (a package `group` or `user` would own the tables `group_members` and `user_groups`).
+  - Ruling 2: the write rules are `inList(user.role, [MANAGER_ROLES_MARKER])`. The server puts the roles of `auth.managerRoles` in the list. The default of that setting is empty, so no user writes groups through sync until the app sets it. TinyCld sets `owner` and `admin`.
+  - Read rule (ruling 3): `ne(user.role, 'guest')`. A guest gets an empty snapshot. A guest's insert is `rule_denied`; a guest's update or delete is `not_found`, because the row is not readable.
+  - Ruling 4: the name length (1 to 100 characters) is the pair of auth triggers `user_groups_name_check_insert` and `user_groups_name_check_update` with the message `group_name_length`, because the schema has no length option. `install` makes them only when the table `user_groups` exists (a start-time base-set change can run `install` before the core migration).
+  - Ruling 5: `sqlite_error` maps a trigger refusal whose message is in `CHECK_TRIGGER_MESSAGES` (`group_name_length`) to `WriteError::InvalidRow`, code `invalid_row`.
+  - Ruling 6: the name is unique with the binary comparison of SQLite (case-sensitive). `Team` and `team` are two groups. A unique refusal is `WriteError::Taken`, code `conflict`.
+  - Ruling 9: `Database::commit_wake()` is a `tokio::sync::watch` of the `_meta.seq` of the newest commit. It is sent after `on_commit`. A rolled-back write does not move it. The value is seeded at open with the stored seq, so a reopened database does not start at 0. mail-1b builds `follow()` on it.
+  - Ruling 11: the `fbtest` collection `shared` (`group_id`: relation `user_groups`, `onDelete: cascade`; `title`) has the read rule `exists(core.group_members, (m) => and(eq(m.group_id, row.group_id), eq(m.user, user.id)))` and no write rule. Its migration is `0003_shared.sql`.
+  - No control op and no CLI command for groups (ruling 12).
 - mail-1a: not built.
 - mail-1b: not built.
 - mail-2: not built. The measurement of risk 9 goes here.

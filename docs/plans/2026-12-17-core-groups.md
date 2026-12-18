@@ -114,9 +114,13 @@ Checked at `6a95f738` on 2026-12-17. A fact that turns out different is not a re
 Each is answered by a test before the code that depends on it. The implementer writes the answer below the item.
 
 - **B1 (Task 1).** The core schema compiles a rule `inList(user.role, [MANAGER_ROLES_MARKER])` to `{"_user":{"role":{"_in":["$managerRoles"]}}}` (the one form that `fill_manager_roles` accepts), and `ne(user.role, 'guest')` on a core collection, and `relation('users', …)` inside `core` resolves to the core `users` (the same object). Test **G1** in `crates/ferrobase/tests/core.rs`.
+  - Answer: yes. `inList(user.role, [MANAGER_ROLES_MARKER])` compiles to `{"_user":{"role":{"_in":["$managerRoles"]}}}`. `ne(user.role, 'guest')` compiles to `{"_user":{"role":{"_neq":"guest"}}}` (`_neq`, not `_ne`). `relation('users', …)` inside `core` resolves to the core `users` (G1). Built names differ from the plan text: `user_groups` and `group_id`, because `group` and `groups` are SQLite keywords.
 - **B2 (Task 2).** A `BEFORE` trigger with `RAISE(ABORT, …)` and no write passes the 1c guard with no entry in `AUTH_GUARD.triggers` (the guard checks writes of private tables only). Test **N1**. When the guard refuses, the implementer adds the trigger to `AUTH_GUARD.triggers` and writes it here.
+  - Answer: yes. A `BEFORE` trigger with `RAISE(ABORT)` and no write passes the guard. The two triggers are in `PRIVATE_OBJECTS`, which feeds `AUTH_GUARD.triggers`, so the guard also protects them from a drop. No separate entry is needed (N1, N2).
 - **B3 (Task 2).** `rusqlite` gives the text of `RAISE(ABORT, 'group_name_length')` as the message of the error, with the extended code `SQLITE_CONSTRAINT_TRIGGER`. Test **N1**.
+  - Answer: yes. The error is a `SqliteFailure` with the extended code `SQLITE_CONSTRAINT_TRIGGER` and the message exactly `group_name_length` (N1).
 - **B4 (Task 1).** The cascade of a `users` delete removes `group_members` rows in the same commit, and the commit's `changes` list each removed row (the capture of a cascade). Test **G4**.
+  - Answer: yes. A `users` delete removes both `group_members` rows in the same commit, and each removed row is in the `changes` of the commit (`new: None`). A group delete does the same for its 3 rows. Other rows stay (G4).
 
 ---
 

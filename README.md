@@ -1994,6 +1994,34 @@ The change to three values never allows more. For each row rule, each field rule
 
 A filter on a field with a read rule is outside this claim. Such a filter can match more of the rows that the user can already read, and the value stays hidden. Example: the read rule of `secret` is `ne(row.owner, user.id)`, and `owner` is null. With two values the rule was true, and the user saw `secret`. Now the rule is unknown, `secret` is hidden, and on the server the filter `isNull(row.secret)` keeps the row (the live query does not show it: see "Known limits"). The row rule already lets the user read that row. `a_filter_on_a_masked_field_can_match_more_and_shows_no_value` (`crates/ferrobase-data/tests/expr_differential.rs`) pins this.
 
+## Core collections: user groups
+
+The core has two collections for groups of users. A package names them in its relations and its rules.
+
+| Collection | Fields | Indexes |
+|---|---|---|
+| `user_groups` | `name` (text, 1 to 100 characters), `description` (text) | `name` unique |
+| `group_members` | `group_id` (relation `user_groups`, `onDelete: cascade`), `user` (relation `users`, `onDelete: cascade`) | (`group_id`, `user`) unique; `user` |
+
+The names are not "groups" and "group" because `GROUP` and `GROUPS` are SQLite keywords. The name gate for SQL text refuses a keyword as a collection name or a field name.
+
+- **Read:** each signed-in user whose role is not `guest`. A guest gets an empty snapshot.
+- **Write (create, update, delete):** a user whose role is in `auth.managerRoles`. The default of that setting is empty, so with the default no user writes groups through sync. Server code writes them with full authority. A write by a user that is not a manager is `rule_denied`. A guest's insert is `rule_denied`; a guest's update or delete is `not_found`, because the row is not readable.
+- **Name length:** 1 to 100 characters, counted as characters. A name outside the range is `invalid_row`, and no row changes. An update of `description` only does not run the check. The check is a trigger of the auth tables, because a schema has no length option. A client sees only the code.
+- **Unique name:** the comparison is binary, so `Team` and `team` are two groups. A second `user_groups` row with a name that exists, or a second `group_members` row for the same pair, is `conflict`.
+- **Cascades:** a deleted user leaves each group, and a deleted group loses its members. The rows go in the same commit as the delete, and each subscribed client gets the deletes.
+- **Reserved package names:** `group`, `groups` and `user`. A package with such a name would own the tables `group_members` or `user_groups`. The error is `manifest_name`.
+
+A rule of a package tests membership with `exists` on `core.group_members`. This read rule shows a row only to a member of its group:
+
+```ts
+rules: {
+    read: (row) => exists(core.group_members, (m) => and(eq(m.group_id, row.group_id), eq(m.user, user.id))),
+}
+```
+
+When a manager removes the membership, the user gets a delete of the row in its subscription.
+
 ## Filters and rules as JSON
 
 The builders write each rule, and each `where` of a live query, as JSON in the spelling of Hasura. You see this form in `ferrobase schema print`, in the compiled schema, and in the `where` of a `sub` or `agg` frame. The full grammar is in [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format).
