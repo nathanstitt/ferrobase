@@ -67,6 +67,12 @@ pub type PoolSource = Arc<dyn Fn() -> Option<Arc<Pool>> + Send + Sync>;
 pub struct PackagePool(Arc<Pool>);
 
 impl PackagePool {
+    /// For the binary: the handle of `pool` that it gives to a package.
+    #[must_use]
+    pub fn of(pool: Arc<Pool>) -> PackagePool {
+        PackagePool(pool)
+    }
+
     /// The installed packages and the peers of each.
     #[must_use]
     pub fn access(&self) -> Arc<ferrobase_data::PackageAccess> {
@@ -98,6 +104,20 @@ impl PackagePool {
         caller: Option<&User>,
     ) -> Result<Vec<RegistryAnswer>, RegistryError> {
         self.0.call_registry(name, input, caller).await
+    }
+
+    /// Calls the entries of the function registry `name` that `package` gave (`Pool::call_registry_of`).
+    ///
+    /// # Errors
+    /// `RegistryError::Unknown` when the catalogue has no `name`; `RegistryError::Form` for a data registry.
+    pub async fn call_registry_of(
+        &self,
+        name: &str,
+        package: &PackageName,
+        input: &serde_json::Value,
+        caller: Option<&User>,
+    ) -> Result<Vec<RegistryAnswer>, RegistryError> {
+        self.0.call_registry_of(name, package, input, caller).await
     }
 }
 

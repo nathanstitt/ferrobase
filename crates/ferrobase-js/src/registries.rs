@@ -306,6 +306,18 @@ impl Pool {
         input: &Value,
         caller: Option<&User>,
     ) -> Result<Vec<RegistryAnswer>, RegistryError> {
+        self.call_function_entries(name, None, input, caller).await
+    }
+
+    /// The body of `call_registry` and `call_registry_of`: with `only`, the entries of that package. `entry` stays the
+    /// place among all entries of the registry, so a package sees the same `ctx.entry` in both calls.
+    async fn call_function_entries(
+        self: &Arc<Self>,
+        name: &str,
+        only: Option<&PackageName>,
+        input: &Value,
+        caller: Option<&User>,
+    ) -> Result<Vec<RegistryAnswer>, RegistryError> {
         let decl = self.registry_decl(name)?;
         if decl.form != RegistryForm::Function {
             return Err(RegistryError::Form(name.to_string()));
@@ -321,12 +333,31 @@ impl Pool {
         let limit = self.registry_limit(&decl);
         let mut outcomes = Vec::with_capacity(indices.len());
         for (entry, (index, package)) in indices.into_iter().enumerate() {
+            if only.is_some_and(|only| *only != package) {
+                continue;
+            }
             let outcome =
                 self.call_entry(EntryCall { decl: &decl, package: &package, entry, index, generation, input, caller, limit }).await;
             outcomes.push(RegistryAnswer { package, outcome });
         }
         drop(hold);
         Ok(outcomes)
+    }
+
+    /// The function entries of `name` that `package` gave, as `call_registry` calls them: in registration order, on the
+    /// generation that is current at the start. A package with no entry gives an empty list.
+    ///
+    /// # Errors
+    ///
+    /// `RegistryError::Unknown` when the catalogue has no `name`; `RegistryError::Form` for a data registry.
+    pub async fn call_registry_of(
+        self: &Arc<Self>,
+        name: &str,
+        package: &PackageName,
+        input: &Value,
+        caller: Option<&User>,
+    ) -> Result<Vec<RegistryAnswer>, RegistryError> {
+        self.call_function_entries(name, Some(package), input, caller).await
     }
 
     /// Waits for a place of `Class::Registry` on the generation `generation`: at most `registry_wait`; with a held timer
