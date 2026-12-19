@@ -10,7 +10,7 @@ use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{Database, Options, PackageAccess, PackageName, Peers, Schema};
 use ferrobase_js::{PackageSecretError, PackageSecrets, RegistryForm};
 use ferrobase_packages::manifest::ConfigType;
-use ferrobase_packages::rust::compile_rust;
+use ferrobase_packages::rust::{compile_rust, duration_ms};
 use ferrobase_packages::rust_package::{PackageContext, RustPackage, RustPackages};
 use ferrobase_pkg_dav::{DECL, Dav, DavSettings};
 use serde_json::{Value, json};
@@ -120,6 +120,35 @@ fn the_settings_have_the_spec_defaults() {
     assert_eq!(got.sync_retention, Duration::from_millis(1500));
     assert_eq!(got.lock_max_duration, Duration::from_secs(600), "a key with no value has its default");
     assert_eq!(got.max_locks, 10_000);
+}
+
+/// D2b: each default in the `KeyDecl` list of the decl is the default of `DavSettings`, so the two copies cannot drift.
+#[test]
+fn the_keydecl_defaults_are_the_settings_defaults() {
+    let (cx, _dir) = context(BTreeMap::new());
+    let settings = DavSettings::from_context(&cx);
+    let default = |key: &str| -> Value {
+        let decl = DECL.config.iter().find(|decl| decl.key == key).unwrap_or_else(|| panic!("no key {key}"));
+        serde_json::from_str(decl.default.unwrap_or_else(|| panic!("no default for {key}"))).expect("a JSON default")
+    };
+    let number = |key: &str| default(key).as_u64().unwrap_or_else(|| panic!("{key} is not a number"));
+    let milliseconds = |key: &str| {
+        let text = default(key);
+        let ms = duration_ms(text.as_str().unwrap_or_else(|| panic!("{key} is not a text"))).expect("a duration");
+        Duration::from_millis(u64::try_from(ms).expect("positive"))
+    };
+    assert_eq!(default("realm").as_str(), Some(settings.realm.as_str()));
+    assert_eq!(number("maxObjectBytes"), settings.max_object_bytes);
+    assert_eq!(number("maxXmlBytes"), settings.max_xml_bytes as u64);
+    assert_eq!(number("maxXmlDepth"), settings.max_xml_depth as u64);
+    assert_eq!(number("maxExpandInstances"), settings.max_expand_instances as u64);
+    assert_eq!(number("maxSeriesInstances"), settings.max_series_instances as u64);
+    assert_eq!(number("maxMultigetHrefs"), settings.max_multiget_hrefs as u64);
+    assert_eq!(number("maxTreeItems"), settings.max_tree_items as u64);
+    assert_eq!(milliseconds("syncRetention"), settings.sync_retention);
+    assert_eq!(milliseconds("lockMaxDuration"), settings.lock_max_duration);
+    assert_eq!(number("maxLocks"), settings.max_locks as u64);
+    assert_eq!(DECL.config.len(), 11, "each key of the decl is compared above");
 }
 
 /// D3: the types text of the package passes the check of `RustPackages::new` (it names only registries of the decl), and
