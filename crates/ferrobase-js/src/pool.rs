@@ -19,6 +19,7 @@ use ferrobase_data::{
 
 use crate::after::{self, Backlog};
 use crate::channels::AppChannels;
+use crate::convert::AppConvert;
 use crate::egress::{Egress, EgressSettings};
 use crate::lease::{Lease, NoRuntime};
 use crate::mail::AppMail;
@@ -689,6 +690,8 @@ pub struct Pool {
     channels: Mutex<Option<Arc<dyn AppChannels>>>,
     /// The push service of `push` (`attach_push`).
     push: Mutex<Option<Arc<dyn AppPush>>>,
+    /// The convert service of `convert` (`attach_convert`).
+    convert: Mutex<Option<Arc<dyn AppConvert>>>,
     /// What the seed calls need from the binary (`attach_seed`).
     seed_services: Mutex<Option<Arc<dyn SeedServices>>>,
     /// The secrets of the packages (`attach_package_secrets`).
@@ -789,6 +792,7 @@ impl Pool {
             mail: Mutex::new(None),
             channels: Mutex::new(None),
             push: Mutex::new(None),
+            convert: Mutex::new(None),
             seed_services: Mutex::new(None),
             package_secrets: Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -1389,6 +1393,17 @@ impl Pool {
     /// The attached push service.
     pub(crate) fn push(&self) -> Option<Arc<dyn AppPush>> {
         self.push.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Gives the pool the convert service of `convert` (plan 2d-4). With none attached, each of its four functions throws
+    /// `unavailable_here`.
+    pub fn attach_convert(&self, convert: Arc<dyn AppConvert>) {
+        *self.convert.lock().unwrap_or_else(PoisonError::into_inner) = Some(convert);
+    }
+
+    /// The attached convert service.
+    pub(crate) fn convert(&self) -> Option<Arc<dyn AppConvert>> {
+        self.convert.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The attached files service.

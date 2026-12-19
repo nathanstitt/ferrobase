@@ -612,6 +612,32 @@ declare module 'ferrobase:server' {
         send(options: PushSendOptions): Promise<PushSent>
     }
 
+    /** One part of a document that the output of a conversion does not keep. */
+    export interface ConvertWarning {
+        /** The part of the converter that wrote the warning. */
+        target: string
+        message: string
+    }
+
+    /**
+     * File conversion on the server. Each conversion runs in a worker process with limits of memory, CPU time and wall
+     * time, and with no network. A format name is 1 to 16 lower-case letters (`docx`, `pdf`, `html`, ...). Like `fetch`, a
+     * call throws `unavailable_here` while the module loads, in a guard or a hook, and in `db.transaction` (a conversion
+     * can take minutes), and on a server that has no convert service. A wrong type is a `TypeError`. A format or a pair of
+     * formats that the converter does not support is `unsupported_format`; no free worker within `convert.waitMs` is
+     * `server_busy`; each other failure (a damaged file, a limit, an input over 256 MiB) is `convert_failed`.
+     */
+    export const convert: {
+        /** The file `bytes` of the format `from`, as a file of the format `to`. */
+        file(bytes: Uint8Array, options: { from: string; to: string }): Promise<{ bytes: Uint8Array; warnings: ConvertWarning[] }>
+        /** The model of the document `bytes`. */
+        read(bytes: Uint8Array, options: { format: 'docx' | 'xlsx' }): Promise<{ model: unknown; warnings: ConvertWarning[] }>
+        /** The model `model` as a file; with `source`, written into that file, so that the parts that the model does not hold stay. */
+        write(model: unknown, options: { format: 'docx' | 'xlsx'; source?: Uint8Array }): Promise<{ bytes: Uint8Array; warnings: ConvertWarning[] }>
+        /** The text of the document `bytes`. */
+        text(bytes: Uint8Array, options: { format: string }): Promise<{ text: string; warnings: ConvertWarning[] }>
+    }
+
     /** The settings of this package (`pkg.<package>.<key>`, spec 7.3). They change at a restart. */
     export const config: {
         /**

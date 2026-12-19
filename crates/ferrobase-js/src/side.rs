@@ -44,6 +44,14 @@ pub(crate) enum SideKind {
     MailSend,
     /// `push.send`: one push message to the push service (plan 1e-7).
     PushSend,
+    /// `convert.file`: one file to another format, through the convert service (plan 2d-4).
+    ConvertFile,
+    /// `convert.read`: the model of a file.
+    ConvertRead,
+    /// `convert.write`: a model as a file.
+    ConvertWrite,
+    /// `convert.text`: the text of a file.
+    ConvertText,
     /// `ctx.users.create` of a seed (plan 4d, ruling 12). Served only in a seed call.
     SeedUserCreate,
     /// `ctx.users.get` of a seed. Served only in a seed call.
@@ -90,6 +98,10 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "files.delete" => Some(SideKind::FilesDelete),
         "mail.send" => Some(SideKind::MailSend),
         "push.send" => Some(SideKind::PushSend),
+        "convert.file" => Some(SideKind::ConvertFile),
+        "convert.read" => Some(SideKind::ConvertRead),
+        "convert.write" => Some(SideKind::ConvertWrite),
+        "convert.text" => Some(SideKind::ConvertText),
         "seed.users.create" => Some(SideKind::SeedUserCreate),
         "seed.users.get" => Some(SideKind::SeedUserGet),
         "seed.users.list" => Some(SideKind::SeedUserList),
@@ -122,6 +134,10 @@ impl SideKind {
             SideKind::FilesDelete => "files.delete",
             SideKind::MailSend => "mail.send",
             SideKind::PushSend => "push.send",
+            SideKind::ConvertFile => "convert.file",
+            SideKind::ConvertRead => "convert.read",
+            SideKind::ConvertWrite => "convert.write",
+            SideKind::ConvertText => "convert.text",
             SideKind::SeedUserCreate => "seed.users.create",
             SideKind::SeedUserGet => "seed.users.get",
             SideKind::SeedUserList => "seed.users.list",
@@ -148,6 +164,10 @@ impl SideKind {
                 | SideKind::FilesDelete
                 | SideKind::MailSend
                 | SideKind::PushSend
+                | SideKind::ConvertFile
+                | SideKind::ConvertRead
+                | SideKind::ConvertWrite
+                | SideKind::ConvertText
                 | SideKind::SeedUserCreate
                 | SideKind::SeedUserGet
                 | SideKind::SeedUserList
@@ -157,9 +177,22 @@ impl SideKind {
     }
 
     /// True for a kind that holds one of the in-flight permits of its call (8): the JS takes it when it makes the request,
-    /// so that the cap follows the order of the JS and not the order in which the caller serves the requests.
+    /// so that the cap follows the order of the JS and not the order in which the caller serves the requests. A
+    /// conversion takes one too: its input, which can be large, is held in Rust outside the memory limit of the call
+    /// while it waits for a place of the convert service.
     pub(crate) fn takes_permit(self) -> bool {
-        matches!(self, SideKind::Fetch | SideKind::MailSend | SideKind::PushSend | SideKind::FilesPut | SideKind::FilesGet)
+        matches!(
+            self,
+            SideKind::Fetch
+                | SideKind::MailSend
+                | SideKind::PushSend
+                | SideKind::FilesPut
+                | SideKind::FilesGet
+                | SideKind::ConvertFile
+                | SideKind::ConvertRead
+                | SideKind::ConvertWrite
+                | SideKind::ConvertText
+        )
     }
 
     /// True for a kind that waits on the network or on a peer: the writer scope refuses it (ruling 34).
@@ -181,6 +214,8 @@ impl SideKind {
             | SideKind::SeedUserList
             | SideKind::SeedUserDelete
             | SideKind::SeedAsset => true,
+            // A conversion can take minutes (ruling 14 of plan 2d-4): a transaction must not hold the writer for it.
+            SideKind::ConvertFile | SideKind::ConvertRead | SideKind::ConvertWrite | SideKind::ConvertText => true,
             SideKind::Cancel | SideKind::BodyOutgoing => false,
             #[cfg(feature = "test-support")]
             SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing => false,
@@ -471,6 +506,8 @@ pub(crate) struct SideContext {
     pub(crate) mail: Option<Arc<dyn crate::mail::AppMail>>,
     /// The push service that `push.send` uses; `None` when none is attached to the pool.
     pub(crate) push: Option<Arc<dyn crate::push::AppPush>>,
+    /// The convert service that `convert.*` use; `None` when none is attached to the pool.
+    pub(crate) convert: Option<Arc<dyn crate::convert::AppConvert>>,
     /// The grant `fetch` of the package of the call (plan 4f, ruling 6).
     pub(crate) fetch: Arc<fetch::FetchGrant>,
 }
@@ -565,6 +602,15 @@ impl Side {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
                 Err(answer) => self.answer_now(request, answer),
             },
+            Some(kind @ (SideKind::ConvertFile | SideKind::ConvertRead | SideKind::ConvertWrite | SideKind::ConvertText)) => {
+                match crate::convert::prepare(kind, text, bytes, context, taken) {
+                    Ok(work) => self.running.push(Box::pin(async move {
+                        let (answer, bytes) = work.await;
+                        (request, answer, bytes)
+                    })),
+                    Err(answer) => self.answer_now(request, answer),
+                }
+            }
             Some(
                 kind @ (SideKind::SeedUserCreate
                 | SideKind::SeedUserGet
@@ -826,6 +872,7 @@ mod tests {
             files: None,
             mail: None,
             push: None,
+            convert: None,
             fetch: Arc::new(fetch::FetchGrant { package: None, grants: ferrobase_data::Grants::app_code() }),
         }
     }

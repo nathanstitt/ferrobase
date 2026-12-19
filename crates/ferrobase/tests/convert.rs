@@ -1,8 +1,16 @@
 //! The convert service: its places, its wait, its wall-time kill, and its map of failures. Each test starts the
-//! worker of this crate's binary through `Convert`, as the server does.
+//! worker of this crate's binary through `Convert`, as the server does. The last tests (J7, J8) call `convert` of
+//! `ferrobase:server` from a route of a served app.
+#[path = "common/server_code.rs"]
+#[allow(dead_code, reason = "each test binary uses a part of the helpers")]
+mod server_code;
+
+#[allow(dead_code, reason = "each test binary uses a part of the helpers")]
+mod common;
+
 use ferrobase_convert::frame::{FrameError, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES};
 use ferrobase_convert::request::{ModelFormat, Op};
-use ferrobase_convert::service::{Cause, Convert, ConvertError, ConvertSettings, WorkerCommand};
+use ferrobase_convert::service::{Cause, Convert, ConvertError, ConvertSettings, UNSUPPORTED_MESSAGE, WorkerCommand};
 use ferrobase_sync::test_support::HANG_GUARD;
 use std::ffi::OsString;
 use std::future::Future;
@@ -285,4 +293,47 @@ async fn too_large_input_is_refused_early() {
     assert!(matches!(busy, Err(ConvertError::Busy)), "a normal input waits for the place: {busy:?}");
     // The twin: an input at the size of a document passes.
     assert!(convert.file(hello_docx(), "docx", "pdf").await.is_ok());
+}
+
+/// The status and the body of `POST <path>` of the package `notes` of `server`, with the body `body`.
+fn post(server: &common::Server, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    let url = format!("{}/api/notes{path}", server.url);
+    let response = match ureq::post(&url).send_bytes(body) {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("{url}: {error}"),
+    };
+    let status = response.status();
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut response.into_reader(), &mut bytes).expect("the body is read");
+    (status, bytes)
+}
+
+// J7
+#[test]
+fn a_route_converts_a_docx_to_pdf() {
+    let app = server_code::fixture_copy("convert");
+    let data = common::private_dir();
+    let server = common::start_app(app.path(), data.path());
+    let (status, body) = post(&server, "/pdf", &hello_docx());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(body.starts_with(b"%PDF-"), "the answer is a PDF: {:?}", body.get(..16));
+    // The twin: a body that is not a docx is no PDF, and the route sees the code of the service.
+    let (status, body) = post(&server, "/pdf", b"not a document");
+    assert_eq!(status, 500);
+    let failure: serde_json::Value = serde_json::from_slice(&body).expect("the failure is JSON");
+    assert_eq!(failure["code"], "convert_failed", "{failure}");
+}
+
+// J8: pinned until Task 7 gives the model of a document.
+#[test]
+fn read_and_write_are_unsupported_until_the_model() {
+    let app = server_code::fixture_copy("convert");
+    let data = common::private_dir();
+    let server = common::start_app(app.path(), data.path());
+    let (status, body) = post(&server, "/model", &hello_docx());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let answer: serde_json::Value = serde_json::from_slice(&body).expect("the answer is JSON");
+    let unsupported = serde_json::json!({ "code": "unsupported_format", "message": UNSUPPORTED_MESSAGE });
+    assert_eq!(answer, serde_json::json!({ "read": unsupported, "write": unsupported }));
 }

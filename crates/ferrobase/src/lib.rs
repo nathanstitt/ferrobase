@@ -17,6 +17,7 @@ pub mod channel_service;
 pub mod channel_settings;
 mod claims;
 pub mod config_command;
+pub mod convert_bridge;
 pub mod convert_settings;
 pub mod core_package;
 pub mod data_command;

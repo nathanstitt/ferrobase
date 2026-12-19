@@ -10,6 +10,7 @@ import {
     type BeforeDeleteContext,
     type BeforeUpdateContext,
     type Change,
+    type ConvertWarning,
     type DataStep,
     type Db,
     type GuardCreateContext,
@@ -29,6 +30,7 @@ import {
     authorize,
     can,
     channels,
+    convert,
     cron,
     db,
     hooks,
@@ -263,6 +265,19 @@ channels.define('notes.room', {
 export async function announce(): Promise<void> {
     await channels.publish('notes.news', { kind: 'reset' })
 }
+
+// File conversion: bytes in, bytes, a model or a text out, each with the warnings of the converter.
+routes.post('/convert', async (request) => {
+    const docx = new Uint8Array(await request.arrayBuffer())
+    const pdf: Uint8Array = (await convert.file(docx, { from: 'docx', to: 'pdf' })).bytes
+    const { model, warnings } = await convert.read(docx, { format: 'docx' })
+    const kept: ConvertWarning[] = warnings
+    const written: Uint8Array = (await convert.write(model, { format: 'docx', source: docx })).bytes
+    const sheet = await convert.write({ sheets: [] }, { format: 'xlsx' })
+    const text: string = (await convert.text(docx, { format: 'docx' })).text
+    const notes = kept.map((warning) => `${warning.target}: ${warning.message}`)
+    return Response.json({ pdf: pdf.length, notes, written: written.length, sheet: sheet.bytes.length, text })
+})
 
 // A data step of a migration: `sql` only, with the package and the migration.
 export const step = {

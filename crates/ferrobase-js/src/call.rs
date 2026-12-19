@@ -122,7 +122,7 @@ pub struct CallStart {
     /// runtime and before the pool has a database; `native.nowMs()` then gives the time of the system.
     pub clock: Option<Arc<dyn Clock>>,
     /// The in-flight permits of the call, which each counted kind shares: `fetch`,
-    /// `mail.send`, `files.put`, `files.get` and `push.send`. The thread takes one when the JS makes
+    /// `mail.send`, `files.put`, `files.get`, `push.send` and the four of `convert`. The thread takes one when the JS makes
     /// the request, so that the cap does not depend on when the caller serves the request. `None` for a call whose
     /// caller takes the permit when it serves the request.
     pub permits: Option<Arc<tokio::sync::Semaphore>>,

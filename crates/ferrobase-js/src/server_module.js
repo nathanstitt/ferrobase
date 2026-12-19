@@ -891,6 +891,18 @@ function pushOf(P) {
     return ObjectFreeze({ send: (options) => pushSend(P, options) })
 }
 
+// `convert` (plan 2d-4, ruling 14): the functions are in `web/convert.js`. Each is a side request and throws
+// `unavailable_here` at the load, in a guard or a hook, and in a transaction, as `fetch` does: a conversion can take
+// minutes.
+function convertOf(P) {
+    return ObjectFreeze({
+        file: (bytes, options) => convertFile(P, bytes, options),
+        read: (bytes, options) => convertRead(P, bytes, options),
+        write: (model, options) => convertWrite(P, model, options),
+        text: (bytes, options) => convertText(P, bytes, options),
+    })
+}
+
 /** The request of a KV operation: `op` is `kv`, `kind` the operation, and each field of `fields` is a primitive. */
 function kvRequest(name, kind, fields) {
     const request = { __proto__: null, op: 'kv', name, view: openTransactions > 0 ? 'tx' : 'ctx', as: null, kind }
@@ -2033,6 +2045,7 @@ export function bind() {
         files: filesOf(P),
         mail: mailOf(P),
         push: pushOf(P),
+        convert: convertOf(P),
         config: configOf(P),
         secrets: secretsOf(P),
         tokens: tokensOf(P),

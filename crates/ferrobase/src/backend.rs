@@ -733,8 +733,9 @@ pub(crate) struct Services {
 }
 
 /// Gives `pool` the services of the backend (ruling 41 of plan 4c): the database, push, the secrets of the packages of
-/// `app`, the key of tokens and codes, files, mail and the delivery of channels. `finish_backend` and step 4 of a live operation call it. The hub's
-/// server code is not set here: `serve` gives the hub the pool of its live generation (`LiveCode`), so the pool of an
+/// `app`, the key of tokens and codes, files, mail, the delivery of channels and convert. `finish_backend` and step 4 of
+/// a live operation call it. The hub's server code is not set here: `serve` gives the hub the pool of its live
+/// generation (`LiveCode`), so the pool of an
 /// operation reaches the hub only at the swap.
 pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) {
     pool.attach(services.database.clone());
@@ -749,8 +750,8 @@ pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) 
     pool.attach_mail(services.mail.clone());
     // `channels.publish` of server code goes to the hub of the backend (ruling 4 of plan 2d-2).
     pool.attach_channels(services.channels.clone());
-    // The pool gets the convert service in Task 6 (`Pool::attach_convert`), with the same value in each generation.
-    let _convert = &services.convert;
+    // Each generation's pool gets the same one convert service, so all of them share its set of places.
+    pool.attach_convert(Arc::new(crate::convert_bridge::AppConvertService(services.convert.clone())));
 }
 
 /// Starts the pool of the server code `bundle` with `settings` and the timer of its limits, on the blocking pool: each

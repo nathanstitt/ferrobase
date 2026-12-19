@@ -267,13 +267,15 @@ impl SharedThread {
     }
 }
 
-/// The services that an attempt takes from the pool: the clock of the database, the files, the mail and the push service.
+/// The services that an attempt takes from the pool: the clock of the database, the files, the mail, the push and the
+/// convert service.
 #[derive(Default)]
 struct AttachedServices {
     clock: Option<Arc<dyn ferrobase_data::Clock>>,
     files: Option<Arc<ferrobase_data::files::Files>>,
     mail: Option<Arc<dyn crate::mail::AppMail>>,
     push: Option<Arc<dyn crate::push::AppPush>>,
+    convert: Option<Arc<dyn crate::convert::AppConvert>>,
     seed: Option<Arc<dyn crate::seed::SeedServices>>,
 }
 
@@ -1650,6 +1652,7 @@ impl Place {
             files: services.files,
             mail: services.mail,
             push: services.push,
+            convert: services.convert,
             streams: StreamTable::default(),
             egress: self.shared.egress.clone(),
             head: crate::route_call::HeadSlot::default(),
@@ -1672,6 +1675,7 @@ impl Place {
             files: pool.files(),
             mail: pool.mail(),
             push: pool.push(),
+            convert: pool.convert(),
             seed: pool.seed_services(),
         };
         if Arc::strong_count(&pool) == 1 {
