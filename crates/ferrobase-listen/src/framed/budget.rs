@@ -147,6 +147,14 @@ impl Reserved {
         }
     }
 
+    /// Moves at most `count` bytes of this reservation to a new one.
+    #[must_use]
+    pub fn split(&mut self, count: usize) -> Reserved {
+        let count = count.min(self.bytes);
+        self.bytes -= count;
+        Reserved { budget: self.budget.clone(), bytes: count }
+    }
+
     /// Keeps at most `keep` bytes and gives the rest back to the budget.
     pub fn keep(&mut self, keep: usize) {
         if keep < self.bytes {

@@ -37,6 +37,9 @@ ferrobase-listen = { path = ".", features = ["test-support"] }
 ferrobase-testlog = { path = "../ferrobase-testlog" }
 # The test clock (`TestClock`) of the unit test of the throttle summary: it moves a minute with no real time.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
+# The tests of the rest of the output set a small send buffer on each accepted socket, so the socket holds far less
+# than the output buffer (tokio uses the same crate; it is in the lock already).
+socket2 = "0.6"
 
 [lints]
 workspace = true

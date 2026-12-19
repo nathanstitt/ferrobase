@@ -18,7 +18,7 @@ pub mod counts;
 pub mod output;
 
 pub use budget::{ByteBudget, Reserved};
-pub use calls::{CallEnd, CallResult, ConnInfo, ListenerCalls, ListenerConnection, Writer};
+pub use calls::{CallEnd, CallResult, ConnInfo, HeldFrame, ListenerCalls, ListenerConnection, Writer};
 pub use connection::run_connection;
 pub use counts::{CloseReason, FramedCounts};
 pub use output::{OUTPUT_BYTES, Output, WriteError};

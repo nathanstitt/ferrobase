@@ -99,18 +99,23 @@ impl Output {
     }
 
     /// Puts `bytes` in the buffer, in pieces that fit the room of the buffer; each piece is reserved from the budget
-    /// first. It waits while the buffer is full or the budget has no free byte.
+    /// first. It waits while the buffer is full or the budget has no free byte. A piece waits for one byte only and
+    /// then takes the bytes that are free, so a large write does not take each freed byte before a small read.
     async fn write(&self, bytes: &[u8]) -> Result<(), WriteError> {
         let _one = self.writing.lock().await;
         let mut gone = self.gone.subscribe();
         let mut rest = bytes;
         while !rest.is_empty() {
             let room = self.room().await?;
-            let reserved = tokio::select! {
+            let want = rest.len().min(room);
+            let mut reserved = tokio::select! {
                 biased;
                 _ = gone.wait_for(|gone| *gone) => return Err(WriteError::Gone),
-                reserved = self.budget.reserve(rest.len().min(room)) => reserved,
+                reserved = self.budget.reserve(1) => reserved,
             };
+            if reserved.bytes() > 0 {
+                reserved.merge(self.budget.try_reserve_up_to(want - 1));
+            }
             let piece = reserved.bytes();
             if piece == 0 {
                 // A budget of no byte never takes a byte: the write waits until the connection ends.

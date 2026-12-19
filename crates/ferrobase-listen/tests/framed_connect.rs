@@ -12,8 +12,8 @@ use std::time::Duration;
 use ferrobase_data::TestClock;
 use ferrobase_listen::framed::calls::CallFuture;
 use ferrobase_listen::framed::{
-    ByteBudget, CallEnd, CloseReason, ConnInfo, FramedCounts, FramedHandler, FramedShared, IdSource, ListenerCalls, ListenerConnection,
-    ListenerSpec, StopKind, Writer,
+    ByteBudget, CallEnd, CloseReason, ConnInfo, FramedCounts, FramedHandler, FramedShared, HeldFrame, IdSource, ListenerCalls,
+    ListenerConnection, ListenerSpec, StopKind, Writer,
 };
 use ferrobase_listen::{ConnThrottle, FrameLimits, ListenLimits, Listener, TlsMode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -38,8 +38,8 @@ impl ListenerConnection for Silent {
         None
     }
 
-    fn on_frame(&mut self, frame: Vec<u8>, _writer: Writer) -> CallFuture<'_> {
-        self.frames.lock().unwrap_or_else(PoisonError::into_inner).push(frame);
+    fn on_frame(&mut self, frame: HeldFrame, _writer: Writer) -> CallFuture<'_> {
+        self.frames.lock().unwrap_or_else(PoisonError::into_inner).push(frame.into_bytes());
         Box::pin(async { CallEnd::Close })
     }
 }

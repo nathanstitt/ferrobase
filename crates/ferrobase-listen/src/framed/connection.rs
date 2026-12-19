@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 
 use super::budget::{ByteBudget, Reserved};
-use super::calls::{CallEnd, CallFuture, ConnInfo, ListenerConnection};
+use super::calls::{CallEnd, CallFuture, ConnInfo, HeldFrame, ListenerConnection};
 use super::output::{Output, Writer};
 use super::{CloseReason, FramedShared, ListenerSpec, StopKind};
 use crate::{Conn, FrameEvent, Framer};
@@ -100,6 +100,9 @@ impl Session<'_> {
 
     /// Runs one call while the socket takes its output; then sends the rest of the output.
     async fn call(&mut self, call: CallFuture<'_>) -> Result<(), End> {
+        // At a stop or a failed call, the output that the socket did not take is dropped, and the close reply follows
+        // what the socket took. The socket can have taken a part of one write of the call before the reply: the
+        // protocol of the peer is not trusted from there on, and the connection closes.
         let ended = {
             let Session { conn, output, stopping, stop, .. } = self;
             tokio::select! {
@@ -110,16 +113,14 @@ impl Session<'_> {
             }
         };
         let CallEnd::Done(result) = ended else { return Err(End::Reply(CloseReason::CallFailed)) };
-        let now = self.shared.clock.now_ms();
+        // The rest of the output must go in the frame limit (spec 8.10), with or without a close; else the
+        // connection is cut with no reply (the peer does not read).
+        let deadline = self.shared.clock.now_ms().saturating_add(millis(self.shared.frame_limit));
+        self.send_rest(deadline, End::Quiet(CloseReason::FrameSlow)).await?;
         if result.close {
-            // The rest of the output must go in the frame limit; else the connection is cut.
-            let deadline = now.saturating_add(millis(self.shared.frame_limit));
-            self.send_rest(deadline, End::Quiet(CloseReason::FrameSlow)).await?;
             return Err(End::Quiet(CloseReason::Close));
         }
-        self.idle_from = now;
-        let deadline = now.saturating_add(millis(self.spec.idle));
-        self.send_rest(deadline, End::Reply(CloseReason::Idle)).await?;
+        self.idle_from = self.shared.clock.now_ms();
         if *self.stop.borrow() == StopKind::Swap {
             return Err(End::Reply(CloseReason::Swap));
         }
@@ -127,27 +128,29 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// Sends what is left in the output buffer before `deadline` on the clock (else `late`).
+    /// Sends what is left in the output buffer before `deadline` on the clock (else `late`). The send is polled
+    /// before the deadline, so a rest that the socket takes at once is never cut.
     async fn send_rest(&mut self, deadline: i64, late: End) -> Result<(), End> {
         let Session { conn, output, stopping, stop, shared, .. } = self;
         tokio::select! {
             biased;
             reason = stopped(stopping, stop, false) => Err(End::Reply(reason)),
-            () = until(shared.clock.as_ref(), deadline) => Err(late),
             sent = send_all(conn, output) => sent.map_err(|_| End::Quiet(CloseReason::Peer)),
+            () = until(shared.clock.as_ref(), deadline) => Err(late),
         }
     }
 
     /// The next frame in the form that the last call gave.
-    async fn read_frame(&mut self) -> Result<Vec<u8>, End> {
+    async fn read_frame(&mut self) -> Result<HeldFrame, End> {
         loop {
             match self.framer.next_frame() {
                 FrameEvent::Frame(frame) => {
-                    // The frame goes to the call, and counts against the memory of the call (spec 8.4) from now
-                    // on; a call that writes must not wait for the bytes of its own frame.
-                    self.held.keep(self.framer.held());
+                    // The frame takes the bytes that left the framer (the frame and its line ends) with it; they
+                    // go back to the budget when the server code side drops the frame.
+                    let left = self.held.bytes().saturating_sub(self.framer.held());
+                    let reserved = self.held.split(left);
                     self.frame_start = None;
-                    return Ok(frame);
+                    return Ok(HeldFrame::new(frame, reserved));
                 }
                 FrameEvent::Overflow => return Err(End::Reply(CloseReason::FrameTooLarge)),
                 FrameEvent::NeedMore => {}
@@ -203,6 +206,14 @@ impl Session<'_> {
             _ = self.conn.shutdown() => {}
             () = until(self.shared.clock.as_ref(), deadline) => {}
         }
+    }
+}
+
+/// The output ends with the session also when the task is aborted (mail-1a aborts a handler after the grace time) in
+/// the middle of `close`: a writer that the server code keeps then gets `Gone`, and the buffered bytes go back.
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        self.output.end();
     }
 }
 

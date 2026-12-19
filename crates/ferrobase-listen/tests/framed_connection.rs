@@ -6,7 +6,9 @@
 //! `TestClock`. `HANG_GUARD` bounds a wait on a failure path only. B2 is the check `closed` that each test makes after
 //! each close: the budget is full again.
 use std::collections::VecDeque;
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -14,10 +16,10 @@ use std::time::Duration;
 use ferrobase_data::TestClock;
 use ferrobase_listen::framed::calls::CallFuture;
 use ferrobase_listen::framed::{
-    ByteBudget, CallEnd, CallResult, CloseReason, ConnInfo, FramedCounts, FramedHandler, FramedShared, IdSource, ListenerCalls,
+    ByteBudget, CallEnd, CallResult, CloseReason, ConnInfo, FramedCounts, FramedHandler, FramedShared, HeldFrame, IdSource, ListenerCalls,
     ListenerConnection, ListenerSpec, OUTPUT_BYTES, StopKind, WriteError, Writer,
 };
-use ferrobase_listen::{ConnThrottle, FrameLimits, ListenLimits, Listener, NextFrame, TlsMode};
+use ferrobase_listen::{Accept, ConnThrottle, FrameLimits, ListenLimits, Listener, NextFrame, TlsMode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -50,6 +52,9 @@ enum Step {
     Gate(Arc<Semaphore>, Box<Step>),
     /// Writes `FLOOD_WRITES` pieces of `PIECE` bytes, tells each write that ended, then ends with `close: true`.
     Flood,
+    /// Keeps the frame until a permit of the gate, then drops it, tells `FrameFreed`, then runs the step. Each other
+    /// first step drops the frame at once, as the server code side does after it copies the bytes.
+    HoldFrame(Arc<Semaphore>, Box<Step>),
 }
 
 fn reply(write: &[u8]) -> Step {
@@ -78,6 +83,8 @@ enum Event {
     Written,
     /// A call of connection `conn` was dropped before it ended.
     Dropped { conn: usize },
+    /// A `HoldFrame` step dropped its frame.
+    FrameFreed,
 }
 
 /// The bridge of the tests: each `connect` takes the next script.
@@ -134,15 +141,16 @@ impl ListenerConnection for Scripted {
         None
     }
 
-    fn on_frame(&mut self, frame: Vec<u8>, writer: Writer) -> CallFuture<'_> {
+    fn on_frame(&mut self, frame: HeldFrame, writer: Writer) -> CallFuture<'_> {
         self.writers.lock().unwrap_or_else(PoisonError::into_inner).push(writer.clone());
-        let _ = self.events.send(Event::Frame { conn: self.conn, bytes: frame });
+        let _ = self.events.send(Event::Frame { conn: self.conn, bytes: frame.bytes().to_vec() });
         let step = self.script.frames.pop_front().unwrap_or_else(|| reply(b""));
+        let frame = if matches!(step, Step::HoldFrame(..)) { Some(frame) } else { None };
         let running = self.running.clone();
         let now = running.0.fetch_add(1, Ordering::SeqCst) + 1;
         running.1.fetch_max(now, Ordering::SeqCst);
         let guard = CallGuard { conn: self.conn, events: self.events.clone(), running, ended: false };
-        Box::pin(run(step, writer, guard))
+        Box::pin(run(step, frame, writer, guard))
     }
 }
 
@@ -163,9 +171,17 @@ impl Drop for CallGuard {
     }
 }
 
-async fn run(mut step: Step, writer: Writer, mut guard: CallGuard) -> CallEnd {
+async fn run(mut step: Step, mut frame: Option<HeldFrame>, writer: Writer, mut guard: CallGuard) -> CallEnd {
     let end = loop {
         match step {
+            Step::HoldFrame(gate, inner) => {
+                if let Ok(permit) = gate.acquire().await {
+                    permit.forget();
+                }
+                drop(frame.take());
+                let _ = guard.events.send(Event::FrameFreed);
+                step = *inner;
+            }
             Step::Gate(gate, inner) => {
                 if let Ok(permit) = gate.acquire().await {
                     permit.forget();
@@ -225,9 +241,48 @@ struct Config {
     frame: Duration,
     budget: usize,
     max_line: usize,
+    /// The accepted sockets get small kernel buffers (`SMALL_SOCKET`): the socket holds far less than the output
+    /// buffer, so a rest of the output that the peer does not read stays in the buffer.
+    small_socket: bool,
 }
 
-const CONFIG: Config = Config { idle: HOUR, frame: HOUR, budget: 1 << 20, max_line: 1024 };
+const CONFIG: Config = Config { idle: HOUR, frame: HOUR, budget: 1 << 20, max_line: 1024, small_socket: false };
+
+/// The kernel buffer size of a small socket (the OS can round it up; it stays far below `OUTPUT_BYTES`).
+const SMALL_SOCKET: usize = 4096;
+
+/// An accept source that sets a small send buffer on each socket that it accepts. The size is set on the accepted
+/// socket itself: an OS need not give the size of the listening socket to the sockets that it accepts.
+struct SmallBuffers(tokio::net::TcpListener);
+
+impl Accept for SmallBuffers {
+    fn accept(&mut self) -> Pin<Box<dyn Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send + '_>> {
+        Box::pin(async move {
+            let (stream, peer) = self.0.accept().await?;
+            socket2::SockRef::from(&stream).set_send_buffer_size(SMALL_SOCKET)?;
+            Ok((stream, peer))
+        })
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+}
+
+/// The accept source on `127.0.0.1:0`; with `small`, the sockets that it accepts get a small send buffer.
+fn listening(small: bool) -> Box<dyn Accept> {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let listener = tokio::net::TcpListener::from_std(socket).unwrap();
+    if small { Box::new(SmallBuffers(listener)) } else { Box::new(listener) }
+}
+
+/// A client whose kernel receive buffer is small.
+async fn connect_small(address: SocketAddr) -> TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(u32::try_from(SMALL_SOCKET).unwrap()).unwrap();
+    within(socket.connect(address)).await.unwrap().unwrap()
+}
 
 /// A started listener with the framed handler; the senders and the counts stay with the test.
 struct Started {
@@ -263,8 +318,8 @@ fn start(calls: Arc<dyn ListenerCalls>, config: Config) -> Started {
     let handler = Arc::new(FramedHandler { spec, shared });
     let (stop, watched) = watch::channel(false);
     let limits = ListenLimits { max_open: 16, max_per_peer: 16, ..ListenLimits::mail() };
-    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let listener = Listener::serve(vec![socket], TlsMode::Plain, None, limits, Arc::new(AdmitAll), handler, watched).unwrap();
+    let accept = listening(config.small_socket);
+    let listener = Listener::serve_from(vec![accept], TlsMode::Plain, None, limits, Arc::new(AdmitAll), handler, watched);
     let address = listener.local_addrs()[0];
     Started { listener, counts, budget, clock, address, kind, _stop: stop }
 }
@@ -313,7 +368,12 @@ async fn closed_in(counts: &FramedCounts, budget: &ByteBudget, reason: CloseReas
 /// Waits until `count` connections closed for `reason` (other connections can still be open).
 async fn counted(counts: &FramedCounts, reason: CloseReason, count: u64) {
     let mut changed = counts.changed();
-    assert!(within(changed.wait_for(|_| counts.closed(reason) >= count)).await.is_some(), "{count} closes for {reason:?}");
+    let reached = within(changed.wait_for(|_| counts.closed(reason) >= count)).await.is_some();
+    let all: Vec<_> = [CloseReason::Peer, CloseReason::Close, CloseReason::Idle, CloseReason::FrameSlow, CloseReason::CallFailed]
+        .into_iter()
+        .map(|other| (other, counts.closed(other)))
+        .collect();
+    assert!(reached, "{count} closes for {reason:?}; the counts: {all:?}");
     assert_eq!(counts.closed(reason), count, "{reason:?}");
 }
 
@@ -327,8 +387,7 @@ async fn three_frames_run_in_order_one_at_a_time() {
     client.write_all(b"one\r\ntwo\r\nthree\r\n").await.unwrap();
 
     assert_eq!(next_event(&mut events).await, frame(0, b"one"));
-    // The fake runs the first call to its gate; the second frame is not given while it is held.
-    assert!(events.try_recv().is_err(), "a second frame while the first call is held");
+    // The first call waits at its gate. `most_running` below proves that no second call ran beside it.
     first.add_permits(1);
     assert_eq!(read_exact(&mut client, 10).await, b"one-done\r\n");
     assert_eq!(next_event(&mut events).await, frame(0, b"two"));
@@ -574,4 +633,87 @@ async fn a_read_waits_for_the_budget() {
     assert_eq!(read_all(&mut second).await, b"");
     closed(&started, CloseReason::Peer, 1).await;
     assert_eq!(started.counts.closed(CloseReason::Idle), 0);
+}
+
+/// The output of a rest test: exactly the output buffer, so the write of the call always ends, and the rest stays in
+/// the buffer while the peer reads nothing (the small socket holds far less).
+fn rest_output() -> Vec<u8> {
+    (0..OUTPUT_BYTES).map(|at| u8::try_from(at % 197).unwrap_or(0)).collect()
+}
+
+/// A listener whose one call writes `rest_output()` and ends with `close`; its client reads nothing yet.
+async fn rest_session(limit: Duration, close: bool) -> (Started, TcpStream, mpsc::UnboundedReceiver<Event>) {
+    let (fake, mut events) = Fake::new(vec![script(vec![Step::Reply { write: rest_output(), next: NextFrame::Line, close }])]);
+    let started = start(fake, Config { frame: limit, small_socket: true, ..CONFIG });
+    let mut client = connect_small(started.address).await;
+    client.write_all(b"go\r\n").await.unwrap();
+    assert_eq!(next_event(&mut events).await, frame(0, b"go"));
+    (started, client, events)
+}
+
+/// The peer read a part of the rest (what the socket held), then the end, and no close reply.
+fn a_cut_rest(read: &[u8]) {
+    let rest = rest_output();
+    assert!(read.len() < rest.len(), "the rest was cut: {} of {} bytes", read.len(), rest.len());
+    assert!(rest.starts_with(read), "the bytes before the cut are the output, with no close reply");
+}
+
+#[tokio::test]
+async fn the_rest_after_close_true_is_cut() {
+    let (started, mut client, _events) = rest_session(Duration::ZERO, true).await;
+    started.clock.advance(Duration::from_millis(1));
+    // The peer reads nothing until the cut; then it reads what the socket held.
+    closed(&started, CloseReason::FrameSlow, 1).await;
+    a_cut_rest(&read_all(&mut client).await);
+    assert_eq!(started.counts.closed(CloseReason::Close), 0);
+
+    // The twin: with one hour the rest waits for the peer; the peer reads all of it, then the end.
+    let (started, mut client, _events) = rest_session(HOUR, true).await;
+    started.clock.advance(Duration::from_millis(1));
+    assert!(read_all(&mut client).await == rest_output(), "all of the rest, then the end");
+    closed(&started, CloseReason::Close, 1).await;
+    assert_eq!(started.counts.closed(CloseReason::FrameSlow), 0);
+}
+
+#[tokio::test]
+async fn the_rest_after_a_call_is_cut() {
+    let (started, mut client, _events) = rest_session(Duration::ZERO, false).await;
+    started.clock.advance(Duration::from_millis(1));
+    // The peer reads nothing until the cut; then it reads what the socket held.
+    closed(&started, CloseReason::FrameSlow, 1).await;
+    a_cut_rest(&read_all(&mut client).await);
+
+    // The twin: with one hour the rest waits for the peer, and the connection stays open: a later frame comes.
+    let (started, mut client, mut events) = rest_session(HOUR, false).await;
+    started.clock.advance(Duration::from_millis(1));
+    assert!(read_exact(&mut client, OUTPUT_BYTES).await == rest_output(), "all of the rest");
+    client.write_all(b"later\r\n").await.unwrap();
+    assert_eq!(next_event(&mut events).await, frame(0, b"later"));
+    assert_eq!(started.counts.closed(CloseReason::FrameSlow), 0);
+    client.shutdown().await.unwrap();
+    assert_eq!(read_all(&mut client).await, b"");
+    closed(&started, CloseReason::Peer, 1).await;
+}
+
+#[tokio::test]
+async fn a_frame_holds_its_bytes_until_it_drops() {
+    let freed = Arc::new(Semaphore::new(0));
+    let written = Arc::new(Semaphore::new(0));
+    let (fake, mut events) = Fake::new(vec![script(vec![Step::HoldFrame(freed.clone(), Box::new(gate(&written, reply(b"done\r\n"))))])]);
+    // A budget of exactly one frame (15 bytes and the LF).
+    let started = start(fake, Config { budget: 16, max_line: 64, ..CONFIG });
+    let mut client = connect(started.address).await;
+    client.write_all(b"aaaaaaaaaaaaaaa\n").await.unwrap();
+    assert_eq!(next_event(&mut events).await, frame(0, b"aaaaaaaaaaaaaaa"));
+    assert_eq!(started.budget.free(), 0, "the call still holds its frame, and the frame its bytes");
+
+    // The twin: the fake drops the frame; its bytes go back. Then the call writes with the freed budget.
+    freed.add_permits(1);
+    assert_eq!(next_event(&mut events).await, Event::FrameFreed);
+    assert_eq!(started.budget.free(), 16, "the dropped frame gave its bytes back");
+    written.add_permits(1);
+    assert_eq!(read_exact(&mut client, 6).await, b"done\r\n");
+    client.shutdown().await.unwrap();
+    assert_eq!(read_all(&mut client).await, b"");
+    closed(&started, CloseReason::Peer, 1).await;
 }

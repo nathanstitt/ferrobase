@@ -1986,6 +1986,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pki-types",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-rustls",
