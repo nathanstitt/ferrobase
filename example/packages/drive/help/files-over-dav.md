@@ -23,11 +23,13 @@ The drive opens as a disk in the Finder sidebar.
 
 ## DAVx5 (Android)
 
-1. In DAVx5, add an account. Select **Login with URL and user name**.
-2. Type the base URL `https://{{server-host}}/dav/`, your sign-in name and your password.
-3. Select **Login**. DAVx5 finds the drive.
+DAVx5 adds files in its own screen. An account of DAVx5 finds only calendars and address books.
 
-To open the files on Android, use a file manager that reads the WebDAV mounts of DAVx5.
+1. In DAVx5, open the menu and select **WebDAV mounts**.
+2. Select the add button (**+**).
+3. Type the URL `https://{{server-host}}/drive/`, your sign-in name and your password, then select **Add mount**.
+
+The drive then shows in the Android file picker, below DAVx5.
 
 ## What you see
 

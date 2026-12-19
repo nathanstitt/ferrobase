@@ -121,7 +121,7 @@ fn json_success_has_the_manifest_the_out_path_the_times_and_the_warnings() {
         assert_eq!(result[key], manifest[key], "{key}");
     }
     assert_eq!(result["formatVersion"], 4);
-    // One entry module for each package with server code, in dependency order (`drive`, then `notes`).
+    // One entry module for each package with server code, in the load order. `drive` and `notes` do not depend on each other, so the order is the name order.
     let entries: Vec<&str> = result["server"]["packages"].as_array().unwrap().iter().map(|p| p["entry"].as_str().unwrap()).collect();
     assert_eq!(entries, ["server/drive.js", "server/notes.js"]);
     for entry in entries {

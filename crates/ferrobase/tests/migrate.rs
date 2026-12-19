@@ -721,6 +721,22 @@ fn down_refuses_the_core_package_and_an_unknown_target() {
     assert_eq!(nothing.stdout, "nothing to reverse\n");
 }
 
+/// The applied Rust package `dav` (the required peer of the example's `drive`) has no directory in `packages/`: `down`
+/// reads its required peers from its decl, sees that it does not need `notes`, and reverses `notes` (plan dav-2, Task 5).
+#[test]
+fn down_reads_the_peers_of_an_applied_rust_package_from_its_decl() {
+    let app = example_copy();
+    assert!(!app.path().join("packages/dav").exists(), "dav is a Rust package of the binary, with no directory");
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
+    let dav = status["packages"].as_array().unwrap().iter().find(|entry| entry["package"] == "dav").unwrap_or_else(|| panic!("{status}"));
+    assert!(!dav["applied"].as_array().unwrap().is_empty(), "dav has applied migrations: {status}");
+    let down = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "none", "--json"]);
+    down.assert_code(0);
+    assert_eq!(down.json()["status"], "reversed");
+}
+
 #[test]
 fn down_takes_the_target_with_or_without_the_sql_suffix() {
     let app = example_copy();

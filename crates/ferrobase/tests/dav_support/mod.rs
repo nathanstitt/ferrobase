@@ -49,9 +49,13 @@ impl Seeded {
 
 /// A seeded copy of the example app and a running `serve` (port 0) on it.
 pub struct DavApp {
+    /// The copy of the example app (without its `node_modules`, which is a link).
     pub app: tempfile::TempDir,
+    /// The data directory of the server (mode 0700), which the seed made.
     pub data: tempfile::TempDir,
+    /// The running `serve` on `app` and `data`; dropping it stops the process.
     pub server: Server,
+    /// The ids that the seed gave.
     pub seeded: Seeded,
     /// The standard error of the seed run (its `info` lines).
     pub seed_log: String,
@@ -106,6 +110,28 @@ impl DavApp {
         })
     }
 
+    /// The `callResult` of a call of the server function `name` with `args` by the user `user_id`.
+    pub fn sync_call(&self, user_id: &str, name: &str, args: Value) -> Value {
+        let token = access_token(self.data.path(), user_id);
+        let port = self.server.port();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async move {
+            let (mut client, ready) = Client::connect_with_token(port, &token).await;
+            assert_eq!(ready["t"], "ready", "the sync socket of {user_id} did not get ready: {ready}");
+            client.send(serde_json::json!({ "t": "call", "id": "call", "name": name, "args": args })).await;
+            tokio::time::timeout(HANG_GUARD, async {
+                loop {
+                    let message = client.next().await;
+                    if message["t"] == "callResult" && message["id"] == "call" {
+                        return message;
+                    }
+                }
+            })
+            .await
+            .expect("no callResult of the call")
+        })
+    }
+
     /// The rows of `collection` that a sync read of the user `user_id` gives (a `sub` with no filter), each a JSON
     /// object.
     pub fn sync_rows(&self, user_id: &str, collection: &str) -> Vec<Value> {
@@ -147,8 +173,12 @@ pub struct DavClient {
 
 /// The answer of one DAV request.
 pub struct DavAnswer {
+    /// The HTTP status.
     pub status: u16,
+    /// Each header of the answer as (name, value), in the order of the answer; a header with many values gives one
+    /// item for each value.
     pub headers: Vec<(String, String)>,
+    /// The bytes of the body.
     pub body: Vec<u8>,
 }
 

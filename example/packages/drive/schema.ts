@@ -1,4 +1,4 @@
-import { and, bool, collection, date, defineSchema, enumOf, eq, exists, file, or, relation, type RuleExpr, text, user } from '@ferrobase/client/schema'
+import { and, bool, collection, date, defineSchema, enumOf, eq, exists, file, isNull, or, relation, type RuleExpr, text, user } from '@ferrobase/client/schema'
 
 // The files of the example app (DAV spec section 22), which the DAV package serves through its `dav.files` entry. A
 // share gives one user the rights of `reader` or `writer` on one item. The rule language has one join level and no
@@ -46,14 +46,24 @@ const items = collection({
                 exists(shares, (share) => and(eq(share.item, item.id), eq(share.user, user.id))),
                 exists(shares, (share) => and(eq(share.item, item.parent), eq(share.user, user.id)))
             ),
+        // A write as the owner needs the user's own tree: a root row, or a row in a folder that the user owns. Else a
+        // user could put a row of their own into a folder of another user. A `writer` share of the parent also lets a
+        // user write there. On an update both the stored row and the new row must pass (README, "Rules"), so a row
+        // cannot move into a folder of another user.
         create: (item): RuleExpr =>
             or(
-                eq(item.owner, user.id),
+                and(
+                    eq(item.owner, user.id),
+                    or(isNull(item.parent), exists(items, (folder) => and(eq(folder.id, item.parent), eq(folder.owner, user.id))))
+                ),
                 exists(shares, (share) => and(eq(share.item, item.parent), eq(share.user, user.id), eq(share.role, 'writer')))
             ),
         update: (item): RuleExpr =>
             or(
-                eq(item.owner, user.id),
+                and(
+                    eq(item.owner, user.id),
+                    or(isNull(item.parent), exists(items, (folder) => and(eq(folder.id, item.parent), eq(folder.owner, user.id))))
+                ),
                 exists(shares, (share) => and(eq(share.item, item.id), eq(share.user, user.id), eq(share.role, 'writer'))),
                 exists(shares, (share) => and(eq(share.item, item.parent), eq(share.user, user.id), eq(share.role, 'writer')))
             ),
@@ -63,6 +73,12 @@ const items = collection({
                 exists(shares, (share) => and(eq(share.item, item.id), eq(share.user, user.id), eq(share.role, 'writer'))),
                 exists(shares, (share) => and(eq(share.item, item.parent), eq(share.user, user.id), eq(share.role, 'writer')))
             ),
+    },
+    fieldRules: {
+        // A new row is the writer's own. On an update the rule is judged on the stored row (README, "fieldRules"), so a
+        // `writer` share cannot set `owner` to take a row; the owner cannot give it away either, because the new row
+        // must pass the update rule.
+        owner: { write: (item) => eq(item.owner, user.id) },
     },
 })
 

@@ -1,38 +1,51 @@
 import { useFerrobase, useFerrobaseCollection } from '@ferrobase/client/react'
-import { isNull, useLiveQuery } from '@tanstack/react-db'
+import { useLiveQuery } from '@tanstack/react-db'
 import { useEffect, useState } from 'react'
-import { StyleSheet, Text, View } from 'react-native'
+import { Pressable, StyleSheet, Text, View } from 'react-native'
 import schema from '../schema'
 
-// The mount `/drive`: the rows of `drive/items` that the user reads and that are not in the trash, with no actions. A
-// DAV client (Finder, DAVx5) sees the same rows at `/drive` (DAV spec section 22, the manual check of section 23.5).
-// A row that is in a trashed folder has a mark of its own (the `beforeCommit` hook of the package), so it is left out too.
+// The mount `/drive`: the rows of `drive/items` that the user reads. The list shows the rows that are not in the trash,
+// with a button that moves a row to the trash. The trash shows each row that went to the trash on its own (not a row that
+// went with its folder), with a button that restores it and the rows that went with it. A DAV client (Finder, DAVx5) sees
+// the same rows at `/drive` (DAV spec section 22, the manual check of section 23.5). A row in a trashed folder has a mark
+// of its own (the `beforeCommit` hook of the package), so the list leaves it out too.
 function useItems() {
     const items = useFerrobaseCollection({ package: 'drive', collection: schema.items })
     const { data } = useLiveQuery((query) =>
         query
             .from({ item: items })
-            .where(({ item }) => isNull(item.trashed_at))
             .orderBy(({ item }) => item.name)
-            .select(({ item }) => ({ id: item.id, name: item.name, folder: item.is_folder, file: item.file }))
+            .select(({ item }) => ({ id: item.id, name: item.name, folder: item.is_folder, file: item.file, parent: item.parent, trashedAt: item.trashed_at }))
     )
-    return data
+    // A write sets the mark of one row; the server marks the rows below a folder (plan dav-2, ruling 13).
+    const setMark = (id: string, mark: number | null) => {
+        items
+            .update(id, (draft) => {
+                draft.trashed_at = mark
+            })
+            .when('settled')
+            .catch((error: unknown) => console.warn('drive: the trash write failed', error))
+    }
+    return { rows: data, setMark }
 }
 
-// The size of each file, from the server function `drive.sizes`: a row holds only the id of its file.
-function useSizes(ids: string[]): Record<string, number> {
+// The size of each file, from the server function `drive.sizes`: a row holds only the id of its file. New bytes of a row
+// are a new file id, so the key of the effect is each row id with its file id: a change of the bytes asks again.
+function useSizes(files: { id: string; file: string }[]): Record<string, number> {
     const { connection } = useFerrobase()
     const [sizes, setSizes] = useState<Record<string, number>>({})
-    const key = ids.join(',')
+    const key = files.map((row) => `${row.id}:${row.file}`).join(',')
     useEffect(() => {
         if (key === '') return
         let current = true
-        connection.call('drive.sizes', { ids: key.split(',') }).then(
+        const ids = key.split(',').map((pair) => pair.split(':')[0])
+        connection.call('drive.sizes', { ids }).then(
             (answer) => {
                 if (current) setSizes(answer as Record<string, number>)
             },
-            () => {
-                // A screen with no sizes still lists the rows.
+            (error: unknown) => {
+                // The screen still lists the rows, with no sizes; the log says why.
+                console.warn('drive.sizes failed; the screen shows no sizes', error)
             }
         )
         return () => {
@@ -48,16 +61,31 @@ function kindOf(folder: boolean, size: number | undefined): string {
 }
 
 export default function DriveIndex() {
-    const items = useItems()
-    const sizes = useSizes(items.filter((item) => item.file != null).map((item) => item.id))
-    const rows = items.map((item) => ({ id: item.id, name: item.name, kind: kindOf(item.folder, sizes[item.id]) }))
+    const { rows, setMark } = useItems()
+    const live = rows.filter((row) => row.trashedAt == null)
+    const sizes = useSizes(live.flatMap((row) => (row.file == null ? [] : [{ id: row.id, file: row.file }])))
+    // A row that went with its folder has the folder's mark; only a row whose parent has another mark is shown.
+    const markOf = new Map(rows.map((row) => [row.id, row.trashedAt ?? null]))
+    const trashed = rows.filter((row) => row.trashedAt != null && (row.parent == null || markOf.get(row.parent) !== row.trashedAt))
     return (
         <View style={styles.screen} testID="drive-items">
             <Text style={styles.heading}>Drive</Text>
-            {rows.map((row) => (
-                <View key={row.id} style={styles.row} testID={`drive-item-${row.id}`}>
+            {live.map((row) => (
+                <View key={row.id} style={styles.row} testID="drive-item">
                     <Text>{row.name}</Text>
-                    <Text>{row.kind}</Text>
+                    <Text testID="drive-kind">{kindOf(row.folder, sizes[row.id])}</Text>
+                    <Pressable onPress={() => setMark(row.id, Date.now())} testID="drive-trash">
+                        <Text>Move to trash</Text>
+                    </Pressable>
+                </View>
+            ))}
+            <Text style={styles.heading}>Trash</Text>
+            {trashed.map((row) => (
+                <View key={row.id} style={styles.row} testID="drive-trashed">
+                    <Text>{row.name}</Text>
+                    <Pressable onPress={() => setMark(row.id, null)} testID="drive-restore">
+                        <Text>Restore</Text>
+                    </Pressable>
                 </View>
             ))}
         </View>
@@ -67,5 +95,5 @@ export default function DriveIndex() {
 const styles = StyleSheet.create({
     screen: { padding: 16, gap: 8 },
     heading: { fontSize: 20, fontWeight: '600' },
-    row: { flexDirection: 'row', justifyContent: 'space-between' },
+    row: { flexDirection: 'row', justifyContent: 'space-between', gap: 8 },
 })
