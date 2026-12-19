@@ -544,7 +544,12 @@ async fn restore_locked(given: &Given, set: &str, from: SetPlace, replace: bool)
 
     let fit = {
         let data = data.clone();
-        match tokio::task::spawn_blocking(move || key_fits(&data, &env, &database_file(&data.join("db")))).await {
+        // A sealed value of a Rust package is a wrapped secret too (ruling R8 of plan mail-1b).
+        let check = move || {
+            let wrapped = crate::rust_packages::wrapped_tables().map_err(|error| ferrobase_auth::AuthError::storage(error.to_string()))?;
+            key_fits(&data, &env, &database_file(&data.join("db")), &wrapped)
+        };
+        match tokio::task::spawn_blocking(check).await {
             Ok(Ok(fit)) => fit,
             // The restore is done; a key that cannot be checked gets the warning, which is the safe word. The kind of the
             // fault is logged (it holds no key byte).

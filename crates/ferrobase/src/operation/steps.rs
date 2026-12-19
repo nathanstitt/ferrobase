@@ -252,16 +252,9 @@ fn dir_settings_with(app_dir: &Path, data: &Path, mut flags: Vec<(String, String
     })
 }
 
-/// The Rust packages of the binary. With the feature `test-support`, `FERROBASE_TEST_WITHOUT_RUST_PACKAGE` (read at each
-/// call) names a package that the binary behaves as if it lacked, as `serve --test-without-rust-package` does.
+/// The Rust packages of the binary, with the test seam of [`crate::rust_packages::available`].
 fn rust_packages() -> anyhow::Result<RustPackages> {
-    #[cfg_attr(not(feature = "test-support"), expect(unused_mut, reason = "only the test seam removes a package"))]
-    let mut rust = crate::rust_packages::compiled_in()?;
-    #[cfg(feature = "test-support")]
-    if let Ok(name) = std::env::var("FERROBASE_TEST_WITHOUT_RUST_PACKAGE") {
-        rust = rust.without(&name);
-    }
-    Ok(rust)
+    Ok(crate::rust_packages::available()?)
 }
 
 /// The JSON of the source of a local operator directory (ruling 4).

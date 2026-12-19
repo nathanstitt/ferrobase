@@ -444,10 +444,15 @@ fn check_wrapped_tables(ctx: &Ctx, decl: &PackageDecl) -> Checked<()> {
     if decl.wrapped_tables.len() > MAX_ENTRIES {
         return Err(fail(format!("more than {MAX_ENTRIES} wrapped tables")));
     }
+    let mut seen = BTreeSet::new();
     for wrapped in decl.wrapped_tables {
         let table = wrapped.table;
         if !decl.private_tables.contains(&table) {
             return Err(fail(format!("\"{}\" is not a private table of the package", clip(table))));
+        }
+        // One entry for each table: a second entry would seal the values of the first one again with its own label.
+        if !seen.insert(table) {
+            return Err(fail(format!("\"{table}\" is given two times")));
         }
         if !ferrobase_auth::secrets::is_package_label(wrapped.label) {
             return Err(fail(format!("the label of \"{table}\" must match ^[a-z][a-z0-9-]{{0,31}}$")));

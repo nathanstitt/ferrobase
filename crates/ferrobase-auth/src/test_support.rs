@@ -125,9 +125,19 @@ pub struct SettingsPatch {
     pub secret_keys: Vec<(String, bool)>,
     /// The secret keys that hold a list of items (a stored item is one `set`; the env gives all as one value).
     pub repeat_secret_keys: Vec<(String, crate::config_secrets::ItemKey)>,
+    /// The wrapped tables of the Rust packages (ruling 5 of plan mail-1b): the key load, the key check and the rotation
+    /// of the server see them.
+    pub package_wrapped: Vec<crate::secrets::PackageWrapped>,
 }
 
 impl SettingsPatch {
+    /// The patch with `tables` as the wrapped tables of the Rust packages.
+    #[must_use]
+    pub fn package_wrapped(mut self, tables: Vec<crate::secrets::PackageWrapped>) -> SettingsPatch {
+        self.package_wrapped = tables;
+        self
+    }
+
     /// The patch with one more secret key of a package; `restart` is true when a `required` list names the key.
     #[must_use]
     pub fn secret_key(mut self, key: &str, restart: bool) -> SettingsPatch {
@@ -502,7 +512,8 @@ impl TestAuth {
         let process = env_key.iter().map(|key| (crate::secrets::SECRET_KEY_ENV.to_string(), key.clone())).collect();
         let env = EnvValues::new(process, Default::default());
         // As `serve`: the key source, then the crash window of a master key rotation (spec 10), then `Auth::open`.
-        let master = MasterKey::load(dir.path(), &env, &[]).and_then(|(master, source)| master.settle(dir.path(), &database, &source));
+        let master = MasterKey::load(dir.path(), &env, &patch.package_wrapped)
+            .and_then(|(master, source)| master.settle(dir.path(), &database, &source));
         let master = match master {
             Ok(master) => master,
             Err(error) => {
@@ -541,6 +552,7 @@ impl TestAuth {
             restart_keys: patch.secret_keys.iter().filter(|(_, restart)| *restart).map(|(key, _)| key.clone()).collect(),
             repeat_keys: patch.repeat_secret_keys.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
             env: EnvValues::new(patch.env.iter().cloned().collect(), Default::default()),
+            package_wrapped: patch.package_wrapped.clone(),
         });
         let auth = match opened {
             Ok(auth) => auth,

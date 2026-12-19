@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use common::{PUBLIC_URL, Server, example_copy, exit_output, ferrobase, ferrobase_test, private_dir, start_command};
-use ferrobase_auth::secrets::{EnvValues, MasterKey};
+use ferrobase_auth::secrets::{EnvValues, KeyFit, MasterKey};
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
 use ferrobase_data::WriteError;
 use ferrobase_packages::rust::{PackageDecl, WrappedTable, compile_rust, wrapped_of};
@@ -34,11 +34,10 @@ const SEALED_TABLE: &str = "CREATE TABLE _fbtest_sealed (id TEXT PRIMARY KEY NOT
 /// A row of `_fbtest_sealed`: id, aad, value.
 type SealedRow = (String, Vec<u8>, Option<Vec<u8>>);
 
-/// A `TestAuth` server with the table `_fbtest_sealed` and the wrapped tables `tables`.
+/// A `TestAuth` server with the table `_fbtest_sealed` and the wrapped tables `tables` (in its `AuthParts`).
 async fn sealed_server(tables: Vec<ferrobase_auth::secrets::PackageWrapped>) -> TestAuth {
-    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let auth = TestAuth::start(SettingsPatch::default().package_wrapped(tables)).await;
     auth.database().with_writer(|conn| conn.execute_batch(SEALED_TABLE)).expect("the writer").expect("the table");
-    auth.auth().set_package_wrapped(tables);
     auth
 }
 
@@ -166,11 +165,120 @@ async fn a_statement_reaches_its_table_only() {
     assert!(rows(&auth) == before, "no row changed");
     assert!(Arc::ptr_eq(&old, &auth.auth().master()), "the master key did not change");
 
-    auth.auth().set_package_wrapped(wrapped_of(&DECL));
-    let answer = rotate(&auth).await;
+    // The twin: the same row on a server with the statements of `fbtest`.
+    let twin = sealed_server(wrapped_of(&DECL)).await;
+    let user = twin.make_user("member").await;
+    put(&twin, &user.id, b"aad-1");
+    let answer = rotate(&twin).await;
     assert_eq!(answer["ok"], true, "the twin: the statements of fbtest pass: {answer}");
-    let (_, aad, value) = &rows(&auth)[0];
-    assert!(opens(&auth.auth().master(), aad, value.as_deref().expect("a value")), "the twin seals the row again");
+    let (_, aad, value) = &rows(&twin)[0];
+    assert!(opens(&twin.auth().master(), aad, value.as_deref().expect("a value")), "the twin seals the row again");
+}
+
+/// The answer of a rotation of a server with one sealed row and the wrapped table `table`, and whether each row kept
+/// its bytes. `temp` also makes a temporary table `_fbtest_sealed` with the same row on the writer connection.
+async fn rotate_with(table: WrappedTable, temp: bool) -> (Value, bool) {
+    let decl = PackageDecl { wrapped_tables: Box::leak(Box::new([table])), ..DECL };
+    compile_rust(&decl).expect("the probe passes the check of the decl");
+    let auth = sealed_server(wrapped_of(&decl)).await;
+    put(&auth, "s1", b"aad-1");
+    if temp {
+        auth.database()
+            .with_writer(|conn| {
+                conn.execute_batch(
+                    "CREATE TEMP TABLE _fbtest_sealed (id TEXT PRIMARY KEY NOT NULL, aad BLOB NOT NULL, value BLOB); \
+                     INSERT INTO temp._fbtest_sealed SELECT id, aad, value FROM main._fbtest_sealed;",
+                )
+            })
+            .expect("the writer")
+            .expect("the temporary table");
+    }
+    let before = rows(&auth);
+    let answer = rotate(&auth).await;
+    (answer, rows(&auth) == before)
+}
+
+/// M1 (fix round 1): a statement of a wrapped table cannot call a function of `DENIED_SQL_FUNCTIONS` (here
+/// `sqlite_log`, which would write to the log of the server). The twin: an allowed function (`length`) passes.
+#[tokio::test]
+async fn a_statement_cannot_call_a_denied_function() {
+    let logged = WrappedTable { select: "SELECT id, aad, value FROM _fbtest_sealed WHERE sqlite_log(1, 'probe') IS NULL", ..SEALED };
+    let (answer, kept) = rotate_with(logged, false).await;
+    assert_eq!(answer["ok"], false, "{answer}");
+    let message = answer["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("wrapped_table") && message.contains("sqlite_log"), "the error of the layer: {message}");
+    assert!(kept, "no row changed");
+    let measured = WrappedTable { select: "SELECT id, aad, value FROM _fbtest_sealed WHERE length(value) > 0", ..SEALED };
+    let (answer, _) = rotate_with(measured, false).await;
+    assert_eq!(answer["ok"], true, "the twin: an allowed function passes: {answer}");
+}
+
+/// M2 (fix round 1): a statement of a wrapped table reaches its table in the database `main` only: the same name in
+/// `temp` is refused. The twin is W1 (the table of `main`).
+#[tokio::test]
+async fn a_statement_reaches_the_main_database_only() {
+    let temp = WrappedTable {
+        select: "SELECT id, aad, value FROM temp._fbtest_sealed",
+        update: "UPDATE temp._fbtest_sealed SET value = ?1 WHERE id = ?2",
+        ..SEALED
+    };
+    let (answer, kept) = rotate_with(temp, true).await;
+    assert_eq!(answer["ok"], false, "{answer}");
+    let message = answer["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("wrapped_table") && message.contains("temp"), "the error of the layer: {message}");
+    assert!(kept, "no row changed");
+}
+
+/// The key of a fresh directory whose key file holds `byte` 32 times.
+fn other_key(byte: u8) -> MasterKey {
+    let dir = private_dir();
+    write_key(dir.path(), byte);
+    MasterKey::load(dir.path(), &EnvValues::default(), &[]).expect("the key").0
+}
+
+/// Writes a key file of `byte` 32 times, mode 0600, in `data`.
+fn write_key(data: &Path, byte: u8) {
+    let file = data.join("secret.key");
+    std::fs::write(&file, [byte; 32]).expect("the key file");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("mode 0600");
+}
+
+/// I2 (fix round 1, ruling R8): a database whose only keyed row is a sealed package value is bound to its key:
+/// `MasterKey::check` refuses another key, `Auth::open` (the list in `AuthParts`) refuses it, and `key_fits` says
+/// `OtherKey`, not "each key fits". The twin: with no sealed value, `check` takes the key and `key_fits` says
+/// `NoWrappedSecrets`.
+#[tokio::test]
+async fn a_package_row_binds_the_key() {
+    let packages = wrapped_of(&DECL);
+    let auth = sealed_server(packages.clone()).await;
+    put(&auth, "s1", b"aad-1");
+    let stopped = auth.stop().await;
+    let (db, _) = stopped.open_database();
+    db.system_write(Vec::new(), |tx| {
+        tx.execute_batch(NO_CORE_KEYED_ROWS)?;
+        Ok::<(), WriteError>(())
+    })
+    .expect("only the package row");
+    let wrong = other_key(9);
+    assert!(wrong.check(&db, &packages).is_err(), "check refuses another key over a package row");
+    write_key(stopped.data_dir(), 9);
+    let file = ferrobase_data::database_file(&stopped.data_dir().join("db"));
+    let fit = ferrobase_auth::secrets::key_fits(stopped.data_dir(), &EnvValues::default(), &file, &packages).expect("an answer");
+    assert_eq!(fit, KeyFit::OtherKey, "key_fits sees the package row");
+    drop(db);
+    let Err((refused, stopped)) = stopped.start().await else { panic!("Auth::open took another key over a package row") };
+    // The text of the key check of `Auth::open` (a later keyed write would also refuse, with another text).
+    assert!(refused.contains("does not fit") && refused.contains("holds wrapped secrets"), "{refused}");
+
+    let (db, _) = stopped.open_database();
+    db.system_write(Vec::new(), |tx| {
+        tx.execute("UPDATE _fbtest_sealed SET value = NULL", [])?;
+        Ok::<(), WriteError>(())
+    })
+    .expect("no sealed value");
+    assert!(wrong.check(&db, &packages).is_ok(), "the twin: with no sealed value each key fits");
+    let fit = ferrobase_auth::secrets::key_fits(stopped.data_dir(), &EnvValues::default(), &file, &packages).expect("an answer");
+    assert_eq!(fit, KeyFit::NoWrappedSecrets, "the twin of key_fits");
 }
 
 /// The app of the example with `fbtest` installed.
@@ -195,11 +303,49 @@ fn start(app: &Path, data: &Path) -> Server {
 /// The JSON answer of `ferrobase auth <args> --json` on `data` (the test binary has no `auth` command; both binaries
 /// of this test build hold `fbtest`).
 fn cli(data: &Path, args: &[&str]) -> Value {
+    cli_with(data, args, &[])
+}
+
+/// [`cli`] with more variables of the environment of the command.
+fn cli_with(data: &Path, args: &[&str], env: &[(&str, &str)]) -> Value {
     let mut command = ferrobase(&["auth"]);
     command.args(args).args(["--data", data.to_str().expect("a path"), "--public-url", PUBLIC_URL, "--json"]);
+    for (name, value) in env {
+        command.env(name, value);
+    }
     let output = exit_output(&mut command);
     serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|_| panic!("not one JSON line; stderr {}", String::from_utf8_lossy(&output.stderr)))
+}
+
+/// The seam of a binary that lacks `fbtest` (`FERROBASE_TEST_WITHOUT_RUST_PACKAGE`, the variable form of
+/// `serve --test-without-rust-package fbtest`: the `auth` command has no such flag).
+const WITHOUT_FBTEST: &[(&str, &str)] = &[("FERROBASE_TEST_WITHOUT_RUST_PACKAGE", "fbtest")];
+
+/// I1 (fix round 1): with `fbtest` installed and a binary that lacks it, the direct `rotate-master-key` and
+/// `reset-secrets` are `package_unavailable`, and they change no file and no row. The twin: the binary that has it runs
+/// both.
+#[test]
+fn a_direct_operation_needs_each_installed_package() {
+    let (app, data) = (fbtest_app(), private_dir());
+    drop(start(app.path(), data.path()));
+    database(data.path()).execute_batch("INSERT INTO _fbtest_sealed (id, aad, value) VALUES ('s1', x'01', x'02')").expect("the row");
+    let key_file = data.path().join("secret.key");
+    let key = std::fs::read(&key_file).expect("the key file");
+    let rotated = cli_with(data.path(), &["rotate-master-key"], WITHOUT_FBTEST);
+    assert_eq!(rotated["error"]["code"], "package_unavailable", "{rotated}");
+    assert!(std::fs::read(&key_file).expect("the key file") == key, "the rotation changed no key");
+    // A key that does not fit, so that only the check of the packages stops the reset.
+    write_key(data.path(), 7);
+    let reset = cli_with(data.path(), &["reset-secrets", "--yes"], WITHOUT_FBTEST);
+    assert_eq!(reset["error"]["code"], "package_unavailable", "{reset}");
+    assert!(sealed_row(data.path()).1.is_some(), "the reset changed no row");
+
+    let reset = cli(data.path(), &["reset-secrets", "--yes"]);
+    assert_eq!(reset["ok"], true, "the twin: the binary with fbtest resets: {reset}");
+    assert!(sealed_row(data.path()).1.is_none(), "the twin cleared the value");
+    let rotated = cli(data.path(), &["rotate-master-key"]);
+    assert_eq!(rotated["ok"], true, "the twin: the binary with fbtest rotates: {rotated}");
 }
 
 /// A connection to the database of `data` with write access, while no server runs.

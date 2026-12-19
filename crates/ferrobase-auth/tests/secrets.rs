@@ -181,15 +181,15 @@ fn key_sources_fail_closed() {
     let dir = tempfile::tempdir().expect("tempdir");
     let database = open_database(dir.path());
     let (first, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("key 1");
-    first.check(&database).expect("a database with no auth rows takes each key");
+    first.check(&database, &[]).expect("a database with no auth rows takes each key");
     SigningKeys::load(&database, &first, clock_at(START).1).expect("the first signing key");
     let before = snapshot(dir.path());
     let (second, _) = load_key(dir.path(), &process_env(&key_text(2))).expect("key 2 is a valid key");
-    let error = second.check(&database).expect_err("another key was taken by a database with a signing key");
+    let error = second.check(&database, &[]).expect_err("another key was taken by a database with a signing key");
     assert_names(&error.message, "ferrobase auth reset-secrets", &[&key_text(1), &key_text(2)]);
     assert_eq!(snapshot(dir.path()).keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>(), "a file was made");
     // The positive control: the right key passes the check.
-    first.check(&database).expect("the right key");
+    first.check(&database, &[]).expect("the right key");
 }
 
 #[test]
@@ -198,7 +198,7 @@ fn a_database_with_no_auth_rows_takes_each_key() {
     let database = open_database(dir.path());
     for byte in [1, 2, 1] {
         let (key, _) = load_key(dir.path(), &process_env(&key_text(byte))).expect("a key");
-        key.check(&database).expect("no auth rows: each key is taken");
+        key.check(&database, &[]).expect("no auth rows: each key is taken");
     }
     // The check binds nothing: only the first keyed write does.
     assert_eq!(key_check(&database), None, "a check with no keyed row wrote a check value");
@@ -214,8 +214,8 @@ fn the_first_keyed_write_binds_the_key() {
     SigningKeys::load(&database, &first, clock_at(START).1).expect("the first signing key");
     assert!(key_check(&database).is_some(), "the first signing key did not bind the key");
     let (second, _) = load_key(dir.path(), &process_env(&key_text(2))).expect("key 2");
-    assert!(second.check(&database).is_err(), "another key was taken after the first keyed write");
-    first.check(&database).expect("the bound key");
+    assert!(second.check(&database, &[]).is_err(), "another key was taken after the first keyed write");
+    first.check(&database, &[]).expect("the bound key");
 }
 
 #[test]
@@ -396,7 +396,7 @@ fn secrets_wrapped() {
     let master_bytes = [5_u8; 32];
     let (key, _) = load_key(dir.path(), &process_env(&BASE64URL_NOPAD.encode(&master_bytes))).expect("a key");
     let database = open_database(dir.path());
-    key.check(&database).expect("check");
+    key.check(&database, &[]).expect("check");
     SigningKeys::load(&database, &key, clock_at(START).1).expect("the first signing key");
     let rows: Vec<(String, Vec<u8>)> = database
         .with_writer(|conn| {
@@ -603,7 +603,7 @@ fn the_first_keyed_write_over_another_check_names_reset_secrets() {
     let (first, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("key 1");
     let (second, _) = load_key(dir.path(), &process_env(&key_text(2))).expect("key 2");
     set_key_check(&database, bound_check(&second));
-    first.check(&database).expect("no keyed rows: the start check takes the key");
+    first.check(&database, &[]).expect("no keyed rows: the start check takes the key");
     let Err(error) = SigningKeys::load(&database, &first, clock_at(START).1) else {
         panic!("a keyed write over the check of another key");
     };

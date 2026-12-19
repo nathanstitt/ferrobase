@@ -152,8 +152,9 @@ pub struct PackageWrapped {
 const WRAPPED_SCOPE: &str = "wrapped_table";
 
 impl PackageWrapped {
-    /// The layer of a statement of this table: it reads and writes `table` only, and does nothing else (no other table,
-    /// no schema change, no pragma, no transaction). The message names the tables, never a value.
+    /// The layer of a statement of this table: it reads and writes `table` of the database `main` only, calls no
+    /// function of [`ferrobase_data::DENIED_SQL_FUNCTIONS`] (the list of raw SQL), and does nothing else (no other
+    /// table, no schema change, no pragma, no transaction). The message names the tables and the function, never a value.
     fn layer(&self) -> authorizer::Layer {
         let (package, table) = (self.package.clone(), self.table);
         Box::new(move |context: &AuthContext<'_>| {
@@ -162,13 +163,29 @@ impl PackageWrapped {
                 | AuthAction::Insert { table_name }
                 | AuthAction::Update { table_name, .. }
                 | AuthAction::Delete { table_name } => table_name,
-                AuthAction::Select | AuthAction::Function { .. } => return Ok(()),
+                AuthAction::Select => return Ok(()),
+                AuthAction::Function { function_name } => {
+                    let denied = ferrobase_data::DENIED_SQL_FUNCTIONS.iter().any(|name| name.eq_ignore_ascii_case(function_name));
+                    return if denied {
+                        Err(format!(
+                            "{WRAPPED_SCOPE}: a statement of the table {table} of the package {package} cannot call the function {function_name}"
+                        ))
+                    } else {
+                        Ok(())
+                    };
+                }
                 _ => {
                     return Err(format!(
                         "{WRAPPED_SCOPE}: a statement of the table {table} of the package {package} can only read and write that table"
                     ));
                 }
             };
+            let database = context.database_name.unwrap_or_default();
+            if database != "main" {
+                return Err(format!(
+                    "{WRAPPED_SCOPE}: a statement of the table {table} of the package {package} cannot reach the database {database}"
+                ));
+            }
             if reached.eq_ignore_ascii_case(table) {
                 Ok(())
             } else {
@@ -1171,20 +1188,23 @@ impl MasterKey {
     /// # Errors
     ///
     /// `storage` when the database holds such rows and its check value is missing or of another key (the message
-    /// names `ferrobase auth reset-secrets`), or on a database error.
-    pub fn check(&self, db: &Database) -> AuthResult<()> {
-        let check = self.check;
+    /// names `ferrobase auth reset-secrets`), or on a database error. A sealed value in a wrapped table of `packages`
+    /// is such a row (ruling R8 of plan mail-1b).
+    pub fn check(&self, db: &Database, packages: &[PackageWrapped]) -> AuthResult<()> {
+        let (check, packages) = (self.check, packages.to_vec());
         // The keyed tables are private: the read is in the auth scope (spec 5.5).
         let outcome = db
-            .auth_read(move |conn| -> rusqlite::Result<Result<(), bool>> {
+            .auth_read(move |conn| -> rusqlite::Result<AuthResult<Result<(), bool>>> {
                 let stored: Option<Vec<u8>> =
                     conn.query_row("SELECT value FROM _meta WHERE key = ?1", [KEY_CHECK], |row| row.get(0)).optional()?;
-                if stored.as_deref().is_some_and(|stored| bool::from(stored.ct_eq(&check))) || !has_keyed_rows(conn)? {
-                    return Ok(Ok(()));
+                if stored.as_deref().is_some_and(|stored| bool::from(stored.ct_eq(&check))) {
+                    return Ok(Ok(Ok(())));
                 }
-                Ok(Err(stored.is_some()))
+                // A sealed value of a package binds the key as a core keyed row does (ruling R8 of plan mail-1b).
+                let keyed = if has_keyed_rows(conn)? { Ok(true) } else { has_package_rows(conn, &packages) };
+                Ok(keyed.map(|keyed| if keyed { Err(stored.is_some()) } else { Ok(()) }))
             })
-            .map_err(|error| AuthError::storage(format!("the key check cannot run: {error}")))?;
+            .map_err(|error| AuthError::storage(format!("the key check cannot run: {error}")))??;
         outcome.map_err(|had_check| {
             let what = if had_check { "its key check was made with another master key" } else { "it has no key check" };
             AuthError::storage(format!(
@@ -1401,12 +1421,13 @@ pub enum KeyFit {
 
 /// Compares the master key of `data` (`FERROBASE_SECRET_KEY` of `env`, else `<data>/secret.key`) with
 /// `_meta('auth_key_check')` of the database `file`. Makes no file, takes no lock, opens `file` with
-/// `connection::open_unchanged`.
+/// `connection::open_unchanged`. A sealed value in a wrapped table of `packages` is a wrapped secret (ruling R8 of plan
+/// mail-1b).
 ///
 /// # Errors
 ///
 /// `storage` when the key or the file cannot be read (the message holds no key byte).
-pub fn key_fits(data: &Path, env: &EnvValues, file: &Path) -> AuthResult<KeyFit> {
+pub fn key_fits(data: &Path, env: &EnvValues, file: &Path, packages: &[PackageWrapped]) -> AuthResult<KeyFit> {
     let Some(check) = key_check_of(data, env)? else { return Ok(KeyFit::NoKey) };
     let failed = |error: &dyn fmt::Display| AuthError::storage(format!("the database cannot be read to check the master key: {error}"));
     // `open_unchanged` makes no file. The data directory may sit behind a link, so the path is not no-follow.
@@ -1415,7 +1436,10 @@ pub fn key_fits(data: &Path, env: &EnvValues, file: &Path) -> AuthResult<KeyFit>
         .query_row("SELECT value FROM _meta WHERE key = ?1", [KEY_CHECK], |row| row.get(0))
         .optional()
         .map_err(|error| failed(&error))?;
-    if !has_keyed_rows(&conn).map_err(|error| failed(&error))? {
+    // A sealed value of a package is a wrapped secret too (ruling R8 of plan mail-1b).
+    if !has_keyed_rows(&conn).map_err(|error| failed(&error))?
+        && !has_package_rows(&conn, packages).map_err(|error| failed(&error.message))?
+    {
         return Ok(KeyFit::NoWrappedSecrets);
     }
     Ok(match stored {

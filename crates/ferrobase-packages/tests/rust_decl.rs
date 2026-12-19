@@ -131,6 +131,7 @@ fn wrapped_tables_are_checked() {
             "a reset that starts with INSERT",
             PackageDecl { wrapped_tables: &[WrappedTable { reset: "INSERT INTO _demo_state (id) VALUES ('x')", ..SEALED }], ..GOOD },
         ),
+        ("a table given two times", PackageDecl { wrapped_tables: &[SEALED, WrappedTable { label: "other", ..SEALED }], ..GOOD }),
     ];
     assert!(!cases.is_empty());
     for (what, decl) in cases {
@@ -143,6 +144,15 @@ fn wrapped_tables_are_checked() {
         .expect("a reset that deletes compiles");
     compile_rust(&PackageDecl { private_tables: TWO_TABLES, wrapped_tables: &[SEALED], ..GOOD })
         .expect("a second private table is no other table of a text");
+    const OTHER: WrappedTable = WrappedTable {
+        table: "_demo_other",
+        select: "SELECT id, aad, value FROM _demo_other",
+        update: "UPDATE _demo_other SET value = ?1 WHERE id = ?2",
+        reset: "DELETE FROM _demo_other",
+        ..SEALED
+    };
+    compile_rust(&PackageDecl { private_tables: TWO_TABLES, wrapped_tables: &[SEALED, OTHER], ..GOOD })
+        .expect("the twin of a table given two times: two tables compile");
     compile_rust(&ferrobase_pkg_fbtest::DECL).expect("the decl of fbtest compiles");
     assert_eq!(ferrobase_pkg_fbtest::DECL.wrapped_tables.len(), 1, "fbtest has its wrapped table");
 }

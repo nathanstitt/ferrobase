@@ -84,20 +84,20 @@ fn the_key_check_gives_one_answer_for_each_case_and_makes_no_file() {
     write_key_file(data, 1);
     let mut seen = Vec::new();
     let before = listing(data);
-    seen.push(("file A", key_fits(data, &env_of(None), &file).expect("an answer"), KeyFit::Fits));
+    seen.push(("file A", key_fits(data, &env_of(None), &file, &[]).expect("an answer"), KeyFit::Fits));
     assert_eq!(listing(data), before, "file A: the call changed the directory");
     write_key_file(data, 2);
     let before = listing(data);
-    seen.push(("file B", key_fits(data, &env_of(None), &file).expect("an answer"), KeyFit::OtherKey));
+    seen.push(("file B", key_fits(data, &env_of(None), &file, &[]).expect("an answer"), KeyFit::OtherKey));
     // The env wins over the file.
-    seen.push(("env A, file B", key_fits(data, &env_of(Some(&key_text(1))), &file).expect("an answer"), KeyFit::Fits));
-    seen.push(("env B", key_fits(data, &env_of(Some(&key_text(2))), &file).expect("an answer"), KeyFit::OtherKey));
+    seen.push(("env A, file B", key_fits(data, &env_of(Some(&key_text(1))), &file, &[]).expect("an answer"), KeyFit::Fits));
+    seen.push(("env B", key_fits(data, &env_of(Some(&key_text(2))), &file, &[]).expect("an answer"), KeyFit::OtherKey));
     assert_eq!(listing(data), before, "the directory changed");
 
     // No key at all.
     std::fs::remove_file(data.join("secret.key")).expect("remove");
     let before = listing(data);
-    seen.push(("no key", key_fits(data, &env_of(None), &file).expect("an answer"), KeyFit::NoKey));
+    seen.push(("no key", key_fits(data, &env_of(None), &file, &[]).expect("an answer"), KeyFit::NoKey));
     assert_eq!(listing(data), before, "the directory changed");
 
     assert!(seen.len() >= 5);
@@ -111,11 +111,11 @@ fn a_database_with_no_keyed_row_fits_each_key() {
     let (dir, file) = data_dir(None);
     let data = dir.path();
     let before = listing(data);
-    assert_eq!(key_fits(data, &env_of(Some(&key_text(1))), &file).expect("an answer"), KeyFit::NoWrappedSecrets);
+    assert_eq!(key_fits(data, &env_of(Some(&key_text(1))), &file, &[]).expect("an answer"), KeyFit::NoWrappedSecrets);
     assert_eq!(listing(data), before, "the directory changed");
     // The twin: the same key with a keyed row is not this answer.
     let (dir, file) = data_dir(Some(1));
-    assert_eq!(key_fits(dir.path(), &env_of(Some(&key_text(1))), &file).expect("an answer"), KeyFit::Fits);
+    assert_eq!(key_fits(dir.path(), &env_of(Some(&key_text(1))), &file, &[]).expect("an answer"), KeyFit::Fits);
 }
 
 /// The marker of a rotation to the environment is not a key; a bad variable or file is an error that holds no key byte.
@@ -126,9 +126,9 @@ fn the_marker_is_no_key_and_a_bad_key_is_an_error_without_key_bytes() {
     let marker = data.join("secret.key");
     std::fs::write(&marker, ferrobase_auth::secrets::ENV_MARKER).expect("write the marker");
     std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-    assert_eq!(key_fits(data, &env_of(None), &file).expect("an answer"), KeyFit::NoKey);
+    assert_eq!(key_fits(data, &env_of(None), &file, &[]).expect("an answer"), KeyFit::NoKey);
 
     let short = BASE64URL_NOPAD.encode(&[7_u8; 31]);
-    let error = key_fits(data, &env_of(Some(&short)), &file).expect_err("a short key");
+    let error = key_fits(data, &env_of(Some(&short)), &file, &[]).expect_err("a short key");
     assert!(error.message.contains("FERROBASE_SECRET_KEY") && !error.message.contains(&short), "{}", error.message);
 }

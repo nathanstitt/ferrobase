@@ -22,8 +22,53 @@ pub fn compiled_in() -> Result<RustPackages, ManifestError> {
 /// # Errors
 /// A decl that fails its check (a bug of the binary).
 pub fn wrapped_tables() -> Result<Vec<ferrobase_auth::secrets::PackageWrapped>, ManifestError> {
-    let list = compiled_in()?;
+    let list = available()?;
     Ok(list.names().filter_map(|name| list.find(name)).flat_map(|package| ferrobase_packages::rust::wrapped_of(package.decl())).collect())
+}
+
+/// The Rust packages of the binary. With the feature `test-support`, `FERROBASE_TEST_WITHOUT_RUST_PACKAGE` (read at each
+/// call) names a package that the binary behaves as if it lacked, as `serve --test-without-rust-package` does.
+///
+/// # Errors
+/// A decl that fails its check (a bug of the binary).
+pub(crate) fn available() -> Result<RustPackages, ManifestError> {
+    #[cfg_attr(not(feature = "test-support"), expect(unused_mut, reason = "only the test seam removes a package"))]
+    let mut rust = compiled_in()?;
+    #[cfg(feature = "test-support")]
+    if let Ok(name) = std::env::var("FERROBASE_TEST_WITHOUT_RUST_PACKAGE") {
+        rust = rust.without(&name);
+    }
+    Ok(rust)
+}
+
+/// The names of the Rust packages that the database of `data` has installed (a row of `_packages` of kind `rust`) and
+/// that this binary does not hold ([`available`]), by name. A database or a table that is not there has none. It makes
+/// no file and writes nothing.
+///
+/// # Errors
+/// The database cannot be read, or a decl fails its check.
+pub(crate) fn unavailable_installed(data: &std::path::Path) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context as _;
+    let file = ferrobase_data::database_file(&data.join("db"));
+    match std::fs::symlink_metadata(&file) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("the database {} cannot be read", file.display())),
+    }
+    let available = available()?;
+    // `open_unchanged` makes no file; the data directory may sit behind a link.
+    let conn = ferrobase_data::connection::open_unchanged(&file, false)
+        .with_context(|| format!("the database {} cannot be read", file.display()))?;
+    let table: bool =
+        conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_packages')", [], |row| row.get(0))?;
+    if !table {
+        return Ok(Vec::new());
+    }
+    let installed: Vec<String> = conn
+        .prepare("SELECT name FROM _packages WHERE kind = 'rust' ORDER BY name")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(installed.into_iter().filter(|name| available.find(name).is_none()).collect())
 }
 
 /// One statement for each package, under its feature (an attribute on an expression is not stable). A statement rebinds

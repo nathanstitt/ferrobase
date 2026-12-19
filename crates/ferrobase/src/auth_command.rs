@@ -835,6 +835,9 @@ async fn reset_directly(common: &Common) -> anyhow::Result<Value> {
         ));
     }
     drop(env);
+    if let Some(refused) = unavailable_packages(data)? {
+        return Ok(refused);
+    }
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
     // No `Auth` here (the key is lost): the user changes that are left stay in their table for the next start, and the
     // reset ends each session, which is more than any of them asks (review 15, item 1).
@@ -948,6 +951,9 @@ fn open_direct_parts(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Resul
         Err(answer) => return Ok(Err(answer)),
     };
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
+    if let Some(refused) = unavailable_packages(data)? {
+        return Ok(Err(refused));
+    }
     let wrapped = crate::rust_packages::wrapped_tables()?;
     let (master, source) = MasterKey::load(data, &env, &wrapped).map_err(|error| anyhow::anyhow!(error.message))?;
     // The env stays until `AuthParts` is built: the secrets service keeps the values of the secret keys.
@@ -972,11 +978,28 @@ fn open_direct_parts(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Resul
         restart_keys: std::collections::BTreeSet::new(),
         repeat_keys: crate::npm_settings::repeat_keys_of(&inputs.secret_keys),
         env,
+        package_wrapped: wrapped,
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
-    auth.set_package_wrapped(wrapped);
     user_changes.attach(&auth).map_err(|error| anyhow::anyhow!(error.message))?;
     Ok(Ok((auth, user_changes)))
+}
+
+/// The answer `package_unavailable` when the database of `data` has a Rust package installed that this binary does not
+/// hold (as `serve` refuses to start then): its wrapped table would not be in the list, so a rotation would leave its
+/// sealed values with the old key, a reset would leave them, and a key load could make a new key over them.
+fn unavailable_packages(data: &Path) -> anyhow::Result<Option<Value>> {
+    let missing = crate::rust_packages::unavailable_installed(data)?;
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(failure(
+        "package_unavailable",
+        &format!(
+            "the Rust packages {} are installed, and this binary does not have them; use the binary that has them",
+            missing.join(", ")
+        ),
+    )))
 }
 
 async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: std::fs::File) -> anyhow::Result<Value> {

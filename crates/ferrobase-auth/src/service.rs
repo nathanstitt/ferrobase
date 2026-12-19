@@ -69,6 +69,9 @@ pub struct AuthParts {
     pub repeat_keys: std::collections::BTreeMap<String, crate::config_secrets::ItemKey>,
     /// The `FERROBASE_` values: the service keeps those of `secret_keys` only.
     pub env: EnvValues,
+    /// The wrapped tables of the Rust packages of the binary (ruling 5 of plan mail-1b): the key check of the open sees
+    /// their sealed values, and a master key rotation seals them again.
+    pub package_wrapped: Vec<crate::secrets::PackageWrapped>,
 }
 
 /// Who does an operation (decision P5).
@@ -277,7 +280,7 @@ pub struct Auth {
     /// The key operations (`key.rotate`, `key.rotate_master`) run one at a time.
     pub(crate) key_ops: Mutex<()>,
     /// The wrapped tables of the Rust packages (ruling 5 of plan mail-1b), which a master key rotation seals again.
-    package_wrapped: RwLock<Arc<[crate::secrets::PackageWrapped]>>,
+    package_wrapped: Arc<[crate::secrets::PackageWrapped]>,
     pub(crate) timer: Arc<dyn Timer>,
     pub(crate) mailer: Arc<dyn Mailer>,
     pub(crate) templates: Arc<ferrobase_mail::templates::Templates>,
@@ -412,11 +415,24 @@ impl Auth {
     /// `storage` when the master key does not fit the database, a signing key cannot be loaded or made, the hasher
     /// cannot be made, or the database cannot be read.
     pub fn open(parts: AuthParts) -> AuthResult<Arc<Auth>> {
-        let AuthParts { db, data, settings, master, timer, mailer, templates, sockets, secret_keys, restart_keys, repeat_keys, env } =
-            parts;
+        let AuthParts {
+            db,
+            data,
+            settings,
+            master,
+            timer,
+            mailer,
+            templates,
+            sockets,
+            secret_keys,
+            restart_keys,
+            repeat_keys,
+            env,
+            package_wrapped,
+        } = parts;
         let secrets = Secrets::new(secret_keys, restart_keys, repeat_keys, &env);
         drop(env);
-        master.check(&db)?;
+        master.check(&db, &package_wrapped)?;
         let clock: Arc<dyn Clock> = timer.clone();
         let keys = SigningKeys::load(&db, &master, clock)?;
         let hasher = Hasher::new(&settings)?;
@@ -435,7 +451,7 @@ impl Auth {
             settings: Arc::new(settings),
             master: RwLock::new(Arc::new(master)),
             key_ops: Mutex::default(),
-            package_wrapped: RwLock::new(Arc::from(Vec::new())),
+            package_wrapped: Arc::from(package_wrapped),
             timer,
             mailer,
             templates,
@@ -605,15 +621,9 @@ impl Auth {
         self.master.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// Gives the service the wrapped tables of the Rust packages of the binary (ruling 5 of plan mail-1b): a master key
-    /// rotation seals their values again. The binary calls it after [`Auth::open`], before the server listens.
-    pub fn set_package_wrapped(&self, tables: Vec<crate::secrets::PackageWrapped>) {
-        *self.package_wrapped.write().unwrap_or_else(PoisonError::into_inner) = Arc::from(tables);
-    }
-
-    /// The wrapped tables of the Rust packages that [`Auth::set_package_wrapped`] gave.
+    /// The wrapped tables of the Rust packages that [`AuthParts::package_wrapped`] gave.
     pub(crate) fn package_wrapped(&self) -> Arc<[crate::secrets::PackageWrapped]> {
-        self.package_wrapped.read().unwrap_or_else(PoisonError::into_inner).clone()
+        self.package_wrapped.clone()
     }
 
     /// Puts `new` in place of the master key and its sub-keys, in one step (spec 10).

@@ -1073,9 +1073,9 @@ fn open_auth(
         restart_keys: inputs.restart_keys.clone(),
         repeat_keys: inputs.repeat_keys.clone(),
         env: inputs.env.clone(),
+        package_wrapped: inputs.wrapped.clone(),
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
-    auth.set_package_wrapped(inputs.wrapped.clone());
     // The changes that a stop left end their sessions, so the ended-session set has them before the first `hello`.
     user_changes.attach(&auth).map_err(|error| anyhow::anyhow!(error.message))?;
     hub.attach_authenticator(Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())), inputs.timer.clone());
