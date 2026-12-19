@@ -10,8 +10,8 @@ use ferrobase_auth::control::{ExtraFuture, ExtraOps};
 use ferrobase_auth::{Actor, Auth, AuthError};
 use ferrobase_config::{Layers, Registry};
 use ferrobase_data::Database;
-use ferrobase_js::Pool;
 use ferrobase_js::push::{AppPushRefusal, AppPushRequest, AppPushTarget};
+use ferrobase_js::{EngineCounts, Pool};
 use serde_json::{Map, Value, json};
 
 use crate::backend::BackendInputs;
@@ -43,24 +43,33 @@ pub struct ServerOps {
 }
 
 /// What a backend starts the op `seed.run` with: the inputs it runs with, the layers of its start (the settings `seed.*`
-/// are read at each op, as they stand in the start), the operator's server-code settings.
+/// are read at each op, as they stand in the start), the operator's server-code settings, and the engine counts of the
+/// start, which the seed pool gets.
 pub(crate) struct SeedSetup {
     inputs: Arc<BackendInputs>,
     layers: Layers,
     registry: Registry,
     server_code: ServerCodeSettings,
+    counts: Arc<EngineCounts>,
     /// The test seam `--test-hold-seed`.
     #[cfg(feature = "test-support")]
     hold: bool,
 }
 
 impl SeedSetup {
-    pub(crate) fn new(inputs: Arc<BackendInputs>, layers: Layers, registry: Registry, server_code: ServerCodeSettings) -> SeedSetup {
+    pub(crate) fn new(
+        inputs: Arc<BackendInputs>,
+        layers: Layers,
+        registry: Registry,
+        server_code: ServerCodeSettings,
+        counts: Arc<EngineCounts>,
+    ) -> SeedSetup {
         SeedSetup {
             inputs,
             layers,
             registry,
             server_code,
+            counts,
             #[cfg(feature = "test-support")]
             hold: false,
         }
@@ -168,6 +177,8 @@ pub struct LiveSeed {
     layers: Layers,
     registry: Registry,
     server_code: ServerCodeSettings,
+    /// The engine counts of the start: the seed pool of each run gets them.
+    counts: Arc<EngineCounts>,
     /// One run at a time. `dev` holds a restart of the backend while it is locked (it shares the mutex); an operation and a
     /// reload of `serve` hold it too.
     one_run: OneRun,
@@ -218,6 +229,7 @@ impl LiveSeed {
             layers: setup.layers,
             registry: setup.registry,
             server_code: setup.server_code,
+            counts: setup.counts,
             one_run,
             #[cfg(feature = "test-support")]
             hold: setup.hold,
@@ -286,6 +298,7 @@ impl LiveSeed {
             start_ms: plan.start_ms,
             limit: plan.limit,
             server_code: self.server_code.clone(),
+            counts: self.counts.clone(),
         };
         let report = run_seeds(run).await.map_err(|error| failed(&error))?;
         // A reload during the run: the seed pool ran the old code beside the new one. The run is done and recorded, but it is

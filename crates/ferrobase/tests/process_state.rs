@@ -146,30 +146,6 @@ const ALLOWED: &[Allowed] = &[
     },
     Allowed {
         path: "crates/ferrobase-js/src/runtime.rs",
-        item: "ABANDONED",
-        class: Class::Open,
-        reason: "Task 2 of plan 9-0: the count of abandoned threads moves into EngineCounts.",
-    },
-    Allowed {
-        path: "crates/ferrobase-js/src/runtime.rs",
-        item: "KEPT",
-        class: Class::Open,
-        reason: "Task 2 of plan 9-0: the count of kept runtimes moves into EngineCounts.",
-    },
-    Allowed {
-        path: "crates/ferrobase-js/src/runtime.rs",
-        item: "FULL_LOGGED",
-        class: Class::Open,
-        reason: "Task 2 of plan 9-0: the logged-once flag moves into EngineCounts.",
-    },
-    Allowed {
-        path: "crates/ferrobase-js/src/runtime.rs",
-        item: "FULL",
-        class: Class::Open,
-        reason: "Task 2 of plan 9-0: the wake-up of a full count moves into EngineCounts.",
-    },
-    Allowed {
-        path: "crates/ferrobase-js/src/runtime.rs",
         item: "FLAGS",
         class: Class::TestOnly,
         reason: "A set of flags that a test records: only a test build has it.",

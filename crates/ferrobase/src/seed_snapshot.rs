@@ -13,7 +13,7 @@ use std::{
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::atomic::AtomicBool,
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -573,8 +573,9 @@ pub(crate) async fn seed_at_start(
     on: &SeedOnStart,
     auth: &AuthInputs,
     server_code: &ServerCodeSettings,
+    counts: &Arc<ferrobase_js::EngineCounts>,
 ) -> anyhow::Result<Option<SeedEnv>> {
-    let started = start_seed(inputs, data, on, auth, server_code, &Seams::default()).await?;
+    let started = start_seed(inputs, data, on, auth, server_code, counts, &Seams::default()).await?;
     if let Some(key) = &started.key {
         tracing::info!(event = "seed_snapshot_restored", key = %key, made = started.made, "seed_snapshot_restored: {key}");
     }
@@ -582,13 +583,14 @@ pub(crate) async fn seed_at_start(
 }
 
 /// [`seed_at_start`] with its result and its seams, for the hidden command of the tests. `server_code` is the operator's
-/// setting of the server code: the seed pool of the make takes it.
+/// setting of the server code, and `counts` the engine counts of the start: the seed pool of the make takes both.
 pub(crate) async fn start_seed(
     inputs: &BackendInputs,
     data: &Path,
     on: &SeedOnStart,
     auth: &AuthInputs,
     server_code: &ServerCodeSettings,
+    counts: &Arc<ferrobase_js::EngineCounts>,
     seams: &Seams,
 ) -> anyhow::Result<Started> {
     let owned = data.to_path_buf();
@@ -601,7 +603,7 @@ pub(crate) async fn start_seed(
     let key = snapshot_key(inputs, &on.env, on.start_ms, &binary)?;
     let cache = SeedCache::new(&on.cache);
     // The lock stays until the copy ends: a prune of another start cannot remove the snapshot before.
-    let held = cache.ensure(&key, |path| Box::pin(make_snapshot(inputs, on, auth, server_code, path, seams))).await?;
+    let held = cache.ensure(&key, |path| Box::pin(make_snapshot(inputs, on, auth, server_code, counts, path, seams))).await?;
     let (snapshot, made) = (held.path.clone(), held.made);
     #[cfg(feature = "test-support")]
     if seams.hold_restore {
@@ -632,6 +634,7 @@ async fn make_snapshot(
     on: &SeedOnStart,
     auth: &AuthInputs,
     server_code: &ServerCodeSettings,
+    counts: &Arc<ferrobase_js::EngineCounts>,
     path: PathBuf,
     seams: &Seams,
 ) -> anyhow::Result<()> {
@@ -662,6 +665,7 @@ async fn make_snapshot(
         start_ms: on.start_ms,
         limit: on.limit,
         server_code: server_code.clone(),
+        counts: counts.clone(),
     })
     .await;
     let result = match done {
@@ -762,7 +766,9 @@ pub async fn snapshot_for_tests(args: SnapshotForTests) -> anyhow::Result<String
     let inputs = BackendInputs::load(&app, &auth_settings.manager_roles, rust, package_settings.config, &operator, Some(&data)).await?;
     let auth = crate::seed_run::auth_inputs_of(&data, auth_settings, env_values, secret_keys)?;
     let on = on_start_of(env.as_deref(), &app, &layers, &registry, "test")?;
-    let started = start_seed(&inputs, &data, &on, &auth, &settings.server_code, &Seams { hold_make, hold_restore }).await?;
+    // The hidden command of the tests is one start of its own.
+    let counts = ferrobase_js::EngineCounts::new();
+    let started = start_seed(&inputs, &data, &on, &auth, &settings.server_code, &counts, &Seams { hold_make, hold_restore }).await?;
     Ok(serde_json::json!({ "key": started.key, "made": started.made, "inPlace": started.in_place.is_some() }).to_string())
 }
 

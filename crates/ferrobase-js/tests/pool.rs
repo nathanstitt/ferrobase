@@ -12,7 +12,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use ferrobase_data::{Busy, HookError, HookSession, HookTimer, TxRequest};
-use ferrobase_js::{Lease, LoadError, Pool, PoolError, PoolSettings, abandoned_threads};
+use ferrobase_js::{EngineCounts, Lease, LoadError, Pool, PoolError, PoolSettings};
 use support::{
     MemoryTx, before_create, call_on_thread, collect_events, far, guard_at, note, on_thread, pool_schema, pool_settings, pool_timed,
     pool_with, seen, within_guard,
@@ -233,8 +233,9 @@ fn a_runtime_whose_thread_ended_is_started_again_at_the_next_lease() {
 
 #[test]
 fn dropping_the_pool_stops_a_call_that_runs() {
-    let abandoned = abandoned_threads();
-    let pool = pool_with("hooks.before('notes/notes', 'create', () => { __test.mark('looping'); for (;;) {} })\n", pool_settings(1));
+    let counts = EngineCounts::new();
+    let settings = PoolSettings { counts: counts.clone(), ..pool_settings(1) };
+    let pool = pool_with("hooks.before('notes/notes', 'create', () => { __test.mark('looping'); for (;;) {} })\n", settings);
     let (seen, looping) = std::sync::mpsc::channel();
     let mut session = lease(&pool);
     let call = on_thread(move || {
@@ -245,7 +246,7 @@ fn dropping_the_pool_stops_a_call_that_runs() {
     drop(pool);
     let result = within_guard(&call, "the end of the call after the drop of the pool");
     assert!(matches!(result, Err(HookError::Timeout | HookError::Failed(_))), "the call gave {result:?}");
-    assert_eq!(abandoned_threads(), abandoned, "the drop abandoned a thread");
+    assert_eq!(counts.abandoned(), 0, "the drop abandoned a thread");
 }
 
 #[test]

@@ -145,6 +145,9 @@ pub(crate) struct SeedRun<'a> {
     /// The server-code settings of the operator (memory, call limits, allowed ranges): the seed pool takes them, with only
     /// the seed overrides of [`seed_pool_settings`] on top.
     pub server_code: ServerCodeSettings,
+    /// The engine counts of the start that runs the seeds: the seed pool gets them (ruling 6 of plan 9-0). A command
+    /// with no server gives a new value.
+    pub counts: Arc<ferrobase_js::EngineCounts>,
 }
 
 /// What a run did.
@@ -177,7 +180,7 @@ pub(crate) fn seed_pool_settings(base: PoolSettings, seed: Arc<SeedSource>, seri
 ///
 /// `seed_failed`, `seed_job_failed`, the errors of a start; the report of a failed in-place run is in the error text.
 pub(crate) async fn run_seeds(run: SeedRun<'_>) -> anyhow::Result<SeedReport> {
-    let SeedRun { inputs, kind, env, start_ms, limit, server_code } = run;
+    let SeedRun { inputs, kind, env, start_ms, limit, server_code, counts } = run;
     match kind {
         RunKind::Fresh(fresh_run) => {
             let FreshRun { dir, auth, env_values, secret_keys, files, mail, push } = *fresh_run;
@@ -188,9 +191,9 @@ pub(crate) async fn run_seeds(run: SeedRun<'_>) -> anyhow::Result<SeedReport> {
             }
             let settings = Settings { files, mail, push, server_code, ..Settings::default() };
             let auth_inputs = auth_inputs_of(dir, auth, env_values, secret_keys)?;
-            fresh(inputs, dir, &auth_inputs, settings, env, start_ms, limit).await
+            fresh(inputs, dir, &auth_inputs, (settings, &counts), env, start_ms, limit).await
         }
-        RunKind::InPlace(handles) => in_place(inputs, handles, server_code, env, start_ms, limit).await,
+        RunKind::InPlace(handles) => in_place(inputs, handles, server_code, &counts, env, start_ms, limit).await,
     }
 }
 
@@ -215,7 +218,7 @@ async fn fresh(
     inputs: &BackendInputs,
     dir: &Path,
     auth_inputs: &AuthInputs,
-    settings: Settings,
+    (settings, counts): (Settings, &Arc<ferrobase_js::EngineCounts>),
     env: SeedEnv,
     start_ms: i64,
     limit: Duration,
@@ -223,9 +226,8 @@ async fn fresh(
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
     let settings = Settings { seed: Some(source.clone()), ..settings };
     let timer = crate::hook_timer(&settings);
-    let pool_settings = inputs
-        .app
-        .pool_settings(seed_pool_settings(settings.server_code.pool(), source.clone(), true, limit), inputs.package_config.clone())?;
+    let base = seed_pool_settings(settings.server_code.pool(), source.clone(), true, limit);
+    let pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
@@ -262,13 +264,14 @@ async fn in_place(
     inputs: &BackendInputs,
     handles: LiveHandles,
     server_code: ServerCodeSettings,
+    counts: &Arc<ferrobase_js::EngineCounts>,
     env: SeedEnv,
     start_ms: i64,
     limit: Duration,
 ) -> anyhow::Result<SeedReport> {
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
-    let mut pool_settings =
-        inputs.app.pool_settings(seed_pool_settings(server_code.pool(), source.clone(), false, limit), inputs.package_config.clone())?;
+    let base = seed_pool_settings(server_code.pool(), source.clone(), false, limit);
+    let mut pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
     // The database keeps the clock of the system, so a timer of a seed call waits in system time (ruling 33).
     pool_settings.seed_timers = Some(SeedTimers(Arc::new(SystemClock)));
     let timer = handles.timer.clone();
@@ -1043,14 +1046,16 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(0))
     });
     let start_ms = crate::seed_settings::seed_start_of(&layers, &registry)?.start_ms(system_now);
+    // This command is one start: its backend pool and its seed pool share one value.
+    let counts = ferrobase_js::EngineCounts::new();
     let report = if in_place {
         let defaults = Settings::default();
         let auth_inputs = auth_inputs_of(&dir, auth_settings, env_values, secret_keys)?;
-        let started = tokio::task::block_in_place(|| backend::start_backend_with(&inputs, &dir, &auth_inputs, &defaults, |_| {}))
+        let started = tokio::task::block_in_place(|| backend::start_backend_with(&inputs, &dir, &auth_inputs, &defaults, &counts, |_| {}))
             .map_err(backend::StartFailure::into_error)?;
         let handles = started.live_handles();
-        let run =
-            SeedRun { inputs: &inputs, kind: RunKind::InPlace(handles), env, start_ms, limit, server_code: settings.server_code.clone() };
+        let server_code = settings.server_code.clone();
+        let run = SeedRun { inputs: &inputs, kind: RunKind::InPlace(handles), env, start_ms, limit, server_code, counts };
         let report = run_seeds(run).await;
         let stopped = started.stop_until(Stop::Final, tokio::time::sleep(STOP_LIMIT)).await;
         let report = report?;
@@ -1067,7 +1072,7 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
             mail: defaults.mail,
             push: defaults.push,
         }));
-        run_seeds(SeedRun { inputs: &inputs, kind, env, start_ms, limit, server_code: settings.server_code.clone() }).await?
+        run_seeds(SeedRun { inputs: &inputs, kind, env, start_ms, limit, server_code: settings.server_code.clone(), counts }).await?
     };
     Ok(serde_json::to_string(&report)?)
 }

@@ -31,7 +31,7 @@ use crate::shared::SharedTestCounts;
 use crate::shared::{self, CallError, ThreadStart, Threads, TopCall};
 use crate::tokens::TokenKey;
 use crate::watchdog;
-use crate::{Bundle, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings, RuntimeThread, StackMap};
+use crate::{Bundle, EngineCounts, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings, RuntimeThread, StackMap};
 use crate::{Class, Place, RouteLookup};
 
 /// One MiB.
@@ -104,6 +104,10 @@ pub struct PoolSettings {
     /// (the timers of an `after` run or a job of the seed pool end at their time and not at once). `None` by default:
     /// the calls use the clock of the database, which is the seed clock in a fresh run.
     pub seed_timers: Option<SeedTimers>,
+    /// The counts of the start of the server that the pool belongs to (ruling 6 of plan 9-0): the threads that the host
+    /// abandoned and the runtimes that it kept aside. Each pool of one start gets the same value. A new value by
+    /// default.
+    pub counts: Arc<EngineCounts>,
 }
 
 /// The inner clock of [`PoolSettings::seed_timers`].
@@ -146,6 +150,7 @@ impl Default for PoolSettings {
             serial: false,
             seed_turn_limit: None,
             seed_timers: None,
+            counts: EngineCounts::new(),
         };
         settings.after_calls = settings.half_of_the_places();
         settings.route_calls = settings.half_of_the_places();
@@ -395,6 +400,8 @@ pub(crate) struct Shared {
     pub(crate) package_config: Arc<PackageConfig>,
     /// The seed source of the pool: each runtime that restarts gets it.
     pub(crate) seed: Option<Arc<ferrobase_data::seed::SeedSource>>,
+    /// The counts of the start of the server: each runtime that restarts gets them.
+    pub(crate) counts: Arc<EngineCounts>,
     /// The turn limit of a seed call (`PoolSettings::seed_turn_limit`).
     pub(crate) seed_turn_limit: Option<Duration>,
     /// True while the one call of a serial pool waits for time only and its thread is parked (`Pool::stalled`).
@@ -492,7 +499,7 @@ impl Shared {
                 RuntimeKind::Write,
                 self.timer.clone(),
                 generation.stacks.clone(),
-                (self.package_config.clone(), self.seed.clone()),
+                (self.package_config.clone(), self.seed.clone(), self.counts.clone()),
             )
         })?;
         if !same_table(&raw, &generation.table) {
@@ -547,10 +554,10 @@ fn load(
             .iter()
             .map(|(runtime, kind)| {
                 let (bundle, timer, kind, stacks) = (&bundle, timer.clone(), *kind, stacks.clone());
-                let (config, seed) = (settings.package_config.clone(), settings.seed.clone());
+                let (config, seed, counts) = (settings.package_config.clone(), settings.seed.clone(), settings.counts.clone());
                 scope.spawn(move || {
                     tracing::dispatcher::with_default(dispatch, || {
-                        RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks, (config, seed))
+                        RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks, (config, seed, counts))
                     })
                 })
             })
@@ -707,6 +714,7 @@ impl Pool {
             runtime: settings.runtime,
             package_config: settings.package_config.clone(),
             seed: settings.seed.clone(),
+            counts: settings.counts.clone(),
             seed_turn_limit: settings.seed_turn_limit,
             stalled: tokio::sync::watch::Sender::new(false),
             dispatch,

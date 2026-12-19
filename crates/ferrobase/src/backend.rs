@@ -621,24 +621,25 @@ impl StartFailure {
 /// [`StartFailure`], by what the database is now.
 #[cfg(test)]
 pub(crate) fn start_backend(inputs: &BackendInputs, data: &Path, auth: &AuthInputs, settings: &Settings) -> Result<Backend, StartFailure> {
-    start_backend_with(inputs, data, auth, settings, |_| {})
+    start_backend_with(inputs, data, auth, settings, &ferrobase_js::EngineCounts::new(), |_| {})
 }
 
 /// [`start_backend`] that gives the database to `opened` as soon as it is open, before its migrations: the dev session
 /// keeps a weak reference to it, so that a last close at a second signal reaches a start that still runs (review 29).
 /// It blocks (the load of the pool, the writer): the dev session runs it on a blocking thread, inside the runtime that
-/// runs the job runner.
+/// runs the job runner. The pool gets the engine counts `counts` of the session or the command that starts it.
 pub(crate) fn start_backend_with(
     inputs: &BackendInputs,
     data: &Path,
     auth: &AuthInputs,
     settings: &Settings,
+    counts: &Arc<ferrobase_js::EngineCounts>,
     opened: impl FnOnce(&Arc<Database>),
 ) -> Result<Backend, StartFailure> {
     let timer = crate::hook_timer(settings);
     // Before the database opens: a bundle that does not load leaves it as it was.
     let pool_settings =
-        inputs.app.pool_settings(settings.server_code.pool(), inputs.package_config.clone()).map_err(StartFailure::Unchanged)?;
+        inputs.app.pool_settings(settings.server_code.pool(), inputs.package_config.clone(), counts).map_err(StartFailure::Unchanged)?;
     let pool = Pool::start_with_timer(inputs.bundle.clone(), Arc::new(inputs.app.schema.clone()), pool_settings, timer.clone())
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))
         .map_err(StartFailure::Unchanged)?;
@@ -1462,8 +1463,8 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
 pub(crate) async fn check_load(app: &App, bundle: Bundle) -> anyhow::Result<()> {
     let settings = PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..PoolSettings::default() };
     // The catalogue of the Rust packages: server code that provides a registry of one of them must load. The settings of
-    // the packages are not needed to load.
-    let settings = app.pool_settings(settings, Arc::default())?;
+    // the packages are not needed to load. The check runs no call, so it gets counts of its own; `serve` never runs it.
+    let settings = app.pool_settings(settings, Arc::default(), &ferrobase_js::EngineCounts::new())?;
     let pool = start_pool(bundle, app.schema.clone(), settings, Arc::new(SystemTimer)).await?;
     tokio::task::spawn_blocking(move || drop(pool)).await.context("the check of the server code stopped")
 }

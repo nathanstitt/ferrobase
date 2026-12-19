@@ -911,8 +911,8 @@ fn ready_updates(
 /// one warning, and the build runs with no cache). The pool of the server code (`ferrobase_js::Pool`) loads the server
 /// bundle before the database opens; a client batch runs its guards and hooks on it.
 ///
-/// When the engine keeps more runtimes aside than its bound (`ferrobase_js::kept_runtimes_full`, spec section 7.4),
-/// `serve` makes the same orderly stop and returns an error, so that the process ends with a failure status and its
+/// When the engine keeps more runtimes aside than its bound in the counts of this start (`EngineCounts::full`, spec
+/// section 7.4), `serve` makes the same orderly stop and returns an error, so that the process ends with a failure status and its
 /// supervisor starts it again.
 ///
 /// The order at start: make the data directory private and check its ACL; take the data-directory lock; load the
@@ -945,7 +945,8 @@ pub async fn serve(
     prebuilt: Option<&Path>,
     settings: Settings,
 ) -> anyhow::Result<()> {
-    serve_with(Serve { app_dir, data, port, source_maps, prebuilt, settings, auth: AuthServe::product() }).await
+    let engine_counts = ferrobase_js::EngineCounts::new();
+    serve_with(Serve { app_dir, data, port, source_maps, prebuilt, settings, auth: AuthServe::product(), engine_counts }).await
 }
 
 /// [`serve`] for the client tests (the binary `ferrobase-test`, plan Task 16 of 1c): the clock of auth and of the hub is
@@ -978,10 +979,12 @@ pub async fn serve_for_tests(
     });
     let api = Box::new(move |state: HttpState| ferrobase_auth::http::api_with_clock(state, clock));
     let auth = AuthServe { timer, api, opened };
-    serve_with(Serve { app_dir, data, port, source_maps: false, prebuilt: None, settings, auth }).await
+    let engine_counts = ferrobase_js::EngineCounts::new();
+    serve_with(Serve { app_dir, data, port, source_maps: false, prebuilt: None, settings, auth, engine_counts }).await
 }
 
-/// [`serve`] with its parts: the signals of the process stop it, and the ready line goes to stdout.
+/// [`serve`] with its parts: the signals of the process stop it, the ready line goes to stdout, and the counts of the
+/// start past their bound stop it with an error.
 async fn serve_with(serve: Serve<'_>) -> anyhow::Result<()> {
     // Before the start opens the database: a signal during the start is an orderly stop too (spec section 8.10).
     let stop = stop_signal().context("cannot catch SIGTERM and SIGINT")?;
@@ -990,7 +993,8 @@ async fn serve_with(serve: Serve<'_>) -> anyhow::Result<()> {
         std::io::stdout().flush()?;
         Ok(())
     };
-    serve_until(serve, Ends { stop, kept: ferrobase_js::kept_runtimes_full(), ready: Box::new(ready) }).await
+    let kept = serve.engine_counts.clone().full();
+    serve_until(serve, Ends { stop, kept, ready: Box::new(ready) }).await
 }
 
 /// What `serve` serves: the arguments of [`serve`].
@@ -1009,6 +1013,9 @@ pub struct Serve<'a> {
     pub settings: Settings,
     /// The parts of auth that differ between the binaries.
     pub auth: AuthServe,
+    /// The engine counts of this start (ruling 6 of plan 9-0): each pool of the start (each generation and each seed
+    /// pool) counts its abandoned threads and kept runtimes here. Give `Ends::kept` the future `engine_counts.full()`.
+    pub engine_counts: Arc<ferrobase_js::EngineCounts>,
 }
 
 /// The parts of auth of `serve` that differ between the binaries (1c): the clock and the waits of auth and the hub,
@@ -1039,7 +1046,7 @@ impl AuthServe {
 pub struct Ends<S, K> {
     /// The signals (SIGTERM, SIGINT): an orderly stop, and the result `Ok`.
     pub stop: S,
-    /// The future of the kept runtimes (`ferrobase_js::kept_runtimes_full`): an orderly stop, and an error.
+    /// The future of the kept runtimes (`EngineCounts::full` of `Serve::engine_counts`): an orderly stop, and an error.
     pub kept: K,
     /// Gets the ready line (`{"event":"ready","url":...,"seq":...,"buildId":...}`) when the server listens.
     pub ready: Ready,
@@ -1059,7 +1066,7 @@ where
     S: Future<Output = &'static str>,
     K: Future<Output = ()>,
 {
-    let Serve { app_dir, data, port, source_maps, prebuilt, settings, auth } = serve;
+    let Serve { app_dir, data, port, source_maps, prebuilt, settings, auth, engine_counts } = serve;
     let harness = settings.harness.clone();
     let route_settings = settings.server_code.routes();
     let file_settings = settings.files.clone();
@@ -1081,7 +1088,7 @@ where
         Some(hangups) => hangups,
         None => Hangups::new().context("cannot catch SIGHUP")?,
     };
-    let start = start(app_dir, data, port, source_maps, prebuilt, settings, auth_timer);
+    let start = start(app_dir, data, port, source_maps, prebuilt, settings, (auth_timer, engine_counts));
     // `_lock` comes first, so that it drops last: the log delivery stops (a drop of its guard does it on an early
     // exit) before the lock of the data directory is released.
     let Started {
@@ -1557,7 +1564,8 @@ pub(crate) fn rust_packages_of(settings: &Settings) -> anyhow::Result<ferrobase_
     Ok(rust)
 }
 
-/// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users.
+/// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users. `auth_timer`
+/// is the clock of auth and the hub; `counts` are the engine counts of the start, which each pool of the start gets.
 async fn start(
     app_dir: &Path,
     data: &Path,
@@ -1565,7 +1573,7 @@ async fn start(
     source_maps: bool,
     prebuilt: Option<&Path>,
     mut settings: Settings,
-    auth_timer: Arc<dyn Timer>,
+    (auth_timer, counts): (Arc<dyn Timer>, Arc<ferrobase_js::EngineCounts>),
 ) -> anyhow::Result<Started> {
     let timer = hook_timer(&settings);
     check_data_dir(data, settings.allow_acl)?;
@@ -1707,12 +1715,12 @@ async fn start(
     if let Some(on) = &settings.seed_on_start
         && seed_snapshot::has_seed(&inputs.app)
     {
-        seed_snapshot::seed_at_start(&inputs, data, on, &auth_inputs, &settings.server_code).await?;
+        seed_snapshot::seed_at_start(&inputs, data, on, &auth_inputs, &settings.server_code, &counts).await?;
     }
     let schema_version = backend::schema_version_of(&inputs.app).context("the schema version was not computed")?;
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
     log_server_code_settings(&settings.server_code);
-    let pool_settings = inputs.app.pool_settings(settings.server_code.pool(), package_config)?;
+    let pool_settings = inputs.app.pool_settings(settings.server_code.pool(), package_config, &counts)?;
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
@@ -1990,7 +1998,13 @@ async fn start(
     let after_packages = async {
         let packages =
             server_ops::PackageList { database: database.clone(), states: rust_running.states.clone(), live: Some(Arc::downgrade(&live)) };
-        let setup = server_ops::SeedSetup::new(inputs.clone(), package_layers.clone(), registry.clone(), settings.server_code.clone());
+        let setup = server_ops::SeedSetup::new(
+            inputs.clone(),
+            package_layers.clone(),
+            registry.clone(),
+            settings.server_code.clone(),
+            counts.clone(),
+        );
         #[cfg(feature = "test-support")]
         let setup = setup.with_hold(settings.test.hold_seed);
         let handles = seed_run::LiveHandles {
@@ -2037,6 +2051,7 @@ async fn start(
                 commit: commit.clone(),
                 dir: operation::steps::DirSettings {
                     server_code: settings.server_code.clone(),
+                    counts: counts.clone(),
                     files: settings.files.clone(),
                     timer: operation_timer.clone(),
                     layers: package_layers.clone(),

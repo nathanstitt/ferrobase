@@ -11,10 +11,11 @@
 //! never returns, the child exits with status 3, so that a failure is a failed test and not a run that hangs. The table
 //! test takes about one minute (each abandoned row costs its limit of 1 s plus the grace of 2 s).
 use std::collections::BTreeMap;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use ferrobase_js::{Bundle, LoadError, RuntimeSettings, RuntimeThread, abandoned_threads};
+use ferrobase_data::SystemTimer;
+use ferrobase_js::{Bundle, EngineCounts, LoadError, RawRegistration, RuntimeKind, RuntimeSettings, RuntimeThread};
 
 #[path = "support/native_rows.rs"]
 #[allow(dead_code, reason = "this binary builds the rows by itself and does not look one up by its name")]
@@ -67,6 +68,15 @@ fn short_limit() -> RuntimeSettings {
     RuntimeSettings { load_limit: Duration::from_millis(50), ..RuntimeSettings::default() }
 }
 
+/// Starts a write thread for `bundle` with `settings`, on the system clock, with the counts `counts`.
+fn start_counted(
+    bundle: &Bundle,
+    settings: &RuntimeSettings,
+    counts: &Arc<EngineCounts>,
+) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
+    RuntimeThread::start_counted(bundle, settings, RuntimeKind::Write, Arc::new(SystemTimer), counts.clone())
+}
+
 /// A native loop that never polls the interrupt handler: `join` of a sparse array of 2^30 holes.
 const NATIVE_LOOP: &str = "const a = []\na.length = 2 ** 30\nglobalThis.a = a\n";
 
@@ -74,9 +84,10 @@ const NATIVE_LOOP: &str = "const a = []\na.length = 2 ** 30\nglobalThis.a = a\n"
 fn a_load_in_a_native_loop_past_the_limit_abandons_the_thread() {
     const NAME: &str = "a_load_in_a_native_loop_past_the_limit_abandons_the_thread";
     if in_child(NAME) {
-        let result = RuntimeThread::start(&bundle(&format!("{NATIVE_LOOP}a.join('')\n")), &short_limit());
+        let counts = EngineCounts::new();
+        let result = start_counted(&bundle(&format!("{NATIVE_LOOP}a.join('')\n")), &short_limit(), &counts);
         let code = result.err().map_or("loaded", |error| error.code());
-        println!("RESULT {code} {}", abandoned_threads());
+        println!("RESULT {code} {}", counts.abandoned());
         return;
     }
     let stdout = run_child(NAME, None, false);
@@ -87,11 +98,12 @@ fn a_load_in_a_native_loop_past_the_limit_abandons_the_thread() {
 fn dropping_a_runtime_that_does_not_answer_abandons_its_thread() {
     const NAME: &str = "dropping_a_runtime_that_does_not_answer_abandons_its_thread";
     if in_child(NAME) {
-        let (runtime, _) = RuntimeThread::start(&bundle(NATIVE_LOOP), &short_limit()).unwrap();
+        let counts = EngineCounts::new();
+        let (runtime, _) = start_counted(&bundle(NATIVE_LOOP), &short_limit(), &counts).unwrap();
         let answer = runtime.eval_for_tests("a.join('')");
         println!("EVAL {}", answer.is_err());
         drop(runtime);
-        println!("RESULT dropped {}", abandoned_threads());
+        println!("RESULT dropped {}", counts.abandoned());
         return;
     }
     let stdout = run_child(NAME, None, false);
@@ -177,13 +189,13 @@ const MEMORY_ROW_LIMIT: Duration = Duration::from_secs(30);
 /// clock check stopped it), `abandoned` (the host gave up on the thread: a native loop); then the error code and the
 /// time, for the reader of the output only.
 fn class_of(code: &str, limit: Duration) -> String {
-    let before = abandoned_threads();
+    let counts = EngineCounts::new();
     // A small memory limit, so that a call that fills memory ends at once.
     let settings = RuntimeSettings { load_limit: limit, memory_bytes: 8 * 1024 * 1024 };
     let started = std::time::Instant::now();
-    let result = RuntimeThread::start(&bundle(code), &settings);
+    let result = start_counted(&bundle(code), &settings, &counts);
     let class = match &result {
-        Err(LoadError::Timeout(_)) if abandoned_threads() > before => "abandoned",
+        Err(LoadError::Timeout(_)) if counts.abandoned() > 0 => "abandoned",
         Err(LoadError::Timeout(_)) => "timeout",
         Err(LoadError::MemoryLimit { .. }) => "out_of_memory",
         Ok(_) | Err(_) => "quick",

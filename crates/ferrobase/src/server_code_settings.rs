@@ -240,6 +240,8 @@ impl ServerCodeSettings {
             serial: false,
             seed_turn_limit: None,
             seed_timers: None,
+            // `App::pool_settings` gives the counts of the start (ruling 6 of plan 9-0).
+            counts: ferrobase_js::EngineCounts::new(),
         };
         pool.registry_calls = pool.quarter_of_the_places();
         pool

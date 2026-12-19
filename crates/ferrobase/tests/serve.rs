@@ -712,7 +712,7 @@ fn serve_keeps_the_database_id_over_sigterm_and_changes_it_over_a_kill() {
 
 /// Spec section 7.4, row A6: when the engine keeps too many runtimes, `serve` makes the orderly stop and ends with a
 /// failure status (the `Err` that `main` turns into exit code 1). The server runs in this process, with a future of the
-/// test in the place of `ferrobase_js::kept_runtimes_full()`, so that the test wakes it.
+/// test in the place of `EngineCounts::full()`, so that the test wakes it.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn serve_stops_in_order_with_a_failure_status_when_the_kept_runtimes_are_full() {
@@ -736,6 +736,7 @@ async fn serve_stops_in_order_with_a_failure_status_when_the_kept_runtimes_are_f
             prebuilt: None,
             settings,
             auth: ferrobase::AuthServe::product(),
+            engine_counts: ferrobase_js::EngineCounts::new(),
         };
         let ends = ferrobase::Ends {
             stop: std::future::pending::<&'static str>(),
@@ -765,6 +766,88 @@ async fn serve_stops_in_order_with_a_failure_status_when_the_kept_runtimes_are_f
     assert_eq!(note_seqs(data.path()).len(), 1, "the row is stored");
     stop_with_sigterm(start_app(app.path(), data.path()));
     assert_eq!(database_id(data.path()), a, "the next start keeps the id");
+}
+
+/// A `serve_until` in this process with the engine counts `counts` and `Ends::kept` of those counts, as `serve` makes
+/// them. It gives the task of the server, the receiver of the URL of its ready line, and the sender of its stop.
+fn serve_counted(
+    app: &Path,
+    data: &Path,
+    counts: &std::sync::Arc<ferrobase_js::EngineCounts>,
+) -> (tokio::task::JoinHandle<anyhow::Result<()>>, tokio::sync::oneshot::Receiver<String>, tokio::sync::oneshot::Sender<()>) {
+    let (sent, url) = tokio::sync::oneshot::channel::<String>();
+    let (stop_sender, stop_receiver) = tokio::sync::oneshot::channel::<()>();
+    let (app_dir, data_dir, counts) = (app.to_path_buf(), data.to_path_buf(), counts.clone());
+    let server = tokio::spawn(async move {
+        let flags = vec![("http.publicUrl".to_string(), PUBLIC_URL.to_string())];
+        let settings = ferrobase::Settings {
+            auth: ferrobase::AuthStart { flags, ..Default::default() },
+            backup: backup_in(&data_dir),
+            ..ferrobase::Settings::default()
+        };
+        let kept = counts.clone().full();
+        let serve = ferrobase::Serve {
+            app_dir: &app_dir,
+            data: &data_dir,
+            port: 0,
+            source_maps: false,
+            prebuilt: None,
+            settings,
+            auth: ferrobase::AuthServe::product(),
+            engine_counts: counts,
+        };
+        let ends = ferrobase::Ends {
+            stop: async move {
+                let _ = stop_receiver.await;
+                "SIGTERM"
+            },
+            kept,
+            ready: Box::new(move |line: &serde_json::Value| {
+                let _ = sent.send(line["url"].as_str().unwrap_or_default().to_string());
+                Ok(())
+            }),
+        };
+        ferrobase::serve_until(serve, ends).await
+    });
+    (server, url, stop_sender)
+}
+
+/// K3 of plan 9-0 (ruling 6, review focus 4): two serves in one process, each with its own engine counts. The counts of
+/// A go past the bound: A makes its orderly stop with `kept_runtimes_full`; B counts nothing, keeps serving and answers
+/// a write after A ended.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_kept_bound_of_one_serve_does_not_stop_another() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let guard = ferrobase_sync::test_support::HANG_GUARD;
+    let (app_a, app_b) = (example_copy(), example_copy());
+    let (data_a, data_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for data in [&data_a, &data_b] {
+        std::fs::set_permissions(data.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let (counts_a, counts_b) = (ferrobase_js::EngineCounts::new(), ferrobase_js::EngineCounts::new());
+    let (server_a, url_a, _stop_a) = serve_counted(app_a.path(), data_a.path(), &counts_a);
+    let (server_b, url_b, stop_b) = serve_counted(app_b.path(), data_b.path(), &counts_b);
+    tokio::time::timeout(guard, url_a).await.expect("A is ready").unwrap();
+    let url_b = tokio::time::timeout(guard, url_b).await.expect("B is ready").unwrap();
+    for _ in 0..=ferrobase_js::MAX_KEPT_RUNTIMES {
+        counts_a.note_kept_for_tests();
+    }
+    assert_eq!(counts_a.kept(), ferrobase_js::MAX_KEPT_RUNTIMES + 1);
+    let ended = tokio::time::timeout(guard, server_a).await.expect("A ended after its kept runtimes were full").unwrap();
+    let error = ended.expect_err("A ends with a failure status");
+    assert!(format!("{error:#}").contains("kept_runtimes_full"), "{error:#}");
+    // The twin: B counts nothing, so its `Ends::kept` did not resolve, and it answers a write.
+    assert_eq!(counts_b.kept(), 0, "the counts of A reached B");
+    let port: u16 = url_b.rsplit(':').next().unwrap().parse().unwrap();
+    let (mut alice, _) = connect_as(port, data_b.path(), "alice", None).await;
+    let written = alice.write("w1", note("n1", "alice")).await;
+    assert_eq!(written["ok"], true, "{written}");
+    drop(alice);
+    let _ = stop_b.send(());
+    let stopped = tokio::time::timeout(guard, server_b).await.expect("B stopped").unwrap();
+    assert!(stopped.is_ok(), "B stops in order with no error: {stopped:?}");
+    assert_eq!(note_seqs(data_b.path()).len(), 1, "B stored the row");
 }
 
 #[test]
@@ -1498,6 +1581,7 @@ async fn serve_reads_the_layers_one_time_and_auth_takes_them() {
             prebuilt: None,
             settings,
             auth: ferrobase::AuthServe::product(),
+            engine_counts: ferrobase_js::EngineCounts::new(),
         };
         let sent = std::sync::Mutex::new(Some(sent));
         let ends = ferrobase::Ends {

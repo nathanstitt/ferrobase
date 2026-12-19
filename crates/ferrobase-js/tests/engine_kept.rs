@@ -1,9 +1,10 @@
 //! The runtimes that the call engine keeps aside at their drop (docs/specs/2026-12-06-js-runtime-3-design.md, section
 //! 7.4; Task 12B). A runtime with a JS value left is never dropped: its drop would abort the process.
 //!
-//! Each case runs in a child process of this test binary (the variable `FERROBASE_ENGINE_KEPT_CASE`): the count of kept
-//! runtimes is one for the process, and a case that goes wrong aborts its process. The child prints one line for each
-//! fact; the parent asserts the lines and the way the child ended.
+//! Each case runs in a child process of this test binary (the variable `FERROBASE_ENGINE_KEPT_CASE`): a kept runtime is
+//! never freed, and a case that goes wrong aborts its process. A case reads the kept runtimes in the `EngineCounts` that
+//! it gives its threads. The child prints one line for each fact; the parent asserts the lines and the way the child
+//! ended.
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on the
 //! events of a call, on a gate, or on the lines of a child process. `HANG_GUARD` is a failure path only.
@@ -15,8 +16,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ferrobase_data::{HookKind, SystemTimer};
-use ferrobase_js::{CallEnd, CallEvent, CallTarget, MAX_KEPT_RUNTIMES, RuntimeKind, TimeoutOf, kept_runtimes, kept_runtimes_full};
-use support::{Child, Driver, Gate, HANG_GUARD, TestTimer, collect_events, done, in_child_of, job, run_child, shared, start};
+use ferrobase_js::{CallEnd, CallEvent, CallTarget, EngineCounts, MAX_KEPT_RUNTIMES, PoolSettings, RuntimeKind, TimeoutOf};
+use support::{
+    Child, Driver, Gate, HANG_GUARD, TestTimer, collect_events, done, in_child_of, job, job_result, pool_with, run_child, shared,
+    shared_settings, spawn_job, start, start_counted, tokio_runtime,
+};
 
 /// The variable that names the case of a child process.
 const KEPT_CASE: &str = "FERROBASE_ENGINE_KEPT_CASE";
@@ -50,11 +54,12 @@ fn a_call_that_leaves_a_value_keeps_its_runtime_and_the_process_goes_on() {
         let RuntimeKind::Shared { call_memory_bytes, turn_limit, idle_runtimes, .. } = shared() else { unreachable!() };
         let kind = RuntimeKind::Shared { calls: 2, call_memory_bytes, turn_limit, idle_runtimes };
         let timer = TestTimer::new();
-        let thread = start(&body, kind, timer.clone());
+        let counts = EngineCounts::new();
+        let thread = start_counted(&body, kind, timer.clone(), counts.clone());
         let mut driver = Driver::new(timer);
         driver.begin(&thread, 1, job(0));
         assert_eq!(driver.run(1), done("\"a\""));
-        println!("kept_runtimes {}", kept_runtimes());
+        println!("kept_runtimes {}", counts.kept());
         println!("kept {}", thread.kept());
         let kept = events.named("runtime_kept");
         let objects: i64 = kept.first().and_then(|event| event.field("obj_count")).and_then(|count| count.parse().ok()).unwrap_or(0);
@@ -91,7 +96,8 @@ fn a_recreation_of_a_write_runtime_keeps_a_runtime_that_has_a_value_left() {
         let body = code("hooks.before('notes/notes', 'create', () => { __test.leak(); for (;;) {} })\njobs.define('b', () => 'b')\n");
         let events = collect_events();
         let timer = Arc::new(SystemTimer);
-        let thread = start(&body, RuntimeKind::Write, timer.clone());
+        let counts = EngineCounts::new();
+        let thread = start_counted(&body, RuntimeKind::Write, timer.clone(), counts.clone());
         let mut driver = Driver::new(timer);
         let deadline = driver.after(Duration::from_millis(30));
         driver.begin_with(&thread, 1, None, CallTarget::Hook { kind: HookKind::Before, index: 0 }, "{\"record\":{}}", deadline);
@@ -99,7 +105,7 @@ fn a_recreation_of_a_write_runtime_keeps_a_runtime_that_has_a_value_left() {
             println!("timeout");
         }
         println!("recreations {}", thread.recreations());
-        println!("kept_runtimes {}", kept_runtimes());
+        println!("kept_runtimes {}", counts.kept());
         driver.begin(&thread, 2, job(1));
         if driver.run(2) == done("\"b\"") {
             println!("next done");
@@ -125,7 +131,8 @@ fn a_stopped_call_with_jobs_left_drops_its_runtime() {
         let RuntimeKind::Shared { calls, call_memory_bytes, idle_runtimes, .. } = shared() else { unreachable!() };
         let kind = RuntimeKind::Shared { calls, call_memory_bytes, turn_limit: Duration::from_secs(1), idle_runtimes };
         let timer = TestTimer::new();
-        let thread = start(&body, kind, timer.clone());
+        let counts = EngineCounts::new();
+        let thread = start_counted(&body, kind, timer.clone(), counts.clone());
         let gate = Gate::new(&thread, "g");
         let mut driver = Driver::new(timer.clone());
         driver.begin(&thread, 1, job(0));
@@ -136,7 +143,7 @@ fn a_stopped_call_with_jobs_left_drops_its_runtime() {
         if driver.ended(1) == CallEnd::Timeout(TimeoutOf::Turn) {
             println!("turn");
         }
-        println!("kept_runtimes {}", kept_runtimes());
+        println!("kept_runtimes {}", counts.kept());
         driver.begin(&thread, 2, job(1));
         if driver.run(2) == done("\"b\"") {
             println!("next done");
@@ -155,14 +162,15 @@ fn beyond_the_bound_the_engine_wakes_kept_runtimes_full_and_keeps_the_runtime() 
         let RuntimeKind::Shared { call_memory_bytes, turn_limit, idle_runtimes, .. } = shared() else { unreachable!() };
         let kind = RuntimeKind::Shared { calls: 16, call_memory_bytes, turn_limit, idle_runtimes };
         let timer = TestTimer::new();
-        let thread = start(&body, kind, timer.clone());
+        let counts = EngineCounts::new();
+        let thread = start_counted(&body, kind, timer.clone(), counts.clone());
         let mut driver = Driver::new(timer);
         let tokio = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_time().build().unwrap();
         let woken = Arc::new(AtomicBool::new(false));
         let task = {
-            let woken = woken.clone();
+            let (woken, counts) = (woken.clone(), counts.clone());
             tokio.spawn(async move {
-                kept_runtimes_full().await;
+                counts.full().await;
                 woken.store(true, Ordering::SeqCst);
                 println!("full");
             })
@@ -176,12 +184,12 @@ fn beyond_the_bound_the_engine_wakes_kept_runtimes_full_and_keeps_the_runtime() 
         }
         let joined = tokio.block_on(async { tokio::time::timeout(HANG_GUARD, task).await });
         assert!(matches!(joined, Ok(Ok(()))), "{joined:?}");
-        println!("kept_runtimes {}", kept_runtimes());
+        println!("kept_runtimes {}", counts.kept());
         let full = events.named("kept_runtimes_full");
         if full.len() == 1 && full[0].level == tracing::Level::ERROR {
             println!("kept_runtimes_full once");
         }
-        let again = tokio.block_on(async { tokio::time::timeout(HANG_GUARD, kept_runtimes_full()).await });
+        let again = tokio.block_on(async { tokio::time::timeout(HANG_GUARD, counts.clone().full()).await });
         if again.is_ok() {
             println!("a later future resolves");
         }
@@ -197,15 +205,16 @@ fn the_drop_of_a_thread_keeps_a_runtime_with_a_value_left() {
     if in_child_of(KEPT_CASE, NAME) {
         let body = code("jobs.define('leak', () => { __test.leak() })\n");
         let timer = TestTimer::new();
-        let thread = start(&body, RuntimeKind::Write, timer.clone());
+        let counts = EngineCounts::new();
+        let thread = start_counted(&body, RuntimeKind::Write, timer.clone(), counts.clone());
         let mut driver = Driver::new(timer);
         driver.begin(&thread, 1, job(0));
         assert_eq!(driver.run(1), done("null"));
-        println!("kept_runtimes before the drop {}", kept_runtimes());
+        println!("kept_runtimes before the drop {}", counts.kept());
         let ended = thread.ended_for_tests().unwrap();
         drop(thread);
         assert_eq!(ended.recv_timeout(HANG_GUARD), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
-        println!("kept_runtimes {}", kept_runtimes());
+        println!("kept_runtimes {}", counts.kept());
         return;
     }
     assert_child(NAME, &["kept_runtimes before the drop 0", "kept_runtimes 1"]);
@@ -221,17 +230,43 @@ fn a_call_whose_job_threw_does_not_keep_its_runtime() {
     if in_child_of(KEPT_CASE, NAME) {
         let body = code("jobs.define('micro', () => { queueMicrotask(() => { throw new Error('micro') }); return 1 })\n");
         let timer = TestTimer::new();
-        let thread = start(&body, shared(), timer.clone());
+        let counts = EngineCounts::new();
+        let thread = start_counted(&body, shared(), timer.clone(), counts.clone());
         let mut driver = Driver::new(timer);
         driver.begin(&thread, 1, job(0));
         if matches!(driver.run(1), CallEnd::Thrown { ref message, .. } if message == "micro") {
             println!("thrown micro");
         }
         println!("kept {}", thread.kept());
-        println!("kept_runtimes {}", kept_runtimes());
+        println!("kept_runtimes {}", counts.kept());
         return;
     }
     assert_child(NAME, &["thrown micro", "kept 0", "kept_runtimes 0"]);
+}
+
+/// K2 of plan 9-0 (ruling 6, fact B1): the pools of one start share one `EngineCounts` through `PoolSettings::counts`.
+/// A runtime kept in each of two pools of the value counts 2 in it; a pool with another value counts its own runtime
+/// only.
+#[test]
+fn a_pool_of_the_start_shares_its_counts() {
+    const NAME: &str = "a_pool_of_the_start_shares_its_counts";
+    if in_child_of(KEPT_CASE, NAME) {
+        let runtime = tokio_runtime();
+        let (of_start, other) = (EngineCounts::new(), EngineCounts::new());
+        let leak = "jobs.define('leak', () => { __test.leak(); return 'leak' })\n";
+        let settings = |counts: &Arc<EngineCounts>| PoolSettings { counts: counts.clone(), ..shared_settings(1, 2) };
+        let pools = [pool_with(leak, settings(&of_start)), pool_with(leak, settings(&of_start)), pool_with(leak, settings(&other))];
+        for (index, pool) in pools.iter().enumerate() {
+            let result = job_result(&spawn_job(&runtime, pool, "leak", Duration::from_secs(3600)), "the leak");
+            if result == Ok("\"leak\"".to_string()) {
+                println!("leak {index} done");
+            }
+        }
+        println!("start {}", of_start.kept());
+        println!("other {}", other.kept());
+        return;
+    }
+    assert_child(NAME, &["leak 0 done", "leak 1 done", "leak 2 done", "start 2", "other 1"]);
 }
 
 /// Task 12B fix round 1, finding 4, as plan 2's Task 2 left it: a load of a call runtime runs inside its call, but a

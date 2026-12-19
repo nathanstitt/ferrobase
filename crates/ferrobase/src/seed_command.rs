@@ -252,7 +252,9 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
     let mut auth_inputs = auth_inputs_of(&args.data, auth, env_values, secret_keys)?;
     auth_inputs.add_package_keys(Vec::new(), restart_keys);
     let timer = crate::hook_timer(&settings);
-    let pool_settings = inputs.app.pool_settings(settings.server_code.pool(), inputs.package_config.clone())?;
+    // The command is one start with no server: its backend pool and its seed pool share one value.
+    let counts = ferrobase_js::EngineCounts::new();
+    let pool_settings = inputs.app.pool_settings(settings.server_code.pool(), inputs.package_config.clone(), &counts)?;
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
@@ -270,6 +272,7 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
         start_ms: plan.start_ms,
         limit: plan.limit,
         server_code: settings.server_code.clone(),
+        counts,
     };
     let report = run_seeds(run).await;
     let stopped = started.stop_until(Stop::Final, tokio::time::sleep(STOP_LIMIT)).await;
@@ -311,6 +314,8 @@ async fn fresh(args: &SeedArgs) -> anyhow::Result<SeedReport> {
         start_ms: plan.start_ms,
         limit: plan.limit,
         server_code: settings.server_code.clone(),
+        // A fresh run with no server: its seed pool has counts of its own.
+        counts: ferrobase_js::EngineCounts::new(),
     };
     let moved = match run_seeds(run).await {
         Ok(report) => move_in(&scratch, data).map(|()| report),
