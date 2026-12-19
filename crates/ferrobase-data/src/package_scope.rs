@@ -22,7 +22,7 @@ use rusqlite::{
 use crate::{
     authority::Authority,
     authorizer,
-    database::{CommitMark, Database, Op, QueryError, WriteClaim, WriteError, storage},
+    database::{Clock, CommitMark, Database, Op, QueryError, WriteClaim, WriteError, storage},
     expr::Expr,
     names::{CollectionName, PackageName, RowId},
     packages::PackageAccess,
@@ -184,6 +184,32 @@ impl PackageDb {
         // The layer is pushed inside the closure, which runs on the writer: the capture of the writer is not judged.
         let (_, value) = self.database.package_write(move |tx| scope.write_in(tx, work))?;
         Ok(value)
+    }
+
+    /// [`PackageDb::write`] with a step of core code first: `core` runs in the same transaction on the writer, before the
+    /// layer of the scope, and its value goes to `work`. It is for the handles that the core gives a package (the key
+    /// check of the seal handle reads and writes `_meta`, plan mail-1b, Task 3), never for the SQL of a package. An error
+    /// of `core` rolls the write back and `work` does not run.
+    ///
+    /// # Errors
+    /// The error of `core`, and the errors of [`PackageDb::write`].
+    pub fn write_after_core<P, T: Send + 'static>(
+        &self,
+        core: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<P, WriteError> + Send + 'static,
+        work: impl FnOnce(&rusqlite::Transaction<'_>, P) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<T, WriteError> {
+        let scope = self.scope.clone();
+        let (_, value) = self.database.package_write(move |tx| {
+            let first = core(tx)?;
+            scope.write_in(tx, |tx| work(tx, first))
+        })?;
+        Ok(value)
+    }
+
+    /// The clock of the database (`Options::clock`): the time of its writer and of its jobs.
+    #[must_use]
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        self.database.clock()
     }
 
     /// [`PackageDb::write`] for the call of a function (spec 8.9): it gives the sequence of the commit (`None` when the

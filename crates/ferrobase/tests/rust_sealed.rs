@@ -3,8 +3,11 @@
 //! `secrets.reset` clears them, and a start with no key file stops when one is there.
 //!
 //! W1, W2 and W5 run on a `TestAuth` server: the row is sealed with `Auth::package_seal` and written with full
-//! authority (Task 3 gives the route of `fbtest` that seals with `cx.seal()`). W1's second part, W3 and W4 run on
-//! `ferrobase-test serve` and its CLI, so that the binary gives the decls of its packages to each start path.
+//! authority. W1's second part, W3 and W4 run on `ferrobase-test serve` and its CLI, so that the binary gives the decls
+//! of its packages to each start path.
+//!
+//! Task 3 adds the key handles of the context: M1-M3 and R1 call the key routes of `fbtest` (`cx.seal()`, `cx.mac()`) on
+//! `ferrobase-test serve`; R2 runs `PackageSeal::write` on a `TestAuth` server.
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input. No failure message holds a value, a MAC or key bytes.
 #[allow(dead_code, reason = "this binary uses a part of the helpers")]
@@ -15,9 +18,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use common::{PUBLIC_URL, Server, example_copy, exit_output, ferrobase, ferrobase_test, private_dir, start_command};
+use data_encoding::BASE64URL_NOPAD;
 use ferrobase_auth::secrets::{EnvValues, KeyFit, MasterKey};
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
-use ferrobase_data::WriteError;
+use ferrobase_data::package_scope::{PackageDb, PackageScope};
+use ferrobase_data::{PackageAccess, PackageName, WriteError};
+use ferrobase_packages::package_handles::PackageSeal;
 use ferrobase_packages::rust::{PackageDecl, WrappedTable, compile_rust, wrapped_of};
 use ferrobase_pkg_fbtest::{DECL, SEALED};
 use serde_json::{Value, json};
@@ -439,4 +445,155 @@ fn a_sealed_value_needs_the_key_file() {
         .expect("no sealed value");
     drop(start(app.path(), data.path()));
     assert!(key_file.exists(), "the twin: with no sealed value the start makes a key");
+}
+
+/// `ferrobase-test serve` of [`fbtest_app`] with the token of `fbtest`, so that the package is active and its routes serve.
+fn start_active(app: &Path, data: &Path) -> Server {
+    start_command(serve(app, data).env("FERROBASE_PKG_FBTEST_TOKEN", "t1"))
+}
+
+/// The status and the JSON body (`null` for no body) of `POST <path>` with `body`.
+fn post(server: &Server, path: &str, body: &Value) -> (u16, Value) {
+    let response = match ureq::post(&format!("{}{path}", server.url)).set("Content-Type", "application/json").send_string(&body.to_string())
+    {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("the request did not reach the server: {error}"),
+    };
+    let status = response.status();
+    let text = response.into_string().expect("the body");
+    (status, if text.is_empty() { Value::Null } else { serde_json::from_str(&text).expect("a JSON body") })
+}
+
+fn b64(bytes: &[u8]) -> String {
+    BASE64URL_NOPAD.encode(bytes)
+}
+
+/// The MAC of `value` under `label`, from the route `keys/sign`.
+fn sign(server: &Server, label: &str, value: &[u8]) -> Vec<u8> {
+    let (status, body) = post(server, "/api/fbtest/keys/sign", &json!({ "label": label, "value": b64(value) }));
+    assert_eq!(status, 200, "the sign route answers 200");
+    BASE64URL_NOPAD.decode(body["mac"].as_str().expect("a mac").as_bytes()).expect("base64url")
+}
+
+/// The answer `valid` of the route `keys/verify`.
+fn verify(server: &Server, label: &str, value: &[u8], mac: &[u8]) -> bool {
+    let (status, body) = post(server, "/api/fbtest/keys/verify", &json!({ "label": label, "value": b64(value), "mac": b64(mac) }));
+    assert_eq!(status, 200, "the verify route answers 200");
+    body["valid"].as_bool().expect("a bool")
+}
+
+/// M1 `sign_and_verify`: the MAC of `token-1` verifies for the same bytes, and not for `token-2`, for a MAC with one
+/// changed byte, or for its first 31 bytes.
+#[test]
+fn sign_and_verify() {
+    let (app, data) = (fbtest_app(), private_dir());
+    let server = start_active(app.path(), data.path());
+    let mac = sign(&server, "a", b"token-1");
+    assert_eq!(mac.len(), 32, "a MAC has 32 bytes");
+    assert!(verify(&server, "a", b"token-1", &mac), "the same bytes verify");
+    assert!(!verify(&server, "a", b"token-2", &mac), "other bytes do not verify");
+    for index in [0, 17, 31] {
+        let mut changed = mac.clone();
+        changed[index] ^= 1;
+        assert!(!verify(&server, "a", b"token-1", &changed), "a MAC with one changed byte ({index}) does not verify");
+    }
+    assert!(!verify(&server, "a", b"token-1", &mac[..31]), "a MAC of 31 bytes does not verify");
+}
+
+/// M2 `labels_separate_macs`: a MAC of label `a` does not verify under label `b`. The twin is M1 (label `a` verifies).
+#[test]
+fn labels_separate_macs() {
+    let (app, data) = (fbtest_app(), private_dir());
+    let server = start_active(app.path(), data.path());
+    let mac = sign(&server, "a", b"token-1");
+    assert!(verify(&server, "a", b"token-1", &mac), "the positive control: label a verifies");
+    assert!(!verify(&server, "b", b"token-1", &mac), "the MAC of label a does not verify under label b");
+    assert!(sign(&server, "b", b"token-1") != mac, "the two labels give two MACs");
+}
+
+/// M3 `the_route_seals_a_row_that_rotates`: the route `keys/store` seals a row through `cx.seal()`; W1's rotation (the
+/// CLI through the socket of the server) seals it again, and the route `keys/open` opens it with the new key.
+#[test]
+fn the_route_seals_a_row_that_rotates() {
+    let (app, data) = (fbtest_app(), private_dir());
+    let server = start_active(app.path(), data.path());
+    let stored = post(&server, "/api/fbtest/keys/store", &json!({ "id": "s1", "aad": b64(b"aad-1"), "value": b64(PLAIN) }));
+    assert_eq!(stored.0, 204, "the route stores the row");
+    let first = key_of(data.path());
+    let (aad, value) = sealed_row(data.path());
+    assert!(aad == b"aad-1", "the row has its aad");
+    assert!(opens(&first, &aad, &value.expect("a value")), "the route sealed the row with the package key");
+    let rotated = cli(data.path(), &["rotate-master-key"]);
+    assert_eq!(rotated["ok"], true, "{rotated}");
+    let second = key_of(data.path());
+    let (aad, value) = sealed_row(data.path());
+    let value = value.expect("a value");
+    assert!(opens(&second, &aad, &value), "the rotation sealed the row again");
+    assert!(!opens(&first, &aad, &value), "the old key does not open it");
+    let (status, body) = post(&server, "/api/fbtest/keys/open", &json!({ "label": "sealed", "aad": b64(&aad), "sealed": b64(&value) }));
+    assert_eq!(status, 200, "cx.seal() opens the row after the rotation");
+    assert!(body["value"].as_str() == Some(b64(PLAIN).as_str()), "the plain value comes back");
+}
+
+/// R1 (ruling R10): a value that `keys/seal` sealed before a rotation, and that `keys/store` writes after the rotation
+/// committed, is refused (`open_failed`), and no row is stored. The twin: a value sealed and stored with no rotation
+/// between is stored and opens with the key.
+#[test]
+fn a_seal_from_before_a_rotation_is_not_stored() {
+    let (app, data) = (fbtest_app(), private_dir());
+    let server = start_active(app.path(), data.path());
+    let seal = |server: &Server| -> String {
+        let (status, body) =
+            post(server, "/api/fbtest/keys/seal", &json!({ "label": "sealed", "aad": b64(b"aad-1"), "value": b64(PLAIN) }));
+        assert_eq!(status, 200, "the seal route answers 200");
+        body["sealed"].as_str().expect("a sealed value").to_owned()
+    };
+    let early = seal(&server);
+    let rotated = cli(data.path(), &["rotate-master-key"]);
+    assert_eq!(rotated["ok"], true, "{rotated}");
+    let (status, body) = post(&server, "/api/fbtest/keys/store", &json!({ "id": "s1", "aad": b64(b"aad-1"), "sealed": early }));
+    assert_eq!((status, body["error"]["code"].as_str()), (400, Some("open_failed")), "a seal of the old key is refused");
+    let count: i64 = database(data.path()).query_row("SELECT count(*) FROM _fbtest_sealed", [], |row| row.get(0)).expect("a count");
+    assert_eq!(count, 0, "no stale row is stored");
+
+    let now = seal(&server);
+    let (status, _) = post(&server, "/api/fbtest/keys/store", &json!({ "id": "s1", "aad": b64(b"aad-1"), "sealed": now }));
+    assert_eq!(status, 204, "the twin: a seal with no rotation before its write is stored");
+    let (aad, value) = sealed_row(data.path());
+    assert!(opens(&key_of(data.path()), &aad, &value.expect("a value")), "the twin row opens with the key");
+}
+
+/// R2 (ruling R10): `PackageSeal::write` reads the key in its transaction and checks it against the key check of the
+/// database. A key that was swapped in and never committed (as after a rotation whose commit failed) is refused, and
+/// nothing is stored. The twin: with the key of the database the write stores a row that opens with it.
+#[tokio::test]
+async fn a_key_that_does_not_fit_the_database_seals_nothing() {
+    let auth = sealed_server(wrapped_of(&DECL)).await;
+    let package = PackageName::parse("fbtest").expect("a name");
+    let scope = PackageScope {
+        package: package.clone(),
+        private_tables: ["_fbtest_sealed".to_owned()].into(),
+        access: Arc::new(PackageAccess::new(Default::default())),
+    };
+    let db = PackageDb::new(auth.database().clone(), scope);
+    let seal = PackageSeal::new(package, auth.auth().clone());
+    let store = |id: &'static str| {
+        seal.write(&db, move |tx, keys| {
+            let sealed = keys.seal("sealed", b"aad-1", PLAIN).map_err(|error| WriteError::Storage(error.to_string()))?;
+            tx.execute(
+                "INSERT INTO _fbtest_sealed (id, aad, value) VALUES (?1, ?2, ?3)",
+                rusqlite::params![id, b"aad-1".as_slice(), sealed],
+            )?;
+            Ok(())
+        })
+    };
+    store("s1").expect("the twin: the key of the database stores a row");
+    let rows_before = rows(&auth);
+    assert_eq!(rows_before.len(), 1);
+    assert!(opens(&auth.auth().master(), b"aad-1", rows_before[0].2.as_deref().expect("a value")), "the twin row opens with the key");
+
+    auth.auth().swap_master_key(other_key(9));
+    let refused = store("s2");
+    assert!(matches!(&refused, Err(WriteError::Storage(message)) if message.contains("other_key")), "a key that does not fit is refused");
+    assert!(rows(&auth) == rows_before, "nothing is stored");
 }

@@ -679,6 +679,10 @@ pub enum PackageKeyError {
     /// The system gives no random bytes or a key cannot be made.
     #[error("storage")]
     Storage,
+    /// The master key that the write transaction read does not fit the key check of the database: a rotation changed
+    /// the key and did not commit. Nothing is sealed.
+    #[error("other_key")]
+    OtherKey,
 }
 
 /// The HKDF label text of a package sub-key. The package name comes from the context, never from the package's own
@@ -1502,16 +1506,55 @@ fn has_keyed_rows(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
     Ok(false)
 }
 
-impl crate::service::Auth {
-    /// Seals `plain` with the wrap key of (`package`, `label`). The associated data is the table text `pkg` and `aad`, so
-    /// a value opens only with the same package, label and `aad`.
+/// Seals `plain` with the wrap key of (`package`, `label`) of `master`; the associated data is `associated("pkg", aad)`.
+fn seal_package(master: &MasterKey, package: &str, label: &str, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, PackageKeyError> {
+    let wrap = master.package_wrap(package, label)?;
+    wrap.seal(PACKAGE_TABLE, aad, plain).map_err(|_| PackageKeyError::Storage)
+}
+
+/// Opens a value of [`seal_package`].
+fn open_package(master: &MasterKey, package: &str, label: &str, aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, PackageKeyError> {
+    let wrap = master.package_wrap(package, label)?;
+    wrap.open(PACKAGE_TABLE, aad, sealed).map_err(|_| PackageKeyError::OpenFailed)
+}
+
+/// The master key that one write transaction read on the writer and checked against the key check of its database (plan
+/// mail-1b, ruling R10 of Task 3). A rotation changes the key on the writer, so a value that this key seals in that
+/// transaction fits the key that commits with it. Use it only in the transaction that gave it.
+#[derive(Clone)]
+pub struct BoundKey(std::sync::Arc<MasterKey>);
+
+impl BoundKey {
+    /// Seals `plain` as [`Auth::package_seal`](crate::service::Auth::package_seal) does, with the key of the transaction.
     ///
     /// # Errors
     ///
     /// `InvalidLabel` for a label that is not allowed; `Storage` when the system gives no random bytes.
     pub fn package_seal(&self, package: &str, label: &str, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, PackageKeyError> {
-        let wrap = self.master().package_wrap(package, label)?;
-        wrap.seal(PACKAGE_TABLE, aad, plain).map_err(|_| PackageKeyError::Storage)
+        seal_package(&self.0, package, label, aad, plain)
+    }
+
+    /// Opens a value as [`Auth::package_open`](crate::service::Auth::package_open) does, with the key of the transaction:
+    /// a value that a replaced key sealed does not open.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidLabel` for a label that is not allowed; `OpenFailed` when the value does not open with this key.
+    pub fn package_open(&self, package: &str, label: &str, aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, PackageKeyError> {
+        open_package(&self.0, package, label, aad, sealed)
+    }
+}
+
+impl crate::service::Auth {
+    /// Seals `plain` with the wrap key of (`package`, `label`). The associated data is the table text `pkg` and `aad`, so
+    /// a value opens only with the same package, label and `aad`. The key is the key of now: a value to store is sealed
+    /// with [`Auth::bound_key`](crate::service::Auth::bound_key) in its write transaction.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidLabel` for a label that is not allowed; `Storage` when the system gives no random bytes.
+    pub fn package_seal(&self, package: &str, label: &str, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, PackageKeyError> {
+        seal_package(&self.master(), package, label, aad, plain)
     }
 
     /// Opens a value of [`Auth::package_seal`](crate::service::Auth::package_seal).
@@ -1521,8 +1564,23 @@ impl crate::service::Auth {
     /// `InvalidLabel` for a label that is not allowed; `OpenFailed` when the value was changed, is shorter than a nonce
     /// and a tag, or was sealed for another package, label or `aad`.
     pub fn package_open(&self, package: &str, label: &str, aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, PackageKeyError> {
-        let wrap = self.master().package_wrap(package, label)?;
-        wrap.open(PACKAGE_TABLE, aad, sealed).map_err(|_| PackageKeyError::OpenFailed)
+        open_package(&self.master(), package, label, aad, sealed)
+    }
+
+    /// The master key of a keyed write, read in its write transaction `tx` on the writer, as the core keyed writes do:
+    /// the key check of the database (`_meta`) is written when it is missing and compared when it is there, so a key
+    /// that a rotation swapped in and did not commit is refused.
+    ///
+    /// # Errors
+    ///
+    /// `OtherKey` when the key does not fit the key check (nothing is written); `Storage` for a database error.
+    pub fn bound_key(&self, tx: &rusqlite::Connection) -> Result<BoundKey, PackageKeyError> {
+        let master = self.master();
+        master.binding().write(tx).map_err(|error| match error {
+            BindError::OtherKey => PackageKeyError::OtherKey,
+            BindError::Database(_) => PackageKeyError::Storage,
+        })?;
+        Ok(BoundKey(master))
     }
 
     /// The keyed hash of `bytes` with the hash key of (`package`, `label`).

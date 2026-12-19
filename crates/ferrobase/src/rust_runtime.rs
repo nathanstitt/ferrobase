@@ -21,6 +21,7 @@ use ferrobase_listen::{ConnThrottle, MailTls, TlsMode};
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_channels::{ChannelPublisher, PackageChannels, RustChannel, check_channels};
 use ferrobase_packages::package_data::{CodeSource, DataParts, EntryOwner, EntryReader, EntrySource, EntryValues, decl_values};
+use ferrobase_packages::package_handles::{PackageMac, PackageSeal};
 use ferrobase_packages::package_rpc::{RustFunction, check_functions};
 use ferrobase_packages::package_tls::PackageTls;
 use ferrobase_packages::rust::{ListenerTls, PackageDecl, full_key};
@@ -704,6 +705,8 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                 plain,
             )
             .with_auth(PackageAuth::new(auth.clone()))
+            .with_seal(PackageSeal::new(package.name.clone(), auth.clone()))
+            .with_mac(PackageMac::new(package.name.clone(), auth.clone()))
             .with_data(DataParts {
                 database: database.clone(),
                 access: access.clone(),

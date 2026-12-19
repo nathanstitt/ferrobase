@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::seed::{SeedSource, seed_row_id};
-use ferrobase_data::{CollectionName, Database, PackageName, User, WriteError};
+use ferrobase_data::{Clock, CollectionName, Database, PackageName, User, WriteError};
 use ferrobase_js::seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs};
 use ferrobase_js::{PackageSecretError, PackageSecrets, Pool, RegistryAnswer, RegistryError, RegistryValue};
 use zeroize::Zeroizing;
@@ -20,6 +20,7 @@ use crate::manifest::ManifestError;
 use crate::package_auth::PackageAuth;
 use crate::package_channels::{PackageChannels, RustChannel};
 use crate::package_data::{DataParts, EntryCache, PackageChanges, PackageData, PackageFiles};
+use crate::package_handles::{PackageMac, PackageSeal};
 use crate::package_rpc::RustFunction;
 use crate::package_tls::PackageTls;
 use crate::rust::{PackageDecl, compile_rust};
@@ -137,6 +138,8 @@ pub struct PackageContext {
     bound: Mutex<BTreeMap<String, BoundListener>>,
     tls: Option<PackageTls>,
     channels: Option<PackageChannels>,
+    seal: Option<PackageSeal>,
+    mac: Option<PackageMac>,
 }
 
 /// A bound listener of a TLS mode: its sockets, its mode, its TLS configuration and its throttle. A listener that the
@@ -176,6 +179,8 @@ impl PackageContext {
             bound: Mutex::default(),
             tls: None,
             channels: None,
+            seal: None,
+            mac: None,
         }
     }
 
@@ -681,5 +686,39 @@ impl PackageContext {
     #[must_use]
     pub fn channels(&self) -> Option<&PackageChannels> {
         self.channels.as_ref()
+    }
+}
+
+impl PackageContext {
+    /// The same context with the seal handle of the package.
+    #[must_use]
+    pub fn with_seal(mut self, seal: PackageSeal) -> PackageContext {
+        self.seal = Some(seal);
+        self
+    }
+
+    /// The seal handle of the package (ruling 6), `None` when the binary gave none.
+    #[must_use]
+    pub fn seal(&self) -> Option<&PackageSeal> {
+        self.seal.as_ref()
+    }
+
+    /// The same context with the keyed hash handle of the package.
+    #[must_use]
+    pub fn with_mac(mut self, mac: PackageMac) -> PackageContext {
+        self.mac = Some(mac);
+        self
+    }
+
+    /// The keyed hash handle of the package (ruling 6), `None` when the binary gave none.
+    #[must_use]
+    pub fn mac(&self) -> Option<&PackageMac> {
+        self.mac.as_ref()
+    }
+
+    /// The clock of the database (ruling 13): the same time as its writer and its jobs.
+    #[must_use]
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        self.db.clock()
     }
 }

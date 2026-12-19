@@ -438,6 +438,12 @@ const ENTRIES: &[(&str, Bound)] = &[
             "`package_scope::write` for the call of a function of a Rust package, with the claim of the call (no write commits after the call ended) and the commit sequence: the same system write under the statement layer of its scope",
         ),
     ),
+    (
+        "package_scope::write_after_core",
+        Bound::Unruled(
+            "`package_scope::write` with a step of core code before the statement layer (the key check of the seal handle of a package, plan mail-1b, Task 3); the work of the package runs under the layer",
+        ),
+    ),
     ("database::Database::user_changes_again", Bound::NoRows),
     (
         "database::Database::auth_read",

@@ -291,6 +291,33 @@ async fn a_context_with_no_auth_gives_none() {
     assert_eq!(refused, Err(BasicRefusal::Invalid));
 }
 
+/// C1 `no_key_handles_without_auth` (plan mail-1b, Task 3): a context with no `with_seal` and no `with_mac` gives no key
+/// handle; its clock is the clock of its database (a test clock at 1000 gives 1000).
+#[test]
+fn no_key_handles_without_auth() {
+    let dir = tempfile::tempdir().expect("dir");
+    let options = Options { clock: Arc::new(ferrobase_data::TestClock::at(1000)), ..Options::default() };
+    let database = Database::open(&dir.path().join("clocked"), Schema::default(), options).expect("open");
+    let package = PackageName::parse("demo").expect("name");
+    let scope = PackageScope {
+        package: package.clone(),
+        private_tables: Default::default(),
+        access: Arc::new(PackageAccess::new(BTreeMap::new())),
+    };
+    let cx = PackageContext::new(
+        package,
+        PackageDb::new(Arc::new(database), scope),
+        Arc::new(|| None),
+        BTreeMap::new(),
+        Arc::new(Secrets),
+        BTreeMap::new(),
+    );
+    assert!(cx.seal().is_none(), "no seal handle was given");
+    assert!(cx.mac().is_none(), "no keyed hash handle was given");
+    assert_eq!(cx.clock().now_ms(), 1000, "the clock of the database");
+    assert_eq!(cx.db().clock().now_ms(), 1000, "PackageDb::clock is the clock of the database");
+}
+
 struct Admit;
 
 impl ConnThrottle for Admit {
