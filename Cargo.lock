@@ -96,6 +96,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloc-no-stdlib"
+version = "2.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
+dependencies = [
+ "alloc-no-stdlib",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -615,6 +630,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "brotli-decompressor"
+version = "5.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
+]
+
+[[package]]
 name = "bstr"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -667,6 +692,20 @@ name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+dependencies = [
+ "bytemuck_derive",
+]
+
+[[package]]
+name = "bytemuck_derive"
+version = "1.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "byteorder"
@@ -694,6 +733,15 @@ checksum = "4dde6d05e75a31ec9610eb6446a6f0a10dd30ff5100d720fee4c7c7a9008b5ba"
 dependencies = [
  "bytes",
  "serde",
+]
+
+[[package]]
+name = "caseless"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b6fd507454086c8edfd769ca6ada439193cdb209c7681712ef6275cccbfe5d8"
+dependencies = [
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -851,6 +899,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "color"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ec7c5eb7a16992b1904d76c517d170ab353b0e0b3d5a0c81a8a0cd1037893cf"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "color_quant"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -897,6 +954,23 @@ dependencies = [
  "serde",
  "static_assertions",
  "zmij",
+]
+
+[[package]]
+name = "comrak"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc179d5a9febc067dc026c37f750662d63cafa8f35ebe6ff797acb44d38e195f"
+dependencies = [
+ "caseless",
+ "entities",
+ "finl_unicode",
+ "memchr-n",
+ "phf 0.14.0",
+ "phf_codegen 0.14.0",
+ "rustc-hash",
+ "smallvec",
+ "typed-arena",
 ]
 
 [[package]]
@@ -959,6 +1033,15 @@ name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
+name = "core_maths"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77745e017f5edba1a9c1d854f6f3a52dac8a12dd5af5d2f54aecf61e43d80d30"
+dependencies = [
+ "libm",
+]
 
 [[package]]
 name = "cow-utils"
@@ -1424,10 +1507,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
+name = "encoding_rs"
+version = "0.8.44"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89253175e704ab869b04f9db224d38630e0211a53841a79181deae0889e169f5"
+dependencies = [
+ "cfg-if",
+ "core_detect",
+ "multiversion_no_op",
+ "rustversion",
+ "scopeguard",
+ "simdutf8",
+]
+
+[[package]]
 name = "endian-type"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "869b0adbda23651a9c5c0c3d270aac9fcb52e8622a8f2b17e57802d7791962f2"
+
+[[package]]
+name = "entities"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5320ae4c3782150d900b79807611a59a99fc9a1d61d686faafc24b93fc8d7ca"
 
 [[package]]
 name = "equivalent"
@@ -1450,6 +1553,15 @@ name = "escape-simd"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0440157235aa4badd45ea073af8de2ba44ffead74bf8a7833b215533c36f08e"
+
+[[package]]
+name = "euclid"
+version = "0.22.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1a05365e3b1c6d1650318537c7460c6923f1abdd272ad6842baa2b509957a06"
+dependencies = [
+ "num-traits",
+]
 
 [[package]]
 name = "event-listener"
@@ -1513,6 +1625,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
 dependencies = [
  "simd-adler32",
+]
+
+[[package]]
+name = "fearless_simd"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
+
+[[package]]
+name = "fearless_simd_macros"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e91d94c6885390b81782d7ee60fd6583b33907333a8b340de25ccf468353315"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1738,6 +1867,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrobase-convert"
+version = "0.0.1"
+dependencies = [
+ "ferrobase-convert",
+ "omnidoc",
+ "omnidoc-docx",
+ "omnidoc-xlsx",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "ferrobase-data"
 version = "0.0.1"
 dependencies = [
@@ -1932,7 +2075,7 @@ dependencies = [
  "getrandom 0.4.3",
  "jiff",
  "percent-encoding",
- "quick-xml",
+ "quick-xml 0.42.0",
  "rusqlite",
  "serde_json",
  "sha2",
@@ -2161,6 +2304,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
+name = "finl_unicode"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09ded33109e99472f809cb7495544506eea45e366725dacf2a383e184f660456"
+
+[[package]]
 name = "fixedbitset"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2203,6 +2352,37 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
+name = "font-types"
+version = "0.12.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "835ae9d781464a79026cde387f9cbc650c9a4909d7cf7e658b127e3c35d2f35d"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
+name = "fontconfig-parser"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371ed091fc542446597d799cc6fe2839f763edd49b89208b4cad2973674452dd"
+dependencies = [
+ "roxmltree",
+]
+
+[[package]]
+name = "fontdb"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "457e789b3d1202543297a350643cf459f836cade38934e7a4cf6a39e7cde2905"
+dependencies = [
+ "fontconfig-parser",
+ "log",
+ "slotmap",
+ "tinyvec",
+ "ttf-parser",
+]
 
 [[package]]
 name = "form_urlencoded"
@@ -2390,6 +2570,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b83c778dfa203a4d6e56e6669997027f9ff599f84068cb77b1384f4f2a6628b"
 
 [[package]]
+name = "glifo"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ae2e3b09ea1cc45c994a405e4d4154901d4caa867d3e1be3a02be641f62fefa"
+dependencies = [
+ "bytemuck",
+ "foldhash 0.2.0",
+ "hashbrown 0.17.2",
+ "log",
+ "peniko",
+ "skrifa 0.49.0",
+ "smallvec",
+ "vello_common",
+]
+
+[[package]]
 name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2437,6 +2633,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "guillotiere"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b17e70c989c36bad147b27a58d148c0741c51448aa5653436547323e524d0ab"
+dependencies = [
+ "euclid",
+]
+
+[[package]]
 name = "h2"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2462,6 +2667,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c7ed2f2edad8a14c8186b847909a41fbb9c3eafa44f88bd891114ed5019da09"
 dependencies = [
  "hashbrown 0.16.1",
+]
+
+[[package]]
+name = "harfrust"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d29463af2039b1bd7ccf60cb9f11fafbfe14b18ab6fb1790dab57aba456e155f"
+dependencies = [
+ "bitflags",
+ "bytemuck",
+ "read-fonts 0.47.0",
+ "smallvec",
+ "yoke",
 ]
 
 [[package]]
@@ -2533,6 +2751,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "hayro-ccitt"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adbed896e99325bc312778bb9c9c289d795d51c12775c44dd5e4352f679c7e46"
+
+[[package]]
+name = "hayro-jbig2"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb5c7f3a4eb551c2bb7fa16e268f728d4bc2a5c9b090554b8dc0ee2503fb5840"
+dependencies = [
+ "fearless_simd",
+ "hayro-ccitt",
+ "image",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2597,6 +2832,17 @@ dependencies = [
  "rustc-hash",
  "serde",
  "triomphe",
+]
+
+[[package]]
+name = "html5ever"
+version = "0.40.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130"
+dependencies = [
+ "log",
+ "markup5ever",
+ "memchr",
 ]
 
 [[package]]
@@ -3251,6 +3497,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kurbo"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d81955189231c3ba88324091588384f55ff31b2b651958892675a852cc0237ed"
+dependencies = [
+ "arrayvec",
+ "euclid",
+ "polycool",
+ "smallvec",
+]
+
+[[package]]
 name = "lazy-regex"
 version = "3.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3303,7 +3561,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "url",
- "webpki-roots",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -3321,6 +3579,12 @@ dependencies = [
  "cfg-if",
  "windows-link",
 ]
+
+[[package]]
+name = "libm"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libsqlite3-sys"
@@ -3376,6 +3640,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "linebender_resource_handle"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3401,6 +3671,17 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "markup5ever"
+version = "0.40.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ab3dc68ac4a0f5719e560136778c1ee716e296030d75dbd4484e37e39e3a842"
+dependencies = [
+ "log",
+ "tendril",
+ "web_atoms",
+]
 
 [[package]]
 name = "matchers"
@@ -3438,6 +3719,16 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "memchr-n"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f48c6352cc1185740af256ccc396af598d2366bfd90a34f5afe48744bf06a5b5"
+dependencies = [
+ "fearless_simd",
+ "fearless_simd_macros",
+]
 
 [[package]]
 name = "memoffset"
@@ -3507,6 +3798,12 @@ dependencies = [
  "num-traits",
  "pxfm",
 ]
+
+[[package]]
+name = "multiversion_no_op"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "new_debug_unreachable"
@@ -3856,6 +4153,368 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7"
 dependencies = [
  "asn1-rs",
+]
+
+[[package]]
+name = "omnidoc"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "base64 0.22.1",
+ "comrak",
+ "finl_unicode",
+ "image",
+ "image-webp",
+ "omnidoc-cfb",
+ "omnidoc-content",
+ "omnidoc-css",
+ "omnidoc-docx",
+ "omnidoc-font",
+ "omnidoc-heif",
+ "omnidoc-html",
+ "omnidoc-layout",
+ "omnidoc-layout-css",
+ "omnidoc-layout-font",
+ "omnidoc-layout-paint",
+ "omnidoc-pdf",
+ "omnidoc-pdfwrite",
+ "omnidoc-raster",
+ "omnidoc-render",
+ "omnidoc-resource",
+ "omnidoc-svg",
+ "omnidoc-svg-draw",
+ "omnidoc-xls",
+ "omnidoc-xlsx",
+ "omnidoc-xml",
+ "omnidoc-zip",
+ "png",
+ "regex",
+ "sha2",
+ "thiserror",
+ "tracing",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "omnidoc-cfb"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "omnidoc-xml",
+ "thiserror",
+]
+
+[[package]]
+name = "omnidoc-content"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "omnidoc-pdf",
+ "omnidoc-render",
+ "tracing",
+]
+
+[[package]]
+name = "omnidoc-css"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "libm",
+ "omnidoc-render",
+ "tracing",
+]
+
+[[package]]
+name = "omnidoc-docx"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "omnidoc-xml",
+ "omnidoc-zip",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "omnidoc-filter"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "thiserror",
+]
+
+[[package]]
+name = "omnidoc-filtereffects"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "omnidoc-xml",
+]
+
+[[package]]
+name = "omnidoc-font"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "brotli-decompressor",
+ "miniz_oxide 0.8.9",
+ "omnidoc-content",
+ "omnidoc-pdf",
+ "omnidoc-render",
+ "png",
+ "skrifa 0.50.0",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "omnidoc-heif"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "omnidoc-hevc",
+ "thiserror",
+]
+
+[[package]]
+name = "omnidoc-hevc"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "omnidoc-html"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "html5ever",
+ "omnidoc-css",
+ "omnidoc-xml",
+ "thiserror",
+]
+
+[[package]]
+name = "omnidoc-inline"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "harfrust",
+ "omnidoc-font",
+ "omnidoc-layout-font",
+ "omnidoc-render",
+ "tracing",
+ "unicode-bidi",
+]
+
+[[package]]
+name = "omnidoc-layout"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "omnidoc-filtereffects",
+ "omnidoc-font",
+ "omnidoc-render",
+]
+
+[[package]]
+name = "omnidoc-layout-css"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "gif",
+ "image-webp",
+ "omnidoc-css",
+ "omnidoc-filtereffects",
+ "omnidoc-font",
+ "omnidoc-heif",
+ "omnidoc-html",
+ "omnidoc-inline",
+ "omnidoc-layout",
+ "omnidoc-layout-font",
+ "omnidoc-render",
+ "omnidoc-resource",
+ "omnidoc-svg",
+ "omnidoc-svg-draw",
+ "omnidoc-xml",
+ "png",
+ "thiserror",
+ "tracing",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "omnidoc-layout-font"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "fontconfig-parser",
+ "fontdb",
+ "omnidoc-css",
+ "omnidoc-font",
+ "omnidoc-render",
+ "omnidoc-resource",
+ "omnidoc-xml",
+ "tracing",
+]
+
+[[package]]
+name = "omnidoc-layout-paint"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "omnidoc-filtereffects",
+ "omnidoc-font",
+ "omnidoc-layout",
+ "omnidoc-raster",
+ "omnidoc-render",
+ "omnidoc-svg-filter",
+ "tracing",
+]
+
+[[package]]
+name = "omnidoc-pdf"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "aes",
+ "md-5",
+ "omnidoc-filter",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "omnidoc-pdfwrite"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "omnidoc-font",
+ "omnidoc-layout",
+ "omnidoc-layout-paint",
+ "omnidoc-render",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "omnidoc-raster"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "hayro-jbig2",
+ "libm",
+ "omnidoc-content",
+ "omnidoc-font",
+ "omnidoc-pdf",
+ "omnidoc-render",
+ "thiserror",
+ "tracing",
+ "vello_cpu",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "omnidoc-render"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "libm",
+ "tracing",
+]
+
+[[package]]
+name = "omnidoc-resource"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "thiserror",
+ "ureq 2.12.1",
+]
+
+[[package]]
+name = "omnidoc-svg"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "libm",
+ "omnidoc-css",
+ "omnidoc-filtereffects",
+ "omnidoc-raster",
+ "omnidoc-render",
+ "omnidoc-svg-filter",
+ "omnidoc-xml",
+ "quick-xml 0.42.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "omnidoc-svg-draw"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "libm",
+ "omnidoc-inline",
+ "omnidoc-layout",
+ "omnidoc-layout-font",
+ "omnidoc-render",
+ "omnidoc-svg",
+ "omnidoc-svg-filter",
+ "tracing",
+]
+
+[[package]]
+name = "omnidoc-svg-filter"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "libm",
+ "omnidoc-render",
+]
+
+[[package]]
+name = "omnidoc-xls"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "encoding_rs",
+ "omnidoc-cfb",
+ "omnidoc-xlsx",
+ "thiserror",
+]
+
+[[package]]
+name = "omnidoc-xlsx"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "omnidoc-xml",
+ "omnidoc-zip",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "omnidoc-xml"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "libm",
+ "quick-xml 0.42.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "thiserror",
+]
+
+[[package]]
+name = "omnidoc-zip"
+version = "0.0.0"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "thiserror",
 ]
 
 [[package]]
@@ -4462,7 +5121,7 @@ dependencies = [
  "cssparser",
  "log",
  "phf 0.11.3",
- "phf_codegen",
+ "phf_codegen 0.11.3",
  "precomputed-hash",
  "rustc-hash",
  "serde",
@@ -4549,6 +5208,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "peniko"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "839c8299360d2e998bdb106dc0a6cd71dcc5f4df51df1b620361bf50e283cca6"
+dependencies = [
+ "bytemuck",
+ "color",
+ "kurbo",
+ "linebender_resource_handle",
+ "smallvec",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4617,6 +5289,16 @@ checksum = "aef8048c789fa5e851558d709946d6d79a8ff88c0440c587967f8e94bfb1216a"
 dependencies = [
  "phf_generator 0.11.3",
  "phf_shared 0.11.3",
+]
+
+[[package]]
+name = "phf_codegen"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b585a510fb76fdebead6897982ef2a03a21d8e6cbcca904999742a4afc6ffe"
+dependencies = [
+ "phf_generator 0.14.0",
+ "phf_shared 0.14.0",
 ]
 
 [[package]]
@@ -4808,6 +5490,15 @@ checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
 dependencies = [
  "cpufeatures 0.3.1",
  "universal-hash",
+]
+
+[[package]]
+name = "polycool"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50596ddc09eb5ad5f75cacd40209568e66df71baf86e1499a0e99c4cff12a5a6"
+dependencies = [
+ "arrayvec",
 ]
 
 [[package]]
@@ -5026,6 +5717,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5170,6 +5870,34 @@ dependencies = [
  "time",
  "x509-parser",
  "yasna",
+]
+
+[[package]]
+name = "read-fonts"
+version = "0.46.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bdaa4fffe9ff3ca2c353fa9729792805b9b3e324695ff5a081f860612e81b330"
+dependencies = [
+ "bytemuck",
+ "foldhash 0.2.0",
+ "font-types",
+ "once_cell",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
+name = "read-fonts"
+version = "0.47.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
+dependencies = [
+ "bytemuck",
+ "foldhash 0.2.0",
+ "font-types",
+ "once_cell",
+ "smallvec",
+ "yoke",
 ]
 
 [[package]]
@@ -5892,6 +6620,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "rquickjs"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6533,10 +7270,45 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
+name = "skrifa"
+version = "0.49.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7459fb60888ad9a5f367dd293fa2fb9df142cb451aa6bfd6cd66a7d6a9b739d"
+dependencies = [
+ "bytemuck",
+ "once_cell",
+ "read-fonts 0.46.0",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
+name = "skrifa"
+version = "0.50.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e85ba678a6023a063d0a78c8770f1c166674ef46af13523d05eff67430f79dfe"
+dependencies = [
+ "bytemuck",
+ "once_cell",
+ "read-fonts 0.47.0",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "slotmap"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038"
+dependencies = [
+ "version_check",
+]
 
 [[package]]
 name = "smallvec"
@@ -6625,6 +7397,30 @@ name = "str_indices"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d08889ec5408683408db66ad89e0e1f93dff55c73a4ccc71c427d5b277ee47e6"
+
+[[package]]
+name = "string_cache"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffa8a5dbe8b3f0bbe29d4c3225daafaeead63afdc1b65fc4c01a1384166038e6"
+dependencies = [
+ "new_debug_unreachable",
+ "parking_lot",
+ "phf_shared 0.14.0",
+ "precomputed-hash",
+]
+
+[[package]]
+name = "string_cache_codegen"
+version = "0.11.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "928dcdf75e47626b3617a976ec205d9f057584c371c1f23b782129268d0e6edc"
+dependencies = [
+ "phf_generator 0.14.0",
+ "phf_shared 0.14.0",
+ "proc-macro2",
+ "quote",
+]
 
 [[package]]
 name = "string_enum"
@@ -7482,6 +8278,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tendril"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5fed54709c5b3a53d09bb1c113ea4f5ceafd1e772ddcb0030a82e1d56c087b08"
+dependencies = [
+ "new_debug_unreachable",
+]
+
+[[package]]
 name = "termcolor"
 version = "1.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7853,6 +8658,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ttf-parser"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
+dependencies = [
+ "core_maths",
+]
+
+[[package]]
 name = "tungstenite"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7867,6 +8681,12 @@ dependencies = [
  "sha1 0.10.7",
  "thiserror",
 ]
+
+[[package]]
+name = "typed-arena"
+version = "2.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6af6ae20167a9ece4bcb41af5b80f8a1f1df981f6391189ce00fd257af04126a"
 
 [[package]]
 name = "typedmap"
@@ -7894,6 +8714,12 @@ name = "unarray"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
+
+[[package]]
+name = "unicode-bidi"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
 
 [[package]]
 name = "unicode-id-start"
@@ -7957,9 +8783,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02d1a66277ed75f640d608235660df48c8e3c19f3b4edb6a263315626cc3c01d"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "log",
  "once_cell",
+ "rustls",
+ "rustls-pki-types",
  "url",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -7975,7 +8805,7 @@ dependencies = [
  "rustls-pki-types",
  "ureq-proto",
  "utf8-zero",
- "webpki-roots",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -8074,6 +8904,36 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
+name = "vello_common"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d9447018538224861c1bd825471dcc67ffa973c97de666bf6296b72dbb2f166"
+dependencies = [
+ "bytemuck",
+ "fearless_simd",
+ "fearless_simd_macros",
+ "guillotiere",
+ "log",
+ "peniko",
+ "smallvec",
+ "thiserror",
+]
+
+[[package]]
+name = "vello_cpu"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d6b3db720c5d3aa8783cb1c042d8a77142df70bd0f742dc9005f6d6efe33ebf"
+dependencies = [
+ "bytemuck",
+ "fearless_simd",
+ "fearless_simd_macros",
+ "glifo",
+ "hashbrown 0.17.2",
+ "vello_common",
+]
 
 [[package]]
 name = "version-ranges"
@@ -8233,12 +9093,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "web_atoms"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7572660c8890448ba236b7376f27e389c6a7e1c70195622faced601f855c0ada"
+dependencies = [
+ "phf 0.14.0",
+ "phf_codegen 0.14.0",
+ "string_cache",
+ "string_cache_codegen",
+]
+
+[[package]]
 name = "webpki-root-certs"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "0.26.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
+dependencies = [
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

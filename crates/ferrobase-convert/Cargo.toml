@@ -1,0 +1,28 @@
+[package]
+name = "ferrobase-convert"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# The test operations of the worker (a worker that passes a limit on purpose). A production binary has none.
+test-support = []
+
+# Task 2 adds `nix` (`resource`), `tempfile`, `tracing`, and `tracing-subscriber` (`registry`) with the worker that
+# uses them; a dependency that nothing uses is a warning that the build denies.
+[dependencies]
+omnidoc.workspace = true
+omnidoc-docx.workspace = true
+omnidoc-xlsx.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "sync", "time"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+# Names the workspace entry, as `ferrobase-sync` does. Task 2 makes `ferrobase` depend on this crate.
+ferrobase-convert = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

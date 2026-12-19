@@ -78,6 +78,12 @@ serde_path_to_error = "0.1.20"
 proptest = "1"
 axum = { version = "0.8", features = ["ws"] }
 tempfile = "3"
+# The document converter of `ferrobase-convert`, from its git source at one commit. Only `ferrobase-convert` and the
+# tests of `ferrobase` name these crates. When a `deny.toml` is added, it must list the source in `[sources] allow-git`.
+omnidoc = { git = "https://github.com/nathanstitt/omnidoc", rev = "370e465b25368d55779c4b9b9f88bc5fc99d1c7d" }
+omnidoc-docx = { git = "https://github.com/nathanstitt/omnidoc", rev = "370e465b25368d55779c4b9b9f88bc5fc99d1c7d" }
+omnidoc-xlsx = { git = "https://github.com/nathanstitt/omnidoc", rev = "370e465b25368d55779c4b9b9f88bc5fc99d1c7d" }
+ferrobase-convert = { path = "crates/ferrobase-convert" }
 # The type of an uploaded file from its first bytes (part 1e-2, spec section 6.1). In Cargo.lock already.
 infer = { version = "=0.22.0", default-features = false }
 # The file name of an upload (`X-File-Name`, part 1e-2). In Cargo.lock already, through `url`.
