@@ -499,6 +499,8 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         route_calls,
         registry_calls,
         registry_wait,
+        listener_calls,
+        listener_wait,
         guard_limits,
         egress,
         registries,
@@ -522,6 +524,9 @@ fn the_pool_settings_come_from_the_server_code_settings() {
     // A quarter of 2 threads of 7 places.
     assert_eq!(registry_calls, 3);
     assert_eq!(registry_wait, Duration::from_secs(5));
+    // A quarter of the places too (plan 3c-2, ruling 11).
+    assert_eq!(listener_calls, 3);
+    assert_eq!(listener_wait, Duration::from_secs(5));
     assert_eq!(write_runtimes, 3);
     assert_eq!(shared_threads, 2);
     assert_eq!(runtime, RuntimeSettings { memory_bytes: 5 * MIB, load_limit: ms(13) });

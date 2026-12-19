@@ -38,6 +38,7 @@ mod fetch;
 mod files;
 mod jobs;
 mod lease;
+pub mod listener_call;
 pub mod listeners;
 pub mod mail;
 mod migration_step;
@@ -74,6 +75,10 @@ pub use egress::{EgressGuard, EgressLookupError, EgressRefused, EgressSettings};
 pub use error::{LoadError, RegistryRefusal};
 pub use jobs::{JobSettings, Jobs, JobsPoolSource};
 pub use lease::Lease;
+pub use listener_call::{
+    ConnIdentity, ListenerAnswer, ListenerAuth, ListenerAuthError, ListenerCallFailure, ListenerCallInput, ListenerOutput, ListenerSlot,
+    NextFrame, OutputGone,
+};
 pub use listeners::{ListenerEntry, ListenerOptions};
 pub use migration_step::PoolDataSteps;
 pub use package_config::{PackageConfig, PackageSecretError, PackageSecrets};

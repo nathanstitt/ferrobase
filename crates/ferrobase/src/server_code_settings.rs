@@ -227,6 +227,10 @@ impl ServerCodeSettings {
             // Set below from the places of the threads (ruling 6).
             registry_calls: 1,
             registry_wait: Duration::from_secs(5),
+            // Set below from the places of the threads; the keys `listeners.calls` and `listeners.waitMs` come with the
+            // listeners of the binary (plan 3c-2, Task 6).
+            listener_calls: 1,
+            listener_wait: Duration::from_secs(5),
             // The guards read `guard` (one op) and `transaction` (one batch).
             guard_limits: self.hooks(),
             egress: self.egress(),
@@ -244,6 +248,7 @@ impl ServerCodeSettings {
             counts: ferrobase_js::EngineCounts::new(),
         };
         pool.registry_calls = pool.quarter_of_the_places();
+        pool.listener_calls = pool.quarter_of_the_places();
         pool
     }
 

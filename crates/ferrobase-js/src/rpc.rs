@@ -252,6 +252,7 @@ impl Pool {
             job: None,
             route: Some(Arc::new(RouteChannels::for_caller(identity))),
             seq: Some(seq.clone()),
+            listener: None,
         };
         let trace = span.in_scope(TraceContext::capture);
         let started = Instant::now();

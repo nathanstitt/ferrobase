@@ -492,6 +492,7 @@ fn a_registry_call_whose_target_is_not_a_function_entry_of_the_table_fails_close
                 job: None,
                 route: None,
                 seq: None,
+                listener: None,
             };
             place.run(call).await
         })

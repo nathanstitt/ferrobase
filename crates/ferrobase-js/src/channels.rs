@@ -344,6 +344,7 @@ impl Pool {
             // The caller of `ctx.db`, with the recheck of a route call; no body, no head and no view `admin`.
             route: Some(Arc::new(RouteChannels::for_rule(identity))),
             seq: Some(record.clone()),
+            listener: None,
         };
         let trace = span.in_scope(TraceContext::capture);
         let started = Instant::now();

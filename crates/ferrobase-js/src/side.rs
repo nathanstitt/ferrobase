@@ -62,6 +62,14 @@ pub(crate) enum SideKind {
     SeedUserDelete,
     /// `ctx.assets.read` of a seed (ruling 11). Served only in a seed call.
     SeedAsset,
+    /// `ctx.write` of a listener call (plan 3c-2, ruling 16): bytes to the output buffer of the connection of the call.
+    /// Served only in a listener call.
+    ListenerWrite,
+    /// `ctx.authenticate` of a listener call (ruling 14): a bearer for the connection of the call. Served only in a
+    /// listener call.
+    ListenerAuthenticate,
+    /// The frame of a listener call: its bytes, once, before the handler runs. Served only in a listener call.
+    ListenerFrame,
     /// A request that the test server of the pool answers with the bytes that it got (`__test.echoBytes`). A side kind
     /// only in a build with the feature `test-support`.
     #[cfg(feature = "test-support")]
@@ -107,6 +115,9 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "seed.users.list" => Some(SideKind::SeedUserList),
         "seed.users.delete" => Some(SideKind::SeedUserDelete),
         "seed.asset" => Some(SideKind::SeedAsset),
+        "listener.write" => Some(SideKind::ListenerWrite),
+        "listener.authenticate" => Some(SideKind::ListenerAuthenticate),
+        "listener.frame" => Some(SideKind::ListenerFrame),
         #[cfg(feature = "test-support")]
         "test.echo" => Some(SideKind::TestEcho),
         #[cfg(feature = "test-support")]
@@ -143,6 +154,9 @@ impl SideKind {
             SideKind::SeedUserList => "seed.users.list",
             SideKind::SeedUserDelete => "seed.users.delete",
             SideKind::SeedAsset => "seed.asset",
+            SideKind::ListenerWrite => "listener.write",
+            SideKind::ListenerAuthenticate => "listener.authenticate",
+            SideKind::ListenerFrame => "listener.frame",
             #[cfg(feature = "test-support")]
             SideKind::TestEcho => "test.echo",
             #[cfg(feature = "test-support")]
@@ -173,6 +187,9 @@ impl SideKind {
                 | SideKind::SeedUserList
                 | SideKind::SeedUserDelete
                 | SideKind::SeedAsset
+                | SideKind::ListenerWrite
+                | SideKind::ListenerAuthenticate
+                | SideKind::ListenerFrame
         )
     }
 
@@ -213,10 +230,14 @@ impl SideKind {
             | SideKind::SeedUserGet
             | SideKind::SeedUserList
             | SideKind::SeedUserDelete
-            | SideKind::SeedAsset => true,
+            | SideKind::SeedAsset
+            // A write waits on the peer that reads the bytes, and an authenticate on the check of its token (ruling 34).
+            | SideKind::ListenerWrite
+            | SideKind::ListenerAuthenticate => true,
             // A conversion can take minutes (ruling 14 of plan 2d-4): a transaction must not hold the writer for it.
             SideKind::ConvertFile | SideKind::ConvertRead | SideKind::ConvertWrite | SideKind::ConvertText => true,
-            SideKind::Cancel | SideKind::BodyOutgoing => false,
+            // The frame is in Rust already; the JS half asks for it before the handler runs, so no transaction is open.
+            SideKind::Cancel | SideKind::BodyOutgoing | SideKind::ListenerFrame => false,
             #[cfg(feature = "test-support")]
             SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing => false,
         }
@@ -510,6 +531,9 @@ pub(crate) struct SideContext {
     pub(crate) convert: Option<Arc<dyn crate::convert::AppConvert>>,
     /// The grant `fetch` of the package of the call (plan 4f, ruling 6).
     pub(crate) fetch: Arc<fetch::FetchGrant>,
+    /// The connection of a listener call (plan 3c-2, ruling 16): `Some` only in the attempt of a listener call. The
+    /// listener requests take the connection from here, never from the text of a request.
+    pub(crate) listener: Option<Arc<crate::listener_call::ListenerCallSide>>,
 }
 
 /// A side request in flight: the request that it answers, and its answer.
@@ -624,6 +648,12 @@ impl Side {
                 })),
                 Err(answer) => self.answer_now(request, answer),
             },
+            Some(kind @ (SideKind::ListenerWrite | SideKind::ListenerAuthenticate | SideKind::ListenerFrame)) => {
+                match crate::listener_call::prepare(kind, text, bytes, context) {
+                    crate::listener_call::Prepared::Now(answer, bytes) => self.ready.push_back((request, answer, bytes)),
+                    crate::listener_call::Prepared::Later(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+                }
+            }
             // The test kinds are served by the test server of the pool, not by `Side`. Listed, so that a new kind
             // without an arm does not compile in either build.
             #[cfg(feature = "test-support")]
@@ -874,6 +904,7 @@ mod tests {
             push: None,
             convert: None,
             fetch: Arc::new(fetch::FetchGrant { package: None, grants: ferrobase_data::Grants::app_code() }),
+            listener: None,
         }
     }
 

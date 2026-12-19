@@ -217,4 +217,40 @@ impl Writer {
     pub fn waiting(&self) -> watch::Receiver<usize> {
         self.output.waiting.subscribe()
     }
+
+    /// A writer whose output no socket reads, and the [`Recorder`] that takes its bytes (feature `test-support`): the
+    /// tests of the server code side see what a call wrote. The bytes are reserved from `budget`, as on a connection.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn recording(budget: Arc<ByteBudget>) -> (Writer, Recorder) {
+        let output = Arc::new(Output::new(budget));
+        (Writer { output: output.clone() }, Recorder { output })
+    }
+}
+
+/// The reader of the output of [`Writer::recording`] (feature `test-support`).
+#[cfg(feature = "test-support")]
+#[derive(Debug)]
+pub struct Recorder {
+    output: Arc<Output>,
+}
+
+#[cfg(feature = "test-support")]
+impl Recorder {
+    /// Takes each byte that is in the buffer now; their reservation goes back to the budget.
+    #[must_use]
+    pub fn take(&self) -> Vec<u8> {
+        let mut taken = Vec::new();
+        while !self.output.is_empty() {
+            let piece = self.output.front(usize::MAX);
+            self.output.consume(piece.len());
+            taken.extend(piece);
+        }
+        taken
+    }
+
+    /// Ends the output, as the end of a connection does: each write gives `Gone` from now on.
+    pub fn end(&self) {
+        self.output.end();
+    }
 }

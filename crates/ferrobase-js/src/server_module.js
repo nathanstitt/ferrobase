@@ -1547,7 +1547,10 @@ function askIn(P, message) {
 /** Throws before anything when the module's `db` is used while a transaction of the call is open (spec 8.6). */
 function checkScope(name, view) {
     // A route acts for its caller (`ctx.db`) or with full authority (`ctx.admin.db`): the module's `db` has no place in it.
-    if (view === 'global' && (callKind === 'route' || callKind === 'rpc' || callKind === 'channelRule')) throw unavailable(name, IN_A_ROUTE)
+    // A listener call has the same two views.
+    if (view === 'global' && (callKind === 'route' || callKind === 'rpc' || callKind === 'channelRule' || callKind === 'listener')) {
+        throw unavailable(name, IN_A_ROUTE)
+    }
     if ((view === 'global' || view === 'route' || view === 'admin') && openTransactions > 0) throw unavailable(name, HOLDS_THE_WRITER)
 }
 
@@ -2016,6 +2019,7 @@ async function runCall(kind, index, input) {
     if (kind === 'rpc') return runRpc(entry, context)
     if (kind === 'channelRule') return runChannelRule(entry, context)
     if (kind === 'registry') return runRegistry(entry, context)
+    if (kind === 'listener') return runListener(entry, context)
     if (kind === 'seed') return runSeed(entry, context)
     if (kind === 'migrationStep') {
         // A data step has `sql` only: no record API (it checks the current schema, which the migration does not have yet),

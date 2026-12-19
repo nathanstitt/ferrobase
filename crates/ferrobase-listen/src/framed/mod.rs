@@ -21,6 +21,8 @@ pub use budget::{ByteBudget, Reserved};
 pub use calls::{CallEnd, CallResult, ConnInfo, HeldFrame, ListenerCalls, ListenerConnection, Writer};
 pub use connection::run_connection;
 pub use counts::{CloseReason, FramedCounts};
+#[cfg(feature = "test-support")]
+pub use output::Recorder;
 pub use output::{OUTPUT_BYTES, Output, WriteError};
 
 /// The settings of one JS listener.

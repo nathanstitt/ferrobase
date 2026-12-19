@@ -78,6 +78,11 @@ pub enum CallTarget {
         /// The index of the registration.
         index: usize,
     },
+    /// The handlers of a JS listener (`onConnect` and `onFrame`; the input says which).
+    Listener {
+        /// The index of the registration.
+        index: usize,
+    },
 }
 
 impl CallTarget {
@@ -95,6 +100,7 @@ impl CallTarget {
             CallTarget::Registry { index } => ("registry", index),
             CallTarget::MigrationStep { index } => ("migrationStep", index),
             CallTarget::Seed { index } => ("seed", index),
+            CallTarget::Listener { index } => ("listener", index),
         }
     }
 }

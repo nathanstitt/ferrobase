@@ -86,6 +86,12 @@ pub struct PoolSettings {
     pub registry_calls: usize,
     /// The longest wait of one function entry for a place: 5 s; then the entry is `EntryOutcome::Busy`.
     pub registry_wait: Duration,
+    /// The listener calls at one time (`listeners.calls`): a quarter of the places of the shared threads, at least 1. Route
+    /// calls, registry calls and listener calls together hold at most `route_calls` (plan 3c-2, ruling 11).
+    pub listener_calls: usize,
+    /// The longest wait of one listener call for a place (`listeners.waitMs`): 5 s; then the call is
+    /// `ListenerCallFailure::Busy`.
+    pub listener_wait: Duration,
     /// `guard` is the limit of the guards of one op; `transaction` is the limit of the guards of one batch.
     pub guard_limits: HookLimits,
     /// The limits of `fetch`: the open ranges, the fetches of one call, the connections of the process.
@@ -145,6 +151,8 @@ impl Default for PoolSettings {
             route_calls: 1,
             registry_calls: 1,
             registry_wait: Duration::from_secs(5),
+            listener_calls: 1,
+            listener_wait: Duration::from_secs(5),
             guard_limits: HookLimits::default(),
             egress: EgressSettings::default(),
             registries: Catalogue::empty(),
@@ -158,6 +166,7 @@ impl Default for PoolSettings {
         settings.after_calls = settings.half_of_the_places();
         settings.route_calls = settings.half_of_the_places();
         settings.registry_calls = settings.quarter_of_the_places();
+        settings.listener_calls = settings.quarter_of_the_places();
         settings
     }
 }
@@ -207,6 +216,9 @@ impl PoolSettings {
         }
         if self.registry_calls == 0 {
             return Some("registry_calls is 0: no function entry of a registry could ever get a place".to_string());
+        }
+        if self.listener_calls == 0 {
+            return Some("listener_calls is 0: no call of a listener could ever get a place".to_string());
         }
         if self.shared_threads > 0 && self.places_of_a_thread() == 0 {
             return Some(format!(
@@ -757,7 +769,13 @@ impl Pool {
                 shared_threads,
                 &generation,
                 settings.places_of_a_thread(),
-                (settings.after_calls, settings.route_calls, settings.stream_route_calls(), settings.registry_calls),
+                (
+                    settings.after_calls,
+                    settings.route_calls,
+                    settings.stream_route_calls(),
+                    settings.registry_calls,
+                    settings.listener_calls,
+                ),
                 settings.serial,
                 shared_start(&settings),
             ),
@@ -1021,6 +1039,7 @@ impl Pool {
             job: id.map(str::to_string),
             route: None,
             seq: None,
+            listener: None,
         };
         place.run(call).await
     }
@@ -1366,6 +1385,7 @@ impl Pool {
             job: None,
             route: None,
             seq: None,
+            listener: None,
         };
         place.run(call).await.map(drop)
     }

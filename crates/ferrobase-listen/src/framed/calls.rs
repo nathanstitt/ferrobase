@@ -64,6 +64,14 @@ impl HeldFrame {
     }
 }
 
+/// The bytes of the frame, so that a buffer can own the frame (`bytes::Bytes::from_owner`): the reservation then goes
+/// back to the budget when the last handle of that buffer drops.
+impl AsRef<[u8]> for HeldFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// The end of a call, as a future.
 pub type CallFuture<'a> = Pin<Box<dyn Future<Output = CallEnd> + Send + 'a>>;
 

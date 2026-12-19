@@ -680,6 +680,7 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
         job: Some(job.id.clone()),
         route: None,
         seq: None,
+        listener: None,
     };
     let result = place.run(call).await;
     let outcome = Outcome::of_result(&result);
@@ -739,6 +740,7 @@ fn error_text(failure: &CallError) -> String {
         CallError::LoadFailed(reason) => format!("error: load_failed: {reason}"),
         CallError::UnknownJob(_) => "unknown_job".to_string(),
         CallError::UnknownRegistryEntry { .. } => "unknown_registry_entry".to_string(),
+        CallError::Floating => "error: floating".to_string(),
         CallError::Timeout(_) => format!("{}: {}", failure.outcome(), failure.reason().unwrap_or_default()),
     }
 }

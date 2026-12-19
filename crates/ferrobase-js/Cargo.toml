@@ -50,6 +50,8 @@ ipnet.workspace = true
 
 [dev-dependencies]
 ferrobase-js = { path = ".", features = ["test-support"] }
+# The recording `Writer` and the byte budget of the tests of the listener call.
+ferrobase-listen = { path = "../ferrobase-listen", features = ["test-support"] }
 # `test_id`: the fixed ULIDs of the test rows.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 tempfile.workspace = true

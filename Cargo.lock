@@ -1953,6 +1953,7 @@ dependencies = [
  "ferrobase-client-tls",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-listen",
  "ferrobase-migrate",
  "ferrobase-testlog",
  "futures-util",

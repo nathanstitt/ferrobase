@@ -441,6 +441,7 @@ async fn run_one(place: Place, run: AfterRun, mut running: Running) {
                 job: None,
                 route: None,
                 seq: None,
+                listener: None,
             };
             place.run(call).instrument(span.clone()).await
         }
@@ -494,7 +495,8 @@ fn report(run: &AfterRun, result: &Result<String, CallError>) {
         | CallError::NeverEnds
         | CallError::LoadFailed(_)
         | CallError::UnknownJob(_)
-        | CallError::UnknownRegistryEntry { .. } => {
+        | CallError::UnknownRegistryEntry { .. }
+        | CallError::Floating => {
             tracing::error!(
                 collection = %run.collection,
                 operation = run.operation.as_str(),
@@ -520,6 +522,7 @@ pub(crate) fn detail(error: &CallError) -> String {
         CallError::UnknownRegistryEntry { registry, index } => {
             format!("the table of the generation has no function entry {index} of the registry {registry}")
         }
+        CallError::Floating => "the call ended with work in flight: a request that it did not await".to_string(),
         CallError::Timeout(_) | CallError::OutOfMemory | CallError::Recreated(_) | CallError::Abandoned => String::new(),
     }
 }
