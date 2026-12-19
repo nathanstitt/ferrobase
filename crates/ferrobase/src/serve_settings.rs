@@ -89,6 +89,7 @@ pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registr
         .chain(crate::seed_settings::KEYS)
         .chain(crate::npm_settings::KEYS)
         .chain(&crate::channel_settings::KEYS)
+        .chain(&crate::convert_settings::KEYS)
         .copied()
         .chain(AuthSettings::key_specs())
         .chain(extra);
@@ -124,6 +125,7 @@ pub fn dev_registry() -> Result<Registry, ConfigError> {
             .chain(TlsSettings::KEYS)
             .chain(crate::npm_settings::KEYS)
             .chain(&crate::channel_settings::KEYS)
+            .chain(&crate::convert_settings::KEYS)
             .map(|spec| spec.key),
     );
     Ok(registry)
@@ -193,6 +195,7 @@ pub fn read(
         ..sync
     };
     let settings = crate::Settings {
+        convert: values.convert,
         retention: values.retention,
         sync,
         storage: values.storage,
@@ -227,7 +230,7 @@ impl ServeGiven {
             (self.rpc_max_in_flight.is_some(), "rpc.maxInFlight"),
         ];
         let serve = given.into_iter().filter_map(|(is_given, key)| is_given.then_some(key));
-        serve.chain(self.channels.given_keys()).collect()
+        serve.chain(self.channels.given_keys()).chain(self.convert.given_keys()).collect()
     }
 }
 
@@ -288,6 +291,8 @@ pub struct ServeGiven {
     pub rpc_max_in_flight: Option<u32>,
     /// The flags of the keys `channels.*`.
     pub channels: crate::channel_settings::ChannelFlags,
+    /// The flags of the convert service (`--convert-*`).
+    pub convert: crate::convert_settings::ConvertGiven,
 }
 
 /// The values of the keys of [`SERVE_KEYS`].
@@ -313,6 +318,8 @@ pub struct ServeValues {
     pub max_calls_in_flight: usize,
     /// The keys `channels.*`.
     pub channels: crate::channel_settings::ChannelSettings,
+    /// The `convert.*` keys.
+    pub convert: ferrobase_convert::service::ConvertSettings,
 }
 
 /// The one text of a value that the layers give, or an error that names the key and the source.
@@ -413,6 +420,7 @@ pub fn resolve(given: &ServeGiven, layers: &Layers, registry: &Registry) -> anyh
         storage: storage_settings(wal_mb),
         max_calls_in_flight: usize::try_from(max_calls).with_context(|| "the setting rpc.maxInFlight does not fit this machine")?,
         channels: crate::channel_settings::ChannelSettings::resolve(&given.channels, layers, registry)?,
+        convert: crate::convert_settings::resolve(&given.convert, layers, registry)?,
     })
 }
 
@@ -447,7 +455,9 @@ fn origins(given: &ServeGiven, layers: &Layers, registry: &Registry) -> anyhow::
 /// The named flag of each key that has one, by key, for the messages of the layers.
 fn flag_names() -> BTreeMap<String, String> {
     let serve = SERVE_FLAGS.iter().map(|(key, flag)| ((*key).to_string(), (*flag).to_string()));
+    let convert = crate::convert_settings::FLAGS.iter().map(|(key, flag)| ((*key).to_string(), (*flag).to_string()));
     serve
+        .chain(convert)
         .chain(AuthSettings::flag_names())
         .chain(ServerCodeSettings::flag_names())
         .chain(crate::channel_settings::ChannelSettings::flag_names())

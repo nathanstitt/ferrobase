@@ -17,6 +17,7 @@ pub mod channel_service;
 pub mod channel_settings;
 mod claims;
 pub mod config_command;
+pub mod convert_settings;
 pub mod core_package;
 pub mod data_command;
 pub mod dev;
@@ -217,6 +218,8 @@ pub struct Settings {
     pub backup: backup_settings::BackupSettings,
     /// TLS (`tls.*`); `dev` and `test-server` keep the default (off).
     pub tls: tls_settings::TlsSettings,
+    /// The convert service (`convert.*`).
+    pub convert: ferrobase_convert::service::ConvertSettings,
     /// The delivery of log lines that `serve` starts with; `None` for each other start. Its layer is on the subscriber
     /// from the first step of `main`, with its filter off until the start opens the log database.
     pub delivery: Option<ferrobase_log::layer::Delivery>,
@@ -1085,6 +1088,8 @@ where
     // current one for the life of the process.
     let apns_topic = settings.push.apns_topic().map(str::to_owned);
     let tls_settings = settings.tls.clone();
+    // The one convert service of the process; a worker is this binary again (`convert-worker`). No other path starts one.
+    let convert = Arc::new(convert_settings::service_of(settings.convert)?);
     let AuthServe { timer: auth_timer, api, opened } = auth;
     #[cfg(feature = "test-support")]
     let (kill_writer, hold_job_ends, panic_at_stop) = (settings.test.kill_writer, settings.test.hold_job_ends, settings.test.panic_at_stop);
@@ -1279,7 +1284,7 @@ where
     }));
     let routes = routes.merge(file_routes).merge(push_routes).merge(help_routes);
     #[cfg(feature = "test-support")]
-    let routes = routes.merge(live::test_router(Arc::downgrade(&live)));
+    let routes = routes.merge(live::test_router(Arc::downgrade(&live))).merge(convert_settings::test_router(Arc::downgrade(&convert)));
     let routes = match harness_control {
         Some(control) => routes.merge(control),
         None => routes,
@@ -1375,6 +1380,8 @@ where
     // mail that waits for a worker; a mail that a worker already sends ends with it or at that drop. The sender ends its
     // runtime without a wait, so a send in progress is not waited for.
     drop(mailer);
+    // A conversion that runs ends with its call; the service has no task of its own.
+    drop(convert);
     // As the mail service: the pool holds the push service too, and a send in progress ends with its call.
     drop(push);
     // This is one holder of the files service, as in the stop of a backend of `dev`: the pool and the file router

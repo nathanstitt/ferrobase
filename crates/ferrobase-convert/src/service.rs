@@ -183,6 +183,11 @@ impl Convert {
         Convert { settings, command: Arc::new(command), places, probes: Probes::default() }
     }
 
+    /// The settings that the service was made with.
+    pub fn settings(&self) -> ConvertSettings {
+        self.settings
+    }
+
     /// Convert `bytes` from the format `from` to the format `to`.
     ///
     /// # Errors

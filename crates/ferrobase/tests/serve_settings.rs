@@ -65,9 +65,10 @@ fn s3_the_registry_holds_each_flag_of_serve_once() {
     assert_eq!(keys.iter().filter(|key| key.starts_with("serverCode.")).count(), 26);
     assert_eq!(keys.iter().filter(|key| key.starts_with("routes.") || key.starts_with("fetch.")).count(), 8);
     assert_eq!(keys.iter().filter(|key| key.starts_with("files.")).count(), 14);
-    assert_eq!(keys.len(), 45 + 26 + 8 + 9 + 5 + 11 + 5 + 9 + 11 + 7 + 10 + 1 + 3 + 5 + 4);
+    assert_eq!(keys.len(), 45 + 26 + 8 + 9 + 5 + 11 + 5 + 9 + 11 + 7 + 10 + 1 + 3 + 5 + 4 + 5);
     // 2d-2: channels.maxSubscriptions, maxMessageBytes, publishPerSecond and queueMessages.
     assert_eq!(keys.iter().filter(|key| key.starts_with("channels.")).count(), 4);
+    assert_eq!(keys.iter().filter(|key| key.starts_with("convert.")).count(), 5);
     // 4g: packages.npmRegistry, npmScopes, maxUnpackedMb, and the secrets npmToken and npmTokens.
     assert_eq!(keys.iter().filter(|key| key.starts_with("packages.")).count(), 5);
     // 4d: seed.clock, seed.env and seed.limitMs.
@@ -526,6 +527,59 @@ fn s16_the_channel_keys_have_a_range() {
     for spec in ferrobase::channel_settings::KEYS {
         assert!(dev.spec(spec.key).is_none(), "{} is not a key of dev", spec.key);
     }
+}
+
+/// S2: each `convert.*` key is refused at one step outside its range (the message names the key and the file) and
+/// taken at both ends; a value that is no whole number is refused; a flag wins over the file.
+#[test]
+fn a_value_out_of_range_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let registry = serve_settings::registry().unwrap();
+    let resolve = |text: &str, given: &ServeGiven| -> anyhow::Result<ferrobase_convert::service::ConvertSettings> {
+        let start = config(dir.path(), text);
+        let layers = serve_settings::layers(dir.path(), None, None, &start)?;
+        serve_settings::resolve(given, &layers, &registry).map(|values| values.convert)
+    };
+    let defaults = ferrobase_convert::service::ConvertSettings::default();
+    assert_eq!(resolve("", &ServeGiven::default()).unwrap(), defaults);
+    // key, lowest, highest.
+    let ranges = [
+        ("workers", 1, 64),
+        ("waitMs", 0, 600_000),
+        ("memoryMb", 64, 65_536),
+        ("cpuMs", 1_000, 3_600_000),
+        ("timeoutMs", 1_000, 3_600_000),
+    ];
+    let value_of = |key: &str, settings: &ferrobase_convert::service::ConvertSettings| -> u64 {
+        match key {
+            "workers" => u64::try_from(settings.workers).unwrap(),
+            "waitMs" => u64::try_from(settings.wait.as_millis()).unwrap(),
+            "memoryMb" => settings.memory_mb,
+            "cpuMs" => settings.cpu_ms,
+            _ => u64::try_from(settings.timeout.as_millis()).unwrap(),
+        }
+    };
+    for (key, low, high) in ranges {
+        for ends in [low, high] {
+            let settings = resolve(&format!("[convert]\n{key} = {ends}\n"), &ServeGiven::default()).unwrap();
+            assert_eq!(value_of(key, &settings), ends, "the twin: convert.{key} = {ends}");
+        }
+        // `low - 1` is below zero for a key that starts at 0: only the end above is outside then.
+        let outside = low.checked_sub(1).into_iter().chain([high + 1]);
+        for wrong in outside.map(|number| number.to_string()).chain(["\"ten\"".to_string(), "1.5".to_string()]) {
+            let error = resolve(&format!("[convert]\n{key} = {wrong}\n"), &ServeGiven::default())
+                .err()
+                .unwrap_or_else(|| panic!("convert.{key} = {wrong} was accepted"));
+            let error = format!("{error:#}");
+            assert!(error.contains(&format!("convert.{key}")) && error.contains("ferrobase.toml"), "{wrong}: {error}");
+        }
+    }
+    let given = ServeGiven {
+        convert: ferrobase::convert_settings::ConvertGiven { workers: Some(3), ..Default::default() },
+        ..ServeGiven::default()
+    };
+    assert_eq!(resolve("[convert]\nworkers = 9\n", &given).unwrap().workers, 3);
 }
 
 /// A `FERROBASE_FILES_*` env name sets its key (and wins over the file), and `dev` ignores that name.

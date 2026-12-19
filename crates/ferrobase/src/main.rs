@@ -254,6 +254,9 @@ enum Command {
         /// queue of a connection.
         #[command(flatten)]
         channels: ferrobase::channel_settings::ChannelFlags,
+        /// The convert service: the workers and their limits.
+        #[command(flatten)]
+        convert: ferrobase::convert_settings::ConvertGiven,
         /// The limits of server code: the runtimes, the hooks and the jobs. Boxed: 25 options in place make the other
         /// commands as large.
         #[command(flatten)]
@@ -1776,6 +1779,7 @@ async fn run(
             wal_ceiling_mb,
             rpc_max_in_flight,
             channels,
+            convert,
             server_code,
             log_format: _,
             #[cfg(feature = "test-support")]
@@ -1817,6 +1821,7 @@ async fn run(
                 wal_ceiling_mb,
                 rpc_max_in_flight,
                 channels,
+                convert,
             };
             ferrobase::serve_settings::refuse_doubled(&given, &server_code, &start.set)?;
             let defaults = ferrobase::SyncSettings::default();
