@@ -115,11 +115,23 @@ mod tests {
         assert_eq!(std::fs::read_dir(data.path().join("hermes")).unwrap().count(), 1, "a partial file is left");
     }
 
+    // `build.rs` sets `hermesc_embedded` exactly when it embeds a compiler, so each build states the
+    // precondition of its own test: CI builds the compiler first, a plain checkout has none.
+    #[cfg(hermesc_embedded)]
     #[test]
     fn install_gives_the_embedded_compiler() {
-        let bytes = embedded().expect("this binary has no Hermes compiler; run tools/build-hermesc.sh and build ferrobase again");
+        let bytes = embedded().expect("hermesc_embedded is set, but no compiler is embedded");
         let data = tempfile::tempdir().unwrap();
         let compiler = install(data.path()).unwrap().expect("install gave no compiler, but one is embedded");
         assert_eq!(std::fs::read(compiler.path).unwrap(), bytes);
+    }
+
+    #[cfg(not(hermesc_embedded))]
+    #[test]
+    fn install_gives_no_compiler_when_none_is_embedded() {
+        assert!(embedded().is_none());
+        let data = tempfile::tempdir().unwrap();
+        assert!(install(data.path()).unwrap().is_none());
+        assert!(!data.path().join("hermes").exists(), "install wrote a file with no compiler");
     }
 }
