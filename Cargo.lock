@@ -1921,15 +1921,20 @@ name = "ferrobase-pkg-dav"
 version = "0.0.1"
 dependencies = [
  "axum",
+ "data-encoding",
+ "ferrobase-auth",
  "ferrobase-data",
  "ferrobase-js",
  "ferrobase-packages",
+ "getrandom 0.4.3",
+ "percent-encoding",
  "quick-xml",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
  "tokio",
+ "tracing",
  "zeroize",
 ]
 

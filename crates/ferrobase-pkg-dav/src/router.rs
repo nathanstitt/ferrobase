@@ -1,0 +1,106 @@
+//! The router of the package (spec 7.2): the well-known redirects (before the sign-in), then the Basic sign-in, the path,
+//! the resource as the signed-in user, and the method. A request to an alias reaches the fallback, which parses it as a
+//! path below `/dav`; each href of the answer starts with the root that the client used (spec 10.3).
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use ferrobase_auth::basic::VerifiedUser;
+
+use crate::auth::{basic_user, server_error};
+use crate::error::DavError;
+use crate::path::{DavPath, Href, Root, parse};
+use crate::resolve::{Resource, not_found, resolve};
+use crate::state::DavState;
+use crate::xml::names::PropName;
+use crate::xml::write::{MsResponse, Multistatus, PropStat, PropValue};
+
+/// The two well-known paths of RFC 6764 (spec 10.2).
+const WELL_KNOWN: [&str; 2] = ["/.well-known/caldav", "/.well-known/carddav"];
+
+/// The routes of `/dav`, of the two well-known paths, and a fallback for the aliases.
+pub fn router(state: Arc<DavState>) -> Router {
+    Router::new()
+        .route(WELL_KNOWN[0], any(well_known))
+        .route(WELL_KNOWN[1], any(well_known))
+        .route("/dav", any(serve))
+        .route("/dav/", any(serve))
+        .route("/dav/{*rest}", any(serve))
+        .fallback(serve)
+        .with_state(state)
+}
+
+/// True when `path` is `own` or lies below it.
+fn below(path: &str, own: &str) -> bool {
+    path.strip_prefix(own).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Each method on a well-known path: 301 to `/dav/`, with no credential check (spec ruling 11).
+async fn well_known() -> Response {
+    (StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, HeaderValue::from_static("/dav/"))]).into_response()
+}
+
+async fn serve(State(state): State<Arc<DavState>>, request: Request) -> Response {
+    match answer(&state, request).await {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
+/// The answer of one DAV request, or its refusal.
+async fn answer(state: &DavState, request: Request) -> Result<Response, DavError> {
+    let path = request.uri().path().to_string();
+    if WELL_KNOWN.iter().any(|known| below(&path, known)) {
+        return Ok(well_known().await);
+    }
+    // The core gives each request the peer of its connection; with none the throttle could not count it.
+    let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>().copied() else {
+        tracing::error!(event = "dav_no_peer", "a request reached dav with no peer address");
+        return Err(server_error());
+    };
+    let user = basic_user(state, request.headers(), peer.ip()).await?;
+    let mapping = state.mapping.current(state).await?;
+    let Some((root, dav_path)) = parse(&path, &mapping.roots()) else { return Err(not_found()) };
+    let resource = resolve(state, &user, &dav_path).await?;
+    if matches!(resource, Resource::Missing { .. }) {
+        return Err(not_found());
+    }
+    // The other methods come in Tasks 7 to 11.
+    match request.method().as_str() {
+        "PROPFIND" => Ok(propfind(&root, &dav_path, &resource, &user)),
+        _ => Err(DavError::NotImplemented),
+    }
+}
+
+/// True for a resource that is a collection.
+fn is_collection(resource: &Resource) -> bool {
+    !matches!(resource, Resource::File(..) | Resource::Missing { .. })
+}
+
+/// The PROPFIND of this stage: `Depth: 0` with `resourcetype` and `current-user-principal`. The properties of spec 13.2
+/// replace it in Task 7.
+fn propfind(root: &Root, path: &DavPath, resource: &Resource, user: &VerifiedUser) -> Response {
+    let href = if is_collection(resource) { Href::collection(root, path) } else { Href::of(root, path) };
+    let mut types = Vec::new();
+    if is_collection(resource) {
+        types.push(PropName::dav("collection"));
+    }
+    if matches!(resource, Resource::Principal(_)) {
+        types.push(PropName::dav("principal"));
+    }
+    let principal = Href::of(root, &DavPath::Principal { user: user.id.as_str().to_string() });
+    let props = vec![
+        (PropName::dav("resourcetype"), PropValue::ResourceType(types)),
+        (PropName::dav("current-user-principal"), PropValue::Href(principal)),
+    ];
+    let body = Multistatus {
+        responses: vec![MsResponse::Props { href, propstats: vec![PropStat { status: 200, props, error: None }] }],
+        sync_token: None,
+    };
+    body.to_response()
+}

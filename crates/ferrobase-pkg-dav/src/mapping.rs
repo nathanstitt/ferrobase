@@ -1,0 +1,697 @@
+//! The checked mapping of one pool generation (plan rulings 4, 9 and 11; spec 9.6). The first request of a generation
+//! reads the three data registries, checks each `dav.files` entry against the schema, leaves out each entry that fails
+//! (one `error` line `dav_mapping_invalid` for each, for the generation), and watches the scope column of each valid
+//! entry. The calendars and the address books keep their raw value until dav-3 and dav-4 add their checks.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use ferrobase_data::schema::Collection;
+use ferrobase_data::{CollectionName, FieldType, PackageAccess, PackageName};
+use ferrobase_js::RegistryValue;
+use ferrobase_packages::package_data::PackageChanges;
+use ferrobase_packages::package_data::{DataError, PackageData};
+use ferrobase_packages::rust_package::PackagePool;
+use serde_json::Value;
+
+use crate::auth::server_error;
+use crate::error::DavError;
+use crate::registries::{ADDRESSBOOKS, CALENDARS, FILES};
+use crate::state::DavState;
+
+/// The address of the core collection of the users.
+const USERS: &str = "users";
+
+/// The entries that the current generation serves, and the aliases of their roots.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Mapping {
+    /// The valid `dav.files` entries.
+    pub files: Vec<FileEntry>,
+    /// The `dav.calendars` entries (the check of their schema comes in dav-3).
+    pub calendars: Vec<CalendarEntry>,
+    /// The `dav.addressbooks` entries (the check of their schema comes in dav-4).
+    pub books: Vec<BookEntry>,
+    /// The aliases of the entries above, each one time (spec 10.3).
+    pub aliases: Vec<String>,
+}
+
+impl Mapping {
+    /// The file entry `name`.
+    #[must_use]
+    pub fn file(&self, name: &str) -> Option<&FileEntry> {
+        self.files.iter().find(|entry| entry.name == name)
+    }
+
+    /// The roots of the DAV tree: `/dav` and each alias.
+    #[must_use]
+    pub fn roots(&self) -> Vec<String> {
+        std::iter::once("/dav".to_string()).chain(self.aliases.iter().cloned()).collect()
+    }
+}
+
+/// One checked `dav.files` entry (spec 9.4): the column names of its items collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEntry {
+    /// The name of the entry: a segment of its paths.
+    pub name: String,
+    /// The package that gave the entry and that owns its collections.
+    pub package: PackageName,
+    /// The address of the items collection.
+    pub items: String,
+    /// The self relation to the folder; empty for a root item.
+    pub parent: String,
+    /// The text column of the name.
+    pub name_field: String,
+    /// The bool column that marks a folder.
+    pub folder: String,
+    /// The file column of the bytes.
+    pub file: String,
+    /// The relation to the owner (`users`).
+    pub owner: String,
+    /// The collection of the shares.
+    pub members: Option<MembersOf>,
+    /// The date column of a soft delete.
+    pub deleted_at: Option<String>,
+    /// The date column of the last change.
+    pub modified: Option<String>,
+    /// The most bytes of the file field, from its schema.
+    pub file_max_bytes: Option<u64>,
+}
+
+impl FileEntry {
+    /// The columns that `dav` writes: a hook cannot set them (spec 9.5).
+    #[must_use]
+    pub fn mapped_columns(&self) -> BTreeSet<String> {
+        let mut columns: BTreeSet<String> =
+            ["id", &self.parent, &self.name_field, &self.folder, &self.file, &self.owner].into_iter().map(str::to_string).collect();
+        columns.extend(self.deleted_at.iter().cloned());
+        columns.extend(self.modified.iter().cloned());
+        columns
+    }
+}
+
+/// The shares of a file entry: a row names an item and a user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MembersOf {
+    /// The address of the collection.
+    pub collection: String,
+    /// The relation to the item.
+    pub item: String,
+    /// The relation to the user.
+    pub user: String,
+}
+
+/// One `dav.calendars` entry; dav-3 fills its typed form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalendarEntry {
+    /// The name of the entry.
+    pub name: String,
+    /// The package that gave the entry.
+    pub package: PackageName,
+    /// The value that the package gave.
+    pub raw: Value,
+}
+
+/// One `dav.addressbooks` entry; dav-4 fills its typed form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BookEntry {
+    /// The name of the entry.
+    pub name: String,
+    /// The package that gave the entry.
+    pub package: PackageName,
+    /// The value that the package gave.
+    pub raw: Value,
+}
+
+/// The kind of a field that an entry key needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldKind {
+    /// `text`.
+    Text,
+    /// `bool`.
+    Bool,
+    /// `date`.
+    Date,
+    /// `relation`.
+    Relation,
+    /// `file`.
+    File,
+    /// `text` or `enum`.
+    TextOrEnum,
+}
+
+impl FieldKind {
+    fn accepts(self, field_type: &FieldType) -> bool {
+        matches!(
+            (self, field_type),
+            (FieldKind::Text | FieldKind::TextOrEnum, FieldType::Text)
+                | (FieldKind::TextOrEnum, FieldType::Enum(_))
+                | (FieldKind::Bool, FieldType::Bool)
+                | (FieldKind::Date, FieldType::Date)
+                | (FieldKind::Relation, FieldType::Relation { .. })
+                | (FieldKind::File, FieldType::File(_))
+        )
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            FieldKind::Text => "text",
+            FieldKind::Bool => "bool",
+            FieldKind::Date => "date",
+            FieldKind::Relation => "relation",
+            FieldKind::File => "file",
+            FieldKind::TextOrEnum => "text or enum",
+        }
+    }
+}
+
+/// What an entry key needs of the column that it names: the key, the kinds that the field can have, and whether the
+/// entry must name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldWant {
+    /// The key of the entry (for example `parent`).
+    pub key: &'static str,
+    /// The kinds that the field can have.
+    pub kinds: &'static [FieldKind],
+    /// True when the entry must name the column.
+    pub required: bool,
+}
+
+/// The first fault of `want` (each item with the column that the entry names, `None` when it names none): the key and
+/// the reason.
+fn first_fault(def: &Collection, want: &[(FieldWant, Option<&str>)]) -> Option<(&'static str, String)> {
+    for (field, column) in want {
+        let Some(column) = column else {
+            if field.required {
+                return Some((field.key, "is missing".to_string()));
+            }
+            continue;
+        };
+        let Some(found) = def.fields.get(*column) else {
+            return Some((field.key, format!("names the field {column}, which the collection does not have")));
+        };
+        if !field.kinds.iter().any(|kind| kind.accepts(&found.field_type)) {
+            let kinds: Vec<&str> = field.kinds.iter().map(|kind| kind.name()).collect();
+            return Some((field.key, format!("names the field {column} of type {}, not {}", found.field_type.name(), kinds.join(" or "))));
+        }
+    }
+    let (scope, Some(column)) = want.first()? else { return None };
+    if !leads_index(def, column) {
+        return Some((scope.key, format!("names the field {column}, which leads no index")));
+    }
+    None
+}
+
+/// True when an index of `def` has `column` as its first field.
+fn leads_index(def: &Collection, column: &str) -> bool {
+    def.indexes.iter().any(|index| index.fields.first().is_some_and(|first| first == column))
+}
+
+/// Spec 9.6: each field exists with its kind; the scope column (the first item of `want`) leads an index. An index that an
+/// entry needs beyond the scope (dav-3: a unique index on (parent, href)) is a check of its own. The fault is
+/// `<key>: <reason>`.
+///
+/// # Errors
+/// The first fault, as above.
+pub fn check_fields(def: &Collection, want: &[(FieldWant, Option<&str>)]) -> Result<(), String> {
+    match first_fault(def, want) {
+        Some((key, reason)) => Err(format!("{key}: {reason}")),
+        None => Ok(()),
+    }
+}
+
+/// An entry that is left out of the generation: its name, the key at fault and the reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fault {
+    registry: &'static str,
+    entry: String,
+    field: String,
+    reason: String,
+}
+
+/// The parts that the check reads: the access of the pool and a handle to read a schema.
+struct Reader<'a> {
+    access: &'a PackageAccess,
+    data: &'a PackageData,
+}
+
+/// A text at `path` of `value`.
+fn text_at(value: &Value, path: &[&str]) -> Option<String> {
+    path.iter().try_fold(value, |value, key| value.get(key)).and_then(Value::as_str).map(str::to_string)
+}
+
+const PARENT: FieldWant = FieldWant { key: "parent", kinds: &[FieldKind::Relation], required: true };
+const NAME: FieldWant = FieldWant { key: "name", kinds: &[FieldKind::Text], required: true };
+const FOLDER: FieldWant = FieldWant { key: "folder", kinds: &[FieldKind::Bool], required: true };
+const FILE: FieldWant = FieldWant { key: "file", kinds: &[FieldKind::File], required: true };
+const OWNER: FieldWant = FieldWant { key: "owner", kinds: &[FieldKind::Relation], required: true };
+const DELETED_AT: FieldWant = FieldWant { key: "deletedAt", kinds: &[FieldKind::Date], required: false };
+const MODIFIED: FieldWant = FieldWant { key: "modified", kinds: &[FieldKind::Date], required: false };
+const ITEM: FieldWant = FieldWant { key: "members.item", kinds: &[FieldKind::Relation], required: true };
+const MEMBER_USER: FieldWant = FieldWant { key: "members.user", kinds: &[FieldKind::Relation], required: true };
+
+/// The target of the relation `column` of `def`.
+fn target(def: &Collection, column: &str) -> Option<String> {
+    match def.fields.get(column).map(|field| &field.field_type) {
+        Some(FieldType::Relation { target, .. }) => Some(target.to_string()),
+        _ => None,
+    }
+}
+
+impl Reader<'_> {
+    /// The definition of `address`, which `package` must own (ruling 11), or the reason that it fails.
+    fn owned_collection(&self, address: &str, package: &PackageName) -> Result<Collection, String> {
+        if let Some(reason) = owner_fault(self.access, address, package) {
+            return Err(reason);
+        }
+        match self.data.collection_def(address) {
+            Ok(Some(def)) => Ok(def),
+            Ok(None) => Err("is not a collection of the schema".to_string()),
+            Err(DataError::Address { .. }) => Err("is a collection that dav cannot address".to_string()),
+            Err(error) => Err(format!("cannot be read: {}", error.code())),
+        }
+    }
+
+    /// The checked file entry of `value`, or the key at fault and the reason.
+    fn file_entry(&self, value: &RegistryValue) -> Result<FileEntry, (String, String)> {
+        let mut entry = parse_file_value(value)?;
+        let def = self.owned_collection(&entry.items, &entry.package).map_err(|reason| ("collection".to_string(), reason))?;
+        if let Some((key, reason)) = items_fault(&def, &entry) {
+            return Err((key.to_string(), reason));
+        }
+        if let Some(members) = &entry.members {
+            let shares =
+                self.owned_collection(&members.collection, &entry.package).map_err(|reason| ("members.collection".to_string(), reason))?;
+            if let Some((key, reason)) = members_fault(&shares, &entry.items, members) {
+                return Err((key.to_string(), reason));
+            }
+        }
+        entry.file_max_bytes = match def.fields.get(&entry.file).map(|field| &field.field_type) {
+            Some(FieldType::File(options)) => options.max_bytes,
+            _ => None,
+        };
+        Ok(entry)
+    }
+}
+
+/// Why `package` does not own the collection `address` (ruling 11: the owner is `PackageAccess::owner_of` of its table);
+/// `None` when it owns it.
+fn owner_fault(access: &PackageAccess, address: &str, package: &PackageName) -> Option<String> {
+    let Ok(name) = CollectionName::parse(address) else { return Some("is not the address of a collection".to_string()) };
+    match access.owner_of(&name.table()) {
+        Some(owner) if owner == package => None,
+        Some(owner) => Some(format!("is owned by the package {owner}, not by {package}, which gave the entry")),
+        None => Some(format!("is not owned by {package}, which gave the entry")),
+    }
+}
+
+/// The column names of a `dav.files` value, before the check of the schema. The shape check of the registry made each
+/// required key a text, so a missing key here is a fault of that check.
+fn parse_file_value(value: &RegistryValue) -> Result<FileEntry, (String, String)> {
+    let at = |path: &[&str]| text_at(&value.value, path);
+    let need = |key: &str, path: &[&str]| at(path).ok_or_else(|| (key.to_string(), "is missing".to_string()));
+    let members = match value.value.get("items").and_then(|items| items.get("members")) {
+        None => None,
+        Some(_) => Some(MembersOf {
+            collection: need("members.collection", &["items", "members", "collection"])?,
+            item: need("members.item", &["items", "members", "item"])?,
+            user: need("members.user", &["items", "members", "user"])?,
+        }),
+    };
+    Ok(FileEntry {
+        name: need("name", &["name"])?,
+        package: value.package.clone(),
+        items: need("collection", &["items", "collection"])?,
+        parent: need("parent", &["items", "parent"])?,
+        name_field: need("name", &["items", "name"])?,
+        folder: need("folder", &["items", "folder"])?,
+        file: need("file", &["items", "file"])?,
+        owner: need("owner", &["items", "owner"])?,
+        members,
+        deleted_at: at(&["items", "deletedAt"]),
+        modified: at(&["items", "modified"]),
+        file_max_bytes: None,
+    })
+}
+
+/// The first fault of the items collection `def` of `entry` (spec 9.6): each column has its kind, `parent` leads an
+/// index and is a relation to the items collection, and `owner` is a relation to `users`.
+fn items_fault(def: &Collection, entry: &FileEntry) -> Option<(&'static str, String)> {
+    let want = [
+        (PARENT, Some(entry.parent.as_str())),
+        (NAME, Some(entry.name_field.as_str())),
+        (FOLDER, Some(entry.folder.as_str())),
+        (FILE, Some(entry.file.as_str())),
+        (OWNER, Some(entry.owner.as_str())),
+        (DELETED_AT, entry.deleted_at.as_deref()),
+        (MODIFIED, entry.modified.as_deref()),
+    ];
+    if let Some(fault) = first_fault(def, &want) {
+        return Some(fault);
+    }
+    if target(def, &entry.parent).as_deref() != Some(entry.items.as_str()) {
+        return Some(("parent", format!("names the field {}, which is not a relation to {}", entry.parent, entry.items)));
+    }
+    if target(def, &entry.owner).as_deref() != Some(USERS) {
+        return Some(("owner", format!("names the field {}, which is not a relation to {USERS}", entry.owner)));
+    }
+    None
+}
+
+/// The first fault of the shares collection `def` of an entry whose items collection is `items`: `user` is a relation to
+/// `users` and leads an index (the resolver reads the shares of a user), and `item` is a relation to `items`.
+fn members_fault(def: &Collection, items: &str, members: &MembersOf) -> Option<(&'static str, String)> {
+    if let Some(fault) = first_fault(def, &[(MEMBER_USER, Some(members.user.as_str())), (ITEM, Some(members.item.as_str()))]) {
+        return Some(fault);
+    }
+    if target(def, &members.item).as_deref() != Some(items) {
+        return Some(("members.item", format!("names the field {}, which is not a relation to {items}", members.item)));
+    }
+    if target(def, &members.user).as_deref() != Some(USERS) {
+        return Some(("members.user", format!("names the field {}, which is not a relation to {USERS}", members.user)));
+    }
+    None
+}
+
+/// The values of `registry`, each with its name. Two values of one name: both are left out, each with a fault.
+fn named_values(pool: &PackagePool, registry: &'static str, faults: &mut Vec<Fault>) -> Vec<(String, RegistryValue)> {
+    let values = match pool.registry_data(registry) {
+        Ok(values) => values,
+        Err(error) => {
+            tracing::error!(event = "dav_registry_unread", registry, error = %error, "the registry cannot be read; it gives no entry");
+            return Vec::new();
+        }
+    };
+    without_twins(registry, values, faults)
+}
+
+/// `values` with their names, without each value whose name another value has too (one fault for each value left out).
+fn without_twins(registry: &'static str, values: Vec<RegistryValue>, faults: &mut Vec<Fault>) -> Vec<(String, RegistryValue)> {
+    let named: Vec<(String, RegistryValue)> =
+        values.into_iter().map(|value| (text_at(&value.value, &["name"]).unwrap_or_default(), value)).collect();
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for (name, _) in &named {
+        *counts.entry(name.as_str()).or_default() += 1;
+    }
+    let twice: BTreeSet<String> = counts.into_iter().filter(|(_, count)| *count > 1).map(|(name, _)| name.to_string()).collect();
+    named
+        .into_iter()
+        .filter(|(name, _)| {
+            let unique = !twice.contains(name);
+            if !unique {
+                faults.push(Fault {
+                    registry,
+                    entry: name.clone(),
+                    field: "name".to_string(),
+                    reason: format!("two entries of {registry} have this name"),
+                });
+            }
+            unique
+        })
+        .collect()
+}
+
+/// The aliases of a registry value.
+fn aliases_of(value: &Value) -> Vec<String> {
+    value.get("aliases").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+/// Watches the scope column of each entry of `files`; an entry whose watch is refused is left out with a fault. The call
+/// replaces each watch of the package, all or nothing, so a refusal is found by a call for each entry.
+fn watch(
+    changes: &PackageChanges,
+    files: Vec<(FileEntry, Vec<String>)>,
+    retention: Duration,
+    faults: &mut Vec<Fault>,
+) -> Vec<(FileEntry, Vec<String>)> {
+    let watch_of = |(entry, _): &(FileEntry, Vec<String>)| (entry.items.clone(), entry.parent.clone(), retention);
+    if changes.watch(files.iter().map(watch_of).collect()).is_ok() {
+        return files;
+    }
+    let mut kept = Vec::new();
+    for item in files {
+        let entry = &item.0;
+        match changes.watch(vec![watch_of(&item)]) {
+            Ok(()) => kept.push(item),
+            Err(error) => faults.push(Fault {
+                registry: FILES.name,
+                entry: entry.name.clone(),
+                field: "parent".to_string(),
+                reason: format!("the watch of the scope column was refused: {error}"),
+            }),
+        }
+    }
+    if let Err(error) = changes.watch(kept.iter().map(watch_of).collect()) {
+        tracing::error!(event = "dav_watch_failed", error = %error, "the watch of the valid file entries failed");
+    }
+    kept
+}
+
+/// The mapping of the generation of `pool` and the faults of the entries that it leaves out. It blocks.
+fn build(pool: &PackagePool, data: &PackageData, changes: Option<&PackageChanges>, retention: Duration) -> (Mapping, Vec<Fault>) {
+    let mut faults = Vec::new();
+    let access = pool.access();
+    let reader = Reader { access: &access, data };
+    let mut valid = Vec::new();
+    for (name, value) in named_values(pool, FILES.name, &mut faults) {
+        match reader.file_entry(&value) {
+            Ok(entry) => valid.push((entry, aliases_of(&value.value))),
+            Err((field, reason)) => faults.push(Fault { registry: FILES.name, entry: name, field, reason }),
+        }
+    }
+    if let Some(changes) = changes {
+        valid = watch(changes, valid, retention, &mut faults);
+    }
+    let mut aliases: Vec<String> = valid.iter().flat_map(|(_, aliases)| aliases.iter().cloned()).collect();
+    let files: Vec<FileEntry> = valid.into_iter().map(|(entry, _)| entry).collect();
+    let raw = |registry: &'static str, faults: &mut Vec<Fault>| {
+        named_values(pool, registry, faults).into_iter().map(|(name, value)| (name, value.package, value.value)).collect::<Vec<_>>()
+    };
+    let calendars: Vec<CalendarEntry> =
+        raw(CALENDARS.name, &mut faults).into_iter().map(|(name, package, raw)| CalendarEntry { name, package, raw }).collect();
+    let books: Vec<BookEntry> =
+        raw(ADDRESSBOOKS.name, &mut faults).into_iter().map(|(name, package, raw)| BookEntry { name, package, raw }).collect();
+    aliases.extend(calendars.iter().flat_map(|entry| aliases_of(&entry.raw)));
+    aliases.extend(books.iter().flat_map(|entry| aliases_of(&entry.raw)));
+    let mut seen = BTreeSet::new();
+    aliases.retain(|alias| seen.insert(alias.clone()));
+    (Mapping { files, calendars, books, aliases }, faults)
+}
+
+/// The mapping of the current pool generation (ruling 9). The key is `PackagePool::generation`.
+#[derive(Default)]
+pub struct MappingCache {
+    cached: Mutex<Option<(u64, Arc<Mapping>)>>,
+}
+
+impl MappingCache {
+    /// The mapping of the current generation: parsed, checked and watched at the first request of the generation, which
+    /// also logs one `dav_mapping_invalid` line for each entry that it leaves out. Two requests that build it at one
+    /// time keep the first result, and only that one logs.
+    ///
+    /// # Errors
+    /// 503 when no pool runs; 500 when the binary gave no data parts.
+    pub async fn current(&self, state: &DavState) -> Result<Arc<Mapping>, DavError> {
+        let Some(pool) = state.cx.pool() else { return Err(DavError::Busy { retry_after: 1 }) };
+        let generation = pool.generation();
+        if let Some(mapping) = self.cached_for(generation) {
+            return Ok(mapping);
+        }
+        let Some(data) = state.cx.system() else {
+            tracing::error!(event = "dav_no_data", "the binary gave the package no data parts");
+            return Err(server_error());
+        };
+        let changes = state.cx.changes();
+        let retention = state.settings.sync_retention;
+        let (mapping, faults) =
+            tokio::task::spawn_blocking(move || build(&pool, &data, changes.as_ref(), retention)).await.map_err(|_| server_error())?;
+        let mut cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((held, mapping)) = cached.as_ref()
+            && *held == generation
+        {
+            return Ok(mapping.clone());
+        }
+        for fault in &faults {
+            tracing::error!(
+                event = "dav_mapping_invalid",
+                generation,
+                registry = fault.registry,
+                entry = %fault.entry,
+                field = %fault.field,
+                reason = %fault.reason,
+                "dav_mapping_invalid: the entry {} of {} is left out: {} {}",
+                fault.entry,
+                fault.registry,
+                fault.field,
+                fault.reason
+            );
+        }
+        let mapping = Arc::new(mapping);
+        *cached = Some((generation, mapping.clone()));
+        Ok(mapping)
+    }
+
+    fn cached_for(&self, generation: u64) -> Option<Arc<Mapping>> {
+        let cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+        cached.as_ref().filter(|(held, _)| *held == generation).map(|(_, mapping)| mapping.clone())
+    }
+}
+
+/// Each condition of the entry check (spec 9.6, ruling 11), each with its twin: the drive entry of the example passes.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrobase_data::{Field, FileOptions, Index, OnDelete, Rules};
+
+    fn field(field_type: FieldType) -> Field {
+        Field { field_type, required: false, default: None, read: None, write: None }
+    }
+
+    fn relation(target: &str) -> FieldType {
+        FieldType::Relation { target: CollectionName::parse(target).unwrap(), on_delete: OnDelete::Cascade }
+    }
+
+    fn file_type() -> FieldType {
+        FieldType::File(FileOptions { public: false, max_bytes: Some(10), types: vec![], thumbs: vec![] })
+    }
+
+    fn def(fields: &[(&str, FieldType)], indexes: &[&[&str]]) -> Collection {
+        Collection {
+            fields: fields.iter().map(|(name, field_type)| ((*name).to_string(), field(field_type.clone()))).collect(),
+            indexes: indexes
+                .iter()
+                .map(|fields| Index { fields: fields.iter().map(|f| (*f).to_string()).collect(), unique: false })
+                .collect(),
+            rules: Rules::default(),
+            search: None,
+        }
+    }
+
+    fn items_fields() -> Vec<(&'static str, FieldType)> {
+        vec![
+            ("parent", relation("drive/items")),
+            ("name", FieldType::Text),
+            ("is_folder", FieldType::Bool),
+            ("file", file_type()),
+            ("owner", relation("users")),
+            ("trashed_at", FieldType::Date),
+            ("updated", FieldType::Date),
+        ]
+    }
+
+    fn items_with(change: (&'static str, FieldType)) -> Collection {
+        let mut fields = items_fields();
+        for item in &mut fields {
+            if item.0 == change.0 {
+                item.1 = change.1.clone();
+            }
+        }
+        def(&fields, &[&["parent"], &["owner"]])
+    }
+
+    fn entry() -> FileEntry {
+        let value = RegistryValue {
+            package: PackageName::parse("drive").unwrap(),
+            value: serde_json::json!({
+                "name": "drive",
+                "items": {
+                    "collection": "drive/items", "parent": "parent", "name": "name", "folder": "is_folder", "file": "file",
+                    "owner": "owner", "members": { "collection": "drive/shares", "item": "item", "user": "user" },
+                    "deletedAt": "trashed_at", "modified": "updated",
+                },
+            }),
+        };
+        parse_file_value(&value).unwrap()
+    }
+
+    fn key_of(fault: Option<(&'static str, String)>) -> Option<&'static str> {
+        fault.map(|(key, _)| key)
+    }
+
+    #[test]
+    fn each_column_of_the_items_needs_its_kind() {
+        let entry = entry();
+        assert_eq!(items_fault(&items_with(("name", FieldType::Text)), &entry), None, "the twin: the drive entry passes");
+        let cases = [
+            ("parent", FieldType::Text, "parent"),
+            ("parent", relation("users"), "parent"),
+            ("name", FieldType::Bool, "name"),
+            ("is_folder", FieldType::Text, "folder"),
+            ("file", FieldType::Text, "file"),
+            ("owner", FieldType::Text, "owner"),
+            ("owner", relation("drive/items"), "owner"),
+            ("trashed_at", FieldType::Text, "deletedAt"),
+            ("updated", FieldType::Bool, "modified"),
+        ];
+        for (column, field_type, key) in cases {
+            assert_eq!(key_of(items_fault(&items_with((column, field_type.clone())), &entry)), Some(key), "{column}: {field_type:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_field_and_a_scope_with_no_index_are_faults() {
+        let entry = entry();
+        let fields: Vec<_> = items_fields().into_iter().filter(|(name, _)| *name != "is_folder").collect();
+        assert_eq!(key_of(items_fault(&def(&fields, &[&["parent"]]), &entry)), Some("folder"));
+        assert_eq!(key_of(items_fault(&def(&items_fields(), &[&["owner"], &["owner", "parent"]]), &entry)), Some("parent"));
+        assert_eq!(items_fault(&def(&items_fields(), &[&["parent", "name"]]), &entry), None, "an index that parent leads");
+        let mut optional = entry.clone();
+        (optional.deleted_at, optional.modified) = (None, None);
+        let fields: Vec<_> = items_fields().into_iter().filter(|(name, _)| !matches!(*name, "trashed_at" | "updated")).collect();
+        assert_eq!(items_fault(&def(&fields, &[&["parent"]]), &optional), None, "deletedAt and modified are optional");
+    }
+
+    #[test]
+    fn the_shares_need_a_user_and_an_item() {
+        let members = entry().members.unwrap();
+        let shares = |item: FieldType, user: FieldType, indexes: &[&[&str]]| def(&[("item", item), ("user", user)], indexes);
+        let good = shares(relation("drive/items"), relation("users"), &[&["item", "user"], &["user"]]);
+        assert_eq!(members_fault(&good, "drive/items", &members), None, "the twin: the shares of drive pass");
+        let cases = [
+            (shares(relation("drive/items"), FieldType::Text, &[&["user"]]), "members.user"),
+            (shares(relation("drive/items"), relation("drive/items"), &[&["user"]]), "members.user"),
+            (shares(FieldType::Text, relation("users"), &[&["user"]]), "members.item"),
+            (shares(relation("users"), relation("users"), &[&["user"]]), "members.item"),
+            (shares(relation("drive/items"), relation("users"), &[&["item", "user"]]), "members.user"),
+        ];
+        for (index, (def, key)) in cases.iter().enumerate() {
+            assert_eq!(key_of(members_fault(def, "drive/items", &members)), Some(*key), "case {index}");
+        }
+    }
+
+    #[test]
+    fn a_collection_of_another_package_is_a_fault() {
+        let drive = PackageName::parse("drive").unwrap();
+        let stray = PackageName::parse("stray").unwrap();
+        let access = PackageAccess::new(BTreeMap::from([(drive.clone(), Default::default()), (stray.clone(), Default::default())]));
+        assert_eq!(owner_fault(&access, "drive/items", &drive), None, "the twin: drive owns drive/items");
+        assert!(owner_fault(&access, "drive/items", &stray).is_some_and(|reason| reason.contains("owned by the package drive")));
+        assert!(owner_fault(&access, "users", &drive).is_some(), "a core collection belongs to no entry");
+    }
+
+    #[test]
+    fn two_entries_of_one_name_are_both_left_out() {
+        let value = |name: &str, package: &str| RegistryValue {
+            package: PackageName::parse(package).unwrap(),
+            value: serde_json::json!({ "name": name }),
+        };
+        let mut faults = Vec::new();
+        let kept = without_twins("dav.files", vec![value("a", "one"), value("b", "one"), value("a", "two")], &mut faults);
+        assert_eq!(kept.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["b"]);
+        assert_eq!(faults.len(), 2, "{faults:?}");
+        assert!(faults.iter().all(|fault| fault.entry == "a" && fault.field == "name"), "{faults:?}");
+    }
+
+    #[test]
+    fn check_fields_names_the_key_at_fault() {
+        let want = [(FOLDER, Some("name"))];
+        assert_eq!(check_fields(&items_with(("name", FieldType::Text)), &[(PARENT, Some("parent"))]), Ok(()));
+        let fault = check_fields(&items_with(("name", FieldType::Text)), &want).unwrap_err();
+        assert!(fault.starts_with("folder: "), "{fault}");
+        assert_eq!(
+            check_fields(&items_with(("name", FieldType::Text)), &[(FieldWant { required: true, ..MODIFIED }, None)]).unwrap_err(),
+            "modified: is missing"
+        );
+    }
+}

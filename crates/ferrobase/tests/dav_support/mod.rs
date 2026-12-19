@@ -69,7 +69,53 @@ impl DavApp {
 
     /// A seeded copy and a server on it, with one `--set` flag for each item of `set` (`key=value`).
     pub fn start_with(set: &[&str]) -> DavApp {
+        DavApp::start_edited(|_| {}, set)
+    }
+
+    /// As [`DavApp::start_with`], on a copy that `edit` changes before the seed.
+    pub fn start_edited(edit: impl FnOnce(&Path), set: &[&str]) -> DavApp {
+        let (app, data, seed_log) = DavApp::seeded_copy(edit);
+        let mut serve = serve_command(app.path(), data.path());
+        for item in set {
+            serve.args(["--set", item]);
+        }
+        let server = common::start_command(&mut serve);
+        DavApp { app, data, server, seeded: Seeded::ids(), seed_log }
+    }
+
+    /// As [`DavApp::start_edited`] with no setting, and the log of the server in JSON, which the second value gives.
+    pub fn start_logged(edit: impl FnOnce(&Path)) -> (DavApp, ServerLog) {
+        let (app, data, seed_log) = DavApp::seeded_copy(edit);
+        let mut serve = serve_command(app.path(), data.path());
+        serve.args(["--log-format", "json"]).env("RUST_LOG", "info");
+        let mut child = serve.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        // The reader starts before the wait for the ready line: a full pipe would stop the server before it is ready.
+        let stderr = child.stderr.take().expect("the stderr of the server is a pipe");
+        let (sent, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufRead::lines(std::io::BufReader::new(stderr)).map_while(Result::ok) {
+                if sent.send(serde_json::from_str(&line).unwrap_or(Value::String(line))).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().unwrap()), &mut line).unwrap();
+        let ready: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
+        assert_eq!(ready["event"], "ready", "{ready}");
+        let server = Server { child, url: ready["url"].as_str().unwrap().to_string() };
+        (DavApp { app, data, server, seeded: Seeded::ids(), seed_log }, ServerLog { lines })
+    }
+
+    /// A DAV client of the server that signs in as `user` with `password`. The password goes into no message.
+    pub fn client_with(&self, user: &str, password: &str) -> DavClient {
+        DavClient { base: self.server.url.clone(), user: Some(user.to_string()), password: password.to_string() }
+    }
+
+    /// A copy of the example that `edit` changed, and its data directory after the seed, with the log of the seed.
+    fn seeded_copy(edit: impl FnOnce(&Path)) -> (tempfile::TempDir, tempfile::TempDir, String) {
         let app = example_copy();
+        edit(app.path());
         let data = private_dir();
         let mut seed = ferrobase(&[
             "seed",
@@ -85,12 +131,7 @@ impl DavApp {
         let output = exit_output(&mut seed);
         let seed_log = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(output.status.success(), "the seed of the example copy failed: {seed_log}");
-        let mut serve = serve_command(app.path(), data.path());
-        for item in set {
-            serve.args(["--set", item]);
-        }
-        let server = common::start_command(&mut serve);
-        DavApp { app, data, server, seeded: Seeded::ids(), seed_log }
+        (app, data, seed_log)
     }
 
     /// A DAV client of the server that signs in as `user` (an email of the seed) with [`SEED_PASSWORD`].
@@ -277,5 +318,25 @@ impl DavAnswer {
     /// The body as text (an XML answer).
     pub fn xml(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// The log lines of a server of [`DavApp::start_logged`], each a JSON value (a line that is not JSON is a string).
+pub struct ServerLog {
+    lines: std::sync::mpsc::Receiver<Value>,
+}
+
+impl ServerLog {
+    /// Stops `app` in order and gives each line of its log. A log that does not end fails at the hang guard.
+    pub fn stop(self, app: DavApp) -> Vec<Value> {
+        drop(app);
+        let mut all = Vec::new();
+        loop {
+            match self.lines.recv_timeout(HANG_GUARD) {
+                Ok(line) => all.push(line),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return all,
+                Err(error) => panic!("the log did not end in {HANG_GUARD:?}: {error}"),
+            }
+        }
     }
 }

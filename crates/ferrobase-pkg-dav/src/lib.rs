@@ -1,18 +1,30 @@
 //! The WebDAV package of Ferrobase: the DAV server that serves the files, the calendars and the address books of an
-//! app. This crate holds the vendored XML reader (`vendor/quick-xml`) and its test, the declaration of the package, its
-//! four registries and its settings; the server parts are added by the tasks that follow.
+//! app. This crate holds the declaration of the package, its four registries and its settings, the XML layer, the Basic
+//! sign-in, the paths, the checked mapping, the resolver, the hook call and the router; the methods are added by the
+//! tasks that follow.
 
+pub mod auth;
 pub mod error;
+pub mod hooks;
+pub mod locks;
+pub mod mapping;
+pub mod path;
 mod registries;
+pub mod resolve;
+pub mod router;
 mod settings;
+pub mod state;
 pub mod xml;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::http::{HeaderMap, Method, header};
 use ferrobase_packages::manifest::ConfigType;
 use ferrobase_packages::rust::{CapabilitiesDecl, EmbeddedMigration, KeyDecl, PackageDecl};
-use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage};
+use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, PackagePool, RustPackage};
+use ferrobase_packages::shared_path::{SharedPath, SharedPredicate};
 
 pub use error::{DavError, Precondition};
 pub use registries::{ADDRESSBOOKS, CALENDARS, FILES, HOOKS};
@@ -110,9 +122,14 @@ impl RustPackage for Dav {
         &DECL
     }
 
-    /// No route yet: the router is made by the task that adds the protocol.
-    fn router(&self, _cx: &Arc<PackageContext>) -> Router {
-        Router::new()
+    /// The DAV router on a new state of this start (plan ruling 8).
+    fn router(&self, cx: &Arc<PackageContext>) -> Router {
+        router::router(Arc::new(state::DavState::new(cx)))
+    }
+
+    /// The aliases of the entries of the three data registries, each one time, with the predicate of spec 10.3.
+    fn claimed_paths(&self, pool: &PackagePool) -> Vec<SharedPath> {
+        claims(pool)
     }
 
     /// No service yet: the trim of the stores is made by a later task.
@@ -122,5 +139,71 @@ impl RustPackage for Dav {
 
     fn registry_types(&self) -> Option<&'static str> {
         Some(include_str!("../dav-registries.d.ts"))
+    }
+}
+
+/// The predicate of spec 10.3: the method is not `GET` or `HEAD`, or the scheme of `Authorization` is `Basic` (any case).
+/// A browser that opens the page (a `GET` with no credentials) gets the web shell.
+#[must_use]
+pub fn dav_request(method: &Method, headers: &HeaderMap) -> bool {
+    if method != Method::GET && method != Method::HEAD {
+        return true;
+    }
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_ascii_whitespace().next())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("basic"))
+}
+
+/// The claims of [`Dav::claimed_paths`]: each alias of each value of the data registries, in registry order, each one
+/// time. A registry that cannot be read gives none, with a `warn` line.
+fn claims(pool: &PackagePool) -> Vec<SharedPath> {
+    let predicate: SharedPredicate = Arc::new(dav_request);
+    let mut seen = BTreeSet::new();
+    let mut claims = Vec::new();
+    for registry in [CALENDARS, ADDRESSBOOKS, FILES] {
+        let values = match pool.registry_data(registry.name) {
+            Ok(values) => values,
+            Err(error) => {
+                tracing::warn!(event = "dav_registry_unread", registry = registry.name, error = %error, "no alias of this registry is claimed");
+                continue;
+            }
+        };
+        let aliases = values.iter().filter_map(|value| value.value.get("aliases").and_then(serde_json::Value::as_array)).flatten();
+        for alias in aliases.filter_map(serde_json::Value::as_str) {
+            if seen.insert(alias.to_string()) {
+                claims.push(SharedPath { path: alias.to_string(), predicate: predicate.clone() });
+            }
+        }
+    }
+    claims
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_authorization(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, value.parse().unwrap());
+        headers
+    }
+
+    /// The predicate of spec 10.3. The twins: a `GET` or a `HEAD` with no credentials or with a bearer goes to the web shell.
+    #[test]
+    fn the_predicate_admits_dav_requests_only() {
+        let none = HeaderMap::new();
+        for method in ["PROPFIND", "REPORT", "PUT", "DELETE", "OPTIONS", "POST"] {
+            assert!(dav_request(&method.parse().unwrap(), &none), "{method}");
+        }
+        for value in ["Basic dTpw", "basic dTpw", "BASIC dTpw"] {
+            assert!(dav_request(&Method::GET, &with_authorization(value)), "{value}");
+            assert!(dav_request(&Method::HEAD, &with_authorization(value)), "{value}");
+        }
+        assert!(!dav_request(&Method::GET, &none));
+        assert!(!dav_request(&Method::HEAD, &none));
+        assert!(!dav_request(&Method::GET, &with_authorization("Bearer abc")));
+        assert!(!dav_request(&Method::GET, &with_authorization("Basicx dTpw")));
     }
 }
