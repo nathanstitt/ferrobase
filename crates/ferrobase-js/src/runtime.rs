@@ -191,6 +191,17 @@ pub(crate) enum Message {
     CallMemory { call: u64, reply: std::sync::mpsc::Sender<Option<i64>> },
 }
 
+/// What each runtime thread of one pool gets from the pool at its start.
+#[derive(Clone)]
+pub(crate) struct PoolShares {
+    /// The settings of the packages, for `config.get`.
+    pub(crate) package_config: Arc<PackageConfig>,
+    /// The seed source of the pool, for the natives of `Date`, `newId`, `Math.random` and `crypto`.
+    pub(crate) seed: Option<Arc<SeedSource>>,
+    /// The engine counts of the start of the server that the pool belongs to.
+    pub(crate) counts: Arc<EngineCounts>,
+}
+
 /// What a runtime thread does at its start.
 #[derive(Clone)]
 pub(crate) struct Start {
@@ -658,19 +669,21 @@ impl RuntimeThread {
         counts: Arc<EngineCounts>,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
         let stacks = StackMap::of_bundle(bundle)?.map(Arc::new);
-        RuntimeThread::start_mapped(bundle, settings, kind, timer, stacks, (Arc::default(), None, counts))
+        let shares = PoolShares { package_config: Arc::default(), seed: None, counts };
+        RuntimeThread::start_mapped(bundle, settings, kind, timer, stacks, shares)
     }
 
-    /// As `start_counted`, with the source map that the pool read one time for its generation, and the settings of
-    /// the packages and the seed source of the pool.
+    /// As `start_counted`, with the source map that the pool read one time for its generation, and what the threads of
+    /// the pool share.
     pub(crate) fn start_mapped(
         bundle: &Bundle,
         settings: &RuntimeSettings,
         kind: RuntimeKind,
         timer: Arc<dyn HookTimer>,
         stacks: Option<Arc<StackMap>>,
-        (package_config, seed, counts): (Arc<PackageConfig>, Option<Arc<SeedSource>>, Arc<EngineCounts>),
+        shares: PoolShares,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
+        let PoolShares { package_config, seed, counts } = shares;
         let bundle = Arc::new(bundle.clone());
         RuntimeThread::spawn(Start { bundle, settings: *settings, kind, timer, stacks, package_config, seed, counts })
     }

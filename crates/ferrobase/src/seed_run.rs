@@ -191,7 +191,7 @@ pub(crate) async fn run_seeds(run: SeedRun<'_>) -> anyhow::Result<SeedReport> {
             }
             let settings = Settings { files, mail, push, server_code, ..Settings::default() };
             let auth_inputs = auth_inputs_of(dir, auth, env_values, secret_keys)?;
-            fresh(inputs, dir, &auth_inputs, (settings, &counts), env, start_ms, limit).await
+            fresh(inputs, dir, &auth_inputs, FreshPool { settings, counts: &counts }, env, start_ms, limit).await
         }
         RunKind::InPlace(handles) => in_place(inputs, handles, server_code, &counts, env, start_ms, limit).await,
     }
@@ -214,15 +214,22 @@ pub(crate) fn auth_inputs_of(dir: &Path, settings: AuthSettings, env: EnvValues,
     Ok(AuthInputs::new(dir, settings, env, secret_keys, master, Arc::new(ferrobase_sync::time::SystemTimer)))
 }
 
+/// The settings of the backend of a fresh run, and the engine counts that its seed pool gets.
+struct FreshPool<'a> {
+    settings: Settings,
+    counts: &'a Arc<ferrobase_js::EngineCounts>,
+}
+
 async fn fresh(
     inputs: &BackendInputs,
     dir: &Path,
     auth_inputs: &AuthInputs,
-    (settings, counts): (Settings, &Arc<ferrobase_js::EngineCounts>),
+    pool: FreshPool<'_>,
     env: SeedEnv,
     start_ms: i64,
     limit: Duration,
 ) -> anyhow::Result<SeedReport> {
+    let FreshPool { settings, counts } = pool;
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
     let settings = Settings { seed: Some(source.clone()), ..settings };
     let timer = crate::hook_timer(&settings);

@@ -875,7 +875,6 @@ fn the_writer_ends_a_hook_at_the_hook_limit_of_the_flag_on_a_held_timer() {
                 let _ = stopped.await;
                 "SIGTERM"
             },
-            kept: std::future::pending::<()>(),
             ready: Box::new(move |line: &serde_json::Value| {
                 let _ = sent.send(line["url"].as_str().unwrap_or_default().to_string());
                 Ok(())

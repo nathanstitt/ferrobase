@@ -993,8 +993,7 @@ async fn serve_with(serve: Serve<'_>) -> anyhow::Result<()> {
         std::io::stdout().flush()?;
         Ok(())
     };
-    let kept = serve.engine_counts.clone().full();
-    serve_until(serve, Ends { stop, kept, ready: Box::new(ready) }).await
+    serve_until(serve, Ends { stop, ready: Box::new(ready) }).await
 }
 
 /// What `serve` serves: the arguments of [`serve`].
@@ -1014,7 +1013,8 @@ pub struct Serve<'a> {
     /// The parts of auth that differ between the binaries.
     pub auth: AuthServe,
     /// The engine counts of this start (ruling 6 of plan 9-0): each pool of the start (each generation and each seed
-    /// pool) counts its abandoned threads and kept runtimes here. Give `Ends::kept` the future `engine_counts.full()`.
+    /// pool) counts its abandoned threads and kept runtimes here, and `serve_until` stops in order when they pass their
+    /// bound (`EngineCounts::full`). It is the one value that does both, so the stop and the counts cannot differ.
     pub engine_counts: Arc<ferrobase_js::EngineCounts>,
 }
 
@@ -1042,12 +1042,11 @@ impl AuthServe {
     }
 }
 
-/// The ends of `serve_until`, and what it calls when it is ready.
-pub struct Ends<S, K> {
+/// The ends of `serve_until`, and what it calls when it is ready. The other end, the kept runtimes past their bound,
+/// is `EngineCounts::full` of `Serve::engine_counts`.
+pub struct Ends<S> {
     /// The signals (SIGTERM, SIGINT): an orderly stop, and the result `Ok`.
     pub stop: S,
-    /// The future of the kept runtimes (`EngineCounts::full` of `Serve::engine_counts`): an orderly stop, and an error.
-    pub kept: K,
     /// Gets the ready line (`{"event":"ready","url":...,"seq":...,"buildId":...}`) when the server listens.
     pub ready: Ready,
 }
@@ -1055,16 +1054,16 @@ pub struct Ends<S, K> {
 /// What `serve_until` calls with its ready line when the server listens.
 pub type Ready = Box<dyn FnOnce(&serde_json::Value) -> anyhow::Result<()> + Send>;
 
-/// [`serve`] with its ends: the server runs until `ends.stop` (an orderly stop, `Ok`) or `ends.kept` (the same
-/// orderly stop, then an error that names `kept_runtimes_full`) resolves, from the first step of the start on.
+/// [`serve`] with its ends: the server runs until `ends.stop` (an orderly stop, `Ok`) or `EngineCounts::full` of
+/// `serve.engine_counts` (the same orderly stop, then an error that names `kept_runtimes_full`) resolves, from the
+/// first step of the start on.
 ///
 /// # Errors
 ///
 /// As [`serve`], and the stop at the kept runtimes.
-pub async fn serve_until<S, K>(serve: Serve<'_>, ends: Ends<S, K>) -> anyhow::Result<()>
+pub async fn serve_until<S>(serve: Serve<'_>, ends: Ends<S>) -> anyhow::Result<()>
 where
     S: Future<Output = &'static str>,
-    K: Future<Output = ()>,
 {
     let Serve { app_dir, data, port, source_maps, prebuilt, settings, auth, engine_counts } = serve;
     let harness = settings.harness.clone();
@@ -1077,7 +1076,8 @@ where
     let AuthServe { timer: auth_timer, api, opened } = auth;
     #[cfg(feature = "test-support")]
     let (kill_writer, hold_job_ends, panic_at_stop) = (settings.test.kill_writer, settings.test.hold_job_ends, settings.test.panic_at_stop);
-    let Ends { stop, kept, ready } = ends;
+    let Ends { stop, ready } = ends;
+    let kept = engine_counts.clone().full();
     tokio::pin!(stop);
     tokio::pin!(kept);
     // The signals that `main` caught at its first step (review 7 of 3a, item 7), else the signals from here on: the
@@ -1088,7 +1088,7 @@ where
         Some(hangups) => hangups,
         None => Hangups::new().context("cannot catch SIGHUP")?,
     };
-    let start = start(app_dir, data, port, source_maps, prebuilt, settings, (auth_timer, engine_counts));
+    let start = start(app_dir, data, port, source_maps, prebuilt, settings, StartParts { auth_timer, counts: engine_counts });
     // `_lock` comes first, so that it drops last: the log delivery stops (a drop of its guard does it on an early
     // exit) before the lock of the data directory is released.
     let Started {
@@ -1564,8 +1564,15 @@ pub(crate) fn rust_packages_of(settings: &Settings) -> anyhow::Result<ferrobase_
     Ok(rust)
 }
 
-/// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users. `auth_timer`
-/// is the clock of auth and the hub; `counts` are the engine counts of the start, which each pool of the start gets.
+/// What [`start`] gets from `serve_until` beside the settings.
+struct StartParts {
+    /// The clock and the waits of auth and the hub.
+    auth_timer: Arc<dyn Timer>,
+    /// The engine counts of the start: each pool of the start gets them.
+    counts: Arc<ferrobase_js::EngineCounts>,
+}
+
+/// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users.
 async fn start(
     app_dir: &Path,
     data: &Path,
@@ -1573,8 +1580,9 @@ async fn start(
     source_maps: bool,
     prebuilt: Option<&Path>,
     mut settings: Settings,
-    (auth_timer, counts): (Arc<dyn Timer>, Arc<ferrobase_js::EngineCounts>),
+    parts: StartParts,
 ) -> anyhow::Result<Started> {
+    let StartParts { auth_timer, counts } = parts;
     let timer = hook_timer(&settings);
     check_data_dir(data, settings.allow_acl)?;
     // First, before anything reads or writes the data directory; held until the process ends.

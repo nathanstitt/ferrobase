@@ -156,8 +156,7 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
         auth: crate::AuthServe::product(),
         engine_counts: ferrobase_js::EngineCounts::new(),
     };
-    let kept = serve.engine_counts.clone().full();
-    let served = crate::serve_until(serve, Ends { stop, kept, ready: Box::new(ready) }).await;
+    let served = crate::serve_until(serve, Ends { stop, ready: Box::new(ready) }).await;
     // The database closed in order before `serve_until` returned: nothing writes in the directory now.
     let removed = data.close().context("cannot remove the temporary data directory of the test server");
     match (served, removed) {

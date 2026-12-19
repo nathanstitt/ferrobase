@@ -25,6 +25,7 @@ use crate::package_config::{PackageConfig, PackageSecrets};
 use crate::push::AppPush;
 use crate::queue::{Changes, Grant, Kind, Queue};
 use crate::registries::Catalogue;
+use crate::runtime::PoolShares;
 use crate::seed::{SeedRunInfo, SeedServices};
 #[cfg(feature = "test-support")]
 use crate::shared::SharedTestCounts;
@@ -499,7 +500,7 @@ impl Shared {
                 RuntimeKind::Write,
                 self.timer.clone(),
                 generation.stacks.clone(),
-                (self.package_config.clone(), self.seed.clone(), self.counts.clone()),
+                self.shares(),
             )
         })?;
         if !same_table(&raw, &generation.table) {
@@ -507,6 +508,11 @@ impl Shared {
         }
         thread.on_turn(self.watch.clone());
         Ok(thread)
+    }
+
+    /// What each thread of the pool gets at its start: a restarted thread gets the same as the first one.
+    pub(crate) fn shares(&self) -> PoolShares {
+        PoolShares { package_config: self.package_config.clone(), seed: self.seed.clone(), counts: self.counts.clone() }
     }
 }
 
@@ -554,10 +560,14 @@ fn load(
             .iter()
             .map(|(runtime, kind)| {
                 let (bundle, timer, kind, stacks) = (&bundle, timer.clone(), *kind, stacks.clone());
-                let (config, seed, counts) = (settings.package_config.clone(), settings.seed.clone(), settings.counts.clone());
+                let shares = PoolShares {
+                    package_config: settings.package_config.clone(),
+                    seed: settings.seed.clone(),
+                    counts: settings.counts.clone(),
+                };
                 scope.spawn(move || {
                     tracing::dispatcher::with_default(dispatch, || {
-                        RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks, (config, seed, counts))
+                        RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks, shares)
                     })
                 })
             })
