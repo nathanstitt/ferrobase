@@ -893,8 +893,9 @@ impl MasterKey {
             .into_bytes()
             .into();
         let mut prk = Zeroizing::new([0_u8; 32]);
-        let (extracted, _) = Hkdf::<Sha256>::extract(None, bytes);
+        let (mut extracted, _) = Hkdf::<Sha256>::extract(None, bytes);
         prk.copy_from_slice(&extracted);
+        zeroize::Zeroize::zeroize(extracted.as_mut_slice());
         Ok(MasterKey { wraps, macs, check, prk })
     }
 
@@ -1403,7 +1404,8 @@ mod tests {
     fn the_prk_gives_the_spec_derivation() {
         let master = MasterKey::from_bytes(&MASTER).expect("a master key");
         let expected = spec_mac(&spec_key("ferrobase/1/mac/pkg/mail/profile"), b"x");
-        assert_eq!(master.package_mac("mail", "profile").expect("a key").mac(&[b"x"]), expected);
+        // No failure message of these checks holds a key, a MAC or a plain value.
+        assert!(master.package_mac("mail", "profile").expect("a key").mac(&[b"x"]) == expected, "the package MAC");
         // The wrap key of the spec label seals a value that the package wrap key opens.
         let aead = XChaCha20Poly1305::new_from_slice(&spec_key("ferrobase/1/wrap/pkg/mail/profile")).expect("a key");
         let nonce = [3_u8; 24];
@@ -1411,21 +1413,21 @@ mod tests {
         let mut sealed = nonce.to_vec();
         sealed.extend(aead.encrypt((&nonce).into(), Payload { msg: b"secret", aad: &aad }).expect("sealed"));
         let wrap = master.package_wrap("mail", "profile").expect("a key");
-        assert_eq!(wrap.open("pkg", b"row-1", &sealed).expect("opens").as_slice(), b"secret");
+        assert!(wrap.open("pkg", b"row-1", &sealed).expect("opens").as_slice() == b"secret", "the package wrap key");
         // B1: the PRK route and the master route agree for each existing label.
         let (_, from_prk) = Hkdf::<Sha256>::extract(None, &MASTER);
         for label in MacLabel::ALL {
             let mut okm = [0_u8; 32];
             from_prk.expand(label.text().as_bytes(), &mut okm).expect("32 bytes");
-            assert_eq!(okm, spec_key(label.text()), "{label:?}");
-            assert_eq!(master.mac_key(label).mac(&[b"x"]), spec_mac(&spec_key(label.text()), b"x"), "{label:?}");
+            assert!(okm == spec_key(label.text()), "{label:?}: the PRK route");
+            assert!(master.mac_key(label).mac(&[b"x"]) == spec_mac(&spec_key(label.text()), b"x"), "{label:?}: the MAC key");
         }
         for label in WrapLabel::ALL {
             let aead = XChaCha20Poly1305::new_from_slice(&spec_key(label.text())).expect("a key");
             let aad = super::associated("t", b"r");
             let mut sealed = nonce.to_vec();
             sealed.extend(aead.encrypt((&nonce).into(), Payload { msg: b"v", aad: &aad }).expect("sealed"));
-            assert_eq!(master.wrap_key(label).open("t", b"r", &sealed).expect("opens").as_slice(), b"v", "{label:?}");
+            assert!(master.wrap_key(label).open("t", b"r", &sealed).expect("opens").as_slice() == b"v", "{label:?}: the wrap key");
         }
     }
 
