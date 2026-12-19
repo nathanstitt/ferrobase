@@ -42,19 +42,19 @@ fn group_of(peer: SocketAddr) -> Group {
 const LINE_SPACING_MS: i64 = 60_000;
 
 /// Which cap refused a connection.
-#[derive(Debug, Clone, Copy)]
-enum Kind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapRefusal {
     /// The cap of open connections of the listener.
     Open = 0,
     /// The cap of one peer address.
     Peer = 1,
 }
 
-impl Kind {
+impl CapRefusal {
     fn name(self) -> &'static str {
         match self {
-            Kind::Open => "open",
-            Kind::Peer => "peer",
+            CapRefusal::Open => "open",
+            CapRefusal::Peer => "peer",
         }
     }
 }
@@ -104,13 +104,21 @@ impl ConnCap {
     /// group is at its cap.
     #[must_use]
     pub fn admit(&self, peer: SocketAddr) -> Option<ConnPermit> {
+        self.try_admit(peer).ok()
+    }
+
+    /// As [`ConnCap::admit`], and a refusal tells which cap refused the connection.
+    ///
+    /// # Errors
+    /// The cap that refused the connection (counted and logged as in [`ConnCap::admit`]).
+    pub fn try_admit(&self, peer: SocketAddr) -> Result<ConnPermit, CapRefusal> {
         let group = group_of(peer);
         let mut counts = self.inner.counts.lock().unwrap_or_else(PoisonError::into_inner);
         let in_group = counts.groups.get(&group).copied().unwrap_or(0);
         let kind = if counts.open >= self.inner.max_open {
-            Some(Kind::Open)
+            Some(CapRefusal::Open)
         } else if in_group >= self.inner.max_per_peer {
-            Some(Kind::Peer)
+            Some(CapRefusal::Peer)
         } else {
             None
         };
@@ -131,16 +139,16 @@ impl ConnCap {
                     );
                 }
             }
-            return None;
+            return Err(kind);
         }
         counts.open += 1;
         counts.groups.insert(group, in_group + 1);
-        Some(ConnPermit { inner: self.inner.clone(), group })
+        Ok(ConnPermit { inner: self.inner.clone(), group })
     }
 
     /// Adds one refusal of `kind` to the count since the last line. When the last line is a minute old (or there is none),
     /// gives the counts of that line and starts a new count.
-    fn note_refusal(&self, counts: &mut Counts, kind: Kind) -> Option<[(Kind, usize); 2]> {
+    fn note_refusal(&self, counts: &mut Counts, kind: CapRefusal) -> Option<[(CapRefusal, usize); 2]> {
         counts.pending[kind as usize] += 1;
         let now = self.inner.clock.now_ms();
         if counts.last_line_ms.is_some_and(|last| now.saturating_sub(last) < LINE_SPACING_MS) {
@@ -148,7 +156,7 @@ impl ConnCap {
         }
         counts.last_line_ms = Some(now);
         let taken = std::mem::take(&mut counts.pending);
-        Some([(Kind::Open, taken[Kind::Open as usize]), (Kind::Peer, taken[Kind::Peer as usize])])
+        Some([(CapRefusal::Open, taken[CapRefusal::Open as usize]), (CapRefusal::Peer, taken[CapRefusal::Peer as usize])])
     }
 
     /// The connections that were refused so far.

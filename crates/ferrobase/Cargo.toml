@@ -98,6 +98,8 @@ ferrobase-backup = { path = "../ferrobase-backup" }
 ferrobase-push = { path = "../ferrobase-push" }
 # The keys `tls.*` (`tls_settings`) and the routers of TLS (`tls_http`): `ChallengeKind`, `Challenges`, `FileSource`.
 ferrobase-tls = { path = "../ferrobase-tls" }
+# The mode of a bound listener (`TlsMode`) and the throttle trait of `BoundListener` (mail-1a, Task 7).
+ferrobase-listen = { path = "../ferrobase-listen" }
 # `tls_settings`: the public URL and the ACME directory URL.
 url.workspace = true
 # The checks of the keys `files.s3.*` (`S3Config`).

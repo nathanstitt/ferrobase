@@ -84,9 +84,8 @@ pub async fn listen(resolver: &CertResolver) -> (SocketAddr, TlsListener) {
     (address, TlsListener::new(vec![tcp], config, ListenerLimits { handshake: HOUR, head: HOUR, pending: 16, ..ListenerLimits::serve() }))
 }
 
-/// The DER of the leaf that a handshake gets with the server name `sni` (no server name for `None`) and the ALPN list
-/// `alpn`; `None` when the handshake fails.
-pub async fn try_handshake(address: SocketAddr, sni: Option<&str>, alpn: &[&[u8]]) -> Option<Vec<u8>> {
+/// A client configuration that accepts each certificate (the test reads the leaf) and offers the ALPN list `alpn`.
+pub fn client_config(alpn: &[&[u8]]) -> Arc<ClientConfig> {
     let mut config = ClientConfig::builder_with_provider(ferrobase_tls::provider())
         .with_safe_default_protocol_versions()
         .expect("versions")
@@ -94,13 +93,20 @@ pub async fn try_handshake(address: SocketAddr, sni: Option<&str>, alpn: &[&[u8]
         .with_custom_certificate_verifier(Arc::new(AcceptAll))
         .with_no_client_auth();
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    Arc::new(config)
+}
+
+/// The DER of the leaf that a handshake gets with the server name `sni` (no server name for `None`) and the ALPN list
+/// `alpn`; `None` when the handshake fails.
+pub async fn try_handshake(address: SocketAddr, sni: Option<&str>, alpn: &[&[u8]]) -> Option<Vec<u8>> {
+    let config = client_config(alpn);
     let tcp = TcpStream::connect(address).await.expect("a connection");
     let server_name = match sni {
         Some(name) => ServerName::try_from(name.to_owned()).expect("a name"),
         // A client sends no server name for an address.
         None => ServerName::IpAddress(address.ip().into()),
     };
-    let stream = guard(TlsConnector::from(Arc::new(config)).connect(server_name, tcp)).await.ok()?;
+    let stream = guard(TlsConnector::from(config).connect(server_name, tcp)).await.ok()?;
     let (_, connection) = stream.get_ref();
     let chain = connection.peer_certificates()?;
     Some(chain.first()?.as_ref().to_vec())

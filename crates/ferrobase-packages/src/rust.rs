@@ -34,6 +34,17 @@ pub struct KeyDecl {
     pub description: &'static str,
 }
 
+/// How a listener of a Rust package uses TLS (mail-1a, ruling 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerTls {
+    /// No TLS mode: the listener takes the `/plain` form only.
+    None,
+    /// Each connection starts with a TLS handshake.
+    Implicit,
+    /// A connection starts plain and the package can start TLS on it.
+    StartTls,
+}
+
 /// One listener name of a Rust package (spec 12.6). The full name is `<package>.<name>`.
 #[derive(Debug, Clone, Copy)]
 pub struct ListenerDecl {
@@ -41,6 +52,8 @@ pub struct ListenerDecl {
     pub name: &'static str,
     /// The port that the package asks for. The bind of the operator decides (ruling 19).
     pub port: u16,
+    /// The TLS mode of the listener.
+    pub tls: ListenerTls,
 }
 
 /// One migration file, embedded with `include_str!`.

@@ -13,6 +13,8 @@ ferrobase-data = { path = "../ferrobase-data" }
 # The route `/api/fbtest/basic` gives the Basic header to `PackageAuth::verify_basic` (`basic.rs`).
 ferrobase-auth = { path = "../ferrobase-auth" }
 data-encoding.workspace = true
+# The listen layer of the listener `secure` (mail-1a, Task 8).
+ferrobase-listen = { path = "../ferrobase-listen" }
 axum.workspace = true
 tokio.workspace = true
 serde_json.workspace = true

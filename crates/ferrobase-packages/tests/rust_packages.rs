@@ -2,6 +2,7 @@
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input.
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use ferrobase_auth::app_passwords::BasicProtocol;
@@ -9,9 +10,12 @@ use ferrobase_auth::basic::BasicRefusal;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{Database, Options, PackageAccess, PackageName, Schema};
 use ferrobase_js::{PackageSecretError, PackageSecrets};
+use ferrobase_listen::{ConnThrottle, TlsMode};
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::rust::{CapabilitiesDecl, PackageDecl};
-use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, RustPackages};
+use ferrobase_packages::rust_package::{
+    BoundListener, PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, RustPackages,
+};
 use serde_json::json;
 use zeroize::Zeroizing;
 
@@ -192,4 +196,97 @@ async fn a_context_with_no_auth_gives_none() {
     let peer = std::net::IpAddr::from([127, 0, 0, 1]);
     let refused = handle.verify_basic("nobody@example.test", "a password of no user", BasicProtocol::Dav, peer).await;
     assert_eq!(refused, Err(BasicRefusal::Invalid));
+}
+
+struct Admit;
+
+impl ConnThrottle for Admit {
+    fn admit(&self, _peer: SocketAddr) -> bool {
+        true
+    }
+}
+
+fn bound(mode: TlsMode) -> BoundListener {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    BoundListener { sockets: vec![socket], mode, tls: None, throttle: Arc::new(Admit) }
+}
+
+/// K1: a bound listener is given one time with its mode, and only `take_bound` reaches a TLS bind.
+#[test]
+fn a_bound_listener_is_taken_one_time() {
+    let dir = tempfile::tempdir().expect("dir");
+    let greet = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let greet_port = greet.local_addr().expect("addr").port();
+    let cx = context_of("demo", &dir).with_bound(BTreeMap::from([("smtp".to_string(), bound(TlsMode::StartTls))]));
+    // The twin: a plain bind is in the map of `take_listener`.
+    let listeners = BTreeMap::from([("greet".to_string(), greet)]);
+    let plain = PackageContext::new(
+        PackageName::parse("demo").expect("name"),
+        cx_db(&dir, "plain"),
+        Arc::new(|| None),
+        BTreeMap::new(),
+        Arc::new(Secrets),
+        listeners,
+    );
+
+    assert!(cx.take_listener("smtp").is_none(), "a TLS bind is not a plain socket");
+    let taken = cx.take_bound("smtp").expect("the bound listener the first time");
+    assert_eq!(taken.mode, TlsMode::StartTls);
+    assert_eq!(taken.sockets.len(), 1);
+    assert!(taken.tls.is_none());
+    assert!(cx.take_bound("smtp").is_none(), "the listener is given one time");
+    assert!(cx.take_bound("other").is_none());
+
+    assert!(plain.take_bound("greet").is_none(), "a plain bind is not a bound listener");
+    let socket = plain.take_listener("greet").expect("the plain socket");
+    assert_eq!(socket.local_addr().expect("addr").port(), greet_port);
+    assert!(plain.take_listener("greet").is_none());
+}
+
+fn cx_db(dir: &tempfile::TempDir, name: &str) -> PackageDb {
+    let database = Database::open(&dir.path().join(name), Schema::default(), Options::default()).expect("open");
+    let scope = PackageScope {
+        package: PackageName::parse("demo").expect("name"),
+        private_tables: Default::default(),
+        access: Arc::new(PackageAccess::new(BTreeMap::new())),
+    };
+    PackageDb::new(Arc::new(database), scope)
+}
+
+const NAMED: PackageDecl = PackageDecl { name: "named", crate_name: "named-crate", ..DEMO };
+
+struct Named;
+
+impl RustPackage for Named {
+    fn decl(&self) -> &'static PackageDecl {
+        &NAMED
+    }
+
+    fn router(&self, _cx: &Arc<PackageContext>) -> axum::Router {
+        axum::Router::new()
+    }
+
+    fn start(&self, _cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+        Box::pin(async { Ok(PackageHandle::none()) })
+    }
+
+    fn tls_names(&self, settings: &BTreeMap<String, Option<serde_json::Value>>) -> Vec<String> {
+        settings.get("hostname").and_then(Option::as_ref).and_then(|value| value.as_str()).map(str::to_string).into_iter().collect()
+    }
+}
+
+/// K2: a package that does not override `tls_names` has none; one that does gives its names from its settings.
+#[test]
+fn tls_names_default_to_none() {
+    let settings = BTreeMap::from([("hostname".to_string(), Some(json!("mail.example.org")))]);
+    assert!(Demo.tls_names(&settings).is_empty());
+    assert_eq!(Named.tls_names(&settings), ["mail.example.org"]);
+    assert!(Named.tls_names(&BTreeMap::new()).is_empty(), "no setting, no name");
+}
+
+/// K3: a context made with no `with_tls` has no names handle.
+#[test]
+fn no_tls_handle_without_tls() {
+    let dir = tempfile::tempdir().expect("dir");
+    assert!(context_of("demo", &dir).tls().is_none());
 }

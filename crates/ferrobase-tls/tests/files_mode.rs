@@ -13,6 +13,7 @@ use ferrobase_testlog::{Capturing, Event};
 use ferrobase_tls::TlsError;
 use ferrobase_tls::listener::TlsListener;
 use ferrobase_tls::service::{FileSource, Mode, Tls, TlsConfig, TlsGuard};
+use ferrobase_tls::store::MemoryStore;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use zeroize::Zeroizing;
@@ -86,8 +87,9 @@ struct Running {
 async fn try_start(files: &Arc<Files>, clock: &Arc<TestClock>, domains: &[&str]) -> Result<(Arc<Tls>, TlsGuard), TlsError> {
     let config = TlsConfig {
         domains: domains.iter().map(|name| (*name).to_owned()).collect(),
-        mode: Mode::Files { source: files.source() },
+        mode: Mode::Files { source: files.source(), store: Arc::new(MemoryStore::default()) },
         clock: clock.clone(),
+        packages: Vec::new(),
     };
     Tls::start(config).await
 }

@@ -41,6 +41,7 @@ pub const PRIVATE_TABLES: &[&str] = &[
     "_secrets",
     "_tls_certs",
     "_acme_accounts",
+    "_tls_names",
 ];
 
 /// The tables, each `STRICT`, and their indexes (spec 5.2). Times are milliseconds.
@@ -145,6 +146,9 @@ CREATE TABLE IF NOT EXISTS "_tls_certs" (
 ) STRICT;
 CREATE TABLE IF NOT EXISTS "_acme_accounts" (
     "directory" TEXT PRIMARY KEY NOT NULL, "credentials" BLOB NOT NULL, "updated_at" INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS "_tls_names" (
+    "name" TEXT PRIMARY KEY NOT NULL, "package" TEXT NOT NULL, "added_at" INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS "_session_seq" ("one" INTEGER PRIMARY KEY NOT NULL CHECK ("one" = 1), "last" INTEGER NOT NULL) STRICT;
 INSERT OR IGNORE INTO "_session_seq" ("one", "last") VALUES (1, 0);

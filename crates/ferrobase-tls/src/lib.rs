@@ -5,6 +5,7 @@ pub mod certified;
 pub mod conn_cap;
 pub mod error;
 pub mod listener;
+pub mod mail;
 pub mod public_serve;
 pub mod resolver;
 pub mod service;

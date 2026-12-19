@@ -1532,6 +1532,7 @@ dependencies = [
  "ferrobase-config",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-listen",
  "ferrobase-log",
  "ferrobase-mail",
  "ferrobase-migrate",
@@ -1796,6 +1797,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrobase-listen"
+version = "0.0.1"
+dependencies = [
+ "ferrobase-data",
+ "ferrobase-listen",
+ "ferrobase-testlog",
+ "ferrobase-tls",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ferrobase-log"
 version = "0.0.1"
 dependencies = [
@@ -1866,10 +1885,12 @@ dependencies = [
  "ferrobase-client-tls",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-listen",
  "ferrobase-migrate",
  "ferrobase-packages",
  "ferrobase-pkg-fbtest",
  "ferrobase-testlog",
+ "ferrobase-tls",
  "flate2",
  "futures-util",
  "ipnet",
@@ -1903,6 +1924,7 @@ dependencies = [
  "ferrobase-build",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-listen",
  "ferrobase-packages",
  "rusqlite",
  "serde_json",

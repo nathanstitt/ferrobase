@@ -47,6 +47,8 @@ pub enum LimitClass {
     /// Each request of a route of server code (part 3b), by client address. A class of its own, so that route traffic
     /// never spends the budget of sign-in and refresh (class G).
     R,
+    /// Each accepted connection of a package listener (mail-1a, spec ruling 34), by address.
+    L,
 }
 
 /// What a counter counts.
@@ -220,6 +222,7 @@ impl Throttle {
             ((LimitClass::P, KeyKind::Pending), failures(5, minutes(60))),
             ((LimitClass::S, KeyKind::Server), Rule { limit: 5, window: minutes(10), each_request: false, lock: Some(minutes(10)) }),
             ((LimitClass::G, KeyKind::Address), requests(600, minutes(5))),
+            ((LimitClass::L, KeyKind::Address), requests(600, minutes(5))),
             ((LimitClass::R, KeyKind::Address), requests(3000, minutes(5))),
         ]
         .into_iter()
@@ -228,7 +231,20 @@ impl Throttle {
         Throttle { timer, rules, maps }
     }
 
-    /// `Ok` when `key` is below the limit of `class`. For a class that counts each request (M, G), a request that
+    /// The same counters with the limit `limit` for each rule of `class` (feature `test-support`): a test of a server
+    /// reaches a limit with a few requests. The window and the kind of count of each rule stay.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_rule(mut self, class: LimitClass, limit: u32) -> Throttle {
+        for ((rule_class, _), rule) in &mut self.rules {
+            if *rule_class == class {
+                rule.limit = limit;
+            }
+        }
+        self
+    }
+
+    /// `Ok` when `key` is below the limit of `class`. For a class that counts each request (M, G, R, L), a request that
     /// passes is counted. A key of a kind that the class does not count has no limit.
     ///
     /// # Errors

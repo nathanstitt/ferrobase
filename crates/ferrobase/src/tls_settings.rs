@@ -309,8 +309,8 @@ fn resolve_domains(layers: &Layers, registry: &Registry, public: Option<&Url>) -
     Ok(items)
 }
 
-/// The domain rule of ruling 6.
-fn is_domain(name: &str) -> bool {
+/// The domain rule of ruling 6. The static TLS names of the packages follow it too (mail-1a, ruling 14).
+pub(crate) fn is_domain(name: &str) -> bool {
     if name.is_empty() || name.len() > 253 || name.parse::<IpAddr>().is_ok() {
         return false;
     }

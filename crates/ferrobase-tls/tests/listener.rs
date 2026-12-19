@@ -483,3 +483,22 @@ async fn the_queue_is_bounded() {
     assert_eq!(peer_der(&stream), a.der.as_ref());
     assert_eq!(served.handshakes.load(Ordering::Relaxed), 3);
 }
+
+/// A socket of `bind_std` is close-on-exec on each Unix host, so that a child process of the server never inherits a
+/// listening port (macOS has no `SOCK_CLOEXEC`), and it is non-blocking.
+#[cfg(unix)]
+#[test]
+fn bind_std_is_close_on_exec_and_non_blocking() {
+    use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+    let mut bound = 0;
+    for address in ["127.0.0.1:0", "[::1]:0"] {
+        // A host with no IPv6 refuses the second address; the first must bind.
+        let Ok(socket) = ferrobase_tls::listener::bind_std(address.parse().unwrap()) else { continue };
+        bound += 1;
+        let fd_flags = FdFlag::from_bits_truncate(fcntl(&socket, FcntlArg::F_GETFD).unwrap());
+        assert!(fd_flags.contains(FdFlag::FD_CLOEXEC), "{address}: not close-on-exec: {fd_flags:?}");
+        let status = OFlag::from_bits_truncate(fcntl(&socket, FcntlArg::F_GETFL).unwrap());
+        assert!(status.contains(OFlag::O_NONBLOCK), "{address}: blocking: {status:?}");
+    }
+    assert!(bound > 0, "no address bound");
+}

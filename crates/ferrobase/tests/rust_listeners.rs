@@ -7,6 +7,9 @@
 //! fixed port of a bind that must fail is never bound, since the start fails before it binds.
 #[allow(dead_code, reason = "this binary uses a part of the helpers")]
 mod common;
+#[path = "common/tls.rs"]
+#[allow(dead_code, reason = "this binary uses a part of the helpers")]
+mod tls;
 
 use std::{
     io::{BufRead as _, BufReader, Read as _},
@@ -94,7 +97,12 @@ impl Logged {
 
 /// Starts the server and waits for its ready line.
 fn start(app: &Path, data: &Path, binds: &[&str], env: &[(&str, &str)]) -> Logged {
-    let mut child = serve_command(app, data, binds, env).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    start_command(serve_command(app, data, binds, env))
+}
+
+/// Starts the server of `command` and waits for its ready line.
+fn start_command(mut command: std::process::Command) -> Logged {
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     let log = std::thread::spawn(move || {
         let mut text = String::new();
@@ -103,7 +111,11 @@ fn start(app: &Path, data: &Path, binds: &[&str], env: &[(&str, &str)]) -> Logge
     });
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    let ready: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
+    let Ok(ready) = serde_json::from_str::<Value>(&line) else {
+        // The server ended before it was ready: its log says why.
+        drop(child.kill());
+        panic!("no ready line: {line:?}\nstderr of the server:\n{}", log.join().unwrap());
+    };
     assert_eq!(ready["event"], "ready", "{ready}");
     let url = ready["url"].as_str().unwrap().to_owned();
     Logged { server: Server { child, url }, ready, log }
@@ -190,7 +202,7 @@ fn an_active_package_gets_its_listener() {
     let bound: Vec<&str> = log.lines().filter(|line| line.contains("listener_bound")).collect();
     assert_eq!(bound.len(), 1, "{log}");
     assert!(
-        bound[0].contains("fbtest.greet") && bound[0].contains(&format!("port={port}")) && bound[0].contains("tls=false"),
+        bound[0].contains("fbtest.greet") && bound[0].contains(&format!("port={port}")) && bound[0].contains("tls=\"plain\""),
         "{}",
         bound[0]
     );
@@ -292,6 +304,61 @@ fn test_server_binds_the_listener_of_an_active_package() {
     assert_eq!(greeting_of(u16::try_from(port).unwrap()), "hi\r\n");
     drop(stdin);
     assert_eq!(wait_guarded(&mut child).unwrap().code(), Some(0));
+}
+
+/// The data directory of a files deployment of `a.test` on `127.0.0.1` with a free port: the fixture certificate and key
+/// are made by the test CA of `common/tls.rs`, and `ferrobase.toml` (mode 0600) has the `tls.*` keys.
+fn files_data() -> tempfile::TempDir {
+    let data = private_dir();
+    let leaf = tls::test_ca().leaf(&["a.test"], 1);
+    let (cert, key) = tls::files(data.path(), &leaf);
+    tls::write_private(&data.path().join("ferrobase.toml"), tls::files_toml(&cert, &key, "127.0.0.1".parse().unwrap()).as_bytes());
+    data
+}
+
+/// K8: with `tls.mode` files, the address form of a listener with a TLS mode binds a public address (`0.0.0.0`) with a free
+/// port: the ready line names the port, the line `listener_bound` names the mode, and a client on `127.0.0.1` connects.
+/// This test checks the bind and the connect only; `rust_listen_tls.rs` (mail-1a, Task 8) tries the protocol of `secure`
+/// (STARTTLS and the handshake). The twin: the same bind with TLS off is `listener_needs_tls` (a plain start of the
+/// same app is `an_active_package_gets_its_listener`).
+#[test]
+fn a_public_address_with_tls_binds() {
+    let app = fbtest_app();
+    let data = files_data();
+    // The binary `ferrobase`: `ferrobase-test` keeps the TLS settings off, as `dev` does.
+    let mut command = common::serve_command_public(app.path(), data.path(), tls::PUBLIC_URL);
+    command.args(["--set", "listeners.bind=fbtest.secure=0.0.0.0:0"]).env("RUST_LOG", "ferrobase=info").env(TOKEN_ENV.0, TOKEN_ENV.1);
+    let logged = start_command(command);
+    let port = logged.listener_port("fbtest.secure");
+    assert!(port > 0, "{}", logged.ready);
+    TcpStream::connect(("127.0.0.1", port)).expect("a client on 127.0.0.1 reaches the public socket");
+    let log = logged.stop();
+    let bound: Vec<&str> = log.lines().filter(|line| line.contains("listener_bound")).collect();
+    assert_eq!(bound.len(), 1, "{log}");
+    assert!(
+        bound[0].contains("fbtest.secure") && bound[0].contains(&format!("port={port}")) && bound[0].contains("tls=\"starttls\""),
+        "{}",
+        bound[0]
+    );
+
+    let off = failed_start(&["fbtest.secure=0.0.0.0:0"]);
+    assert!(off.contains("listener_needs_tls") && off.contains("listeners.bind"), "{off}");
+}
+
+/// The `/plain` form of a listener with a TLS mode binds with the mode `Plain` and no TLS (ruling 22, R3): the socket is
+/// bound and the line says `plain`.
+#[test]
+fn the_plain_form_of_a_tls_listener_binds_in_plain_mode() {
+    let app = fbtest_app();
+    let data = private_dir();
+    let logged = start(app.path(), data.path(), &["fbtest.secure=127.0.0.1:0/plain"], &[TOKEN_ENV]);
+    let port = logged.listener_port("fbtest.secure");
+    TcpStream::connect(("127.0.0.1", port)).expect("the plain socket takes a connection");
+    let log = logged.stop();
+    assert!(
+        log.lines().any(|line| line.contains("listener_bound") && line.contains("fbtest.secure") && line.contains("tls=\"plain\"")),
+        "{log}"
+    );
 }
 
 /// N4: SIGTERM ends the server with code 0, and the port is closed after it: a new connection is refused.

@@ -417,8 +417,11 @@ fn a_grant_for_nothing_asked_is_refused() {
 fn an_operator_rust_row_stores_what_it_asks() {
     let fixture = Fixture::started();
     let value = fixture.op(&["install", "fbtest"]).done();
-    assert_eq!(value["plan"]["grants"], json!([{"package": "fbtest", "capability": "listen", "asked": ["greet"], "state": "binary"}]));
-    assert_eq!(fixture.grants("fbtest"), r#"{"fetch":[],"sql":false,"listen":["greet"]}"#);
+    assert_eq!(
+        value["plan"]["grants"],
+        json!([{"package": "fbtest", "capability": "listen", "asked": ["greet", "secure"], "state": "binary"}])
+    );
+    assert_eq!(fixture.grants("fbtest"), r#"{"fetch":[],"sql":false,"listen":["greet","secure"]}"#);
 }
 
 /// GO7: an install with its grant on a running server serves the capability with no restart; an install with no grant

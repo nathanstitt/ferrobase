@@ -358,6 +358,45 @@ fn clock_now(clock: &TestClock) -> i64 {
     clock.now_ms()
 }
 
+/// Class L (spec ruling 34): each accepted connection of a package listener, by address, 600 in 5 minutes.
+#[test]
+fn class_l_counts_each_connection_by_address() {
+    let clock = TestClock::at(1_700_000_000_000);
+    let throttle = throttle(&clock);
+    let a = address("198.51.100.7");
+    for _ in 0..600 {
+        throttle.check(LimitClass::L, &a).expect("below the limit");
+    }
+    let retry = limited(throttle.check(LimitClass::L, &a));
+    assert!((1..=5 * 60).contains(&retry), "{retry}");
+    throttle.check(LimitClass::L, &address("198.51.100.8")).expect("another address is not counted");
+    for _ in 0..600 {
+        throttle.check(LimitClass::G, &a).expect("class G of the address is not spent by class L");
+    }
+}
+
+#[test]
+fn class_l_window_opens_on_the_clock() {
+    let clock = TestClock::at(1_700_000_000_000);
+    let throttle = throttle(&clock);
+    let a = address("198.51.100.7");
+    for _ in 0..600 {
+        throttle.check(LimitClass::L, &a).expect("below the limit");
+    }
+    limited(throttle.check(LimitClass::L, &a));
+    clock.advance(Duration::from_secs(5 * 60));
+    throttle.check(LimitClass::L, &a).expect("the window passed");
+}
+
+#[test]
+fn class_l_counts_no_name() {
+    let clock = TestClock::at(1_700_000_000_000);
+    let throttle = throttle(&clock);
+    for _ in 0..700 {
+        throttle.check(LimitClass::L, &name(1)).expect("class L has no rule for a name");
+    }
+}
+
 #[test]
 fn throttle_map_bound() {
     let clock = TestClock::at(1_700_000_000_000);
