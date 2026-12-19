@@ -4399,7 +4399,119 @@ impl Connection {
         out.push(ServerMessage::Commit { seq: commit.seq });
         session.last_commit = commit.seq;
         out.extend(self.release_held());
+        out.extend(self.recheck_channels(&database, commit).await);
         out
+    }
+
+    /// The recheck of the row rules of the channel subscriptions after `commit` (plan ruling 10, spec 9.2 step 5). Each
+    /// subscription whose `subscribe` rule is a row rule that the commit can change is checked again, all in one blocking
+    /// task: a row that is gone ends it with `chclosed` `not_found`, a rule that no longer passes with `not_allowed`. A check
+    /// that fails ends it too (`server_busy` or `storage`): a subscription that the server could not check does not stay.
+    /// The frames come after the frames of the commit. A message in the channel queue of a subscription that ended here is
+    /// dropped when the queue is taken (`channel_frames`), and `serve` takes the queue only when no commit waits, so a
+    /// message published after this commit never goes out before this recheck.
+    async fn recheck_channels(&mut self, database: &Arc<Database>, commit: &Commit) -> Vec<ServerMessage> {
+        let Some(user) = self.session.as_ref().map(|session| session.user.clone()) else { return Vec::new() };
+        if !self.channel_subs.values().any(|subscription| matches!(subscription.def.subscribe, ChannelRule::Row { .. })) {
+            return Vec::new();
+        }
+        let (touched, affected) = commit_scope(database, commit, true);
+        let schema = database.schema();
+        let mut checks: Vec<RowRecheck> = self
+            .channel_subs
+            .iter()
+            .filter_map(|(id, subscription)| {
+                let ChannelRule::Row { collection, operation } = &subscription.def.subscribe else { return None };
+                // A row rule has a key (checked at `chsub`).
+                let key = subscription.key.clone()?;
+                let in_scope = touched.contains(collection)
+                    || affected.contains(collection)
+                    || (*operation == RowCan::Update && update_rule_reads(&schema, collection, &touched));
+                in_scope.then(|| RowRecheck {
+                    id: id.clone(),
+                    serial: subscription.serial,
+                    collection: collection.clone(),
+                    operation: *operation,
+                    key,
+                })
+            })
+            .collect();
+        if checks.is_empty() {
+            return Vec::new();
+        }
+        // One order for the frames of one commit.
+        checks.sort_by(|a, b| a.id.cmp(&b.id));
+        let ids: Vec<(String, u64)> = checks.iter().map(|check| (check.id.clone(), check.serial)).collect();
+        let reader = database.clone();
+        let outcomes = match blocking(move || checks.into_iter().map(|check| recheck_row(&reader, &user, &check)).collect::<Vec<_>>()).await
+        {
+            Ok(outcomes) => outcomes,
+            Err(failure) => {
+                tracing::error!(error = %failure, "the recheck of the channel row rules did not end");
+                vec![Some(RECHECK_STORAGE); ids.len()]
+            }
+        };
+        let mut out = Vec::new();
+        for ((id, serial), outcome) in ids.into_iter().zip(outcomes) {
+            let Some((code, message)) = outcome else { continue };
+            // The connection is not changed during the await; the serial still makes sure that it is the same subscription.
+            if !self.channel_subs.get(&id).is_some_and(|subscription| subscription.serial == serial) {
+                continue;
+            }
+            // The drop removes it from the hub's table and cancels a run of its `publish` rule.
+            self.channel_subs.remove(&id);
+            tracing::debug!(code, id = %shown(&id), "the recheck of its row rule closed a channel subscription");
+            out.push(ServerMessage::ChClosed { id, code: code.to_string(), message: message.to_string() });
+        }
+        out
+    }
+}
+
+/// A channel subscription with a row rule that a commit can change, to check again.
+struct RowRecheck {
+    id: String,
+    serial: u64,
+    collection: CollectionName,
+    operation: RowCan,
+    key: String,
+}
+
+/// The `chclosed` code and text of a recheck that could not read the database.
+const RECHECK_STORAGE: (&str, &str) = ("storage", "the server could not check the rule of the channel again; send chsub again");
+
+/// Whether the update rule of `collection` reads one of the collections of `touched`. The affected set of `commit_scope`
+/// has only the collections whose read rule reads them; a row rule of `can: 'update'` also reads its update rule.
+fn update_rule_reads(schema: &ferrobase_data::Schema, collection: &CollectionName, touched: &BTreeSet<&CollectionName>) -> bool {
+    schema
+        .collections
+        .get(collection)
+        .and_then(|definition| definition.rules.update.as_ref())
+        .is_some_and(|rule| rule.dependencies().iter().any(|dependency| touched.contains(dependency)))
+}
+
+/// The recheck of one row rule on a reader of `database` (plan ruling 10): `None` when it still passes, else the code and
+/// text of its `chclosed`. A row that does not exist is `not_found` (read with full authority, so a row that the user
+/// cannot read is not `not_found`); a check that is `false` is `not_allowed`.
+fn recheck_row(database: &Database, user: &User, check: &RowRecheck) -> Option<(&'static str, &'static str)> {
+    match database.get_record(&Authority::Full, &check.collection, &RowId::from(check.key.as_str())) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Some(("not_found", "the row of the channel key no longer exists")),
+        Err(failure) => {
+            tracing::warn!(error = %failure, "the recheck of the row rule of a channel could not read the row");
+            return Some(RECHECK_STORAGE);
+        }
+    }
+    let row = Row::from([("id".to_string(), Value::Text(check.key.clone()))]);
+    match database.check(user, check.operation.check_operation(), &check.collection, &row, None) {
+        Ok(true) => None,
+        Ok(false) => Some(("not_allowed", "the user may no longer subscribe to this channel")),
+        Err(WriteError::Busy) => {
+            Some(("server_busy", "the server is busy and could not check the rule of the channel again; send chsub again"))
+        }
+        Err(failure) => {
+            tracing::warn!(error = %failure, "the recheck of the row rule of a channel failed");
+            Some(RECHECK_STORAGE)
+        }
     }
 }
 
@@ -5135,8 +5247,10 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
                 connection.channel_decided(ended)
             }
             // The channel messages, after the commits (plan ruling 9): a full queue drops its own oldest messages and never
-            // waits, so it never slows the commit feed.
-            () = connection.channel_queue.ready() => {
+            // waits, so it never slows the commit feed. While a commit waits (queued, or for a feed permit) the queue waits too: a
+            // message published after a commit that takes a right goes out only after the recheck of that commit (plan ruling
+            // 10). A push meanwhile keeps its wake-up.
+            () = connection.channel_queue.ready(), if connection.queued.is_empty() && connection.commit_wait.is_none() => {
                 connection.channel_frames()
             }
             _ = pings.tick() => {

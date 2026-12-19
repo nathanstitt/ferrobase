@@ -2,7 +2,9 @@
 //! shares with `sub` and `agg`, and the `subscribe` rules (`signedIn`, a row rule, a function rule) with a `FakeChannels`
 //! for the server code. Then the delivery (spec 9.2 steps 2-3, 9.3): server and client publishes, no echo to the publishing
 //! subscription, the checks of `chpub` (the size, the rate, the `publish` rule, the `from` stamp), and the bounded queue
-//! with `chgap`. Each refusal has a twin that passes. No test waits on time: a test waits on a frame, on a gate or on an
+//! with `chgap`. Then the recheck of the row rules after a commit (spec 9.2 step 5, plan ruling 10): `chclosed` with
+//! `not_allowed` or `not_found` after the frames of the commit, only for a commit that can change the rule. Each refusal
+//! has a twin that passes. No test waits on time: a test waits on a frame, on a gate or on an
 //! event of the hub, and the time of `at` and of the publish buckets is the hub's `TestClock`.
 //!
 //! Q1, Q2 and `a_refused_publish_rule_holds` need two properties for their exact frame order: the `current_thread`
@@ -801,4 +803,242 @@ async fn the_commit_feed_is_not_slowed() {
     let messages: Vec<Value> = frames.iter().filter(|frame| frame["t"] == "chmsg").map(|frame| frame["data"].clone()).collect();
     assert_eq!(messages, (44..300).map(|n| json!(n)).collect::<Vec<_>>());
     reader.expect_nothing_before_pong().await;
+}
+
+/// `boards`: a user reads a board when a `members` row gives it to them, and updates it when an `editors` row does.
+/// `logs` is read by no rule of `boards`.
+const BOARDS: &str = r#"{
+    "formatVersion": 6,
+    "collections": {
+        "boards": {
+            "fields": { "title": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": {
+                "read": { "_exists": { "_collection": "members", "_on": { "board": { "_field": "id" }, "user": { "_user": "id" } } } },
+                "create": {},
+                "update": { "_exists": { "_collection": "editors", "_on": { "board": { "_field": "id" }, "user": { "_user": "id" } } } },
+                "delete": null
+            }
+        },
+        "members": {
+            "fields": { "board": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": null, "delete": null }
+        },
+        "editors": {
+            "fields": { "board": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": null, "delete": null }
+        },
+        "logs": {
+            "fields": { "text": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": null, "delete": null }
+        }
+    }
+}"#;
+
+/// A service with the channels of `channels()` and `boards.live` (a row rule of `read` on `boards`) and `boards.edit` (a
+/// row rule of `update` on `boards`).
+fn board_channels() -> Arc<FakeChannels> {
+    let channels = channels();
+    let boards = CollectionName::parse("notes/boards").unwrap();
+    channels.define(channel("boards.live", ChannelRule::Row { collection: boards.clone(), operation: RowCan::Read }));
+    channels.define(channel("boards.edit", ChannelRule::Row { collection: boards, operation: RowCan::Update }));
+    channels
+}
+
+/// A test server of the schema `BOARDS` whose hub reads `clock`, with `channels` as its channel service.
+async fn serve_boards(channels: &Arc<FakeChannels>, clock: &TestClock) -> TestServer {
+    let server = start_with_clock(BOARDS, clock.clone(), ferrobase_data::DEFAULT_TOMBSTONE_RETENTION).await;
+    server.hub.attach_channels(channels.clone());
+    server
+}
+
+/// The insert of the row `name` of `collection` (of `BOARDS`) that gives the board `board` to the user `user`.
+fn grant(collection: &str, name: &str, board: &str, user: &str) -> Value {
+    json!({"op": "insert", "collection": collection, "row": {"id": test_id(name), "board": test_id(board), "user": test_id(user)}})
+}
+
+fn board(name: &str) -> Value {
+    json!([{"op": "insert", "collection": "notes/boards", "row": {"id": test_id(name), "title": name}}])
+}
+
+fn give_to_bob(note: &str) -> Value {
+    json!([{"op": "update", "collection": "notes/notes", "id": note, "set": {"owner": test_id("bob")}}])
+}
+
+/// Reads the frames up to the `commit` frame of `seq` and returns them (the `commit` frame is the last one). No channel
+/// frame comes before it.
+async fn through_commit(client: &mut Client, seq: u64) -> Vec<Value> {
+    let mut frames = Vec::new();
+    loop {
+        let frame = client.next().await;
+        let done = frame == json!({"t": "commit", "seq": seq});
+        let channel_frame = matches!(frame["t"].as_str(), Some("chready" | "chmsg" | "chgap" | "chclosed"));
+        assert!(!channel_frame, "a channel frame came before the commit: {frame}");
+        frames.push(frame);
+        if done {
+            return frames;
+        }
+    }
+}
+
+/// The code of the `chclosed` of `id` that came with the frames of a commit that the client read, after a check of the
+/// frame: it is the frame before the `pong` of a `ping` (so a missing `chclosed` fails on the assertion at once).
+async fn closed_before_pong(client: &mut Client, id: &str) -> String {
+    closed(&answer_before_pong(client).await, id)
+}
+
+/// The code of a `chclosed` of `id`, after a check of the frame.
+fn closed(frame: &Value, id: &str) -> String {
+    assert_eq!((frame["t"].as_str(), frame["id"].as_str()), (Some("chclosed"), Some(id)), "{frame}");
+    assert!(frame["message"].as_str().is_some_and(|message| !message.is_empty()), "{frame}");
+    frame["code"].as_str().unwrap_or_default().to_string()
+}
+
+/// W1 (plan ruling 10, spec 9.2 step 5): a write that takes the note from alice closes her row-rule subscription with
+/// `not_allowed`, after the frames of the commit. A later publish does not reach her; a new subscription of bob gets it.
+/// A `signedIn` subscription of the same connection stays.
+#[tokio::test]
+async fn a_lost_right_closes_the_subscription() {
+    let channels = channels();
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    server.write_full(insert("n1", "alice")).unwrap();
+    let note = test_id("n1");
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
+    assert_eq!(alice.answer_of("s1").await["t"], "snapshot");
+    assert_eq!(subscribe(&mut alice, "h1", &format!("notes.rows:{note}")).await, ready("h1"));
+    assert_eq!(subscribe(&mut alice, "h2", "notes.feed").await, ready("h2"));
+    let seq = server.write_full(give_to_bob(&note)).unwrap();
+    let frames = through_commit(&mut alice, seq).await;
+    assert!(frames.iter().any(|frame| frame["t"] == "change" && frame["sub"] == "s1"), "{frames:?}");
+    assert_eq!(closed_before_pong(&mut alice, "h1").await, "not_allowed");
+    assert_eq!(server.hub.channel_links("notes.rows", Some(&note)), 0, "the closed subscription left the table");
+    let mut bob = subscriber(&server, "bob", "h1", &format!("notes.rows:{note}")).await;
+    server.hub.publish("notes.rows", Some(&note), json!("after"), None, None);
+    assert_eq!(bob.next().await, chmsg("h1", json!("after"), None, AT));
+    alice.expect_nothing_before_pong().await;
+    // The twin: the `signedIn` subscription of alice is not closed and gets its messages.
+    server.hub.publish("notes.feed", None, json!("feed"), None, None);
+    assert_eq!(alice.next().await, chmsg("h2", json!("feed"), None, AT));
+}
+
+/// W2: a deleted row closes the subscription with `not_found`; a row that is still there but that the user cannot read is
+/// `not_allowed` (W1).
+#[tokio::test]
+async fn a_deleted_row_is_not_found() {
+    let channels = channels();
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    server.write_full(insert("n1", "alice")).unwrap();
+    server.write_full(insert("n2", "alice")).unwrap();
+    let (gone, kept) = (test_id("n1"), test_id("n2"));
+    let mut alice = subscriber(&server, "alice", "h1", &format!("notes.rows:{gone}")).await;
+    assert_eq!(subscribe(&mut alice, "h2", &format!("notes.rows:{kept}")).await, ready("h2"));
+    let seq = server.write_full(json!([{"op": "delete", "collection": "notes/notes", "id": gone}])).unwrap();
+    through_commit(&mut alice, seq).await;
+    assert_eq!(closed_before_pong(&mut alice, "h1").await, "not_found");
+    // The twin: the note that is still there was checked again and passed.
+    server.hub.publish("notes.rows", Some(&kept), json!("kept"), None, None);
+    assert_eq!(alice.next().await, chmsg("h2", json!("kept"), None, AT));
+}
+
+/// W3: a commit of a collection that the rule does not read closes nothing, and the subscription still gets a publish.
+#[tokio::test]
+async fn an_unrelated_commit_does_not_close() {
+    let channels = board_channels();
+    let server = serve_boards(&channels, &TestClock::at(AT)).await;
+    let id = test_id("b1");
+    server.write_full(board("b1")).unwrap();
+    server.write_full(json!([grant("notes/members", "m1", "b1", "alice")])).unwrap();
+    let mut alice = subscriber(&server, "alice", "h1", &format!("boards.live:{id}")).await;
+    let seq = server.write_full(json!([{"op": "insert", "collection": "notes/logs", "row": {"id": test_id("l1"), "text": "x"}}])).unwrap();
+    through_commit(&mut alice, seq).await;
+    alice.expect_nothing_before_pong().await;
+    server.hub.publish("boards.live", Some(&id), json!("still"), None, None);
+    assert_eq!(alice.next().await, chmsg("h1", json!("still"), None, AT));
+}
+
+/// W4 (fact B2): a connection with no query subscription gets each commit, so a write that takes the right closes its
+/// channel subscription.
+#[tokio::test]
+async fn a_channel_only_connection_sees_a_rule_change() {
+    let channels = channels();
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    server.write_full(insert("n1", "alice")).unwrap();
+    let note = test_id("n1");
+    let mut alice = subscriber(&server, "alice", "h1", &format!("notes.rows:{note}")).await;
+    let seq = server.write_full(give_to_bob(&note)).unwrap();
+    assert_eq!(through_commit(&mut alice, seq).await, vec![json!({"t": "commit", "seq": seq})]);
+    assert_eq!(closed_before_pong(&mut alice, "h1").await, "not_allowed");
+}
+
+/// W5: the read rule of `boards` reads `members`; a change of `members` alone checks the rule again. The first change
+/// (a member row of bob) keeps alice's right; the second (her own row is deleted) takes it.
+#[tokio::test]
+async fn an_affected_collection_rechecks() {
+    let channels = board_channels();
+    let server = serve_boards(&channels, &TestClock::at(AT)).await;
+    let id = test_id("b1");
+    server.write_full(board("b1")).unwrap();
+    server.write_full(json!([grant("notes/members", "m1", "b1", "alice")])).unwrap();
+    let mut alice = subscriber(&server, "alice", "h1", &format!("boards.live:{id}")).await;
+    let seq = server.write_full(json!([grant("notes/members", "m2", "b1", "bob")])).unwrap();
+    through_commit(&mut alice, seq).await;
+    alice.expect_nothing_before_pong().await;
+    let seq = server.write_full(json!([{"op": "delete", "collection": "notes/members", "id": test_id("m1")}])).unwrap();
+    through_commit(&mut alice, seq).await;
+    assert_eq!(closed_before_pong(&mut alice, "h1").await, "not_allowed");
+    server.hub.publish("boards.live", Some(&id), json!("after"), None, None);
+    alice.expect_nothing_before_pong().await;
+}
+
+/// The update rule of `boards` reads `editors`, which its read rule does not read: a change of `editors` checks a rule of
+/// `can: 'update'` again, and the rule of `can: 'read'` of the same board stays.
+#[tokio::test]
+async fn an_update_rule_rechecks_the_collections_that_it_reads() {
+    let channels = board_channels();
+    let server = serve_boards(&channels, &TestClock::at(AT)).await;
+    let id = test_id("b1");
+    server.write_full(board("b1")).unwrap();
+    server.write_full(json!([grant("notes/members", "m1", "b1", "alice"), grant("notes/editors", "e1", "b1", "alice")])).unwrap();
+    let mut alice = subscriber(&server, "alice", "h1", &format!("boards.edit:{id}")).await;
+    assert_eq!(subscribe(&mut alice, "h2", &format!("boards.live:{id}")).await, ready("h2"));
+    let seq = server.write_full(json!([{"op": "delete", "collection": "notes/editors", "id": test_id("e1")}])).unwrap();
+    through_commit(&mut alice, seq).await;
+    assert_eq!(closed_before_pong(&mut alice, "h1").await, "not_allowed");
+    server.hub.publish("boards.live", Some(&id), json!("read"), None, None);
+    assert_eq!(alice.next().await, chmsg("h2", json!("read"), None, AT));
+}
+
+/// A message that a publish put in the queue after a commit that takes the right never reaches the client: it waits while
+/// the commit waits, and the recheck of the commit ends its subscription before the queue is taken.
+///
+/// The order is made by events: a held sub permit keeps the connection busy, so the commit waits in its queue (the commit
+/// arm of `serve` comes before the channel arm), and the publish after it waits in the channel queue. When the permit
+/// comes, the connection sends the snapshot, then handles the queued commit.
+#[tokio::test]
+async fn a_message_after_a_lost_right_waits_for_the_recheck() {
+    let channels = channels();
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    server.write_full(insert("n1", "alice")).unwrap();
+    server.write_full(insert("n2", "alice")).unwrap();
+    let (note, kept) = (test_id("n1"), test_id("n2"));
+    let mut alice = subscriber(&server, "alice", "h1", &format!("notes.rows:{note}")).await;
+    assert_eq!(subscribe(&mut alice, "h2", &format!("notes.rows:{kept}")).await, ready("h2"));
+    let permits = server.hub.hold_sub_permits().await;
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
+    // A busy connection answers a `ping` at once: the `sub` waits for its permit.
+    alice.expect_nothing_before_pong().await;
+    let seq = server.write_full(give_to_bob(&note)).unwrap();
+    server.hub.publish("notes.rows", Some(&note), json!("after the commit"), None, None);
+    // The twin: a subscription that keeps its right gets the message published while the commit waits.
+    server.hub.publish("notes.rows", Some(&kept), json!("kept"), None, None);
+    drop(permits);
+    let frames = through_commit(&mut alice, seq).await;
+    assert_eq!(frames[0]["t"], "snapshot", "{frames:?}");
+    assert_eq!(closed(&alice.next().await, "h1"), "not_allowed");
+    assert_eq!(alice.next().await, chmsg("h2", json!("kept"), None, AT));
+    alice.expect_nothing_before_pong().await;
 }
