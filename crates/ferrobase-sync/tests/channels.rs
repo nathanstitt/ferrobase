@@ -1,15 +1,20 @@
 //! Channel subscriptions (protocol 8, spec 9.2 step 1): the name, the key and the count checks, the id space that `chsub`
 //! shares with `sub` and `agg`, and the `subscribe` rules (`signedIn`, a row rule, a function rule) with a `FakeChannels`
-//! for the server code. Each refusal has a twin that passes. No test waits on time: a test waits on a frame, on a gate
-//! or on an event of the hub.
-use std::sync::Arc;
+//! for the server code. Then the delivery (spec 9.2 steps 2-3, 9.3): server and client publishes, no echo to the publishing
+//! subscription, the checks of `chpub` (the size, the rate, the `publish` rule, the `from` stamp), and the bounded queue
+//! with `chgap`. Each refusal has a twin that passes. No test waits on time: a test waits on a frame, on a gate or on an
+//! event of the hub, and the time of `at` and of the publish buckets is the hub's `TestClock`.
+use std::{sync::Arc, time::Duration};
 
 use ferrobase_data::CollectionName;
 use ferrobase_sync::{
     auth::SessionKind,
     channels::{ChannelDef, ChannelRule, RowCan, RuleUse},
     protocol::ErrorBody,
-    test_support::{Client, FakeChannels, FakeDecision, FakePanic, TestAuthenticator, TestServer, start_with_channels, test_id},
+    test_support::{
+        Client, FakeChannels, FakeDecision, FakePanic, TestAuthenticator, TestClock, TestServer, start_with_channels, start_with_clock,
+        test_id,
+    },
 };
 use serde_json::{Value, json};
 
@@ -371,4 +376,383 @@ async fn pending_rules_count_toward_the_bound() {
     assert_eq!(channels.decisions().len(), 64);
     client.send(json!({"t": "chunsub", "id": "g0"})).await;
     assert_eq!(subscribe(&mut client, "h1", "notes.feed").await, ready("h1"));
+}
+
+/// The time of the hub's clock in the delivery tests.
+const AT: i64 = 1_797_465_600_000;
+
+/// A channel that each signed-in user may subscribe to, with the `publish` rule `publish`.
+fn talk(name: &str, publish: Option<ChannelRule>) -> ChannelDef {
+    ChannelDef { publish, ..channel(name, ChannelRule::SignedIn) }
+}
+
+/// A test server whose hub reads `clock`, with `channels` as its channel service.
+async fn serve_at(channels: &Arc<FakeChannels>, clock: &TestClock) -> TestServer {
+    let server = start_with_clock(SCHEMA, clock.clone(), ferrobase_data::DEFAULT_TOMBSTONE_RETENTION).await;
+    server.hub.attach_channels(channels.clone());
+    server
+}
+
+fn chpub(id: &str, data: Value) -> Value {
+    json!({"t": "chpub", "id": id, "data": data})
+}
+
+fn chmsg(id: &str, data: Value, from: Option<&str>, at: i64) -> Value {
+    json!({"t": "chmsg", "id": id, "data": data, "from": from, "at": at})
+}
+
+/// Sends a `ping` and returns the frame before its `pong`: the answer of a frame that the server handled before the
+/// `ping`. With no answer it returns the `pong`, so the caller's assertion fails at once and does not wait.
+async fn answer_before_pong(client: &mut Client) -> Value {
+    client.send(json!({"t": "ping"})).await;
+    let answer = client.next().await;
+    if answer != json!({"t": "pong"}) {
+        assert_eq!(client.next().await, json!({"t": "pong"}), "one answer came before the pong");
+    }
+    answer
+}
+
+/// Connects `user` and subscribes `id` to `name`.
+async fn subscriber(server: &TestServer, user: &str, id: &str, name: &str) -> Client {
+    let mut client = Client::connect(server.port, &test_id(user)).await;
+    assert_eq!(subscribe(&mut client, id, name).await, ready(id));
+    client
+}
+
+/// D1: a publish of server code reaches each subscription of the channel on each connection, with `from: null` and the
+/// `at` of the hub's clock.
+#[tokio::test]
+async fn a_server_publish_reaches_each_subscriber() {
+    let channels = channels();
+    let clock = TestClock::at(AT);
+    let server = serve_at(&channels, &clock).await;
+    let mut clients = vec![
+        subscriber(&server, "alice", "h1", "notes.feed").await,
+        subscriber(&server, "alice", "h1", "notes.feed").await,
+        subscriber(&server, "bob", "h1", "notes.feed").await,
+    ];
+    server.hub.publish("notes.feed", None, json!({"kind": "reset"}), None, None);
+    for client in &mut clients {
+        assert_eq!(client.next().await, chmsg("h1", json!({"kind": "reset"}), None, AT));
+    }
+    clock.advance(Duration::from_millis(5));
+    server.hub.publish("notes.feed", None, json!(2), None, None);
+    for client in &mut clients {
+        assert_eq!(client.next().await, chmsg("h1", json!(2), None, AT + 5));
+        client.expect_nothing_before_pong().await;
+    }
+}
+
+/// D2 (spec 9.2 step 2): the subscription that published does not get its message; the other connections of the same
+/// user do, and so does another subscription of the same connection to the same channel.
+#[tokio::test]
+async fn no_echo_to_the_publishing_subscription() {
+    let channels = channels();
+    channels.define(talk("notes.talk", Some(ChannelRule::SignedIn)));
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    let alice = test_id("alice");
+    let mut one = subscriber(&server, "alice", "h1", "notes.talk").await;
+    let mut two = subscriber(&server, "alice", "h1", "notes.talk").await;
+    let mut bob = subscriber(&server, "bob", "h1", "notes.talk").await;
+    one.send(chpub("h1", json!("hi"))).await;
+    assert_eq!(two.next().await, chmsg("h1", json!("hi"), Some(&alice), AT));
+    assert_eq!(bob.next().await, chmsg("h1", json!("hi"), Some(&alice), AT));
+    one.expect_nothing_before_pong().await;
+    // The twin: a second subscription of connection one gets the next message of h1.
+    assert_eq!(subscribe(&mut one, "h2", "notes.talk").await, ready("h2"));
+    one.send(chpub("h1", json!("again"))).await;
+    assert_eq!(one.next().await, chmsg("h2", json!("again"), Some(&alice), AT));
+    assert_eq!(two.next().await, chmsg("h1", json!("again"), Some(&alice), AT));
+    assert_eq!(bob.next().await, chmsg("h1", json!("again"), Some(&alice), AT));
+    one.expect_nothing_before_pong().await;
+}
+
+/// D3: a message goes only to the subscriptions of its channel and key.
+#[tokio::test]
+async fn keys_do_not_mix() {
+    let channels = channels();
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    let mut a = subscriber(&server, "alice", "h1", "notes.feed:a").await;
+    let mut none = subscriber(&server, "alice", "h1", "notes.feed").await;
+    let mut b = subscriber(&server, "bob", "h1", "notes.feed:b").await;
+    server.hub.publish("notes.feed", Some("b"), json!(1), None, None);
+    assert_eq!(b.next().await, chmsg("h1", json!(1), None, AT));
+    a.expect_nothing_before_pong().await;
+    none.expect_nothing_before_pong().await;
+    // The twin: a message of the key a reaches a.
+    server.hub.publish("notes.feed", Some("a"), json!(2), None, None);
+    assert_eq!(a.next().await, chmsg("h1", json!(2), None, AT));
+    b.expect_nothing_before_pong().await;
+}
+
+/// A message in the queue of a subscription that ends before the connection sends it is dropped, also when a new
+/// subscription of another key takes the same id in between: the message of the key a never reaches the key b. The three
+/// frames go out in one write, so the connection handles all three before it takes its queue (the queue's arm is the
+/// last of its loop).
+#[tokio::test]
+async fn an_ended_subscription_gets_no_queued_message() {
+    let channels = channels();
+    channels.define(talk("notes.talk", Some(ChannelRule::SignedIn)));
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    let mut client = subscriber(&server, "alice", "h1", "notes.talk:a").await;
+    assert_eq!(subscribe(&mut client, "h2", "notes.talk:a").await, ready("h2"));
+    client.send_together(&[chpub("h2", json!("for a")), json!({"t": "chunsub", "id": "h1"}), chsub("h1", "notes.talk:b")]).await;
+    assert_eq!(client.next().await, ready("h1"));
+    client.expect_nothing_before_pong().await;
+    // The twin: a message of the key b reaches the new subscription.
+    server.hub.publish("notes.talk", Some("b"), json!("for b"), None, None);
+    assert_eq!(client.next().await, chmsg("h1", json!("for b"), None, AT));
+}
+
+/// P1: a channel with no `publish` rule refuses each `chpub`. The twin: a channel with one passes.
+#[tokio::test]
+async fn no_publish_rule_is_not_allowed() {
+    let channels = channels();
+    channels.define(talk("notes.talk", Some(ChannelRule::SignedIn)));
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    let mut alice = subscriber(&server, "alice", "h1", "notes.feed").await;
+    assert_eq!(subscribe(&mut alice, "h2", "notes.talk").await, ready("h2"));
+    let mut bob = subscriber(&server, "bob", "h1", "notes.feed").await;
+    assert_eq!(subscribe(&mut bob, "h2", "notes.talk").await, ready("h2"));
+    alice.send(chpub("h1", json!("no"))).await;
+    alice.send(chpub("h2", json!("yes"))).await;
+    // No message of h1 came before the twin's.
+    assert_eq!(bob.next().await, chmsg("h2", json!("yes"), Some(&test_id("alice")), AT));
+    assert_eq!(refusal(&alice.next().await, "h1"), "not_allowed");
+    alice.expect_nothing_before_pong().await;
+    bob.expect_nothing_before_pong().await;
+}
+
+/// P2 (spec 9.1, B5): `publishPerSecond` 2 gives a burst of 4; the fifth is `rate_limited`; one second of the hub's clock
+/// gives two more.
+#[tokio::test]
+async fn the_publish_rate() {
+    let channels = channels();
+    channels.define(ChannelDef { publish_per_second: Some(2), ..talk("notes.talk", Some(ChannelRule::SignedIn)) });
+    let clock = TestClock::at(AT);
+    let server = serve_at(&channels, &clock).await;
+    let alice_id = test_id("alice");
+    let mut alice = subscriber(&server, "alice", "h1", "notes.talk").await;
+    let mut bob = subscriber(&server, "bob", "h1", "notes.talk").await;
+    for n in 1..=5 {
+        alice.send(chpub("h1", json!(n))).await;
+    }
+    assert_eq!(refusal(&answer_before_pong(&mut alice).await, "h1"), "rate_limited");
+    for n in 1..=4 {
+        assert_eq!(bob.next().await, chmsg("h1", json!(n), Some(&alice_id), AT));
+    }
+    bob.expect_nothing_before_pong().await;
+    clock.advance(Duration::from_secs(1));
+    for n in 6..=8 {
+        alice.send(chpub("h1", json!(n))).await;
+    }
+    assert_eq!(refusal(&answer_before_pong(&mut alice).await, "h1"), "rate_limited");
+    for n in 6..=7 {
+        assert_eq!(bob.next().await, chmsg("h1", json!(n), Some(&alice_id), AT + 1000));
+    }
+    bob.expect_nothing_before_pong().await;
+}
+
+/// P3: `maxBytes` bounds the JSON text of `data`: 101 bytes are refused, 100 pass.
+#[tokio::test]
+async fn message_too_large() {
+    let channels = channels();
+    channels.define(ChannelDef { max_bytes: Some(100), ..talk("notes.talk", Some(ChannelRule::SignedIn)) });
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    let mut alice = subscriber(&server, "alice", "h1", "notes.talk").await;
+    let mut bob = subscriber(&server, "bob", "h1", "notes.talk").await;
+    let (large, largest) = (json!("x".repeat(99)), json!("x".repeat(98)));
+    assert_eq!((large.to_string().len(), largest.to_string().len()), (101, 100));
+    alice.send(chpub("h1", large)).await;
+    assert_eq!(refusal(&answer_before_pong(&mut alice).await, "h1"), "message_too_large");
+    alice.send(chpub("h1", largest.clone())).await;
+    assert_eq!(bob.next().await, chmsg("h1", largest, Some(&test_id("alice")), AT));
+    alice.expect_nothing_before_pong().await;
+}
+
+/// P4 (spec 9.2 step 3): the server stamps `from` with the user of the connection; a `from` in `data` is only data.
+#[tokio::test]
+async fn from_is_stamped() {
+    let channels = channels();
+    channels.define(talk("notes.talk", Some(ChannelRule::SignedIn)));
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    let mut alice = subscriber(&server, "alice", "h1", "notes.talk").await;
+    let mut bob = subscriber(&server, "bob", "h1", "notes.talk").await;
+    alice.send(chpub("h1", json!({"from": test_id("bob")}))).await;
+    let message = bob.next().await;
+    assert_eq!(message, chmsg("h1", json!({"from": test_id("bob")}), Some(&test_id("alice")), AT));
+    assert_eq!(message["data"]["from"], test_id("bob"));
+}
+
+/// P5: a `chpub` needs a live channel subscription of its id: not an unknown id, not one that a `chunsub` ended, not one
+/// whose `subscribe` rule runs, and not the id of a `sub`. The twin: a live one passes.
+#[tokio::test]
+async fn not_subscribed() {
+    let channels = channels();
+    channels.define(talk("notes.talk", Some(ChannelRule::SignedIn)));
+    channels.define(ChannelDef { publish: Some(ChannelRule::SignedIn), ..channel("notes.slow", ChannelRule::Function) });
+    channels.answer("notes.slow", Ok(true));
+    let gate = channels.gate("notes.slow");
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let mut bob = subscriber(&server, "bob", "h9", "notes.talk").await;
+    alice.send(chpub("h1", json!(1))).await;
+    assert_eq!(refusal(&answer_before_pong(&mut alice).await, "h1"), "not_subscribed");
+    assert_eq!(subscribe(&mut alice, "h1", "notes.talk").await, ready("h1"));
+    alice.send(json!({"t": "chunsub", "id": "h1"})).await;
+    alice.send(chpub("h1", json!(2))).await;
+    assert_eq!(refusal(&answer_before_pong(&mut alice).await, "h1"), "not_subscribed");
+    alice.send(chsub("g1", "notes.slow")).await;
+    gate.wait_reached(1).await;
+    alice.send(chpub("g1", json!(3))).await;
+    assert_eq!(refusal(&answer_before_pong(&mut alice).await, "g1"), "not_subscribed");
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
+    assert_eq!(alice.answer_of("s1").await["t"], "snapshot");
+    alice.send(chpub("s1", json!(4))).await;
+    assert_eq!(refusal(&answer_before_pong(&mut alice).await, "s1"), "not_subscribed");
+    bob.expect_nothing_before_pong().await;
+    // The twin.
+    assert_eq!(subscribe(&mut alice, "h2", "notes.talk").await, ready("h2"));
+    alice.send(chpub("h2", json!(5))).await;
+    assert_eq!(bob.next().await, chmsg("h9", json!(5), Some(&test_id("alice")), AT));
+    gate.open();
+}
+
+/// P6 (plan ruling 13): a `publish` function rule runs once, at the first `chpub`; the later `chpub` frames wait behind it
+/// in order, and go out in order when it passes. Later frames need no new decision.
+#[tokio::test]
+async fn a_publish_function_rule_keeps_order() {
+    let channels = channels();
+    channels.define(talk("notes.ask", Some(ChannelRule::Function)));
+    channels.answer("notes.ask", Ok(true));
+    let gate = channels.gate("notes.ask");
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    let alice_id = test_id("alice");
+    let mut alice = subscriber(&server, "alice", "h1", "notes.ask").await;
+    let mut bob = subscriber(&server, "bob", "h1", "notes.ask").await;
+    for n in 1..=3 {
+        alice.send(chpub("h1", json!(n))).await;
+    }
+    gate.wait_reached(1).await;
+    alice.expect_nothing_before_pong().await;
+    bob.expect_nothing_before_pong().await;
+    gate.open();
+    for n in 1..=3 {
+        assert_eq!(bob.next().await, chmsg("h1", json!(n), Some(&alice_id), AT));
+    }
+    alice.send(chpub("h1", json!(4))).await;
+    assert_eq!(bob.next().await, chmsg("h1", json!(4), Some(&alice_id), AT));
+    let decision = FakeDecision { channel: "notes.ask".into(), key: None, rule: RuleUse::Publish, user: alice_id.clone() };
+    assert_eq!(channels.decisions(), vec![decision]);
+}
+
+/// A `publish` function rule that refuses (`false` or an error) refuses the `chpub` frames that waited for it and each
+/// later one, with no new decision; no message goes out. The twin of P6.
+#[tokio::test]
+async fn a_refused_publish_rule_holds() {
+    let channels = channels();
+    channels.define(talk("notes.no", Some(ChannelRule::Function)));
+    channels.define(talk("notes.fails", Some(ChannelRule::Function)));
+    channels.answer("notes.no", Ok(false));
+    channels.answer("notes.fails", Err(ErrorBody::new("rejected", "the rule threw".into())));
+    let gate = channels.gate("notes.no");
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    let mut alice = subscriber(&server, "alice", "h1", "notes.no").await;
+    assert_eq!(subscribe(&mut alice, "h2", "notes.fails").await, ready("h2"));
+    let mut bob = subscriber(&server, "bob", "h1", "notes.no").await;
+    assert_eq!(subscribe(&mut bob, "h2", "notes.fails").await, ready("h2"));
+    alice.send(chpub("h1", json!(1))).await;
+    alice.send(chpub("h1", json!(2))).await;
+    gate.wait_reached(1).await;
+    gate.open();
+    channels.wait_settled(1).await;
+    // A server message after the decision: the connection takes the decision before its queue (plan ruling 9 puts the
+    // queue last), so the refusals come before this message, also when they do not come at all.
+    server.hub.publish("notes.no", None, json!("marker"), None, None);
+    assert_eq!(refusal(&alice.next().await, "h1"), "not_allowed");
+    assert_eq!(refusal(&alice.next().await, "h1"), "not_allowed");
+    assert_eq!(alice.next().await, chmsg("h1", json!("marker"), None, AT));
+    assert_eq!(bob.next().await, chmsg("h1", json!("marker"), None, AT), "no message of alice came before it");
+    // After the decision, a refusal needs no run: it comes before the pong.
+    alice.send(chpub("h1", json!(3))).await;
+    assert_eq!(refusal(&answer_before_pong(&mut alice).await, "h1"), "not_allowed");
+    alice.send(chpub("h2", json!(4))).await;
+    assert_eq!(refusal(&alice.next().await, "h2"), "not_allowed");
+    alice.send(chpub("h2", json!(5))).await;
+    assert_eq!(refusal(&answer_before_pong(&mut alice).await, "h2"), "not_allowed");
+    bob.expect_nothing_before_pong().await;
+    assert_eq!(channels.decisions().len(), 2, "one decision for each subscription");
+}
+
+/// A `publish` row rule checks the row of the subscription's key at each `chpub`; a key that is not a row id refuses.
+#[tokio::test]
+async fn a_publish_row_rule_checks_the_row() {
+    let channels = channels();
+    channels.define(talk("notes.mark", Some(row_rule(RowCan::Update))));
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    server.write_full(insert("n1", "alice")).unwrap();
+    server.write_full(insert("n2", "bob")).unwrap();
+    let (own, other) = (format!("notes.mark:{}", test_id("n1")), format!("notes.mark:{}", test_id("n2")));
+    let mut alice = subscriber(&server, "alice", "h1", &own).await;
+    assert_eq!(subscribe(&mut alice, "h2", &other).await, ready("h2"));
+    assert_eq!(subscribe(&mut alice, "h3", "notes.mark:abc").await, ready("h3"));
+    let mut bob = subscriber(&server, "bob", "h1", &own).await;
+    assert_eq!(subscribe(&mut bob, "h2", &other).await, ready("h2"));
+    alice.send(chpub("h2", json!("no"))).await;
+    assert_eq!(refusal(&answer_before_pong(&mut alice).await, "h2"), "not_allowed");
+    alice.send(chpub("h3", json!("no"))).await;
+    assert_eq!(refusal(&answer_before_pong(&mut alice).await, "h3"), "not_allowed");
+    // The twin: her own note passes, and no message of h2 came before it.
+    alice.send(chpub("h1", json!("yes"))).await;
+    assert_eq!(bob.next().await, chmsg("h1", json!("yes"), Some(&test_id("alice")), AT));
+}
+
+/// Q1 (plan ruling 8, spec 9.3): a full queue drops its oldest messages; one `chgap` with the count comes before the next
+/// `chmsg`. Then the count is 0.
+#[tokio::test]
+async fn a_full_queue_drops_the_oldest_and_sends_chgap() {
+    let channels = channels();
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    let mut reader = subscriber(&server, "alice", "h1", "notes.feed").await;
+    // The test runs on one thread: the connection takes no message from its queue until the test waits.
+    for n in 0..300 {
+        server.hub.publish("notes.feed", None, json!(n), None, None);
+    }
+    assert_eq!(reader.next().await, json!({"t": "chgap", "id": "h1", "dropped": 44}));
+    for n in 44..300 {
+        assert_eq!(reader.next().await, chmsg("h1", json!(n), None, AT));
+    }
+    reader.expect_nothing_before_pong().await;
+    server.hub.publish("notes.feed", None, json!("next"), None, None);
+    assert_eq!(reader.next().await, chmsg("h1", json!("next"), None, AT));
+}
+
+/// Q2 (plan ruling 9, spec 9.3): the channel queue does not slow the commit feed: the `commit` of a write during 300
+/// publishes comes before the channel frames, and the socket stays open.
+#[tokio::test]
+async fn the_commit_feed_is_not_slowed() {
+    let channels = channels();
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    let mut reader = Client::connect(server.port, &test_id("alice")).await;
+    reader.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
+    assert_eq!(reader.answer_of("s1").await["t"], "snapshot");
+    assert_eq!(subscribe(&mut reader, "h1", "notes.feed").await, ready("h1"));
+    for n in 0..150 {
+        server.hub.publish("notes.feed", None, json!(n), None, None);
+    }
+    let seq = server.write_full(insert("n1", "alice")).unwrap();
+    for n in 150..300 {
+        server.hub.publish("notes.feed", None, json!(n), None, None);
+    }
+    let mut frames: Vec<Value> = Vec::new();
+    while frames.iter().filter(|frame| frame["t"] == "chmsg").count() < 256 {
+        frames.push(reader.next().await);
+    }
+    let commit = frames.iter().position(|frame| *frame == json!({"t": "commit", "seq": seq}));
+    let gap = frames.iter().position(|frame| *frame == json!({"t": "chgap", "id": "h1", "dropped": 44}));
+    assert!(commit.is_some() && gap.is_some(), "{frames:?}");
+    assert!(commit < gap, "the commit comes first");
+    let messages: Vec<Value> = frames.iter().filter(|frame| frame["t"] == "chmsg").map(|frame| frame["data"].clone()).collect();
+    assert_eq!(messages, (44..300).map(|n| json!(n)).collect::<Vec<_>>());
+    reader.expect_nothing_before_pong().await;
 }

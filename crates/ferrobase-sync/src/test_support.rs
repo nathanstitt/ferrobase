@@ -1748,6 +1748,8 @@ async fn start_with_options(
         .unwrap();
     let database = Arc::new(database);
     hub.attach(database.clone(), schema_version.to_string());
+    // The hub's channels read the clock of the writer: a `TestClock` drives the `at` of `chmsg` and the publish buckets.
+    hub.attach_clock(clock.clone());
     let authenticator = authenticate(&hub, &database);
     let (port, serve, current) = listen(&hub).await;
     let reopen = Some(Reopen { parts: parts.to_vec(), limits: hub.limits.clone(), clock, tombstone_retention, code: None });
@@ -1808,6 +1810,7 @@ impl TestServer {
         };
         let database = Arc::new(Database::open(&self._dir.path().join("data"), test_schema(&reopen.parts), options).unwrap());
         hub.attach(database.clone(), schema_version);
+        hub.attach_clock(reopen.clock.clone());
         if let Some(code) = &reopen.code {
             hub.attach_server_code(code.clone());
         }
@@ -2120,6 +2123,15 @@ impl Client {
     /// Sends a text frame as it is, also one that is not JSON.
     pub async fn send_text(&mut self, text: String) {
         self.socket.send(Message::text(text)).await.unwrap();
+    }
+
+    /// Sends `messages` as text frames with one flush at the end, so that they go out in one write: the server reads them
+    /// together and handles them one after the other, before work that waits behind its socket in the turn of its loop.
+    pub async fn send_together(&mut self, messages: &[Value]) {
+        for message in messages {
+            self.socket.feed(Message::text(message.to_string())).await.unwrap();
+        }
+        self.socket.flush().await.unwrap();
     }
 
     /// Sends a close frame with no code: the client closes the connection.
