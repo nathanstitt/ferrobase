@@ -88,10 +88,17 @@ pub enum Op {
     #[cfg(feature = "test-support")]
     #[serde(rename = "test.gate")]
     TestGate,
-    /// Test operation: write a broken answer, a frame length of `length` and `body` bytes after it, then exit.
+    /// Test operation: report the path of `TMPDIR`, its mode, and the current directory.
+    #[cfg(feature = "test-support")]
+    #[serde(rename = "test.tmpdir")]
+    TestTmpdir,
+    /// Test operation: write a broken answer, then exit: the frame of `header` when it is given, then a frame length of
+    /// `length` and `body` bytes after it.
     #[cfg(feature = "test-support")]
     #[serde(rename = "test.badframe")]
     TestBadFrame {
+        /// A whole header frame before the broken frame.
+        header: Option<String>,
         /// The length that the frame gives.
         length: u64,
         /// The number of bytes that follow the length.

@@ -1,7 +1,7 @@
 //! The convert service: its places, its wait, its wall-time kill, and its map of failures. Each test starts the
 //! worker of this crate's binary through `Convert`, as the server does.
-use ferrobase_convert::frame::{FrameError, MAX_INPUT_BYTES};
-use ferrobase_convert::request::Op;
+use ferrobase_convert::frame::{FrameError, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES};
+use ferrobase_convert::request::{ModelFormat, Op};
 use ferrobase_convert::service::{Cause, Convert, ConvertError, ConvertSettings, WorkerCommand};
 use ferrobase_sync::test_support::HANG_GUARD;
 use std::ffi::OsString;
@@ -117,11 +117,30 @@ async fn a_hang_is_killed_at_the_wall_time() {
     let hang = guarded(convert.run_test_op(Op::TestHang)).await;
     assert!(matches!(hang, Err(Cause::Timeout)), "result: {hang:?}");
     assert_eq!(ConvertError::from(hang.unwrap_err()).code(), "convert_failed");
-    // The worker was reaped before the call returned: no zombie.
+    // The service read the exit status of the killed worker before the call returned: no zombie.
     assert_eq!(convert.live_children(), 0);
-    // The twin: a worker that answers within the same wall time is not killed.
-    let env = convert.run_test_op(Op::TestEnv).await;
+    // The twin: a worker that answers is not killed (with the wall time of the other tests, so that no answer has to
+    // come within the short one).
+    let env = service().run_test_op(Op::TestEnv).await;
     assert!(env.is_ok(), "result: {:?}", env.map(|_| ()));
+}
+
+// The private directory of the worker: mode 0700, the current directory too, and gone after the call.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_worker_gets_a_private_directory_that_is_deleted() {
+    let convert = service();
+    let report = convert.run_test_op(Op::TestTmpdir).await.expect("the directory is reported");
+    let report: serde_json::Value = serde_json::from_slice(&report.bytes).expect("the report is JSON");
+    assert_eq!(report["mode"], 0o700, "report: {report}");
+    let path = report["path"].as_str().expect("the path is a string");
+    let current = report["current"].as_str().expect("the current directory is a string");
+    // macOS gives the current directory through `/private`, a link to the same place.
+    assert!(current.ends_with(path.trim_start_matches("/private")), "report: {report}");
+    assert!(std::path::Path::new(path).is_absolute(), "report: {report}");
+    assert!(!std::path::Path::new(path).exists(), "the directory is still there: {path}");
+    // The twin: the parent of the directory exists, so the check above can see a directory there.
+    assert!(std::path::Path::new(path).parent().is_some_and(std::path::Path::exists), "report: {report}");
 }
 
 // K4
@@ -134,9 +153,20 @@ async fn a_broken_answer_is_convert_failed() {
     // A length that no buffer can hold, and a length over the header limit with its bytes: each header is refused
     // before it is read (the call returns, with no allocation of the length).
     for (length, body) in [(u64::MAX, 0), (1 << 20, 1 << 20)] {
-        let bad = guarded(convert.run_test_op(Op::TestBadFrame { length, body })).await;
+        let bad = guarded(convert.run_test_op(Op::TestBadFrame { header: None, length, body })).await;
         assert!(matches!(bad, Err(Cause::Frame(FrameError::TooLong { .. }))), "length {length}: {bad:?}");
     }
+    // A good header, then a data frame over the output limit: refused before it is read.
+    let header = Some(r#"{"ok":true,"warnings":[],"error":null,"hasData":true}"#.to_string());
+    let length = MAX_OUTPUT_BYTES + 1;
+    let bad = guarded(convert.run_test_op(Op::TestBadFrame { header: header.clone(), length, body: 0 })).await;
+    assert!(
+        matches!(bad, Err(Cause::Frame(FrameError::TooLong { length: got, limit: MAX_OUTPUT_BYTES })) if got == length),
+        "result: {bad:?}"
+    );
+    // The twin: a data frame at a length under the limit gets past the length check (and is then cut, so `Closed`).
+    let cut = guarded(convert.run_test_op(Op::TestBadFrame { header, length: 10, body: 0 })).await;
+    assert!(matches!(cut, Err(Cause::Frame(FrameError::Closed))), "result: {cut:?}");
     assert_eq!(convert.live_children(), 0);
     // The twin: a whole answer passes.
     assert!(convert.run_test_op(Op::TestEnv).await.is_ok());
@@ -168,7 +198,30 @@ async fn an_inconsistent_answer_is_convert_failed() {
     assert_eq!(good.await.expect("a consistent answer passes").bytes, b"data");
     let failed = format!(r#"{{"ok":false,"warnings":[],"error":{error},"hasData":false}}"#);
     let failed = guarded(convert.run_test_op(raw_answer(&failed, None))).await;
-    assert!(matches!(failed, Err(Cause::Worker(ref message)) if message == "x"), "result: {failed:?}");
+    assert!(matches!(failed, Err(Cause::Worker(ref message)) if message == "\"x\""), "result: {failed:?}");
+}
+
+// The text of a worker can quote the hostile document, so it never reaches the caller's error.
+#[tokio::test]
+async fn a_worker_text_does_not_reach_the_caller() {
+    const MARKER: &str = "MARKER-7f3a";
+    let convert = service();
+    for kind in ["unsupported_format", "failed"] {
+        let header = format!(r#"{{"ok":false,"warnings":[],"error":{{"kind":"{kind}","message":"{MARKER}\nnext"}},"hasData":false}}"#);
+        let cause = guarded(convert.run_test_op(raw_answer(&header, None))).await.expect_err("the answer is a failure");
+        // The log gets the escaped form of the text (no line break).
+        let logged = cause.to_string();
+        assert!(logged.contains(MARKER) && !logged.contains('\n'), "{kind}: {logged:?}");
+        let error = ConvertError::from(cause);
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains(MARKER), "{kind}: the caller sees {shown:?}");
+    }
+    // The twin: an unsupported format from omnidoc gets the fixed text, with its code.
+    let error = convert.file(hello_docx(), "abc", "pdf").await.expect_err("the format is refused");
+    assert!(
+        matches!(&error, ConvertError::UnsupportedFormat(message) if message == ferrobase_convert::service::UNSUPPORTED_MESSAGE),
+        "error: {error:?}"
+    );
 }
 
 // K5
@@ -214,14 +267,18 @@ async fn too_large_input_is_refused_early() {
         let too_large = usize::try_from(MAX_INPUT_BYTES + 1).expect("the limit fits in usize");
         let file = convert.file(vec![0; too_large], "docx", "pdf").await;
         let text = convert.text(vec![0; too_large], "docx").await;
+        // The source fills the limit alone, so the model and the source together are over it.
+        let at_limit = usize::try_from(MAX_INPUT_BYTES).expect("the limit fits in usize");
+        let model = serde_json::json!({ "a": 1 });
+        let write = convert.write(&model, ModelFormat::Xlsx, Some(vec![0; at_limit])).await;
         let busy = convert.file(hello_docx(), "docx", "pdf").await;
         convert.open_gate();
-        (file, text, busy)
+        (file, text, write, busy)
     };
-    let (gate, (file, text, busy)) = tokio::join!(convert.run_test_op(Op::TestGate), refusals);
+    let (gate, (file, text, write, busy)) = tokio::join!(convert.run_test_op(Op::TestGate), refusals);
     assert!(gate.is_ok(), "gate: {gate:?}");
-    let (file, text) = (file.map(|_| ()), text.map(|_| ()));
-    for result in [&file, &text] {
+    let (file, text, write) = (file.map(|_| ()), text.map(|_| ()), write.map(|_| ()));
+    for result in [&file, &text, &write] {
         assert!(matches!(result, Err(ConvertError::TooLarge)), "result: {result:?}");
     }
     assert_eq!(file.unwrap_err().code(), "convert_failed");

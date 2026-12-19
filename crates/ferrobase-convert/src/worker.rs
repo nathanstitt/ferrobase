@@ -238,7 +238,8 @@ mod test_ops {
             Op::TestLimits => limits(),
             Op::TestConnect { port } => connect(port),
             Op::TestGate => gate(),
-            Op::TestBadFrame { length, body } => bad_frame(length, body),
+            Op::TestTmpdir => tmpdir(),
+            Op::TestBadFrame { header, length, body } => bad_frame(header.as_deref(), length, body),
             Op::TestAnswer { header, data } => raw_answer(&header, data.as_deref()),
             Op::TestCrash => std::process::abort(),
             _ => Err(failed("not a test operation")),
@@ -265,12 +266,34 @@ mod test_ops {
         std::process::exit(i32::from(!flushed))
     }
 
-    /// A hostile answer: a frame length, `body` bytes, and no valid answer. The process exits here.
-    fn bad_frame(length: u64, body: u64) -> Result<Vec<u8>, WorkerError> {
+    /// The path of `TMPDIR`, the permission bits of that directory, and the current directory.
+    #[cfg(unix)]
+    fn tmpdir() -> Result<Vec<u8>, WorkerError> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::var_os("TMPDIR").ok_or_else(|| failed("TMPDIR is not set"))?;
+        let mode = std::fs::metadata(&path).map_err(|error| failed(&error.to_string()))?.permissions().mode() & 0o7777;
+        let current = std::env::current_dir().map_err(|error| failed(&error.to_string()))?;
+        let report = serde_json::json!({
+            "path": std::path::Path::new(&path).to_string_lossy(),
+            "mode": mode,
+            "current": current.to_string_lossy(),
+        });
+        serde_json::to_vec(&report).map_err(|error| failed(&error.to_string()))
+    }
+
+    #[cfg(not(unix))]
+    fn tmpdir() -> Result<Vec<u8>, WorkerError> {
+        Err(failed("no modes on this system"))
+    }
+
+    /// A hostile answer: the frame of `header` when it is given, then a frame length, `body` bytes, and no valid
+    /// answer. The process exits here.
+    fn bad_frame(header: Option<&str>, length: u64, body: u64) -> Result<Vec<u8>, WorkerError> {
         use std::io::{Read, Write};
         let mut out = std::io::stdout().lock();
-        let written = out
-            .write_all(&length.to_be_bytes())
+        let header = header.map_or(Ok(()), |header| super::write_frame(&mut out, header.as_bytes()).map_err(std::io::Error::other));
+        let written = header
+            .and_then(|()| out.write_all(&length.to_be_bytes()))
             .and_then(|()| std::io::copy(&mut std::io::repeat(b'x').take(body), &mut out).map(|_| ()))
             .and_then(|()| out.flush());
         std::process::exit(i32::from(written.is_err()))

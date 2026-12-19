@@ -86,7 +86,8 @@ pub enum ConvertError {
     /// The conversion failed. The log has the cause.
     #[error("the conversion failed")]
     Failed,
-    /// The converter does not support the format or the pair of formats.
+    /// The converter does not support the format or the pair of formats. The text is always
+    /// [`UNSUPPORTED_MESSAGE`]: the worker's own text goes only to the log.
     #[error("unsupported format: {0}")]
     UnsupportedFormat(String),
     /// No place was free within the wait.
@@ -117,10 +118,10 @@ pub enum Cause {
     /// The input is over `MAX_INPUT_BYTES`.
     #[error("the input is over the limit")]
     TooLarge,
-    /// The worker reported an unsupported format.
+    /// The worker reported an unsupported format. The text is the bounded, escaped form of the worker's text.
     #[error("unsupported format: {0}")]
     Unsupported(String),
-    /// The worker reported a failure.
+    /// The worker reported a failure. The text is the bounded, escaped form of the worker's text.
     #[error("the worker reported a failure: {0}")]
     Worker(String),
     /// The request was not made, or the worker did not start.
@@ -154,7 +155,7 @@ impl From<Cause> for ConvertError {
         match cause {
             Cause::Busy => ConvertError::Busy,
             Cause::TooLarge => ConvertError::TooLarge,
-            Cause::Unsupported(message) => ConvertError::UnsupportedFormat(message),
+            Cause::Unsupported(_) => ConvertError::UnsupportedFormat(UNSUPPORTED_MESSAGE.to_string()),
             _ => ConvertError::Failed,
         }
     }
@@ -208,7 +209,18 @@ impl Convert {
     /// # Errors
     /// See [`ConvertError`].
     pub async fn write(&self, model: &serde_json::Value, format: ModelFormat, source: Option<Vec<u8>>) -> Result<Converted, ConvertError> {
-        let model = serde_json::to_vec(model).map_err(|error| ConvertError::from(Cause::Start(std::io::Error::other(error))))?;
+        let source_bytes = source.as_ref().map_or(0, Vec::len);
+        // The model and the source share the input limit, so the model is written into what the source leaves.
+        let room = u64::try_from(source_bytes).ok().and_then(|bytes| MAX_INPUT_BYTES.checked_sub(bytes)).ok_or(ConvertError::TooLarge)?;
+        let mut out = LimitedBytes { bytes: Vec::new(), room };
+        if let Err(error) = serde_json::to_writer(&mut out, model) {
+            if error.is_io() {
+                return Err(ConvertError::TooLarge);
+            }
+            tracing::warn!(%error, "the model was not serialized");
+            return Err(ConvertError::Failed);
+        }
+        let model = out.bytes;
         let op = Op::Write { format, has_source: source.is_some() };
         let mut data = vec![model];
         data.extend(source);
@@ -233,7 +245,9 @@ impl Convert {
     /// The one path of each call: the size check, the place, then the worker in a task of its own. The task holds the
     /// place until the worker has exited, also when the caller stops waiting.
     async fn run(&self, op: Op, data: Vec<Vec<u8>>) -> Result<Reply, Cause> {
-        if data.iter().any(|frame| u64::try_from(frame.len()).map_or(true, |length| length > MAX_INPUT_BYTES)) {
+        // The limit holds for all the data frames of a request together (the model and the source of `write`).
+        let total = data.iter().try_fold(0u64, |total, frame| u64::try_from(frame.len()).ok().and_then(|length| total.checked_add(length)));
+        if total.is_none_or(|total| total > MAX_INPUT_BYTES) {
             return Err(Cause::TooLarge);
         }
         let gated = self.probes.is_gate(&op);
@@ -248,9 +262,49 @@ impl Convert {
             drop(place);
             result
         });
-        task.await.unwrap_or(Err(Cause::Lost))
+        task.await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "the conversion task ended with no result");
+            Err(Cause::Lost)
+        })
     }
 }
+
+/// A buffer that refuses bytes past its room: the model of `write` is refused before it grows over the input limit.
+struct LimitedBytes {
+    bytes: Vec<u8>,
+    room: u64,
+}
+
+impl std::io::Write for LimitedBytes {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let fits = u64::try_from(self.bytes.len() + buf.len()).is_ok_and(|length| length <= self.room);
+        if !fits {
+            return Err(std::io::Error::other("the model is over the input limit"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The longest form of a text of the worker in a log line or a cause.
+const MAX_WORKER_TEXT: usize = 200;
+
+/// A text of the worker (which has read a hostile file and can quote it) in a bounded, escaped form: its `Debug` form,
+/// cut to `MAX_WORKER_TEXT` characters. It never reaches the caller.
+fn bounded(text: &str) -> String {
+    let escaped = format!("{text:?}");
+    match escaped.char_indices().nth(MAX_WORKER_TEXT) {
+        Some((cut, _)) => format!("{}...", &escaped[..cut]),
+        None => escaped,
+    }
+}
+
+/// The text of each `unsupported_format` error: fixed, so that no text of the worker reaches the caller.
+pub const UNSUPPORTED_MESSAGE: &str = "the format, or the pair of formats, is not supported";
 
 /// A failure that the service finds after a good answer. It is logged here, as each other failure is.
 fn failed_after_answer(cause: &Cause) -> ConvertError {
@@ -287,18 +341,18 @@ impl Job {
             tracing::warn!(%error, "the convert worker did not start");
             Cause::Start(error)
         })?;
-        let _live = self.probes.live();
+        let live = self.probes.live();
         let _running = self.probes.running();
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.start_kill();
-            let status = child.wait().await;
+            let status = reap(&mut child, &live).await;
             tracing::warn!(?status, "the convert worker has no pipe");
             return Err(Cause::Start(std::io::Error::other("the worker has no pipe")));
         };
         let exchange = async {
             let answer = exchange(stdin, stdout, &header, &data, &self.probes, self.gated).await;
             // The pipes are closed now, so a worker that writes after its answer ends too.
-            let status = child.wait().await;
+            let status = reap(&mut child, &live).await;
             (answer, status)
         };
         let outcome = tokio::time::timeout(self.settings.timeout, exchange).await;
@@ -307,7 +361,7 @@ impl Job {
             Err(_) => {
                 // A kill is the only stop (spec 18.2). The wait reaps the worker before the place is free.
                 let _ = child.start_kill();
-                let status = child.wait().await;
+                let status = reap(&mut child, &live).await;
                 tracing::warn!(?status, timeout = ?self.settings.timeout, "the convert worker was killed at the wall time");
                 Err(Cause::Timeout)
             }
@@ -315,6 +369,15 @@ impl Job {
         drop(dir);
         result
     }
+}
+
+/// Wait for the exit of the worker. Only an exit status counts as a reap for the probe of live children.
+async fn reap(child: &mut tokio::process::Child, live: &LiveChild) -> std::io::Result<std::process::ExitStatus> {
+    let status = child.wait().await;
+    if status.is_ok() {
+        live.reaped();
+    }
+    status
 }
 
 /// A new directory that only this user can open.
@@ -396,8 +459,9 @@ fn finish(answer: Result<(Answer, Option<Vec<u8>>), Cause>, status: std::io::Res
     }
     match answer.error {
         None => Ok(Reply { data: data.unwrap_or_default(), warnings: answer.warnings }),
-        Some(WorkerError::UnsupportedFormat { message }) => Err(Cause::Unsupported(message)),
+        Some(WorkerError::UnsupportedFormat { message }) => Err(Cause::Unsupported(bounded(&message))),
         Some(WorkerError::Failed { message }) => {
+            let message = bounded(&message);
             tracing::warn!(%message, "the convert worker reported a failure");
             Err(Cause::Worker(message))
         }
@@ -445,21 +509,33 @@ impl Drop for ProbeGuard {
     }
 }
 
+/// One started worker for the count of live children. Only [`reap`] counts it down, when the exit status is known: a
+/// child that was killed and not reaped stays counted, also after its drop.
+struct LiveChild {
+    #[cfg(feature = "test-support")]
+    state: Arc<ProbeState>,
+    #[cfg(feature = "test-support")]
+    reaped: std::sync::atomic::AtomicBool,
+}
+
+impl LiveChild {
+    fn reaped(&self) {
+        #[cfg(feature = "test-support")]
+        if !self.reaped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.state.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 #[cfg(feature = "test-support")]
 impl Probes {
     fn is_gate(&self, op: &Op) -> bool {
         matches!(op, Op::TestGate)
     }
 
-    fn live(&self) -> ProbeGuard {
-        use std::sync::atomic::Ordering;
-        self.state.live.fetch_add(1, Ordering::SeqCst);
-        let state = Arc::clone(&self.state);
-        ProbeGuard {
-            release: Some(Box::new(move || {
-                state.live.fetch_sub(1, Ordering::SeqCst);
-            })),
-        }
+    fn live(&self) -> LiveChild {
+        self.state.live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        LiveChild { state: Arc::clone(&self.state), reaped: std::sync::atomic::AtomicBool::new(false) }
     }
 
     fn running(&self) -> ProbeGuard {
@@ -490,8 +566,8 @@ impl Probes {
         false
     }
 
-    fn live(&self) -> ProbeGuard {
-        ProbeGuard {}
+    fn live(&self) -> LiveChild {
+        LiveChild {}
     }
 
     fn running(&self) -> ProbeGuard {
@@ -521,7 +597,7 @@ impl Convert {
         self.state_ref().running.subscribe()
     }
 
-    /// The count of worker processes that started and were not yet reaped.
+    /// The count of worker processes that started and whose exit status the service has not yet read.
     pub fn live_children(&self) -> usize {
         self.state_ref().live.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -558,5 +634,15 @@ mod tests {
         assert_eq!(ConvertError::Busy.code(), "server_busy");
         assert!(matches!(ConvertError::from(Cause::Timeout), ConvertError::Failed));
         assert!(matches!(ConvertError::from(Cause::Unsupported("x".into())), ConvertError::UnsupportedFormat(_)));
+    }
+
+    #[test]
+    fn a_worker_text_is_escaped_and_cut() {
+        assert_eq!(bounded("short"), "\"short\"");
+        let escaped = bounded("line\nnext\u{1b}[31m");
+        assert!(!escaped.contains('\n') && !escaped.contains('\u{1b}'), "escaped: {escaped}");
+        let long = bounded(&"é".repeat(1000));
+        assert_eq!(long.chars().count(), MAX_WORKER_TEXT + 3);
+        assert!(long.ends_with("..."));
     }
 }
