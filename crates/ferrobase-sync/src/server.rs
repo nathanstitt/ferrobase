@@ -2212,9 +2212,9 @@ fn channel_holder(
 }
 
 /// Whether `key` (the text after the first `:` of a `chsub`) is a valid key: 1 to `MAX_CHANNEL_KEY_BYTES` bytes, with no
-/// control character (spec 9.2 step 1).
+/// control character (spec 9.2 step 1), and with no U+2028 or U+2029, as an id (the key goes to server code and to logs).
 fn channel_key_ok(key: &str) -> bool {
-    !key.is_empty() && key.len() <= MAX_CHANNEL_KEY_BYTES && !key.chars().any(char::is_control)
+    !key.is_empty() && key.len() <= MAX_CHANNEL_KEY_BYTES && !key.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
 }
 
 pub(crate) fn error(code: &str, message: impl Into<String>, id: Option<String>) -> ServerMessage {
@@ -2825,6 +2825,7 @@ impl Connection {
                 };
                 // Checked above: a row rule has a key that is a row id.
                 let row = Row::from([("id".to_string(), Value::Text(key.clone().unwrap_or_default()))]);
+                let operation = operation.check_operation();
                 match blocking(move || database.check(&user, operation, &collection, &row, None)).await {
                     Ok(Ok(true)) => self.add_channel(id, def, key),
                     Ok(Ok(false)) => Connection::channel_refusal(id, "not_allowed", "the user may not subscribe to this channel"),
@@ -2850,8 +2851,13 @@ impl Connection {
                     binding: session.binding.clone(),
                     request_id: self.hub.request_id(),
                 };
-                // A panic of the rule's future is caught here: it refuses, as a rule that throws.
-                let running = std::panic::AssertUnwindSafe(service.decide(request)).catch_unwind();
+                // A panic of the call or of the rule's future is caught here: it refuses, as a rule that throws, and the
+                // connection lives.
+                let Ok(future) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| service.decide(request))) else {
+                    tracing::error!(chsub = %shown(&id), "the channel service panicked at the start of a rule");
+                    return Connection::channel_refusal(id, "not_allowed", "the user may not subscribe to this channel");
+                };
+                let running = std::panic::AssertUnwindSafe(future).catch_unwind();
                 let run = self.next_channel_rule;
                 self.next_channel_rule += 1;
                 let task_id = id.clone();
@@ -2890,10 +2896,12 @@ impl Connection {
                 return Vec::new();
             }
         };
-        if self.pending_channels.get(&id).is_none_or(|pending| pending.run != run) {
-            return Vec::new();
-        }
-        let Some(pending) = self.pending_channels.remove(&id) else { return Vec::new() };
+        // The number guards a narrow window: the run ended but was not yet joined when a `chunsub` came (its abort then
+        // does nothing) and a new `chsub` took the same id. This decision is of the old run; it must not answer the new one.
+        let (id, pending) = match self.pending_channels.entry(id) {
+            std::collections::hash_map::Entry::Occupied(entry) if entry.get().run == run => entry.remove_entry(),
+            _ => return Vec::new(),
+        };
         match decision {
             Ok(true) => self.add_channel(id, pending.def, pending.key),
             Ok(false) => Connection::channel_refusal(id, "not_allowed", "the user may not subscribe to this channel"),
@@ -3270,8 +3278,10 @@ impl Connection {
     }
 
     /// The refusal of a frame that the scopes of the connection's API token do not allow (1c spec section 9.2): a `sub`,
-    /// an `agg` or a `keys` needs `read`, and a `write` needs `write`. A `write` gets a `writeResult`, another frame an
-    /// `error` with its id. The connection stays open. A connection of a session has no scopes, and nothing is refused.
+    /// an `agg`, a `keys` or a `chsub` needs `read`, and a `write` or a `chpub` needs `write` (plan 2d-2 ruling K: a channel
+    /// delivers data, and a publish changes what others see; `chunsub` is free). A `write` gets a `writeResult`, another
+    /// frame an `error` with its id. The connection stays open. A connection of a session has no scopes, and nothing is
+    /// refused.
     fn scope_refusal(&self, message: &ClientMessage, keys_n: Option<u64>) -> Option<ServerMessage> {
         let scopes = self.session.as_ref()?.scopes?;
         let refused = |scope: &str| format!("the API token of this connection has no scope {scope}");
@@ -3282,9 +3292,15 @@ impl Connection {
                 let body = ErrorBody::new("insufficient_scope", message);
                 return Some(ServerMessage::WriteResult { id: id.clone(), ok: false, seq: None, error: Some(body) });
             }
-            ClientMessage::Sub { id, .. } | ClientMessage::Agg { id, .. } | ClientMessage::Keys { sub: id, .. } if !scopes.read => {
+            ClientMessage::Sub { id, .. }
+            | ClientMessage::Agg { id, .. }
+            | ClientMessage::Keys { sub: id, .. }
+            | ClientMessage::ChSub { id, .. }
+                if !scopes.read =>
+            {
                 (id.clone(), refused("read"))
             }
+            ClientMessage::ChPub { id, .. } if !scopes.write => (id.clone(), refused("write")),
             _ => return None,
         };
         tracing::debug!(code = "insufficient_scope", "refused");

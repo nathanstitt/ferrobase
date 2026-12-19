@@ -4,12 +4,12 @@
 //! or on an event of the hub.
 use std::sync::Arc;
 
-use ferrobase_data::{CheckOperation, CollectionName};
+use ferrobase_data::CollectionName;
 use ferrobase_sync::{
     auth::SessionKind,
-    channels::{ChannelDef, ChannelRule, RuleUse},
+    channels::{ChannelDef, ChannelRule, RowCan, RuleUse},
     protocol::ErrorBody,
-    test_support::{Client, FakeChannels, FakeDecision, TestAuthenticator, TestServer, start_with_channels, test_id},
+    test_support::{Client, FakeChannels, FakeDecision, FakePanic, TestAuthenticator, TestServer, start_with_channels, test_id},
 };
 use serde_json::{Value, json};
 
@@ -37,7 +37,7 @@ fn channel(name: &str, subscribe: ChannelRule) -> ChannelDef {
     ChannelDef { name: name.to_string(), subscribe, publish: None, max_bytes: None, publish_per_second: None }
 }
 
-fn row_rule(operation: CheckOperation) -> ChannelRule {
+fn row_rule(operation: RowCan) -> ChannelRule {
     ChannelRule::Row { collection: CollectionName::parse("notes/notes").unwrap(), operation }
 }
 
@@ -46,8 +46,8 @@ fn row_rule(operation: CheckOperation) -> ChannelRule {
 fn channels() -> Arc<FakeChannels> {
     let channels = FakeChannels::new();
     channels.define(channel("notes.feed", ChannelRule::SignedIn));
-    channels.define(channel("notes.rows", row_rule(CheckOperation::Read)));
-    channels.define(channel("notes.edit", row_rule(CheckOperation::Update)));
+    channels.define(channel("notes.rows", row_rule(RowCan::Read)));
+    channels.define(channel("notes.edit", row_rule(RowCan::Update)));
     channels
 }
 
@@ -110,7 +110,13 @@ async fn the_key_rules() {
     let server = serve(&channels).await;
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     let long = "k".repeat(129);
-    for (id, name) in [("h1", "notes.feed:".to_string()), ("h2", format!("notes.feed:{long}")), ("h3", "notes.feed:a\u{1}b".to_string())] {
+    for (id, name) in [
+        ("h1", "notes.feed:".to_string()),
+        ("h2", format!("notes.feed:{long}")),
+        ("h3", "notes.feed:a\u{1}b".to_string()),
+        ("h4", "notes.feed:a\u{2028}b".to_string()),
+        ("h5", "notes.feed:a\u{2029}b".to_string()),
+    ] {
         assert_eq!(refusal(&subscribe(&mut client, id, &name).await, id), "invalid_channel_key", "{name:?}");
     }
     // The twins: 128 bytes pass, and a key with a `:` in it is a key (the split is at the first `:`).
@@ -118,6 +124,8 @@ async fn the_key_rules() {
     assert_eq!(subscribe(&mut client, "h1", &format!("notes.feed:{longest}")).await, ready("h1"));
     assert_eq!(subscribe(&mut client, "h2", "notes.feed:a:b").await, ready("h2"));
     assert_eq!(server.hub.channel_links("notes.feed", Some("a:b")), 1);
+    // Other text that is not ASCII passes.
+    assert_eq!(subscribe(&mut client, "h3", "notes.feed:caf\u{e9}\u{2027}").await, ready("h3"));
 }
 
 #[tokio::test]
@@ -288,4 +296,79 @@ async fn a_dropped_connection_leaves_the_table() {
     drop(alice);
     server.hub.until("the end of alice's task", |hub| hub.live_tasks() == 1).await;
     assert_eq!(server.hub.channel_links("notes.feed", Some("k")), 1, "bob's subscription stays");
+}
+
+/// Plan ruling K: an API token needs the scope `read` for a `chsub` and the scope `write` for a `chpub`; `chunsub` is
+/// free. The twins: a token with the scope passes the scope check.
+#[tokio::test]
+async fn the_scopes_of_an_api_token_apply_to_channels() {
+    let channels = channels();
+    let server = serve(&channels).await;
+    let alice = test_id("alice");
+    let (mut write_only, _) = Client::connect_with_token(server.port, &TestAuthenticator::write_only_api_token(&alice, "w1")).await;
+    let (mut read_only, _) = Client::connect_with_token(server.port, &TestAuthenticator::read_only_api_token(&alice, "r1")).await;
+
+    assert_eq!(refusal(&subscribe(&mut write_only, "h1", "notes.feed").await, "h1"), "insufficient_scope");
+    assert_eq!(server.hub.channel_links("notes.feed", None), 0, "the refused chsub did not run");
+    write_only.send(json!({"t": "chunsub", "id": "h1"})).await;
+    write_only.expect_nothing_before_pong().await;
+    // The twin of chsub: a token with `read` subscribes.
+    assert_eq!(subscribe(&mut read_only, "h1", "notes.feed").await, ready("h1"));
+    assert_eq!(server.hub.channel_links("notes.feed", None), 1);
+
+    read_only.send(json!({"t": "chpub", "id": "h1", "data": 1})).await;
+    assert_eq!(refusal(&read_only.next().await, "h1"), "insufficient_scope");
+    // The twin of chpub: a token with `write` passes the scope check (and meets the next check: it has no subscription).
+    write_only.send(json!({"t": "chpub", "id": "h1", "data": 1})).await;
+    assert_eq!(refusal(&write_only.next().await, "h1"), "not_subscribed");
+}
+
+/// A function rule that panics, in the call of `decide` or in its run, refuses with `not_allowed`, and the connection
+/// lives. The twin: a rule that answers `true` on the same connection passes.
+#[tokio::test]
+async fn a_rule_that_panics_refuses() {
+    let channels = channels();
+    for name in ["notes.boom", "notes.later", "notes.quick"] {
+        channels.define(channel(name, ChannelRule::Function));
+    }
+    channels.panic("notes.boom", FakePanic::AtCall);
+    channels.panic("notes.later", FakePanic::InRun);
+    channels.answer("notes.later", Ok(true));
+    channels.answer("notes.quick", Ok(true));
+    let server = serve(&channels).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+
+    client.send(chsub("h1", "notes.boom")).await;
+    let answer = client.next_or_close().await;
+    assert_eq!(answer.as_ref().map(|answer| refusal(answer, "h1")), Ok("not_allowed".to_string()), "{answer:?}");
+    client.expect_nothing_before_pong().await;
+
+    client.send(chsub("h2", "notes.later")).await;
+    channels.wait_settled(1).await;
+    // A decision that comes after the panicked run: the refusal of h2 comes first.
+    client.send(chsub("h3", "notes.quick")).await;
+    assert_eq!(refusal(&client.next().await, "h2"), "not_allowed");
+    assert_eq!(client.next().await, ready("h3"));
+    assert_eq!(server.hub.channel_links("notes.later", None), 0);
+    assert_eq!(channels.decisions().len(), 3);
+}
+
+/// Plan ruling J: a `chsub` whose function rule runs counts toward `maxChannels`, so a client cannot start more rule runs
+/// than the bound. The twin: a `chunsub` of a pending one frees its place.
+#[tokio::test]
+async fn pending_rules_count_toward_the_bound() {
+    let channels = channels();
+    channels.define(channel("notes.slow", ChannelRule::Function));
+    channels.answer("notes.slow", Ok(true));
+    let gate = channels.gate("notes.slow");
+    let server = serve(&channels).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    for n in 0..64 {
+        client.send(chsub(&format!("g{n}"), &format!("notes.slow:{n}"))).await;
+    }
+    gate.wait_reached(64).await;
+    assert_eq!(refusal(&subscribe(&mut client, "h1", "notes.feed").await, "h1"), "too_many_channels");
+    assert_eq!(channels.decisions().len(), 64);
+    client.send(json!({"t": "chunsub", "id": "g0"})).await;
+    assert_eq!(subscribe(&mut client, "h1", "notes.feed").await, ready("h1"));
 }

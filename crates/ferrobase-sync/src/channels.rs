@@ -24,16 +24,36 @@ use crate::{
 pub enum ChannelRule {
     /// Each connection with a user. Any key, or none.
     SignedIn,
-    /// The key is a row id of `collection`: the user passes when the rule of `operation` (`Read` or `Update`) passes on
-    /// that row.
+    /// The key is a row id of `collection`: the user passes when the rule of `operation` passes on that row.
     Row {
         /// The collection of the row.
         collection: CollectionName,
-        /// The operation whose rule decides: `Read` or `Update`.
-        operation: CheckOperation,
+        /// The operation whose rule decides.
+        operation: RowCan,
     },
     /// Server code decides ([`ChannelService::decide`]).
     Function,
+}
+
+/// The operation of a row rule (spec 9.1 `can`). Only these two: the check of a create or a delete rule on a row that has
+/// only its id could pass for any id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowCan {
+    /// The read rule of the row.
+    Read,
+    /// The update rule of the row.
+    Update,
+}
+
+impl RowCan {
+    /// The operation of [`ferrobase_data::Database::check`] for this rule.
+    #[must_use]
+    pub fn check_operation(self) -> CheckOperation {
+        match self {
+            RowCan::Read => CheckOperation::Read,
+            RowCan::Update => CheckOperation::Update,
+        }
+    }
 }
 
 /// One channel of the live generation.

@@ -51,6 +51,9 @@ pub struct TestAuthenticator {
 /// The kind of a test token of an API token with the scope `read` only ([`TestAuthenticator::read_only_api_token`]).
 const READ_ONLY_API_TOKEN: &str = "api_token_read";
 
+/// The kind of a test token of an API token with the scope `write` only ([`TestAuthenticator::write_only_api_token`]).
+const WRITE_ONLY_API_TOKEN: &str = "api_token_write";
+
 /// What a test changed in a [`TestAuthenticator`].
 #[derive(Debug, Default)]
 struct AuthState {
@@ -81,6 +84,12 @@ impl TestAuthenticator {
     #[must_use]
     pub fn read_only_api_token(user: &str, token: &str) -> String {
         format!("test:{user}:{READ_ONLY_API_TOKEN}:0:{token}")
+    }
+
+    /// The API token `token` of `user` with the scope `write` only.
+    #[must_use]
+    pub fn write_only_api_token(user: &str, token: &str) -> String {
+        format!("test:{user}:{WRITE_ONLY_API_TOKEN}:0:{token}")
     }
 
     /// Sets the database whose `users` rows give the roles. It holds the database weakly, so a restart can close it.
@@ -124,16 +133,17 @@ impl TestAuthenticator {
         self.state().issued.clone()
     }
 
-    /// The parts of a token: the user, the kind, the MFA state, and true for an API token with the scope `write`.
-    fn parse(token: &str) -> Option<(&str, SessionKind, bool, bool)> {
+    /// The parts of a token: the user, the kind, the MFA state, and the scopes `read` and `write` of an API token.
+    fn parse(token: &str) -> Option<(&str, SessionKind, bool, (bool, bool))> {
         let mut parts = token.strip_prefix("test:")?.split(':');
         let user = parts.next()?;
-        let Some(kind) = parts.next() else { return Some((user, SessionKind::User, false, true)) };
-        let (kind, write) = match kind {
-            "user" => (SessionKind::User, true),
-            "api_token" => (SessionKind::ApiToken, true),
-            READ_ONLY_API_TOKEN => (SessionKind::ApiToken, false),
-            "impersonation" => (SessionKind::Impersonation, true),
+        let Some(kind) = parts.next() else { return Some((user, SessionKind::User, false, (true, true))) };
+        let (kind, scopes) = match kind {
+            "user" => (SessionKind::User, (true, true)),
+            "api_token" => (SessionKind::ApiToken, (true, true)),
+            READ_ONLY_API_TOKEN => (SessionKind::ApiToken, (true, false)),
+            WRITE_ONLY_API_TOKEN => (SessionKind::ApiToken, (false, true)),
+            "impersonation" => (SessionKind::Impersonation, (true, true)),
             _ => return None,
         };
         let mfa = match parts.next()? {
@@ -142,7 +152,7 @@ impl TestAuthenticator {
             _ => return None,
         };
         let _session = parts.next()?;
-        parts.next().is_none().then_some((user, kind, mfa, write))
+        parts.next().is_none().then_some((user, kind, mfa, scopes))
     }
 
     /// The role of `user` in `users`, read as `hello`'s old path reads it; `None` with no row.
@@ -166,7 +176,7 @@ impl Authenticator for TestAuthenticator {
         if let Some(refusal) = self.state().refusals.get(token) {
             return Err(refusal.clone());
         }
-        let Some((user, kind, mfa, write)) = TestAuthenticator::parse(token) else { return Err(AuthRefusal::InvalidToken) };
+        let Some((user, kind, mfa, (read, write))) = TestAuthenticator::parse(token) else { return Err(AuthRefusal::InvalidToken) };
         if self.state().ended.contains(token) {
             return Err(AuthRefusal::SessionEnded);
         }
@@ -175,7 +185,7 @@ impl Authenticator for TestAuthenticator {
             return Err(AuthRefusal::UserDisabled);
         }
         let (scopes, binding) = match kind {
-            SessionKind::ApiToken => (Some(Scopes { read: true, write, admin: false }), Binding::ApiToken(token.to_string())),
+            SessionKind::ApiToken => (Some(Scopes { read, write, admin: false }), Binding::ApiToken(token.to_string())),
             SessionKind::User | SessionKind::Impersonation => (None, Binding::Session(token.to_string())),
         };
         // The sync tests have no auth guard, so a test identity carries no commit mark (a marked write needs the guard),
@@ -1442,6 +1452,16 @@ struct FakeChannelState {
     answers: BTreeMap<String, Result<bool, crate::protocol::ErrorBody>>,
     gates: BTreeMap<String, Gate>,
     decisions: Vec<FakeDecision>,
+    panics: BTreeMap<String, FakePanic>,
+}
+
+/// Where a function rule of a [`FakeChannels`] panics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FakePanic {
+    /// In the call of `decide`, before it returns a future.
+    AtCall,
+    /// In the future of the run.
+    InRun,
 }
 
 /// The counts of the runs of a [`FakeChannels`] that ended: (settled, completed). A run settles when its future is dropped,
@@ -1495,6 +1515,11 @@ impl FakeChannels {
         self.state().answers.insert(name.to_string(), answer);
     }
 
+    /// The function rule of the channel `name` panics at `place`, after the run is recorded.
+    pub fn panic(&self, name: &str, place: FakePanic) {
+        self.state().panics.insert(name.to_string(), place);
+    }
+
     /// The gate of the function rules of the channel `name`: a run waits at it, after it is recorded.
     #[must_use]
     pub fn gate(&self, name: &str) -> Gate {
@@ -1533,7 +1558,7 @@ impl crate::channels::ChannelService for FakeChannels {
     }
 
     fn decide(&self, request: crate::channels::RuleRequest) -> crate::channels::RuleFuture {
-        let (gate, answer) = {
+        let (gate, answer, panics) = {
             let mut state = self.state();
             state.decisions.push(FakeDecision {
                 channel: request.channel.clone(),
@@ -1541,8 +1566,10 @@ impl crate::channels::ChannelService for FakeChannels {
                 rule: request.rule,
                 user: request.user.id.as_str().to_string(),
             });
-            (state.gates.get(&request.channel).cloned(), state.answers.get(&request.channel).cloned())
+            let channel = &request.channel;
+            (state.gates.get(channel).cloned(), state.answers.get(channel).cloned(), state.panics.get(channel).copied())
         };
+        assert_ne!(panics, Some(FakePanic::AtCall), "the fake rule panics at the call");
         let end = RunEnd { counts: self.runs.clone(), completed: false };
         Box::pin(async move {
             // The whole guard moves into the future, so that its drop is the drop of the future.
@@ -1550,6 +1577,7 @@ impl crate::channels::ChannelService for FakeChannels {
             if let Some(gate) = gate {
                 gate.pass().await;
             }
+            assert_ne!(panics, Some(FakePanic::InRun), "the fake rule panics in its run");
             end.completed = true;
             answer.unwrap_or_else(|| Err(crate::protocol::ErrorBody::new("unknown_channel", "the fake has no answer".into())))
         })
