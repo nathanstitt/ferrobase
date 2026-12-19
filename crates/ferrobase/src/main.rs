@@ -1861,7 +1861,7 @@ async fn run(
             ferrobase::serve(&app, &data, values.port, values.source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
         Command::TestServer { app, prebuilt, env, routes } => {
-            let server_code = routes.settings()?;
+            let server_code = ferrobase::ServerCodeFlags { routes, ..ferrobase::ServerCodeFlags::default() };
             ferrobase::test_server::run(ferrobase::test_server::TestServerArgs { app, prebuilt, env, server_code }).await.map(done)
         }
         Command::Dev { command: Some(DevCommand::Device { app, port, platform, ios_bundle_id, json }), .. } => {
