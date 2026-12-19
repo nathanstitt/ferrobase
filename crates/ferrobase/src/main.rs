@@ -250,6 +250,10 @@ enum Command {
         /// The most calls of one connection that have no answer yet (1 to 1000). A call beyond it gets `too_many_calls`.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=1000))]
         rpc_max_in_flight: Option<u32>,
+        /// The limits of channels: the subscriptions of a connection, the size of a message, the publish rate and the
+        /// queue of a connection.
+        #[command(flatten)]
+        channels: ferrobase::channel_settings::ChannelFlags,
         /// The limits of server code: the runtimes, the hooks and the jobs. Boxed: 25 options in place make the other
         /// commands as large.
         #[command(flatten)]
@@ -1760,6 +1764,7 @@ async fn run(
             row_limit,
             wal_ceiling_mb,
             rpc_max_in_flight,
+            channels,
             server_code,
             log_format: _,
             #[cfg(feature = "test-support")]
@@ -1799,6 +1804,7 @@ async fn run(
                 write_key_retention_days,
                 wal_ceiling_mb,
                 rpc_max_in_flight,
+                channels,
             };
             ferrobase::serve_settings::refuse_doubled(&given, &server_code, &start.set)?;
             let layers = ferrobase::serve_settings::layers(&data, Some(&app), prebuilt.as_deref(), &start)?;
@@ -1822,6 +1828,7 @@ async fn run(
                 max_connections_per_user: values.max_connections_per_user,
                 max_closing_sockets: values.max_closing_sockets,
                 max_calls_in_flight: values.max_calls_in_flight,
+                channels: values.channels,
                 allowed_origins: values.allowed_origins,
                 local_origins: true,
                 ping_interval,

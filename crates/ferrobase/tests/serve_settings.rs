@@ -65,7 +65,9 @@ fn s3_the_registry_holds_each_flag_of_serve_once() {
     assert_eq!(keys.iter().filter(|key| key.starts_with("serverCode.")).count(), 26);
     assert_eq!(keys.iter().filter(|key| key.starts_with("routes.") || key.starts_with("fetch.")).count(), 8);
     assert_eq!(keys.iter().filter(|key| key.starts_with("files.")).count(), 14);
-    assert_eq!(keys.len(), 45 + 26 + 8 + 9 + 5 + 11 + 5 + 9 + 11 + 7 + 10 + 1 + 3 + 5);
+    assert_eq!(keys.len(), 45 + 26 + 8 + 9 + 5 + 11 + 5 + 9 + 11 + 7 + 10 + 1 + 3 + 5 + 4);
+    // 2d-2: channels.maxSubscriptions, maxMessageBytes, publishPerSecond and queueMessages.
+    assert_eq!(keys.iter().filter(|key| key.starts_with("channels.")).count(), 4);
     // 4g: packages.npmRegistry, npmScopes, maxUnpackedMb, and the secrets npmToken and npmTokens.
     assert_eq!(keys.iter().filter(|key| key.starts_with("packages.")).count(), 5);
     // 4d: seed.clock, seed.env and seed.limitMs.
@@ -457,6 +459,72 @@ fn s15_rpc_max_in_flight_is_a_key_with_a_range() {
             }
         };
         assert!(error.contains("rpc.maxInFlight") && error.contains("ferrobase.toml"), "{wrong}: {error}");
+    }
+}
+
+/// The four keys `channels.*` (spec 2d section 19): each has its default, the file sets it, the flag wins over the file,
+/// the ends of its range pass, and a value out of the range is refused with the key and the file. A `--set` of a key whose
+/// flag is given is refused, and `dev` ignores the env names.
+#[test]
+fn s16_the_channel_keys_have_a_range() {
+    use ferrobase::channel_settings::{ChannelFlags, ChannelSettings};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let registry = serve_settings::registry().unwrap();
+    let resolve = |text: &str, given: &ServeGiven| {
+        let start = config(dir.path(), text);
+        let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+        serve_settings::resolve(given, &layers, &registry).map(|values| values.channels)
+    };
+    let defaults = resolve("", &ServeGiven::default()).unwrap();
+    assert_eq!(defaults, ChannelSettings { max_subscriptions: 64, max_message_bytes: 16_384, publish_per_second: 10, queue_messages: 256 });
+    let pick = |settings: &ChannelSettings, key: &str| -> u64 {
+        let value = match key {
+            "maxSubscriptions" => settings.max_subscriptions,
+            "maxMessageBytes" => settings.max_message_bytes,
+            "publishPerSecond" => usize::try_from(settings.publish_per_second).unwrap(),
+            _ => settings.queue_messages,
+        };
+        u64::try_from(value).unwrap()
+    };
+    let flag_of = |key: &str, value: u32| -> ChannelFlags {
+        match key {
+            "maxSubscriptions" => ChannelFlags { channels_max_subscriptions: Some(value), ..ChannelFlags::default() },
+            "maxMessageBytes" => ChannelFlags { channels_max_message_bytes: Some(value), ..ChannelFlags::default() },
+            "publishPerSecond" => ChannelFlags { channels_publish_per_second: Some(value), ..ChannelFlags::default() },
+            _ => ChannelFlags { channels_queue_messages: Some(value), ..ChannelFlags::default() },
+        }
+    };
+    let ranges = [("maxSubscriptions", 1_000), ("maxMessageBytes", 65_536), ("publishPerSecond", 50), ("queueMessages", 65_536)];
+    for (key, max) in ranges {
+        assert!(registry.spec(&format!("channels.{key}")).is_some(), "{key}");
+        let file = format!("[channels]\n{key} = 3\n");
+        assert_eq!(pick(&resolve(&file, &ServeGiven::default()).unwrap(), key), 3, "{key}: the file sets it");
+        let given = ServeGiven { channels: flag_of(key, 2), ..ServeGiven::default() };
+        assert_eq!(pick(&resolve(&file, &given).unwrap(), key), 2, "{key}: the flag wins");
+        for ends in [1, max] {
+            assert_eq!(pick(&resolve(&format!("[channels]\n{key} = {ends}\n"), &ServeGiven::default()).unwrap(), key), ends, "{key}");
+        }
+        for wrong in ["0".to_string(), (max + 1).to_string(), "\"ten\"".to_string()] {
+            let start = config(dir.path(), &format!("[channels]\n{key} = {wrong}\n"));
+            let error = match serve_settings::layers(dir.path(), None, None, &start) {
+                Err(error) => format!("{error:#}"),
+                Ok(layers) => {
+                    let error = serve_settings::resolve(&ServeGiven::default(), &layers, &registry).err();
+                    format!("{:#}", error.unwrap_or_else(|| panic!("channels.{key} = {wrong} was accepted")))
+                }
+            };
+            assert!(error.contains(&format!("channels.{key}")) && error.contains("ferrobase.toml"), "{key} = {wrong}: {error}");
+        }
+        let doubled = ServeGiven { channels: flag_of(key, 2), ..ServeGiven::default() };
+        let set = vec![(format!("channels.{key}"), "4".to_string())];
+        let message = serve_settings::refuse_doubled(&doubled, &ferrobase::ServerCodeFlags::default(), &set).err().unwrap().to_string();
+        assert!(message.contains(&format!("channels.{key}")) && message.contains("--channels-"), "{message}");
+        serve_settings::refuse_doubled(&ServeGiven::default(), &ferrobase::ServerCodeFlags::default(), &set).unwrap();
+    }
+    let dev = serve_settings::dev_registry().unwrap();
+    for spec in ferrobase::channel_settings::KEYS {
+        assert!(dev.spec(spec.key).is_none(), "{} is not a key of dev", spec.key);
     }
 }
 

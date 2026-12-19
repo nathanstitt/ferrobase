@@ -13,6 +13,8 @@ pub mod blob_source;
 pub mod build_command;
 pub mod build_native_command;
 pub mod calls_service;
+pub mod channel_service;
+pub mod channel_settings;
 mod claims;
 pub mod config_command;
 pub mod core_package;
@@ -138,6 +140,9 @@ pub struct SyncSettings {
     pub max_closing_sockets: usize,
     /// The most calls of one connection that have no answer yet (`rpc.maxInFlight`).
     pub max_calls_in_flight: usize,
+    /// The keys `channels.*`: the channel subscriptions of a connection, the size of a message, the publish rate and the
+    /// queue of a connection.
+    pub channels: channel_settings::ChannelSettings,
     /// The origins that may open a socket, in addition to the local ones when `local_origins` is true.
     pub allowed_origins: Vec<AllowedOrigin>,
     /// Whether `localhost`, `127.0.0.1` and `[::1]` with any port may open a socket (true by default; `ferrobase dev`
@@ -162,6 +167,7 @@ impl Default for SyncSettings {
             max_connections_per_user: limits.max_connections_per_user,
             max_closing_sockets: limits.max_closing_sockets,
             max_calls_in_flight: limits.max_calls_in_flight,
+            channels: channel_settings::ChannelSettings::default(),
             allowed_origins: Vec::new(),
             local_origins: true,
             ping_interval: limits.ping_interval,
@@ -1841,6 +1847,7 @@ async fn start(
         rust: _,
         rust_functions,
         commit,
+        channels,
     } = backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, push_settings, pre_migration.as_ref())
         .map_err(StartFailure::into_error)?;
     // The client of this start was built with the schema version of the migration files of the app (ruling 22); the hub
@@ -1859,6 +1866,13 @@ async fn start(
         let live = Arc::downgrade(&live);
         Arc::new(move || live.upgrade().map(|live| live.current().pool.clone()))
     };
+    // A `chsub` reads the channels of the live generation, and a function rule runs on its pool as a route call (plan 2d-2,
+    // ruling 4). A swap changes what a new `chsub` finds; a subscription keeps the definition that it had.
+    hub.attach_channels(Arc::new(channel_service::LiveChannels::new(
+        calls_pool.clone(),
+        Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())),
+        &settings.server_code.routes(),
+    )));
     hub.attach_calls(Arc::new(
         calls_service::LiveCalls::new(
             calls_pool,
@@ -2062,6 +2076,7 @@ async fn start(
                 cron: cron.as_ref().map(Arc::downgrade),
                 rust: Arc::downgrade(&rust_running),
                 commit: commit.clone(),
+                channels: channels.clone(),
                 dir: operation::steps::DirSettings {
                     server_code: settings.server_code.clone(),
                     counts: counts.clone(),

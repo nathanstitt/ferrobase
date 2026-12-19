@@ -65,6 +65,8 @@ pub(crate) struct OperationsParts {
     pub(crate) cron: Option<Weak<Cron>>,
     pub(crate) rust: Weak<RustRunning>,
     pub(crate) commit: Arc<CommitCell>,
+    /// The delivery of a server publish to the hub (it holds the hub weakly): step 4 gives it to the pool of the new set.
+    pub(crate) channels: Arc<dyn ferrobase_js::channels::AppChannels>,
     /// The settings of the start: the layers, the registry before the keys of the packages, auth, server code, files.
     pub(crate) dir: DirSettings,
     /// The Rust packages of the binary, as the start has them.
@@ -106,6 +108,7 @@ struct Context {
     jobs: Arc<Jobs>,
     cron: Option<Arc<Cron>>,
     rust: Arc<RustRunning>,
+    channels: Arc<dyn ferrobase_js::channels::AppChannels>,
 }
 
 /// What the task of one operation takes: steps 3 to 7 and the end of its row.
@@ -614,6 +617,7 @@ impl Operations {
                 None => None,
             },
             rust: parts.rust.upgrade()?,
+            channels: parts.channels.clone(),
         })
     }
 
@@ -1100,6 +1104,7 @@ impl Operations {
                 files: context.files.clone(),
                 mail: context.mail.clone(),
                 push: context.push.clone(),
+                channels: context.channels.clone(),
             };
             backend::attach_services(&pool, &services, app);
             // `secret set` and `secrets.get` of the new set know its secret keys (ruling 41).

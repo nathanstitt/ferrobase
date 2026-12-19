@@ -17,6 +17,7 @@ use ferrobase_auth::{
 use ferrobase_backup::{copy::SystemPacer, manifest::Kind, target::LocalTarget};
 use ferrobase_data::files::{Files, FilesOp};
 use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, PackageRow, Schema, SystemTimer, WriterPanicked, grants::Grants};
+use ferrobase_js::channels::AppChannels;
 use ferrobase_js::{Bundle, Cron, Jobs, PackageConfig, Pool, PoolDataSteps, PoolSettings};
 use ferrobase_migrate::{MigrationFile, PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, file_checksum, up_with};
 use ferrobase_packages::rust_package::RustPackages;
@@ -32,6 +33,7 @@ use crate::{
     Settings,
     app::{App, Package},
     calls_service::RustFunctions,
+    channel_service::{HubChannels, LiveChannels},
     core_package,
     file_settings::{FileSettings, StoreChoice},
     files_http::MasterFileKey,
@@ -431,6 +433,9 @@ pub(crate) struct Backend {
     pub rust_functions: RustFunctions,
     /// The cell whose pool gets each commit: the swap of an operation of `serve` replaces its pool.
     pub commit: Arc<CommitCell>,
+    /// The delivery of a server publish to the hub of this backend: each pool of the backend gets it, also the pool of an
+    /// operation of `serve`.
+    pub channels: Arc<dyn AppChannels>,
 }
 
 /// The longest time that the stop of a backend ([`Backend::stop_until`]) waits for the sync sockets and the database.
@@ -659,6 +664,8 @@ pub(crate) fn start_backend_with(
     let code: Arc<dyn ferrobase_data::ServerCode> = pool.clone();
     let source: crate::calls_service::PoolSource = Arc::new(move || Some(pool.clone()));
     let authenticator = Arc::new(ferrobase_auth::AuthAuthenticator::new(backend.auth.clone()));
+    // A `chsub` of a dev socket reads the channels of this backend's pool, with the limits of a route call.
+    backend.hub.attach_channels(Arc::new(LiveChannels::new(source.clone(), authenticator.clone(), &settings.server_code.routes())));
     backend.hub.attach_calls(Arc::new(
         crate::calls_service::LiveCalls::new(source, authenticator, &settings.server_code.routes())
             .with_rust(backend.rust_functions.clone())
@@ -691,6 +698,8 @@ pub(crate) struct OpenedBackend {
     /// The pool source of the job runner and the scheduler: `serve` sets the source of its live generation; with none, they
     /// run on the pool of this backend.
     pub(crate) source: Option<ferrobase_js::JobsPoolSource>,
+    /// The delivery of a server publish to `hub`, with the bound `channels.maxMessageBytes`.
+    pub(crate) channels: Arc<dyn AppChannels>,
 }
 
 /// The services of a backend that a pool gets (ruling 41 of plan 4c): the start attaches them to its pool, and a live
@@ -701,10 +710,11 @@ pub(crate) struct Services {
     pub(crate) files: Arc<Files>,
     pub(crate) mail: Arc<MailService>,
     pub(crate) push: Arc<PushService>,
+    pub(crate) channels: Arc<dyn AppChannels>,
 }
 
 /// Gives `pool` the services of the backend (ruling 41 of plan 4c): the database, push, the secrets of the packages of
-/// `app`, the key of tokens and codes, files and mail. `finish_backend` and step 4 of a live operation call it. The hub's
+/// `app`, the key of tokens and codes, files, mail and the delivery of channels. `finish_backend` and step 4 of a live operation call it. The hub's
 /// server code is not set here: `serve` gives the hub the pool of its live generation (`LiveCode`), so the pool of an
 /// operation reaches the hub only at the swap.
 pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) {
@@ -718,6 +728,8 @@ pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) 
     pool.attach_files(services.files.clone());
     // The pool holds the mail of server code; the sender ends when the pool and the backend both let it go.
     pool.attach_mail(services.mail.clone());
+    // `channels.publish` of server code goes to the hub of the backend (ruling 4 of plan 2d-2).
+    pool.attach_channels(services.channels.clone());
 }
 
 /// Starts the pool of the server code `bundle` with `settings` and the timer of its limits, on the blocking pool: each
@@ -756,6 +768,29 @@ pub(crate) fn open_backend(
     open_backend_checking(inputs, data, settings, pool, timer, false)
 }
 
+/// The limits of the hub from the settings of the start: the connections, the calls, the times, the rows and the keys
+/// `channels.*`.
+fn hub_limits(settings: &Settings) -> Limits {
+    let Settings { sync, server_code, .. } = settings;
+    Limits {
+        max_connections: sync.max_connections,
+        max_connections_per_user: sync.max_connections_per_user,
+        max_closing_sockets: sync.max_closing_sockets,
+        max_calls_in_flight: sync.max_calls_in_flight,
+        call_limit: server_code.call_limit,
+        ping_interval: sync.ping_interval,
+        idle_timeout: sync.idle_timeout,
+        aggregate_interval: sync.aggregate_interval,
+        snapshot_rows: sync.row_limits.snapshot_rows,
+        delta_entries: sync.row_limits.delta_entries,
+        max_channels: sync.channels.max_subscriptions,
+        channel_message_bytes: sync.channels.max_message_bytes,
+        channel_publish_per_second: sync.channels.publish_per_second,
+        channel_queue: sync.channels.queue_messages,
+        ..Limits::default()
+    }
+}
+
 /// [`open_backend`], with the checks of the generation of the hub on or off (`HubConfig::generation_checks`, ruling 19 of
 /// plan 4c): `serve` has them; `dev`, `test-server` and a seed run have none (spec 18).
 ///
@@ -772,19 +807,7 @@ pub(crate) fn open_backend_checking(
 ) -> Result<OpenedBackend, StartFailure> {
     // The native side is `serve`'s, before the backend starts (`ota::release_at_start`); the test seams are `serve`'s.
     let Settings { retention, sync, storage, server_code, harness, seed, .. } = settings;
-    let limits = Limits {
-        max_connections: sync.max_connections,
-        max_connections_per_user: sync.max_connections_per_user,
-        max_closing_sockets: sync.max_closing_sockets,
-        max_calls_in_flight: sync.max_calls_in_flight,
-        call_limit: server_code.call_limit,
-        ping_interval: sync.ping_interval,
-        idle_timeout: sync.idle_timeout,
-        aggregate_interval: sync.aggregate_interval,
-        snapshot_rows: sync.row_limits.snapshot_rows,
-        delta_entries: sync.row_limits.delta_entries,
-        ..Limits::default()
-    };
+    let limits = hub_limits(settings);
     // The database applies the row limits that the hub tells a client in `ready`.
     let row_limits = limits.row_limits();
     let hub = Hub::with_config(HubConfig {
@@ -842,7 +865,9 @@ pub(crate) fn open_backend_checking(
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))
         .map_err(StartFailure::Unchanged)?;
     tracing::info!(db = %db_dir.display(), "database open");
+    let channels: Arc<dyn AppChannels> = Arc::new(HubChannels::new(&hub, sync.channels.max_message_bytes));
     Ok(OpenedBackend {
+        channels,
         hub,
         database: Arc::new(database),
         pool,
@@ -874,7 +899,7 @@ pub(crate) fn finish_backend(
     push_settings: &PushSettings,
     pre_migration: Option<&PreMigration>,
 ) -> Result<Backend, StartFailure> {
-    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark, commit, source } = opened;
+    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark, commit, source, channels } = opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
     // A seed run (fresh or on a database) changes no package; a backend of `dev` names the deletion of its data (M4 of the
     // review of Task 13).
@@ -902,8 +927,14 @@ pub(crate) fn finish_backend(
         // one `Pusher` of the backend is made here, and the routes and the pool share it.
         let push = PushService::open(push_settings, &auth.data, &service, database.clock()).map_err(StartFailure::After)?;
         let files = open_files(&database, &service, auth, file_settings).map_err(StartFailure::After)?;
-        let services =
-            Services { database: database.clone(), auth: service.clone(), files: files.clone(), mail: mail.clone(), push: push.clone() };
+        let services = Services {
+            database: database.clone(),
+            auth: service.clone(),
+            files: files.clone(),
+            mail: mail.clone(),
+            push: push.clone(),
+            channels: channels.clone(),
+        };
         attach_services(&pool, &services, &inputs.app);
         // The pool of the jobs and the schedules: the pool of this backend, or the pool source of `serve`, which an
         // operation replaces (ruling 16 of plan 4c).
@@ -947,6 +978,7 @@ pub(crate) fn finish_backend(
                 rust: None,
                 rust_functions,
                 commit,
+                channels,
             })
         }
         Err(failure) => {
@@ -1562,6 +1594,29 @@ mod tests {
     use ferrobase_sync::test_support::{Client, HANG_GUARD};
 
     use super::*;
+
+    /// The keys `channels.*` reach the limits of the hub, each in its own field. The twin: the default settings give the
+    /// default limits.
+    #[test]
+    fn the_channel_settings_reach_the_hub_limits() {
+        let channels = crate::channel_settings::ChannelSettings {
+            max_subscriptions: 3,
+            max_message_bytes: 500,
+            publish_per_second: 7,
+            queue_messages: 9,
+        };
+        let settings = Settings { sync: crate::SyncSettings { channels, ..crate::SyncSettings::default() }, ..Settings::default() };
+        let limits = hub_limits(&settings);
+        let fields = (limits.max_channels, limits.channel_message_bytes, limits.channel_publish_per_second, limits.channel_queue);
+        assert_eq!(fields, (3, 500, 7, 9));
+        let limits = hub_limits(&Settings::default());
+        let defaults = Limits::default();
+        let fields = (limits.max_channels, limits.channel_message_bytes, limits.channel_publish_per_second, limits.channel_queue);
+        assert_eq!(
+            fields,
+            (defaults.max_channels, defaults.channel_message_bytes, defaults.channel_publish_per_second, defaults.channel_queue)
+        );
+    }
 
     /// A directory with `<dir>/mail/` that holds the files `names` (each with a valid template as its text).
     fn app_with_mail(names: &[&str]) -> tempfile::TempDir {
