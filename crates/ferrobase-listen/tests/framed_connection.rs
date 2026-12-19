@@ -251,6 +251,18 @@ const CONFIG: Config = Config { idle: HOUR, frame: HOUR, budget: 1 << 20, max_li
 /// The kernel buffer size of a small socket (the OS can round it up; it stays far below `OUTPUT_BYTES`).
 const SMALL_SOCKET: usize = 4096;
 
+/// Sets the send buffer of `stream` to `SMALL_SOCKET`.
+#[cfg(unix)]
+fn small_send_buffer(stream: &TcpStream) -> io::Result<()> {
+    nix::sys::socket::setsockopt(stream, nix::sys::socket::sockopt::SndBuf, &SMALL_SOCKET).map_err(io::Error::from)
+}
+
+/// A host that is not Unix keeps the send buffer of the OS.
+#[cfg(not(unix))]
+fn small_send_buffer(_stream: &TcpStream) -> io::Result<()> {
+    Ok(())
+}
+
 /// An accept source that sets a small send buffer on each socket that it accepts. The size is set on the accepted
 /// socket itself: an OS need not give the size of the listening socket to the sockets that it accepts.
 struct SmallBuffers(tokio::net::TcpListener);
@@ -259,7 +271,7 @@ impl Accept for SmallBuffers {
     fn accept(&mut self) -> Pin<Box<dyn Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send + '_>> {
         Box::pin(async move {
             let (stream, peer) = self.0.accept().await?;
-            socket2::SockRef::from(&stream).set_send_buffer_size(SMALL_SOCKET)?;
+            small_send_buffer(&stream)?;
             Ok((stream, peer))
         })
     }
