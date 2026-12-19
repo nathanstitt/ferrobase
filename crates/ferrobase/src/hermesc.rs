@@ -61,6 +61,11 @@ fn set_executable(_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+// The guard of `build.rs`, here because Cargo runs no tests of a build script.
+#[cfg(test)]
+#[path = "../build_guard.rs"]
+mod build_guard;
+
 #[cfg(test)]
 mod tests {
     use super::*;
