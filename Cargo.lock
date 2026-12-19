@@ -1924,9 +1924,12 @@ dependencies = [
  "ferrobase-data",
  "ferrobase-js",
  "ferrobase-packages",
+ "quick-xml",
  "serde_json",
  "sha2",
  "tempfile",
+ "thiserror",
+ "tokio",
  "zeroize",
 ]
 
@@ -5004,6 +5007,13 @@ name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
+
+[[package]]
+name = "quick-xml"
+version = "0.42.0"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "quote"

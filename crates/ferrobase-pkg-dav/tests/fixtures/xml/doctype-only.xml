@@ -1,0 +1,3 @@
+<?xml version="1.0"?>
+<!DOCTYPE propfind SYSTEM "http://example.invalid/dtd">
+<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>

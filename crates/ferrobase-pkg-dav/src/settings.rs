@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use ferrobase_packages::rust_package::PackageContext;
 
+use crate::xml::XmlLimits;
+
 /// The settings of the package, with the defaults of spec 21.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DavSettings {
@@ -32,6 +34,12 @@ pub struct DavSettings {
 }
 
 impl DavSettings {
+    /// The limits of the XML reader.
+    #[must_use]
+    pub fn xml_limits(&self) -> XmlLimits {
+        XmlLimits { max_bytes: self.max_xml_bytes, max_depth: self.max_xml_depth }
+    }
+
     /// The settings of `cx`; a key with no value has its default.
     #[must_use]
     pub fn from_context(cx: &PackageContext) -> DavSettings {

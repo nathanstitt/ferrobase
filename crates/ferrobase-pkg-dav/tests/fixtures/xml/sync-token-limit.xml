@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<D:sync-collection xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:sync-token>http://example.com/sync/42</D:sync-token>
+  <D:sync-level>1</D:sync-level>
+  <D:limit><D:nresults>10</D:nresults></D:limit>
+  <D:prop><D:getetag/><C:calendar-data/></D:prop>
+</D:sync-collection>

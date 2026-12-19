@@ -13,13 +13,17 @@ ferrobase-packages = { path = "../ferrobase-packages" }
 ferrobase-js = { path = "../ferrobase-js" }
 ferrobase-data = { path = "../ferrobase-data" }
 axum.workspace = true
+quick-xml = { workspace = true }
 serde_json.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 # The hash of the vendored copy (tests/vendored.rs).
 sha2.workspace = true
 # A context of the package on a real database (tests/decl.rs).
 tempfile.workspace = true
+# The body of an error response (tests/xml.rs).
+tokio.workspace = true
 zeroize.workspace = true
 
 [lints]

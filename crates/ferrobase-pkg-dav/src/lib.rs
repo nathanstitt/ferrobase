@@ -2,8 +2,10 @@
 //! app. This crate holds the vendored XML reader (`vendor/quick-xml`) and its test, the declaration of the package, its
 //! four registries and its settings; the server parts are added by the tasks that follow.
 
+pub mod error;
 mod registries;
 mod settings;
+pub mod xml;
 
 use std::sync::Arc;
 
@@ -12,6 +14,7 @@ use ferrobase_packages::manifest::ConfigType;
 use ferrobase_packages::rust::{CapabilitiesDecl, EmbeddedMigration, KeyDecl, PackageDecl};
 use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage};
 
+pub use error::{DavError, Precondition};
 pub use registries::{ADDRESSBOOKS, CALENDARS, FILES, HOOKS};
 pub use settings::DavSettings;
 
