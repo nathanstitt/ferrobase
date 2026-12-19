@@ -4259,7 +4259,7 @@ CI runs all checks on Linux x64, Linux arm64 and macOS. On macOS it also fails w
 - **No process-wide state for an org.** New code adds no `static`, no global cache and no process-wide lock that holds org state. The state belongs to the app object, so that it can move to the org object (sub-project 9).
   - The test `crates/ferrobase/tests/process_state.rs` scans `crates/*/src` for each `static`, `thread_local!`, panic hook, global tracing subscriber, `umask` and env change. Each finding must be in its list `ALLOWED`, with a class and one sentence of reason.
   - Classes: `Nature` (it holds no org data, or it guards a resource of the process), `TestOnly`, and `Open` (it is org-shaped, and a later plan removes it). To add an item, add an `Allowed` entry. A `Nature` reason must say why no org data is in the item, or which resource of the process it guards.
-  - The `Open` items are the panic hook and the one global tracing subscriber (plan 9-1, Task 4). Until then, the logs of two apps in one process mix. The test `crates/ferrobase/tests/two_apps.rs` proves that two apps in one process share no rows, `kv`, jobs, commits, pools or kept-runtime counts.
+  - The `Open` items are the panic hook and the one global tracing subscriber (plan 9-1, Task 4). Until then, the logs of two apps in one process mix. The test `crates/ferrobase/tests/two_apps.rs` proves that two apps in one process share no rows, `kv`, jobs, commits, pools or kept-runtime counts, and that a token of one app is refused by the other.
 
 ## Layout
 

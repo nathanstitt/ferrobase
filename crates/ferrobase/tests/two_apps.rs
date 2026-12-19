@@ -17,7 +17,7 @@ use std::sync::Arc;
 use common::{
     connect_as, copy_dir, example_copy,
     in_process::{port_of, serve_counted},
-    private_dir,
+    private_dir, token_for,
 };
 use ferrobase_js::EngineCounts;
 use ferrobase_sync::test_support::{Client, HANG_GUARD, test_id};
@@ -340,4 +340,53 @@ fn the_pools_differ() {
     assert_eq!(pools_b[0], pools_b[1], "the jobs of B ran on one pool");
     assert_ne!(pools_a[0].0, pools_b[0].0, "the pools of A and B have one start id");
     assert_eq!((pools_a[0].1.as_str(), pools_b[0].1.as_str()), ("0", "0"), "each pool serves generation 0 of its start");
+}
+
+/// The status and the JSON body of a `GET` of `url` with the bearer `token`, off the runtime of the test.
+async fn bearer_get(url: String, token: String) -> (u16, Value) {
+    tokio::task::spawn_blocking(move || {
+        let response = match ureq::get(&url).set("authorization", &format!("Bearer {token}")).call() {
+            Ok(response) => response,
+            Err(ureq::Error::Status(_, response)) => response,
+            Err(error) => panic!("{url}: {error}"),
+        };
+        let status = response.status();
+        let text = response.into_string().unwrap();
+        (status, serde_json::from_str::<Value>(&text).unwrap_or_else(|_| panic!("{url}: not JSON: {text}")))
+    })
+    .await
+    .unwrap()
+}
+
+/// One direction of I7: a token that `from` signed for the user is accepted by `from` (at `hello` and at a private
+/// route) and refused by `other`, where the same user id has its own row: `invalid_token` and close code 4002 at
+/// `hello`, 401 `invalid_token` at the route.
+async fn a_token_of(from: &App, other: &App) {
+    let token = token_for(&from.data, USER);
+    let (own, ready) = Client::hello_with_token(from.port, &token).await;
+    assert_eq!(ready["t"], "ready", "{} accepts its own token: {ready}", from.name);
+    drop(own);
+    let (status, body) = bearer_get(from.url("/notes/count"), token.clone()).await;
+    assert_eq!((status, &body["notes"]), (200, &json!(0)), "{} serves its own token at a route: {body}", from.name);
+
+    let (mut refused, answer) = Client::hello_with_token(other.port, &token).await;
+    assert_eq!(answer["code"], "invalid_token", "{} accepts the token of {}: {answer}", other.name, from.name);
+    assert_eq!(refused.close_code().await, Some(4002));
+    let (status, body) = bearer_get(other.url("/notes/count"), token).await;
+    assert_eq!(status, 401, "{} serves a route to the token of {}: {body}", other.name, from.name);
+    assert_eq!(body["error"]["code"], "invalid_token", "{body}");
+}
+
+/// I7: the auth boundary. A token of one app is refused by the other app, in both directions, and accepted by its own
+/// app. Each app has its own row of the user, with the same id, so only the key of the app tells the two apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_of_one_app_is_refused_by_the_other() {
+    let (a, b) = start_two().await;
+    // Each app has its own row of the user before the check: the refusal is of the token, not of a missing user.
+    token_for(&a.data, USER);
+    token_for(&b.data, USER);
+    a_token_of(&a, &b).await;
+    a_token_of(&b, &a).await;
+    a.stop().await;
+    b.stop().await;
 }
