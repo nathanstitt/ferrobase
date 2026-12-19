@@ -480,15 +480,50 @@ fn derive(master: &[u8; 32], label: &str) -> AuthResult<Zeroizing<[u8; 32]>> {
     Ok(okm)
 }
 
+/// True for `^[a-z][a-z0-9-]{0,31}$`: the form of the label of a package sub-key.
+#[must_use]
+pub fn is_package_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes.iter().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+}
+
+/// Why a package sub-key, seal or hash is refused. The text of each is a code, never a key or a value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PackageKeyError {
+    /// The label (or the package name) is not of the allowed form.
+    #[error("invalid_label")]
+    InvalidLabel,
+    /// The value was changed, is of another package, label or row, or was sealed with another key.
+    #[error("open_failed")]
+    OpenFailed,
+    /// The system gives no random bytes or a key cannot be made.
+    #[error("storage")]
+    Storage,
+}
+
+/// The HKDF label text of a package sub-key. The package name comes from the context, never from the package's own
+/// input; it must hold no `/`, so that two pairs of (package, label) never give one text.
+fn package_label_text(kind: &str, package: &str, label: &str) -> Result<String, PackageKeyError> {
+    if !is_package_label(label) || package.is_empty() || package.contains('/') {
+        return Err(PackageKeyError::InvalidLabel);
+    }
+    Ok(format!("ferrobase/1/{kind}/pkg/{package}/{label}"))
+}
+
+/// The table text of the associated data of a package seal.
+const PACKAGE_TABLE: &str = "pkg";
+
 /// A sub-key that seals and opens values.
 pub struct WrapKey {
-    label: WrapLabel,
+    name: String,
     aead: XChaCha20Poly1305,
 }
 
 impl fmt::Debug for WrapKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "WrapKey({})", self.label.text())
+        write!(f, "WrapKey({})", self.name)
     }
 }
 
@@ -504,9 +539,13 @@ fn associated(table: &str, row: &[u8]) -> Vec<u8> {
 impl WrapKey {
     fn derive(master: &[u8; 32], label: WrapLabel) -> AuthResult<WrapKey> {
         let okm = derive(master, label.text())?;
+        WrapKey::from_okm(label.text(), &okm)
+    }
+
+    fn from_okm(name: &str, okm: &[u8; 32]) -> AuthResult<WrapKey> {
         let aead = XChaCha20Poly1305::new_from_slice(okm.as_slice())
-            .map_err(|_| AuthError::storage(format!("the sub-key {} is not a cipher key", label.text())))?;
-        Ok(WrapKey { label, aead })
+            .map_err(|_| AuthError::storage(format!("the sub-key {name} is not a cipher key")))?;
+        Ok(WrapKey { name: name.to_owned(), aead })
     }
 
     /// Encrypts `plain` for one row: a random nonce of 24 bytes, then the ciphertext with its tag.
@@ -550,22 +589,26 @@ impl WrapKey {
 
 /// A sub-key that makes keyed hashes.
 pub struct MacKey {
-    label: MacLabel,
+    name: String,
     hmac: Hmac<Sha256>,
 }
 
 impl fmt::Debug for MacKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "MacKey({})", self.label.text())
+        write!(f, "MacKey({})", self.name)
     }
 }
 
 impl MacKey {
     fn derive(master: &[u8; 32], label: MacLabel) -> AuthResult<MacKey> {
         let okm = derive(master, label.text())?;
+        MacKey::from_okm(label.text(), &okm)
+    }
+
+    fn from_okm(name: &str, okm: &[u8; 32]) -> AuthResult<MacKey> {
         let hmac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(okm.as_slice())
-            .map_err(|_| AuthError::storage(format!("the sub-key {} is not a MAC key", label.text())))?;
-        Ok(MacKey { label, hmac })
+            .map_err(|_| AuthError::storage(format!("the sub-key {name} is not a MAC key")))?;
+        Ok(MacKey { name: name.to_owned(), hmac })
     }
 
     /// HMAC-SHA-256 over the parts, each as its length (8 bytes, big endian) and its bytes, so that no two lists of
@@ -581,13 +624,16 @@ impl MacKey {
     }
 }
 
-/// The master key: its sub-keys and its check value. The key bytes are not kept.
+/// The master key: its sub-keys, its check value and the pseudo-random key (PRK) of its HKDF extract, from which a
+/// package sub-key is derived at each call (the labels of a package are not known when the key loads). The master key
+/// bytes are not kept. The PRK has the power of the master key for HKDF, so it is in `Zeroizing`.
 pub struct MasterKey {
     /// One wrapping key for each wrapping label, at the label's index.
     wraps: [WrapKey; WrapLabel::ALL.len()],
     /// One hash key for each hash label, at the label's index.
     macs: [MacKey; MacLabel::ALL.len()],
     check: [u8; 32],
+    prk: Zeroizing<[u8; 32]>,
 }
 
 impl fmt::Debug for MasterKey {
@@ -846,7 +892,40 @@ impl MasterKey {
             .finalize()
             .into_bytes()
             .into();
-        Ok(MasterKey { wraps, macs, check })
+        let mut prk = Zeroizing::new([0_u8; 32]);
+        let (extracted, _) = Hkdf::<Sha256>::extract(None, bytes);
+        prk.copy_from_slice(&extracted);
+        Ok(MasterKey { wraps, macs, check, prk })
+    }
+
+    /// The HKDF output of `label` for a package sub-key, from the PRK.
+    fn package_okm(&self, label: &str) -> Result<Zeroizing<[u8; 32]>, PackageKeyError> {
+        let hkdf = Hkdf::<Sha256>::from_prk(self.prk.as_slice()).map_err(|_| PackageKeyError::Storage)?;
+        let mut okm = Zeroizing::new([0_u8; 32]);
+        hkdf.expand(label.as_bytes(), okm.as_mut_slice()).map_err(|_| PackageKeyError::Storage)?;
+        Ok(okm)
+    }
+
+    /// The wrap key of `ferrobase/1/wrap/pkg/<package>/<label>`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidLabel` for a label or package name that is not allowed; `Storage` when the key cannot be made.
+    pub fn package_wrap(&self, package: &str, label: &str) -> Result<WrapKey, PackageKeyError> {
+        let text = package_label_text("wrap", package, label)?;
+        let okm = self.package_okm(&text)?;
+        WrapKey::from_okm(&text, &okm).map_err(|_| PackageKeyError::Storage)
+    }
+
+    /// The hash key of `ferrobase/1/mac/pkg/<package>/<label>`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidLabel` for a label or package name that is not allowed; `Storage` when the key cannot be made.
+    pub fn package_mac(&self, package: &str, label: &str) -> Result<MacKey, PackageKeyError> {
+        let text = package_label_text("mac", package, label)?;
+        let okm = self.package_okm(&text)?;
+        MacKey::from_okm(&text, &okm).map_err(|_| PackageKeyError::Storage)
     }
 
     /// Loads the master key (spec section 10) for the server, which holds the lock of the data directory:
@@ -1232,9 +1311,50 @@ fn has_keyed_rows(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
     Ok(false)
 }
 
+impl crate::service::Auth {
+    /// Seals `plain` with the wrap key of (`package`, `label`). The associated data is the table text `pkg` and `aad`, so
+    /// a value opens only with the same package, label and `aad`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidLabel` for a label that is not allowed; `Storage` when the system gives no random bytes.
+    pub fn package_seal(&self, package: &str, label: &str, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, PackageKeyError> {
+        let wrap = self.master().package_wrap(package, label)?;
+        wrap.seal(PACKAGE_TABLE, aad, plain).map_err(|_| PackageKeyError::Storage)
+    }
+
+    /// Opens a value of [`Auth::package_seal`](crate::service::Auth::package_seal).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidLabel` for a label that is not allowed; `OpenFailed` when the value was changed, is shorter than a nonce
+    /// and a tag, or was sealed for another package, label or `aad`.
+    pub fn package_open(&self, package: &str, label: &str, aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, PackageKeyError> {
+        let wrap = self.master().package_wrap(package, label)?;
+        wrap.open(PACKAGE_TABLE, aad, sealed).map_err(|_| PackageKeyError::OpenFailed)
+    }
+
+    /// The keyed hash of `bytes` with the hash key of (`package`, `label`).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidLabel` for a label that is not allowed.
+    pub fn package_mac(&self, package: &str, label: &str, bytes: &[u8]) -> Result<[u8; 32], PackageKeyError> {
+        Ok(self.master().package_mac(package, label)?.mac(&[bytes]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MacLabel, MasterKey};
+    use chacha20poly1305::{
+        KeyInit as _, XChaCha20Poly1305,
+        aead::{Aead, Payload},
+    };
+    use hkdf::Hkdf;
+    use hmac::{Hmac, Mac as _};
+    use sha2::Sha256;
+
+    use super::{MacLabel, MasterKey, WrapLabel};
 
     /// K4: the two route labels (3b, ruling 23) are in the label table, follow the naming of the other MAC labels, and give
     /// a key that no other label gives, from one master key.
@@ -1258,5 +1378,63 @@ mod tests {
                 assert_ne!(mac, other_mac, "{text} and {other_text} give one sub-key");
             }
         }
+    }
+
+    const MASTER: [u8; 32] = [7; 32];
+
+    /// The sub-key of `label` as the spec derives it: HKDF-SHA-256 with no salt, straight from the master key.
+    fn spec_key(label: &str) -> [u8; 32] {
+        let mut okm = [0_u8; 32];
+        Hkdf::<Sha256>::new(None, &MASTER).expand(label.as_bytes(), &mut okm).expect("32 bytes");
+        okm
+    }
+
+    /// The hash of `bytes` as `MacKey::mac` frames it: the length (8 bytes, big endian), then the bytes.
+    fn spec_mac(key: &[u8; 32], bytes: &[u8]) -> [u8; 32] {
+        let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key).expect("a key");
+        mac.update(&u64::try_from(bytes.len()).expect("a length").to_be_bytes());
+        mac.update(bytes);
+        mac.finalize().into_bytes().into()
+    }
+
+    /// K5 and B1: the PRK route gives the spec derivation for a package key, and each existing sub-key is as it was
+    /// before the change (derived straight from the master key).
+    #[test]
+    fn the_prk_gives_the_spec_derivation() {
+        let master = MasterKey::from_bytes(&MASTER).expect("a master key");
+        let expected = spec_mac(&spec_key("ferrobase/1/mac/pkg/mail/profile"), b"x");
+        assert_eq!(master.package_mac("mail", "profile").expect("a key").mac(&[b"x"]), expected);
+        // The wrap key of the spec label seals a value that the package wrap key opens.
+        let aead = XChaCha20Poly1305::new_from_slice(&spec_key("ferrobase/1/wrap/pkg/mail/profile")).expect("a key");
+        let nonce = [3_u8; 24];
+        let aad = super::associated("pkg", b"row-1");
+        let mut sealed = nonce.to_vec();
+        sealed.extend(aead.encrypt((&nonce).into(), Payload { msg: b"secret", aad: &aad }).expect("sealed"));
+        let wrap = master.package_wrap("mail", "profile").expect("a key");
+        assert_eq!(wrap.open("pkg", b"row-1", &sealed).expect("opens").as_slice(), b"secret");
+        // B1: the PRK route and the master route agree for each existing label.
+        let (_, from_prk) = Hkdf::<Sha256>::extract(None, &MASTER);
+        for label in MacLabel::ALL {
+            let mut okm = [0_u8; 32];
+            from_prk.expand(label.text().as_bytes(), &mut okm).expect("32 bytes");
+            assert_eq!(okm, spec_key(label.text()), "{label:?}");
+            assert_eq!(master.mac_key(label).mac(&[b"x"]), spec_mac(&spec_key(label.text()), b"x"), "{label:?}");
+        }
+        for label in WrapLabel::ALL {
+            let aead = XChaCha20Poly1305::new_from_slice(&spec_key(label.text())).expect("a key");
+            let aad = super::associated("t", b"r");
+            let mut sealed = nonce.to_vec();
+            sealed.extend(aead.encrypt((&nonce).into(), Payload { msg: b"v", aad: &aad }).expect("sealed"));
+            assert_eq!(master.wrap_key(label).open("t", b"r", &sealed).expect("opens").as_slice(), b"v", "{label:?}");
+        }
+    }
+
+    /// K6: the debug text of the master key shows no key.
+    #[test]
+    fn debug_shows_no_key() {
+        let master = MasterKey::from_bytes(&MASTER).expect("a master key");
+        assert_eq!(format!("{master:?}"), "MasterKey(..)");
+        let wrap = master.package_wrap("mail", "profile").expect("a key");
+        assert_eq!(format!("{wrap:?}"), "WrapKey(ferrobase/1/wrap/pkg/mail/profile)");
     }
 }
