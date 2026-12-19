@@ -46,6 +46,8 @@ const documentState = (page: Page) => page.evaluate(() => ferrobaseTest.document
 const listen = (page: Page, channel: string) => page.evaluate((name) => ferrobaseTest.listen(name), channel)
 const heard = (page: Page, channel: string, count: number) =>
     page.evaluate(([name, n]) => ferrobaseTest.heard(name, n), [channel, count] as const)
+const ready = (page: Page, channel: string, peers: number) =>
+    page.evaluate(([name, n]) => ferrobaseTest.ready(name, n), [channel, peers] as const)
 const say = (page: Page, channel: string, text: string) =>
     page.evaluate(([name, message]) => ferrobaseTest.say(name, message), [channel, text] as const)
 
@@ -460,6 +462,9 @@ test('a BroadcastChannel message reaches every other page of the origin, and not
     const b = await openPage(context, '/other')
     const c = await openPage(context, '/')
     for (const page of [a, b, c]) await listen(page, channel)
+    // The channel of each page is known to the two others (see `listen` in the entry), so no message below races a
+    // registration.
+    for (const page of [a, b, c]) await ready(page, channel, 2)
     await say(a, channel, 'from a')
     await test.step('B and C get the message of A', async () => {
         expect(await heard(b, channel, 1)).toEqual(['from a'])
