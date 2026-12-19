@@ -3,11 +3,14 @@
 //! `<workspace>/target/hermesc/hermesc` (built by `tools/build-hermesc.sh`). The file is copied to
 //! `OUT_DIR/hermesc`, and `cfg(hermesc_embedded)` is set; `src/hermesc.rs` includes it. With no compiler
 //! the binary builds too, and `build-native` then needs `--plain-js`. A `FERROBASE_HERMESC` that names
-//! no file stops the build with a message.
+//! no file stops the build with a message, and so does a missing compiler when `FERROBASE_REQUIRE_HERMESC`
+//! is `1` (CI sets it; see `build_guard.rs`).
 //!
 //! Cargo runs this script again when `target/hermesc/hermesc.stamp` changes. `tools/build-hermesc.sh`
 //! writes new content to the stamp only when it installs a new compiler, so a run of the script with
 //! nothing to do causes no rebuild, and the script changes no file of the repository.
+mod build_guard;
+
 use std::{
     fs::File,
     path::{Path, PathBuf},
@@ -17,6 +20,7 @@ use std::{
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(hermesc_embedded)");
     println!("cargo::rerun-if-env-changed=FERROBASE_HERMESC");
+    println!("cargo::rerun-if-env-changed=FERROBASE_REQUIRE_HERMESC");
     let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
     let workspace = manifest_dir.join("../..");
     let workspace = workspace.canonicalize().unwrap_or(workspace);
@@ -40,6 +44,9 @@ fn main() {
     // watch, and the stamp tells Cargo that `tools/build-hermesc.sh` installed one. Cargo compares
     // modification times only: a compiler put there by hand is seen when a compiler was there at the
     // last run of this script and the new file is newer; else only after the compiler script runs.
+    if let Some(message) = build_guard::refusal(std::env::var_os("FERROBASE_REQUIRE_HERMESC").as_deref(), source.is_file()) {
+        fail(&message);
+    }
     if source.is_file() {
         println!("cargo::rerun-if-changed={}", source.display());
         embed(&source);

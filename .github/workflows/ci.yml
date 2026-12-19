@@ -43,6 +43,8 @@ jobs:
             # cache is about half the size.
             CARGO_PROFILE_DEV_DEBUG: line-tables-only
             CARGO_PROFILE_TEST_DEBUG: line-tables-only
+            # A build with no embedded compiler fails in build.rs (the part `sync` builds no compiler).
+            FERROBASE_REQUIRE_HERMESC: ${{ matrix.part != 'sync' && '1' || '' }}
         steps:
             - uses: actions/checkout@v4
             - name: Install the pinned Rust toolchain
@@ -184,6 +186,8 @@ jobs:
                 os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
         runs-on: ${{ matrix.os }}
         timeout-minutes: 60
+        env:
+            FERROBASE_REQUIRE_HERMESC: '1'
         steps:
             - uses: actions/checkout@v4
             - name: Install the pinned Rust toolchain
@@ -261,6 +265,8 @@ jobs:
                 os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
         runs-on: ${{ matrix.os }}
         timeout-minutes: 60
+        env:
+            FERROBASE_REQUIRE_HERMESC: '1'
         steps:
             - uses: actions/checkout@v4
             - name: Install the pinned Rust toolchain
@@ -364,6 +370,9 @@ jobs:
                 part: [build, session]
         runs-on: ${{ matrix.os }}
         timeout-minutes: 60
+        env:
+            # Only the part `session` builds the compiler.
+            FERROBASE_REQUIRE_HERMESC: ${{ matrix.part == 'session' && '1' || '' }}
         steps:
             - uses: actions/checkout@v4
             - name: Install the pinned Rust toolchain
