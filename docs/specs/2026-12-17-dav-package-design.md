@@ -792,7 +792,7 @@ Each item is decided as its ruling says. The owner can veto. **[hard]** marks th
 |---|---|---|---|
 | `calcard` | 0.3.14 | dav-3 | MIT or Apache-2.0. Vendored in `vendor/calcard`; Ferrobase owns fixes |
 | `quick-xml` | the newest at plan time | dav-2 | MIT. Vendored. Not in `Cargo.lock` today |
-| `dav-server` | 0.12 | dav-2 (when the spike accepts it) | Apache-2.0. Vendored |
+| `dav-server` | 0.12 | not used (spike of dav-2, 2026-12-19): (c) fails | Apache-2.0. The spike (`spike/dav-litmus`): (a) litmus 0.13 passes in the five groups with `MemLs` (41/41 locks; `FakeLs` fails 11 of 39 lock tests); (b) an 8 MiB PUT streams to `write_bytes` with no full copy, but in chunks of up to 504 KiB (the frame size of hyper), not 64 KiB; (c) fails: a PROPFIND of `/cal/x/` can go to code outside `dav-server` by a route before it, but `dav-server` keeps its property writer private (`pub(crate)`, `xmltree`) and takes no live property from the trait, so the two layers have two property modules; `REPORT sync-collection` answers 501; (d) holds: the user name reaches `metadata`, `open` and each other call. `dav` has its own RFC 4918 layer on `quick-xml` |
 | `rrule` | the newest at plan time | dav-3 (fallback only) | MIT or Apache-2.0. Vendored only when used |
 | `chrono-tz` | the newest at plan time | dav-3 | MIT or Apache-2.0. IANA zones, when calcard's are not enough |
 | `sha2` | 0.11.3 | dav-1, dav-3 | In the workspace |
@@ -857,7 +857,7 @@ This section lists what each part builds. Each part adds a "Built in" line and t
     - `call_registry_of` runs the entries of one package only; `PackagePool::of` makes the handle for the binary (ruling 12).
     - Known limits: a dot segment in a request path is not normalized (`/fbalias/../api/x` reaches only the claiming package's fallback). The panic hook of the process still prints a caught panic and sends it to Sentry.
     - Left to `dav` (dav-2, dav-6): an alias as another root of the whole DAV tree, and the hrefs of the root that a client used.
-- dav-2: not built. The litmus spike's decision (section 13.1) goes here.
+- dav-2: not built. The litmus spike's decision (section 13.1): `dav-server` is not used; `dav` has its own RFC 4918 layer on `quick-xml` (section 28 has the evidence of tests (a)-(d); `spike/dav-litmus/README.md` has the details).
 - dav-3: not built. The list of calcard gaps (section 27, risk 1) goes here.
 - dav-4: not built.
 - dav-5: not built.
