@@ -107,6 +107,9 @@ pub struct AuthSettings {
     pub manager_roles: Vec<String>,
     /// `auth.firstRole`.
     pub first_role: String,
+    /// The owner role of the last-owner rule (plan mail-1b, ruling R20): `auth.firstRole` when the settings set it,
+    /// else `None` (the rule is off, and the last-superuser guard stays). The default of `first_role` does not count.
+    pub owner_role: Option<String>,
     /// `auth.apiTokenPrefix`.
     pub api_token_prefix: String,
     /// `auth.issuerName`.
@@ -407,6 +410,7 @@ impl AuthSettings {
             },
             sign_in_with: if text("auth.signInWith").as_deref() == Some("username") { SignInWith::Username } else { SignInWith::Email },
             first_role: text("auth.firstRole").or_else(|| roles.first().cloned()).unwrap_or_default(),
+            owner_role: text("auth.firstRole"),
             manager_roles: list("auth.managerRoles"),
             roles,
             api_token_prefix: text("auth.apiTokenPrefix").unwrap_or_default(),

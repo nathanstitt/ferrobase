@@ -11,7 +11,7 @@
 use std::{
     fmt,
     sync::{
-        Arc,
+        Arc, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -24,6 +24,10 @@ use rusqlite::{
 
 /// The name of the SQL function that gives 1 inside the auth scope and 0 outside it.
 pub const AUTH_SCOPE_FUNCTION: &str = "ferrobase_auth_scope";
+
+/// The name of the SQL function that gives the owner role of the last-owner triggers, or NULL when the rule is off
+/// ([`crate::Database::set_owner_role`]).
+pub const OWNER_ROLE_FUNCTION: &str = "ferrobase_owner_role";
 
 /// The table whose columns [`AuthGuard::users_columns`] names.
 pub const USERS_TABLE: &str = "users";
@@ -127,6 +131,29 @@ const READ_PRAGMAS: &[&str] = &[
 fn read_only_pragma(name: &str, value: Option<&str>) -> bool {
     let name = name.to_ascii_lowercase();
     SHAPE_PRAGMAS.contains(&name.as_str()) || (value.is_none() && READ_PRAGMAS.contains(&name.as_str()))
+}
+
+/// The owner role of the last-owner triggers of the auth crate (plan mail-1b, ruling R19): the role whose last
+/// enabled, accepted user no write may take away; `None` turns the rule off. The writer's SQL function
+/// [`OWNER_ROLE_FUNCTION`] reads it at each call, so a change takes effect at the next statement. A reader has its own
+/// cell that stays `None`: a reader runs no write, so it fires no trigger.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OwnerRole(Arc<RwLock<Option<String>>>);
+
+impl OwnerRole {
+    pub(crate) fn set(&self, role: Option<String>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = role;
+    }
+
+    fn get(&self) -> Option<String> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+/// Adds the function `ferrobase_owner_role()` to `conn`: the role of `role`, or NULL when it is `None`. It is not
+/// deterministic: the value changes with the settings.
+pub(crate) fn register_owner_role_function(conn: &Connection, role: OwnerRole) -> rusqlite::Result<()> {
+    conn.create_scalar_function(OWNER_ROLE_FUNCTION, 0, FunctionFlags::SQLITE_UTF8, move |_| Ok(role.get()))
 }
 
 /// The auth scope of one connection.

@@ -27,7 +27,7 @@ use crate::{
     departures::{DEPARTURES_DDL, HORIZONS_DDL, ScopeChanges, Watch, WatchError, WatchSet},
     expand::{ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
-    guard::{AuthGuard, Denied, ScopeFlag},
+    guard::{AuthGuard, Denied, OwnerRole, ScopeFlag},
     keys::{KeyError, KeyField},
     names::{CollectionName, PackageName, RowId, UserId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
@@ -3484,6 +3484,8 @@ pub struct Database {
     /// The fallback count of the ids of jobs and operations when the system gives no random bytes; the writer thread holds
     /// the same count. It belongs to the database, so two databases of one process never share it.
     pub(crate) next_job: Arc<AtomicU64>,
+    /// The owner role of the writer's function `ferrobase_owner_role()` (`Database::set_owner_role`).
+    owner_role: OwnerRole,
 }
 
 /// See `Database::use_state`.
@@ -3537,12 +3539,14 @@ fn wal_path(dir: &Path) -> PathBuf {
 /// (spec 1d section 21.3): SQL on the writer cannot write, empty or drop a shadow table of a virtual table (only FTS5
 /// writes the shadow tables of a search index), nor turn on `writable_schema`. Only the writer has it, not every
 /// connection of `crate::connection`: `data reindex` drops and makes again the shadow tables on a connection of its own.
-fn open_writer_connection(dir: &Path, scope: &ScopeFlag) -> Result<Connection, OpenError> {
+fn open_writer_connection(dir: &Path, scope: &ScopeFlag, owner: &OwnerRole) -> Result<Connection, OpenError> {
     std::fs::create_dir_all(dir).map_err(|source| OpenError::CreateDir { path: dir.to_path_buf(), source })?;
     let path = db_path(dir);
     let mut conn = crate::connection::open(&path).map_err(|source| OpenError::Open { path: path.clone(), source })?;
     // Before any statement: the insert trigger of `users` that the auth crate makes calls it (spec 5.5).
     crate::guard::register_scope_function(&conn, scope.clone()).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    // The last-owner triggers of the auth crate call it (plan mail-1b, ruling R19).
+    crate::guard::register_owner_role_function(&conn, owner.clone()).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // `CREATE TABLE IF NOT EXISTS` keeps a table of an older binary as it is. A table of the server whose shape
     // changed is checked first, before any write, so that an old data directory fails at open (and is left as
     // it was) and not at its first delete. A new file has no such table.
@@ -3688,6 +3692,10 @@ fn open_reader(dir: &Path) -> Result<Reader, OpenError> {
     // with the insert trigger of the auth crate, which calls the scope function (spec 5.5).
     let scope = ScopeFlag::default();
     crate::guard::register_scope_function(&conn, scope.clone()).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
+    // The same for the update and delete triggers of `users` that call the owner role (ruling R19). A reader runs no
+    // write, so its cell stays empty.
+    crate::guard::register_owner_role_function(&conn, OwnerRole::default())
+        .map_err(|source| OpenError::Reader { path: path.clone(), source })?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;").map_err(|source| OpenError::Reader { path, source })?;
     Ok(Reader { conn, scope, guarded: false, triggers: TriggerMap::default() })
 }
@@ -5443,11 +5451,13 @@ impl Database {
         let writer_commit_wake = commit_wake.clone();
         let next_job = Arc::new(AtomicU64::new(1));
         let writer_next_job = next_job.clone();
+        let owner_role = OwnerRole::default();
+        let writer_owner_role = owner_role.clone();
         let writer_thread = std::thread::Builder::new()
             .name("ferrobase-writer".into())
             .spawn(move || {
                 let scope = ScopeFlag::default();
-                let opened = open_writer_connection(&data_dir, &scope).and_then(|mut conn| {
+                let opened = open_writer_connection(&data_dir, &scope, &writer_owner_role).and_then(|mut conn| {
                     if let Some((old_id, new_id)) = mark_open(&mut conn, durability)? {
                         tracing::warn!(
                             event = "unclean_stop",
@@ -5529,7 +5539,16 @@ impl Database {
             wake,
             commit_wake,
             next_job,
+            owner_role,
         })
+    }
+
+    /// Sets the owner role of the last-owner triggers of the auth crate (plan mail-1b, rulings R19 and R20): the role
+    /// whose last enabled, accepted user no write may disable, give another role or delete. `None` turns the rule off.
+    /// The writer's SQL function `ferrobase_owner_role()` reads it at each statement, so the change holds from the
+    /// next write. The auth service sets it from `auth.firstRole` when it opens.
+    pub fn set_owner_role(&self, role: Option<String>) {
+        self.owner_role.set(role);
     }
 
     /// The row limits of the reads of this database (`Options::row_limits`).
@@ -7848,7 +7867,7 @@ mod tests {
     #[test]
     fn the_open_mark_commits_with_full_before_the_connection_changes_to_normal() {
         let dir = tempfile::tempdir().unwrap();
-        let mut conn = open_writer_connection(dir.path(), &ScopeFlag::default()).unwrap();
+        let mut conn = open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap();
         conn.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(trace));
         assert_eq!(mark_open(&mut conn, Durability::Normal).unwrap(), None, "a new database was not open");
         conn.trace_v2(rusqlite::trace::TraceEventCodes::empty(), None);
@@ -7868,7 +7887,7 @@ mod tests {
     #[test]
     fn close_open_transaction_closes_a_transaction_that_an_end_path_left_open_and_says_so() {
         let dir = tempfile::tempdir().unwrap();
-        let conn = open_writer_connection(dir.path(), &ScopeFlag::default()).unwrap();
+        let conn = open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap();
         assert_eq!(close_open_transaction(&conn, "unit"), Ok(false), "nothing to close");
         conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO _meta (key, value) VALUES ('left', 1);").unwrap();
         assert!(!conn.is_autocommit());
@@ -7896,7 +7915,7 @@ mod tests {
     fn the_writer_and_each_reader_enforce_foreign_keys() {
         let dir = tempfile::tempdir().unwrap();
         let pragma = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).unwrap();
-        assert_eq!(pragma(&open_writer_connection(dir.path(), &ScopeFlag::default()).unwrap()), 1);
+        assert_eq!(pragma(&open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap()), 1);
         assert_eq!(pragma(&open_reader(dir.path()).unwrap().conn), 1);
     }
 
@@ -7908,7 +7927,7 @@ mod tests {
         let quotes = |conn: &Connection| {
             (conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML).unwrap(), conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL).unwrap())
         };
-        assert_eq!(quotes(&open_writer_connection(dir.path(), &ScopeFlag::default()).unwrap()), (false, false));
+        assert_eq!(quotes(&open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap()), (false, false));
         assert_eq!(quotes(&open_reader(dir.path()).unwrap().conn), (false, false));
         let db = Database::open(dir.path(), Schema::default(), Options::default()).unwrap();
         let missing = db.with_reader(|conn| conn.query_row(r#"SELECT "missing""#, [], |r| r.get::<_, String>(0)).map_err(storage));

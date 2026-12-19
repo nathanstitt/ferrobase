@@ -67,10 +67,8 @@ fn logged(lines: &Lines) -> String {
     String::from_utf8_lossy(&lines.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).into_owned()
 }
 
-/// A member and a new session of it (R54 needs a fresh proof). A second member comes first: `member` is the owner role
-/// of the default settings (the first role), and the disable of the last owner is `last_owner` (plan mail-1b, ruling 8).
+/// A member and a new session of it (R54 needs a fresh proof).
 async fn member(auth: &TestAuth) -> (TestUser, Signed) {
-    auth.make_user("member").await;
     let user = auth.make_user("member").await;
     let signed = auth.sign_in(&user).await;
     (user, signed)

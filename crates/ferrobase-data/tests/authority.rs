@@ -515,6 +515,8 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::failed_jobs", Bound::NoRows),
     ("database::Database::clock", Bound::NoRows),
     ("database::Database::row_limits", Bound::NoRows),
+    // It sets the owner role of the writer's SQL function (plan mail-1b, ruling R19); it reads no row.
+    ("database::Database::set_owner_role", Bound::NoRows),
     ("database::Database::kill_writer_for_tests", Bound::NoRows),
     ("database::Database::stop_unclean_for_tests", Bound::NoRows),
     ("database::Database::script_reads_for_tests", Bound::NoRows),

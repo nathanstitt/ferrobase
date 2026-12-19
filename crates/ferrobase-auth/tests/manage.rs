@@ -664,3 +664,46 @@ async fn admin_route_with_an_actor_demoted_mid_request() {
         .expect("a row");
     assert_ne!(name, "Renamed");
 }
+
+/// Plan mail-1b, Task 4 (item M7): for a user actor, `Act::Disable` has the rule of `Act::Change` for each actor role,
+/// each target role, a superuser actor and target, and the own row (refused). The positive and the refused cells are
+/// both there. The route: R43 `disabled: true` of an admin passes on a member and is `forbidden` on an owner.
+#[tokio::test]
+async fn disable_has_the_rule_of_change() {
+    let auth = TestAuth::start(tinycld()).await;
+    let settings = auth.auth().settings().as_ref().clone();
+    let (mut passed, mut refused) = (0, 0);
+    for superuser in [false, true] {
+        for actor_role in ROLES.into_iter().chain(["boss"]) {
+            let actor = Actor::User {
+                id: UserId::from("actor".to_string()),
+                session: "s".into(),
+                superuser,
+                role: actor_role.into(),
+                api_token: false,
+            };
+            for target_role in ROLES.into_iter().chain(["intern"]) {
+                for (target_id, target_superuser) in [("target", false), ("target", true), ("actor", false)] {
+                    let row = UserRow { id: target_id.into(), role: target_role.into(), superuser: target_superuser };
+                    let change = manage::allow(&settings, &actor, Some(&row), Act::Change).map_err(|error| error.code);
+                    let disable = manage::allow(&settings, &actor, Some(&row), Act::Disable).map_err(|error| error.code);
+                    let what = format!("superuser {superuser}, {actor_role} on {target_role} ({target_id}, superuser {target_superuser})");
+                    assert_eq!(disable, change, "{what}");
+                    if target_id == "actor" {
+                        assert_eq!(disable, Err("forbidden"), "the own row: {what}");
+                    }
+                    if disable.is_ok() { passed += 1 } else { refused += 1 }
+                }
+            }
+        }
+    }
+    assert!(passed > 0 && refused > 0, "both kinds of cell: {passed} passed, {refused} refused");
+    auth.make_user("owner").await;
+    let (_, signed, _) = admin_actor(&auth).await;
+    let member = target(&auth, "member").await;
+    let reply = patch(&auth, &signed.access_token, &member.id, &json!({"disabled": true})).await;
+    assert_eq!(reply.status, 200, "an admin disables a member: {reply:?}");
+    let owner = target(&auth, "owner").await;
+    let reply = patch(&auth, &signed.access_token, &owner.id, &json!({"disabled": true})).await;
+    assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "an admin does not disable an owner: {reply:?}");
+}

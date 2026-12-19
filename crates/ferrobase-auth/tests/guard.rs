@@ -164,8 +164,9 @@ fn ddl_on_users_and_private_tables_is_refused_outside_the_scope() {
         let table = if sql.contains("_sessions") { "_sessions" } else { "_credentials" };
         refused(&db, sql, table);
     }
-    // Each listed trigger is still there, and still holds: the last superuser stays.
-    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 7);
+    // Each listed trigger is still there, and still holds: the last superuser stays. (Nine: the two last-owner triggers
+    // of plan mail-1b, ruling R19, are on `users` too.)
+    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 9);
     let error = raw(&db, "DELETE FROM users WHERE id = ?1", &[&id("root")]).expect_err("the last superuser");
     assert!(error.contains("last_superuser"), "{error}");
     // The positive control: the same DDL on a table of the app passes.
@@ -192,7 +193,7 @@ fn ddl_before_the_guard_passes() {
     raw_batch(&db, "DROP TRIGGER users_auth_columns_insert; CREATE INDEX users_name ON users (name); DROP INDEX users_name")
         .expect("no guard yet");
     install(&db).expect("install");
-    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 7);
+    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 9);
 }
 
 /// Review item 2 (probes P4, P9): a view cannot take the name of a listed trigger, so its reads never pass as a
@@ -933,9 +934,6 @@ async fn last_superuser_guard() {
     use serde_json::json;
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let root = auth.make_superuser().await;
-    // A second enabled user of the owner role (the default first role, `member`), so that this test sees the
-    // last-superuser guard and not the last-owner rule (plan mail-1b, ruling 8).
-    auth.make_user("member").await;
     let disabled = auth.make_user_with(NewTestUser { superuser: true, disabled: true, ..NewTestUser::default() }).await;
     let ops = |user: &str| {
         [
@@ -973,8 +971,6 @@ async fn last_superuser_guard() {
     for (op_a, op_b) in [("user.disable", "user.disable"), ("user.delete", "user.set_superuser"), ("user.set_superuser", "user.delete")] {
         let auth = TestAuth::start(SettingsPatch::default()).await;
         let (first, second) = (auth.make_superuser().await, auth.make_superuser().await);
-        // The keeper of the owner role, as above.
-        auth.make_user("member").await;
         let (request_a, request_b) = (request(op_a, &first.id), request(op_b, &second.id));
         let (a, b) = tokio::join!(auth.control(&request_a), auth.control(&request_b));
         let passed = [&a, &b].iter().filter(|answer| answer["ok"] == true).count();

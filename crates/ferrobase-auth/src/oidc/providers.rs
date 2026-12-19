@@ -637,11 +637,13 @@ impl Auth {
     }
 }
 
-/// `forbidden` for a user who is not a superuser; the CLI and the server pass.
+/// `forbidden` for a user who is not a superuser, `not_allowed` for a package (plan mail-1b, item M5); the CLI and the
+/// server pass.
 fn superuser_only(actor: &Actor) -> AuthResult<()> {
     match actor {
         Actor::User { superuser: false, .. } => Err(AuthError::new("forbidden", 403, "only a superuser can change the providers")),
-        _ => Ok(()),
+        Actor::Package { .. } => Err(AuthError::new("not_allowed", 403, "a package cannot change the providers")),
+        Actor::User { .. } | Actor::Cli { .. } | Actor::System => Ok(()),
     }
 }
 

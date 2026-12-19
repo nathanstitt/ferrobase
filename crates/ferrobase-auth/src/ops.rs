@@ -126,6 +126,20 @@ fn invalid_request(message: impl Into<String>) -> AuthError {
     AuthError::new("invalid_request", 400, message)
 }
 
+/// `not_allowed` (403) for a package actor (plan mail-1b, ruling 7; item M5): a package changes no setting, no key and
+/// no provider. Each other actor passes; the op has its own check of a user actor.
+pub(crate) fn no_package(actor: &Actor) -> AuthResult<()> {
+    match actor {
+        Actor::Package { .. } => Err(AuthError::new("not_allowed", 403, "a package cannot do this")),
+        Actor::User { .. } | Actor::Cli { .. } | Actor::System => Ok(()),
+    }
+}
+
+/// `last_owner` (409): the write would leave no enabled, accepted user of the owner role `auth.firstRole`.
+pub(crate) fn last_owner() -> AuthError {
+    AuthError::new("last_owner", 409, "the last owner cannot be disabled, get another role or be deleted")
+}
+
 /// The error of a system write of `users` (spec 6): the abort `last_superuser` of the trigger becomes the code
 /// `last_superuser` (409); a row that is not there is `not_found`; a row that exists is `conflict`.
 pub(crate) fn map_guard(error: WriteError) -> AuthError {
@@ -135,6 +149,8 @@ pub(crate) fn map_guard(error: WriteError) -> AuthError {
         _ if error.to_string().contains("last_superuser") => {
             AuthError::new("last_superuser", 409, "the last superuser cannot lose the flag, be disabled or be deleted")
         }
+        // The abort of the triggers `users_last_owner_*` (plan mail-1b, ruling R19).
+        _ if error.to_string().contains("last_owner") => last_owner(),
         _ if error.to_string().contains("UNIQUE constraint failed") => conflict("the email or the username is in use"),
         _ => storage(error),
     }
@@ -164,32 +180,55 @@ const ALREADY_DISABLED: &str = "already_disabled";
 /// The most characters of the reason of a disable (plan mail-1b, ruling 8).
 const REASON_CHARS: usize = 200;
 
-/// The checks of a disable of `target` inside its write, before the write (plan mail-1b, ruling 8): a target that is
-/// disabled already is [`ALREADY_DISABLED`], and the last enabled user of the owner role `owner_role` (`auth.firstRole`,
-/// a bound value) is `last_owner` (409). The last-superuser trigger stays as a second guard.
-fn disable_check_in(tx: &Transaction<'_>, target: &str, owner_role: &str) -> AuthResult<()> {
-    let found: Option<(bool, bool)> = tx
-        .query_row(
-            "SELECT disabled, role = ?2 AND NOT EXISTS (SELECT 1 FROM users WHERE role = ?2 AND disabled = 0 AND id <> ?1) \
-             FROM users WHERE id = ?1",
-            params![target, owner_role],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(storage)?;
-    match found {
-        Some((true, _)) => Err(AuthError::new(ALREADY_DISABLED, 409, "the user is disabled already")),
-        Some((false, true)) => Err(AuthError::new("last_owner", 409, "the last enabled user of the owner role cannot be disabled")),
+/// The check of a disable of `target` inside its write, before the write: a target that another write disabled after
+/// the first read is [`ALREADY_DISABLED`]. The last-owner rule is the trigger `users_last_owner_update` (plan mail-1b,
+/// ruling R19), the guard of record on each path; the write maps its abort to `last_owner` ([`map_guard`]).
+fn disable_check_in(tx: &Transaction<'_>, target: &str) -> AuthResult<()> {
+    let disabled: Option<bool> =
+        tx.query_row("SELECT disabled FROM users WHERE id = ?1", [target], |row| row.get(0)).optional().map_err(storage)?;
+    match disabled {
+        Some(true) => Err(AuthError::new(ALREADY_DISABLED, 409, "the user is disabled already")),
         // No row is `not_found` from the write itself.
-        Some((false, false)) | None => Ok(()),
+        Some(false) | None => Ok(()),
     }
 }
 
-/// The rule of the reason of a disable: 1 to [`REASON_CHARS`] characters, with no control character.
+/// The format characters of Unicode (general category Cf, Unicode 15.1): the bidirectional controls, the zero-width
+/// characters, the soft hyphen, the tags. A reason with one can show other text than it holds (item M6).
+const FORMAT_CHARS: &[(char, char)] = &[
+    ('\u{00AD}', '\u{00AD}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{061C}', '\u{061C}'),
+    ('\u{06DD}', '\u{06DD}'),
+    ('\u{070F}', '\u{070F}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08E2}', '\u{08E2}'),
+    ('\u{180E}', '\u{180E}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{202A}', '\u{202E}'),
+    ('\u{2060}', '\u{2064}'),
+    ('\u{2066}', '\u{206F}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFF9}', '\u{FFFB}'),
+    ('\u{110BD}', '\u{110BD}'),
+    ('\u{110CD}', '\u{110CD}'),
+    ('\u{13430}', '\u{1343F}'),
+    ('\u{1BCA0}', '\u{1BCA3}'),
+    ('\u{1D173}', '\u{1D17A}'),
+    ('\u{E0001}', '\u{E0001}'),
+    ('\u{E0020}', '\u{E007F}'),
+];
+
+/// True for a control character (Cc) or a format character (Cf).
+fn is_control_or_format(c: char) -> bool {
+    c.is_control() || FORMAT_CHARS.iter().any(|(first, last)| (*first..=*last).contains(&c))
+}
+
+/// The rule of the reason of a disable: 1 to [`REASON_CHARS`] characters, with no control (Cc) or format (Cf) character.
 fn check_reason(reason: &str) -> AuthResult<()> {
     let count = reason.chars().count();
-    if count == 0 || count > REASON_CHARS || reason.chars().any(char::is_control) {
-        return Err(invalid_request("a reason is 1 to 200 characters, with no control character"));
+    if count == 0 || count > REASON_CHARS || reason.chars().any(is_control_or_format) {
+        return Err(invalid_request("a reason is 1 to 200 characters, with no control or format character"));
     }
     Ok(())
 }
@@ -432,6 +471,9 @@ impl Auth {
         if set.is_empty() {
             return Ok((old, 0, false));
         }
+        // Only a write whose one change is the disable may answer "changed nothing" when another write disabled the
+        // user first (item M4): any other field of the patch would be lost.
+        let disable_only = set.len() == 1 && disable == Some(true);
         self.admin_write_step();
         let (now, actor, target, source) = (self.timer.now_ms(), actor.clone(), id.to_string(), source.clone());
         let refusal = Refusal::default();
@@ -442,7 +484,7 @@ impl Auth {
                 let acts = patch_acts(change, disabling, given_role.as_deref(), set_superuser);
                 check_in(&settings, tx, &actor, Some(&target), &acts, timer.now_ms()).map_err(|error| refusal.refuse(error))?;
                 if disable == Some(true) {
-                    disable_check_in(tx, &target, &settings.first_role).map_err(|error| refusal.refuse(error))?;
+                    disable_check_in(tx, &target).map_err(|error| refusal.refuse(error))?;
                 }
                 Ok(())
             }
@@ -472,8 +514,12 @@ impl Auth {
             .map_err(|error| refusal.or(error, map_guard));
         let ended = match ended {
             Ok((_, ended)) => ended,
-            // Another write disabled the user after the first read: this write changed nothing.
-            Err(error) if error.code == ALREADY_DISABLED => return Ok((self.user_view(id)?, 0, false)),
+            // Another write disabled the user after the first read: a disable-only write changed nothing; a write with
+            // other fields is a conflict, and none of its fields changed.
+            Err(error) if error.code == ALREADY_DISABLED && disable_only => return Ok((self.user_view(id)?, 0, false)),
+            Err(error) if error.code == ALREADY_DISABLED => {
+                return Err(conflict("another write disabled the user: nothing changed, send the patch again"));
+            }
             Err(error) => return Err(error),
         };
         let count = ended.len();
@@ -1147,8 +1193,9 @@ pub fn session_token(auth: &Auth, actor: &Actor, user: &str, refresh: bool) -> A
 ///
 /// # Errors
 ///
-/// `storage`.
+/// `not_allowed` (a package actor), `storage`.
 pub fn key_rotate(auth: &Auth, actor: &Actor) -> AuthResult<String> {
+    no_package(actor)?;
     // One key op at a time: a master key rotation must not run between the seal of the new key and its commit.
     let _one = auth.key_ops.lock().unwrap_or_else(PoisonError::into_inner);
     let kid = auth.keys.rotate(&auth.db, &auth.master())?;
@@ -1184,10 +1231,12 @@ pub struct MasterRotated {
 ///
 /// # Errors
 ///
-/// `invalid_request` when the key file does not hold the key of the server and `env_key` is `None`; `storage` when a
-/// value does not open or a file cannot be written; [`KEY_MARKER_FAILED`] when the rotation with `env_key` committed and
-/// only the marker cannot be written (the only failure after the commit: the data needs the new key now).
+/// `not_allowed` (a package actor); `invalid_request` when the key file does not hold the key of the server and
+/// `env_key` is `None`; `storage` when a value does not open or a file cannot be written; [`KEY_MARKER_FAILED`] when the
+/// rotation with `env_key` committed and only the marker cannot be written (the only failure after the commit: the data
+/// needs the new key now).
 pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[u8; 32]>>) -> AuthResult<MasterRotated> {
+    no_package(actor)?;
     let _one = auth.key_ops.lock().unwrap_or_else(PoisonError::into_inner);
     let to_env = env_key.is_some();
     let (data, before) = (auth.data_dir().to_path_buf(), auth.master());
@@ -1383,8 +1432,9 @@ pub fn settings_get(auth: &Auth) -> AuthResult<Value> {
 ///
 /// # Errors
 ///
-/// `invalid_request` for an unknown key or a value of another type, `storage`.
+/// `not_allowed` (a package actor), `invalid_request` for an unknown key or a value of another type, `storage`.
 pub fn settings_set(auth: &Auth, actor: &Actor, key: &str, value: Value) -> AuthResult<Value> {
+    no_package(actor)?;
     if key != "requireMfa" {
         return Err(invalid_request("the org settings are: requireMfa"));
     }

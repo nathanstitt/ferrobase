@@ -506,9 +506,6 @@ async fn a_long_name_or_password_runs_no_hash() {
 #[tokio::test]
 async fn a_revoked_secret_with_its_row_is_refused() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
-    // A second enabled user of the owner role (the default first role, `member`): alice is not the last owner, so her
-    // disable passes (plan mail-1b, ruling 8).
-    auth.make_user("member").await;
     let alice = auth.make_user("member").await;
     let (id, password) = app_password(&auth, &alice, None).await;
     let set_disabled = |disabled: bool| {

@@ -171,6 +171,34 @@ WHEN OLD."superuser" = 1 AND OLD."disabled" = 0
  AND NOT EXISTS (SELECT 1 FROM "users" WHERE "superuser" = 1 AND "disabled" = 0 AND "id" IS NOT OLD."id")
 BEGIN SELECT RAISE(ABORT, 'last_superuser'); END"#,
     ),
+    // The last owner (plan mail-1b, rulings R19, R20; item M9): no path (an op, a route, raw SQL of server code, a seed)
+    // disables, gives another role to or deletes the last enabled user of the owner role while no other enabled owner
+    // has accepted the invite (a password, the mark `lost_method_at`, or a provider identity: `invite::active`). The
+    // owner role is the value of `ferrobase_owner_role()` (the setting `auth.firstRole`, when it is set); NULL turns the
+    // rule off. No value is formatted into the text.
+    (
+        "users_last_owner_update",
+        r#"CREATE TRIGGER "users_last_owner_update" BEFORE UPDATE OF "role", "disabled" ON "users"
+WHEN ferrobase_owner_role() IS NOT NULL AND OLD."role" = ferrobase_owner_role() AND OLD."disabled" = 0
+ AND (NEW."disabled" = 1 OR NEW."role" IS NOT OLD."role")
+ AND NOT EXISTS (SELECT 1 FROM "users" AS "o" WHERE "o"."role" = ferrobase_owner_role() AND "o"."disabled" = 0
+  AND "o"."id" IS NOT OLD."id"
+  AND (EXISTS (SELECT 1 FROM "_credentials" AS "c" WHERE "c"."user" = "o"."id"
+    AND ("c"."password" IS NOT NULL OR "c"."lost_method_at" IS NOT NULL))
+   OR EXISTS (SELECT 1 FROM "_oauth_identities" AS "i" WHERE "i"."user" = "o"."id")))
+BEGIN SELECT RAISE(ABORT, 'last_owner'); END"#,
+    ),
+    (
+        "users_last_owner_delete",
+        r#"CREATE TRIGGER "users_last_owner_delete" BEFORE DELETE ON "users"
+WHEN ferrobase_owner_role() IS NOT NULL AND OLD."role" = ferrobase_owner_role() AND OLD."disabled" = 0
+ AND NOT EXISTS (SELECT 1 FROM "users" AS "o" WHERE "o"."role" = ferrobase_owner_role() AND "o"."disabled" = 0
+  AND "o"."id" IS NOT OLD."id"
+  AND (EXISTS (SELECT 1 FROM "_credentials" AS "c" WHERE "c"."user" = "o"."id"
+    AND ("c"."password" IS NOT NULL OR "c"."lost_method_at" IS NOT NULL))
+   OR EXISTS (SELECT 1 FROM "_oauth_identities" AS "i" WHERE "i"."user" = "o"."id")))
+BEGIN SELECT RAISE(ABORT, 'last_owner'); END"#,
+    ),
     (
         "users_auth_columns_insert",
         r#"CREATE TRIGGER "users_auth_columns_insert" BEFORE INSERT ON "users"
@@ -250,6 +278,8 @@ END"#,
 pub const PRIVATE_OBJECTS: &[&str] = &[
     "users_last_superuser_update",
     "users_last_superuser_delete",
+    "users_last_owner_update",
+    "users_last_owner_delete",
     "users_auth_columns_insert",
     "users_auth_change_role",
     "users_auth_change_disabled",

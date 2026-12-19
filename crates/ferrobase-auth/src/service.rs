@@ -439,6 +439,8 @@ impl Auth {
         let secrets = Secrets::new(secret_keys, restart_keys, repeat_keys, &env);
         drop(env);
         master.check(&db, &package_wrapped)?;
+        // The last-owner triggers read the owner role of these settings (plan mail-1b, rulings R19, R20).
+        db.set_owner_role(settings.owner_role.clone());
         let clock: Arc<dyn Clock> = timer.clone();
         let keys = SigningKeys::load(&db, &master, clock)?;
         let hasher = Hasher::new(&settings)?;
