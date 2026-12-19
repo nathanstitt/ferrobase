@@ -493,6 +493,7 @@ jobs:
             - run: pnpm run test:server
               working-directory: example
             # The frame log of each failing seed of the keys property and of the queue property, and the junit results.
+            # `.vitest` is a hidden directory: without include-hidden-files, upload-artifact finds no file in it.
             - uses: actions/upload-artifact@v4
               if: failure()
               with:
@@ -502,6 +503,7 @@ jobs:
                       client/.vitest/queue-property-*.txt
                       client/.vitest/*.xml
                   if-no-files-found: ignore
+                  include-hidden-files: true
     # The client suite again with the globals of React Native (client/tests/react-native-globals.ts). It shows that the
     # client uses no global that React Native lacks, which does not depend on the platform: one platform runs it.
     react-native:
@@ -550,6 +552,7 @@ jobs:
                       client/.vitest/queue-property-*.txt
                       client/.vitest/*.xml
                   if-no-files-found: ignore
+                  include-hidden-files: true
     e2e:
         needs: release
         strategy:
