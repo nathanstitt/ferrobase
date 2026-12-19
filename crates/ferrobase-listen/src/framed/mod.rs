@@ -13,12 +13,15 @@ use crate::{Conn, FrameLimits, Handler};
 
 pub mod budget;
 pub mod calls;
+pub mod connection;
 pub mod counts;
 pub mod output;
 
-pub use budget::ByteBudget;
+pub use budget::{ByteBudget, Reserved};
 pub use calls::{CallEnd, CallResult, ConnInfo, ListenerCalls, ListenerConnection, Writer};
+pub use connection::run_connection;
 pub use counts::{CloseReason, FramedCounts};
+pub use output::{OUTPUT_BYTES, Output, WriteError};
 
 /// The settings of one JS listener.
 #[derive(Debug, Clone)]
@@ -90,7 +93,7 @@ impl IdSource for UlidIds {
 pub struct FramedShared {
     /// The bridge to the server code.
     pub calls: Arc<dyn ListenerCalls>,
-    /// The bytes that the connections hold (Task 3).
+    /// The bytes of the frames and of the output buffers that the connections hold (`listeners.bufferMb`).
     pub budget: Arc<ByteBudget>,
     /// The clock.
     pub clock: Arc<dyn Clock>,
@@ -104,7 +107,7 @@ pub struct FramedShared {
     pub ids: Arc<dyn IdSource>,
 }
 
-/// A listen layer `Handler`: for each `Conn`, it asks `calls.connect`, then runs the frames (Task 3).
+/// A listen layer `Handler`: for each `Conn`, it asks `calls.connect`, then runs the frames ([`run_connection`]).
 pub struct FramedHandler {
     /// The settings of the listener.
     pub spec: ListenerSpec,
@@ -130,13 +133,7 @@ async fn serve_one(spec: ListenerSpec, shared: Arc<FramedShared>, conn: Conn) {
         return;
     };
     tracing::debug!(listener = %info.listener, connection = %info.connection, peer = %info.peer, "a framed connection");
-    run_connection(&spec, &shared, conn, connection).await;
-}
-
-/// Runs the frames of one connection (Task 3). This stage closes it at once with no byte.
-async fn run_connection(_spec: &ListenerSpec, shared: &FramedShared, conn: Conn, _connection: Box<dyn ListenerConnection>) {
-    shared.counts.add(CloseReason::Close);
-    drop(conn);
+    run_connection(conn, info, connection, &spec, shared).await;
 }
 
 #[cfg(test)]

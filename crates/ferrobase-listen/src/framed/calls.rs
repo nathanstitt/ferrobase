@@ -2,9 +2,8 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 
-use super::output::{Output, WriteError};
+pub use super::output::Writer;
 use crate::NextFrame;
 
 /// What the crate tells the server code side about a connection.
@@ -34,29 +33,6 @@ pub enum CallEnd {
     Done(CallResult),
     /// A throw, a limit, a wrong result, or the end of the session: the connection closes with the close reply.
     Close,
-}
-
-/// The output buffer of a connection, for `ctx.write`.
-#[derive(Debug, Clone)]
-pub struct Writer {
-    output: Arc<Output>,
-}
-
-impl Writer {
-    /// A writer for `output`.
-    #[must_use]
-    pub fn new(output: Arc<Output>) -> Writer {
-        Writer { output }
-    }
-
-    /// Writes `bytes` to the connection.
-    ///
-    /// # Errors
-    /// `Gone` when the connection is gone. This stage always gives it.
-    pub fn write(&self, bytes: &[u8]) -> Result<(), WriteError> {
-        let _ = (&self.output, bytes);
-        Err(WriteError::Gone)
-    }
 }
 
 /// The end of a call, as a future.

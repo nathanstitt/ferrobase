@@ -33,6 +33,24 @@ pub enum CloseReason {
 const REASONS: usize = 11;
 
 impl CloseReason {
+    /// The reason in the `debug` line of a close (spec 8.12).
+    #[must_use]
+    pub fn text(self) -> &'static str {
+        match self {
+            CloseReason::Peer => "peer",
+            CloseReason::Close => "close",
+            CloseReason::Idle => "idle",
+            CloseReason::FrameSlow => "frame_slow",
+            CloseReason::FrameTooLarge => "frame_too_large",
+            CloseReason::Swap => "swap",
+            CloseReason::Stop => "stop",
+            CloseReason::CallFailed => "call_failed",
+            CloseReason::SessionEnded => "session_ended",
+            CloseReason::Busy => "busy",
+            CloseReason::NotDefined => "not_defined",
+        }
+    }
+
     fn index(self) -> usize {
         match self {
             CloseReason::Peer => 0,

@@ -1,7 +1,8 @@
 //! The connect of the framed handler (Task 2 of plan js-3c2, tests C1-C5): the info that the bridge gets, a listener
 //! that the generation lacks, and the order of the caps and the throttle before the handler. The fixtures are those of
 //! `plain.rs`. Each socket binds `127.0.0.1:0`. No test sleeps: each waits on the end of the client stream or on an
-//! event. `HANG_GUARD` bounds a wait on a failure path only.
+//! event. `HANG_GUARD` bounds a wait on a failure path only. A framed connection stays open until its peer closes
+//! (Task 3), so each client that must see the end closes its side first.
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,56 +28,56 @@ async fn within<T>(future: impl Future<Output = T>) -> Option<T> {
     tokio::time::timeout(HANG_GUARD, future).await.ok()
 }
 
-/// A connection that the fake gives: it has no `onConnect` and ends each frame with a close.
-struct Silent;
+/// A connection that the fake gives: it has no `onConnect`, records each frame, and ends each frame with a close.
+struct Silent {
+    frames: Arc<Mutex<Vec<Vec<u8>>>>,
+}
 
 impl ListenerConnection for Silent {
     fn on_connect(&mut self, _writer: Writer) -> Option<CallFuture<'_>> {
         None
     }
 
-    fn on_frame(&mut self, _frame: Vec<u8>, _writer: Writer) -> CallFuture<'_> {
+    fn on_frame(&mut self, frame: Vec<u8>, _writer: Writer) -> CallFuture<'_> {
+        self.frames.lock().unwrap_or_else(PoisonError::into_inner).push(frame);
         Box::pin(async { CallEnd::Close })
     }
 }
 
-/// The bridge of the tests: it records each `ConnInfo`; it gives a connection or `None`; its first call can wait for
-/// a gate (a blocking wait: the test that uses it runs on a multi-thread runtime).
+/// The bridge of the tests: it records each `ConnInfo` and tells `entered` of it; it gives a connection or `None`.
 struct Fake {
     defined: bool,
     infos: Mutex<Vec<ConnInfo>>,
-    gate: Mutex<Option<(mpsc::UnboundedSender<()>, std::sync::mpsc::Receiver<()>)>>,
+    frames: Arc<Mutex<Vec<Vec<u8>>>>,
+    entered: mpsc::UnboundedSender<()>,
 }
 
 impl Fake {
     fn new(defined: bool) -> Arc<Fake> {
-        Arc::new(Fake { defined, infos: Mutex::new(Vec::new()), gate: Mutex::new(None) })
+        Fake::watched(defined).0
     }
 
-    /// A fake whose first `connect` tells `entered` and then waits for the release.
-    fn gated() -> (Arc<Fake>, mpsc::UnboundedReceiver<()>, std::sync::mpsc::Sender<()>) {
+    /// A fake and the events of its `connect` calls.
+    fn watched(defined: bool) -> (Arc<Fake>, mpsc::UnboundedReceiver<()>) {
         let (entered, entered_seen) = mpsc::unbounded_channel();
-        let (release, released) = std::sync::mpsc::channel();
-        let fake = Fake::new(true);
-        *fake.gate.lock().unwrap_or_else(PoisonError::into_inner) = Some((entered, released));
-        (fake, entered_seen, release)
+        let fake = Fake { defined, infos: Mutex::new(Vec::new()), frames: Arc::new(Mutex::new(Vec::new())), entered };
+        (Arc::new(fake), entered_seen)
     }
 
     fn infos(&self) -> Vec<ConnInfo> {
         self.infos.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn frames(&self) -> Vec<Vec<u8>> {
+        self.frames.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
 
 impl ListenerCalls for Fake {
     fn connect(&self, info: &ConnInfo) -> Option<Box<dyn ListenerConnection>> {
         self.infos.lock().unwrap_or_else(PoisonError::into_inner).push(info.clone());
-        let gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some((entered, released)) = gate {
-            let _ = entered.send(());
-            // `block_in_place` hands the other tasks of this worker to another worker (multi-thread runtime only).
-            let _ = tokio::task::block_in_place(|| released.recv());
-        }
-        if self.defined { Some(Box::new(Silent)) } else { None }
+        let _ = self.entered.send(());
+        if self.defined { Some(Box::new(Silent { frames: self.frames.clone() })) } else { None }
     }
 }
 
@@ -129,7 +130,7 @@ fn start(calls: Arc<dyn ListenerCalls>, max_open: usize, throttle: Arc<dyn ConnT
     let (kind, stop_kind) = watch::channel(StopKind::Run);
     let shared = Arc::new(FramedShared {
         calls,
-        budget: Arc::new(ByteBudget::new(1 << 20)),
+        budget: ByteBudget::new(1 << 20),
         clock: Arc::new(TestClock::at(0)),
         counts: counts.clone(),
         frame_limit: Duration::from_secs(3600),
@@ -166,11 +167,16 @@ async fn read_all(client: &mut TcpStream) -> Vec<u8> {
     .expect("the stream ended")
 }
 
+/// The client closes its side; then the bytes until the end of the stream.
+async fn closed_by_client(client: &mut TcpStream) -> Vec<u8> {
+    let _ = client.shutdown().await;
+    read_all(client).await
+}
+
 /// What a connection reads when the client sends nothing and closes its side.
 async fn refused(address: SocketAddr) -> Vec<u8> {
     let mut client = connect(address).await;
-    let _ = client.shutdown().await;
-    read_all(&mut client).await
+    closed_by_client(&mut client).await
 }
 
 #[tokio::test]
@@ -178,7 +184,7 @@ async fn connect_gets_the_info() {
     let fake = Fake::new(true);
     let started = start(fake.clone(), 8, Arc::new(AdmitAll));
     let mut client = connect(started.address).await;
-    assert_eq!(read_all(&mut client).await, b"");
+    assert_eq!(closed_by_client(&mut client).await, b"");
 
     let infos = fake.infos();
     assert_eq!(infos, vec![ConnInfo { listener: "notes".to_owned(), connection: "id-1".to_owned(), peer: client.local_addr().unwrap() }]);
@@ -198,15 +204,16 @@ async fn a_listener_the_generation_lacks_closes_with_no_byte() {
     let fake = Fake::new(true);
     let started = start(fake.clone(), 8, Arc::new(AdmitAll));
     let mut client = connect(started.address).await;
-    assert_eq!(read_all(&mut client).await, b"");
+    assert_eq!(closed_by_client(&mut client).await, b"");
     assert_eq!(started.counts.closed(CloseReason::NotDefined), 0);
+    assert_eq!(started.counts.closed(CloseReason::Peer), 1);
     assert_eq!(fake.infos().len(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_cap_refusal_never_reaches_the_handler() {
-    // The first connection waits in the bridge, so it holds the only place of the cap.
-    let (fake, mut entered, release) = Fake::gated();
+    // The first connection stays open in the frame loop, so it holds the only place of the cap.
+    let (fake, mut entered) = Fake::watched(true);
     let started = start(fake.clone(), 1, Arc::new(AdmitAll));
     let mut first = connect(started.address).await;
     assert!(within(entered.recv()).await.flatten().is_some(), "the first connection reached the bridge");
@@ -215,8 +222,7 @@ async fn a_cap_refusal_never_reaches_the_handler() {
     assert_eq!(fake.infos().len(), 1, "the refused connection never reached the handler");
     assert_eq!(started.listener.counts().refused_open, 1);
 
-    release.send(()).unwrap();
-    assert_eq!(read_all(&mut first).await, b"");
+    assert_eq!(closed_by_client(&mut first).await, b"");
     assert_eq!(fake.infos().len(), 1);
 
     // The twin: with room for two, the second connection reaches the handler.
@@ -224,8 +230,8 @@ async fn a_cap_refusal_never_reaches_the_handler() {
     let started = start(fake.clone(), 8, Arc::new(AdmitAll));
     let mut one = connect(started.address).await;
     let mut two = connect(started.address).await;
-    assert_eq!(read_all(&mut one).await, b"");
-    assert_eq!(read_all(&mut two).await, b"");
+    assert_eq!(closed_by_client(&mut one).await, b"");
+    assert_eq!(closed_by_client(&mut two).await, b"");
     assert_eq!(started.listener.counts().refused_open, 0);
     assert_eq!(fake.infos().len(), 2);
 }
@@ -236,14 +242,14 @@ async fn a_throttle_refusal_never_reaches_the_handler() {
     let throttle = Arc::new(Counting { calls: AtomicUsize::new(0), refuse: 2 });
     let started = start(fake.clone(), 8, throttle);
     let mut first = connect(started.address).await;
-    assert_eq!(read_all(&mut first).await, b"");
+    assert_eq!(closed_by_client(&mut first).await, b"");
     assert_eq!(refused(started.address).await, b"", "no byte");
     assert_eq!(fake.infos().len(), 1, "the refused connection never reached the handler");
     assert_eq!(started.listener.counts().refused_throttle, 1);
 
     // The twin: the third connection passes the throttle and reaches the handler.
     let mut third = connect(started.address).await;
-    assert_eq!(read_all(&mut third).await, b"");
+    assert_eq!(closed_by_client(&mut third).await, b"");
     assert_eq!(fake.infos().len(), 2);
     assert_eq!(started.listener.counts().refused_throttle, 1);
 }
@@ -257,7 +263,9 @@ async fn no_log_line_holds_a_byte() {
 
     let mut client = connect(started.address).await;
     client.write_all(b"secret-word\r\n").await.unwrap();
-    assert_eq!(read_all(&mut client).await, b"");
+    // The frame reached the server code, which closes: the close reply, then the end.
+    assert_eq!(read_all(&mut client).await, b"bye\r\n");
+    assert_eq!(fake.frames(), vec![b"secret-word".to_vec()], "the frame reached the framer and the bridge");
     assert_eq!(refused(started.address).await, b"");
     let fake = Fake::new(false);
     let lacking = start(fake, 8, Arc::new(AdmitAll));
@@ -273,6 +281,10 @@ async fn no_log_line_holds_a_byte() {
     }
     assert!(!log.named("a framed connection").is_empty(), "the handler writes its own line: {events:?}");
     assert!(!log.named("the generation does not define the listener").is_empty(), "{events:?}");
+    let closes = log.named("a framed connection closed");
+    assert_eq!(closes.len(), 1, "one line at the close: {events:?}");
+    assert!(format!("{:?}", closes[0]).contains("call_failed"), "the line has the reason: {:?}", closes[0]);
+    assert_eq!(closes[0].level, tracing::Level::DEBUG);
     let with_peer: Vec<_> = events.iter().filter(|event| format!("{event:?}").contains("127.0.0.1")).collect();
     assert!(with_peer.len() >= 3, "the accepts and the throttle name the peer: {events:?}");
     for event in with_peer {
