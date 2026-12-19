@@ -1,0 +1,352 @@
+//! The worker: the hidden command `ferrobase convert-worker`. It sets its own limits before it reads a byte, then
+//! reads one request from stdin, runs it, and writes one answer to stdout. One process runs one conversion.
+use crate::frame::{FrameError, MAX_HEADER_BYTES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, read_frame, write_frame};
+use crate::request::{Answer, Degradation, Op, Request, WorkerError};
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex, PoisonError};
+use tracing::field::{Field, Visit};
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::{Context, SubscriberExt};
+
+/// The first argument of the worker command.
+pub const WORKER_ARG: &str = "convert-worker";
+
+/// The most degradations that an answer lists. The rest is one last entry with the count.
+const MAX_DEGRADATIONS: usize = 1000;
+/// The exit code of a bad argument.
+const EXIT_BAD_ARGUMENT: u8 = 2;
+/// The exit code of a limit that cannot be set.
+const EXIT_LIMIT: u8 = 3;
+
+/// The limits that a worker sets on itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// `RLIMIT_AS`: the address space, in bytes.
+    pub memory_bytes: u64,
+    /// `RLIMIT_CPU`: the CPU time, in whole seconds.
+    pub cpu_seconds: u64,
+    /// `RLIMIT_FSIZE`: the size of one file that the process writes, in bytes.
+    pub file_bytes: u64,
+}
+
+/// The worker: parse `--memory-mb` and `--cpu-ms` of argv, set the limits, then read one request from stdin and write
+/// one answer to stdout. The exit code is 0 after an answer (also a failed one), 2 for a bad argument, 3 when a limit
+/// cannot be set (no request is read).
+pub fn run() -> ExitCode {
+    let limits = match parse_args(std::env::args_os().skip(2)) {
+        Ok(limits) => limits,
+        Err(message) => {
+            eprintln!("error: {message}");
+            return ExitCode::from(EXIT_BAD_ARGUMENT);
+        }
+    };
+    if let Err(message) = apply_limits(&limits) {
+        eprintln!("error: {message}");
+        return ExitCode::from(EXIT_LIMIT);
+    }
+    let collector = Collector::default();
+    // The default subscriber of this process only: the worker is a process of its own, made for one conversion.
+    if tracing::subscriber::set_global_default(tracing_subscriber::registry().with(collector.clone())).is_err() {
+        eprintln!("error: the degradation collector did not start");
+        return ExitCode::from(EXIT_LIMIT);
+    }
+    let reply = match read_request(&mut std::io::stdin().lock()) {
+        Ok((request, data)) => handle(request.op, data),
+        Err(error) => Err(error),
+    };
+    match write_answer(&mut std::io::stdout().lock(), reply, collector.take()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: the answer was not written: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--memory-mb N --cpu-ms N` in any order, each once, each at least 1.
+fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Limits, String> {
+    let mut memory_mb = None;
+    let mut cpu_ms = None;
+    let mut args = args;
+    while let Some(name) = args.next() {
+        let slot = match name.to_str() {
+            Some("--memory-mb") => &mut memory_mb,
+            Some("--cpu-ms") => &mut cpu_ms,
+            _ => return Err(format!("unknown argument {name:?}")),
+        };
+        let value = args.next().and_then(|value| value.to_str().and_then(|text| text.parse::<u64>().ok()));
+        match value {
+            Some(value) if value >= 1 && slot.is_none() => *slot = Some(value),
+            _ => return Err(format!("the value of {name:?} is missing, repeated, or not a number of at least 1")),
+        }
+    }
+    let (Some(memory_mb), Some(cpu_ms)) = (memory_mb, cpu_ms) else {
+        return Err("--memory-mb and --cpu-ms are both needed".to_string());
+    };
+    let memory_bytes = memory_mb.checked_mul(1024 * 1024).ok_or("--memory-mb is too large")?;
+    // `RLIMIT_CPU` is in seconds, so a part of a second is rounded up.
+    Ok(Limits { memory_bytes, cpu_seconds: cpu_ms.div_ceil(1000), file_bytes: MAX_OUTPUT_BYTES })
+}
+
+#[cfg(unix)]
+fn apply_limits(limits: &Limits) -> Result<(), String> {
+    use nix::sys::resource::{Resource, setrlimit};
+    for (resource, value) in [
+        (Resource::RLIMIT_AS, limits.memory_bytes),
+        (Resource::RLIMIT_CPU, limits.cpu_seconds),
+        (Resource::RLIMIT_FSIZE, limits.file_bytes),
+    ] {
+        match setrlimit(resource, value, value) {
+            Ok(()) => {}
+            // macOS refuses each finite address-space limit with EINVAL (a process there already maps more than any
+            // sane limit), so the limit does not exist on macOS (ruling 6, fact B3). Linux, the deployment target,
+            // never takes this arm.
+            Err(nix::errno::Errno::EINVAL) if cfg!(target_os = "macos") && resource == Resource::RLIMIT_AS => {}
+            Err(error) => return Err(format!("{resource:?} cannot be set: {error}")),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn apply_limits(_limits: &Limits) -> Result<(), String> {
+    Err("the worker needs a Unix system to set its limits".to_string())
+}
+
+fn failed(message: &str) -> WorkerError {
+    WorkerError::Failed { message: message.to_string() }
+}
+
+/// The header frame, then the data frame of the operations that take one.
+fn read_request(input: &mut impl Read) -> Result<(Request, Vec<u8>), WorkerError> {
+    let header = read_frame(input, MAX_HEADER_BYTES).map_err(|error| frame_failure("the request header", &error))?;
+    let request: Request = serde_json::from_slice(&header).map_err(|_| failed("the request header is not valid"))?;
+    if !takes_data(&request.op) {
+        return Ok((request, Vec::new()));
+    }
+    let data = read_frame(input, MAX_INPUT_BYTES).map_err(|error| frame_failure("the request data", &error))?;
+    Ok((request, data))
+}
+
+fn takes_data(op: &Op) -> bool {
+    matches!(op, Op::File { .. } | Op::Text { .. } | Op::Read { .. })
+}
+
+fn frame_failure(what: &str, error: &FrameError) -> WorkerError {
+    failed(&format!("{what} was not read: {error}"))
+}
+
+fn write_answer(out: &mut impl Write, reply: Result<Vec<u8>, WorkerError>, warnings: Vec<Degradation>) -> Result<(), FrameError> {
+    let (answer, data) = match reply {
+        Ok(data) => (Answer { ok: true, warnings, error: None, has_data: true }, Some(data)),
+        Err(error) => (Answer { ok: false, warnings, error: Some(error), has_data: false }, None),
+    };
+    let header = serde_json::to_vec(&answer).map_err(std::io::Error::other)?;
+    write_frame(out, &header)?;
+    if let Some(data) = data {
+        write_frame(out, &data)?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// Run one operation. Each failure is an answer; nothing here panics.
+fn handle(op: Op, data: Vec<u8>) -> Result<Vec<u8>, WorkerError> {
+    match op {
+        Op::File { from, to } => convert_bytes(&from, &to, &data),
+        Op::Text { format } => convert_bytes(&format, "text", &data),
+        // Task 7 and Task 8 fill the model operations.
+        Op::Read { .. } | Op::Write { .. } => Err(unsupported("the model operations are not available yet")),
+        #[cfg(feature = "test-support")]
+        test_op => test_ops::run(test_op),
+    }
+}
+
+fn unsupported(message: &str) -> WorkerError {
+    WorkerError::UnsupportedFormat { message: message.to_string() }
+}
+
+fn parse_format(name: &str) -> Result<omnidoc::Format, WorkerError> {
+    // Each refusal of a name is an unsupported format, whatever kind omnidoc gives it (an unknown word is not one).
+    omnidoc::Format::parse(name).map_err(|error| unsupported(&error.to_string()))
+}
+
+fn from_omnidoc(error: &omnidoc::Error) -> WorkerError {
+    if error.kind() == omnidoc::ErrorKind::UnsupportedFormat { unsupported(&error.to_string()) } else { failed(&error.to_string()) }
+}
+
+/// One conversion of bytes to bytes. A format that omnidoc does not know, or a pair that it does not convert, is
+/// `UnsupportedFormat`; each other failure, and an output over `MAX_OUTPUT_BYTES`, is `Failed`.
+fn convert_bytes(from: &str, to: &str, input: &[u8]) -> Result<Vec<u8>, WorkerError> {
+    let from = parse_format(from)?;
+    let to = parse_format(to)?;
+    omnidoc::can_convert(from, to).map_err(|error| from_omnidoc(&error))?;
+    let mut out = BoundedOutput { bytes: Vec::new(), limit: MAX_OUTPUT_BYTES };
+    let options = omnidoc::ConvertOptions { from, to, ..Default::default() };
+    omnidoc::convert(input, &mut out, &options).map_err(|error| from_omnidoc(&error))?;
+    Ok(out.bytes)
+}
+
+/// An output that refuses bytes past its limit, so that a hostile file cannot make the worker hold more.
+struct BoundedOutput {
+    bytes: Vec<u8>,
+    limit: u64,
+}
+
+impl Write for BoundedOutput {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if (self.bytes.len() + buf.len()) as u64 > self.limit {
+            return Err(std::io::Error::other("the output is over the limit"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The operations that pass a limit on purpose. A product build has none of them.
+#[cfg(feature = "test-support")]
+mod test_ops {
+    use super::{WorkerError, failed};
+    use crate::request::Op;
+
+    pub(super) fn run(op: Op) -> Result<Vec<u8>, WorkerError> {
+        match op {
+            Op::TestAlloc { bytes } => alloc(bytes),
+            Op::TestSpin => spin(),
+            Op::TestHang => hang(),
+            Op::TestFds => fds(),
+            Op::TestEnv => env_names(),
+            Op::TestLimits => limits(),
+            Op::TestCrash => std::process::abort(),
+            _ => Err(failed("not a test operation")),
+        }
+    }
+
+    /// Allocate and touch each byte, so that the pages are really mapped. A refused allocation is an answer.
+    fn alloc(bytes: u64) -> Result<Vec<u8>, WorkerError> {
+        let length = usize::try_from(bytes).map_err(|_| failed("the size does not fit"))?;
+        let mut block: Vec<u8> = Vec::new();
+        block.try_reserve_exact(length).map_err(|error| failed(&format!("the allocation was refused: {error}")))?;
+        block.resize(length, 1);
+        Ok(std::hint::black_box(block).len().to_string().into_bytes())
+    }
+
+    /// The names of the environment variables (a count would hide a variable that the system adds, as macOS does).
+    fn env_names() -> Result<Vec<u8>, WorkerError> {
+        let names: Vec<String> = std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned()).collect();
+        serde_json::to_vec(&names).map_err(|error| failed(&error.to_string()))
+    }
+
+    fn spin() -> Result<Vec<u8>, WorkerError> {
+        let mut counter = 0u64;
+        loop {
+            counter = std::hint::black_box(counter.wrapping_add(1));
+        }
+    }
+
+    fn hang() -> Result<Vec<u8>, WorkerError> {
+        std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).map_err(|error| failed(&error.to_string()))?;
+        Ok(Vec::new())
+    }
+
+    /// The open descriptors, without the one that the listing itself holds. That one is the only entry that is a
+    /// directory when it is followed (`/proc/self/fd/N` and `/dev/fd/N`).
+    fn fds() -> Result<Vec<u8>, WorkerError> {
+        let dir = ["/proc/self/fd", "/dev/fd"]
+            .into_iter()
+            .find(|dir| std::path::Path::new(dir).is_dir())
+            .ok_or_else(|| failed("no descriptor list"))?;
+        let mut numbers = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(|error| failed(&error.to_string()))? {
+            let entry = entry.map_err(|error| failed(&error.to_string()))?;
+            let Some(number) = entry.file_name().to_str().and_then(|name| name.parse::<u64>().ok()) else { continue };
+            if std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_dir()) {
+                continue;
+            }
+            numbers.push(number);
+        }
+        numbers.sort_unstable();
+        serde_json::to_vec(&numbers).map_err(|error| failed(&error.to_string()))
+    }
+
+    #[cfg(unix)]
+    fn limits() -> Result<Vec<u8>, WorkerError> {
+        use nix::sys::resource::{Resource, getrlimit};
+        let soft = |resource| getrlimit(resource).map(|(soft, _)| soft).map_err(|error| failed(&error.to_string()));
+        let report = serde_json::json!({
+            "as": soft(Resource::RLIMIT_AS)?,
+            "cpu": soft(Resource::RLIMIT_CPU)?,
+            "fsize": soft(Resource::RLIMIT_FSIZE)?,
+        });
+        serde_json::to_vec(&report).map_err(|error| failed(&error.to_string()))
+    }
+
+    #[cfg(not(unix))]
+    fn limits() -> Result<Vec<u8>, WorkerError> {
+        Err(failed("no limits on this system"))
+    }
+}
+
+/// The WARN and ERROR events of the conversion, which are its degradations (ruling 11).
+#[derive(Clone, Default)]
+struct Collector(Arc<Mutex<Collected>>);
+
+#[derive(Default)]
+struct Collected {
+    items: Vec<Degradation>,
+    more: u64,
+}
+
+impl Collector {
+    /// The degradations so far, with the count of those over the bound as a last entry.
+    fn take(&self) -> Vec<Degradation> {
+        let mut collected = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut items = std::mem::take(&mut collected.items);
+        if collected.more > 0 {
+            items.push(Degradation { target: "ferrobase_convert".to_string(), message: format!("{} more", collected.more) });
+        }
+        items
+    }
+}
+
+impl<S: Subscriber> Layer<S> for Collector {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        // A higher level is a more verbose one.
+        if *event.metadata().level() > Level::WARN {
+            return;
+        }
+        let mut message = MessageVisitor::default();
+        event.record(&mut message);
+        let mut collected = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if collected.items.len() >= MAX_DEGRADATIONS {
+            collected.more += 1;
+            return;
+        }
+        let target = event.metadata().target().to_string();
+        collected.items.push(Degradation { target, message: message.0 });
+    }
+}
+
+#[derive(Default)]
+struct MessageVisitor(String);
+
+impl Visit for MessageVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.0 = value.to_string();
+        }
+    }
+}

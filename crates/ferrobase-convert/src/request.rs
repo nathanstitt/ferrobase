@@ -50,6 +50,37 @@ pub enum Op {
         /// The format of the input.
         format: String,
     },
+    /// Test operation: allocate `bytes` bytes and touch each page.
+    #[cfg(feature = "test-support")]
+    #[serde(rename = "test.alloc")]
+    TestAlloc {
+        /// The number of bytes.
+        bytes: u64,
+    },
+    /// Test operation: run a loop that never ends.
+    #[cfg(feature = "test-support")]
+    #[serde(rename = "test.spin")]
+    TestSpin,
+    /// Test operation: read stdin until it ends.
+    #[cfg(feature = "test-support")]
+    #[serde(rename = "test.hang")]
+    TestHang,
+    /// Test operation: list the open descriptors.
+    #[cfg(feature = "test-support")]
+    #[serde(rename = "test.fds")]
+    TestFds,
+    /// Test operation: count the environment variables.
+    #[cfg(feature = "test-support")]
+    #[serde(rename = "test.env")]
+    TestEnv,
+    /// Test operation: read the three limits.
+    #[cfg(feature = "test-support")]
+    #[serde(rename = "test.limits")]
+    TestLimits,
+    /// Test operation: abort the process.
+    #[cfg(feature = "test-support")]
+    #[serde(rename = "test.crash")]
+    TestCrash,
 }
 
 /// The header frame of a request.

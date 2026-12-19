@@ -1659,6 +1659,7 @@ dependencies = [
  "ferrobase-build",
  "ferrobase-client-tls",
  "ferrobase-config",
+ "ferrobase-convert",
  "ferrobase-data",
  "ferrobase-js",
  "ferrobase-listen",
@@ -1681,6 +1682,8 @@ dependencies = [
  "image",
  "ipnet",
  "nix 0.30.1",
+ "omnidoc-docx",
+ "omnidoc-xlsx",
  "oxc_sourcemap",
  "percent-encoding",
  "png",
@@ -1871,6 +1874,7 @@ name = "ferrobase-convert"
 version = "0.0.1"
 dependencies = [
  "ferrobase-convert",
+ "nix 0.30.1",
  "omnidoc",
  "omnidoc-docx",
  "omnidoc-xlsx",
@@ -1878,6 +1882,8 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

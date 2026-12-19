@@ -2,3 +2,4 @@
 //! worker talk through the pipe frames of [`frame`] and the messages of [`request`].
 pub mod frame;
 pub mod request;
+pub mod worker;

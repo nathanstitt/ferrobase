@@ -1,0 +1,239 @@
+//! The hidden `ferrobase convert-worker` command: its limits, its three descriptors, its empty environment, and one
+//! conversion for each kind of operation. Each test starts the binary of this crate and speaks the frames of the pipe.
+use ferrobase_convert::frame::{MAX_HEADER_BYTES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, read_frame, write_frame};
+use ferrobase_convert::request::{Answer, Degradation, Op, Request, WorkerError};
+use std::io::{Cursor, Write};
+use std::process::{ExitStatus, Stdio};
+
+const DEFAULT_ARGS: [&str; 4] = ["--memory-mb", "1024", "--cpu-ms", "60000"];
+
+/// What one worker run left: how it ended, and the answer when it wrote one.
+struct Run {
+    status: ExitStatus,
+    answer: Option<Answer>,
+    data: Option<Vec<u8>>,
+}
+
+impl Run {
+    fn ok(&self) -> bool {
+        self.answer.as_ref().is_some_and(|answer| answer.ok)
+    }
+
+    fn data(&self) -> &[u8] {
+        self.data.as_deref().expect("the answer holds a data frame")
+    }
+
+    fn error(&self) -> &WorkerError {
+        self.answer.as_ref().and_then(|answer| answer.error.as_ref()).expect("the answer holds an error")
+    }
+
+    fn warnings(&self) -> &[Degradation] {
+        &self.answer.as_ref().expect("the worker answered").warnings
+    }
+}
+
+/// Start the worker with an empty environment and the given arguments, send the raw bytes, close stdin, and read what
+/// the worker wrote.
+fn run_raw(args: &[&str], stdin_bytes: &[u8]) -> Run {
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ferrobase"))
+        .arg("convert-worker")
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the worker starts");
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    // A worker that ends before it reads (a bad argument) closes the pipe; its exit status is then the assertion.
+    let _ = stdin.write_all(stdin_bytes);
+    drop(stdin);
+    let output = child.wait_with_output().expect("the worker ends");
+    let mut stdout = Cursor::new(output.stdout);
+    let answer = read_frame(&mut stdout, MAX_HEADER_BYTES * 16)
+        .ok()
+        .map(|header| serde_json::from_slice::<Answer>(&header).expect("the answer header is valid"));
+    let data = answer
+        .as_ref()
+        .filter(|answer| answer.has_data)
+        .map(|_| read_frame(&mut stdout, MAX_OUTPUT_BYTES).expect("the data frame is whole"));
+    Run { status: output.status, answer, data }
+}
+
+fn request_bytes(op: Op, data: Option<&[u8]>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write_frame(&mut bytes, &serde_json::to_vec(&Request { op }).expect("the request is JSON")).expect("a Vec takes a frame");
+    if let Some(data) = data {
+        write_frame(&mut bytes, data).expect("a Vec takes a frame");
+    }
+    bytes
+}
+
+fn run_with(args: &[&str], op: Op, data: Option<&[u8]>) -> Run {
+    run_raw(args, &request_bytes(op, data))
+}
+
+fn run_op(op: Op, data: Option<&[u8]>) -> Run {
+    run_with(&DEFAULT_ARGS, op, data)
+}
+
+fn file_op(from: &str, to: &str) -> Op {
+    Op::File { from: from.to_string(), to: to.to_string() }
+}
+
+fn hello_docx() -> Vec<u8> {
+    use omnidoc_docx::{Block, Document, ParaChild, Paragraph, Run, RunContent};
+    let run = Run { props: Default::default(), content: RunContent::Text("Hello".to_string()), kept: None };
+    let paragraph = Paragraph { props: Default::default(), content: vec![ParaChild::Run(run)], kept: None };
+    let document = Document { body: vec![Block::Paragraph(paragraph)], ..Document::default() };
+    document.to_bytes().expect("the document is written")
+}
+
+#[test]
+fn a_docx_converts_to_pdf() {
+    let run = run_op(file_op("docx", "pdf"), Some(&hello_docx()));
+    assert!(run.ok(), "answer: {:?}", run.answer);
+    assert!(run.status.success());
+    assert!(run.data().starts_with(b"%PDF-"));
+}
+
+#[test]
+fn text_of_a_docx() {
+    let run = run_op(Op::Text { format: "docx".to_string() }, Some(&hello_docx()));
+    assert!(run.ok(), "answer: {:?}", run.answer);
+    let text = String::from_utf8(run.data().to_vec()).expect("the text is UTF-8");
+    assert!(text.contains("Hello"), "text: {text:?}");
+}
+
+#[test]
+fn an_unknown_format_is_unsupported() {
+    let docx = hello_docx();
+    for (from, to) in [("abc", "pdf"), ("docx", "abc"), ("docx", "xls")] {
+        let run = run_op(file_op(from, to), Some(&docx));
+        assert!(!run.ok(), "{from} to {to}");
+        assert!(matches!(run.error(), WorkerError::UnsupportedFormat { .. }), "{from} to {to}: {:?}", run.error());
+        assert!(run.status.success(), "a refusal is an answer, and the exit code is 0");
+    }
+    // The twin: a supported pair passes.
+    assert!(run_op(file_op("docx", "pdf"), Some(&docx)).ok());
+}
+
+#[test]
+fn a_degradation_comes_back() {
+    let with_text = b"<table><tr><td>1</td></tr></table><p>text outside a table</p>";
+    let run = run_op(file_op("html", "xlsx"), Some(with_text));
+    assert!(run.ok(), "answer: {:?}", run.answer);
+    assert!(!run.warnings().is_empty());
+    assert!(run.warnings().iter().any(|degradation| degradation.message.contains("non-table")), "warnings: {:?}", run.warnings());
+    assert!(run.warnings().iter().all(|degradation| degradation.target.starts_with("omnidoc")), "warnings: {:?}", run.warnings());
+    // The twin: a document with tables only loses nothing.
+    let tables_only = run_op(file_op("html", "xlsx"), Some(b"<table><tr><td>1</td></tr></table>"));
+    assert!(tables_only.ok(), "answer: {:?}", tables_only.answer);
+    assert!(tables_only.warnings().is_empty(), "warnings: {:?}", tables_only.warnings());
+}
+
+#[test]
+fn the_model_operations_wait_for_their_tasks() {
+    let read = run_op(Op::Read { format: ferrobase_convert::request::ModelFormat::Xlsx }, Some(b"x"));
+    assert!(matches!(read.error(), WorkerError::UnsupportedFormat { .. }));
+    let write = run_op(Op::Write { format: ferrobase_convert::request::ModelFormat::Docx, has_source: false }, None);
+    assert!(matches!(write.error(), WorkerError::UnsupportedFormat { .. }));
+}
+
+#[test]
+fn an_overlong_frame_is_refused_before_it_is_read() {
+    let mut header = (MAX_HEADER_BYTES + 1).to_be_bytes().to_vec();
+    header.extend_from_slice(b"{}");
+    let run = run_raw(&DEFAULT_ARGS, &header);
+    assert!(matches!(run.error(), WorkerError::Failed { .. }));
+    let mut data = request_bytes(file_op("docx", "pdf"), None);
+    data.extend_from_slice(&(MAX_INPUT_BYTES + 1).to_be_bytes());
+    let run = run_raw(&DEFAULT_ARGS, &data);
+    assert!(matches!(run.error(), WorkerError::Failed { .. }));
+    // The twin: a frame of the right length passes.
+    assert!(run_op(file_op("docx", "pdf"), Some(&hello_docx())).ok());
+}
+
+fn limits_of(args: &[&str]) -> serde_json::Value {
+    let run = run_with(args, Op::TestLimits, None);
+    assert!(run.ok(), "answer: {:?}", run.answer);
+    serde_json::from_slice(run.data()).expect("the limits are JSON")
+}
+
+#[test]
+fn the_worker_reports_its_limits() {
+    let limits = limits_of(&DEFAULT_ARGS);
+    // macOS refuses a finite address-space limit, so the worker leaves it as it was (fact B3).
+    if cfg!(target_os = "macos") {
+        assert!(limits["as"].as_u64().is_some_and(|bytes| bytes > 1 << 40), "as: {}", limits["as"]);
+    } else {
+        assert_eq!(limits["as"], 1_073_741_824u64);
+    }
+    assert_eq!(limits["cpu"], 60);
+    assert_eq!(limits["fsize"], MAX_OUTPUT_BYTES);
+    // A part of a second is a whole second (ruling 10).
+    assert_eq!(limits_of(&["--memory-mb", "1024", "--cpu-ms", "1"])["cpu"], 1);
+    assert_eq!(limits_of(&["--memory-mb", "1024", "--cpu-ms", "1001"])["cpu"], 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_memory_limit_ends_an_allocation() {
+    let args = ["--memory-mb", "256", "--cpu-ms", "60000"];
+    const MIB: u64 = 1024 * 1024;
+    let big = run_with(&args, Op::TestAlloc { bytes: 1024 * MIB }, None);
+    assert!(!big.ok(), "the allocation of 1 GiB passed a limit of 256 MiB: {:?}", big.answer);
+    // The twin: a small allocation passes under the same limit.
+    let small = run_with(&args, Op::TestAlloc { bytes: 64 * MIB }, None);
+    assert!(small.ok(), "answer: {:?}, status: {:?}", small.answer, small.status);
+}
+
+#[test]
+fn the_cpu_limit_ends_a_loop() {
+    use std::os::unix::process::ExitStatusExt;
+    let run = run_with(&["--memory-mb", "1024", "--cpu-ms", "1000"], Op::TestSpin, None);
+    assert!(run.answer.is_none());
+    // SIGXCPU at the soft limit, SIGKILL at the hard limit (the kernel sends the second when both are the same).
+    let signal = run.status.signal();
+    assert!(signal == Some(SIGXCPU) || signal == Some(SIGKILL), "status: {:?}", run.status);
+}
+
+/// The numbers of the two signals, the same on Linux and on macOS.
+const SIGKILL: i32 = 9;
+const SIGXCPU: i32 = 24;
+
+#[test]
+fn a_bad_argument_is_exit_2() {
+    let bad: [&[&str]; 8] = [
+        &[],
+        &["--memory-mb", "1024"],
+        &["--cpu-ms", "1000"],
+        &["--memory-mb", "0", "--cpu-ms", "1000"],
+        &["--memory-mb", "many", "--cpu-ms", "1000"],
+        &["--memory-mb", "1024", "--cpu-ms", "1000", "--memory-mb", "2048"],
+        &["--memory-mb", "1024", "--cpu-ms", "1000", "--other"],
+        &["--memory-mb", "18446744073709551615", "--cpu-ms", "1000"],
+    ];
+    for args in bad {
+        let run = run_with(args, Op::File { from: "docx".to_string(), to: "pdf".to_string() }, Some(&hello_docx()));
+        assert_eq!(run.status.code(), Some(2), "args: {args:?}");
+        assert!(run.answer.is_none(), "args: {args:?}");
+    }
+    // The twin: the order of the two flags does not matter.
+    let run = run_with(&["--cpu-ms", "60000", "--memory-mb", "1024"], Op::TestEnv, None);
+    assert!(run.ok(), "answer: {:?}", run.answer);
+}
+
+#[test]
+fn the_worker_has_three_descriptors_and_no_env() {
+    let fds = run_op(Op::TestFds, None);
+    assert!(fds.ok(), "answer: {:?}", fds.answer);
+    let listed: Vec<u64> = serde_json::from_slice(fds.data()).expect("the descriptors are a JSON list");
+    assert_eq!(listed, [0, 1, 2]);
+    let env = run_op(Op::TestEnv, None);
+    assert!(env.ok(), "answer: {:?}", env.answer);
+    let names: Vec<String> = serde_json::from_slice(env.data()).expect("the names are a JSON list");
+    // The system, not the service, adds this one to each macOS process that links CoreFoundation.
+    let own: Vec<&String> = names.iter().filter(|name| name.as_str() != "__CF_USER_TEXT_ENCODING").collect();
+    assert!(own.is_empty(), "variables: {names:?}");
+}
