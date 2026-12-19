@@ -125,7 +125,10 @@ fn the_defaults_are_those_of_the_spec() {
         fetch_allow_cidr,
         fetch_calls,
         fetch_connections,
+        listeners,
     } = settings.clone();
+    assert_eq!(listeners, ferrobase::listener_settings::ListenerSettings::default());
+    assert_eq!(settings.pool().listener_calls, (shared_threads * 128 / 4).max(1), "a quarter of the places");
     assert_eq!(got_write_runtimes, write_runtimes);
     assert_eq!(got_shared_threads, shared_threads);
     assert_eq!(runtime_memory_mb, 128);
@@ -393,6 +396,8 @@ fn each_flag_sets_its_field() {
         fetch_allow_cidr: vec!["10.0.0.0/8".parse().unwrap()],
         fetch_calls: 59,
         fetch_connections: 63,
+        // The flags of server code do not set the limits of the listeners (`ListenerSettings::resolve` reads them).
+        listeners: ferrobase::listener_settings::ListenerSettings::default(),
     };
     assert_eq!(settings, expected);
     // Each value differs from its default.

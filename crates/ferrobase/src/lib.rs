@@ -31,6 +31,7 @@ pub mod help_values;
 pub mod hermesc;
 mod http;
 pub mod listen_throttle;
+pub mod listener_service;
 pub mod listener_settings;
 pub(crate) mod live;
 pub mod log_format;
@@ -631,6 +632,9 @@ pub struct TestSeams {
     /// `--test-listen-limit <n>`: the package listeners get a throttle of class L of their own with the limit `n`
     /// (`Throttle::with_rule`), so that a test reaches the limit with a few connections (mail-1a, Task 8).
     pub listen_limit: Option<u32>,
+    /// The parts of the JS listener service that a test in the process reads (the auth throttle and the counts); the
+    /// start fills it (plan 3c-2, Task 6).
+    pub listeners: Option<Arc<listener_service::ListenerProbe>>,
 }
 
 #[cfg(feature = "test-support")]
@@ -647,6 +651,7 @@ impl std::fmt::Debug for TestSeams {
             .field("without_rust", &self.without_rust)
             .field("hold_seed", &self.hold_seed)
             .field("listen_limit", &self.listen_limit)
+            .field("listeners", &self.listeners.is_some())
             .finish()
     }
 }
@@ -1133,6 +1138,7 @@ where
         tls,
         rust,
         listeners,
+        js_listeners,
     } = tokio::select! {
         started = start => started?,
         signal = &mut stop => {
@@ -1362,6 +1368,9 @@ where
     {
         tracing::warn!(event = "sockets_not_closed", "the sync sockets did not close in time; the database closes now");
     }
+    // The JS listeners (spec 8.9): each connection gets the close reply, and a call in flight is cut at the grace time of
+    // the listen layer, which bounds the wait. They use the pool and the database, so they end before both.
+    js_listeners.stop().await;
     // The services of the Rust packages use the database and the pool: they end before both.
     if tokio::time::timeout(backend::STOP_LIMIT, rust.stop()).await.is_err() {
         tracing::warn!(event = "packages_not_stopped", "the services of a Rust package did not end in time; the database closes now");
@@ -1476,9 +1485,12 @@ struct Started {
     /// The Rust packages that run: their routers, and their services, which end before the pool, the jobs and the database.
     /// An operation stops one of them (ruling 7 of plan 4c).
     rust: Arc<rust_runtime::RustRunning>,
-    /// The port of each bound listener of a Rust package, by full name (`fbtest.greet`), for the ready line. The sockets are
-    /// held by the packages, which end them with their services.
+    /// The port of each bound listener of a Rust package and of each JS listener, by full name (`fbtest.greet`,
+    /// `notes.hello`), for the ready line. The sockets of a Rust package are held by the package, which ends them with its
+    /// services; the sockets of the JS listeners by `js_listeners`.
     listeners: std::collections::BTreeMap<String, u16>,
+    /// The JS listeners (plan 3c-2): they stop after the sync sockets and before the Rust packages.
+    js_listeners: listener_service::JsListeners,
 }
 
 /// The `SIGHUP` signals that the first step of `main` catches (`catch_hangups`), for `serve_until` or for
@@ -1757,6 +1769,10 @@ async fn start(
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
     tracing::info!(%build_id, code_bytes, "server code loaded");
+    // The second check of the binds (plan 3c-2, ruling 7): the JS listeners are known now that the bundle loaded. It runs
+    // before the database opens, so a bad bind of a JS name changes nothing.
+    let js_defined = pool.registrations().listeners.clone();
+    listener_settings::check_js_binds(&inputs.app, &requested_binds, port, &settings.tls, &js_defined)?;
     // The change of the base set (rulings 8, 9 and 15 of plan 4c): one `base_set` operation of actor `start`, with its backup,
     // before the backend opens. Its pool is the pool of the start, which runs the data steps.
     if let Some(change) = &base_set_change {
@@ -1997,10 +2013,29 @@ async fn start(
     let static_names = rust_runtime::static_tls_names(&inputs.app, &inputs.package_config, &states);
     let active: Vec<String> =
         states.iter().filter(|state| state.state == rust_runtime::Activity::Active).map(|state| state.package.clone()).collect();
-    let tls = tls_service::start_tls(&settings.tls, &static_names, &active, &auth, clock, acme_roots(&settings)?).await?;
+    let tls = tls_service::start_tls(&settings.tls, &static_names, &active, &auth, clock.clone(), acme_roots(&settings)?).await?;
     let conn_throttle = listen_throttle_of(&auth, &settings, &auth_inputs);
     let packages_started = async {
-        let listener_binds = listener_settings::bind(&inputs.app, &requested_binds, &states, port, &settings.tls)?;
+        let listener_binds = listener_settings::bind(&inputs.app, &requested_binds, &states, port, &settings.tls, &js_defined)?;
+        // The JS listeners (plan 3c-2, ruling 22): the caps of `listeners.*`, class L of the same throttle as the Rust
+        // listeners, and class T of the auth throttle for `ctx.authenticate`.
+        let listener_auth = Arc::new(listener_service::AuthListenerAuth::new(
+            Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())),
+            auth.throttle().clone(),
+        ));
+        let js_listeners = listener_service::JsListeners::start(
+            listener_binds.js,
+            Arc::downgrade(&live),
+            listener_auth,
+            conn_throttle.clone(),
+            &settings.server_code.listeners,
+            clock,
+        )
+        .map_err(|error| anyhow::anyhow!("listener_bind: the JS listeners cannot serve their sockets: {error}"))?;
+        #[cfg(feature = "test-support")]
+        if let Some(probe) = &settings.test.listeners {
+            probe.fill(auth.throttle().clone(), js_listeners.handle());
+        }
         // The Rust packages reach the pool of the current generation, not the pool of the start (row 55 of the pre-flight).
         let pool_of_live = live.weak_pool_source();
         let running = rust_runtime::start_rust_packages(rust_runtime::RustStart {
@@ -2025,10 +2060,10 @@ async fn start(
             convert: convert.clone(),
         })
         .await?;
-        anyhow::Ok((Arc::new(running), listener_binds.ports))
+        anyhow::Ok((Arc::new(running), listener_binds.ports, js_listeners))
     }
     .await;
-    let (rust_running, listener_ports) = match packages_started {
+    let (rust_running, listener_ports, js_listeners) = match packages_started {
         Ok(started) => started,
         Err(error) => {
             end_tls(tls).await;
@@ -2213,6 +2248,7 @@ async fn start(
         tls,
         rust: rust_running,
         listeners: listener_ports,
+        js_listeners,
     })
 }
 

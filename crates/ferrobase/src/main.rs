@@ -266,6 +266,9 @@ enum Command {
         /// commands as large.
         #[command(flatten)]
         server_code: Box<ferrobase::ServerCodeFlags>,
+        /// The binds and the limits of the listeners (`listeners.*`). Boxed, as the flags of server code.
+        #[command(flatten)]
+        listeners: Box<ferrobase::listener_settings::ListenerFlags>,
         /// The format of the log on stderr: text (one line for each event) or json (one object for each event, with
         /// the current span and the span list). The ready line on stdout does not change.
         #[arg(long, value_enum, default_value_t = ferrobase::LogFormat::Text)]
@@ -1798,6 +1801,7 @@ async fn run(
             channels,
             convert,
             server_code,
+            listeners,
             log_format: _,
             #[cfg(feature = "test-support")]
             test_hold_start,
@@ -1821,6 +1825,8 @@ async fn run(
             let mut flags: Vec<(String, String)> = Vec::new();
             flags.extend(public_url.map(|url| ("http.publicUrl".to_string(), url)));
             flags.extend(trusted_proxy.into_iter().map(|range| ("http.trustedProxy".to_string(), range)));
+            // The flags of the listeners are flags of their keys: the layers check each value as the value of its key.
+            flags.extend(listeners.flags());
             let start = ferrobase::AuthStart { flags, set, env_file, config, no_config: false };
             // One registry and one set of layers for the whole start: the keys of serve, of server code and of auth.
             let registry = ferrobase::serve_settings::registry()?;
@@ -1884,6 +1890,7 @@ async fn run(
                     without_rust: Vec::new(),
                     hold_seed: false,
                     listen_limit: test_listen_limit,
+                    listeners: None,
                 },
                 ..read.settings
             };

@@ -121,6 +121,8 @@ pub struct ServerCodeSettings {
     pub fetch_calls: usize,
     /// `--fetch-connections`: the fetch connections in the process, 256.
     pub fetch_connections: usize,
+    /// The limits of the JS listeners (`listeners.*`, plan 3c-2): the pool takes `calls` and `wait`.
+    pub listeners: crate::listener_settings::ListenerSettings,
 }
 
 impl Default for ServerCodeSettings {
@@ -227,10 +229,9 @@ impl ServerCodeSettings {
             // Set below from the places of the threads (ruling 6).
             registry_calls: 1,
             registry_wait: Duration::from_secs(5),
-            // Set below from the places of the threads; the keys `listeners.calls` and `listeners.waitMs` come with the
-            // listeners of the binary (plan 3c-2, Task 6).
+            // Set below: `listeners.calls`, else a quarter of the places of the threads (plan 3c-2, ruling 11).
             listener_calls: 1,
-            listener_wait: Duration::from_secs(5),
+            listener_wait: self.listeners.wait,
             // The guards read `guard` (one op) and `transaction` (one batch).
             guard_limits: self.hooks(),
             egress: self.egress(),
@@ -248,8 +249,14 @@ impl ServerCodeSettings {
             counts: ferrobase_js::EngineCounts::new(),
         };
         pool.registry_calls = pool.quarter_of_the_places();
-        pool.listener_calls = pool.quarter_of_the_places();
+        pool.listener_calls = self.listeners.calls.unwrap_or_else(|| pool.quarter_of_the_places());
         pool
+    }
+
+    /// The places of the shared threads: the threads times the calls of one thread.
+    #[must_use]
+    pub fn places(&self) -> usize {
+        self.shared_threads.saturating_mul(self.shared_thread_memory_mb.checked_div(self.shared_call_memory_mb).unwrap_or(0))
     }
 
     /// The limits of the HTTP side of routes.
@@ -844,6 +851,8 @@ impl ServerCodeFlags {
             fetch_allow_cidr: routes.fetch_allow_cidr.clone(),
             fetch_calls: routes.fetch_calls.unwrap_or(8),
             fetch_connections: routes.fetch_connections.unwrap_or(256),
+            // `serve` resolves them from the layers after these settings (`ListenerSettings::resolve`).
+            listeners: crate::listener_settings::ListenerSettings::default(),
         }
     }
 }

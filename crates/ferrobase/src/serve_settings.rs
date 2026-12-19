@@ -86,6 +86,7 @@ pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registr
         .chain(PushSettings::KEYS)
         .chain(TlsSettings::KEYS)
         .chain(listener_settings::KEYS)
+        .chain(listener_settings::LIMIT_KEYS)
         .chain(crate::seed_settings::KEYS)
         .chain(crate::npm_settings::KEYS)
         .chain(&crate::channel_settings::KEYS)
@@ -126,6 +127,8 @@ pub fn dev_registry() -> Result<Registry, ConfigError> {
             .chain(crate::npm_settings::KEYS)
             .chain(&crate::channel_settings::KEYS)
             .chain(&crate::convert_settings::KEYS)
+            // `dev` binds no JS listener yet (plan 3c-2, Task 8), so it does not read their limits.
+            .chain(listener_settings::LIMIT_KEYS)
             .map(|spec| spec.key),
     );
     Ok(registry)
@@ -164,7 +167,7 @@ pub struct StartRead {
 
 /// The one read of the settings of `serve` and `ferrobase-test serve`: the layers of `start`, the checks of
 /// [`check`], and each `resolve` and `fill_from` of the groups of keys (`http`, `sync`, `channels`, `retention`,
-/// `storage`, server code, `files`, `mail`, `push`, `log`, `backup`, `tls`). A key that no group reads is refused here, so a binary that
+/// `storage`, server code with the limits of the JS listeners, `files`, `mail`, `push`, `log`, `backup`, `tls`). A key that no group reads is refused here, so a binary that
 /// calls this never starts with a dropped value. `sync` holds the limits that a flag or a test sets (the ping, the idle
 /// time, the aggregate interval and the row limits); the keys of `sync.*` and `http.allowOrigin` are set over it.
 ///
@@ -194,12 +197,14 @@ pub fn read(
         local_origins: true,
         ..sync
     };
+    let mut server_code = server_code_of(code, &layers, &registry)?;
+    server_code.listeners = crate::listener_settings::ListenerSettings::resolve(&layers, &registry, server_code.places())?;
     let settings = crate::Settings {
         convert: values.convert,
         retention: values.retention,
         sync,
         storage: values.storage,
-        server_code: server_code_of(code, &layers, &registry)?,
+        server_code,
         files: FileSettings::resolve(&layers, &registry)?,
         mail: MailSettings::resolve(&layers, &registry)?,
         push: PushSettings::resolve(&layers, &registry)?,
@@ -454,7 +459,7 @@ fn origins(given: &ServeGiven, layers: &Layers, registry: &Registry) -> anyhow::
 
 /// The named flag of each key that has one, by key, for the messages of the layers.
 fn flag_names() -> BTreeMap<String, String> {
-    let serve = SERVE_FLAGS.iter().map(|(key, flag)| ((*key).to_string(), (*flag).to_string()));
+    let serve = SERVE_FLAGS.iter().chain(&listener_settings::FLAGS).map(|(key, flag)| ((*key).to_string(), (*flag).to_string()));
     let convert = crate::convert_settings::FLAGS.iter().map(|(key, flag)| ((*key).to_string(), (*flag).to_string()));
     serve
         .chain(convert)

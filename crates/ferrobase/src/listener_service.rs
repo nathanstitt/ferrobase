@@ -1,0 +1,391 @@
+//! The JS listeners of `serve` (plan 3c-2, Task 6; spec 8.2-8.12): one mail-1a `Listener` for each bound JS listener
+//! name, in `TlsMode::Plain` (ruling 22), whose handler is the framed handler of `ferrobase-listen`; the bridge from
+//! that handler to the pool of the live generation ([`LiveListenerCalls`]); and the check of a bearer for
+//! `ctx.authenticate` ([`AuthListenerAuth`]).
+//!
+//! The rules that keep a peer inside its rights:
+//! - The caps (`listeners.maxConnections`, `listeners.maxConnectionsPerAddress`) and throttle class L are mail-1a's: a
+//!   connection over them is closed with no byte before the framed handler or the pool sees it.
+//! - A connection holds the generation of its accept; a generation that does not define the listener gets no call.
+//! - The identity of a connection is in Rust (`ListenerSlot`), never in the state; each failed `ctx.authenticate`
+//!   counts one failure in throttle class T for the address of the peer.
+//! - The calls of one connection run one at a time, in the order of the frames: the framed handler waits for the end of
+//!   a call before it reads the next frame.
+//!
+//! No `static` holds any of it: the service is a value of one start of `serve`.
+use std::collections::BTreeMap;
+use std::net::{IpAddr, TcpListener};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ferrobase_auth::http::address::limit_key;
+use ferrobase_auth::throttle::{LimitClass, Throttle, ThrottleKey};
+use ferrobase_data::Clock;
+use ferrobase_js::listener_call::{AuthFuture, WriteFuture};
+use ferrobase_js::{
+    ConnIdentity, ListenerAuth, ListenerAuthError, ListenerCallInput, ListenerEntry, ListenerOutput, ListenerSlot, Pool, RouteHold,
+};
+use ferrobase_listen::framed::calls::CallFuture;
+use ferrobase_listen::framed::{
+    ByteBudget, CallEnd, CallResult, ConnInfo, FramedCounts, FramedHandler, FramedShared, HeldFrame, IdSource, ListenerCalls,
+    ListenerConnection, ListenerSpec, StopKind, UlidIds, WriteError, Writer,
+};
+use ferrobase_listen::{
+    Conn, ConnThrottle, DEFAULT_GRACE, FrameLimits, Handler, ListenError, ListenLimits, Listener, ListenerCounts, NextFrame, TlsMode,
+};
+use ferrobase_sync::auth::{AuthRefusal, Authenticator};
+use tokio::sync::watch;
+use zeroize::Zeroizing;
+
+use crate::listener_settings::ListenerSettings;
+use crate::live::Live;
+use crate::routes_http::{recheck_of, route_identity};
+
+/// The handshake limit of a JS listener: no handshake runs in `TlsMode::Plain` (ruling 22).
+const HANDSHAKE: Duration = Duration::from_secs(10);
+
+/// What the service and its handles share.
+struct Served {
+    /// The listeners, by full name, until the stop takes them.
+    listeners: Mutex<BTreeMap<String, Listener>>,
+    /// The closes of the framed connections of each listener, by full name.
+    framed: BTreeMap<String, Arc<FramedCounts>>,
+    /// The connections whose handler ended, on all listeners: each socket is closed and its cap place is free.
+    ended: Arc<watch::Sender<u64>>,
+    /// The bridge to the pool.
+    calls: Arc<LiveListenerCalls>,
+}
+
+impl Served {
+    fn listeners(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Listener>> {
+        self.listeners.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The JS listeners of one start of `serve`: one mail-1a `Listener` for each bound JS name (ruling 22), the counts, and
+/// the stop.
+pub struct JsListeners {
+    served: Arc<Served>,
+    /// The stop of the connections (`StopKind`); the swap of Task 7 sends on it too.
+    kind: watch::Sender<StopKind>,
+    /// The stop watch of the listeners; it is never sent: [`JsListeners::stop`] stops each listener itself.
+    _stop: watch::Sender<bool>,
+}
+
+/// A handle on the counts of the service, for the tests of the binary and for metrics.
+#[derive(Clone)]
+pub struct ListenerHandle(Arc<Served>);
+
+impl ListenerHandle {
+    /// The counts of the listener `name` (its full name): the counts of mail-1a's layer and the closes of the framed
+    /// connections. `None` for a name that is not bound, or after the stop.
+    #[must_use]
+    pub fn counts(&self, name: &str) -> Option<(ListenerCounts, Arc<FramedCounts>)> {
+        let counts = self.0.listeners().get(name).map(Listener::counts)?;
+        Some((counts, self.0.framed.get(name)?.clone()))
+    }
+
+    /// The connections that reached the server code: each one that the caps and the throttle admitted and whose
+    /// generation defines the listener.
+    #[must_use]
+    pub fn connects(&self) -> u64 {
+        self.0.calls.connects.load(Ordering::SeqCst)
+    }
+
+    /// A watch of the count of the connections whose handler ended: after a change, the socket of each of them is closed
+    /// and its place of the caps is free.
+    #[must_use]
+    pub fn ended(&self) -> watch::Receiver<u64> {
+        self.0.ended.subscribe()
+    }
+}
+
+/// The framed handler, with the count of its ends: the connection (and its place of the caps) drops when the future of
+/// the framed handler ends.
+struct Counted {
+    framed: FramedHandler,
+    ended: Arc<watch::Sender<u64>>,
+}
+
+impl Handler for Counted {
+    fn serve(&self, conn: Conn) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let serving = self.framed.serve(conn);
+        let ended = self.ended.clone();
+        Box::pin(async move {
+            serving.await;
+            ended.send_modify(|count| *count += 1);
+        })
+    }
+}
+
+impl JsListeners {
+    /// Serves each bound JS listener of `sockets` (ruling 22): a mail-1a `Listener` in `TlsMode::Plain` with the caps of
+    /// `settings`, the throttle `throttle` (class L), and the framed handler over the pool of `live`. `auth` checks the
+    /// bearers of `ctx.authenticate`; the time limits of the connections run on `clock`.
+    ///
+    /// # Errors
+    /// A socket that the layer cannot use (`ListenError::Socket`), or no Tokio runtime.
+    pub(crate) fn start(
+        sockets: Vec<(ListenerEntry, Vec<TcpListener>)>,
+        live: Weak<Live>,
+        auth: Arc<dyn ListenerAuth>,
+        throttle: Arc<dyn ConnThrottle>,
+        settings: &ListenerSettings,
+        clock: Arc<dyn Clock>,
+    ) -> Result<JsListeners, ListenError> {
+        let calls =
+            Arc::new(LiveListenerCalls { live, auth, limit: settings.call_limit, wait: settings.wait, connects: AtomicU64::new(0) });
+        let budget = ByteBudget::new(settings.buffer_bytes());
+        let ids: Arc<dyn IdSource> = Arc::new(UlidIds::new(clock.clone()));
+        let (kind, kinds) = watch::channel(StopKind::Run);
+        let (stop, stops) = watch::channel(false);
+        let ended = Arc::new(watch::channel(0).0);
+        let limits = ListenLimits {
+            max_open: settings.max_connections,
+            max_per_peer: settings.max_per_address,
+            pending_handshakes: 1,
+            handshake: HANDSHAKE,
+            grace: DEFAULT_GRACE,
+        };
+        let mut listeners = BTreeMap::new();
+        let mut framed = BTreeMap::new();
+        for (entry, sockets) in sockets {
+            let counts = Arc::new(FramedCounts::new());
+            let shared = Arc::new(FramedShared {
+                calls: calls.clone(),
+                budget: budget.clone(),
+                clock: clock.clone(),
+                counts: counts.clone(),
+                frame_limit: settings.frame,
+                stop: kinds.clone(),
+                ids: ids.clone(),
+            });
+            let spec = ListenerSpec {
+                name: entry.name.clone(),
+                limits: FrameLimits { max_line: entry.options.max_line, max_frame: entry.options.max_frame },
+                idle: entry.options.idle,
+                close_reply: entry.options.close_reply.clone(),
+            };
+            let handler = Arc::new(Counted { framed: FramedHandler { spec, shared }, ended: ended.clone() });
+            let listener = Listener::serve(sockets, TlsMode::Plain, None, limits, throttle.clone(), handler, stops.clone())?;
+            framed.insert(entry.name.clone(), counts);
+            listeners.insert(entry.name, listener);
+        }
+        let served = Arc::new(Served { listeners: Mutex::new(listeners), framed, ended, calls });
+        Ok(JsListeners { served, kind, _stop: stop })
+    }
+
+    /// The counts of the listener `name` (see [`ListenerHandle::counts`]).
+    #[must_use]
+    pub fn counts(&self, name: &str) -> Option<(ListenerCounts, Arc<FramedCounts>)> {
+        self.handle().counts(name)
+    }
+
+    /// A handle on the counts that outlives a move of the service.
+    #[must_use]
+    pub fn handle(&self) -> ListenerHandle {
+        ListenerHandle(self.served.clone())
+    }
+
+    /// The stop of `serve` (spec 8.9): each listener stops accepting, each connection gets the close reply and closes,
+    /// and a call in flight is cut at the grace time of mail-1a. One `info` line `listeners_stopped` gives the count of
+    /// the connections that were open.
+    pub async fn stop(self) {
+        let listeners = std::mem::take(&mut *self.served.listeners());
+        let count: usize = listeners.values().map(|listener| listener.counts().open).sum();
+        self.kind.send_replace(StopKind::Stop);
+        futures_util::future::join_all(listeners.into_values().map(|listener| listener.stop(DEFAULT_GRACE))).await;
+        tracing::info!(event = "listeners_stopped", count, "listeners_stopped: the JS listeners stopped and closed {count} connections");
+    }
+}
+
+/// The bridge from the framed handler to the pool of the live generation (ruling 13).
+pub struct LiveListenerCalls {
+    live: Weak<Live>,
+    auth: Arc<dyn ListenerAuth>,
+    /// `listeners.callLimitMs`.
+    limit: Duration,
+    /// `listeners.waitMs`.
+    wait: Duration,
+    /// The connections that got a hold on a generation that defines their listener.
+    connects: AtomicU64,
+}
+
+impl ListenerCalls for LiveListenerCalls {
+    fn connect(&self, info: &ConnInfo) -> Option<Box<dyn ListenerConnection>> {
+        let pool = self.live.upgrade()?.current().pool.clone();
+        let (hold, entry) = pool.hold_listener(&info.listener)?;
+        self.connects.fetch_add(1, Ordering::SeqCst);
+        Some(Box::new(LiveConnection {
+            pool,
+            hold,
+            entry,
+            // Spec 7 `peer.address`: the address of the peer, with no port (the key of its caps and of its throttle).
+            peer: info.peer.ip().to_string(),
+            connection: info.connection.clone(),
+            state: None,
+            slot: None,
+            auth: self.auth.clone(),
+            limit: self.limit,
+            wait: self.wait,
+        }))
+    }
+}
+
+/// One connection on the generation of its accept: its state (JSON that Rust never reads) and its slot.
+struct LiveConnection {
+    pool: Arc<Pool>,
+    /// The generation of the accept: each call of the connection runs on it (spec 8.9).
+    hold: RouteHold,
+    entry: ListenerEntry,
+    peer: String,
+    connection: String,
+    state: Option<String>,
+    /// The output and the identity of the connection; made at the first call, from the writer that the layer gives.
+    slot: Option<Arc<ListenerSlot>>,
+    auth: Arc<dyn ListenerAuth>,
+    limit: Duration,
+    wait: Duration,
+}
+
+impl LiveConnection {
+    /// One call: `onConnect` with no frame, else `onFrame`. The `&mut self` of the call makes the calls of one
+    /// connection run one at a time: the state that a call gives is the state of the next one.
+    async fn call(&mut self, frame: Option<Bytes>, writer: Writer) -> CallEnd {
+        let auth = self.auth.clone();
+        let slot = self.slot.get_or_insert_with(|| Arc::new(ListenerSlot::new(Arc::new(WriterOutput(writer)), auth))).clone();
+        let input = ListenerCallInput {
+            listener: self.entry.name.clone(),
+            connection: self.connection.clone(),
+            peer: self.peer.clone(),
+            state: self.state.clone(),
+            frame,
+        };
+        // A failure is logged by the pool (`listener_busy`, `listener_result_invalid`, `listener_call_failed`), and
+        // the connection closes with the close reply.
+        match self.pool.listener_call(&self.hold, &self.entry, input, slot, self.limit, self.wait).await {
+            Ok(answer) => {
+                if let Some(state) = answer.state {
+                    self.state = Some(state);
+                }
+                CallEnd::Done(CallResult { next: next_of(answer.next), close: answer.close })
+            }
+            Err(_) => CallEnd::Close,
+        }
+    }
+}
+
+impl ListenerConnection for LiveConnection {
+    fn on_connect(&mut self, writer: Writer) -> Option<CallFuture<'_>> {
+        if !self.entry.options.has_connect {
+            return None;
+        }
+        Some(Box::pin(self.call(None, writer)))
+    }
+
+    fn on_frame(&mut self, frame: HeldFrame, writer: Writer) -> CallFuture<'_> {
+        // The buffer owns the frame: its bytes stay in the byte budget until the engine copied them into the call and
+        // dropped the buffer, before the handler runs.
+        Box::pin(self.call(Some(Bytes::from_owner(frame)), writer))
+    }
+}
+
+/// The form of the next frame, from the result of a call to the framer.
+fn next_of(next: ferrobase_js::NextFrame) -> NextFrame {
+    match next {
+        ferrobase_js::NextFrame::Line => NextFrame::Line,
+        ferrobase_js::NextFrame::Bytes(count) => NextFrame::Bytes(count),
+        ferrobase_js::NextFrame::Until(text) => NextFrame::Until(text),
+    }
+}
+
+/// The output buffer of a connection (the `Writer` of `ferrobase-listen`) as the output of a slot.
+struct WriterOutput(Writer);
+
+impl ListenerOutput for WriterOutput {
+    fn write<'a>(&'a self, bytes: &'a [u8]) -> WriteFuture<'a> {
+        Box::pin(async move { self.0.write(bytes).await.map_err(|WriteError::Gone| ferrobase_js::OutputGone) })
+    }
+}
+
+/// The check of a bearer for `ctx.authenticate` (ruling 14): the `Authenticator` of 1c on a blocking thread, as a route
+/// checks its bearer, and one failure in throttle class T for the address of the peer for each token that it refuses
+/// (spec 8.8, 8.11).
+pub struct AuthListenerAuth {
+    authenticator: Arc<dyn Authenticator>,
+    throttle: Arc<Throttle>,
+}
+
+impl AuthListenerAuth {
+    /// The check over `authenticator`, which counts its failures in `throttle`.
+    #[must_use]
+    pub fn new(authenticator: Arc<dyn Authenticator>, throttle: Arc<Throttle>) -> AuthListenerAuth {
+        AuthListenerAuth { authenticator, throttle }
+    }
+}
+
+/// Counts one failure of `ctx.authenticate` in class T for the address `peer` (`limit_key`: /32, or /64 for IPv6).
+fn fail(throttle: &Throttle, peer: IpAddr) {
+    throttle.fail(LimitClass::T, &ThrottleKey::Address(limit_key(peer)));
+}
+
+impl ListenerAuth for AuthListenerAuth {
+    fn authenticate(&self, token: Zeroizing<String>, peer: IpAddr) -> AuthFuture {
+        let authenticator = self.authenticator.clone();
+        let throttle = self.throttle.clone();
+        Box::pin(async move {
+            let checked = token.clone();
+            let check = authenticator.clone();
+            match tokio::task::spawn_blocking(move || check.authenticate(&checked)).await {
+                Ok(Ok(identity)) => {
+                    // The connection reads its caller again before each call, as a route does before each write.
+                    let identity = route_identity(identity, Some(recheck_of(authenticator, token)));
+                    let recheck = identity.recheck.ok_or(ListenerAuthError::Unavailable)?;
+                    Ok(ConnIdentity { user: identity.user, scopes: identity.scopes, recheck, mark: identity.mark })
+                }
+                // A read that failed says nothing of the token: it is not a failure of the peer.
+                Ok(Err(AuthRefusal::Storage(_) | AuthRefusal::Busy)) | Err(_) => Err(ListenerAuthError::Unavailable),
+                Ok(Err(AuthRefusal::InvalidToken | AuthRefusal::TokenExpired | AuthRefusal::SessionEnded | AuthRefusal::UserDisabled)) => {
+                    fail(&throttle, peer);
+                    Err(ListenerAuthError::Invalid)
+                }
+            }
+        })
+    }
+
+    fn refused(&self, peer: IpAddr) {
+        fail(&self.throttle, peer);
+    }
+}
+
+/// The parts of the service that a test of the binary reads (feature `test-support`): the start fills them.
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+pub struct ListenerProbe {
+    throttle: std::sync::OnceLock<Arc<Throttle>>,
+    handle: std::sync::OnceLock<ListenerHandle>,
+}
+
+#[cfg(feature = "test-support")]
+impl ListenerProbe {
+    /// Keeps the auth throttle and the handle of the service of a start.
+    pub(crate) fn fill(&self, throttle: Arc<Throttle>, handle: ListenerHandle) {
+        let _ = self.throttle.set(throttle);
+        let _ = self.handle.set(handle);
+    }
+
+    /// The throttle of the auth service of the start: class T of `ctx.authenticate`, class L of the listeners.
+    #[must_use]
+    pub fn throttle(&self) -> Option<Arc<Throttle>> {
+        self.throttle.get().cloned()
+    }
+
+    /// The handle of the listener service of the start.
+    #[must_use]
+    pub fn handle(&self) -> Option<ListenerHandle> {
+        self.handle.get().cloned()
+    }
+}

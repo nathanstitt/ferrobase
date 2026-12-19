@@ -39,6 +39,11 @@ pub const SENTRY_TEXT_FIELDS: &[&str] = &[
     "signal",
     "platform",
     "channel",
+    // The full name of a JS listener, the id of its connection (not secret) and `connect` or `frame` (plan 3c-2,
+    // ruling 18). The peer address is not on the list: it is in `debug` lines only.
+    "listener",
+    "connection",
+    "call",
 ];
 
 /// The value of a text field that is not on the list.

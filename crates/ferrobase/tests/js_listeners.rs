@@ -1,0 +1,549 @@
+//! The JS listeners of `serve` (plan 3c-2, Task 6, a security task; spec 8.2-8.12): the checks of the binds of JS names,
+//! a session on the listener `notes.hello` of the fixture `tests/fixtures/listeners`, the class T count of a failed
+//! `ctx.authenticate`, the ready line, the log, the stop, the settings `listeners.*`, and the caps and throttle class L of
+//! mail-1a's layer in front of a JS listener.
+//!
+//! The servers are `ferrobase serve` (a process: its log is the whole stderr at `debug`) or `serve_until` in this
+//! process with the probe of the listener service (`TestSeams::listeners`: the auth throttle and the counts).
+//!
+//! Test rules: no sleep, no poll with a deadline, no bound on elapsed time; the one time bound is `HANG_GUARD`, on a
+//! failure path. No random input. Each server and each listener binds `127.0.0.1:0`; the fixed port of a bind that must
+//! fail is never bound, since the start fails before it binds.
+#[allow(dead_code, reason = "this binary uses a part of the helpers")]
+mod common;
+
+use std::io::{BufRead as _, BufReader, Read as _};
+use std::net::IpAddr;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use common::{EXAMPLE, PUBLIC_URL, Server, copy_dir, exit_output, ferrobase, token_for};
+use ferrobase::listener_service::ListenerProbe;
+use ferrobase::listener_settings::ListenerSettings;
+use ferrobase_auth::http::address::limit_key;
+use ferrobase_auth::throttle::{LimitClass, Throttle, ThrottleKey};
+use ferrobase_sync::test_support::{HANG_GUARD, test_id};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+
+const HELLO: &str = "notes.hello";
+const BIND_HELLO: &str = "notes.hello=127.0.0.1:0/plain";
+const BIND_SECOND: &str = "notes.second=127.0.0.1:0/plain";
+
+/// The app of the fixture: its `packages/` and the dependencies of the example.
+fn app() -> tempfile::TempDir {
+    let app = tempfile::tempdir().unwrap();
+    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/listeners/packages"), &app.path().join("packages"));
+    std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
+    app
+}
+
+fn private_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+/// `ferrobase serve` (built with `test-support`) of `app` on the HTTP port `port`, with `more` arguments and the log at
+/// `log`.
+fn serve_command(app: &Path, data: &Path, port: &str, more: &[&str], log: &str) -> Command {
+    let mut command = ferrobase(&[
+        "serve",
+        "--app",
+        app.to_str().unwrap(),
+        "--data",
+        data.to_str().unwrap(),
+        "--port",
+        port,
+        "--public-url",
+        PUBLIC_URL,
+        "--test-held-limits",
+    ]);
+    command.args(more).env("RUST_LOG", log);
+    command
+}
+
+/// A server process, its ready line and its log (stderr), which a thread drains.
+struct Logged {
+    server: Server,
+    ready: Value,
+    log: JoinHandle<String>,
+}
+
+impl Logged {
+    /// Starts `command` and waits for its ready line.
+    fn start(mut command: Command) -> Logged {
+        let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let log = std::thread::spawn(move || {
+            let mut text = String::new();
+            stderr.read_to_string(&mut text).unwrap();
+            text
+        });
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let Ok(ready) = serde_json::from_str::<Value>(&line) else {
+            drop(child.kill());
+            panic!("no ready line: {line:?}\nstderr of the server:\n{}", log.join().unwrap());
+        };
+        assert_eq!(ready["event"], "ready", "{ready}");
+        let url = ready["url"].as_str().unwrap().to_owned();
+        Logged { server: Server { child, url }, ready, log }
+    }
+
+    /// The port of the listener `name` in the ready line.
+    fn port(&self, name: &str) -> u16 {
+        port_in(&self.ready, name)
+    }
+
+    /// Stops the server in order (SIGTERM), and gives its whole log.
+    fn stop(self) -> String {
+        drop(self.server);
+        self.log.join().unwrap()
+    }
+}
+
+fn port_in(ready: &Value, name: &str) -> u16 {
+    let port = ready["listeners"][name].as_u64().unwrap_or_else(|| panic!("no listener {name} in {ready}"));
+    u16::try_from(port).unwrap()
+}
+
+/// A client of a listener over `tokio::net::TcpStream`.
+struct Client {
+    reader: tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
+    writer: tokio::net::tcp::OwnedWriteHalf,
+}
+
+impl Client {
+    async fn connect(port: u16) -> Client {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (read, writer) = stream.into_split();
+        Client { reader: tokio::io::BufReader::new(read), writer }
+    }
+
+    /// The next line without its CRLF; `None` at the end of the stream.
+    async fn line(&mut self) -> Option<String> {
+        let mut line = String::new();
+        let count = tokio::time::timeout(HANG_GUARD, self.reader.read_line(&mut line)).await.expect("a line comes").unwrap();
+        (count > 0).then(|| line.trim_end_matches(['\r', '\n']).to_owned())
+    }
+
+    async fn send(&mut self, line: &str) {
+        self.writer.write_all(format!("{line}\r\n").as_bytes()).await.unwrap();
+    }
+
+    /// Each byte up to the end of the stream.
+    async fn rest(&mut self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        tokio::time::timeout(HANG_GUARD, self.reader.read_to_end(&mut bytes)).await.expect("the stream ends").unwrap();
+        bytes
+    }
+}
+
+/// An API token of the user with the test id of `name`, made with its access token (`POST /api/auth/tokens`).
+fn api_token(url: &str, data: &Path, name: &str) -> String {
+    let access = token_for(data, name);
+    let body = json!({"name": "a listener client", "scopes": ["read", "write"], "expiresInDays": 30});
+    let response = ureq::post(&format!("{url}/api/auth/tokens"))
+        .set("Content-Type", "application/json")
+        .set("Authorization", &format!("Bearer {access}"))
+        .send_string(&body.to_string())
+        .unwrap_or_else(|error| panic!("the API token: {error}"));
+    let body: Value = serde_json::from_str(&response.into_string().unwrap()).unwrap();
+    body["token"].as_str().unwrap_or_else(|| panic!("no token: {body}")).to_owned()
+}
+
+/// The arguments of one `--listen` for each bind.
+fn listen_args(binds: &[&str]) -> Vec<String> {
+    binds.iter().flat_map(|bind| ["--listen".to_owned(), (*bind).to_owned()]).collect()
+}
+
+fn as_strs(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
+/// N1 (spec test 11; B3): each bad bind of a JS name stops the start, with its code and the key: a name that the bundle
+/// does not define, a bind on the HTTP port, two binds on one port, a plain bind on an address that is not loopback, and
+/// a TLS form of a JS name. The twin is N4: the good binds of the same names start the server.
+#[test]
+fn bind_checks_stop_the_start() {
+    let app = app();
+    let cases: [(&str, &[&str], &str); 6] = [
+        ("0", &["notes.nope=127.0.0.1:0/plain"], "listener_unknown"),
+        ("0", &["absent.hello=127.0.0.1:0/plain"], "listener_unknown"),
+        ("7911", &["notes.hello=127.0.0.1:7911/plain"], "listener_port_conflict"),
+        ("0", &["notes.hello=127.0.0.1:7912/plain", "notes.second=127.0.0.1:7912/plain"], "listener_port_conflict"),
+        ("0", &["notes.hello=10.0.0.5:7913/plain"], "listener_needs_tls"),
+        ("0", &["notes.hello=127.0.0.1:7914"], "listener_needs_tls"),
+    ];
+    for (port, binds, code) in cases {
+        let data = private_dir();
+        let args = listen_args(binds);
+        let output = exit_output(&mut serve_command(app.path(), data.path(), port, &as_strs(&args), "ferrobase=info"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{binds:?}: {stderr}");
+        assert!(stderr.contains(code), "{binds:?}: no {code}: {stderr}");
+        assert!(stderr.contains("listeners.bind"), "{binds:?}: the key is named: {stderr}");
+    }
+}
+
+/// N2 (spec test 5, the good half): connect, read `HELLO` with the address of the peer (spec 7 `peer.address`, with no
+/// port), sign in with an API token, read `OK <id>`, send `QUIT`, read `BYE`, then the end of the stream.
+#[test]
+fn hello_quit() {
+    let app = app();
+    let data = private_dir();
+    let args = listen_args(&[BIND_HELLO]);
+    let server = Logged::start(serve_command(app.path(), data.path(), "0", &as_strs(&args), "ferrobase=info"));
+    let token = api_token(&server.server.url, data.path(), "alice");
+    let port = server.port(HELLO);
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut client = Client::connect(port).await;
+        assert_eq!(client.line().await.as_deref(), Some("HELLO 127.0.0.1"));
+        client.send(&format!("AUTH {token}")).await;
+        assert_eq!(client.line().await, Some(format!("OK {}", test_id("alice"))));
+        client.send("QUIT").await;
+        assert_eq!(client.line().await.as_deref(), Some("BYE"));
+        assert_eq!(client.rest().await, b"", "the connection ends after BYE");
+    });
+    server.stop();
+}
+
+/// N4: the ready line has each bound JS listener with its port, and the port is the listener's (it greets). Two JS
+/// names on port 0 pass the checks (the twin of N1).
+#[test]
+fn the_ready_line_has_the_js_listener() {
+    let app = app();
+    let data = private_dir();
+    let args = listen_args(&[BIND_HELLO, BIND_SECOND]);
+    let server = Logged::start(serve_command(app.path(), data.path(), "0", &as_strs(&args), "ferrobase=info"));
+    let (hello, second) = (server.port(HELLO), server.port("notes.second"));
+    assert!(hello > 0 && second > 0 && hello != second, "{}", server.ready);
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut client = Client::connect(hello).await;
+        assert_eq!(client.line().await.as_deref(), Some("HELLO 127.0.0.1"));
+    });
+    let log = server.stop();
+    let bound: Vec<&str> = log.lines().filter(|line| line.contains("listener_bound")).collect();
+    assert_eq!(bound.len(), 2, "one listener_bound line for each bind: {log}");
+}
+
+/// N5 (spec test 12): the whole log of a session at `debug` holds neither the token nor a secret text of a frame. The
+/// log holds the `debug` lines of the connection, so the check reads lines that exist.
+#[test]
+fn no_bytes_in_logs() {
+    const SECRET: &str = "a secret text of the n5 session";
+    let app = app();
+    let data = private_dir();
+    let args = listen_args(&[BIND_HELLO]);
+    let server = Logged::start(serve_command(app.path(), data.path(), "0", &as_strs(&args), "debug"));
+    let token = api_token(&server.server.url, data.path(), "bob");
+    let port = server.port(HELLO);
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut client = Client::connect(port).await;
+        assert_eq!(client.line().await.as_deref(), Some("HELLO 127.0.0.1"));
+        client.send(&format!("AUTH {token}")).await;
+        assert_eq!(client.line().await, Some(format!("OK {}", test_id("bob"))));
+        client.send(SECRET).await;
+        assert_eq!(client.line().await.as_deref(), Some("OK"));
+        client.send("QUIT").await;
+        assert_eq!(client.line().await.as_deref(), Some("BYE"));
+    });
+    let log = server.stop();
+    assert!(log.contains("a framed connection"), "the log has the debug lines of the connection: {log}");
+    assert!(!log.contains(&token), "the token is in the log");
+    assert!(!log.contains(SECRET), "the text of a frame is in the log");
+}
+
+/// N6 (spec 8.9): at the stop, an open connection gets the close reply and the end of the stream, and the log has one
+/// `info` line `listeners_stopped` with the count 1.
+#[test]
+fn stop_closes_with_the_reply() {
+    let app = app();
+    let data = private_dir();
+    let args = listen_args(&[BIND_HELLO]);
+    let server = Logged::start(serve_command(app.path(), data.path(), "0", &as_strs(&args), "ferrobase=info"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut client = runtime.block_on(async {
+        let mut client = Client::connect(server.port(HELLO)).await;
+        assert_eq!(client.line().await.as_deref(), Some("HELLO 127.0.0.1"));
+        client
+    });
+    let log = server.stop();
+    runtime.block_on(async {
+        assert_eq!(client.line().await.as_deref(), Some("BYE closing"), "the close reply");
+        assert_eq!(client.rest().await, b"");
+    });
+    let stopped: Vec<&str> = log.lines().filter(|line| line.contains("listeners_stopped")).collect();
+    assert_eq!(stopped.len(), 1, "{log}");
+    assert!(stopped[0].contains("count=1") && stopped[0].contains("INFO"), "{}", stopped[0]);
+}
+
+/// The layers of a test of the settings: the flags `flags`.
+fn layers_of(flags: &[(&str, &str)]) -> ferrobase_config::Layers {
+    ferrobase_config::Layers {
+        flags: flags.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect(),
+        ..Default::default()
+    }
+}
+
+/// N7 (spec 8.10): each key at its largest passes and one over it is refused by `resolve`, with the key; the defaults
+/// are those of the table; and `config show` lists each key with its default.
+#[test]
+fn settings_have_their_bounds() {
+    let registry = ferrobase::serve_settings::registry().unwrap();
+    let places = 64;
+    let largest = [
+        ("listeners.maxConnections", 100_000),
+        ("listeners.maxConnectionsPerAddress", 10_000),
+        ("listeners.calls", places),
+        ("listeners.waitMs", 60_000),
+        ("listeners.callLimitMs", 600_000),
+        ("listeners.frameMs", 600_000),
+        ("listeners.bufferMb", 65_536),
+    ];
+    for (key, most) in largest {
+        let at = most.to_string();
+        ListenerSettings::resolve(&layers_of(&[(key, &at)]), &registry, usize::try_from(places).unwrap())
+            .unwrap_or_else(|error| panic!("{key} at {most}: {error}"));
+        let over = (most + 1).to_string();
+        let refused = ListenerSettings::resolve(&layers_of(&[(key, &over)]), &registry, usize::try_from(places).unwrap()).unwrap_err();
+        assert!(refused.to_string().contains(key), "{key}: {refused}");
+    }
+    let given = ListenerSettings::resolve(
+        &layers_of(&[("listeners.maxConnections", "7"), ("listeners.waitMs", "0"), ("listeners.calls", "3")]),
+        &registry,
+        64,
+    )
+    .unwrap();
+    assert_eq!((given.max_connections, given.wait, given.calls), (7, std::time::Duration::ZERO, Some(3)));
+    let defaults = ListenerSettings::resolve(&layers_of(&[]), &registry, 64).unwrap();
+    assert_eq!(defaults, ListenerSettings::default());
+    assert_eq!(
+        (defaults.max_connections, defaults.max_per_address, defaults.calls, defaults.buffer_mb),
+        (1024, 32, None, 256),
+        "the defaults of spec 8.10"
+    );
+    assert_eq!((defaults.wait.as_millis(), defaults.call_limit.as_millis(), defaults.frame.as_millis()), (5_000, 10_000, 60_000));
+
+    let dir = private_dir();
+    let output = ferrobase(&["config", "show", "--data", dir.path().to_str().unwrap(), "--public-url", PUBLIC_URL]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    for line in [
+        "listeners.maxConnections = 1024  # the default",
+        "listeners.maxConnectionsPerAddress = 32  # the default",
+        "listeners.waitMs = 5000  # the default",
+        "listeners.callLimitMs = 10000  # the default",
+        "listeners.frameMs = 60000  # the default",
+        "listeners.bufferMb = 256  # the default",
+    ] {
+        assert!(stdout.lines().any(|shown| shown == line), "no line {line:?}: {stdout}");
+    }
+    assert!(stdout.lines().any(|shown| shown.starts_with("listeners.calls = <derived: ")), "{stdout}");
+}
+
+/// `serve_until` in this process, with the probe of the listener service.
+struct InProcess {
+    probe: Arc<ListenerProbe>,
+    ready: Value,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    server: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl InProcess {
+    /// Starts `serve` of `app` on `data` with the binds `binds` and the limits `listeners`, and waits for its ready line.
+    async fn start(app: &Path, data: &Path, binds: &[&str], listeners: ListenerSettings) -> InProcess {
+        let probe = Arc::new(ListenerProbe::default());
+        let (sent, ready) = tokio::sync::oneshot::channel::<Value>();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let mut flags = vec![("http.publicUrl".to_owned(), PUBLIC_URL.to_owned())];
+        flags.extend(binds.iter().map(|bind| ("listeners.bind".to_owned(), (*bind).to_owned())));
+        let backup = ferrobase::backup_settings::BackupSettings {
+            target: ferrobase::backup_settings::BackupTargetChoice::Local {
+                dir: ferrobase::backup_settings::BackupSettings::default_dir(data),
+            },
+            ..Default::default()
+        };
+        let settings = ferrobase::Settings {
+            auth: ferrobase::AuthStart { flags, ..Default::default() },
+            backup,
+            server_code: ferrobase::ServerCodeSettings { listeners, ..Default::default() },
+            test: ferrobase::TestSeams { held_limits: true, listeners: Some(probe.clone()), ..Default::default() },
+            ..ferrobase::Settings::default()
+        };
+        let (app, data): (PathBuf, PathBuf) = (app.to_path_buf(), data.to_path_buf());
+        let server = tokio::spawn(async move {
+            let serve = ferrobase::Serve {
+                app_dir: &app,
+                data: &data,
+                port: 0,
+                source_maps: false,
+                prebuilt: None,
+                settings,
+                auth: ferrobase::AuthServe::product(),
+                engine_counts: ferrobase_js::EngineCounts::new(),
+            };
+            let ends = ferrobase::Ends {
+                stop: async move {
+                    let _ = stopped.await;
+                    "the test"
+                },
+                ready: Box::new(move |line: &Value| {
+                    let _ = sent.send(line.clone());
+                    Ok(())
+                }),
+            };
+            ferrobase::serve_until(serve, ends).await
+        });
+        let ready = tokio::time::timeout(HANG_GUARD, ready).await.expect("the server is ready").expect("a ready line");
+        InProcess { probe, ready, stop: Some(stop), server }
+    }
+
+    fn port(&self) -> u16 {
+        port_in(&self.ready, HELLO)
+    }
+
+    fn handle(&self) -> ferrobase::listener_service::ListenerHandle {
+        self.probe.handle().expect("the start filled the probe")
+    }
+
+    fn throttle(&self) -> Arc<Throttle> {
+        self.probe.throttle().expect("the start filled the probe")
+    }
+
+    /// The counts of `notes.hello` of mail-1a's layer.
+    fn counts(&self) -> ferrobase_listen::ListenerCounts {
+        self.handle().counts(HELLO).expect("notes.hello is bound").0
+    }
+
+    async fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let ended = tokio::time::timeout(HANG_GUARD, self.server).await.expect("the server stops").unwrap();
+        ended.unwrap();
+    }
+}
+
+/// The class key of the address 127.0.0.1.
+fn loopback_key() -> ThrottleKey {
+    ThrottleKey::Address(limit_key(IpAddr::from([127, 0, 0, 1])))
+}
+
+/// N3 (spec 8.8, 8.11): a token that the authenticator refuses and a token that Rust refuses before the check (longer
+/// than 4096 bytes) each count one failure in class T for the address of the peer: the count is 2, exactly. The twin: a
+/// good token counts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wrong_token_counts_in_t() {
+    let app = app();
+    let data = private_dir();
+    let server = InProcess::start(app.path(), data.path(), &[BIND_HELLO], ListenerSettings::default()).await;
+    let throttle = server.throttle();
+    let key = loopback_key();
+    let good = token_for(data.path(), "carol");
+    let mut client = Client::connect(server.port()).await;
+    assert_eq!(client.line().await.as_deref(), Some("HELLO 127.0.0.1"));
+    client.send(&format!("AUTH {good}")).await;
+    assert_eq!(client.line().await, Some(format!("OK {}", test_id("carol"))));
+    assert_eq!(throttle.len(LimitClass::T, &key), 0, "a good token counts nothing");
+    client.send("AUTH bad").await;
+    assert_eq!(client.line().await.as_deref(), Some("NO"));
+    client.send(&format!("AUTH {}", "a".repeat(4097))).await;
+    assert_eq!(client.line().await.as_deref(), Some("NO"));
+    assert_eq!(throttle.len(LimitClass::T, &key), 1, "the address has a count in class T");
+    // The limit of class T is 30 failures: with a count of exactly 2, 27 more stay below it and the 28th reaches it.
+    for _ in 0..27 {
+        throttle.fail(LimitClass::T, &key);
+    }
+    assert!(throttle.check(LimitClass::T, &key).is_ok(), "the count was more than 2");
+    throttle.fail(LimitClass::T, &key);
+    assert!(throttle.check(LimitClass::T, &key).is_err(), "the count was less than 2");
+    client.send("QUIT").await;
+    assert_eq!(client.line().await.as_deref(), Some("BYE"));
+    server.stop().await;
+}
+
+/// A connection that the layer refused before the framed handler: the end of the stream with no byte.
+async fn refused(port: u16) {
+    let mut client = Client::connect(port).await;
+    assert_eq!(client.rest().await, b"", "a refused connection gets no byte");
+}
+
+/// A client that greets, then ends with `QUIT`; the wait ends when its handler ended (its place of the caps is free).
+async fn greet_and_quit(server: &InProcess, client: &mut Client, ended: &mut tokio::sync::watch::Receiver<u64>, count: u64) {
+    client.send("QUIT").await;
+    assert_eq!(client.line().await.as_deref(), Some("BYE"));
+    assert_eq!(client.rest().await, b"");
+    tokio::time::timeout(HANG_GUARD, ended.wait_for(|ended| *ended >= count)).await.expect("the handler ends").unwrap();
+    assert_eq!(server.counts().open, 0, "the place of the cap is free");
+}
+
+/// N8, the cap of the listener (spec test 9; plan Review Focus 6): with `listeners.maxConnections` 1, a second client
+/// reads the end of the stream with 0 bytes and the server code runs no call for it; the twin: after the first client
+/// closes, a new one gets `HELLO`. Then class L, through the binary's `AuthConnThrottle` (the auth throttle, whose budget
+/// for the address the test spends): refused with no byte; its twin is the client before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn caps_and_class_l_hold_for_a_js_listener() {
+    let app = app();
+    let data = private_dir();
+    let listeners = ListenerSettings { max_connections: 1, ..ListenerSettings::default() };
+    let server = InProcess::start(app.path(), data.path(), &[BIND_HELLO], listeners).await;
+    let handle = server.handle();
+    let mut ended = handle.ended();
+    let port = server.port();
+
+    let mut first = Client::connect(port).await;
+    assert_eq!(first.line().await.as_deref(), Some("HELLO 127.0.0.1"));
+    refused(port).await;
+    let counts = server.counts();
+    assert_eq!((counts.refused_open, counts.refused_peer, counts.accepted), (1, 0, 1), "{counts:?}");
+    assert_eq!(handle.connects(), 1, "the server code saw no call for the refused client");
+    greet_and_quit(&server, &mut first, &mut ended, 1).await;
+
+    let mut again = Client::connect(port).await;
+    assert_eq!(again.line().await.as_deref(), Some("HELLO 127.0.0.1"), "a new client gets a place after the first closed");
+    greet_and_quit(&server, &mut again, &mut ended, 2).await;
+    assert_eq!(handle.connects(), 2);
+
+    // Class L counts each connection that the caps admitted: spend the rest of the budget of the address.
+    let throttle = server.throttle();
+    for _ in 0..600 {
+        let _ = throttle.check(LimitClass::L, &loopback_key());
+    }
+    assert!(throttle.check(LimitClass::L, &loopback_key()).is_err(), "the budget of class L is spent");
+    refused(port).await;
+    let counts = server.counts();
+    assert_eq!((counts.refused_throttle, counts.refused_open, counts.accepted), (1, 1, 2), "{counts:?}");
+    assert_eq!(handle.connects(), 2, "the server code saw no call for the throttled client");
+    server.stop().await;
+}
+
+/// N8, the cap of one address: with `listeners.maxConnectionsPerAddress` 1, a second client of the address is refused
+/// with no byte and no call; the twin: after the first client closes, a new one gets `HELLO`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_address_cap_holds_for_a_js_listener() {
+    let app = app();
+    let data = private_dir();
+    let listeners = ListenerSettings { max_per_address: 1, ..ListenerSettings::default() };
+    let server = InProcess::start(app.path(), data.path(), &[BIND_HELLO], listeners).await;
+    let handle = server.handle();
+    let mut ended = handle.ended();
+    let port = server.port();
+
+    let mut first = Client::connect(port).await;
+    assert_eq!(first.line().await.as_deref(), Some("HELLO 127.0.0.1"));
+    refused(port).await;
+    let counts = server.counts();
+    assert_eq!((counts.refused_peer, counts.refused_open, counts.accepted), (1, 0, 1), "{counts:?}");
+    assert_eq!(handle.connects(), 1, "the server code saw no call for the refused client");
+    greet_and_quit(&server, &mut first, &mut ended, 1).await;
+
+    let mut again = Client::connect(port).await;
+    assert_eq!(again.line().await.as_deref(), Some("HELLO 127.0.0.1"), "a new client gets a place after the first closed");
+    greet_and_quit(&server, &mut again, &mut ended, 2).await;
+    server.stop().await;
+}
