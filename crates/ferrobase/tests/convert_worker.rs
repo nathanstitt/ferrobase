@@ -59,7 +59,8 @@ fn run_command(mut command: std::process::Command, stdin_bytes: &[u8]) -> Run {
         Ok(output) => output.expect("the worker ends"),
         Err(_) => {
             // `kill` ends the worker, and so the thread that waits for it.
-            let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
+            let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a process id fits in i32"));
+            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
             panic!("the worker did not end within {HANG_GUARD:?}: a limit is missing");
         }
     };
@@ -256,13 +257,13 @@ fn the_worker_has_three_descriptors_and_no_env() {
     assert!(own.is_empty(), "variables: {names:?}");
 }
 
-// Linux only: macOS lets a shell lower no hard limit but the core size (`ulimit -H -t` gives EINVAL there).
-#[cfg(target_os = "linux")]
 #[test]
 fn a_limit_that_cannot_be_set_is_exit_3() {
-    // The hard CPU limit of 10 s is below the 60 s that the worker asks for, and a process cannot raise a hard limit.
+    // The limit of 10 s (soft and hard) is below the 60 s that the worker asks for, and a process cannot raise a hard
+    // limit. The test assumes a user who is not root (root can raise it); the CI runners are not root. The `&&` stops
+    // the exec when the `ulimit` fails, so the worker never runs with no limit.
     let mut command = std::process::Command::new("/bin/sh");
-    command.args(["-c", "ulimit -H -t 10; exec \"$0\" convert-worker --memory-mb 1024 --cpu-ms 60000", env!("CARGO_BIN_EXE_ferrobase")]);
+    command.args(["-c", "ulimit -t 10 && exec \"$0\" convert-worker --memory-mb 1024 --cpu-ms 60000", env!("CARGO_BIN_EXE_ferrobase")]);
     let run = run_command(command, &request_bytes(Op::TestEnv, None));
     assert_eq!(run.status.code(), Some(3), "status: {:?}", run.status);
     assert!(run.answer.is_none(), "no request is read: {:?}", run.answer);
