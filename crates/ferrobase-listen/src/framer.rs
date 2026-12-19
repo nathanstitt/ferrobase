@@ -285,6 +285,40 @@ mod tests {
     }
 
     #[test]
+    fn f10_until_over_several_pushes_keeps_its_scan_state() {
+        let mut f = framer();
+        f.set_next(NextFrame::Until(b".".to_vec()));
+        for part in [&b"a\n"[..], b".", b"\r"] {
+            f.push(part);
+            assert_eq!(f.next_frame(), FrameEvent::NeedMore);
+        }
+        f.push(b"\n");
+        assert_eq!(f.next_frame(), frame(b"a\n"));
+        assert_eq!(f.held(), 0);
+    }
+
+    #[test]
+    fn f11_until_from_one_byte_pushes_then_a_line() {
+        let mut f = framer();
+        f.set_next(NextFrame::Until(b".".to_vec()));
+        let input = b"ab\n...\ncd\r\n.\r\nNEXT\n";
+        let end = input.len() - b"NEXT\n".len();
+        for byte in &input[..end - 1] {
+            f.push(&[*byte]);
+            assert_eq!(f.next_frame(), FrameEvent::NeedMore);
+        }
+        f.push(&input[end - 1..end]);
+        assert_eq!(f.next_frame(), frame(b"ab\n...\ncd\r\n"));
+        f.set_next(NextFrame::Line);
+        for byte in &input[end..input.len() - 1] {
+            f.push(&[*byte]);
+            assert_eq!(f.next_frame(), FrameEvent::NeedMore);
+        }
+        f.push(b"\n");
+        assert_eq!(f.next_frame(), frame(b"NEXT"));
+    }
+
+    #[test]
     fn f9_started_is_false_at_a_boundary_and_true_after_one_byte() {
         let mut f = framer();
         assert!(!f.started());
