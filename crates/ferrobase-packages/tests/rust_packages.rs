@@ -41,6 +41,7 @@ const DEMO: PackageDecl = PackageDecl {
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
     has_seed: false,
     client: None,
+    wrapped_tables: &[],
 };
 
 struct Demo;

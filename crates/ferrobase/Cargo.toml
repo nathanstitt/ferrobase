@@ -56,6 +56,11 @@ required-features = ["test-support"]
 name = "rust_groups"
 required-features = ["test-support"]
 
+# It runs `TestAuth` servers and `ferrobase-test serve` with the wrapped table of the test package `fbtest`.
+[[test]]
+name = "rust_sealed"
+required-features = ["test-support"]
+
 [dependencies]
 tracing.workspace = true
 # `json`: `serve --log-format json` (spec 12.2 item 7).

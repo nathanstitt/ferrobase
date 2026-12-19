@@ -24,10 +24,13 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
-use ferrobase_data::Database;
+use ferrobase_data::{Database, authorizer};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use rusqlite::OptionalExtension;
+use rusqlite::{
+    OptionalExtension,
+    hooks::{AuthAction, AuthContext},
+};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -126,14 +129,172 @@ fn key_bytes(value: &rusqlite::types::Value) -> AuthResult<Vec<u8>> {
     }
 }
 
-/// Opens each value of [`WRAPPED`] with `old` and seals it with `new`, in the transaction `tx`, and returns the count.
-/// Each statement text is built from the constants of [`WRAPPED`] only.
+/// The statements of one wrapped table of a Rust package (ruling 4 of plan mail-1b), from its decl
+/// (`ferrobase_packages::rust::wrapped_of`). The texts are static texts of the decl; each runs under a layer of the
+/// authorizer that lets it read and write `table` only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageWrapped {
+    /// The package: the package part of the label of its sub-key.
+    pub package: String,
+    /// The private table of the package.
+    pub table: &'static str,
+    /// The package label of the seal.
+    pub label: &'static str,
+    /// Gives `(key, aad, value)` for each sealed value.
+    pub select: &'static str,
+    /// Sets `?1` (the new value) where the key is `?2`.
+    pub update: &'static str,
+    /// Removes the sealed values (`secrets.reset`).
+    pub reset: &'static str,
+}
+
+/// The code at the start of the message of a refused statement of a wrapped table.
+const WRAPPED_SCOPE: &str = "wrapped_table";
+
+impl PackageWrapped {
+    /// The layer of a statement of this table: it reads and writes `table` only, and does nothing else (no other table,
+    /// no schema change, no pragma, no transaction). The message names the tables, never a value.
+    fn layer(&self) -> authorizer::Layer {
+        let (package, table) = (self.package.clone(), self.table);
+        Box::new(move |context: &AuthContext<'_>| {
+            let reached = match context.action {
+                AuthAction::Read { table_name, .. }
+                | AuthAction::Insert { table_name }
+                | AuthAction::Update { table_name, .. }
+                | AuthAction::Delete { table_name } => table_name,
+                AuthAction::Select | AuthAction::Function { .. } => return Ok(()),
+                _ => {
+                    return Err(format!(
+                        "{WRAPPED_SCOPE}: a statement of the table {table} of the package {package} can only read and write that table"
+                    ));
+                }
+            };
+            if reached.eq_ignore_ascii_case(table) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{WRAPPED_SCOPE}: a statement of the table {table} of the package {package} cannot read or write the table {reached}"
+                ))
+            }
+        })
+    }
+
+    /// Runs `work`, which prepares and runs the statements of this table, with [`PackageWrapped::layer`] on the stack of
+    /// this thread. A refusal of the layer wins over the result of `work`.
+    fn scoped<T>(&self, work: impl FnOnce() -> rusqlite::Result<T>) -> AuthResult<T> {
+        authorizer::clear_last_refusal();
+        let pushed = authorizer::push(self.layer());
+        let result = work();
+        drop(pushed);
+        match (authorizer::take_last_refusal(), result) {
+            (Some(message), _) => Err(AuthError::storage(message)),
+            (None, Ok(value)) => Ok(value),
+            (None, Err(error)) => Err(AuthError::storage(format!(
+                "the sealed values of the table {} of the package {} cannot be read or written: {error}",
+                self.table, self.package
+            ))),
+        }
+    }
+
+    /// The sub-key of this table under `master`.
+    fn key(&self, master: &MasterKey) -> AuthResult<WrapKey> {
+        master.package_wrap(&self.package, self.label).map_err(|error| {
+            AuthError::storage(format!("the sub-key of the table {} of the package {} cannot be made: {error}", self.table, self.package))
+        })
+    }
+}
+
+/// True when the table `table` exists (a package that is compiled in may not be installed).
+fn table_exists(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)", [table], |row| row.get(0))
+}
+
+/// Opens each value of the wrapped tables `packages` with `old` and seals it with `new`, in the transaction `tx`, and
+/// returns the count. A table that does not exist is skipped.
+fn rewrap_packages(tx: &rusqlite::Transaction<'_>, old: &MasterKey, new: &MasterKey, packages: &[PackageWrapped]) -> AuthResult<usize> {
+    let failed = |error: rusqlite::Error| AuthError::storage(format!("the wrapped tables cannot be read: {error}"));
+    let mut count = 0;
+    for wrapped in packages {
+        if !table_exists(tx, wrapped.table).map_err(failed)? {
+            continue;
+        }
+        let (old_key, new_key) = (wrapped.key(old)?, wrapped.key(new)?);
+        type Found = (rusqlite::types::Value, rusqlite::types::Value, Vec<u8>);
+        let rows: Vec<Found> = wrapped.scoped(|| {
+            let mut statement = tx.prepare(wrapped.select)?;
+            statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()
+        })?;
+        for (key, aad, sealed) in rows {
+            let aad = key_bytes(&aad)?;
+            // The message names the table and the package, never the key, the aad or the value of the row.
+            let plain = old_key.open(PACKAGE_TABLE, &aad, &sealed).map_err(|_| {
+                AuthError::storage(format!(
+                    "a sealed value of the table {} of the package {} does not open with the current master key",
+                    wrapped.table, wrapped.package
+                ))
+            })?;
+            let resealed = new_key.seal(PACKAGE_TABLE, &aad, &plain)?;
+            let changed = wrapped.scoped(|| tx.execute(wrapped.update, rusqlite::params![resealed, key]))?;
+            if changed != 1 {
+                return Err(AuthError::storage(format!(
+                    "the update of the table {} of the package {} changed {changed} rows for one sealed value",
+                    wrapped.table, wrapped.package
+                )));
+            }
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Runs the `reset` statement of each wrapped table of `packages` that exists, in the transaction `tx`.
 ///
 /// # Errors
 ///
-/// `storage` when a value does not open (it was changed, or another key sealed it), or on a database error. The
-/// caller then rolls the transaction back.
-pub fn rewrap_all(tx: &rusqlite::Transaction<'_>, old: &MasterKey, new: &MasterKey) -> AuthResult<usize> {
+/// `storage` when a statement is refused or fails.
+pub(crate) fn reset_packages(tx: &rusqlite::Transaction<'_>, packages: &[PackageWrapped]) -> AuthResult<()> {
+    for wrapped in packages {
+        if table_exists(tx, wrapped.table).map_err(|error| AuthError::storage(format!("the wrapped tables cannot be read: {error}")))? {
+            wrapped.scoped(|| tx.execute(wrapped.reset, []))?;
+        }
+    }
+    Ok(())
+}
+
+/// True when a wrapped table of `packages` exists and its `select` gives a row.
+fn has_package_rows(conn: &rusqlite::Connection, packages: &[PackageWrapped]) -> AuthResult<bool> {
+    for wrapped in packages {
+        if !table_exists(conn, wrapped.table).map_err(|error| AuthError::storage(format!("the wrapped tables cannot be read: {error}")))? {
+            continue;
+        }
+        let found = wrapped.scoped(|| {
+            let mut statement = conn.prepare(wrapped.select)?;
+            let mut rows = statement.query([])?;
+            let found = rows.next()?.is_some();
+            Ok(found)
+        })?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Opens each value of [`WRAPPED`] with `old` and seals it with `new`, then each value of the wrapped tables of the
+/// packages `packages` (ruling 5 of plan mail-1b), in the transaction `tx`, and returns the count. Each statement text
+/// of a core row is built from the constants of [`WRAPPED`] only; each of a package is a static text of its decl.
+///
+/// # Errors
+///
+/// `storage` when a value does not open (it was changed, or another key sealed it), when the layer of a wrapped table
+/// refuses a statement, or on a database error. The caller then rolls the transaction back.
+pub fn rewrap_all(tx: &rusqlite::Transaction<'_>, old: &MasterKey, new: &MasterKey, packages: &[PackageWrapped]) -> AuthResult<usize> {
+    let core = rewrap_core(tx, old, new)?;
+    Ok(core + rewrap_packages(tx, old, new, packages)?)
+}
+
+/// [`rewrap_all`] for the rows of [`WRAPPED`].
+fn rewrap_core(tx: &rusqlite::Transaction<'_>, old: &MasterKey, new: &MasterKey) -> AuthResult<usize> {
     let failed = |error: rusqlite::Error| AuthError::storage(format!("the wrapped values cannot be read or written: {error}"));
     let mut count = 0;
     for wrapped in WRAPPED {
@@ -938,9 +1099,10 @@ impl MasterKey {
     /// `storage`, with a message that names the variable or the file, when the variable is not base64url of 32 bytes,
     /// or the file is a link, is not a file, does not have mode 0600, belongs to another user, cannot be read, or does
     /// not hold 32 bytes; or when the file is missing and the database holds keyed rows (the message says to restore the
-    /// file, and names `reset-secrets` as the last resort). No file is made or changed then.
-    pub fn load(data: &Path, env: &EnvValues) -> AuthResult<(MasterKey, KeySource)> {
-        Self::load_with(data, env, false)
+    /// file, and names `reset-secrets` as the last resort). No file is made or changed then. A sealed value in a wrapped
+    /// table of `packages` (the compiled-in Rust packages) is a keyed row (ruling 5 of plan mail-1b).
+    pub fn load(data: &Path, env: &EnvValues, packages: &[PackageWrapped]) -> AuthResult<(MasterKey, KeySource)> {
+        Self::load_with(data, env, false, packages)
     }
 
     /// As [`MasterKey::load`], for a command that does not hold the lock of the data directory (the CLI with no
@@ -950,11 +1112,11 @@ impl MasterKey {
     /// # Errors
     ///
     /// As [`MasterKey::load`], and `storage` when it would make the key file while a server holds the directory.
-    pub fn load_offline(data: &Path, env: &EnvValues) -> AuthResult<(MasterKey, KeySource)> {
-        Self::load_with(data, env, true)
+    pub fn load_offline(data: &Path, env: &EnvValues, packages: &[PackageWrapped]) -> AuthResult<(MasterKey, KeySource)> {
+        Self::load_with(data, env, true, packages)
     }
 
-    fn load_with(data: &Path, env: &EnvValues, offline: bool) -> AuthResult<(MasterKey, KeySource)> {
+    fn load_with(data: &Path, env: &EnvValues, offline: bool, packages: &[PackageWrapped]) -> AuthResult<(MasterKey, KeySource)> {
         if let Some(found) = key_of_env(env)? {
             return Ok(found);
         }
@@ -985,7 +1147,7 @@ impl MasterKey {
                 };
                 // A database with keyed rows is bound to the key that is gone (a backup restored without its key
                 // file): a new key would not open them, so none is made.
-                if database_has_keyed_rows(data)? {
+                if database_has_keyed_rows(data, packages)? {
                     return Err(missing_key_file(&path));
                 }
                 let key = Zeroizing::new(random::bytes::<32>()?);
@@ -1184,13 +1346,14 @@ impl fmt::Display for BindError {
 /// The directory of the database in the data directory, as the binary opens it.
 pub(crate) const DATABASE_DIR: &str = "db";
 
-/// True when the database of the data directory `data` exists and has a row in a table of [`KEYED_TABLES`]. At a start
-/// the database is not open yet, so it is read with a connection of its own, which writes nothing (`query_only`).
+/// True when the database of the data directory `data` exists and has a row in a table of [`KEYED_TABLES`], or a sealed
+/// value in a wrapped table of `packages` (ruling 5 of plan mail-1b). At a start the database is not open yet, so it is
+/// read with a connection of its own, which writes nothing (`query_only`).
 ///
 /// # Errors
 ///
-/// `storage` when the database exists and cannot be read.
-fn database_has_keyed_rows(data: &Path) -> AuthResult<bool> {
+/// `storage` when the database exists and cannot be read, or the layer of a wrapped table refuses its `select`.
+fn database_has_keyed_rows(data: &Path, packages: &[PackageWrapped]) -> AuthResult<bool> {
     let file = ferrobase_data::database_file(&data.join(DATABASE_DIR));
     let failed = |error: &dyn fmt::Display| {
         AuthError::storage(format!("the database {} cannot be read to check for wrapped secrets: {error}", file.display()))
@@ -1204,7 +1367,10 @@ fn database_has_keyed_rows(data: &Path) -> AuthResult<bool> {
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = ferrobase_data::connection::open_with_flags(&file, flags).map_err(|error| failed(&error))?;
     conn.execute_batch("PRAGMA query_only = ON").map_err(|error| failed(&error))?;
-    has_keyed_rows(&conn).map_err(|error| failed(&error))
+    if has_keyed_rows(&conn).map_err(|error| failed(&error))? {
+        return Ok(true);
+    }
+    has_package_rows(&conn, packages).map_err(|error| failed(&error.message))
 }
 
 /// The refusal of a start whose key file is gone while the database holds keyed rows: restore the file first;

@@ -1,0 +1,296 @@
+//! The wrapped tables of a Rust package (plan mail-1b, Task 2): the private table `_fbtest_sealed` of the test package
+//! `fbtest` holds values sealed with its package key (label `sealed`). A master key rotation seals them again,
+//! `secrets.reset` clears them, and a start with no key file stops when one is there.
+//!
+//! W1, W2 and W5 run on a `TestAuth` server: the row is sealed with `Auth::package_seal` and written with full
+//! authority (Task 3 gives the route of `fbtest` that seals with `cx.seal()`). W1's second part, W3 and W4 run on
+//! `ferrobase-test serve` and its CLI, so that the binary gives the decls of its packages to each start path.
+//!
+//! Test rules: no sleep, no poll, no time bound, no random input. No failure message holds a value, a MAC or key bytes.
+#[allow(dead_code, reason = "this binary uses a part of the helpers")]
+mod common;
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::sync::Arc;
+
+use common::{PUBLIC_URL, Server, example_copy, exit_output, ferrobase, ferrobase_test, private_dir, start_command};
+use ferrobase_auth::secrets::{EnvValues, MasterKey};
+use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
+use ferrobase_data::WriteError;
+use ferrobase_packages::rust::{PackageDecl, WrappedTable, compile_rust, wrapped_of};
+use ferrobase_pkg_fbtest::{DECL, SEALED};
+use serde_json::{Value, json};
+
+/// The plain value of each sealed row.
+const PLAIN: &[u8] = b"the plain value of a sealed row";
+
+/// The table text of the associated data of a package seal (`associated("pkg", aad)`, ruling 3).
+const PACKAGE_TABLE: &str = "pkg";
+
+/// The table of `0004_sealed.sql`, for a `TestAuth` server (which runs no package migration).
+const SEALED_TABLE: &str = "CREATE TABLE _fbtest_sealed (id TEXT PRIMARY KEY NOT NULL, aad BLOB NOT NULL, value BLOB) STRICT";
+
+/// A row of `_fbtest_sealed`: id, aad, value.
+type SealedRow = (String, Vec<u8>, Option<Vec<u8>>);
+
+/// A `TestAuth` server with the table `_fbtest_sealed` and the wrapped tables `tables`.
+async fn sealed_server(tables: Vec<ferrobase_auth::secrets::PackageWrapped>) -> TestAuth {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    auth.database().with_writer(|conn| conn.execute_batch(SEALED_TABLE)).expect("the writer").expect("the table");
+    auth.auth().set_package_wrapped(tables);
+    auth
+}
+
+/// Seals [`PLAIN`] for the row `id` with `Auth::package_seal`, and writes the row with full authority.
+fn put(auth: &TestAuth, id: &str, aad: &[u8]) {
+    let sealed = auth.auth().package_seal("fbtest", "sealed", aad, PLAIN).expect("a seal");
+    let (id, aad) = (id.to_string(), aad.to_vec());
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("INSERT INTO _fbtest_sealed (id, aad, value) VALUES (?1, ?2, ?3)", rusqlite::params![id, aad, sealed])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("the row");
+}
+
+/// The rows of `_fbtest_sealed`, by id.
+fn rows(auth: &TestAuth) -> Vec<SealedRow> {
+    auth.database()
+        .with_writer(|conn| {
+            conn.prepare("SELECT id, aad, value FROM _fbtest_sealed ORDER BY id")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<SealedRow>>>()
+        })
+        .expect("the writer")
+        .expect("the rows")
+}
+
+/// True when `sealed` opens to [`PLAIN`] with the package key of `master` and `aad`.
+fn opens(master: &MasterKey, aad: &[u8], sealed: &[u8]) -> bool {
+    let key = master.package_wrap("fbtest", "sealed").expect("the sub-key");
+    key.open(PACKAGE_TABLE, aad, sealed).is_ok_and(|plain| plain.as_slice() == PLAIN)
+}
+
+async fn rotate(auth: &TestAuth) -> Value {
+    auth.control(&json!({"v": 1, "op": "key.rotate_master"})).await
+}
+
+/// W1 `a_rotation_seals_package_values_again`: after the op `key.rotate_master`, each sealed value opens with the new
+/// master key and not with the old one.
+#[tokio::test]
+async fn a_rotation_seals_package_values_again() {
+    let auth = sealed_server(wrapped_of(&DECL)).await;
+    put(&auth, "s1", b"aad-1");
+    put(&auth, "s2", b"aad-2");
+    let old = auth.auth().master();
+    let before = rows(&auth);
+    assert_eq!(before.len(), 2);
+    for (id, aad, value) in &before {
+        assert!(opens(&old, aad, value.as_deref().expect("a value")), "{id}: the positive control: the value opens with the old key");
+    }
+    let answer = rotate(&auth).await;
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert!(answer["result"]["rewrapped"].as_u64().is_some_and(|count| count >= 3), "the core rows and the two package rows: {answer}");
+    let new = auth.auth().master();
+    assert!(!Arc::ptr_eq(&old, &new), "a new master key");
+    let after = rows(&auth);
+    assert_eq!(after.len(), 2);
+    for (id, aad, value) in &after {
+        let value = value.as_deref().expect("a value");
+        assert!(opens(&new, aad, value), "{id}: the value opens with the new key");
+        assert!(!opens(&old, aad, value), "{id}: the value does not open with the old key");
+        let opened = auth.auth().package_open("fbtest", "sealed", aad, value);
+        assert!(matches!(&opened, Ok(plain) if plain.as_slice() == PLAIN), "{id}: Auth::package_open opens it");
+    }
+}
+
+/// W2 `a_value_that_does_not_open_stops_the_rotation`: one changed byte in a sealed value: the rotation fails, rolls
+/// back, and each row keeps its bytes; the key stays.
+#[tokio::test]
+async fn a_value_that_does_not_open_stops_the_rotation() {
+    let auth = sealed_server(wrapped_of(&DECL)).await;
+    put(&auth, "s1", b"aad-1");
+    put(&auth, "s2", b"aad-2");
+    auth.database()
+        .system_write(Vec::new(), |tx| {
+            let mut value: Vec<u8> = tx.query_row("SELECT value FROM _fbtest_sealed WHERE id = 's2'", [], |row| row.get(0))?;
+            value[30] ^= 1;
+            tx.execute("UPDATE _fbtest_sealed SET value = ?1 WHERE id = 's2'", [value])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("one changed byte");
+    let old = auth.auth().master();
+    let key_file = auth.data_dir().join("secret.key");
+    let (before, key_before) = (rows(&auth), std::fs::read(&key_file).expect("the key file"));
+    let answer = rotate(&auth).await;
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["error"]["code"], "storage", "{answer}");
+    let message = answer["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("_fbtest_sealed") && message.contains("does not open"), "{message}");
+    assert!(!message.contains(std::str::from_utf8(PLAIN).expect("text")), "the message holds no value");
+    assert!(rows(&auth) == before, "each row keeps its bytes");
+    assert!(std::fs::read(&key_file).expect("the key file") == key_before, "the key file did not change");
+    assert!(!auth.data_dir().join("secret.key.new").exists(), "no new key file stays");
+    assert!(Arc::ptr_eq(&old, &auth.auth().master()), "the master key did not change");
+    let (_, aad, value) = &rows(&auth)[0];
+    assert!(opens(&old, aad, value.as_deref().expect("a value")), "the row that was not changed opens with the key");
+}
+
+/// The wrapped table of a probe decl: its `select` names `_fbtest_sealed` first, so `compile_rust` passes it, and joins
+/// `users`, which the layer of the statement refuses.
+const JOINED: WrappedTable = WrappedTable {
+    select: "SELECT s.id, s.aad, s.value FROM _fbtest_sealed s JOIN users u ON u.id = s.id WHERE s.value IS NOT NULL",
+    ..SEALED
+};
+
+/// `fbtest` with the wrapped table [`JOINED`].
+const JOIN_PROBE: PackageDecl = PackageDecl { wrapped_tables: &[JOINED], ..DECL };
+
+/// W5 `a_statement_reaches_its_table_only` (fact B2): a `select` that joins `users` fails with the error of the layer
+/// of the authorizer, inside the auth transaction of the rotation; the rotation rolls back and no row changes. The
+/// twin: the statements of the decl of `fbtest` pass.
+#[tokio::test]
+async fn a_statement_reaches_its_table_only() {
+    compile_rust(&JOIN_PROBE).expect("the probe passes the check of the decl");
+    let auth = sealed_server(wrapped_of(&JOIN_PROBE)).await;
+    let user = auth.make_user("member").await;
+    put(&auth, &user.id, b"aad-1");
+    let old = auth.auth().master();
+    let before = rows(&auth);
+    assert_eq!(before.len(), 1);
+    let answer = rotate(&auth).await;
+    assert_eq!(answer["ok"], false, "{answer}");
+    let message = answer["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("wrapped_table") && message.contains("users"), "the error of the layer: {message}");
+    assert!(rows(&auth) == before, "no row changed");
+    assert!(Arc::ptr_eq(&old, &auth.auth().master()), "the master key did not change");
+
+    auth.auth().set_package_wrapped(wrapped_of(&DECL));
+    let answer = rotate(&auth).await;
+    assert_eq!(answer["ok"], true, "the twin: the statements of fbtest pass: {answer}");
+    let (_, aad, value) = &rows(&auth)[0];
+    assert!(opens(&auth.auth().master(), aad, value.as_deref().expect("a value")), "the twin seals the row again");
+}
+
+/// The app of the example with `fbtest` installed.
+fn fbtest_app() -> tempfile::TempDir {
+    let app = example_copy();
+    let file = app.path().join("package.json");
+    let mut package: Value = serde_json::from_str(&std::fs::read_to_string(&file).expect("package.json")).expect("JSON");
+    package["ferrobase"]["packages"] = json!(["fbtest"]);
+    std::fs::write(file, package.to_string()).expect("package.json");
+    app
+}
+
+fn serve(app: &Path, data: &Path) -> std::process::Command {
+    let (app, data) = (app.to_str().expect("a path"), data.to_str().expect("a path"));
+    ferrobase_test(&["serve", "--app", app, "--data", data, "--port", "0", "--public-url", PUBLIC_URL])
+}
+
+fn start(app: &Path, data: &Path) -> Server {
+    start_command(&mut serve(app, data))
+}
+
+/// The JSON answer of `ferrobase auth <args> --json` on `data` (the test binary has no `auth` command; both binaries
+/// of this test build hold `fbtest`).
+fn cli(data: &Path, args: &[&str]) -> Value {
+    let mut command = ferrobase(&["auth"]);
+    command.args(args).args(["--data", data.to_str().expect("a path"), "--public-url", PUBLIC_URL, "--json"]);
+    let output = exit_output(&mut command);
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("not one JSON line; stderr {}", String::from_utf8_lossy(&output.stderr)))
+}
+
+/// A connection to the database of `data` with write access, while no server runs.
+fn database(data: &Path) -> rusqlite::Connection {
+    ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .expect("the database")
+}
+
+/// The value of the row `s1` of `_fbtest_sealed`, with its aad.
+fn sealed_row(data: &Path) -> (Vec<u8>, Option<Vec<u8>>) {
+    database(data)
+        .query_row("SELECT aad, value FROM _fbtest_sealed WHERE id = 's1'", [], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("the row s1")
+}
+
+/// The master key of the key file of `data`.
+fn key_of(data: &Path) -> MasterKey {
+    MasterKey::load(data, &EnvValues::default(), &[]).expect("the key file").0
+}
+
+/// W1, the binary: a rotation through the socket of a running server, then one with no server (the direct path),
+/// each seals the value again.
+#[test]
+fn a_cli_rotation_seals_package_values_again() {
+    let (app, data) = (fbtest_app(), private_dir());
+    drop(start(app.path(), data.path()));
+    let first = key_of(data.path());
+    let sealed = first.package_wrap("fbtest", "sealed").expect("the sub-key").seal(PACKAGE_TABLE, b"aad-1", PLAIN).expect("a seal");
+    database(data.path())
+        .execute("INSERT INTO _fbtest_sealed (id, aad, value) VALUES ('s1', x'6161642d31', ?1)", [sealed])
+        .expect("the row");
+    let server = start(app.path(), data.path());
+    let rotated = cli(data.path(), &["rotate-master-key"]);
+    assert_eq!(rotated["ok"], true, "{rotated}");
+    drop(server);
+    let second = key_of(data.path());
+    let (aad, value) = sealed_row(data.path());
+    let value = value.expect("a value");
+    assert!(opens(&second, &aad, &value), "the server sealed the value again");
+    assert!(!opens(&first, &aad, &value), "the old key does not open it");
+    let rotated = cli(data.path(), &["rotate-master-key"]);
+    assert_eq!(rotated["ok"], true, "{rotated}");
+    let third = key_of(data.path());
+    let (aad, value) = sealed_row(data.path());
+    let value = value.expect("a value");
+    assert!(opens(&third, &aad, &value), "the direct path sealed the value again");
+    assert!(!opens(&second, &aad, &value), "the key of before does not open it");
+}
+
+/// The statements that empty each core table of keyed rows, so that only the package row binds the key.
+const NO_CORE_KEYED_ROWS: &str = "DELETE FROM _signing_keys; DELETE FROM _totp; DELETE FROM _oauth_providers; \
+     DELETE FROM _oauth_flows; DELETE FROM _pending; DELETE FROM _otp; DELETE FROM _secrets; DELETE FROM _tls_certs; \
+     DELETE FROM _acme_accounts;";
+
+/// W3 `reset_clears_package_values`: `secrets.reset` sets `value` to NULL in `_fbtest_sealed`.
+#[test]
+fn reset_clears_package_values() {
+    let (app, data) = (fbtest_app(), private_dir());
+    drop(start(app.path(), data.path()));
+    database(data.path()).execute_batch("INSERT INTO _fbtest_sealed (id, aad, value) VALUES ('s1', x'01', x'02')").expect("the row");
+    assert!(sealed_row(data.path()).1.is_some(), "the positive control: the row has a value");
+    // A key that does not fit the database: the key is lost, so the reset runs.
+    let key_file = data.path().join("secret.key");
+    std::fs::write(&key_file, [7_u8; 32]).expect("the key file");
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).expect("mode 0600");
+    let reset = cli(data.path(), &["reset-secrets", "--yes"]);
+    assert_eq!(reset["ok"], true, "{reset}");
+    assert!(sealed_row(data.path()).1.is_none(), "the reset cleared the value");
+}
+
+/// W4 `a_sealed_value_needs_the_key_file` (fact B6): with a sealed value and no `secret.key`, a start stops with the
+/// message of the keyed rows and makes no key; with no sealed value the start makes a key (the twin).
+#[test]
+fn a_sealed_value_needs_the_key_file() {
+    let (app, data) = (fbtest_app(), private_dir());
+    drop(start(app.path(), data.path()));
+    database(data.path())
+        .execute_batch(NO_CORE_KEYED_ROWS)
+        .and_then(|()| database(data.path()).execute_batch("INSERT INTO _fbtest_sealed (id, aad, value) VALUES ('s1', x'01', x'02')"))
+        .expect("only the package row");
+    let key_file = data.path().join("secret.key");
+    std::fs::remove_file(&key_file).expect("remove the key file");
+    let output = exit_output(&mut serve(app.path(), data.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the start stops");
+    assert!(stderr.contains("is missing") && stderr.contains("reset-secrets"), "the message of the keyed rows: {stderr}");
+    assert!(!key_file.exists(), "no key file was made");
+    // The key check of the lost key goes too: with no keyed row, the database is not bound to a key.
+    database(data.path())
+        .execute_batch("UPDATE _fbtest_sealed SET value = NULL; DELETE FROM _meta WHERE key = 'auth_key_check';")
+        .expect("no sealed value");
+    drop(start(app.path(), data.path()));
+    assert!(key_file.exists(), "the twin: with no sealed value the start makes a key");
+}

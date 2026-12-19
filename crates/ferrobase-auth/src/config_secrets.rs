@@ -416,7 +416,9 @@ pub fn stored_secret_offline(data: &Path, env: &EnvValues, key: &str) -> AuthRes
     let sealed: Option<Vec<u8>> =
         conn.query_row("SELECT value FROM _secrets WHERE key = ?1", [key], |row| row.get(0)).optional().map_err(|error| failed(&error))?;
     let Some(sealed) = sealed else { return Ok(None) };
-    let (master, _) = crate::secrets::MasterKey::load_offline(data, env)?;
+    // The `_secrets` row is a keyed row, so no key file is made here: the wrapped tables of the packages do not change
+    // the answer.
+    let (master, _) = crate::secrets::MasterKey::load_offline(data, env, &[])?;
     let plain = master.wrap_key(WrapLabel::ConfigSecret).open(TABLE, key.as_bytes(), &sealed).map_err(|_| does_not_open(key))?;
     text_of(plain, key).map(Some)
 }
@@ -445,7 +447,7 @@ pub fn list_offline_for(data: &Path, keys: &[impl AsRef<str>]) -> AuthResult<Vec
 #[allow(clippy::expect_used, reason = "a helper of the tests")]
 pub fn stored_value_for_tests(data: &Path, key: &str) -> Zeroizing<String> {
     let env = EnvValues::new(BTreeMap::new(), BTreeMap::new());
-    let (master, _) = crate::secrets::MasterKey::load_offline(data, &env).expect("the master key");
+    let (master, _) = crate::secrets::MasterKey::load_offline(data, &env, &[]).expect("the master key");
     let file = ferrobase_data::database_file(&data.join(crate::secrets::DATABASE_DIR));
     // No `no_follow`: the data directory of this command may sit behind a link.
     let conn = ferrobase_data::connection::open_unchanged(&file, false).expect("the database");

@@ -849,6 +849,7 @@ mod tests {
             capabilities: CapabilitiesDecl { fetch: &[], sql: false },
             has_seed: false,
             client: None,
+            wrapped_tables: &[],
         }
     }
 

@@ -839,8 +839,10 @@ async fn reset_directly(common: &Common) -> anyhow::Result<Value> {
     // No `Auth` here (the key is lost): the user changes that are left stay in their table for the next start, and the
     // reset ends each session, which is more than any of them asks (review 15, item 1).
     let database = open_database(data, &settings.manager_roles, Box::new(|_| {}))?;
+    // The sealed values of the Rust packages go too (ruling 5 of plan mail-1b).
+    let wrapped = crate::rust_packages::wrapped_tables()?;
     // The op's code goes to the answer: `invalid_request` for a key that fits (review 12, item 8).
-    match ferrobase_auth::ops::reset_secrets(data, &database, &SystemTimer) {
+    match ferrobase_auth::ops::reset_secrets(data, &database, &SystemTimer, &wrapped) {
         Ok(deleted) => Ok(json!({"ok": true, "result": {"secretsDeleted": deleted}})),
         Err(error) => Ok(failure(error.code, &error.message)),
     }
@@ -946,7 +948,8 @@ fn open_direct_parts(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Resul
         Err(answer) => return Ok(Err(answer)),
     };
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
-    let (master, source) = MasterKey::load(data, &env).map_err(|error| anyhow::anyhow!(error.message))?;
+    let wrapped = crate::rust_packages::wrapped_tables()?;
+    let (master, source) = MasterKey::load(data, &env, &wrapped).map_err(|error| anyhow::anyhow!(error.message))?;
     // The env stays until `AuthParts` is built: the secrets service keeps the values of the secret keys.
     let secret_keys = inputs.secret_keys.clone();
     // The user changes that a stop left, and those of this command, reach the same handler as in `serve` (review 15,
@@ -971,6 +974,7 @@ fn open_direct_parts(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Resul
         env,
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
+    auth.set_package_wrapped(wrapped);
     user_changes.attach(&auth).map_err(|error| anyhow::anyhow!(error.message))?;
     Ok(Ok((auth, user_changes)))
 }

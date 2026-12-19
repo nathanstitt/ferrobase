@@ -638,7 +638,7 @@ async fn secrets_reset_removes_them() {
     }
     {
         let (db, clock) = stopped.open_database();
-        ferrobase_auth::ops::reset_secrets(stopped.data_dir(), &db, &clock).expect("the reset");
+        ferrobase_auth::ops::reset_secrets(stopped.data_dir(), &db, &clock, &[]).expect("the reset");
         let user = alice.id.clone();
         let (rows, marked, waiting): (i64, i64, i64) = db
             .auth_read(move |conn| {

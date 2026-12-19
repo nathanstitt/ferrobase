@@ -45,7 +45,7 @@ fn data_dir(bound_to: Option<u8>) -> (tempfile::TempDir, PathBuf) {
     let database = Database::open(&db_dir, Schema::default(), Options::default()).expect("open the database");
     database.with_writer(|conn| conn.execute_batch(SIGNING_KEYS)).expect("the writer").expect("make _signing_keys");
     if let Some(byte) = bound_to {
-        let (key, _) = MasterKey::load(dir.path(), &env_of(Some(&key_text(byte)))).expect("a key");
+        let (key, _) = MasterKey::load(dir.path(), &env_of(Some(&key_text(byte))), &[]).expect("a key");
         let clock = Arc::new(TestClock::at(1_000_000_000_000));
         SigningKeys::load(&database, &key, clock).expect("the first signing key binds the key");
         // The wrapped secret of the database is a TOTP row; the signing key only made the check value.

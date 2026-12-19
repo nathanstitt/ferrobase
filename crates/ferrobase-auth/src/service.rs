@@ -276,6 +276,8 @@ pub struct Auth {
     master: RwLock<Arc<MasterKey>>,
     /// The key operations (`key.rotate`, `key.rotate_master`) run one at a time.
     pub(crate) key_ops: Mutex<()>,
+    /// The wrapped tables of the Rust packages (ruling 5 of plan mail-1b), which a master key rotation seals again.
+    package_wrapped: RwLock<Arc<[crate::secrets::PackageWrapped]>>,
     pub(crate) timer: Arc<dyn Timer>,
     pub(crate) mailer: Arc<dyn Mailer>,
     pub(crate) templates: Arc<ferrobase_mail::templates::Templates>,
@@ -433,6 +435,7 @@ impl Auth {
             settings: Arc::new(settings),
             master: RwLock::new(Arc::new(master)),
             key_ops: Mutex::default(),
+            package_wrapped: RwLock::new(Arc::from(Vec::new())),
             timer,
             mailer,
             templates,
@@ -600,6 +603,17 @@ impl Auth {
     #[must_use]
     pub fn master(&self) -> Arc<MasterKey> {
         self.master.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Gives the service the wrapped tables of the Rust packages of the binary (ruling 5 of plan mail-1b): a master key
+    /// rotation seals their values again. The binary calls it after [`Auth::open`], before the server listens.
+    pub fn set_package_wrapped(&self, tables: Vec<crate::secrets::PackageWrapped>) {
+        *self.package_wrapped.write().unwrap_or_else(PoisonError::into_inner) = Arc::from(tables);
+    }
+
+    /// The wrapped tables of the Rust packages that [`Auth::set_package_wrapped`] gave.
+    pub(crate) fn package_wrapped(&self) -> Arc<[crate::secrets::PackageWrapped]> {
+        self.package_wrapped.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Puts `new` in place of the master key and its sub-keys, in one step (spec 10).

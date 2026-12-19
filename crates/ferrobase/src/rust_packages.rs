@@ -14,6 +14,18 @@ pub fn compiled_in() -> Result<RustPackages, ManifestError> {
     RustPackages::new(packages())
 }
 
+/// The wrapped tables of the Rust packages that this binary holds (ruling 5 of plan mail-1b): a start reads them before
+/// it loads the master key, so that a sealed value of a package is a keyed row; the auth service seals them again at a
+/// master key rotation, and `reset-secrets` removes them. A package that is not installed has no table, and is skipped
+/// then.
+///
+/// # Errors
+/// A decl that fails its check (a bug of the binary).
+pub fn wrapped_tables() -> Result<Vec<ferrobase_auth::secrets::PackageWrapped>, ManifestError> {
+    let list = compiled_in()?;
+    Ok(list.names().filter_map(|name| list.find(name)).flat_map(|package| ferrobase_packages::rust::wrapped_of(package.decl())).collect())
+}
+
 /// One statement for each package, under its feature (an attribute on an expression is not stable). A statement rebinds
 /// the list, so a build with no package has no `mut` that it does not use.
 fn packages() -> Vec<Arc<dyn RustPackage>> {

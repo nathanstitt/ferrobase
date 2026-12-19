@@ -28,6 +28,7 @@ use ferrobase_packages::manifest::ConfigType;
 use ferrobase_packages::package_rpc::RustFunction;
 use ferrobase_packages::rust::{
     CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl, SettingsDecl,
+    WrappedTable,
 };
 use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, PackagePool, RustPackage, SeedContext};
 use ferrobase_packages::shared_path::SharedPath;
@@ -76,8 +77,9 @@ pub const DECL: PackageDecl = PackageDecl {
         EmbeddedMigration { name: "0001_items.sql", sql: include_str!("../migrations/0001_items.sql") },
         EmbeddedMigration { name: "0002_tokens.sql", sql: include_str!("../migrations/0002_tokens.sql") },
         EmbeddedMigration { name: "0003_shared.sql", sql: include_str!("../migrations/0003_shared.sql") },
+        EmbeddedMigration { name: "0004_sealed.sql", sql: include_str!("../migrations/0004_sealed.sql") },
     ],
-    private_tables: &["_fbtest_tokens"],
+    private_tables: &["_fbtest_tokens", "_fbtest_sealed"],
     registries: &[ECHO, LABELS],
     config: &[
         KeyDecl {
@@ -110,6 +112,17 @@ pub const DECL: PackageDecl = PackageDecl {
     has_seed: true,
     // The nine test files that install `fbtest` need no companion (ruling 40 of plan 4e): `fbclient` has the client part.
     client: None,
+    wrapped_tables: &[SEALED],
+};
+
+/// The wrapped table `_fbtest_sealed` (ruling 17 of plan mail-1b): each value is sealed with the package label `sealed`
+/// and the `aad` of its row, so a master key rotation seals it again.
+pub const SEALED: WrappedTable = WrappedTable {
+    table: "_fbtest_sealed",
+    label: "sealed",
+    select: "SELECT id, aad, value FROM _fbtest_sealed WHERE value IS NOT NULL",
+    update: "UPDATE _fbtest_sealed SET value = ?1 WHERE id = ?2",
+    reset: "UPDATE _fbtest_sealed SET value = NULL",
 };
 
 /// The declaration of `fbputprobe`: a package with a seed that tries to put a row that a user made (plan 4d, U5).
@@ -128,6 +141,8 @@ pub const PUT_PROBE_DECL: PackageDecl = PackageDecl {
     top_level_paths: &[],
     // Said here, not only inherited: each probe that copies this decl with `..` must have no client part (ruling 40).
     client: None,
+    // A probe has no private table, so it has no wrapped table.
+    wrapped_tables: &[],
     ..DECL
 };
 

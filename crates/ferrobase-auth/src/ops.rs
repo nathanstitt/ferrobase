@@ -26,7 +26,7 @@ use crate::{
     names,
     password::{UserNames, Verified},
     random,
-    secrets::MasterKey,
+    secrets::{MasterKey, PackageWrapped},
     service::{Actor, Auth, Request, SessionAnswer, UserView},
     sessions::{Ended, Grant, NewSession, Which, storage, user_row},
     settings::OrgSettings,
@@ -1093,7 +1093,7 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
         if !Arc::ptr_eq(&service.master(), &old) {
             return Err(WriteError::Storage("the master key changed during the rotation".into()));
         }
-        let rewrapped = crate::secrets::rewrap_all(tx, &old, &sealed_by).map_err(failed)?;
+        let rewrapped = crate::secrets::rewrap_all(tx, &old, &sealed_by, &service.package_wrapped()).map_err(failed)?;
         tx.execute("UPDATE _sessions SET grace_pair = NULL WHERE grace_pair IS NOT NULL", [])?;
         // The sub-key of the app passwords changes, so no stored MAC can match again (plan dav-1a, ruling 14): each row
         // goes, as a change that the clients see, and the trigger revokes each secret. A silent refusal of each device
@@ -1152,7 +1152,7 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
 /// `invalid_request` when `secret.key` holds a key that fits the check value (review 12, item 8: the key is not lost),
 /// or holds the marker of a rotation with `--to-env` (review 13, item 2: the key is in `FERROBASE_SECRET_KEY`);
 /// `storage` when the database or a file cannot be written. Nothing changes then.
-pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock) -> AuthResult<Vec<String>> {
+pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock, packages: &[PackageWrapped]) -> AuthResult<Vec<String>> {
     if crate::secrets::key_file_is_env_marker(data) {
         return Err(invalid_request(
             "secret.key holds the marker of a rotation with --to-env: the master key is not lost, it is in the variable \
@@ -1172,6 +1172,7 @@ pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock) -> AuthResul
     crate::secrets::write_new_key_file(data, &bytes)?;
     let (now, sealed_by) = (clock.now_ms(), new.clone());
     let actor = Actor::Cli { uid: crate::control::own_uid() };
+    let packages = packages.to_vec();
     let committed = db.system_write(Vec::new(), move |tx| {
         let failed = |error: AuthError| WriteError::Storage(error.message);
         // The keys only, never a value; read in this transaction, before the delete.
@@ -1181,6 +1182,8 @@ pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock) -> AuthResul
             // The table name is a constant of the secrets module.
             tx.execute(&format!("DELETE FROM \"{table}\""), [])?;
         }
+        // The sealed values of the Rust packages (ruling 5 of plan mail-1b): each `reset` of a decl, under its layer.
+        crate::secrets::reset_packages(tx, &packages).map_err(failed)?;
         tx.execute("DELETE FROM _recovery_codes", [])?;
         // As in a master key rotation (plan dav-1a, ruling 14): no stored MAC of an app password can match the new key.
         // The trigger revokes each secret now; its change rows wait for the next start, which writes the events.

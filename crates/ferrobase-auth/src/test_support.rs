@@ -502,7 +502,7 @@ impl TestAuth {
         let process = env_key.iter().map(|key| (crate::secrets::SECRET_KEY_ENV.to_string(), key.clone())).collect();
         let env = EnvValues::new(process, Default::default());
         // As `serve`: the key source, then the crash window of a master key rotation (spec 10), then `Auth::open`.
-        let master = MasterKey::load(dir.path(), &env).and_then(|(master, source)| master.settle(dir.path(), &database, &source));
+        let master = MasterKey::load(dir.path(), &env, &[]).and_then(|(master, source)| master.settle(dir.path(), &database, &source));
         let master = match master {
             Ok(master) => master,
             Err(error) => {

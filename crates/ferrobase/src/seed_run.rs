@@ -210,8 +210,9 @@ pub(crate) fn off_the_workers<T>(work: impl FnOnce() -> T) -> T {
 
 /// The `AuthInputs` of a data directory: the master key as the directory and the env give it.
 pub(crate) fn auth_inputs_of(dir: &Path, settings: AuthSettings, env: EnvValues, secret_keys: Vec<String>) -> anyhow::Result<AuthInputs> {
-    let master = MasterKey::load(dir, &env).map_err(|error| anyhow!(error.message))?;
-    Ok(AuthInputs::new(dir, settings, env, secret_keys, master, Arc::new(ferrobase_sync::time::SystemTimer)))
+    let wrapped = crate::rust_packages::wrapped_tables()?;
+    let master = MasterKey::load(dir, &env, &wrapped).map_err(|error| anyhow!(error.message))?;
+    Ok(AuthInputs::new(dir, settings, env, secret_keys, master, wrapped, Arc::new(ferrobase_sync::time::SystemTimer)))
 }
 
 /// The settings of the backend of a fresh run, and the engine counts that its seed pool gets.
