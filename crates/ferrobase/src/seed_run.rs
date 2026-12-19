@@ -239,9 +239,12 @@ async fn fresh(
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
+    // A seed run is one start of its own: it has its own convert service, and none of a running server.
+    let convert = Arc::new(crate::convert_settings::service_of(settings.convert)?);
     let started = off_the_workers(|| {
         let opened = backend::open_backend(inputs, dir, &settings, pool, timer)?;
-        backend::finish_backend(opened, inputs, auth_inputs, &settings.files, &settings.mail, &settings.push, None)
+        let with = backend::ServiceSettings { files: &settings.files, mail: &settings.mail, push: &settings.push, convert: &convert };
+        backend::finish_backend(opened, inputs, auth_inputs, &with, None)
     })
     .map_err(backend::StartFailure::into_error)?;
     let services = Arc::new(AuthSeedServices::new(started.auth.clone(), started.database.clone(), &inputs.app));
@@ -1059,7 +1062,9 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     let report = if in_place {
         let defaults = Settings::default();
         let auth_inputs = auth_inputs_of(&dir, auth_settings, env_values, secret_keys)?;
-        let started = tokio::task::block_in_place(|| backend::start_backend_with(&inputs, &dir, &auth_inputs, &defaults, &counts, |_| {}))
+        let convert = Arc::new(crate::convert_settings::service_of(defaults.convert)?);
+        let started =
+            tokio::task::block_in_place(|| backend::start_backend_with(&inputs, &dir, &auth_inputs, &defaults, &counts, &convert, |_| {}))
             .map_err(backend::StartFailure::into_error)?;
         let handles = started.live_handles();
         let server_code = settings.server_code.clone();

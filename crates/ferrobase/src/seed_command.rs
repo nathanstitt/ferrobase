@@ -256,11 +256,13 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
+    let convert = std::sync::Arc::new(crate::convert_settings::service_of(settings.convert)?);
     let started = off_the_workers(|| {
         let mut opened = backend::open_backend(&inputs, &args.data, &settings, pool, timer)?;
         // The run is one task of an operator: the schedules of the cron wait for the next `serve`.
         opened.seeded = true;
-        backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, &settings.push, None)
+        let with = backend::ServiceSettings { files: &settings.files, mail: &settings.mail, push: &settings.push, convert: &convert };
+        backend::finish_backend(opened, &inputs, &auth_inputs, &with, None)
     })
     .map_err(backend::StartFailure::into_error)?;
     let run = SeedRun {

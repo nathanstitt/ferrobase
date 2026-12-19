@@ -130,3 +130,37 @@ pub(crate) fn resolve(given: &ConvertGiven, layers: &Layers, registry: &Registry
         timeout: Duration::from_millis(from("convert.timeoutMs", TIMEOUT_MS, given.timeout_ms, millis(defaults.timeout))?),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        convert: ConvertGiven,
+    }
+
+    /// The range of each flag is the range of its key: the ends parse, and one step outside each end does not.
+    #[test]
+    fn the_ranges_of_the_flags_are_the_ranges_of_the_keys() {
+        let ranges = [
+            ("--convert-workers", WORKERS),
+            ("--convert-wait-ms", WAIT_MS),
+            ("--convert-memory-mb", MEMORY_MB),
+            ("--convert-cpu-ms", CPU_MS),
+            ("--convert-timeout-ms", TIMEOUT_MS),
+        ];
+        assert_eq!(ranges.len(), FLAGS.len());
+        let parses = |flag: &str, value: u64| Cli::try_parse_from(["t", flag, &value.to_string()]).is_ok();
+        for (flag, (low, high)) in ranges {
+            assert!(parses(flag, low) && parses(flag, high), "{flag}: the ends of the range");
+            assert!(!parses(flag, high + 1), "{flag}: above the range");
+            if let Some(below) = low.checked_sub(1) {
+                assert!(!parses(flag, below), "{flag}: below the range");
+            }
+        }
+    }
+}

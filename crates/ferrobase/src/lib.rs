@@ -1088,8 +1088,6 @@ where
     // current one for the life of the process.
     let apns_topic = settings.push.apns_topic().map(str::to_owned);
     let tls_settings = settings.tls.clone();
-    // The one convert service of the process; a worker is this binary again (`convert-worker`). No other path starts one.
-    let convert = Arc::new(convert_settings::service_of(settings.convert)?);
     let AuthServe { timer: auth_timer, api, opened } = auth;
     #[cfg(feature = "test-support")]
     let (kill_writer, hold_job_ends, panic_at_stop) = (settings.test.kill_writer, settings.test.hold_job_ends, settings.test.panic_at_stop);
@@ -1128,6 +1126,7 @@ where
         files,
         mailer,
         push,
+        convert,
         backup,
         control,
         tls,
@@ -1464,6 +1463,8 @@ struct Started {
     mailer: Arc<mail_service::MailService>,
     /// The push service: kept for the stop in order, with the mail service. It has no task to end.
     push: Arc<push_service::PushService>,
+    /// The convert service: the one of the process, kept for the stop.
+    convert: Arc<ferrobase_convert::service::Convert>,
     /// The task of the backup schedule; it ends first at the stop. The service itself is held by the ops of the control
     /// socket (the auth service), so a `backup.now` of the CLI reaches it.
     backup: Option<backup_service::BackupGuard>,
@@ -1603,6 +1604,9 @@ async fn start(
 ) -> anyhow::Result<Started> {
     let StartParts { auth_timer, counts } = parts;
     let timer = hook_timer(&settings);
+    // The one convert service of the process; a worker is this binary again (`convert-worker`). Each backend, each live
+    // operation and the test route share it. No other path starts one.
+    let convert = Arc::new(convert_settings::service_of(settings.convert)?);
     check_data_dir(data, settings.allow_acl)?;
     // First, before anything reads or writes the data directory; held until the process ends.
     let lock = lock_data_dir(data)?;
@@ -1862,8 +1866,14 @@ async fn start(
         rust_channels,
         commit,
         channels,
-    } = backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, push_settings, pre_migration.as_ref())
-        .map_err(StartFailure::into_error)?;
+    } = backend::finish_backend(
+        opened,
+        &inputs,
+        &auth_inputs,
+        &backend::ServiceSettings { files: &settings.files, mail: &settings.mail, push: push_settings, convert: &convert },
+        pre_migration.as_ref(),
+    )
+    .map_err(StartFailure::into_error)?;
     // The client of this start was built with the schema version of the migration files of the app (ruling 22); the hub
     // gives the one of the ledger. After the migrations they are one value; a difference (a ledger with rows of another
     // set) would refuse each client of this build with 4005, so the start stops (review of Task 9, I3).
@@ -2096,6 +2106,7 @@ async fn start(
                 files: Arc::downgrade(&files),
                 mail: Arc::downgrade(&mailer),
                 push: Arc::downgrade(&push),
+                convert: Arc::downgrade(&convert),
                 jobs: Arc::downgrade(&jobs),
                 cron: cron.as_ref().map(Arc::downgrade),
                 rust: Arc::downgrade(&rust_running),
@@ -2191,6 +2202,7 @@ async fn start(
         files,
         mailer,
         push,
+        convert,
         backup,
         control,
         tls,

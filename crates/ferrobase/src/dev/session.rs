@@ -958,6 +958,8 @@ pub struct DevSession {
     last_version: String,
     /// The settings of each start of a backend, and the inputs of its auth service (part 1c).
     settings: Settings,
+    /// The one convert service of the session: each backend start shares it.
+    convert: Arc<ferrobase_convert::service::Convert>,
     auth: Arc<AuthInputs>,
     /// The layers of the start (the flags, the env, the file): each backend start resolves the settings of the packages
     /// from them again, so a package or a setting key that the session adds gets its value and its checks.
@@ -1232,13 +1234,15 @@ fn spawn_start(
     data: &Path,
     auth: &Arc<AuthInputs>,
     settings: &Settings,
+    convert: &Arc<ferrobase_convert::service::Convert>,
     threads: &BackendThreads,
     lock: &Arc<std::fs::File>,
     counts: &Arc<ferrobase_js::EngineCounts>,
 ) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
     #[cfg(feature = "test-support")]
     let hook = threads.next_start();
-    let (data, auth, settings, counts) = (data.to_path_buf(), auth.clone(), settings.clone(), counts.clone());
+    let (data, auth, settings, convert, counts) =
+        (data.to_path_buf(), auth.clone(), settings.clone(), convert.clone(), counts.clone());
     let starting = threads.starting.clone();
     let started = tokio::task::spawn_blocking(move || {
         #[cfg(feature = "test-support")]
@@ -1246,7 +1250,7 @@ fn spawn_start(
             Ok(()) => None,
             Err(hook) => hook.run()?,
         };
-        start_backend_with(&inputs, &data, &auth, &settings, &counts, |database| {
+        start_backend_with(&inputs, &data, &auth, &settings, &counts, &convert, |database| {
             let mut starting = starting.lock().unwrap_or_else(PoisonError::into_inner);
             starting.retain(|known| known.strong_count() > 0);
             starting.push(Arc::downgrade(database));
@@ -1450,8 +1454,12 @@ impl DevSession {
             Some(on) => crate::seed_snapshot::seed_at_start(&inputs, &data, on, &auth, &settings.server_code, &counts).await?,
             None => None,
         };
-        let mut backend =
-            spawn_start(inputs.clone(), &data, &auth, &settings, &threads, &lock, &counts).await.map_err(StartFailure::into_error)?;
+        // One convert service for the whole session: a reload of the backend keeps its places. `dev` reads no `convert.*`
+        // key (`dev_registry` ignores them), so it has the settings of `Settings`, the defaults.
+        let convert = Arc::new(crate::convert_settings::service_of(settings.convert)?);
+        let mut backend = spawn_start(inputs.clone(), &data, &auth, &settings, &convert, &threads, &lock, &counts)
+            .await
+            .map_err(StartFailure::into_error)?;
         // While no superuser exists: the setup token of this start (1c spec 16.2), on stderr directly and never through the
         // logger.
         if let Ok(Some(line)) = backend.auth.setup_token_line() {
@@ -1586,6 +1594,7 @@ impl DevSession {
             roots_pending: false,
             inputs,
             settings,
+            convert,
             auth,
             package_layers,
             listeners: kept_listeners,
@@ -2757,7 +2766,7 @@ impl DevSession {
     /// the text of the panic.
     fn start_with(&self, inputs: Arc<BackendInputs>) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
         // The future holds no borrow of the session: the loop's future must be `Send`, and the session is not `Sync`.
-        spawn_start(inputs, &self.data, &self.auth, &self.settings, &self.threads, &self.lock, &self.counts)
+        spawn_start(inputs, &self.data, &self.auth, &self.settings, &self.convert, &self.threads, &self.lock, &self.counts)
     }
 
     /// Puts `backend` (started with `inputs`) into the slot of the router, with its `/api/` routes and its control socket
