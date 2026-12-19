@@ -5,6 +5,7 @@
 //! cache runs the packages' `claimed_paths`, the check, and writes the `path_claim_refused` lines.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use ferrobase_js::Pool;
@@ -25,20 +26,32 @@ pub(crate) struct Claim {
     pub(crate) path: String,
     /// Which requests to the path go to the package.
     pub(crate) predicate: SharedPredicate,
+    /// True after the first panic of the predicate (ruling R-P7 a). The clones of the claim share it, and the claim table
+    /// of a new generation has new claims, so the mark ends with its generation.
+    broken: Arc<AtomicBool>,
 }
 
 impl Claim {
-    /// True when the request goes to the package. The predicate is package code: a panic in it is caught, logged, and
-    /// counts as false (the request goes on to the web shell).
+    /// True when the request goes to the package. The predicate is package code: a panic in it is caught and counts as
+    /// false (the request goes on to the web shell). The first panic writes one error line and marks the claim broken; after
+    /// it the predicate does not run, no line is written, and each request is refused, so that a broken predicate does not
+    /// fill the log and Sentry.
     pub(crate) fn admits(&self, method: &axum::http::Method, headers: &axum::http::HeaderMap) -> bool {
+        if self.broken.load(Ordering::Acquire) {
+            return false;
+        }
         match catch_unwind(AssertUnwindSafe(|| (self.predicate)(method, headers))) {
             Ok(admits) => admits,
             Err(_) => {
+                // Two requests can see a panic at the same time: only the one that sets the mark writes the line.
+                if self.broken.swap(true, Ordering::AcqRel) {
+                    return false;
+                }
                 tracing::error!(
                     event = "path_claim_panicked",
                     package = %self.package,
                     path = %self.path,
-                    "path_claim_panicked: the predicate of the path {} of the package {} panicked; the request goes to the web shell",
+                    "path_claim_panicked: the predicate of the path {} of the package {} panicked; this request and each later request of this generation go to the web shell",
                     self.path,
                     self.package
                 );
@@ -198,7 +211,7 @@ pub(crate) fn check_claims(declared: &[(String, String)], claims: Vec<(String, S
     for (package, shared) in claims {
         match refusal_of(&shared.path, declared, &table.accepted) {
             Some(why) => table.refused.push((package, shared.path, why)),
-            None => table.accepted.push(Claim { package, path: shared.path, predicate: shared.predicate }),
+            None => table.accepted.push(Claim { package, path: shared.path, predicate: shared.predicate, broken: Arc::default() }),
         }
     }
     table
@@ -228,6 +241,7 @@ mod tests {
     //! Test rules: no sleep, no poll, no time bound, no random input. Each refusal has its own test, so that the removal of
     //! one check fails the test of that check only.
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
 
@@ -375,6 +389,63 @@ mod tests {
         for (refusal, name) in names {
             assert_eq!(refusal.as_str(), name);
         }
+    }
+
+    /// The one accepted claim `/calendar` with `predicate`.
+    fn accepted_with(predicate: SharedPredicate) -> Claim {
+        let shared = SharedPath { path: "/calendar".to_string(), predicate };
+        let mut table = check_claims(&declared(), vec![("dav".to_string(), shared)]);
+        assert_eq!(table.accepted.len(), 1);
+        table.accepted.remove(0)
+    }
+
+    /// Three requests to `claim` (the second to a clone of it): what it gives for each, and the captured
+    /// `path_claim_panicked` lines.
+    fn three_requests(claim: &Claim) -> (Vec<bool>, Vec<ferrobase_testlog::Event>) {
+        let log = ferrobase_testlog::Capturing::start();
+        let headers = axum::http::HeaderMap::new();
+        let clone = claim.clone();
+        let answers = vec![
+            claim.admits(&axum::http::Method::PUT, &headers),
+            clone.admits(&axum::http::Method::PUT, &headers),
+            claim.admits(&axum::http::Method::PUT, &headers),
+        ];
+        let lines = log.all().into_iter().filter(|event| event.field("event") == Some("path_claim_panicked")).collect();
+        (answers, lines)
+    }
+
+    // A1 (ruling R-P7 a): the first panic writes one error line and marks the claim broken; a later request does not run
+    // the predicate, writes no line, and is refused.
+    #[test]
+    fn a_panicking_predicate_logs_one_line_and_then_refuses() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = runs.clone();
+        let claim = accepted_with(Arc::new(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            panic!("a test panic of a predicate");
+        }));
+        let (answers, lines) = three_requests(&claim);
+        assert_eq!(answers, [false, false, false]);
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the predicate runs one time only");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].level, tracing::Level::ERROR);
+        assert_eq!((lines[0].field("package"), lines[0].field("path")), (Some("dav"), Some("/calendar")), "{:?}", lines[0].fields);
+    }
+
+    // A1 twin: a predicate that does not panic runs at each request and gives its answer.
+    #[test]
+    fn a_good_predicate_runs_at_each_request() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = runs.clone();
+        let claim = accepted_with(Arc::new(move |method, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            method == axum::http::Method::PUT
+        }));
+        let (answers, lines) = three_requests(&claim);
+        assert_eq!(answers, [true, true, true]);
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(!claim.admits(&axum::http::Method::GET, &axum::http::HeaderMap::new()), "the predicate refuses a GET");
     }
 
     #[test]

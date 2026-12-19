@@ -79,6 +79,81 @@ pub(crate) fn belongs(path: &str, declared: &str) -> bool {
     path.strip_prefix(declared).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// `path` with its dot segments removed (RFC 3986, section 5.2.4). A segment that is `.` or `..` after the decoding of
+/// `%2e` (each case) is a dot segment; each other percent-escape stays as it is. `None` when a `..` goes above the root,
+/// or when `path` does not start with `/`: such a request is not given to any package.
+pub(crate) fn normalize_dot_segments(path: &str) -> Option<String> {
+    let rest = path.strip_prefix('/')?;
+    let mut out: Vec<&str> = Vec::new();
+    let mut segments = rest.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        let dots = dot_count(segment);
+        if dots == 0 {
+            out.push(segment);
+            continue;
+        }
+        if dots == 2 {
+            // A `..` above the root.
+            out.pop()?;
+        }
+        // A dot segment at the end leaves the path with a trailing slash (`/a/b/..` is `/a/`).
+        if segments.peek().is_none() {
+            out.push("");
+        }
+    }
+    Some(format!("/{}", out.join("/")))
+}
+
+/// 1 for a segment `.`, 2 for `..` (each dot may be `%2e` or `%2E`), and 0 for each other segment.
+fn dot_count(segment: &str) -> usize {
+    let mut rest = segment.as_bytes();
+    let mut dots = 0;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix(b".") {
+            rest = after;
+        } else if rest.get(..3).is_some_and(|escape| escape.eq_ignore_ascii_case(b"%2e")) {
+            rest = rest.get(3..).unwrap_or_default();
+        } else {
+            return 0;
+        }
+        dots += 1;
+        if dots > 2 {
+            return 0;
+        }
+    }
+    dots
+}
+
+/// `request` with `path` (the normalized form of its path) in its URI and in its `OriginalUri`; the query stays. A
+/// package that a request goes to never sees a dot segment.
+///
+/// # Errors
+/// The request unchanged, when no URI can be made with `path` (it goes on to the web shell).
+fn with_path(mut request: Request, path: &str) -> Result<Request, Box<Request>> {
+    if request.uri().path() == path {
+        return Ok(request);
+    }
+    let Some(uri) = uri_with_path(request.uri(), path) else { return Err(Box::new(request)) };
+    if let Some(original) = request.extensions_mut().get_mut::<axum::extract::OriginalUri>()
+        && let Some(normalized) = uri_with_path(&original.0, path)
+    {
+        original.0 = normalized;
+    }
+    *request.uri_mut() = uri;
+    Ok(request)
+}
+
+/// `uri` with the path `path` and its own query.
+fn uri_with_path(uri: &axum::http::Uri, path: &str) -> Option<axum::http::Uri> {
+    let text = match uri.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path.to_string(),
+    };
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(axum::http::uri::PathAndQuery::try_from(text).ok()?);
+    axum::http::Uri::from_parts(parts).ok()
+}
+
 /// True when one of the paths belongs to the other.
 pub(crate) fn overlaps(a: &str, b: &str) -> bool {
     belongs(a, b) || belongs(b, a)
@@ -247,22 +322,26 @@ impl TopLevel {
         self.claimed(&(self.routes)(), request).await
     }
 
+    /// Step 1 of ruling 10: a declared top-level path that the normalized request path belongs to (ruling R-P7 b).
     async fn declared(&self, routes: &RustRoutes, request: Request) -> Result<Response, Box<Request>> {
-        let path = request.uri().path().to_owned();
+        let Some(path) = normalize_dot_segments(request.uri().path()) else { return Err(Box::new(request)) };
         let (Some(route), Some(package)) = (routes.top_level(&path), routes.top_level_owner(&path)) else { return Err(Box::new(request)) };
+        let request = with_path(request, &path)?;
         Ok(self.serve(route, package, request).await)
     }
 
-    /// Step 2 of ruling 10: a claim whose path the request path belongs to and whose predicate admits the request. A
-    /// request that no claim admits is not throttled here.
+    /// Step 2 of ruling 10: a claim whose path the normalized request path belongs to (ruling R-P7 b) and whose predicate
+    /// admits the request. A request that no claim admits is not throttled here.
     async fn claimed(&self, routes: &RustRoutes, request: Request) -> Result<Response, Box<Request>> {
         let Some(claims) = &self.claims else { return Err(Box::new(request)) };
         let Some(table) = claims.cache.current(routes, &claims.pool) else { return Err(Box::new(request)) };
-        let Some(claim) = table.claim_of(request.uri().path()) else { return Err(Box::new(request)) };
+        let Some(path) = normalize_dot_segments(request.uri().path()) else { return Err(Box::new(request)) };
+        let Some(claim) = table.claim_of(&path) else { return Err(Box::new(request)) };
         if !claim.admits(request.method(), request.headers()) {
             return Err(Box::new(request));
         }
         let Some(route) = routes.package(&claim.package) else { return Err(Box::new(request)) };
+        let request = with_path(request, &path)?;
         Ok(self.serve(route, &claim.package, request).await)
     }
 
@@ -869,7 +948,8 @@ mod tests {
 
     use super::RustFunctions;
     use super::{
-        Activity, RoutesSource, RustRoute, RustRoutes, RustRunning, RustStart, TopLevel, check_paths, default_name, start_rust_packages,
+        Activity, RoutesSource, RustRoute, RustRoutes, RustRunning, RustStart, TopLevel, check_paths, default_name, normalize_dot_segments,
+        start_rust_packages,
     };
     use super::{ChannelPublisher, RustChannels};
     use crate::app::App;
@@ -1720,6 +1800,123 @@ mod tests {
         assert_eq!(claim_answer(&top, "PROPFIND", "127.0.0.1:50000", false).await, None);
         let good = claim_dispatch(Claimer { panics: false }, Arc::new(routes_http::NoCallers), &pool);
         assert_eq!(claim_answer(&good, "PROPFIND", "127.0.0.1:50000", false).await, Some((200, "claimed".to_string())));
+    }
+
+    // B1 (ruling R-P7 b). `%2e%2e%2f` is `..%2f` after the decoding of `%2e` only (an encoded slash stays encoded), so it
+    // is a plain segment, and the path stays as it is.
+    #[test]
+    fn dot_segments_are_removed() {
+        let table: &[(&str, Option<&str>)] = &[
+            ("/a/./b", Some("/a/b")),
+            ("/a/../b", Some("/b")),
+            ("/a/%2e%2E/b", Some("/b")),
+            ("/a/.%2E/b", Some("/b")),
+            ("/a/%2E/b", Some("/a/b")),
+            ("/a/b/..", Some("/a/")),
+            ("/a/b/.", Some("/a/b/")),
+            ("/a/..", Some("/")),
+            ("/..", None),
+            ("/a/../..", None),
+            ("/a/../../b", None),
+            ("/%2e%2e", None),
+            ("/a/%2e%2e%2f", Some("/a/%2e%2e%2f")),
+            ("/a/%2e%2e%2fb/../c", Some("/a/c")),
+            ("/a%20b/./c", Some("/a%20b/c")),
+            ("/a/.b/", Some("/a/.b/")),
+            ("/a/b..", Some("/a/b..")),
+            ("/a/...", Some("/a/...")),
+            ("/a/%2e%2e%2e", Some("/a/%2e%2e%2e")),
+            ("/a/%2", Some("/a/%2")),
+            ("/a//../b", Some("/a/b")),
+            ("/", Some("/")),
+            ("/drive/y", Some("/drive/y")),
+            ("", None),
+            ("*", None),
+            ("a/b", None),
+        ];
+        for (path, expected) in table {
+            assert_eq!(normalize_dot_segments(path).as_deref(), *expected, "{path:?}");
+        }
+    }
+
+    /// A package router that answers with the URI that it sees and the `OriginalUri` of the request.
+    fn echo_router() -> axum::Router {
+        axum::Router::new()
+            .fallback(|uri: axum::http::Uri, original: axum::extract::OriginalUri| async move { format!("{uri} {}", original.0) })
+    }
+
+    /// A package that claims `/drive` for each request.
+    struct DriveClaimer;
+
+    impl RustPackage for DriveClaimer {
+        fn decl(&self) -> &'static PackageDecl {
+            &CLAIMER
+        }
+
+        fn router(&self, _cx: &Arc<PackageContext>) -> axum::Router {
+            echo_router()
+        }
+
+        fn start(&self, _cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+            Box::pin(async { Ok(PackageHandle::none()) })
+        }
+
+        fn claimed_paths(&self, _pool: &PackagePool) -> Vec<SharedPath> {
+            vec![SharedPath { path: "/drive".to_string(), predicate: Arc::new(|_, _| true) }]
+        }
+    }
+
+    /// The answer of `top` to `PROPFIND uri`, a request that carries its raw URI as its `OriginalUri` (as the app router
+    /// gives it). `None`: the request went on to the web shell (or the core), and its URI is unchanged.
+    async fn echo_answer(top: &TopLevel, uri: &str) -> Option<String> {
+        let mut request = Request::builder().method("PROPFIND").uri(uri).body(axum::body::Body::empty()).unwrap();
+        let raw = request.uri().clone();
+        request.extensions_mut().insert(axum::extract::OriginalUri(raw.clone()));
+        request.extensions_mut().insert(axum::extract::ConnectInfo("127.0.0.1:50000".parse::<SocketAddr>().unwrap()));
+        match top.dispatch(request).await {
+            Ok(response) => {
+                assert_eq!(response.status(), 200, "{uri}");
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            }
+            Err(request) => {
+                assert_eq!(request.uri(), &raw, "a request that no package takes keeps its URI");
+                None
+            }
+        }
+    }
+
+    /// The three cases of B2 for `top`, which gives `/drive` to the echo package.
+    async fn assert_normalized_dispatch(top: &TopLevel) {
+        assert_eq!(echo_answer(top, "/drive/../api/x").await, None, "a path that normalizes out of /drive");
+        assert_eq!(echo_answer(top, "/x/../drive/y").await.as_deref(), Some("/drive/y /drive/y"));
+        assert_eq!(echo_answer(top, "/drive/./y?q=1").await.as_deref(), Some("/drive/y?q=1 /drive/y?q=1"));
+        assert_eq!(echo_answer(top, "/drive/%2e%2e/%2e%2e/x").await, None, "a path above the root");
+        assert_eq!(echo_answer(top, "/drive/y").await.as_deref(), Some("/drive/y /drive/y"));
+    }
+
+    // B2 (ruling R-P7 b): the match of a claimed path runs on the normalized path, and the package sees that path.
+    #[tokio::test]
+    async fn a_claimed_path_is_matched_and_given_without_dot_segments() {
+        let pool = empty_pool().await;
+        let routes = RustRoutes {
+            by_name: Arc::new(BTreeMap::from([("claimer".to_string(), RustRoute::Active(echo_router()))])),
+            top_level: Arc::new(Vec::new()),
+            claimers: Arc::new(vec![("claimer".to_string(), Arc::new(DriveClaimer) as Arc<dyn RustPackage>)]),
+        };
+        assert_normalized_dispatch(&dispatch_of(routes, &pool)).await;
+    }
+
+    // B2 for a declared top-level path.
+    #[tokio::test]
+    async fn a_declared_path_is_matched_and_given_without_dot_segments() {
+        let routes = RustRoutes {
+            by_name: Arc::new(BTreeMap::from([("echo".to_string(), RustRoute::Active(echo_router()))])),
+            top_level: Arc::new(vec![("/drive".to_string(), "echo".to_string())]),
+            ..Default::default()
+        };
+        let top = TopLevel::new(Arc::new(move || routes.clone()), Arc::new(routes_http::NoCallers), PlainHttpPeers::loopback_only());
+        assert_normalized_dispatch(&top).await;
     }
 
     /// A refusal of the throttle (429) before the body of a Rust route or a top-level path closes the connection, as the
