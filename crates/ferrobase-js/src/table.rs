@@ -413,7 +413,14 @@ impl Registrations {
             let claimed = self.channels.get(&of.channel).and_then(|entry| entry.rule(of.rule))
                 == Some(&ChannelRuleSpec::Function { index: registration.index });
             if !claimed {
-                return Err(refuse("channels.define: the registration is not complete".to_string(), &registration.position));
+                return Err(refuse(
+                    format!(
+                        "channels.define: the {} rule of `{}` is a function of no channel: the define of that channel did not end",
+                        of.rule.as_str(),
+                        shown(&of.channel)
+                    ),
+                    &registration.position,
+                ));
             }
         }
         Ok(())
@@ -1015,6 +1022,16 @@ fn check_channel(
     let Some(Value::Object(options)) = options else {
         return Err(refuse(format!("{function}: the registration of `{full}` is not complete"), position));
     };
+    // A key that is not an option is a typo of the author: a load error, not a silent default.
+    if let Some(key) = unknown_key(&options, &["subscribe", "publish", "maxBytes", "publishPerSecond"]) {
+        return Err(refuse(
+            format!(
+                "{function}: `{}` is not an option of `{full}`: use `subscribe`, `publish`, `maxBytes` or `publishPerSecond`",
+                shown(&key)
+            ),
+            position,
+        ));
+    }
     let context = ChannelCheck { raw, schema, access, full: &full, function, position };
     let rule_of = |use_of: RuleUse, value: &Value| channel_rule_spec(&context, use_of, value);
     let subscribe = match options.get("subscribe") {
@@ -1037,6 +1054,15 @@ fn check_channel(
     let publish_per_second =
         bounded("publishPerSecond", u64::from(MAX_CHANNEL_PUBLISH_PER_SECOND))?.and_then(|number| u32::try_from(number).ok());
     Ok(ChannelEntry { package: raw.package.clone(), name: short, subscribe, publish, max_bytes, publish_per_second })
+}
+
+/// The first key of the JSON object of `server_module.js` that is not in `known`. The JS half names an unknown key of
+/// server code in the key `unknown`; each other key that is not known is a table that the JS half did not make.
+fn unknown_key(object: &serde_json::Map<String, Value>, known: &[&str]) -> Option<String> {
+    if let Some(named) = object.get("unknown") {
+        return Some(named.as_str().map_or_else(|| "<not text>".to_string(), str::to_string));
+    }
+    object.keys().find(|key| !known.contains(&key.as_str())).cloned()
 }
 
 /// What the check of one rule of a `channels.define` call reads: the call, the schema and the access of the load, the full
@@ -1067,11 +1093,14 @@ fn channel_rule_spec(context: &ChannelCheck<'_>, use_of: RuleUse, value: &Value)
         _ => return Err(refuse(format!("{function}: {what} is not `signedIn`, `{{ row, can }}` or a function"), position)),
     };
     if let Some(index) = object.get("function") {
-        let index = index.as_u64().and_then(|index| usize::try_from(index).ok());
+        let index = index.as_u64().and_then(|index| usize::try_from(index).ok()).filter(|_| object.len() == 1);
         return match index {
             Some(index) => Ok(ChannelRuleSpec::Function { index }),
             None => Err(refuse(format!("{function}: the registration of `{full}` is not complete"), position)),
         };
+    }
+    if let Some(key) = unknown_key(object, &["row", "can"]) {
+        return Err(refuse(format!("{function}: `{}` is not a key of {what}: use `row` and `can`", shown(&key)), position));
     }
     let Some(address) = object.get("row").and_then(Value::as_str) else {
         return Err(refuse(format!("{function}: the `row` of {what} is not a text"), position));

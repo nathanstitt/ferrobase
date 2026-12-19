@@ -14,12 +14,16 @@ mod data_support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferrobase_data::{Authority, CollectionName, Database, Durability, Options, PackageName, Schema, User, Value, test_id};
-use ferrobase_js::channels::{ChannelEntry, ChannelRuleSpec, RowCan, RuleUse};
-use ferrobase_js::{
-    Bundle, CallError, LoadError, Pool, PoolSettings, RawRegistration, Registrations, RouteIdentity, RouteLimits, RuntimeSettings,
-    RuntimeThread,
+use ferrobase_data::{
+    Authority, CollectionName, Database, Durability, Options, PackageAccess, PackageName, Peers, Schema, User, Value, test_id,
 };
+use ferrobase_js::channels::{ChannelEntry, ChannelRuleOf, ChannelRuleSpec, RowCan, RuleUse};
+use ferrobase_js::rpc::RpcRequest;
+use ferrobase_js::{
+    Bundle, CallError, Class, LoadError, Pool, PoolSettings, RawRegistration, RegistrationKind, Registrations, RouteIdentity, RouteLimits,
+    RuntimeSettings, RuntimeThread, TopCall, TopTarget,
+};
+use serde_json::json;
 use support::{HANG_GUARD, TestTimer, bundle, collect_events, shared_settings, tokio_runtime_with, wait_for};
 
 const SCHEMA: &str = r#"{
@@ -456,4 +460,212 @@ fn a_rule_past_its_limit_is_false() {
     let failed = server.events.named("channel_rule_failed");
     assert_eq!(failed.len(), 1, "{:?}", server.events.all());
     assert!(failed[0].message.contains("ran out of time"), "{:?}", failed[0]);
+}
+
+/// The schema of `notes` and of a second package `crm` with a collection `crm/notes`.
+fn two_packages() -> Schema {
+    let mut schema = schema();
+    schema.merge(Schema::from_compiled(&PackageName::parse("crm").unwrap(), SCHEMA).unwrap()).unwrap();
+    schema
+}
+
+/// The access of a load where `crm` is installed; `notes` has it as a peer when `peer` is true.
+fn crm_access(peer: bool) -> PackageAccess {
+    let crm = PackageName::parse("crm").unwrap();
+    let notes_peers = if peer { Peers { required: [crm.clone()].into(), optional: Default::default() } } else { Peers::default() };
+    PackageAccess::new([(notes(), notes_peers), (crm, Peers::default())].into())
+}
+
+/// A row rule of an installed package that is not a peer is `collection_not_a_peer`; the twin with the peer loads.
+#[test]
+fn a_row_rule_of_a_package_that_is_not_a_peer_is_refused() {
+    let code = "channels.define('notes.room', { subscribe: { row: 'crm/notes', can: 'read' } })\n";
+    let (_runtime, raw) = load(code);
+    match Registrations::check(raw.clone(), &two_packages(), &crm_access(false)) {
+        Err(LoadError::Registration { code, message, .. }) => {
+            assert_eq!(code, "collection_not_a_peer", "{message}");
+            assert!(message.starts_with("channels.define:") && message.contains("crm/notes"), "{message}");
+        }
+        other => panic!("the row rule of a package that is not a peer must be refused; it is {other:?}"),
+    }
+    let table = Registrations::check(raw, &two_packages(), &crm_access(true)).unwrap();
+    assert_eq!(table.channels["notes.room"].subscribe, ChannelRuleSpec::Row { collection: collection("crm/notes"), can: RowCan::Read });
+}
+
+/// One raw registration of the package `notes`, as the runtime records it.
+fn raw(kind: RegistrationKind, path: &str, operation: Option<&str>, payload: Option<&str>) -> RawRegistration {
+    RawRegistration {
+        package: notes(),
+        kind,
+        collection: None,
+        operation: operation.map(str::to_string),
+        job: (kind == RegistrationKind::Job).then(|| "job".to_string()),
+        name: None,
+        spec: None,
+        payload: payload.map(str::to_string),
+        attempts: None,
+        method: None,
+        path: (kind != RegistrationKind::Job).then(|| path.to_string()),
+        public: None,
+        stream: None,
+        scope: None,
+        function: kind != RegistrationKind::Channel,
+        position: "server/index.js:1:1".to_string(),
+        too_long: None,
+    }
+}
+
+fn rule(channel: &str, use_of: &str) -> RawRegistration {
+    raw(RegistrationKind::ChannelRule, channel, Some(use_of), None)
+}
+
+fn channel(name: &str, payload: &str) -> RawRegistration {
+    raw(RegistrationKind::Channel, name, None, Some(payload))
+}
+
+/// The fail-closed checks of the table: a function rule of a channel is the `ChannelRule` registration of that channel and
+/// that use, and each such registration has its channel. A table that the JS half did not make whole is refused; the twin
+/// loads.
+#[test]
+fn a_rule_index_that_is_not_the_rule_of_its_channel_is_refused() {
+    let cases: Vec<(&str, Vec<RawRegistration>)> = vec![
+        ("a job", vec![raw(RegistrationKind::Job, "", None, None), channel("notes.a", r#"{"subscribe":{"function":0}}"#)]),
+        (
+            "the rule of another channel",
+            vec![
+                rule("notes.a", "subscribe"),
+                channel("notes.a", r#"{"subscribe":{"function":0}}"#),
+                channel("notes.b", r#"{"subscribe":{"function":0}}"#),
+            ],
+        ),
+        ("the rule of the other use", vec![rule("notes.a", "publish"), channel("notes.a", r#"{"subscribe":{"function":0}}"#)]),
+        ("an index past the table", vec![channel("notes.a", r#"{"subscribe":{"function":9}}"#)]),
+        (
+            "a function object with another key",
+            vec![rule("notes.a", "subscribe"), channel("notes.a", r#"{"subscribe":{"function":0,"row":"x"}}"#)],
+        ),
+        ("a rule of no channel", vec![rule("notes.a", "subscribe"), channel("notes.a", r#"{"subscribe":"signedIn"}"#)]),
+        (
+            "a rule whose channel names another one",
+            vec![rule("notes.a", "subscribe"), rule("notes.a", "subscribe"), channel("notes.a", r#"{"subscribe":{"function":1}}"#)],
+        ),
+    ];
+    for (case, registrations) in cases {
+        match Registrations::check(registrations, &schema(), &PackageAccess::single(notes())) {
+            Err(LoadError::Registration { code, message, .. }) => {
+                assert_eq!(code, "registration", "{case}: {message}");
+                assert!(message.starts_with("channels.define:"), "{case}: {message}");
+            }
+            other => panic!("{case}: the table must be refused; it is {other:?}"),
+        }
+    }
+    let unclaimed = Registrations::check(
+        vec![rule("notes.a", "subscribe"), channel("notes.a", r#"{"subscribe":"signedIn"}"#)],
+        &schema(),
+        &PackageAccess::single(notes()),
+    );
+    match unclaimed {
+        Err(LoadError::Registration { message, .. }) => assert!(message.contains("is a function of no channel"), "{message}"),
+        other => panic!("an unclaimed rule must be refused; it is {other:?}"),
+    }
+    let table = Registrations::check(
+        vec![
+            rule("notes.a", "subscribe"),
+            rule("notes.a", "publish"),
+            channel("notes.a", r#"{"subscribe":{"function":0},"publish":{"function":1}}"#),
+        ],
+        &schema(),
+        &PackageAccess::single(notes()),
+    )
+    .unwrap();
+    let entry = &table.channels["notes.a"];
+    assert_eq!(
+        (entry.subscribe.clone(), entry.publish.clone()),
+        (ChannelRuleSpec::Function { index: 0 }, Some(ChannelRuleSpec::Function { index: 1 }))
+    );
+}
+
+/// The attempt of a rule call runs the function only when the registration at its index is the rule of that channel and
+/// use in the table of its place; else the call fails closed with no run. The twin runs.
+#[test]
+fn a_rule_call_whose_target_is_not_that_rule_fails_closed() {
+    let server = server("channels.define('notes.a', { subscribe: () => true, publish: () => true })\n");
+    let run = |index: usize, use_of: RuleUse| {
+        let pool = server.pool.clone();
+        server.runtime.block_on(async move {
+            let place = tokio::time::timeout(HANG_GUARD, pool.place(Class::Route)).await.expect("a place").expect("a place");
+            let origin = ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+            let call = TopCall {
+                target: TopTarget::ChannelRule { index, of: ChannelRuleOf { channel: "notes.a".to_string(), rule: use_of } },
+                input: json!({ "user": { "id": test_id("alice"), "role": "member" }, "key": null }).to_string(),
+                origin,
+                limit: Duration::from_secs(3600),
+                job: None,
+                route: None,
+                seq: None,
+            };
+            place.run(call).await
+        })
+    };
+    // The index 0 is the subscribe rule, 1 the publish rule, 2 the channel.
+    assert_eq!(run(0, RuleUse::Subscribe), Ok("true".to_string()));
+    assert_eq!(run(1, RuleUse::Publish), Ok("true".to_string()));
+    for (index, use_of) in [(0, RuleUse::Publish), (1, RuleUse::Subscribe), (2, RuleUse::Subscribe), (99, RuleUse::Subscribe)] {
+        let error = run(index, use_of).unwrap_err();
+        assert!(matches!(&error, CallError::UnknownJob(name) if name.starts_with("channel rule notes.a")), "{index} {use_of:?}: {error:?}");
+    }
+}
+
+/// A key that is not an option of `channels.define`, or not a key of a row rule, refuses the bundle with `registration`;
+/// the twins with the known keys load.
+#[test]
+fn unknown_keys_are_refused() {
+    let bad = [
+        ("channels.define('notes.room', { subscribe: 'signedIn', publishPersecond: 5 })", "publishPersecond"),
+        ("channels.define('notes.room', { subscribe: 'signedIn', [Symbol('s')]: 1 })", "<symbol>"),
+        ("channels.define('notes.room', { subscribe: { row: 'notes/notes', can: 'read', cann: 'x' } })", "cann"),
+        ("channels.define('notes.room', { subscribe: 'signedIn', publish: { row: 'notes/notes', can: 'read', id: 1 } })", "id"),
+        ("channels.define('notes.room', [])", "length"),
+    ];
+    for (code, key) in bad {
+        let (refused, message) = refusal_of(&format!("{code}\n"));
+        assert_eq!(refused, "registration", "{code}: {message}");
+        assert!(message.starts_with("channels.define:") && message.contains(&format!("`{key}`")), "{code}: {message}");
+    }
+    let table = check(
+        "channels.define('notes.room', { subscribe: { row: 'notes/notes', can: 'read' }, publish: 'signedIn', maxBytes: 9, publishPerSecond: 2 })\n",
+    )
+    .unwrap();
+    assert_eq!(table.channels["notes.room"].publish_per_second, Some(2));
+}
+
+/// A rule acts only for its user: the view `admin` (full authority) is refused in a rule call, also when the request names
+/// it. The twin: a function of `rpc.define` keeps `ctx.admin.db`.
+#[test]
+fn a_rule_has_no_admin_view() {
+    let ask = "JSON.parse(await __test.request(JSON.stringify({ op: 'get', name: 'x', view: 'admin', as: null, collection: 'notes/notes', id: ctx.key })))";
+    let server = server(&format!(
+        "import {{ rpc }} from 'ferrobase:server'
+channels.define('notes.reads', {{ subscribe: async (ctx) => {{ const answer = {ask}; return answer.record !== undefined && answer.record !== null }} }})
+channels.define('notes.refused', {{ subscribe: async (ctx) => {{ const answer = {ask}; return answer.error !== undefined && answer.error.code === 'unavailable_here' }} }})
+rpc.define('notes.admin', async (args, ctx) => {{ const answer = JSON.parse(await __test.request(JSON.stringify({{ op: 'get', name: 'x', view: 'admin', as: null, collection: 'notes/notes', id: args.id }}))); return answer.record === null ? null : answer.record.owner }})
+"
+    ));
+    server.note("n1", "bob");
+    let note = test_id("n1");
+    assert!(!server.decides("notes.reads", RuleUse::Subscribe, Some(&note), "alice"));
+    assert!(server.decides("notes.refused", RuleUse::Subscribe, Some(&note), "alice"));
+    let found = server.pool.find_function("notes.admin").unwrap_or_else(|| panic!("no function notes.admin"));
+    let (pool, request) = (
+        server.pool.clone(),
+        RpcRequest {
+            args: json!({ "id": note }),
+            call_id: "call-1".to_string(),
+            request_id: "request-1".to_string(),
+            identity: identity("alice"),
+        },
+    );
+    let answer = server.runtime.block_on(async move { tokio::time::timeout(HANG_GUARD, pool.rpc(found, request, limits())).await });
+    let answer = answer.unwrap_or_else(|_| panic!("the call did not answer in {HANG_GUARD:?}"));
+    assert_eq!(answer.map(|answer| answer.value), Ok(json!(test_id("bob"))));
 }

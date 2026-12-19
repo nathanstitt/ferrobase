@@ -687,7 +687,10 @@ fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed, fresh:
             &name,
             "the global db has no place in a route: use ctx.db, which acts for the caller, or ctx.admin.db, which has full authority",
         )),
-        View::Admin => Ok(()),
+        View::Admin if route.admin => Ok(()),
+        // A function rule of a channel acts only for its user (ruling 12 of plan 2d-2), also with an admin view that the
+        // module kept from another call.
+        View::Admin => Err(unavailable(&name, "a rule of a channel acts for its user: it has no ctx.admin.db")),
         View::Route => {
             let Some(identity) = fresh.or(route.caller.as_ref()) else {
                 return Err(unavailable(

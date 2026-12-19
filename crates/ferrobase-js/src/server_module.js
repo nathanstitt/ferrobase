@@ -621,9 +621,36 @@ function channelRuleParts(fn, rule) {
     if (rule !== null && typeof rule === 'object') {
         const row = ownOption(fn, rule, 'row')
         const can = ownOption(fn, rule, 'can')
-        return { __proto__: null, kind: 'row', row: typeof row === 'string' ? row : null, can: typeof can === 'string' ? can : null }
+        return {
+            __proto__: null,
+            kind: 'row',
+            row: typeof row === 'string' ? row : null,
+            can: typeof can === 'string' ? can : null,
+            unknown: unknownKey(rule, CHANNEL_ROW_KEYS),
+        }
     }
     return { __proto__: null, kind: 'other' }
+}
+
+const CHANNEL_OPTION_KEYS = ObjectFreeze(['subscribe', 'publish', 'maxBytes', 'publishPerSecond'])
+const CHANNEL_ROW_KEYS = ObjectFreeze(['row', 'can'])
+
+/**
+ * The first own key of `object` that is not in `known`, for Rust to refuse (a typo is a load error): the key, the text
+ * `<symbol>` for a symbol key, or null when each key is known.
+ */
+function unknownKey(object, known) {
+    const keys = ReflectOwnKeys(object)
+    for (let i = 0; i < keys.length; i++) {
+        const key = keys[i]
+        if (typeof key !== 'string') return '<symbol>'
+        let found = false
+        for (let j = 0; j < known.length; j++) {
+            if (known[j] === key) found = true
+        }
+        if (!found) return key
+    }
+    return null
 }
 
 /**
@@ -633,7 +660,7 @@ function channelRuleParts(fn, rule) {
  */
 function channelRuleSpec(P, fn, name, use, parts) {
     if (parts.kind === 'text') return parts.text
-    if (parts.kind === 'row') return { row: parts.row, can: parts.can }
+    if (parts.kind === 'row') return parts.unknown === null ? { row: parts.row, can: parts.can } : { row: parts.row, can: parts.can, unknown: parts.unknown }
     if (parts.kind === 'function') {
         return { function: register(P, 'channelRule', fn, null, use, null, null, parts.run, null, null, null, null, name) }
     }
@@ -659,7 +686,9 @@ function channelsDefine(P, name, options) {
     const publish = channelRuleParts(fn, ownOption(fn, options, 'publish'))
     const maxBytes = ownOption(fn, options, 'maxBytes')
     const publishPerSecond = ownOption(fn, options, 'publishPerSecond')
+    const unknown = unknownKey(options, CHANNEL_OPTION_KEYS)
     const spec = { __proto__: null }
+    if (unknown !== null) spec.unknown = unknown
     if (subscribe !== undefined) spec.subscribe = channelRuleSpec(P, fn, name, 'subscribe', subscribe)
     if (publish !== undefined) spec.publish = channelRuleSpec(P, fn, name, 'publish', publish)
     channelNumber(spec, 'maxBytes', maxBytes)

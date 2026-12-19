@@ -186,8 +186,8 @@ impl Pool {
             origin: Origin { request_id, caller: Some(user), depth: 0, chain: Vec::new(), mark },
             limit: limits.call,
             job: None,
-            // The caller of `ctx.db`, with the recheck of a route call; no body and no head.
-            route: Some(Arc::new(RouteChannels::for_caller(identity))),
+            // The caller of `ctx.db`, with the recheck of a route call; no body, no head and no view `admin`.
+            route: Some(Arc::new(RouteChannels::for_rule(identity))),
             seq: None,
         };
         let trace = span.in_scope(TraceContext::capture);
