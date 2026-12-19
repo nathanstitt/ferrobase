@@ -1125,35 +1125,7 @@ impl Auth {
         if password.len() > crate::password::MAX_PASSWORD_BYTES {
             return Err(AuthError::new("invalid_request", 400, "a password has at most 256 bytes"));
         }
-        let form = match self.settings.sign_in_with {
-            SignInWith::Email => names::email(name).ok(),
-            SignInWith::Username => names::username(name).ok(),
-        };
-        let key_text = form.clone().unwrap_or_else(|| names::normal(name));
-        let name_hash = self.master().mac_key(MacLabel::Throttle).mac(&[b"name", key_text.as_bytes()]);
-        let by_email = self.settings.sign_in_with == SignInWith::Email;
-        let found = match form {
-            Some(form) => {
-                self.blocking(move |auth| {
-                    let column = if by_email {
-                        "SELECT user, password FROM _credentials WHERE email = ?1"
-                    } else {
-                        "SELECT user, password FROM _credentials WHERE username = ?1"
-                    };
-                    auth.db
-                        .auth_read(move |conn| {
-                            conn.query_row(column, [form], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))
-                                .optional()
-                        })
-                        .map_err(storage)
-                })
-                .await?
-            }
-            None => None,
-        };
-        let name_key = if found.is_some() { ThrottleKey::Name(name_hash) } else { ThrottleKey::UnknownName(name_hash) };
-        let address = limit_key(request.ip);
-        let address_key = ThrottleKey::Address(address);
+        let SignInLookup { key_text, name_hash, found, name_key, address, address_key } = self.sign_in_lookup(name, request.ip).await?;
         self.throttle.check(LimitClass::A, &address_key)?;
         self.throttle.check(LimitClass::A, &name_key)?;
         if let Some((user, _)) = &found {
@@ -1177,12 +1149,7 @@ impl Auth {
             self.throttle.fail(LimitClass::A, &name_key);
             match user {
                 Some(user) => self.failed_first_factor(&user, "password", json!({}), source_of(request)).await,
-                // Spec 23: an unknown name is a log line only, with the keyed hash of the name.
-                None => {
-                    // Its own label: a log line never holds a key of the throttle maps (review 10, item 8).
-                    let logged = self.master().mac_key(MacLabel::LogName).mac(&[b"name", key_text.as_bytes()]);
-                    tracing::info!(name = %HEXLOWER.encode(&logged), "a failed sign-in for an unknown name");
-                }
+                None => self.log_unknown_name(&key_text),
             }
             return Err(invalid_credentials());
         };
@@ -1223,6 +1190,62 @@ impl Auth {
         Ok(answer)
     }
 
+    /// The sign-in name rule of R2 and of the Basic verify handle (plan dav-1a, Task 4): the normal form of `name` by
+    /// `auth.signInWith` (an email or a username, spec 5.3), its keyed hash (the throttle label), the credential read
+    /// (the user and the stored PHC text) and the class A keys of the name and of the client address `ip`. A name that
+    /// has no valid form is read as no user.
+    ///
+    /// # Errors
+    ///
+    /// `storage`.
+    pub(crate) async fn sign_in_lookup(&self, name: &str, ip: std::net::IpAddr) -> AuthResult<SignInLookup> {
+        let SignInName { form, key_text, name_hash } = self.sign_in_name(name);
+        let by_email = self.settings.sign_in_with == SignInWith::Email;
+        let found = match form {
+            Some(form) => {
+                self.blocking(move |auth| {
+                    let column = if by_email {
+                        "SELECT user, password FROM _credentials WHERE email = ?1"
+                    } else {
+                        "SELECT user, password FROM _credentials WHERE username = ?1"
+                    };
+                    auth.db
+                        .auth_read(move |conn| {
+                            conn.query_row(column, [form], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))
+                                .optional()
+                        })
+                        .map_err(storage)
+                })
+                .await?
+            }
+            None => None,
+        };
+        let name_key = if found.is_some() { ThrottleKey::Name(name_hash) } else { ThrottleKey::UnknownName(name_hash) };
+        let address = limit_key(ip);
+        Ok(SignInLookup { key_text, name_hash, found, name_key, address, address_key: ThrottleKey::Address(address) })
+    }
+
+    /// The class A name of `text` as R2, R22 and the Basic verify handle read it (one sign-in name rule): the normal
+    /// form for the sign-in mode (an email or a username, spec 5.3), or the plain normal form of a text that is
+    /// neither, and its keyed hash with the throttle label, the key of the throttle maps.
+    pub(crate) fn sign_in_name(&self, text: &str) -> SignInName {
+        let form = match self.settings.sign_in_with {
+            SignInWith::Email => names::email(text).ok(),
+            SignInWith::Username => names::username(text).ok(),
+        };
+        let key_text = form.clone().unwrap_or_else(|| names::normal(text));
+        let name_hash = self.master().mac_key(MacLabel::Throttle).mac(&[b"name", key_text.as_bytes()]);
+        SignInName { form, key_text, name_hash }
+    }
+
+    /// The log line of a failed sign-in of a name of no user (spec 23): the keyed hash of `key_text` (the normal form of
+    /// [`SignInLookup`]) and no event.
+    pub(crate) fn log_unknown_name(&self, key_text: &str) {
+        // Its own label: a log line never holds a key of the throttle maps (review 10, item 8).
+        let logged = self.master().mac_key(MacLabel::LogName).mac(&[b"name", key_text.as_bytes()]);
+        tracing::info!(name = %HEXLOWER.encode(&logged), "a failed sign-in for an unknown name");
+    }
+
     /// The event `sign_in.failed` of a known user (spec 23), at most `auth.throttle.accountFailures` rows in the
     /// window of class A for the user, so that a flood of wrong passwords cannot fill the log. The bound reads the rows,
     /// so a restart or a success that clears the throttle does not lift it. Past the bound, one row
@@ -1249,6 +1272,32 @@ impl Auth {
             window_ms: i64::from(self.settings.throttle_window_minutes) * 60 * 1000,
         }
     }
+}
+
+/// What [`Auth::sign_in_name`] gives.
+pub(crate) struct SignInName {
+    /// The normal form for the sign-in mode; `None` for a text that is not a valid email or username.
+    pub(crate) form: Option<String>,
+    /// `form`, or the plain normal form of a text that has no valid form.
+    pub(crate) key_text: String,
+    /// The keyed hash of `key_text` with the throttle label.
+    pub(crate) name_hash: [u8; 32],
+}
+
+/// What [`Auth::sign_in_lookup`] gives. It has no `Debug`: it holds the stored PHC text.
+pub(crate) struct SignInLookup {
+    /// The normal form of the name; a name with no valid form is in the plain normal form of spec 5.3.
+    pub(crate) key_text: String,
+    /// The keyed hash of `key_text` with the throttle label.
+    pub(crate) name_hash: [u8; 32],
+    /// The user of the name and its stored PHC text (`None` for a user with no password); `None` for no user.
+    pub(crate) found: Option<(String, Option<String>)>,
+    /// The class A key of the name: [`ThrottleKey::Name`] for a user, else [`ThrottleKey::UnknownName`].
+    pub(crate) name_key: ThrottleKey,
+    /// The client address as the limits key it (spec 4, D17).
+    pub(crate) address: ipnet::IpNet,
+    /// The class A key of the client address.
+    pub(crate) address_key: ThrottleKey,
 }
 
 /// The bound of the events of failed sign-ins of one user in a window (see [`Auth::failed_first_factor`]).

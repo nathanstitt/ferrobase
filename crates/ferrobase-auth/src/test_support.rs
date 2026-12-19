@@ -68,6 +68,39 @@ pub struct MailHold {
     pub release: std::sync::mpsc::Sender<()>,
 }
 
+/// The password hashes of a test server held by [`TestAuth::hold_hashes`] (plan dav-1a, Task 4): each hash says that
+/// it reached the gate, then waits on its blocking thread until [`HashHold::open`]. The drop opens the gate, so a test
+/// that fails does not leave a hash that waits.
+#[derive(Debug)]
+pub struct HashHold {
+    reached: tokio::sync::mpsc::UnboundedReceiver<()>,
+    open: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl HashHold {
+    /// Ends when one more hash reached the gate.
+    ///
+    /// # Panics
+    ///
+    /// When the gate is gone: this is a test helper.
+    pub async fn reached(&mut self) {
+        self.reached.recv().await.expect("a hash reaches the gate");
+    }
+
+    /// Opens the gate: each held hash runs, and each later hash passes.
+    pub fn open(&self) {
+        let (open, opened) = &*self.open;
+        *open.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        opened.notify_all();
+    }
+}
+
+impl Drop for HashHold {
+    fn drop(&mut self) {
+        self.open();
+    }
+}
+
 /// The public URL of a test server when the patch gives none.
 pub const TEST_PUBLIC_URL: &str = "https://app.example.test";
 
@@ -1012,6 +1045,28 @@ impl TestAuth {
     /// Sets or clears a gate inside `control::dispatch`.
     pub fn set_control_gate(&self, gate: Option<ControlGate>) {
         self.auth.set_control_gate(gate);
+    }
+
+    /// Sets or clears the gate that each password hash of this server calls before it starts.
+    pub fn set_hash_gate(&self, gate: Option<crate::password::Gate>) {
+        self.auth.set_hash_gate(gate);
+    }
+
+    /// Holds each password hash of this server that starts after this call, until [`HashHold::open`] or its drop.
+    #[must_use]
+    pub fn hold_hashes(&self) -> HashHold {
+        let (reached_tx, reached) = tokio::sync::mpsc::unbounded_channel();
+        let open: Arc<(Mutex<bool>, std::sync::Condvar)> = Arc::default();
+        let held = open.clone();
+        self.set_hash_gate(Some(Arc::new(move || {
+            let _ = reached_tx.send(());
+            let (open, opened) = &*held;
+            let mut is_open = open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*is_open {
+                is_open = opened.wait(is_open).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        })));
+        HashHold { reached, open }
     }
 }
 

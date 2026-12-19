@@ -16,6 +16,7 @@ use ferrobase_config::{Layers, Registry};
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{Database, PackageName};
 use ferrobase_js::{PackageConfig, PackageSecrets};
+use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::rust::{PackageDecl, full_key};
 use ferrobase_packages::rust_package::{PackageContext, PackageHandle, PoolSource};
 use serde_json::json;
@@ -396,14 +397,17 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
             };
             let settings =
                 decl.config.iter().map(|key| (key.key.to_owned(), config.get(&package.name, key.key).flatten().cloned())).collect();
-            let cx = Arc::new(PackageContext::new(
-                package.name.clone(),
-                PackageDb::new(database.clone(), scope),
-                pool.clone(),
-                settings,
-                secrets.clone(),
-                listeners.remove(&package.name).unwrap_or_default(),
-            ));
+            let cx = Arc::new(
+                PackageContext::new(
+                    package.name.clone(),
+                    PackageDb::new(database.clone(), scope),
+                    pool.clone(),
+                    settings,
+                    secrets.clone(),
+                    listeners.remove(&package.name).unwrap_or_default(),
+                )
+                .with_auth(PackageAuth::new(auth.clone())),
+            );
             let router = rust.router(&cx);
             match rust.start(cx).await {
                 Ok(handle) => {

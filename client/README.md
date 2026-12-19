@@ -108,7 +108,9 @@ const notes = useFerrobaseCollection({ package: 'notes', collection: schema.note
 
 - `useFerrobase()` outside a provider throws `FerrobaseError` with the code `ferrobase_provider_missing`.
 - With no `package`, `useFerrobaseCollection` gives a core collection. `package: 'core'` throws `invalid_request`.
+- The core collections are `users`, `user_groups`, `group_members` and `app_passwords`.
 - The core collections `user_groups` (`name`, `description`) and `group_members` (`group_id`, `user`) are in `coreSchema`. A user who is not a guest reads them. A user whose role is in `auth.managerRoles` writes them (the default of that setting is empty, so no user writes them). A `name` of 0 or more than 100 characters is `invalid_row`; a name that exists is `conflict`. They are not named `groups` and `group` because those are SQLite keywords. A package relates to them with `relation('user_groups', …)` and tests membership with `exists(core.group_members, (m) => and(eq(m.group_id, row.group_id), eq(m.user, user.id)))`. See "Core collections: user groups" in the main README.
+- `app_passwords` holds the metadata of the app passwords of the signed-in user (`name`, `scopes`, `created`, `last_used`). The user reads and deletes the own rows; a delete revokes the app password at once. No client creates or updates a row: `POST /api/auth/app-passwords` makes one and shows its password one time.
 - A new `Connection` (a reconnect with a new object, a reload after 4005) needs a new value from `createFerrobaseContext`.
 - `fetchHelpValues(baseUrl, auth)` reads `GET /api/packages/help-values`. With no token, an error status or a network error, `helpValuesLoader` gives empty values and asks again after `retry()`.
 - `translateShortcutGlyphs(markdown, apple)` changes `⌘`, `⇧` and `⌥` to `Ctrl+`, `Shift+` and `Alt+` outside code when `apple` is false.

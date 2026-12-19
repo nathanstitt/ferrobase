@@ -1263,6 +1263,12 @@ function managersOnly(): RuleExpr {
  * A manager is a user whose role is in the server setting `auth.managerRoles`. The builder cannot know that
  * setting, so each private field's rule holds `inList(user.role, [MANAGER_ROLES_MARKER])`, and the server puts
  * the roles in place of the marker at start.
+ *
+ * `app_passwords` holds the metadata of the app passwords of a user (one row for each device): the name, the
+ * protocols (`scopes`: `dav`, `mail`, with one space between), the time of the create and of the last use. The
+ * owner reads and deletes the rows; a delete revokes the app password at once. No client creates or updates a
+ * row: the server's create call makes the row and gives the password text one time, and the server writes
+ * `last_used`. The secret is never in this collection.
  */
 export const core: {
     readonly users: CollectionDefinition<
@@ -1284,6 +1290,18 @@ export const core: {
         {
             group_id: FieldSpec<string, true, false, 'equality'> & RelationSpec<'user_groups'>
             user: FieldSpec<string, true, false, 'equality'> & RelationSpec<'users'>
+        },
+        never,
+        never,
+        never
+    >
+    readonly app_passwords: CollectionDefinition<
+        {
+            user: FieldSpec<string, true, false, 'equality'> & RelationSpec<'users'>
+            name: TextSpec<true, false>
+            scopes: TextSpec<true, false>
+            created: FieldSpec<number, true, false, 'ordered'>
+            last_used: FieldSpec<number, false, false, 'ordered'>
         },
         never,
         never,
@@ -1337,6 +1355,19 @@ export const core: {
             update: managersOnly,
             delete: managersOnly,
         },
+    }),
+    app_passwords: collection({
+        fields: {
+            user: relation('users', { required: true, onDelete: 'cascade' }),
+            name: text({ required: true }),
+            scopes: text({ required: true }),
+            created: date({ required: true }),
+            last_used: date(),
+        },
+        // The owner reads and deletes. No client creates or updates a row: the server does (the create call, `last_used`).
+        rules: { read: (row) => eq(row.user, user.id), delete: (row) => eq(row.user, user.id) },
+        // Each read rule, the cap count and the list of one user filter on `user`.
+        indexes: [{ fields: ['user'] }],
     }),
 })
 

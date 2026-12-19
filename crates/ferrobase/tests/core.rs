@@ -114,6 +114,43 @@ fn the_core_schema_has_users_with_the_auth_fields_that_no_client_writes() {
     assert!(users.indexes.is_empty(), "a field with a read rule cannot be in a unique index");
 }
 
+/// C1 (plan dav-1a, ruling 10): the core collection `app_passwords` has the five fields of the ruling, its owner reads
+/// and deletes a row, and no client creates or updates one. The core migrations make its table.
+#[test]
+fn the_core_schema_has_app_passwords_that_no_client_writes() {
+    let schema = ferrobase::core_package::schema(&roles(&["owner", "admin"])).expect("valid");
+    let name = CollectionName::parse("app_passwords").expect("name");
+    let collection = schema.collections.get(&name).expect("the core schema has app_passwords");
+    let names: BTreeSet<&str> = collection.fields.keys().map(String::as_str).collect();
+    let expected: BTreeSet<&str> = ["id", "user", "name", "scopes", "created", "last_used"].into();
+    assert_eq!(names, expected);
+    let field = |name: &str| &collection.fields[name];
+    let user = field("user");
+    assert_eq!(user.field_type, FieldType::Relation { target: users_name(), on_delete: ferrobase_data::OnDelete::Cascade });
+    assert!(user.required);
+    for name in ["name", "scopes"] {
+        assert_eq!((field(name).field_type.clone(), field(name).required), (FieldType::Text, true), "{name}");
+    }
+    assert_eq!((field("created").field_type.clone(), field("created").required), (FieldType::Date, true));
+    assert_eq!(field("last_used").field_type, FieldType::Date);
+    assert!(field("last_used").nullable(), "last_used is null until the first use");
+    for (name, field) in &collection.fields {
+        assert!(field.read.is_none() && field.write.is_none(), "{name} has no field rule");
+        assert!(field.default.is_none(), "{name} has no default");
+    }
+    // The owner reads and deletes; a missing rule denies each client create and update.
+    let own: Expr = serde_json::from_str(r#"{"user":{"_eq":{"_user":"id"}}}"#).expect("rule");
+    assert_eq!(collection.rules.read, Some(RowRule::Pure(own.clone())));
+    assert_eq!(collection.rules.delete, Some(RowRule::Pure(own)));
+    assert!(collection.rules.create.is_none() && collection.rules.update.is_none());
+    // Each read rule, the cap count and the list of one user filter on `user`.
+    assert_eq!(collection.indexes, [ferrobase_data::Index { fields: vec!["user".into()], unique: false }]);
+    let made = shape_after(core_files().len());
+    let table = made.tables.get("app_passwords").expect("the core migrations make the table");
+    let indexed: Vec<&[String]> = table.indexes.iter().map(|index| index.columns.as_slice()).collect();
+    assert!(indexed.contains(&["user".to_string()].as_slice()), "the migration makes the index on user: {indexed:?}");
+}
+
 #[test]
 fn manager_roles_fill_the_marker() {
     use ferrobase::core_package::{COMPILED_SCHEMA, MANAGER_ROLES_MARKER, compiled_schema, fill_manager_roles, schema};
@@ -292,11 +329,11 @@ fn the_last_core_migration_is_what_the_generator_gives_from_the_files_before_it(
     let files = core_files();
     assert_eq!(
         files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(),
-        ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0005_groups.sql"]
+        ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0005_groups.sql", "0006_app_passwords.sql"]
     );
     let text = generated_from(&shape_after(files.len() - 1), &schema, &PackageName::core());
     let refresh = "run the tests with FERROBASE_BLESS=1 to write it again";
-    assert_file(&Path::new(CORE).join("migrations/0005_groups.sql"), &text, refresh);
+    assert_file(&Path::new(CORE).join("migrations/0006_app_passwords.sql"), &text, refresh);
 }
 
 #[test]

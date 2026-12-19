@@ -3,6 +3,7 @@
 pub mod account_routes;
 pub mod address;
 pub mod admin_routes;
+pub mod app_password_routes;
 pub mod error;
 pub mod guard;
 pub mod impersonate_routes;
@@ -666,6 +667,18 @@ pub static ROUTES: &[RouteInfo] = &[
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
+    // The create of an app password (the spec of the DAV package, section 8.1; plan dav-1a, ruling 12): as R30, a
+    // session of a user with step-up.
+    RouteInfo {
+        id: "R54",
+        method: Method::POST,
+        path: "/app-passwords",
+        auth: RouteAuth::Step,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::Always,
+    },
 ];
 
 /// What the routes share. The settings, the throttle and the timer are those of [`HttpState::auth`].
@@ -771,6 +784,7 @@ pub(crate) fn router_with(state: HttpState, extra: Router<HttpState>) -> Router 
         .merge(mfa_routes::routes())
         .merge(otp_routes::routes())
         .merge(token_routes::routes())
+        .merge(app_password_routes::routes())
         .merge(impersonate_routes::routes())
         .merge(oauth_routes::routes())
         .merge(extra)

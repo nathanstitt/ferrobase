@@ -336,6 +336,8 @@ pub const OPS: &[&str] = &[
     "secret.set",
     "secret.remove",
     "secret.list",
+    "app_password.list",
+    "app_password.revoke",
 ];
 
 /// The most bytes of the answer of an op of [`ExtraOps`] (as JSON text): a longer answer is an error, so a part of the
@@ -426,6 +428,14 @@ fn args<T: serde::de::DeserializeOwned>(op: &str, args: Value) -> AuthResult<T> 
 #[serde(deny_unknown_fields)]
 struct UserArgs {
     user: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppPasswordRevokeArgs {
+    user: String,
+    #[serde(default)]
+    id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -595,6 +605,16 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
             let UserArgs { user } = args(&op, given)?;
             let ended = auth.blocking(move |auth| ops::user_reset_mfa(auth, &actor, &user)).await?;
             Ok(json!({"sessionsEnded": ended}))
+        }
+        "app_password.list" => {
+            let UserArgs { user } = args(&op, given)?;
+            let rows = auth.blocking(move |auth| ops::app_password_list(auth, &actor, &user)).await?;
+            Ok(json!({"appPasswords": rows}))
+        }
+        "app_password.revoke" => {
+            let AppPasswordRevokeArgs { user, id } = args(&op, given)?;
+            let revoked = auth.blocking(move |auth| ops::app_password_revoke(auth, &actor, &user, id.as_deref())).await?;
+            Ok(json!({"revoked": revoked}))
         }
         "session.token" => {
             let TokenArgs { user, refresh } = args(&op, given)?;

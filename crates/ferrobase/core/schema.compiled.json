@@ -287,6 +287,58 @@
           }
         }
       }
+    },
+    "app_passwords": {
+      "fields": {
+        "user": {
+          "type": "relation",
+          "target": "users",
+          "onDelete": "cascade",
+          "required": true
+        },
+        "name": {
+          "type": "text",
+          "required": true
+        },
+        "scopes": {
+          "type": "text",
+          "required": true
+        },
+        "created": {
+          "type": "date",
+          "required": true
+        },
+        "last_used": {
+          "type": "date",
+          "required": false
+        }
+      },
+      "indexes": [
+        {
+          "fields": [
+            "user"
+          ],
+          "unique": false
+        }
+      ],
+      "rules": {
+        "read": {
+          "user": {
+            "_eq": {
+              "_user": "id"
+            }
+          }
+        },
+        "create": null,
+        "update": null,
+        "delete": {
+          "user": {
+            "_eq": {
+              "_user": "id"
+            }
+          }
+        }
+      }
     }
   }
 }

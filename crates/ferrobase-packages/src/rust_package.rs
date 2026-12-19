@@ -15,6 +15,7 @@ use ferrobase_js::{PackageSecretError, PackageSecrets, Pool, RegistryAnswer, Reg
 use zeroize::Zeroizing;
 
 use crate::manifest::ManifestError;
+use crate::package_auth::PackageAuth;
 use crate::rust::{PackageDecl, compile_rust};
 
 /// A boxed future that is `Send`.
@@ -103,6 +104,7 @@ pub struct PackageContext {
     settings: BTreeMap<String, Option<serde_json::Value>>,
     secrets: Arc<dyn PackageSecrets>,
     listeners: Mutex<BTreeMap<String, TcpListener>>,
+    auth: Option<PackageAuth>,
 }
 
 impl PackageContext {
@@ -116,7 +118,7 @@ impl PackageContext {
         secrets: Arc<dyn PackageSecrets>,
         listeners: BTreeMap<String, TcpListener>,
     ) -> PackageContext {
-        PackageContext { package, db, pool, settings, secrets, listeners: Mutex::new(listeners) }
+        PackageContext { package, db, pool, settings, secrets, listeners: Mutex::new(listeners), auth: None }
     }
 
     /// The package.
@@ -432,5 +434,20 @@ impl RustPackages {
     #[must_use]
     pub fn without(&self, name: &str) -> RustPackages {
         RustPackages { packages: self.packages.iter().filter(|package| package.decl().name != name).cloned().collect() }
+    }
+}
+
+impl PackageContext {
+    /// The context with the Basic verify handle (plan dav-1a, ruling 19).
+    #[must_use]
+    pub fn with_auth(mut self, auth: PackageAuth) -> PackageContext {
+        self.auth = Some(auth);
+        self
+    }
+
+    /// The Basic verify handle; `None` in a context with no auth.
+    #[must_use]
+    pub fn auth(&self) -> Option<&PackageAuth> {
+        self.auth.as_ref()
     }
 }

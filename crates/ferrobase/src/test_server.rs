@@ -86,8 +86,10 @@ pub struct TestServerArgs {
     pub prebuilt: Option<PathBuf>,
     /// The seed environment (`--env`); `None`: the setting `seed.env`, else `test`.
     pub env: Option<String>,
-    /// The limits of routes and of `fetch` (`--route-*` and `--fetch-*`); the other settings of server code are the defaults.
-    pub server_code: crate::ServerCodeSettings,
+    /// The limits of routes and of `fetch` (`--route-*` and `--fetch-*`). Each setting of server code that no flag gives
+    /// comes from the layers, as for `serve` (the process env; the data directory is new, so it has no `.env`): a test
+    /// can raise the limit of an `after` hook that waits for the test.
+    pub server_code: crate::ServerCodeFlags,
 }
 
 /// `ferrobase test-server --app <dir> [--prebuilt <dir>]`: `serve` with a temporary data directory, the shifted clock and
@@ -134,9 +136,11 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     let registry = crate::serve_settings::registry().context("cannot make the registry of the settings")?;
     let layers = crate::serve_settings::layers(data.path(), Some(&args.app), args.prebuilt.as_deref(), &auth)?;
     let seed_on_start = crate::seed_snapshot::on_start_of(args.env.as_deref(), &args.app, &layers, &registry, "test")?;
+    let mut server_code = args.server_code;
+    let filled = server_code.fill_from(&layers, &registry)?;
     let settings = Settings {
         harness: Some(Harness { clock: Arc::new(ShiftedClock::new()) }),
-        server_code: args.server_code,
+        server_code: server_code.settings_with_sources(&filled)?,
         auth,
         layers: Some(layers),
         seed_on_start: Some(seed_on_start),

@@ -45,7 +45,13 @@ const NOT_GUEST = { _user: { role: { _neq: 'guest' } } }
 /** The write rule of the group collections: a manager. */
 const MANAGERS = { _user: { role: { _in: ['$managerRoles'] } } }
 
-/** The compiled core schema: `users` with the fields and rules of spec 1c, section 5.1. */
+/** The owner of a row of `app_passwords`: `user = _user.id`. */
+const OWNER = { user: { _eq: { _user: 'id' } } }
+
+/**
+ * The compiled core schema: `users` with the fields and rules of spec 1c, section 5.1, the group collections, and
+ * `app_passwords` (plan dav-1a, ruling 10): the owner reads and deletes, and no client creates or updates a row.
+ */
 const CORE_COMPILED = {
     formatVersion: 6,
     collections: {
@@ -77,6 +83,17 @@ const CORE_COMPILED = {
                 { fields: ['user'], unique: false },
             ],
             rules: { read: NOT_GUEST, create: MANAGERS, update: MANAGERS, delete: MANAGERS },
+        },
+        app_passwords: {
+            fields: {
+                user: { type: 'relation', target: 'users', onDelete: 'cascade', required: true },
+                name: { type: 'text', required: true },
+                scopes: { type: 'text', required: true },
+                created: { type: 'date', required: true },
+                last_used: { type: 'date', required: false },
+            },
+            indexes: [{ fields: ['user'], unique: false }],
+            rules: { read: OWNER, create: null, update: null, delete: OWNER },
         },
     },
 }

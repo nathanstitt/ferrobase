@@ -307,7 +307,7 @@ The Ferrobase core has no groups today. Owner answer 4 (section 5.1) makes them 
 | `group_members` **[hard]** | `group_id` (relation `user_groups`, `onDelete: cascade`), `user` (relation `users`, `onDelete: cascade`) | (`group_id`, `user`) unique; `user` | Each signed-in user who is not a guest | An admin |
 
 - The names `user_groups` and `group_id` differ from the words "groups" and "group" in the rest of this spec: `GROUP` and `GROUPS` are SQLite keywords, and the one name gate for SQL text refuses them. Read "`groups`" as `user_groups` and a field `group` as `group_id` in this spec.
-- The collections are core collections, as `users` and `app_passwords`. They come with a core migration after the migration of dav-1a (`0005_app_passwords.sql`), made by the generator.
+- The collections are core collections, as `users` and `app_passwords`. They come with the core migration `0005_groups.sql`, made by the generator. The migration of dav-1a (`0006_app_passwords.sql`) comes after it.
 - A package can name them in its relations and rules. A rule tests membership with a subquery on `group_members`.
 - `PackageContext::follow()` (section 8.4) also gives the changes of `user_groups` and `group_members`, so a package reacts to a membership change at once.
 - A user who is deleted leaves each group (`onDelete: cascade`).
@@ -1310,7 +1310,7 @@ No crate with an AGPL, GPL or LGPL licence; `viaspf` (GPL) is refused. No Stalwa
 This section lists what each part builds. Each part adds a "Built in" line and the decisions that its plan made, as packages-4, section 26 does. Where a decision differs from the text above, this section decides.
 
 - core-groups: built in branch `core-groups` (merge commit: the controller fills it in later). Decisions:
-  - Names (differ from sections 8.6 and 9): the collection is `user_groups` and the relation field is `group_id`, because `GROUP` and `GROUPS` are SQLite keywords and the name gate refuses them. The gate stays closed. The migration is `0005_groups.sql` as built (dav-1a is not merged); it is renumbered at the rebase when dav-1a merges first.
+  - Names (differ from sections 8.6 and 9): the collection is `user_groups` and the relation field is `group_id`, because `GROUP` and `GROUPS` are SQLite keywords and the name gate refuses them. The gate stays closed. The migration is `0005_groups.sql`. core-groups merged first, so the rebase of dav-1a renumbered its migration to `0006_app_passwords.sql`.
   - Reserved package names: `group`, `groups` and `user` (a package `group` or `user` would own the tables `group_members` and `user_groups`).
   - Ruling 2: the write rules are `inList(user.role, [MANAGER_ROLES_MARKER])`. The server puts the roles of `auth.managerRoles` in the list. The default of that setting is empty, so no user writes groups through sync until the app sets it. TinyCld sets `owner` and `admin`.
   - Read rule (ruling 3): `ne(user.role, 'guest')`. A guest gets an empty snapshot. A guest's insert is `rule_denied`; a guest's update or delete is `not_found`, because the row is not readable.

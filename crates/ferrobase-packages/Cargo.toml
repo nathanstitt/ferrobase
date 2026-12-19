@@ -10,6 +10,8 @@ publish = false
 ferrobase-data = { path = "../ferrobase-data" }
 # `RegistryDecl` and `Catalogue`: a Rust package declares its registries (`rust.rs`).
 ferrobase-js = { path = "../ferrobase-js" }
+# `PackageAuth` wraps the Basic verify handle of `Auth` (`package_auth.rs`, plan dav-1a, ruling 20).
+ferrobase-auth = { path = "../ferrobase-auth" }
 # `RustPackage::router` gives an axum `Router` (`rust_package.rs`).
 axum = { workspace = true }
 # `SeedContext::put` gives its work the transaction of the writer.
@@ -44,10 +46,12 @@ pubgrub = { workspace = true }
 [features]
 # `npm::rawtar`, `npm::fake` (the fake registry), `npm::store::make_writable_for_tests` and the test host map of the
 # registry client, for the tests of this crate and of the crates that use it.
-test-support = ["ferrobase-js/test-support"]
+test-support = ["ferrobase-js/test-support", "ferrobase-auth/test-support"]
 
 [dev-dependencies]
 ferrobase-packages = { path = ".", features = ["test-support"] }
+# `TestAuth` gives the `Auth` of a context in the tests of `PackageContext::auth`.
+ferrobase-auth = { path = "../ferrobase-auth", features = ["test-support"] }
 # RG5: the capture of the log events of the fetches.
 ferrobase-testlog = { path = "../ferrobase-testlog" }
 # The decls of the test packages (`tests/rust_decl.rs`, plan 4e RC0): `fbtest` has no client part, `fbclient` has one.

@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::{AuthError, AuthResult, service::Actor};
 
-/// The names of the events of spec 23, exactly.
+/// The names of the events of spec 23, and the events of app passwords (the spec of the DAV package, section 8.1).
 pub const EVENTS: &[&str] = &[
     "sign_in",
     "sign_in.failed",
@@ -39,6 +39,10 @@ pub const EVENTS: &[&str] = &[
     "user.renamed",
     "api_token.created",
     "api_token.revoked",
+    // The spec of the DAV package, section 8.1 (plan dav-1a).
+    "app_password.created",
+    "app_password.revoked",
+    "basic_signin",
     "identity.linked",
     "identity.unlinked",
     "provider.changed",

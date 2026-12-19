@@ -14,6 +14,8 @@ pub const GUARD: AuthGuard = AuthGuard {
     changes_table: "_changes",
     marks_table: "_marks",
     triggers: &["users_change_role", "users_insert_guard"],
+    trigger_tables: &[],
+    trigger_columns: &[],
 };
 
 const CORE: &str = r#"{

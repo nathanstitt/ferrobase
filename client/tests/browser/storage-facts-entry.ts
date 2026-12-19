@@ -197,21 +197,56 @@ interface Listener {
     channel: BroadcastChannel
     messages: string[]
     waiters: { count: number; resolve: (messages: string[]) => void }[]
+    /** The pages whose hello this page received. */
+    peers: Set<string>
+    peerWaiters: { count: number; resolve: () => void }[]
 }
 
 const listeners = new Map<string, Listener>()
 
-/** Opens the `BroadcastChannel` `channel` in this page and keeps each text message that it receives. */
+// The start of a hello of the handshake (`ready`). A hello is not a message of the test: `heard` does not count it.
+const HELLO = '\u0000hello:'
+
+/**
+ * Opens the `BroadcastChannel` `channel` in this page and keeps each text message that it receives.
+ *
+ * A new channel object is not at once known to the other pages: WebKit sends its registration to the network process
+ * with no answer, on the connection of this page, so a message that another page posts at the same time can reach the
+ * network process first and is lost to this page (seen once in CI). A post of a page goes after its own registration on
+ * its own connection. So the channel posts a hello when it opens, and posts its hello again the first time it hears the
+ * hello of another page: for each two pages, the hello of the one that registered later reaches the other one, and the
+ * answer reaches the first one. `ready` waits for that, with no timer.
+ */
 export function listen(channel: string): void {
     if (listeners.has(channel)) throw new Error(`the page listens on ${channel} already`)
-    const listener: Listener = { channel: new BroadcastChannel(channel), messages: [], waiters: [] }
+    const self = crypto.randomUUID()
+    const listener: Listener = { channel: new BroadcastChannel(channel), messages: [], waiters: [], peers: new Set(), peerWaiters: [] }
     listener.channel.onmessage = (event: MessageEvent<string>) => {
+        if (event.data.startsWith(HELLO)) {
+            const peer = event.data.slice(HELLO.length)
+            if (listener.peers.has(peer)) return
+            listener.peers.add(peer)
+            listener.channel.postMessage(`${HELLO}${self}`)
+            const done = listener.peerWaiters.filter((waiter) => listener.peers.size >= waiter.count)
+            listener.peerWaiters = listener.peerWaiters.filter((waiter) => listener.peers.size < waiter.count)
+            for (const waiter of done) waiter.resolve()
+            return
+        }
         listener.messages.push(event.data)
         const done = listener.waiters.filter((waiter) => listener.messages.length >= waiter.count)
         listener.waiters = listener.waiters.filter((waiter) => listener.messages.length < waiter.count)
         for (const waiter of done) waiter.resolve([...listener.messages])
     }
     listeners.set(channel, listener)
+    listener.channel.postMessage(`${HELLO}${self}`)
+}
+
+/** Resolves when the page got the hello of `count` other pages on `channel`: each of them gets the later posts of this page. */
+export function ready(channel: string, count: number): Promise<void> {
+    const listener = listeners.get(channel)
+    if (listener === undefined) return Promise.reject(new Error(`the page does not listen on ${channel}`))
+    if (listener.peers.size >= count) return Promise.resolve()
+    return new Promise((resolve) => listener.peerWaiters.push({ count, resolve }))
 }
 
 /** Resolves when the page received `count` messages on `channel` (at once for 0), with all the messages so far. */

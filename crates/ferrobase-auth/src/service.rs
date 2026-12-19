@@ -284,6 +284,10 @@ pub struct Auth {
     pub(crate) sockets: Arc<dyn Sockets>,
     pub(crate) keys: SigningKeys,
     pub(crate) hasher: Hasher,
+    /// The last `basic_signin` event of each credential and protocol (plan dav-1a, ruling 16).
+    pub(crate) basic_events: crate::basic::BasicEvents,
+    /// The credential cache of the Basic verify handle (plan dav-1a, rulings 2-6).
+    pub(crate) basic_cache: crate::basic::CredentialCache,
     pub(crate) throttle: Arc<Throttle>,
     pub(crate) ended: EndedSet,
     /// The `iss` of the access tokens: the origin of the public URL.
@@ -436,6 +440,8 @@ impl Auth {
             sockets,
             keys,
             hasher,
+            basic_events: crate::basic::BasicEvents::default(),
+            basic_cache: crate::basic::CredentialCache::default(),
             throttle,
             ended: EndedSet::default(),
             issuer,
@@ -656,6 +662,13 @@ impl Auth {
     #[cfg(feature = "test-support")]
     pub fn set_control_gate(&self, gate: Option<crate::control::ControlGate>) {
         *self.control_gate.lock().unwrap_or_else(PoisonError::into_inner) = gate;
+    }
+
+    /// Sets or clears the gate of the tests that each password hash of this service calls before it starts (plan
+    /// dav-1a, Task 4): a test holds the hashes with it.
+    #[cfg(feature = "test-support")]
+    pub fn set_hash_gate(&self, gate: Option<crate::password::Gate>) {
+        self.hasher.set_gate(gate);
     }
 
     /// Holds the next `flush_last_used` between its read of the uses and its write. The first value says that the

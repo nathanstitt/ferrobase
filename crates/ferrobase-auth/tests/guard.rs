@@ -25,7 +25,8 @@ fn users() -> ferrobase_data::CollectionName {
 
 type Changes = Arc<Mutex<Vec<UserChange>>>;
 
-/// The database in `dir` with the core `users` table; with no guard (a new process before `install`).
+/// The database in `dir` with the core tables that the auth triggers use (`users`, the group tables, `app_passwords`);
+/// with no guard (a new process before `install`).
 fn open_bare(dir: &Path) -> (Database, Changes) {
     let changes = Changes::default();
     let seen = changes.clone();
@@ -36,9 +37,11 @@ fn open_bare(dir: &Path) -> (Database, Changes) {
     };
     let schema = schema();
     let db = Database::open(&dir.join("db"), schema.clone(), options).expect("open");
-    // `install` makes triggers on `user_groups`, so the core tables of the groups are made too.
-    let statements: Vec<String> =
-        ["users", "user_groups", "group_members"].into_iter().flat_map(|table| create_statements(&schema, table).expect("ddl")).collect();
+    // `install` makes triggers on `user_groups` and `app_passwords`, so those core tables are made too.
+    let statements: Vec<String> = ["users", "user_groups", "group_members", "app_passwords"]
+        .into_iter()
+        .flat_map(|table| create_statements(&schema, table).expect("ddl"))
+        .collect();
     db.with_writer(move |conn| -> rusqlite::Result<()> {
         let made: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'users')", [], |r| r.get(0))?;
         if !made {
@@ -49,7 +52,7 @@ fn open_bare(dir: &Path) -> (Database, Changes) {
         Ok(())
     })
     .expect("writer")
-    .expect("users");
+    .expect("the core tables");
     (db, changes)
 }
 
@@ -627,6 +630,159 @@ fn an_app_trigger_cannot_write_a_private_table_or_users_in_the_scope() {
     raw_batch(&db, "DROP TRIGGER posts_spy").expect("drop");
     delete_user(&db, "off").expect("the delete");
     assert_eq!(rows(&db, "posts"), 1);
+}
+
+/// The names of the triggers on `app_passwords`, sorted.
+fn app_password_triggers(db: &Database) -> Vec<String> {
+    db.auth_read(|c| {
+        c.prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'app_passwords' ORDER BY name")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()
+    })
+    .expect("read")
+}
+
+/// Plan dav-1a, Task 2, review I1: outside the scope no statement drops the trigger `app_passwords_revoke`, drops,
+/// renames or alters the table that holds it (a dropped table fires no delete trigger, so each secret would stay
+/// live), or makes another trigger on that table (a `BEFORE DELETE` trigger with `RAISE(IGNORE)` would make each
+/// delete of a row a no-op). The twins: a drop of an unlisted trigger on the same table (made in the scope, as a
+/// migration would), a trigger and DDL on an app table, and raw row writes of `app_passwords` (the delete runs the
+/// trigger) pass.
+#[test]
+fn the_app_password_trigger_and_its_table_are_kept_outside_the_scope() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    db.system_write(Vec::new(), |tx| {
+        tx.execute_batch("CREATE TRIGGER app_passwords_other AFTER INSERT ON app_passwords BEGIN SELECT 1; END").map_err(WriteError::from)
+    })
+    .expect("a trigger made in the scope");
+    assert_eq!(app_password_triggers(&db), ["app_passwords_other", "app_passwords_revoke"]);
+    for (sql, name) in [
+        ("CREATE TRIGGER app_passwords_keep BEFORE DELETE ON app_passwords BEGIN SELECT RAISE(IGNORE); END", "app_passwords"),
+        ("CREATE TRIGGER app_passwords_seen AFTER INSERT ON \"APP_PASSWORDS\" BEGIN SELECT 1; END", "app_passwords"),
+        ("CREATE TEMP TRIGGER app_passwords_temp BEFORE DELETE ON main.app_passwords BEGIN SELECT RAISE(IGNORE); END", "app_passwords"),
+        ("DROP TRIGGER app_passwords_revoke", "app_passwords_revoke"),
+        ("DROP TRIGGER \"APP_PASSWORDS_REVOKE\"", "app_passwords_revoke"),
+        ("DROP TRIGGER IF EXISTS main.app_passwords_revoke", "app_passwords_revoke"),
+        ("DROP TABLE app_passwords", "app_passwords"),
+        ("DROP TABLE \"APP_PASSWORDS\"", "app_passwords"),
+        ("ALTER TABLE app_passwords RENAME TO old_app_passwords", "app_passwords"),
+        ("ALTER TABLE app_passwords ADD COLUMN extra TEXT", "app_passwords"),
+        ("ALTER TABLE app_passwords RENAME COLUMN name TO label", "app_passwords"),
+        ("ALTER TABLE app_passwords DROP COLUMN last_used", "app_passwords"),
+    ] {
+        let error = raw_batch(&db, sql).err().unwrap_or_default().to_ascii_lowercase();
+        assert!(error.contains("auth guard") && error.contains(name), "{sql} is refused: {error:?}");
+    }
+    assert_eq!(app_password_triggers(&db), ["app_passwords_other", "app_passwords_revoke"], "the triggers stay");
+    // The twins.
+    raw_batch(&db, "DROP TRIGGER app_passwords_other").expect("a drop of an unlisted trigger");
+    raw_batch(&db, "CREATE TABLE notes (x TEXT); ALTER TABLE notes ADD COLUMN y TEXT; ALTER TABLE notes RENAME TO old_notes")
+        .expect("DDL on an app table");
+    raw_batch(&db, "CREATE TRIGGER notes_seen AFTER INSERT ON old_notes BEGIN SELECT 1; END").expect("a trigger on an app table");
+    raw_batch(&db, "DROP TABLE old_notes").expect("a drop of an app table");
+    raw(&db, "INSERT INTO app_passwords (id, user, name, scopes, created) VALUES ('ap1', ?1, 'a phone', 'dav', 1)", &[&id("mallory")])
+        .expect("a raw insert of a row");
+    raw(&db, "DELETE FROM app_passwords WHERE id = 'ap1'", &[]).expect("a raw delete of a row: the trigger runs");
+    assert_eq!(app_password_triggers(&db), ["app_passwords_revoke"]);
+}
+
+/// The id of a row of `app_passwords` in the tests of review R2-1: a ULID, as raw SQL wants.
+const AP1: &str = "01HF7YAT00K0JMG9N5V0GNNAP1";
+
+/// The `user` of the row [`AP1`] of `app_passwords`, `None` when the row is gone.
+fn ap1_user(db: &Database) -> Option<String> {
+    db.auth_read(|c| {
+        use rusqlite::OptionalExtension as _;
+        c.query_row("SELECT user FROM app_passwords WHERE id = ?1", [AP1], |r| r.get(0)).optional()
+    })
+    .expect("read")
+}
+
+/// Plan dav-1a, Task 2, review R2-1: outside the scope no statement sets `app_passwords.id` or `app_passwords.user`.
+/// The trigger matches the secret by the id of the deleted row: a row whose id changed would leave the old secret live
+/// with no row to delete. Refused for `with_writer` and for raw SQL of server code (`db.sql`), also through an upsert.
+/// The twins: an update of the other columns passes on both paths, and a system write (the scope) sets `last_used`.
+#[test]
+fn the_id_and_user_of_an_app_password_are_fixed_outside_the_scope() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    let (mallory, root) = (id("mallory"), id("root"));
+    raw(&db, "INSERT INTO app_passwords (id, user, name, scopes, created) VALUES (?1, ?2, 'a phone', 'dav', 1)", &[AP1, &mallory])
+        .expect("a raw insert of a row");
+    let writer: [(&'static str, Vec<&str>, &str); 4] = [
+        ("UPDATE app_passwords SET id = '01HF7YAT00K0JMG9N5V0GNNAP2' WHERE id = ?1", vec![AP1], "app_passwords.id"),
+        ("UPDATE \"APP_PASSWORDS\" SET \"ID\" = '01HF7YAT00K0JMG9N5V0GNNAP2' WHERE id = ?1", vec![AP1], "app_passwords.id"),
+        ("UPDATE app_passwords SET user = ?1 WHERE id = ?2", vec![root.as_str(), AP1], "app_passwords.user"),
+        (
+            "INSERT INTO app_passwords (id, user, name, scopes, created) VALUES (?1, ?2, 'x', 'dav', 1) \
+             ON CONFLICT (id) DO UPDATE SET id = '01HF7YAT00K0JMG9N5V0GNNAP3'",
+            vec![AP1, mallory.as_str()],
+            "app_passwords.id",
+        ),
+    ];
+    for (sql, params, name) in writer {
+        let error = raw(&db, sql, &params).err().unwrap_or_default().to_ascii_lowercase();
+        assert!(error.contains("auth guard") && error.contains(name), "{sql} is refused: {error:?}");
+    }
+    // Raw SQL: the raw layer refuses a change of the id of any collection row already; the guard refuses `user`.
+    for (sql, params, refusal) in [
+        (
+            "UPDATE app_passwords SET id = '01HF7YAT00K0JMG9N5V0GNNAP2' WHERE id = ?",
+            vec![AP1],
+            "raw sql cannot update the column \"id\" of \"app_passwords\"",
+        ),
+        (
+            "UPDATE app_passwords SET user = ? WHERE id = ?",
+            vec![root.as_str(), AP1],
+            "the auth guard refuses the use of app_passwords.user",
+        ),
+    ] {
+        let error = server_sql(&db, sql, &params).err().unwrap_or_default().to_ascii_lowercase();
+        assert!(error.contains(refusal), "raw SQL {sql} is refused: {error:?}");
+    }
+    assert_eq!(ap1_user(&db), Some(mallory.clone()), "the row keeps its id and its user");
+    // The twins.
+    raw(&db, "UPDATE app_passwords SET name = 'renamed', last_used = 5 WHERE id = ?1", &[AP1]).expect("an update of other columns");
+    assert_eq!(server_sql(&db, "UPDATE app_passwords SET name = 'again' WHERE id = ?", &[AP1]), Ok(0), "raw SQL sets the name");
+    let op = Op::Update {
+        collection: ferrobase_data::CollectionName::parse("app_passwords").expect("name"),
+        id: AP1.to_string().into(),
+        set: [("last_used".to_string(), Value::Int(9))].into_iter().collect(),
+    };
+    db.system_write(vec![op], |_| Ok::<(), WriteError>(())).expect("the scope sets last_used");
+    let (name, used): (String, i64) = db
+        .auth_read(|c| c.query_row("SELECT name, last_used FROM app_passwords WHERE id = ?1", [AP1], |r| Ok((r.get(0)?, r.get(1)?))))
+        .expect("read");
+    assert_eq!((name.as_str(), used), ("again", 9));
+}
+
+/// Plan dav-1a, Task 2, review R2-2: outside the scope no statement makes a temp table or a view with the name of a
+/// table of `trigger_tables`: an unqualified read or delete on the writer would then use it, not the table of the
+/// trigger. The twins: a temp table and a view with other names pass.
+#[test]
+fn no_object_takes_the_name_of_app_passwords_outside_the_scope() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    for sql in [
+        "CREATE TEMP TABLE app_passwords (id TEXT, user TEXT)",
+        "CREATE TEMP TABLE \"APP_PASSWORDS\" (id TEXT)",
+        "CREATE TEMP VIEW app_passwords AS SELECT 1 AS id",
+        "CREATE VIEW temp.app_passwords AS SELECT 1 AS id",
+    ] {
+        let error = raw_batch(&db, sql).err().unwrap_or_default().to_ascii_lowercase();
+        assert!(error.contains("auth guard") && error.contains("app_passwords"), "{sql} is refused: {error:?}");
+    }
+    // Temp objects belong to one connection: the writer's.
+    let temp: i64 = db
+        .with_writer(|c| {
+            c.query_row("SELECT count(*) FROM sqlite_temp_schema WHERE name = 'app_passwords' COLLATE NOCASE", [], |r| r.get(0))
+        })
+        .expect("writer")
+        .expect("read");
+    assert_eq!(temp, 0, "no temp object has the name");
+    raw_batch(&db, "CREATE TEMP TABLE scratch (x TEXT); CREATE TEMP VIEW scratch_view AS SELECT 1 AS x").expect("other names pass");
+    raw_batch(&db, "DROP VIEW scratch_view; DROP TABLE scratch").expect("the clean-up");
 }
 
 /// Review 7, items 2 and 3: each name compare of the guard ignores ASCII case, as SQLite's names do.

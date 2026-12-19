@@ -10,6 +10,9 @@ publish = false
 ferrobase-packages = { path = "../ferrobase-packages" }
 ferrobase-js = { path = "../ferrobase-js" }
 ferrobase-data = { path = "../ferrobase-data" }
+# The route `/api/fbtest/basic` gives the Basic header to `PackageAuth::verify_basic` (`basic.rs`).
+ferrobase-auth = { path = "../ferrobase-auth" }
+data-encoding.workspace = true
 axum.workspace = true
 tokio.workspace = true
 serde_json.workspace = true

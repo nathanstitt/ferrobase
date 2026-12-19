@@ -54,13 +54,21 @@ Part 1c built the auth of the server. The spec is `docs/specs/2026-12-10-auth-1c
 - **Sessions:** an access token of 10 minutes (EdDSA) and a refresh token that changes at each use. A reuse of an old refresh token ends the session. A disable, a delete, a password reset and a sign-out end sessions at once, and the server closes their sockets with 4003.
 - **Other paths:** invites (by a manager or `create-user --invite`), first-run setup with a one-time token that `serve` writes to stderr when no superuser exists, personal API tokens with scopes, and impersonation of a user by a superuser, with a record of each write.
 - **Settings:** a flag (`--set <key>=<value>`), the process environment (`auth.passwordMinLength` is `FERROBASE_AUTH_PASSWORD_MIN_LENGTH`), `<data>/.env`, and `"ferrobase": {"auth": {…}}` in the app's `package.json`, in that order (spec section 24). A secret (the master key, a client secret of a provider) never comes from `package.json` or from a command-line argument.
-- **Keys:** the master key is in `<data>/secret.key`, or in `FERROBASE_SECRET_KEY`. `ferrobase auth rotate-key` adds a signing key; `ferrobase auth rotate-master-key` seals each wrapped value again while the server runs. For a lost master key, `ferrobase auth reset-secrets` on a stopped server makes new keys; it deletes each TOTP enrolment, recovery code and provider secret, and the TLS certificates and the ACME account (see "TLS"), and ends each session.
+- **Keys:** the master key is in `<data>/secret.key`, or in `FERROBASE_SECRET_KEY`. `ferrobase auth rotate-key` adds a signing key; `ferrobase auth rotate-master-key` seals each wrapped value again while the server runs. For a lost master key, `ferrobase auth reset-secrets` on a stopped server makes new keys; it deletes each TOTP enrolment, recovery code, provider secret and app password, and the TLS certificates and the ACME account (see "TLS"), and ends each session. A master key rotation also deletes each app password.
+- **App passwords:** a password of one user for one device, for a client that can send only HTTP Basic (a CalDAV, CardDAV or mail client). See "App passwords" below.
 
 The client module is `@ferrobase/client/auth`: `createAuth({ url, storage })` gives an `auth`, and `connect({ url, auth })` takes the token of each `hello` from it (`example/lib/auth.ts`). On the web, the server keeps the refresh token in the cookie `__Host-fb_refresh` (HttpOnly, Secure, SameSite=Strict). On native, `secureStorage()` of `@ferrobase/client/auth/native` keeps it in the OS key store through `react-native-keychain`.
 
 **Safari and local web development.** WebKit refuses the `__Host-fb_refresh` cookie from `http://localhost` and from `http://127.0.0.1`, although the page is a secure context (fact B14 of `docs/plans/2026-12-10-auth-1c-facts.md`, with WebKit of Playwright on Linux). Chromium and Firefox keep it. So on Safari a session does not live through a reload on a plain HTTP server: local web development on Safari needs dev TLS. Real Safari was not checked; WebKit's result makes the same refusal likely. The browser tests run on Chromium only.
 
-The commands below run while the server of the quick start runs; they go through the control socket. `token` prints an access token for a script, `set-role` changes a role (the user's sockets close with 4004 and connect again), `end-sessions` ends each session of a user (the sockets close with 4003), and `events` prints the audit events, newest first.
+The commands below run while the server of the quick start runs; they go through the control socket:
+
+- `token` prints an access token for a script.
+- `set-role` changes a role (the user's sockets close with 4004 and connect again).
+- `end-sessions` ends each session of a user (the sockets close with 4003).
+- `events` prints the audit events, newest first.
+- `app-password list` prints the app passwords of a user (with no secret).
+- `app-password revoke` deletes one app password (`--id <id>`) or each one (`--all`) of a user.
 
 <!-- test: auth-commands -->
 ```bash
@@ -68,7 +76,18 @@ cargo run --release -p ferrobase -- auth token --data /tmp/ferrobase-data --user
 cargo run --release -p ferrobase -- auth set-role --data /tmp/ferrobase-data --user bob@example.test --role admin
 cargo run --release -p ferrobase -- auth end-sessions --data /tmp/ferrobase-data --user bob@example.test
 cargo run --release -p ferrobase -- auth events --data /tmp/ferrobase-data --limit 5
+cargo run --release -p ferrobase -- auth app-password list --data /tmp/ferrobase-data --user alice@example.test
+cargo run --release -p ferrobase -- auth app-password revoke --data /tmp/ferrobase-data --user alice@example.test --all
 ```
+
+### App passwords
+
+The spec is section 8.1 of `docs/specs/2026-12-17-dav-package-design.md`.
+
+- **Make one:** `POST /api/auth/app-passwords` (R54), with step-up and a session of the user. An API token and an impersonation session are refused. The body is `{"name": "Phone", "scopes": ["dav", "mail"]}`: `name` is 1 to 100 characters, and `scopes` (the protocols `dav` and `mail`, each one time) is optional and means both. The answer is `{"password", "id", "name", "scopes", "created"}`. The `password` is 20 characters in 5 groups of 4, joined by `-` (for example `abcd-efgh-jkmn-pqrs-tuvw`). The server shows it one time and cannot show it again. A user has at most 50: the 51st is `409 app_password_limit`.
+- **List and revoke:** the metadata of each app password is a row of the core collection `app_passwords` (`user`, `name`, `scopes`, `created`, `last_used`). A user reads and deletes only the own rows, through sync. No client creates or updates a row, and the secret is never in the collection. A delete of a row revokes the app password at once. There is no list route and no revoke route.
+- **What removes app passwords:** a delete of the row; a password reset; a password set by the operator; a disable; a delete of the user; a master key rotation and `ferrobase auth reset-secrets`. A master key rotation and `reset-secrets` delete the rows of each user, so each device needs a new app password after one. A password reset or a password set by the operator deletes the rows of one user only.
+- **Basic rules for a package:** `ctx.auth()` of a Rust package gives `Option<&PackageAuth>`: it is none in a context with no auth. The handle has `verify_basic(name, password, protocol, peer)` and nothing else of auth. The password is an app password that has the protocol in its scopes, or the account password of a user that has no second factor while `requireMfa` is off. Each other answer is `401`, `429` (with `Retry-After`), `503` (with `Retry-After`) or `500` (storage). A success is cached for 5 minutes for each name, password and protocol. Each hit reads the state of the credential again. A revoke of an app password, or a disable, ends its entry at once. A password change, a new second factor or `requireMfa` ends the entry of the account password only: an app password stays valid with a second factor. A Basic user runs with the session kind `server` (`_session.kind == 'server'` in a rule).
 
 ### Behind a reverse proxy
 
@@ -3417,7 +3436,7 @@ The restore writes nothing to the backup target. Before the first rename, it wri
 When the restore ends, it prints the id of the new database and:
 
 - The old directory or prefix belongs to the deployment that made the sets: give the restored deployment a new `backup.dir` or `backup.s3.prefix`. The old local sets of `<dir>/backups/` are in `replaced/`.
-- The master key. A set holds no master key. The start of the restored directory needs the master key of the deployment that made the set (`FERROBASE_SECRET_KEY`, or the file `secret.key`). The restore compares the key of the directory with the database and says if it fits. With another master key, `ferrobase auth reset-secrets --yes` starts again with a new key and loses each TOTP enrolment and recovery code, each provider secret, each stored configuration secret (`_secrets`), the TLS certificates and the ACME account (the next start orders the certificates again), and each session.
+- The master key. A set holds no master key. The start of the restored directory needs the master key of the deployment that made the set (`FERROBASE_SECRET_KEY`, or the file `secret.key`). The restore compares the key of the directory with the database and says if it fits. With another master key, `ferrobase auth reset-secrets --yes` starts again with a new key and loses each TOTP enrolment and recovery code, each provider secret, each app password, each stored configuration secret (`_secrets`), the TLS certificates and the ACME account (the next start orders the certificates again), and each session.
 
 A restore from `--from pre-migration` is the way back from a migration that went wrong: it holds the database only, so the blobs of the files stay as they are in `<dir>/files`.
 
@@ -3732,7 +3751,7 @@ The order is fixed: the guards, then for each op the `before` hooks, then the `b
 
 ### Limits and their flags
 
-Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last eight rows) are flags of `ferrobase dev` and `ferrobase test-server` too. A value that is not valid is refused at the start, with the name of its flag.
+Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last eight rows) are flags of `ferrobase dev` and `ferrobase test-server` too. `test-server` also reads each limit from the process environment, as `serve` does (`FERROBASE_SERVER_CODE_CALL_LIMIT_MS` for `--call-limit-ms`): a test can raise the limit of a hook that waits for the test. A value that is not valid is refused at the start, with the name of its flag.
 
 | Limit | Default | Flag |
 |---|---|---|

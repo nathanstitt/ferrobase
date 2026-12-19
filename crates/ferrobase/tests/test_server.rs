@@ -236,12 +236,18 @@ fn date_in_server_code_follows_the_shifted_clock() {
 /// The requests that X3 sends while the gate of the hook is closed.
 const PROBES_WHILE_GATED: usize = 200;
 
+/// The call limit of an `after` hook (10 s by default) ends a hook that waits at its gate. On a slow machine the probes
+/// of X3 took longer than that (the hook's reads of its gate share the one shared thread with the probes), so X3 gives
+/// the server a limit far above the time-out of the test: only the gate ends the hook.
+const NO_CALL_LIMIT: (&str, &str) = ("FERROBASE_SERVER_CODE_CALL_LIMIT_MS", "3600000");
+
 /// X3: after a write, `/_test/settled` answers when its `after` hook ended. The hook of the fixture runs until the test
 /// opens its gate, which the test does after it sent `settled`: no time is in the proof.
 #[test]
 fn settled_waits_for_the_after_hook_of_a_write() {
     let tmp = tempfile::tempdir().unwrap();
-    let server = start_test_server(tmp.path());
+    let harness = harness();
+    let server = start_test_server_with_env(&harness.app, &harness.web, tmp.path(), &[NO_CALL_LIMIT]);
     assert_eq!(server.post("/api/notes/write/w1")["written"], true);
     // The hook is running (and waits at its gate) when it has set its `started` mark.
     while server.get("/api/notes/mark/started-w1")["value"].is_null() {}
@@ -257,6 +263,25 @@ fn settled_waits_for_the_after_hook_of_a_write() {
         assert_eq!(settled.join().unwrap(), json!({}));
     });
     assert_eq!(server.get("/api/notes/mark/w1")["value"], "done", "the after hook ended before settled answered");
+}
+
+/// `test-server` reads a setting of server code from its environment, as `serve` does: the start event of the settings
+/// of server code has the call limit of the environment. The twin: with no such variable it has the default, 10 s.
+#[test]
+fn test_server_reads_the_call_limit_of_its_environment() {
+    let harness = harness();
+    for (env, expected) in
+        [(&[("RUST_LOG", "info"), ("FERROBASE_SERVER_CODE_CALL_LIMIT_MS", "1234")][..], "1234"), (&[("RUST_LOG", "info")][..], "10000")]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("stderr.log");
+        let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
+        let mut server = start_test_server_with(&harness.app, &harness.web, tmp.path(), env, &[], stderr);
+        server.end_stdin();
+        let text = std::fs::read_to_string(&log).unwrap();
+        let line = text.lines().find(|line| line.contains("server_code_settings")).unwrap_or_else(|| panic!("no settings event: {text}"));
+        assert!(line.contains(&format!("call_limit_ms={expected}")), "{line}");
+    }
 }
 
 fn mode_of(path: &Path) -> u32 {

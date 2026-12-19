@@ -504,6 +504,7 @@ async fn odd_inputs_get_a_code() {
         ("R36", "GET".to_string(), "/oauth/callback", RouteAuth::None, LimitClass::T),
         ("R37", "POST".to_string(), "/oauth/exchange", RouteAuth::None, LimitClass::T),
         ("R38", "DELETE".to_string(), "/identities/{id}", RouteAuth::Step, LimitClass::G),
+        ("R54", "POST".to_string(), "/app-passwords", RouteAuth::Step, LimitClass::G),
     ] {
         assert!(routes.contains(&expected), "{expected:?} in {routes:?}");
     }
@@ -1258,8 +1259,8 @@ async fn impersonate_odd_inputs(auth: &TestAuth) {
     assert_eq!(started.status, 200, "the positive control: {started:?}");
 }
 
-/// The part of `odd_inputs_get_a_code` for the routes of Task 28 (R29 to R32), with a user's new session, and the
-/// positive controls.
+/// The part of `odd_inputs_get_a_code` for the routes of Task 28 (R29 to R32) and the create of an app password (R54,
+/// plan dav-1a), with a user's new session, and the positive controls.
 async fn token_odd_inputs(auth: &TestAuth) {
     let json_body = |value: Value| serde_json::to_vec(&value).expect("json");
     let user = auth.make_user("member").await;
@@ -1269,6 +1270,9 @@ async fn token_odd_inputs(auth: &TestAuth) {
     type TokenRow = (&'static str, &'static str, String, Vec<u8>, bool, (u16, &'static str));
     let make =
         |what, body: Value, status, code| -> TokenRow { (what, "POST", "/api/auth/tokens".into(), json_body(body), true, (status, code)) };
+    let app = |what, body: Value, status, code| -> TokenRow {
+        (what, "POST", "/api/auth/app-passwords".into(), json_body(body), true, (status, code))
+    };
     let rows: Vec<TokenRow> = vec![
         ("R29: no bearer", "GET", "/api/auth/tokens".into(), Vec::new(), false, (401, "invalid_token")),
         make("R30: a JSON array", json!(["a"]), 400, "invalid_request"),
@@ -1297,6 +1301,13 @@ async fn token_odd_inputs(auth: &TestAuth) {
         ("R31: an unknown token", "DELETE", "/api/auth/tokens/abcdefghij12".into(), Vec::new(), true, (404, "not_found")),
         ("R31: no bearer", "DELETE", "/api/auth/tokens/abcdefghij12".into(), Vec::new(), false, (401, "invalid_token")),
         ("R32: no bearer", "POST", "/api/auth/tokens/revoke-all".into(), Vec::new(), false, (401, "invalid_token")),
+        app("R54: a JSON array", json!(["a"]), 400, "invalid_request"),
+        app("R54: a name that is a number", json!({"name": 5}), 400, "invalid_request"),
+        app("R54: a name of 10 000 characters", json!({"name": long}), 400, "invalid_request"),
+        app("R54: scopes that are text", json!({"name": "a", "scopes": "dav"}), 400, "invalid_request"),
+        app("R54: an unknown scope", json!({"name": "a", "scopes": ["hunter2"]}), 422, "invalid_scope"),
+        app("R54: an unknown field", json!({"name": "a", "hunter2": 1}), 400, "invalid_request"),
+        ("R54: no bearer", "POST", "/api/auth/app-passwords".into(), json_body(json!({"name": "a"})), false, (401, "invalid_token")),
     ];
     for (what, method, path, body, with_token, (status, expected)) in rows {
         let mut client = auth.http();
@@ -1318,6 +1329,8 @@ async fn token_odd_inputs(auth: &TestAuth) {
     assert_eq!(bearer.get("/api/auth/tokens").await.status, 200);
     assert_eq!(bearer.send("DELETE", &format!("/api/auth/tokens/{id}"), Some("application/json"), Vec::new()).await.status, 204);
     assert_eq!(bearer.send("POST", "/api/auth/tokens/revoke-all", Some("application/json"), Vec::new()).await.status, 204);
+    let app = bearer.post("/api/auth/app-passwords", &json!({"name": "a", "scopes": ["dav"]})).await;
+    assert_eq!(app.status, 200, "{app:?}");
 }
 
 /// The part of `odd_inputs_get_a_code` for the routes of Task 27 (R22, R23), on a server of its own with OTP on, and

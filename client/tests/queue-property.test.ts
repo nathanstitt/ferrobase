@@ -11,7 +11,7 @@
 // keys with an `ok` are the accepted entries, each one time, with one `seq`; (3) each client's collection equals a new
 // client's read, with no optimistic state, after its synced rows equal that read and its queue is idle (`whenIdle`: no
 // overlay is left; the server's row comes before the overlay goes, spec section 9, so the synced rows alone do not show
-// the end of an overlay); (4) each store holds no entry. Invariant 5 holds at every frame and after every step: when no storage step runs, no collection holds a committed sync transaction back (the hold of fact S1.0
+// the end of an overlay); (4) each store holds no entry. Invariant 5 holds at every frame and after every step: when no storage step is in flight, no collection holds a committed sync transaction back (the hold of fact S1.0
 // never lasts longer than a storage step). This covers the rulings of the group review of Tasks 11 to 14 and its
 // follow-up: the order over socket closes and restarts (the overtaken rule, `heldFor`), and marks only at send (an
 // entry that waits is never refused as `unknown_outcome`).
@@ -137,7 +137,7 @@ function newKeysAtLoad(inner: QueueStorage): QueueStorage {
 
 /**
  * Above `faulty`: every call of a store operation (as `faulty` counts them for `stopAt`), the ops text of each `add`
- * that the core called, in order, the adds in flight, and an event for the settle of each add.
+ * that the core called, in order, the storage steps in flight, and an event for the settle of each add.
  */
 function watchAbove(failing: QueueStorage) {
     const state = { calls: 0, inFlight: 0 }
@@ -157,10 +157,18 @@ function watchAbove(failing: QueueStorage) {
             }
         }
     }
-    function counted<A extends unknown[], R>(name: string, call: (...args: A) => R): (...args: A) => R {
+    // A storage step is in flight until its promise settles: the queue runs one at a time, so a later add (and the
+    // transaction of its write) waits behind a step that waits.
+    function counted<A extends unknown[], R>(name: string, call: (...args: A) => Promise<R>): (...args: A) => Promise<R> {
         return (...args) => {
             called(name)
-            return call(...args)
+            state.inFlight += 1
+            const running = call(...args)
+            const done = () => {
+                state.inFlight -= 1
+            }
+            running.then(done, done)
+            return running
         }
     }
     const storage: QueueStorage = {
@@ -390,11 +398,14 @@ interface RunOptions {
     newKeys?: boolean
     /** The first design of the handler (the second meta-test). */
     design?: 'queue' | 'wait'
+    /** The fixed case of a held mark (`heldMarkCase`) in place of the random steps. */
+    heldMark?: boolean
 }
 
 // The names of the two meta-tests: the replay line of a run with a planted defect names its test.
 const PLANTED_NEW_KEYS = 'a planted defect fails the property'
 const PLANTED_FIRST_DESIGN = 'a transaction that persists until the answer fails invariant 5'
+const HELD_MARK = 'a held mark with a write behind it holds no commit back past its storage step'
 
 /** The log file name (in client/.vitest/) and the replay line of a run of `seed` with `options`. */
 function logOf(seed: number, options: RunOptions): { file: string; replay: string } {
@@ -404,6 +415,9 @@ function logOf(seed: number, options: RunOptions): { file: string; replay: strin
     }
     if (options.design === 'wait') {
         return { file: `queue-property-${seed}-first-design.txt`, replay: `seed ${seed} (first design); replay: ${command(PLANTED_FIRST_DESIGN)}` }
+    }
+    if (options.heldMark === true) {
+        return { file: `queue-property-${seed}-held-mark.txt`, replay: `seed ${seed} (held mark); replay: ${command(HELD_MARK)}` }
     }
     return { file: `queue-property-${seed}.txt`, replay: `seed ${seed}; replay: ${command(`seed ${seed}`)}` }
 }
@@ -447,12 +461,13 @@ describe('the property of the offline queue against the real server', () => {
         let titles = 0
         let violation: string | null = null
 
-        // Invariant 5: when no storage step of the client runs, its collection holds no committed sync transaction back.
+        // Invariant 5: when no storage step of the client is in flight (each call of the store until its promise settles), its
+        // collection holds no committed sync transaction back.
         function checkHold(user: string, incarnation: Incarnation, where: string): void {
             if (incarnation.dead || incarnation.watch.state.inFlight > 0) return
             if (incarnation.queue.status().entries > 0) counts.checksWithEntries += 1
             if (violation === null && incarnation.notes._state.pendingSyncedTransactions.some((sync) => sync.committed)) {
-                violation = `invariant 5: the collection of ${user} holds a committed sync transaction back with no storage step running (${where})`
+                violation = `invariant 5: the collection of ${user} holds a committed sync transaction back with no storage step in flight (${where})`
             }
         }
 
@@ -613,13 +628,15 @@ describe('the property of the offline queue against the real server', () => {
          * an assertion, not a time-out). In one step of four (`atMark`) the mark waits, the socket closes, and the client dies
          * while the mark still waits: the later write updates the row of the first, and the next socket must not carry it
          * before the mark is stored (if it did, the server would apply it before the first, which the restart sends again).
+         * With `whileMarkWaits` (the fixed case `heldMarkCase`), the step is `atMark`, and it runs `whileMarkWaits` on the
+         * next socket while the mark still waits, before the client dies.
          */
-        async function transientStep(client: Client): Promise<void> {
+        async function transientStep(client: Client, whileMarkWaits?: () => Promise<void>): Promise<void> {
             // Drawn first, always: the count of picks of a step must not depend on the state (see `replay` in the header).
             const aged = pick() < 0.5
             const dies = pick() >= 0.5
             // From a second stream, so that the numbers of the first stay those of the seed.
-            const atMark = side() < 0.25
+            const atMark = side() < 0.25 || whileMarkWaits !== undefined
             if (!client.passing) {
                 steps.push(`${client.user}: no transient step (the gate holds)`)
                 return
@@ -675,6 +692,7 @@ describe('the property of the offline queue against the real server', () => {
                 await at(`the sub of ${client.user} on the next socket`, incarnation.gate.nextSent((frame) => frame.t === 'sub', sentBefore))
                 // The server handled every frame of the client on that socket (a later write that went out is applied).
                 await at(`the barrier of ${client.user}`, incarnation.gate.drain('notes/notes', { title: { _eq: '-barrier-' } }))
+                await whileMarkWaits?.()
                 incarnation.faults.kill()
                 incarnation.dead = true
                 incarnation.connection.close()
@@ -785,12 +803,42 @@ describe('the property of the offline queue against the real server', () => {
             await at('the restart of the server with a new database id', server.restartWithNewId())
         }
 
+        /**
+         * The fixed case of a held mark: alice's mark of a held-back write waits (`atMark`), so the add of her third write
+         * waits behind it (one storage step at a time) and its transaction persists. On the next socket her gate holds, bob
+         * makes two writes, and their two commits reach alice one at a time. The collection may hold the first commit back
+         * while the mark runs; invariant 5 must count the mark as a storage step in flight.
+         */
+        async function heldMarkCase(): Promise<void> {
+            await transientStep(alice, async () => {
+                steps.push('alice: hold; bob: two writes; alice gets their commits one at a time')
+                alice.passing = false
+                for (let count = 0; count < 2; count += 1) {
+                    const made = write(bob, true)
+                    if (made === null) throw new Error('a titled write is always made')
+                    await stored(bob, made, ' (held mark)')
+                }
+                await at('the answers of the writes of bob', untilNoEntries(bob.current))
+                const seqs = bob.current.gate.delivered.flatMap((held) => (held.frame.t === 'writeResult' && held.frame.ok === true && typeof held.frame.seq === 'number' ? [held.frame.seq] : [])).slice(-2)
+                const gate = alice.current.gate
+                const isCommit = (seq: number | undefined) => (frame: Record<string, unknown>) => frame.t === 'commit' && frame.seq === seq
+                await at('the second commit of bob at the gate of alice', gate.next(isCommit(seqs[1])))
+                gate.releaseUntil(isCommit(seqs[0]))
+                checkHold(alice.user, alice.current, 'after the first commit of bob')
+                gate.releaseUntil(isCommit(seqs[1]))
+                checkHold(alice.user, alice.current, 'after the second commit of bob')
+            })
+        }
+
         try {
-            for (let index = 0; index < STEPS; index += 1) {
+            if (options.heldMark === true) await heldMarkCase()
+            const stepCount = options.heldMark === true ? 0 : STEPS
+            for (let index = 0; index < stepCount; index += 1) {
                 await step()
                 for (const client of clients) checkHold(client.user, client.current, `after step ${index + 1}`)
                 if (violation !== null) throw new Error(violation)
             }
+            if (violation !== null) throw new Error(violation)
             for (const client of clients) {
                 client.passing = true
                 client.lose = false
@@ -899,6 +947,10 @@ describe('the property of the offline queue against the real server', () => {
             file: 'queue-property-7001-first-design.txt',
             replay: "seed 7001 (first design); replay: pnpm exec vitest run tests/queue-property.test.ts -t 'a transaction that persists until the answer fails invariant 5$'",
         })
+        expect(logOf(7100, { heldMark: true })).toEqual({
+            file: 'queue-property-7100-held-mark.txt',
+            replay: "seed 7100 (held mark); replay: pnpm exec vitest run tests/queue-property.test.ts -t 'a held mark with a write behind it holds no commit back past its storage step$'",
+        })
     })
 
     // Seed 7005 has a client restart with an entry on the wire whose answer the client never stored: sent again with a new
@@ -911,6 +963,11 @@ describe('the property of the offline queue against the real server', () => {
     // to 7011 with the first design: 11 of 12 fail at invariant 5).
     it(PLANTED_FIRST_DESIGN, async () => {
         await expect(run(7001, { design: 'wait' })).rejects.toThrow(/invariant 5/)
+    })
+
+    // Seed 7004 of CI: a held mark with a later add behind it, while the commits of the other user came.
+    it(HELD_MARK, async () => {
+        await run(7100, { heldMark: true })
     })
 
     it('the runs made refusals, lost answers, client restarts, server restarts with a new id, and checks of the hold while entries waited', () => {

@@ -150,8 +150,8 @@ CREATE TABLE IF NOT EXISTS "_session_seq" ("one" INTEGER PRIMARY KEY NOT NULL CH
 INSERT OR IGNORE INTO "_session_seq" ("one", "last") VALUES (1, 0);
 "#;
 
-/// Each trigger on `users`: its name and the text that SQLite keeps for it (the text of `CREATE TRIGGER` with no
-/// `IF NOT EXISTS` and no `;`). The texts are fixed: no value is formatted in.
+/// Each auth trigger (on `users`, on `user_groups`, and on `app_passwords`): its name and the text that SQLite keeps for it (the text of
+/// `CREATE TRIGGER` with no `IF NOT EXISTS` and no `;`). The texts are fixed: no value is formatted in.
 pub const TRIGGERS: &[(&str, &str)] = &[
     (
         "users_last_superuser_update",
@@ -228,9 +228,21 @@ BEGIN SELECT RAISE(ABORT, 'group_name_length') WHERE length(NEW."name") NOT BETW
         r#"CREATE TRIGGER "user_groups_name_check_update" BEFORE UPDATE OF "name" ON "user_groups"
 BEGIN SELECT RAISE(ABORT, 'group_name_length') WHERE length(NEW."name") NOT BETWEEN 1 AND 100; END"#,
     ),
+    // A delete of a row of `app_passwords` revokes its secret on each path (plan dav-1a, ruling 11): a sync delete, a
+    // record write of server code, raw SQL, and the cascade of a `users` delete. A trigger has no clock: the change
+    // worker writes the time of its run in place of `DISABLE_REVOKED`, and the event `app_password.revoked`.
+    (
+        "app_passwords_revoke",
+        r#"CREATE TRIGGER "app_passwords_revoke" AFTER DELETE ON "app_passwords"
+BEGIN
+ UPDATE "_api_tokens" SET "revoked_at" = 0 WHERE "id" = OLD."id" AND "kind" = 'app_password' AND "revoked_at" IS NULL;
+ INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."user", 'app_password_revoked');
+END"#,
+    ),
 ];
 
-/// The names of the triggers that [`install`] makes (ruling R-g); the names of [`TRIGGERS`].
+/// The names of the triggers that [`install`] makes (ruling R-g; the triggers on `users` and on `user_groups`, and the
+/// trigger on `app_passwords` of plan dav-1a, ruling 11); the names of [`TRIGGERS`].
 pub const PRIVATE_OBJECTS: &[&str] = &[
     "users_last_superuser_update",
     "users_last_superuser_delete",
@@ -241,12 +253,16 @@ pub const PRIVATE_OBJECTS: &[&str] = &[
     "users_auth_change_delete",
     "user_groups_name_check_insert",
     "user_groups_name_check_update",
+    "app_passwords_revoke",
 ];
 
 /// The triggers of [`TRIGGERS`] on a core table that a core migration makes (after `users`): the trigger and its table.
 /// [`install`] makes such a trigger only when its table exists.
-const CORE_TABLE_TRIGGERS: &[(&str, &str)] =
-    &[("user_groups_name_check_insert", "user_groups"), ("user_groups_name_check_update", "user_groups")];
+const CORE_TABLE_TRIGGERS: &[(&str, &str)] = &[
+    ("user_groups_name_check_insert", "user_groups"),
+    ("user_groups_name_check_update", "user_groups"),
+    ("app_passwords_revoke", "app_passwords"),
+];
 
 /// The guard of the writer and the readers (spec 5.5).
 pub const AUTH_GUARD: AuthGuard = AuthGuard {
@@ -255,6 +271,10 @@ pub const AUTH_GUARD: AuthGuard = AuthGuard {
     changes_table: "_auth_changes",
     marks_table: "_impersonation_commits",
     triggers: PRIVATE_OBJECTS,
+    // The table of the trigger `app_passwords_revoke` (plan dav-1a, ruling 11; review I1 of Task 2).
+    trigger_tables: &["app_passwords"],
+    // The trigger matches the secret by the id of the row, and the change by its user (review R2-1 of Task 2).
+    trigger_columns: &[("app_passwords", "id"), ("app_passwords", "user")],
 };
 
 /// Drops each trigger on a private table: `install` makes none, so a migration made it, and it would run with the rights
@@ -281,9 +301,10 @@ fn drop_unlisted_triggers(tx: &rusqlite::Transaction<'_>) -> Result<(), WriteErr
     Ok(())
 }
 
-/// Makes the private tables, their indexes and the triggers on `users` and on `user_groups`, makes again each trigger
-/// that is missing or changed, and then sets the guard. All of it is one system write with no op: it makes no commit number. A second call
-/// changes nothing.
+/// Makes the private tables, their indexes and the auth triggers (each of [`TRIGGERS`]), makes again each trigger that
+/// is missing or changed, and then sets the guard. All of it is one system write with no op: it makes no commit number.
+/// A second call changes nothing. A trigger of [`CORE_TABLE_TRIGGERS`] is made only when the core migrations made its
+/// table.
 ///
 /// # Errors
 ///
@@ -298,7 +319,7 @@ pub fn install(db: &Database) -> AuthResult<()> {
             let found: Option<(String, String)> = other.query_row([name], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             if let Some((kind, name)) = found {
                 return Err(WriteError::Storage(format!(
-                    "the database has a {kind} named {name}, the name of an auth trigger on users or user_groups; drop it with a migration"
+                    "the database has a {kind} named {name}, the name of an auth trigger; drop it with a migration"
                 )));
             }
         }
@@ -323,7 +344,7 @@ pub fn install(db: &Database) -> AuthResult<()> {
             match stored {
                 Some(Some(sql)) if sql == *text => continue,
                 Some(_) => {
-                    tracing::warn!(trigger = name, "an auth trigger on users or user_groups has another text; it is made again");
+                    tracing::warn!(trigger = name, "an auth trigger has another text; it is made again");
                     // The name is a constant of this module.
                     tx.execute_batch(&format!("DROP TRIGGER \"{name}\""))?;
                 }

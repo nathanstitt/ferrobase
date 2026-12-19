@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 use crate::{
     AuthError, AuthResult,
     account::{EventView, check_name},
+    app_passwords::BasicProtocol,
     events::{EventFields, Source, record_in},
     invite::{InviteAnswer, InviteArgs, SendMail},
     manage::{Act, Refusal, allow, check_in},
@@ -718,8 +719,8 @@ pub async fn seed_user_reset(auth: &Auth, id: &str, values: SeedUserValues) -> A
     Ok(SeedUserReset { user: auth.user_view(id)?, password_set })
 }
 
-/// `user.set_password`: the password rules, a new hash, and the end of each session and pending step of the user, with
-/// the event `password.set`. Returns the count of the sessions that ended.
+/// `user.set_password`: the password rules, a new hash, the end of each session and pending step of the user, and the
+/// delete of each app password of the user, with the event `password.set`. Returns the count of the sessions that ended.
 ///
 /// # Errors
 ///
@@ -748,6 +749,8 @@ pub async fn user_set_password(auth: &Auth, actor: &Actor, user: &str, password:
                     )?;
                     // As in R14: a phone that a thief registered must not outlive the take-back of the account.
                     tx.execute("DELETE FROM _push_devices WHERE user = ?1", [&id])?;
+                    // As in R14 (plan dav-1a, ruling 14): the app passwords go too; the trigger revokes each secret.
+                    tx.execute("DELETE FROM app_passwords WHERE user = ?1", [&id])?;
                     let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(id.clone()), "password_set", now)?;
                     // Each open mail token goes (review 22, item 1).
                     crate::mail_tokens::revoke_all(tx, &id)?;
@@ -861,6 +864,101 @@ pub(crate) fn user_end_sessions_from(auth: &Auth, actor: &Actor, id: &str, sourc
     Ok(count)
 }
 
+/// One row of `app_password.list` (plan dav-1a, ruling 13). No secret: the keyed hash stays in `_api_tokens`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppPasswordView {
+    /// The id of the collection row (and of its secret row).
+    pub id: String,
+    /// The name.
+    pub name: String,
+    /// The protocols, in the order `dav`, `mail`.
+    pub scopes: Vec<&'static str>,
+    /// When it was made, in milliseconds.
+    pub created: i64,
+    /// When it was last used, in milliseconds.
+    pub last_used: Option<i64>,
+}
+
+/// `app_password.list` (`ferrobase auth app-password list --user`): the collection rows of `app_passwords` of a user,
+/// oldest first. The permit is the one of `user.end_sessions`.
+///
+/// # Errors
+///
+/// `not_found`, `forbidden` (a user actor, spec 6), `storage`.
+pub fn app_password_list(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<Vec<AppPasswordView>> {
+    let id = auth.resolve_user(user)?;
+    auth.permit(actor, &id, Act::EndSessions)?;
+    auth.db
+        .auth_read(move |conn| {
+            conn.prepare("SELECT id, name, scopes, created, last_used FROM app_passwords WHERE user = ?1 ORDER BY created, id")?
+                .query_map([id], |row| {
+                    let scopes: String = row.get(2)?;
+                    Ok(AppPasswordView {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        scopes: scopes.split(' ').filter_map(BasicProtocol::parse).map(BasicProtocol::as_str).collect(),
+                        created: row.get(3)?,
+                        last_used: row.get(4)?,
+                    })
+                })?
+                .collect()
+        })
+        .map_err(storage)
+}
+
+/// `app_password.revoke` (`ferrobase auth app-password revoke`): deletes the row `id` of `app_passwords` of a user, or
+/// each row of the user when `id` is `None`, with full authority. The trigger `app_passwords_revoke` revokes each
+/// secret in the same transaction, and the transaction writes the time of each secret and one event
+/// `app_password.revoked` with the operator as actor, so the change worker writes none (ruling 11). Returns
+/// the count of the deleted rows.
+///
+/// # Errors
+///
+/// `not_found`, `forbidden` (a user actor, spec 6), `storage`.
+pub fn app_password_revoke(auth: &Auth, actor: &Actor, user: &str, id: Option<&str>) -> AuthResult<usize> {
+    let target = auth.resolve_user(user)?;
+    auth.permit(actor, &target, Act::EndSessions)?;
+    auth.admin_write_step();
+    let (refusal, first) = checked(auth, actor, &target, Act::EndSessions);
+    let row = id.map(ToString::to_string);
+    let (now, actor) = (auth.timer.now_ms(), actor.clone());
+    let source = cli_source();
+    let (_, revoked) = auth
+        .db
+        .system_write_checked(first, Vec::new(), move |tx| {
+            let ids: Vec<String> = match &row {
+                Some(row) => tx
+                    .prepare("SELECT id FROM app_passwords WHERE user = ?1 AND id = ?2 ORDER BY id")?
+                    .query_map(params![target, row], |found| found.get(0))?
+                    .collect::<rusqlite::Result<_>>()?,
+                None => tx
+                    .prepare("SELECT id FROM app_passwords WHERE user = ?1 ORDER BY id")?
+                    .query_map([&target], |found| found.get(0))?
+                    .collect::<rusqlite::Result<_>>()?,
+            };
+            // A delete of the collection row: the clients see it, and the trigger marks the secret.
+            let deleted = match row {
+                Some(row) => tx.execute("DELETE FROM app_passwords WHERE user = ?1 AND id = ?2", params![target, row])?,
+                None => tx.execute("DELETE FROM app_passwords WHERE user = ?1", [&target])?,
+            };
+            // The operator's revoke writes the time and the event of the operator here, so the change worker, which
+            // writes only the secrets that are still marked, writes no second event with the actor `System`.
+            for id in ids {
+                let stamped = tx.execute(
+                    "UPDATE _api_tokens SET revoked_at = ?1 WHERE id = ?2 AND kind = 'app_password' AND revoked_at = ?3",
+                    params![now, id, crate::schema::DISABLE_REVOKED],
+                )?;
+                if stamped > 0 {
+                    note_from(tx, "app_password.revoked", Some(&target), &actor, now, json!({"appPasswordId": id}), &source)?;
+                }
+            }
+            Ok(deleted)
+        })
+        .map_err(|error| refusal.or(error, storage))?;
+    Ok(revoked)
+}
+
 /// `user.reset_mfa` (`ferrobase auth reset-mfa`, spec 19.4): the TOTP enrolment and the recovery codes of the user go,
 /// each session and pending step ends, each open mail token goes, with the event `mfa.reset` of the actor and the notice
 /// mail `MfaReset` to the user. The CLI may do it to each user, a superuser too. Returns the count of the sessions that
@@ -958,7 +1056,8 @@ pub struct MasterRotated {
 /// 3. After the commit, the new file takes the name `secret.key`. With `env_key`, `secret.key` becomes a marker that
 ///    names `FERROBASE_SECRET_KEY` (review 12, item 5): a start without the variable then says where the key is.
 ///
-/// With `env_key` no key file is written. Sessions, access tokens and the signing keys stay. On an error nothing
+/// With `env_key` no key file is written. Sessions, access tokens and the signing keys stay; each app password is
+/// deleted in the transaction of step 2 (its MAC needs the old key). On an error nothing
 /// changes: no row, no file, and the key in memory.
 ///
 /// # Errors
@@ -996,6 +1095,10 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
         }
         let rewrapped = crate::secrets::rewrap_all(tx, &old, &sealed_by).map_err(failed)?;
         tx.execute("UPDATE _sessions SET grace_pair = NULL WHERE grace_pair IS NOT NULL", [])?;
+        // The sub-key of the app passwords changes, so no stored MAC can match again (plan dav-1a, ruling 14): each row
+        // goes, as a change that the clients see, and the trigger revokes each secret. A silent refusal of each device
+        // would look like a wrong password.
+        tx.execute("DELETE FROM app_passwords", [])?;
         crate::secrets::rebind(tx, &old, &sealed_by).map_err(|error| WriteError::Storage(error.to_string()))?;
         note(tx, "key.master_rotated", None, &actor, now, json!({"rewrapped": rewrapped, "toEnv": to_env}))?;
         // The last step on the writer: a write after the commit seals with the new key.
@@ -1003,7 +1106,11 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
         Ok(rewrapped)
     });
     let rewrapped = match committed {
-        Ok((_, rewrapped)) => rewrapped,
+        Ok((_, rewrapped)) => {
+            // The keys and the keyed hashes of the credential cache are of the old key (plan dav-1a, ruling 2).
+            auth.clear_basic_cache();
+            rewrapped
+        }
         Err(error) => {
             // A commit that failed after the swap: the old key comes back.
             if Arc::ptr_eq(&auth.master(), &new) {
@@ -1036,8 +1143,8 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
 
 /// `ferrobase auth reset-secrets` (spec 10), for a lost master key, with no server: the caller holds the lock of the
 /// data directory and opened `db` with `install`. A new master key and a new signing key; the rows of each keyed table
-/// (TOTP enrolments, provider secrets, stored configuration secrets, open provider flows, pending steps, OTP codes) and each recovery code are
-/// deleted; each live session ends (`secrets_reset`), and the secrets of each session row are erased; the event
+/// (TOTP enrolments, provider secrets, stored configuration secrets, open provider flows, pending steps, OTP codes), each recovery code and each
+/// app password are deleted; each live session ends (`secrets_reset`), and the secrets of each session row are erased; the event
 /// `secrets.reset`. The key file is written with the order of a rotation: `secret.key.new`, the commit, the rename.
 ///
 /// # Errors
@@ -1075,6 +1182,9 @@ pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock) -> AuthResul
             tx.execute(&format!("DELETE FROM \"{table}\""), [])?;
         }
         tx.execute("DELETE FROM _recovery_codes", [])?;
+        // As in a master key rotation (plan dav-1a, ruling 14): no stored MAC of an app password can match the new key.
+        // The trigger revokes each secret now; its change rows wait for the next start, which writes the events.
+        tx.execute("DELETE FROM app_passwords", [])?;
         let kid = crate::keys::insert_new(tx, &sealed_by, now).map_err(failed)?;
         let ended = tx.execute("UPDATE _sessions SET ended_at = ?1, ended_reason = 'secrets_reset' WHERE ended_at IS NULL", [now])?;
         tx.execute("UPDATE _sessions SET grace_pair = NULL, family_key = NULL WHERE grace_pair IS NOT NULL OR family_key IS NOT NULL", [])?;

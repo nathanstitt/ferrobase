@@ -4,9 +4,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use ferrobase_auth::app_passwords::BasicProtocol;
+use ferrobase_auth::basic::BasicRefusal;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{Database, Options, PackageAccess, PackageName, Schema};
 use ferrobase_js::{PackageSecretError, PackageSecrets};
+use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::rust::{CapabilitiesDecl, PackageDecl};
 use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, RustPackages};
 use serde_json::json;
@@ -173,4 +176,20 @@ fn a_context_reads_the_secrets_of_its_own_package_only() {
     let other = context_of("other", &dir);
     assert_eq!(demo.secret("token").expect("secret").as_deref().map(String::as_str), Some("t"));
     assert!(other.secret("token").expect("secret").is_none(), "the key of demo is not a key of other");
+}
+
+/// K5 (plan dav-1a, Task 6): a context that the binary made with no auth has no handle. The twin gives the handle, and the
+/// handle runs the Basic check of its `Auth`: a name that no user has is `Invalid`.
+#[tokio::test]
+async fn a_context_with_no_auth_gives_none() {
+    let dir = tempfile::tempdir().expect("dir");
+    let bare = context_of("demo", &dir);
+    assert!(bare.auth().is_none(), "no auth was given");
+
+    let auth = ferrobase_auth::test_support::TestAuth::start(ferrobase_auth::test_support::SettingsPatch::default()).await;
+    let with = context_of("other", &dir).with_auth(PackageAuth::new(auth.auth().clone()));
+    let handle = with.auth().expect("the handle");
+    let peer = std::net::IpAddr::from([127, 0, 0, 1]);
+    let refused = handle.verify_basic("nobody@example.test", "a password of no user", BasicProtocol::Dav, peer).await;
+    assert_eq!(refused, Err(BasicRefusal::Invalid));
 }

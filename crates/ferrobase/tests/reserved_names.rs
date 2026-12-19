@@ -168,8 +168,8 @@ fn group_names_are_reserved() {
     assert!(PackageName::parse("grouper").is_ok());
 }
 
-/// R6 (plan core-groups): the first word of each public core table that has an underscore (`user_groups`,
-/// `group_members`) is a reserved package name, because the owner of a table is read from that word. R1 checks only
+/// R6 (plan core-groups): the first word of each public core table that has an underscore (`app_passwords`,
+/// `user_groups`, `group_members`) is a reserved package name, because the owner of a table is read from that word. R1 checks only
 /// the `_` tables, so a new public core table with a free word fails here.
 #[test]
 fn each_public_core_table_word_is_reserved() {
@@ -180,5 +180,5 @@ fn each_public_core_table_word_is_reserved() {
         assert_eq!(PackageName::parse(&word), Err(NameError::ReservedPackage(word.clone())), "{name}");
         checked.push(word);
     }
-    assert_eq!(checked, ["group", "user"]);
+    assert_eq!(checked, ["app", "group", "user"]);
 }

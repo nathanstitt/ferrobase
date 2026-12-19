@@ -42,8 +42,19 @@ pub struct AuthGuard {
     /// (`seq`, `session`, `actor`, `user`, `at`) in its transaction, in the auth scope.
     pub marks_table: &'static str,
     /// The triggers of the auth crate. A statement of one of them may insert into `changes_table`, and read, update and
-    /// delete rows of a private table, also outside the scope. No statement outside the scope makes a trigger of this name.
+    /// delete rows of a private table, also outside the scope. No statement outside the scope makes or drops a trigger
+    /// of this name.
     pub triggers: &'static [&'static str],
+    /// The tables other than `users` and the private tables that hold a trigger of [`AuthGuard::triggers`] (the core
+    /// table `app_passwords`). Outside the scope no statement drops, renames or alters one, or makes a trigger on one:
+    /// a drop fires no delete trigger, a rebuild drops the trigger, and another trigger can make a delete a no-op.
+    /// Their rows stay open to the normal writes. No statement outside the scope makes a temp table or a view with the
+    /// name of one: an unqualified name on the writer would then find that object first.
+    pub trigger_tables: &'static [&'static str],
+    /// The columns (table, column) of the tables of [`AuthGuard::trigger_tables`] that a listed trigger matches rows
+    /// by: no `UPDATE` outside the scope sets one. A row whose key changed would leave the private row of the old key
+    /// with no row to delete.
+    pub trigger_columns: &'static [(&'static str, &'static str)],
 }
 
 /// What the guard refused. It holds no value. SQLite's own text (`not authorized`) names no column, so [`explain`]
@@ -62,7 +73,8 @@ pub enum Denied {
         /// The name of the pragma.
         name: String,
     },
-    /// A new object (a view) with the name of a trigger of the auth crate: its reads would pass as the trigger's.
+    /// A new object (a view) with the name of a trigger of the auth crate: its reads would pass as the trigger's. Or a
+    /// drop of that trigger.
     Name {
         /// The name.
         name: String,
@@ -173,6 +185,9 @@ fn denied(table: &str, column: Option<&str>) -> Result<(), Denied> {
 ///   table is not server code's to set;
 /// - each schema change of `users` or of a private table: alter, rename, drop, and each index or trigger on it (a
 ///   trigger on `users` with any name), and a view with the name of a listed trigger;
+/// - a drop of a listed trigger, and a drop, rename or alter of a table of [`AuthGuard::trigger_tables`], a new
+///   trigger on one, and a temp table or a view with the name of one;
+/// - an `UPDATE` of a column of [`AuthGuard::trigger_columns`];
 /// - each pragma that is not a read on the lists of this module.
 ///
 /// In the scope it lets each action pass for a direct statement (no accessor) and for a listed trigger. A statement of
@@ -202,6 +217,24 @@ pub(crate) fn decide(guard: &AuthGuard, in_scope: bool, context: &AuthContext<'_
             if users(table_name) && (column_name.eq_ignore_ascii_case("id") || any_name(guard.users_columns, column_name)) =>
         {
             denied(table_name, Some(column_name))
+        }
+        // The key of a row that a listed trigger matches its private row by (plan dav-1a, Task 2, review R2-1).
+        AuthAction::Update { table_name, column_name }
+            if guard
+                .trigger_columns
+                .iter()
+                .any(|(table, column)| table.eq_ignore_ascii_case(table_name) && column.eq_ignore_ascii_case(column_name)) =>
+        {
+            denied(table_name, Some(column_name))
+        }
+        // An object that would take the name of a table of a listed trigger for an unqualified statement (review R2-2).
+        AuthAction::CreateTable { table_name }
+        | AuthAction::CreateTempTable { table_name }
+        | AuthAction::CreateView { view_name: table_name, .. }
+        | AuthAction::CreateTempView { view_name: table_name, .. }
+            if any_name(guard.trigger_tables, table_name) =>
+        {
+            denied(table_name, None)
         }
         AuthAction::Insert { table_name } | AuthAction::Delete { table_name } if sequence(table_name) => denied(table_name, None),
         AuthAction::Update { table_name, .. } if sequence(table_name) => denied(table_name, None),
@@ -252,6 +285,21 @@ pub(crate) fn decide(guard: &AuthGuard, in_scope: bool, context: &AuthContext<'_
             if guarded(table_name) =>
         {
             denied(table_name, None)
+        }
+        // A table that holds a listed trigger (plan dav-1a, Task 2, review I1): a drop fires no delete trigger, a rename
+        // or a rebuild can take the trigger away, and another trigger can make a delete a no-op (`RAISE(IGNORE)`). Its
+        // rows and its indexes stay open.
+        AuthAction::DropTable { table_name }
+        | AuthAction::DropTempTable { table_name }
+        | AuthAction::AlterTable { table_name, .. }
+        | AuthAction::CreateTrigger { table_name, .. }
+        | AuthAction::CreateTempTrigger { table_name, .. }
+            if any_name(guard.trigger_tables, table_name) =>
+        {
+            denied(table_name, None)
+        }
+        AuthAction::DropTrigger { trigger_name: name, .. } | AuthAction::DropTempTrigger { trigger_name: name, .. } if listed(name) => {
+            Err(Denied::Name { name: name.to_owned() })
         }
         AuthAction::CreateTrigger { trigger_name: name, .. }
         | AuthAction::CreateTempTrigger { trigger_name: name, .. }
