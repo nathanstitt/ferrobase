@@ -721,8 +721,10 @@ fn seen(channel: &str, key: Option<&str>, data: serde_json::Value) -> Seen {
 
 /// The channels and the functions of the publish tests. `attempt` gives `ok`, or the code of the throw (the name of an
 /// error with no code).
-const PUBLISH: &str = "import { rpc } from 'ferrobase:server'
+const PUBLISH: &str = "import { hooks, rpc } from 'ferrobase:server'
 channels.define('notes.room', { subscribe: 'signedIn' })
+hooks.after('notes/notes', 'create', async () => { await channels.publish('notes.room', { after: 'create' }) })
+jobs.define('announce', async ({ payload }) => { await channels.publish('notes.room', { job: payload.n }) })
 channels.define('notes.small', { subscribe: 'signedIn', maxBytes: 16 })
 channels.define('notes.cursors', { subscribe: { row: 'notes/notes', can: 'read' } })
 channels.define('notes.ruled', { subscribe: async () => { await channels.publish('notes.room', { from: 'rule' }); return true } })
@@ -806,6 +808,26 @@ fn a_publish_outside_a_transaction_is_delivered() {
     assert_eq!(server.call("notes.undefined", json!(null)), json!("TypeError"));
     assert_eq!(server.call("notes.number", json!(null)), json!("TypeError"));
     assert_eq!(recorder.seen().len(), 3);
+    // An after hook of a write and a job publish too.
+    server.note("n1", "alice");
+    let pool = server.pool.clone();
+    server.runtime.block_on(async move {
+        if tokio::time::timeout(HANG_GUARD, pool.settled()).await.is_err() {
+            panic!("the after hook did not end in {HANG_GUARD:?}");
+        }
+    });
+    let pool = server.pool.clone();
+    let ran = server
+        .runtime
+        .block_on(async move { tokio::time::timeout(HANG_GUARD, pool.run_job_for_tests("job-1", "announce", "{\"n\":7}")).await });
+    assert!(matches!(ran, Ok(Ok(_))), "{ran:?}");
+    let later: Vec<Seen> = recorder.seen().into_iter().skip(3).collect();
+    assert_eq!(
+        later,
+        vec![seen("notes.room", None, json!({ "after": "create" })), seen("notes.room", None, json!({ "job": 7 }))],
+        "{:?}",
+        server.events.all()
+    );
 }
 
 /// T1 (B1): a publish inside `db.transaction` waits for the commit. While the callback waits on its gate, the service has

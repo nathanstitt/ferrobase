@@ -1043,11 +1043,12 @@ pub(crate) fn hook_request(
             refuse(unavailable(name, "a guard, a hook or a data step reads no secret: secrets.get works in a route, a job or an after run"))
         }
         (_, _, Request::Seed { .. }) => refuse(unavailable(name, "only the transaction of a seed can send a seed request")),
-        // A guard, a `before` hook and a data step run inside a write that can still roll back, and the lease cannot hold
-        // a message to its commit: a message must not tell about a write that rolled back (spec ruling 11).
+        // A guard, a `before` hook, a `beforeCommit` hook and a data step run inside a write that can still roll back, and
+        // the lease cannot hold a message to its commit: a message must not tell about a write that rolled back (spec
+        // ruling 11).
         (_, _, Request::Publish { .. }) => refuse(unavailable(
             name,
-            "a guard, a before hook and a data step cannot publish: publish in an after hook, or in db.transaction",
+            "a guard, a before hook, a beforeCommit hook and a data step cannot publish: publish in an after hook, or in db.transaction",
         )),
         (CallScope::Guard { .. } | CallScope::Hook, View::Global, _) => {
             refuse(unavailable(name, "db is not available in a guard or a hook: use ctx.db; the call holds the single writer"))
@@ -1770,8 +1771,9 @@ mod tests {
         assert_eq!(hook_code("ctx"), "capability_missing");
     }
 
-    /// `channels.publish` in a `before` hook and a data step is `unavailable_here`: the lease cannot hold the
-    /// message to the commit of the write. The twin: a KV read of the same hook passes.
+    /// `channels.publish` in a guard, a `before` or `beforeCommit` hook (both are `CallScope::Hook`) and a data step is
+    /// `unavailable_here`: the lease cannot hold the message to the commit of the write. The twins: a KV read of the
+    /// hook and a `get` of the guard pass.
     #[test]
     fn a_publish_in_a_lease_is_refused() {
         let package = PackageName::parse("notes").unwrap();
@@ -1780,14 +1782,18 @@ mod tests {
         let publish =
             json!({ "view": "ctx", "op": "publish", "name": "channels.publish", "as": null, "channel": "notes.room", "data": "{}" })
                 .to_string();
-        // A guard takes the same arm (the match on the request comes before the match on the scope).
-        for scope in &[CallScope::Hook, CallScope::DataStep] {
+        let guard = CallScope::Guard { user: User::server(ferrobase_data::UserId::from("u"), "member".to_string()) };
+        for scope in &[CallScope::Hook, guard, CallScope::DataStep] {
             let Err(refusal) = hook_request(scope, &publish, None, (&package, &access, &grants)) else {
                 panic!("a publish in a lease must be refused")
             };
             assert_eq!(serde_json::from_str::<Value>(&refusal).unwrap()["error"]["code"], "unavailable_here", "{refusal}");
+            assert!(refusal.contains("beforeCommit"), "{refusal}");
         }
         let read = json!({ "view": "ctx", "op": "kv", "name": "kv.get", "as": null, "kind": "get", "key": "a" }).to_string();
         assert!(hook_request(&CallScope::Hook, &read, None, (&package, &access, &grants)).is_ok());
+        let get = json!({ "view": "ctx", "op": "get", "name": "db.get", "as": null, "collection": "notes/notes", "id": "a" }).to_string();
+        let guard = CallScope::Guard { user: User::server(ferrobase_data::UserId::from("u"), "member".to_string()) };
+        assert!(hook_request(&guard, &get, None, (&package, &access, &grants)).is_ok());
     }
 }

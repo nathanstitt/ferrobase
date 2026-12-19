@@ -23,10 +23,6 @@ pub const MAX_CHANNEL_MESSAGE_BYTES: usize = 65_536;
 /// The largest `publishPerSecond` of a channel (spec 9.1).
 pub const MAX_CHANNEL_PUBLISH_PER_SECOND: u32 = 50;
 
-/// The bound of the data of a message of a channel with no `maxBytes`, when the service does not name its own: the
-/// default of the setting `channels.maxMessageBytes` (spec 9.1), 16 KiB.
-pub const CHANNEL_MESSAGE_BYTES: usize = 16_384;
-
 /// The delivery of a server publish (`channels.publish`; the binary implements it over the hub). The pool calls it only
 /// after its checks passed, and inside `db.transaction` only after the commit (ruling 6 of plan 2d-2).
 pub trait AppChannels: Send + Sync {
@@ -34,10 +30,9 @@ pub trait AppChannels: Send + Sync {
     fn publish(&self, channel: &str, key: Option<&str>, data: serde_json::Value);
 
     /// The bound in bytes of the JSON text of the data of a channel with no `maxBytes`: the setting
-    /// `channels.maxMessageBytes`.
-    fn max_message_bytes(&self) -> usize {
-        CHANNEL_MESSAGE_BYTES
-    }
+    /// `channels.maxMessageBytes`, the same bound as the hub's for a `chpub`. It has no default, so each service must give
+    /// its setting.
+    fn max_message_bytes(&self) -> usize;
 }
 
 /// The operation of a row rule (`can`). Only these two: a create or a delete rule checked on a row that has only its id
