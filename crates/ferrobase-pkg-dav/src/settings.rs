@@ -1,0 +1,57 @@
+//! The settings of the DAV package (spec 21): each key is `pkg.dav.<key>`.
+
+use std::time::Duration;
+
+use ferrobase_packages::rust_package::PackageContext;
+
+/// The settings of the package, with the defaults of spec 21.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DavSettings {
+    /// The realm of the Basic challenge.
+    pub realm: String,
+    /// The most bytes of one calendar object or contact.
+    pub max_object_bytes: u64,
+    /// The most bytes of an XML request body.
+    pub max_xml_bytes: usize,
+    /// The deepest element nesting of an XML request.
+    pub max_xml_depth: usize,
+    /// The most recurrence instances that one query or free-busy request expands.
+    pub max_expand_instances: usize,
+    /// The most instances that the index computes for one series with COUNT.
+    pub max_series_instances: usize,
+    /// The most hrefs in one multiget.
+    pub max_multiget_hrefs: usize,
+    /// The most rows of one folder DELETE, COPY or MOVE.
+    pub max_tree_items: usize,
+    /// How long departures and tombstones of a mapped collection are kept.
+    pub sync_retention: Duration,
+    /// The longest lock timeout.
+    pub lock_max_duration: Duration,
+    /// The most locks at one time.
+    pub max_locks: usize,
+}
+
+impl DavSettings {
+    /// The settings of `cx`; a key with no value has its default.
+    #[must_use]
+    pub fn from_context(cx: &PackageContext) -> DavSettings {
+        let number = |key: &str, default: u64| cx.setting(key).and_then(serde_json::Value::as_u64).unwrap_or(default);
+        let count = |key: &str, default: u64| usize::try_from(number(key, default)).unwrap_or(usize::MAX);
+        // A duration is in milliseconds in a context: the binary parses the text of the configuration.
+        let duration =
+            |key: &str, default: Duration| Duration::from_millis(number(key, u64::try_from(default.as_millis()).unwrap_or(u64::MAX)));
+        DavSettings {
+            realm: cx.setting("realm").and_then(serde_json::Value::as_str).unwrap_or("Ferrobase").to_string(),
+            max_object_bytes: number("maxObjectBytes", 10_485_760),
+            max_xml_bytes: count("maxXmlBytes", 1_048_576),
+            max_xml_depth: count("maxXmlDepth", 64),
+            max_expand_instances: count("maxExpandInstances", 1000),
+            max_series_instances: count("maxSeriesInstances", 100_000),
+            max_multiget_hrefs: count("maxMultigetHrefs", 1000),
+            max_tree_items: count("maxTreeItems", 10_000),
+            sync_retention: duration("syncRetention", Duration::from_secs(30 * 24 * 3600)),
+            lock_max_duration: duration("lockMaxDuration", Duration::from_secs(600)),
+            max_locks: count("maxLocks", 10_000),
+        }
+    }
+}

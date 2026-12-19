@@ -1537,6 +1537,7 @@ dependencies = [
  "ferrobase-mail",
  "ferrobase-migrate",
  "ferrobase-packages",
+ "ferrobase-pkg-dav",
  "ferrobase-pkg-fbtest",
  "ferrobase-push",
  "ferrobase-s3",
@@ -1919,7 +1920,14 @@ dependencies = [
 name = "ferrobase-pkg-dav"
 version = "0.0.1"
 dependencies = [
+ "axum",
+ "ferrobase-data",
+ "ferrobase-js",
+ "ferrobase-packages",
+ "serde_json",
  "sha2",
+ "tempfile",
+ "zeroize",
 ]
 
 [[package]]

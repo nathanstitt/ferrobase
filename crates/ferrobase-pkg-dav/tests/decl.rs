@@ -1,0 +1,134 @@
+//! The declaration of `dav`, its settings and its registry types text (plan dav-2, Task 3).
+//!
+//! Test rules: no sleep, no poll, no time bound, no random input.
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt as _;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrobase_data::package_scope::{PackageDb, PackageScope};
+use ferrobase_data::{Database, Options, PackageAccess, PackageName, Peers, Schema};
+use ferrobase_js::{PackageSecretError, PackageSecrets, RegistryForm};
+use ferrobase_packages::manifest::ConfigType;
+use ferrobase_packages::rust::compile_rust;
+use ferrobase_packages::rust_package::{PackageContext, RustPackage, RustPackages};
+use ferrobase_pkg_dav::{DECL, Dav, DavSettings};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+struct NoSecrets;
+
+impl PackageSecrets for NoSecrets {
+    fn get(&self, _package: &PackageName, _key: &str) -> Result<Option<Zeroizing<String>>, PackageSecretError> {
+        Ok(None)
+    }
+}
+
+/// A context of `dav` on a real database with the private tables, with `settings`.
+fn context(settings: BTreeMap<String, Option<Value>>) -> (PackageContext, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
+    let database = Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open");
+    let package = PackageName::parse("dav").expect("name");
+    let access = Arc::new(PackageAccess::new(BTreeMap::from([(package.clone(), Peers::default())])));
+    let scope = PackageScope {
+        package: package.clone(),
+        private_tables: DECL.private_tables.iter().map(|table| (*table).to_string()).collect(),
+        access,
+    };
+    let cx = PackageContext::new(
+        package,
+        PackageDb::new(Arc::new(database), scope),
+        Arc::new(|| None),
+        settings,
+        Arc::new(NoSecrets),
+        BTreeMap::new(),
+    );
+    (cx, dir)
+}
+
+/// D1 (B2): the decl passes the check of `compile_rust`, and has the names, the paths and the tables of spec 6.1.
+#[test]
+fn the_decl_compiles() {
+    let manifest = compile_rust(&DECL).expect("the decl compiles");
+    assert_eq!(manifest.name, "dav");
+    assert_eq!(DECL.crate_name, "ferrobase-pkg-dav");
+    assert!(DECL.schema.is_none());
+    assert_eq!(DECL.migrations.iter().map(|migration| migration.name).collect::<Vec<_>>(), ["0001_dav.sql"]);
+    assert_eq!(DECL.private_tables, ["_dav_inbox", "_dav_props"]);
+    assert_eq!(DECL.top_level_paths, ["/dav", "/.well-known/caldav", "/.well-known/carddav"]);
+    assert_eq!(
+        DECL.registries.iter().map(|registry| (registry.name, registry.form)).collect::<Vec<_>>(),
+        [
+            ("dav.calendars", RegistryForm::Data),
+            ("dav.addressbooks", RegistryForm::Data),
+            ("dav.files", RegistryForm::Data),
+            ("dav.hooks", RegistryForm::Function)
+        ]
+    );
+    let hooks = &DECL.registries[3];
+    assert_eq!((hooks.max_entries, hooks.limit), (64, Duration::from_secs(5)));
+    assert!(DECL.registries[..3].iter().all(|registry| registry.max_entries == 16));
+    assert!(DECL.secrets.is_empty() && DECL.required.is_empty() && DECL.listeners.is_empty());
+    assert!(DECL.capabilities.fetch.is_empty() && !DECL.capabilities.sql);
+    assert!(!DECL.has_seed && DECL.client.is_none());
+
+    let keys: Vec<_> = DECL.config.iter().map(|key| (key.key, key.key_type)).collect();
+    assert_eq!(keys.len(), 11);
+    for (key, key_type) in &keys {
+        let want = match *key {
+            "realm" => ConfigType::String,
+            "syncRetention" | "lockMaxDuration" => ConfigType::Duration,
+            _ => ConfigType::Int,
+        };
+        assert_eq!(*key_type, want, "the type of {key}");
+    }
+}
+
+/// D2: the settings of a context with no value are the defaults of spec 21; a value of the context wins.
+#[test]
+fn the_settings_have_the_spec_defaults() {
+    let (cx, _dir) = context(BTreeMap::new());
+    assert_eq!(
+        DavSettings::from_context(&cx),
+        DavSettings {
+            realm: "Ferrobase".to_string(),
+            max_object_bytes: 10_485_760,
+            max_xml_bytes: 1_048_576,
+            max_xml_depth: 64,
+            max_expand_instances: 1000,
+            max_series_instances: 100_000,
+            max_multiget_hrefs: 1000,
+            max_tree_items: 10_000,
+            sync_retention: Duration::from_secs(30 * 24 * 3600),
+            lock_max_duration: Duration::from_secs(600),
+            max_locks: 10_000,
+        }
+    );
+
+    // A duration is milliseconds in a context (the binary parses the text `30d` before it gives the value).
+    let settings = BTreeMap::from([
+        ("maxTreeItems".to_string(), Some(json!(5))),
+        ("realm".to_string(), Some(json!("Other"))),
+        ("syncRetention".to_string(), Some(json!(1500))),
+        ("lockMaxDuration".to_string(), None),
+    ]);
+    let (cx, _dir) = context(settings);
+    let got = DavSettings::from_context(&cx);
+    assert_eq!(got.max_tree_items, 5);
+    assert_eq!(got.realm, "Other");
+    assert_eq!(got.sync_retention, Duration::from_millis(1500));
+    assert_eq!(got.lock_max_duration, Duration::from_secs(600), "a key with no value has its default");
+    assert_eq!(got.max_locks, 10_000);
+}
+
+/// D3: the types text of the package passes the check of `RustPackages::new` (it names only registries of the decl), and
+/// it has each registry of the decl.
+#[test]
+fn the_types_text_names_only_dav_registries() {
+    RustPackages::new(vec![Arc::new(Dav)]).expect("the types text passes");
+    let text = Dav.registry_types().expect("a types text");
+    for registry in DECL.registries {
+        assert!(text.contains(&format!("'{}':", registry.name)), "the text names {}", registry.name);
+    }
+}

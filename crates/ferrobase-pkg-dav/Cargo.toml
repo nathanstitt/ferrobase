@@ -6,13 +6,21 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
-# No `[dependencies]` yet: cargo warns about an unused dependency, and CI denies warnings. Each later task adds the
-# dependency that it first uses (`quick-xml`, `ferrobase-packages`, `ferrobase-js`, `ferrobase-data`, `axum`, `tokio`,
-# `serde_json`, `tracing`).
+# Cargo warns about an unused dependency, and CI denies warnings. Each task adds the dependency that it first uses; the
+# tasks that follow add `quick-xml`, `tokio` and `tracing`.
+[dependencies]
+ferrobase-packages = { path = "../ferrobase-packages" }
+ferrobase-js = { path = "../ferrobase-js" }
+ferrobase-data = { path = "../ferrobase-data" }
+axum.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 # The hash of the vendored copy (tests/vendored.rs).
 sha2.workspace = true
+# A context of the package on a real database (tests/decl.rs).
+tempfile.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

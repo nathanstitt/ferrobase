@@ -1,0 +1,39 @@
+{
+    "name": "contacts",
+    "parent": {
+        "collection": "contacts/books",
+        "owner": "owner",
+        "members": {
+            "collection": "contacts/members",
+            "parent": "book",
+            "user": "user"
+        },
+        "name": "name",
+        "description": "description",
+        "deletedAt": "deleted_at"
+    },
+    "objects": {
+        "collection": "contacts/cards",
+        "parent": "book",
+        "raw": "vcf",
+        "mark": "vcf_mark",
+        "href": "dav_name",
+        "deletedAt": "deleted_at",
+        "modified": "updated",
+        "index": {
+            "uid": "uid",
+            "fullName": "full_name",
+            "givenName": "given_name",
+            "familyName": "family_name",
+            "email": "email",
+            "phone": "phone",
+            "org": "org",
+            "title": "title",
+            "note": "note",
+            "kind": "kind"
+        }
+    },
+    "versions": [
+        "2.1"
+    ]
+}

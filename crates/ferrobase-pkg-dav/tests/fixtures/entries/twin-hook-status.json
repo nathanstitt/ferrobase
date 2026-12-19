@@ -1,0 +1,6 @@
+{
+    "refuse": {
+        "status": 409,
+        "reason": "gone"
+    }
+}

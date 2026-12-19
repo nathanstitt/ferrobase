@@ -1,0 +1,6 @@
+{
+    "refuse": {
+        "status": 403,
+        "reason": "no write to this calendar"
+    }
+}

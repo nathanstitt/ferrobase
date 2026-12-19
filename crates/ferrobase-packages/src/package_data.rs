@@ -384,6 +384,16 @@ impl PackageData {
         self.database().get_record(&self.authority, &collection, &RowId::from(id)).map_err(query_error)
     }
 
+    /// The definition of `collection` in the schema: its fields, its indexes and its rules; `None` when the schema has no such
+    /// collection. It follows the address check of the handle, so a collection that the package may not address is `Address`.
+    ///
+    /// # Errors
+    /// `Address`, `Validation` (an address that does not parse).
+    pub fn collection_def(&self, collection: &str) -> Result<Option<ferrobase_data::schema::Collection>, DataError> {
+        let collection = self.reach.address(collection)?;
+        Ok(self.database().schema().collections.get(&collection).cloned())
+    }
+
     /// The rows of `collection` that match `filter`, in `order`, at most `limit`, as the handle may read them.
     ///
     /// # Errors

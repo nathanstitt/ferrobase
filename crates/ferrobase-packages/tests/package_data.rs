@@ -258,6 +258,20 @@ fn p3_the_checks_dry_run_the_rules() {
     assert_eq!(fx.db.seq().unwrap(), before);
 }
 
+/// P9 (plan dav-2, ruling 10): `collection_def` gives the fields and the indexes of a collection that the package may
+/// address, `Address` for one that it may not, and `None` for one that the schema lacks.
+#[test]
+fn p9_collection_def_follows_the_address_check() {
+    let fx = open();
+    let cx = crm_context(&fx);
+    let data = cx.as_user(alice()).unwrap();
+    let def = data.collection_def("crm/deals").unwrap().expect("crm/deals is in the schema");
+    assert_eq!(def.fields.keys().map(String::as_str).collect::<Vec<_>>(), ["id", "owner", "title"]);
+    assert_eq!(def.indexes, [ferrobase_data::Index { fields: vec!["owner".to_string()], unique: false }]);
+    assert_eq!(data.collection_def("other/things").err(), Some(address("other/things")), "crm may not address other/things");
+    assert_eq!(data.collection_def("crm/absent"), Ok(None), "crm owns crm/absent by rule (a), and the schema lacks it");
+}
+
 #[test]
 fn p4_a_version_makes_a_write_exact() {
     let fx = open();
