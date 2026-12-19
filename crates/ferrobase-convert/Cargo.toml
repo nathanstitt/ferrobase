@@ -25,6 +25,11 @@ tracing-subscriber = { workspace = true, features = ["registry"] }
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.30.1", default-features = false, features = ["resource"] }
 
+# The network filter of the worker (ruling 5): a safe API over the filter install. `libc` only gives the syscall numbers.
+[target.'cfg(target_os = "linux")'.dependencies]
+seccompiler.workspace = true
+libc.workspace = true
+
 [dev-dependencies]
 # Names the workspace entry, as `ferrobase-sync` does.
 ferrobase-convert = { workspace = true, features = ["test-support"] }

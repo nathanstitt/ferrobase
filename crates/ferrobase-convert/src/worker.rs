@@ -36,7 +36,7 @@ pub struct Limits {
 
 /// The worker: parse `--memory-mb` and `--cpu-ms` of argv, set the limits, then read one request from stdin and write
 /// one answer to stdout. The exit code is 0 after an answer (also a failed one), 2 for a bad argument, 3 when a limit
-/// cannot be set (no request is read), 4 when the degradation collector cannot start (no request is read), and 1 when
+/// or the network filter cannot be set (no request is read), 4 when the degradation collector cannot start (no request is read), and 1 when
 /// the answer cannot be written.
 pub fn run() -> ExitCode {
     let limits = match parse_args(std::env::args_os().skip(2)) {
@@ -48,6 +48,11 @@ pub fn run() -> ExitCode {
     };
     if let Err(message) = apply_limits(&limits) {
         eprintln!("error: {message}");
+        return ExitCode::from(EXIT_LIMIT);
+    }
+    // After the limits, before the first byte of the request: a hostile file never meets a worker with a network.
+    if let Err(error) = crate::sandbox::deny_network() {
+        eprintln!("error: the network filter did not start: {error}");
         return ExitCode::from(EXIT_LIMIT);
     }
     let collector = Collector::default();
@@ -229,6 +234,7 @@ mod test_ops {
             Op::TestFds => fds(),
             Op::TestEnv => env_names(),
             Op::TestLimits => limits(),
+            Op::TestConnect { port } => connect(port),
             Op::TestCrash => std::process::abort(),
             _ => Err(failed("not a test operation")),
         }
@@ -247,6 +253,19 @@ mod test_ops {
     fn env_names() -> Result<Vec<u8>, WorkerError> {
         let names: Vec<String> = std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned()).collect();
         serde_json::to_vec(&names).map_err(|error| failed(&error.to_string()))
+    }
+
+    /// One connect to the loopback address. The answer is the error kind and the raw OS error, or `connected`.
+    fn connect(port: u16) -> Result<Vec<u8>, WorkerError> {
+        let report = match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(_) => serde_json::json!({ "connected": true }),
+            Err(error) => serde_json::json!({
+                "connected": false,
+                "kind": format!("{:?}", error.kind()),
+                "os": error.raw_os_error(),
+            }),
+        };
+        serde_json::to_vec(&report).map_err(|error| failed(&error.to_string()))
     }
 
     fn spin() -> Result<Vec<u8>, WorkerError> {

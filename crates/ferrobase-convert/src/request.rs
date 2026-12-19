@@ -77,6 +77,13 @@ pub enum Op {
     #[cfg(feature = "test-support")]
     #[serde(rename = "test.limits")]
     TestLimits,
+    /// Test operation: connect to `127.0.0.1:port` and answer the error kind and the raw OS error.
+    #[cfg(feature = "test-support")]
+    #[serde(rename = "test.connect")]
+    TestConnect {
+        /// The port of the listener on the loopback address.
+        port: u16,
+    },
     /// Test operation: abort the process.
     #[cfg(feature = "test-support")]
     #[serde(rename = "test.crash")]

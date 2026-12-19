@@ -84,6 +84,9 @@ omnidoc = { git = "https://github.com/nathanstitt/omnidoc", rev = "370e465b25368
 omnidoc-docx = { git = "https://github.com/nathanstitt/omnidoc", rev = "370e465b25368d55779c4b9b9f88bc5fc99d1c7d" }
 omnidoc-xlsx = { git = "https://github.com/nathanstitt/omnidoc", rev = "370e465b25368d55779c4b9b9f88bc5fc99d1c7d" }
 ferrobase-convert = { path = "crates/ferrobase-convert" }
+# The network filter of the convert worker (Linux only). `libc` gives the syscall numbers of the filter, as constants.
+seccompiler = "0.5.0"
+libc = "0.2"
 # The type of an uploaded file from its first bytes (part 1e-2, spec section 6.1). In Cargo.lock already.
 infer = { version = "=0.22.0", default-features = false }
 # The file name of an upload (`X-File-Name`, part 1e-2). In Cargo.lock already, through `url`.

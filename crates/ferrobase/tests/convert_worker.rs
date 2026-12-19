@@ -270,3 +270,28 @@ fn a_limit_that_cannot_be_set_is_exit_3() {
     // The twin: the same request, with no hard limit under it, is answered.
     assert!(run_op(Op::TestEnv, None).ok());
 }
+
+// N1 runs on Linux only: the filter is a Linux feature (ruling 6). The conversion tests above are its twin (N3): a
+// conversion uses no denied call, so each of them passes with the filter.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_worker_cannot_connect() {
+    // The listener is the check that nothing connected: when the filter is missing, the connect finishes in the
+    // backlog and the `accept` below sees it.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("the listener binds");
+    listener.set_nonblocking(true).expect("the listener is non-blocking");
+    let port = listener.local_addr().expect("the listener has an address").port();
+    let run = run_op(Op::TestConnect { port }, None);
+    assert!(run.ok(), "answer: {:?}", run.answer);
+    assert!(run.status.success());
+    let report: serde_json::Value = serde_json::from_slice(run.data()).expect("the report is JSON");
+    assert_eq!(report["connected"], false, "report: {report}");
+    assert_eq!(report["os"], 1, "EPERM expected, report: {report}");
+    assert_eq!(report["kind"], "PermissionDenied", "report: {report}");
+    // The worker has ended, so a connection that it made would wait in the backlog.
+    let accepted = listener.accept();
+    assert!(
+        accepted.as_ref().is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock),
+        "the listener saw a connection: {accepted:?}"
+    );
+}
