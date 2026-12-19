@@ -597,6 +597,8 @@ fn canonical(registration: &RawRegistration) -> String {
         RegistrationKind::Seed => "seed",
         RegistrationKind::Registry => "registry",
         RegistrationKind::Rpc => "rpc",
+        RegistrationKind::Channel => "channel",
+        RegistrationKind::ChannelRule => "channelRule",
     };
     let text = |text: Option<&str>| text.map_or_else(|| "-".to_string(), |text| format!("{}:{text}", text.len()));
     let bits = |number: Option<f64>| number.map_or_else(|| "-".to_string(), |number| format!("{:016x}", number.to_bits()));

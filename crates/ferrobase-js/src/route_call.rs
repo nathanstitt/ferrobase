@@ -453,6 +453,8 @@ pub(crate) enum Reported {
     Route,
     /// A call of a function (`rpc.define`): the event `rpc_failed`.
     Function,
+    /// A run of a function rule of a channel (`channels.define`): the event `channel_rule_failed`. The rule is `false`.
+    ChannelRule,
 }
 
 /// The `error` event of a call that ended with a failure that the client does not see. Its span is the one of the call.
@@ -473,6 +475,9 @@ pub(crate) fn report(error: &CallError, kind: Reported) {
     match kind {
         Reported::Route => tracing::error!(error = %detail, stack, "route_failed: the route {what}"),
         Reported::Function => tracing::error!(error = %detail, stack, "rpc_failed: the function {what}"),
+        Reported::ChannelRule => {
+            tracing::warn!(error = %detail, stack, "channel_rule_failed: the function rule {what}, so it refuses");
+        }
     }
 }
 

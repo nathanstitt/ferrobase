@@ -257,6 +257,7 @@ function register(P, kind, name, collection, operation, job, attempts, run, cron
     if (index === -2) throw new RangeErrorConstructor(`${name}: the bundle makes too many registrations`)
     MapSet(table, index, { __proto__: null, kind, operation, run, P })
     if (kind === 'job' && typeof job === 'string') MapSet(P.jobNames, job, true)
+    return index
 }
 
 /**
@@ -604,6 +605,77 @@ function rpcOf(P) {
     return ObjectFreeze({
         define(name, handler, options) {
             return rpcDefine(P, name, handler, options)
+        },
+    })
+}
+
+/**
+ * The parts of one rule of `channels.define`, read before any registration (so that a throw here registers nothing): a
+ * text, a function, the own data properties `row` and `can` of an object, or a value that is no rule. `undefined` is no
+ * rule given.
+ */
+function channelRuleParts(fn, rule) {
+    if (rule === undefined) return undefined
+    if (typeof rule === 'string') return { __proto__: null, kind: 'text', text: rule }
+    if (typeof rule === 'function') return { __proto__: null, kind: 'function', run: rule }
+    if (rule !== null && typeof rule === 'object') {
+        const row = ownOption(fn, rule, 'row')
+        const can = ownOption(fn, rule, 'can')
+        return { __proto__: null, kind: 'row', row: typeof row === 'string' ? row : null, can: typeof can === 'string' ? can : null }
+    }
+    return { __proto__: null, kind: 'other' }
+}
+
+/**
+ * The JSON of one rule for Rust: the text, `{ row, can }`, or `{ function }` with the index of the registration of the
+ * function, which this registers now (kind `channelRule`). Only a function of server code gives `{ function }`: the
+ * object of a row rule gives only its `row` and its `can`.
+ */
+function channelRuleSpec(P, fn, name, use, parts) {
+    if (parts.kind === 'text') return parts.text
+    if (parts.kind === 'row') return { row: parts.row, can: parts.can }
+    if (parts.kind === 'function') {
+        return { function: register(P, 'channelRule', fn, null, use, null, null, parts.run, null, null, null, null, name) }
+    }
+    return null
+}
+
+/** A number option of `channels.define` for Rust: absent, the number, or null for a value that is not a number. */
+function channelNumber(spec, key, value) {
+    if (value === undefined) return
+    spec[key] = typeof value === 'number' ? value : null
+}
+
+/**
+ * `channels.define(name, options)` (plan 2d-2): at the load only. This half reads the options one time (own data
+ * properties), registers the function of each function rule, then the channel with the JSON of its rules and options.
+ * Rust checks the name (`<package>.<name>`, the package of the module), each rule, the collection of a row rule and the
+ * bounds of `maxBytes` and `publishPerSecond`.
+ */
+function channelsDefine(P, name, options) {
+    const fn = 'channels.define'
+    if (options === null || typeof options !== 'object') throw typeError(fn, 'the options must be an object')
+    const subscribe = channelRuleParts(fn, ownOption(fn, options, 'subscribe'))
+    const publish = channelRuleParts(fn, ownOption(fn, options, 'publish'))
+    const maxBytes = ownOption(fn, options, 'maxBytes')
+    const publishPerSecond = ownOption(fn, options, 'publishPerSecond')
+    const spec = { __proto__: null }
+    if (subscribe !== undefined) spec.subscribe = channelRuleSpec(P, fn, name, 'subscribe', subscribe)
+    if (publish !== undefined) spec.publish = channelRuleSpec(P, fn, name, 'publish', publish)
+    channelNumber(spec, 'maxBytes', maxBytes)
+    channelNumber(spec, 'publishPerSecond', publishPerSecond)
+    register(P, 'channel', fn, null, null, null, null, null, null, null, JSONStringify(spec), null, name)
+}
+
+function channelsOf(P) {
+    return ObjectFreeze({
+        define(name, options) {
+            channelsDefine(P, name, options)
+        },
+        async publish(channel, data) {
+            void channel
+            void data
+            throw unavailable('channels.publish', 'a publish of a channel is not in this build')
         },
     })
 }
@@ -1368,7 +1440,7 @@ function askIn(P, message) {
 /** Throws before anything when the module's `db` is used while a transaction of the call is open (spec 8.6). */
 function checkScope(name, view) {
     // A route acts for its caller (`ctx.db`) or with full authority (`ctx.admin.db`): the module's `db` has no place in it.
-    if (view === 'global' && (callKind === 'route' || callKind === 'rpc')) throw unavailable(name, IN_A_ROUTE)
+    if (view === 'global' && (callKind === 'route' || callKind === 'rpc' || callKind === 'channelRule')) throw unavailable(name, IN_A_ROUTE)
     if ((view === 'global' || view === 'route' || view === 'admin') && openTransactions > 0) throw unavailable(name, HOLDS_THE_WRITER)
 }
 
@@ -1835,6 +1907,7 @@ async function runCall(kind, index, input) {
     // `Response`: `web/route.js`. The module's `db` has no place in it, so `dbFor('route')` gives an object that throws.
     if (kind === 'route') return runRoute(entry, context)
     if (kind === 'rpc') return runRpc(entry, context)
+    if (kind === 'channelRule') return runChannelRule(entry, context)
     if (kind === 'registry') return runRegistry(entry, context)
     if (kind === 'seed') return runSeed(entry, context)
     if (kind === 'migrationStep') {
@@ -1908,6 +1981,7 @@ export function bind() {
         registries: registriesOf(P),
         routes: routesOf(P),
         rpc: rpcOf(P),
+        channels: channelsOf(P),
         kv: kvOf(P),
         files: filesOf(P),
         mail: mailOf(P),

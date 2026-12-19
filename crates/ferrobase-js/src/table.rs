@@ -4,6 +4,9 @@ use std::collections::BTreeMap;
 use ferrobase_data::{CollectionName, HookTable, Operation, PackageAccess, PackageName, Schema};
 use serde_json::Value;
 
+use crate::channels::{
+    ChannelEntry, ChannelRuleOf, ChannelRuleSpec, MAX_CHANNEL_MESSAGE_BYTES, MAX_CHANNEL_PUBLISH_PER_SECOND, RowCan, RuleUse,
+};
 use crate::error::RegistryRefusal;
 use crate::error::escape_control;
 use crate::registries::{
@@ -63,6 +66,12 @@ pub enum RegistrationKind {
     Registry,
     /// `rpc.define` (plan 2d-1): `path` is the name `<package>.<name>` and `scope` the option `scope`.
     Rpc,
+    /// `channels.define` (plan 2d-2): `path` is the name `<package>.<name>` and `payload` the JSON text of the rules and the
+    /// options that `server_module.js` read; a function rule in it is the index of its `ChannelRule` registration.
+    Channel,
+    /// The function of a rule of `channels.define`, registered before the channel: `path` is the name of the channel and
+    /// `operation` the use (`subscribe` or `publish`).
+    ChannelRule,
 }
 
 impl RegistrationKind {
@@ -81,6 +90,8 @@ impl RegistrationKind {
             "cron" => Some(RegistrationKind::Cron),
             "registry" => Some(RegistrationKind::Registry),
             "rpc" => Some(RegistrationKind::Rpc),
+            "channel" => Some(RegistrationKind::Channel),
+            "channelRule" => Some(RegistrationKind::ChannelRule),
             _ => None,
         }
     }
@@ -101,6 +112,7 @@ impl RegistrationKind {
             RegistrationKind::Seed => "seed",
             RegistrationKind::Registry => "registries.provide",
             RegistrationKind::Rpc => "rpc.define",
+            RegistrationKind::Channel | RegistrationKind::ChannelRule => "channels.define",
         }
     }
 
@@ -176,6 +188,10 @@ pub struct Registration {
     pub route: Option<RouteEntry>,
     /// The function of a `rpc.define` call.
     pub rpc: Option<FunctionEntry>,
+    /// The channel of a `channels.define` call.
+    pub channel: Option<ChannelEntry>,
+    /// The channel and the use of a function rule of a `channels.define` call.
+    pub channel_rule: Option<ChannelRuleOf>,
     /// The registry of a `registries.provide` call.
     pub registry: Option<String>,
     /// For a migration step: true for its `down`, false for its `up`. The key `<package>/<file stem>` is `job`.
@@ -235,6 +251,8 @@ pub struct Registrations {
     pub registries: BTreeMap<String, Vec<RegistryEntry>>,
     /// The functions of `rpc.define`, by `<package>.<name>`.
     pub functions: BTreeMap<String, FunctionEntry>,
+    /// The channels of `channels.define`, by `<package>.<name>`.
+    pub channels: BTreeMap<String, ChannelEntry>,
 }
 
 impl Registrations {
@@ -305,6 +323,7 @@ impl Registrations {
             seeds: BTreeMap::new(),
             registries: BTreeMap::new(),
             functions: BTreeMap::new(),
+            channels: BTreeMap::new(),
         };
         for (index, registration) in raw.into_iter().enumerate() {
             if registration.kind == RegistrationKind::Registry {
@@ -319,6 +338,7 @@ impl Registrations {
             }
         }
         table.check_cron_jobs()?;
+        table.check_channel_rules()?;
         if let Some((key, _)) = table.migration_steps.iter().find(|(_, (up, _))| *up == usize::MAX) {
             return Err(refuse(format!("the data step `{}` has a `down` and no `up`", shown(key)), ""));
         }
@@ -373,6 +393,29 @@ impl Registrations {
         }
         entries.push(RegistryEntry { index: registration.index, package: registration.package.clone(), value });
         self.all.push(registration);
+        Ok(())
+    }
+
+    /// True when the registration at `index` is the function of the rule `rule` of the channel `channel` of `package`.
+    fn is_rule_of(&self, index: usize, package: &PackageName, channel: &str, rule: RuleUse) -> bool {
+        self.all.get(index).is_some_and(|registration| {
+            registration.kind == RegistrationKind::ChannelRule
+                && registration.package == *package
+                && registration.channel_rule.as_ref() == Some(&ChannelRuleOf { channel: channel.to_string(), rule })
+        })
+    }
+
+    /// Each function of a channel rule is the rule of the one channel of its name: a function that no channel claims, or
+    /// that its channel does not name, is a table that `server_module.js` did not make whole.
+    fn check_channel_rules(&self) -> Result<(), LoadError> {
+        for registration in &self.all {
+            let Some(of) = &registration.channel_rule else { continue };
+            let claimed = self.channels.get(&of.channel).and_then(|entry| entry.rule(of.rule))
+                == Some(&ChannelRuleSpec::Function { index: registration.index });
+            if !claimed {
+                return Err(refuse("channels.define: the registration is not complete".to_string(), &registration.position));
+            }
+        }
         Ok(())
     }
 
@@ -434,6 +477,30 @@ impl Registrations {
                         return Err(refuse_with(
                             "rpc_name_taken",
                             format!("rpc.define: the function `{name}` is defined twice"),
+                            &registration.position,
+                        ));
+                    }
+                }
+            }
+            // The channel that comes after it claims it, or the load is refused (`check_channel_rules`).
+            (RegistrationKind::ChannelRule, _, _, _) if registration.channel_rule.is_some() => {}
+            (RegistrationKind::Channel, _, _, _) if registration.channel.is_some() => {
+                if let Some(entry) = &registration.channel {
+                    let name = entry.full_name();
+                    for rule in [RuleUse::Subscribe, RuleUse::Publish] {
+                        if let Some(ChannelRuleSpec::Function { index }) = entry.rule(rule)
+                            && !self.is_rule_of(*index, &registration.package, &name, rule)
+                        {
+                            return Err(refuse(
+                                format!("{}: the registration is not complete", registration.kind.function_name()),
+                                &registration.position,
+                            ));
+                        }
+                    }
+                    if self.channels.insert(name.clone(), entry.clone()).is_some() {
+                        return Err(refuse_with(
+                            "channel_name_taken",
+                            format!("channels.define: the channel `{}` is defined twice", shown(&name)),
                             &registration.position,
                         ));
                     }
@@ -559,6 +626,8 @@ fn registration_of(raw: &RawRegistration, index: usize, registry: Option<String>
         cron: None,
         route: None,
         rpc: None,
+        channel: None,
+        channel_rule: None,
         registry,
         step_down: false,
         index,
@@ -610,6 +679,8 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
         cron: None,
         route: None,
         rpc: None,
+        channel: None,
+        channel_rule: None,
         registry: None,
         step_down: false,
         index,
@@ -619,11 +690,15 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
         let (name, limit) = match argument {
             "job" if raw.kind == RegistrationKind::MigrationStep => ("data step key", MAX_ADDRESS_BYTES),
             "collection" => ("collection", MAX_ADDRESS_BYTES),
+            "operation" if raw.kind == RegistrationKind::ChannelRule => ("rule", MAX_OPERATION_BYTES),
             "operation" => ("operation", MAX_OPERATION_BYTES),
             "name" => ("schedule name", MAX_JOB_NAME_BYTES),
             "spec" => ("schedule", MAX_CRON_SPEC_BYTES),
+            "payload" if raw.kind == RegistrationKind::Channel => ("options", ferrobase_data::MAX_JOB_PAYLOAD),
             "payload" => ("payload", ferrobase_data::MAX_JOB_PAYLOAD),
-            "path" if raw.kind == RegistrationKind::Rpc => ("name", MAX_ADDRESS_BYTES),
+            "path" if matches!(raw.kind, RegistrationKind::Rpc | RegistrationKind::Channel | RegistrationKind::ChannelRule) => {
+                ("name", MAX_ADDRESS_BYTES)
+            }
             "path" => ("path", MAX_ROUTE_PATH_BYTES),
             "scope" => ("scope", MAX_OPERATION_BYTES),
             _ => ("job name", MAX_JOB_NAME_BYTES),
@@ -673,6 +748,14 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
     }
     if raw.kind == RegistrationKind::Rpc {
         checked.rpc = Some(check_rpc(&raw, index, function, &checked.position)?);
+        return Ok(checked);
+    }
+    if raw.kind == RegistrationKind::ChannelRule {
+        checked.channel_rule = Some(check_channel_rule(&raw, function, &checked.position)?);
+        return Ok(checked);
+    }
+    if raw.kind == RegistrationKind::Channel {
+        checked.channel = Some(check_channel(&raw, schema, access, function, &checked.position)?);
         return Ok(checked);
     }
     if raw.kind == RegistrationKind::Cron {
@@ -871,6 +954,155 @@ fn check_rpc(raw: &RawRegistration, index: usize, function: &str, position: &str
         }
     };
     Ok(FunctionEntry { package: raw.package.clone(), name: short.to_string(), scope, index })
+}
+
+/// The name of a `channels.define` call, checked as the name of `rpc.define` (spec 9.1 and 8.1): `<package>.<name>`, the
+/// package of the module and a short name of `[a-z][a-zA-Z0-9]{0,63}`. Gives the short name.
+fn channel_name(raw: &RawRegistration, function: &str, position: &str) -> Result<String, LoadError> {
+    let Some(name) = &raw.path else {
+        return Err(refuse(format!("{function}: the name is not a text"), position));
+    };
+    let Some((package, short)) = name.split_once('.') else {
+        return Err(refuse(format!("{function}: the name `{}` is not `<package>.<name>`", shown(name)), position));
+    };
+    if !function_name_ok(short) {
+        return Err(refuse(
+            format!(
+                "{function}: the name `{}` is not valid: the part after the dot is 1 to {MAX_FUNCTION_NAME_CHARS} characters of `[a-z][a-zA-Z0-9]*`",
+                shown(name)
+            ),
+            position,
+        ));
+    }
+    if package != raw.package.as_str() {
+        return Err(refuse_with(
+            "channel_name_package",
+            format!("{function}: the name `{}` must start with `{}.`, the package of the module that defines it", shown(name), raw.package),
+            position,
+        ));
+    }
+    Ok(short.to_string())
+}
+
+/// The checks of the function of a rule of `channels.define`: the name of its channel, its use, and that it is a function.
+/// The channel that comes after it claims it (`Registrations::add`).
+fn check_channel_rule(raw: &RawRegistration, function: &str, position: &str) -> Result<ChannelRuleOf, LoadError> {
+    let short = channel_name(raw, function, position)?;
+    let rule = match raw.operation.as_deref() {
+        Some("subscribe") => RuleUse::Subscribe,
+        Some("publish") => RuleUse::Publish,
+        _ => return Err(refuse(format!("{function}: the registration is not complete"), position)),
+    };
+    if !raw.function {
+        return Err(refuse(format!("{function}: the registration is not complete"), position));
+    }
+    Ok(ChannelRuleOf { channel: format!("{}.{short}", raw.package), rule })
+}
+
+/// The checks of a `channels.define` call: the name, then the options that `server_module.js` sent as JSON text (Rust
+/// trusts no text of the JS half): `subscribe` (required), `publish`, `maxBytes` (1 to 65,536) and `publishPerSecond` (1 to
+/// 50). A `row` rule names a collection of the schema that the package can address (ruling 11).
+fn check_channel(
+    raw: &RawRegistration,
+    schema: &Schema,
+    access: &PackageAccess,
+    function: &str,
+    position: &str,
+) -> Result<ChannelEntry, LoadError> {
+    let short = channel_name(raw, function, position)?;
+    let full = format!("{}.{short}", raw.package);
+    let options = raw.payload.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let Some(Value::Object(options)) = options else {
+        return Err(refuse(format!("{function}: the registration of `{full}` is not complete"), position));
+    };
+    let context = ChannelCheck { raw, schema, access, full: &full, function, position };
+    let rule_of = |use_of: RuleUse, value: &Value| channel_rule_spec(&context, use_of, value);
+    let subscribe = match options.get("subscribe") {
+        Some(value) => rule_of(RuleUse::Subscribe, value)?,
+        None => return Err(refuse(format!("{function}: the channel `{full}` has no `subscribe` rule"), position)),
+    };
+    let publish = options.get("publish").map(|value| rule_of(RuleUse::Publish, value)).transpose()?;
+    let bounded = |key: &str, most: u64| -> Result<Option<u64>, LoadError> {
+        match options.get(key) {
+            None => Ok(None),
+            Some(value) => match value.as_u64().filter(|number| (1..=most).contains(number)) {
+                Some(number) => Ok(Some(number)),
+                None => {
+                    Err(refuse(format!("{function}: the option `{key}` of `{full}` must be a whole number from 1 to {most}"), position))
+                }
+            },
+        }
+    };
+    let max_bytes = bounded("maxBytes", MAX_CHANNEL_MESSAGE_BYTES as u64)?.and_then(|number| usize::try_from(number).ok());
+    let publish_per_second =
+        bounded("publishPerSecond", u64::from(MAX_CHANNEL_PUBLISH_PER_SECOND))?.and_then(|number| u32::try_from(number).ok());
+    Ok(ChannelEntry { package: raw.package.clone(), name: short, subscribe, publish, max_bytes, publish_per_second })
+}
+
+/// What the check of one rule of a `channels.define` call reads: the call, the schema and the access of the load, the full
+/// name of the channel, and the function name and the position for a message.
+struct ChannelCheck<'a> {
+    raw: &'a RawRegistration,
+    schema: &'a Schema,
+    access: &'a PackageAccess,
+    full: &'a str,
+    function: &'a str,
+    position: &'a str,
+}
+
+/// One rule of a `channels.define` call, from the JSON that `server_module.js` made of it: the text `signedIn`, `{ row,
+/// can }`, or `{ function }` with the index of the registration of the function.
+fn channel_rule_spec(context: &ChannelCheck<'_>, use_of: RuleUse, value: &Value) -> Result<ChannelRuleSpec, LoadError> {
+    let ChannelCheck { raw, schema, access, full, function, position } = *context;
+    let what = format!("the {} rule of `{full}`", use_of.as_str());
+    let object = match value {
+        Value::String(text) if text == "signedIn" => return Ok(ChannelRuleSpec::SignedIn),
+        Value::String(text) => {
+            return Err(refuse(
+                format!("{function}: {what} is `{}`: use `signedIn`, `{{ row, can }}` or a function", shown(text)),
+                position,
+            ));
+        }
+        Value::Object(object) => object,
+        _ => return Err(refuse(format!("{function}: {what} is not `signedIn`, `{{ row, can }}` or a function"), position)),
+    };
+    if let Some(index) = object.get("function") {
+        let index = index.as_u64().and_then(|index| usize::try_from(index).ok());
+        return match index {
+            Some(index) => Ok(ChannelRuleSpec::Function { index }),
+            None => Err(refuse(format!("{function}: the registration of `{full}` is not complete"), position)),
+        };
+    }
+    let Some(address) = object.get("row").and_then(Value::as_str) else {
+        return Err(refuse(format!("{function}: the `row` of {what} is not a text"), position));
+    };
+    let parsed = CollectionName::parse(address).ok();
+    let missing = || refuse(format!("{function}: the collection `{}` of {what} does not exist in the schema", shown(address)), position);
+    if parsed.as_ref().and_then(CollectionName::package).is_some_and(|owner| !access.is_installed(owner.as_str())) {
+        return Err(missing());
+    }
+    // As for a hook: a package learns nothing about a collection that it cannot address, not even that it does not exist.
+    if let Some(collection) = &parsed
+        && !access.can_address(&raw.package, collection.package())
+    {
+        return Err(refuse_with(
+            "collection_not_a_peer",
+            format!("{function}: {what} names {}, a collection of a package that is not a peer of {}", shown(address), raw.package),
+            position,
+        ));
+    }
+    let Some(collection) = parsed.filter(|collection| schema.collections.contains_key(collection)) else {
+        return Err(missing());
+    };
+    let can = match object.get("can").and_then(Value::as_str) {
+        Some("read") => RowCan::Read,
+        Some("update") => RowCan::Update,
+        Some(other) => {
+            return Err(refuse(format!("{function}: the `can` of {what} is `{}`: use `read` or `update`", shown(other)), position));
+        }
+        None => return Err(refuse(format!("{function}: the `can` of {what} is not `read` or `update`"), position)),
+    };
+    Ok(ChannelRuleSpec::Row { collection, can })
 }
 
 /// An option of a route: not given is false; 1 and 0 are the booleans; anything else is refused.

@@ -87,6 +87,15 @@ pub enum TopTarget {
         /// The entry of the function.
         entry: crate::rpc::FunctionEntry,
     },
+    /// The function of a rule of `channels.define`: the index of its registration, and the channel and the use that the
+    /// lookup found it for. The attempt compares them with the registration at that index in the table of the generation
+    /// of its place, and fails closed on any difference.
+    ChannelRule {
+        /// The index of the registration.
+        index: usize,
+        /// The channel and the use of the rule.
+        of: crate::channels::ChannelRuleOf,
+    },
     /// A function entry of a registry: the name of the registry and the index of the registration. The attempt finds the
     /// entry in the table of its own place's generation, and fails closed when it is not a function entry of that
     /// registry.
@@ -1351,6 +1360,14 @@ impl Place {
                     return Attempt::Ended(Err(CallError::UnknownJob(format!("rpc {}", entry.full_name()))));
                 }
                 CallTarget::Rpc { index: entry.index }
+            }
+            // The same rule: the registration at the index is the function of this rule of this channel.
+            TopTarget::ChannelRule { index, of } => {
+                let held = self.generation.registrations.all.get(*index).and_then(|registration| registration.channel_rule.as_ref());
+                if held != Some(of) {
+                    return Attempt::Ended(Err(CallError::UnknownJob(format!("channel rule {} {}", of.channel, of.rule.as_str()))));
+                }
+                CallTarget::ChannelRule { index: *index }
             }
             // The entry is a function entry of the registry in the table of this place's generation, or the call fails
             // closed: it never runs another function.
