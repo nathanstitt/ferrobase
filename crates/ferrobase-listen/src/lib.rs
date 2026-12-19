@@ -18,6 +18,7 @@ use std::time::Duration;
 mod accept;
 mod conn;
 mod counts;
+mod framer;
 mod listener;
 mod tls;
 
@@ -25,6 +26,7 @@ pub use accept::Accept;
 pub use conn::Conn;
 pub use counts::ListenerCounts;
 pub use ferrobase_tls::mail::{MailTls, TlsInfo};
+pub use framer::{FrameEvent, FrameLimits, Framer, NextFrame};
 pub use listener::Listener;
 
 /// How a listener uses TLS.
