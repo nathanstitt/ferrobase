@@ -483,7 +483,8 @@ declare module 'ferrobase:server' {
         readonly admin: { readonly db: Db }
         /**
          * Checks a bearer (an API token or an access token of part 1c). On success the connection has this user for each
-         * later call, and the promise gives the user. On failure it throws `invalid_token`.
+         * later call, and the promise gives the user. On failure it throws `invalid_token`. `ctx.user` and `ctx.db` of the
+         * call that authenticates do not change: they act for the new user from the next call on.
          */
         authenticate(token: string): Promise<Caller>
         /** Sends bytes to the peer (a text is sent as UTF-8). The promise resolves when the server took the bytes. */

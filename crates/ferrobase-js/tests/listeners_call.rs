@@ -15,18 +15,20 @@ mod data_support;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt as _;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use ferrobase_data::{
-    Authority, CollectionName, Database, Durability, Grants, Op, Options, PackageName, Row, Schema, User, Value, test_id,
+    Authority, CollectionName, CommitMark, Database, Durability, Grants, Op, Options, Origin, PackageName, Row, Schema, User, Value,
+    test_id,
 };
-use ferrobase_js::listener_call::{AuthFuture, MAX_STATE_BYTES, WriteFuture};
+use ferrobase_js::listener_call::{AuthFuture, MAX_STATE_BYTES, MAX_TOKEN_BYTES, WriteFuture};
 use ferrobase_js::{
     CallError, CallerCheck, CallerGone, Class, ConnIdentity, ListenerAnswer, ListenerAuth, ListenerAuthError, ListenerCallFailure,
     ListenerCallInput, ListenerOutput, ListenerSlot, NextFrame, OutputGone, Pool, PoolSettings, Recheck, RouteIdentity, RouteScopes,
+    TopCall, TopTarget,
 };
 use ferrobase_listen::framed::{ByteBudget, HeldFrame, Recorder, Writer};
 use support::{HANG_GUARD, TestTimer, bundle, collect_events, job_result, seen, shared_settings, spawn_job, tokio_runtime_with, wait_for};
@@ -77,15 +79,19 @@ fn settings() -> PoolSettings {
     PoolSettings { route_calls: 8, listener_calls: 4, ..shared_settings(1, 16) }
 }
 
-/// The recheck of one identity: the test makes the user gone.
+/// The recheck of one identity: the test makes the user gone, or makes the check fail (a fault).
 struct Switch {
     user: User,
     scopes: Option<RouteScopes>,
     gone: AtomicBool,
+    fault: AtomicBool,
 }
 
 impl CallerCheck for Switch {
     fn check(&self) -> Result<RouteIdentity, CallerGone> {
+        if self.fault.load(Ordering::SeqCst) {
+            return Err(CallerGone::Fault);
+        }
         if self.gone.load(Ordering::SeqCst) {
             return Err(CallerGone::Ended);
         }
@@ -93,16 +99,34 @@ impl CallerCheck for Switch {
     }
 }
 
-/// The fake bearer check: it knows the tokens `alice-token`, `alice-read` (read only) and `bob-token`.
-struct Tokens(BTreeMap<&'static str, Arc<Switch>>);
+/// The fake bearer check: it knows the tokens `alice-token`, `alice-read` (read only), `alice-marked` (an
+/// impersonation session with a mark) and `bob-token`. It counts the tokens that it checked and the failures that Rust
+/// refused before the check.
+struct Tokens {
+    known: BTreeMap<&'static str, (Arc<Switch>, Option<CommitMark>)>,
+    asked: AtomicUsize,
+    refused: AtomicUsize,
+}
 
 impl ListenerAuth for Tokens {
     fn authenticate(&self, token: Zeroizing<String>, _peer: IpAddr) -> AuthFuture {
-        let found = self.0.get(token.as_str()).cloned();
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let found = self.known.get(token.as_str()).cloned();
         Box::pin(async move {
-            let switch = found.ok_or(ListenerAuthError::Invalid)?;
-            Ok(ConnIdentity { user: switch.user.clone(), scopes: switch.scopes, recheck: Recheck(switch) })
+            let (switch, mark) = found.ok_or(ListenerAuthError::Invalid)?;
+            Ok(ConnIdentity { user: switch.user.clone(), scopes: switch.scopes, recheck: Recheck(switch), mark })
         })
+    }
+
+    fn refused(&self, _peer: IpAddr) {
+        self.refused.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Tokens {
+    /// The tokens checked and the failures refused before the check, so far.
+    fn counts(&self) -> (usize, usize) {
+        (self.asked.load(Ordering::SeqCst), self.refused.load(Ordering::SeqCst))
     }
 }
 
@@ -112,6 +136,17 @@ struct Out(Writer);
 impl ListenerOutput for Out {
     fn write<'a>(&'a self, bytes: &'a [u8]) -> WriteFuture<'a> {
         Box::pin(async move { self.0.write(bytes).await.map_err(|_| OutputGone) })
+    }
+}
+
+/// An output that keeps each write as one piece, with no buffer limit.
+#[derive(Default)]
+struct Pieces(Mutex<Vec<Vec<u8>>>);
+
+impl ListenerOutput for Pieces {
+    fn write<'a>(&'a self, bytes: &'a [u8]) -> WriteFuture<'a> {
+        self.0.lock().unwrap().push(bytes.to_vec());
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -130,6 +165,7 @@ struct Conn {
     slot: Arc<ListenerSlot>,
     recorder: Recorder,
     state: Option<String>,
+    peer: String,
 }
 
 impl Conn {
@@ -147,7 +183,7 @@ fn server_with(code: &str, settings: PoolSettings) -> Server {
     let events = collect_events();
     let timer = TestTimer::held();
     let mut bundle = bundle(&format!("{PRELUDE}{code}"));
-    bundle.grants.set(notes(), Grants { listen: vec!["hello".to_string()], ..Grants::app_code() });
+    bundle.grants.set(notes(), Grants { listen: vec!["hello".to_string(), "other".to_string()], ..Grants::app_code() });
     let pool = match Pool::start_with_timer(bundle, Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
@@ -165,22 +201,34 @@ fn server_with(code: &str, settings: PoolSettings) -> Server {
     let db = Arc::new(db);
     pool.attach(db.clone());
     let runtime = tokio_runtime_with(&events);
-    let switch = |name: &str, scopes| Arc::new(Switch { user: user(name), scopes, gone: AtomicBool::new(false) });
-    let alice = switch("alice", None);
-    let tokens = BTreeMap::from([
-        ("alice-token", alice.clone()),
-        ("alice-read", switch("alice", Some(RouteScopes { read: true, write: false }))),
-        ("bob-token", switch("bob", None)),
+    let switch = |user: User, scopes| Arc::new(Switch { user, scopes, gone: AtomicBool::new(false), fault: AtomicBool::new(false) });
+    let alice = switch(self::user("alice"), None);
+    let acting = User {
+        session: ferrobase_data::SessionValues { kind: ferrobase_data::SessionKindValue::Impersonation, mfa: false },
+        ..self::user("alice")
+    };
+    let mark = CommitMark { session: "s1".into(), actor: test_id("root").into(), user: test_id("alice").into() };
+    let known = BTreeMap::from([
+        ("alice-token", (alice.clone(), None)),
+        ("alice-read", (switch(self::user("alice"), Some(RouteScopes { read: true, write: false })), None)),
+        ("alice-marked", (switch(acting, None), Some(mark))),
+        ("bob-token", (switch(self::user("bob"), None), None)),
     ]);
-    Server { _dir: dir, db, pool, runtime, events, alice, auth: Arc::new(Tokens(tokens)) }
+    let auth = Arc::new(Tokens { known, asked: AtomicUsize::new(0), refused: AtomicUsize::new(0) });
+    Server { _dir: dir, db, pool, runtime, events, alice, auth }
 }
 
 impl Server {
     /// A new connection whose output takes bytes from `budget`.
     fn conn_with(&self, budget: Arc<ByteBudget>) -> Conn {
         let (writer, recorder) = Writer::recording(budget);
-        let slot = Arc::new(ListenerSlot::new(Arc::new(Out(writer)), self.auth.clone()));
-        Conn { slot, recorder, state: None }
+        self.conn_to(Arc::new(Out(writer)), recorder)
+    }
+
+    /// A new connection whose calls write to `output`; `recorder` reads nothing then.
+    fn conn_to(&self, output: Arc<dyn ListenerOutput>, recorder: Recorder) -> Conn {
+        let slot = Arc::new(ListenerSlot::new(output, self.auth.clone()));
+        Conn { slot, recorder, state: None, peer: "127.0.0.1:5000".to_string() }
     }
 
     fn conn(&self) -> Conn {
@@ -191,7 +239,7 @@ impl Server {
         ListenerCallInput {
             listener: NAME.to_string(),
             connection: "conn-1".to_string(),
-            peer: "127.0.0.1:5000".to_string(),
+            peer: conn.peer.clone(),
             state: conn.state.clone(),
             frame,
         }
@@ -679,4 +727,152 @@ fn a_throw_fails_the_call_with_an_error_event() {
     let span = captured.span(failed[0], "ferrobase.listener").expect("the event is in the span of the call");
     assert_eq!(span.get("connection").map(String::as_str), Some("conn-1"));
     assert_eq!(span.get("call").map(String::as_str), Some("frame"));
+}
+
+/// F1 (fix round 1, item 1a): a listener call whose target does not name a listener of the table of its place at that
+/// index fails closed: it never runs the handlers of another listener. The twin: the listener at its own index runs.
+#[test]
+fn a_listener_call_whose_target_is_not_its_listener_of_the_table_fails_closed() {
+    let server = server(
+        "listeners.define('notes.hello', { port: 7000, onConnect: () => ({ state: 'hello' }), onFrame() {} })
+listeners.define('notes.other', { port: 7001, onConnect: () => ({ state: 'other' }), onFrame() {} })\n",
+    );
+    let table = server.pool.registrations();
+    let (hello, other) = (table.listeners["notes.hello"].index, table.listeners["notes.other"].index);
+    assert_ne!(hello, other);
+    let run = |name: &str, index: usize| {
+        let (pool, name) = (server.pool.clone(), name.to_string());
+        server.runtime.block_on(async move {
+            let place = tokio::time::timeout(HANG_GUARD, pool.place(Class::Listener)).await.expect("a place").expect("a place");
+            let input = serde_json::json!({
+                "listener": name, "connection": "c", "peer": "127.0.0.1:1", "state": null, "user": null, "call": "connect",
+            });
+            let call = TopCall {
+                target: TopTarget::Listener { name, index },
+                input: input.to_string(),
+                origin: Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None },
+                limit: HOUR,
+                job: None,
+                route: None,
+                seq: None,
+                listener: None,
+            };
+            place.run(call).await
+        })
+    };
+    assert_eq!(run("notes.hello", hello).unwrap(), r#"{"value":{"state":"hello"}}"#);
+    for (name, index) in [("notes.hello", other), ("notes.nobody", hello), ("notes.hello", 99)] {
+        assert_eq!(run(name, index), Err(CallError::UnknownJob(format!("listener {name}"))), "{name} {index}");
+    }
+}
+
+/// F2 (items 1b and 6): a token that is empty or longer than 4096 bytes is `invalid_token` before the check, and counts
+/// one failure for the peer; a peer address that does not parse is `invalid_token` and is not counted (no key). The
+/// twins: a token of 4096 bytes and a good peer reach the check.
+#[test]
+fn a_token_refused_before_the_check_counts_as_a_failure() {
+    let server = server(&on_frame(IDENTITY));
+    let mut conn = server.conn();
+    server.call(&mut conn, "AUTH ").unwrap();
+    assert_eq!(conn.written(), "invalid_token");
+    assert_eq!(server.auth.counts(), (0, 1), "an empty token is refused and counted");
+    server.call(&mut conn, &format!("AUTH {}", "x".repeat(MAX_TOKEN_BYTES + 1))).unwrap();
+    assert_eq!(conn.written(), "invalid_token");
+    assert_eq!(server.auth.counts(), (0, 2), "a token over the limit is refused and counted");
+    server.call(&mut conn, &format!("AUTH {}", "x".repeat(MAX_TOKEN_BYTES))).unwrap();
+    assert_eq!(conn.written(), "invalid_token");
+    assert_eq!(server.auth.counts(), (1, 2), "a token at the limit goes to the check");
+    let mut lost = server.conn();
+    lost.peer = "not-an-address".to_string();
+    server.call(&mut lost, "AUTH alice-token").unwrap();
+    assert_eq!(lost.written(), "invalid_token");
+    assert_eq!(lost.slot.identity(), None);
+    assert_eq!(server.auth.counts(), (1, 2), "a peer with no address is neither checked nor counted");
+    server.call(&mut conn, "AUTH alice-token").unwrap();
+    assert_eq!(conn.written(), format!("OK {}", test_id("alice")));
+    assert_eq!(server.auth.counts(), (2, 2));
+}
+
+/// F3 (item 1c): a recheck that could not run (a fault) gives the call no user (`ctx.db` throws), keeps the identity of
+/// the connection, and writes one warn line; the next call after the recovery has the user again.
+#[test]
+fn a_fault_of_the_recheck_gives_no_user_and_keeps_the_identity() {
+    let server = server(&on_frame(IDENTITY));
+    let mut conn = server.conn();
+    server.call(&mut conn, "AUTH alice-token").unwrap();
+    conn.written();
+    server.alice.fault.store(true, Ordering::SeqCst);
+    server.call(&mut conn, "WHO").unwrap();
+    assert_eq!(conn.written(), r#"{"user":null,"read":"unavailable_here"}"#);
+    assert_eq!(conn.slot.identity().map(|identity| identity.user.id), Some(test_id("alice").into()));
+    let lines = server.events.named("session_unchecked");
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].level, tracing::Level::WARN);
+    server.alice.fault.store(false, Ordering::SeqCst);
+    server.call(&mut conn, "WHO").unwrap();
+    assert_eq!(conn.written(), format!(r#"{{"user":{{"id":"{}","role":"member"}},"read":""}}"#, test_id("alice")));
+}
+
+/// The guard of part 1c in a small form: the marks table and the changes table that `guard_auth` needs.
+const GUARD: ferrobase_data::AuthGuard = ferrobase_data::AuthGuard {
+    private_tables: &["_marks", "_changes"],
+    users_columns: &[],
+    changes_table: "_changes",
+    marks_table: "_marks",
+    triggers: &[],
+    trigger_tables: &[],
+    trigger_columns: &[],
+};
+
+/// F4 (item 2): a write of `ctx.db` of an impersonation identity carries its mark (one row of the marks table), also
+/// after the recheck before the call. The twin: a write of an identity with no mark writes no mark.
+#[test]
+fn a_write_of_a_marked_identity_carries_its_mark() {
+    let server = server(&on_frame(IDENTITY));
+    let ddl = "CREATE TABLE _marks (seq INTEGER PRIMARY KEY NOT NULL, session TEXT NOT NULL, actor TEXT NOT NULL, \
+               user TEXT NOT NULL, at INTEGER NOT NULL) STRICT; \
+               CREATE TABLE _changes (n INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, kind TEXT NOT NULL) STRICT;";
+    server.db.with_writer(move |conn| conn.execute_batch(ddl)).unwrap().unwrap();
+    server.db.guard_auth(GUARD).unwrap();
+    let marks = || -> Vec<String> {
+        server
+            .db
+            .auth_read(|conn| conn.prepare("SELECT session FROM _marks ORDER BY seq")?.query_map([], |row| row.get(0))?.collect())
+            .unwrap()
+    };
+    let mut plain = server.conn();
+    server.call(&mut plain, "AUTH alice-token").unwrap();
+    server.call(&mut plain, "MAKE").unwrap();
+    assert!(plain.written().ends_with("made"));
+    assert_eq!(marks(), Vec::<String>::new(), "a write with no mark writes none");
+    let mut marked = server.conn();
+    server.call(&mut marked, "AUTH alice-marked").unwrap();
+    server.call(&mut marked, "MAKE").unwrap();
+    assert!(marked.written().ends_with("made"));
+    assert_eq!(marks(), vec!["s1".to_string()]);
+    assert_eq!(server.count_notes_of(&test_id("alice")), 2);
+}
+
+/// F5 (item 8, spec 8.7): a write of more than 1 MiB goes to the output in pieces of 64 KiB, in order, and the pieces
+/// make the input again. The twin: a write of 1 MiB is one piece.
+#[test]
+fn a_write_over_1_mib_goes_in_64_kib_pieces() {
+    let server = server(&on_frame(
+        "const bytes = new Uint8Array(Number(line))\nfor (let i = 0; i < bytes.length; i++) bytes[i] = i % 251\nawait ctx.write(bytes)",
+    ));
+    let pattern = |size: usize| -> Vec<u8> { (0..size).map(|at| u8::try_from(at % 251).unwrap()).collect() };
+    let mib = 1024 * 1024;
+    for (size, count) in [(mib + 100, 17), (mib, 1)] {
+        let pieces = Arc::new(Pieces::default());
+        let (_, recorder) = Writer::recording(ByteBudget::new(1));
+        let mut conn = server.conn_to(pieces.clone(), recorder);
+        assert_eq!(server.call(&mut conn, &size.to_string()), Ok(empty()));
+        let pieces = pieces.0.lock().unwrap().clone();
+        assert_eq!(pieces.len(), count, "{size}");
+        if count > 1 {
+            assert!(pieces[..count - 1].iter().all(|piece| piece.len() == 64 * 1024), "{size}");
+            assert_eq!(pieces[count - 1].len(), 100);
+        }
+        assert_eq!(pieces.concat(), pattern(size), "{size}");
+    }
 }

@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use ferrobase_data::{DbError, Origin, PackageName, User};
+use ferrobase_data::{CommitMark, DbError, Origin, PackageName, User};
 use serde_json::{Value, json};
 use tracing::Instrument;
 use zeroize::Zeroizing;
@@ -63,6 +63,9 @@ pub struct ConnIdentity {
     pub scopes: Option<RouteScopes>,
     /// Reads the identity again: before each call, and before each write, `begin` and commit of the call.
     pub recheck: Recheck,
+    /// The impersonation mark of the session of the token (as `RouteIdentity::mark`); `None` else. Each write of each call
+    /// of the connection carries it, also after a recheck.
+    pub mark: Option<CommitMark>,
 }
 
 /// Why [`ListenerAuth::authenticate`] gives no identity.
@@ -82,8 +85,12 @@ pub type AuthFuture = Pin<Box<dyn Future<Output = Result<ConnIdentity, ListenerA
 /// Checks a bearer for `ctx.authenticate` (the binary gives it; ruling 14). A failure counts in the throttle of the
 /// binary for `peer`.
 pub trait ListenerAuth: Send + Sync {
-    /// The identity of `token`, from the address `peer`.
+    /// The identity of `token`, from the address `peer`. A failure counts one in throttle class T for `peer` (spec 8.8).
     fn authenticate(&self, token: Zeroizing<String>, peer: IpAddr) -> AuthFuture;
+
+    /// Counts one failure in throttle class T for `peer` for a token that Rust refused before the check (empty, or longer
+    /// than [`MAX_TOKEN_BYTES`]): each failure of `ctx.authenticate` counts (spec 8.8).
+    fn refused(&self, peer: IpAddr);
 }
 
 /// The connection of a slot is gone: no byte goes to it.
@@ -258,12 +265,16 @@ pub(crate) fn prepare(kind: SideKind, text: &str, bytes: Option<Bytes>, context:
 /// keeps the identity and the answer is `{ user: { id, role } }`.
 fn authenticate(side: Arc<ListenerCallSide>, text: &str) -> Prepared {
     let invalid = || Prepared::Now(refusal("invalid_token", "ctx.authenticate: the token is not valid".to_string()), None);
-    let token = serde_json::from_str::<Value>(text).ok().and_then(|json| json.get("token").and_then(Value::as_str).map(str::to_string));
-    let Some(token) = token.map(Zeroizing::new) else { return invalid() };
+    // The token is borrowed from the request text: the one copy of it that Rust makes is the `Zeroizing` one. A token with
+    // a JSON escape cannot be borrowed; no bearer of the server has one, so it is not valid.
+    let Ok(request) = serde_json::from_str::<AuthRequest<'_>>(text) else { return invalid() };
+    // A peer address that does not parse has no key of the throttle, so it is not counted.
     let Some(peer) = side.peer else { return invalid() };
-    if token.is_empty() || token.len() > MAX_TOKEN_BYTES {
+    if request.token.is_empty() || request.token.len() > MAX_TOKEN_BYTES {
+        side.slot.auth.refused(peer);
         return invalid();
     }
+    let token = Zeroizing::new(request.token.to_string());
     Prepared::Later(Box::pin(async move {
         match side.slot.auth.authenticate(token, peer).await {
             Ok(identity) => {
@@ -278,6 +289,12 @@ fn authenticate(side: Arc<ListenerCallSide>, text: &str) -> Prepared {
             }
         }
     }))
+}
+
+/// The token of a `listener.authenticate` request, borrowed from its text.
+#[derive(serde::Deserialize)]
+struct AuthRequest<'a> {
+    token: &'a str,
 }
 
 /// The IP address of the peer text: `address:port`, or an address alone.
@@ -298,6 +315,9 @@ impl Pool {
     /// Runs one listener call (spec 8.5): `onConnect` when `input.frame` is `None`, else `onFrame` with the frame. It waits
     /// at most `wait` for a place of `Class::Listener` on the generation of `hold` (with a held timer of a test, with no
     /// bound), reads the kept identity of `slot` again, and runs the call with the limit `limit`.
+    ///
+    /// The identity of a call is fixed at its start: a `ctx.authenticate` in the call changes `ctx.user` and `ctx.db` from
+    /// the next call on, and the rest of the current call acts for the identity that it started with (fail closed).
     ///
     /// # Errors
     ///
@@ -350,16 +370,18 @@ impl Pool {
         });
         let seq = Arc::new(CallSeq::new());
         let side = Arc::new(ListenerCallSide { slot: slot.clone(), peer: peer_ip(&peer), frame: Mutex::new(frame) });
+        // A write of an impersonation identity carries its mark, as a write of a route does (spec 8.8).
+        let mark = identity.as_ref().and_then(|identity| identity.mark.clone());
         let caller = identity.map(|identity| RouteIdentity {
             user: identity.user,
             scopes: identity.scopes,
-            mark: None,
+            mark: identity.mark,
             recheck: Some(identity.recheck),
         });
         let top = TopCall {
             target: TopTarget::Listener { name: entry.name.clone(), index: entry.index },
             input: context.to_string(),
-            origin: Origin { request_id: connection, caller: user, depth: 0, chain: Vec::new(), mark: None },
+            origin: Origin { request_id: connection, caller: user, depth: 0, chain: Vec::new(), mark },
             limit,
             job: None,
             route: Some(Arc::new(RouteChannels::for_listener(caller))),
@@ -408,7 +430,8 @@ async fn recheck(slot: &ListenerSlot) -> Option<ConnIdentity> {
     let checked = tokio::task::spawn_blocking(move || context.run(|| check.0.check())).await;
     match checked {
         Ok(Ok(fresh)) => {
-            let identity = ConnIdentity { user: fresh.user, scopes: fresh.scopes, recheck: kept.recheck };
+            // The mark is of the session of the token: a recheck keeps it.
+            let identity = ConnIdentity { user: fresh.user, scopes: fresh.scopes, recheck: kept.recheck, mark: kept.mark };
             slot.set(Some(identity.clone()));
             Some(identity)
         }
@@ -418,7 +441,7 @@ async fn recheck(slot: &ListenerSlot) -> Option<ConnIdentity> {
             None
         }
         Ok(Err(CallerGone::Fault)) | Err(_) => {
-            tracing::debug!("session_unchecked: the identity of the connection could not be read; this call has no user");
+            tracing::warn!("session_unchecked: the identity of the connection could not be read; this call has no user");
             None
         }
     }

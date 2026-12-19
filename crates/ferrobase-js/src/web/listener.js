@@ -76,7 +76,8 @@ async function runListener(entry, input) {
         const pair = await listenerAsk(P, 'listener.frame', undefined, undefined)
         frame = pair[1] === null ? new Uint8ArrayConstructor(0) : new Uint8ArrayConstructor(pair[1])
     }
-    const user = input.user === null ? null : { id: input.user.id, role: input.user.role }
+    // `ctx.user` is frozen, as the whole context is (spec 7); `ctx.db` keeps its own copy.
+    const user = input.user === null ? null : ObjectFreeze({ __proto__: null, id: input.user.id, role: input.user.role })
     const caller = input.user === null ? null : ObjectFreeze({ __proto__: null, id: input.user.id, role: input.user.role })
     const ctx = ObjectFreeze({
         listener: input.listener,
