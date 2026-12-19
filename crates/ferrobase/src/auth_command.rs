@@ -819,12 +819,20 @@ async fn reset_secrets(common: &Common, yes: bool) -> Value {
     }
 }
 
-/// The work of `reset-secrets` under the lock.
+/// The work of `reset-secrets` under the lock. Each step reads or writes files and the database, so the work runs on the
+/// blocking pool (fix rounds 1 and 2 of mail-1b Task 3, items R11b and R16).
 async fn reset_directly(common: &Common) -> anyhow::Result<Value> {
-    let data = common.data.as_path();
+    let data = common.data.clone();
     let registry = crate::serve_settings::registry()?;
     let inputs = DirectInputs::new(&common.app, &common.public_url, &common.env_file, &common.config, registry);
-    let (settings, env) = match direct_settings(data, &inputs)? {
+    tokio::task::spawn_blocking(move || reset_blocking(&data, &inputs))
+        .await
+        .map_err(|_| anyhow::anyhow!("the work of reset-secrets stopped before its end"))?
+}
+
+/// The blocking work of [`reset_directly`].
+fn reset_blocking(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Value> {
+    let (settings, env) = match direct_settings(data, inputs)? {
         Ok(loaded) => loaded,
         Err(answer) => return Ok(answer),
     };
@@ -835,9 +843,7 @@ async fn reset_directly(common: &Common) -> anyhow::Result<Value> {
         ));
     }
     drop(env);
-    // The check reads the database: blocking work, so it runs on the blocking pool.
-    let owned = data.to_path_buf();
-    if let Some(refused) = tokio::task::spawn_blocking(move || unavailable_packages(&owned)).await?? {
+    if let Some(refused) = unavailable_packages(data)? {
         return Ok(refused);
     }
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
