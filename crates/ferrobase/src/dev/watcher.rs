@@ -467,6 +467,9 @@ impl Handler {
             {
                 continue;
             }
+            if matches!(event.kind, WatcherChangeKind::Create | WatcherChangeKind::Update) && !self.files.contains_key(&event.path) {
+                batch.extend(self.moved_away(&event.path).into_iter().map(|path| FileChange { path, kind: ChangeKind::Delete }));
+            }
             batch.push(FileChange { kind: self.kind(&event), path: event.path });
         }
         if !batch.is_empty() {
@@ -520,6 +523,36 @@ impl Handler {
 }
 
 impl Handler {
+    /// The known files that are gone and had the device and inode of the file at `path` now: the old side of a rename
+    /// that no event named. FSEvents repeats the flag "created" of a file that was written just before the stream
+    /// started; the debouncer then takes a rename of that file as a new file, moves its `Create` to the new path and
+    /// gives no event of the old one. The files leave the handler, as for a `Delete`. Only a file that the handler does
+    /// not know asks, so a new file costs one pass over the known files.
+    #[cfg(unix)]
+    fn moved_away(&mut self, path: &Path) -> Vec<PathBuf> {
+        let Some(now) = stamp(path) else { return Vec::new() };
+        let inode = (now.identity.0, now.identity.1);
+        let gone: Vec<PathBuf> = self
+            .files
+            .iter()
+            .filter(|(file, known)| {
+                known.is_some_and(|known| (known.identity.0, known.identity.1) == inode)
+                    && std::fs::symlink_metadata(file).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            })
+            .map(|(file, _)| file.clone())
+            .collect();
+        for file in &gone {
+            self.files.remove(file);
+        }
+        gone
+    }
+
+    /// No identity of a file to compare: the old side of such a rename stays until a rescan.
+    #[cfg(not(unix))]
+    fn moved_away(&mut self, _path: &Path) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
     /// The kind of the change that `event` is. The library says `Create` for each event of a file that exists and
     /// whose event has the flag "created": FSEvents keeps the flags of a path from earlier events, so on macOS a write
     /// of a file that was created while the watcher ran is `Create` again (and so is a rename over a file). A `Create`
@@ -807,6 +840,29 @@ mod tests {
         assert_eq!(std::fs::metadata(&a).unwrap().modified().unwrap(), modified, "the test put the time back");
         handler.handle_rescan(vec![root]);
         assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: a, kind: ChangeKind::Update }]));
+    }
+
+    /// A rename whose old side no event names: FSEvents repeats the flag "created" of a file that was written just
+    /// before the stream started, so the debouncer takes the file as new and moves its `Create` to the new path, with no
+    /// event of the old one (CI on macOS, `a_rename_across_directories_is_a_delete_and_a_create`). The `Create` of a
+    /// path with the device and inode of a known file that is gone also gives the `Delete` of that file. The twin: a
+    /// new file with an inode of its own gives its `Create` only.
+    #[cfg(unix)]
+    #[test]
+    fn a_create_with_the_inode_of_a_known_file_that_is_gone_deletes_it() {
+        let (_dir, root, mut handler, mut batches) = root_with_a(false);
+        let a = root.join("a.ts");
+        let b = root.join("b.ts");
+        std::fs::rename(&a, &b).unwrap();
+        handler.handle_events(vec![FsEvent::new(b.clone(), WatcherChangeKind::Create)]);
+        assert_eq!(
+            batches.try_recv().ok(),
+            Some(vec![FileChange { path: a, kind: ChangeKind::Delete }, FileChange { path: b, kind: ChangeKind::Create }])
+        );
+        let c = root.join("c.ts");
+        std::fs::write(&c, "1").unwrap();
+        handler.handle_events(vec![FsEvent::new(c.clone(), WatcherChangeKind::Create)]);
+        assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: c, kind: ChangeKind::Create }]));
     }
 
     /// Review of Task 13: another file renamed onto a known path, with the same size and time, is an `Update` at a
