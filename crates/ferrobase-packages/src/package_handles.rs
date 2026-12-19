@@ -1,14 +1,17 @@
 //! The key handles of a Rust package (plan mail-1b, ruling 6, changed by review I2 of Task 3): [`PackageSeal`] seals values
 //! with the package's own sub-keys of the master key, in a write only, and opens them; [`PackageMac`] makes and checks
 //! keyed hashes. The package name comes from the context, never from the package's input, so a package cannot use the
-//! label of another package.
+//! label of another package. [`PackageUsers`] (Task 4) disables a user with a reason and lists the managers, with the
+//! actor `package:<name>`.
 
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
 use ferrobase_auth::secrets::{BoundKey, PackageKeyError};
-use ferrobase_auth::service::Auth;
+use ferrobase_auth::service::{Actor, Auth};
+
+use crate::rust_package::PackageError;
 use ferrobase_data::package_scope::{PackageScope, write_after_core};
 use ferrobase_data::{Database, PackageName, WriteError};
 use rusqlite::types::{ToSql, ToSqlOutput, ValueRef};
@@ -212,5 +215,42 @@ impl PackageMac {
             return Ok(false);
         }
         Ok(bool::from(expected.as_slice().ct_eq(mac)))
+    }
+}
+
+/// The users handle of one package (plan mail-1b, rulings 7-9; spec 8.4, "a narrow write"): a disable of a user with a
+/// reason, and the list of the managers. Each call has the actor `package:<name>` with the name of the context, which
+/// passes the act `Disable` and no other: the handle cannot enable, delete or change a role. The core keeps the last
+/// enabled user of the owner role (`auth.firstRole`): its disable is `last_owner`.
+#[derive(Clone)]
+pub struct PackageUsers {
+    package: PackageName,
+    auth: Arc<Auth>,
+}
+
+impl PackageUsers {
+    /// The users handle of `package`.
+    #[must_use]
+    pub fn new(package: PackageName, auth: Arc<Auth>) -> PackageUsers {
+        PackageUsers { package, auth }
+    }
+
+    /// Disables the user `user` (an id), with `reason` in the event `user.disabled`. True when it disabled the user,
+    /// false when the user was disabled already (no write, no event). The sessions of the user end.
+    ///
+    /// # Errors
+    /// The code of the auth error: `invalid_request` (a reason that is empty, longer than 200 characters or has a
+    /// control character), `not_found`, `last_owner`, `last_superuser`, `storage`.
+    pub async fn disable(&self, user: &str, reason: &str) -> Result<bool, PackageError> {
+        let actor = Actor::Package { name: self.package.as_str().to_string() };
+        self.auth.disable_with_reason(&actor, user, reason).await.map_err(|error| PackageError { code: error.code, message: error.message })
+    }
+
+    /// The ids of the enabled users whose role is in `auth.managerRoles`, by id. Empty when the setting is empty.
+    ///
+    /// # Errors
+    /// `storage`.
+    pub async fn admins(&self) -> Result<Vec<String>, PackageError> {
+        self.auth.manager_ids().await.map_err(|error| PackageError { code: error.code, message: error.message })
     }
 }

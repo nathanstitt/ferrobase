@@ -8,6 +8,7 @@ mod channels;
 mod keys;
 mod rpc;
 mod secure;
+mod users;
 
 pub use channels::{FEED_MAX_BYTES, GATED_TITLE};
 pub use rpc::Probes;
@@ -291,6 +292,7 @@ impl RustPackage for Fbtest {
             .merge(channels::routes(cx))
             .merge(routing::routes(cx))
             .merge(keys::routes(cx))
+            .merge(users::routes(cx))
     }
 
     fn claimed_paths(&self, pool: &PackagePool) -> Vec<SharedPath> {

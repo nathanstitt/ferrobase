@@ -119,6 +119,7 @@ fn actor_text(actor: &Actor) -> String {
         Actor::User { id, .. } => id.as_str().to_string(),
         Actor::Cli { .. } => "cli".to_string(),
         Actor::System => "system".to_string(),
+        Actor::Package { name } => format!("package:{name}"),
     }
 }
 

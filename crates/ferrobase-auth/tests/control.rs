@@ -643,6 +643,9 @@ async fn control_ops_list() {
 async fn control_user_ops() {
     let auth = TestAuth::start(SettingsPatch::default().set("auth.roles", "admin,member")).await;
     let _keep = auth.make_superuser().await;
+    // The owner role is `admin` (the first role): a second enabled admin, so the disable of the CLI user (an admin then)
+    // is not the last owner (plan mail-1b, ruling 8).
+    let _owner = auth.make_user("admin").await;
     let uid = own_uid();
     let password = "a long password of the cli user";
     let created = auth
@@ -767,6 +770,9 @@ async fn control_user_ops() {
 async fn control_last_superuser() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let root = auth.make_superuser().await;
+    // A second enabled user of the owner role (the default first role, `member`), so that this test sees the
+    // last-superuser guard and not the last-owner rule (plan mail-1b, ruling 8).
+    auth.make_user("member").await;
     let before = snapshot(&auth);
     for (op, args) in [
         ("user.set_superuser", json!({"user": root.id, "on": false})),

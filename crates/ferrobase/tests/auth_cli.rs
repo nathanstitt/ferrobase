@@ -265,6 +265,9 @@ fn cli_settings() {
 #[test]
 fn cli_lock_held_no_socket() {
     let data = tempfile::tempdir().expect("data");
+    // A second member: `member` is the owner role of the default roles (the first role), and the disable of the last
+    // owner is `last_owner` (plan mail-1b, ruling 8).
+    create(data.path(), "keeper@example.test", "member");
     create(data.path(), "alice@example.test", "member");
     let before = database_bytes(data.path());
     assert!(!before.is_empty());
@@ -974,6 +977,9 @@ fn cli_last_superuser_without_server() {
         ))
     };
     made("root@example.test");
+    // A second enabled user of the owner role (the default first role, `member`), with no superuser flag, so that the
+    // test sees the last-superuser guard and not the last-owner rule (plan mail-1b, ruling 8).
+    create(data.path(), "keeper@example.test", "member");
     for args in [
         &["set-superuser", "--user", "root@example.test", "--off", "--json"][..],
         &["disable", "--user", "root@example.test", "--json"][..],

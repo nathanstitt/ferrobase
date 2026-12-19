@@ -157,11 +157,52 @@ pub(crate) fn checked(
     (refusal, first)
 }
 
-/// The acts of an R43 patch: `change` for the name or `disabled`, the role that it gives, and `superuser`.
-fn patch_acts(change: bool, role: Option<&str>, superuser: bool) -> Vec<Act<'_>> {
+/// The code of the refusal of a disable whose target another write disabled first. It never leaves this module: the
+/// op answers that it changed nothing.
+const ALREADY_DISABLED: &str = "already_disabled";
+
+/// The most characters of the reason of a disable (plan mail-1b, ruling 8).
+const REASON_CHARS: usize = 200;
+
+/// The checks of a disable of `target` inside its write, before the write (plan mail-1b, ruling 8): a target that is
+/// disabled already is [`ALREADY_DISABLED`], and the last enabled user of the owner role `owner_role` (`auth.firstRole`,
+/// a bound value) is `last_owner` (409). The last-superuser trigger stays as a second guard.
+fn disable_check_in(tx: &Transaction<'_>, target: &str, owner_role: &str) -> AuthResult<()> {
+    let found: Option<(bool, bool)> = tx
+        .query_row(
+            "SELECT disabled, role = ?2 AND NOT EXISTS (SELECT 1 FROM users WHERE role = ?2 AND disabled = 0 AND id <> ?1) \
+             FROM users WHERE id = ?1",
+            params![target, owner_role],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(storage)?;
+    match found {
+        Some((true, _)) => Err(AuthError::new(ALREADY_DISABLED, 409, "the user is disabled already")),
+        Some((false, true)) => Err(AuthError::new("last_owner", 409, "the last enabled user of the owner role cannot be disabled")),
+        // No row is `not_found` from the write itself.
+        Some((false, false)) | None => Ok(()),
+    }
+}
+
+/// The rule of the reason of a disable: 1 to [`REASON_CHARS`] characters, with no control character.
+fn check_reason(reason: &str) -> AuthResult<()> {
+    let count = reason.chars().count();
+    if count == 0 || count > REASON_CHARS || reason.chars().any(char::is_control) {
+        return Err(invalid_request("a reason is 1 to 200 characters, with no control character"));
+    }
+    Ok(())
+}
+
+/// The acts of an R43 patch: `change` for the name or an enable, `disable` for a disable, the role that it gives, and
+/// `superuser`.
+fn patch_acts(change: bool, disable: bool, role: Option<&str>, superuser: bool) -> Vec<Act<'_>> {
     let mut acts = Vec::new();
     if change {
         acts.push(Act::Change);
+    }
+    if disable {
+        acts.push(Act::Disable);
     }
     if let Some(role) = role {
         acts.push(Act::GiveRole(role));
@@ -219,7 +260,7 @@ pub(crate) fn note_from(
     let (session, api_token) = match actor {
         Actor::User { session, api_token: false, .. } => (Some(session.as_str()), None),
         Actor::User { session, api_token: true, .. } => (None, Some(session.as_str())),
-        Actor::Cli { .. } | Actor::System => (None, None),
+        Actor::Cli { .. } | Actor::System | Actor::Package { .. } => (None, None),
     };
     let fields = EventFields { at: now, user, actor: Some(actor), session, api_token, source, detail };
     record_in(tx, event, fields)
@@ -310,7 +351,23 @@ impl Auth {
     /// actor for each field ([`allow`](crate::manage::allow)), then each field that changes, with its event (`old` and
     /// `new` in the detail; none for `disabled`), and the end of the sessions when `disabled` becomes true. A field that
     /// has its value already writes nothing. Returns the view and the count of the sessions that ended.
+    ///
+    /// A disable of the last enabled user of the owner role `auth.firstRole` is `last_owner` (plan mail-1b, ruling 8),
+    /// checked inside the write.
     pub(crate) fn update_user(&self, actor: &Actor, id: &str, patch: &UserPatch, source: &Source) -> AuthResult<(UserView, usize)> {
+        self.update_user_with(actor, id, patch, source, None).map(|(view, ended, _)| (view, ended))
+    }
+
+    /// [`Auth::update_user`] with the reason of a disable in the detail of its event (`{"reason"}`), and true when the
+    /// write changed a field.
+    fn update_user_with(
+        &self,
+        actor: &Actor,
+        id: &str,
+        patch: &UserPatch,
+        source: &Source,
+        reason: Option<&str>,
+    ) -> AuthResult<(UserView, usize, bool)> {
         if patch.name.is_none() && patch.role.is_none() && patch.disabled.is_none() && patch.superuser.is_none() {
             return Err(invalid_request("give at least one of name, role, disabled and superuser"));
         }
@@ -322,12 +379,21 @@ impl Auth {
         }
         // The acts of the patch, checked here and again inside the write (review 20, item 1).
         let given_role = patch.role.clone();
-        let (change, set_superuser) = (patch.name.is_some() || patch.disabled.is_some(), patch.superuser.is_some());
-        if matches!(actor, Actor::User { .. }) {
-            let target = self.target_row(id)?;
-            for act in patch_acts(change, given_role.as_deref(), set_superuser) {
-                allow(&self.settings, actor, Some(&target), act)?;
+        let change = patch.name.is_some() || patch.disabled == Some(false);
+        let (disabling, set_superuser) = (patch.disabled == Some(true), patch.superuser.is_some());
+        match actor {
+            Actor::User { .. } => {
+                let target = self.target_row(id)?;
+                for act in patch_acts(change, disabling, given_role.as_deref(), set_superuser) {
+                    allow(&self.settings, actor, Some(&target), act)?;
+                }
             }
+            Actor::Package { .. } => {
+                for act in patch_acts(change, disabling, given_role.as_deref(), set_superuser) {
+                    allow(&self.settings, actor, None, act)?;
+                }
+            }
+            Actor::Cli { .. } | Actor::System => {}
         }
         let auth = self.arc()?;
         let (old, old_disabled) = {
@@ -357,10 +423,14 @@ impl Auth {
         let disable = patch.disabled.filter(|on| *on != old_disabled);
         if let Some(on) = disable {
             set.insert("disabled".into(), DataValue::Bool(on));
-            notes.push((if on { "user.disabled" } else { "user.enabled" }, json!({})));
+            let detail = match reason {
+                Some(reason) if on => json!({"reason": reason}),
+                _ => json!({}),
+            };
+            notes.push((if on { "user.disabled" } else { "user.enabled" }, detail));
         }
         if set.is_empty() {
-            return Ok((old, 0));
+            return Ok((old, 0, false));
         }
         self.admin_write_step();
         let (now, actor, target, source) = (self.timer.now_ms(), actor.clone(), id.to_string(), source.clone());
@@ -369,11 +439,15 @@ impl Auth {
             let (settings, actor, target, refusal) = (self.settings.clone(), actor.clone(), target.clone(), refusal.clone());
             let timer = self.timer.clone();
             move |tx: &Transaction<'_>| {
-                let acts = patch_acts(change, given_role.as_deref(), set_superuser);
-                check_in(&settings, tx, &actor, Some(&target), &acts, timer.now_ms()).map_err(|error| refusal.refuse(error))
+                let acts = patch_acts(change, disabling, given_role.as_deref(), set_superuser);
+                check_in(&settings, tx, &actor, Some(&target), &acts, timer.now_ms()).map_err(|error| refusal.refuse(error))?;
+                if disable == Some(true) {
+                    disable_check_in(tx, &target, &settings.first_role).map_err(|error| refusal.refuse(error))?;
+                }
+                Ok(())
             }
         };
-        let (_, ended) = self
+        let ended = self
             .db
             .system_write_checked(first, vec![Op::Update { collection: users()?, id: target.clone().into(), set }], move |tx| {
                 let target_id = ferrobase_data::UserId::from(target.clone());
@@ -395,10 +469,16 @@ impl Auth {
                 }
                 Ok(ended)
             })
-            .map_err(|error| refusal.or(error, map_guard))?;
+            .map_err(|error| refusal.or(error, map_guard));
+        let ended = match ended {
+            Ok((_, ended)) => ended,
+            // Another write disabled the user after the first read: this write changed nothing.
+            Err(error) if error.code == ALREADY_DISABLED => return Ok((self.user_view(id)?, 0, false)),
+            Err(error) => return Err(error),
+        };
         let count = ended.len();
         self.after_end(ended);
-        Ok((self.user_view(id)?, count))
+        Ok((self.user_view(id)?, count, true))
     }
 
     /// The CLI form of [`Auth::update_user`]: `user` is an id or an email.
@@ -796,6 +876,48 @@ pub fn user_set_superuser(auth: &Auth, actor: &Actor, user: &str, on: bool) -> A
 pub fn user_set_disabled(auth: &Auth, actor: &Actor, user: &str, disabled: bool) -> AuthResult<(UserView, usize)> {
     let patch = UserPatch { disabled: Some(disabled), ..UserPatch::default() };
     auth.change_user(actor, user, &patch)
+}
+
+impl Auth {
+    /// A disable of the user `id` by `actor`, with `reason` in the detail of the event `user.disabled` (plan mail-1b,
+    /// ruling 8; the users handle of a Rust package calls it with `Actor::Package`). True when it disabled the user,
+    /// false when the user was disabled already (no write, no event). It never enables, deletes or changes a role. The
+    /// sessions of the user end, as for each disable.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` (a reason that is empty, longer than 200 characters or has a control character), `not_found`,
+    /// `not_allowed` / `forbidden` (the actor may not disable this user), `last_owner` (the last enabled user of the role
+    /// `auth.firstRole`), `last_superuser`, `storage`.
+    pub async fn disable_with_reason(&self, actor: &Actor, id: &str, reason: &str) -> AuthResult<bool> {
+        check_reason(reason)?;
+        let (actor, id, reason) = (actor.clone(), id.to_string(), reason.to_string());
+        self.blocking(move |auth| {
+            let patch = UserPatch { disabled: Some(true), ..UserPatch::default() };
+            auth.update_user_with(&actor, &id, &patch, &cli_source(), Some(&reason)).map(|(_, _, changed)| changed)
+        })
+        .await
+    }
+
+    /// The ids of the enabled users whose role is in `auth.managerRoles`, by id (plan mail-1b, ruling 9). The empty
+    /// default of the setting gives an empty list.
+    ///
+    /// # Errors
+    ///
+    /// `storage`.
+    pub async fn manager_ids(&self) -> AuthResult<Vec<String>> {
+        let roles = serde_json::to_string(&self.settings.manager_roles).map_err(|error| AuthError::storage(error.to_string()))?;
+        self.blocking(move |auth| {
+            auth.db
+                .auth_read(move |conn| {
+                    conn.prepare("SELECT id FROM users WHERE disabled = 0 AND role IN (SELECT value FROM json_each(?1)) ORDER BY id")?
+                        .query_map([roles], |row| row.get(0))?
+                        .collect::<rusqlite::Result<Vec<String>>>()
+                })
+                .map_err(storage)
+        })
+        .await
+    }
 }
 
 /// `user.delete`: a system delete of the `users` row. The trigger takes the private rows and the refresh secrets; this

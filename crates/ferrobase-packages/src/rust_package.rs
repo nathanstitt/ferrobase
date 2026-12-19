@@ -20,7 +20,7 @@ use crate::manifest::ManifestError;
 use crate::package_auth::PackageAuth;
 use crate::package_channels::{PackageChannels, RustChannel};
 use crate::package_data::{DataParts, EntryCache, PackageChanges, PackageData, PackageFiles};
-use crate::package_handles::{PackageMac, PackageSeal};
+use crate::package_handles::{PackageMac, PackageSeal, PackageUsers};
 use crate::package_rpc::RustFunction;
 use crate::package_tls::PackageTls;
 use crate::rust::{PackageDecl, compile_rust};
@@ -140,6 +140,7 @@ pub struct PackageContext {
     channels: Option<PackageChannels>,
     seal: Option<PackageSeal>,
     mac: Option<PackageMac>,
+    users: Option<PackageUsers>,
 }
 
 /// A bound listener of a TLS mode: its sockets, its mode, its TLS configuration and its throttle. A listener that the
@@ -181,6 +182,7 @@ impl PackageContext {
             channels: None,
             seal: None,
             mac: None,
+            users: None,
         }
     }
 
@@ -714,6 +716,20 @@ impl PackageContext {
     #[must_use]
     pub fn mac(&self) -> Option<&PackageMac> {
         self.mac.as_ref()
+    }
+
+    /// The same context with the users handle of the package.
+    #[must_use]
+    pub fn with_users(mut self, users: PackageUsers) -> PackageContext {
+        self.users = Some(users);
+        self
+    }
+
+    /// The users handle of the package (rulings 8, 9): a disable with a reason, and the list of the managers. `None` when
+    /// the binary gave none.
+    #[must_use]
+    pub fn users(&self) -> Option<&PackageUsers> {
+        self.users.as_ref()
     }
 
     /// The clock of the database (ruling 13): the same time as its writer and its jobs.

@@ -21,8 +21,11 @@ use crate::{
 pub enum Act<'a> {
     /// Reads the private fields (R39).
     Read,
-    /// Changes the name or `disabled` (R43).
+    /// Changes the name, or enables the user (R43).
     Change,
+    /// Disables the user (R43 `disabled: true`, a package's disable). A user actor has the rule of [`Act::Change`]; it is
+    /// the one act of `Actor::Package` (plan mail-1b, ruling 7).
+    Disable,
     /// Gives this role (R43 `role`).
     GiveRole(&'a str),
     /// Changes `superuser` (R43 `superuser`).
@@ -74,7 +77,7 @@ fn forbidden() -> AuthError {
 
 /// Spec 6: a superuser passes each act, also on a superuser; a manager passes when the target is no superuser and its
 /// role is strictly below the own role, and a given role is strictly below the own role; `Actor::Cli` and
-/// `Actor::System` pass. A manager is a user whose role is in `auth.managerRoles` and in `auth.roles`; a role that is
+/// `Actor::System` pass; `Actor::Package` passes [`Act::Disable`] and no other act (plan mail-1b, ruling 7). A manager is a user whose role is in `auth.managerRoles` and in `auth.roles`; a role that is
 /// not in `auth.roles` is below each listed role. A manager reads each user (R39 lists them all).
 ///
 /// The own row: no user changes the own name, `disabled`, role or `superuser` through a route, nor removes the own
@@ -83,9 +86,15 @@ fn forbidden() -> AuthError {
 ///
 /// # Errors
 ///
-/// `forbidden` (403).
+/// `forbidden` (403); `not_allowed` (403) for a package actor and an act that is not [`Act::Disable`].
 pub fn allow(settings: &AuthSettings, actor: &Actor, target: Option<&UserRow>, act: Act<'_>) -> AuthResult<()> {
-    let Actor::User { id, superuser, role, api_token, .. } = actor else { return Ok(()) };
+    let (id, superuser, role, api_token) = match actor {
+        Actor::User { id, superuser, role, api_token, .. } => (id, superuser, role, api_token),
+        // The narrow write of a package (plan mail-1b, ruling 7): a disable, and no other act.
+        Actor::Package { .. } if act == Act::Disable => return Ok(()),
+        Actor::Package { .. } => return Err(AuthError::new("not_allowed", 403, "a package may only disable a user")),
+        Actor::Cli { .. } | Actor::System => return Ok(()),
+    };
     // The scope `admin` of an API token works only while its user is a superuser (spec 22).
     if *api_token && !*superuser {
         return Err(forbidden());
@@ -96,12 +105,14 @@ pub fn allow(settings: &AuthSettings, actor: &Actor, target: Option<&UserRow>, a
     let below = |other: &str| settings.role_rank(other) > rank;
     let target_below = target.is_none_or(|target| !target.superuser && below(&target.role));
     let passes = match act {
-        Act::Change | Act::GiveRole(_) | Act::SetSuperuser | Act::ResetPassword | Act::ResetMfa if own => false,
+        Act::Change | Act::Disable | Act::GiveRole(_) | Act::SetSuperuser | Act::ResetPassword | Act::ResetMfa if own => false,
         _ if *superuser => true,
         Act::Read => manager,
         Act::SetSuperuser => false,
         Act::GiveRole(given) | Act::Invite { role: given } => manager && target_below && below(given),
-        Act::Change | Act::Delete | Act::EndSessions | Act::ResetPassword | Act::ResetMfa | Act::Reinvite => manager && target_below,
+        Act::Change | Act::Disable | Act::Delete | Act::EndSessions | Act::ResetPassword | Act::ResetMfa | Act::Reinvite => {
+            manager && target_below
+        }
     };
     if passes { Ok(()) } else { Err(forbidden()) }
 }
@@ -197,11 +208,20 @@ pub(crate) fn check_in(
 ) -> AuthResult<()> {
     let actor = actor_in(tx, actor, now)?;
     let row = target.map(|id| target_in(tx, id)).transpose()?;
-    if matches!(actor, Actor::User { .. }) {
-        allow(settings, &actor, None, Act::Read)?;
-        for act in acts {
-            allow(settings, &actor, row.as_ref(), *act)?;
+    match actor {
+        Actor::User { .. } => {
+            allow(settings, &actor, None, Act::Read)?;
+            for act in acts {
+                allow(settings, &actor, row.as_ref(), *act)?;
+            }
         }
+        // A package passes its one act only (plan mail-1b, ruling 7).
+        Actor::Package { .. } => {
+            for act in acts {
+                allow(settings, &actor, row.as_ref(), *act)?;
+            }
+        }
+        Actor::Cli { .. } | Actor::System => {}
     }
     Ok(())
 }
@@ -267,17 +287,21 @@ impl Auth {
         found.ok_or_else(|| AuthError::new("not_found", 404, "no such user"))
     }
 
-    /// [`allow`] for `actor` on the user `id`. An actor that is not a user passes with no read.
+    /// [`allow`] for `actor` on the user `id`. A package actor passes [`Act::Disable`] only, with no read; the CLI and
+    /// the system pass with no read.
     ///
     /// # Errors
     ///
-    /// `not_found` for a user actor and an unknown target, `forbidden`, `storage`.
-    pub(crate) fn permit(&self, actor: &Actor, id: &str, act: Act<'_>) -> AuthResult<()> {
-        if !matches!(actor, Actor::User { .. }) {
-            return Ok(());
+    /// `not_found` for a user actor and an unknown target, `forbidden`, `not_allowed` (a package actor), `storage`.
+    pub fn permit(&self, actor: &Actor, id: &str, act: Act<'_>) -> AuthResult<()> {
+        match actor {
+            Actor::User { .. } => {
+                let target = self.target_row(id)?;
+                allow(&self.settings, actor, Some(&target), act)
+            }
+            Actor::Package { .. } => allow(&self.settings, actor, None, act),
+            Actor::Cli { .. } | Actor::System => Ok(()),
         }
-        let target = self.target_row(id)?;
-        allow(&self.settings, actor, Some(&target), act)
     }
 
     /// R39: a page of the users in id order, after the id `after`.

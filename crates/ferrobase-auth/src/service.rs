@@ -97,6 +97,12 @@ pub enum Actor {
     },
     /// The server itself (a limit, a trim, a user change of another path).
     System,
+    /// A Rust package (plan mail-1b, ruling 7): the actor text `package:<name>`. It passes the act `Disable` only
+    /// ([`allow`](crate::manage::allow)).
+    Package {
+        /// The package name.
+        name: String,
+    },
 }
 
 /// What a route keeps of the client of a request.

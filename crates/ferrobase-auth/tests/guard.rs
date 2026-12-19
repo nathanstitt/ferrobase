@@ -933,6 +933,9 @@ async fn last_superuser_guard() {
     use serde_json::json;
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let root = auth.make_superuser().await;
+    // A second enabled user of the owner role (the default first role, `member`), so that this test sees the
+    // last-superuser guard and not the last-owner rule (plan mail-1b, ruling 8).
+    auth.make_user("member").await;
     let disabled = auth.make_user_with(NewTestUser { superuser: true, disabled: true, ..NewTestUser::default() }).await;
     let ops = |user: &str| {
         [
@@ -970,6 +973,8 @@ async fn last_superuser_guard() {
     for (op_a, op_b) in [("user.disable", "user.disable"), ("user.delete", "user.set_superuser"), ("user.set_superuser", "user.delete")] {
         let auth = TestAuth::start(SettingsPatch::default()).await;
         let (first, second) = (auth.make_superuser().await, auth.make_superuser().await);
+        // The keeper of the owner role, as above.
+        auth.make_user("member").await;
         let (request_a, request_b) = (request(op_a, &first.id), request(op_b, &second.id));
         let (a, b) = tokio::join!(auth.control(&request_a), auth.control(&request_b));
         let passed = [&a, &b].iter().filter(|answer| answer["ok"] == true).count();

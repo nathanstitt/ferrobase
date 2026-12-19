@@ -572,6 +572,8 @@ fn stored_in(tx: &rusqlite::Connection, master: &crate::secrets::MasterKey, key:
 fn superuser_only(actor: &Actor) -> AuthResult<()> {
     match actor {
         Actor::User { superuser: false, .. } => Err(AuthError::new("forbidden", 403, "only a superuser can change the stored secrets")),
+        // A package changes no stored secret (plan mail-1b, ruling 7: its one write is a disable).
+        Actor::Package { .. } => Err(AuthError::new("not_allowed", 403, "a package cannot change the stored secrets")),
         _ => Ok(()),
     }
 }
@@ -582,6 +584,7 @@ fn updated_by(actor: &Actor) -> String {
         Actor::User { id, .. } => id.as_str().to_string(),
         Actor::Cli { .. } => "cli".to_string(),
         Actor::System => "system".to_string(),
+        Actor::Package { name } => format!("package:{name}"),
     }
 }
 

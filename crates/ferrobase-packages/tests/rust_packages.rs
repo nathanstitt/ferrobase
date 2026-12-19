@@ -314,6 +314,7 @@ fn no_key_handles_without_auth() {
     );
     assert!(cx.seal().is_none(), "no seal handle was given");
     assert!(cx.mac().is_none(), "no keyed hash handle was given");
+    assert!(cx.users().is_none(), "no users handle was given (Task 4)");
     assert_eq!(cx.clock().now_ms(), 1000, "the clock of the database");
     assert_eq!(cx.db().clock().now_ms(), 1000, "PackageDb::clock is the clock of the database");
 }
