@@ -1,5 +1,6 @@
-//! Channels of server code (`channels.define`; spec 2d section 9.1): the entry of the channel table of a generation, the
-//! lookup of a channel, and `Pool::channel_rule`, the run of a function rule.
+//! Channels of server code (`channels.define` and `channels.publish`; spec 2d section 9.1): the entry of the channel table
+//! of a generation, the lookup of a channel, `Pool::channel_rule`, the run of a function rule, the checks of a server
+//! publish and [`AppChannels`], the service that delivers it.
 //!
 //! A function rule is a top-level call of the class `Route` (ruling 12 of plan 2d-2) on the generation that the lookup
 //! held, with `ctx = { user, key, db }`; `ctx.db` acts for the user, with the recheck of a route call. A throw, a result
@@ -7,20 +8,37 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use ferrobase_data::{CheckOperation, CollectionName, Origin, PackageName};
+use ferrobase_data::{CheckOperation, CollectionName, DbError, Origin, PackageName, is_ulid};
 use serde_json::json;
 
-use crate::TraceContext;
 use crate::pool::Pool;
 use crate::route_call::{Reported, RouteChannels, RouteIdentity, RouteLimits, report};
 use crate::shared::{CallError, TopCall, TopTarget};
 use crate::trace::{Outcome, record_end, route_span};
+use crate::{Registrations, TraceContext};
 
 /// The largest `maxBytes` of a channel (spec 9.1): 64 KiB.
 pub const MAX_CHANNEL_MESSAGE_BYTES: usize = 65_536;
 
 /// The largest `publishPerSecond` of a channel (spec 9.1).
 pub const MAX_CHANNEL_PUBLISH_PER_SECOND: u32 = 50;
+
+/// The bound of the data of a message of a channel with no `maxBytes`, when the service does not name its own: the
+/// default of the setting `channels.maxMessageBytes` (spec 9.1), 16 KiB.
+pub const CHANNEL_MESSAGE_BYTES: usize = 16_384;
+
+/// The delivery of a server publish (`channels.publish`; the binary implements it over the hub). The pool calls it only
+/// after its checks passed, and inside `db.transaction` only after the commit (ruling 6 of plan 2d-2).
+pub trait AppChannels: Send + Sync {
+    /// Puts `data` in the queues of the subscriptions of `channel` (`<package>.<name>`) and `key`. It does not block.
+    fn publish(&self, channel: &str, key: Option<&str>, data: serde_json::Value);
+
+    /// The bound in bytes of the JSON text of the data of a channel with no `maxBytes`: the setting
+    /// `channels.maxMessageBytes`.
+    fn max_message_bytes(&self) -> usize {
+        CHANNEL_MESSAGE_BYTES
+    }
+}
 
 /// The operation of a row rule (`can`). Only these two: a create or a delete rule checked on a row that has only its id
 /// could pass for any id. The twin of `ferrobase_sync::channels::RowCan`.
@@ -126,6 +144,67 @@ pub struct ChannelRuleOf {
     pub channel: String,
     /// The use of the rule.
     pub rule: RuleUse,
+}
+
+/// The largest key of a channel in bytes: the twin of `ferrobase_sync::limits::MAX_CHANNEL_KEY_BYTES`.
+pub const MAX_CHANNEL_KEY_BYTES: usize = 128;
+
+/// Whether `key` (the text after the first `:`) is a valid key: 1 to [`MAX_CHANNEL_KEY_BYTES`] bytes, with no control
+/// character and no U+2028 or U+2029. The twin of the check of a `chsub` (`ferrobase_sync`, `channel_key_ok`).
+fn channel_key_ok(key: &str) -> bool {
+    !key.is_empty() && key.len() <= MAX_CHANNEL_KEY_BYTES && !key.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
+}
+
+fn refusal(code: &'static str, message: String) -> DbError {
+    DbError { code, message, field: None, reason: None }
+}
+
+/// The checks of `channels.publish(text, data)` of server code of `package` (plan 2d-2, Task 6), on the channel table of
+/// the generation of the call: the channel exists (`unknown_channel`), it is a channel of `package`
+/// (`channel_name_package`), the key fits the rules of a `chsub` (`invalid_channel_key`; a channel with a row rule takes a
+/// row id), and the JSON text of `data` fits the channel's `maxBytes`, else `default_max` (`message_too_large`). The
+/// answer is the name of the channel and its key.
+pub(crate) fn check_publish(
+    registrations: &Registrations,
+    package: &PackageName,
+    text: &str,
+    data: &serde_json::Value,
+    default_max: usize,
+) -> Result<(String, Option<String>), DbError> {
+    let (name, key) = match text.split_once(':') {
+        Some((name, key)) => (name, Some(key)),
+        None => (text, None),
+    };
+    let Some(entry) = registrations.channels.get(name) else {
+        return Err(refusal("unknown_channel", format!("channels.publish: the server code defines no channel {name}")));
+    };
+    if entry.package != *package {
+        return Err(refusal(
+            "channel_name_package",
+            format!(
+                "channels.publish: the channel {name} is not a channel of the package {package}: a package publishes only to its own channels"
+            ),
+        ));
+    }
+    if key.is_some_and(|key| !channel_key_ok(key)) {
+        return Err(refusal(
+            "invalid_channel_key",
+            format!("channels.publish: a channel key has 1 to {MAX_CHANNEL_KEY_BYTES} bytes and no control character"),
+        ));
+    }
+    if matches!(entry.subscribe, ChannelRuleSpec::Row { .. }) && !key.is_some_and(is_ulid) {
+        return Err(refusal("invalid_channel_key", format!("channels.publish: the key of the channel {name} is a row id")));
+    }
+    let max_bytes = entry.max_bytes.unwrap_or(default_max);
+    // A `Value` always serializes; a failure counts as too large.
+    let bytes = serde_json::to_vec(data).map_or(usize::MAX, |text| text.len());
+    if bytes > max_bytes {
+        return Err(refusal(
+            "message_too_large",
+            format!("channels.publish: the data of a message of the channel {name} has at most {max_bytes} bytes of JSON text"),
+        ));
+    }
+    Ok((name.to_string(), key.map(str::to_string)))
 }
 
 fn thrown(code: &str, message: &str) -> CallError {

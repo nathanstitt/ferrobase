@@ -701,12 +701,30 @@ function channelsOf(P) {
         define(name, options) {
             channelsDefine(P, name, options)
         },
-        async publish(channel, data) {
-            void channel
-            void data
-            throw unavailable('channels.publish', 'a publish of a channel is not in this build')
-        },
+        publish: inCallOnly('channels.publish', (channel, data) => channelsPublish(P, channel, data)),
     })
+}
+
+/**
+ * `channels.publish(channel, data)` (plan 2d-2, Task 6): a message of server code to a channel of its own package. The
+ * data goes as the JSON text of `plainValue`'s copy. Rust checks the channel, its package, the key and the size again,
+ * and inside `db.transaction` holds the message until the commit (a rollback drops it). It resolves when the message is
+ * in the queues, or, in a transaction, held.
+ */
+async function channelsPublish(P, channel, data) {
+    const fn = 'channels.publish'
+    if (typeof channel !== 'string') throw typeError(fn, 'the channel must be a string')
+    let json
+    try {
+        // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict copy would recurse or pass.
+        JSONStringify(data)
+        json = JSONStringify(plainValue(data, 'data'))
+    } catch {
+        throw typeError(fn, 'the data must be JSON')
+    }
+    if (typeof json !== 'string') throw typeError(fn, 'the data must be JSON')
+    const message = { __proto__: null, op: 'publish', name: fn, view: openTransactions > 0 ? 'tx' : 'ctx', as: null, channel, data: json }
+    await askIn(P, message)
 }
 
 function routesOf(P) {

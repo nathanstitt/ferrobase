@@ -18,6 +18,7 @@ use ferrobase_data::{
 };
 
 use crate::after::{self, Backlog};
+use crate::channels::AppChannels;
 use crate::egress::{Egress, EgressSettings};
 use crate::lease::{Lease, NoRuntime};
 use crate::mail::AppMail;
@@ -679,6 +680,8 @@ pub struct Pool {
     files: Mutex<Option<Arc<Files>>>,
     /// The mail service of `mail` (`attach_mail`).
     mail: Mutex<Option<Arc<dyn AppMail>>>,
+    /// The channel service of `channels.publish` (`attach_channels`).
+    channels: Mutex<Option<Arc<dyn AppChannels>>>,
     /// The push service of `push` (`attach_push`).
     push: Mutex<Option<Arc<dyn AppPush>>>,
     /// What the seed calls need from the binary (`attach_seed`).
@@ -779,6 +782,7 @@ impl Pool {
             token_key: Mutex::new(None),
             files: Mutex::new(None),
             mail: Mutex::new(None),
+            channels: Mutex::new(None),
             push: Mutex::new(None),
             seed_services: Mutex::new(None),
             package_secrets: Mutex::new(None),
@@ -1301,6 +1305,17 @@ impl Pool {
     /// The attached mail service.
     pub(crate) fn mail(&self) -> Option<Arc<dyn AppMail>> {
         self.mail.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Gives the pool the channel service of `channels.publish` (plan 2d-2, Task 6). With none attached,
+    /// `channels.publish` throws `unavailable_here`.
+    pub fn attach_channels(&self, channels: Arc<dyn AppChannels>) {
+        *self.channels.lock().unwrap_or_else(PoisonError::into_inner) = Some(channels);
+    }
+
+    /// The attached channel service.
+    pub(crate) fn channels(&self) -> Option<Arc<dyn AppChannels>> {
+        self.channels.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Gives the pool the push service of `push` (plan 1e-7). With none attached, `push.send` throws `unavailable_here`.

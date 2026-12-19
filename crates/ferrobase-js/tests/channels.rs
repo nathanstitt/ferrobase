@@ -11,13 +11,13 @@ mod support;
 #[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
 mod data_support;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ferrobase_data::{
     Authority, CollectionName, Database, Durability, Options, PackageAccess, PackageName, Peers, Schema, User, Value, test_id,
 };
-use ferrobase_js::channels::{ChannelEntry, ChannelRuleOf, ChannelRuleSpec, RowCan, RuleUse};
+use ferrobase_js::channels::{AppChannels, ChannelEntry, ChannelRuleOf, ChannelRuleSpec, RowCan, RuleUse};
 use ferrobase_js::rpc::RpcRequest;
 use ferrobase_js::{
     Bundle, CallError, Class, LoadError, Pool, PoolSettings, RawRegistration, RegistrationKind, Registrations, RouteIdentity, RouteLimits,
@@ -87,9 +87,13 @@ fn server(code: &str) -> Server {
 }
 
 fn server_with(code: &str, settings: PoolSettings) -> Server {
+    server_on(bundle(&format!("{PRELUDE}{code}")), settings)
+}
+
+fn server_on(bundle: Bundle, settings: PoolSettings) -> Server {
     let events = collect_events();
     let timer = TestTimer::held();
-    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings, timer.clone()) {
+    let pool = match Pool::start_with_timer(bundle, Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
@@ -323,19 +327,26 @@ channels.define('notes.{limit}', {{ subscribe: {{ row: 'notes/notes', can: 'upda
     assert!(table.channels.contains_key(&format!("notes.{limit}")));
 }
 
-/// `define` after the load throws `unavailable_here`, as `routes.get` does; `publish` throws `unavailable_here` (Task 6
-/// makes it).
+/// `define` after the load throws `unavailable_here`, as `routes.get` does; `publish` at the load and outside a call throws
+/// `unavailable_here` at once, as `kv.set` does.
 #[test]
 fn define_after_the_load_and_publish_throw() {
-    let (runtime, _) = load("globalThis.late = channels\n");
+    let (runtime, _) = load(
+        "globalThis.late = channels
+channels.define('notes.late', { subscribe: 'signedIn' })
+try { channels.publish('notes.late', {}); globalThis.atLoad = 'no error' } catch (error) { globalThis.atLoad = `${error.name} ${error.code}` }
+",
+    );
     let code = runtime
         .eval_for_tests(
-            "try { late.define('notes.late', { subscribe: 'signedIn' }); 'no error' } catch (error) { `${error.name} ${error.code}` }",
+            "try { late.define('notes.later', { subscribe: 'signedIn' }); 'no error' } catch (error) { `${error.name} ${error.code}` }",
         )
         .unwrap();
     assert_eq!(code, "FerrobaseError unavailable_here");
-    let published =
-        runtime.eval_for_tests("late.publish('notes.late', {}).then(() => 'no error', (error) => `${error.name} ${error.code}`)").unwrap();
+    assert_eq!(runtime.eval_for_tests("globalThis.atLoad").unwrap(), "FerrobaseError unavailable_here");
+    let published = runtime
+        .eval_for_tests("try { late.publish('notes.late', {}); 'no error' } catch (error) { `${error.name} ${error.code}` }")
+        .unwrap();
     assert_eq!(published, "FerrobaseError unavailable_here");
 }
 
@@ -668,4 +679,269 @@ rpc.define('notes.admin', async (args, ctx) => {{ const answer = JSON.parse(awai
     let answer = server.runtime.block_on(async move { tokio::time::timeout(HANG_GUARD, pool.rpc(found, request, limits())).await });
     let answer = answer.unwrap_or_else(|_| panic!("the call did not answer in {HANG_GUARD:?}"));
     assert_eq!(answer.map(|answer| answer.value), Ok(json!(test_id("bob"))));
+}
+
+// Task 6: `channels.publish`.
+
+/// One publish that the channel service got: the channel, the key and the data.
+type Seen = (String, Option<String>, serde_json::Value);
+
+/// A channel service that records each publish. `max` is its bound for a channel with no `maxBytes`.
+struct Recorder {
+    seen: Mutex<Vec<Seen>>,
+    max: usize,
+}
+
+impl AppChannels for Recorder {
+    fn publish(&self, channel: &str, key: Option<&str>, data: serde_json::Value) {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner).push((channel.to_string(), key.map(str::to_string), data));
+    }
+
+    fn max_message_bytes(&self) -> usize {
+        self.max
+    }
+}
+
+impl Recorder {
+    /// A recorder that the pool of `server` uses.
+    fn attach(server: &Server) -> Arc<Recorder> {
+        let recorder = Arc::new(Recorder { seen: Mutex::new(Vec::new()), max: 32 });
+        server.pool.attach_channels(recorder.clone());
+        recorder
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+fn seen(channel: &str, key: Option<&str>, data: serde_json::Value) -> Seen {
+    (channel.to_string(), key.map(str::to_string), data)
+}
+
+/// The channels and the functions of the publish tests. `attempt` gives `ok`, or the code of the throw (the name of an
+/// error with no code).
+const PUBLISH: &str = "import { rpc } from 'ferrobase:server'
+channels.define('notes.room', { subscribe: 'signedIn' })
+channels.define('notes.small', { subscribe: 'signedIn', maxBytes: 16 })
+channels.define('notes.cursors', { subscribe: { row: 'notes/notes', can: 'read' } })
+channels.define('notes.ruled', { subscribe: async () => { await channels.publish('notes.room', { from: 'rule' }); return true } })
+const attempt = async (run) => { try { await run(); return 'ok' } catch (error) { return error.code === undefined ? error.name : error.code } }
+rpc.define('notes.publish', async (args) => attempt(() => channels.publish(args.channel, args.data)))
+rpc.define('notes.undefined', async () => attempt(() => channels.publish('notes.room', undefined)))
+rpc.define('notes.number', async () => attempt(() => channels.publish(7, {})))
+rpc.define('notes.inTx', async (args, ctx) => {
+    const answer = await ctx.db.transaction(async () => {
+        await channels.publish('notes.room:k1', { n: 1 })
+        await channels.publish('notes.room', { n: 2 })
+        await __test.wait('t1')
+        return 'committed'
+    })
+    await channels.publish('notes.room', { n: 3 })
+    return answer
+})
+rpc.define('notes.rollback', async (args, ctx) => {
+    let published = false
+    try {
+        await ctx.db.transaction(async () => {
+            await channels.publish('notes.room:k1', { n: 4 })
+            published = true
+            throw new Error('no')
+        })
+    } catch {
+        return published ? 'rolled back' : 'not published'
+    }
+    return 'committed'
+})
+";
+
+impl Server {
+    /// Starts the function `function` for alice with `args`, as a task.
+    fn spawn_call(&self, function: &str, args: serde_json::Value) -> tokio::task::JoinHandle<serde_json::Value> {
+        let found = self.pool.find_function(function).unwrap_or_else(|| panic!("no function {function}"));
+        let request = RpcRequest { args, call_id: "call-1".to_string(), request_id: "request-1".to_string(), identity: identity("alice") };
+        let pool = self.pool.clone();
+        self.runtime.spawn(async move {
+            match pool.rpc(found, request, limits()).await {
+                Ok(answer) => answer.value,
+                Err(failure) => panic!("the call failed: {failure:?}"),
+            }
+        })
+    }
+
+    /// The value of the function `function` for alice with `args`.
+    fn call(&self, function: &str, args: serde_json::Value) -> serde_json::Value {
+        let task = self.spawn_call(function, args);
+        self.runtime.block_on(async {
+            match tokio::time::timeout(HANG_GUARD, task).await {
+                Ok(answer) => answer.unwrap(),
+                Err(_) => panic!("the call did not answer in {HANG_GUARD:?}"),
+            }
+        })
+    }
+
+    /// The answer of `channels.publish(channel, data)` in a function.
+    fn publish(&self, channel: &str, data: serde_json::Value) -> serde_json::Value {
+        self.call("notes.publish", json!({ "channel": channel, "data": data }))
+    }
+}
+
+/// T0: a publish outside a transaction goes to the service at once, with its channel, its key and its data, in a function
+/// and in a rule. Data that is not JSON and a channel that is not text are a `TypeError`.
+#[test]
+fn a_publish_outside_a_transaction_is_delivered() {
+    let server = server(PUBLISH);
+    let recorder = Recorder::attach(&server);
+    assert_eq!(server.publish("notes.room:k1", json!({ "a": [1, "two"] })), json!("ok"));
+    assert_eq!(server.publish("notes.room", json!(null)), json!("ok"));
+    assert!(server.decides("notes.ruled", RuleUse::Subscribe, None, "alice"));
+    assert_eq!(
+        recorder.seen(),
+        vec![
+            seen("notes.room", Some("k1"), json!({ "a": [1, "two"] })),
+            seen("notes.room", None, json!(null)),
+            seen("notes.room", None, json!({ "from": "rule" })),
+        ]
+    );
+    assert_eq!(server.call("notes.undefined", json!(null)), json!("TypeError"));
+    assert_eq!(server.call("notes.number", json!(null)), json!("TypeError"));
+    assert_eq!(recorder.seen().len(), 3);
+}
+
+/// T1 (B1): a publish inside `db.transaction` waits for the commit. While the callback waits on its gate, the service has
+/// nothing; after the commit it has both messages in their order, then the publish after the transaction.
+#[test]
+fn a_publish_in_a_transaction_waits_for_the_commit() {
+    let server = server(PUBLISH);
+    let recorder = Recorder::attach(&server);
+    let task = server.spawn_call("notes.inTx", json!(null));
+    server.pool.wait_for_requests_for_tests("wait:t1", 1);
+    assert_eq!(recorder.seen(), Vec::<Seen>::new(), "a publish of an open transaction went out");
+    server.pool.open_for_tests("t1");
+    let answer = server.runtime.block_on(async {
+        match tokio::time::timeout(HANG_GUARD, task).await {
+            Ok(answer) => answer.unwrap(),
+            Err(_) => panic!("the call did not answer in {HANG_GUARD:?}"),
+        }
+    });
+    assert_eq!(answer, json!("committed"));
+    assert_eq!(
+        recorder.seen(),
+        vec![
+            seen("notes.room", Some("k1"), json!({ "n": 1 })),
+            seen("notes.room", None, json!({ "n": 2 })),
+            seen("notes.room", None, json!({ "n": 3 })),
+        ]
+    );
+}
+
+/// T2: a rollback drops the publish of its transaction: the publish resolved, the callback threw, and the service got
+/// nothing. The twin: a publish after it goes out.
+#[test]
+fn a_rollback_drops_the_publish() {
+    let server = server(PUBLISH);
+    let recorder = Recorder::attach(&server);
+    assert_eq!(server.call("notes.rollback", json!(null)), json!("rolled back"));
+    assert_eq!(recorder.seen(), Vec::<Seen>::new(), "the publish of a rolled-back transaction went out");
+    assert_eq!(server.publish("notes.room:k1", json!({ "n": 5 })), json!("ok"));
+    assert_eq!(recorder.seen(), vec![seen("notes.room", Some("k1"), json!({ "n": 5 }))]);
+}
+
+/// T3: a package publishes only to its own channels: `crm` to a channel of `notes` is `channel_name_package`; a channel
+/// that no package defines is `unknown_channel`. The twin: `crm` to its own channel goes out.
+#[test]
+fn another_package_is_refused() {
+    let crm = PackageName::parse("crm").unwrap();
+    let crm_code = "import { channels, rpc } from 'ferrobase:server'
+channels.define('crm.room', { subscribe: 'signedIn' })
+rpc.define('crm.publish', async (args) => { try { await channels.publish(args.channel, {}); return 'ok' } catch (error) { return error.code } })
+";
+    let entries = [(notes(), format!("{PRELUDE}{PUBLISH}")), (crm.clone(), crm_code.to_string())];
+    let bundle = Bundle {
+        modules: entries
+            .iter()
+            .map(|(package, code)| ferrobase_js::BundleModule { name: format!("server/{package}.js"), code: code.clone(), map: None })
+            .collect(),
+        packages: entries
+            .iter()
+            .map(|(package, _)| ferrobase_js::BundlePackage { package: package.clone(), entry: format!("server/{package}.js") })
+            .collect(),
+        access: PackageAccess::new([(notes(), Peers::default()), (crm.clone(), Peers::default())].into()),
+        grants: ferrobase_data::PackageGrants::app_code([notes(), crm]),
+        build_id: "publish".to_string(),
+        step_modules: Default::default(),
+    };
+    let server = server_on(bundle, shared_settings(1, 8));
+    let recorder = Recorder::attach(&server);
+    let from_crm = |channel: &str| server.call("crm.publish", json!({ "channel": channel }));
+    assert_eq!(from_crm("notes.room"), json!("channel_name_package"));
+    assert_eq!(from_crm("notes.room:k1"), json!("channel_name_package"));
+    assert_eq!(from_crm("crm.none"), json!("unknown_channel"));
+    assert_eq!(server.publish("notes.none", json!({})), json!("unknown_channel"));
+    assert_eq!(server.publish("crm.room", json!({})), json!("channel_name_package"));
+    assert_eq!(recorder.seen(), Vec::<Seen>::new());
+    assert_eq!(from_crm("crm.room"), json!("ok"));
+    assert_eq!(recorder.seen(), vec![seen("crm.room", None, json!({}))]);
+}
+
+/// T4: the JSON text of the data must fit the channel's `maxBytes`, else the service's bound (`message_too_large`); the
+/// twins at each bound go out.
+#[test]
+fn too_large_is_refused() {
+    let server = server(PUBLISH);
+    let recorder = Recorder::attach(&server);
+    // `{"a":"…"}` is 8 bytes and the text.
+    let data = |length: usize| json!({ "a": "x".repeat(length) });
+    assert_eq!(server.publish("notes.small", data(9)), json!("message_too_large"));
+    assert_eq!(server.publish("notes.room", data(25)), json!("message_too_large"));
+    assert_eq!(recorder.seen(), Vec::<Seen>::new());
+    assert_eq!(server.publish("notes.small", data(8)), json!("ok"));
+    assert_eq!(server.publish("notes.room", data(24)), json!("ok"));
+    assert_eq!(recorder.seen(), vec![seen("notes.small", None, data(8)), seen("notes.room", None, data(24))]);
+}
+
+/// The key rules of a `chsub` (Task 2): 1 to 128 bytes, no control character, no U+2028 or U+2029; a channel with a row
+/// rule takes a row id. The twins at the bounds go out.
+#[test]
+fn a_bad_key_is_refused() {
+    let server = server(PUBLISH);
+    let recorder = Recorder::attach(&server);
+    let long = "k".repeat(129);
+    let row = test_id("n1");
+    for channel in [
+        "notes.room:".to_string(),
+        format!("notes.room:{long}"),
+        "notes.room:a\u{1}b".to_string(),
+        "notes.room:a\u{7f}b".to_string(),
+        "notes.room:a\u{2028}b".to_string(),
+        "notes.room:a\u{2029}b".to_string(),
+        "notes.cursors".to_string(),
+        "notes.cursors:room-1".to_string(),
+    ] {
+        assert_eq!(server.publish(&channel, json!({})), json!("invalid_channel_key"), "{channel:?}");
+    }
+    assert_eq!(recorder.seen(), Vec::<Seen>::new());
+    let longest = "k".repeat(128);
+    assert_eq!(server.publish(&format!("notes.room:{longest}"), json!({})), json!("ok"));
+    assert_eq!(server.publish(&format!("notes.cursors:{row}"), json!({})), json!("ok"));
+    assert_eq!(server.publish("notes.room:a:b", json!({})), json!("ok"));
+    assert_eq!(
+        recorder.seen(),
+        vec![
+            seen("notes.room", Some(&longest), json!({})),
+            seen("notes.cursors", Some(&row), json!({})),
+            seen("notes.room", Some("a:b"), json!({})),
+        ]
+    );
+}
+
+/// T5: with no channel service, `channels.publish` is `unavailable_here`. The twin:
+/// with the service attached, the same publish goes out.
+#[test]
+fn no_service_is_unavailable_here() {
+    let server = server(PUBLISH);
+    assert_eq!(server.publish("notes.room", json!({})), json!("unavailable_here"));
+    let recorder = Recorder::attach(&server);
+    assert_eq!(server.publish("notes.room", json!({})), json!("ok"));
+    assert_eq!(recorder.seen(), vec![seen("notes.room", None, json!({}))]);
 }
