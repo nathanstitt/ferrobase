@@ -1,6 +1,7 @@
 //! The test package of Ferrobase (plan 4b). It has one collection, one private table, two registries, a setting, a
 //! secret, a listener and a top-level path, so that each part of a Rust package has a test that runs on a real binary.
-//! No product build holds it: the binary lists it only under the cargo feature `pkg-fbtest`.
+//! No product build holds it: the binary lists it only under the cargo feature `pkg-fbtest`. Its data routes (`data.rs`)
+//! take the user from the request, with no sign-in, for the tests of the data handles.
 
 mod basic;
 
@@ -26,6 +27,8 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tracing::Instrument;
 use zeroize::Zeroizing;
+
+mod data;
 
 /// The most bytes of a token and of a label.
 const MAX_TEXT_BYTES: usize = 64;
@@ -162,6 +165,18 @@ pub const CLIENT_PROBE_DECL: PackageDecl = PackageDecl {
     ..PUT_PROBE_DECL
 };
 
+/// The declaration of `fbstartprobe`: a package whose `start` writes the row [`START_ROW`] of `fbtest/items` through
+/// `system()`, to test that a data handle can write while the Rust packages start (plan dav-1b, fix round 1 of Task 7).
+pub const START_PROBE_DECL: PackageDecl = PackageDecl {
+    name: "fbstartprobe",
+    description: "The start of this package writes a row, to test a write of a data handle in the start",
+    has_seed: false,
+    ..PUT_PROBE_DECL
+};
+
+/// The row of `fbtest/items` that `fbstartprobe` writes at each start.
+pub const START_ROW: &str = "01KSTARTPR0BE0000000000000";
+
 /// The rows that `fbserialprobe` puts.
 pub const SERIAL_ROWS: usize = 40;
 
@@ -199,6 +214,9 @@ impl RustPackage for Fbtest {
             .route("/api/fbtest/tokens", axum::routing::post(add_token))
             .route("/api/fbtest/echo", get(echo))
             .route("/api/fbtest/labels", get(labels))
+            .route("/api/fbtest/data/write", axum::routing::post(data::write))
+            .route("/api/fbtest/data/can", axum::routing::post(data::can))
+            .route("/api/fbtest/data/get", get(data::get))
             .route("/.well-known/fbtest", get(well_known))
             .route("/.well-known/fbtest/{*rest}", get(well_known))
             .with_state(cx.clone())
@@ -336,6 +354,45 @@ impl RustPackage for ClientProbe {
 
     fn start(&self, _cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
         Box::pin(async { Ok(PackageHandle::none()) })
+    }
+}
+
+/// The test package of a write in `start`: no router, no seed. Its start writes [`START_ROW`] and logs
+/// `fbstartprobe_wrote`; a refused write fails the start (`package_start_failed`).
+pub struct StartProbe;
+
+impl RustPackage for StartProbe {
+    fn decl(&self) -> &'static PackageDecl {
+        &START_PROBE_DECL
+    }
+
+    fn router(&self, _cx: &Arc<PackageContext>) -> Router {
+        Router::new()
+    }
+
+    fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+        Box::pin(async move {
+            let fault = |message: String| PackageError { code: "fbstartprobe_write", message };
+            // `system()` skips the rules of `fbtest/items` (no user may create a row of it). It is safe here: this test
+            // package writes one fixed row of its peer at its start, and no request reaches the write.
+            let data = cx.system().ok_or_else(|| fault("the binary gave no data parts".to_string()))?;
+            let written = tokio::task::spawn_blocking(move || {
+                let title = ferrobase_data::Row::from([("title".to_string(), ferrobase_data::Value::Text("start".to_string()))]);
+                match data.get("fbtest/items", START_ROW)? {
+                    Some(_) => data.update("fbtest/items", START_ROW, title, None),
+                    None => {
+                        let mut row = title;
+                        row.insert("id".to_string(), ferrobase_data::Value::Text(START_ROW.to_string()));
+                        data.insert("fbtest/items", row)
+                    }
+                }
+            })
+            .await
+            .map_err(|error| fault(error.to_string()))?;
+            written.map_err(|error| fault(format!("{}: {error}", error.code())))?;
+            tracing::info!("fbstartprobe_wrote {START_ROW}");
+            Ok(PackageHandle::none())
+        })
     }
 }
 

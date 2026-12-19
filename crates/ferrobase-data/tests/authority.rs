@@ -398,6 +398,8 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled("writes `_writes` only (a refusal of a guard under a job key), a table of the server"),
     ),
     ("database::Database::write_keyed_with", Bound::Authority),
+    // Plan dav-1b, Task 1: a record write with the versions that its caller read.
+    ("database::Database::write_checked", Bound::Authority),
     // Part 1c (the merge of 2026-12-12): a write with the impersonation mark takes its authority as `write_keyed_with`
     // does; the user of `write_keyed_marked` has the rules of that user.
     ("database::Database::write_keyed_marked_with", Bound::Authority),
@@ -454,6 +456,24 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("server_read::Database::aggregate_records", Bound::Authority),
     ("server_read::Database::expand_records", Bound::Authority),
     ("server_read::Database::stored_rows", Bound::User),
+    (
+        "departures::Database::watch",
+        Bound::Unruled("writes `_horizons` only (the watches of a package, checked by the package's address check), a table of the server"),
+    ),
+    ("departures::Database::watches", Bound::NoRows),
+    ("departures::Database::horizon_of", Bound::NoRows),
+    (
+        "departures::Database::scope_changes",
+        Bound::Unruled(
+            "ids and sequence numbers of the rows of one scope; the server reads them with full authority and the caller reads the rows again as the user",
+        ),
+    ),
+    ("departures::Database::scope_changes_full_scans", Bound::NoRows),
+    ("departures::Database::departed", Bound::NoRows),
+    (
+        "departures::Database::newest_in_scope",
+        Bound::Unruled("a sequence number of one scope, read with full authority; it holds no row value"),
+    ),
     ("database::Database::schema", Bound::NoRows),
     ("database::Database::access", Bound::NoRows),
     ("database::Database::served", Bound::NoRows),
@@ -490,7 +510,10 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::horizon", Bound::NoRows),
     ("database::Database::raise_horizon", Bound::NoRows),
     ("database::Database::drop", Bound::NoRows),
-    ("database::Database::trim_now", Bound::Unruled("deletes old tombstones and write keys, tables of the server only")),
+    (
+        "database::Database::trim_now",
+        Bound::Unruled("deletes old tombstones, departures and write keys, and raises horizons, tables of the server only"),
+    ),
     ("database::replace_database_id", Bound::Unruled("writes `_meta` only, for a copy of a data directory")),
     ("database::replace_database_id_in", Bound::Unruled("writes `_meta` only, in the transaction of a migration with a data step")),
     ("database::Database::backup_owner_id", Bound::NoRows),

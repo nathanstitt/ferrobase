@@ -25,6 +25,8 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 # A secret of a package is cleared when it drops.
 zeroize = { workspace = true }
+# The body of an upload of `PackageFiles::put` (`package_data.rs`): the chunks that `Files::put_limited` takes.
+bytes = { workspace = true }
 # The npm tarballs (plan 4g, ruling 12): a gzip stream of tar entries, read entry by entry.
 tar = { workspace = true }
 flate2 = { workspace = true }
@@ -57,6 +59,8 @@ ferrobase-testlog = { path = "../ferrobase-testlog" }
 # The decls of the test packages (`tests/rust_decl.rs`, plan 4e RC0): `fbtest` has no client part, `fbclient` has one.
 ferrobase-pkg-fbtest = { path = "../ferrobase-pkg-fbtest" }
 proptest.workspace = true
+# The tables of a test schema (`tests/package_data.rs`): the production DDL, so that no test writes DDL text.
+ferrobase-migrate = { path = "../ferrobase-migrate" }
 # `examples/record_npm.rs`: the sha1 check of a tarball that has no sha512 value (pre-flight F34).
 sha1 = { workspace = true }
 tempfile = { workspace = true }

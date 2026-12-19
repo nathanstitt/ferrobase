@@ -6,6 +6,7 @@ pub mod manifest;
 pub mod native;
 pub mod npm;
 pub mod package_auth;
+pub mod package_data;
 pub mod plan;
 pub mod rust;
 pub mod rust_package;

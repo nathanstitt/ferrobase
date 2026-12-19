@@ -24,11 +24,12 @@ use crate::{
     authority::{Authority, authorize_delete, authorize_insert, authorize_update, merged_row, visible_to},
     authorizer,
     capture::{Capture, Stored, has_net_change, id_in, load_columns, raw_id, record_changes, table_names, to_changes},
+    departures::{DEPARTURES_DDL, HORIZONS_DDL, ScopeChanges, Watch, WatchError, WatchSet},
     expand::{ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
     guard::{AuthGuard, Denied, ScopeFlag},
     keys::{KeyError, KeyField},
-    names::{CollectionName, RowId, UserId},
+    names::{CollectionName, PackageName, RowId, UserId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
     package_scope::PackageScope,
     packages::PackageAccess,
@@ -429,6 +430,8 @@ pub const DEFAULT_WAL_CEILING: u64 = 256 * 1024 * 1024;
 pub struct TrimReport {
     /// The number of tombstones removed.
     pub tombstones: usize,
+    /// The number of departures removed (plan dav-1b, ruling 17).
+    pub departures: usize,
     /// The number of write keys removed.
     pub write_keys: usize,
     /// The horizon after the trim: a reconnect from a lower sequence number takes a snapshot.
@@ -805,6 +808,14 @@ pub enum WriteError {
         /// The `id` of the row.
         id: RowId,
     },
+    /// The row has a `_version` other than the one that the caller read ([`Database::write_checked`]). Its code is `stale`.
+    #[error("the row changed after it was read")]
+    Stale {
+        /// The collection.
+        collection: CollectionName,
+        /// The `id` of the row.
+        id: RowId,
+    },
     /// A row with this `id` exists already.
     #[error("collection \"{collection}\": a row with id \"{id}\" exists already")]
     Conflict {
@@ -876,6 +887,7 @@ impl WriteError {
             WriteError::HookTimeout { .. } => "hook_timeout",
             WriteError::Busy => "server_busy",
             WriteError::NotFound { .. } => "not_found",
+            WriteError::Stale { .. } => "stale",
             WriteError::Conflict { .. } | WriteError::Referenced { .. } | WriteError::Taken { .. } => "conflict",
             WriteError::NotAPeer(_) => "sql_not_a_peer",
             WriteError::PackageScope(_) => "package_scope",
@@ -944,7 +956,7 @@ pub(crate) fn capped(text: &str, max: usize) -> &str {
 
 /// The codes that the writer stores (see `WriteError::is_decided`), to read a stored code back as a
 /// `&'static str`.
-const STORED_CODES: [&str; 6] = ["rule_denied", "invalid_row", "rejected", "not_found", "conflict", "unknown_collection"];
+const STORED_CODES: [&str; 7] = ["rule_denied", "invalid_row", "rejected", "not_found", "conflict", "unknown_collection", "stale"];
 
 /// Why `Database::open` failed.
 #[derive(Debug, thiserror::Error)]
@@ -1674,6 +1686,8 @@ pub(crate) struct Feed<'a> {
     pub(crate) access: Option<&'a Arc<PackageAccess>>,
     /// The triggers of the database as the writer connection last read them, for the checks of `access`.
     pub(crate) triggers: &'a TriggerMap,
+    /// The live watches: the stamping pass writes the departures of their scopes (ruling 14 of plan dav-1b).
+    pub(crate) watched: &'a WatchSet,
 }
 
 /// The triggers of `guard`, for [`Feed::auth_triggers`].
@@ -2000,6 +2014,7 @@ pub(crate) fn apply(
     authority: &Authority,
     place: &Place<'_>,
     op: Op,
+    expect: Option<i64>,
 ) -> Result<Option<Row>, WriteError> {
     let guard_user = authority.user().filter(|_| place.guards_in_tx && session.is_some()).cloned();
     // The deadline of this op's hooks, set at its first hook call: the record limit covers them together.
@@ -2041,6 +2056,7 @@ pub(crate) fn apply(
                 run_guards(w, session, place, &mut deadline, &collection, Operation::Update, user, Some(&set), stored.as_ref())?;
             }
             let old = stored.ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
+            check_version(&collection, &id, &old, expect)?;
             let (set, new) = prepare_update(&collection, spec, &old, set)?;
             // The rules run before the hook, on the stored row and on the merged row; the table still holds
             // the old version of this row. Then the type check of `set`.
@@ -2068,6 +2084,7 @@ pub(crate) fn apply(
                 run_guards(w, session, place, &mut deadline, &collection, Operation::Delete, user, None, stored.as_ref())?;
             }
             let old = stored.ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
+            check_version(&collection, &id, &old, expect)?;
             // Only the named row's rule, on the stored row before the delete and before its cascades: see `Op::Delete`.
             authorize_delete(w.conn, w.schema, &collection, spec, authority, &old)?;
             if let Some(session) = session {
@@ -2080,6 +2097,17 @@ pub(crate) fn apply(
             version_set_null_rows(w.conn, w.feed, start, w.batch.seq)?;
             Ok(None)
         }
+    }
+}
+
+/// The version check of `Database::write_checked`: `old` is the stored row that the authority can see, so a row that is gone
+/// or hidden was `not_found` before this point and gives no answer about its version.
+fn check_version(collection: &CollectionName, id: &RowId, old: &Row, expect: Option<i64>) -> Result<(), WriteError> {
+    match expect {
+        Some(want) if old.get("_version") != Some(&Value::Int(want)) => {
+            Err(WriteError::Stale { collection: collection.clone(), id: id.clone() })
+        }
+        _ => Ok(()),
     }
 }
 
@@ -2351,6 +2379,8 @@ struct Run<'a> {
     authority: &'a Authority,
     origin: &'a Origin,
     ops: Vec<Op>,
+    /// The `_version` that the caller read for each op: empty (no check) or one item for each op.
+    expect: &'a [Option<i64>],
     /// The time in milliseconds, for tombstones and for the stored key.
     at: i64,
     /// The write key, for a keyed write.
@@ -2526,7 +2556,7 @@ fn write_batch(
     run: Run<'_>,
     mut session: Option<&mut (dyn HookSession + 'static)>,
 ) -> Result<(Applied, Vec<Row>), WriteError> {
-    let Run { authority, origin, ops, at, key, records: wanted, claim, mark } = run;
+    let Run { authority, origin, ops, expect, at, key, records: wanted, claim, mark } = run;
     let limits = tools.limits;
     // A job write that committed before (plan 2, Task 2B): the answer is the records as they were at its commit, which
     // the key stores, so that a run again sees what the first run saw, also when a record changed or went later. The
@@ -2552,16 +2582,17 @@ fn write_batch(
     // The (collection, id) of each record that a create op made, for `_writes.created` of a job key.
     let mut created: Vec<(String, String)> = Vec::new();
     let mut failure = None;
-    for op in ops {
+    for (index, op) in ops.into_iter().enumerate() {
         let current: Option<&mut dyn HookSession> = match session.as_mut() {
             Some(session) => Some(&mut **session),
             None => None,
         };
+        let wanted_version = expect.get(index).copied().flatten();
         let collection = match &op {
             Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. } => collection.clone(),
         };
         let create = matches!(op, Op::Insert { .. });
-        match apply(&mut w, current, authority, &place, op) {
+        match apply(&mut w, current, authority, &place, op, wanted_version) {
             Ok(Some(record)) => {
                 if create {
                     created.push((collection.to_string(), String::from(id_text(&record))));
@@ -2688,7 +2719,7 @@ pub(crate) fn finish_batch(
     }
     // First, so that a refused file field ends the batch before any stamp, and the settle sees only record changes.
     crate::files::refs::settle(&tx, feed, at)?;
-    let Stamped { stamped, tombstones } = stamp(&tx, feed, seq, at, end)?;
+    let Stamped { stamped, tombstones, departures } = stamp(&tx, feed, seq, at, end)?;
     let stored: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
     if stored != seq {
@@ -2704,7 +2735,7 @@ pub(crate) fn finish_batch(
     // The last step before the commit: from here the write is decided.
     claim_commit(claim)?;
     tx.commit().map_err(write_storage)?;
-    tracing::debug!(seq, stamped, tombstones, "commit");
+    tracing::debug!(seq, stamped, tombstones, departures, "commit");
     u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))
 }
 
@@ -2883,7 +2914,7 @@ fn system_batch(
     let mut w = tools.writing(&tx, schema, feed, Batch::new(seq), None);
     let had_ops = !ops.is_empty();
     for op in ops {
-        apply(&mut w, None, &Authority::Full, &place, op)?;
+        apply(&mut w, None, &Authority::Full, &place, op, None)?;
     }
     let Writing { batch, .. } = w;
     if let Some(error) = batch.fatal.clone().or_else(|| transaction_gone(&tx)) {
@@ -2959,20 +2990,19 @@ fn plain_origin(caller: Option<&User>) -> Origin {
 }
 
 /// A duration in milliseconds, at most `i64::MAX`.
-fn millis(duration: Duration) -> i64 {
+pub(crate) fn millis(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// The trim of spec section 7, in its own transaction: the tombstones and write keys older than their
 /// retention go, and the horizon becomes at least the largest sequence number of a removed tombstone.
 /// The horizon is a sequence number, not a time, so a clock that goes back can only make a reconnect
-/// take a snapshot, never make a delta incomplete.
-fn trim(conn: &mut Connection, now: i64, retention: &Retention) -> rusqlite::Result<TrimReport> {
+/// take a snapshot, never make a delta incomplete. The tombstones and departures of a live watch stay for the
+/// retention of the watch, and each removal raises its horizons of `_horizons` (`crate::departures::trim`, plan
+/// dav-1b, rulings 16 and 17).
+fn trim(conn: &mut Connection, now: i64, retention: &Retention, watched: &WatchSet) -> rusqlite::Result<TrimReport> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let deleted: Vec<i64> = tx
-        .prepare_cached("DELETE FROM _tombstones WHERE at < ?1 RETURNING seq")?
-        .query_map([now.saturating_sub(millis(retention.tombstones))], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let crate::departures::Trimmed { tombstones: deleted, departures } = crate::departures::trim(&tx, now, retention.tombstones, watched)?;
     if let Some(largest) = deleted.iter().max() {
         tx.execute("UPDATE _meta SET value = max(value, ?1) WHERE key = 'horizon'", [largest])?;
     }
@@ -2991,8 +3021,8 @@ fn trim(conn: &mut Connection, now: i64, retention: &Retention) -> rusqlite::Res
     }
     let horizon = read_meta(&tx, "horizon")?;
     tx.commit()?;
-    tracing::debug!(tombstones = deleted.len(), write_keys, horizon, "trim");
-    Ok(TrimReport { tombstones: deleted.len(), write_keys, horizon })
+    tracing::debug!(tombstones = deleted.len(), departures, write_keys, horizon, "trim");
+    Ok(TrimReport { tombstones: deleted.len(), departures, write_keys, horizon })
 }
 
 /// A value of `_meta` as a sequence number.
@@ -3017,9 +3047,13 @@ fn end_closure(conn: &mut Connection, raise: bool) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-/// Sets the horizon to the current sequence number; it never goes down.
+/// Sets the horizon, and each horizon of `_horizons` (plan dav-1b, ruling 16), to the current sequence number; none
+/// goes down. Each path that raises the horizon after changes with no stamp (a `with_writer` closure, an operation, an
+/// open after a closure that did not end, `Database::raise_horizon`) comes here, so no departure that such a change
+/// did not write can be missed by a scope read from below it.
 fn raise_horizon(conn: &Connection) -> rusqlite::Result<u64> {
     conn.execute("UPDATE _meta SET value = max(value, (SELECT value FROM _meta WHERE key = 'seq')) WHERE key = 'horizon'", [])?;
+    conn.execute("UPDATE _horizons SET seq = max(seq, (SELECT value FROM _meta WHERE key = 'seq'))", [])?;
     read_meta(conn, "horizon")
 }
 
@@ -3040,6 +3074,8 @@ pub(crate) struct WriteCommand {
     /// The generation of the writer under which the sync hub decided the guards of the write (`Served::stamp`); `None`
     /// for a write that no guard decision of the hub precedes.
     decided: Option<u64>,
+    /// The `_version` that the caller read for each op (`Database::write_checked`): empty, or one item for each op.
+    expect: Vec<Option<i64>>,
     span: crate::TraceContext,
     reply: Sender<Result<Written, WriteError>>,
 }
@@ -3228,6 +3264,14 @@ pub(crate) enum WriterCommand {
         op: crate::files::FilesOp,
         span: crate::TraceContext,
         reply: Sender<Result<crate::files::FilesAnswer, DbError>>,
+    },
+    /// Replaces the live watches of a package (`Database::watch`): its own small transaction on `_horizons` only, with
+    /// no sequence number and no `Commit`. The writer then holds the watch set of the table.
+    Watch {
+        package: PackageName,
+        watches: Vec<Watch>,
+        span: crate::TraceContext,
+        reply: Sender<Result<(), WatchError>>,
     },
 }
 
@@ -3540,6 +3584,8 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag) -> Result<Connection, O
     conn.execute_batch(crate::package_ops::PACKAGE_OPS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::seeded::SEEDED_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::files::FILES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(DEPARTURES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(HORIZONS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // The id is made once, at creation: the OS gives random bytes only when the row is missing. The 8
@@ -3793,12 +3839,23 @@ struct Retention {
     failed_jobs: Duration,
 }
 
+/// Reads the watch set of `_horizons` again after a closure or an operation, which can change the table (an uninstall
+/// deletes the watches of the package's collections and ends its other watches): a stale set would keep making the
+/// departures and the retention floors of a removed watch. When the read fails, the writer keeps the set that it has: a
+/// stale set keeps rows longer and makes more departures, and loses none.
+fn reload_watches(conn: &Connection, watched: &mut Arc<WatchSet>) {
+    match WatchSet::load(conn) {
+        Ok(set) => *watched = Arc::new(set),
+        Err(error) => tracing::error!(error = %error, "the watch set cannot be read again after a closure; the writer keeps its set"),
+    }
+}
+
 /// Trims at most once in the interval, before a write. A clock that went back trims at once (harmless: the
 /// horizon only rises).
-fn trim_when_due(conn: &mut Connection, last_trim: &mut Option<i64>, now: i64, retention: &Retention) {
+fn trim_when_due(conn: &mut Connection, last_trim: &mut Option<i64>, now: i64, retention: &Retention, watched: &WatchSet) {
     if last_trim.is_none_or(|last| now < last || now - last >= millis(TRIM_INTERVAL)) {
         *last_trim = Some(now);
-        if let Err(error) = trim(conn, now, retention) {
+        if let Err(error) = trim(conn, now, retention, watched) {
             // The write still runs: a late trim keeps old tombstones longer, which is safe.
             tracing::error!(error = %error, "the trim failed");
         }
@@ -3847,6 +3904,8 @@ struct WriterSide {
     served: Arc<Served>,
     /// The sender of `Database::commit_wake`.
     commit_wake: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The live watches of `_horizons` at open; each `watch` replaces them.
+    watched: WatchSet,
 }
 
 fn writer_loop(
@@ -3858,7 +3917,8 @@ fn writer_loop(
     wake: &tokio::sync::watch::Sender<u64>,
     side: WriterSide,
 ) -> WriterEnd {
-    let WriterSide { mut wal, scope, again, served, commit_wake } = side;
+    let WriterSide { mut wal, scope, again, served, commit_wake, watched } = side;
+    let mut watched = Arc::new(watched);
     #[cfg(any(test, feature = "test-support"))]
     let Options {
         on_commit,
@@ -3931,7 +3991,7 @@ fn writer_loop(
                 let _ = write.reply.send(read_seq(&conn).map(|seq| Written { seq, records: Vec::new() }).map_err(write_storage));
             }
             WriterCommand::Write(write) => {
-                let WriteCommand { authority, origin, ops, key, mut session, records, claim, mark, decided, span, reply } = *write;
+                let WriteCommand { authority, origin, ops, key, mut session, records, claim, mark, decided, expect, span, reply } = *write;
                 let _entered = span.enter();
                 // The hub decided its guards under another generation (an operation swapped the server code since): the
                 // write is not run and not stored; the client sends it again under the new generation (I1 of the review
@@ -3958,7 +4018,7 @@ fn writer_loop(
                     continue;
                 }
                 let now = clock.now_ms();
-                trim_when_due(&mut conn, &mut last_trim, now, &retention);
+                trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
                 let feed = Feed {
@@ -3969,11 +4029,21 @@ fn writer_loop(
                     auth_triggers: auth_triggers(guard),
                     access: packages.as_ref(),
                     triggers: &triggers,
+                    watched: &watched,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
-                let run =
-                    Run { authority: &authority, origin: &origin, ops, at: now, key: key.as_ref(), records, claim: claim.as_deref(), mark };
+                let run = Run {
+                    authority: &authority,
+                    origin: &origin,
+                    ops,
+                    expect: &expect,
+                    at: now,
+                    key: key.as_ref(),
+                    records,
+                    claim: claim.as_deref(),
+                    mark,
+                };
                 let result = write_batch(&mut conn, &schema, &feed, tools, run, session.as_deref_mut());
                 let generation = session.as_ref().and_then(|session| session.generation());
                 if let Err(problem) = close_open_transaction(&conn, &origin.request_id) {
@@ -4080,6 +4150,21 @@ fn writer_loop(
                 }
                 let _ = reply.send(answer);
             }
+            WriterCommand::Watch { package, watches, span, reply } => {
+                let _entered = span.enter();
+                // The caller checked the address and the schema that it was served; the writer checks again against its
+                // own schema, which an operation can have replaced since.
+                let answer = crate::departures::check(&schema, &watches, &|_| true)
+                    .and_then(|()| crate::departures::store(&mut conn, &package, &watches));
+                if let Err(problem) = close_open_transaction(&conn, "watch") {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a watch; the writer stops");
+                    died = true;
+                    break;
+                }
+                // The set of the table after the commit: the next commit writes the departures of each live watch.
+                let answer = answer.map(|set| watched = Arc::new(set));
+                let _ = reply.send(answer);
+            }
             WriterCommand::StoreRefusal { keyed, error, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
@@ -4101,7 +4186,7 @@ fn writer_loop(
                 let TransactionCommand { origin, mut session, requests, begun, ended, span } = *command;
                 let _entered = span.enter();
                 let now = clock.now_ms();
-                trim_when_due(&mut conn, &mut last_trim, now, &retention);
+                trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
                 capture.clear();
                 let feed = Feed {
                     capture: &capture,
@@ -4111,6 +4196,7 @@ fn writer_loop(
                     auth_triggers: auth_triggers(guard),
                     access: packages.as_ref(),
                     triggers: &triggers,
+                    watched: &watched,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -4152,7 +4238,7 @@ fn writer_loop(
                     continue;
                 }
                 let now = clock.now_ms();
-                trim_when_due(&mut conn, &mut last_trim, now, &retention);
+                trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
                 capture.clear();
                 let feed = Feed {
                     capture: &capture,
@@ -4162,6 +4248,7 @@ fn writer_loop(
                     auth_triggers: auth_triggers(guard),
                     access: packages.as_ref(),
                     triggers: &triggers,
+                    watched: &watched,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -4204,6 +4291,7 @@ fn writer_loop(
                     // The closure may have made or changed tables, also when it panicked after that.
                     ClosureEnd::Ran { ran, raised } => closure_status(ran, raised, load_columns(&conn, &schema), &mut columns),
                 };
+                reload_watches(&conn, &mut watched);
                 let _ = done.send(status);
             }
             WriterCommand::Operation { job, next, swap, span, done } => {
@@ -4256,13 +4344,14 @@ fn writer_loop(
                     // does not run.
                     ClosureEnd::Ran { ran, raised } => closure_status(ran, raised, load_columns(&conn, &schema), &mut columns),
                 };
+                reload_watches(&conn, &mut watched);
                 let _ = done.send(status);
             }
             WriterCommand::Trim { span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 last_trim = Some(now);
-                let _ = reply.send(trim(&mut conn, now, &retention).map_err(WriterError::Storage));
+                let _ = reply.send(trim(&mut conn, now, &retention, &watched).map_err(WriterError::Storage));
             }
             WriterCommand::System { in_scope, quiet_unchanged, first, ops, also, span, reply } => {
                 let _entered = span.enter();
@@ -4276,6 +4365,7 @@ fn writer_loop(
                     auth_triggers: auth_triggers(guard),
                     access: packages.as_ref(),
                     triggers: &triggers,
+                    watched: &watched,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -4913,6 +5003,99 @@ fn changed_rows(
     Ok((matching, other))
 }
 
+/// The collection's definition, when `column` is one of its fields (a scope column): `UnknownCollection` or
+/// `InvalidExpression`. So the column is a name of the schema before it is a bound value or a part of a condition.
+pub(crate) fn scope_definition<'a>(schema: &'a Schema, collection: &CollectionName, column: &str) -> Result<&'a Collection, QueryError> {
+    let definition = definition_in(schema, collection)?;
+    if !definition.fields.contains_key(column) {
+        return Err(QueryError::InvalidExpression(ExprError::UnknownField(column.to_string())));
+    }
+    Ok(definition)
+}
+
+/// The condition of the live rows of one scope, from the compiler with full authority and the filter `{column: scope}`
+/// (ruling 19). The scope is a bound value.
+fn scope_condition<'a>(schema: &'a Schema, collection: &CollectionName, column: &str, scope: &RowId) -> Result<Condition<'a>, QueryError> {
+    let definition = scope_definition(schema, collection, column)?;
+    let filter = Expr::Eq(Box::new(Expr::Field(column.to_string())), Box::new(Expr::Value(Scalar::Text(scope.to_string()))));
+    definition.check_filter_for(&filter, &Authority::Full).map_err(QueryError::InvalidExpression)?;
+    condition_in(schema, definition, &Authority::Full, collection, Some(&filter), CheckedOrder::ID)
+}
+
+/// The statement of a scope read and its bound values: the id and `_seq` of each row of the condition whose `_seq` is above
+/// `after`, ordered by `_seq` then id, at most `limit`. The order is on `_seq` so that SQLite reads the index of `_seq` in
+/// order and stops at the limit. Only this text is new; the source, the rule and the filter are the compiler's.
+fn scope_statement(condition: &Condition<'_>, after: u64, limit: usize) -> Result<(String, Vec<Scalar>), QueryError> {
+    let Condition { source, sql, params, .. } = condition;
+    let mut values = params.clone();
+    values.push(Scalar::Int(i64::try_from(after).map_err(storage)?));
+    values.push(sql_limit(limit));
+    let text = format!(
+        "SELECT {ROW_ALIAS}.\"id\", {ROW_ALIAS}.\"_seq\" FROM {source} WHERE {sql} AND {ROW_ALIAS}.\"_seq\" > ? ORDER BY {ROW_ALIAS}.\"_seq\", {ROW_ALIAS}.\"id\" COLLATE BINARY LIMIT ?"
+    );
+    Ok((text, values))
+}
+
+/// Runs a scope statement and gives its rows and the steps of full table scan that it took.
+fn scope_rows(conn: &Connection, text: &str, params: &[Scalar]) -> Result<(Vec<(RowId, u64)>, i32), QueryError> {
+    let mut statement = conn.prepare(text).map_err(storage)?;
+    let mut rows = Vec::new();
+    {
+        let mut result = statement.query(rusqlite::params_from_iter(params.iter())).map_err(storage)?;
+        while let Some(raw) = result.next().map_err(storage)? {
+            let id: String = raw.get(0).map_err(storage)?;
+            let seq: i64 = raw.get(1).map_err(storage)?;
+            let seq = u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}")))?;
+            rows.push((RowId::from(id.as_str()), seq));
+        }
+    }
+    Ok((rows, statement.get_status(rusqlite::StatementStatus::FullscanStep)))
+}
+
+/// The live rows of one scope after `after`, with `newest`, on `conn` (a reader's transaction): `newest` is read first, so
+/// that it fixes the snapshot of the rows (`Database::scope_changes`). The second value is the steps of full table scan.
+pub(crate) fn scope_changes_on(
+    conn: &Connection,
+    schema: &Schema,
+    collection: &CollectionName,
+    column: &str,
+    scope: &RowId,
+    after: u64,
+    limit: usize,
+) -> Result<(ScopeChanges, i32), QueryError> {
+    let condition = scope_condition(schema, collection, column, scope)?;
+    let (text, params) = scope_statement(&condition, after, limit)?;
+    let newest = read_seq(conn)?;
+    let (mut rows, scans) = scope_rows(conn, &text, &params)?;
+    // A full page may end inside one commit: the rest of that commit's rows follow, so that `after` = the last number loses none.
+    if let Some((last_id, last_seq)) = rows.last().filter(|_| rows.len() >= limit).cloned() {
+        let Condition { source, sql, params, .. } = &condition;
+        let mut values = params.clone();
+        values.push(Scalar::Int(i64::try_from(last_seq).map_err(storage)?));
+        values.push(Scalar::Text(last_id.to_string()));
+        let text = format!(
+            "SELECT {ROW_ALIAS}.\"id\", {ROW_ALIAS}.\"_seq\" FROM {source} WHERE {sql} AND {ROW_ALIAS}.\"_seq\" = ? AND {ROW_ALIAS}.\"id\" > ? ORDER BY {ROW_ALIAS}.\"id\" COLLATE BINARY"
+        );
+        rows.extend(scope_rows(conn, &text, &values)?.0);
+    }
+    Ok((ScopeChanges { newest, rows }, scans))
+}
+
+/// The largest `_seq` of the live rows of one scope, or 0 with none.
+pub(crate) fn newest_row_in_scope(
+    conn: &Connection,
+    schema: &Schema,
+    collection: &CollectionName,
+    column: &str,
+    scope: &RowId,
+) -> Result<u64, QueryError> {
+    let condition = scope_condition(schema, collection, column, scope)?;
+    let Condition { source, sql, params, .. } = &condition;
+    let text = format!("SELECT max({ROW_ALIAS}.\"_seq\") FROM {source} WHERE {sql}");
+    let newest: Option<i64> = conn.query_row(&text, rusqlite::params_from_iter(params.iter()), |r| r.get(0)).map_err(storage)?;
+    newest.map_or(Ok(0), |seq| u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}"))))
+}
+
 /// The ids of the tombstones of `collection` (its address) after `since`, at most `limit` of them.
 fn tombstones_after(conn: &Connection, collection: &CollectionName, since: u64, limit: usize) -> Result<Vec<RowId>, QueryError> {
     let mut statement = conn.prepare(TOMBSTONE_STATEMENT).map_err(storage)?;
@@ -5267,14 +5450,23 @@ impl Database {
                         .map_err(|source| OpenError::Setup { path: data_dir.clone(), source })?;
                     let seq = u64::try_from(stored)
                         .map_err(|_| OpenError::Setup { path: data_dir.clone(), source: rusqlite::Error::IntegralValueOutOfRange(0, stored) })?;
-                    Ok((conn, columns, seq))
+                    // Before the first command: a write before the first `watch` of this start makes its departures.
+                    let watched = WatchSet::load(&conn).map_err(|source| OpenError::Setup { path: db_path(&data_dir), source })?;
+                    Ok((conn, columns, seq, watched))
                 });
                 match opened {
-                    Ok((conn, columns, seq)) => {
+                    Ok((conn, columns, seq, watched)) => {
                         writer_commit_wake.send_replace(seq);
                         let _ = ready_tx.send(Ok(()));
                         let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            let side = WriterSide { wal, scope, again: writer_again, served: writer_served, commit_wake: writer_commit_wake };
+                            let side = WriterSide {
+                                wal,
+                                scope,
+                                again: writer_again,
+                                served: writer_served,
+                                commit_wake: writer_commit_wake,
+                                watched,
+                            };
                             writer_loop(conn, writer_schema, columns, commands, options, &writer_wake, side)
                         }));
                         let end = match run {
@@ -6988,6 +7180,63 @@ impl Database {
         self.write_keyed_marked_with(authority, origin, key, ops, session, None)
     }
 
+    /// A record write (as [`Database::write_keyed_with`] with no key) where `expect[i]` is the `_version` that the caller
+    /// read for the update or delete at `i`. `expect` is empty (no check) or has one item for each op; an insert has `None`
+    /// (an insert with a version is `invalid_row`).
+    /// `decided` is the generation of the server code whose session and guards the caller used (`ServerCode::pinned`), as
+    /// the hub gives it: when the writer's generation is another one, the write is refused as `server_busy` and nothing is
+    /// written. `None`: no check.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::write_keyed_with`].
+    pub fn write_checked(
+        &self,
+        authority: &Authority,
+        origin: Origin,
+        ops: Vec<Op>,
+        expect: Vec<Option<i64>>,
+        session: Option<Box<dyn HookSession>>,
+        decided: Option<u64>,
+    ) -> Result<Written, WriteError> {
+        if !expect.is_empty() && expect.len() != ops.len() {
+            // An empty batch has no collection to name; the core `writes` name stands for the batch itself.
+            let collection = match ops.first() {
+                Some(Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. }) => collection.clone(),
+                None => CollectionName::new(&PackageName::core(), "writes").map_err(|error| WriteError::ServerError(error.to_string()))?,
+            };
+            return Err(WriteError::InvalidRow {
+                collection,
+                message: format!("{} expected versions for {} ops", expect.len(), ops.len()),
+                field: None,
+            });
+        }
+        // An insert has no row to compare, so a version for it is a fault of the caller, not a check to skip.
+        let versioned_insert = ops.iter().zip(&expect).find_map(|(op, want)| match (op, want) {
+            (Op::Insert { collection, .. }, Some(_)) => Some(collection.clone()),
+            _ => None,
+        });
+        if let Some(collection) = versioned_insert {
+            return Err(WriteError::InvalidRow { collection, message: String::from("an insert has no expected version"), field: None });
+        }
+        let authority = authority.clone();
+        let answer = self.enqueue(|reply| WriteCommand {
+            authority,
+            origin,
+            ops,
+            key: None,
+            session,
+            records: true,
+            claim: None,
+            mark: None,
+            decided,
+            expect,
+            span: crate::TraceContext::capture(),
+            reply,
+        })?;
+        answer.recv().map_err(|_| writer_gone())?
+    }
+
     /// [`Database::write_keyed_with`] with the `mark` of a write of an impersonation session (part 1c spec 21): the
     /// commit also writes one row of the auth guard's marks table in its transaction, in the auth scope: the commit's
     /// number, the session, the actor and the target. The writes of the `before` and `beforeCommit` hooks of the batch
@@ -7097,6 +7346,7 @@ impl Database {
             claim: Some(claim),
             mark: None,
             decided: None,
+            expect: Vec::new(),
             span: crate::TraceContext::capture(),
             reply,
         })?;
@@ -7134,6 +7384,7 @@ impl Database {
             claim: Some(claim),
             mark: None,
             decided: None,
+            expect: Vec::new(),
             span: crate::TraceContext::capture(),
             reply,
         })?;
@@ -7259,6 +7510,7 @@ impl Database {
             claim: None,
             mark,
             decided,
+            expect: Vec::new(),
             span: crate::TraceContext::capture(),
             reply,
         })
@@ -7444,7 +7696,9 @@ impl Database {
 
     /// Runs the trim at once, on the writer thread: the tombstones older than
     /// [`Options::tombstone_retention`] and the write keys older than [`Options::write_key_retention`]
-    /// go, and the horizon becomes at least the largest sequence number of a removed tombstone. The
+    /// go, and the horizon becomes at least the largest sequence number of a removed tombstone. A
+    /// tombstone or a departure of a live watch stays for the retention of the watch when it is longer,
+    /// and each removal raises its horizons of `_horizons` (`Database::horizon_of`). The
     /// writer also runs it before a write batch when [`TRIM_INTERVAL`] has passed since the last trim.
     ///
     /// # Errors

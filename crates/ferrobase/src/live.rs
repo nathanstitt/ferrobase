@@ -107,6 +107,30 @@ impl Generation {
             help_values: self.help_values.clone(),
         }
     }
+
+    /// The same generation, with the same number, that serves the writer generation `write_stamp`: the start installs it when
+    /// the database is open, before the Rust packages start, so that a write of a data handle in a package's `start` names
+    /// the generation of the writer and not the placeholder of the first generation.
+    pub(crate) fn with_write_stamp(&self, write_stamp: u64) -> Generation {
+        Generation {
+            pool: self.pool.clone(),
+            inputs: self.inputs.clone(),
+            rust_routes: self.rust_routes.clone(),
+            states: self.states.clone(),
+            schema_version: self.schema_version.clone(),
+            build_id: self.build_id.clone(),
+            client_build_id: self.client_build_id.clone(),
+            ledger: self.ledger.clone(),
+            base_set: self.base_set.clone(),
+            setting_keys: self.setting_keys.clone(),
+            operator: self.operator.clone(),
+            number: self.number,
+            reloaded: self.reloaded,
+            write_stamp,
+            handle: self.handle.clone(),
+            help_values: self.help_values.clone(),
+        }
+    }
 }
 
 impl Drop for Generation {

@@ -12,6 +12,7 @@ mod capture;
 pub mod connection;
 mod cron;
 pub mod database;
+pub mod departures;
 pub mod expand;
 pub mod expr;
 pub mod files;

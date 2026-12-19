@@ -13,10 +13,12 @@ use axum::response::Response;
 use ferrobase_auth::http::PlainHttpPeers;
 use ferrobase_auth::service::Auth;
 use ferrobase_config::{Layers, Registry};
+use ferrobase_data::files::Files;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
-use ferrobase_data::{Database, PackageName};
+use ferrobase_data::{Busy, Database, HookSession, Op, PackageName, Row, ServerCode, User, WriteError};
 use ferrobase_js::{PackageConfig, PackageSecrets};
 use ferrobase_packages::package_auth::PackageAuth;
+use ferrobase_packages::package_data::{CodeSource, DataParts, EntryOwner, EntryReader, EntrySource, EntryValues, decl_values};
 use ferrobase_packages::rust::{PackageDecl, full_key};
 use ferrobase_packages::rust_package::{PackageContext, PackageHandle, PoolSource};
 use serde_json::json;
@@ -334,6 +336,63 @@ pub struct RustStart<'a> {
     pub secrets: Arc<dyn PackageSecrets>,
     /// The bound sockets of the listeners of each package, by package and short name.
     pub listeners: BTreeMap<PackageName, BTreeMap<String, TcpListener>>,
+    /// The server code of the data handles of the packages, read at each write (plan dav-1b, ruling 4). In `serve` it is
+    /// [`pinned_code`] of the live generation, so that a write names the generation of its code.
+    pub code: CodeSource,
+    /// The files service, for `PackageContext::files` (spec 8.3).
+    pub files: Option<Arc<Files>>,
+}
+
+/// Server code with the generation of the writer that it belongs to: its `pinned` gives both (plan dav-1b, ruling
+/// T7-code), as `LiveCode` of the hub does, so the writer refuses the write after another generation is installed.
+struct PinnedCode {
+    code: Arc<dyn ServerCode>,
+    generation: u64,
+}
+
+impl ServerCode for PinnedCode {
+    fn session(&self, ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        self.code.session(ops)
+    }
+
+    fn guard(
+        &self,
+        session: &mut dyn HookSession,
+        user: &User,
+        request_id: &str,
+        ops: &[Op],
+        old: &[Option<Row>],
+    ) -> Result<(), WriteError> {
+        self.code.guard(session, user, request_id, ops, old)
+    }
+
+    fn pinned(&self) -> Option<(Arc<dyn ServerCode>, u64)> {
+        Some((self.code.clone(), self.generation))
+    }
+}
+
+/// The code source of the data handles: at each call, the server code and the writer generation that `read` gives (one
+/// generation, read one time), as code whose `pinned` names that generation. `None` when `read` gives none.
+pub(crate) fn pinned_code(read: impl Fn() -> Option<(Arc<dyn ServerCode>, u64)> + Send + Sync + 'static) -> CodeSource {
+    Arc::new(move || read().map(|(code, generation)| Arc::new(PinnedCode { code, generation }) as Arc<dyn ServerCode>))
+}
+
+/// The entry source of the package of `decl` (plan dav-1b, ruling 9 (b)): at each call, the identity, the generation and
+/// the access of the pool that `pool` gives, and a reader of the values of the data registries that `decl` declares in that
+/// same pool. The registries are read only when the reader is called. `None` with no pool.
+///
+/// The reader reads the registrations of the pool's current generation, so the values can be newer than the generation of
+/// the key when a swap runs between the two reads. This is safe: a swap keeps the access of the pool (it refuses a change of
+/// the peers), and the next check sees the newer generation and computes the set again. The values are never older than
+/// the key, so a withdrawn entry does not stay in the set of a later generation.
+fn entry_source(pool: PoolSource, decl: &'static PackageDecl) -> EntrySource {
+    Arc::new(move || {
+        let pool = pool()?;
+        let (generation, access) = (pool.generation().0, pool.access());
+        let owner: EntryOwner = Arc::downgrade(&pool) as EntryOwner;
+        let values: EntryReader = Arc::new(move || decl_values(decl.registries, |name| pool.registry_data(name)));
+        Some(EntryValues { owner, generation, access, values })
+    })
 }
 
 /// The full keys of the required keys of `decl` that have no value now.
@@ -368,7 +427,7 @@ pub fn package_states(app: &App, layers: &Layers, registry: &Registry, auth: &Ar
 /// # Errors
 /// `package_start_failed`: a package that is active did not start. The packages that started are stopped.
 pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRunning> {
-    let RustStart { app, layers, registry, auth, database, pool, config, secrets, mut listeners } = start;
+    let RustStart { app, layers, registry, auth, database, pool, config, secrets, mut listeners, code, files } = start;
     let access = Arc::new(app.access()?);
     let mut states = Vec::new();
     let mut by_name = BTreeMap::new();
@@ -406,7 +465,14 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                     secrets.clone(),
                     listeners.remove(&package.name).unwrap_or_default(),
                 )
-                .with_auth(PackageAuth::new(auth.clone())),
+                .with_auth(PackageAuth::new(auth.clone()))
+                .with_data(DataParts {
+                    database: database.clone(),
+                    access: access.clone(),
+                    code: code.clone(),
+                    entries: entry_source(pool.clone(), decl),
+                    files: files.clone(),
+                }),
             );
             let router = rust.router(&cx);
             match rust.start(cx).await {
@@ -609,9 +675,24 @@ mod tests {
             config: &config,
             secrets: Arc::new(NoSecrets),
             listeners: BTreeMap::new(),
+            code: Arc::new(|| None),
+            files: None,
         })
         .await;
         (result, ends)
+    }
+
+    /// Ruling T7-code: the code that the source gives names the writer generation that the read gave with it, so a write
+    /// of a data handle carries it (`decided`) and the writer refuses it after another generation. The twin: a read with
+    /// no pool gives no code (the write is busy).
+    #[test]
+    fn the_code_source_names_the_generation_of_its_code() {
+        let source = super::pinned_code(|| Some((Arc::new(ferrobase_data::NoServerCode) as Arc<dyn ferrobase_data::ServerCode>, 7)));
+        let code = source().expect("a code");
+        assert_eq!(code.pinned().map(|(_, generation)| generation), Some(7));
+
+        let none = super::pinned_code(|| None);
+        assert!(none().is_none());
     }
 
     /// An active package that does not start stops the start with `package_start_failed`, which names it, and the packages

@@ -160,16 +160,20 @@ pub fn owned_on(conn: &Connection, package: &PackageName, collections: &[Collect
         .insert("_secrets".into(), counted(conn, "SELECT count(*) FROM _secrets WHERE key >= ?1 AND key < ?2", params![low, high])?);
     // A seeded row of this package, and a row of another package in a collection of this one: each row is counted once.
     let mut seeded = counted(conn, "SELECT count(*) FROM _seeded WHERE package = ?1", params![by])?;
-    let (mut tombstones, mut refs) = (0, 0);
+    let (mut tombstones, mut refs, mut departures, mut horizons) = (0, 0, 0, 0);
     for collection in collections {
         let address = collection.to_string();
         seeded += counted(conn, "SELECT count(*) FROM _seeded WHERE collection = ?1 AND package <> ?2", params![address, by])?;
         tombstones += counted(conn, "SELECT count(*) FROM _tombstones WHERE collection = ?1", params![address])?;
         refs += counted(conn, "SELECT count(*) FROM _file_refs WHERE collection = ?1", params![address])?;
+        departures += counted(conn, "SELECT count(*) FROM _departures WHERE collection = ?1", params![address])?;
+        horizons += counted(conn, "SELECT count(*) FROM _horizons WHERE collection = ?1", params![address])?;
     }
     owned.core_rows.insert("_seeded".into(), seeded);
     owned.core_rows.insert("_tombstones".into(), tombstones);
     owned.core_rows.insert("_file_refs".into(), refs);
+    owned.core_rows.insert("_departures".into(), departures);
+    owned.core_rows.insert("_horizons".into(), horizons);
     Ok(owned)
 }
 
@@ -197,7 +201,9 @@ pub fn file_blobs_on(conn: &Connection, file_fields: &[(CollectionName, String)]
 /// transaction and in the system scope: the rows of `package` in the core tables go, each file that a field of
 /// `file_fields` holds is forgotten (its hash goes to the trash), and so is each other file that a collection of the
 /// package still references. The `_migrations` rows go with the downs. A secret goes by its key range, so the key of
-/// another package whose name starts with this name stays.
+/// another package whose name starts with this name stays. The departures and the horizons of the package's collections
+/// go (plan dav-1b, ruling 20), and each live watch of the package on another collection ends; the writer reads its
+/// watch set again after the closure that runs this.
 ///
 /// Precondition: the auth tables exist (`_secrets` comes from the auth schema, not from the data open); a real server has
 /// them, as its core migrations run before any operation. Without them the call fails with the error of SQLite.
@@ -240,14 +246,22 @@ pub fn uninstall_on(
     let (low, high) = secret_range(package);
     report.deleted.insert("_secrets".into(), deleted(conn, "DELETE FROM _secrets WHERE key >= ?1 AND key < ?2", params![low, high])?);
     let mut seeded = deleted(conn, "DELETE FROM _seeded WHERE package = ?1", params![by])?;
-    let mut tombstones = 0;
+    let (mut tombstones, mut departures, mut horizons) = (0, 0, 0);
     for collection in collections {
         let address = collection.to_string();
         seeded += deleted(conn, "DELETE FROM _seeded WHERE collection = ?1", params![address])?;
         tombstones += deleted(conn, "DELETE FROM _tombstones WHERE collection = ?1", params![address])?;
+        departures += deleted(conn, "DELETE FROM _departures WHERE collection = ?1", params![address])?;
+        horizons += deleted(conn, "DELETE FROM _horizons WHERE collection = ?1", params![address])?;
     }
+    // A live watch of the package on a collection of another package or of the core ends and keeps its horizon, as a
+    // watch that the package leaves out (plan dav-1b, ruling 16): no removed package keeps a retention floor, and the
+    // watch can be taken again. The row is not deleted, so it is not in the report.
+    conn.execute("UPDATE _horizons SET live = 0 WHERE package = ?1 AND live = 1", params![by])?;
     report.deleted.insert("_seeded".into(), seeded);
     report.deleted.insert("_tombstones".into(), tombstones);
+    report.deleted.insert("_departures".into(), departures);
+    report.deleted.insert("_horizons".into(), horizons);
     Ok(report)
 }
 

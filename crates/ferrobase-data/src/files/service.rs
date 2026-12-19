@@ -56,6 +56,8 @@ pub enum PutError {
     Cut,
     /// The name is not good.
     Invalid(String),
+    /// The disk or the quota of the store is full.
+    NoSpace,
     /// The disk or the database failed.
     Storage(String),
 }
@@ -228,6 +230,9 @@ fn storage_error(error: &DbError) -> PutError {
 }
 
 fn io_error(error: &std::io::Error) -> PutError {
+    if matches!(error.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) {
+        return PutError::NoSpace;
+    }
     PutError::Storage(format!("the file store failed ({})", error.kind()))
 }
 
@@ -361,10 +366,24 @@ impl Files {
         put: PutFile<'_>,
         body: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>,
     ) -> Result<FileRecord, PutError> {
+        self.put_limited(put, body, None).await
+    }
+
+    /// [`Files::put`] with the limit `min(limit, max_upload_bytes)`: a caller that has a limit of its own (the `maxBytes` of a
+    /// field) gives it as `limit`; `None` leaves the limit of the service.
+    ///
+    /// # Errors
+    /// [`PutError`]; a failed upload leaves no temp file and no row.
+    pub async fn put_limited(
+        &self,
+        put: PutFile<'_>,
+        body: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>,
+        limit: Option<u64>,
+    ) -> Result<FileRecord, PutError> {
         check_name(put.name).map_err(PutError::Invalid)?;
         let (temp, file) = self.temp_area.temp().await.map_err(|error| io_error(&error))?;
         let mut slot = Some(temp);
-        let result = self.store_upload(put, body, file, &mut slot).await;
+        let result = self.store_upload(put, body, file, &mut slot, limit).await;
         if let Some(temp) = slot {
             // An error path: delete the temp file on a blocking thread before the answer. A cancelled future uses the drop.
             temp.discard().await;
@@ -392,8 +411,9 @@ impl Files {
         mut body: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>,
         mut file: tokio::fs::File,
         slot: &mut Option<crate::files::TempBlob>,
+        caller_limit: Option<u64>,
     ) -> Result<FileRecord, PutError> {
-        let limit = self.limits.max_upload_bytes;
+        let limit = caller_limit.map_or(self.limits.max_upload_bytes, |own| own.min(self.limits.max_upload_bytes));
         let mut hasher = Sha256::new();
         let mut head: Vec<u8> = Vec::with_capacity(SNIFF_BYTES);
         let mut size = 0_u64;
@@ -416,15 +436,7 @@ impl Files {
         let _pending = self.start_hash(hash.clone()).await.map_err(|error| storage_error(&error))?;
         let Some(temp) = slot.take() else { return Err(PutError::Storage("the file store lost the temp file".to_string())) };
         self.store.put(&hash, temp).await.map_err(|error| io_error(&error))?;
-        let now = u64::try_from(self.now_ms()).unwrap_or(0);
-        let id = match self.database.seed() {
-            Some(seed) => seed.writer_id(),
-            None => {
-                let mut random = [0_u8; 10];
-                getrandom::fill(&mut random).map_err(|_| PutError::Storage("the file store has no random bytes".to_string()))?;
-                new_ulid(now, random)
-            }
-        };
+        let id = self.new_id().map_err(|error| storage_error(&error))?;
         let new =
             NewFile { id, hash, size, file_type: sniff(&head, put.claimed_type), name: put.name.to_string(), owner: put.owner.cloned() };
         match self.run(FilesOp::Create(new)).await.map_err(|error| storage_error(&error))? {
@@ -442,6 +454,31 @@ impl Files {
             FilesAnswer::Found(record) => Ok(record),
             _ => Err(db_failed("file")),
         }
+    }
+
+    /// A new unattached row of the blob of `record`, with a new id and the hash, size, type, name and owner of the row of
+    /// `record.id`. One writer op reads the source row and inserts the new row, so a blob is named by a row at each time: the
+    /// sweep deletes only a hash that no row names.
+    ///
+    /// # Errors
+    /// `not_found` when the source row is gone; `storage` when the database fails.
+    pub fn duplicate(&self, record: &FileRecord) -> Result<FileRecord, DbError> {
+        let id = self.new_id()?;
+        match self.database.files(FilesOp::Duplicate { source: record.id.clone(), id })? {
+            FilesAnswer::Created(copy) => Ok(copy),
+            _ => Err(db_failed("file")),
+        }
+    }
+
+    /// A new id for a row of `_files`: from the seed of a test database, else a ULID of the clock and random bytes.
+    fn new_id(&self) -> Result<String, DbError> {
+        if let Some(seed) = self.database.seed() {
+            return Ok(seed.writer_id());
+        }
+        let now = u64::try_from(self.now_ms()).unwrap_or(0);
+        let mut random = [0_u8; 10];
+        getrandom::fill(&mut random).map_err(|_| db_failed("random"))?;
+        Ok(new_ulid(now, random))
     }
 
     /// Opens the bytes of a file, or one range of them.

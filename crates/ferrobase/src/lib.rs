@@ -1858,6 +1858,18 @@ async fn start(
         let live = Arc::downgrade(&live);
         Arc::new(move || live.upgrade().map(|live| live.current().pool.clone()))
     };
+    // A write of a data handle runs on the pool of the live generation and names the writer generation of that pool, as a
+    // write of the hub does (`LiveCode`): the writer refuses it when an operation installed another generation since. The
+    // first generation was made before the database opened, so it gets the writer's generation now, before a package's
+    // `start` can write.
+    live.replace(Arc::new(live.current().with_write_stamp(database.write_generation())));
+    let code_of_live = {
+        let live = Arc::downgrade(&live);
+        rust_runtime::pinned_code(move || {
+            let current = live.upgrade()?.current();
+            Some((current.pool.clone() as Arc<dyn ferrobase_data::ServerCode>, current.write_stamp))
+        })
+    };
     let rust_running = Arc::new(
         rust_runtime::start_rust_packages(rust_runtime::RustStart {
             app: &inputs.app,
@@ -1869,6 +1881,8 @@ async fn start(
             config: &inputs.package_config,
             secrets: Arc::new(package_secrets::AuthPackageSecrets::new(&auth, &inputs.app)),
             listeners: listener_binds.sockets,
+            code: code_of_live,
+            files: Some(files.clone()),
         })
         .await?,
     );

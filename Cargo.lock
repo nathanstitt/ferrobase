@@ -1860,11 +1860,13 @@ name = "ferrobase-packages"
 version = "0.0.1"
 dependencies = [
  "axum",
+ "bytes",
  "data-encoding",
  "ferrobase-auth",
  "ferrobase-client-tls",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-migrate",
  "ferrobase-packages",
  "ferrobase-pkg-fbtest",
  "ferrobase-testlog",

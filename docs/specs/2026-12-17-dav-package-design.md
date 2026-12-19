@@ -827,7 +827,25 @@ This section lists what each part builds. Each part adds a "Built in" line and t
   - A late disable effect deletes each row whose secret is revoked.
   - A live secret whose row is gone is refused.
   - "Must change the password" of 8.1 step 5 has no core state yet, so there is nothing to refuse.
-- dav-1b: not built. Accepted by the owner (2026-12-17): `_horizons` has five columns (`collection`, `seq`, `package`, `scope_column`, `retention_ms`), and it also stores the watch set, so that the watches survive a restart. Controller ruling (2026-12-17): the primary key of `_horizons` is (collection, scope_column), with a sixth column `live`, and `_departures` has the column `scope_column`, so that one collection can have departures on several scope columns (mail-2 relies on this). Plan: `docs/plans/2026-12-17-dav-1b.md`.
+- dav-1b: built (plan `docs/plans/2026-12-17-dav-1b.md`). Accepted by the owner (2026-12-17): `_horizons` has five columns (`collection`, `seq`, `package`, `scope_column`, `retention_ms`), and it also stores the watch set, so that the watches survive a restart. Controller ruling (2026-12-17): the primary key of `_horizons` is (collection, scope_column), with a sixth column `live`, and `_departures` has the column `scope_column`, so that one collection can have departures on several scope columns (mail-2 relies on this). The decisions that differ from the text above or add to it:
+  - `PackageData` is the type for `UserData`: `as_user` and `system` give the same API (plan ruling 2).
+  - The expected versions are a list beside the ops (`Database::write_checked`), not a field of `Op` (ruling 6). The check runs after the transaction guards and the `not_found` check, so a hidden row is `not_found` with any version.
+  - `Hook` has no status: the core gives none for a hook refusal (ruling 7). `dav` maps it to 403.
+  - A package addresses a collection through the walk of the entry values of its own data registries: depth 32 or less, and the owner of the collection gave the value and names the package as a peer. The raw SQL handle does not get it (ruling 9).
+  - The S3 store gives no `NoSpace` (ruling 13).
+  - `_horizons` has six columns with the key (collection, scope_column). `_departures` has the scope column. The watch set is stored (rulings 14, 15).
+  - Horizon rules: the first watch starts at the current number, a watch that comes back after it ended starts at the current number, and each removal of a tombstone or a departure and each data step with no capture raises it (ruling 16).
+  - F-horizon: `horizon` is `None` for a watch that ended (`live = 0`), as for a pair that no watch named and after an uninstall deleted the rows of the collection. An ended watch writes no departure, so no token is valid for it. The `_horizons` row of an ended watch keeps its number, and the trim still raises it.
+  - An insert with an expected version is `invalid_row`. An insert has no row to compare.
+  - The address check reads the entry values only when the pool generation changes. A check in a known generation reads no registry. F-key: the cache key is the pool (by identity) and its local generation, because a new pool (an install or an uninstall) counts its generations from 0 again.
+  - The trim is static SQL with bound values: a departure and a tombstone of a watched collection keep the longer of the core retention and the retention of the watch (ruling 17).
+  - The reads of a scope are `changed`, `departed`, `newest_in_scope`, `horizon`, `newest_seq` and `database_id` (ruling 19).
+  - T2-C1: a watch of a (collection, column) that is live for another package is `watch_taken`. A row with `live = 0` can be taken.
+  - T3-D1: an uninstall also ends the live watches that the removed package holds on collections of other packages.
+  - T3-D2: the departures of an ended column in a collection that has another live watch are trimmed with the core retention.
+  - T4-page: a page of `changed` or `departed` never splits one sequence number, so a page can pass `limit` by the rows of one commit.
+  - T6-decided: `write_checked` has a `decided` argument, the generation of the code that the caller used. The writer refuses a write of a generation that is no longer live.
+  - T7-code: in `serve`, the code source gives the live pool with its generation at each call, so the `decided` check holds. `dev` gives unpinned code.
 - dav-1c: not built.
 - dav-2: not built. The litmus spike's decision (section 13.1) goes here.
 - dav-3: not built. The list of calcard gaps (section 27, risk 1) goes here.
