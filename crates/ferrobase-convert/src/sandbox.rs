@@ -84,7 +84,50 @@ mod linux {
         // A call that no rule names is allowed; a call that a rule names gets `EPERM`.
         let filter = SeccompFilter::new(rules()?, SeccompAction::Allow, SeccompAction::Errno(DENY_ERRNO), arch)
             .map_err(|error| filter_error(&error))?;
-        BpfProgram::try_from(filter).map_err(|error| filter_error(&error))
+        let program = BpfProgram::try_from(filter).map_err(|error| filter_error(&error))?;
+        refuse_x32(program)
+    }
+
+    // The codes of the three instructions that the refusal and the test of the program use.
+    #[cfg(any(test, target_arch = "x86_64"))]
+    const BPF_LD_W_ABS: u16 = 0x20;
+    #[cfg(any(test, target_arch = "x86_64"))]
+    const BPF_JGE_K: u16 = 0x35;
+    #[cfg(any(test, target_arch = "x86_64"))]
+    const BPF_RET_K: u16 = 0x06;
+    /// `__X32_SYSCALL_BIT`: a call of the x32 ABI has this bit set in its number.
+    #[cfg(target_arch = "x86_64")]
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+    /// A call of the x32 ABI keeps the arch `AUDIT_ARCH_X86_64`, but its number has `X32_SYSCALL_BIT` set, so it
+    /// matches no rule of the filter, and some x32 numbers differ from the x86-64 ones (`sendmsg` is 518 there). The
+    /// filter therefore refuses each number at or above the bit, right after the arch check. The kernel of an x86-64
+    /// system takes this ABI only when it is built with it, and nothing here needs it.
+    #[cfg(target_arch = "x86_64")]
+    fn refuse_x32(mut program: BpfProgram) -> Result<BpfProgram, SandboxError> {
+        use seccompiler::sock_filter;
+        // The arch check ends with its first return (it kills a process of another arch).
+        let after_arch_check = program
+            .iter()
+            .position(|instruction| instruction.code == BPF_RET_K)
+            .ok_or_else(|| SandboxError::Filter("the program has no arch check".to_string()))?
+            + 1;
+        let refusal = [
+            sock_filter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 },
+            sock_filter { code: BPF_JGE_K, jt: 0, jf: 1, k: X32_SYSCALL_BIT },
+            sock_filter { code: BPF_RET_K, jt: 0, jf: 0, k: libc::SECCOMP_RET_ERRNO | DENY_ERRNO },
+        ];
+        // Each jump of the program is relative and stays inside the part after the check, so the insert moves none.
+        for (offset, instruction) in refusal.into_iter().enumerate() {
+            program.insert(after_arch_check + offset, instruction);
+        }
+        Ok(program)
+    }
+
+    /// Only x86-64 has the x32 ABI.
+    #[cfg(not(target_arch = "x86_64"))]
+    fn refuse_x32(program: BpfProgram) -> Result<BpfProgram, SandboxError> {
+        Ok(program)
     }
 
     // N2: the names, the numbers and the error. The tables are Linux tables, so the test runs on Linux only.
@@ -121,6 +164,80 @@ mod linux {
             assert_eq!(i32::try_from(DENY_ERRNO), Ok(libc::EPERM));
             // The program compiles for this architecture.
             assert!(!program().expect("the program is built").is_empty());
+        }
+
+        /// The value that the filter returns for one call, found by running the program as the kernel does. The
+        /// program of this crate has only these instructions (a rule with no condition).
+        fn verdict(program: &[seccompiler::sock_filter], nr: u32, arch: u32) -> u32 {
+            const BPF_JEQ_K: u16 = 0x15;
+            const BPF_JGT_K: u16 = 0x25;
+            const BPF_JA: u16 = 0x05;
+            let (mut accumulator, mut counter) = (0u32, 0usize);
+            loop {
+                let step = &program[counter];
+                counter += 1;
+                match step.code {
+                    // `seccomp_data`: the number is at 0, the arch at 4; no rule reads another field.
+                    BPF_LD_W_ABS => accumulator = if step.k == 0 { nr } else { arch },
+                    BPF_JEQ_K | BPF_JGT_K | BPF_JGE_K => {
+                        let hit = match step.code {
+                            BPF_JEQ_K => accumulator == step.k,
+                            BPF_JGT_K => accumulator > step.k,
+                            _ => accumulator >= step.k,
+                        };
+                        counter += usize::from(if hit { step.jt } else { step.jf });
+                    }
+                    BPF_JA => counter += step.k as usize,
+                    BPF_RET_K => return step.k,
+                    other => panic!("the test does not know the instruction {other:#x}"),
+                }
+            }
+        }
+
+        fn number(syscall: i64) -> u32 {
+            u32::try_from(syscall).expect("a system call number is small and positive")
+        }
+
+        // N2, the built actions: a swap of the actions, a wrong error, or a hole for one number fails here.
+        #[test]
+        fn the_built_program_refuses_with_eperm_and_allows_the_rest() {
+            let program = program().expect("the program is built");
+            let arch: u32 = match std::env::consts::ARCH {
+                "x86_64" => 0xC000_003E,
+                "aarch64" => 0xC000_00B7,
+                other => panic!("no audit value for {other}"),
+            };
+            let refused = libc::SECCOMP_RET_ERRNO | 1;
+            let numbers: Vec<u32> = DENIED_SYSCALLS.iter().map(|name| number(syscall_number(name).expect("a known name"))).collect();
+            assert!(!numbers.is_empty());
+            for nr in &numbers {
+                assert_eq!(verdict(&program, *nr, arch), refused, "number {nr}");
+            }
+            // The twin: calls that the worker needs pass.
+            for nr in [libc::SYS_read, libc::SYS_write, libc::SYS_openat, libc::SYS_getpid, libc::SYS_exit_group] {
+                assert_eq!(verdict(&program, number(nr), arch), libc::SECCOMP_RET_ALLOW, "number {nr}");
+            }
+            // A process of another arch is killed, not allowed.
+            assert_eq!(verdict(&program, numbers[0], 0), libc::SECCOMP_RET_KILL_PROCESS);
+        }
+
+        // The x32 ABI keeps the arch of x86-64; its numbers have a bit set, and its `sendmsg` is 518 with the bit.
+        #[cfg(target_arch = "x86_64")]
+        #[test]
+        fn the_x32_numbers_are_refused() {
+            let program = program().expect("the program is built");
+            let refused = libc::SECCOMP_RET_ERRNO | 1;
+            let arch = 0xC000_003E;
+            for name in DENIED_SYSCALLS {
+                let nr = number(syscall_number(name).expect("a known name"));
+                assert_eq!(verdict(&program, nr | X32_SYSCALL_BIT, arch), refused, "{name}");
+            }
+            for nr in [X32_SYSCALL_BIT, X32_SYSCALL_BIT | 518, X32_SYSCALL_BIT | 0x1ff, u32::MAX] {
+                assert_eq!(verdict(&program, nr, arch), refused, "number {nr:#x}");
+            }
+            // The twin: the number just under the bit is a plain x86-64 call.
+            assert_eq!(verdict(&program, number(libc::SYS_read), arch), libc::SECCOMP_RET_ALLOW);
+            assert_eq!(verdict(&program, X32_SYSCALL_BIT - 1, arch), libc::SECCOMP_RET_ALLOW);
         }
     }
 }

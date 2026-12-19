@@ -36,8 +36,8 @@ pub struct Limits {
 
 /// The worker: parse `--memory-mb` and `--cpu-ms` of argv, set the limits, then read one request from stdin and write
 /// one answer to stdout. The exit code is 0 after an answer (also a failed one), 2 for a bad argument, 3 when a limit
-/// or the network filter cannot be set (no request is read), 4 when the degradation collector cannot start (no request is read), and 1 when
-/// the answer cannot be written.
+/// or the network filter cannot be set (no request is read), 4 when the degradation collector cannot start (no request
+/// is read), and 1 when the answer cannot be written.
 pub fn run() -> ExitCode {
     let limits = match parse_args(std::env::args_os().skip(2)) {
         Ok(limits) => limits,
