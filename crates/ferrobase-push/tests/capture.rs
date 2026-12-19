@@ -124,8 +124,10 @@ async fn c1_a_capture_line_for_each_device_and_no_token() {
         assert!(!text.contains("aaaa"), "an iOS token in a capture");
         assert!(!text.contains(ANDROID_TOKEN), "an Android token in a capture");
     }
-    // `Debug` of a captured push shows no payload value.
-    let debug = format!("{:?}", kept[0]);
+    // `Debug` of a captured push shows no payload value. The kept pushes have the order of the lines (not a contract), so
+    // the iOS push is found by its device.
+    let kept_ios = kept.iter().find(|push| push.device == "d-ios").expect("the kept push of the device");
+    let debug = format!("{kept_ios:?}");
     assert!(debug.contains("d-ios"));
     assert!(!debug.contains("There") && !debug.contains("Hi\"") && !debug.contains("r1"), "a payload value in Debug: {debug}");
 }
