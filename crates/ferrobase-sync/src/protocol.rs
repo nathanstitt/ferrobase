@@ -316,6 +316,11 @@ pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessa
     }
 }
 
+/// Writes the value behind a shared `data` (the `data` of a `chmsg`) as the value itself.
+fn shared_value<S: serde::Serializer>(value: &std::sync::Arc<serde_json::Value>, serializer: S) -> Result<S::Ok, S::Error> {
+    value.as_ref().serialize(serializer)
+}
+
 /// The refusal of a frame that the connection's message rate does not allow: a `writeResult` with the code
 /// `rate_limited` for a `write` with a string `id`, else an `error` with the frame's `id` when it has a
 /// string one. The `t` and the `id` come from `frame_head`, so it also answers a frame that does not parse.
@@ -866,8 +871,9 @@ pub enum ServerMessage {
     ChMsg {
         /// The id of the subscription that gets the message.
         id: String,
-        /// The message.
-        data: serde_json::Value,
+        /// The message. Shared: one publish to many subscriptions makes no copy for each.
+        #[serde(serialize_with = "shared_value")]
+        data: std::sync::Arc<serde_json::Value>,
         /// The id of the user who published it; null for server code.
         from: Option<String>,
         /// The server's clock when it took the message, in milliseconds since the Unix epoch.
@@ -1202,14 +1208,14 @@ mod tests {
             (
                 ServerMessage::ChMsg {
                     id: "h1".into(),
-                    data: serde_json::json!({"x": 120, "y": 44}),
+                    data: serde_json::json!({"x": 120, "y": 44}).into(),
                     from: Some("01JF8YZ0A1B2C3D4E5F6G7H8J9".into()),
                     at: 1_797_465_600_000,
                 },
                 r#"{"t":"chmsg","id":"h1","data":{"x":120,"y":44},"from":"01JF8YZ0A1B2C3D4E5F6G7H8J9","at":1797465600000}"#,
             ),
             (
-                ServerMessage::ChMsg { id: "h1".into(), data: serde_json::json!(null), from: None, at: 5 },
+                ServerMessage::ChMsg { id: "h1".into(), data: serde_json::json!(null).into(), from: None, at: 5 },
                 r#"{"t":"chmsg","id":"h1","data":null,"from":null,"at":5}"#,
             ),
             (ServerMessage::ChGap { id: "h1".into(), dropped: 12 }, r#"{"t":"chgap","id":"h1","dropped":12}"#),

@@ -153,8 +153,8 @@ impl ChannelService for NoChannels {
 /// One published message, shared by the queues of all its subscriptions.
 #[derive(Debug)]
 pub(crate) struct Published {
-    /// The message.
-    pub(crate) data: serde_json::Value,
+    /// The message, shared by the `chmsg` frames of all its recipients (no copy for each recipient).
+    pub(crate) data: Arc<serde_json::Value>,
     /// The id of the user who published it; `None` for server code.
     pub(crate) from: Option<String>,
     /// The hub's clock when it took the message, in milliseconds since the Unix epoch.
@@ -222,20 +222,32 @@ impl ChannelQueue {
     /// Takes all messages as frames, in order. A message of a subscription for which `live(id, serial)` is false (one that
     /// ended in between) is dropped with its count. Before the first `chmsg` of a subscription with a count comes one
     /// `chgap`, and the count goes to 0.
+    ///
+    /// The lock is held only to take the messages and the counts out, and to put back the counts of live subscriptions that
+    /// had no message in this drain; the frames are made with no lock, so a publisher never waits for them.
     pub(crate) fn drain(&self, live: impl Fn(&str, u64) -> bool) -> Vec<ServerMessage> {
-        let mut state = self.state();
-        let messages = std::mem::take(&mut state.messages);
+        let (messages, mut dropped) = {
+            let mut state = self.state();
+            (std::mem::take(&mut state.messages), std::mem::take(&mut state.dropped))
+        };
         let mut frames = Vec::with_capacity(messages.len());
         for Queued { id, serial, message } in messages {
             if !live(&id, serial) {
                 continue;
             }
-            if let Some((_, dropped)) = state.dropped.remove(&serial) {
-                frames.push(ServerMessage::ChGap { id: id.clone(), dropped });
+            if let Some((_, count)) = dropped.remove(&serial) {
+                frames.push(ServerMessage::ChGap { id: id.clone(), dropped: count });
             }
             frames.push(ServerMessage::ChMsg { id, data: message.data.clone(), from: message.from.clone(), at: message.at });
         }
-        state.dropped.retain(|serial, (id, _)| live(id, *serial));
+        dropped.retain(|serial, (id, _)| live(id, *serial));
+        if !dropped.is_empty() {
+            // A push since the take can have counted new drops of the same subscription: the counts add up.
+            let mut state = self.state();
+            for (serial, (id, count)) in dropped {
+                state.dropped.entry(serial).or_insert_with(|| (id, 0)).1 += count;
+            }
+        }
         frames
     }
 }
@@ -418,7 +430,7 @@ mod tests {
     use super::{ChannelQueue, ChannelTable, Published};
 
     fn message(data: i64) -> Arc<Published> {
-        Arc::new(Published { data: json!(data), from: None, at: 7 })
+        Arc::new(Published { data: Arc::new(json!(data)), from: None, at: 7 })
     }
 
     fn chmsg(id: &str, data: i64) -> Value {

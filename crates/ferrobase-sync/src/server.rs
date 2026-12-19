@@ -837,7 +837,7 @@ impl Hub {
     /// does not get the message: spec 9.2 step 2). It returns when the message is in the queues of the connections, with
     /// the `at` of the hub's clock. The walk of the table removes the dead links (plan ruling 16).
     pub fn publish(&self, channel: &str, key: Option<&str>, data: serde_json::Value, from: Option<String>, origin: Option<(u64, String)>) {
-        let message = Arc::new(Published { data, from, at: self.now_ms() });
+        let message = Arc::new(Published { data: Arc::new(data), from, at: self.now_ms() });
         // The table's lock is held only for the walk: the pushes take the lock of each queue on their own.
         for link in self.channel_table.queues(channel, key) {
             let publisher = origin.as_ref().is_some_and(|(connection, sub)| *connection == link.connection && *sub == link.sub);
@@ -2222,16 +2222,18 @@ pub(crate) struct Connection {
     began: std::time::Instant,
 }
 
+/// The text of a `chpub` over the publish rate of its subscription: over its bucket, or over the wait list of its
+/// function rule.
+const PUBLISH_RATE_MESSAGE: &str = "the subscription published more messages than the channel allows; send fewer";
+
 /// The end of the run of a function rule: the `chsub` id, the number of the run, its use and its decision.
 type RuleEnd = (String, u64, RuleUse, Result<bool, ErrorBody>);
 
 /// A `chsub` whose function rule runs (spec 9.2 step 1).
 struct PendingChannel {
-    /// The number of its run: a decision is for the pending `chsub` of its id and number only, never for a later
-    /// `chsub` that took the same id after a `chunsub`.
-    run: u64,
-    /// Cancels the run at a `chunsub` of the id.
-    abort: tokio::task::AbortHandle,
+    /// Its run: a decision is for the pending `chsub` of its id and number only, never for a later `chsub` that took the
+    /// same id after a `chunsub`. The drop (at a `chunsub` of the id) cancels the run.
+    rule: RuleRun,
     def: ChannelDef,
     key: Option<String>,
 }
@@ -2869,7 +2871,7 @@ impl Connection {
                 let Some((run, abort)) = self.start_rule(&id, &def.name, key.clone(), RuleUse::Subscribe) else {
                     return Connection::channel_refusal(id, "not_allowed", "the user may not subscribe to this channel");
                 };
-                self.pending_channels.insert(id, PendingChannel { run, abort, def, key });
+                self.pending_channels.insert(id, PendingChannel { rule: RuleRun::new(run, abort), def, key });
                 Vec::new()
             }
         }
@@ -2989,7 +2991,7 @@ impl Connection {
         // The number guards a narrow window: the run ended but was not yet joined when a `chunsub` came (its abort then
         // does nothing) and a new `chsub` took the same id. This decision is of the old run; it must not answer the new one.
         let (id, pending) = match self.pending_channels.entry(id) {
-            std::collections::hash_map::Entry::Occupied(entry) if entry.get().run == run => entry.remove_entry(),
+            std::collections::hash_map::Entry::Occupied(entry) if entry.get().rule.run == run => entry.remove_entry(),
             _ => return Vec::new(),
         };
         if passes {
@@ -3042,6 +3044,7 @@ impl Connection {
         let user = session.user.clone();
         let now = self.hub.bucket_time();
         let default_bytes = self.hub.limits.channel_message_bytes;
+        let default_rate = self.hub.limits.channel_publish_per_second;
         let Some(subscription) = self.channel_subs.get_mut(&id) else {
             return Connection::channel_refusal(id, "not_subscribed", "the id is not a live channel subscription");
         };
@@ -3053,9 +3056,12 @@ impl Connection {
             return Connection::channel_refusal(id, "message_too_large", &message);
         }
         if !subscription.bucket.try_take(now) {
-            let message = "the subscription published more messages than the channel allows; send fewer";
-            return Connection::channel_refusal(id, "rate_limited", message);
+            return Connection::channel_refusal(id, "rate_limited", PUBLISH_RATE_MESSAGE);
         }
+        // The wait list of a function rule holds at most the burst of the bucket (two times the rate), also when the rule
+        // runs long and the bucket fills again meanwhile.
+        let rate = subscription.def.publish_per_second.unwrap_or(default_rate);
+        let wait_bound = usize::try_from(rate.saturating_mul(2)).unwrap_or(usize::MAX);
         match subscription.def.publish.clone() {
             None => Connection::publish_refused(id),
             Some(ChannelRule::SignedIn) => {
@@ -3081,6 +3087,9 @@ impl Connection {
                     Vec::new()
                 }
                 PublishState::Refused => Connection::publish_refused(id),
+                PublishState::Deciding(_, waiting) if waiting.len() >= wait_bound => {
+                    Connection::channel_refusal(id, "rate_limited", PUBLISH_RATE_MESSAGE)
+                }
                 PublishState::Deciding(_, waiting) => {
                     waiting.push_back(data);
                     Vec::new()
@@ -3109,12 +3118,11 @@ impl Connection {
     }
 
     /// A `chunsub`: ends the channel subscription `id` (its drop removes it from the hub's table and cancels a run of its
-    /// `publish` rule), or cancels the run of its `subscribe` rule. An unknown id is ignored, as at `unsub`.
+    /// `publish` rule), or cancels the run of its `subscribe` rule (the drop of its `RuleRun`). An unknown id is ignored,
+    /// as at `unsub`.
     fn channel_unsubscribe(&mut self, id: &str) {
         self.channel_subs.remove(id);
-        if let Some(pending) = self.pending_channels.remove(id) {
-            pending.abort.abort();
-        }
+        self.pending_channels.remove(id);
     }
 
     /// The refusal of a `chsub` or a `chpub` as an `error` with the frame's id.

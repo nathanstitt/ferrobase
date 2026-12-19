@@ -2125,15 +2125,6 @@ impl Client {
         self.socket.send(Message::text(text)).await.unwrap();
     }
 
-    /// Sends `messages` as text frames with one flush at the end, so that they go out in one write: the server reads them
-    /// together and handles them one after the other, before work that waits behind its socket in the turn of its loop.
-    pub async fn send_together(&mut self, messages: &[Value]) {
-        for message in messages {
-            self.socket.feed(Message::text(message.to_string())).await.unwrap();
-        }
-        self.socket.flush().await.unwrap();
-    }
-
     /// Sends a close frame with no code: the client closes the connection.
     pub async fn send_close(&mut self) {
         self.socket.send(Message::Close(None)).await.unwrap();

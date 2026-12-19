@@ -4,6 +4,11 @@
 //! subscription, the checks of `chpub` (the size, the rate, the `publish` rule, the `from` stamp), and the bounded queue
 //! with `chgap`. Each refusal has a twin that passes. No test waits on time: a test waits on a frame, on a gate or on an
 //! event of the hub, and the time of `at` and of the publish buckets is the hub's `TestClock`.
+//!
+//! Q1, Q2 and `a_refused_publish_rule_holds` need two properties for their exact frame order: the `current_thread`
+//! runtime of `#[tokio::test]` (a burst of `Hub::publish` calls from the test ends before a connection task runs), and the
+//! `biased` arm order of `serve` (the commits and the rule decisions before the channel queue, plan ruling 9). A test here
+//! that changes to `flavor = "multi_thread"`, or a change of that arm order, must change these tests too.
 use std::{sync::Arc, time::Duration};
 
 use ferrobase_data::CollectionName;
@@ -486,9 +491,11 @@ async fn keys_do_not_mix() {
 }
 
 /// A message in the queue of a subscription that ends before the connection sends it is dropped, also when a new
-/// subscription of another key takes the same id in between: the message of the key a never reaches the key b. The three
-/// frames go out in one write, so the connection handles all three before it takes its queue (the queue's arm is the
-/// last of its loop).
+/// subscription of another key takes the same id in between: the message of the key a never reaches the key b.
+///
+/// The order is made by events: while a `sub` waits for a held permit, the connection is busy and queues the three
+/// frames (the `pong` of a `ping` shows that it read them). When the permit comes, the connection handles the queued
+/// frames one after the other with no turn of its `select!`, so its channel queue is taken only after the `chsub`.
 #[tokio::test]
 async fn an_ended_subscription_gets_no_queued_message() {
     let channels = channels();
@@ -496,7 +503,15 @@ async fn an_ended_subscription_gets_no_queued_message() {
     let server = serve_at(&channels, &TestClock::at(AT)).await;
     let mut client = subscriber(&server, "alice", "h1", "notes.talk:a").await;
     assert_eq!(subscribe(&mut client, "h2", "notes.talk:a").await, ready("h2"));
-    client.send_together(&[chpub("h2", json!("for a")), json!({"t": "chunsub", "id": "h1"}), chsub("h1", "notes.talk:b")]).await;
+    let permits = server.hub.hold_sub_permits().await;
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
+    for frame in [chpub("h2", json!("for a")), json!({"t": "chunsub", "id": "h1"}), chsub("h1", "notes.talk:b")] {
+        client.send(frame).await;
+    }
+    // A busy connection answers a `ping` at once: the frames before it are in its queue.
+    client.expect_nothing_before_pong().await;
+    drop(permits);
+    assert_eq!(client.next().await["t"], "snapshot");
     assert_eq!(client.next().await, ready("h1"));
     client.expect_nothing_before_pong().await;
     // The twin: a message of the key b reaches the new subscription.
@@ -644,6 +659,37 @@ async fn a_publish_function_rule_keeps_order() {
     assert_eq!(bob.next().await, chmsg("h1", json!(4), Some(&alice_id), AT));
     let decision = FakeDecision { channel: "notes.ask".into(), key: None, rule: RuleUse::Publish, user: alice_id.clone() };
     assert_eq!(channels.decisions(), vec![decision]);
+}
+
+/// The wait list of a `publish` function rule holds at most two times the publish rate, also when the bucket fills again
+/// while the rule runs: then the `chpub` is `rate_limited`. The twin: a frame that fits waits and goes out.
+#[tokio::test]
+async fn the_wait_list_of_a_publish_rule_is_bounded() {
+    let channels = channels();
+    channels.define(ChannelDef { publish_per_second: Some(2), ..talk("notes.ask", Some(ChannelRule::Function)) });
+    channels.answer("notes.ask", Ok(true));
+    let gate = channels.gate("notes.ask");
+    let clock = TestClock::at(AT);
+    let server = serve_at(&channels, &clock).await;
+    let alice_id = test_id("alice");
+    let mut alice = subscriber(&server, "alice", "h1", "notes.ask").await;
+    let mut bob = subscriber(&server, "bob", "h1", "notes.ask").await;
+    for n in 1..=3 {
+        alice.send(chpub("h1", json!(n))).await;
+    }
+    gate.wait_reached(1).await;
+    // One second gives the bucket two tokens: the fourth fits the list (4 = 2 x 2), the fifth does not.
+    clock.advance(Duration::from_secs(1));
+    alice.send(chpub("h1", json!(4))).await;
+    alice.expect_nothing_before_pong().await;
+    alice.send(chpub("h1", json!(5))).await;
+    assert_eq!(refusal(&answer_before_pong(&mut alice).await, "h1"), "rate_limited");
+    gate.open();
+    // They go out at the decision, after the second of the clock.
+    for n in 1..=4 {
+        assert_eq!(bob.next().await, chmsg("h1", json!(n), Some(&alice_id), AT + 1000));
+    }
+    bob.expect_nothing_before_pong().await;
 }
 
 /// A `publish` function rule that refuses (`false` or an error) refuses the `chpub` frames that waited for it and each
