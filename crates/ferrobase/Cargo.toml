@@ -233,6 +233,8 @@ ferrobase-packages = { path = "../ferrobase-packages", features = ["test-support
 # `tests/convert_worker.rs`: the test documents are made by the writers of omnidoc.
 omnidoc-docx.workspace = true
 omnidoc-xlsx.workspace = true
+# `tests/convert.rs`: the zip bomb is made by the zip writer of omnidoc.
+omnidoc-zip.workspace = true
 # The tests of the development CA verify a chain with the CA as the only trust anchor.
 rustls-webpki.workspace = true
 # The paused clock of tokio: the test of the handshake limit of the TLS listener, and the unit tests of the body limits

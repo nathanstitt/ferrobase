@@ -178,7 +178,13 @@ mod linux {
                 counter += 1;
                 match step.code {
                     // `seccomp_data`: the number is at 0, the arch at 4; no rule reads another field.
-                    BPF_LD_W_ABS => accumulator = if step.k == 0 { nr } else { arch },
+                    BPF_LD_W_ABS => {
+                        accumulator = match step.k {
+                            0 => nr,
+                            4 => arch,
+                            other => panic!("the program reads the field at offset {other}, which the test does not know"),
+                        };
+                    }
                     BPF_JEQ_K | BPF_JGT_K | BPF_JGE_K => {
                         let hit = match step.code {
                             BPF_JEQ_K => accumulator == step.k,

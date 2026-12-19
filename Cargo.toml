@@ -83,9 +83,13 @@ tempfile = "3"
 omnidoc = { git = "https://github.com/nathanstitt/omnidoc", rev = "370e465b25368d55779c4b9b9f88bc5fc99d1c7d" }
 omnidoc-docx = { git = "https://github.com/nathanstitt/omnidoc", rev = "370e465b25368d55779c4b9b9f88bc5fc99d1c7d" }
 omnidoc-xlsx = { git = "https://github.com/nathanstitt/omnidoc", rev = "370e465b25368d55779c4b9b9f88bc5fc99d1c7d" }
+# The ZIP writer of omnidoc: the tests of `ferrobase` make a zip bomb with it (the workspace has no other zip writer).
+omnidoc-zip = { git = "https://github.com/nathanstitt/omnidoc", rev = "370e465b25368d55779c4b9b9f88bc5fc99d1c7d" }
 ferrobase-convert = { path = "crates/ferrobase-convert" }
 # The network filter of the convert worker (Linux only). `libc` gives the syscall numbers of the filter, as constants.
-seccompiler = "0.5.0"
+# Pinned: `sandbox::refuse_x32` inserts instructions into the program that this version builds, so it depends on the
+# layout of that program (the arch check ends with the first return).
+seccompiler = "=0.5.0"
 libc = "=0.2.191"
 # The type of an uploaded file from its first bytes (part 1e-2, spec section 6.1). In Cargo.lock already.
 infer = { version = "=0.22.0", default-features = false }

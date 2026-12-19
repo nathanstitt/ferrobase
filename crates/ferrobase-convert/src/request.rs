@@ -84,6 +84,29 @@ pub enum Op {
         /// The port of the listener on the loopback address.
         port: u16,
     },
+    /// Test operation: read one byte from stdin (the gate, which the service opens for the test), then answer.
+    #[cfg(feature = "test-support")]
+    #[serde(rename = "test.gate")]
+    TestGate,
+    /// Test operation: write a broken answer, a frame length of `length` and `body` bytes after it, then exit.
+    #[cfg(feature = "test-support")]
+    #[serde(rename = "test.badframe")]
+    TestBadFrame {
+        /// The length that the frame gives.
+        length: u64,
+        /// The number of bytes that follow the length.
+        body: u64,
+    },
+    /// Test operation: write `header` as the answer header frame, then `data` as a data frame when it is given, then
+    /// exit. The service gets an answer that the worker would never write.
+    #[cfg(feature = "test-support")]
+    #[serde(rename = "test.answer")]
+    TestAnswer {
+        /// The raw header.
+        header: String,
+        /// The raw data frame.
+        data: Option<String>,
+    },
     /// Test operation: abort the process.
     #[cfg(feature = "test-support")]
     #[serde(rename = "test.crash")]
@@ -192,5 +215,20 @@ mod tests {
         assert_eq!(serde_json::from_str::<Answer>(json).unwrap(), answer);
         let failed = serde_json::to_string(&WorkerError::Failed { message: "x".into() }).unwrap();
         assert_eq!(failed, r#"{"kind":"failed","message":"x"}"#);
+    }
+
+    // The answer comes from a worker that has read a hostile file, so a field that the service does not know is refused.
+    #[test]
+    fn an_answer_with_an_unknown_field_is_refused() {
+        let base = r#"{"ok":true,"warnings":[],"error":null,"hasData":true"#;
+        assert!(serde_json::from_str::<Answer>(&format!("{base}}}")).is_ok(), "the twin passes");
+        assert!(serde_json::from_str::<Answer>(&format!("{base},\"extra\":1}}")).is_err());
+    }
+
+    #[test]
+    fn a_worker_error_with_an_unknown_field_is_refused() {
+        assert!(serde_json::from_str::<WorkerError>(r#"{"kind":"failed","message":"x"}"#).is_ok(), "the twin passes");
+        assert!(serde_json::from_str::<WorkerError>(r#"{"kind":"failed","message":"x","extra":1}"#).is_err());
+        assert!(serde_json::from_str::<WorkerError>(r#"{"kind":"other","message":"x"}"#).is_err());
     }
 }

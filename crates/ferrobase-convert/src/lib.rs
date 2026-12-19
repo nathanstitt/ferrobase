@@ -3,4 +3,5 @@
 pub mod frame;
 pub mod request;
 pub mod sandbox;
+pub mod service;
 pub mod worker;

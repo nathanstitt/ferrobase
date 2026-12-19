@@ -61,7 +61,9 @@ pub fn run() -> ExitCode {
         eprintln!("error: the degradation collector did not start");
         return ExitCode::from(EXIT_COLLECTOR);
     }
-    let reply = match read_request(&mut std::io::stdin().lock()) {
+    // A statement of its own: the lock of stdin ends here, so that an operation can read stdin again (`test.gate`).
+    let request = read_request(&mut std::io::stdin().lock());
+    let reply = match request {
         Ok((request, data)) => handle(request.op, data),
         Err(error) => Err(error),
     };
@@ -235,9 +237,43 @@ mod test_ops {
             Op::TestEnv => env_names(),
             Op::TestLimits => limits(),
             Op::TestConnect { port } => connect(port),
+            Op::TestGate => gate(),
+            Op::TestBadFrame { length, body } => bad_frame(length, body),
+            Op::TestAnswer { header, data } => raw_answer(&header, data.as_deref()),
             Op::TestCrash => std::process::abort(),
             _ => Err(failed("not a test operation")),
         }
+    }
+
+    /// Wait for one byte on stdin, which the service writes when the test opens its gate.
+    fn gate() -> Result<Vec<u8>, WorkerError> {
+        use std::io::Read;
+        let mut byte = [0u8; 1];
+        std::io::stdin().lock().read_exact(&mut byte).map_err(|error| failed(&error.to_string()))?;
+        Ok(b"gate".to_vec())
+    }
+
+    /// An answer of the test's own: the header frame and the data frame as given. The process exits here.
+    fn raw_answer(header: &str, data: Option<&str>) -> Result<Vec<u8>, WorkerError> {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        let mut written = super::write_frame(&mut out, header.as_bytes());
+        if let Some(data) = data {
+            written = written.and_then(|()| super::write_frame(&mut out, data.as_bytes()));
+        }
+        let flushed = written.is_ok() && out.flush().is_ok();
+        std::process::exit(i32::from(!flushed))
+    }
+
+    /// A hostile answer: a frame length, `body` bytes, and no valid answer. The process exits here.
+    fn bad_frame(length: u64, body: u64) -> Result<Vec<u8>, WorkerError> {
+        use std::io::{Read, Write};
+        let mut out = std::io::stdout().lock();
+        let written = out
+            .write_all(&length.to_be_bytes())
+            .and_then(|()| std::io::copy(&mut std::io::repeat(b'x').take(body), &mut out).map(|_| ()))
+            .and_then(|()| out.flush());
+        std::process::exit(i32::from(written.is_err()))
     }
 
     /// Allocate and touch each byte, so that the pages are really mapped. A refused allocation is an answer.

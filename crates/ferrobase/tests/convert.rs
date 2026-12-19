@@ -1,0 +1,231 @@
+//! The convert service: its places, its wait, its wall-time kill, and its map of failures. Each test starts the
+//! worker of this crate's binary through `Convert`, as the server does.
+use ferrobase_convert::frame::{FrameError, MAX_INPUT_BYTES};
+use ferrobase_convert::request::Op;
+use ferrobase_convert::service::{Cause, Convert, ConvertError, ConvertSettings, WorkerCommand};
+use ferrobase_sync::test_support::HANG_GUARD;
+use std::ffi::OsString;
+use std::future::Future;
+use std::time::Duration;
+
+fn worker() -> WorkerCommand {
+    WorkerCommand { program: env!("CARGO_BIN_EXE_ferrobase").into(), args: vec![OsString::from("convert-worker")] }
+}
+
+/// The settings of a test: the defaults, with `HANG_GUARD` as the wall time, so that a worker that ought to have ended
+/// is killed there and the test fails on its assertion.
+fn settings() -> ConvertSettings {
+    ConvertSettings { timeout: HANG_GUARD, ..ConvertSettings::default() }
+}
+
+fn service() -> Convert {
+    Convert::new(settings(), worker())
+}
+
+/// A bound on a step that must end; it is passed only on a failure path.
+async fn guarded<T>(step: impl Future<Output = T>) -> T {
+    tokio::time::timeout(HANG_GUARD, step).await.expect("the step ends within HANG_GUARD")
+}
+
+fn hello_docx() -> Vec<u8> {
+    use omnidoc_docx::{Block, Document, ParaChild, Paragraph, Run, RunContent};
+    let run = Run { props: Default::default(), content: RunContent::Text("Hello".to_string()), kept: None };
+    let paragraph = Paragraph { props: Default::default(), content: vec![ParaChild::Run(run)], kept: None };
+    let document = Document { body: vec![Block::Paragraph(paragraph)], ..Document::default() };
+    document.to_bytes().expect("the document is written")
+}
+
+/// C1 and C2 through the service.
+async fn file_and_text(convert: &Convert) {
+    let pdf = convert.file(hello_docx(), "docx", "pdf").await.expect("the docx converts to pdf");
+    assert!(pdf.bytes.starts_with(b"%PDF-"));
+    let text = convert.text(hello_docx(), "docx").await.expect("the text of the docx");
+    assert!(text.text.contains("Hello"), "text: {:?}", text.text);
+}
+
+// K0
+#[tokio::test]
+async fn file_and_text_through_the_service() {
+    let convert = service();
+    file_and_text(&convert).await;
+    assert_eq!(convert.live_children(), 0);
+}
+
+/// A docx whose `word/document.xml` is 1 GiB of one fixed paragraph, deflated by the zip writer of omnidoc.
+fn zip_bomb() -> Vec<u8> {
+    const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    const PARAGRAPH: &[u8] = b"<w:p><w:r><w:t>bomb</w:t></w:r></w:p>";
+    let head = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="{W}"><w:body>"#);
+    let tail = b"</w:body></w:document>";
+    let size = 1usize << 30;
+    let mut document = Vec::with_capacity(size + tail.len() + PARAGRAPH.len());
+    document.extend_from_slice(head.as_bytes());
+    while document.len() < size {
+        document.extend_from_slice(PARAGRAPH);
+    }
+    document.extend_from_slice(tail);
+    let content_types = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let (time, date) = omnidoc_zip::dos_time(2026, 12, 19, 0, 0, 0);
+    let mut writer = omnidoc_zip::Writer::new();
+    writer.add_deflated(b"[Content_Types].xml", content_types, time, date).expect("the entry is added");
+    writer.add_deflated(b"_rels/.rels", rels, time, date).expect("the entry is added");
+    writer.add_deflated(b"word/document.xml", &document, time, date).expect("the entry is added");
+    drop(document);
+    writer.finish().expect("the archive is written")
+}
+
+// K1
+#[tokio::test]
+async fn a_zip_bomb_is_convert_failed() {
+    let bomb = zip_bomb();
+    assert!(bomb.len() < 64 << 20, "the bomb is small: {} bytes", bomb.len());
+    let convert = service();
+    let result = convert.text(bomb, "docx").await;
+    assert!(matches!(result, Err(ConvertError::Failed)), "result: {result:?}");
+    // The twin: the service is still good for a later call.
+    file_and_text(&convert).await;
+}
+
+// K2. The two places are held by `test.gate` workers, which answer only when the test opens the gate (the choice of
+// the gate over a small wall time: the third call is then `Busy` by an event, not by a race of two times).
+#[tokio::test]
+async fn three_calls_with_two_workers() {
+    let convert = Convert::new(ConvertSettings { workers: 2, wait: Duration::from_millis(50), ..settings() }, worker());
+    let mut running = convert.running_workers();
+    let third = async {
+        guarded(running.wait_for(|count| *count == 2)).await.expect("the count of running workers is kept");
+        let busy = convert.run_test_op(Op::TestEnv).await;
+        convert.open_gate();
+        busy
+    };
+    let (first, second, busy) = tokio::join!(convert.run_test_op(Op::TestGate), convert.run_test_op(Op::TestGate), third);
+    assert!(matches!(busy, Err(Cause::Busy)), "the third call: {busy:?}");
+    assert_eq!(ConvertError::from(busy.unwrap_err()).code(), "server_busy");
+    for gate in [first, second] {
+        assert_eq!(gate.expect("the gate worker answers").bytes, b"gate");
+    }
+    // The twin: with the places free, a new call passes.
+    assert!(convert.run_test_op(Op::TestEnv).await.is_ok());
+    assert_eq!(*convert.running_workers().borrow(), 0);
+}
+
+// K3
+#[tokio::test]
+async fn a_hang_is_killed_at_the_wall_time() {
+    let convert = Convert::new(ConvertSettings { timeout: Duration::from_secs(3), ..settings() }, worker());
+    let hang = guarded(convert.run_test_op(Op::TestHang)).await;
+    assert!(matches!(hang, Err(Cause::Timeout)), "result: {hang:?}");
+    assert_eq!(ConvertError::from(hang.unwrap_err()).code(), "convert_failed");
+    // The worker was reaped before the call returned: no zombie.
+    assert_eq!(convert.live_children(), 0);
+    // The twin: a worker that answers within the same wall time is not killed.
+    let env = convert.run_test_op(Op::TestEnv).await;
+    assert!(env.is_ok(), "result: {:?}", env.map(|_| ()));
+}
+
+// K4
+#[tokio::test]
+async fn a_broken_answer_is_convert_failed() {
+    let convert = service();
+    let crash = guarded(convert.run_test_op(Op::TestCrash)).await;
+    assert!(matches!(crash, Err(Cause::Frame(FrameError::Closed))), "result: {crash:?}");
+    assert_eq!(ConvertError::from(crash.unwrap_err()).code(), "convert_failed");
+    // A length that no buffer can hold, and a length over the header limit with its bytes: each header is refused
+    // before it is read (the call returns, with no allocation of the length).
+    for (length, body) in [(u64::MAX, 0), (1 << 20, 1 << 20)] {
+        let bad = guarded(convert.run_test_op(Op::TestBadFrame { length, body })).await;
+        assert!(matches!(bad, Err(Cause::Frame(FrameError::TooLong { .. }))), "length {length}: {bad:?}");
+    }
+    assert_eq!(convert.live_children(), 0);
+    // The twin: a whole answer passes.
+    assert!(convert.run_test_op(Op::TestEnv).await.is_ok());
+}
+
+fn raw_answer(header: &str, data: Option<&str>) -> Op {
+    Op::TestAnswer { header: header.to_string(), data: data.map(str::to_string) }
+}
+
+// K4: the answer comes from a worker that has read a hostile file, so its fields must agree.
+#[tokio::test]
+async fn an_inconsistent_answer_is_convert_failed() {
+    let convert = service();
+    let error = r#"{"kind":"failed","message":"x"}"#;
+    let inconsistent = [
+        (format!(r#"{{"ok":true,"warnings":[],"error":{error},"hasData":true}}"#), Some("data")),
+        (r#"{"ok":true,"warnings":[],"error":null,"hasData":false}"#.to_string(), None),
+        (r#"{"ok":false,"warnings":[],"error":null,"hasData":false}"#.to_string(), None),
+        (format!(r#"{{"ok":false,"warnings":[],"error":{error},"hasData":true}}"#), Some("data")),
+    ];
+    for (header, data) in &inconsistent {
+        let result = guarded(convert.run_test_op(raw_answer(header, *data))).await;
+        assert!(matches!(result, Err(Cause::Inconsistent)), "{header}: {result:?}");
+    }
+    let bad = guarded(convert.run_test_op(raw_answer(r#"{"ok":true,"warnings":[],"hasData":true,"extra":1}"#, Some("d")))).await;
+    assert!(matches!(bad, Err(Cause::BadHeader)), "result: {bad:?}");
+    // The twins: a consistent good answer and a consistent failed one.
+    let good = guarded(convert.run_test_op(raw_answer(r#"{"ok":true,"warnings":[],"error":null,"hasData":true}"#, Some("data"))));
+    assert_eq!(good.await.expect("a consistent answer passes").bytes, b"data");
+    let failed = format!(r#"{{"ok":false,"warnings":[],"error":{error},"hasData":false}}"#);
+    let failed = guarded(convert.run_test_op(raw_answer(&failed, None))).await;
+    assert!(matches!(failed, Err(Cause::Worker(ref message)) if message == "x"), "result: {failed:?}");
+}
+
+// K5
+#[tokio::test]
+async fn unsupported_format_keeps_its_code() {
+    let convert = service();
+    for (from, to) in [("abc", "pdf"), ("docx", "abc")] {
+        let error = convert.file(hello_docx(), from, to).await.expect_err("the format is refused");
+        assert!(matches!(error, ConvertError::UnsupportedFormat(_)), "{from} to {to}: {error:?}");
+        assert_eq!(error.code(), "unsupported_format");
+    }
+    let error = convert.text(hello_docx(), "abc").await.expect_err("the format is refused");
+    assert_eq!(error.code(), "unsupported_format");
+    // The twin: a supported pair passes.
+    assert!(convert.file(hello_docx(), "docx", "pdf").await.is_ok());
+}
+
+// K6
+#[tokio::test]
+async fn the_service_spawn_has_no_env_and_three_descriptors() {
+    let convert = service();
+    let fds = convert.run_test_op(Op::TestFds).await.expect("the descriptors are listed");
+    let listed: Vec<u64> = serde_json::from_slice(&fds.bytes).expect("the descriptors are a JSON list");
+    assert_eq!(listed, [0, 1, 2]);
+    let env = convert.run_test_op(Op::TestEnv).await.expect("the names are listed");
+    let names: Vec<String> = serde_json::from_slice(&env.bytes).expect("the names are a JSON list");
+    // The system, not the service, adds this one to each macOS process that links CoreFoundation.
+    let names: Vec<&str> =
+        names.iter().map(String::as_str).filter(|name| !(cfg!(target_os = "macos") && *name == "__CF_USER_TEXT_ENCODING")).collect();
+    assert_eq!(names, ["TMPDIR"], "only the private directory is set");
+    // The twin: the process of the test has variables, which the worker does not get.
+    assert!(std::env::vars_os().count() > 0);
+}
+
+// K7
+#[tokio::test]
+async fn too_large_input_is_refused_early() {
+    // One place, held by a gate worker: a call that took a place first would be `Busy`, not `TooLarge`.
+    let convert = Convert::new(ConvertSettings { workers: 1, wait: Duration::from_millis(50), ..settings() }, worker());
+    let mut running = convert.running_workers();
+    let refusals = async {
+        guarded(running.wait_for(|count| *count == 1)).await.expect("the count of running workers is kept");
+        let too_large = usize::try_from(MAX_INPUT_BYTES + 1).expect("the limit fits in usize");
+        let file = convert.file(vec![0; too_large], "docx", "pdf").await;
+        let text = convert.text(vec![0; too_large], "docx").await;
+        let busy = convert.file(hello_docx(), "docx", "pdf").await;
+        convert.open_gate();
+        (file, text, busy)
+    };
+    let (gate, (file, text, busy)) = tokio::join!(convert.run_test_op(Op::TestGate), refusals);
+    assert!(gate.is_ok(), "gate: {gate:?}");
+    let (file, text) = (file.map(|_| ()), text.map(|_| ()));
+    for result in [&file, &text] {
+        assert!(matches!(result, Err(ConvertError::TooLarge)), "result: {result:?}");
+    }
+    assert_eq!(file.unwrap_err().code(), "convert_failed");
+    assert!(matches!(busy, Err(ConvertError::Busy)), "a normal input waits for the place: {busy:?}");
+    // The twin: an input at the size of a document passes.
+    assert!(convert.file(hello_docx(), "docx", "pdf").await.is_ok());
+}
