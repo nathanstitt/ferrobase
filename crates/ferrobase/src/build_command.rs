@@ -55,7 +55,7 @@ pub struct BuildArgs {
     /// The React Compiler cache directory (`--cache`); none means no cache.
     pub cache: Option<PathBuf>,
     /// The limit of the check load of the server code in one runtime (`--runtime-load-limit-ms`, as `serve`); none
-    /// means the default of `serverCode.runtimeLoadLimitMs` (5 s).
+    /// means the default of `serverCode.runtimeLoadLimitMs`.
     pub runtime_load_limit: Option<Duration>,
 }
 

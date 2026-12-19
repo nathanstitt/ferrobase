@@ -81,6 +81,21 @@ pub fn start_counted(code: &str, kind: RuntimeKind, timer: Arc<dyn HookTimer>, c
     }
 }
 
+/// Starts a shared thread for `code` (whose registration 0 is a job) and runs that job once, so that the job loads
+/// the bundle again in a runtime of its own. Gives the raw table of the first load (the table of the thread) and the
+/// end of the call. `__test.loads()` is 1 in the first load and 2 in the load of the call: a value that the code
+/// makes from it differs in the two loads by construction, so the end is `registration_differs` when the table holds it.
+pub fn call_runtime_end(code: &str) -> (Vec<ferrobase_js::RawRegistration>, CallEnd) {
+    let timer = TestTimer::new();
+    let (thread, raw) = match RuntimeThread::start_kind(&bundle(code), &RuntimeSettings::default(), shared(), timer.clone()) {
+        Ok(started) => started,
+        Err(error) => panic!("the runtime thread did not start: {error}"),
+    };
+    let mut driver = Driver::new(timer);
+    driver.begin(&thread, 1, job(0));
+    (raw, driver.run(1))
+}
+
 /// The input of a call: an empty context object.
 pub const NO_INPUT: &str = "{}";
 

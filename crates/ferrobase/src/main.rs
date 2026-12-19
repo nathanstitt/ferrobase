@@ -71,8 +71,9 @@ enum Command {
         /// relative path starts at the current directory, not at --app.
         #[arg(long, value_name = "DIR")]
         cache: Option<PathBuf>,
-        /// The limit of the check load of the server code in one runtime, in ms (default 5000), as the flag of
-        /// `serve`. A test setup on a loaded machine can give a larger value.
+        /// The limit of the check load of the server code in one runtime, in ms, as the flag of `serve`. Without it,
+        /// the default of the setting serverCode.runtimeLoadLimitMs applies. A test setup on a loaded machine can
+        /// give a larger value.
         #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1..))]
         runtime_load_limit_ms: Option<u64>,
     },

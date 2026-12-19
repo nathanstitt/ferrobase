@@ -1529,7 +1529,7 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
 /// session, and one shared thread: two loads, so that `registration_differs` has two tables to compare. The check runs
 /// no write; it has one server session all the same, because the pool refuses a bundle with jobs or `after` hooks and
 /// none (review 8 of 3a, item 3). `load_limit` is the limit of the load in one runtime (`--runtime-load-limit-ms`);
-/// `None` is the default of `serverCode.runtimeLoadLimitMs` (5 s).
+/// `None` is the default of `serverCode.runtimeLoadLimitMs`.
 ///
 /// # Errors
 ///

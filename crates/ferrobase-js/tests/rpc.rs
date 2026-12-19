@@ -843,14 +843,22 @@ fn an_unknown_name_is_not_found() {
     assert!(server.pool.find_function("other.add").is_none());
 }
 
-/// Two loads of a pool that differ only in the scope of a function are `registration_differs`: the compare of the
-/// tables covers the scope, which decides who may call the function. Each load gives another scope text.
+/// Two loads that differ only in the scope of a function are `registration_differs`: the compare of the tables covers
+/// the scope, which decides who may call the function. The scope text has a random part in a band that
+/// `__test.loads()` sets (1 in the load of the thread, 2 in the load of the call), so the two texts differ by
+/// construction. The loads of a pool start share no state and get no input that differs, so this test uses the load of a
+/// call; the compare of the pool start (`same_table`) has the deterministic `scope` case of RT9 in `pool.rs`.
 #[test]
 fn two_loads_that_differ_only_in_a_scope_are_registration_differs() {
-    let code = format!("{PRELUDE}rpc.define('notes.add', () => 1, {{ scope: String(Math.floor(Math.random() * 1e15)) }})\n");
-    match Pool::start_with_timer(bundle(&code), Arc::new(schema()), settings(), TestTimer::held()) {
-        Err(ferrobase_js::PoolError::Load(LoadError::RegistrationDiffers)) => {}
-        Err(other) => panic!("expected registration_differs, got {other}"),
-        Ok(_) => panic!("the pool started with two different tables"),
-    }
+    let code = format!(
+        "{PRELUDE}jobs.define('probe', () => 1)\n\
+         rpc.define('notes.add', () => 1, {{ scope: String(__test.loads() * 1000 + Math.floor(Math.random() * 1000)) }})\n"
+    );
+    let (raw, end) = support::call_runtime_end(&code);
+    let drawn = raw.iter().find_map(|registration| registration.scope.clone()).unwrap_or_default();
+    assert_eq!(
+        end,
+        ferrobase_js::CallEnd::LoadFailed("registration_differs".to_string()),
+        "the scope of the thread: {drawn}; the call load draws a scope in [2000, 3000)"
+    );
 }

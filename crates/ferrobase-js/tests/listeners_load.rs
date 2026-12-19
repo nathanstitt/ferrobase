@@ -2,7 +2,8 @@
 //! the `listen` grant of the bundle at the start and at a swap (`capability_missing`), the load only, and the table hash.
 //!
 //! Test rules: no sleep, no time bound. A test waits on the load, the swap or an answer (`HANG_GUARD` is a failure path
-//! only). `registration_differs` uses `Math.random()` in an option: two loads give two other values.
+//! only). `registration_differs` uses `Math.random()` in an option, in a band that `__test.loads()` sets: the load of a
+//! call and the load of its thread give two other values by construction.
 #[allow(dead_code, reason = "each test binary uses a part of the support module")]
 mod support;
 
@@ -286,12 +287,19 @@ fn the_hash_covers_a_listener() {
     let same = start(&with_idle(1000), &["hello"]).table_hash_for_tests();
     assert_ne!(first, other);
     assert_eq!(first, same);
-    // A whole number of ms in the range: each value is a valid option, so only the compare of the tables refuses. Two
-    // loads give the same value with a chance of about 1 in 3.6 million.
-    let random = "listeners.define('notes.hello', { port: 7000, idleMs: 1000 + Math.floor(Math.random() * 3599001), onFrame() {} })\n";
-    match start_bundle(granted(random, &["hello"])) {
-        Err(PoolError::Load(LoadError::RegistrationDiffers)) => {}
-        Err(other) => panic!("expected registration_differs, got {other}"),
-        Ok(_) => panic!("the pool started with two different tables"),
-    }
+    // `idleMs` from `Math.random()`: the load of a call gives another value than the load of the thread, so the call
+    // ends with `registration_differs`. The loads run in runtimes that share no state, so the difference comes from
+    // `__test.loads()` (1, then 2): the value is in the band 1000 * (1 + loads) + [0, 1000), and the two bands do not
+    // overlap. The random part stays in each band.
+    let random = format!(
+        "{PRELUDE}jobs.define('probe', () => 1)\n\
+         listeners.define('notes.hello', {{ port: 7000, idleMs: 1000 * (1 + __test.loads()) + Math.floor(Math.random() * 1000), onFrame() {{}} }})\n"
+    );
+    let (raw, end) = support::call_runtime_end(&random);
+    let drawn = raw.iter().find_map(|registration| registration.payload.clone()).unwrap_or_default();
+    assert_eq!(
+        end,
+        ferrobase_js::CallEnd::LoadFailed("registration_differs".to_string()),
+        "the options of the thread: {drawn}; the call load draws idleMs in [3000, 4000)"
+    );
 }
