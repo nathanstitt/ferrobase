@@ -1,0 +1,2 @@
+The file b.txt of the drive seed. It has two lines.
+This is the second line.

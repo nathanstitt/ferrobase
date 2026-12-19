@@ -98,7 +98,9 @@ fn a_rust_peer_has_no_types_yet() {
     let output = exit_output(command.env("RUST_LOG", "ferrobase=info"));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
-    let lines: Vec<&str> = stderr.lines().filter(|line| line.contains("types_rust_peer_later")).collect();
+    // The example's own `drive` has the Rust peer `dav` too: only the lines of `crm` count here.
+    let lines: Vec<&str> =
+        stderr.lines().filter(|line| line.contains("types_rust_peer_later") && line.contains("package=\"crm\"")).collect();
     assert_eq!(lines.len(), 1, "{stderr}");
     assert!(lines[0].contains("crm") && lines[0].contains("fbtest"), "{}", lines[0]);
 
@@ -126,7 +128,9 @@ fn a_rust_peer_gives_its_registry_types() {
     let output = exit_output(command.env("RUST_LOG", "ferrobase=info"));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
-    assert_eq!(stderr.lines().filter(|line| line.contains("types_rust_peer_later")).count(), 1, "{stderr}");
+    // The example's own `drive` has the Rust peer `dav` too: only the lines of `crm` count here.
+    let of_crm = |line: &&str| line.contains("types_rust_peer_later") && line.contains("package=\"crm\"");
+    assert_eq!(stderr.lines().filter(of_crm).count(), 1, "{stderr}");
 
     let env = read(app.path(), "packages/crm/server/ferrobase-env.d.ts");
     let comment = env.find("// The registries of the Rust package fbtest.\n").unwrap_or_else(|| panic!("no comment line:\n{env}"));

@@ -1,0 +1,200 @@
+//! The harness of the DAV tests (plan dav-2, ruling 19): a seeded copy of the example app, a `serve` on it with port 0,
+//! and a DAV client with Basic. Each `tests/dav_*.rs` file declares `mod common;` and `mod dav_support;`.
+//!
+//! Secrets: no password and no `Authorization` header goes into a panic message, a `Debug` output or the log of a test.
+use std::{io::Read as _, path::Path};
+
+use ferrobase_data::seed::{seed_row_id, seed_user_id};
+use ferrobase_sync::test_support::{Client, HANG_GUARD};
+use serde_json::Value;
+
+use crate::common::{self, PUBLIC_URL, Server, auth_json, example_copy, exit_output, ferrobase, private_dir, serve_command};
+
+/// The password of each seeded user (`example/packages/drive/seed.ts`).
+pub const SEED_PASSWORD: &str = "seed-password";
+
+/// The seed environment of the harness.
+pub const SEED_ENV: &str = "test";
+
+/// The ids that the seed gives (the same at each run, fact M10).
+pub struct Seeded {
+    /// The user `ann@example.test`.
+    pub ann: String,
+    /// The user `bob@example.test`.
+    pub bob: String,
+    /// The user `carl@example.test`.
+    pub carl: String,
+    /// Ann's root folder `Documents`.
+    pub ann_root: String,
+    /// The folder `Documents/Shared`, with a `reader` share to Bob.
+    pub shared_folder: String,
+    /// The file `Documents/Shared/a.txt`.
+    pub file_a: String,
+}
+
+impl Seeded {
+    /// The ids of the seed of `drive` in the environment [`SEED_ENV`].
+    pub fn ids() -> Seeded {
+        let row = |key: &str| seed_row_id("drive", SEED_ENV, key).unwrap_or_else(|| panic!("no seed id for the key {key}"));
+        Seeded {
+            ann: seed_user_id("ann@example.test"),
+            bob: seed_user_id("bob@example.test"),
+            carl: seed_user_id("carl@example.test"),
+            ann_root: row("documents"),
+            shared_folder: row("shared"),
+            file_a: row("a.txt"),
+        }
+    }
+}
+
+/// A seeded copy of the example app and a running `serve` (port 0) on it.
+pub struct DavApp {
+    pub app: tempfile::TempDir,
+    pub data: tempfile::TempDir,
+    pub server: Server,
+    pub seeded: Seeded,
+    /// The standard error of the seed run (its `info` lines).
+    pub seed_log: String,
+}
+
+impl DavApp {
+    /// A seeded copy and a server on it, with no setting.
+    pub fn start() -> DavApp {
+        DavApp::start_with(&[])
+    }
+
+    /// A seeded copy and a server on it, with one `--set` flag for each item of `set` (`key=value`).
+    pub fn start_with(set: &[&str]) -> DavApp {
+        let app = example_copy();
+        let data = private_dir();
+        let mut seed = ferrobase(&[
+            "seed",
+            "--data",
+            data.path().to_str().unwrap(),
+            "--app",
+            app.path().to_str().unwrap(),
+            "--env",
+            SEED_ENV,
+            "--json",
+        ]);
+        seed.env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL).env("RUST_LOG", "info");
+        let output = exit_output(&mut seed);
+        let seed_log = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "the seed of the example copy failed: {seed_log}");
+        let mut serve = serve_command(app.path(), data.path());
+        for item in set {
+            serve.args(["--set", item]);
+        }
+        let server = common::start_command(&mut serve);
+        DavApp { app, data, server, seeded: Seeded::ids(), seed_log }
+    }
+
+    /// A DAV client of the server that signs in as `user` (an email of the seed) with [`SEED_PASSWORD`].
+    pub fn client(&self, user: &str) -> DavClient {
+        DavClient { base: self.server.url.clone(), user: Some(user.to_string()), password: SEED_PASSWORD.to_string() }
+    }
+
+    /// The `writeResult` of a sync write of `ops` by the user `user_id` (the web app's path of a write).
+    pub fn sync_write(&self, user_id: &str, ops: Value) -> Value {
+        let token = access_token(self.data.path(), user_id);
+        let port = self.server.port();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async move {
+            let (mut client, ready) = Client::connect_with_token(port, &token).await;
+            assert_eq!(ready["t"], "ready", "the sync socket of {user_id} did not get ready: {ready}");
+            tokio::time::timeout(HANG_GUARD, client.write("write", ops)).await.expect("no writeResult of the write")
+        })
+    }
+
+    /// The rows of `collection` that a sync read of the user `user_id` gives (a `sub` with no filter), each a JSON
+    /// object.
+    pub fn sync_rows(&self, user_id: &str, collection: &str) -> Vec<Value> {
+        let token = access_token(self.data.path(), user_id);
+        let port = self.server.port();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async move {
+            let (mut client, ready) = Client::connect_with_token(port, &token).await;
+            assert_eq!(ready["t"], "ready", "the sync socket of {user_id} did not get ready: {ready}");
+            client.send(serde_json::json!({ "t": "sub", "id": "rows", "collection": collection, "where": null })).await;
+            tokio::time::timeout(HANG_GUARD, async {
+                loop {
+                    let message = client.next().await;
+                    if message["t"] == "snapshot" && message["sub"] == "rows" {
+                        return message["rows"].as_array().cloned().unwrap_or_default();
+                    }
+                    assert!(!(message["t"] == "error" && message["id"] == "rows"), "the sub of {collection} was refused: {message}");
+                }
+            })
+            .await
+            .expect("no snapshot of the sub")
+        })
+    }
+}
+
+/// An access token of the user `user_id`, from `ferrobase auth token` through the control socket of the server.
+fn access_token(data: &Path, user_id: &str) -> String {
+    let answer = auth_json(data, &["token", "--user", user_id], "");
+    assert_eq!(answer["ok"], true, "no token for the user {user_id}: the answer has ok {}", answer["ok"]);
+    answer["result"]["accessToken"].as_str().unwrap().to_string()
+}
+
+/// A DAV client: Basic with the seed password, `ureq` with no redirect.
+pub struct DavClient {
+    base: String,
+    user: Option<String>,
+    password: String,
+}
+
+/// The answer of one DAV request.
+pub struct DavAnswer {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl DavClient {
+    /// Sends `method` to `path` (from the root of the server) with `headers` and `body`. Each status is an answer; a
+    /// failure of the transport fails the test, with no header in the message.
+    pub fn send(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> DavAnswer {
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+        let url = format!("{}{path}", self.base);
+        let mut request = agent.request(method, &url);
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+        if let Some(user) = &self.user {
+            let pair = format!("{user}:{}", self.password);
+            request = request.set("Authorization", &format!("Basic {}", data_encoding::BASE64.encode(pair.as_bytes())));
+        }
+        let response = match request.send_bytes(body) {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+            Err(ureq::Error::Transport(transport)) => panic!("{method} {path}: no answer (transport: {})", transport.kind()),
+        };
+        let status = response.status();
+        let headers = response
+            .headers_names()
+            .into_iter()
+            .flat_map(|name| response.all(&name).into_iter().map(|value| (name.clone(), value.to_string())).collect::<Vec<_>>())
+            .collect();
+        let mut body = Vec::new();
+        response.into_reader().read_to_end(&mut body).unwrap_or_else(|error| panic!("{method} {path}: the body did not read: {error}"));
+        DavAnswer { status, headers, body }
+    }
+
+    /// The same client with no `Authorization` header.
+    pub fn anonymous(&self) -> DavClient {
+        DavClient { base: self.base.clone(), user: None, password: String::new() }
+    }
+}
+
+impl DavAnswer {
+    /// The first value of the header `name` (any case).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
+    }
+
+    /// The body as text (an XML answer).
+    pub fn xml(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
