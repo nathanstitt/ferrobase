@@ -1773,27 +1773,32 @@ async fn start(
 
     // The live generation (ruling 16 of plan 4c), before the backend: the job runner and the scheduler read its pool. The
     // facts that the backend gives (the ledger, the Rust packages) come in the full generation after the start. The pool of
-    // the start serves generation 0: its id (the pool of an operation gets the number of its generation).
-    pool.set_id(0);
-    let live = live::Live::new(live::Generation {
-        pool: pool.clone(),
-        inputs: inputs.clone(),
-        rust_routes: rust_runtime::RustRoutes::default(),
-        states: Vec::new(),
-        schema_version: schema_version.clone(),
-        build_id: build_id.clone(),
-        client_build_id: client_build_id.clone(),
-        ledger: Vec::new(),
-        base_set: base_set.clone(),
-        setting_keys: setting_keys.clone(),
-        operator: operator.clone(),
-        number: 0,
-        reloaded: false,
-        // The database is not open yet: the full generation below reads the generation of its writer.
-        write_stamp: 0,
-        handle: tokio::runtime::Handle::current(),
-        help_values: help_values.clone(),
-    });
+    // the start serves generation 0: its id (the pool of an operation gets the number of its generation). Each id also has
+    // the random id of this start, so two starts in one process do not give two pools one id (plan 9-0, Task 4).
+    let start_id = live::start_id()?;
+    pool.set_id(live::Live::pool_id_of(start_id, 0));
+    let live = live::Live::new(
+        live::Generation {
+            pool: pool.clone(),
+            inputs: inputs.clone(),
+            rust_routes: rust_runtime::RustRoutes::default(),
+            states: Vec::new(),
+            schema_version: schema_version.clone(),
+            build_id: build_id.clone(),
+            client_build_id: client_build_id.clone(),
+            ledger: Vec::new(),
+            base_set: base_set.clone(),
+            setting_keys: setting_keys.clone(),
+            operator: operator.clone(),
+            number: 0,
+            reloaded: false,
+            // The database is not open yet: the full generation below reads the generation of its writer.
+            write_stamp: 0,
+            handle: tokio::runtime::Handle::current(),
+            help_values: help_values.clone(),
+        },
+        start_id,
+    );
     let operation_timer = timer.clone();
     // The start sequence of `dev` (the backend of spec 15 of part 5d), with the hold of a test between its steps. `serve`
     // checks the generation of each `hello`; `test-server` does not (spec 18).

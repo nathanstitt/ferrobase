@@ -603,7 +603,7 @@ impl Inner {
 async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: OwnedSemaphorePermit, claim: Claim) {
     let request_id = request_id(inner.clock.now_ms());
     // The generation of the place runs the job (spec 11.5): its build id, and its table below.
-    let span = span_of(&job, &request_id, place.build_id());
+    let span = span_of(&job, &request_id, place.build_id(), claim.pool);
     let started = Instant::now();
     let (end, outcome) = run_on_place(&inner, &job, place, request_id).instrument(span.clone()).await;
     record_end(&span, started, outcome);
@@ -629,8 +629,9 @@ async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: Owned
 }
 
 /// The span of a job run (spec 12.2, item 2): `info`, with the request id of the run and `enqueued_by`, the request id
-/// of the enqueue; `duration_us`, `outcome` and `reason` are recorded at its end.
-fn span_of(job: &ClaimedJob, request_id: &str, build_id: &str) -> tracing::Span {
+/// of the enqueue; `pool`, the key of the pool of the run (its start id and its index, `PoolId`'s form); `duration_us`,
+/// `outcome` and `reason` are recorded at its end.
+fn span_of(job: &ClaimedJob, request_id: &str, build_id: &str, pool: Option<PoolKey>) -> tracing::Span {
     tracing::info_span!(
         "ferrobase.job",
         package = job.package.as_str(),
@@ -642,6 +643,7 @@ fn span_of(job: &ClaimedJob, request_id: &str, build_id: &str) -> tracing::Span 
         enqueued_by = job.origin.as_deref(),
         depth = 0_u8,
         build_id,
+        pool = pool.map(tracing::field::display),
         duration_us = tracing::field::Empty,
         outcome = tracing::field::Empty,
         reason = tracing::field::Empty,

@@ -279,3 +279,65 @@ async fn a_kept_bound_stops_one_app() {
     let (a, b) = start_two().await;
     the_bound_of(b, a).await;
 }
+
+/// Enqueues two jobs in `app` that run now (`names`), waits for their rows on the socket `watch`, and gives the ids of
+/// the jobs.
+async fn two_jobs_of(app: &App, watch: &mut Client, names: [&str; 2]) -> Vec<String> {
+    let mut jobs = Vec::new();
+    for name in names {
+        let enqueued = call(app.url("/two-apps/job"), Some(json!({"id": test_id(name), "owner": test_id(USER)}))).await;
+        assert_eq!(enqueued["ok"], true, "{enqueued}");
+        jobs.push(enqueued["job"].as_str().unwrap_or_else(|| panic!("no job id: {enqueued}")).to_string());
+        until_row(watch, name).await;
+    }
+    jobs
+}
+
+/// The field `pool` of the span `ferrobase.job` of the job `job`, split into its start id and its index.
+fn pool_of_job(spans: &[&ferrobase_testlog::Span], job: &str) -> (String, String) {
+    let span = spans
+        .iter()
+        .find(|span| span.fields.get("job.id").map(String::as_str) == Some(job))
+        .unwrap_or_else(|| panic!("no span of the job {job}: {spans:?}"));
+    let pool = span.fields.get("pool").unwrap_or_else(|| panic!("the span of the job {job} has no pool: {span:?}"));
+    let (start, index) = pool.split_once('-').unwrap_or_else(|| panic!("the pool {pool} has no two parts"));
+    assert_eq!(start.len(), 16, "the start id of {pool} is 16 hex digits");
+    (start.to_string(), index.to_string())
+}
+
+/// I5 (B3): the pools of A and B have different ids, and the span of each job carries the id of the pool of its own app.
+/// The events of both serves go to one capture (each thread of the runtime sends there); the jobs of one app give one pool
+/// id, the jobs of the two apps give two, with two start ids and the same index (each pool serves generation 0).
+#[test]
+fn the_pools_differ() {
+    let events = ferrobase_testlog::Capturing::start();
+    let dispatch = events.dispatch().clone();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .on_thread_start(move || {
+            // The guard lives as long as the thread: each thread of the runtime keeps this dispatcher.
+            std::mem::forget(tracing::dispatcher::set_default(&dispatch));
+        })
+        .build()
+        .unwrap();
+    let (jobs_a, jobs_b) = runtime.block_on(async {
+        let (a, b) = start_two().await;
+        let (mut watch_a, _) = watcher(&a).await;
+        let (mut watch_b, _) = watcher(&b).await;
+        let jobs_a = two_jobs_of(&a, &mut watch_a, ["ja1", "ja2"]).await;
+        let jobs_b = two_jobs_of(&b, &mut watch_b, ["jb1", "jb2"]).await;
+        drop((watch_a, watch_b));
+        a.stop().await;
+        b.stop().await;
+        (jobs_a, jobs_b)
+    });
+    let captured = events.captured();
+    let spans = captured.spans_named("ferrobase.job");
+    let pools_a: Vec<_> = jobs_a.iter().map(|job| pool_of_job(&spans, job)).collect();
+    let pools_b: Vec<_> = jobs_b.iter().map(|job| pool_of_job(&spans, job)).collect();
+    assert_eq!(pools_a[0], pools_a[1], "the jobs of A ran on one pool");
+    assert_eq!(pools_b[0], pools_b[1], "the jobs of B ran on one pool");
+    assert_ne!(pools_a[0].0, pools_b[0].0, "the pools of A and B have one start id");
+    assert_eq!((pools_a[0].1.as_str(), pools_b[0].1.as_str()), ("0", "0"), "each pool serves generation 0 of its start");
+}

@@ -1090,9 +1090,10 @@ impl Operations {
             let pool = backend::start_pool(loaded.server.clone(), app.schema.clone(), settings, dir.timer.clone())
                 .await
                 .map_err(|error| failed("load_failed", "load", format!("{error:#}")))?;
-            // The id of the pool is the number of the generation that it will serve: no other pool of the process has it
-            // (M6 of the review of Task 12).
-            pool.set_id(context.live.current().number + 1);
+            // The id of the pool is the random id of this start and the number of the generation that it will serve: no
+            // other pool of this start has the number (M6 of the review of Task 12), and a pool of another start in the
+            // process has another start id (plan 9-0, Task 4).
+            pool.set_id(context.live.pool_id(context.live.current().number + 1));
             let services = Services {
                 database: context.database.clone(),
                 auth: context.auth.clone(),

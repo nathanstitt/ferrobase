@@ -20,14 +20,14 @@ jobs.define<{ id: string; owner: string }>('two-apps-row', async ({ payload, db 
     await db.create('notes/notes', { id: payload.id, title: 'from a job', private: false, owner: payload.owner })
 })
 
-// Enqueues the job; with `delay`, the job waits that time in the job table of the app.
+// Enqueues the job, and answers with the id of the job; with `delay`, the job waits that time in the job table of the app.
 routes.post(
     '/two-apps/job',
     async (request) => {
         const body: { id: string; owner: string; delay?: number } = await request.json()
         const options = body.delay === undefined ? {} : { delay: body.delay, key: body.id }
-        await jobs.enqueue('two-apps-row', { id: body.id, owner: body.owner }, options)
-        return Response.json({ ok: true })
+        const job = await jobs.enqueue('two-apps-row', { id: body.id, owner: body.owner }, options)
+        return Response.json({ ok: true, job })
     },
     { public: true }
 )

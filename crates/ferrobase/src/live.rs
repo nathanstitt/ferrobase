@@ -17,6 +17,18 @@ use crate::help_values::{HelpSource, HelpValues};
 use crate::reload::DeclaredKeys;
 use crate::rust_runtime::{PackageState, RustRoutes};
 
+/// A new random id of a start of `serve` (plan 9-0, Task 4): the first part of the id of each pool of the start, so that
+/// two starts in one process do not give two pools one id. It is a value of the start, not of the process.
+///
+/// # Errors
+///
+/// The random source of the system failed.
+pub(crate) fn start_id() -> anyhow::Result<u64> {
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random).map_err(|error| anyhow::anyhow!("cannot make the random id of the start: {error}"))?;
+    Ok(u64::from_le_bytes(random))
+}
+
 /// One generation of `serve` (ruling 16).
 pub(crate) struct Generation {
     /// The pool of the server code.
@@ -148,6 +160,8 @@ impl Drop for Generation {
 /// The current generation of one `serve` (a value of the start).
 pub(crate) struct Live {
     current: RwLock<Arc<Generation>>,
+    /// The random id of this start ([`start_id`]): the first part of the id of each pool of the start.
+    start: u64,
     /// The pools that operations retired, by the number of their generation (feature `test-support`: the test route shows
     /// their counts).
     #[cfg(feature = "test-support")]
@@ -155,13 +169,25 @@ pub(crate) struct Live {
 }
 
 impl Live {
-    /// The live value of a start, with its first generation.
-    pub(crate) fn new(first: Generation) -> Arc<Live> {
+    /// The live value of a start, with its first generation and the random id of the start ([`start_id`]).
+    pub(crate) fn new(first: Generation, start: u64) -> Arc<Live> {
         Arc::new(Live {
             current: RwLock::new(Arc::new(first)),
+            start,
             #[cfg(feature = "test-support")]
             retired: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// The id of the pool that serves the generation `number` of a start with the id `start`: the start id, then the
+    /// number. A function of the two values, so that the pool of the first generation gets its id before the `Live`.
+    pub(crate) fn pool_id_of(start: u64, number: u64) -> ferrobase_js::PoolId {
+        ferrobase_js::PoolId { start, index: number }
+    }
+
+    /// The id of the pool that serves the generation `number` of this start ([`Live::pool_id_of`]).
+    pub(crate) fn pool_id(&self, number: u64) -> ferrobase_js::PoolId {
+        Live::pool_id_of(self.start, number)
     }
 
     /// The current generation. A request reads it once.

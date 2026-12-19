@@ -76,7 +76,7 @@ pub use package_config::{PackageConfig, PackageSecretError, PackageSecrets};
 #[cfg(feature = "test-support")]
 pub use pool::OutgoingEvent;
 pub use pool::{
-    Pool, PoolCounts, PoolError, PoolKey, PoolSettings, RouteHold, SeedTimers, SessionFor, WAIT_GUARD, default_server_sessions,
+    Pool, PoolCounts, PoolError, PoolId, PoolKey, PoolSettings, RouteHold, SeedTimers, SessionFor, WAIT_GUARD, default_server_sessions,
 };
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
 pub use queue::QUEUE_FULL_LOG_PERIOD;

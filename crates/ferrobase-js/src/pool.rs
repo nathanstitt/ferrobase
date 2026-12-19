@@ -624,13 +624,41 @@ fn sessions_refusal(settings: &PoolSettings, registrations: &Registrations) -> O
 /// The build id of the bundle of a stored step module (`Pool::run_stored_step`).
 const STORED_STEP_BUILD: &str = "stored-step";
 
+/// The id of a pool ([`Pool::set_id`]): the random id of the start of the server that made the pool, and the index of the
+/// pool in that start (`serve` gives the number of the generation that the pool serves). Two starts in one process have
+/// two random start ids, so their pools do not share an id (plan 9-0, Task 4); the pools of one start keep their order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolId {
+    /// The random id of the start.
+    pub start: u64,
+    /// The index of the pool in its start.
+    pub index: u64,
+}
+
+impl std::fmt::Display for PoolId {
+    /// The two parts: the start id as 16 hex digits, a dash, and the index (`00c0ffee00c0ffee-2`).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}-{}", self.start, self.index)
+    }
+}
+
 /// The key of a pool ([`Pool::key`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolKey {
     /// The id that its owner gave it.
-    Id(u64),
+    Id(PoolId),
     /// The address of a pool with no id.
     Address(usize),
+}
+
+impl std::fmt::Display for PoolKey {
+    /// The id of the pool ([`PoolId`]'s form), or `address:` and the address in hex.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PoolKey::Id(id) => id.fmt(f),
+            PoolKey::Address(address) => write!(f, "address:{address:x}"),
+        }
+    }
 }
 
 /// The server code of an app: its registration table and its runtimes.
@@ -666,9 +694,10 @@ pub struct Pool {
     /// The limits of registries that a test set (`set_registry_limit_for_tests`).
     #[cfg(feature = "test-support")]
     registry_limits: Mutex<std::collections::BTreeMap<String, Duration>>,
-    /// The id that its owner gave the pool (`Pool::set_id`): `serve` gives the number of the live generation that made
-    /// it, so two pools of one process never share one (M6 of the review of Task 12 of plan 4c).
-    id: OnceLock<u64>,
+    /// The id that its owner gave the pool (`Pool::set_id`): `serve` gives the random id of its start and the number of
+    /// the live generation that the pool serves, so two pools of one process do not share one (M6 of the review of Task
+    /// 12 of plan 4c; plan 9-0, Task 4).
+    id: OnceLock<PoolId>,
 }
 
 impl Pool {
@@ -1785,8 +1814,14 @@ impl Pool {
 
     /// Gives the pool the id `id` (the first call wins; a later one changes nothing). The job runner and the scheduler key
     /// the pool by it ([`Pool::key`]).
-    pub fn set_id(&self, id: u64) {
+    pub fn set_id(&self, id: PoolId) {
         let _ = self.id.set(id);
+    }
+
+    /// The id that its owner gave the pool ([`Pool::set_id`]), or `None` before that.
+    #[must_use]
+    pub fn id(&self) -> Option<PoolId> {
+        self.id.get().copied()
     }
 
     /// The key of the pool for the job runner and the scheduler: its id, or, with none, its address (a pool with no id is
