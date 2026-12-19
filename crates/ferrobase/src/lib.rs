@@ -48,6 +48,7 @@ pub mod ota_command;
 pub mod package_command;
 mod package_secrets;
 pub mod package_settings;
+mod private_temp;
 pub mod push_command;
 pub mod push_http;
 pub mod push_service;

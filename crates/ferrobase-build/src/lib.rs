@@ -23,6 +23,7 @@ mod package_files;
 mod packages_module;
 mod page_ids;
 mod pnpm_patches;
+mod private_temp;
 mod public;
 mod quickjs;
 mod react_compiler;

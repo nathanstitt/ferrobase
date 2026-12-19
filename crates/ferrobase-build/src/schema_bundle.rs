@@ -444,7 +444,7 @@ async fn bundle_file(
     }
     // The file that is read is the one that its links lead to, and it lies in the package.
     let file = canonical_in_package(linked_file, &package_dir, label, "schema.ts")?;
-    let out = tempfile::tempdir().map_err(io("create", std::env::temp_dir()))?;
+    let out = out_dir()?;
     let options = bundler_options(&app, out.path(), "schema", ENTRY);
     let refused = Arc::new(Mutex::new(Vec::new()));
     let outside = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -486,4 +486,20 @@ async fn bundle_file(
     }
     let script = out.path().join("schema.js");
     std::fs::read_to_string(&script).map_err(io("read", script))
+}
+
+/// The output directory of one bundle (mode 0700); it is removed at its drop.
+fn out_dir() -> Result<tempfile::TempDir, BuildError> {
+    crate::private_temp::private_tempdir("ferrobase-schema-").map_err(io("create", std::env::temp_dir()))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::private_temp::mode_of;
+
+    #[test]
+    fn the_output_directory_of_a_bundle_is_private() {
+        let out = super::out_dir().unwrap();
+        assert_eq!(mode_of(out.path()), 0o700);
+    }
 }
