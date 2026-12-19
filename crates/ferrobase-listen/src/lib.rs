@@ -18,6 +18,7 @@ use std::time::Duration;
 mod accept;
 mod conn;
 mod counts;
+pub mod framed;
 mod framer;
 mod listener;
 mod tls;
