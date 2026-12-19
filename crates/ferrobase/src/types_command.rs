@@ -287,7 +287,8 @@ pub fn generated_types(app: &App, package: &PackageName) -> anyhow::Result<Gener
 /// [`generated_types`] for `package` with the peers `peers`.
 fn generated_for(app: &App, package: &PackageName, peers: &Peers) -> anyhow::Result<GeneratedTypes> {
     // The schemas that the code of `package` can address: core's collections come in each case.
-    // A Rust peer has no types yet (ruling 22): its `@ferrobase/<name>-schema` package comes with the first product one.
+    // A Rust peer has no schema types yet (ruling 22): its `@ferrobase/<name>-schema` package comes with the first product
+    // one. Its registry types are added below the schemas.
     let visible: BTreeSet<String> = [package, &PackageName::core()]
         .into_iter()
         .chain(&peers.required)
@@ -320,6 +321,18 @@ fn generated_for(app: &App, package: &PackageName, peers: &Peers) -> anyhow::Res
         env.push_str("    }\n");
     }
     env.push_str("}\n");
+    // Ruling 13 of plan dav-1c: the registries of a Rust peer, in the order of the peers. Each text is checked by
+    // `RustPackages::new`, and a second block of `declare module` merges with the first.
+    for peer in peers.required.iter().chain(&peers.optional) {
+        let Some(text) = app.packages.iter().filter(|candidate| &candidate.name == peer).find_map(|found| found.rust()?.registry_types())
+        else {
+            continue;
+        };
+        env.push_str(&format!("// The registries of the Rust package {peer}.\n{text}"));
+        if !text.ends_with('\n') {
+            env.push('\n');
+        }
+    }
 
     let mut fields = format!(
         "{HEADER}import {{ fieldRefs }} from '@ferrobase/client/filter'\nimport type {{ Address, Fields }} from 'ferrobase:server'\n\nexport const fields = {{\n"

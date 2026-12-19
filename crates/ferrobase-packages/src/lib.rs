@@ -13,5 +13,6 @@ pub mod plan;
 pub mod rust;
 pub mod rust_package;
 pub mod set;
+pub mod shared_path;
 pub mod solve;
 pub mod version;

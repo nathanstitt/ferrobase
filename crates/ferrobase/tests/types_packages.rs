@@ -104,9 +104,49 @@ fn a_rust_peer_has_no_types_yet() {
 
     let fields = read(app.path(), "packages/crm/server/ferrobase-fields.ts");
     let env = read(app.path(), "packages/crm/server/ferrobase-env.d.ts");
-    assert!(!fields.contains("fbtest") && !env.contains("fbtest"), "{fields}\n{env}");
+    // The registry types of the peer are in the env file (T1); its schema and fields are not.
+    assert!(!fields.contains("fbtest") && !env.contains("fbtest/"), "{fields}\n{env}");
     // The twin: core and the package of the code itself are there.
     assert!(fields.contains("users:") && env.contains("Schemas"), "{fields}\n{env}");
+
+    let out = tempfile::tempdir().unwrap();
+    let built = exit_output(&mut ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", out.path().to_str().unwrap()]));
+    assert_eq!(built.status.code(), Some(0), "{}", String::from_utf8_lossy(&built.stderr));
+}
+
+/// T1 (plan dav-1c, ruling 13): a JS package with the Rust peer `fbtest` gets the registry types of `fbtest` at the end of
+/// its declaration file, after one comment line. The field module has nothing of `fbtest`, and the collections of the peer
+/// still write one `types_rust_peer_later` line.
+#[test]
+fn a_rust_peer_gives_its_registry_types() {
+    let app = example_copy();
+    write_manifest(app.path(), "crm", &[("fbtest", "*")]);
+    write(app.path(), "packages/crm/server/index.ts", "import {} from 'ferrobase:server'\n");
+    let mut command = ferrobase(&["types", "--app", app.path().to_str().unwrap()]);
+    let output = exit_output(command.env("RUST_LOG", "ferrobase=info"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(stderr.lines().filter(|line| line.contains("types_rust_peer_later")).count(), 1, "{stderr}");
+
+    let env = read(app.path(), "packages/crm/server/ferrobase-env.d.ts");
+    let comment = env.find("// The registries of the Rust package fbtest.\n").unwrap_or_else(|| panic!("no comment line:\n{env}"));
+    let labels = env.find("'fbtest.labels': string").unwrap_or_else(|| panic!("no labels member:\n{env}"));
+    assert!(env.contains("'fbtest.echo': RegistryFunction<{ text: string }, { text: string }>"), "{env}");
+    assert!(comment < labels, "{env}");
+    assert!(!read(app.path(), "packages/crm/server/ferrobase-fields.ts").contains("fbtest"));
+}
+
+/// T2 (plan dav-1c, ruling 13): a package without the peer gets none of the text, and the build passes the stale check.
+#[test]
+fn only_a_dependant_gets_them() {
+    let app = example_copy();
+    write_manifest(app.path(), "crm", &[("fbtest", "*")]);
+    write(app.path(), "packages/crm/server/index.ts", "import {} from 'ferrobase:server'\n");
+    run_types(app.path());
+    let crm = read(app.path(), "packages/crm/server/ferrobase-env.d.ts");
+    assert!(crm.contains("fbtest.labels"), "the dependant gets the text:\n{crm}");
+    let notes = read(app.path(), "packages/notes/server/ferrobase-env.d.ts");
+    assert!(!notes.contains("fbtest") && !notes.contains("Registries"), "{notes}");
 
     let out = tempfile::tempdir().unwrap();
     let built = exit_output(&mut ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", out.path().to_str().unwrap()]));

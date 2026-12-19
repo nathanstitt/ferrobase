@@ -343,3 +343,75 @@ fn results_carry_the_package() {
     };
     assert_eq!(answers, [answered("notes", "hello from notes"), answered("crm", "hello from crm")]);
 }
+
+/// A pool of the packages `entries` that give `test.greeters` and `test.labels`, with the events of its log.
+fn greeter_pool(entries: &[(&str, &str)]) -> (ferrobase_testlog::Capturing, Arc<Pool>) {
+    let events = ferrobase_testlog::Capturing::start();
+    let installed: Vec<(&str, Peers)> = entries.iter().map(|(package, _)| (*package, Peers::default())).collect();
+    let settings =
+        PoolSettings { registries: test_registries::catalogue().unwrap(), route_calls: 8, registry_calls: 4, ..shared_settings(1, 16) };
+    let pool = Pool::start_with_timer(bundle(entries, access(&installed)), Arc::new(pool_schema()), settings, TestTimer::held()).unwrap();
+    (events, pool)
+}
+
+fn answered_by(package: &str, greeting: &str) -> RegistryAnswer {
+    RegistryAnswer { package: name(package), outcome: EntryOutcome::Answered(json!({ "greeting": greeting })) }
+}
+
+/// Y5. A call of one package runs only the entries of that package; a package with no entry gives an empty list.
+#[test]
+fn a_call_of_one_package_runs_only_its_entries() {
+    let (notes_code, crm_code) = (LABELS_AND_GREETERS.replace("WHO", "notes"), LABELS_AND_GREETERS.replace("WHO", "crm"));
+    let (_events, pool) = greeter_pool(&[("notes", &notes_code), ("crm", &crm_code), ("mailx", "")]);
+    let runtime = support::tokio_runtime();
+    let input = json!({ "name": "ann" });
+    let call = |registry: &str, package: &str| {
+        let package = name(package);
+        runtime.block_on(async {
+            tokio::time::timeout(HANG_GUARD, pool.call_registry_of(registry, &package, &input, None)).await.expect("an answer")
+        })
+    };
+    assert_eq!(call("test.greeters", "crm").unwrap(), [answered_by("crm", "hello from crm")]);
+    assert_eq!(call("test.greeters", "notes").unwrap(), [answered_by("notes", "hello from notes")]);
+    assert_eq!(call("test.greeters", "mailx").unwrap(), []);
+    assert!(matches!(call("test.labels", "crm"), Err(ferrobase_js::RegistryError::Form(_))));
+    assert!(matches!(call("test.nothing", "crm"), Err(ferrobase_js::RegistryError::Unknown(_))));
+}
+
+const THROWING_GREETER: &str = "import { registries } from 'ferrobase:server'
+registries.provide('test.greeters', () => { throw new Error('notes fails') })
+";
+
+/// Y6. The entries of the other packages do not run: a throwing entry of `notes` writes no line on a call of `crm`.
+#[test]
+fn the_other_packages_entries_do_not_run() {
+    let crm_code = LABELS_AND_GREETERS.replace("WHO", "crm");
+    let (events, pool) = greeter_pool(&[("notes", THROWING_GREETER), ("crm", &crm_code)]);
+    let runtime = support::tokio_runtime();
+    let input = json!({ "name": "ann" });
+    let of_crm = runtime
+        .block_on(async { tokio::time::timeout(HANG_GUARD, pool.call_registry_of("test.greeters", &name("crm"), &input, None)).await });
+    assert_eq!(of_crm.expect("an answer").unwrap(), [answered_by("crm", "hello from crm")]);
+    assert!(events.named("registry_entry_failed").is_empty(), "{:?}", events.all());
+    // The twin: the call of all entries runs the throwing entry and writes the line.
+    let all = runtime.block_on(async { tokio::time::timeout(HANG_GUARD, pool.call_registry("test.greeters", &input, None)).await });
+    assert_eq!(all.expect("an answer").unwrap().len(), 2);
+    assert_eq!(events.named("registry_entry_failed").len(), 1, "{:?}", events.all());
+}
+
+const ENTRY_PLACE: &str = "import { registries } from 'ferrobase:server'
+registries.provide('test.greeters', (input, ctx) => ({ greeting: 'place ' + ctx.entry }))
+";
+
+/// Y7. `ctx.entry` is the place among all entries of the registry, not among the entries of the package.
+#[test]
+fn the_entry_place_is_the_place_among_all() {
+    let (_events, pool) = greeter_pool(&[("notes", ENTRY_PLACE), ("crm", ENTRY_PLACE)]);
+    let runtime = support::tokio_runtime();
+    let input = json!({});
+    let of_crm = runtime
+        .block_on(async { tokio::time::timeout(HANG_GUARD, pool.call_registry_of("test.greeters", &name("crm"), &input, None)).await });
+    assert_eq!(of_crm.expect("an answer").unwrap(), [answered_by("crm", "place 1")]);
+    let all = runtime.block_on(async { tokio::time::timeout(HANG_GUARD, pool.call_registry("test.greeters", &input, None)).await });
+    assert_eq!(all.expect("an answer").unwrap(), [answered_by("notes", "place 0"), answered_by("crm", "place 1")]);
+}

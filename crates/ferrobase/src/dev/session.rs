@@ -784,6 +784,22 @@ struct Shared {
     native: NativeRoutes,
     /// The CA certificate (PEM) of `--tls`; `None`: [`super::tls::CA_PATH`] is 404.
     ca_pem: Option<Arc<str>>,
+    /// The top-level paths and the claimed paths of the Rust packages, one value for the session: each listener's router
+    /// gets a clone, so the listeners share one claim cache and a refused claim is logged one time for each generation
+    /// (plan dav-1c, rulings 7 and 8).
+    top_level: TopLevel,
+}
+
+/// The routes of the Rust packages in `rust` at each call.
+fn routes_source(rust: &Arc<RwLock<RustRoutes>>) -> RoutesSource {
+    let rust = rust.clone();
+    Arc::new(move || rust.read().unwrap_or_else(PoisonError::into_inner).clone())
+}
+
+/// The pool in `pool` at each call: the pool of the backend that runs.
+fn pool_source(pool: &Arc<RwLock<Option<Arc<Pool>>>>) -> ferrobase_packages::rust_package::PoolSource {
+    let pool = pool.clone();
+    Arc::new(move || pool.read().unwrap_or_else(PoisonError::into_inner).clone())
 }
 
 impl Shared {
@@ -811,8 +827,7 @@ impl Shared {
 
     /// The routes of the Rust packages of the backend that runs now.
     fn rust_source(&self) -> RoutesSource {
-        let rust = self.rust.clone();
-        Arc::new(move || rust.read().unwrap_or_else(PoisonError::into_inner).clone())
+        routes_source(&self.rust)
     }
 }
 
@@ -1490,26 +1505,33 @@ impl DevSession {
             hooks: native_hooks.clone(),
         };
         let plain_http = ferrobase_auth::http::PlainHttpPeers::LoopbackAnd(lan.map(|lan| lan.devices).unwrap_or_default());
+        let pool = Arc::new(RwLock::new(Some(backend.pool.clone())));
+        let rust = Arc::new(RwLock::new(backend.rust.as_ref().map(|running| running.routes.clone()).unwrap_or_default()));
+        let callers = {
+            let callers = DevCallers::default();
+            callers.set(Some(&backend.auth));
+            Arc::new(callers)
+        };
+        // The top-level paths of the Rust packages: the same throttle and rule of plain HTTP as their routes. The claimed
+        // paths follow the pool of the backend that runs now (plan dav-1c, ruling 8).
+        let top_level = TopLevel::new(routes_source(&rust), callers.clone(), plain_http.clone()).with_claims(pool_source(&pool));
         let shared = Shared {
             lists: Arc::new(lists),
             secret,
             clients,
             site: Arc::new(RwLock::new(DevSite::new(&session))),
             hub: Arc::new(tokio::sync::RwLock::new(Some(backend.hub.clone()))),
-            pool: Arc::new(RwLock::new(Some(backend.pool.clone()))),
+            pool,
             files: Arc::new(RwLock::new(Some(backend.files.clone()))),
-            rust: Arc::new(RwLock::new(backend.rust.as_ref().map(|running| running.routes.clone()).unwrap_or_default())),
+            rust,
             help_values: Arc::new(RwLock::new(help_values)),
             api: Arc::new(tokio::sync::RwLock::new(Some(api_router(&backend, &plain_http)))),
-            callers: {
-                let callers = DevCallers::default();
-                callers.set(Some(&backend.auth));
-                Arc::new(callers)
-            },
+            callers,
             plain_http,
             lazy,
             native,
             ca_pem: tls.as_ref().map(|tls| Arc::from(tls.ca_pem.as_str())),
+            top_level,
         };
         let mut dev = DevSession {
             trim: Some(begin_trim(&threads, &backend.files)),
@@ -1734,8 +1756,8 @@ impl DevSession {
             .with_plain_http(shared.plain_http.clone())
             .with_rust(shared.rust_source()),
         ));
-        // The top-level paths of the Rust packages: the same throttle and rule of plain HTTP as their routes.
-        let top_level = TopLevel::new(shared.rust_source(), shared.callers.clone(), shared.plain_http.clone());
+        // The one value of the session: the listeners share its claim cache.
+        let top_level = shared.top_level.clone();
         // The rule of plain HTTP of `/api/auth` holds for the file routes too.
         let file_routes = files_http::router(Arc::new(
             files_http::FileService::new(
@@ -1865,7 +1887,7 @@ impl DevSession {
                     let top_level = top_level.clone();
                     async move {
                         // A declared top-level path of a Rust package is not a path of the web app or of a native engine.
-                        let request = match top_level.dispatch(request).await {
+                        let request = match top_level.dispatch_declared(request).await {
                             Ok(response) => return response,
                             Err(request) => request,
                         };
@@ -1873,11 +1895,17 @@ impl DevSession {
                         if phones_only && read_site(&site).is_web_payload(uri.path()) {
                             return StatusCode::FORBIDDEN.into_response();
                         }
-                        // The stock React Native paths first (spec 7 of 5e), then the site.
+                        // The stock React Native paths first (spec 7 of 5e), then the claimed paths, then the site. The native
+                        // paths must come before the claims: a bundle path is known by its last segment only, so
+                        // `/<claimed>/x.bundle` is the native client's, not the package's.
                         if let Some(answer) = native.answer(&method, &uri, &headers, peer.ip()).await {
                             return answer;
                         }
-                        read_site(&site).respond(&method, &uri, &headers, &secret)
+                        let request = match top_level.dispatch_claimed(*request).await {
+                            Ok(response) => return response,
+                            Err(request) => request,
+                        };
+                        read_site(&site).respond(request.method(), request.uri(), request.headers(), &secret)
                     }
                 }
             })
