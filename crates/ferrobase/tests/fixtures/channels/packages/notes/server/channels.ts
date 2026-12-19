@@ -25,5 +25,19 @@ channels.define('notes.writes', {
     },
 })
 
+// A function rule that waits at the gate of its key, tries a write, ignores a refusal of it, and lets the user pass: a
+// user whom the recheck of the write found gone must still be refused.
+channels.define('notes.swallow', {
+    subscribe: async ({ key, db }) => {
+        await __test.wait(key ?? 'no key')
+        try {
+            await db.create('notes/notes', { title: key ?? 'no key' })
+        } catch {
+            // The refusal is ignored on purpose.
+        }
+        return true
+    },
+})
+
 // A channel that the swap of a test takes away.
 channels.define('notes.old', { subscribe: 'signedIn' })

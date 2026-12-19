@@ -309,7 +309,9 @@ async fn a_rule_that_cannot_run_refuses() {
     scene.open("busy");
     let (answer, _) = call_result(&mut holder, "c1").await;
     assert_eq!(answer["value"], "held", "{answer}");
-    scene.built.pool.wait_for_counts(|counts| counts.shared_calls == 0);
+    let pool = scene.built.pool.clone();
+    let freed = guard("the free place", tokio::task::spawn_blocking(move || pool.wait_for_counts(|counts| counts.shared_calls == 0))).await;
+    freed.unwrap_or_else(|error| panic!("the wait for the counts failed: {error}"));
     assert_eq!(subscribe(&mut alice, "h2", &mine).await, "chready");
 }
 
@@ -351,6 +353,30 @@ async fn a_rule_rechecks_its_user() {
     assert_eq!(scene.rows("gate-leaves"), 0, "a user who is gone cannot write through a rule");
 }
 
+/// A rule that catches the refusal of its write and gives `true` cannot let in a user whom the recheck found gone: the
+/// session ends while the rule waits at its gate, and the `chsub` is `not_allowed` (as a function call is `session_ended`).
+/// The twin: a session that stays writes its row and passes with the same rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_that_swallows_the_refusal_still_refuses_a_user_who_is_gone() {
+    let scene = Scene::usual().await;
+    let stays = TestAuthenticator::token_with(&alice_id(), SessionKind::User, false, "sw-stays");
+    let mut twin = scene.connect_with(&stays).await;
+    twin.send(chsub("h1", "notes.swallow:sw-stays")).await;
+    scene.at_gate("sw-stays").await;
+    scene.open("sw-stays");
+    assert_eq!(chsub_answer(&mut twin, "h1").await, "chready");
+    assert_eq!(scene.rows("sw-stays"), 1);
+
+    let leaves = TestAuthenticator::token_with(&alice_id(), SessionKind::User, false, "sw-leaves");
+    let mut client = scene.connect_with(&leaves).await;
+    client.send(chsub("h1", "notes.swallow:sw-leaves")).await;
+    scene.at_gate("sw-leaves").await;
+    scene.built.server.authenticator.end_session(&leaves);
+    scene.open("sw-leaves");
+    assert_eq!(chsub_answer(&mut client, "h1").await, "not_allowed");
+    assert_eq!(scene.rows("sw-leaves"), 0, "a user who is gone cannot write through a rule");
+}
+
 /// A server publish after a write of the same call comes behind the commit: the subscriber gets the `change` of the row
 /// before the `chmsg` that names it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -374,4 +400,96 @@ async fn a_publish_after_a_write_comes_after_its_commit() {
         before.iter().any(|frame| frame["t"] == "change" && frame.to_string().contains(&id)),
         "the change of the row came before the message: {before:?}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The auth service of 1c: the marks of impersonation.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The auth server of 1c with the fixture app `channels` on its database, and the channel service of the binary on its
+/// hub (the model is `tests/rpc_auth.rs`). The test authenticator of the other scene has no auth guard, so a marked write
+/// cannot commit there.
+struct AuthScene {
+    auth: ferrobase_auth::test_support::TestAuth,
+    /// The pool and the copy of the fixture stay as long as the scene.
+    _pool: Arc<ferrobase_js::Pool>,
+    _app: tempfile::TempDir,
+}
+
+impl AuthScene {
+    async fn start() -> AuthScene {
+        use ferrobase_data::{PackageName, Schema};
+        let app = server_code::fixture_copy("channels");
+        let bundle = server_code::built_bundle(app.path()).await;
+        let schema_json = server_code::compiled_schema(app.path()).await;
+        let patch = ferrobase_auth::test_support::SettingsPatch::default().app_package_schema("notes", &schema_json);
+        let auth = ferrobase_auth::test_support::TestAuth::start(patch).await;
+        let core = Schema::from_compiled(&PackageName::core(), ferrobase_sync::test_support::CORE_SCHEMA);
+        let mut schema = core.unwrap_or_else(|error| panic!("the core schema: {error}"));
+        let notes = PackageName::parse("notes").unwrap_or_else(|error| panic!("{error}"));
+        let notes = Schema::from_compiled(&notes, &schema_json).unwrap_or_else(|error| panic!("the schema of notes: {error}"));
+        schema.merge(notes).unwrap_or_else(|error| panic!("the merge of the schemas: {error}"));
+        let settings = pool_settings(4);
+        let timer = Arc::new(ferrobase_data::FrozenTimer::new());
+        let schema = Arc::new(schema);
+        let started = tokio::task::spawn_blocking(move || ferrobase_js::Pool::start_with_timer(bundle, schema, settings, timer)).await;
+        let pool = started.unwrap_or_else(|error| panic!("{error}")).unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+        pool.attach(auth.database().clone());
+        pool.hold_limits_for_tests();
+        let current = pool.clone();
+        let source: PoolSource = Arc::new(move || Some(current.clone()));
+        let authenticator = Arc::new(ferrobase_auth::authenticator::AuthAuthenticator::new(auth.auth().clone()));
+        auth.hub().attach_channels(Arc::new(LiveChannels::new(source, authenticator, &RouteSettings::standard(Duration::from_secs(60)))));
+        AuthScene { auth, _pool: pool, _app: app }
+    }
+
+    async fn socket(&self, token: &str) -> Client {
+        let (client, ready) = self.auth.socket(token).await;
+        assert_eq!(ready["t"], "ready", "{ready}");
+        client
+    }
+
+    /// The `_seq` of each row of `notes_notes` with the title `title`.
+    fn seqs(&self, title: &str) -> Vec<i64> {
+        let title = title.to_string();
+        let read = self.auth.database().read_for_tests(move |conn| {
+            conn.prepare("SELECT _seq FROM notes_notes WHERE title = ?1 ORDER BY _seq")?
+                .query_map([title], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()
+        });
+        read.unwrap_or_else(|error| panic!("the read failed: {error}"))
+    }
+
+    /// The rows of `_impersonation_commits`: (seq, session, actor, user).
+    fn marks(&self) -> Vec<(i64, String, String, String)> {
+        let read = self.auth.database().auth_read(|conn| {
+            conn.prepare("SELECT seq, session, actor, user FROM _impersonation_commits ORDER BY seq")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+                .collect()
+        });
+        read.unwrap_or_else(|error| panic!("the read of the marks failed: {error}"))
+    }
+}
+
+/// The `db` of a function rule has the mark of an impersonation session: the rule's write in that session commits with one
+/// row of `_impersonation_commits` (its commit, the session, the actor and the target). The twin: the same rule in the
+/// user's own session writes with no mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_write_of_an_impersonation_session_has_its_mark() {
+    let scene = AuthScene::start().await;
+    let user = scene.auth.make_user("member").await;
+    let actor = scene.auth.make_superuser().await;
+    let acting = scene.auth.impersonation_session(&user, &actor).await;
+    let mut client = scene.socket(&acting.access_token).await;
+    assert_eq!(subscribe(&mut client, "h1", "notes.writes:by-acting").await, "chready");
+    let seqs = scene.seqs("by-acting");
+    assert_eq!(seqs.len(), 1, "the rule wrote one row: {seqs:?}");
+    let expected = vec![(seqs[0], acting.session.clone(), actor.id.clone(), user.id.clone())];
+    assert_eq!(scene.marks(), expected, "the write of the rule has the mark of the session");
+
+    let own = scene.auth.sign_in(&user).await;
+    let mut own_client = scene.socket(&own.access_token).await;
+    assert_eq!(subscribe(&mut own_client, "h1", "notes.writes:by-own").await, "chready");
+    assert_eq!(scene.seqs("by-own").len(), 1);
+    assert_eq!(scene.marks(), expected, "a write of an own session has no mark");
 }

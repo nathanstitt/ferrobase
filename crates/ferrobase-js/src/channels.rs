@@ -13,6 +13,7 @@ use serde_json::json;
 
 use crate::pool::Pool;
 use crate::route_call::{Reported, RouteChannels, RouteIdentity, RouteLimits, report};
+use crate::rpc::CallSeq;
 use crate::shared::{CallError, TopCall, TopTarget};
 use crate::trace::{Outcome, record_end, route_span};
 use crate::{Registrations, TraceContext};
@@ -218,7 +219,8 @@ impl Pool {
     /// user, key, db }`, where `ctx.db` acts for `identity`. It waits at most `limits.wait` for a place, then runs with
     /// the limit `limits.call` on the generation whose table gave the rule. The drop of this future cuts the run.
     ///
-    /// A throw, a result that is not a boolean and a timeout are `Ok(false)`, with the log line `channel_rule_failed`.
+    /// A throw, a result that is not a boolean, a timeout and a user whom a recheck of `ctx.db` found gone are `Ok(false)`,
+    /// with the log line `channel_rule_failed`.
     ///
     /// # Errors
     ///
@@ -254,6 +256,8 @@ impl Pool {
         let mark = identity.mark.clone();
         let input = json!({ "user": { "id": user.id.as_str(), "role": user.role }, "key": key });
         let span = route_span(&package, "CHANNEL", name, &request_id, Some(user.id.as_str()), place.build_id());
+        // The record of the run: a recheck of `ctx.db` that finds the user gone marks it, as for a function call.
+        let record = Arc::new(CallSeq::new());
         let call = TopCall {
             target: TopTarget::ChannelRule { index, of: ChannelRuleOf { channel: name.to_string(), rule } },
             input: input.to_string(),
@@ -262,13 +266,19 @@ impl Pool {
             job: None,
             // The caller of `ctx.db`, with the recheck of a route call; no body, no head and no view `admin`.
             route: Some(Arc::new(RouteChannels::for_rule(identity))),
-            seq: None,
+            seq: Some(record.clone()),
         };
         let trace = span.in_scope(TraceContext::capture);
         let started = Instant::now();
         let result = trace.instrument(place.run(call)).await;
         record_end(&span, started, Outcome::of_result(&result));
         let _entered = span.enter();
+        // A user whom a recheck found gone does not pass, whatever the rule gave: a rule that catches the refusal of its
+        // write and gives `true` cannot let in a user whose session ended (as `session_ended` ends a function call).
+        if record.caller_gone() {
+            tracing::warn!("channel_rule_failed: a recheck of the rule found its user gone, so it refuses");
+            return Ok(false);
+        }
         match result.as_deref() {
             Ok("true") => Ok(true),
             Ok("false") => Ok(false),

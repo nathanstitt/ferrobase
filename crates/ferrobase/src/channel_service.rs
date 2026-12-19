@@ -100,7 +100,8 @@ impl ChannelService for LiveChannels {
                 // the hub gives `not_allowed`, never a pass.
                 Err(error) => {
                     let body = not_run(&error);
-                    tracing::warn!(%channel, code = %body.code, "channel_rule_refused: the function rule did not run, so it refuses");
+                    // The whole error goes to the log (a timeout, a panic, the message of a refusal), not only its code.
+                    tracing::warn!(%channel, code = %body.code, ?error, "channel_rule_refused: the function rule did not run, so it refuses");
                     Err(body)
                 }
             }

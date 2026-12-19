@@ -133,7 +133,8 @@ pub struct TopCall {
     pub job: Option<String>,
     /// The body, the head sender and the caller of a route call; `None` for each other call.
     pub route: Option<Arc<RouteChannels>>,
-    /// The commit sequence of a call of `rpc.define`; `None` for each other call.
+    /// The record of a call of `rpc.define` or of a function rule of a channel (its commits, and a caller that a recheck
+    /// found gone); `None` for each other call.
     pub seq: Option<Arc<crate::rpc::CallSeq>>,
 }
 
