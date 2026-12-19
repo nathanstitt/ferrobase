@@ -1,4 +1,4 @@
-import { files, hooks, registries, reject, rpc, type Tx } from 'ferrobase:server'
+import { files, hooks, jobs, registries, reject, rpc, type Tx } from 'ferrobase:server'
 import { and, eq, gt } from '@ferrobase/client/filter'
 import { fields } from './ferrobase-fields'
 
@@ -39,63 +39,57 @@ hooks.before('drive/items', 'create', async ({ record, db }) => {
 
 hooks.before('drive/items', 'update', async ({ record, old, db }) => {
     record.updated = Date.now()
-    if (record.parent !== old.parent && record.trashed_at == null) record.trashed_at = await markOfParent(db, record.parent)
+    const moved = record.parent !== old.parent
+    const restored = old.trashed_at != null && record.trashed_at == null
+    // A row that moves into a trashed folder, or that is restored on its own while its folder is in the trash, keeps the
+    // folder's mark: it stays hidden until the folder comes back.
+    if ((moved || restored) && record.trashed_at == null) record.trashed_at = await markOfParent(db, record.parent)
 })
 
-// The most rows that one trash or one restore of a folder writes. The `beforeCommit` hooks of one collection have
-// 100 ms (`--before-commit-limit-ms`). On a debug build a mark costs about 0.16 ms for each row, and 500 rows were at
-// the limit; 100 rows take about 16 ms, a margin of 6 for a slower machine (plan dav-2, Task 5 report, fix round 1).
-// A larger tree goes to the trash in parts: its subfolders first.
-const MAX_TREE_ROWS = 100
+// The rows that one run of `drive-mark` reads (and so at most writes). Each run is one transaction of the job, and its
+// writes run the hooks of the collection; on a debug build a mark costs about 0.16 ms for each row (plan dav-2, Task 5
+// report), so a run of 100 rows stays far below the limits of a hook and of a transaction.
+const PAGE = 100
 
-// The rows of one `db.find`: a find takes a limit of 1 to 10,000, so the rows of a folder come in pages, in id order.
-const PAGE = 1_000
-
-// The ids of the rows below the folder `root` whose `trashed_at` is `from`, parents first. The walk goes down only
-// through a folder whose `trashed_at` is `from`: below a folder with another mark each row has that mark too (this hook
-// and the `before` hooks keep it so), and a trash or a restore does not change those rows. More than MAX_TREE_ROWS rows
-// refuses the write with `drive_tree_too_large`, and nothing changes.
-async function rowsToMark(db: Tx, root: string, from: number | null): Promise<string[]> {
-    const ids: string[] = []
-    const folders = [root]
-    for (let folder = folders.shift(); folder !== undefined; folder = folders.shift()) {
-        let after: string | null = null
-        for (;;) {
-            const where = after === null ? eq(item.parent, folder) : and(eq(item.parent, folder), gt(item.id, after))
-            const page = await db.find('drive/items', { where, orderBy: [{ field: 'id', direction: 'asc' }], limit: PAGE })
-            for (const child of page) {
-                if ((child.trashed_at ?? null) !== from) continue
-                ids.push(child.id)
-                if (child.is_folder) folders.push(child.id)
-            }
-            if (ids.length > MAX_TREE_ROWS) {
-                throw reject('drive_tree_too_large', `A trash or a restore can change at most ${MAX_TREE_ROWS} rows below a folder`)
-            }
-            if (page.length < PAGE) break
-            after = page[page.length - 1].id
-        }
-    }
-    return ids
-}
+/** The payload of `drive-mark`: the folder, the mark that its children had, and the last child id of the run before. */
+type MarkJob = { folder: string; from: number | null; after: string | null }
 
 // A soft delete hides the whole tree (plan dav-2, ruling 13). The rule language has no recursion, so a read rule cannot
-// see that a folder above a row is in the trash: each row below the folder gets the mark too, in the same transaction.
-// - A folder whose `trashed_at` goes from empty to set: each row below it with an empty `trashed_at` gets the folder's
-//   time. A row that already has a mark (a DAV batch marked it, or it went to the trash before) is not written again.
-// - A folder whose `trashed_at` is cleared: each row below it with the folder's old time is cleared. A row that went to
-//   the trash on its own, at another time, stays in the trash.
-// The marks of one folder are one `db.batch`: one write at depth 1, whatever the depth of the tree. A write of a hook
-// runs the guards and the `before` hooks, not this hook again (README, "The four hook kinds").
-hooks.beforeCommit('drive/items', async ({ changes, db }) => {
+// see that a folder above a row is in the trash: each row below the folder gets the mark too. The user's write marks
+// the folder; a job then gives the folder's mark to its children, one page of children for each run. A child folder
+// whose mark changes starts its own job through the `beforeCommit` hook below, so the marks go down the tree level by
+// level, and a tree of any size goes to the trash and out of it.
+// - The job changes only the children whose mark is `from` (the folder's mark before the change): a row that went to the
+//   trash on its own, at another time, keeps its own mark.
+// - The job reads the folder's mark again in each run. A trash and a restore before the job ends give two jobs; each one
+//   copies the folder's mark of now, so the tree ends with the mark of the last write.
+// - A run that starts again after a stop finds its rows done (their mark is no longer `from`) and changes nothing.
+jobs.define<MarkJob>('drive-mark', async ({ payload, db }) => {
+    await db.transaction(async (tx) => {
+        const folder = await tx.get('drive/items', payload.folder)
+        if (folder === null) return
+        const mark = folder.trashed_at ?? null
+        // The folder has its old mark again (a trash and a restore): its children need no change.
+        if (mark === payload.from) return
+        const where = payload.after === null ? eq(item.parent, payload.folder) : and(eq(item.parent, payload.folder), gt(item.id, payload.after))
+        const page = await tx.find('drive/items', { where, orderBy: [{ field: 'id', direction: 'asc' }], limit: PAGE })
+        const ids = page.filter((child) => (child.trashed_at ?? null) === payload.from).map((child) => child.id)
+        if (ids.length > 0) await tx.batch(ids.map((id) => ({ update: 'drive/items' as const, id, set: { trashed_at: mark } })))
+        if (page.length === PAGE) {
+            await jobs.enqueue('drive-mark', { folder: payload.folder, from: payload.from, after: page[page.length - 1].id })
+        }
+    })
+})
+
+// A folder whose mark changes (a trash, a restore, or a job that gives it the mark of its parent) starts the job of its
+// children. The job exists when the write commits.
+hooks.beforeCommit('drive/items', async ({ changes }) => {
     for (const change of changes) {
         const record = change.record
-        if (record === null || !record.is_folder) continue
-        const before = change.old?.trashed_at ?? null
-        const after = record.trashed_at ?? null
-        if (before === after || (before !== null && after !== null)) continue
-        const ids = await rowsToMark(db, record.id, before)
-        if (ids.length === 0) continue
-        await db.batch(ids.map((id) => ({ update: 'drive/items' as const, id, set: { trashed_at: after } })))
+        if (record === null || change.old === null || !record.is_folder) continue
+        const from = change.old.trashed_at ?? null
+        if (from === (record.trashed_at ?? null)) continue
+        await jobs.enqueue('drive-mark', { folder: record.id, from, after: null })
     }
 })
 

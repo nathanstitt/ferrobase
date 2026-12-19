@@ -66,12 +66,24 @@ fn the_seed_makes_the_drive_rows() {
     assert_eq!(names(&carl), BTreeSet::new());
 }
 
-/// The `trashed_at` of each row of `drive/items` that Ann reads, by name.
-fn trash_marks(dav: &DavApp) -> std::collections::BTreeMap<String, Value> {
-    dav.sync_rows(&dav.seeded.ann, "drive/items")
-        .into_iter()
-        .map(|row| (row["name"].as_str().unwrap().to_string(), row["trashed_at"].clone()))
-        .collect()
+/// The `trashed_at` of each row of `drive/items` that Ann reads, by id, at the first moment that `done` holds for them.
+/// The marks below a folder come from the job `drive-mark` after the commit: the wait is on the change frames of the
+/// sync socket, and ends at the frame that makes `done` true.
+fn marks_when(dav: &DavApp, done: impl Fn(&BTreeMap<String, Value>) -> bool) -> BTreeMap<String, Value> {
+    let marks_of = |rows: &BTreeMap<String, Value>| -> BTreeMap<String, Value> {
+        rows.iter().map(|(id, row)| (id.clone(), row["trashed_at"].clone())).collect()
+    };
+    marks_of(&dav.sync_rows_until(&dav.seeded.ann, "drive/items", |rows| done(&marks_of(rows))))
+}
+
+/// The seed id of `key` of the drive seed.
+fn seeded_row(key: &str) -> String {
+    ferrobase_data::seed::seed_row_id("drive", dav_support::SEED_ENV, key).unwrap()
+}
+
+/// True when each id of `ids` has the mark `mark` in `marks`.
+fn all_marked(marks: &BTreeMap<String, Value>, ids: &[String], mark: &Value) -> bool {
+    ids.iter().all(|id| marks.get(id) == Some(mark))
 }
 
 /// An update of one field of one row of `drive/items` by Ann, which must pass.
@@ -86,24 +98,16 @@ fn ann_sets(dav: &DavApp, id: &str, field: &str, value: Value) {
 #[test]
 fn a_trash_of_a_folder_marks_the_rows_below_it() {
     let dav = DavApp::start();
-    let b_txt = ferrobase_data::seed::seed_row_id("drive", dav_support::SEED_ENV, "b.txt").unwrap();
+    let b_txt = seeded_row("b.txt");
     ann_sets(&dav, &b_txt, "trashed_at", Value::from(500));
     ann_sets(&dav, &dav.seeded.ann_root, "trashed_at", Value::from(1000));
-    let marks = trash_marks(&dav);
-    for name in ["Documents", "Shared", "a.txt", "c.pdf"] {
-        assert_eq!(marks[name], Value::from(1000), "the mark of {name}: {marks:?}");
-    }
-    assert_eq!(marks["b.txt"], Value::from(500), "{marks:?}");
+    let tree: Vec<String> = ["documents", "shared", "a.txt", "c.pdf"].map(seeded_row).to_vec();
+    let marks = marks_when(&dav, |marks| all_marked(marks, &tree, &Value::from(1000)));
+    assert_eq!(marks[&b_txt], Value::from(500), "{marks:?}");
     ann_sets(&dav, &dav.seeded.ann_root, "trashed_at", Value::Null);
-    let marks = trash_marks(&dav);
-    for name in ["Documents", "Shared", "a.txt", "c.pdf"] {
-        assert_eq!(marks[name], Value::Null, "the mark of {name} after the restore: {marks:?}");
-    }
-    assert_eq!(marks["b.txt"], Value::from(500), "{marks:?}");
+    let marks = marks_when(&dav, |marks| all_marked(marks, &tree, &Value::Null));
+    assert_eq!(marks[&b_txt], Value::from(500), "{marks:?}");
 }
-
-/// `MAX_TREE_ROWS` of `example/packages/drive/server/index.ts`: the most rows that one trash or restore writes.
-const MAX_TREE_ROWS: usize = 100;
 
 /// A row of `drive/items` of Ann with the test id of `key`, below `parent` (none for a root row).
 fn ann_row(dav: &DavApp, key: &str, parent: Option<&str>, folder: bool) -> Value {
@@ -117,14 +121,6 @@ fn insert_rows(dav: &DavApp, user_id: &str, rows: Vec<Value>) {
         let answer = dav.sync_write(user_id, Value::from(ops));
         assert!(answer["error"].is_null(), "an insert failed: {answer}");
     }
-}
-
-/// The `trashed_at` of each row of `drive/items` that Ann reads, by id.
-fn marks_by_id(dav: &DavApp) -> BTreeMap<String, Value> {
-    dav.sync_rows(&dav.seeded.ann, "drive/items")
-        .into_iter()
-        .map(|row| (row["id"].as_str().unwrap().to_string(), row["trashed_at"].clone()))
-        .collect()
 }
 
 /// The error of a write of one update by `user_id`: the `error` of its `writeResult`.
@@ -145,16 +141,11 @@ fn a_chain_of_ten_folders_trashes_and_restores() {
     }
     insert_rows(&dav, &dav.seeded.ann, rows);
     let root = test_id("chain-0");
+    let chain: Vec<String> = (0..=10).map(|level| test_id(&format!("chain-{level}"))).collect();
     assert_eq!(update_error(&dav, &dav.seeded.ann, &root, json!({ "trashed_at": 2000 })), Value::Null);
-    let marks = marks_by_id(&dav);
-    for level in 0..=10 {
-        assert_eq!(marks[&test_id(&format!("chain-{level}"))], Value::from(2000), "level {level} after the trash");
-    }
+    marks_when(&dav, |marks| all_marked(marks, &chain, &Value::from(2000)));
     assert_eq!(update_error(&dav, &dav.seeded.ann, &root, json!({ "trashed_at": null })), Value::Null);
-    let marks = marks_by_id(&dav);
-    for level in 0..=10 {
-        assert_eq!(marks[&test_id(&format!("chain-{level}"))], Value::Null, "level {level} after the restore");
-    }
+    marks_when(&dav, |marks| all_marked(marks, &chain, &Value::Null));
 }
 
 /// E6 (review I2): a user cannot put a row into a folder of another user. Carl's insert into Ann's `Documents` is
@@ -191,33 +182,39 @@ fn a_writer_cannot_take_a_row() {
     assert_eq!(file["name"], "renamed.txt");
 }
 
-/// E8 (review C1, C2): the size edge of a trash. A folder with MAX_TREE_ROWS rows below it goes to the trash and comes
-/// out of it; a folder with one row more is refused with `drive_tree_too_large`, and no row changes.
+/// E8 (fix round 2, coordinator ruling R1): a tree of 250 rows (2 folder levels, more than one page of a run of the job)
+/// goes to the trash and comes out of it through one sync write each. The user's write marks the folder; the job marks
+/// the rest, page by page and level by level. Each of the 250 rows ends marked, then clear. A trash and a restore that
+/// come before the job ends leave the tree clear; a restore and a trash leave it marked.
 #[test]
-fn a_trash_of_more_than_the_limit_is_refused_and_changes_nothing() {
+fn a_tree_of_any_size_goes_to_the_trash_and_back() {
     let dav = DavApp::start();
     let ann = dav.seeded.ann.clone();
-    for (key, size) in [("edge", MAX_TREE_ROWS), ("over", MAX_TREE_ROWS + 1)] {
-        let folder = test_id(key);
-        let mut rows = vec![ann_row(&dav, key, None, true)];
-        rows.extend((0..size).map(|index| ann_row(&dav, &format!("{key}-{index}"), Some(&folder), false)));
-        insert_rows(&dav, &ann, rows);
-    }
-    let edge = test_id("edge");
-    assert_eq!(update_error(&dav, &ann, &edge, json!({ "trashed_at": 3000 })), Value::Null);
-    let marks = marks_by_id(&dav);
-    assert!((0..MAX_TREE_ROWS).all(|index| marks[&test_id(&format!("edge-{index}"))] == 3000), "the edge rows are marked");
-    assert_eq!(update_error(&dav, &ann, &edge, json!({ "trashed_at": null })), Value::Null);
-    let marks = marks_by_id(&dav);
-    assert!((0..MAX_TREE_ROWS).all(|index| marks[&test_id(&format!("edge-{index}"))].is_null()), "the edge rows are restored");
+    let root = test_id("big");
+    // A test id name has at most 12 bytes.
+    let middle = test_id("big-sub");
+    let mut rows = vec![ann_row(&dav, "big", None, true), ann_row(&dav, "big-sub", Some(&root), true)];
+    rows.extend((0..130).map(|index| ann_row(&dav, &format!("b-{index}"), Some(&root), false)));
+    rows.extend((0..118).map(|index| ann_row(&dav, &format!("bs-{index}"), Some(&middle), false)));
+    assert_eq!(rows.len(), 250);
+    let tree: Vec<String> = rows.iter().map(|row| row["id"].as_str().unwrap().to_string()).collect();
+    insert_rows(&dav, &ann, rows);
 
-    let over = test_id("over");
-    let refused = update_error(&dav, &ann, &over, json!({ "trashed_at": 3000 }));
-    assert_eq!(refused["code"], "rejected", "{refused}");
-    assert_eq!(refused["reason"], "drive_tree_too_large", "{refused}");
-    let marks = marks_by_id(&dav);
-    assert!(marks[&over].is_null(), "the folder is not in the trash");
-    assert!((0..=MAX_TREE_ROWS).all(|index| marks[&test_id(&format!("over-{index}"))].is_null()), "no row below it changed");
+    assert_eq!(update_error(&dav, &ann, &root, json!({ "trashed_at": 3000 })), Value::Null);
+    marks_when(&dav, |marks| all_marked(marks, &tree, &Value::from(3000)));
+    assert_eq!(update_error(&dav, &ann, &root, json!({ "trashed_at": null })), Value::Null);
+    marks_when(&dav, |marks| all_marked(marks, &tree, &Value::Null));
+
+    // A trash and a restore at once: the jobs of both end with the tree clear (the last write).
+    assert_eq!(update_error(&dav, &ann, &root, json!({ "trashed_at": 3100 })), Value::Null);
+    assert_eq!(update_error(&dav, &ann, &root, json!({ "trashed_at": null })), Value::Null);
+    marks_when(&dav, |marks| all_marked(marks, &tree, &Value::Null));
+    // A restore and a trash at once (the reverse): the tree ends with the mark of the last write.
+    assert_eq!(update_error(&dav, &ann, &root, json!({ "trashed_at": 3200 })), Value::Null);
+    marks_when(&dav, |marks| all_marked(marks, &tree, &Value::from(3200)));
+    assert_eq!(update_error(&dav, &ann, &root, json!({ "trashed_at": null })), Value::Null);
+    assert_eq!(update_error(&dav, &ann, &root, json!({ "trashed_at": 3300 })), Value::Null);
+    marks_when(&dav, |marks| all_marked(marks, &tree, &Value::from(3300)));
 }
 
 /// E9 (review M1): a row that is created in a folder in the trash, or moved into one, gets the folder's mark.
@@ -227,11 +224,34 @@ fn a_row_put_into_a_trashed_folder_gets_its_mark() {
     let seeded = &dav.seeded;
     insert_rows(&dav, &seeded.ann, vec![ann_row(&dav, "loose.txt", None, false)]);
     ann_sets(&dav, &seeded.ann_root, "trashed_at", Value::from(4000));
+    // `Shared` gets its mark from the job; the rows below it are put there after that.
+    marks_when(&dav, |marks| all_marked(marks, std::slice::from_ref(&seeded.shared_folder), &Value::from(4000)));
     insert_rows(&dav, &seeded.ann, vec![ann_row(&dav, "late.txt", Some(&seeded.shared_folder), false)]);
     assert_eq!(update_error(&dav, &seeded.ann, &test_id("loose.txt"), json!({ "parent": seeded.shared_folder })), Value::Null);
-    let marks = marks_by_id(&dav);
-    assert_eq!(marks[&test_id("late.txt")], Value::from(4000), "a row created in the folder");
-    assert_eq!(marks[&test_id("loose.txt")], Value::from(4000), "a row moved into the folder");
+    let marks = dav.sync_rows(&seeded.ann, "drive/items");
+    let mark = |id: &str| marks.iter().find(|row| row["id"] == id).map(|row| row["trashed_at"].clone());
+    assert_eq!(mark(&test_id("late.txt")), Some(Value::from(4000)), "a row created in the folder");
+    assert_eq!(mark(&test_id("loose.txt")), Some(Value::from(4000)), "a row moved into the folder");
+}
+
+/// E11 (re-review N2): a row that went to the trash on its own, inside a folder that went to the trash after it, stays in
+/// the trash when a user restores it alone: it gets the folder's mark. When the folder comes back, the row comes back.
+#[test]
+fn a_row_restored_alone_in_a_trashed_folder_stays_hidden() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let a_txt = seeded.file_a.clone();
+    ann_sets(&dav, &a_txt, "trashed_at", Value::from(500));
+    ann_sets(&dav, &seeded.shared_folder, "trashed_at", Value::from(5000));
+    let others = [seeded_row("b.txt"), seeded_row("c.pdf")];
+    let marks = marks_when(&dav, |marks| all_marked(marks, &others, &Value::from(5000)));
+    assert_eq!(marks[&a_txt], Value::from(500), "a.txt keeps its own mark");
+    ann_sets(&dav, &a_txt, "trashed_at", Value::Null);
+    let marks = marks_when(&dav, |marks| marks.get(&a_txt) != Some(&Value::from(500)));
+    assert_eq!(marks[&a_txt], Value::from(5000), "a.txt gets the folder's mark, not null");
+    ann_sets(&dav, &seeded.shared_folder, "trashed_at", Value::Null);
+    let all = [a_txt, seeded_row("b.txt"), seeded_row("c.pdf")];
+    marks_when(&dav, |marks| all_marked(marks, &all, &Value::Null));
 }
 
 /// E10 (review C3): `drive.sizes` gives the size of each file that the caller reads, and nothing for a row that the caller

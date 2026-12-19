@@ -55,6 +55,15 @@ function useSizes(files: { id: string; file: string }[]): Record<string, number>
     return sizes
 }
 
+function RestoreButton(props: { isVisible: boolean; onPress: () => void }) {
+    if (!props.isVisible) return <Text testID="drive-restore-with-folder">Comes back with its folder</Text>
+    return (
+        <Pressable onPress={props.onPress} testID="drive-restore">
+            <Text>Restore</Text>
+        </Pressable>
+    )
+}
+
 function kindOf(folder: boolean, size: number | undefined): string {
     if (folder) return 'Folder'
     return size === undefined ? 'File' : `${size} bytes`
@@ -66,7 +75,10 @@ export default function DriveIndex() {
     const sizes = useSizes(live.flatMap((row) => (row.file == null ? [] : [{ id: row.id, file: row.file }])))
     // A row that went with its folder has the folder's mark; only a row whose parent has another mark is shown.
     const markOf = new Map(rows.map((row) => [row.id, row.trashedAt ?? null]))
-    const trashed = rows.filter((row) => row.trashedAt != null && (row.parent == null || markOf.get(row.parent) !== row.trashedAt))
+    // A row whose folder is in the trash too comes back with the folder, not on its own: it has no Restore button.
+    const trashed = rows
+        .filter((row) => row.trashedAt != null && (row.parent == null || markOf.get(row.parent) !== row.trashedAt))
+        .map((row) => ({ ...row, canRestore: row.parent == null || markOf.get(row.parent) == null }))
     return (
         <View style={styles.screen} testID="drive-items">
             <Text style={styles.heading}>Drive</Text>
@@ -83,9 +95,7 @@ export default function DriveIndex() {
             {trashed.map((row) => (
                 <View key={row.id} style={styles.row} testID="drive-trashed">
                     <Text>{row.name}</Text>
-                    <Pressable onPress={() => setMark(row.id, null)} testID="drive-restore">
-                        <Text>Restore</Text>
-                    </Pressable>
+                    <RestoreButton isVisible={row.canRestore} onPress={() => setMark(row.id, null)} />
                 </View>
             ))}
         </View>

@@ -14,8 +14,8 @@ import { testHome } from './test-home'
 // release build in this checkout); CI uses the release binary, as the other specs do.
 
 const root = join(import.meta.dirname, '..')
-const port = Number(process.env.FERROBASE_E2E_PORT ?? '4200') + 7
-const base = `http://127.0.0.1:${port}`
+// The server binds port 0, and its ready line gives the address: no port of this spec can clash with another.
+let base = ''
 const binary = process.env.FERROBASE_E2E_BIN ?? join(root, 'target/release/ferrobase')
 const asset = (name: string) => join(root, 'example/packages/drive/seed-assets', name)
 
@@ -31,17 +31,22 @@ test.beforeAll(async () => {
     test.setTimeout(300_000)
     work = mkdtempSync(join(tmpdir(), 'ferrobase-drive-'))
     const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
-    const env = { ...testHome(), PATH: emptyPath, FERROBASE_HTTP_PUBLIC_URL: base }
+    // The public URL has no port, as in the Rust tests: a local origin, which the server lets in.
+    const publicUrl = 'http://localhost'
+    const env = { ...testHome(), PATH: emptyPath, FERROBASE_HTTP_PUBLIC_URL: publicUrl }
     const data = join(work, 'data')
     execFileSync(binary, ['seed', '--data', data, '--app', join(root, 'example'), '--env', 'test', '--json'], { env, stdio: ['ignore', 'pipe', 'pipe'] })
-    const args = ['serve', '--app', join(root, 'example'), '--data', data, '--port', String(port), '--public-url', base]
+    const args = ['serve', '--app', join(root, 'example'), '--data', data, '--port', '0', '--public-url', publicUrl]
     server = spawn(binary, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
     let log = ''
     server.stderr!.on('data', (chunk) => (log += chunk))
-    await new Promise<void>((resolve, reject) => {
+    base = await new Promise<string>((resolve, reject) => {
         server.once('exit', (code) => reject(new Error(`ferrobase serve exited with ${code}:\n${log}`)))
         createInterface({ input: server.stdout! }).on('line', (line) => {
-            if (line.includes('"event":"ready"')) resolve()
+            if (!line.includes('"event":"ready"')) return
+            const ready = JSON.parse(line) as { url?: string }
+            if (ready.url === undefined) reject(new Error(`the ready line has no url: ${line}`))
+            else resolve(ready.url)
         })
     })
 })

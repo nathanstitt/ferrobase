@@ -2,7 +2,7 @@
 //! and a DAV client with Basic. Each `tests/dav_*.rs` file declares `mod common;` and `mod dav_support;`.
 //!
 //! Secrets: no password and no `Authorization` header goes into a panic message, a `Debug` output or the log of a test.
-use std::{io::Read as _, path::Path};
+use std::{collections::BTreeMap, io::Read as _, path::Path};
 
 use ferrobase_data::seed::{seed_row_id, seed_user_id};
 use ferrobase_sync::test_support::{Client, HANG_GUARD};
@@ -129,6 +129,57 @@ impl DavApp {
             })
             .await
             .expect("no callResult of the call")
+        })
+    }
+
+    /// The rows of `collection` (by id) that a sync read of the user `user_id` holds when `done` first holds for them: the
+    /// snapshot, then each `change` frame. A wait for work that the server does after a commit (a job): it ends on the
+    /// frame that makes `done` true. A state that never comes fails at the hang guard, with the rows of that moment.
+    pub fn sync_rows_until(
+        &self,
+        user_id: &str,
+        collection: &str,
+        done: impl Fn(&BTreeMap<String, Value>) -> bool,
+    ) -> BTreeMap<String, Value> {
+        let token = access_token(self.data.path(), user_id);
+        let port = self.server.port();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async move {
+            let (mut client, ready) = Client::connect_with_token(port, &token).await;
+            assert_eq!(ready["t"], "ready", "the sync socket of {user_id} did not get ready: {ready}");
+            client.send(serde_json::json!({ "t": "sub", "id": "rows", "collection": collection, "where": null })).await;
+            let mut rows = BTreeMap::new();
+            let mut loaded = false;
+            let id_of = |row: &Value| row["id"].as_str().unwrap_or_default().to_string();
+            let waited = tokio::time::timeout(HANG_GUARD, async {
+                loop {
+                    if loaded && done(&rows) {
+                        return;
+                    }
+                    let frame = client.next().await;
+                    if frame["sub"] != "rows" {
+                        assert!(!(frame["t"] == "error" && frame["id"] == "rows"), "the sub of {collection} was refused: {frame}");
+                        continue;
+                    }
+                    match frame["t"].as_str() {
+                        Some("snapshot") => {
+                            let list = frame["rows"].as_array().cloned().unwrap_or_default();
+                            rows = list.iter().map(|row| (id_of(row), row.clone())).collect();
+                            loaded = true;
+                        }
+                        Some("change") if frame["event"] == "delete" => {
+                            rows.remove(frame["id"].as_str().unwrap_or_default());
+                        }
+                        Some("change") => {
+                            rows.insert(id_of(&frame["row"]), frame["row"].clone());
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+            assert!(waited.is_ok(), "the rows of {collection} never reached the state; they are: {rows:?}");
+            rows
         })
     }
 
