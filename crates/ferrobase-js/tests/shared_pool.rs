@@ -527,6 +527,10 @@ fn put_back_at_the_head(
 /// attempt has not yet seen the end. The test holds A's attempt before it handles the end of its events, while X's end
 /// restarts the slot. Mutation (the old order: A is counted only when its own attempt returns `NotStarted`) → after
 /// the restart A is not counted, W takes the new thread's place, and the counts are not (1, 2).
+///
+/// A's begin must be in the mailbox of the old thread before X ends it: the place of A comes before its begin, which
+/// A's task sends later. A begin after the end finds no thread, and the attempt returns `NotStarted` at once, with no
+/// hold of its end (CI on ubuntu-24.04-arm: `held_ends` stayed 0).
 #[test]
 fn a_call_that_did_not_start_is_at_the_head_when_its_thread_ends() {
     let runtime = tokio_runtime();
@@ -537,6 +541,7 @@ fn a_call_that_did_not_start_is_at_the_head_when_its_thread_ends() {
     seen(&pool, "block:g");
     let a = spawn_job(&runtime, &pool, "wait-a", HOUR);
     wait_for(&pool, |counts| counts.shared_calls == 2);
+    wait_for_shared(&pool, |counts| counts.begun_calls == 2);
     let w = spawn_job(&runtime, &pool, "wait-b", HOUR);
     wait_for(&pool, |counts| counts.waiting_calls == 1);
     gate.send(()).unwrap();
