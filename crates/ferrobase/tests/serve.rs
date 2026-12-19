@@ -8,8 +8,9 @@ use std::{
 };
 
 use common::{
-    EXAMPLE, PUBLIC_URL, Server, connect_as, copy_dir, example_copy, exit_output, ferrobase, private_dir, serve_command,
-    serve_command_public, start_app, start_app_with, start_command, wait_guarded,
+    EXAMPLE, PUBLIC_URL, Server, connect_as, copy_dir, example_copy, exit_output, ferrobase,
+    in_process::{backup_in, serve_counted},
+    private_dir, serve_command, serve_command_public, start_app, start_app_with, start_command, wait_guarded,
 };
 use ferrobase_sync::test_support::{Client, test_id};
 use serde_json::json;
@@ -740,49 +741,6 @@ async fn serve_stops_in_order_with_a_failure_status_when_the_kept_runtimes_are_f
     assert_eq!(note_seqs(data.path()).len(), 1, "the row is stored");
     stop_with_sigterm(start_app(app.path(), data.path()));
     assert_eq!(database_id(data.path()), a, "the next start keeps the id");
-}
-
-/// A `serve_until` in this process with the engine counts `counts`: the pools of the start count there, and their
-/// `full()` stops the server. It gives the task of the server, the receiver of the URL of its ready line, and the sender
-/// of its stop.
-fn serve_counted(
-    app: &Path,
-    data: &Path,
-    counts: &std::sync::Arc<ferrobase_js::EngineCounts>,
-) -> (tokio::task::JoinHandle<anyhow::Result<()>>, tokio::sync::oneshot::Receiver<String>, tokio::sync::oneshot::Sender<()>) {
-    let (sent, url) = tokio::sync::oneshot::channel::<String>();
-    let (stop_sender, stop_receiver) = tokio::sync::oneshot::channel::<()>();
-    let (app_dir, data_dir, counts) = (app.to_path_buf(), data.to_path_buf(), counts.clone());
-    let server = tokio::spawn(async move {
-        let flags = vec![("http.publicUrl".to_string(), PUBLIC_URL.to_string())];
-        let settings = ferrobase::Settings {
-            auth: ferrobase::AuthStart { flags, ..Default::default() },
-            backup: backup_in(&data_dir),
-            ..ferrobase::Settings::default()
-        };
-        let serve = ferrobase::Serve {
-            app_dir: &app_dir,
-            data: &data_dir,
-            port: 0,
-            source_maps: false,
-            prebuilt: None,
-            settings,
-            auth: ferrobase::AuthServe::product(),
-            engine_counts: counts,
-        };
-        let ends = ferrobase::Ends {
-            stop: async move {
-                let _ = stop_receiver.await;
-                "SIGTERM"
-            },
-            ready: Box::new(move |line: &serde_json::Value| {
-                let _ = sent.send(line["url"].as_str().unwrap_or_default().to_string());
-                Ok(())
-            }),
-        };
-        ferrobase::serve_until(serve, ends).await
-    });
-    (server, url, stop_sender)
 }
 
 /// K3 of plan 9-0 (ruling 6, review focus 4): two serves in one process, each with its own engine counts. The counts of
@@ -1645,16 +1603,6 @@ fn s5_serve_reads_the_configuration_file() {
     assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
     write_env_file(&path, "[http]\nport = 0\n", 0o600);
     let _server = start_command(&mut serve_without_port(data.path()));
-}
-
-/// The backup settings with the default directory of `data` (`Settings::default` has no data directory to resolve).
-fn backup_in(data: &Path) -> ferrobase::backup_settings::BackupSettings {
-    ferrobase::backup_settings::BackupSettings {
-        target: ferrobase::backup_settings::BackupTargetChoice::Local {
-            dir: ferrobase::backup_settings::BackupSettings::default_dir(data),
-        },
-        ..Default::default()
-    }
 }
 
 fn write_env_file(path: &Path, text: &str, mode: u32) {
