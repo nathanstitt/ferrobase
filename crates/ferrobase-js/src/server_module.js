@@ -245,7 +245,8 @@ function register(P, kind, name, collection, operation, job, attempts, run, cron
     putText(record, 'operation', operation, MAX_OPERATION_UNITS)
     // The key of a data step, `<package>/<file stem>`, is longer than a job name.
     putText(record, 'job', job, kind === 'migrationStep' ? MAX_ADDRESS_UNITS : MAX_JOB_UNITS)
-    putText(record, 'name', cronName, MAX_JOB_UNITS)
+    // The name of a listener, `<package>.<name>`, can be longer than a job name.
+    putText(record, 'name', cronName, kind === 'listener' ? MAX_ADDRESS_UNITS : MAX_JOB_UNITS)
     putText(record, 'spec', cronSpec, MAX_CRON_SPEC_UNITS)
     putText(record, 'payload', cronPayload, MAX_CRON_PAYLOAD_UNITS)
     putText(record, 'method', method, MAX_OPERATION_UNITS)
@@ -725,6 +726,53 @@ async function channelsPublish(P, channel, data) {
     if (typeof json !== 'string') throw typeError(fn, 'the data must be JSON')
     const message = { __proto__: null, op: 'publish', name: fn, view: openTransactions > 0 ? 'tx' : 'ctx', as: null, channel, data: json }
     await askIn(P, message)
+}
+
+/** The number options of a listener definition, in the order of the payload. */
+const LISTENER_NUMBERS = ObjectFreeze(['port', 'maxLine', 'maxFrame', 'idleMs'])
+
+/** A number option of a listener for Rust: absent, the number, or null for a value that is no number, which Rust refuses. */
+function listenerNumber(fn, definition, key) {
+    const value = ownOption(fn, definition, key)
+    if (value === undefined) return undefined
+    return typeof value === 'number' ? value : null
+}
+
+/**
+ * `listeners.define(name, definition)` (part 3c-2, spec 7): at the load only. Each member of the definition is an own data
+ * property (`ownOption`). The options cross to Rust as the JSON text of the payload (plan 3c-2, ruling 10): `port`, `maxLine`,
+ * `maxFrame`, `idleMs`, `closeReply` and `hasConnect`. A value of the wrong type is sent as null, and Rust refuses it with the
+ * name of the option. Rust checks the name, the handlers and each option, and the `listen` grant of the package. The table
+ * entry keeps `onFrame` as `run` and `onConnect` as `connect`.
+ */
+function listenerDefine(P, name, definition) {
+    const fn = 'listeners.define'
+    if (definition === null || typeof definition !== 'object') throw typeError(fn, 'the definition must be an object')
+    const onFrame = ownOption(fn, definition, 'onFrame')
+    const onConnect = ownOption(fn, definition, 'onConnect')
+    const closeReply = ownOption(fn, definition, 'closeReply')
+    const options = { __proto__: null }
+    // An index loop: a `for...of` would call the iterator of `Array.prototype`, which app code can replace.
+    for (let i = 0; i < LISTENER_NUMBERS.length; i++) {
+        const key = LISTENER_NUMBERS[i]
+        const value = listenerNumber(fn, definition, key)
+        if (value !== undefined) defineValue(options, key, value)
+    }
+    if (closeReply !== undefined) {
+        // A lone surrogate has no UTF-8 form: it is no text that the server can send.
+        defineValue(options, 'closeReply', typeof closeReply === 'string' && !hasLoneSurrogate(closeReply) ? closeReply : null)
+    }
+    defineValue(options, 'hasConnect', onConnect === undefined ? false : typeof onConnect === 'function' ? true : null)
+    const index = register(P, 'listener', fn, null, null, null, null, onFrame, name, null, JSONStringify(options))
+    MapSet(table, index, { __proto__: null, kind: 'listener', operation: null, run: onFrame, connect: onConnect, P })
+}
+
+function listenerApiOf(P) {
+    return ObjectFreeze({
+        define(name, definition) {
+            listenerDefine(P, name, definition)
+        },
+    })
 }
 
 function routesOf(P) {
@@ -2041,6 +2089,7 @@ export function bind() {
         routes: routesOf(P),
         rpc: rpcOf(P),
         channels: channelsOf(P),
+        listeners: listenerApiOf(P),
         kv: kvOf(P),
         files: filesOf(P),
         mail: mailOf(P),

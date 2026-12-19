@@ -38,6 +38,7 @@ mod fetch;
 mod files;
 mod jobs;
 mod lease;
+pub mod listeners;
 pub mod mail;
 mod migration_step;
 mod package_config;
@@ -73,6 +74,7 @@ pub use egress::{EgressGuard, EgressLookupError, EgressRefused, EgressSettings};
 pub use error::{LoadError, RegistryRefusal};
 pub use jobs::{JobSettings, Jobs, JobsPoolSource};
 pub use lease::Lease;
+pub use listeners::{ListenerEntry, ListenerOptions};
 pub use migration_step::PoolDataSteps;
 pub use package_config::{PackageConfig, PackageSecretError, PackageSecrets};
 #[cfg(feature = "test-support")]

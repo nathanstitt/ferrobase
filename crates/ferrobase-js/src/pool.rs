@@ -597,7 +597,9 @@ fn load(
     if tables.iter().any(|raw| !same_table(raw, &table)) {
         return Err(LoadError::RegistrationDiffers.into());
     }
-    let mut checked = Registrations::check_with(table.clone(), schema, stacks.as_deref(), &settings.registries, &bundle.access)?;
+    // The grants are those of this bundle, at the start and at each swap: a swap may change them (plan 3c-2, ruling 8).
+    let mut checked =
+        Registrations::check_with(table.clone(), schema, stacks.as_deref(), &settings.registries, &bundle.access, &bundle.grants)?;
     for routes in checked.routes.values_mut() {
         routes.set_generation(number);
     }
@@ -1430,6 +1432,14 @@ impl Pool {
     #[cfg(feature = "test-support")]
     pub fn script_code_bytes_for_tests(&self, bytes: &[u8]) {
         *self.code_bytes.lock().unwrap_or_else(PoisonError::into_inner) = Some(bytes.iter().copied().collect());
+    }
+
+    /// The hash of the raw registration table of the current generation: the hash that a call runtime compares with
+    /// the table of its thread (`registration_differs`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn table_hash_for_tests(&self) -> u64 {
+        crate::engine::table_hash(&self.shared.current().table)
     }
 
     /// The registration table of the current generation. A call that starts later can run on a later generation: it
