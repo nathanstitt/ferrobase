@@ -51,7 +51,7 @@ use ferrobase_data::{
     AggregateQuery, AggregateSnapshot, Authority, CheckedSearch, CollectionName, Commit, CommitMark, Database, Delta, ExpandLimits,
     ExpandPlan, Expr, Extent, Json, KeyField, NoServerCode, NodeRows, Op, OrderTerm, Origin, QueryError, Resume, ResumeRefusal, Row, RowId,
     SearchError, SearchSpec, ServerCode, Snapshot, User, UserId, Value, Window, WindowEnd, WriteError, WriteKey, Written, effective_filter,
-    new_ulid, read_condition,
+    is_ulid, new_ulid, read_condition,
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
@@ -79,9 +79,12 @@ use crate::{
         AuthRefusal, Authenticator, Binding, CLOSE_AUTH, CLOSE_SESSION_CHANGED, CLOSE_SESSION_ENDED, Identity, Scopes, SessionKind, Sockets,
     },
     calls::{CallAnswer, CallRequest, Calls, FunctionScope, NoCalls},
+    channels::{
+        ChannelDef, ChannelQueue, ChannelRule, ChannelService, ChannelSubscription, ChannelTable, NoChannels, RuleRequest, RuleUse,
+    },
     expand::{changed_links, expanded, split},
     keys::{FIELD_NAME_MESSAGE, KeySet, Refused, SetLimits, check_lists, field_name_ok, parse_values},
-    limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
+    limits::{AllowedOrigin, HubConfig, Limits, MAX_CHANNEL_KEY_BYTES, TokenBucket},
     matching::{change_id, changed_ids, diff, event_for, event_with, fingerprint, id_of},
     protocol::{
         ClientMessage, ClientPlatform, ErrorBody, Event, HelloProtocol, KeySpec, Limit, MAX_ID_BYTES, MIN_PROTOCOL_VERSION,
@@ -549,6 +552,10 @@ pub struct Hub {
     server_code: RwLock<Arc<dyn ServerCode>>,
     /// The call service: it finds a function and runs a `call`. `NoCalls` until `attach_calls`.
     calls: RwLock<Arc<dyn Calls>>,
+    /// The channel service: it finds a channel and runs its function rules. `NoChannels` until `attach_channels`.
+    channels: RwLock<Arc<dyn ChannelService>>,
+    /// The channel subscriptions of all connections, by channel and key (plan ruling 16).
+    channel_table: Arc<ChannelTable>,
     /// The count of call answers that `call_result` decided (held or queued): a test waits on it.
     #[cfg(feature = "test-support")]
     decided_calls: watch::Sender<usize>,
@@ -766,6 +773,8 @@ impl Hub {
             timer: OnceLock::new(),
             server_code: RwLock::new(Arc::new(NoServerCode)),
             calls: RwLock::new(Arc::new(NoCalls)),
+            channels: RwLock::new(Arc::new(NoChannels)),
+            channel_table: Arc::default(),
             #[cfg(feature = "test-support")]
             decided_calls: watch::Sender::new(0),
             stop: watch::Sender::new(None),
@@ -788,6 +797,33 @@ impl Hub {
     /// The call service now.
     fn calls(&self) -> Arc<dyn Calls> {
         self.calls.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// The channel service of this hub. With none, no channel exists and each `chsub` is `unknown_channel`. A
+    /// subscription that started before the change keeps the definition that it had.
+    pub fn attach_channels(&self, service: Arc<dyn ChannelService>) {
+        *self.channels.write().unwrap_or_else(std::sync::PoisonError::into_inner) = service;
+    }
+
+    /// The channel service now.
+    fn channels(&self) -> Arc<dyn ChannelService> {
+        self.channels.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Publishes `data` to each subscription of `channel` and `key`: a message of server code (`from` `None`), or of a
+    /// client (`from` the user id, and `origin` the connection and `chsub` id of the subscription that published it, which
+    /// does not get the message: spec 9.2 step 2). The walk of the table removes the dead links (plan ruling 16).
+    pub fn publish(&self, channel: &str, key: Option<&str>, data: serde_json::Value, from: Option<String>, origin: Option<(u64, String)>) {
+        // The delivery to the queues is not built yet: the walk only removes the dead links, and the message is dropped.
+        let queues = self.channel_table.queues(channel, key);
+        drop((queues, data, from, origin));
+    }
+
+    /// The links of the channel subscriptions of `channel` and `key` in the hub's table, dead ones too. A test reading.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn channel_links(&self, channel: &str, key: Option<&str>) -> usize {
+        self.channel_table.link_count(channel, key)
     }
 
     /// The server code now.
@@ -2132,6 +2168,17 @@ pub(crate) struct Connection {
     calls: JoinSet<(String, CallAnswer)>,
     /// The ids of the calls in `calls`: an id is in use until its answer is taken.
     call_ids: HashSet<String>,
+    /// The queue of the channel messages of this connection: the hub's table holds `Weak` links to it (plan ruling 16).
+    channel_queue: Arc<ChannelQueue>,
+    /// The live channel subscriptions, by `chsub` id. The drop of one removes it from the hub's table.
+    pub(crate) channel_subs: HashMap<String, ChannelSubscription>,
+    /// The `chsub` frames whose function rule runs, by id: the id is live until the decision ends or a `chunsub` of it.
+    pending_channels: HashMap<String, PendingChannel>,
+    /// The runs of the function rules of `pending_channels`, each with its `chsub` id and its number. The drop of the
+    /// connection drops the set, which aborts them.
+    channel_rules: JoinSet<(String, u64, Result<bool, ErrorBody>)>,
+    /// The number of the next run in `channel_rules`.
+    next_channel_rule: u64,
     /// The places of the connection in the limits: the socket's from the upgrade, the user's from `hello`.
     places: Places,
     /// The place of the closing budget, from the close frame until the socket is dropped (`close`).
@@ -2142,6 +2189,32 @@ pub(crate) struct Connection {
     bucket: TokenBucket,
     /// The zero of the bucket's clock: the bucket gets the time since the connection began.
     began: std::time::Instant,
+}
+
+/// A `chsub` whose function rule runs (spec 9.2 step 1).
+struct PendingChannel {
+    /// The number of its run: a decision is for the pending `chsub` of its id and number only, never for a later
+    /// `chsub` that took the same id after a `chunsub`.
+    run: u64,
+    /// Cancels the run at a `chunsub` of the id.
+    abort: tokio::task::AbortHandle,
+    def: ChannelDef,
+    key: Option<String>,
+}
+
+/// What holds `id` among the channel subscriptions of a connection (a live one, or one whose rule runs), or `None`.
+fn channel_holder(
+    subs: &HashMap<String, ChannelSubscription>,
+    pending: &HashMap<String, PendingChannel>,
+    id: &str,
+) -> Option<&'static str> {
+    (subs.contains_key(id) || pending.contains_key(id)).then_some("channel subscription")
+}
+
+/// Whether `key` (the text after the first `:` of a `chsub`) is a valid key: 1 to `MAX_CHANNEL_KEY_BYTES` bytes, with no
+/// control character (spec 9.2 step 1).
+fn channel_key_ok(key: &str) -> bool {
+    !key.is_empty() && key.len() <= MAX_CHANNEL_KEY_BYTES && !key.chars().any(char::is_control)
 }
 
 pub(crate) fn error(code: &str, message: impl Into<String>, id: Option<String>) -> ServerMessage {
@@ -2693,10 +2766,150 @@ impl Connection {
                 let span = tracing::debug_span!("call", id = %id, name = %shown(&name), request_id = Empty, code = Empty);
                 span.in_scope(|| self.call(id, name, args))
             }
-            // The wrong bodies of Task 1: the channel table (Task 2) replaces them.
-            ClientMessage::ChSub { id, .. } => Self::channel_refusal(id, "unknown_channel", "the server has no channel of this name"),
-            ClientMessage::ChUnsub { .. } => Vec::new(),
+            ClientMessage::ChSub { id, channel } => {
+                // The key is never logged, only whether there is one; the id and the name are the client's text, cut and
+                // quoted.
+                let name = channel.split_once(':').map_or(channel.as_str(), |(name, _)| name);
+                let span = tracing::debug_span!("chsub", id = %id, channel = %shown(name), key = channel.contains(':'), code = Empty);
+                self.channel_subscribe(id, &channel).instrument(span).await
+            }
+            ClientMessage::ChUnsub { id } => {
+                self.channel_unsubscribe(&id);
+                Vec::new()
+            }
+            // The wrong body of Task 1: the delivery of messages (Task 3) replaces it.
             ClientMessage::ChPub { id, .. } => Self::channel_refusal(id, "not_subscribed", "the id is not a live channel subscription"),
+        }
+    }
+
+    /// A `chsub` (spec 9.2 step 1, plan ruling 10): the id must be free in the space of `sub`, `agg` and `chsub`, the
+    /// channel must exist, the key must fit (a row id for a row rule), and the connection must hold fewer than
+    /// `max_channels` channel subscriptions (those whose rule runs count too). Then the `subscribe` rule decides: `signedIn`
+    /// passes, a row rule runs the check of the row now, and a function rule runs as a future of the connection, whose
+    /// decision comes through `serve` (`channel_decided`). A pass adds the subscription to the hub's table and sends
+    /// `chready`.
+    async fn channel_subscribe(&mut self, id: String, text: &str) -> Vec<ServerMessage> {
+        let Some(session) = self.session.as_ref() else {
+            return vec![error("not_ready", "send hello first", Some(id))];
+        };
+        if session.holder(&id).or_else(|| channel_holder(&self.channel_subs, &self.pending_channels, &id)).is_some() {
+            return Connection::channel_refusal(id, "id_in_use", "a subscription with this id is live");
+        }
+        let (name, key) = match text.split_once(':') {
+            Some((name, key)) => (name, Some(key)),
+            None => (text, None),
+        };
+        let service = self.hub.channels();
+        let Some(def) = service.channel(name) else {
+            return Connection::channel_refusal(id, "unknown_channel", "the server has no channel of this name");
+        };
+        if key.is_some_and(|key| !channel_key_ok(key)) {
+            let message = format!("a channel key has 1 to {MAX_CHANNEL_KEY_BYTES} bytes and no control character");
+            return Connection::channel_refusal(id, "invalid_channel_key", &message);
+        }
+        if matches!(def.subscribe, ChannelRule::Row { .. }) && !key.is_some_and(is_ulid) {
+            return Connection::channel_refusal(id, "invalid_channel_key", "the key of this channel is a row id");
+        }
+        if self.channel_subs.len() + self.pending_channels.len() >= self.hub.limits.max_channels {
+            let message =
+                format!("a connection holds at most {} channel subscriptions; send chunsub for one first", self.hub.limits.max_channels);
+            return Connection::channel_refusal(id, "too_many_channels", &message);
+        }
+        let key = key.map(str::to_string);
+        let user = session.user.clone();
+        match def.subscribe.clone() {
+            ChannelRule::SignedIn => self.add_channel(id, def, key),
+            ChannelRule::Row { collection, operation } => {
+                let Ok(database) = self.database() else {
+                    return Connection::channel_refusal(id, "storage", "the server has no database");
+                };
+                // Checked above: a row rule has a key that is a row id.
+                let row = Row::from([("id".to_string(), Value::Text(key.clone().unwrap_or_default()))]);
+                match blocking(move || database.check(&user, operation, &collection, &row, None)).await {
+                    Ok(Ok(true)) => self.add_channel(id, def, key),
+                    Ok(Ok(false)) => Connection::channel_refusal(id, "not_allowed", "the user may not subscribe to this channel"),
+                    Ok(Err(WriteError::Busy)) => Connection::channel_refusal(id, "server_busy", "the server is busy; send chsub again"),
+                    Ok(Err(failure)) => {
+                        tracing::warn!(error = %failure, "the row rule of a channel failed");
+                        Connection::channel_refusal(id, "storage", "the server could not check the rule of the channel")
+                    }
+                    Err(failure) => {
+                        tracing::error!(error = %failure, "the check of the row rule of a channel did not end");
+                        Connection::channel_refusal(id, "storage", "the server could not check the rule of the channel")
+                    }
+                }
+            }
+            ChannelRule::Function => {
+                let request = RuleRequest {
+                    channel: def.name.clone(),
+                    key: key.clone(),
+                    rule: RuleUse::Subscribe,
+                    user,
+                    scopes: session.scopes,
+                    mark: session.mark.clone(),
+                    binding: session.binding.clone(),
+                    request_id: self.hub.request_id(),
+                };
+                // A panic of the rule's future is caught here: it refuses, as a rule that throws.
+                let running = std::panic::AssertUnwindSafe(service.decide(request)).catch_unwind();
+                let run = self.next_channel_rule;
+                self.next_channel_rule += 1;
+                let task_id = id.clone();
+                let abort = self.channel_rules.spawn(
+                    async move {
+                        let decision = running.await.unwrap_or_else(|_| {
+                            tracing::error!(chsub = %shown(&task_id), "the future of a channel rule panicked");
+                            Err(ErrorBody::new("server_error", "the rule failed".into()))
+                        });
+                        (task_id, run, decision)
+                    }
+                    .in_current_span(),
+                );
+                self.pending_channels.insert(id, PendingChannel { run, abort, def, key });
+                Vec::new()
+            }
+        }
+    }
+
+    /// Adds the channel subscription `id` to the connection and to the hub's table, and answers `chready`.
+    fn add_channel(&mut self, id: String, def: ChannelDef, key: Option<String>) -> Vec<ServerMessage> {
+        let subscription = ChannelSubscription::new(&self.hub.channel_table, self.id, &id, def, key, &self.channel_queue);
+        self.channel_subs.insert(id.clone(), subscription);
+        vec![ServerMessage::ChReady { id }]
+    }
+
+    /// The end of the run of a function rule of a pending `chsub`: `chready` for `true`, `not_allowed` for `false` and for an
+    /// error. A run of a `chsub` that a `chunsub` ended (its task aborted, or its number no longer pending) sends nothing.
+    fn channel_decided(&mut self, ended: Result<(String, u64, Result<bool, ErrorBody>), tokio::task::JoinError>) -> Vec<ServerMessage> {
+        let (id, run, decision) = match ended {
+            Ok(ended) => ended,
+            Err(failure) => {
+                // Only an abort ends a run with no answer (the rule's own panic is caught): a `chunsub` or the end of the
+                // connection.
+                tracing::debug!(cancelled = failure.is_cancelled(), "a channel rule ended with no decision");
+                return Vec::new();
+            }
+        };
+        if self.pending_channels.get(&id).is_none_or(|pending| pending.run != run) {
+            return Vec::new();
+        }
+        let Some(pending) = self.pending_channels.remove(&id) else { return Vec::new() };
+        match decision {
+            Ok(true) => self.add_channel(id, pending.def, pending.key),
+            Ok(false) => Connection::channel_refusal(id, "not_allowed", "the user may not subscribe to this channel"),
+            Err(body) => {
+                tracing::debug!(rule.code = %body.code, "the function rule of a channel failed");
+                Connection::channel_refusal(id, "not_allowed", "the user may not subscribe to this channel")
+            }
+        }
+    }
+
+    /// A `chunsub`: ends the channel subscription `id` (its drop removes it from the hub's table), or cancels the run of
+    /// its rule. An unknown id is ignored, as at `unsub`.
+    fn channel_unsubscribe(&mut self, id: &str) {
+        self.channel_subs.remove(id);
+        if let Some(pending) = self.pending_channels.remove(id) {
+            pending.abort.abort();
         }
     }
 
@@ -3010,7 +3223,7 @@ impl Connection {
     }
 
     /// The refusal of a frame of an impersonation connection whose actor may no longer act (1c spec section 21): before
-    /// each `sub`, `agg`, `keys` and `write` of such a connection the authenticator checks the session and the actor's
+    /// each `sub`, `agg`, `keys`, `write`, `call`, `chsub` and `chpub` of such a connection the authenticator checks the session and the actor's
     /// row now. A refusal is the `error` frame with the frame's id and the close of spec 9.3 (4003 for
     /// `session_ended`); the frame does not run. `None` for each other connection and frame.
     async fn actor_refusal(&mut self, message: &ClientMessage, keys_n: Option<u64>) -> Option<Vec<ServerMessage>> {
@@ -3019,14 +3232,15 @@ impl Connection {
             | ClientMessage::Agg { id, .. }
             | ClientMessage::Write { id, .. }
             | ClientMessage::Call { id, .. }
+            | ClientMessage::ChSub { id, .. }
+            | ClientMessage::ChPub { id, .. }
             | ClientMessage::Keys { sub: id, .. } => id.clone(),
+            // A `chunsub`, as an `unsub`, only lowers the load: it is never refused.
             ClientMessage::Hello { .. }
             | ClientMessage::Token { .. }
             | ClientMessage::Ping {}
             | ClientMessage::Unsub { .. }
-            | ClientMessage::ChSub { .. }
-            | ClientMessage::ChUnsub { .. }
-            | ClientMessage::ChPub { .. } => {
+            | ClientMessage::ChUnsub { .. } => {
                 return None;
             }
         };
@@ -3175,7 +3389,8 @@ impl Connection {
             connection: self.hub.limits.connection_key_values,
             others: session.key_values,
         };
-        if let Some(holder) = session.holder(&id) {
+        // A `chsub` id shares the space of the ids of `sub` and `agg` (spec 7.3).
+        if let Some(holder) = session.holder(&id).or_else(|| channel_holder(&self.channel_subs, &self.pending_channels, &id)) {
             let message = format!("{holder} \"{id}\" exists already");
             record_failure("invalid_message", &message);
             return vec![error("invalid_message", message, Some(id))];
@@ -3490,7 +3705,8 @@ impl Connection {
             Err(message) => return vec![*message],
         };
         let Some(session) = self.session.as_mut() else { return Vec::new() };
-        if let Some(holder) = session.holder(&id) {
+        // A `chsub` id shares the space of the ids of `sub` and `agg` (spec 7.3).
+        if let Some(holder) = session.holder(&id).or_else(|| channel_holder(&self.channel_subs, &self.pending_channels, &id)) {
             let message = format!("{holder} \"{id}\" exists already");
             record_failure("invalid_message", &message);
             return vec![error("invalid_message", message, Some(id))];
@@ -3729,6 +3945,10 @@ impl Connection {
     fn release(&mut self) {
         self.clear_queues();
         self.rerun = None;
+        // The channel subscriptions leave the hub's table now; the queue's `Weak` links cover a way out with no release.
+        self.channel_subs.clear();
+        self.pending_channels.clear();
+        self.channel_rules.abort_all();
         self.session = None;
         self.new_commits = None;
         self.commits = None;
@@ -4530,6 +4750,11 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         close_with: None,
         calls: JoinSet::new(),
         call_ids: HashSet::new(),
+        channel_queue: Arc::new(ChannelQueue::default()),
+        channel_subs: HashMap::new(),
+        pending_channels: HashMap::new(),
+        channel_rules: JoinSet::new(),
+        next_channel_rule: 0,
         places: Places { socket: Some(slot), user: None },
         close_place: None,
         expiry: None,
@@ -4682,6 +4907,10 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
             // After the commits: a ready commit goes out before the answer of a call that wrote it.
             Some(ended) = connection.calls.join_next(), if !connection.calls.is_empty() => {
                 connection.call_result(ended)
+            }
+            // The decision of the function rule of a `chsub`: its `chready` or its refusal.
+            Some(ended) = connection.channel_rules.join_next(), if !connection.channel_rules.is_empty() => {
+                connection.channel_decided(ended)
             }
             _ = pings.tick() => {
                 let ping = Message::Ping(Default::default());

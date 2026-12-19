@@ -3,6 +3,7 @@
 mod aggregates;
 pub mod auth;
 pub mod calls;
+pub mod channels;
 mod expand;
 pub mod head_timeout;
 pub mod http1_only;

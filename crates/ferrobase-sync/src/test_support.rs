@@ -1422,6 +1422,147 @@ pub async fn start_with_calls(schema_json: &str, calls: Arc<dyn crate::calls::Ca
     server
 }
 
+/// One run of a function rule that a [`FakeChannels`] saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeDecision {
+    /// The channel, with no key.
+    pub channel: String,
+    /// The key of the subscription.
+    pub key: Option<String>,
+    /// The rule that ran.
+    pub rule: crate::channels::RuleUse,
+    /// The id of the user.
+    pub user: String,
+}
+
+/// The record of a [`FakeChannels`].
+#[derive(Default)]
+struct FakeChannelState {
+    defs: BTreeMap<String, crate::channels::ChannelDef>,
+    answers: BTreeMap<String, Result<bool, crate::protocol::ErrorBody>>,
+    gates: BTreeMap<String, Gate>,
+    decisions: Vec<FakeDecision>,
+}
+
+/// The counts of the runs of a [`FakeChannels`] that ended: (settled, completed). A run settles when its future is dropped,
+/// at its end or at a cancel; it completes only when it returned its answer.
+type RunCounts = Arc<tokio::sync::watch::Sender<(usize, usize)>>;
+
+/// Counts the end of one run in [`RunCounts`] when it is dropped.
+struct RunEnd {
+    counts: RunCounts,
+    completed: bool,
+}
+
+impl Drop for RunEnd {
+    fn drop(&mut self) {
+        let completed = self.completed;
+        self.counts.send_modify(|(settled, done)| {
+            *settled += 1;
+            if completed {
+                *done += 1;
+            }
+        });
+    }
+}
+
+/// A channel service for tests: channel definitions by name, and for each function rule a fixed answer and an optional
+/// [`Gate`]. It records each run of a function rule, without the binding.
+#[derive(Default)]
+pub struct FakeChannels {
+    state: Mutex<FakeChannelState>,
+    runs: RunCounts,
+}
+
+impl FakeChannels {
+    /// A service with no channel.
+    #[must_use]
+    pub fn new() -> Arc<FakeChannels> {
+        Arc::new(FakeChannels::default())
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, FakeChannelState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Adds the channel `def` (by its name).
+    pub fn define(&self, def: crate::channels::ChannelDef) {
+        self.state().defs.insert(def.name.clone(), def);
+    }
+
+    /// The answer of each run of the function rule of the channel `name`. With none, a run answers `unknown_channel`.
+    pub fn answer(&self, name: &str, answer: Result<bool, crate::protocol::ErrorBody>) {
+        self.state().answers.insert(name.to_string(), answer);
+    }
+
+    /// The gate of the function rules of the channel `name`: a run waits at it, after it is recorded.
+    #[must_use]
+    pub fn gate(&self, name: &str) -> Gate {
+        self.state().gates.entry(name.to_string()).or_insert_with(Gate::new).clone()
+    }
+
+    /// Each run of a function rule, in order.
+    #[must_use]
+    pub fn decisions(&self) -> Vec<FakeDecision> {
+        self.state().decisions.clone()
+    }
+
+    /// The runs that returned their answer (a cancelled run does not count).
+    #[must_use]
+    pub fn completed(&self) -> usize {
+        self.runs.borrow().1
+    }
+
+    /// Waits until `n` runs have ended, by their answer or by a cancel (with `HANG_GUARD` as the limit of a hang).
+    ///
+    /// # Panics
+    ///
+    /// When they do not end within `HANG_GUARD`.
+    pub async fn wait_settled(&self, n: usize) {
+        let mut runs = self.runs.subscribe();
+        let waiting = runs.wait_for(|(settled, _)| *settled >= n);
+        if tokio::time::timeout(HANG_GUARD, waiting).await.is_err() {
+            panic!("{n} runs of a function rule did not end");
+        }
+    }
+}
+
+impl crate::channels::ChannelService for FakeChannels {
+    fn channel(&self, name: &str) -> Option<crate::channels::ChannelDef> {
+        self.state().defs.get(name).cloned()
+    }
+
+    fn decide(&self, request: crate::channels::RuleRequest) -> crate::channels::RuleFuture {
+        let (gate, answer) = {
+            let mut state = self.state();
+            state.decisions.push(FakeDecision {
+                channel: request.channel.clone(),
+                key: request.key.clone(),
+                rule: request.rule,
+                user: request.user.id.as_str().to_string(),
+            });
+            (state.gates.get(&request.channel).cloned(), state.answers.get(&request.channel).cloned())
+        };
+        let end = RunEnd { counts: self.runs.clone(), completed: false };
+        Box::pin(async move {
+            // The whole guard moves into the future, so that its drop is the drop of the future.
+            let mut end = end;
+            if let Some(gate) = gate {
+                gate.pass().await;
+            }
+            end.completed = true;
+            answer.unwrap_or_else(|| Err(crate::protocol::ErrorBody::new("unknown_channel", "the fake has no answer".into())))
+        })
+    }
+}
+
+/// Like `start`, with `service` as the channel service of the hub.
+pub async fn start_with_channels(schema_json: &str, service: Arc<dyn crate::channels::ChannelService>) -> TestServer {
+    let server = start(schema_json).await;
+    server.hub.attach_channels(service);
+    server
+}
+
 /// Like `start`, with the writer's clock `clock` and the tombstone retention `tombstone_retention`, for a
 /// test of the trim. [`TestServer::restart`] opens the database again with the same settings.
 pub async fn start_with_clock(schema_json: &str, clock: TestClock, tombstone_retention: Duration) -> TestServer {
