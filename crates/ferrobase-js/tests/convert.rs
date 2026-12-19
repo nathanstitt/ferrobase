@@ -22,6 +22,7 @@ use ferrobase_js::convert::{AppConvert, ConvertCall, ConvertFuture, ConvertReply
 use ferrobase_js::{Pool, PoolError, PoolSettings, RouteLimits, RouteLookup, RouteRequest, RouteResponse, RouteResponseBody};
 use serde_json::{Value, json};
 use support::{HANG_GUARD, TestTimer, bundle};
+use tokio::sync::watch;
 
 const SCHEMA: &str = r#"{
     "formatVersion": 6,
@@ -43,10 +44,19 @@ fn schema() -> Schema {
 type Answer = Result<ConvertReply, (&'static str, String)>;
 
 /// A convert service that keeps each call and answers from a queue of results, else with a fixed reply of the kind.
-#[derive(Default)]
 struct RecordingConvert {
     calls: Mutex<Vec<ConvertCall>>,
     answers: Mutex<VecDeque<Answer>>,
+    /// The number of calls that reached the service: a test waits on this count (an event, not a time).
+    arrivals: watch::Sender<usize>,
+    /// While false, a call does not end until the test opens the gate.
+    gate: watch::Sender<bool>,
+}
+
+impl Default for RecordingConvert {
+    fn default() -> Self {
+        Self { calls: Mutex::default(), answers: Mutex::default(), arrivals: watch::channel(0).0, gate: watch::channel(true).0 }
+    }
 }
 
 /// The fixed reply of a call of the kind of `call`.
@@ -65,11 +75,33 @@ impl AppConvert for RecordingConvert {
         let queued = self.answers.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
         let answer = queued.unwrap_or_else(|| Ok(reply_of(&call)));
         self.calls.lock().unwrap_or_else(PoisonError::into_inner).push(call);
-        Box::pin(async move { answer })
+        self.arrivals.send_modify(|count| *count += 1);
+        let mut gate = self.gate.subscribe();
+        Box::pin(async move {
+            // The sender lives as long as the service, which outlives each call.
+            let _ = gate.wait_for(|open| *open).await;
+            answer
+        })
     }
 }
 
 impl RecordingConvert {
+    fn hold(&self) {
+        self.gate.send_replace(false);
+    }
+
+    fn release(&self) {
+        self.gate.send_replace(true);
+    }
+
+    /// Waits until `count` calls have reached the service.
+    async fn arrived(&self, count: usize) {
+        let mut arrivals = self.arrivals.subscribe();
+        if tokio::time::timeout(HANG_GUARD, arrivals.wait_for(|arrived| *arrived >= count)).await.is_err() {
+            panic!("{count} calls did not reach the service in {HANG_GUARD:?}");
+        }
+    }
+
     fn recorded(&self) -> Vec<ConvertCall> {
         self.calls.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -466,4 +498,39 @@ async fn the_js_half_checks_the_types_and_the_model() {
     assert!(server.convert.recorded().is_empty(), "a refused call reached no service");
     assert_eq!(server.json("twin", "{}").await, json!(["worked", "worked"]));
     assert_eq!(server.convert.recorded().len(), 2);
+}
+
+/// A call has as many conversions in flight as it has fetches (8): the ninth is `limit_exceeded` and never reaches the
+/// service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversions_in_flight_are_capped_in_one_call() {
+    let server = server(
+        r"
+        const input = new Uint8Array([1])
+        const options = { from: 'docx', to: 'pdf' }
+        jobs.define('j', async () => {
+            const held = []
+            for (let i = 0; i < 8; i++) held.push(convert.file(input, options))
+            let code
+            try { await convert.text(input, { format: 'docx' }); code = 'worked' } catch (error) { code = `${error.code}` }
+            // The call stays open until the held calls end: the end of a call drops the requests that did not start.
+            await Promise.all(held)
+            return code
+        })
+        jobs.define('twin', async () => { await convert.file(input, options); return 'worked' })
+        ",
+    );
+    server.convert.hold();
+    let released = async {
+        server.convert.arrived(8).await;
+        assert_eq!(server.convert.recorded().len(), 8, "the eight held calls reached the service");
+        server.convert.release();
+    };
+    let (answer, ()) = tokio::join!(server.json("j", "{}"), released);
+    assert_eq!(answer, json!("limit_exceeded"));
+    let recorded = server.convert.recorded();
+    assert_eq!(recorded.len(), 8, "the ninth never reached the service");
+    assert!(recorded.iter().all(|call| matches!(call, ConvertCall::File { .. })), "{recorded:?}");
+    // The twin: with nothing held, the permits of the ended call are free and a conversion works.
+    assert_eq!(server.json("twin", "{}").await, json!("worked"));
 }

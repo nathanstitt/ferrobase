@@ -132,10 +132,10 @@ fn unsupported() -> String {
     error_message("unsupported_format", UNSUPPORTED_MESSAGE)
 }
 
-/// The refusal of `what` (the input, the source or the model) over `MAX_INPUT_BYTES`: `convert_failed`, as the service
+/// The refusal of `what` (the input, the source or the model) over `limit` bytes: `convert_failed`, as the service
 /// refuses it.
-fn too_large(what: &str) -> String {
-    error_message("convert_failed", &format!("{what} is over the limit of {MAX_INPUT_BYTES} bytes"))
+fn too_large(what: &str, limit: u64) -> String {
+    error_message("convert_failed", &format!("{what} is over the limit of {limit} bytes"))
 }
 
 /// A format name: 1 to 16 ASCII lower-case letters.
@@ -143,9 +143,9 @@ fn is_format_name(name: &str) -> bool {
     (1..=MAX_FORMAT_BYTES).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_lowercase())
 }
 
-/// True when `len` bytes are within `MAX_INPUT_BYTES`.
-fn within_limit(len: usize) -> bool {
-    u64::try_from(len).is_ok_and(|len| len <= MAX_INPUT_BYTES)
+/// True when `len` bytes are within `limit` bytes.
+fn within_limit(len: usize, limit: u64) -> bool {
+    u64::try_from(len).is_ok_and(|len| len <= limit)
 }
 
 /// The format name `field` of the request. A text that is not a format name is `unsupported_format` with the fixed
@@ -159,30 +159,30 @@ fn format_field(json: &serde_json::Map<String, Value>, field: &str) -> Result<St
     }
 }
 
-/// The bytes of the buffer of the request: no buffer is a file of no bytes.
-fn input(bytes: Option<Bytes>, what: &str) -> Result<Vec<u8>, String> {
+/// The bytes of the buffer of the request, at most `limit`: no buffer is a file of no bytes.
+fn input(bytes: Option<Bytes>, what: &str, limit: u64) -> Result<Vec<u8>, String> {
     let bytes = bytes.unwrap_or_default();
-    if !within_limit(bytes.len()) {
-        return Err(too_large(what));
+    if !within_limit(bytes.len(), limit) {
+        return Err(too_large(what, limit));
     }
     Ok(Vec::from(bytes))
 }
 
-/// The model and the source of `convert.write`: the model is the JSON text of the field `model`, and the source, when
-/// `source` is true, is the buffer of the request.
-fn write_parts(json: &serde_json::Map<String, Value>, bytes: Option<Bytes>) -> Result<(Value, Option<Vec<u8>>), String> {
+/// The model and the source of `convert.write`, each at most `limit`: the model is the JSON text of the field `model`, and
+/// the source, when `source` is true, is the buffer of the request.
+fn write_parts(json: &serde_json::Map<String, Value>, bytes: Option<Bytes>, limit: u64) -> Result<(Value, Option<Vec<u8>>), String> {
     let model = match json.get("model") {
         Some(Value::String(text)) => text,
         None | Some(Value::Null) => return Err(invalid("model is required")),
         Some(_) => return Err(invalid("model is the JSON text of the model")),
     };
-    if !within_limit(model.len()) {
-        return Err(too_large("the model"));
+    if !within_limit(model.len(), limit) {
+        return Err(too_large("the model", limit));
     }
     let model = serde_json::from_str::<Value>(model)
         .map_err(|_| invalid("model is the well-formed JSON text of one value, nested at most 128 levels"))?;
     let source = match json.get("source") {
-        Some(Value::Bool(true)) => Some(input(bytes, "the source")?),
+        Some(Value::Bool(true)) => Some(input(bytes, "the source", limit)?),
         Some(Value::Bool(false)) if bytes.as_ref().is_none_or(Bytes::is_empty) => None,
         Some(Value::Bool(false)) => return Err(invalid("a buffer goes with a request whose source is true")),
         _ => return Err(invalid("source is a boolean")),
@@ -190,8 +190,9 @@ fn write_parts(json: &serde_json::Map<String, Value>, bytes: Option<Bytes>) -> R
     Ok((model, source))
 }
 
-/// Reads the request `text` of the kind `kind` and its buffer `bytes` again, and trusts none of it.
-fn read_call(kind: SideKind, text: &str, bytes: Option<Bytes>) -> Result<ConvertCall, String> {
+/// Reads the request `text` of the kind `kind` and its buffer `bytes` again, and trusts none of it. Each input, source and
+/// model text is at most `limit` bytes (`MAX_INPUT_BYTES`; a unit test gives a small one).
+fn read_call(kind: SideKind, text: &str, bytes: Option<Bytes>, limit: u64) -> Result<ConvertCall, String> {
     let Some(Value::Object(json)) = serde_json::from_str::<Value>(text).ok() else {
         return Err(invalid("a convert request is a JSON object"));
     };
@@ -199,15 +200,15 @@ fn read_call(kind: SideKind, text: &str, bytes: Option<Bytes>) -> Result<Convert
         SideKind::ConvertFile => {
             let from = format_field(&json, "from")?;
             let to = format_field(&json, "to")?;
-            Ok(ConvertCall::File { from, to, bytes: input(bytes, "the input")? })
+            Ok(ConvertCall::File { from, to, bytes: input(bytes, "the input", limit)? })
         }
-        SideKind::ConvertRead => Ok(ConvertCall::Read { format: format_field(&json, "format")?, bytes: input(bytes, "the input")? }),
+        SideKind::ConvertRead => Ok(ConvertCall::Read { format: format_field(&json, "format")?, bytes: input(bytes, "the input", limit)? }),
         SideKind::ConvertWrite => {
             let format = format_field(&json, "format")?;
-            let (model, source) = write_parts(&json, bytes)?;
+            let (model, source) = write_parts(&json, bytes, limit)?;
             Ok(ConvertCall::Write { format, model, source })
         }
-        SideKind::ConvertText => Ok(ConvertCall::Text { format: format_field(&json, "format")?, bytes: input(bytes, "the input")? }),
+        SideKind::ConvertText => Ok(ConvertCall::Text { format: format_field(&json, "format")?, bytes: input(bytes, "the input", limit)? }),
         other => Err(unavailable_here(format!("{} is not a convert request", other.name()))),
     }
 }
@@ -228,7 +229,7 @@ fn reply_answer(kind: SideKind, reply: ConvertReply) -> (String, Option<Bytes>) 
 /// answer of a refusal.
 pub(crate) fn prepare(kind: SideKind, text: &str, bytes: Option<Bytes>, context: &SideContext, taken: Taken) -> Result<Work, String> {
     let Some(convert) = context.convert.clone() else { return Err(unavailable_here("convert needs a server".to_string())) };
-    let call = read_call(kind, text, bytes)?;
+    let call = read_call(kind, text, bytes, MAX_INPUT_BYTES)?;
     // A call has as many conversions in flight as it has fetches (the same permits, taken when the JS made the request): a
     // conversion can wait for a place of the service, so one past the cap is refused at once, and its input is not parked
     // in Rust outside the memory limit of the call.
@@ -264,8 +265,38 @@ mod tests {
     #[test]
     fn the_input_limit_is_max_input_bytes() {
         let limit = usize::try_from(MAX_INPUT_BYTES).unwrap();
-        assert!(within_limit(0) && within_limit(limit));
-        assert!(!within_limit(limit + 1));
+        assert!(within_limit(0, MAX_INPUT_BYTES) && within_limit(limit, MAX_INPUT_BYTES));
+        assert!(!within_limit(limit + 1, MAX_INPUT_BYTES));
+    }
+
+    /// The `error.code` and `error.message` of a refused request.
+    fn refused(result: Result<ConvertCall, String>) -> (String, String) {
+        assert!(result.is_err(), "the request was accepted: {result:?}");
+        let answer: Value = serde_json::from_str(&result.unwrap_err()).unwrap();
+        (answer["error"]["code"].as_str().unwrap().to_string(), answer["error"]["message"].as_str().unwrap().to_string())
+    }
+
+    /// Each of the three size checks of `read_call`, with a limit of 4 bytes: 5 bytes of input, of source and of model text
+    /// are `convert_failed`, and 4 bytes of each pass.
+    #[test]
+    fn the_input_the_source_and_the_model_are_each_within_the_limit() {
+        const LIMIT: u64 = 4;
+        let bytes = |count: usize| Some(Bytes::from(vec![7_u8; count]));
+        let file = r#"{"op":"convert.file","h":1,"from":"docx","to":"pdf"}"#;
+        for kind in [SideKind::ConvertFile, SideKind::ConvertRead, SideKind::ConvertText] {
+            let text = if kind == SideKind::ConvertFile { file } else { r#"{"op":"convert.text","h":1,"format":"docx"}"# };
+            let over = refused(read_call(kind, text, bytes(5), LIMIT));
+            assert_eq!(over, ("convert_failed".to_string(), "the input is over the limit of 4 bytes".to_string()), "{kind:?}");
+            assert!(read_call(kind, text, bytes(4), LIMIT).is_ok(), "{kind:?}: the twin at the limit passes");
+        }
+        let source = r#"{"op":"convert.write","h":1,"format":"docx","model":"[1]","source":true}"#;
+        let over = refused(read_call(SideKind::ConvertWrite, source, bytes(5), LIMIT));
+        assert_eq!(over, ("convert_failed".to_string(), "the source is over the limit of 4 bytes".to_string()));
+        assert!(read_call(SideKind::ConvertWrite, source, bytes(4), LIMIT).is_ok(), "the twin: a source at the limit passes");
+        let model = |text: &str| json!({ "op": "convert.write", "h": 1, "format": "docx", "model": text, "source": false }).to_string();
+        let over = refused(read_call(SideKind::ConvertWrite, &model("[1,2]"), None, LIMIT));
+        assert_eq!(over, ("convert_failed".to_string(), "the model is over the limit of 4 bytes".to_string()));
+        assert!(read_call(SideKind::ConvertWrite, &model("[12]"), None, LIMIT).is_ok(), "the twin: a model at the limit passes");
     }
 
     #[test]

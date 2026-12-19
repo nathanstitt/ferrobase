@@ -623,9 +623,12 @@ declare module 'ferrobase:server' {
      * File conversion on the server. Each conversion runs in a worker process with limits of memory, CPU time and wall
      * time, and with no network. A format name is 1 to 16 lower-case letters (`docx`, `pdf`, `html`, ...). Like `fetch`, a
      * call throws `unavailable_here` while the module loads, in a guard or a hook, and in `db.transaction` (a conversion
-     * can take minutes), and on a server that has no convert service. A wrong type is a `TypeError`. A format or a pair of
-     * formats that the converter does not support is `unsupported_format`; no free worker within `convert.waitMs` is
-     * `server_busy`; each other failure (a damaged file, a limit, an input over 256 MiB) is `convert_failed`.
+     * can take minutes), and on a server that has no convert service. A wrong type is a `TypeError`. An option that the
+     * function does not have, and a model that is not JSON (a getter, a function, a cycle, a value that is not finite) or
+     * that is nested deeper than 100 levels, are `invalid_request`. More than 8 calls in flight in one call (conversions,
+     * fetches and mails together) is `limit_exceeded`. A format or a pair of formats that the converter does not support
+     * is `unsupported_format`; no free worker within `convert.waitMs` is `server_busy`; each other failure (a damaged
+     * file, a limit, an input over 256 MiB) is `convert_failed`.
      */
     export const convert: {
         /** The file `bytes` of the format `from`, as a file of the format `to`. */

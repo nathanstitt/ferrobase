@@ -634,3 +634,33 @@ fn an_asset_that_is_no_regular_file_is_refused() {
     let titles = column(&table(&db_of(dir.path()), "demo_notes"), "title");
     assert!(titles.contains(&"asset:seed_asset_path".to_string()), "{titles:?}");
 }
+
+/// The demo seed with the title of `n1` from `convert.text` of the HTML `<p><word></p>`.
+fn converting_seed(seed: &str, word: &str) -> String {
+    let import = "import { defineSeed } from '@ferrobase/client/seed'\n";
+    let converted = seed.replacen(import, &format!("{import}import {{ convert }} from 'ferrobase:server'\n"), 1).replacen(
+        "title: 'first'",
+        &format!("title: (await convert.text(new TextEncoder().encode('<p>{word}</p>'), {{ format: 'html' }})).text.trim()"),
+        1,
+    );
+    assert!(converted.contains("convert.text") && converted.contains("import { convert }"), "the seed changed: {converted}");
+    converted
+}
+
+/// Plan 2d-4: a seed may convert, as a job may. The fresh run and the in-place run each attach a convert service, so the
+/// title of `n1` comes from `convert.text` in both. A run whose seed throws (`unavailable_here`) fails `report_of`.
+#[test]
+fn a_seed_converts_in_a_fresh_and_an_in_place_run() {
+    let app = fixture_app();
+    let dir = tempfile::tempdir().unwrap();
+    let seed = std::fs::read_to_string(app.path().join(DEMO_SEED)).unwrap();
+    let n1 = seed_row_id("demo", "test", "n1").unwrap();
+    std::fs::write(app.path().join(DEMO_SEED), converting_seed(&seed, "fresh")).unwrap();
+    report_of(&fresh(app.path(), dir.path(), "test"));
+    let db = db_of(dir.path());
+    assert_eq!(row(&db, "demo_notes", &n1).unwrap()["title"], "fresh");
+    std::fs::write(app.path().join(DEMO_SEED), converting_seed(&seed, "placed")).unwrap();
+    let report = report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(report["state"], "done", "{report}");
+    assert_eq!(row(&db, "demo_notes", &n1).unwrap()["title"], "placed");
+}

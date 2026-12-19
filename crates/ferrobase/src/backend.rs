@@ -429,6 +429,9 @@ pub(crate) struct Backend {
     pub mail: Arc<MailService>,
     /// The push of the backend: the one `Pusher` of the process, the devices of auth and the rate.
     pub push: Arc<PushService>,
+    /// The one convert service of the process or of the dev session, which the pools of this backend use. An in-place
+    /// seed run takes it too (`live_handles`).
+    pub convert: Arc<ferrobase_convert::service::Convert>,
     /// The Rust packages that run on this backend. `None` from [`finish_backend`]: `dev` starts them after the backend
     /// (they start asynchronously), and its stop ends them before the pool, the jobs and the database. `serve` keeps its own.
     pub rust: Option<RustRunning>,
@@ -495,6 +498,7 @@ impl Backend {
             files: self.files.clone(),
             mail: self.mail.clone(),
             push: self.push.clone(),
+            convert: self.convert.clone(),
             jobs: self.jobs.clone(),
             timer: self.pool.hook_timer(),
         }
@@ -1009,6 +1013,7 @@ pub(crate) fn finish_backend(
                 files,
                 mail,
                 push,
+                convert: convert.clone(),
                 rust: None,
                 rust_functions,
                 rust_channels,

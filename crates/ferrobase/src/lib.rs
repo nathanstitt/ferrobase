@@ -1862,6 +1862,8 @@ async fn start(
         files,
         mail: mailer,
         push,
+        // `serve` holds the one convert service of the process itself (`convert`).
+        convert: _,
         rust: _,
         rust_functions,
         rust_channels,
@@ -2075,6 +2077,7 @@ async fn start(
             files: files.clone(),
             mail: mailer.clone(),
             push: push.clone(),
+            convert: convert.clone(),
             jobs: jobs.clone(),
             timer: live.current().pool.hook_timer(),
         };

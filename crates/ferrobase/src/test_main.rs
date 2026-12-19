@@ -201,6 +201,11 @@ async fn run(command: Command) -> anyhow::Result<u8> {
 }
 
 fn main() -> ExitCode {
+    // As in `ferrobase` (ruling 7): the convert service of this binary starts this binary again as its worker, so the
+    // worker is the first step, before the arguments, the log and the runtime.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(ferrobase_convert::worker::WORKER_ARG)) {
+        return ferrobase_convert::worker::run();
+    }
     let cli = Cli::parse();
     init_tracing();
     // At each start, whatever the log level: the test clock route lets any client move the server's clock (review of
