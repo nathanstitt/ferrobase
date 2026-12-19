@@ -111,6 +111,8 @@ declare module 'ferrobase:server' {
             /** A date column: `getlastmodified`. */
             modified?: string
         }
+        /** At most 4 top-level paths of 1 segment, 2 to 32 characters. */
+        aliases?: string[]
     }
 
     /** The kind is `calendar`, `addressbook` or `files`; the event is `beforeWrite`, `beforeDelete`, `read` or `delivered`. */

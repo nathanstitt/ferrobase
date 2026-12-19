@@ -126,6 +126,8 @@ fn each_edit_of_an_example_is_refused_with_its_key() {
         case(&ADDRESSBOOKS, "addressbook-example", "/versions", Some(json!([])), "$.versions", Some(json!(["4.0"]))),
         case(&ADDRESSBOOKS, "addressbook-example", "/parent/color", Some(json!("color")), "$.parent.color", None),
         case(&FILES, "files-example", "/items/members/extra", Some(json!("x")), "$.items.members.extra", None),
+        // A files entry has aliases too (spec 10.3 and 22: the alias `/drive`).
+        case(&FILES, "files-example", "/aliases", Some(json!(["/dav"])), "$.aliases[0]", Some(json!(["/drive"]))),
         case(&HOOKS, "hook-ok", "/ok", Some(json!(false)), "$.ok", Some(json!(true))),
         case(&HOOKS, "hook-ok", "/ok", Some(json!("true")), "$.ok", Some(json!(true))),
         case(&HOOKS, "hook-ok", "/extra", Some(json!(1)), "$.extra", None),

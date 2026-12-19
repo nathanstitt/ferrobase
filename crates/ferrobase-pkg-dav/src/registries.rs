@@ -172,7 +172,7 @@ const ADDRESSBOOK_INDEX: &[Key] = &[
     optional("kind", field),
 ];
 
-const FILES_ENTRY: &[Key] = &[required("name", entry_name), required("items", files_items)];
+const FILES_ENTRY: &[Key] = &[required("name", entry_name), required("items", files_items), optional("aliases", aliases)];
 
 const FILES_ITEMS: &[Key] = &[
     required("collection", collection),
