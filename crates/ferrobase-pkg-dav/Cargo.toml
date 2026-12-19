@@ -1,0 +1,18 @@
+[package]
+name = "ferrobase-pkg-dav"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# No `[dependencies]` yet: cargo warns about an unused dependency, and CI denies warnings. Each later task adds the
+# dependency that it first uses (`quick-xml`, `ferrobase-packages`, `ferrobase-js`, `ferrobase-data`, `axum`, `tokio`,
+# `serde_json`, `tracing`).
+
+[dev-dependencies]
+# The hash of the vendored copy (tests/vendored.rs).
+sha2.workspace = true
+
+[lints]
+workspace = true

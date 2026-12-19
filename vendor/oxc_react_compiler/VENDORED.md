@@ -102,8 +102,9 @@ Each line that it adds ends with `// ferrobase: local change, see VENDORED.md`.
   for each thread). If upstream walks each inner function once, remove change 2 and keep the test. Then write the
   patch again with `git diff --relative=vendor/oxc_react_compiler -- vendor/ > vendor/oxc_react_compiler/LOCAL-CHANGES.patch`
   (the unpatched copy must be committed or staged first), and record the new hash below.
-- Hash: the exact copy had `88afc42d5e2091a83a14aa499bc5e4502c539eb6fcd9e0ee47378385f96f1295` (now
-  `UPSTREAM_HASH`). The copy with change 1 had `6fb05314191aaa64e0da9a09141c4c01e36721e143ae9d44335db80d82c04933`.
+- Hash: the exact copy had `88afc42d5e2091a83a14aa499bc5e4502c539eb6fcd9e0ee47378385f96f1295`. Then `vendor/Cargo.toml`
+  got the member `quick-xml` (a change of a file beside the crate, not of the crate), and the exact copy has
+  `3dddf0b848b49d66514d72b23355fa0fa3a84f612cb74eb7d904bd53eed72777` (now `UPSTREAM_HASH`). The copy with change 1 had `6fb05314191aaa64e0da9a09141c4c01e36721e143ae9d44335db80d82c04933`.
   The copy with both changes has the hash below.
 
 The files beside this directory are this repository's, not Oxc's:
@@ -115,7 +116,8 @@ The files beside this directory are this repository's, not Oxc's:
 
 ## The hash
 
-SHA-256 over a list of the files of `vendor/`, this file (`oxc_react_compiler/VENDORED.md`) not included: for
+SHA-256 over a list of the files of `vendor/`, this file (`oxc_react_compiler/VENDORED.md`) and the directory
+`vendor/quick-xml/` (another copy, with its own record) not included: for
 each file, sorted by its path from `vendor/` (bytes, `/` between the parts), the path on one line and the SHA-256
 of its bytes (hex) on the next line. The list includes `vendor/Cargo.toml` (it sets the dependency features and
 the `rust-version` of the crate) and `vendor/.rustfmt.toml`. `.gitattributes` has `vendor/** -text`, so that git
@@ -123,11 +125,11 @@ does not change a line end of these files on checkout.
 
 ```sh
 cd vendor
-find . -type f ! -path ./oxc_react_compiler/VENDORED.md | sed 's|^\./||' | LC_ALL=C sort \
+find . -type f ! -path ./oxc_react_compiler/VENDORED.md ! -path './quick-xml/*' | sed 's|^\./||' | LC_ALL=C sort \
   | while read -r f; do printf '%s\n%s\n' "$f" "$(shasum -a 256 < "$f" | cut -d' ' -f1)"; done | shasum -a 256
 ```
 
-hash: 1723221bea1927c775d89fa43df5633efadfb9183628d74096c0cf2de2c6c9fd
+hash: cd7513ea5356a16f54d59c5c78328fddfb04b58ed8e0ffbaa718c44fd8276083
 
 ## When the toolchain changes
 
