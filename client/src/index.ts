@@ -8,6 +8,8 @@ export type { FerrobaseSearchOptions, SearchOrderField, SearchOrderTerm, SearchR
 export { createFerrobaseCollection } from './registered.ts'
 export type { FerrobaseCollection } from './registered.ts'
 export {
+    CALL_WAIT_MS_MARGIN,
+    callWaitMs,
     connect,
     DEFAULT_MAX_FRAME_BYTES,
     KEY_ADD_CHUNK,

@@ -9,7 +9,7 @@ mod support;
 use std::{collections::BTreeSet, sync::Arc};
 
 use ferrobase_data::{
-    Analyzer, AuthGuard, Database, Options, PackageAccess, PackageName, Peers, QueryError, Schema, SearchIndex, WriteError,
+    Analyzer, AuthGuard, Database, Options, PackageAccess, PackageName, Peers, QueryError, Schema, SearchIndex, WriteClaim, WriteError,
     package_scope::{PackageDb, PackageScope},
 };
 use rusqlite::Connection;
@@ -382,4 +382,44 @@ fn a_refusal_that_the_package_ignores_still_fails_and_rolls_back() {
         .expect_err("the refusal wins");
     assert_eq!(error.code(), "package_scope", "{error:?}");
     assert_eq!((fx.count("_demo_state"), fx.count("_other_state")), (0, 0));
+}
+
+/// Spec 8.9 for the write of a package function: a write whose call gave its claim up before the writer began does not
+/// run (no row, no commit), and the twin with a fresh claim commits and gives its sequence.
+#[test]
+fn a_package_write_of_an_ended_call_does_not_run() {
+    let fx = open();
+    let db = fx.demo();
+    let insert = |id: &'static str| {
+        move |tx: &rusqlite::Transaction<'_>| tx.execute("INSERT INTO demo_items (id) VALUES (?1)", [id]).map(|_| ()).map_err(storage)
+    };
+
+    let gone = WriteClaim::new();
+    assert!(gone.give_up(), "the writer had not begun");
+    let error = db.write_claimed(gone, insert("late")).expect_err("the call ended");
+    assert_eq!(error.code(), "server_error", "{error:?}");
+    assert_eq!(fx.count("demo_items"), 0, "no row of a write that came after the end");
+
+    let (seq, ()) = db.write_claimed(WriteClaim::new(), insert("kept")).expect("a live call writes");
+    assert!(seq.is_some(), "the commit has a sequence");
+    assert_eq!(fx.count("demo_items"), 1);
+}
+
+/// The caller write has the same rule: a claim that is gone gives `server_error` before any guard or session.
+#[test]
+fn a_caller_write_of_an_ended_call_does_not_run() {
+    use ferrobase_data::{NoServerCode, Op, Origin, User, UserId};
+    let fx = open();
+    let db = fx.demo();
+    let user = User::server(UserId::from("u1"), "user".into());
+    let origin = Origin { request_id: "r1".into(), caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
+    let ops = vec![Op::Insert {
+        collection: ferrobase_data::CollectionName::parse("demo/items").expect("collection"),
+        row: [("id".to_string(), ferrobase_data::Value::Text(ferrobase_data::test_id("a")))].into(),
+    }];
+    let gone = WriteClaim::new();
+    assert!(gone.give_up());
+    let error = db.write_for_user(&user, (origin, None), ops, (&NoServerCode, gone)).expect_err("the call ended");
+    assert_eq!(error.code(), "server_error", "{error:?}");
+    assert_eq!(fx.count("demo_items"), 0);
 }

@@ -10,6 +10,7 @@ use crate::registries::{
     Cardinality, Catalogue, MAX_REGISTRY_NAME_BYTES, MAX_REGISTRY_VALUE_BYTES, RegistryDecl, RegistryForm, registry_name_ok,
 };
 use crate::routes::{MAX_ROUTE_PATH_BYTES, RouteEntry, RouteMethod, RoutePattern, RouteTable};
+use crate::rpc::{FunctionEntry, FunctionScope, MAX_FUNCTION_NAME_CHARS, function_name_ok};
 use crate::{CronSpec, LoadError, StackMap};
 
 /// The longest schedule text of `cron.schedule`, in bytes.
@@ -60,6 +61,8 @@ pub enum RegistrationKind {
     /// `registries.provide` (part 3c-1): `name` is the registry; a data entry has the JSON text of its value in `payload`
     /// and the fault that the JS half found in `spec`; a function entry has `function` true.
     Registry,
+    /// `rpc.define` (plan 2d-1): `path` is the name `<package>.<name>` and `scope` the option `scope`.
+    Rpc,
 }
 
 impl RegistrationKind {
@@ -77,6 +80,7 @@ impl RegistrationKind {
             "job" => Some(RegistrationKind::Job),
             "cron" => Some(RegistrationKind::Cron),
             "registry" => Some(RegistrationKind::Registry),
+            "rpc" => Some(RegistrationKind::Rpc),
             _ => None,
         }
     }
@@ -96,6 +100,7 @@ impl RegistrationKind {
             RegistrationKind::MigrationStep => "migration step",
             RegistrationKind::Seed => "seed",
             RegistrationKind::Registry => "registries.provide",
+            RegistrationKind::Rpc => "rpc.define",
         }
     }
 
@@ -137,6 +142,9 @@ pub struct RawRegistration {
     pub public: Option<f64>,
     /// The `stream` option of a route, as `public`.
     pub stream: Option<f64>,
+    /// The `scope` option of `rpc.define` as text: `None` when it is not given; a value that is not a text is sent as a
+    /// text that is no scope, so that it is refused.
+    pub scope: Option<String>,
     /// True when the handler is a function.
     pub function: bool,
     /// The position of the call in the bundle, as QuickJS gives it: `server/index.js:12:7`; at most
@@ -166,6 +174,8 @@ pub struct Registration {
     pub cron: Option<CronEntry>,
     /// The route of a `routes.*` call.
     pub route: Option<RouteEntry>,
+    /// The function of a `rpc.define` call.
+    pub rpc: Option<FunctionEntry>,
     /// The registry of a `registries.provide` call.
     pub registry: Option<String>,
     /// For a migration step: true for its `down`, false for its `up`. The key `<package>/<file stem>` is `job`.
@@ -223,6 +233,8 @@ pub struct Registrations {
     pub seeds: BTreeMap<PackageName, usize>,
     /// The entries of each registry, in the order of the calls.
     pub registries: BTreeMap<String, Vec<RegistryEntry>>,
+    /// The functions of `rpc.define`, by `<package>.<name>`.
+    pub functions: BTreeMap<String, FunctionEntry>,
 }
 
 impl Registrations {
@@ -292,6 +304,7 @@ impl Registrations {
             migration_steps: BTreeMap::new(),
             seeds: BTreeMap::new(),
             registries: BTreeMap::new(),
+            functions: BTreeMap::new(),
         };
         for (index, registration) in raw.into_iter().enumerate() {
             if registration.kind == RegistrationKind::Registry {
@@ -414,6 +427,18 @@ impl Registrations {
                         .map_err(|message| refuse(message, &registration.position))?;
                 }
             }
+            (RegistrationKind::Rpc, _, _, _) if registration.rpc.is_some() => {
+                if let Some(entry) = &registration.rpc {
+                    let name = entry.full_name();
+                    if self.functions.insert(name.clone(), entry.clone()).is_some() {
+                        return Err(refuse_with(
+                            "rpc_name_taken",
+                            format!("rpc.define: the function `{name}` is defined twice"),
+                            &registration.position,
+                        ));
+                    }
+                }
+            }
             (RegistrationKind::Cron, _, _, _) if registration.cron.is_some() => {
                 if let Some(entry) = &registration.cron
                     && self.cron.insert((registration.package.clone(), entry.name.clone()), entry.clone()).is_some()
@@ -533,6 +558,7 @@ fn registration_of(raw: &RawRegistration, index: usize, registry: Option<String>
         attempts: None,
         cron: None,
         route: None,
+        rpc: None,
         registry,
         step_down: false,
         index,
@@ -583,6 +609,7 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
         attempts: None,
         cron: None,
         route: None,
+        rpc: None,
         registry: None,
         step_down: false,
         index,
@@ -596,7 +623,9 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
             "name" => ("schedule name", MAX_JOB_NAME_BYTES),
             "spec" => ("schedule", MAX_CRON_SPEC_BYTES),
             "payload" => ("payload", ferrobase_data::MAX_JOB_PAYLOAD),
+            "path" if raw.kind == RegistrationKind::Rpc => ("name", MAX_ADDRESS_BYTES),
             "path" => ("path", MAX_ROUTE_PATH_BYTES),
+            "scope" => ("scope", MAX_OPERATION_BYTES),
             _ => ("job name", MAX_JOB_NAME_BYTES),
         };
         return Err(refuse(format!("{function}: the {name} is longer than {limit} bytes"), &checked.position));
@@ -640,6 +669,10 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
     }
     if raw.kind == RegistrationKind::Route {
         checked.route = Some(check_route(&raw, index, function, &checked.position)?);
+        return Ok(checked);
+    }
+    if raw.kind == RegistrationKind::Rpc {
+        checked.rpc = Some(check_rpc(&raw, index, function, &checked.position)?);
         return Ok(checked);
     }
     if raw.kind == RegistrationKind::Cron {
@@ -797,6 +830,47 @@ fn check_route(raw: &RawRegistration, index: usize, function: &str, position: &s
         ));
     }
     Ok(RouteEntry { method, pattern, public, stream, index })
+}
+
+/// The checks of a `rpc.define` call, in the order of its arguments: the name, the function, the scope. The package part of
+/// the name must be the package of the module that called (spec 8.1), whatever the text says.
+fn check_rpc(raw: &RawRegistration, index: usize, function: &str, position: &str) -> Result<FunctionEntry, LoadError> {
+    let Some(name) = &raw.path else {
+        return Err(refuse(format!("{function}: the name is not a text"), position));
+    };
+    let Some((package, short)) = name.split_once('.') else {
+        return Err(refuse(format!("{function}: the name `{}` is not `<package>.<name>`", shown(name)), position));
+    };
+    if !function_name_ok(short) {
+        return Err(refuse(
+            format!(
+                "{function}: the name `{}` is not valid: the part after the dot is 1 to {MAX_FUNCTION_NAME_CHARS} characters of `[a-z][a-zA-Z0-9]*`",
+                shown(name)
+            ),
+            position,
+        ));
+    }
+    if package != raw.package.as_str() {
+        return Err(refuse_with(
+            "rpc_name_package",
+            format!("{function}: the name `{}` must start with `{}.`, the package of the module that defines it", shown(name), raw.package),
+            position,
+        ));
+    }
+    if !raw.function {
+        return Err(refuse(format!("{function}: the function `{}` is not a function", shown(name)), position));
+    }
+    let scope = match raw.scope.as_deref() {
+        None | Some("write") => FunctionScope::Write,
+        Some("read") => FunctionScope::Read,
+        Some(other) => {
+            return Err(refuse(
+                format!("{function}: the scope `{}` of `{}` is not `read` or `write`", shown(other), shown(name)),
+                position,
+            ));
+        }
+    };
+    Ok(FunctionEntry { package: raw.package.clone(), name: short.to_string(), scope, index })
 }
 
 /// An option of a route: not given is false; 1 and 0 are the booleans; anything else is refused.

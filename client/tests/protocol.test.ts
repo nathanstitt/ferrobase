@@ -114,6 +114,8 @@ describe('parseServerMessage', () => {
         writeKeyRetentionSeconds: 604_800,
         ratePerSecond: 50,
         rateBurst: 200,
+        callLimitMs: 10_000,
+        maxCallsInFlight: 16,
     }
     const user = { id: testId('alice'), role: 'member' }
     const auth = { kind: 'user', mfa: false, scopes: null }
@@ -175,6 +177,35 @@ describe('parseServerMessage', () => {
             expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, [key]: '1' } })), key).toBeNull()
         }
         expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: null }))).toBeNull()
+    })
+
+    it('reads a callResult in both forms, and refuses one that lacks a field', () => {
+        const withSeq = { t: 'callResult', id: 'c7', ok: true, value: { merged: 3 }, seq: 4182 }
+        expect(parseServerMessage(JSON.stringify(withSeq))).toEqual(withSeq)
+        const noSeq = { t: 'callResult', id: 'c7', ok: true, value: null }
+        expect(parseServerMessage(JSON.stringify(noSeq))).toEqual(noSeq)
+        const failed = { t: 'callResult', id: 'c8', ok: false, error: { code: 'rejected', message: 'the contact is locked', reason: 'locked', seq: 4182 } }
+        expect(parseServerMessage(JSON.stringify(failed))).toEqual(failed)
+        const plain = { t: 'callResult', id: 'c8', ok: false, error: { code: 'unknown_function', message: 'no such function' } }
+        expect(parseServerMessage(JSON.stringify(plain))).toEqual(plain)
+        for (const wrong of [
+            { t: 'callResult', ok: true, value: 1 },
+            { t: 'callResult', id: 'c7', ok: true },
+            { t: 'callResult', id: 'c7', ok: true, value: 1, seq: '4' },
+            { t: 'callResult', id: 'c8', ok: false },
+            { t: 'callResult', id: 'c8', ok: false, error: { code: 'x', message: 'y', seq: 'z' } },
+            { t: 'callResult', id: 'c8', ok: 'no', value: 1 },
+        ]) {
+            expect(parseServerMessage(JSON.stringify(wrong)), JSON.stringify(wrong)).toBeNull()
+        }
+    })
+
+    it('reads the call limits of a ready, and refuses a ready without them', () => {
+        expect(parseServerMessage(JSON.stringify(fullReady))).toEqual(fullReady)
+        for (const key of ['callLimitMs', 'maxCallsInFlight']) {
+            const { [key]: _removed, ...without } = limits as Record<string, unknown>
+            expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: without })), key).toBeNull()
+        }
     })
 
     it('reads a pong', () => {
@@ -287,8 +318,8 @@ describe('ready (protocol 6)', () => {
 describe('frames of protocol 6: search', () => {
     const snapshot = { t: 'snapshot', sub: 's7', rows: [{ id: testId('n1'), title: 'The quick fox', _version: 3 }], seq: 91 }
 
-    it('speaks protocol 7', () => {
-        expect(PROTOCOL_VERSION).toBe(7)
+    it('speaks protocol 8', () => {
+        expect(PROTOCOL_VERSION).toBe(8)
     })
 
     it('has a sub with search (the JSON of 1d spec section 8.1) and the code invalid_search', () => {
@@ -500,11 +531,11 @@ describe('the filter of each frame that leaves the client', () => {
 
     const flush = () => vi.advanceTimersByTimeAsync(0)
 
-    it('hello sends protocol 7', async () => {
+    it('hello sends protocol 8', async () => {
         const { socket } = openFake()
         socket(0).fireOpen()
         await flush()
-        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 7 })
+        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 8 })
     })
 
     it('a live query sends its where in the JSON form: _and, _eq and _is_null', async () => {

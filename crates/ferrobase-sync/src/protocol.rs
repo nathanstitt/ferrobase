@@ -22,15 +22,19 @@ use serde::{Deserialize, Serialize};
 /// Version 7 (4c, package operations): `hello.build` and `hello.platform` replace `hello.bundleId`, the server
 /// checks `hello.schemaVersion` and the build, and the close code 4005 (`generation_changed`) tells a client that
 /// its build or the schema of the server is not the current one.
-pub const PROTOCOL_VERSION: u32 = 7;
+///
+/// Version 8: `call`, `callResult` (2d-1); `chsub`, … (2d-2). `ready.limits` has `callLimitMs` and `maxCallsInFlight`,
+/// and the error of a `callResult` can have `seq`.
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// The lowest protocol version that this server still serves. A `hello` below it, or above
 /// `PROTOCOL_VERSION`, gets `unsupported_protocol`. Versions 1 and 2 spelled a filter in the old form,
 /// which this server does not read; in version 3 a `sub` could leave out `where`. Version 4 used two
 /// values for null. Version 5 has no search, no `field` or `reason` in the error of a write, and a client of
 /// version 5 cannot read `ready.time`, which its write queue needs. Version 6 sends no `build` and no `platform`,
-/// so the server could not tell it that its build is stale.
-pub const MIN_PROTOCOL_VERSION: u32 = 7;
+/// so the server could not tell it that its build is stale. Version 7 has no `call` and cannot read the call keys of
+/// `ready.limits`.
+pub const MIN_PROTOCOL_VERSION: u32 = 8;
 
 /// The platform of a client, as its `hello` names it. The server uses it to choose how it checks the `build`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -188,6 +192,16 @@ pub enum ClientMessage {
         key: String,
         /// The operations, applied in order.
         ops: Vec<WriteOp>,
+    },
+    /// Calls a server function (`rpc.define`). The server answers with a `callResult`. A call id is its own
+    /// space: it does not meet the ids of `sub`.
+    Call {
+        /// The client's id for the call. A call that has no answer yet cannot have it again.
+        id: String,
+        /// The full name of the function, such as `crm.mergeContacts`.
+        name: String,
+        /// The argument of the function. The key is required; a JSON null is a value.
+        args: serde_json::Value,
     },
 }
 
@@ -590,13 +604,16 @@ pub struct ErrorBody {
     /// The app's code of `rejected`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The sequence number of the last commit of a call that failed after it wrote. Only a `callResult` sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
 }
 
 impl ErrorBody {
-    /// An error with a code and a message, and no field and no reason.
+    /// An error with a code and a message, and no field, no reason and no sequence number.
     #[must_use]
     pub fn new(code: &str, message: String) -> ErrorBody {
-        ErrorBody { code: code.to_string(), message, field: None, reason: None }
+        ErrorBody { code: code.to_string(), message, field: None, reason: None, seq: None }
     }
 
     /// The error that a client sees for a failed write: its code, its message (the fixed text of `server_error`,
@@ -608,6 +625,7 @@ impl ErrorBody {
             message: error.to_string(),
             field: error.field().map(str::to_string),
             reason: error.reason().map(str::to_string),
+            seq: None,
         }
     }
 }
@@ -796,6 +814,23 @@ pub enum ServerMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<ErrorBody>,
     },
+    /// The answer to `call`.
+    #[serde(rename_all = "camelCase")]
+    CallResult {
+        /// The call's id.
+        id: String,
+        /// True when the function returned a value.
+        ok: bool,
+        /// The value that the function returned, when ok.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        value: Option<serde_json::Value>,
+        /// The sequence number of the last commit of the call, when ok and the call wrote.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        /// Why the call failed, when not ok.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<ErrorBody>,
+    },
     /// A message that failed, other than a `write`.
     Error {
         /// One of the error codes of the spec.
@@ -865,6 +900,10 @@ pub struct WireLimits {
     pub key_set_bytes: usize,
     /// The most key values of all key subscriptions of one connection.
     pub connection_key_values: usize,
+    /// The longest time that a server function runs, in milliseconds (`serverCode.callLimitMs`).
+    pub call_limit_ms: u64,
+    /// The most calls of one connection that have no answer yet.
+    pub max_calls_in_flight: usize,
 }
 
 /// The range of protocol versions that a server serves, in an `unsupported_protocol` error.
@@ -1048,5 +1087,48 @@ mod tests {
         assert_eq!(answer["t"], "writeResult");
         assert_eq!(answer["id"], "w1");
         assert_eq!(answer["error"]["code"], "invalid_message");
+    }
+
+    #[test]
+    fn a_call_frame_parses() {
+        let call: ClientMessage = serde_json::from_str(r#"{"t":"call","id":"c7","name":"crm.mergeContacts","args":{"keep":"a"}}"#).unwrap();
+        assert!(matches!(
+            call,
+            ClientMessage::Call { id, name, args } if id == "c7" && name == "crm.mergeContacts" && args == serde_json::json!({"keep": "a"})
+        ));
+        let null: ClientMessage = serde_json::from_str(r#"{"t":"call","id":"c8","name":"crm.ping","args":null}"#).unwrap();
+        assert!(matches!(null, ClientMessage::Call { args: serde_json::Value::Null, .. }));
+        let no_args = serde_json::from_str::<ClientMessage>(r#"{"t":"call","id":"c9","name":"crm.ping"}"#);
+        assert!(no_args.is_err(), "a call with no args does not parse");
+        let extra = serde_json::from_str::<ClientMessage>(r#"{"t":"call","id":"c9","name":"crm.ping","args":null,"other":1}"#);
+        assert!(extra.is_err(), "a call with an extra key does not parse");
+    }
+
+    #[test]
+    fn a_call_result_serializes_as_documented() {
+        let value = ServerMessage::CallResult {
+            id: "c7".into(),
+            ok: true,
+            value: Some(serde_json::json!({"merged": 3})),
+            seq: Some(4182),
+            error: None,
+        };
+        assert_eq!(serde_json::to_string(&value).unwrap(), r#"{"t":"callResult","id":"c7","ok":true,"value":{"merged":3},"seq":4182}"#);
+        let no_seq = ServerMessage::CallResult { id: "c7".into(), ok: true, value: Some(serde_json::json!(null)), seq: None, error: None };
+        assert_eq!(serde_json::to_string(&no_seq).unwrap(), r#"{"t":"callResult","id":"c7","ok":true,"value":null}"#);
+        let reason = ErrorBody {
+            code: "rejected".into(),
+            message: "the contact is locked".into(),
+            field: None,
+            reason: Some("locked".into()),
+            seq: Some(4182),
+        };
+        let failed = ServerMessage::CallResult { id: "c8".into(), ok: false, value: None, seq: None, error: Some(reason) };
+        assert_eq!(
+            serde_json::to_string(&failed).unwrap(),
+            r#"{"t":"callResult","id":"c8","ok":false,"error":{"code":"rejected","message":"the contact is locked","reason":"locked","seq":4182}}"#
+        );
+        let plain = ErrorBody::new("rule_denied", "no".into());
+        assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"code":"rule_denied","message":"no"}"#);
     }
 }

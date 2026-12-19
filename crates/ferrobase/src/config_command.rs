@@ -550,6 +550,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "retention.tombstoneDays" => plain(days(serve.retention.tombstones)),
         "retention.writeKeyDays" => plain(days(serve.retention.write_keys)),
         "storage.walCeilingMb" => plain(json!(serve.storage.wal_ceiling / (1024 * 1024))),
+        "rpc.maxInFlight" => plain(json!(serve.max_calls_in_flight)),
         "serverCode.writeRuntimes" => derived(json!(code.write_runtimes)),
         "serverCode.sharedThreads" => derived(json!(code.shared_threads)),
         "serverCode.serverSessions" => derived(json!(code.server_sessions)),

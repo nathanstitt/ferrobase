@@ -440,6 +440,7 @@ async fn run_one(place: Place, run: AfterRun, mut running: Running) {
                 // An `after` run is not part of a job run: its writes have no key.
                 job: None,
                 route: None,
+                seq: None,
             };
             place.run(call).instrument(span.clone()).await
         }

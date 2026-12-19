@@ -21,7 +21,7 @@ const client = fileURLToPath(new URL('..', import.meta.url))
 const fixture = join(client, 'tests/fixtures/server')
 const tsc = join(client, 'node_modules/.bin/tsc')
 const shared = ['packages/notes/server/ferrobase-env.d.ts', 'packages/notes/server/ferrobase-fields.ts', 'packages/notes/schema.ts']
-const checked = ['good.ts', 'bad-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-route-user.ts', 'bad-aggregate.ts', 'bad-step.ts', 'bad-registry.ts']
+const checked = ['good.ts', 'bad-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-route-user.ts', 'bad-aggregate.ts', 'bad-step.ts', 'bad-registry.ts', 'bad-rpc.ts']
 const MARK = '// error here'
 
 const app = mkdtempSync(join(tmpdir(), 'ferrobase-server-types-'))
@@ -121,6 +121,8 @@ describe('the declarations of ferrobase:server', () => {
         ['bad-step.ts', 'TS2339', `Property 'db' does not exist on type 'DataStepContext'`],
         // A registry that no package of the server declares.
         ['bad-registry.ts', 'TS2345', `Argument of type '"search.sources"' is not assignable to parameter of type 'never'`],
+        // The context of a function of `rpc.define` has no `params`.
+        ['bad-rpc.ts', 'TS2339', `Property 'params' does not exist on type 'RpcContext'`],
     ]
     for (const [file, code, reason] of refusals) {
         it(`S2 refuses ${file} on its marked line with ${code}`, () => {

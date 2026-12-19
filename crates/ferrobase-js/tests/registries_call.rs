@@ -491,6 +491,7 @@ fn a_registry_call_whose_target_is_not_a_function_entry_of_the_table_fails_close
                 limit: Duration::from_secs(3600),
                 job: None,
                 route: None,
+                seq: None,
             };
             place.run(call).await
         })

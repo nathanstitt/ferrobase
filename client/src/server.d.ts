@@ -16,6 +16,7 @@
 
 declare module 'ferrobase:server' {
     import type { FieldRef, Filter } from '@ferrobase/client/filter'
+    import type { RpcFunction } from '@ferrobase/client/rpc'
     import type { CollectionHandle, coreSchema, FieldsOf, InferInsert, InferRow, KindOf, ValueOf } from '@ferrobase/client/schema'
 
     /**
@@ -369,6 +370,34 @@ declare module 'ferrobase:server' {
         put: RouteRegistration
         patch: RouteRegistration
         delete: RouteRegistration
+    }
+
+    /** The context of a function of `rpc.define`. It has no `params` and no `route`: a call is no request. */
+    export interface RpcContext {
+        /** The caller. A call always has one. */
+        readonly user: User
+        /** The rules of the caller: each read and write of it is one that the caller may make (a token without `write` cannot write). */
+        readonly db: Db
+        /** Full authority; `ctx.admin.db` is the only way to act beyond the caller's rights. */
+        readonly admin: { readonly db: Db }
+        /** The call: its id, the one that the client sent. */
+        readonly call: { readonly id: string }
+    }
+
+    /**
+     * Defines a function that a client calls by name (`client.call('<package>.<name>', args)`); it works only while the entry
+     * module loads. `name` is `<package>.<name>`: the package part is the package of this module and the rest matches
+     * `[a-z][a-zA-Z0-9]{0,63}`; a name that two `define` calls give refuses the bundle. `args` and the result are JSON; an
+     * `undefined` result is `null`, and a result that JSON cannot write is a `server_error`. `scope` is `'write'` by default: a
+     * token with no `write` scope cannot call such a function; a `'read'` function can be called with it, and a write through
+     * `ctx.db` of that call is still refused. The function runs as a route does (the same limit and the same places).
+     */
+    export const rpc: {
+        define<Name extends `${string}.${string}`, Args, Result>(
+            name: Name,
+            handler: (args: Args, ctx: RpcContext) => Result | Promise<Result>,
+            options?: { readonly scope?: 'read' | 'write' }
+        ): RpcFunction<Name, Args, Awaited<Result>>
     }
 
     /**

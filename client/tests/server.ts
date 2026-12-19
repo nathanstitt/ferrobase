@@ -7,7 +7,7 @@ import { feedStdin } from './child-stdin.ts'
 import { testId } from './helpers.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
-const binary = join(repo, 'target/release/ferrobase')
+const binary = join(process.env.CARGO_TARGET_DIR ?? join(repo, 'target'), 'release/ferrobase')
 
 // The copy of the example app that tests/global-setup.ts makes for the run, and its web build.
 function fromSetup(name: 'FERROBASE_TEST_APP' | 'FERROBASE_TEST_WEB'): string {

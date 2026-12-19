@@ -1069,8 +1069,12 @@ pub(crate) struct SqlCommand {
     /// The package of the statement and what it can address; `None` for a statement that is no code of a package.
     pub(crate) scope: Option<SqlScope>,
     pub(crate) span: crate::TraceContext,
-    pub(crate) reply: Sender<Result<Vec<SqlRow>, DbError>>,
+    /// The answer: the commit's number (`None` when the statement changed no row, so no commit was made) and the rows.
+    pub(crate) reply: Sender<SqlAnswer>,
 }
+
+/// The answer of a raw statement of the writer: the commit's number (`None` when no commit was made) and the rows.
+pub(crate) type SqlAnswer = Result<(Option<u64>, Vec<SqlRow>), DbError>;
 
 /// Runs one raw statement as its own write transaction: `begin_batch`, `raw_on_writer`, `finish_batch`. Its time ends
 /// at the limit of `db.transaction` from its start. Returns the commit's number (`None` when the statement left each

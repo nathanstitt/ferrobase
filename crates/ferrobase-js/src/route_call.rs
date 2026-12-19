@@ -33,9 +33,16 @@ pub struct RouteIdentity {
     pub recheck: Option<Recheck>,
 }
 
-/// The caller of a call is gone: its session ended, its user is disabled, or the actor of an impersonation may no longer act.
+/// Why the caller of a call may not go on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CallerGone;
+pub enum CallerGone {
+    /// The caller is gone: its session ended, its user is disabled, its token is not valid, or the actor of an
+    /// impersonation may no longer act. The write fails with `session_ended`.
+    Ended,
+    /// The check could not read the session (a storage fault or a stop round): the caller may still be there. The write is
+    /// refused with `server_busy`, and no connection closes.
+    Fault,
+}
 
 /// Who the caller is now (the check of 1c's `check_actor`, with the role and the scopes of now). It reads the database:
 /// the call runs it on a blocking thread.
@@ -234,6 +241,12 @@ impl RouteChannels {
         RouteChannels { caller, parts: Mutex::new(Some((body, head))) }
     }
 
+    /// The channels of a call of `rpc.define`: it has a caller and no body and no head. Its `respond` stays refused
+    /// (`HeadState::NotRoute`), because `start` finds no head sender.
+    pub(crate) fn for_caller(caller: RouteIdentity) -> RouteChannels {
+        RouteChannels { caller: Some(caller), parts: Mutex::new(None) }
+    }
+
     /// The caller, for the primitives of the call.
     pub(crate) fn scope(&self) -> RouteScope {
         RouteScope { caller: self.caller.clone() }
@@ -385,8 +398,9 @@ fn server_error() -> RouteResponse {
     error_response(500, "server_error", SERVER_ERROR_MESSAGE, None, None)
 }
 
-/// The answer of ruling 13 for a call that ended with `error` and no head.
-fn answer_of(error: &CallError) -> RouteResponse {
+/// The answer of ruling 13 for a call that ended with `error` and no head: the one map of the codes that a client may see.
+/// The call service of the sync socket reads the same map, and drops the status.
+pub fn answer_of(error: &CallError) -> RouteResponse {
     let (code, reason, field, message) = match error {
         CallError::Thrown { code: Some(code), reason, field, message, .. } => (code, reason, field, message),
         // The thread of a call that is pinned to its generation ended before the call started, and a table that does not
@@ -427,13 +441,22 @@ fn busy(code: &str, message: &str) -> RouteResponse {
 
 /// True when the end of a call is an answer that the client sees as a fixed text, though the cause is on the server: it
 /// is logged with its full text.
-fn is_server_error(error: &CallError) -> bool {
+pub(crate) fn is_server_error(error: &CallError) -> bool {
     matches!(error, CallError::Recreated(_) | CallError::UnknownJob(_))
         || matches!(answer_of(error), RouteResponse::Error { status: 500, .. })
 }
 
+/// What kind of call a log line of [`report`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reported {
+    /// A route call: the event `route_failed`.
+    Route,
+    /// A call of a function (`rpc.define`): the event `rpc_failed`.
+    Function,
+}
+
 /// The `error` event of a call that ended with a failure that the client does not see. Its span is the one of the call.
-fn report(error: &CallError) {
+pub(crate) fn report(error: &CallError, kind: Reported) {
     let (what, detail, stack) = match error {
         CallError::Thrown { code, message, stack, .. } => {
             ("threw", format!("{}{message}", code.as_deref().map_or(String::new(), |code| format!("{code}: "))), stack.as_str())
@@ -447,13 +470,16 @@ fn report(error: &CallError) {
         CallError::UnknownJob(name) => ("is not in the table of its generation", name.clone(), ""),
         CallError::UnknownRegistryEntry { registry, .. } => ("ran a registry target", registry.clone(), ""),
     };
-    tracing::error!(error = %detail, stack, "route_failed: the route {what}");
+    match kind {
+        Reported::Route => tracing::error!(error = %detail, stack, "route_failed: the route {what}"),
+        Reported::Function => tracing::error!(error = %detail, stack, "rpc_failed: the function {what}"),
+    }
 }
 
 impl Pool {
     /// Waits for a place of the class `Route` (`StreamRoute` for a route with `stream`): at most `wait`. A held timer holds
     /// the wait (a test).
-    async fn route_place(self: &Arc<Self>, wait: Duration, generation: u64, stream: bool) -> Option<Place> {
+    pub(crate) async fn route_place(self: &Arc<Self>, wait: Duration, generation: u64, stream: bool) -> Option<Place> {
         let place = self.place_in(if stream { Class::StreamRoute } else { Class::Route }, generation);
         if wait.is_zero() {
             return tokio::time::timeout(Duration::ZERO, place).await.ok().flatten();
@@ -523,6 +549,7 @@ impl Pool {
             limit: if entry.stream { limits.stream_call } else { limits.call },
             job: None,
             route: Some(Arc::new(RouteChannels::new(caller, body, sender))),
+            seq: None,
         };
         let trace = span.in_scope(TraceContext::capture);
         let started = Instant::now();
@@ -534,7 +561,7 @@ impl Pool {
                     if let Err(error) = &result
                         && is_server_error(error)
                     {
-                        report(error);
+                        report(error, Reported::Route);
                     }
                     record_end(&task_span, started, Outcome::of_result(&result));
                     result

@@ -40,10 +40,17 @@ pub const SERVE_KEYS: &[KeySpec] = &[
     key("retention.tombstoneDays"),
     key("retention.writeKeyDays"),
     key("storage.walCeilingMb"),
+    key("rpc.maxInFlight"),
 ];
 
+/// The default of `rpc.maxInFlight`: the calls that one connection may run at once (spec 2d section 8.2).
+pub const DEFAULT_MAX_CALLS_IN_FLIGHT: usize = ferrobase_sync::limits::MAX_CALLS_IN_FLIGHT;
+
+/// The most that `rpc.maxInFlight` may be.
+pub const MAX_CALLS_IN_FLIGHT_LIMIT: u64 = 1_000;
+
 /// The flag of each key of [`SERVE_KEYS`] that has one.
-const SERVE_FLAGS: [(&str, &str); 9] = [
+const SERVE_FLAGS: [(&str, &str); 10] = [
     ("http.port", "--port"),
     ("http.sourceMaps", "--source-maps"),
     ("http.allowOrigin", "--allow-origin"),
@@ -53,6 +60,7 @@ const SERVE_FLAGS: [(&str, &str); 9] = [
     ("retention.tombstoneDays", "--tombstone-retention-days"),
     ("retention.writeKeyDays", "--write-key-retention-days"),
     ("storage.walCeilingMb", "--wal-ceiling-mb"),
+    ("rpc.maxInFlight", "--rpc-max-in-flight"),
 ];
 
 /// The registry of the keys of the binary: `serve`, server code and auth, with the family of the provider secrets.
@@ -142,6 +150,7 @@ impl ServeGiven {
             (self.tombstone_retention_days.is_some(), "retention.tombstoneDays"),
             (self.write_key_retention_days.is_some(), "retention.writeKeyDays"),
             (self.wal_ceiling_mb.is_some(), "storage.walCeilingMb"),
+            (self.rpc_max_in_flight.is_some(), "rpc.maxInFlight"),
         ];
         given.into_iter().filter_map(|(is_given, key)| is_given.then_some(key)).collect()
     }
@@ -197,6 +206,8 @@ pub struct ServeGiven {
     pub write_key_retention_days: Option<u32>,
     /// `--wal-ceiling-mb`.
     pub wal_ceiling_mb: Option<u64>,
+    /// `--rpc-max-in-flight`.
+    pub rpc_max_in_flight: Option<u32>,
 }
 
 /// The values of the keys of [`SERVE_KEYS`].
@@ -218,6 +229,8 @@ pub struct ServeValues {
     pub retention: Retention,
     /// `storage.walCeilingMb`.
     pub storage: StorageSettings,
+    /// `rpc.maxInFlight`.
+    pub max_calls_in_flight: usize,
 }
 
 /// The one text of a value that the layers give, or an error that names the key and the source.
@@ -299,6 +312,13 @@ pub fn resolve(given: &ServeGiven, layers: &Layers, registry: &Registry) -> anyh
     let tombstone_days = from("retention.tombstoneDays", 1, u64::from(u32::MAX), given.tombstone_retention_days.map(u64::from), 7)?;
     let write_key_days = from("retention.writeKeyDays", 1, u64::from(u32::MAX), given.write_key_retention_days.map(u64::from), 7)?;
     let wal_mb = from("storage.walCeilingMb", 1, u64::MAX, given.wal_ceiling_mb, 256)?;
+    let max_calls = from(
+        "rpc.maxInFlight",
+        1,
+        MAX_CALLS_IN_FLIGHT_LIMIT,
+        given.rpc_max_in_flight.map(u64::from),
+        u64::try_from(DEFAULT_MAX_CALLS_IN_FLIGHT).unwrap_or(u64::MAX),
+    )?;
     Ok(ServeValues {
         port: u16::try_from(port).with_context(|| "the setting http.port is not a port")?,
         source_maps,
@@ -308,6 +328,7 @@ pub fn resolve(given: &ServeGiven, layers: &Layers, registry: &Registry) -> anyh
         max_closing_sockets: count("sync.maxClosingSockets", given.max_closing_sockets, limits.max_closing_sockets)?,
         retention: Retention { tombstones: days(tombstone_days), write_keys: days(write_key_days) },
         storage: storage_settings(wal_mb),
+        max_calls_in_flight: usize::try_from(max_calls).with_context(|| "the setting rpc.maxInFlight does not fit this machine")?,
     })
 }
 

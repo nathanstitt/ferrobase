@@ -31,6 +31,7 @@ use ferrobase_mail::templates::Templates;
 use crate::{
     Settings,
     app::{App, Package},
+    calls_service::RustFunctions,
     core_package,
     file_settings::{FileSettings, StoreChoice},
     files_http::MasterFileKey,
@@ -424,6 +425,10 @@ pub(crate) struct Backend {
     /// The Rust packages that run on this backend. `None` from [`finish_backend`]: `dev` starts them after the backend
     /// (they start asynchronously), and its stop ends them before the pool, the jobs and the database. `serve` keeps its own.
     pub rust: Option<RustRunning>,
+    /// The functions of the Rust packages that a client calls over the socket. The call service of the hub reads this table;
+    /// the start of the Rust packages (of `serve` and of `dev`) fills it. It is a field of the backend, so a new backend of
+    /// `dev` starts with no function of the old one.
+    pub rust_functions: RustFunctions,
     /// The cell whose pool gets each commit: the swap of an operation of `serve` replaces its pool.
     pub commit: Arc<CommitCell>,
 }
@@ -521,6 +526,7 @@ impl Backend {
         drop(files);
         // No connection is left; the hub gives the pool back, so that the drop below is its last.
         hub.attach_server_code(Arc::new(ferrobase_data::NoServerCode));
+        hub.attach_calls(Arc::new(ferrobase_sync::calls::NoCalls));
         // The runner stops first, so that it claims no job; a run that it cuts stays `running`, and the next start
         // recovers it (spec 11.5 of part 3). The scheduler stops before it: it only enqueues jobs.
         drop(cron);
@@ -645,7 +651,19 @@ pub(crate) fn start_backend_with(
     // `dev` always uses the local store (plan 1e-5, ruling 18): a dev run never needs a bucket, whatever the env holds.
     let files = FileSettings { store: StoreChoice::Local, s3_keys_unused: false, ..settings.files.clone() };
     // `dev` always captures its push (plan 1e-7, ruling 7), as its mail.
-    finish_backend(opened_backend, inputs, auth, &files, &MailSettings::default(), &PushSettings::default(), None)
+    let backend = finish_backend(opened_backend, inputs, auth, &files, &MailSettings::default(), &PushSettings::default(), None)?;
+    // A `call` frame of a dev socket runs a function of this backend, as on `serve`. A rebuild starts a new backend with its
+    // own hub and pool, so the source is the pool of this one.
+    let pool = backend.pool.clone();
+    let code: Arc<dyn ferrobase_data::ServerCode> = pool.clone();
+    let source: crate::calls_service::PoolSource = Arc::new(move || Some(pool.clone()));
+    let authenticator = Arc::new(ferrobase_auth::AuthAuthenticator::new(backend.auth.clone()));
+    backend.hub.attach_calls(Arc::new(
+        crate::calls_service::LiveCalls::new(source, authenticator, &settings.server_code.routes())
+            .with_rust(backend.rust_functions.clone())
+            .with_code(code),
+    ));
+    Ok(backend)
 }
 
 /// A backend whose database is open and has not run its migrations ([`open_backend`]).
@@ -757,6 +775,8 @@ pub(crate) fn open_backend_checking(
         max_connections: sync.max_connections,
         max_connections_per_user: sync.max_connections_per_user,
         max_closing_sockets: sync.max_closing_sockets,
+        max_calls_in_flight: sync.max_calls_in_flight,
+        call_limit: server_code.call_limit,
         ping_interval: sync.ping_interval,
         idle_timeout: sync.idle_timeout,
         aggregate_interval: sync.aggregate_interval,
@@ -909,7 +929,24 @@ pub(crate) fn finish_backend(
     });
     match started {
         Ok((schema_version, ledger, seq, jobs, cron, auth, files, mail, push)) => {
-            Ok(Backend { hub, database, pool, jobs, cron, schema_version, ledger, seq, auth, files, mail, push, rust: None, commit })
+            let rust_functions = RustFunctions::default();
+            Ok(Backend {
+                hub,
+                database,
+                pool,
+                jobs,
+                cron,
+                schema_version,
+                ledger,
+                seq,
+                auth,
+                files,
+                mail,
+                push,
+                rust: None,
+                rust_functions,
+                commit,
+            })
         }
         Err(failure) => {
             // The hub can hold the pool, and the pool the database: neither is used again.

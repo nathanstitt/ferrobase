@@ -18,6 +18,7 @@
         },
         "./packages": "./src/packages.ts",
         "./react": "./src/react.ts",
+        "./rpc": "./src/rpc.ts",
         "./seed": "./src/seed.ts",
         "./sqlite-queue": "./src/sqlite-queue.ts",
         "./testing": "./src/testing.ts",

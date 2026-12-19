@@ -13,7 +13,8 @@ The TypeScript client of Ferrobase. The main README (`../README.md`) has the ful
 | `@ferrobase/client/manifest` | `defineManifest` and the types of a manifest: the `manifest.ts` of a package (see "The manifest" below) |
 | `@ferrobase/client/packages` | Pure helpers over the list of the module `ferrobase:packages` (the packages with client code): `navigation`, `helpTopics`, `findHelpTopic`, `findSettingsScreen`, `searchHelpTopics`, `helpLinkTarget`, `fetchHelpValues`, `helpValuesLoader`, `substituteHelpTokens`, `visibleHelpTopics`, `resolveHelpImage`, `translateShortcutGlyphs`, `isApplePlatform`. It also declares the module `ferrobase:packages` and its augmentation point `ClientTypes`. No React and no React Native |
 | `@ferrobase/client/react` | `createFerrobaseContext`, `FerrobaseProvider`, `useFerrobase`, `useFerrobaseCollection`, `usePackage`: the connection of the shell for the code of packages. React is an optional peer; this path needs it |
-| `@ferrobase/client/server` | The types of the module `ferrobase:server` (`hooks`, `jobs`, `db`, `can`, `authorize`, `reject`, `log`, `newId`, `routes`, `kv`, `cron`, `tokens`, `codes`) for server code. `ferrobase types --app <dir>` writes the declaration file that adds the schemas of the app. Server code does not import this path: it imports `ferrobase:server` |
+| `@ferrobase/client/server` | The types of the module `ferrobase:server` (`hooks`, `jobs`, `db`, `can`, `authorize`, `reject`, `log`, `newId`, `routes`, `rpc`, `kv`, `cron`, `tokens`, `codes`) for server code. `ferrobase types --app <dir>` writes the declaration file that adds the schemas of the app. Server code does not import this path: it imports `ferrobase:server` |
+| `@ferrobase/client/rpc` | The types of server functions: `RpcFunction` (what `rpc.define` returns), `RpcMap` (the map of the functions of a module, which the generated `ferrobase-rpc.ts` uses) and `UnknownRpc` |
 
 ## The manifest
 
@@ -54,6 +55,26 @@ try {
 ```
 
 The client sends a write again, with its key, after `server_busy` and after `hook_timeout`: up to 5 times in a row, with a wait that doubles from 1 s. After that the app gets the error. It does not send a write again after `server_error` or `rejected`: the same write would give the same answer.
+
+## Server functions: `call()`
+
+`connection.call(name, args)` calls a function that a package defines with `rpc.define` (or a function of a Rust package) and resolves with its result. The main README has the server side ("The exports of `ferrobase:server`" and "Calls of server functions").
+
+```ts
+import { connect } from '@ferrobase/client'
+import type { Rpc } from '../ferrobase-rpc.ts'
+
+const connection = connect<Rpc>({ url, token })
+const { id } = await connection.call('notes.add', { title: 'Milk' })
+```
+
+- **Types.** `ferrobase types` writes `packages/<p>/ferrobase-rpc.ts` with the type `Rpc` (see "Types of the server code" in the main README). `connect<Rpc>()` then checks the name, the arguments and the result of each call. With no type argument, any name is allowed, and the arguments and the result are `unknown`. The types are a help: the server does not check the arguments against them.
+- **Errors.** A function that fails rejects the call with a `FerrobaseError`: its `code` is the code of the function (`rejected` with its `reason` and `field`, `rule_denied`, `server_error` and others) or a refusal of the server (`unknown_function`, `too_many_calls`, `not_allowed`, `server_busy`, `timeout`, `result_too_large`, `session_ended`). `error.seq` has the commit sequence of a write that stayed committed before the failure.
+- **`offline`.** A call is not queued. With no open socket, `call()` rejects at once with `offline`. A call whose frame did not go out before the socket ended, or before its wait passed, also rejects with `offline`.
+- **`unknown_outcome`.** When the socket ends after the frame went out, or when no answer comes within the wait, the function may have run. The call rejects with `unknown_outcome`. The client never sends a call again, also after it connects again. A function that must be safe to repeat takes its own key in `args`.
+- **At most once.** A call has no key and the server does not store it, unlike a `write`. A call runs at most one time.
+- **The wait.** A call waits in the send queue for the rate of the server, as a `write` does. Its wait, from the call to the answer, is at most `CALL_WAIT_MS`: the `ready.limits.callLimitMs` of the server plus 5 s. The client exports `callWaitMs(limits)` and the margin `CALL_WAIT_MS_MARGIN` (5 000), because the wait depends on the limits of the last `ready`.
+- **Order.** When `call()` resolves with a write, the live queries of the connection already have the changes of that write.
 
 ## A stale client: `onStale`
 

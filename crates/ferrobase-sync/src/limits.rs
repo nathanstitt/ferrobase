@@ -65,6 +65,13 @@ pub const MAX_PREFETCH_ROWS: usize = 100;
 /// commit that changes its collection. More is `too_many_subscriptions`.
 pub const MAX_SEARCH_SUBSCRIPTIONS: usize = 8;
 
+/// The most calls of one connection that have no answer yet (`rpc.maxInFlight`). A `call` beyond it gets
+/// `too_many_calls`.
+pub const MAX_CALLS_IN_FLIGHT: usize = 16;
+
+/// The longest time that a server function runs by default (`serverCode.callLimitMs`): 10 seconds.
+pub const CALL_LIMIT: Duration = Duration::from_secs(10);
+
 /// What a hub bounds. `Limits::default()` has the values of the spec; the binary changes the two
 /// connection limits, and with hidden test flags the keepalive times and the aggregate interval; only
 /// tests change the others.
@@ -130,6 +137,10 @@ pub struct Limits {
     /// The budget of each answer of a search, in progress-handler operations ([`ferrobase_data::MAX_SEARCH_OPS`], 1d
     /// spec section 8.7): the snapshot of a `sub`, and each query of a live search. Tests use a small budget.
     pub search_ops: u64,
+    /// The most calls of one connection that have no answer yet ([`MAX_CALLS_IN_FLIGHT`]).
+    pub max_calls_in_flight: usize,
+    /// The longest time that a server function runs ([`CALL_LIMIT`]); `ready` tells it as `callLimitMs`.
+    pub call_limit: Duration,
 }
 
 impl Default for Limits {
@@ -159,6 +170,8 @@ impl Default for Limits {
             delta_entries: ferrobase_data::MAX_DELTA_ENTRIES,
             search_subscriptions: MAX_SEARCH_SUBSCRIPTIONS,
             search_ops: ferrobase_data::MAX_SEARCH_OPS,
+            max_calls_in_flight: MAX_CALLS_IN_FLIGHT,
+            call_limit: CALL_LIMIT,
         }
     }
 }

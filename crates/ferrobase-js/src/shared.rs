@@ -81,6 +81,12 @@ pub enum TopTarget {
         /// The entry of the match: method, pattern, `public`, `stream` and the index of the registration.
         entry: crate::RouteEntry,
     },
+    /// A function of `rpc.define`: the entry that `Pool::find_function` found. The attempt compares it with the entry at
+    /// its index in the table of the generation of its place, and fails closed on any difference.
+    Rpc {
+        /// The entry of the function.
+        entry: crate::rpc::FunctionEntry,
+    },
     /// A function entry of a registry: the name of the registry and the index of the registration. The attempt finds the
     /// entry in the table of its own place's generation, and fails closed when it is not a function entry of that
     /// registry.
@@ -118,6 +124,8 @@ pub struct TopCall {
     pub job: Option<String>,
     /// The body, the head sender and the caller of a route call; `None` for each other call.
     pub route: Option<Arc<RouteChannels>>,
+    /// The commit sequence of a call of `rpc.define`; `None` for each other call.
+    pub seq: Option<Arc<crate::rpc::CallSeq>>,
 }
 
 /// Why a top-level call failed.
@@ -1336,6 +1344,14 @@ impl Place {
                 }
                 CallTarget::Route { index: entry.index }
             }
+            // The same fail-closed rule as a route: the function of the table of this place must be the one that was found.
+            TopTarget::Rpc { entry } => {
+                let held = self.generation.registrations.all.get(entry.index).and_then(|registration| registration.rpc.as_ref());
+                if held != Some(entry) {
+                    return Attempt::Ended(Err(CallError::UnknownJob(format!("rpc {}", entry.full_name()))));
+                }
+                CallTarget::Rpc { index: entry.index }
+            }
             // The entry is a function entry of the registry in the table of this place's generation, or the call fails
             // closed: it never runs another function.
             TopTarget::Registry { name, index } => {
@@ -1696,8 +1712,22 @@ impl Place {
             TopTarget::Seed { run, .. } => Some(run.clone()),
             _ => None,
         };
-        let outside =
-            Outside { database, pool, origin: call.origin.clone(), ends, claim, job, route, package, access, grants, registrations, seed };
+        let seq = call.seq.clone();
+        let outside = Outside {
+            database,
+            pool,
+            origin: call.origin.clone(),
+            ends,
+            claim,
+            job,
+            route,
+            package,
+            access,
+            grants,
+            registrations,
+            seed,
+            seq,
+        };
         let answer = serve_outside(scope, &outside, text).await;
         // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread
         // (an `after` run): the drop of the pool joins the threads of the pool, so it goes to a helper thread.

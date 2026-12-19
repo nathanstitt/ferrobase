@@ -4,7 +4,10 @@
 //! take the user from the request, with no sign-in, for the tests of the data handles.
 
 mod basic;
+mod rpc;
 mod secure;
+
+pub use rpc::Probes;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -20,6 +23,7 @@ use ferrobase_data::WriteError;
 use ferrobase_js::seed::SeedUserArgs;
 use ferrobase_js::{Cardinality, EntryOutcome, RegistryDecl, RegistryForm, ValueFault};
 use ferrobase_packages::manifest::ConfigType;
+use ferrobase_packages::package_rpc::RustFunction;
 use ferrobase_packages::rust::{
     CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl, SettingsDecl,
 };
@@ -223,12 +227,28 @@ fn check_label(value: &Value) -> Result<(), ValueFault> {
     }
 }
 
-/// The test package.
-pub struct Fbtest;
+/// The test package. Each value has its own gate for `fbtest.slow`, so no state is shared between two starts of an app.
+#[derive(Debug, Default)]
+pub struct Fbtest {
+    gate: Arc<rpc::Gate>,
+    probes: Arc<Probes>,
+}
+
+impl Fbtest {
+    /// What a test reads from the work that the functions detached.
+    #[must_use]
+    pub fn probes(&self) -> Arc<Probes> {
+        self.probes.clone()
+    }
+}
 
 impl RustPackage for Fbtest {
     fn decl(&self) -> &'static PackageDecl {
         &DECL
+    }
+
+    fn functions(&self) -> Vec<RustFunction> {
+        rpc::functions(&self.gate, &self.probes)
     }
 
     fn router(&self, cx: &Arc<PackageContext>) -> Router {

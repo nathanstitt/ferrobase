@@ -247,6 +247,9 @@ enum Command {
         /// file back to it.
         #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u64).range(1..))]
         wal_ceiling_mb: Option<u64>,
+        /// The most calls of one connection that have no answer yet (1 to 1000). A call beyond it gets `too_many_calls`.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=1000))]
+        rpc_max_in_flight: Option<u32>,
         /// The limits of server code: the runtimes, the hooks and the jobs. Boxed: 25 options in place make the other
         /// commands as large.
         #[command(flatten)]
@@ -1756,6 +1759,7 @@ async fn run(
             aggregate_interval_ms,
             row_limit,
             wal_ceiling_mb,
+            rpc_max_in_flight,
             server_code,
             log_format: _,
             #[cfg(feature = "test-support")]
@@ -1794,6 +1798,7 @@ async fn run(
                 tombstone_retention_days,
                 write_key_retention_days,
                 wal_ceiling_mb,
+                rpc_max_in_flight,
             };
             ferrobase::serve_settings::refuse_doubled(&given, &server_code, &start.set)?;
             let layers = ferrobase::serve_settings::layers(&data, Some(&app), prebuilt.as_deref(), &start)?;
@@ -1816,6 +1821,7 @@ async fn run(
                 max_connections: values.max_connections,
                 max_connections_per_user: values.max_connections_per_user,
                 max_closing_sockets: values.max_closing_sockets,
+                max_calls_in_flight: values.max_calls_in_flight,
                 allowed_origins: values.allowed_origins,
                 local_origins: true,
                 ping_interval,

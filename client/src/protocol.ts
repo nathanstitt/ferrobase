@@ -23,8 +23,10 @@ import type { Condition } from './wire.ts'
  * Version 7 adds the generation: `hello.schemaVersion`, `hello.build` and `hello.platform` (they replace `bundleId`), the
  * error `generation_changed` and the close code 4005, with which the server closes a socket whose schema version or
  * build is not the one that it serves now.
+ * Version 8: `call` and `callResult` (2d-1); `ready.limits` has `callLimitMs` and `maxCallsInFlight`, and the error of a
+ * `callResult` can have `seq`.
  */
-export const PROTOCOL_VERSION = 7
+export const PROTOCOL_VERSION = 8
 
 /** The platform that a client names in `hello`. The server checks a `web` build against the web build id, and a native one against its update store. */
 export type ClientPlatform = 'web' | 'ios' | 'android'
@@ -195,6 +197,8 @@ export type ClientMessage =
     | { t: 'write'; id: string; key: string; ops: WriteOp[] }
     /** Asks for a new access token of the connection's session (1c spec section 9.2); it takes a token of the rate. */
     | { t: 'token'; id: string }
+    /** Calls the server function `name` (protocol 8). `args` is any JSON value, also null. */
+    | { t: 'call'; id: string; name: string; args: unknown }
 
 /** The user of a connection, from `ready` (1c spec section 9.2). */
 export interface ReadyUser {
@@ -216,6 +220,8 @@ export interface ErrorBody {
     field?: string
     /** The app's code of `rejected`. */
     reason?: string
+    /** The sequence number of the last commit of a call that failed after it wrote. Only a `callResult` has it. */
+    seq?: number
 }
 
 /** The limits of the server that `ready` tells (spec section 5). */
@@ -241,6 +247,10 @@ export interface WireLimits {
      * `invalid_keys` and `limit: "connection"`, and the client refuses only the values of that frame.
      */
     connectionKeyValues?: number
+    /** The longest time that a server function runs, in ms. */
+    callLimitMs: number
+    /** The most calls of one connection that have no answer yet. */
+    maxCallsInFlight: number
 }
 
 export type ServerMessage =
@@ -294,6 +304,9 @@ export type ServerMessage =
     | { t: 'aggChange'; agg: string; seq: number; upserts: AggregateGroup[]; deletes: Scalar[][] }
     | { t: 'writeResult'; id: string; ok: true; seq: number }
     | { t: 'writeResult'; id: string; ok: false; error: ErrorBody }
+    /** The answer to a `call` (protocol 8). `seq`: the last commit of the call, when it wrote; the answer comes after that commit. */
+    | { t: 'callResult'; id: string; ok: true; value: unknown; seq?: number }
+    | { t: 'callResult'; id: string; ok: false; error: ErrorBody }
     /**
      * `id`: the id of the message that failed. For a `keys` it is the subscription's id, and `n` is the `n` of
      * that `keys`; an error with a key subscription's id and no `n` is about the `sub` (it ended).
@@ -379,6 +392,11 @@ export type ServerErrorCode =
     | 'user_disabled'
     | 'insufficient_scope'
     | 'not_allowed'
+    // Protocol 8, the answers to a `call`.
+    | 'unknown_function'
+    | 'too_many_calls'
+    | 'result_too_large'
+    | 'id_in_use'
 
 export class FerrobaseError extends Error {
     /**
@@ -414,8 +432,10 @@ export class FerrobaseError extends Error {
     readonly field?: string
     /** The app's code of a `rejected` write. */
     readonly reason?: string
+    /** The last commit of a `call` that failed after it wrote: the changes up to this number are stored. */
+    readonly seq?: number
 
-    constructor(code: string, message: string, limit?: ErrorLimit, detail?: { field?: string; reason?: string }) {
+    constructor(code: string, message: string, limit?: ErrorLimit, detail?: { field?: string; reason?: string; seq?: number }) {
         super(message)
         this.name = 'FerrobaseError'
         this.code = code
@@ -427,6 +447,9 @@ export class FerrobaseError extends Error {
         }
         if (detail?.reason !== undefined) {
             this.reason = detail.reason
+        }
+        if (detail?.seq !== undefined) {
+            this.seq = detail.seq
         }
     }
 }
@@ -572,8 +595,12 @@ function parseErrorBody(value: unknown): ErrorBody | null {
     if (!isObj(value) || typeof value.code !== 'string' || typeof value.message !== 'string') {
         return null
     }
-    const { field, reason } = value
-    if ((field !== undefined && typeof field !== 'string') || (reason !== undefined && typeof reason !== 'string')) {
+    const { field, reason, seq } = value
+    if (
+        (field !== undefined && typeof field !== 'string') ||
+        (reason !== undefined && typeof reason !== 'string') ||
+        (seq !== undefined && typeof seq !== 'number')
+    ) {
         return null
     }
     return {
@@ -581,6 +608,7 @@ function parseErrorBody(value: unknown): ErrorBody | null {
         message: value.message,
         ...(field === undefined ? {} : { field }),
         ...(reason === undefined ? {} : { reason }),
+        ...(seq === undefined ? {} : { seq }),
     }
 }
 
@@ -659,6 +687,8 @@ export function parseServerMessage(text: string): ServerMessage | null {
                 : null
         case 'writeResult':
             return parseWriteResult(json)
+        case 'callResult':
+            return parseCallResult(json)
         case 'error':
             if (typeof json.code !== 'string' || typeof json.message !== 'string') {
                 return null
@@ -697,7 +727,7 @@ function parseLimits(value: unknown): WireLimits | null {
     if (!isObj(value)) {
         return null
     }
-    const { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds, ratePerSecond, rateBurst } = value
+    const { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds, ratePerSecond, rateBurst, callLimitMs, maxCallsInFlight } = value
     if (
         typeof maxFrameBytes !== 'number' ||
         typeof maxLimit !== 'number' ||
@@ -705,11 +735,23 @@ function parseLimits(value: unknown): WireLimits | null {
         typeof maxSubscriptions !== 'number' ||
         typeof writeKeyRetentionSeconds !== 'number' ||
         typeof ratePerSecond !== 'number' ||
-        typeof rateBurst !== 'number'
+        typeof rateBurst !== 'number' ||
+        typeof callLimitMs !== 'number' ||
+        typeof maxCallsInFlight !== 'number'
     ) {
         return null
     }
-    const limits: WireLimits = { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds, ratePerSecond, rateBurst }
+    const limits: WireLimits = {
+        maxFrameBytes,
+        maxLimit,
+        maxSnapshotRows,
+        maxSubscriptions,
+        writeKeyRetentionSeconds,
+        ratePerSecond,
+        rateBurst,
+        callLimitMs,
+        maxCallsInFlight,
+    }
     // The key limits are optional: a field that is not a positive safe integer is left out (the client then uses its
     // constant). Unknown fields are left out too.
     for (const key of ['keyValues', 'keySetBytes', 'connectionKeyValues'] as const) {
@@ -823,6 +865,20 @@ function parseChange(json: Obj): ServerMessage | null {
     }
     if (json.event === 'update') {
         return { t: 'change', sub: json.sub, seq: json.seq, event: 'update', row: json.row, ...expanded }
+    }
+    return null
+}
+
+function parseCallResult(json: Obj): ServerMessage | null {
+    if (typeof json.id !== 'string') {
+        return null
+    }
+    if (json.ok === true && 'value' in json && (json.seq === undefined || typeof json.seq === 'number')) {
+        return { t: 'callResult', id: json.id, ok: true, value: json.value, ...(json.seq === undefined ? {} : { seq: json.seq }) }
+    }
+    const error = parseErrorBody(json.error)
+    if (json.ok === false && error) {
+        return { t: 'callResult', id: json.id, ok: false, error }
     }
     return null
 }

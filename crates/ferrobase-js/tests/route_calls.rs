@@ -13,14 +13,15 @@ mod support;
 mod data_support;
 
 use std::io;
+use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use ferrobase_data::{Authority, CollectionName, Database, Durability, Op, Options, PackageName, Row, RowId, Schema, User, Value, test_id};
 use ferrobase_js::{
-    BodyEnd, Pool, PoolSettings, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest, RouteResponse, RouteResponseBody,
-    RouteScopes,
+    BodyEnd, CallerCheck, CallerGone, Pool, PoolSettings, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest,
+    RouteResponse, RouteResponseBody, RouteScopes,
 };
 use serde_json::{Value as Json, json};
 use support::{HANG_GUARD, TestTimer, bundle, collect_events, shared_settings, tokio_runtime_with, wait_for};
@@ -110,7 +111,7 @@ fn server_with(code: &str, settings: PoolSettings) -> Server {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
     let options = Options {
         durability: Durability::Off,
         hook_timer: timer.clone(),
@@ -1010,4 +1011,38 @@ fn the_authorization_and_cookie_headers_never_reach_a_route() {
     request.headers.push(("authorization".to_string(), "Bearer secret".to_string()));
     request.headers.push(("cookie".to_string(), "session=secret".to_string()));
     assert_eq!(json_of(&server, server.route_request(request), 200), json!([null, null, "one"]));
+}
+
+/// A recheck of the caller that gives `answer` each time.
+struct FixedCheck(Result<(), CallerGone>);
+
+impl CallerCheck for FixedCheck {
+    fn check(&self) -> Result<RouteIdentity, CallerGone> {
+        self.0.map(|()| alice())
+    }
+}
+
+/// Alice, with a recheck that gives `answer` before each write.
+fn rechecked(answer: Result<(), CallerGone>) -> RouteIdentity {
+    RouteIdentity { recheck: Some(Recheck(Arc::new(FixedCheck(answer)))), ..alice() }
+}
+
+/// The recheck of a route write could not read the session (a fault): the answer is 503 `server_busy` with `Retry-After`,
+/// not 401 `session_ended` (the caller may still be there, and the client sends the request again). Nothing is written.
+/// The twins: a caller that is gone is 401 `session_ended`; a caller that is there writes.
+#[test]
+fn a_fault_of_the_recheck_of_a_route_is_503_server_busy() {
+    let server =
+        server("routes.post('/w', async (request, ctx) => Response.json(await ctx.db.create('notes/notes', { owner: ctx.user.id })))");
+    let answer = server.route("POST", "/w", Some(rechecked(Err(CallerGone::Fault))));
+    let RouteResponse::Error { status, code, retry_after, .. } = answer else { panic!("not an error answer") };
+    assert_eq!((status, code.as_str(), retry_after), (503, "server_busy", Some(1)));
+    assert_eq!(server.count_notes_of(&alice_id()), 0, "a write that could not check its caller does not happen");
+
+    let (status, code, ..) = error_of(server.route("POST", "/w", Some(rechecked(Err(CallerGone::Ended)))));
+    assert_eq!((status, code.as_str()), (401, "session_ended"));
+    assert_eq!(server.count_notes_of(&alice_id()), 0);
+
+    json_of(&server, server.route("POST", "/w", Some(rechecked(Ok(())))), 200);
+    assert_eq!(server.count_notes_of(&alice_id()), 1, "a caller that is there writes");
 }

@@ -375,6 +375,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ),
     ("database::Database::write_as", Bound::Authority),
     ("database::Database::write_unless_gone", Bound::Authority),
+    ("database::Database::write_unless_gone_marked", Bound::Authority),
     // A run again of a job write gets the answer that its key stores: the records as the first run got them (plan 2, 2B).
     ("database::Database::write_job_unless_gone", Bound::Authority),
     (
@@ -431,6 +432,12 @@ const ENTRIES: &[(&str, Bound)] = &[
             "the SQL of a Rust package, which the binary links: a system write (no rules, no hooks, capture on) under the statement layer of its scope, outside the auth scope",
         ),
     ),
+    (
+        "package_scope::write_claimed",
+        Bound::Unruled(
+            "`package_scope::write` for the call of a function of a Rust package, with the claim of the call (no write commits after the call ended) and the commit sequence: the same system write under the statement layer of its scope",
+        ),
+    ),
     ("database::Database::user_changes_again", Bound::NoRows),
     (
         "database::Database::auth_read",
@@ -447,6 +454,10 @@ const ENTRIES: &[(&str, Bound)] = &[
     (
         "database::Database::sql_unless_gone",
         Bound::Unruled("`sql` with the claim of a call (spec 8.9): full authority only, under the authorizer"),
+    ),
+    (
+        "database::Database::sql_unless_gone_with_seq",
+        Bound::Unruled("`sql_unless_gone` that also gives the commit number: full authority only, under the authorizer"),
     ),
     ("tx::Database::transaction", Bound::Requests),
     ("authority::Database::check", Bound::User),

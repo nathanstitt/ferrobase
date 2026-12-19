@@ -149,6 +149,16 @@ pub trait Authenticator: Send + Sync {
     /// The refusal of the token.
     fn authenticate(&self, token: &str) -> Result<Identity, AuthRefusal>;
 
+    /// The identity of a connection that is bound to `binding`, read again from the row of the binding (the session row
+    /// or the API token row), as [`Authenticator::authenticate`] reads it after the check of the token. The `hello` token
+    /// is not checked again: the socket lives for its row, not for the token (spec 2d 8.2 step 6, the recheck of a caller
+    /// before each write of a call).
+    ///
+    /// # Errors
+    ///
+    /// The refusal: the session or the API token ended, the user is disabled or gone, or the row cannot be read.
+    fn recheck(&self, binding: &Binding) -> Result<Identity, AuthRefusal>;
+
     /// A new access token for the connection of `binding`, and its expiry in milliseconds (for the `token` frame).
     ///
     /// # Errors

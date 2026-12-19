@@ -12,6 +12,7 @@ pub mod backup_settings;
 pub mod blob_source;
 pub mod build_command;
 pub mod build_native_command;
+pub mod calls_service;
 pub mod config_command;
 pub mod core_package;
 pub mod data_command;
@@ -134,6 +135,8 @@ pub struct SyncSettings {
     pub max_connections_per_user: usize,
     /// The most sockets that the server closes at once (close frame or drain); one past it is dropped at once.
     pub max_closing_sockets: usize,
+    /// The most calls of one connection that have no answer yet (`rpc.maxInFlight`).
+    pub max_calls_in_flight: usize,
     /// The origins that may open a socket, in addition to the local ones when `local_origins` is true.
     pub allowed_origins: Vec<AllowedOrigin>,
     /// Whether `localhost`, `127.0.0.1` and `[::1]` with any port may open a socket (true by default; `ferrobase dev`
@@ -157,6 +160,7 @@ impl Default for SyncSettings {
             max_connections: limits.max_connections,
             max_connections_per_user: limits.max_connections_per_user,
             max_closing_sockets: limits.max_closing_sockets,
+            max_calls_in_flight: limits.max_calls_in_flight,
             allowed_origins: Vec::new(),
             local_origins: true,
             ping_interval: limits.ping_interval,
@@ -1810,6 +1814,7 @@ async fn start(
         mail: mailer,
         push,
         rust: _,
+        rust_functions,
         commit,
     } = backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, push_settings, pre_migration.as_ref())
         .map_err(StartFailure::into_error)?;
@@ -1822,7 +1827,22 @@ async fn start(
         );
     }
     // The hub runs the guards and hooks of a write on the pool of the current generation (fact C30).
-    hub.attach_server_code(Arc::new(live::LiveCode(Arc::downgrade(&live))));
+    let server_code: Arc<dyn ferrobase_data::ServerCode> = Arc::new(live::LiveCode(Arc::downgrade(&live)));
+    hub.attach_server_code(server_code.clone());
+    // A `call` frame runs a function of the live generation, with the limits of a route call (spec 2d section 8.2).
+    let calls_pool: calls_service::PoolSource = {
+        let live = Arc::downgrade(&live);
+        Arc::new(move || live.upgrade().map(|live| live.current().pool.clone()))
+    };
+    hub.attach_calls(Arc::new(
+        calls_service::LiveCalls::new(
+            calls_pool,
+            Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())),
+            &settings.server_code.routes(),
+        )
+        .with_rust(rust_functions.clone())
+        .with_code(server_code),
+    ));
     // A web client sends the client build id of its page: the hub refuses a page of another build with 4005.
     hub.set_generation(version.clone(), client_build_id.clone());
     // A native client sends the update id of its bundle: the hub refuses an update that the store holds on a line whose
@@ -1928,6 +1948,7 @@ async fn start(
             files: Some(files.clone()),
             tls: tls.as_ref().map(|started| started.tls.clone()),
             throttle: conn_throttle,
+            functions: rust_functions,
         })
         .await?;
         anyhow::Ok((Arc::new(running), listener_binds.ports))

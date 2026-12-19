@@ -151,6 +151,55 @@ fn end_at_limit(auth: &Arc<Auth>, id: &str, now: i64) -> AuthRefusal {
     AuthRefusal::SessionEnded
 }
 
+/// The identity of the session `sid` from its row now (spec 9.2): the session must not be in the ended-session set, and
+/// one read gives the session row and the user row. The role is the one of now. The use counts for `last_used_at` (plan
+/// Correction 18). `claimed` is the user and the kind that an access token names: the row must have them. A recheck of a
+/// connection gives `None`: the row of its binding decides.
+fn session_identity(auth: &Arc<Auth>, sid: &str, claimed: Option<(&str, &str)>, now: i64) -> Result<Identity, AuthRefusal> {
+    if auth.is_ended(sid) {
+        return Err(AuthRefusal::SessionEnded);
+    }
+    let id = sid.to_string();
+    let row = auth
+        .db
+        .auth_read(move |conn| read_session(conn, &id))
+        .map_err(|error| AuthRefusal::of_read("the session cannot be read", &error))?;
+    let Some(row) = row else { return Err(AuthRefusal::InvalidToken) };
+    if claimed.is_some_and(|(user, kind)| row.user != user || row.kind != kind) {
+        return Err(AuthRefusal::InvalidToken);
+    }
+    let role = match check(auth, sid, &row, now) {
+        Ok(role) => role,
+        Err(Refused::AtLimit) => return Err(end_at_limit(auth, sid, now)),
+        Err(Refused::Other(refusal)) => return Err(refusal),
+    };
+    auth.note_use(sid, now);
+    let kind = if row.kind == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
+    // The socket ends at the session's absolute limit (review 15, item 5): the end of an impersonation session, or
+    // the 180 days of a user session. The idle limit moves with each use: the trim ends an idle session.
+    let expires_at = Some(row.expires_at);
+    // Each commit of an impersonation session writes its mark (spec 21). A row of that kind with no actor is not a
+    // session that R33 made: it is refused, so that no write of it goes unmarked. An actor who is disabled or no
+    // superuser now ends it, also before the user-change worker ends the row.
+    let mark = match (kind, row.actor) {
+        (SessionKind::Impersonation, Some(_)) if !row.actor_may_act => return Err(AuthRefusal::SessionEnded),
+        (SessionKind::Impersonation, Some(actor)) => {
+            Some(CommitMark { session: sid.to_string(), actor: UserId::from(actor), user: UserId::from(row.user.clone()) })
+        }
+        (SessionKind::Impersonation, None) => return Err(AuthRefusal::InvalidToken),
+        _ => None,
+    };
+    Ok(Identity {
+        user: session_user(UserId::from(row.user), role, kind, row.mfa),
+        kind,
+        mfa: row.mfa,
+        scopes: None,
+        binding: Binding::Session(sid.to_string()),
+        expires_at,
+        mark,
+    })
+}
+
 impl Authenticator for AuthAuthenticator {
     /// Spec 9.2: the access token is verified (spec 7.1; one load of the signing keys for a `kid` that the server does
     /// not hold), its session must not be in the ended-session set, and then one read gives the session row and the
@@ -170,48 +219,19 @@ impl Authenticator for AuthAuthenticator {
             },
             other => other,
         }?;
-        if auth.is_ended(&claims.sid) {
-            return Err(AuthRefusal::SessionEnded);
+        session_identity(auth, &claims.sid, Some((&claims.sub, &claims.knd)), now)
+    }
+
+    /// The recheck of a connection (spec 2d 8.2 step 6): the row of its binding, read as `authenticate` reads it after the
+    /// check of the token. A session row goes through the same checks (the ended-session set, the end, the limits, the
+    /// user, the actor of an impersonation); an API token row through the checks of `api_token_check` but the hash of
+    /// its text, which the `hello` checked.
+    fn recheck(&self, binding: &Binding) -> Result<Identity, AuthRefusal> {
+        let auth = &self.0;
+        match binding {
+            Binding::Session(sid) => session_identity(auth, sid, None, auth.timer.now_ms()),
+            Binding::ApiToken(id) => auth.api_token_recheck(id),
         }
-        let sid = claims.sid.clone();
-        let row = auth
-            .db
-            .auth_read(move |conn| read_session(conn, &sid))
-            .map_err(|error| AuthRefusal::of_read("the session cannot be read", &error))?;
-        let Some(row) = row else { return Err(AuthRefusal::InvalidToken) };
-        if row.user != claims.sub || row.kind != claims.knd {
-            return Err(AuthRefusal::InvalidToken);
-        }
-        let role = match check(auth, &claims.sid, &row, now) {
-            Ok(role) => role,
-            Err(Refused::AtLimit) => return Err(end_at_limit(auth, &claims.sid, now)),
-            Err(Refused::Other(refusal)) => return Err(refusal),
-        };
-        auth.note_use(&claims.sid, now);
-        let kind = if row.kind == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
-        // The socket ends at the session's absolute limit (review 15, item 5): the end of an impersonation session, or
-        // the 180 days of a user session. The idle limit moves with each use: the trim ends an idle session.
-        let expires_at = Some(row.expires_at);
-        // Each commit of an impersonation session writes its mark (spec 21). A row of that kind with no actor is not a
-        // session that R33 made: it is refused, so that no write of it goes unmarked. An actor who is disabled or no
-        // superuser now ends it, also before the user-change worker ends the row.
-        let mark = match (kind, row.actor) {
-            (SessionKind::Impersonation, Some(_)) if !row.actor_may_act => return Err(AuthRefusal::SessionEnded),
-            (SessionKind::Impersonation, Some(actor)) => {
-                Some(CommitMark { session: claims.sid.clone(), actor: UserId::from(actor), user: UserId::from(claims.sub.clone()) })
-            }
-            (SessionKind::Impersonation, None) => return Err(AuthRefusal::InvalidToken),
-            _ => None,
-        };
-        Ok(Identity {
-            user: session_user(UserId::from(claims.sub), role, kind, row.mfa),
-            kind,
-            mfa: row.mfa,
-            scopes: None,
-            binding: Binding::Session(claims.sid),
-            expires_at,
-            mark,
-        })
     }
 
     /// Spec 21: before each frame of an impersonation connection that reads or writes, the session must not have ended,

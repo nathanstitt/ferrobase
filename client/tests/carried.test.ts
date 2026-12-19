@@ -114,6 +114,7 @@ function strictStore() {
 function recordingConnection() {
     const handlers: SubscriptionHandlers[] = []
     const connection: Connection = {
+        call: () => Promise.reject(new Error('this connection takes no call')),
         subscribe: (_collection, _query, subscription) => {
             handlers.push(subscription)
             return () => {}

@@ -677,6 +677,7 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
         limit: inner.pool().call_limit(),
         job: Some(job.id.clone()),
         route: None,
+        seq: None,
     };
     let result = place.run(call).await;
     let outcome = Outcome::of_result(&result);

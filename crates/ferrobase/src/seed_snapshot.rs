@@ -1011,12 +1011,12 @@ mod tests {
         let without = app();
         let base = inputs_with(without.path(), vec![]).await;
         let with = app();
-        let fbtest = inputs_with(with.path(), vec![Arc::new(ferrobase_pkg_fbtest::Fbtest)]).await;
+        let fbtest = inputs_with(with.path(), vec![Arc::new(ferrobase_pkg_fbtest::Fbtest::default())]).await;
         let env = SeedEnv::parse("test").unwrap();
         let key = |inputs: &BackendInputs| snapshot_key(inputs, &env, 1000, "binary-a").unwrap();
         assert_ne!(key(&base), key(&fbtest), "the Rust package is in the key");
         let again = app();
-        let same = inputs_with(again.path(), vec![Arc::new(ferrobase_pkg_fbtest::Fbtest)]).await;
+        let same = inputs_with(again.path(), vec![Arc::new(ferrobase_pkg_fbtest::Fbtest::default())]).await;
         assert_eq!(key(&fbtest), key(&same), "and it is stable");
 
         // The version: the same package at two versions gives two keys.
@@ -1030,7 +1030,7 @@ mod tests {
         let plain = inputs_with(empty.path(), vec![Arc::new(Plain(&PLAIN))]).await;
         assert!(!has_seed(&plain.app), "a Rust package with has_seed false has no seed");
         let seeded = tempfile::tempdir().unwrap();
-        let rust = inputs_with(seeded.path(), vec![Arc::new(ferrobase_pkg_fbtest::Fbtest)]).await;
+        let rust = inputs_with(seeded.path(), vec![Arc::new(ferrobase_pkg_fbtest::Fbtest::default())]).await;
         assert!(has_seed(&rust.app), "a Rust package with has_seed true has a seed");
     }
 

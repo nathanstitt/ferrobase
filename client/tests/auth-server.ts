@@ -13,9 +13,9 @@ import { testId } from './helpers.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
 /** The binary of the product: the CLI that makes users and tokens. */
-export const BINARY = join(repo, 'target/release/ferrobase')
+export const BINARY = join(process.env.CARGO_TARGET_DIR ?? join(repo, 'target'), 'release/ferrobase')
 /** The binary with the test clock (feature `test-support`). */
-export const TEST_BINARY = join(repo, 'target/release/ferrobase-test')
+export const TEST_BINARY = join(process.env.CARGO_TARGET_DIR ?? join(repo, 'target'), 'release/ferrobase-test')
 
 /** The password of each user that `createUser` makes. */
 export const PASSWORD = 'correct horse battery staple 41'

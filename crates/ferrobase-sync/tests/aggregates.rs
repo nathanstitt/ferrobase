@@ -98,8 +98,8 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 // ---------------------------------------------------------------------------------------------- the JSON
 
 #[test]
-fn the_constants_are_protocol_7_with_a_minimum_of_7() {
-    assert_eq!((PROTOCOL_VERSION, MIN_PROTOCOL_VERSION), (7, 7));
+fn the_constants_are_protocol_8_with_a_minimum_of_8() {
+    assert_eq!((PROTOCOL_VERSION, MIN_PROTOCOL_VERSION), (8, 8));
     assert_eq!(MAX_AGGREGATES, 16);
 }
 
@@ -222,7 +222,7 @@ async fn protocol_2_is_unsupported_with_the_range_7_to_7() {
     client.send(json!({"t": "hello", "protocol": 2, "token": TestAuthenticator::token(&test_id("alice"))})).await;
     let error = client.next().await;
     assert_eq!(error["code"], "unsupported_protocol", "{error}");
-    assert_eq!(error["supported"], json!({"min": 7, "max": 7}), "{error}");
+    assert_eq!(error["supported"], json!({"min": 8, "max": 8}), "{error}");
     assert_eq!(client.close_code().await, Some(CLOSE_UNSUPPORTED_PROTOCOL));
 }
 
@@ -234,7 +234,7 @@ async fn a_version_1_client_is_refused_before_it_can_send_agg_and_the_server_goe
     old.send(json!({"t": "hello", "protocol": 1, "token": TestAuthenticator::token(&test_id("alice"))})).await;
     let answer = old.next().await;
     assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("unsupported_protocol")), "{answer}");
-    assert_eq!(answer["supported"], json!({"min": 7, "max": 7}), "{answer}");
+    assert_eq!(answer["supported"], json!({"min": 8, "max": 8}), "{answer}");
     assert_eq!(old.close_code().await, Some(CLOSE_UNSUPPORTED_PROTOCOL));
     // A session of this version gets its `sub` and the live change as before.
     let (mut client, _) = connect_v(&server, PROTOCOL_VERSION, &test_id("alice")).await;

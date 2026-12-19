@@ -9,9 +9,11 @@ use ferrobase_auth::app_passwords::BasicProtocol;
 use ferrobase_auth::basic::BasicRefusal;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{Database, Options, PackageAccess, PackageName, Schema};
+use ferrobase_js::rpc::FunctionScope;
 use ferrobase_js::{PackageSecretError, PackageSecrets};
 use ferrobase_listen::{ConnThrottle, TlsMode};
 use ferrobase_packages::package_auth::PackageAuth;
+use ferrobase_packages::package_rpc::{RustFunction, RustRpcError, check_functions};
 use ferrobase_packages::rust::{CapabilitiesDecl, PackageDecl};
 use ferrobase_packages::rust_package::{
     BoundListener, PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, RustPackages,
@@ -289,4 +291,64 @@ fn tls_names_default_to_none() {
 fn no_tls_handle_without_tls() {
     let dir = tempfile::tempdir().expect("dir");
     assert!(context_of("demo", &dir).tls().is_none());
+}
+
+/// A package whose functions have the short names `names`: each function echoes its arguments.
+struct Echoes(&'static [&'static str]);
+
+impl RustPackage for Echoes {
+    fn decl(&self) -> &'static PackageDecl {
+        &DEMO
+    }
+
+    fn router(&self, _cx: &Arc<PackageContext>) -> axum::Router {
+        axum::Router::new()
+    }
+
+    fn start(&self, _cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+        Box::pin(async { Ok(PackageHandle::none()) })
+    }
+
+    fn functions(&self) -> Vec<RustFunction> {
+        self.0
+            .iter()
+            .map(|name| {
+                RustFunction::typed(name, FunctionScope::Read, "unknown", "unknown", |_call, args: serde_json::Value| async move {
+                    Ok::<serde_json::Value, RustRpcError>(args)
+                })
+            })
+            .collect()
+    }
+}
+
+/// The code of the refusal of the names of a package with the functions `names`, or `None` when the names pass.
+fn refused_names(package: &str, names: &'static [&'static str]) -> Option<&'static str> {
+    check_functions(package, &Echoes(names).functions()).err().map(|error| error.code)
+}
+
+/// U9: two functions with one name stop the start (`rpc_name_taken`), a name that is no short name is refused, and a name
+/// of another package is `rpc_name_package`. The twins: one `echo` passes, and so do the longest name and a name with
+/// capitals after the first letter.
+#[test]
+fn duplicate_and_bad_names_stop_the_start() {
+    assert_eq!(refused_names("demo", &["echo", "echo"]), Some("rpc_name_taken"));
+    let taken = check_functions("demo", &Echoes(&["echo", "echo"]).functions()).expect_err("refused");
+    assert!(taken.message.contains("demo.echo"), "the message names the function: {}", taken.message);
+    assert_eq!(refused_names("demo", &["echo", "addNote", "echo"]), Some("rpc_name_taken"), "a repeat that is not next to its twin");
+
+    assert_eq!(refused_names("demo", &["Echo"]), Some("rpc_name_invalid"), "a capital first letter");
+    assert_eq!(refused_names("demo", &["1echo"]), Some("rpc_name_invalid"), "a digit first");
+    assert_eq!(refused_names("demo", &["echo-it"]), Some("rpc_name_invalid"), "a dash");
+    assert_eq!(refused_names("demo", &[""]), Some("rpc_name_invalid"), "no name");
+    assert_eq!(
+        refused_names("demo", &["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]),
+        Some("rpc_name_invalid"),
+        "65 characters"
+    );
+    assert_eq!(refused_names("demo", &["other.echo"]), Some("rpc_name_package"), "the full name of another package");
+    assert_eq!(refused_names("demo", &["demo.echo"]), Some("rpc_name_invalid"), "the name of a function is the short name");
+
+    assert_eq!(refused_names("demo", &["echo"]), None, "one echo starts");
+    assert_eq!(refused_names("demo", &["echo", "addNote", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]), None);
+    assert_eq!(refused_names("demo", &[]), None, "a package with no function");
 }

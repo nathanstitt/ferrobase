@@ -8,7 +8,7 @@ import { startServer, type TestServer } from '../src/testing.ts'
 import { startServer as startServe } from './server.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
-const binary = join(repo, 'target/release/ferrobase')
+const binary = join(process.env.CARGO_TARGET_DIR ?? join(repo, 'target'), 'release/ferrobase')
 
 // The app of these tests: a copy of the example copy of tests/global-setup.ts (its `kinds` package has the collection that
 // the harness code writes), with the server code of the harness fixture over `server/index.ts`, its types and its web build.

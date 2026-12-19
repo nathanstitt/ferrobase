@@ -65,7 +65,7 @@ fn s3_the_registry_holds_each_flag_of_serve_once() {
     assert_eq!(keys.iter().filter(|key| key.starts_with("serverCode.")).count(), 26);
     assert_eq!(keys.iter().filter(|key| key.starts_with("routes.") || key.starts_with("fetch.")).count(), 8);
     assert_eq!(keys.iter().filter(|key| key.starts_with("files.")).count(), 14);
-    assert_eq!(keys.len(), 44 + 26 + 8 + 9 + 5 + 11 + 5 + 9 + 11 + 7 + 10 + 1 + 3 + 5);
+    assert_eq!(keys.len(), 45 + 26 + 8 + 9 + 5 + 11 + 5 + 9 + 11 + 7 + 10 + 1 + 3 + 5);
     // 4g: packages.npmRegistry, npmScopes, maxUnpackedMb, and the secrets npmToken and npmTokens.
     assert_eq!(keys.iter().filter(|key| key.starts_with("packages.")).count(), 5);
     // 4d: seed.clock, seed.env and seed.limitMs.
@@ -424,6 +424,39 @@ fn s8_each_key_of_files_refuses_a_value_out_of_its_range() {
         let start = config(dir.path(), &format!("[files]\n{key} = {max}\n"));
         let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
         assert!(ferrobase::file_settings::FileSettings::resolve(&layers, &registry).is_ok(), "the twin: files.{key} = {max}");
+    }
+}
+
+/// `rpc.maxInFlight` is a key of `serve`: its default is 16, the flag wins over the file, and a value out of 1 to 1000 (or no
+/// whole number) is refused with the key and the file. The twins are the ends of the range.
+#[test]
+fn s15_rpc_max_in_flight_is_a_key_with_a_range() {
+    let dir = tempfile::tempdir().unwrap();
+    // The umask of the Linux build machine is 002: a data directory must be private.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let registry = serve_settings::registry().unwrap();
+    let resolve = |text: &str, given: &ServeGiven| {
+        let start = config(dir.path(), text);
+        let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+        serve_settings::resolve(given, &layers, &registry).map(|values| values.max_calls_in_flight)
+    };
+    assert!(registry.spec("rpc.maxInFlight").is_some());
+    assert_eq!(resolve("", &ServeGiven::default()).unwrap(), 16);
+    assert_eq!(resolve("[rpc]\nmaxInFlight = 40\n", &ServeGiven::default()).unwrap(), 40);
+    assert_eq!(resolve("[rpc]\nmaxInFlight = 40\n", &ServeGiven { rpc_max_in_flight: Some(2), ..ServeGiven::default() }).unwrap(), 2);
+    for ends in [1, 1000] {
+        assert_eq!(resolve(&format!("[rpc]\nmaxInFlight = {ends}\n"), &ServeGiven::default()).unwrap(), ends);
+    }
+    for wrong in ["0", "1001", "\"ten\"", "1.5"] {
+        let start = config(dir.path(), &format!("[rpc]\nmaxInFlight = {wrong}\n"));
+        let error = match serve_settings::layers(dir.path(), None, None, &start) {
+            Err(error) => format!("{error:#}"),
+            Ok(layers) => {
+                let error = serve_settings::resolve(&ServeGiven::default(), &layers, &registry).err();
+                format!("{:#}", error.unwrap_or_else(|| panic!("rpc.maxInFlight = {wrong} was accepted")))
+            }
+        };
+        assert!(error.contains("rpc.maxInFlight") && error.contains("ferrobase.toml"), "{wrong}: {error}");
     }
 }
 
