@@ -212,8 +212,8 @@ async fn a_cap_refusal_never_reaches_the_handler() {
     assert!(within(entered.recv()).await.flatten().is_some(), "the first connection reached the bridge");
 
     assert_eq!(refused(started.address).await, b"", "no byte");
-    assert_eq!(started.listener.counts().refused_open, 1);
     assert_eq!(fake.infos().len(), 1, "the refused connection never reached the handler");
+    assert_eq!(started.listener.counts().refused_open, 1);
 
     release.send(()).unwrap();
     assert_eq!(read_all(&mut first).await, b"");
@@ -238,8 +238,8 @@ async fn a_throttle_refusal_never_reaches_the_handler() {
     let mut first = connect(started.address).await;
     assert_eq!(read_all(&mut first).await, b"");
     assert_eq!(refused(started.address).await, b"", "no byte");
-    assert_eq!(started.listener.counts().refused_throttle, 1);
     assert_eq!(fake.infos().len(), 1, "the refused connection never reached the handler");
+    assert_eq!(started.listener.counts().refused_throttle, 1);
 
     // The twin: the third connection passes the throttle and reaches the handler.
     let mut third = connect(started.address).await;

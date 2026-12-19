@@ -138,3 +138,28 @@ async fn run_connection(_spec: &ListenerSpec, shared: &FramedShared, conn: Conn,
     shared.counts.add(CloseReason::Close);
     drop(conn);
 }
+
+#[cfg(test)]
+mod tests {
+    use ferrobase_data::TestClock;
+
+    use super::*;
+
+    #[test]
+    fn ulid_ids_have_a_fixed_width_and_rise() {
+        let clock = TestClock::at(1_700_000_000_000);
+        let ids = UlidIds::new(Arc::new(clock.clone()));
+        let first = ids.next();
+        let second = ids.next();
+        assert_eq!(first.len(), 26);
+        assert_eq!(second.len(), 26);
+        assert_ne!(first, second);
+        assert!(first < second, "the counter orders the ids of one millisecond: {first} {second}");
+
+        clock.advance(Duration::from_secs(1));
+        let later = ids.next();
+        assert_eq!(later.len(), 26);
+        assert!(second < later, "a later time sorts later: {second} {later}");
+        assert!(first.chars().all(|c| u8::try_from(c).is_ok_and(|byte| ALPHABET.contains(&byte))), "{first}");
+    }
+}
