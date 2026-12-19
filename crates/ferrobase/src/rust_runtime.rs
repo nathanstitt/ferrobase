@@ -128,8 +128,8 @@ fn dot_count(segment: &str) -> usize {
 /// package that a request goes to never sees a dot segment.
 ///
 /// # Errors
-/// The request unchanged, when no URI can be made with `path` (it goes on to the web shell).
-fn with_path(mut request: Request, path: &str) -> Result<Request, Box<Request>> {
+/// The request unchanged, when no URI can be made with `path`: the caller does not give it to a package.
+pub(crate) fn with_path(mut request: Request, path: &str) -> Result<Request, Box<Request>> {
     if request.uri().path() == path {
         return Ok(request);
     }
@@ -1917,6 +1917,50 @@ mod tests {
         };
         let top = TopLevel::new(Arc::new(move || routes.clone()), Arc::new(routes_http::NoCallers), PlainHttpPeers::loopback_only());
         assert_normalized_dispatch(&top).await;
+    }
+
+    /// The status and the body of the answer of the router of `/api/{*rest}` to `GET uri`, where the Rust package `echo`
+    /// has the echo router.
+    async fn api_answer(uri: &str) -> (u16, String) {
+        use tower::ServiceExt as _;
+
+        let routes = RustRoutes {
+            by_name: Arc::new(BTreeMap::from([("echo".to_string(), RustRoute::Active(echo_router()))])),
+            ..Default::default()
+        };
+        let service = routes_http::RouteService::new(
+            Box::new(|| None),
+            Arc::new(routes_http::NoCallers),
+            routes_http::RouteSettings::standard(std::time::Duration::from_secs(10)),
+            "http://127.0.0.1".to_string(),
+            Arc::new(ferrobase_data::SystemClock),
+        )
+        .with_rust(Arc::new(move || routes.clone()));
+        let mut request = Request::builder().uri(uri).body(axum::body::Body::empty()).unwrap();
+        request.extensions_mut().insert(axum::extract::ConnectInfo("127.0.0.1:50000".parse::<SocketAddr>().unwrap()));
+        let response = routes_http::router(Arc::new(service)).oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Fix round 1 of Task 1b: a Rust package below `/api/<package>` sees its path with no dot segment (in the URI and in
+    /// `OriginalUri`), and a path that climbs above `/api/<package>` is the 404 JSON and does not reach the package.
+    #[tokio::test]
+    async fn a_rust_route_below_api_gets_its_path_without_dot_segments() {
+        for (uri, seen) in [
+            ("/api/echo/a/../b", "/api/echo/b"),
+            ("/api/echo/./b?q=1", "/api/echo/b?q=1"),
+            ("/api/echo/%2e/b", "/api/echo/b"),
+            ("/api/echo/b", "/api/echo/b"),
+        ] {
+            assert_eq!(api_answer(uri).await, (200, format!("{seen} {seen}")), "{uri}");
+        }
+        for uri in ["/api/echo/../x", "/api/echo/a/../../x", "/api/echo/..", "/api/echo/%2E%2E/echo/x"] {
+            let (status, body) = api_answer(uri).await;
+            assert_eq!(status, 404, "{uri}: {body}");
+            assert!(body.contains("not_found") && !body.contains("/api/echo"), "{uri}: {body}");
+        }
     }
 
     /// A refusal of the throttle (429) before the body of a Rust route or a top-level path closes the connection, as the

@@ -43,8 +43,7 @@ impl Claim {
         match catch_unwind(AssertUnwindSafe(|| (self.predicate)(method, headers))) {
             Ok(admits) => admits,
             Err(_) => {
-                // Two requests can see a panic at the same time: only the one that sets the mark writes the line.
-                if self.broken.swap(true, Ordering::AcqRel) {
+                if !first_mark(&self.broken) {
                     return false;
                 }
                 tracing::error!(
@@ -59,6 +58,12 @@ impl Claim {
             }
         }
     }
+}
+
+/// Sets the broken mark. True for the one call that set it first: two requests can see a panic of one predicate at the
+/// same time, and only the first writes the line.
+fn first_mark(broken: &AtomicBool) -> bool {
+    !broken.swap(true, Ordering::AcqRel)
 }
 
 /// Why a claim is refused (ruling 7: the `reason` of `path_claim_refused`).
@@ -430,6 +435,28 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0].level, tracing::Level::ERROR);
         assert_eq!((lines[0].field("package"), lines[0].field("path")), (Some("dav"), Some("/calendar")), "{:?}", lines[0].fields);
+    }
+
+    // Fix round 1: of 16 threads that mark one claim broken at the same time, exactly one is the first (and writes the
+    // line). The barrier starts them together; no timing is measured.
+    #[test]
+    fn one_of_many_concurrent_marks_is_the_first() {
+        const THREADS: usize = 16;
+        let broken = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let threads: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (broken, barrier) = (broken.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    first_mark(&broken)
+                })
+            })
+            .collect();
+        let firsts = threads.into_iter().map(|thread| thread.join().unwrap()).filter(|first| *first).count();
+        assert_eq!(firsts, 1);
+        assert!(broken.load(Ordering::SeqCst));
+        assert!(!first_mark(&broken), "a later mark is not the first");
     }
 
     // A1 twin: a predicate that does not panic runs at each request and gives its answer.
