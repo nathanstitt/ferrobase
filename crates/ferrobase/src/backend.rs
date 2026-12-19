@@ -1416,7 +1416,7 @@ pub(crate) async fn build_server(app: &App, read: &mut BTreeSet<PathBuf>) -> any
         tracing::warn!(code = %ferrobase_build::printable(&warning.code), "warning: {}", ferrobase_build::printable(&warning.to_string()));
     }
     let bundle = bundle_of(app, &server, DEV_BUILD_ID)?;
-    check_load(app, bundle.clone()).await.with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
+    check_load(app, bundle.clone(), None).await.with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
     Ok(bundle)
 }
 
@@ -1528,13 +1528,17 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
 /// of `app` does not have, or two loads that differ fail here. One write runtime for the writes and one for a server
 /// session, and one shared thread: two loads, so that `registration_differs` has two tables to compare. The check runs
 /// no write; it has one server session all the same, because the pool refuses a bundle with jobs or `after` hooks and
-/// none (review 8 of 3a, item 3).
+/// none (review 8 of 3a, item 3). `load_limit` is the limit of the load in one runtime (`--runtime-load-limit-ms`);
+/// `None` is the default of `serverCode.runtimeLoadLimitMs` (5 s).
 ///
 /// # Errors
 ///
 /// The load failed, or the task of the check did not end.
-pub(crate) async fn check_load(app: &App, bundle: Bundle) -> anyhow::Result<()> {
-    let settings = PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..PoolSettings::default() };
+pub(crate) async fn check_load(app: &App, bundle: Bundle, load_limit: Option<Duration>) -> anyhow::Result<()> {
+    let mut settings = PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..PoolSettings::default() };
+    if let Some(limit) = load_limit {
+        settings.runtime.load_limit = limit;
+    }
     // The catalogue of the Rust packages: server code that provides a registry of one of them must load. The settings of
     // the packages are not needed to load. The check runs no call, so it gets counts of its own; `serve` never runs it.
     let settings = app.pool_settings(settings, Arc::default(), &ferrobase_js::EngineCounts::new())?;

@@ -2125,6 +2125,7 @@ pub(crate) fn same_table(left: &[RawRegistration], right: &[RawRegistration]) ->
                 && left.path == right.path
                 && left.public.map(f64::to_bits) == right.public.map(f64::to_bits)
                 && left.stream.map(f64::to_bits) == right.stream.map(f64::to_bits)
+                && left.scope == right.scope
                 && left.function == right.function
                 && left.position == right.position
                 && left.too_long == right.too_long
@@ -2176,6 +2177,7 @@ mod tests {
             ("function", RawRegistration { function: false, ..route() }),
             ("position", RawRegistration { position: "server/index.js:2:1".to_string(), ..route() }),
             ("package", RawRegistration { package: PackageName::parse("crm").unwrap(), ..route() }),
+            ("scope", RawRegistration { scope: Some("read".to_string()), ..route() }),
         ];
         for (field, other) in variants {
             assert!(!same_table(std::slice::from_ref(&base), std::slice::from_ref(&other)), "{field}");

@@ -54,6 +54,9 @@ pub struct BuildArgs {
     pub react_compiler: bool,
     /// The React Compiler cache directory (`--cache`); none means no cache.
     pub cache: Option<PathBuf>,
+    /// The limit of the check load of the server code in one runtime (`--runtime-load-limit-ms`, as `serve`); none
+    /// means the default of `serverCode.runtimeLoadLimitMs` (5 s).
+    pub runtime_load_limit: Option<Duration>,
 }
 
 /// What a build did.
@@ -467,7 +470,7 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
     let fields_modules = crate::types_command::fields_modules(&app).map_err(|e| failure_of(&e, "app_invalid"))?;
     set_step(&step, "loading the server code");
     tracing::info!("loading the server code");
-    let server_bundle = check_server_code(&app, &fields_modules, &args.app).await?;
+    let server_bundle = check_server_code(&app, &fields_modules, &args.app, args.runtime_load_limit).await?;
     // The same load as `serve`: a bad mail template fails the build before the output is written, and the output (which
     // holds no template) does not change (plan 1e-3, ruling 5).
     crate::backend::load_templates(&app).map_err(|e| failure_of(&e, "mail_template_invalid"))?;
@@ -514,6 +517,7 @@ async fn check_server_code(
     app: &App,
     fields_modules: &std::collections::BTreeMap<String, String>,
     app_argument: &std::path::Path,
+    load_limit: Option<Duration>,
 ) -> Result<ferrobase_build::ServerBundle, BuildFailure> {
     let app_argument = app_argument.to_string_lossy();
     let server = crate::backend::build_server_bundle(app, fields_modules, &app_argument)
@@ -521,7 +525,7 @@ async fn check_server_code(
         .0
         .map_err(|error| BuildFailure { errors: error.diagnostics(), ..BuildFailure::default() })?;
     let bundle = crate::backend::bundle_of(app, &server, "build-check").map_err(|e| failure_of(&e, "server_code_invalid"))?;
-    crate::backend::check_load(app, bundle).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
+    crate::backend::check_load(app, bundle, load_limit).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
     Ok(server)
 }
 
@@ -636,6 +640,7 @@ mod tests {
                 json: true,
                 react_compiler: true,
                 cache: None,
+                runtime_load_limit: None,
             };
             // The app does not exist: the build fails by its own error, not by a panic and not by a limit.
             let failure = build(&args).await.unwrap_err();

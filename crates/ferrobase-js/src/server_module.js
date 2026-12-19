@@ -221,7 +221,8 @@ function putText(record, key, value, limit) {
     record[key] = value
 }
 
-function register(P, kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload, method, path, isPublic, isStream, scope) {
+// `connect` is the `onConnect` of a listener (undefined for each other kind); the table entry keeps it beside `run`.
+function register(P, kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload, method, path, isPublic, isStream, scope, connect) {
     const record = {
         __proto__: null,
         kind,
@@ -256,9 +257,8 @@ function register(P, kind, name, collection, operation, job, attempts, run, cron
     const index = P.register(record)
     if (index === -1) throw unavailable(name, 'a registration works only while the entry module loads')
     if (index === -2) throw new RangeErrorConstructor(`${name}: the bundle makes too many registrations`)
-    MapSet(table, index, { __proto__: null, kind, operation, run, P })
+    MapSet(table, index, { __proto__: null, kind, operation, run, connect, P })
     if (kind === 'job' && typeof job === 'string') MapSet(P.jobNames, job, true)
-    return index
 }
 
 /**
@@ -763,8 +763,8 @@ function listenerDefine(P, name, definition) {
         defineValue(options, 'closeReply', typeof closeReply === 'string' && !hasLoneSurrogate(closeReply) ? closeReply : null)
     }
     defineValue(options, 'hasConnect', onConnect === undefined ? false : typeof onConnect === 'function' ? true : null)
-    const index = register(P, 'listener', fn, null, null, null, null, onFrame, name, null, JSONStringify(options))
-    MapSet(table, index, { __proto__: null, kind: 'listener', operation: null, run: onFrame, connect: onConnect, P })
+    const payload = JSONStringify(options)
+    register(P, 'listener', fn, null, null, null, null, onFrame, name, null, payload, null, null, undefined, undefined, null, onConnect)
 }
 
 function listenerApiOf(P) {

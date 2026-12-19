@@ -842,3 +842,15 @@ fn an_unknown_name_is_not_found() {
     assert!(server.pool.find_function("add").is_none());
     assert!(server.pool.find_function("other.add").is_none());
 }
+
+/// Two loads of a pool that differ only in the scope of a function are `registration_differs`: the compare of the
+/// tables covers the scope, which decides who may call the function. Each load gives another scope text.
+#[test]
+fn two_loads_that_differ_only_in_a_scope_are_registration_differs() {
+    let code = format!("{PRELUDE}rpc.define('notes.add', () => 1, {{ scope: String(Math.floor(Math.random() * 1e15)) }})\n");
+    match Pool::start_with_timer(bundle(&code), Arc::new(schema()), settings(), TestTimer::held()) {
+        Err(ferrobase_js::PoolError::Load(LoadError::RegistrationDiffers)) => {}
+        Err(other) => panic!("expected registration_differs, got {other}"),
+        Ok(_) => panic!("the pool started with two different tables"),
+    }
+}

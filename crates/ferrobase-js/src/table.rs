@@ -266,8 +266,9 @@ pub struct Registrations {
 }
 
 impl Registrations {
-    /// Checks the raw table of a load against `schema` and `access`, with no registry. Several hooks for one collection
-    /// and operation are permitted, in the order of their calls (spec 9.5).
+    /// Checks the raw table of a load against `schema` and `access`, with no registry and no grants. Several hooks for
+    /// one collection and operation are permitted, in the order of their calls (spec 9.5). With no grants, each
+    /// `listeners.define` is refused (`capability_missing`): use `check_with` for a table with listeners.
     ///
     /// # Errors
     ///

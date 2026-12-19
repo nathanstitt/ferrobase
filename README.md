@@ -410,6 +410,7 @@ The server bundle is the app's server code: for each package that has server cod
 | `--json` | Print the result as one JSON object. |
 | `--no-react-compiler` | Do not run React Compiler. The key `"ferrobase": { "reactCompiler": false }` of `package.json` does the same for each command. With the flag and the key, the state is `off (option)`. Default: React Compiler runs. |
 | `--cache <dir>` | Keep the output of React Compiler for each file in this directory, and read it in the next build. A relative path starts at the current directory, not at `--app`. Default: no cache. See "The React Compiler cache" below. |
+| `--runtime-load-limit-ms <ms>` | The limit of the check load of the server code in one runtime, as the flag of `serve`. Default 5000. The client test setup gives 60000, so that a loaded machine does not fail the build. |
 
 The command reads no environment variable for React Compiler or for its cache.
 

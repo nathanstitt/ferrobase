@@ -286,7 +286,9 @@ fn the_hash_covers_a_listener() {
     let same = start(&with_idle(1000), &["hello"]).table_hash_for_tests();
     assert_ne!(first, other);
     assert_eq!(first, same);
-    let random = "listeners.define('notes.hello', { port: 7000, idleMs: 1000 + Math.random(), onFrame() {} })\n";
+    // A whole number of ms in the range: each value is a valid option, so only the compare of the tables refuses. Two
+    // loads give the same value with a chance of about 1 in 3.6 million.
+    let random = "listeners.define('notes.hello', { port: 7000, idleMs: 1000 + Math.floor(Math.random() * 3599001), onFrame() {} })\n";
     match start_bundle(granted(random, &["hello"])) {
         Err(PoolError::Load(LoadError::RegistrationDiffers)) => {}
         Err(other) => panic!("expected registration_differs, got {other}"),

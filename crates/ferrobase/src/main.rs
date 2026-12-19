@@ -71,6 +71,10 @@ enum Command {
         /// relative path starts at the current directory, not at --app.
         #[arg(long, value_name = "DIR")]
         cache: Option<PathBuf>,
+        /// The limit of the check load of the server code in one runtime, in ms (default 5000), as the flag of
+        /// `serve`. A test setup on a loaded machine can give a larger value.
+        #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1..))]
+        runtime_load_limit_ms: Option<u64>,
     },
     /// Build the React Native bundle of the app for iOS or Android into a directory.
     ///
@@ -1678,7 +1682,18 @@ async fn run(
 ) -> anyhow::Result<Outcome> {
     let done = |()| Outcome { code: 0, stdout: String::new(), stderr: String::new() };
     match command {
-        Command::Build { app, out, source_maps, no_minify, max_memory, time_limit, json, no_react_compiler, cache } => {
+        Command::Build {
+            app,
+            out,
+            source_maps,
+            no_minify,
+            max_memory,
+            time_limit,
+            json,
+            no_react_compiler,
+            cache,
+            runtime_load_limit_ms,
+        } => {
             let args = ferrobase::build_command::BuildArgs {
                 app,
                 out,
@@ -1689,6 +1704,7 @@ async fn run(
                 json,
                 react_compiler: !no_react_compiler,
                 cache,
+                runtime_load_limit: runtime_load_limit_ms.map(std::time::Duration::from_millis),
             };
             Ok(ferrobase::build_command::run(&args).await)
         }
