@@ -275,9 +275,13 @@ pub const AUTH_GUARD: AuthGuard = AuthGuard {
     changes_table: "_auth_changes",
     marks_table: "_impersonation_commits",
     triggers: PRIVATE_OBJECTS,
-    // The table of the trigger `app_passwords_revoke` (plan dav-1a, ruling 11; review I1 of Task 2).
-    trigger_tables: &["app_passwords"],
-    // The trigger matches the secret by the id of the row, and the change by its user (review R2-1 of Task 2).
+    // The table of the trigger `app_passwords_revoke` (plan dav-1a, ruling 11; review I1 of Task 2), and the table of
+    // the triggers `user_groups_name_check_*` (plan mail-1b, Task 0): a drop, a rename or a shadow of it would remove
+    // the name-length check that runs with the rights of auth writes.
+    trigger_tables: &["app_passwords", "user_groups"],
+    // The trigger matches the secret by the id of the row, and the change by its user (review R2-1 of Task 2). The
+    // group name triggers match no private row: they only read `NEW.name`, which a normal rename of a group sets, so
+    // `user_groups` has no entry here.
     trigger_columns: &[("app_passwords", "id"), ("app_passwords", "user")],
 };
 
