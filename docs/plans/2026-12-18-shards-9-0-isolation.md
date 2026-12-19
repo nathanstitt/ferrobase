@@ -80,8 +80,11 @@ Checked at `7330ab6b` (`origin/main`) on 2026-12-18.
 ## Facts to verify (Part B)
 
 - **B1 (Task 2).** Each pool of one start (each generation's pool and each seed pool) is made from `App::pool_settings()` or from a `PoolSettings` that a caller can give one `Arc<EngineCounts>`. Test K2. When a pool is made elsewhere with `PoolSettings::default()`, the implementer gives it the start's counts and names the place.
+  - **Answer:** Done. Pools get the counts from `App::pool_settings(.., &counts)` (first generation; the value of `Serve::engine_counts`), `DirSettings::counts` (each new generation and its memory-need plans) and `SeedRun::counts` (the seed pools). `dev` uses one value for each session. No pool of a `serve` start uses `PoolSettings::default()`. Scratch pools (`check_load`, `migrate down`, the `seed` command, tests) get a new value. K2 proves the sharing.
 - **B2 (Task 4).** The fixture app of `crates/ferrobase/tests/serve.rs` has server code with a job and a `kv` write that a test can start through a route or a write hook. When not, Task 4 adds one route and one job to its own fixture copy (`crates/ferrobase/tests/fixtures/two_apps/`).
+  - **Answer:** No. The example has no job that writes a row and no route that reads `kv` without a write. Task 4 added the fixture `crates/ferrobase/tests/fixtures/two_apps/packages/notes/server/two-apps.ts` (a `kv` set route, a `kv` read route, an enqueue route, one job that writes a row), copied into a copy of the example.
 - **B3 (Task 4).** A JS call can read the id of its pool (`Pool::id`, `pool.rs:654`). When no primitive gives it, the test reads `Pool::id` of each `Live` through the test hook that `serve.rs` uses, and asserts the two ids differ and each job span of the test log subscriber carries its own pool id.
+  - **Answer:** No. `Pool::id` did not exist as written, and each start used pool id 0, so two apps shared one `PoolKey`. Fixed: a pool id is `PoolId {start, index}` with a random start id for each start, and the span `ferrobase.job` has a field `pool`. I5 reads that field of the job spans of A and B and asserts that they differ.
 
 ---
 
