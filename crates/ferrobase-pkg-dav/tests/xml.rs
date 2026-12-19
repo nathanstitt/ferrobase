@@ -24,6 +24,14 @@ fn name(ns: &str, local: &str) -> PropName {
     PropName::new(ns, local)
 }
 
+fn xml_value(xml: &str) -> XmlValue {
+    XmlValue { xml: xml.to_string(), lang: None }
+}
+
+const ROOT: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\" \
+    xmlns:C=\"urn:ietf:params:xml:ns:caldav\" xmlns:CARD=\"urn:ietf:params:xml:ns:carddav\" \
+    xmlns:CS=\"http://calendarserver.org/ns/\" xmlns:A=\"http://apple.com/ns/ical/\" xmlns:F=\"urn:ferrobase:dav\">";
+
 fn refusal(code: &'static str) -> DavError {
     DavError::Status { status: 400, precondition: None, code }
 }
@@ -65,11 +73,11 @@ fn proppatch_keeps_the_order() {
     assert_eq!(
         ops,
         vec![
-            PatchOp::Set(name(NS_CALDAV, "calendar-description"), XmlValue("First".to_string())),
+            PatchOp::Set(name(NS_CALDAV, "calendar-description"), xml_value("First")),
             PatchOp::Remove(name("urn:example:x", "gone")),
             PatchOp::Set(
                 name("urn:example:x", "note"),
-                XmlValue("a <b xmlns=\"urn:example:x\" k=\"v\">t &amp; u</b><c xmlns=\"urn:example:y\"/>".to_string())
+                xml_value("a <b xmlns=\"urn:example:x\" k=\"v\">t &amp; u</b><c xmlns=\"urn:example:y\"/>")
             ),
         ]
     );
@@ -117,7 +125,7 @@ fn doctype_and_entities_are_refused() {
     let Ok(Some(RequestBody::Proppatch(ops))) = read("entities-predefined.xml") else {
         panic!("a proppatch body was expected");
     };
-    assert_eq!(ops, vec![PatchOp::Set(name(NS_DAV, "displayname"), XmlValue("a &amp; b &lt; c A".to_string()))]);
+    assert_eq!(ops, vec![PatchOp::Set(name(NS_DAV, "displayname"), xml_value("a &amp; b &lt; c A"))]);
     assert_eq!(read_body(b"<a><b></a>", LIMITS), Err(refusal("dav_xml_invalid")));
     assert_eq!(read_body(&[0xff, 0xfe, b'<'], LIMITS), Err(refusal("dav_xml_invalid")));
     assert_eq!(read_body(b"<x:a/>", LIMITS), Err(refusal("dav_xml_invalid")));
@@ -270,7 +278,111 @@ fn an_extended_mkcol_parses() {
         read_body(body, LIMITS),
         Ok(Some(RequestBody::Mkcol {
             resource_types: vec![name(NS_DAV, "collection"), name(NS_CALDAV, "calendar")],
-            set: vec![(name(NS_DAV, "displayname"), XmlValue("Work".to_string()))],
+            set: vec![(name(NS_DAV, "displayname"), xml_value("Work"))],
         }))
     );
+}
+
+const B_ELEMENT: &str = "Bonjour <b xmlns=\"urn:example:x\" xmlns:p1=\"urn:example:y\" p1:attr=\"1\" k=\"v\" xml:lang=\"de\">Welt</b>";
+
+#[test]
+fn a_dead_value_keeps_attributes_and_the_language() {
+    let Ok(Some(RequestBody::Proppatch(ops))) = read("proppatch-attrs.xml") else {
+        panic!("a proppatch body was expected");
+    };
+    assert_eq!(
+        ops,
+        vec![
+            PatchOp::Set(name("urn:example:x", "note"), XmlValue { xml: B_ELEMENT.to_string(), lang: Some("fr".to_string()) }),
+            PatchOp::Set(name("urn:example:x", "other"), XmlValue { xml: String::new(), lang: Some("en".to_string()) }),
+        ]
+    );
+}
+
+#[test]
+fn a_dead_value_round_trips_through_a_multistatus() {
+    let Ok(Some(RequestBody::Proppatch(ops))) = read("proppatch-attrs.xml") else {
+        panic!("a proppatch body was expected");
+    };
+    let Some(PatchOp::Set(property, value)) = ops.into_iter().next() else {
+        panic!("a set was expected");
+    };
+    let multistatus = Multistatus {
+        responses: vec![MsResponse::Props {
+            href: "/r".to_string(),
+            propstats: vec![PropStat { status: 200, props: vec![(property, PropValue::Dead(value))], error: None }],
+        }],
+        sync_token: None,
+    };
+    let expected = format!(
+        "{ROOT}<D:response><D:href>/r</D:href><D:propstat><D:prop><note xmlns=\"urn:example:x\" xml:lang=\"fr\">{B_ELEMENT}</note>\
+         </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"
+    );
+    assert_eq!(String::from_utf8(multistatus.to_bytes()).unwrap_or_default(), expected);
+}
+
+#[test]
+fn an_attribute_with_an_unbound_prefix_is_refused() {
+    assert_eq!(read_body(b"<D:x xmlns:D=\"DAV:\" foo:a=\"1\"/>", LIMITS), Err(refusal("dav_xml_invalid")));
+}
+
+#[test]
+fn illegal_characters_are_refused_by_the_reader() {
+    let wrap = |inner: &str| {
+        format!(
+            "<D:propertyupdate xmlns:D=\"DAV:\"><D:set><D:prop><D:displayname>{inner}</D:displayname></D:prop></D:set></D:propertyupdate>"
+        )
+    };
+    assert_eq!(read_body(wrap("a&#1;b").as_bytes(), LIMITS), Err(refusal("dav_xml_invalid")));
+    assert_eq!(read_body(wrap("a\u{1}b").as_bytes(), LIMITS), Err(refusal("dav_xml_invalid")));
+    assert_eq!(read_body(wrap("a&#xFFFE;b").as_bytes(), LIMITS), Err(refusal("dav_xml_invalid")));
+    let Ok(Some(RequestBody::Proppatch(ops))) = read_body(wrap("a&#9;b").as_bytes(), LIMITS) else {
+        panic!("a tab is a legal character");
+    };
+    assert_eq!(ops, vec![PatchOp::Set(name(NS_DAV, "displayname"), xml_value("a\tb"))]);
+}
+
+#[tokio::test]
+async fn illegal_characters_are_replaced_by_the_writer() {
+    let multistatus = Multistatus {
+        responses: vec![MsResponse::Props {
+            href: "/a\u{1}b".to_string(),
+            propstats: vec![PropStat {
+                status: 200,
+                props: vec![
+                    (name(NS_DAV, "displayname"), PropValue::Text("x\u{2}y\u{FFFE}z".to_string())),
+                    (name("urn:example:x", "p"), PropValue::Dead(XmlValue { xml: String::new(), lang: Some("e\u{3}n".to_string()) })),
+                ],
+                error: None,
+            }],
+        }],
+        sync_token: Some("t\u{4}".to_string()),
+    };
+    let body = String::from_utf8(multistatus.to_bytes()).unwrap_or_default();
+    assert!(body.contains("<D:href>/a\u{FFFD}b</D:href>"), "{body}");
+    assert!(body.contains("<D:displayname>x\u{FFFD}y\u{FFFD}z</D:displayname>"), "{body}");
+    assert!(body.contains("xml:lang=\"e\u{FFFD}n\""), "{body}");
+    assert!(body.contains("<D:sync-token>t\u{FFFD}</D:sync-token>"), "{body}");
+
+    let failed = DavError::HookFailed { error_id: "e\u{1}1".to_string() }.into_response();
+    assert!(text(failed).await.contains("<F:error-id>e\u{FFFD}1</F:error-id>"));
+}
+
+#[tokio::test]
+async fn a_hook_refusal_has_its_status_and_the_privilege_element() {
+    let head = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:error xmlns:D=\"DAV:\" xmlns:F=\"urn:ferrobase:dav\">";
+    let forbidden = DavError::HookRefused { status: 403, reason: "no <way>".to_string() }.into_response();
+    assert_eq!(forbidden.status().as_u16(), 403);
+    assert_eq!(
+        text(forbidden).await,
+        format!("{head}<D:need-privileges/><F:code>dav_hook_refused</F:code><F:reason>no &lt;way&gt;</F:reason></D:error>")
+    );
+    for status in [409_u16, 507] {
+        let refused = DavError::HookRefused { status, reason: "over quota".to_string() }.into_response();
+        assert_eq!(refused.status().as_u16(), status);
+        assert_eq!(text(refused).await, format!("{head}<F:code>dav_hook_refused</F:code><F:reason>over quota</F:reason></D:error>"));
+    }
+    // A hook can name any status; only 403, 409 and 507 are the answers of a refusal.
+    let other = DavError::HookRefused { status: 418, reason: "tea".to_string() }.into_response();
+    assert_eq!(other.status().as_u16(), 500);
 }

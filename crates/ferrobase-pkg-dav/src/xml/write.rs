@@ -5,10 +5,11 @@ use std::fmt::Write as _;
 use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
-use quick_xml::escape::escape;
 
 use crate::error::Precondition;
 use crate::xml::names::{PREFIXES, PropName, prefix_for};
+use crate::xml::read::XmlValue;
+use crate::xml::text::esc;
 
 /// The type of each XML body that the package sends.
 pub const XML_CONTENT_TYPE: &str = "application/xml; charset=\"utf-8\"";
@@ -72,6 +73,8 @@ pub enum PropValue {
     Xml(String),
     /// A `DAV:resourcetype`: one empty element for each name.
     ResourceType(Vec<PropName>),
+    /// A dead property: its inner XML, with its `xml:lang` on the property element.
+    Dead(XmlValue),
 }
 
 /// The prefixes that the root of a multistatus declares.
@@ -82,14 +85,14 @@ const DECLARED: [&str; 6] = ["D", "C", "CARD", "CS", "A", "F"];
 fn tag(ns: &str, local: &str, declared: &[&str]) -> (String, String) {
     match prefix_for(ns) {
         Some(prefix) if declared.contains(&prefix) => (format!("{prefix}:{local}"), String::new()),
-        Some(prefix) => (format!("{prefix}:{local}"), format!(" xmlns:{prefix}=\"{}\"", escape(ns))),
+        Some(prefix) => (format!("{prefix}:{local}"), format!(" xmlns:{prefix}=\"{}\"", esc(ns))),
         None if ns.is_empty() => (local.to_string(), String::new()),
-        None => (local.to_string(), format!(" xmlns=\"{}\"", escape(ns))),
+        None => (local.to_string(), format!(" xmlns=\"{}\"", esc(ns))),
     }
 }
 
 fn text_element(out: &mut String, local: &str, text: &str) {
-    let _ = write!(out, "<D:{local}>{}</D:{local}>", escape(text));
+    let _ = write!(out, "<D:{local}>{}</D:{local}>", esc(text));
 }
 
 /// The `DAV:status` text of a status code.
@@ -128,7 +131,7 @@ fn write_prop(out: &mut String, name: &PropName, value: &PropValue) {
             return;
         }
         PropValue::Text(text) => {
-            let _ = write!(out, "<{name_tag}{declaration}>{}", escape(text.as_str()));
+            let _ = write!(out, "<{name_tag}{declaration}>{}", esc(text));
         }
         PropValue::Href(href) => {
             let _ = write!(out, "<{name_tag}{declaration}>");
@@ -139,6 +142,14 @@ fn write_prop(out: &mut String, name: &PropName, value: &PropValue) {
             for href in hrefs {
                 text_element(out, "href", href);
             }
+        }
+        PropValue::Dead(value) => {
+            let lang = value.lang.as_deref().map(|lang| format!(" xml:lang=\"{}\"", esc(lang))).unwrap_or_default();
+            if value.xml.is_empty() {
+                let _ = write!(out, "<{name_tag}{declaration}{lang}/>");
+                return;
+            }
+            let _ = write!(out, "<{name_tag}{declaration}{lang}>{}", value.xml);
         }
         PropValue::Xml(xml) => {
             let _ = write!(out, "<{name_tag}{declaration}>{xml}");

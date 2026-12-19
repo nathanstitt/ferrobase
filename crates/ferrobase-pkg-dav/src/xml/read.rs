@@ -1,12 +1,12 @@
 //! The reader of request bodies (spec 13.2, 20.1, 21).
 
-use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::name::ResolveResult;
+use quick_xml::name::{NamespaceResolver, ResolveResult};
 use quick_xml::reader::NsReader;
 
 use crate::error::DavError;
 use crate::xml::names::{NS_DAV, PropName};
+use crate::xml::text::{esc, is_xml_char};
 
 /// The limits of the reader: the settings `maxXmlBytes` and `maxXmlDepth`.
 #[derive(Debug, Clone, Copy)]
@@ -17,9 +17,14 @@ pub struct XmlLimits {
     pub max_depth: usize,
 }
 
-/// The value of a property as XML text (the inner XML, namespaces made explicit).
+/// The value of a dead property (RFC 4918 section 4.3): what the server must keep and give back.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct XmlValue(pub String);
+pub struct XmlValue {
+    /// The inner XML. Each child element declares its namespace, and keeps each attribute, also one with a prefix.
+    pub xml: String,
+    /// The `xml:lang` in scope on the property element: its own, or the one of an ancestor.
+    pub lang: Option<String>,
+}
 
 /// What a PROPFIND asks for.
 #[derive(Debug, Clone, PartialEq)]
@@ -94,11 +99,23 @@ fn invalid() -> DavError {
     refusal("dav_xml_invalid")
 }
 
+/// The namespace of the prefix `xml`.
+const NS_XML: &str = "http://www.w3.org/XML/1998/namespace";
+
+/// An attribute with its namespace (empty for an attribute with no prefix).
+struct Attr {
+    ns: String,
+    local: String,
+    value: String,
+}
+
 /// An element of the parsed body.
 struct Element {
     name: PropName,
-    /// The attributes with no namespace prefix (and `xml:`); a namespaced attribute is dropped.
-    attrs: Vec<(String, String)>,
+    /// Each attribute but a namespace declaration.
+    attrs: Vec<Attr>,
+    /// The `xml:lang` in scope: the own one, or the one of the nearest ancestor that has one.
+    lang: Option<String>,
     children: Vec<Node>,
 }
 
@@ -141,12 +158,17 @@ impl Element {
         write_nodes(&mut out, &self.children, None);
         out
     }
+
+    /// The element as the value of a dead property.
+    fn value(&self) -> XmlValue {
+        XmlValue { xml: self.inner_xml(), lang: self.lang.clone() }
+    }
 }
 
 fn write_nodes(out: &mut String, nodes: &[Node], parent_ns: Option<&str>) {
     for node in nodes {
         match node {
-            Node::Text(text) => out.push_str(&escape(text.as_str())),
+            Node::Text(text) => out.push_str(&esc(text)),
             Node::Element(element) => write_element(out, element, parent_ns),
         }
     }
@@ -157,14 +179,25 @@ fn write_element(out: &mut String, element: &Element, parent_ns: Option<&str>) {
     out.push_str(&element.name.local);
     if parent_ns != Some(element.name.ns.as_str()) {
         out.push_str(" xmlns=\"");
-        out.push_str(&escape(element.name.ns.as_str()));
+        out.push_str(&esc(&element.name.ns));
         out.push('"');
     }
-    for (key, value) in &element.attrs {
+    let mut generated = 0_usize;
+    for attr in &element.attrs {
         out.push(' ');
-        out.push_str(key);
+        let prefix = match attr.ns.as_str() {
+            "" => String::new(),
+            NS_XML => "xml:".to_string(),
+            ns => {
+                generated += 1;
+                out.push_str(&format!("xmlns:p{generated}=\"{}\" ", esc(ns)));
+                format!("p{generated}:")
+            }
+        };
+        out.push_str(&prefix);
+        out.push_str(&attr.local);
         out.push_str("=\"");
-        out.push_str(&escape(value.as_str()));
+        out.push_str(&esc(&attr.value));
         out.push('"');
     }
     if element.children.is_empty() {
@@ -186,19 +219,31 @@ fn namespace(resolved: &ResolveResult<'_>) -> Result<String, DavError> {
     }
 }
 
-fn open_element(resolved: &ResolveResult<'_>, start: &BytesStart<'_>) -> Result<Element, DavError> {
-    let name = PropName { ns: namespace(resolved)?, local: start.local_name().as_ref().to_string() };
+/// An element from its start tag. `parent_lang` is the `xml:lang` in scope outside it. An attribute with a prefix that
+/// no declaration binds is refused, like an element with such a prefix.
+fn open_element(resolver: &NamespaceResolver, ns: String, start: &BytesStart<'_>, parent_lang: Option<&str>) -> Result<Element, DavError> {
+    let name = PropName { ns, local: start.local_name().as_ref().to_string() };
     let mut attrs = Vec::new();
+    let mut lang = parent_lang.map(str::to_string);
     for attribute in start.attributes() {
         let attribute = attribute.map_err(|_| invalid())?;
         let key: &str = attribute.key.as_ref();
-        if key == "xmlns" || key.starts_with("xmlns:") || (key.contains(':') && !key.starts_with("xml:")) {
+        if key == "xmlns" || key.starts_with("xmlns:") {
             continue;
         }
-        let value = attribute.normalized_value(quick_xml::XmlVersion::Implicit1_0).map_err(|_| invalid())?;
-        attrs.push((key.to_string(), value.into_owned()));
+        let (resolved_attr, local) = resolver.resolve_attribute(attribute.key);
+        let ns = namespace(&resolved_attr)?;
+        let value = attribute.normalized_value(quick_xml::XmlVersion::Implicit1_0).map_err(|_| invalid())?.into_owned();
+        if !value.chars().all(is_xml_char) {
+            return Err(invalid());
+        }
+        let local = local.as_ref().to_string();
+        if ns == NS_XML && local == "lang" {
+            lang = Some(value.clone()).filter(|lang| !lang.is_empty());
+        }
+        attrs.push(Attr { ns, local, value });
     }
-    Ok(Element { name, attrs, children: Vec::new() })
+    Ok(Element { name, attrs, lang, children: Vec::new() })
 }
 
 /// A reference `&name;` or `&#n;` as text. Only the five XML entities and character references pass: the reader has
@@ -206,6 +251,10 @@ fn open_element(resolved: &ResolveResult<'_>, start: &BytesStart<'_>) -> Result<
 fn resolve_reference(reference: &quick_xml::events::BytesRef<'_>) -> Result<String, DavError> {
     if reference.is_char_ref() {
         let character = reference.resolve_char_ref().map_err(|_| invalid())?.ok_or_else(invalid)?;
+        // `&#1;` is a well-formed reference to a character that XML 1.0 forbids.
+        if !is_xml_char(character) {
+            return Err(invalid());
+        }
         return Ok(character.to_string());
     }
     match &**reference {
@@ -225,6 +274,8 @@ fn parse(text: &str, max_depth: usize) -> Result<Element, DavError> {
     let mut root: Option<Element> = None;
     loop {
         let (resolved, event) = reader.read_resolved_event().map_err(|_| invalid())?;
+        // Owned at once: `resolved` borrows the reader, and the attributes need the reader's resolver.
+        let element_ns = namespace(&resolved);
         match event {
             Event::Start(start) => {
                 if stack.len() + 1 > max_depth {
@@ -233,13 +284,15 @@ fn parse(text: &str, max_depth: usize) -> Result<Element, DavError> {
                 if stack.is_empty() && root.is_some() {
                     return Err(invalid());
                 }
-                stack.push(open_element(&resolved, &start)?);
+                let lang = stack.last().and_then(|parent| parent.lang.clone());
+                stack.push(open_element(reader.resolver(), element_ns?, &start, lang.as_deref())?);
             }
             Event::Empty(start) => {
                 if stack.len() + 1 > max_depth {
                     return Err(refusal("dav_xml_too_deep"));
                 }
-                let element = open_element(&resolved, &start)?;
+                let lang = stack.last().and_then(|parent| parent.lang.clone());
+                let element = open_element(reader.resolver(), element_ns?, &start, lang.as_deref())?;
                 match stack.last_mut() {
                     Some(parent) => parent.children.push(Node::Element(element)),
                     None if root.is_none() => root = Some(element),
@@ -306,7 +359,7 @@ fn proppatch(root: &Element) -> Result<RequestBody, DavError> {
         let prop = child.child("prop").ok_or_else(invalid)?;
         for property in prop.elements() {
             let name = property.name.clone();
-            ops.push(if set { PatchOp::Set(name, XmlValue(property.inner_xml())) } else { PatchOp::Remove(name) });
+            ops.push(if set { PatchOp::Set(name, property.value()) } else { PatchOp::Remove(name) });
         }
     }
     if ops.is_empty() {
@@ -325,6 +378,9 @@ fn lockinfo(root: &Element) -> Result<RequestBody, DavError> {
     Ok(RequestBody::LockInfo { exclusive, owner: root.child("owner").map(Element::inner_xml) })
 }
 
+/// RFC 6578 makes `sync-token` and `prop` mandatory. The reader accepts a body without them on purpose: a missing token
+/// is the same as an empty one (the first sync) and a missing `prop` asks for no property, so the client gets a valid
+/// answer where a refusal would give it nothing. `sync-level` has no such meaning, so it stays mandatory.
 fn sync_collection(root: &Element) -> Result<RequestBody, DavError> {
     let token = root.child("sync-token").map(Element::text).filter(|token| !token.is_empty());
     let level = root.child("sync-level").map(Element::text).ok_or_else(invalid)?;
@@ -348,7 +404,7 @@ fn mkcol(root: &Element) -> Result<RequestBody, DavError> {
             if property.name.ns == NS_DAV && property.name.local == "resourcetype" {
                 resource_types.extend(property.names());
             } else {
-                set.push((property.name.clone(), XmlValue(property.inner_xml())));
+                set.push((property.name.clone(), property.value()));
             }
         }
     }
@@ -370,6 +426,9 @@ pub fn read_body(bytes: &[u8], limits: XmlLimits) -> Result<Option<RequestBody>,
     }
     let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if !text.chars().all(is_xml_char) {
+        return Err(invalid());
+    }
     let root = parse(text, limits.max_depth)?;
     let body = if root.name.ns == NS_DAV {
         match root.name.local.as_str() {

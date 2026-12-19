@@ -2,13 +2,12 @@
 
 use std::fmt::Write as _;
 
+use crate::xml::names::{NS_DAV, NS_FERROBASE};
+use crate::xml::text::esc;
+use crate::xml::write::{PROLOG, XML_CONTENT_TYPE, write_precondition};
 use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
-use quick_xml::escape::escape;
-
-use crate::xml::names::{NS_DAV, NS_FERROBASE};
-use crate::xml::write::{PROLOG, XML_CONTENT_TYPE, write_precondition};
 
 /// A precondition or postcondition element of an error body (RFC 4918 section 16): its namespace, its local name and
 /// the hrefs that it names.
@@ -98,12 +97,12 @@ impl ErrorBody<'_> {
         if let Some(precondition) = self.precondition {
             write_precondition(&mut out, precondition, &["D", "F"]);
         }
-        let _ = write!(out, "<F:code>{}</F:code>", escape(self.code));
+        let _ = write!(out, "<F:code>{}</F:code>", esc(self.code));
         if let Some(error_id) = self.error_id {
-            let _ = write!(out, "<F:error-id>{}</F:error-id>", escape(error_id));
+            let _ = write!(out, "<F:error-id>{}</F:error-id>", esc(error_id));
         }
         if let Some(reason) = self.reason {
-            let _ = write!(out, "<F:reason>{}</F:reason>", escape(reason));
+            let _ = write!(out, "<F:reason>{}</F:reason>", esc(reason));
         }
         out.push_str("</D:error>");
         out
@@ -122,6 +121,7 @@ impl DavError {
     #[must_use]
     pub fn into_response(self) -> Response {
         let mut body = ErrorBody { precondition: None, code: "", error_id: None, reason: None };
+        let need_privileges = Precondition::dav("need-privileges");
         let mut extra = Vec::new();
         let status = match &self {
             DavError::Status { status, precondition, code } => {
@@ -137,7 +137,15 @@ impl DavError {
             DavError::HookRefused { status, reason } => {
                 body.code = "dav_hook_refused";
                 body.reason = Some(reason);
-                *status
+                match *status {
+                    403 => {
+                        body.precondition = Some(&need_privileges);
+                        403
+                    }
+                    409 | 507 => *status,
+                    // A hook can name any status; only these three are the answers of a refusal.
+                    _ => 500,
+                }
             }
             DavError::Unauthorized { realm } => {
                 body.code = "unauthorized";

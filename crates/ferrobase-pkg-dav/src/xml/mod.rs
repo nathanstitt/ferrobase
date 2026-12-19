@@ -2,6 +2,7 @@
 
 pub mod names;
 pub mod read;
+pub(crate) mod text;
 pub mod write;
 
 pub use names::PropName;
