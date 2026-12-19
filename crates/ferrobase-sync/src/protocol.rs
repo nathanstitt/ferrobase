@@ -203,6 +203,30 @@ pub enum ClientMessage {
         /// The argument of the function. The key is required; a JSON null is a value.
         args: serde_json::Value,
     },
+    /// Subscribes to a channel (2d-2). The server answers with `chready`, or an `error` with the id. A channel
+    /// subscription id shares the id space of `sub` and `agg`.
+    #[serde(rename = "chsub")]
+    ChSub {
+        /// The client's id for the subscription.
+        id: String,
+        /// The channel: `<package>.<name>` or `<package>.<name>:<key>`. The server parses it, so that a name that
+        /// does not fit gets `unknown_channel`, not `invalid_message`.
+        channel: String,
+    },
+    /// Ends a channel subscription. It has no answer and is free of the message rate, as `unsub`.
+    #[serde(rename = "chunsub")]
+    ChUnsub {
+        /// The subscription's id.
+        id: String,
+    },
+    /// Publishes a message to the channel of a live subscription. The server stamps the sender and the time.
+    #[serde(rename = "chpub")]
+    ChPub {
+        /// The id of the channel subscription.
+        id: String,
+        /// The message: any JSON value, also null. The key is required.
+        data: serde_json::Value,
+    },
 }
 
 /// An optional key whose value, when the key is there, must be a `T`: `null` is refused as a `T` would
@@ -831,6 +855,43 @@ pub enum ServerMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<ErrorBody>,
     },
+    /// The subscription to a channel is live (2d-2).
+    #[serde(rename = "chready")]
+    ChReady {
+        /// The id of the `chsub`.
+        id: String,
+    },
+    /// A message of a channel (2d-2).
+    #[serde(rename = "chmsg")]
+    ChMsg {
+        /// The id of the subscription that gets the message.
+        id: String,
+        /// The message.
+        data: serde_json::Value,
+        /// The id of the user who published it; null for server code.
+        from: Option<String>,
+        /// The server's clock when it took the message, in milliseconds since the Unix epoch.
+        at: i64,
+    },
+    /// Messages of a channel were dropped because the queue of the connection was full (2d-2). It comes before
+    /// the next `chmsg`.
+    #[serde(rename = "chgap")]
+    ChGap {
+        /// The id of the subscription.
+        id: String,
+        /// The number of messages that were dropped.
+        dropped: u64,
+    },
+    /// The server ended a channel subscription (2d-2).
+    #[serde(rename = "chclosed")]
+    ChClosed {
+        /// The id of the subscription.
+        id: String,
+        /// Why: an error code, such as `not_allowed`.
+        code: String,
+        /// A text for a developer.
+        message: String,
+    },
     /// A message that failed, other than a `write`.
     Error {
         /// One of the error codes of the spec.
@@ -904,6 +965,10 @@ pub struct WireLimits {
     pub call_limit_ms: u64,
     /// The most calls of one connection that have no answer yet.
     pub max_calls_in_flight: usize,
+    /// The most channel subscriptions of one connection.
+    pub max_channels: usize,
+    /// The largest message that a client can publish to a channel, in bytes.
+    pub max_channel_bytes: usize,
 }
 
 /// The range of protocol versions that a server serves, in an `unsupported_protocol` error.
@@ -1102,6 +1167,64 @@ mod tests {
         assert!(no_args.is_err(), "a call with no args does not parse");
         let extra = serde_json::from_str::<ClientMessage>(r#"{"t":"call","id":"c9","name":"crm.ping","args":null,"other":1}"#);
         assert!(extra.is_err(), "a call with an extra key does not parse");
+    }
+
+    #[test]
+    fn the_channel_frames_of_a_client_parse() {
+        let sub: ClientMessage =
+            serde_json::from_str(r#"{"t":"chsub","id":"h1","channel":"boards.cursors:01JF8Z5V7S3D2K0M4N6P8R1T9W"}"#).unwrap();
+        assert!(
+            matches!(sub, ClientMessage::ChSub { id, channel } if id == "h1" && channel == "boards.cursors:01JF8Z5V7S3D2K0M4N6P8R1T9W")
+        );
+        let unsub: ClientMessage = serde_json::from_str(r#"{"t":"chunsub","id":"h1"}"#).unwrap();
+        assert!(matches!(unsub, ClientMessage::ChUnsub { id } if id == "h1"));
+        let publish: ClientMessage = serde_json::from_str(r#"{"t":"chpub","id":"h1","data":{"x":120,"y":44}}"#).unwrap();
+        assert!(matches!(publish, ClientMessage::ChPub { id, data } if id == "h1" && data == serde_json::json!({"x": 120, "y": 44})));
+        let null: ClientMessage = serde_json::from_str(r#"{"t":"chpub","id":"h1","data":null}"#).unwrap();
+        assert!(matches!(null, ClientMessage::ChPub { data: serde_json::Value::Null, .. }));
+        for wrong in [
+            r#"{"t":"chpub","id":"h1"}"#,
+            r#"{"t":"chpub","id":"h1","data":1,"other":2}"#,
+            r#"{"t":"chsub","id":"h1"}"#,
+            r#"{"t":"chsub","id":"h1","channel":"a.b","other":2}"#,
+            r#"{"t":"chunsub","id":"h1","channel":"a.b"}"#,
+            r#"{"t":"chunsub"}"#,
+            r#"{"t":"chSub","id":"h1","channel":"a.b"}"#,
+        ] {
+            assert!(serde_json::from_str::<ClientMessage>(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn the_channel_frames_of_a_server_serialize_as_documented() {
+        let frames = [
+            (ServerMessage::ChReady { id: "h1".into() }, r#"{"t":"chready","id":"h1"}"#),
+            (
+                ServerMessage::ChMsg {
+                    id: "h1".into(),
+                    data: serde_json::json!({"x": 120, "y": 44}),
+                    from: Some("01JF8YZ0A1B2C3D4E5F6G7H8J9".into()),
+                    at: 1_797_465_600_000,
+                },
+                r#"{"t":"chmsg","id":"h1","data":{"x":120,"y":44},"from":"01JF8YZ0A1B2C3D4E5F6G7H8J9","at":1797465600000}"#,
+            ),
+            (
+                ServerMessage::ChMsg { id: "h1".into(), data: serde_json::json!(null), from: None, at: 5 },
+                r#"{"t":"chmsg","id":"h1","data":null,"from":null,"at":5}"#,
+            ),
+            (ServerMessage::ChGap { id: "h1".into(), dropped: 12 }, r#"{"t":"chgap","id":"h1","dropped":12}"#),
+            (
+                ServerMessage::ChClosed {
+                    id: "h1".into(),
+                    code: "not_allowed".into(),
+                    message: "the user can no longer read the board".into(),
+                },
+                r#"{"t":"chclosed","id":"h1","code":"not_allowed","message":"the user can no longer read the board"}"#,
+            ),
+        ];
+        for (frame, text) in frames {
+            assert_eq!(serde_json::to_string(&frame).unwrap(), text);
+        }
     }
 
     #[test]

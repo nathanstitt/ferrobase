@@ -854,6 +854,8 @@ impl Hub {
             connection_key_values: self.limits.connection_key_values,
             call_limit_ms: u64::try_from(self.limits.call_limit.as_millis()).unwrap_or(u64::MAX),
             max_calls_in_flight: self.limits.max_calls_in_flight,
+            max_channels: self.limits.max_channels,
+            max_channel_bytes: self.limits.channel_message_bytes,
         }
     }
 
@@ -2508,7 +2510,8 @@ impl Connection {
         };
         // After `hello`, `unsub` and `ping` are never refused: a client can always lower its load and show
         // that it is alive. Before `hello` every message takes a token, so a refused frame is never free work.
-        let free = self.session.is_some() && matches!(message, ClientMessage::Unsub { .. } | ClientMessage::Ping {});
+        let free = self.session.is_some()
+            && matches!(message, ClientMessage::Unsub { .. } | ClientMessage::ChUnsub { .. } | ClientMessage::Ping {});
         if !free && !self.take_token() {
             return vec![self.refuse_rate(text)];
         }
@@ -2519,6 +2522,9 @@ impl Connection {
         | ClientMessage::Unsub { id }
         | ClientMessage::Write { id, .. }
         | ClientMessage::Call { id, .. }
+        | ClientMessage::ChSub { id, .. }
+        | ClientMessage::ChUnsub { id }
+        | ClientMessage::ChPub { id, .. }
         | ClientMessage::Token { id }
         | ClientMessage::Keys { sub: id, .. } = &message
             && id.len() > MAX_ID_BYTES
@@ -2537,6 +2543,9 @@ impl Connection {
         | ClientMessage::Unsub { id }
         | ClientMessage::Write { id, .. }
         | ClientMessage::Call { id, .. }
+        | ClientMessage::ChSub { id, .. }
+        | ClientMessage::ChUnsub { id }
+        | ClientMessage::ChPub { id, .. }
         | ClientMessage::Keys { sub: id, .. } = &message
             && id.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
         {
@@ -2554,6 +2563,9 @@ impl Connection {
                 | ClientMessage::Unsub { id }
                 | ClientMessage::Write { id, .. }
                 | ClientMessage::Call { id, .. }
+                | ClientMessage::ChSub { id, .. }
+                | ClientMessage::ChUnsub { id }
+                | ClientMessage::ChPub { id, .. }
                 | ClientMessage::Token { id }
                 | ClientMessage::Keys { sub: id, .. } => Some(id.clone()),
                 ClientMessage::Hello { .. } | ClientMessage::Ping {} => None,
@@ -2681,7 +2693,17 @@ impl Connection {
                 let span = tracing::debug_span!("call", id = %id, name = %shown(&name), request_id = Empty, code = Empty);
                 span.in_scope(|| self.call(id, name, args))
             }
+            // The wrong bodies of Task 1: the channel table (Task 2) replaces them.
+            ClientMessage::ChSub { id, .. } => Self::channel_refusal(id, "unknown_channel", "the server has no channel of this name"),
+            ClientMessage::ChUnsub { .. } => Vec::new(),
+            ClientMessage::ChPub { id, .. } => Self::channel_refusal(id, "not_subscribed", "the id is not a live channel subscription"),
         }
+    }
+
+    /// The refusal of a `chsub` or a `chpub` as an `error` with the frame's id.
+    fn channel_refusal(id: String, code: &str, message: &str) -> Vec<ServerMessage> {
+        record_failure(code, message);
+        vec![error(code, message, Some(id))]
     }
 
     /// The refusal of a `call` after the checks of the frame, as a `callResult` with `ok: false` and the call's id.
@@ -2998,7 +3020,13 @@ impl Connection {
             | ClientMessage::Write { id, .. }
             | ClientMessage::Call { id, .. }
             | ClientMessage::Keys { sub: id, .. } => id.clone(),
-            ClientMessage::Hello { .. } | ClientMessage::Token { .. } | ClientMessage::Ping {} | ClientMessage::Unsub { .. } => {
+            ClientMessage::Hello { .. }
+            | ClientMessage::Token { .. }
+            | ClientMessage::Ping {}
+            | ClientMessage::Unsub { .. }
+            | ClientMessage::ChSub { .. }
+            | ClientMessage::ChUnsub { .. }
+            | ClientMessage::ChPub { .. } => {
                 return None;
             }
         };

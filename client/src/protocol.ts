@@ -24,7 +24,8 @@ import type { Condition } from './wire.ts'
  * error `generation_changed` and the close code 4005, with which the server closes a socket whose schema version or
  * build is not the one that it serves now.
  * Version 8: `call` and `callResult` (2d-1); `ready.limits` has `callLimitMs` and `maxCallsInFlight`, and the error of a
- * `callResult` can have `seq`.
+ * `callResult` can have `seq`. Channels (2d-2): `chsub`, `chunsub`, `chpub`, `chready`, `chmsg`, `chgap` and `chclosed`;
+ * `ready.limits` has `maxChannels` and `maxChannelBytes`.
  */
 export const PROTOCOL_VERSION = 8
 
@@ -199,6 +200,12 @@ export type ClientMessage =
     | { t: 'token'; id: string }
     /** Calls the server function `name` (protocol 8). `args` is any JSON value, also null. */
     | { t: 'call'; id: string; name: string; args: unknown }
+    /** Subscribes to a channel (protocol 8): `<package>.<name>` or `<package>.<name>:<key>`. The id shares the space of `sub`. */
+    | { t: 'chsub'; id: string; channel: string }
+    /** Ends a channel subscription. It has no answer and takes no token of the rate. */
+    | { t: 'chunsub'; id: string }
+    /** Publishes `data` (any JSON value, also null) to the channel of the live subscription `id`. */
+    | { t: 'chpub'; id: string; data: unknown }
 
 /** The user of a connection, from `ready` (1c spec section 9.2). */
 export interface ReadyUser {
@@ -251,6 +258,10 @@ export interface WireLimits {
     callLimitMs: number
     /** The most calls of one connection that have no answer yet. */
     maxCallsInFlight: number
+    /** The most channel subscriptions of one connection. */
+    maxChannels: number
+    /** The largest message that a client can publish to a channel, in bytes. */
+    maxChannelBytes: number
 }
 
 export type ServerMessage =
@@ -307,6 +318,14 @@ export type ServerMessage =
     /** The answer to a `call` (protocol 8). `seq`: the last commit of the call, when it wrote; the answer comes after that commit. */
     | { t: 'callResult'; id: string; ok: true; value: unknown; seq?: number }
     | { t: 'callResult'; id: string; ok: false; error: ErrorBody }
+    /** The channel subscription `id` is live (protocol 8). */
+    | { t: 'chready'; id: string }
+    /** A message of a channel. `from`: the user id of the sender, null for server code. `at`: the server's clock, in ms. */
+    | { t: 'chmsg'; id: string; data: unknown; from: string | null; at: number }
+    /** `dropped` messages of the channel were dropped because the queue was full; it comes before the next `chmsg`. */
+    | { t: 'chgap'; id: string; dropped: number }
+    /** The server ended the channel subscription `id`. `code`: such as `not_allowed` or `not_found`. */
+    | { t: 'chclosed'; id: string; code: string; message: string }
     /**
      * `id`: the id of the message that failed. For a `keys` it is the subscription's id, and `n` is the `n` of
      * that `keys`; an error with a key subscription's id and no `n` is about the `sub` (it ended).
@@ -397,6 +416,12 @@ export type ServerErrorCode =
     | 'too_many_calls'
     | 'result_too_large'
     | 'id_in_use'
+    // Protocol 8, the refusals of a `chsub` and a `chpub`.
+    | 'unknown_channel'
+    | 'invalid_channel_key'
+    | 'too_many_channels'
+    | 'not_subscribed'
+    | 'message_too_large'
 
 export class FerrobaseError extends Error {
     /**
@@ -689,6 +714,21 @@ export function parseServerMessage(text: string): ServerMessage | null {
             return parseWriteResult(json)
         case 'callResult':
             return parseCallResult(json)
+        case 'chready':
+            return typeof json.id === 'string' ? { t: 'chready', id: json.id } : null
+        case 'chmsg':
+            return typeof json.id === 'string' &&
+                'data' in json &&
+                (json.from === null || typeof json.from === 'string') &&
+                typeof json.at === 'number'
+                ? { t: 'chmsg', id: json.id, data: json.data, from: json.from, at: json.at }
+                : null
+        case 'chgap':
+            return typeof json.id === 'string' && typeof json.dropped === 'number' ? { t: 'chgap', id: json.id, dropped: json.dropped } : null
+        case 'chclosed':
+            return typeof json.id === 'string' && typeof json.code === 'string' && typeof json.message === 'string'
+                ? { t: 'chclosed', id: json.id, code: json.code, message: json.message }
+                : null
         case 'error':
             if (typeof json.code !== 'string' || typeof json.message !== 'string') {
                 return null
@@ -727,7 +767,7 @@ function parseLimits(value: unknown): WireLimits | null {
     if (!isObj(value)) {
         return null
     }
-    const { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds, ratePerSecond, rateBurst, callLimitMs, maxCallsInFlight } = value
+    const { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds, ratePerSecond, rateBurst, callLimitMs, maxCallsInFlight, maxChannels, maxChannelBytes } = value
     if (
         typeof maxFrameBytes !== 'number' ||
         typeof maxLimit !== 'number' ||
@@ -737,7 +777,9 @@ function parseLimits(value: unknown): WireLimits | null {
         typeof ratePerSecond !== 'number' ||
         typeof rateBurst !== 'number' ||
         typeof callLimitMs !== 'number' ||
-        typeof maxCallsInFlight !== 'number'
+        typeof maxCallsInFlight !== 'number' ||
+        typeof maxChannels !== 'number' ||
+        typeof maxChannelBytes !== 'number'
     ) {
         return null
     }
@@ -751,6 +793,8 @@ function parseLimits(value: unknown): WireLimits | null {
         rateBurst,
         callLimitMs,
         maxCallsInFlight,
+        maxChannels,
+        maxChannelBytes,
     }
     // The key limits are optional: a field that is not a positive safe integer is left out (the client then uses its
     // constant). Unknown fields are left out too.
