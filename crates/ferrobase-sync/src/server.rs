@@ -4415,24 +4415,24 @@ impl Connection {
         if !self.channel_subs.values().any(|subscription| matches!(subscription.def.subscribe, ChannelRule::Row { .. })) {
             return Vec::new();
         }
-        let (touched, affected) = commit_scope(database, commit, true);
+        // One schema for the scope sets and the update rules.
         let schema = database.schema();
+        let (touched, affected) = commit_scope_in(&schema, commit);
         let mut checks: Vec<RowRecheck> = self
             .channel_subs
             .iter()
             .filter_map(|(id, subscription)| {
                 let ChannelRule::Row { collection, operation } = &subscription.def.subscribe else { return None };
-                // A row rule has a key (checked at `chsub`).
-                let key = subscription.key.clone()?;
                 let in_scope = touched.contains(collection)
                     || affected.contains(collection)
                     || (*operation == RowCan::Update && update_rule_reads(&schema, collection, &touched));
-                in_scope.then(|| RowRecheck {
+                // A row rule with no key cannot be checked: it goes to `recheck_row`, which closes it (fail closed).
+                (in_scope || subscription.key.is_none()).then(|| RowRecheck {
                     id: id.clone(),
                     serial: subscription.serial,
                     collection: collection.clone(),
                     operation: *operation,
-                    key,
+                    key: subscription.key.clone(),
                 })
             })
             .collect();
@@ -4473,7 +4473,8 @@ struct RowRecheck {
     serial: u64,
     collection: CollectionName,
     operation: RowCan,
-    key: String,
+    /// `None` cannot occur: `chsub` refuses a row rule whose key is not a row id. Such a subscription is closed.
+    key: Option<String>,
 }
 
 /// The `chclosed` code and text of a recheck that could not read the database.
@@ -4493,7 +4494,13 @@ fn update_rule_reads(schema: &ferrobase_data::Schema, collection: &CollectionNam
 /// text of its `chclosed`. A row that does not exist is `not_found` (read with full authority, so a row that the user
 /// cannot read is not `not_found`); a check that is `false` is `not_allowed`.
 fn recheck_row(database: &Database, user: &User, check: &RowRecheck) -> Option<(&'static str, &'static str)> {
-    match database.get_record(&Authority::Full, &check.collection, &RowId::from(check.key.as_str())) {
+    let Some(key) = check.key.as_deref() else {
+        tracing::error!("a channel subscription with a row rule has no key; it is closed");
+        return Some(RECHECK_STORAGE);
+    };
+    // Two reads, not one: a delete between them gives `not_allowed` and not `not_found`. Only the code differs; the
+    // subscription closes in both cases.
+    match database.get_record(&Authority::Full, &check.collection, &RowId::from(key)) {
         Ok(Some(_)) => {}
         Ok(None) => return Some(("not_found", "the row of the channel key no longer exists")),
         Err(failure) => {
@@ -4501,7 +4508,7 @@ fn recheck_row(database: &Database, user: &User, check: &RowRecheck) -> Option<(
             return Some(RECHECK_STORAGE);
         }
     }
-    let row = Row::from([("id".to_string(), Value::Text(check.key.clone()))]);
+    let row = Row::from([("id".to_string(), Value::Text(key.to_string()))]);
     match database.check(user, check.operation.check_operation(), &check.collection, &row, None) {
         Ok(true) => None,
         Ok(false) => Some(("not_allowed", "the user may no longer subscribe to this channel")),
@@ -4518,13 +4525,17 @@ fn recheck_row(database: &Database, user: &User, check: &RowRecheck) -> Option<(
 /// The collections that `commit` changed, and, when `dependents` is true, the collections whose read rule
 /// reads one of them (their queried subscriptions need a full query, and their aggregates become dirty).
 fn commit_scope<'c>(database: &Database, commit: &'c Commit, dependents: bool) -> (BTreeSet<&'c CollectionName>, BTreeSet<CollectionName>) {
+    if dependents {
+        return commit_scope_in(&database.schema(), commit);
+    }
+    (commit.changes.iter().map(|change| &change.collection).collect(), BTreeSet::new())
+}
+
+/// [`commit_scope`] with the dependents, read in `schema`: for a caller that reads the schema once for more than the
+/// scope.
+fn commit_scope_in<'c>(schema: &ferrobase_data::Schema, commit: &'c Commit) -> (BTreeSet<&'c CollectionName>, BTreeSet<CollectionName>) {
     let touched: BTreeSet<&CollectionName> = commit.changes.iter().map(|change| &change.collection).collect();
-    let affected = if dependents {
-        let schema = database.schema();
-        touched.iter().flat_map(|collection| schema.dependents_of(collection)).collect()
-    } else {
-        BTreeSet::new()
-    };
+    let affected = touched.iter().flat_map(|collection| schema.dependents_of(collection)).collect();
     (touched, affected)
 }
 

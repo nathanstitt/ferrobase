@@ -1042,3 +1042,36 @@ async fn a_message_after_a_lost_right_waits_for_the_recheck() {
     assert_eq!(alice.next().await, chmsg("h2", json!("kept"), None, AT));
     alice.expect_nothing_before_pong().await;
 }
+
+/// The twin of the test above for a commit that waits for a feed permit: alice's queried subscription of `boards` (its
+/// read rule reads `members`) needs a feed query for a change of `members`, and the test holds every feed permit. A
+/// message published after the commit waits while the commit waits, and the recheck of the commit ends the subscription
+/// of the board that alice lost before the queue is taken.
+///
+/// The order is made by events: the commit arm of `serve` comes before the channel arm, so the connection takes the
+/// commit (and waits for its permit) before it sees the queue; the `pong` shows that nothing went out meanwhile.
+#[tokio::test]
+async fn a_message_after_a_lost_right_waits_for_a_feed_permit() {
+    let channels = board_channels();
+    let server = serve_boards(&channels, &TestClock::at(AT)).await;
+    let (lost, kept) = (test_id("b1"), test_id("b2"));
+    server.write_full(board("b1")).unwrap();
+    server.write_full(board("b2")).unwrap();
+    server.write_full(json!([grant("notes/members", "m1", "b1", "alice"), grant("notes/members", "m2", "b2", "alice")])).unwrap();
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/boards", "where": null})).await;
+    assert_eq!(alice.answer_of("s1").await["t"], "snapshot");
+    assert_eq!(subscribe(&mut alice, "h1", &format!("boards.live:{lost}")).await, ready("h1"));
+    assert_eq!(subscribe(&mut alice, "h2", &format!("boards.live:{kept}")).await, ready("h2"));
+    let permits = server.hub.hold_feed_permits().await;
+    let seq = server.write_full(json!([{"op": "delete", "collection": "notes/members", "id": test_id("m1")}])).unwrap();
+    server.hub.publish("boards.live", Some(&lost), json!("after the commit"), None, None);
+    server.hub.publish("boards.live", Some(&kept), json!("kept"), None, None);
+    alice.expect_nothing_before_pong().await;
+    drop(permits);
+    let frames = through_commit(&mut alice, seq).await;
+    assert!(frames.iter().any(|frame| frame["t"] == "change" && frame["sub"] == "s1"), "{frames:?}");
+    assert_eq!(closed(&alice.next().await, "h1"), "not_allowed");
+    assert_eq!(alice.next().await, chmsg("h2", json!("kept"), None, AT));
+    alice.expect_nothing_before_pong().await;
+}
