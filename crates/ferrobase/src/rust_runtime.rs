@@ -696,6 +696,8 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                 }
             };
             let own_channels = declared_channels.remove(&package.name).unwrap_or_default();
+            // The seal handle writes in the same scope as the package's database handle.
+            let seal = PackageSeal::new(package.name.clone(), auth.clone(), database.clone(), scope.clone());
             let context = PackageContext::new(
                 package.name.clone(),
                 PackageDb::new(database.clone(), scope),
@@ -705,7 +707,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                 plain,
             )
             .with_auth(PackageAuth::new(auth.clone()))
-            .with_seal(PackageSeal::new(package.name.clone(), auth.clone()))
+            .with_seal(seal)
             .with_mac(PackageMac::new(package.name.clone(), auth.clone()))
             .with_data(DataParts {
                 database: database.clone(),

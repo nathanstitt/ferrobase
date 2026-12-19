@@ -1,6 +1,7 @@
 //! The key routes of the test package (plan mail-1b, Task 3): they give the bodies of a request to the seal and the keyed
 //! hash handles of the context (`cx.seal()`, `cx.mac()`), so that a test sees each answer of the handles on a real binary.
-//! Each byte value of a body is base64url with no padding. No answer and no log line holds a plain value or a key.
+//! Each byte value of a body is base64url with no padding. No answer and no log line holds a plain value or a key. A value
+//! is sealed only in a write (`keys/store`), so no route gives sealed bytes that it made outside a write.
 
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use axum::routing::post;
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_auth::secrets::PackageKeyError;
 use ferrobase_data::WriteError;
-use ferrobase_packages::package_handles::{PackageMac, PackageSeal};
+use ferrobase_packages::package_handles::{PackageMac, PackageSeal, SealWriteError};
 use ferrobase_packages::rust_package::PackageContext;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,10 +22,9 @@ use zeroize::Zeroizing;
 
 use crate::{SEALED, failure, storage_failure};
 
-/// The routes `POST /api/fbtest/keys/{seal,open,sign,verify,store}`.
+/// The routes `POST /api/fbtest/keys/{open,sign,verify,store}`.
 pub(crate) fn routes(cx: &Arc<PackageContext>) -> Router {
     Router::new()
-        .route("/api/fbtest/keys/seal", post(seal))
         .route("/api/fbtest/keys/open", post(open))
         .route("/api/fbtest/keys/sign", post(sign))
         .route("/api/fbtest/keys/verify", post(verify))
@@ -71,8 +71,8 @@ fn answer(result: Result<Value, Refusal>) -> Response {
     }
 }
 
-/// The body of `seal`, `open`, `sign` and `verify`. `value` is the plain value (seal, sign, verify), `sealed` the sealed
-/// value (open) and `mac` the MAC (verify).
+/// The body of `open`, `sign` and `verify`. `value` is the plain value (sign, verify), `sealed` the sealed value (open)
+/// and `mac` the MAC (verify).
 #[derive(Deserialize)]
 struct KeyBody {
     label: String,
@@ -97,17 +97,6 @@ fn seal_of(cx: &PackageContext) -> Result<&PackageSeal, Refusal> {
 
 fn mac_of(cx: &PackageContext) -> Result<&PackageMac, Refusal> {
     cx.mac().ok_or_else(|| Refusal::internal("fbtest_no_mac", "the context has no keyed hash handle"))
-}
-
-/// `{label, aad, value}` -> 200 `{sealed}`.
-async fn seal(State(cx): State<Arc<PackageContext>>, Json(body): Json<KeyBody>) -> Response {
-    answer(seal_body(&cx, &body))
-}
-
-fn seal_body(cx: &PackageContext, body: &KeyBody) -> Result<Value, Refusal> {
-    let (aad, value) = (bytes("aad", &body.aad)?, bytes("value", &body.value)?);
-    let sealed = seal_of(cx)?.seal(&body.label, &aad, &value).map_err(|error| Refusal::key(&error))?;
-    Ok(json!({ "sealed": BASE64URL_NOPAD.encode(&sealed) }))
 }
 
 /// `{label, aad, sealed}` -> 200 `{value}`, or 400 `open_failed`.
@@ -143,8 +132,8 @@ fn verify_body(cx: &PackageContext, body: &KeyBody) -> Result<Value, Refusal> {
     Ok(json!({ "valid": valid }))
 }
 
-/// The body of `store`: the row `id` of `_fbtest_sealed` with its `aad`, and one of `value` (a plain value, sealed in the
-/// write) or `sealed` (a value of `keys/seal`, made before the write).
+/// The body of `store`: the row `id` of `_fbtest_sealed` with its `aad`, and one of `value` (a plain value) or `sealed`
+/// (a sealed value that the client read before, for example from a row).
 #[derive(Deserialize)]
 struct StoreBody {
     id: String,
@@ -171,26 +160,29 @@ fn store_parts(cx: &PackageContext, body: &StoreBody) -> Result<(Input, Zeroizin
     Ok((input, bytes("aad", &body.aad)?, seal_of(cx)?.clone()))
 }
 
-/// `{id, aad, value | sealed}` -> 204: the row of `_fbtest_sealed` with a value sealed with the label `sealed`, through
-/// `PackageSeal::write`. A plain `value` is sealed with the key of the write. A `sealed` value is opened with the key of
-/// the write first, so a value of a replaced key is refused (400 `open_failed`) and no row is stored.
+/// `{id, aad, value | sealed}` -> 204: the row of `_fbtest_sealed` with a value sealed with the label `sealed` in the write
+/// (`PackageSeal::write`). A `sealed` value is opened with the key of the write and sealed again, so a value of a
+/// replaced key is refused (400 `open_failed`) and no row is stored.
 async fn store(State(cx): State<Arc<PackageContext>>, Json(body): Json<StoreBody>) -> Response {
     let (input, aad, seal) = match store_parts(&cx, &body) {
         Ok(parts) => parts,
         Err(refusal) => return refusal.response(),
     };
-    let (db, id) = (cx.db().clone(), body.id);
+    let id = body.id;
     let written = tokio::task::spawn_blocking(move || {
-        seal.write(&db, move |tx, keys| {
-            let stored = match input {
-                Input::Plain(value) => keys.seal(SEALED.label, &aad, &value),
-                Input::Sealed(sealed) => keys.open(SEALED.label, &aad, &sealed).map(|_| sealed.to_vec()),
+        seal.write(move |tx, keys| {
+            let plain = match input {
+                Input::Plain(value) => value,
+                Input::Sealed(sealed) => match keys.open(SEALED.label, &aad, &sealed) {
+                    Ok(plain) => plain,
+                    Err(error) => return Ok(Err(error)),
+                },
             };
-            let stored = match stored {
-                Ok(stored) => stored,
+            let sealed = match keys.seal(SEALED.label, &aad, &plain) {
+                Ok(sealed) => sealed,
                 Err(error) => return Ok(Err(error)),
             };
-            tx.execute("INSERT INTO _fbtest_sealed (id, aad, value) VALUES (?1, ?2, ?3)", rusqlite::params![id, aad.as_slice(), stored])
+            tx.execute("INSERT INTO _fbtest_sealed (id, aad, value) VALUES (?1, ?2, ?3)", rusqlite::params![id, aad.as_slice(), sealed])
                 .map_err(|error| WriteError::Storage(error.to_string()))?;
             Ok(Ok(()))
         })
@@ -198,8 +190,8 @@ async fn store(State(cx): State<Arc<PackageContext>>, Json(body): Json<StoreBody
     .await;
     match written {
         Ok(Ok(Ok(()))) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Ok(Err(error))) => Refusal::key(&error).response(),
-        Ok(Err(error)) => storage_failure(&error.to_string()),
+        Ok(Ok(Err(error)) | Err(SealWriteError::Key(error))) => Refusal::key(&error).response(),
+        Ok(Err(SealWriteError::Write(error))) => storage_failure(&error.to_string()),
         Err(error) => storage_failure(&error.to_string()),
     }
 }

@@ -441,7 +441,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     (
         "package_scope::write_after_core",
         Bound::Unruled(
-            "`package_scope::write` with a step of core code before the statement layer (the key check of the seal handle of a package, plan mail-1b, Task 3); the work of the package runs under the layer",
+            "a free function that takes the `Database` (no package handle gives one): `package_scope::write` with a step of core code before the statement layer (the key check of the seal handle of a package, plan mail-1b, Task 3); the work of the package runs under the layer",
         ),
     ),
     ("database::Database::user_changes_again", Bound::NoRows),

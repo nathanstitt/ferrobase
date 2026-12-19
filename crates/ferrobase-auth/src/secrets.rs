@@ -1587,7 +1587,7 @@ impl crate::service::Auth {
     ///
     /// # Errors
     ///
-    /// `InvalidLabel` for a label that is not allowed.
+    /// `InvalidLabel` for a label that is not allowed; `Storage` when the hash key cannot be made.
     pub fn package_mac(&self, package: &str, label: &str, bytes: &[u8]) -> Result<[u8; 32], PackageKeyError> {
         Ok(self.master().package_mac(package, label)?.mac(&[bytes]))
     }

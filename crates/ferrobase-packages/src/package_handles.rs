@@ -1,13 +1,17 @@
-//! The key handles of a Rust package (plan mail-1b, ruling 6): [`PackageSeal`] seals and opens values with the package's
-//! own sub-keys of the master key, and [`PackageMac`] makes and checks keyed hashes. The package name comes from the
-//! context, never from the package's input, so a package cannot use the label of another package.
+//! The key handles of a Rust package (plan mail-1b, ruling 6, changed by review I2 of Task 3): [`PackageSeal`] seals values
+//! with the package's own sub-keys of the master key, in a write only, and opens them; [`PackageMac`] makes and checks
+//! keyed hashes. The package name comes from the context, never from the package's input, so a package cannot use the
+//! label of another package.
 
+use std::fmt;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use ferrobase_auth::secrets::{BoundKey, PackageKeyError};
 use ferrobase_auth::service::Auth;
-use ferrobase_data::package_scope::PackageDb;
-use ferrobase_data::{PackageName, WriteError};
+use ferrobase_data::package_scope::{PackageScope, write_after_core};
+use ferrobase_data::{Database, PackageName, WriteError};
+use rusqlite::types::{ToSql, ToSqlOutput, ValueRef};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
@@ -16,35 +20,76 @@ const MAC_BYTES: usize = 32;
 
 /// The seal handle of one package: XChaCha20-Poly1305 with the sub-key `ferrobase/1/wrap/pkg/<package>/<label>`. The
 /// associated data is `aad` (bound to the table text `pkg`), so a value opens only with the same package, label and `aad`.
+///
+/// A value is sealed only in a write ([`PackageSeal::write`]), with the key of that transaction: a master key rotation
+/// seals each stored value again on the writer, so a value sealed in an earlier transaction and stored after a rotation
+/// would carry the old key, never open again, and stop each later rotation (ruling R10). The handle has no seal outside a
+/// write:
+///
+/// ```compile_fail
+/// fn early(seal: &ferrobase_packages::package_handles::PackageSeal) {
+///     let _ = seal.seal("sealed", b"aad", b"value");
+/// }
+/// ```
+///
+/// A seal of a write cannot leave its write, so it cannot be bound into another write later:
+///
+/// ```compile_fail
+/// fn smuggle(seal: &ferrobase_packages::package_handles::PackageSeal, db: &ferrobase_data::package_scope::PackageDb) {
+///     let Ok(sealed) = seal.write(|_tx, keys| Ok(keys.seal("sealed", b"aad", b"value").expect("a seal"))) else { return };
+///     let _ = db.write(move |tx| {
+///         tx.execute("INSERT INTO _demo_sealed (value) VALUES (?1)", [sealed])?;
+///         Ok(())
+///     });
+/// }
+/// ```
+///
+/// The package's own database handle has no write with a step before its scope (review I1):
+///
+/// ```compile_fail
+/// fn bypass(db: &ferrobase_data::package_scope::PackageDb) {
+///     let _ = db.write_after_core(|_tx| Ok(()), |_tx, ()| Ok(()));
+/// }
+/// ```
+///
+/// The twin: a seal bound in the write that made it compiles.
+///
+/// ```
+/// fn store(seal: &ferrobase_packages::package_handles::PackageSeal) {
+///     let _ = seal.write(|tx, keys| {
+///         let sealed = keys.seal("sealed", b"aad", b"value").map_err(|error| ferrobase_data::WriteError::Storage(error.to_string()))?;
+///         tx.execute("INSERT INTO _demo_sealed (value) VALUES (?1)", [sealed])?;
+///         Ok(())
+///     });
+/// }
+/// ```
 #[derive(Clone)]
 pub struct PackageSeal {
     package: PackageName,
     auth: Arc<Auth>,
+    database: Arc<Database>,
+    scope: Arc<PackageScope>,
+}
+
+/// Why a write of [`PackageSeal::write`] did not commit.
+#[derive(Debug, thiserror::Error)]
+pub enum SealWriteError {
+    /// The key of the transaction: `other_key` when the master key does not fit the key check of the database (a
+    /// rotation swapped it and did not commit). Nothing was written.
+    #[error("{0}")]
+    Key(PackageKeyError),
+    /// The write failed: an error of the work, of the scope or of the database.
+    #[error(transparent)]
+    Write(WriteError),
 }
 
 impl PackageSeal {
-    /// The seal handle of `package`.
+    /// The seal handle of `package`: its writes run on `database` in `scope`, the scope of its `PackageDb`.
     #[must_use]
-    pub fn new(package: PackageName, auth: Arc<Auth>) -> PackageSeal {
-        PackageSeal { package, auth }
+    pub fn new(package: PackageName, auth: Arc<Auth>, database: Arc<Database>, scope: PackageScope) -> PackageSeal {
+        PackageSeal { package, auth, database, scope: Arc::new(scope) }
     }
-
-    /// Seals `bytes` with the key of now.
-    ///
-    /// **A value to store is not sealed here.** A master key rotation seals each stored value again, in its write
-    /// transaction. A value that this call seals just before a rotation and that a write stores after the rotation commits
-    /// carries the old key: it never opens again, and each later rotation stops on it. To store a sealed value, seal it
-    /// in the write with [`PackageSeal::write`] and [`SealIn::seal`]. A value that was sealed before its write (for
-    /// example a value that a client sent back) is opened with [`SealIn::open`] in the write before it is stored: a value
-    /// of a replaced key then fails, and nothing stale is stored.
-    ///
-    /// # Errors
-    /// `InvalidLabel` for a label that is not `^[a-z][a-z0-9-]{0,31}$`; `Storage` when the system gives no random bytes.
-    pub fn seal(&self, label: &str, aad: &[u8], bytes: &[u8]) -> Result<Vec<u8>, PackageKeyError> {
-        self.auth.package_seal(self.package.as_str(), label, aad, bytes)
-    }
-
-    /// Opens a value of [`PackageSeal::seal`] or [`SealIn::seal`] with the key of now.
+    /// Opens a value of [`SealIn::seal`] with the key of now.
     ///
     /// # Errors
     /// `InvalidLabel` for a label that is not allowed; `OpenFailed` when the value was changed or is of another package,
@@ -53,26 +98,39 @@ impl PackageSeal {
         self.auth.package_open(self.package.as_str(), label, aad, sealed)
     }
 
-    /// A write of `db` (the database of this package) whose `work` seals with the key of its own transaction: the key is
-    /// read on the writer, in the transaction, and checked against the key check of the database before `work` runs. A
-    /// rotation changes the key on the writer, so a value that `work` seals and stores fits the key that commits with it.
+    /// A write of the package (as `PackageDb::write`, in the same scope) whose `work` seals with the key of its own
+    /// transaction: the key is read on the writer, in the transaction, and checked against the key check of the database
+    /// before `work` runs. A rotation changes the key on the writer, so a value that `work` seals and stores fits the key
+    /// that commits with it. To store again a value that was sealed earlier, `work` opens it with [`SealIn::open`] and
+    /// seals the plain value again: a value of a replaced key does not open.
     ///
     /// # Errors
-    /// `WriteError::Storage` when the key does not fit the database (`other_key`) or cannot be read, and the errors of
-    /// `work` and of [`PackageDb::write`].
+    /// `SealWriteError::Key(OtherKey)` when the key does not fit the database (nothing is written); `SealWriteError::Write`
+    /// for an error of `work`, of the scope or of the database (the write rolls back).
     pub fn write<T: Send + 'static>(
         &self,
-        db: &PackageDb,
         work: impl FnOnce(&rusqlite::Transaction<'_>, &SealIn) -> Result<T, WriteError> + Send + 'static,
-    ) -> Result<T, WriteError> {
+    ) -> Result<T, SealWriteError> {
         let (auth, package) = (self.auth.clone(), self.package.clone());
-        db.write_after_core(
-            move |tx| {
-                let key = auth.bound_key(tx).map_err(|error| WriteError::Storage(format!("the key of the seal: {error}")))?;
-                Ok(SealIn { package, key })
+        let written = write_after_core(
+            &self.database,
+            &self.scope,
+            move |tx| match auth.bound_key(tx) {
+                Ok(key) => Ok(Ok(SealIn { package, key })),
+                // The key check did not fit, so nothing was written: the empty write commits no change.
+                Err(PackageKeyError::OtherKey) => Ok(Err(PackageKeyError::OtherKey)),
+                Err(error) => Err(WriteError::Storage(format!("the key of the seal: {error}"))),
             },
-            move |tx, seal| work(tx, &seal),
-        )
+            move |tx, seal| match seal {
+                Ok(seal) => work(tx, &seal).map(Ok),
+                Err(error) => Ok(Err(error)),
+            },
+        );
+        match written {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(SealWriteError::Key(error)),
+            Err(error) => Err(SealWriteError::Write(error)),
+        }
     }
 }
 
@@ -83,12 +141,14 @@ pub struct SealIn {
 }
 
 impl SealIn {
-    /// Seals `bytes` with the key of the transaction, to store in it.
+    /// Seals `bytes` with the key of the transaction. The value can only be bound into a statement of this write: it
+    /// borrows the `SealIn`, which lives as long as the work of the write, and it gives no bytes.
     ///
     /// # Errors
-    /// As [`PackageSeal::seal`].
-    pub fn seal(&self, label: &str, aad: &[u8], bytes: &[u8]) -> Result<Vec<u8>, PackageKeyError> {
-        self.key.package_seal(self.package.as_str(), label, aad, bytes)
+    /// `InvalidLabel` for a label that is not `^[a-z][a-z0-9-]{0,31}$`; `Storage` when the system gives no random bytes.
+    pub fn seal(&self, label: &str, aad: &[u8], bytes: &[u8]) -> Result<Sealed<'_>, PackageKeyError> {
+        let bytes = self.key.package_seal(self.package.as_str(), label, aad, bytes)?;
+        Ok(Sealed { bytes, _write: PhantomData })
     }
 
     /// Opens `sealed` with the key of the transaction. A value that a replaced key sealed gives `OpenFailed`.
@@ -97,6 +157,25 @@ impl SealIn {
     /// As [`PackageSeal::open`].
     pub fn open(&self, label: &str, aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, PackageKeyError> {
         self.key.package_open(self.package.as_str(), label, aad, sealed)
+    }
+}
+
+/// A value that [`SealIn::seal`] sealed in one write: a SQL value (a blob) of that write only. It has no byte accessor
+/// and does not outlive the work of its write.
+pub struct Sealed<'write> {
+    bytes: Vec<u8>,
+    _write: PhantomData<&'write SealIn>,
+}
+
+impl ToSql for Sealed<'_> {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(&self.bytes)))
+    }
+}
+
+impl fmt::Debug for Sealed<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Sealed(..)")
     }
 }
 
@@ -117,7 +196,7 @@ impl PackageMac {
     /// The MAC of `bytes` under `label`. A master key rotation changes it: a stored MAC is not made again.
     ///
     /// # Errors
-    /// `InvalidLabel` for a label that is not allowed.
+    /// `InvalidLabel` for a label that is not allowed; `Storage` when the hash key cannot be made.
     pub fn sign(&self, label: &str, bytes: &[u8]) -> Result<[u8; 32], PackageKeyError> {
         self.auth.package_mac(self.package.as_str(), label, bytes)
     }
@@ -126,9 +205,9 @@ impl PackageMac {
     /// `subtle::ConstantTimeEq`; a MAC of another length is false with no compare.
     ///
     /// # Errors
-    /// `InvalidLabel` for a label that is not allowed.
+    /// `InvalidLabel` for a label that is not allowed; `Storage` when the hash key cannot be made.
     pub fn verify(&self, label: &str, bytes: &[u8], mac: &[u8]) -> Result<bool, PackageKeyError> {
-        let expected = self.sign(label, bytes)?;
+        let expected = Zeroizing::new(self.sign(label, bytes)?);
         if mac.len() != MAC_BYTES {
             return Ok(false);
         }

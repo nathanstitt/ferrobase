@@ -19,11 +19,11 @@ use std::sync::Arc;
 
 use common::{PUBLIC_URL, Server, example_copy, exit_output, ferrobase, ferrobase_test, private_dir, start_command};
 use data_encoding::BASE64URL_NOPAD;
-use ferrobase_auth::secrets::{EnvValues, KeyFit, MasterKey};
+use ferrobase_auth::secrets::{EnvValues, KeyFit, MasterKey, PackageKeyError};
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
-use ferrobase_data::package_scope::{PackageDb, PackageScope};
+use ferrobase_data::package_scope::PackageScope;
 use ferrobase_data::{PackageAccess, PackageName, WriteError};
-use ferrobase_packages::package_handles::PackageSeal;
+use ferrobase_packages::package_handles::{PackageSeal, SealWriteError};
 use ferrobase_packages::rust::{PackageDecl, WrappedTable, compile_rust, wrapped_of};
 use ferrobase_pkg_fbtest::{DECL, SEALED};
 use serde_json::{Value, json};
@@ -354,6 +354,44 @@ fn a_direct_operation_needs_each_installed_package() {
     assert_eq!(rotated["ok"], true, "the twin: the binary with fbtest rotates: {rotated}");
 }
 
+/// The key files of `data` (each name that starts with `secret.key`), by name, with their bytes.
+fn key_files(data: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(data)
+        .expect("the data directory")
+        .map(|entry| entry.expect("an entry"))
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            name.starts_with("secret.key").then(|| (name, std::fs::read(entry.path()).expect("a key file")))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// R11 (fix round 1 of Task 3): a direct command that the package check refuses changes nothing on disk: a stale
+/// temporary key file (`secret.key.new-<x>`) and the key file stay, with the same names and bytes. The twin: the binary
+/// with `fbtest` runs the rotation, which removes the stale file.
+#[test]
+fn a_refused_direct_command_changes_no_key_file() {
+    let (app, data) = (fbtest_app(), private_dir());
+    drop(start(app.path(), data.path()));
+    let stale = data.path().join("secret.key.new-stale");
+    std::fs::write(&stale, [5_u8; 32]).expect("a stale key file");
+    std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o600)).expect("mode 0600");
+    let before = key_files(data.path());
+    assert_eq!(before.len(), 2, "the positive control: the key file and the stale file");
+    let rotated = cli_with(data.path(), &["rotate-master-key"], WITHOUT_FBTEST);
+    assert_eq!(rotated["error"]["code"], "package_unavailable", "{rotated}");
+    assert!(key_files(data.path()) == before, "a refused rotation changes no key file");
+    let reset = cli_with(data.path(), &["reset-secrets", "--yes"], WITHOUT_FBTEST);
+    assert_eq!(reset["error"]["code"], "package_unavailable", "{reset}");
+    assert!(key_files(data.path()) == before, "a refused reset changes no key file");
+
+    let rotated = cli(data.path(), &["rotate-master-key"]);
+    assert_eq!(rotated["ok"], true, "the twin: the binary with fbtest rotates: {rotated}");
+    assert!(!stale.exists(), "the twin removes the stale key file");
+}
+
 /// A connection to the database of `data` with write access, while no server runs.
 fn database(data: &Path) -> rusqlite::Connection {
     ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
@@ -535,32 +573,37 @@ fn the_route_seals_a_row_that_rotates() {
     assert!(body["value"].as_str() == Some(b64(PLAIN).as_str()), "the plain value comes back");
 }
 
-/// R1 (ruling R10): a value that `keys/seal` sealed before a rotation, and that `keys/store` writes after the rotation
-/// committed, is refused (`open_failed`), and no row is stored. The twin: a value sealed and stored with no rotation
-/// between is stored and opens with the key.
+/// The ids of the rows of `_fbtest_sealed` in the database of `data`.
+fn sealed_ids(data: &Path) -> Vec<String> {
+    database(data)
+        .prepare("SELECT id FROM _fbtest_sealed ORDER BY id")
+        .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
+        .expect("the ids")
+}
+
+/// R1 (ruling R10): a value that was sealed before a rotation (a client's copy of the row `s1`), and that `keys/store`
+/// writes after the rotation committed, is refused (`open_failed`), and no row is stored. The twin: the value of the row
+/// after the rotation is stored (opened and sealed again in the write) and opens with the key.
 #[test]
 fn a_seal_from_before_a_rotation_is_not_stored() {
     let (app, data) = (fbtest_app(), private_dir());
     let server = start_active(app.path(), data.path());
-    let seal = |server: &Server| -> String {
-        let (status, body) =
-            post(server, "/api/fbtest/keys/seal", &json!({ "label": "sealed", "aad": b64(b"aad-1"), "value": b64(PLAIN) }));
-        assert_eq!(status, 200, "the seal route answers 200");
-        body["sealed"].as_str().expect("a sealed value").to_owned()
-    };
-    let early = seal(&server);
+    let stored = post(&server, "/api/fbtest/keys/store", &json!({ "id": "s1", "aad": b64(b"aad-1"), "value": b64(PLAIN) }));
+    assert_eq!(stored.0, 204, "the route stores the row s1");
+    let early = sealed_row(data.path()).1.expect("a value");
     let rotated = cli(data.path(), &["rotate-master-key"]);
     assert_eq!(rotated["ok"], true, "{rotated}");
-    let (status, body) = post(&server, "/api/fbtest/keys/store", &json!({ "id": "s1", "aad": b64(b"aad-1"), "sealed": early }));
+    let (status, body) = post(&server, "/api/fbtest/keys/store", &json!({ "id": "s2", "aad": b64(b"aad-1"), "sealed": b64(&early) }));
     assert_eq!((status, body["error"]["code"].as_str()), (400, Some("open_failed")), "a seal of the old key is refused");
-    let count: i64 = database(data.path()).query_row("SELECT count(*) FROM _fbtest_sealed", [], |row| row.get(0)).expect("a count");
-    assert_eq!(count, 0, "no stale row is stored");
+    assert_eq!(sealed_ids(data.path()), ["s1"], "no stale row is stored");
 
-    let now = seal(&server);
-    let (status, _) = post(&server, "/api/fbtest/keys/store", &json!({ "id": "s1", "aad": b64(b"aad-1"), "sealed": now }));
-    assert_eq!(status, 204, "the twin: a seal with no rotation before its write is stored");
-    let (aad, value) = sealed_row(data.path());
-    assert!(opens(&key_of(data.path()), &aad, &value.expect("a value")), "the twin row opens with the key");
+    let now = sealed_row(data.path()).1.expect("a value");
+    let (status, _) = post(&server, "/api/fbtest/keys/store", &json!({ "id": "s2", "aad": b64(b"aad-1"), "sealed": b64(&now) }));
+    assert_eq!(status, 204, "the twin: a value of the current key is stored");
+    assert_eq!(sealed_ids(data.path()), ["s1", "s2"], "the twin row is stored");
+    let value: Vec<u8> =
+        database(data.path()).query_row("SELECT value FROM _fbtest_sealed WHERE id = 's2'", [], |row| row.get(0)).expect("the row s2");
+    assert!(opens(&key_of(data.path()), b"aad-1", &value), "the twin row opens with the key");
 }
 
 /// R2 (ruling R10): `PackageSeal::write` reads the key in its transaction and checks it against the key check of the
@@ -575,10 +618,9 @@ async fn a_key_that_does_not_fit_the_database_seals_nothing() {
         private_tables: ["_fbtest_sealed".to_owned()].into(),
         access: Arc::new(PackageAccess::new(Default::default())),
     };
-    let db = PackageDb::new(auth.database().clone(), scope);
-    let seal = PackageSeal::new(package, auth.auth().clone());
+    let seal = PackageSeal::new(package, auth.auth().clone(), auth.database().clone(), scope);
     let store = |id: &'static str| {
-        seal.write(&db, move |tx, keys| {
+        seal.write(move |tx, keys| {
             let sealed = keys.seal("sealed", b"aad-1", PLAIN).map_err(|error| WriteError::Storage(error.to_string()))?;
             tx.execute(
                 "INSERT INTO _fbtest_sealed (id, aad, value) VALUES (?1, ?2, ?3)",
@@ -594,6 +636,6 @@ async fn a_key_that_does_not_fit_the_database_seals_nothing() {
 
     auth.auth().swap_master_key(other_key(9));
     let refused = store("s2");
-    assert!(matches!(&refused, Err(WriteError::Storage(message)) if message.contains("other_key")), "a key that does not fit is refused");
+    assert!(matches!(&refused, Err(SealWriteError::Key(PackageKeyError::OtherKey))), "a key that does not fit is refused");
     assert!(rows(&auth) == rows_before, "nothing is stored");
 }

@@ -835,7 +835,9 @@ async fn reset_directly(common: &Common) -> anyhow::Result<Value> {
         ));
     }
     drop(env);
-    if let Some(refused) = unavailable_packages(data)? {
+    // The check reads the database: blocking work, so it runs on the blocking pool.
+    let owned = data.to_path_buf();
+    if let Some(refused) = tokio::task::spawn_blocking(move || unavailable_packages(&owned)).await?? {
         return Ok(refused);
     }
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
@@ -946,14 +948,15 @@ type DirectAuth = (Arc<Auth>, Arc<UserChanges>);
 
 /// [`open_direct`] with the cell of the user changes, which a command that changes users settles before it closes.
 fn open_direct_parts(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<DirectAuth, Value>> {
+    // First: a refused command changes nothing on disk (fix round 1 of mail-1b Task 3, item R11).
+    if let Some(refused) = unavailable_packages(data)? {
+        return Ok(Err(refused));
+    }
     let (settings, env) = match direct_settings(data, inputs)? {
         Ok(loaded) => loaded,
         Err(answer) => return Ok(Err(answer)),
     };
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
-    if let Some(refused) = unavailable_packages(data)? {
-        return Ok(Err(refused));
-    }
     let wrapped = crate::rust_packages::wrapped_tables()?;
     let (master, source) = MasterKey::load(data, &env, &wrapped).map_err(|error| anyhow::anyhow!(error.message))?;
     // The env stays until `AuthParts` is built: the secrets service keeps the values of the secret keys.
