@@ -8,6 +8,7 @@
 //! holds a token.
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -48,6 +49,8 @@ pub struct PushRoutes {
     pub apns_topic: Option<String>,
     /// The rule of plain HTTP.
     pub plain_http: PlainHttpPeers,
+    /// The count of the request ids that a 500 gives and logs; start it at 1 (`AtomicU64::new(1)`).
+    pub next_request: AtomicU64,
 }
 
 /// The push routes of `serve` and `test-server`: the caller of the route layer and the rule of plain HTTP of `serve`
@@ -62,6 +65,7 @@ pub fn serve_router(auth: &Arc<Auth>, clock: Arc<dyn Clock>, apns_topic: Option<
         clock,
         apns_topic,
         plain_http: crate::http::serve_plain_http(auth),
+        next_request: AtomicU64::new(1),
     }))
 }
 
@@ -106,11 +110,11 @@ async fn admit(
 }
 
 /// The answer for an error of auth: its status and code (a message that holds no value of the request).
-fn auth_error(error: &AuthError) -> Response {
+fn auth_error(routes: &PushRoutes, error: &AuthError) -> Response {
     // A fault of the server keeps its cause in the log, with the id of the answer.
     if error.status == 500 {
         let cause = format!("{}: {}", error.code, error.cause.as_deref().unwrap_or("no cause"));
-        return fault(&cause);
+        return fault(routes, &cause);
     }
     let mut body = json!({ "code": error.code, "message": error.message });
     if let (Some(seconds), Some(object)) = (error.retry_after, body.as_object_mut()) {
@@ -127,13 +131,14 @@ fn json_answer(value: &impl Serialize) -> Response {
 }
 
 /// The fault of a blocking task that did not give an answer: a panic or a cancel.
-fn task_fault() -> Response {
-    fault("the task panicked or was cancelled")
+fn task_fault(routes: &PushRoutes) -> Response {
+    fault(routes, "the task panicked or was cancelled")
 }
 
 /// `500 server_error` for the route: the answer has a request id, and the one log line has the id and `cause`.
-fn fault(cause: &str) -> Response {
-    route_fault("push", "a push device request failed", "the server could not read or write the push devices", cause)
+fn fault(routes: &PushRoutes, cause: &str) -> Response {
+    let request = format!("push-{}", routes.next_request.fetch_add(1, Ordering::Relaxed));
+    route_fault(request, "push", "a push device request failed", "the server could not read or write the push devices", cause)
 }
 
 async fn register(State(routes): State<Arc<PushRoutes>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
@@ -176,8 +181,8 @@ async fn register_answer(routes: &PushRoutes, parts: &axum::http::request::Parts
     let made = tokio::task::spawn_blocking(move || auth.push_device_register(&user, device, topic.as_deref())).await;
     match made {
         Ok(Ok(view)) => json_answer(&json!({ "device": view })),
-        Ok(Err(error)) => auth_error(&error),
-        Err(_) => task_fault(),
+        Ok(Err(error)) => auth_error(routes, &error),
+        Err(_) => task_fault(routes),
     }
 }
 
@@ -196,8 +201,8 @@ async fn list_answer(routes: &PushRoutes, parts: &axum::http::request::Parts, pe
     let user = identity.user.id.to_string();
     match tokio::task::spawn_blocking(move || auth.push_devices(&user)).await {
         Ok(Ok(devices)) => json_answer(&json!({ "devices": devices })),
-        Ok(Err(error)) => auth_error(&error),
-        Err(_) => task_fault(),
+        Ok(Err(error)) => auth_error(routes, &error),
+        Err(_) => task_fault(routes),
     }
 }
 
@@ -234,7 +239,7 @@ async fn remove_answer(routes: &PushRoutes, parts: &axum::http::request::Parts, 
             response
         }
         Ok(Ok(false)) => no_such_device(),
-        Ok(Err(error)) => auth_error(&error),
-        Err(_) => task_fault(),
+        Ok(Err(error)) => auth_error(routes, &error),
+        Err(_) => task_fault(routes),
     }
 }

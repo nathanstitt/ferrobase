@@ -1791,6 +1791,7 @@ impl DevSession {
             clock: Arc::new(ferrobase_data::SystemClock),
             apns_topic: None,
             plain_http: shared.plain_http.clone(),
+            next_request: std::sync::atomic::AtomicU64::new(1),
         }));
         // The help values: signed-in users only, with the rule of plain HTTP of the other core routes.
         let help_routes = crate::help_values::router(Arc::new(crate::help_values::HelpRoutes {

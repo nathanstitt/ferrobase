@@ -133,12 +133,6 @@ const ALLOWED: &[Allowed] = &[
         reason: "A thread local list of traced statements: only a test build has it.",
     },
     Allowed {
-        path: "crates/ferrobase-data/src/jobs.rs",
-        item: "NEXT",
-        class: Class::Open,
-        reason: "Task 3 of plan 9-0: the fallback job id counter moves into the Database.",
-    },
-    Allowed {
         path: "crates/ferrobase-js/src/egress.rs",
         item: "REFUSED_RANGES",
         class: Class::Nature,
@@ -211,12 +205,6 @@ const ALLOWED: &[Allowed] = &[
         reason: "The panic hook of a build tool: a build tool holds no org data.",
     },
     Allowed {
-        path: "crates/ferrobase-sync/src/server.rs",
-        item: "NEXT",
-        class: Class::Open,
-        reason: "Task 3 of plan 9-0: the fallback request id counter moves into the Hub.",
-    },
-    Allowed {
         path: "crates/ferrobase-sync/src/test_support.rs",
         item: "NEXT",
         class: Class::TestOnly,
@@ -233,12 +221,6 @@ const ALLOWED: &[Allowed] = &[
         item: "SECRET",
         class: Class::TestOnly,
         reason: "A session secret of the dev site tests: only a test build has it.",
-    },
-    Allowed {
-        path: "crates/ferrobase/src/files_http.rs",
-        item: "NEXT_REQUEST",
-        class: Class::Open,
-        reason: "Task 3 of plan 9-0: the request id counter moves into FileService.",
     },
     Allowed {
         path: "crates/ferrobase/src/lib.rs",
@@ -306,12 +288,6 @@ const ALLOWED: &[Allowed] = &[
         item: "LOCK_WAIT",
         class: Class::TestOnly,
         reason: "A test seam that waits for a lock: only a test build has it.",
-    },
-    Allowed {
-        path: "crates/ferrobase/src/routes_http.rs",
-        item: "NEXT_REQUEST",
-        class: Class::Open,
-        reason: "Task 3 of plan 9-0: the request id counter moves into RouteService.",
     },
     Allowed {
         path: "crates/ferrobase/src/rust_runtime.rs",

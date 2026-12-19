@@ -347,6 +347,8 @@ pub struct RouteService {
     buffered: AtomicU64,
     /// The routes of the Rust packages of now: a first segment that names one goes to its router.
     rust: RoutesSource,
+    /// The count of the request ids that a route gives to the pool.
+    next_request: AtomicU64,
 }
 
 impl RouteService {
@@ -368,6 +370,7 @@ impl RouteService {
             clock,
             buffered: AtomicU64::new(0),
             rust: Arc::new(RustRoutes::default),
+            next_request: AtomicU64::new(1),
         }
     }
 
@@ -390,6 +393,11 @@ impl RouteService {
     #[must_use]
     pub fn buffered_bytes(&self) -> u64 {
         self.buffered.load(Ordering::SeqCst)
+    }
+
+    /// The id of a request of this service for the route `route`, as `route-1`.
+    pub(crate) fn request_id(&self, route: &str) -> String {
+        format!("{route}-{}", self.next_request.fetch_add(1, Ordering::Relaxed))
     }
 }
 
@@ -437,8 +445,6 @@ pub(crate) fn error_answer(status: u16, error: &Value, retry_after: Option<u64>)
     }
     response
 }
-
-static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 /// The `Authorization` header: nothing, a bearer token, or the refusal to answer.
 pub(crate) fn bearer(headers: &HeaderMap) -> Result<Option<String>, Box<Response>> {
@@ -807,7 +813,7 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
         headers: forwarded(&parts.headers),
         caller,
         body: taken.body,
-        request_id: format!("route-{}", NEXT_REQUEST.fetch_add(1, Ordering::Relaxed)),
+        request_id: service.request_id("route"),
     };
     // The bytes of the body count against the cap until the call has its place.
     let answer = pool.route_holding(route, service.settings.limits, taken.bytes).await;
@@ -948,6 +954,15 @@ mod tests {
             String::new(),
             Arc::new(ferrobase_data::SystemClock),
         ))
+    }
+
+    /// Two services of one process each count their own request ids: the first id of each is `route-1`.
+    #[test]
+    fn each_service_counts_its_own_request_ids() {
+        let (first, second) = (service(), service());
+        assert_eq!(first.request_id("route"), "route-1");
+        assert_eq!(second.request_id("route"), "route-1");
+        assert_eq!(first.request_id("route"), "route-2");
     }
 
     /// A body that the test feeds, and the sender of its frames.

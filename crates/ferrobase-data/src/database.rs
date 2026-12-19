@@ -9,7 +9,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, OnceLock, RwLock,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc::{self, Sender},
     },
     thread::JoinHandle,
@@ -1918,6 +1918,8 @@ pub(crate) struct Writing<'a, 'f> {
     pub(crate) clock: &'a Arc<dyn Clock>,
     /// The seed source of a fresh seed run: the id of an enqueued job comes from it.
     pub(crate) seed: Option<&'a SeedSource>,
+    /// The fallback count of the job ids of this database (`Database::next_job`).
+    pub(crate) next_job: &'a AtomicU64,
 }
 
 /// What the writer gives each transaction from its options: the hook limits, the hook timer, the failure point of
@@ -1930,6 +1932,8 @@ pub(crate) struct Tools<'t> {
     pub(crate) clock: &'t Arc<dyn Clock>,
     /// The seed source of a fresh seed run (`Options::seed`).
     pub(crate) seed: Option<&'t SeedSource>,
+    /// The fallback count of the job ids of this database (`Database::next_job`).
+    pub(crate) next_job: &'t AtomicU64,
     /// Goes up by one after each commit that added a job (`Database::job_wake`).
     pub(crate) wake: &'t tokio::sync::watch::Sender<u64>,
     /// Where a commit of server code writes the mark of its origin (`Origin::mark`); `None` with no guard.
@@ -1969,6 +1973,7 @@ impl<'t> Tools<'t> {
             fault: self.fault,
             clock: self.clock,
             seed: self.seed,
+            next_job: self.next_job,
         }
     }
 }
@@ -3300,9 +3305,10 @@ fn cron_alone(
     op: &crate::cron::CronOp,
     now_ms: i64,
     seed: Option<&SeedSource>,
+    next_job: &AtomicU64,
 ) -> Result<crate::cron::CronAnswer, DbError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
-    let answer = crate::cron::apply_on(&tx, op, now_ms, seed)?;
+    let answer = crate::cron::apply_on(&tx, op, now_ms, seed, next_job)?;
     tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
     Ok(answer)
 }
@@ -3349,13 +3355,14 @@ fn enqueue_alone(
     now_ms: i64,
     claim: Option<&WriteClaim>,
     seed: Option<&SeedSource>,
+    next_job: &AtomicU64,
 ) -> Result<crate::jobs::Enqueued, DbError> {
     if claim.is_some_and(|claim| !claim.begin()) {
         tracing::debug!(request_id = %origin.request_id, "the caller of an enqueue ended before the writer reached it; it does not run");
         return Err(DbError::from(&WriteError::ServerError("the caller ended before the writer reached its enqueue".into())));
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
-    let enqueued = crate::jobs::enqueue_on(&tx, job, origin, now_ms, &crate::jobs::new_job_id(now_ms, seed))?;
+    let enqueued = crate::jobs::enqueue_on(&tx, job, origin, now_ms, &crate::jobs::new_job_id(now_ms, seed, next_job))?;
     // The commit step: a call that ended (and could not wait) leaves no job; the drop of `tx` rolls it back.
     claim_commit(claim).map_err(|error| DbError::from(&error))?;
     tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
@@ -3474,6 +3481,9 @@ pub struct Database {
     wake: Arc<tokio::sync::watch::Sender<u64>>,
     /// The commit watch (`Database::commit_wake`): the writer sets it to the `_meta.seq` of a commit after `on_commit`.
     commit_wake: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The fallback count of the ids of jobs and operations when the system gives no random bytes; the writer thread holds
+    /// the same count. It belongs to the database, so two databases of one process never share it.
+    pub(crate) next_job: Arc<AtomicU64>,
 }
 
 /// See `Database::use_state`.
@@ -3906,6 +3916,8 @@ struct WriterSide {
     commit_wake: Arc<tokio::sync::watch::Sender<u64>>,
     /// The live watches of `_horizons` at open; each `watch` replaces them.
     watched: WatchSet,
+    /// The fallback count of the job ids: `Database::next_job`.
+    next_job: Arc<AtomicU64>,
 }
 
 fn writer_loop(
@@ -3917,7 +3929,7 @@ fn writer_loop(
     wake: &tokio::sync::watch::Sender<u64>,
     side: WriterSide,
 ) -> WriterEnd {
-    let WriterSide { mut wal, scope, again, served, commit_wake, watched } = side;
+    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job } = side;
     let mut watched = Arc::new(watched);
     #[cfg(any(test, feature = "test-support"))]
     let Options {
@@ -3970,6 +3982,7 @@ fn writer_loop(
         fault: request_fault.as_ref(),
         clock: &clock,
         seed: seed.as_deref(),
+        next_job: &next_job,
         wake,
         marks: None,
     };
@@ -4092,7 +4105,7 @@ fn writer_loop(
             WriterCommand::Enqueue { origin, job, claim, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
-                let answer = enqueue_alone(&mut conn, &origin, &job, now, claim.as_deref(), seed.as_deref());
+                let answer = enqueue_alone(&mut conn, &origin, &job, now, claim.as_deref(), seed.as_deref(), &next_job);
                 if answer.as_ref().is_ok_and(|enqueued| enqueued.added) {
                     tools.wake_jobs(1);
                 }
@@ -4128,7 +4141,7 @@ fn writer_loop(
             WriterCommand::Cron { op, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
-                let answer = cron_alone(&mut conn, &op, now, seed.as_deref());
+                let answer = cron_alone(&mut conn, &op, now, seed.as_deref(), &next_job);
                 if matches!(answer, Ok(crate::cron::CronAnswer::Fired(true))) {
                     tools.wake_jobs(1);
                 }
@@ -5428,6 +5441,8 @@ impl Database {
         let writer_wake = wake.clone();
         let commit_wake = Arc::new(tokio::sync::watch::Sender::new(0_u64));
         let writer_commit_wake = commit_wake.clone();
+        let next_job = Arc::new(AtomicU64::new(1));
+        let writer_next_job = next_job.clone();
         let writer_thread = std::thread::Builder::new()
             .name("ferrobase-writer".into())
             .spawn(move || {
@@ -5466,6 +5481,7 @@ impl Database {
                                 served: writer_served,
                                 commit_wake: writer_commit_wake,
                                 watched,
+                                next_job: writer_next_job,
                             };
                             writer_loop(conn, writer_schema, columns, commands, options, &writer_wake, side)
                         }));
@@ -5512,6 +5528,7 @@ impl Database {
             life,
             wake,
             commit_wake,
+            next_job,
         })
     }
 

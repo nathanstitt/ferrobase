@@ -359,16 +359,38 @@ pub(crate) fn commits(feed: &Feed<'_>, batch: &Batch) -> bool {
 
 /// The id of a new job: a ULID from the time and 10 random bytes. A database with a seed takes the id from it, so a
 /// seed run makes the same ids at each run.
-pub(crate) fn new_job_id(now_ms: i64, seed: Option<&crate::seed::SeedSource>) -> String {
+pub(crate) fn new_job_id(now_ms: i64, seed: Option<&crate::seed::SeedSource>, fallback: &std::sync::atomic::AtomicU64) -> String {
     if let Some(seed) = seed {
         return seed.writer_id();
     }
     let mut random = [0_u8; 10];
-    // With no random source the id is still unique in the process: the time and a count.
     if getrandom::fill(&mut random).is_err() {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_be_bytes();
-        random[2..].copy_from_slice(&next);
+        random = fallback_random(fallback);
     }
     crate::names::new_ulid(u64::try_from(now_ms).unwrap_or(0), random)
+}
+
+/// The random part of an id when the system gives no random bytes: the count of `fallback` in the last 8 bytes. With
+/// no random source the id is still unique in its database: the time and a count that the database owns.
+pub(crate) fn fallback_random(fallback: &std::sync::atomic::AtomicU64) -> [u8; 10] {
+    let mut random = [0_u8; 10];
+    random[2..].copy_from_slice(&fallback.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_be_bytes());
+    random
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use super::fallback_random;
+
+    /// Two databases each count their own ids: the first id of each has the count 1.
+    #[test]
+    fn the_fallback_count_belongs_to_its_counter() {
+        let (first, second) = (AtomicU64::new(1), AtomicU64::new(1));
+        let (a, b) = (fallback_random(&first), fallback_random(&second));
+        assert_eq!(a[2..], 1_u64.to_be_bytes());
+        assert_eq!(b[2..], 1_u64.to_be_bytes());
+        assert_eq!(fallback_random(&first)[2..], 2_u64.to_be_bytes());
+    }
 }
