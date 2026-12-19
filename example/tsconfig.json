@@ -1,7 +1,6 @@
 {
     "compilerOptions": {
         "moduleSuffixes": [".web", ".native", ""],
-        "baseUrl": ".",
         "paths": { "~/*": ["./*"], "@tanstack/db": ["./node_modules/@tanstack/db"] },
         "allowImportingTsExtensions": true,
         "noEmit": true,

@@ -77,6 +77,24 @@ async fn a_token_sent_two_times_is_a_client_error_with_a_code() {
     assert_eq!(state["tokens"], 2);
 }
 
+/// The fallback of the router (plan dav-1c, ruling 14) answers a path outside the package's own paths with the path and
+/// the method; a path below `/api/fbtest` or `/.well-known/fbtest` that no route has is 404.
+#[tokio::test]
+async fn the_fallback_answers_a_claimed_path_and_not_an_own_path() {
+    let fixture = fixture(None);
+    let router = Fbtest::default().router(&fixture.cx);
+    let propfind = Method::from_bytes(b"PROPFIND").expect("method");
+    assert_eq!(send(&router, propfind, "/fbalias/x", "").await, (StatusCode::OK, json!({"claimed": "/fbalias/x", "method": "PROPFIND"})));
+    assert_eq!(send(&router, Method::GET, "/fbtestx", "").await, (StatusCode::OK, json!({"claimed": "/fbtestx", "method": "GET"})));
+    for path in ["/api/fbtest/nothing", "/api/fbtest"] {
+        let (status, body) = send(&router, Method::POST, path, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+        assert_eq!(body["error"]["code"], "not_found", "{path}: {body}");
+    }
+    let (status, body) = send(&router, Method::GET, "/api/fbtest/echo-of?package=crm&text=a", "").await;
+    assert_eq!((status, &body["error"]["code"]), (StatusCode::SERVICE_UNAVAILABLE, &json!("fbtest_no_pool")), "{body}");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_handle_that_drops_without_stop_ends_the_listener_task() {
     let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");

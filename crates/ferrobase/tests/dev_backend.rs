@@ -1105,3 +1105,81 @@ async fn a_template_change_restarts_the_backend() {
     assert_eq!(state, BackendState::Restarted, "a removed template: {message:?}");
     h.stop().await;
 }
+
+/// A session on the example app with `fbtest` (inactive: no token) and a JS package `crm` with the peer `fbtest`, whose
+/// labels are `/fbalias` (a good claim) and `/api` (a claim that is refused as a core path).
+async fn claims_session() -> Harness {
+    let mut package: Value = serde_json::from_str(&std::fs::read_to_string(example().join("package.json")).unwrap()).unwrap();
+    package["ferrobase"]["packages"] = json!(["fbtest"]);
+    let package = package.to_string();
+    let manifest = "export default { name: 'crm', version: '1.0.0', description: 'Test package crm', peerVersions: { ferrobase: '*', fbtest: '*' }, server: 'server/index.ts' }\n";
+    let server = "import { registries } from 'ferrobase:server'\nregistries.provide('fbtest.labels', '/fbalias')\nregistries.provide('fbtest.labels', '/api')\n";
+    let added = [("package.json", package.as_str()), ("packages/crm/manifest.ts", manifest), ("packages/crm/server/index.ts", server)];
+    Harness::start(&example(), &added, |_| {}).await
+}
+
+/// The answer of `router` to `method` of `path` from loopback, with `authorization` when given: the status and the JSON
+/// body (`Null` for a body that is not JSON).
+async fn ask(router: &axum::Router, port: u16, method: &str, path: &str, authorization: Option<&str>) -> (u16, Value) {
+    ask_from(router, [127, 0, 0, 1], port, method, path, authorization).await
+}
+
+/// [`ask`] from the peer `peer`.
+async fn ask_from(router: &axum::Router, peer: [u8; 4], port: u16, method: &str, path: &str, authorization: Option<&str>) -> (u16, Value) {
+    use tower::ServiceExt as _;
+    let mut request = axum::http::Request::builder().method(method).uri(path).header("host", format!("localhost:{port}"));
+    if let Some(value) = authorization {
+        request = request.header("authorization", value);
+    }
+    let mut request = request.body(axum::body::Body::empty()).unwrap();
+    request.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((peer, 50_000))));
+    let response = tokio::time::timeout(HANG_GUARD, router.clone().oneshot(request)).await.expect("the request ends").unwrap();
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// Plan dav-1c, ruling 7: the listeners of one session share one claim cache, so a refused claim is one
+/// `path_claim_refused` line for a generation, whichever listener its requests come to. A request that the claim admits
+/// reaches the inactive package (503 `package_inactive`) on each listener.
+#[tokio::test]
+async fn the_listeners_of_a_session_share_the_claims() {
+    let h = claims_session().await;
+    let (log, answers) = ferrobase_testlog::capture_async(async {
+        let mut answers = Vec::new();
+        // The TLS router and the plain router of the peer lists take the peers 10.9.9.8 and 10.9.9.9 (`Harness`).
+        let listed = [10, 9, 9, 8];
+        for (router, peer) in [
+            (&h.router, [127, 0, 0, 1]),
+            (&h.tls_router, listed),
+            (&h.plain_peers, listed),
+            (&h.router, [127, 0, 0, 1]),
+            (&h.tls_router, listed),
+        ] {
+            answers.push(ask_from(router, peer, h.port, "PROPFIND", "/fbalias/x", None).await);
+        }
+        answers
+    })
+    .await;
+    assert_eq!(answers.len(), 5);
+    for (status, body) in &answers {
+        assert_eq!((*status, body["error"]["code"].as_str()), (503, Some("package_inactive")), "{body}");
+    }
+    let refused: Vec<(Option<&str>, Option<&str>)> =
+        log.events_named("path_claim_refused").iter().map(|event| (event.field("path"), event.field("reason"))).collect();
+    assert_eq!(refused, [(Some("/api"), Some("core_path"))], "one line for the generation of the session");
+    h.stop().await;
+}
+
+/// In `dev` the native paths come before the claims: a bundle path below a claimed path is the native client's, also
+/// when the claim admits the request. The twin: the same request to a path that is not a bundle reaches the package.
+#[tokio::test]
+async fn a_bundle_path_below_a_claim_is_the_native_clients() {
+    let h = claims_session().await;
+    let (status, body) = ask(&h.router, h.port, "GET", "/fbalias/x", Some("Basic dTpw")).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (503, Some("package_inactive")), "the claim admits a GET with Basic: {body}");
+    let (status, body) = ask(&h.router, h.port, "GET", "/fbalias/index.bundle?platform=ios", Some("Basic dTpw")).await;
+    assert_ne!(status, 503, "{body}");
+    assert_ne!(body["error"]["code"].as_str(), Some("package_inactive"), "the package got a bundle path: {body}");
+    h.stop().await;
+}

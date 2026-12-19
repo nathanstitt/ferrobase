@@ -253,21 +253,22 @@ async fn a_linked_package_resolves_its_imports() {
 }
 
 /// Final review of 4e, I3: a package linked from a directory whose path from the app climbs to `/` (the app is in the
-/// temporary directory of the system, the package below the home directory). A path relative to the app then spells
-/// each directory of the home path, so no output names a module by it: each build, and each dev output, names a file of
+/// temporary directory of the system, the package below the target tmp directory of the build). A path relative to the app then spells
+/// each directory of that path, so no output names a module by it: each build, and each dev output, names a file of
 /// the package by a stable name (`node_modules/<name>/<path>`, as the production map does).
 #[tokio::test]
 async fn a_package_linked_from_far_away_is_named_with_no_path_of_this_machine() {
-    let home = std::env::var("HOME").unwrap();
-    let home = Path::new(&home).canonicalize().unwrap();
+    // The directory of the package is the target tmp directory of the build, wherever the checkout is: the test does not
+    // read the home directory of the user.
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).canonicalize().unwrap();
     let home_text = home.to_string_lossy().trim_start_matches('/').to_string();
     let mut leaks = Vec::new();
     for mode in WITH_DEV {
         let fixture = app(mode);
         let outside = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let outside_path = outside.path().canonicalize().unwrap();
-        assert!(outside_path.starts_with(&home), "the test needs a package below the home directory: {}", outside_path.display());
-        assert!(!fixture.root.starts_with(&home), "the test needs an app outside the home directory: {}", fixture.root.display());
+        assert!(outside_path.starts_with(&home), "the test needs a package below the target tmp directory: {}", outside_path.display());
+        assert!(!fixture.root.starts_with(&home), "the test needs an app outside the target tmp directory: {}", fixture.root.display());
         let notes = link(&fixture.root, "notes", &outside_path);
         write(&notes, "package.json", "{\"name\": \"@acme/notes\"}");
         write(
@@ -289,7 +290,7 @@ async fn a_package_linked_from_far_away_is_named_with_no_path_of_this_machine() 
             leaks.push((mode, places.len(), places.into_iter().take(3).collect::<Vec<_>>()));
         }
     }
-    assert!(leaks.is_empty(), "the outputs name the home directory {home_text} (mode, count, first places): {leaks:#?}");
+    assert!(leaks.is_empty(), "the outputs name the directory {home_text} (mode, count, first places): {leaks:#?}");
 }
 
 /// X1: a package cannot import a file of another package, by a relative path, and (ruling 33) by its name.
