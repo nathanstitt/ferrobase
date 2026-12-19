@@ -1818,12 +1818,6 @@ impl Pool {
         let _ = self.id.set(id);
     }
 
-    /// The id that its owner gave the pool ([`Pool::set_id`]), or `None` before that.
-    #[must_use]
-    pub fn id(&self) -> Option<PoolId> {
-        self.id.get().copied()
-    }
-
     /// The key of the pool for the job runner and the scheduler: its id, or, with none, its address (a pool with no id is
     /// the one pool of its runner, so no other pool can take its address while the runner counts it).
     #[must_use]

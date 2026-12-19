@@ -238,8 +238,8 @@ const ALLOWED: &[Allowed] = &[
     Allowed {
         path: "crates/ferrobase/src/main.rs",
         item: "set_global_default",
-        class: Class::Open,
-        reason: "Found by Task 1; not in the plan. A test of the one global tracing subscriber; plan 9-1, Task 4 changes the subscriber.",
+        class: Class::TestOnly,
+        reason: "A unit test sets the global subscriber in its own child process: only a test build has it.",
     },
     Allowed {
         path: "crates/ferrobase/src/ota/http.rs",
@@ -292,14 +292,14 @@ const ALLOWED: &[Allowed] = &[
     Allowed {
         path: "crates/ferrobase/src/rust_runtime.rs",
         item: "SHADOW",
-        class: Class::Open,
-        reason: "Found by Task 1; not in the plan. It is immutable test data in a test module.",
+        class: Class::TestOnly,
+        reason: "Immutable package declarations of a unit test: only a test build has them.",
     },
     Allowed {
         path: "crates/ferrobase/src/rust_runtime.rs",
         item: "NEAR_APP",
-        class: Class::Open,
-        reason: "Found by Task 1; not in the plan. It is immutable test data in a test module.",
+        class: Class::TestOnly,
+        reason: "An immutable package declaration of a unit test: only a test build has it.",
     },
     Allowed {
         path: "crates/ferrobase/src/serve_settings.rs",
