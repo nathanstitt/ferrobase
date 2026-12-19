@@ -2,6 +2,7 @@
 //! conversion for each kind of operation. Each test starts the binary of this crate and speaks the frames of the pipe.
 use ferrobase_convert::frame::{MAX_HEADER_BYTES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, read_frame, write_frame};
 use ferrobase_convert::request::{Answer, Degradation, Op, Request, WorkerError};
+use ferrobase_sync::test_support::HANG_GUARD;
 use std::io::{Cursor, Write};
 use std::process::{ExitStatus, Stdio};
 
@@ -35,20 +36,33 @@ impl Run {
 /// Start the worker with an empty environment and the given arguments, send the raw bytes, close stdin, and read what
 /// the worker wrote.
 fn run_raw(args: &[&str], stdin_bytes: &[u8]) -> Run {
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ferrobase"))
-        .arg("convert-worker")
-        .args(args)
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the worker starts");
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ferrobase"));
+    command.arg("convert-worker").args(args);
+    run_command(command, stdin_bytes)
+}
+
+/// Run `command` as a worker. The wait is on another thread, bounded by `HANG_GUARD`: a worker that ought to have
+/// ended (a limit is missing) is killed at the guard and the test fails, so a missing limit never blocks CI.
+fn run_command(mut command: std::process::Command, stdin_bytes: &[u8]) -> Run {
+    let mut child =
+        command.env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("the worker starts");
+    let pid = child.id();
     let mut stdin = child.stdin.take().expect("stdin is piped");
     // A worker that ends before it reads (a bad argument) closes the pipe; its exit status is then the assertion.
     let _ = stdin.write_all(stdin_bytes);
     drop(stdin);
-    let output = child.wait_with_output().expect("the worker ends");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(child.wait_with_output());
+    });
+    let output = match receiver.recv_timeout(HANG_GUARD) {
+        Ok(output) => output.expect("the worker ends"),
+        Err(_) => {
+            // `kill` ends the worker, and so the thread that waits for it.
+            let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
+            panic!("the worker did not end within {HANG_GUARD:?}: a limit is missing");
+        }
+    };
     let mut stdout = Cursor::new(output.stdout);
     let answer = read_frame(&mut stdout, MAX_HEADER_BYTES * 16)
         .ok()
@@ -171,6 +185,8 @@ fn the_worker_reports_its_limits() {
     }
     assert_eq!(limits["cpu"], 60);
     assert_eq!(limits["fsize"], MAX_OUTPUT_BYTES);
+    // No core file: the core of a killed worker would hold the document.
+    assert_eq!(limits["core"], 0);
     // A part of a second is a whole second (ruling 10).
     assert_eq!(limits_of(&["--memory-mb", "1024", "--cpu-ms", "1"])["cpu"], 1);
     assert_eq!(limits_of(&["--memory-mb", "1024", "--cpu-ms", "1001"])["cpu"], 2);
@@ -179,10 +195,11 @@ fn the_worker_reports_its_limits() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_memory_limit_ends_an_allocation() {
-    let args = ["--memory-mb", "256", "--cpu-ms", "60000"];
+    // The debug image and the stack of the worker count against the limit too, so the limit has a margin over them.
+    let args = ["--memory-mb", "512", "--cpu-ms", "60000"];
     const MIB: u64 = 1024 * 1024;
-    let big = run_with(&args, Op::TestAlloc { bytes: 1024 * MIB }, None);
-    assert!(!big.ok(), "the allocation of 1 GiB passed a limit of 256 MiB: {:?}", big.answer);
+    let big = run_with(&args, Op::TestAlloc { bytes: 2048 * MIB }, None);
+    assert!(!big.ok(), "the allocation of 2 GiB passed a limit of 512 MiB: {:?}", big.answer);
     // The twin: a small allocation passes under the same limit.
     let small = run_with(&args, Op::TestAlloc { bytes: 64 * MIB }, None);
     assert!(small.ok(), "answer: {:?}, status: {:?}", small.answer, small.status);
@@ -234,6 +251,21 @@ fn the_worker_has_three_descriptors_and_no_env() {
     assert!(env.ok(), "answer: {:?}", env.answer);
     let names: Vec<String> = serde_json::from_slice(env.data()).expect("the names are a JSON list");
     // The system, not the service, adds this one to each macOS process that links CoreFoundation.
-    let own: Vec<&String> = names.iter().filter(|name| name.as_str() != "__CF_USER_TEXT_ENCODING").collect();
+    let own: Vec<&String> =
+        names.iter().filter(|name| !(cfg!(target_os = "macos") && name.as_str() == "__CF_USER_TEXT_ENCODING")).collect();
     assert!(own.is_empty(), "variables: {names:?}");
+}
+
+// Linux only: macOS lets a shell lower no hard limit but the core size (`ulimit -H -t` gives EINVAL there).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_limit_that_cannot_be_set_is_exit_3() {
+    // The hard CPU limit of 10 s is below the 60 s that the worker asks for, and a process cannot raise a hard limit.
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args(["-c", "ulimit -H -t 10; exec \"$0\" convert-worker --memory-mb 1024 --cpu-ms 60000", env!("CARGO_BIN_EXE_ferrobase")]);
+    let run = run_command(command, &request_bytes(Op::TestEnv, None));
+    assert_eq!(run.status.code(), Some(3), "status: {:?}", run.status);
+    assert!(run.answer.is_none(), "no request is read: {:?}", run.answer);
+    // The twin: the same request, with no hard limit under it, is answered.
+    assert!(run_op(Op::TestEnv, None).ok());
 }

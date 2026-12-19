@@ -20,6 +20,8 @@ const MAX_DEGRADATIONS: usize = 1000;
 const EXIT_BAD_ARGUMENT: u8 = 2;
 /// The exit code of a limit that cannot be set.
 const EXIT_LIMIT: u8 = 3;
+/// The exit code of a degradation collector that cannot start.
+const EXIT_COLLECTOR: u8 = 4;
 
 /// The limits that a worker sets on itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +36,8 @@ pub struct Limits {
 
 /// The worker: parse `--memory-mb` and `--cpu-ms` of argv, set the limits, then read one request from stdin and write
 /// one answer to stdout. The exit code is 0 after an answer (also a failed one), 2 for a bad argument, 3 when a limit
-/// cannot be set (no request is read).
+/// cannot be set (no request is read), 4 when the degradation collector cannot start (no request is read), and 1 when
+/// the answer cannot be written.
 pub fn run() -> ExitCode {
     let limits = match parse_args(std::env::args_os().skip(2)) {
         Ok(limits) => limits,
@@ -51,7 +54,7 @@ pub fn run() -> ExitCode {
     // The default subscriber of this process only: the worker is a process of its own, made for one conversion.
     if tracing::subscriber::set_global_default(tracing_subscriber::registry().with(collector.clone())).is_err() {
         eprintln!("error: the degradation collector did not start");
-        return ExitCode::from(EXIT_LIMIT);
+        return ExitCode::from(EXIT_COLLECTOR);
     }
     let reply = match read_request(&mut std::io::stdin().lock()) {
         Ok((request, data)) => handle(request.op, data),
@@ -98,6 +101,8 @@ fn apply_limits(limits: &Limits) -> Result<(), String> {
         (Resource::RLIMIT_AS, limits.memory_bytes),
         (Resource::RLIMIT_CPU, limits.cpu_seconds),
         (Resource::RLIMIT_FSIZE, limits.file_bytes),
+        // No core file: the core of a killed worker would hold the document.
+        (Resource::RLIMIT_CORE, 0),
     ] {
         match setrlimit(resource, value, value) {
             Ok(()) => {}
@@ -284,6 +289,7 @@ mod test_ops {
             "as": soft(Resource::RLIMIT_AS)?,
             "cpu": soft(Resource::RLIMIT_CPU)?,
             "fsize": soft(Resource::RLIMIT_FSIZE)?,
+            "core": soft(Resource::RLIMIT_CORE)?,
         });
         serde_json::to_vec(&report).map_err(|error| failed(&error.to_string()))
     }
