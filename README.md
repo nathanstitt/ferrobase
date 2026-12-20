@@ -3959,21 +3959,24 @@ export const addNote = rpc.define('notes.add', async (args: { title: string }, c
 `channels.define(name, options)` registers a channel (see "Channels" in "Sync protocol"). Like `rpc.define`, it works only while the entry module loads. `channels.publish(channel, data)` sends a message of server code to the subscribers of a channel of its own package.
 
 ```ts
-import { channels } from 'ferrobase:server'
+import { channels, hooks } from 'ferrobase:server'
 
-channels.define('boards.cursors', {
-    subscribe: { row: 'boards/boards', can: 'read' },
-    publish: { row: 'boards/boards', can: 'read' },
+channels.define('notes.cursors', {
+    subscribe: { row: 'notes/notes', can: 'read' },
+    publish: { row: 'notes/notes', can: 'read' },
     maxBytes: 2048,
     publishPerSecond: 20,
 })
 
-channels.define('boards.announcements', {
+channels.define('notes.announcements', {
     subscribe: async ({ user, key, db }) => user.role === 'admin' || key === 'all',
 })
 
-// In an after hook, a job, a route, a function or a rule:
-await channels.publish(`boards.cursors:${boardId}`, { kind: 'reset' })
+// The key of a channel with a row rule is the id of the row.
+// Server code can publish in an after hook, a job, a route, a function or a rule:
+hooks.after('notes/notes', 'update', async ({ record }) => {
+    await channels.publish(`notes.cursors:${record.id}`, { kind: 'reset' })
+})
 ```
 
 - **The name** follows the rules of `rpc.define`: `<package>.<name>`, with the package of the module that calls `define` (`channel_name_package`), and a second `define` of a name is `channel_name_taken`.
