@@ -2038,6 +2038,7 @@ dependencies = [
  "data-encoding",
  "ferrobase-auth",
  "ferrobase-client-tls",
+ "ferrobase-convert",
  "ferrobase-data",
  "ferrobase-js",
  "ferrobase-listen",

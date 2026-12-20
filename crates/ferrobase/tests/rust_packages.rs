@@ -138,6 +138,39 @@ fn get(server: &Server, path: &str) -> (u16, String) {
     }
 }
 
+fn post(server: &Server, path: &str, body: &[u8]) -> (u16, String) {
+    match ureq::post(&format!("{}{path}", server.url)).send_bytes(body) {
+        Ok(response) => (response.status(), response.into_string().unwrap()),
+        Err(ureq::Error::Status(code, response)) => (code, response.into_string().unwrap()),
+        Err(error) => panic!("{path}: {error}"),
+    }
+}
+
+fn hello_docx() -> Vec<u8> {
+    use omnidoc_docx::{Block, Document, ParaChild, Paragraph, Run, RunContent};
+    let run = Run { props: Default::default(), content: RunContent::Text("Hello".to_string()), kept: None };
+    let paragraph = Paragraph { props: Default::default(), content: vec![ParaChild::Run(run)], kept: None };
+    let document = Document { body: vec![Block::Paragraph(paragraph)], ..Document::default() };
+    document.to_bytes().expect("the document is written")
+}
+
+/// R1: the context of a Rust package in a served app has the convert service (`PackageContext::convert` is `Some`): the
+/// package converts a docx to text through the one `Convert` of the app. The twin: bytes that are no docx are refused by
+/// the same service (`convert_failed`), so the answer above came from a conversion.
+#[test]
+fn a_rust_package_gets_the_convert_service() {
+    let app = app_naming(&["fbtest"]);
+    let data = private_dir();
+    let logged = start(app.path(), data.path(), &[("FERROBASE_PKG_FBTEST_TOKEN", "t1")], &[]);
+    let (status, text) = post(&logged.server, "/api/fbtest/convert-text", &hello_docx());
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("Hello"), "text: {text:?}");
+    let (status, text) = post(&logged.server, "/api/fbtest/convert-text", b"not a docx");
+    assert_eq!(status, 502, "{text}");
+    assert!(text.contains("convert_failed"), "{text}");
+    drop(logged.stop());
+}
+
 /// P1: a package named in `package.json` is installed: its row, its migrations and its tables. The twin names none.
 #[test]
 fn a_named_rust_package_is_installed() {

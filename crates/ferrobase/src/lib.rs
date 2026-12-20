@@ -2022,6 +2022,7 @@ async fn start(
             functions: rust_functions,
             channels: rust_channels,
             publisher: channels.clone(),
+            convert: convert.clone(),
         })
         .await?;
         anyhow::Ok((Arc::new(running), listener_binds.ports))
