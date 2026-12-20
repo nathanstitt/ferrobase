@@ -77,6 +77,8 @@ struct RustEntry {
 #[derive(Clone, Default)]
 pub struct RustChannels {
     table: Arc<RwLock<BTreeMap<String, RustEntry>>>,
+    /// The hub that `remove` tells ([`Hub::recheck_channel_defs`]), held weakly; none until [`RustChannels::for_hub`].
+    hub: Weak<Hub>,
 }
 
 /// The rule that the hub keeps for a Rust rule; `None` for a row rule whose collection does not parse (the start checked
@@ -99,6 +101,12 @@ fn handler_of(rule: Option<&RustChannelRule>) -> Option<RustRuleHandler> {
 }
 
 impl RustChannels {
+    /// An empty table whose `remove` tells `hub` that the channel definitions changed.
+    #[must_use]
+    pub fn for_hub(hub: &Arc<Hub>) -> RustChannels {
+        RustChannels { table: Arc::default(), hub: Arc::downgrade(hub) }
+    }
+
     /// Adds the channels of the active package `package`. The channels were checked
     /// ([`ferrobase_packages::package_channels::check_channels`]).
     pub fn install(&self, package: &PackageName, cx: &Arc<PackageContext>, channels: Vec<RustChannel>) {
@@ -129,10 +137,15 @@ impl RustChannels {
         }
     }
 
-    /// Takes away the channels of the package `package`: a package that stopped has no channel.
+    /// Takes away the channels of the package `package`: a package that stopped has no channel. The hub of
+    /// [`RustChannels::for_hub`] then ends each open subscription of them with `channel_changed` (plan 2d-2, ruling AF), so
+    /// a stopped package leaves no client-to-client relay.
     pub fn remove(&self, package: &str) {
         let prefix = format!("{package}.");
         self.table.write().unwrap_or_else(PoisonError::into_inner).retain(|name, _| !name.starts_with(&prefix));
+        if let Some(hub) = self.hub.upgrade() {
+            hub.recheck_channel_defs();
+        }
     }
 
     fn find(&self, name: &str) -> Option<RustEntry> {

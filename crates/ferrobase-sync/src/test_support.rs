@@ -1505,9 +1505,14 @@ impl FakeChannels {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Adds the channel `def` (by its name).
+    /// Adds the channel `def` (by its name), in place of a channel of the same name.
     pub fn define(&self, def: crate::channels::ChannelDef) {
         self.state().defs.insert(def.name.clone(), def);
+    }
+
+    /// Takes the channel `name` away.
+    pub fn remove(&self, name: &str) {
+        self.state().defs.remove(name);
     }
 
     /// The answer of each run of the function rule of the channel `name`. With none, a run answers `unknown_channel`.

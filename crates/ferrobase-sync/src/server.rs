@@ -540,6 +540,8 @@ pub struct Hub {
     build_check: RwLock<Option<Arc<dyn BuildCheck>>>,
     /// One more at each `close_generation`. Each connection task watches it, also one with no `hello` yet.
     generation_closes: watch::Sender<u64>,
+    /// One more at each `recheck_channel_defs`. Each connection task watches it.
+    channel_defs: watch::Sender<u64>,
     pub(crate) counters: Arc<Counters>,
     slots: Arc<Slots>,
     /// The permits of the change-feed queries: `FEED_QUERY_PERMITS`, or the count given to `with_limits`.
@@ -771,6 +773,7 @@ impl Hub {
             generation_checks,
             build_check: RwLock::new(None),
             generation_closes: watch::Sender::new(0),
+            channel_defs: watch::Sender::new(0),
             counters: Arc::default(),
             slots: Arc::default(),
             authenticator: OnceLock::new(),
@@ -805,7 +808,7 @@ impl Hub {
     }
 
     /// The channel service of this hub. With none, no channel exists and each `chsub` is `unknown_channel`. A
-    /// subscription that started before the change keeps the definition that it had.
+    /// subscription that started before the change keeps the definition that it had until [`Hub::recheck_channel_defs`].
     pub fn attach_channels(&self, service: Arc<dyn ChannelService>) {
         *self.channels.write().unwrap_or_else(std::sync::PoisonError::into_inner) = service;
     }
@@ -1134,9 +1137,22 @@ impl Hub {
 
     /// A `SIGHUP` reload (ruling 19): closes with 4005 only each socket whose `hello` has a field that differs from the
     /// current generation. A socket with no field that differs, and one with no `hello`, stays. With
-    /// `HubConfig::generation_checks` off it closes nothing.
+    /// `HubConfig::generation_checks` off it closes nothing. A swap of the server code calls it, so it also checks the
+    /// channel subscriptions of the sockets that stay ([`Hub::recheck_channel_defs`]).
     pub fn close_stale(&self) {
         self.close_stale_sparing(&[]);
+    }
+
+    /// The definitions of the channels can have changed: a swap of the server code, or the stop of a Rust package (plan
+    /// 2d-2, ruling AF). Each connection compares each of its channel subscriptions with the definition of the channel
+    /// service now. A channel that is gone or different ends the subscription with `chclosed` and `channel_changed` (a
+    /// `chsub` that waits for its function rule gets an `error` with that code); the client can send `chsub` again, under
+    /// the new rule. A subscription whose channel is the same stays. A deployer's rule fix applies to the open
+    /// subscriptions, as a schema rule change closes the sockets. It sends on a channel and takes no lock, so the swap of
+    /// an operation can call it on the writer thread.
+    pub fn recheck_channel_defs(&self) {
+        // `send_modify` takes the value's own lock for the increment only, and works with no receiver.
+        self.channel_defs.send_modify(|changes| *changes += 1);
     }
 
     /// An operation whose release of the native bundles of `spared` did not happen (plan 4c, Task 14): as
@@ -1144,8 +1160,9 @@ impl Hub {
     /// of `spared` stays open (its client would find no update after a 4005). A socket with no `hello` yet stays: its
     /// `hello` is checked against the generation of `set_generation`. With `spared` empty it is `close_generation`. It
     /// takes the lock of the index as [`Hub::close_stale`] does, so the swap of an operation can call it on the writer
-    /// thread.
+    /// thread. A socket that stays checks its channel subscriptions ([`Hub::recheck_channel_defs`]).
     pub fn close_generation_sparing(&self, spared: &[ClientPlatform]) {
+        self.recheck_channel_defs();
         if spared.is_empty() {
             self.close_generation();
             return;
@@ -1162,6 +1179,7 @@ impl Hub {
 
     /// [`Hub::close_stale`], but a socket whose `hello` names a platform of `spared` stays open.
     pub fn close_stale_sparing(&self, spared: &[ClientPlatform]) {
+        self.recheck_channel_defs();
         // The check of the store runs outside the lock of the index, which `on_commit` takes on the writer thread.
         let hellos: Vec<(u64, HelloFields, Generation)> = locked(&self.connections)
             .feeds
@@ -3125,6 +3143,42 @@ impl Connection {
         self.pending_channels.remove(id);
     }
 
+    /// `Hub::recheck_channel_defs` (plan 2d-2, ruling AF): each channel subscription whose channel the service no longer
+    /// has, or has with another definition, ends with `chclosed` and `channel_changed`; each `chsub` that waits for its
+    /// function rule under such a definition ends with an `error` of that code (the drop of its `RuleRun` cancels the run).
+    /// A subscription whose definition is the same stays. The drop of an ended subscription removes it from the hub's
+    /// table, and `channel_frames` drops the messages that its queue still holds.
+    fn recheck_channel_defs(&mut self) -> Vec<ServerMessage> {
+        let service = self.hub.channels();
+        let changed = |name: &str, def: &ChannelDef| service.channel(name).as_ref() != Some(def);
+        let mut ended: Vec<String> = self
+            .channel_subs
+            .iter()
+            .filter(|(_, subscription)| changed(&subscription.channel, &subscription.def))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut waiting: Vec<String> = self
+            .pending_channels
+            .iter()
+            .filter(|(_, pending)| changed(&pending.def.name, &pending.def))
+            .map(|(id, _)| id.clone())
+            .collect();
+        // One order for the frames of one recheck.
+        ended.sort();
+        waiting.sort();
+        let mut out = Vec::new();
+        for id in ended {
+            self.channel_subs.remove(&id);
+            tracing::debug!(id = %shown(&id), "a changed channel closed a channel subscription");
+            out.push(ServerMessage::ChClosed { id, code: CHANNEL_CHANGED.to_string(), message: CHANNEL_CHANGED_MESSAGE.to_string() });
+        }
+        for id in waiting {
+            self.pending_channels.remove(&id);
+            out.extend(Connection::channel_refusal(id, CHANNEL_CHANGED, CHANNEL_CHANGED_MESSAGE));
+        }
+        out
+    }
+
     /// The refusal of a `chsub` or a `chpub` as an `error` with the frame's id.
     fn channel_refusal(id: String, code: &str, message: &str) -> Vec<ServerMessage> {
         record_failure(code, message);
@@ -4480,6 +4534,12 @@ struct RowRecheck {
 /// The `chclosed` code and text of a recheck that could not read the database.
 const RECHECK_STORAGE: (&str, &str) = ("storage", "the server could not check the rule of the channel again; send chsub again");
 
+/// The code of a channel subscription that a change of the channel's definition ended (`Hub::recheck_channel_defs`).
+const CHANNEL_CHANGED: &str = "channel_changed";
+
+/// The text of `CHANNEL_CHANGED`.
+const CHANNEL_CHANGED_MESSAGE: &str = "the definition of the channel changed or the channel is gone; send chsub again";
+
 /// Whether the update rule of `collection` reads one of the collections of `touched`. The affected set of `commit_scope`
 /// has only the collections whose read rule reads them; a row rule of `can: 'update'` also reads its update rule.
 fn update_rule_reads(schema: &ferrobase_data::Schema, collection: &CollectionName, touched: &BTreeSet<&CollectionName>) -> bool {
@@ -5108,6 +5168,8 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
     let mut closed = None;
     // `Hub::close_all`, also for a socket with no `hello` yet (no feed of commits, so no `closed`).
     let mut stop = connection.hub.stop.subscribe();
+    // `Hub::recheck_channel_defs`; a change before this point is not one for this connection (it has no subscription).
+    let mut channel_defs = connection.hub.channel_defs.subscribe();
     let commit_buffer = limits.commit_buffer;
     // The client frames that wait while the connection is busy; past it the task stops reading the socket.
     let frame_queue_bound = usize::try_from(limits.rate_burst).unwrap_or(usize::MAX).max(1);
@@ -5175,6 +5237,12 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
                 tracing::debug!("closing a connection whose session expired");
                 close(&mut socket, &mut connection, CLOSE_SESSION_ENDED, "session_ended").await;
                 break;
+            }
+            // A change of the channel definitions (plan 2d-2, ruling AF) before the socket and the channel queue: when a
+            // `chpub` frame or a queued message is ready at the same turn, the recheck goes first. (A frame that waited in
+            // `queued_frames` while the connection was busy is handled before the next turn.)
+            Ok(()) = channel_defs.changed() => {
+                connection.recheck_channel_defs()
             }
             result = pending_result(&mut connection.pending), if connection.pending.is_some() => {
                 match (connection.pending.take(), result) {

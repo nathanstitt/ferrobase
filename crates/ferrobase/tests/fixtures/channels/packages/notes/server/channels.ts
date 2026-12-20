@@ -41,3 +41,6 @@ channels.define('notes.swallow', {
 
 // A channel that the swap of a test takes away.
 channels.define('notes.old', { subscribe: 'signedIn' })
+
+// A channel whose `publish` rule the swap of a test takes away.
+channels.define('notes.open', { subscribe: 'signedIn', publish: 'signedIn' })

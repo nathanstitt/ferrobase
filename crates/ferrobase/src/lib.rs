@@ -1868,8 +1868,9 @@ async fn start(
         Arc::new(move || live.upgrade().map(|live| live.current().pool.clone()))
     };
     // A `chsub` reads the channels of the live generation, and a function rule runs on its pool as a route call (plan 2d-2,
-    // ruling 4). A swap changes what a new `chsub` finds; a subscription keeps the definition that it had. The channels of the
-    // active Rust packages come after those of the generation (Task 8).
+    // ruling 4). A swap changes what a new `chsub` finds, and its `close_stale` (or `close_generation_sparing`) ends each open
+    // subscription whose channel changed or is gone, with `channel_changed` (ruling AF). The channels of the active Rust
+    // packages come after those of the generation (Task 8).
     hub.attach_channels(Arc::new(
         channel_service::LiveChannels::new(
             calls_pool.clone(),

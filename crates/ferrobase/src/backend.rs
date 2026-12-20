@@ -970,6 +970,8 @@ pub(crate) fn finish_backend(
     match started {
         Ok((schema_version, ledger, seq, jobs, cron, auth, files, mail, push)) => {
             let rust_functions = RustFunctions::default();
+            // The stop of a Rust package ends the open subscriptions of its channels (plan 2d-2, ruling AF).
+            let rust_channels = RustChannels::for_hub(&hub);
             Ok(Backend {
                 hub,
                 database,
@@ -985,7 +987,7 @@ pub(crate) fn finish_backend(
                 push,
                 rust: None,
                 rust_functions,
-                rust_channels: RustChannels::default(),
+                rust_channels,
                 commit,
                 channels,
             })

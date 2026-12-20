@@ -422,6 +422,8 @@ export type ServerErrorCode =
     | 'too_many_channels'
     | 'not_subscribed'
     | 'message_too_large'
+    // A swap of the server code or the stop of a Rust package took the channel away or changed it (`chclosed`).
+    | 'channel_changed'
 
 export class FerrobaseError extends Error {
     /**

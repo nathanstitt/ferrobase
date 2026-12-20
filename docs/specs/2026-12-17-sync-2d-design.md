@@ -320,6 +320,7 @@ await channels.publish('boards.cursors:' + boardId, { kind: 'reset' })
 3. `chpub`: the server checks that the id is a live channel subscription (`not_subscribed`), the size (`message_too_large`), the rate of the subscription (`rate_limited`) and the `publish` rule (`not_allowed`). It stamps `from` (the user id) and `at`. A share connection cannot subscribe or publish (`not_allowed`).
 4. `chunsub` ends the subscription. It has no answer, like `unsub`, and it is free of the message rate.
 5. A `row` rule that no longer passes ends the subscription with `chclosed` (`not_allowed`). A deleted row ends it with `chclosed` (`not_found`). A fault of the recheck ends it with `chclosed` and the code of the fault (`server_busy`, `storage`): the client must send `chsub` again (plan 2d-2, ruling P). The recheck runs after each commit that changes the rule's collection or a collection that its read rule reads; for `can: 'update'`, also a collection that the update rule reads (plan 2d-2, ruling O).
+6. A swap of the server code (a reload, or an operation) and the stop of a Rust package check each live subscription against the channel definitions now. A channel that is gone, or whose definition changed (a rule, `maxBytes`, `publishPerSecond`), ends the subscription with `chclosed` (`channel_changed`); a `chsub` that waits for its function rule gets an `error` with that code. A subscription whose channel has the same definition stays. The client can send `chsub` again, under the new rule (plan 2d-2, ruling AF). The check compares the kind of each rule, not the code of a function rule: a function rule whose code changed is the same definition.
 
 ### 9.3 Delivery
 
@@ -1001,6 +1002,7 @@ New codes. "JSON" means an `error` frame with the id, or the error of a `callRes
 | `too_many_channels` | JSON (`chsub`) | `channels.maxSubscriptions` |
 | `not_subscribed` | JSON (`chpub`) | The id is not a live channel subscription |
 | `message_too_large` | JSON (`chpub`) | `data` is larger than `maxBytes` |
+| `channel_changed` | JSON (`chclosed`; the `error` of a `chsub` whose function rule runs) | A swap or the stop of a Rust package took the channel away or changed its definition (9.2 step 6) |
 | `unknown_document` | Binary `closed`; Server | No document has the id |
 | `too_many_documents` | Binary `closed` | `yjs.maxDocumentsPerConnection` |
 | `read_only` | Binary `error` | The connection may read and not edit; updates are dropped |

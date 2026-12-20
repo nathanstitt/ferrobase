@@ -391,7 +391,8 @@ pub struct ChannelSubscription {
     pub channel: String,
     /// The key; `None` when the `chsub` had no `:`.
     pub key: Option<String>,
-    /// The definition of the channel at the `chsub`: its rules hold for the life of the subscription.
+    /// The definition of the channel at the `chsub`: its rules hold for the life of the subscription. When the service
+    /// gives another definition, or none, the subscription ends (`Hub::recheck_channel_defs`).
     pub def: ChannelDef,
     /// The serial of the subscription, unique in its connection: a queued message is for this serial only, never for a
     /// later subscription that took the same id.

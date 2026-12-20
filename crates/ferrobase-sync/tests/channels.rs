@@ -1184,3 +1184,43 @@ async fn the_ping_goes_before_a_ready_channel_queue() {
     let message = frames.last().cloned().flatten().unwrap_or_default();
     assert_eq!((&message["id"], &message["data"]), (&json!("h1"), &json!("queued")), "{message}");
 }
+
+/// R1 (plan 2d-2, ruling AF): the `close_stale` of a swap checks each channel subscription against the service now.
+/// `notes.talk` loses its `publish` rule and `notes.old` is gone: their subscriptions end with `chclosed` and
+/// `channel_changed`, and leave the hub's table. A `chsub` of `notes.slow` that waits for its function rule, whose rule
+/// changed, gets an `error` with that code. The twin: `notes.feed` has the same definition, so its subscription stays and
+/// gets the next message (published after one of the old `notes.talk`, which must not come); a new `chsub` of
+/// `notes.talk` passes and has the new rule.
+#[tokio::test]
+async fn a_changed_channel_closes_its_subscriptions() {
+    let channels = channels();
+    channels.define(talk("notes.talk", Some(ChannelRule::SignedIn)));
+    channels.define(channel("notes.old", ChannelRule::SignedIn));
+    channels.define(channel("notes.slow", ChannelRule::Function));
+    channels.answer("notes.slow", Ok(true));
+    let gate = channels.gate("notes.slow");
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    let mut alice = subscriber(&server, "alice", "h1", "notes.feed").await;
+    assert_eq!(subscribe(&mut alice, "h2", "notes.talk").await, ready("h2"));
+    assert_eq!(subscribe(&mut alice, "h3", "notes.old").await, ready("h3"));
+    alice.send(chsub("h4", "notes.slow")).await;
+    gate.wait_reached(1).await;
+    channels.define(talk("notes.talk", None));
+    channels.remove("notes.old");
+    channels.define(channel("notes.slow", ChannelRule::SignedIn));
+    server.hub.close_stale();
+    // The recheck comes before the socket in `serve`, so its frames come before the `pong` (a missing one fails at once).
+    alice.send(json!({"t": "ping"})).await;
+    assert_eq!(closed(&alice.next().await, "h2"), "channel_changed");
+    assert_eq!(closed(&alice.next().await, "h3"), "channel_changed");
+    assert_eq!(refusal(&alice.next().await, "h4"), "channel_changed");
+    assert_eq!(alice.next().await, json!({"t": "pong"}));
+    assert_eq!((server.hub.channel_links("notes.talk", None), server.hub.channel_links("notes.old", None)), (0, 0));
+    gate.open();
+    server.hub.publish("notes.talk", None, json!("old rule"), None, None);
+    server.hub.publish("notes.feed", None, json!("kept"), None, None);
+    assert_eq!(alice.next().await, chmsg("h1", json!("kept"), None, AT));
+    assert_eq!(subscribe(&mut alice, "h5", "notes.talk").await, ready("h5"));
+    alice.send(chpub("h5", json!("no"))).await;
+    assert_eq!(refusal(&answer_before_pong(&mut alice).await, "h5"), "not_allowed");
+}

@@ -115,7 +115,13 @@ async fn a_route_publishes_to_subscribers() {
     assert_eq!(answer, json!({ "ok": true }));
     let (message, _) = next_chmsg(&mut alice).await;
     assert_eq!((&message["id"], &message["data"], &message["from"]), (&json!("h1"), &json!({ "n": 1 }), &Value::Null), "{message}");
-    bob.expect_nothing_before_pong().await;
+    // The probe: a message of a key that only bob has goes through the same queue of bob's connection, after any message
+    // of k1 that went wrong. It is his next frame, so no message of k1 came.
+    bob.send(chsub("p1", "notes.news:probe")).await;
+    assert_eq!(bob.next().await, json!({ "t": "chready", "id": "p1" }), "a frame came before the chready of the probe");
+    assert_eq!(route_publish(&server.url, "notes.news:probe", &json!("probe")).await, json!({ "ok": true }));
+    let probe = bob.next().await;
+    assert_eq!((&probe["t"], &probe["id"], &probe["data"]), (&json!("chmsg"), &json!("p1"), &json!("probe")), "{probe}");
 }
 
 /// E2: a function rule of the app decides at `chsub`, on the binary: alice passes for the key of her own id, and is
@@ -175,10 +181,12 @@ async fn the_settings_reach_ready_and_the_bounds() {
 // The scene.
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// The text of `server/channels.ts` of the fixture without `notes.old`: the generation of E4 after the swap.
-const CHANNELS_WITHOUT_OLD: &str = "import { channels } from 'ferrobase:server'
+/// The text of `server/channels.ts` of the fixture after the swap of E4: `notes.news` is the same, `notes.old` is gone,
+/// and `notes.open` has no `publish` rule.
+const CHANNELS_AFTER_SWAP: &str = "import { channels } from 'ferrobase:server'
 channels.define('notes.news', { subscribe: 'signedIn' })
 channels.define('notes.mine', { subscribe: ({ user, key }) => key === user.id })
+channels.define('notes.open', { subscribe: 'signedIn' })
 ";
 
 fn pool_settings(route_calls: usize) -> PoolSettings {
@@ -274,16 +282,30 @@ async fn call_value(client: &mut Client, id: &str, name: &str, args: &Value) -> 
     (answer["value"].clone(), before)
 }
 
-/// E4: a swap that keeps a channel keeps its live subscriptions: a subscription of `notes.news` made before the swap
-/// gets a message that the new generation publishes. A `chsub` of `notes.old`, which the new generation does not have, is
-/// `unknown_channel`; the twin, a `chsub` of `notes.news` after the swap, passes.
+/// The code of the `chclosed` of `id`, after a check of the frame.
+fn chclosed_code(frame: &Value, id: &str) -> String {
+    assert_eq!((frame["t"].as_str(), frame["id"].as_str()), (Some("chclosed"), Some(id)), "{frame}");
+    frame["code"].as_str().unwrap_or_else(|| panic!("no code in {frame}")).to_string()
+}
+
+/// E4 (ruling AF): the swap of a reload (the pool swap, then `Hub::close_stale`) checks each live subscription against
+/// the new generation. `notes.old` is gone and `notes.open` lost its `publish` rule: their subscriptions end with
+/// `chclosed` and `channel_changed`, and a `chpub` of the closed id is `not_subscribed`. The twin: `notes.news` is the
+/// same, so its subscription stays and gets a message that the new generation publishes. After the swap a `chsub` of
+/// `notes.old` is `unknown_channel`, and a new `chsub` of `notes.open` passes and has the new rule (`not_allowed`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_swap_keeps_live_subscriptions() {
+async fn a_swap_closes_a_changed_channel_and_keeps_the_same_one() {
     let scene = Scene::usual().await;
     let mut alice = scene.alice().await;
     assert_eq!(subscribe(&mut alice, "h1", "notes.news:k").await, "chready");
     assert_eq!(subscribe(&mut alice, "h2", "notes.old:k").await, "chready", "the old generation has notes.old");
-    scene.swap_channels_to(CHANNELS_WITHOUT_OLD).await;
+    assert_eq!(subscribe(&mut alice, "h3", "notes.open:k").await, "chready");
+    scene.swap_channels_to(CHANNELS_AFTER_SWAP).await;
+    scene.built.server.hub.close_stale();
+    assert_eq!(chclosed_code(&alice.next().await, "h2"), "channel_changed");
+    assert_eq!(chclosed_code(&alice.next().await, "h3"), "channel_changed");
+    alice.send(json!({ "t": "chpub", "id": "h3", "data": "after" })).await;
+    assert_eq!(chsub_answer(&mut alice, "h3").await, "not_subscribed");
 
     // The publish goes out before the function answers, so the `chmsg` comes before the `callResult`.
     let (sent, before) = call_value(&mut alice, "c1", "notes.publish", &json!({ "channel": "notes.news:k", "data": { "n": 2 } })).await;
@@ -291,8 +313,10 @@ async fn a_swap_keeps_live_subscriptions() {
     let message = before.iter().find(|frame| frame["t"] == "chmsg").unwrap_or_else(|| panic!("no chmsg in {before:?}"));
     assert_eq!((&message["id"], &message["data"]), (&json!("h1"), &json!({ "n": 2 })), "{message}");
 
-    assert_eq!(subscribe(&mut alice, "h3", "notes.old:k2").await, "unknown_channel");
-    assert_eq!(subscribe(&mut alice, "h4", "notes.news:k2").await, "chready");
+    assert_eq!(subscribe(&mut alice, "h4", "notes.old:k2").await, "unknown_channel");
+    assert_eq!(subscribe(&mut alice, "h5", "notes.open:k").await, "chready");
+    alice.send(json!({ "t": "chpub", "id": "h5", "data": "no" })).await;
+    assert_eq!(chsub_answer(&mut alice, "h5").await, "not_allowed");
 }
 
 /// A function rule that cannot run (no place of the route class in the wait: `server_busy`) refuses: `not_allowed`, never

@@ -54,6 +54,8 @@ async fn guard<T>(what: &str, future: impl Future<Output = T>) -> T {
 struct Scene {
     server: TestServer,
     cx: Arc<PackageContext>,
+    /// The table of the Rust channels, linked to the hub as `serve` links it.
+    channels: RustChannels,
 }
 
 impl Scene {
@@ -81,12 +83,13 @@ impl Scene {
             )
             .with_channels(PackageChannels::new(name.clone(), publisher, &list)),
         );
-        let channels = RustChannels::default();
+        let channels = RustChannels::for_hub(&server.hub);
         channels.install(&name, &cx, list);
         let source: PoolSource = Arc::new(|| None);
-        let service = LiveChannels::new(source, server.authenticator.clone(), &RouteSettings::standard(call_limit)).with_rust(channels);
+        let service =
+            LiveChannels::new(source, server.authenticator.clone(), &RouteSettings::standard(call_limit)).with_rust(channels.clone());
         server.hub.attach_channels(Arc::new(service));
-        Scene { server, cx }
+        Scene { server, cx, channels }
     }
 
     /// The usual scene: a call limit that no test reaches.
@@ -238,8 +241,20 @@ async fn a_rule_that_swallows_the_refusal_still_refuses_a_user_who_is_gone() {
     assert_eq!(scene.rows(GATED_TITLE), 1, "the rule wrote for a user who stays");
 }
 
+/// Proves that no `chmsg` waits for the connection of `client`: it subscribes `probe` to `fbtest.feed:<probe>` (a key that
+/// only this call uses), the package publishes one message there, and the next frame must be that message. A wrong
+/// message in the queue of the connection comes before it: the queue keeps its order. A `ping` cannot prove this, as the
+/// socket arm of the connection answers it before the queue arm runs.
+async fn no_chmsg_before_probe(scene: &Scene, client: &mut Client, probe: &str) {
+    client.send(json!({ "t": "chsub", "id": probe, "channel": format!("fbtest.feed:{probe}") })).await;
+    assert_eq!(client.next().await, json!({ "t": "chready", "id": probe }), "a frame came before the chready of the probe");
+    assert_eq!(scene.refused("fbtest.feed", Some(probe), json!("probe")), None);
+    let frame = client.next().await;
+    assert_eq!((&frame["t"], &frame["id"], &frame["data"]), (&json!("chmsg"), &json!(probe), &json!("probe")), "{frame}");
+}
+
 /// V4: a client publishes to a Rust channel. Alice and bob subscribe to `fbtest.feed`; alice's `chpub` reaches bob with
-/// `from` alice's id, and alice gets no echo (a `ping` gets its `pong` first).
+/// `from` alice's id, and alice gets no echo (a probe message is her next frame).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn client_publishes_to_a_rust_channel() {
     let scene = Scene::usual().await;
@@ -250,7 +265,33 @@ async fn client_publishes_to_a_rust_channel() {
     alice.send(json!({ "t": "chpub", "id": "h1", "data": { "n": 1 } })).await;
     let (message, _) = next_chmsg(&mut bob).await;
     assert_eq!((&message["id"], &message["data"], &message["from"]), (&json!("b1"), &json!({ "n": 1 }), &json!(alice_id())), "{message}");
+    no_chmsg_before_probe(&scene, &mut alice, "p1").await;
+}
+
+/// V6 (plan 2d-2, ruling AF): the stop of a package (`RustChannels::remove`, as `RustRunning::stop_one` calls it) ends each
+/// open subscription of its channels with `chclosed` and `channel_changed`, and a new `chsub` is `unknown_channel`. The
+/// twin: the stop of another package changes no channel of `fbtest`, so the subscription stays and gets a publish.
+///
+/// The recheck comes before the socket in the connection's `select!`, so its frames come before the `pong` of a `ping`
+/// that the test sends after the stop. The test runs on one thread: the connection's task does not run between the stop and
+/// the `ping`, so at its next turn both are ready and the arm order alone decides.
+#[tokio::test]
+async fn a_package_stop_closes_its_channel_subscriptions() {
+    let scene = Scene::usual().await;
+    let mut alice = scene.connect("alice").await;
+    assert_eq!(subscribe(&mut alice, "h1", "fbtest.feed").await, "chready");
+    scene.channels.remove("other");
     alice.expect_nothing_before_pong().await;
+    assert_eq!(scene.refused("fbtest.feed", None, json!("kept")), None);
+    let message = alice.next().await;
+    assert_eq!((&message["t"], &message["id"], &message["data"]), (&json!("chmsg"), &json!("h1"), &json!("kept")), "{message}");
+
+    scene.channels.remove("fbtest");
+    alice.send(json!({ "t": "ping" })).await;
+    let closed = alice.next().await;
+    assert_eq!((&closed["t"], &closed["id"], &closed["code"]), (&json!("chclosed"), &json!("h1"), &json!("channel_changed")), "{closed}");
+    assert_eq!(alice.next().await, json!({ "t": "pong" }));
+    assert_eq!(subscribe(&mut alice, "h2", "fbtest.feed").await, "unknown_channel");
 }
 
 /// V5: the refusals of `PackageChannels::publish` (ruling 18), with the codes of `channels.publish` of JS: an unknown

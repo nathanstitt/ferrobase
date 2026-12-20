@@ -143,6 +143,27 @@ describe('channel() on a fake socket', () => {
         expect(reports).toEqual([])
     })
 
+    it('channel_changed_calls_on_close', async () => {
+        const { connection, socket } = openReady()
+        const live = recorder()
+        const handle = connection.channel('notes.feed', 'k1', live.handlers)
+        const waiting = recorder()
+        connection.channel('notes.slow', null, waiting.handlers)
+        const [first, second] = framesOf(socket(0), 'chsub').map((frame) => frame.id ?? '')
+        socket(0).receive({ t: 'chready', id: first })
+        // A swap ended the live subscription, and refused the one whose function rule still ran.
+        socket(0).receive({ t: 'chclosed', id: first, code: 'channel_changed', message: 'the definition of the channel changed' })
+        socket(0).receive({ t: 'error', id: second, code: 'channel_changed', message: 'the definition of the channel changed' })
+        expect(live.closes.map((error) => error.code)).toEqual(['channel_changed'])
+        expect(waiting.closes.map((error) => error.code)).toEqual(['channel_changed'])
+        expect(live.events).toEqual(['ready'])
+        expect(waiting.events).toEqual([])
+        // The handle ended: a publish is refused and sends nothing.
+        expect(await settle(handle.publish('after'))).toBe('not_subscribed')
+        expect(framesOf(socket(0), 'chpub')).toEqual([])
+        expect(reports).toEqual([])
+    })
+
     it('publish_rejects_with_the_server_code', async () => {
         const { connection, socket } = openReady()
         const seen = recorder()
@@ -296,8 +317,14 @@ describe('channel() against the real server', () => {
         const toAlice = alice.next()
         await bob.handle.publish('hello alice')
         expect((await toAlice).data).toBe('hello alice')
-        // No echo: each one got only the message of the other.
+        // The probe: a later message of alice goes through the same queue of bob's connection, behind an echo of bob's own
+        // message. When the probe has come, such an echo would have come before it. Alice needs no probe: an echo of her
+        // message would have come before 'hello alice'.
+        const probe = bob.next()
+        await alice.handle.publish('probe')
+        expect((await probe).data).toBe('probe')
+        // No echo: each one got only the messages of the other.
         expect(alice.messages.map((each) => each.data)).toEqual(['hello alice'])
-        expect(bob.messages.map((each) => each.data)).toEqual([{ text: 'hello bob' }])
+        expect(bob.messages.map((each) => each.data)).toEqual([{ text: 'hello bob' }, 'probe'])
     })
 })
