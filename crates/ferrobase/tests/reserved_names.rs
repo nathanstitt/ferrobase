@@ -30,14 +30,20 @@ fn core_tables() -> Vec<String> {
         .unwrap()
         .collect::<Result<Vec<String>, _>>()
         .unwrap();
-    drop(server);
-    // A package of the example app has `_` tables too (its search tables, `_<package>_<collection>:fts`): they are not
-    // tables of the core, and the name of a package is not reserved.
-    let packages: Vec<String> = std::fs::read_dir(Path::new(common::EXAMPLE).join("packages"))
+    // A package that the start installed has `_` tables too (the search tables of a JS package,
+    // `_<package>_<collection>:fts`, and the tables of a Rust package such as `_dav_copies`): they are not tables of the
+    // core, and the name of a package is not reserved. `_packages` holds each installed package, of each kind.
+    let packages = conn
+        .prepare("SELECT name FROM _packages ORDER BY name")
         .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    assert!(!packages.is_empty());
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<String>, _>>()
+        .unwrap();
+    drop(conn);
+    drop(server);
+    assert!(packages.iter().any(|package| package == "notes"), "{packages:?}");
+    assert!(packages.iter().any(|package| package == "dav"), "the example installs the Rust package dav: {packages:?}");
     tables.into_iter().filter(|table| !packages.iter().any(|package| table.starts_with(&format!("_{package}_")))).collect()
 }
 

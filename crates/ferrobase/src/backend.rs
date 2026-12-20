@@ -1712,13 +1712,19 @@ mod tests {
     /// the field module, so a change of the fields of a schema needs it.
     async fn write_types(app: &Path) {
         // No data directory: no operator rows.
-        crate::types_command::write_types(&App::load(app, &[], RustPackages::default()).await.unwrap()).unwrap();
+        crate::types_command::write_types(&App::load(app, &[], compiled_in()).await.unwrap()).unwrap();
+    }
+
+    /// The Rust packages of this binary, as a start of the product gives them: the example has peers on them (`drive`
+    /// needs `dav`).
+    fn compiled_in() -> RustPackages {
+        crate::rust_packages::compiled_in().unwrap()
     }
 
     /// The inputs of [`BackendInputs::load`] with no manager roles. These tests make their data directories fresh, so
     /// they hold no operator rows.
     async fn load(app: &Path) -> anyhow::Result<BackendInputs> {
-        BackendInputs::load(app, &[], RustPackages::default(), Arc::default(), &[], None).await
+        BackendInputs::load(app, &[], compiled_in(), Arc::default(), &[], None).await
     }
 
     /// The auth inputs of a backend on `data`: a public URL on localhost and a master key from the environment, so that
