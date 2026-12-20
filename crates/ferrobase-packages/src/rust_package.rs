@@ -532,6 +532,9 @@ pub trait RustPackage: Send + Sync + 'static {
     /// The typed handles that this package gives to other packages (ruling 14), for [`PackagePool::handle`]. The binary
     /// calls it one time, after a successful `start`, with the context of that start; it removes the handles before the
     /// package stops. The default gives none.
+    ///
+    /// A call of a handle can still come after the stop of this package: another package can hold a stale `Arc`, or a
+    /// call can be in flight at the stop. A giver must refuse or ignore work after its own stop.
     fn handles(&self, _cx: &Arc<PackageContext>) -> PackageHandles {
         PackageHandles::default()
     }

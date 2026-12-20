@@ -47,20 +47,9 @@ impl HandleTable {
         self.packages.write().unwrap_or_else(PoisonError::into_inner).remove(package).is_some()
     }
 
-    /// Removes the handles of each package (each package stops).
-    pub fn clear(&self) {
-        self.packages.write().unwrap_or_else(PoisonError::into_inner).clear();
-    }
-
     /// The value of the type `T` that `package` gives, `None` when `package` has no entry or gives no such value.
     #[must_use]
     pub fn get<T: ?Sized + Send + Sync + 'static>(&self, package: &str) -> Option<Arc<T>> {
         self.packages.read().unwrap_or_else(PoisonError::into_inner).get(package)?.get::<T>()
-    }
-
-    /// True when `package` has an entry.
-    #[must_use]
-    pub fn contains(&self, package: &str) -> bool {
-        self.packages.read().unwrap_or_else(PoisonError::into_inner).contains_key(package)
     }
 }

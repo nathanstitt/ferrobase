@@ -688,12 +688,21 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
     let mut handles: Vec<(PackageName, PackageHandle)> = Vec::new();
     // Ruling 14: an entry only for a package that started; an inactive package and one that failed have none.
     let peers = HandleTable::default();
+    // Each state is decided before any package starts: a stored secret that cannot be read then stops the start with no
+    // package to stop.
+    let mut decided = Vec::new();
+    for package in &app.packages {
+        if let Some(rust) = package.rust() {
+            decided.push(PackageState::of(&package.name, missing_of(rust.decl(), layers, registry, auth)?));
+        }
+    }
+    let mut decided = decided.into_iter();
     for package in &app.packages {
         let Some(rust) = package.rust() else { continue };
         let decl = rust.decl();
         // Active or inactive: the claim of an inactive package answers 503 `package_inactive` (ruling 9).
         claimers.push((package.name.to_string(), rust.clone()));
-        let state = PackageState::of(&package.name, missing_of(decl, layers, registry, auth)?);
+        let Some(state) = decided.next() else { bail!("the state of the package {} was not decided", package.name) };
         tracing::info!(
             event = "package_state",
             package = %package.name,
@@ -1306,6 +1315,85 @@ mod tests {
 
         running.stop().await;
         assert_eq!(name("zzprobe"), None, "no entry after the stop");
+    }
+
+    /// A package that records its start and gives no service.
+    struct Starter {
+        decl: &'static PackageDecl,
+        starts: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl RustPackage for Starter {
+        fn decl(&self) -> &'static PackageDecl {
+            self.decl
+        }
+
+        fn router(&self, _cx: &Arc<PackageContext>) -> axum::Router {
+            axum::Router::new()
+        }
+
+        fn start(&self, _cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+            self.starts.lock().unwrap().push(self.decl.name);
+            Box::pin(async { Ok(PackageHandle::none()) })
+        }
+    }
+
+    /// A package with a required secret. The test auth service does not know its key, so the read of the secret fails.
+    const SECRET_PROBE: PackageDecl = PackageDecl {
+        secrets: &[ferrobase_packages::rust::KeyDecl {
+            key: "token",
+            key_type: ferrobase_packages::manifest::ConfigType::String,
+            default: None,
+            description: "A secret whose read fails in the test",
+        }],
+        required: &["token"],
+        ..decl("zzsecret", &[])
+    };
+
+    /// Starts each package of `decls` as a `Starter`, in this order; gives the result and the starts.
+    async fn start_starters(decls: &[&'static PackageDecl]) -> (anyhow::Result<RustRunning>, Vec<&'static str>) {
+        let starts: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let packages = decls.iter().map(|decl| Arc::new(Starter { decl, starts: starts.clone() }) as Arc<dyn RustPackage>).collect();
+        let (_dir, app) = app_of(packages).await;
+        let auth = TestAuth::start(SettingsPatch::default()).await;
+        let (layers, registry, config) = (Layers::default(), Registry::new([]).unwrap(), PackageConfig::default());
+        let result = start_rust_packages(RustStart {
+            app: &app,
+            layers: &layers,
+            registry: &registry,
+            auth: auth.auth(),
+            database: auth.database(),
+            pool: Arc::new(|| None),
+            config: &config,
+            secrets: Arc::new(NoSecrets),
+            listeners: BTreeMap::new(),
+            code: Arc::new(|| None),
+            files: None,
+            tls: None,
+            push: None,
+            throttle: Arc::new(AdmitAll),
+            functions: RustFunctions::default(),
+            channels: RustChannels::default(),
+            publisher: Arc::new(NoPublisher),
+        })
+        .await;
+        let started = starts.lock().unwrap().clone();
+        (result, started)
+    }
+
+    /// A stored secret of a later package that cannot be read stops the start before any package starts: no package runs
+    /// with no stop, and none has an entry in the handle table. The twin: with no such package, each package starts.
+    #[tokio::test]
+    async fn a_failed_read_of_a_secret_starts_no_package() {
+        let (result, started) = start_starters(&[&FIRST, &SECRET_PROBE]).await;
+        let text = format!("{:#}", result.err().expect("the start fails"));
+        assert!(text.contains("pkg.zzsecret.token") && text.contains("cannot be read"), "{text}");
+        assert!(started.is_empty(), "no package started: {started:?}");
+
+        let (result, started) = start_starters(&[&FIRST, &LAST]).await;
+        let running = result.expect("both start");
+        assert_eq!(started, ["aaprobe", "zzprobe"], "each package starts");
+        running.stop().await;
     }
 
     const API: PackageDecl = decl("apix", &["/api/x"]);
