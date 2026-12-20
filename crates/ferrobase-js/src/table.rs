@@ -5,7 +5,8 @@ use ferrobase_data::{CollectionName, HookTable, Operation, PackageAccess, Packag
 use serde_json::Value;
 
 use crate::channels::{
-    ChannelEntry, ChannelRuleOf, ChannelRuleSpec, MAX_CHANNEL_MESSAGE_BYTES, MAX_CHANNEL_PUBLISH_PER_SECOND, RowCan, RuleUse,
+    ChannelEntry, ChannelRuleOf, ChannelRuleSpec, MAX_CHANNEL_MESSAGE_BYTES, MAX_CHANNEL_PUBLISH_PER_SECOND, RowAddressFault, RowCan,
+    RuleUse, check_row_address,
 };
 use crate::error::RegistryRefusal;
 use crate::error::escape_control;
@@ -1105,23 +1106,22 @@ fn channel_rule_spec(context: &ChannelCheck<'_>, use_of: RuleUse, value: &Value)
     let Some(address) = object.get("row").and_then(Value::as_str) else {
         return Err(refuse(format!("{function}: the `row` of {what} is not a text"), position));
     };
-    let parsed = CollectionName::parse(address).ok();
-    let missing = || refuse(format!("{function}: the collection `{}` of {what} does not exist in the schema", shown(address)), position);
-    if parsed.as_ref().and_then(CollectionName::package).is_some_and(|owner| !access.is_installed(owner.as_str())) {
-        return Err(missing());
-    }
     // As for a hook: a package learns nothing about a collection that it cannot address, not even that it does not exist.
-    if let Some(collection) = &parsed
-        && !access.can_address(&raw.package, collection.package())
-    {
-        return Err(refuse_with(
-            "collection_not_a_peer",
-            format!("{function}: {what} names {}, a collection of a package that is not a peer of {}", shown(address), raw.package),
-            position,
-        ));
-    }
-    let Some(collection) = parsed.filter(|collection| schema.collections.contains_key(collection)) else {
-        return Err(missing());
+    let collection = match check_row_address(&raw.package, address, schema, access) {
+        Ok(collection) => collection,
+        Err(RowAddressFault::Missing) => {
+            return Err(refuse(
+                format!("{function}: the collection `{}` of {what} does not exist in the schema", shown(address)),
+                position,
+            ));
+        }
+        Err(RowAddressFault::NotAPeer) => {
+            return Err(refuse_with(
+                "collection_not_a_peer",
+                format!("{function}: {what} names {}, a collection of a package that is not a peer of {}", shown(address), raw.package),
+                position,
+            ));
+        }
     };
     let can = match object.get("can").and_then(Value::as_str) {
         Some("read") => RowCan::Read,

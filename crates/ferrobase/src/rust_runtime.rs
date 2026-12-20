@@ -330,7 +330,8 @@ pub struct RustRunning {
 impl RustRunning {
     /// Stops the services of the package `name` (plan 4c, ruling 7: a live uninstall stops them before the backup) and
     /// logs `package_stopped`. False when the package has no started services. A package that stopped has no function and
-    /// no channel: a call of it is `unknown_function`, and a `chsub` of its channel is `unknown_channel`.
+    /// no channel for a new request: a call of it is `unknown_function`, and a new `chsub` of its channel is
+    /// `unknown_channel`. A channel subscription that exists keeps its definition, as after a swap.
     pub async fn stop_one(&self, name: &PackageName) -> bool {
         let handle = {
             let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);

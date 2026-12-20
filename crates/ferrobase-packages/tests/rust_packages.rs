@@ -515,6 +515,8 @@ fn bad_channel_declarations_stop_the_start() {
     assert_eq!(peer.code, "collection_not_a_peer", "{}", peer.message);
 
     assert_eq!(refused_channels(&[channel("other.feed", None, None)]), Some("channel_name_package"));
+    // As `channels.define`: the form of the short part is checked before its package.
+    assert_eq!(refused_channels(&[channel("other.Bad", None, None)]), Some("registration"), "a bad short part of another package");
     assert_eq!(refused_channels(&[channel("fbtest.feed", None, None)]), Some("registration"), "the name is the short name");
     assert_eq!(refused_channels(&[channel("Feed", None, None)]), Some("registration"));
     assert_eq!(refused_channels(&[channel("", None, None)]), Some("registration"));

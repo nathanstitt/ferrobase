@@ -362,7 +362,11 @@ async fn a_rust_publish_after_a_write() {
     assert_eq!(post_feed(&active.url, &id).await, json!({ "id": id }));
     let (message, before) = next_chmsg(&mut alice).await;
     assert_eq!((&message["id"], &message["data"], &message["from"]), (&json!("h1"), &json!({ "id": id }), &Value::Null), "{message}");
+    // The commit before the message is the commit of the write: it carries the seq of the change of the row, and comes
+    // after that change.
     let change = before.iter().position(|frame| frame["t"] == "change" && frame.to_string().contains(&id));
-    let commit = before.iter().position(|frame| frame["t"] == "commit");
+    let seq = change.map(|at| before[at]["seq"].clone());
+    let commit = before.iter().position(|frame| frame["t"] == "commit" && seq.as_ref().is_some_and(|seq| &frame["seq"] == seq));
     assert!(change.is_some() && commit.is_some(), "the change and the commit of the write came before the message: {before:?}");
+    assert!(change < commit, "the change of the row comes before its commit: {before:?}");
 }

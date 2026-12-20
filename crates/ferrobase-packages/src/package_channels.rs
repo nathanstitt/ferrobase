@@ -9,8 +9,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use ferrobase_data::{CollectionName, PackageAccess, PackageName, Schema, User, is_ulid};
-use ferrobase_js::channels::{MAX_CHANNEL_KEY_BYTES, MAX_CHANNEL_MESSAGE_BYTES, MAX_CHANNEL_PUBLISH_PER_SECOND, RowCan};
+use ferrobase_data::{PackageAccess, PackageName, Schema, User};
+use ferrobase_js::channels::{
+    MAX_CHANNEL_MESSAGE_BYTES, MAX_CHANNEL_PUBLISH_PER_SECOND, RowAddressFault, RowCan, check_publish_bounds, check_row_address,
+};
 use ferrobase_js::rpc::{MAX_FUNCTION_NAME_CHARS, function_name_ok};
 use serde_json::Value;
 
@@ -162,12 +164,6 @@ fn refusal(code: &'static str, message: String) -> PackageError {
     PackageError { code, message }
 }
 
-/// Whether `key` is a valid key: 1 to [`MAX_CHANNEL_KEY_BYTES`] bytes, with no control character and no U+2028 or U+2029.
-/// The twin of the check of a `chsub` and of `channels.publish` of JS.
-fn channel_key_ok(key: &str) -> bool {
-    !key.is_empty() && key.len() <= MAX_CHANNEL_KEY_BYTES && !key.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
-}
-
 impl PackageChannels {
     /// For the binary: the handle of the package `package` with its checked channels `channels`, over `publisher`.
     #[must_use]
@@ -204,24 +200,9 @@ impl PackageChannels {
         let Some(bounds) = self.channels.get(short) else {
             return Err(refusal("unknown_channel", format!("the package {package} defines no channel {channel}")));
         };
-        if key.is_some_and(|key| !channel_key_ok(key)) {
-            return Err(refusal(
-                "invalid_channel_key",
-                format!("a channel key has 1 to {MAX_CHANNEL_KEY_BYTES} bytes and no control character, U+2028 or U+2029"),
-            ));
-        }
-        if bounds.row_key && !key.is_some_and(is_ulid) {
-            return Err(refusal("invalid_channel_key", format!("the key of the channel {channel} is a row id")));
-        }
-        let max_bytes = bounds.max_bytes.unwrap_or_else(|| self.publisher.max_message_bytes());
-        // A `Value` always serializes; a failure counts as too large.
-        let bytes = serde_json::to_vec(&data).map_or(usize::MAX, |text| text.len());
-        if bytes > max_bytes {
-            return Err(refusal(
-                "message_too_large",
-                format!("the data of a message of the channel {channel} has at most {max_bytes} bytes of JSON text"),
-            ));
-        }
+        // The same key and size checks as `channels.publish` of JS.
+        let bounds = (bounds.row_key, bounds.max_bytes, self.publisher.max_message_bytes());
+        check_publish_bounds(channel, bounds, key, &data).map_err(|fault| refusal(fault.code, fault.message))?;
         self.publisher.publish(channel, key, data);
         Ok(())
     }
@@ -244,23 +225,29 @@ pub fn check_channels(package: &str, channels: &[RustChannel], schema: &Schema, 
         PackageName::parse(package).map_err(|error| refusal(REGISTRATION, format!("the package name {package} is not valid: {error}")))?;
     for channel in channels {
         let name = channel.name;
-        if let Some((owner, _)) = name.split_once('.')
-            && owner != package
-        {
-            return Err(refusal(
-                "channel_name_package",
-                format!(
-                    "the channel `{name}` of the package {package} must not start with `{owner}.`: the full name is `{package}.<name>`"
-                ),
-            ));
-        }
-        if !function_name_ok(name) {
-            return Err(refusal(
+        let invalid = || {
+            refusal(
                 REGISTRATION,
                 format!(
                     "the channel `{name}` of the package {package} has no valid name: 1 to {MAX_FUNCTION_NAME_CHARS} characters of `[a-z][a-zA-Z0-9]*`, with no package part"
                 ),
-            ));
+            )
+        };
+        // The order of `channels.define`: the form of the short part first, then its package.
+        let (owner, short) = name.split_once('.').map_or((None, name), |(owner, short)| (Some(owner), short));
+        if !function_name_ok(short) {
+            return Err(invalid());
+        }
+        if let Some(owner) = owner {
+            if owner != package {
+                return Err(refusal(
+                    "channel_name_package",
+                    format!(
+                        "the channel `{name}` of the package {package} must not start with `{owner}.`: the full name is `{package}.<name>`"
+                    ),
+                ));
+            }
+            return Err(invalid());
         }
         if !seen.insert(name) {
             return Err(refusal("channel_name_taken", format!("the package {package} defines the channel `{package}.{name}` twice")));
@@ -286,8 +273,7 @@ pub fn check_channels(package: &str, channels: &[RustChannel], schema: &Schema, 
     Ok(())
 }
 
-/// The collection of a row rule: a collection of `schema` that `package` can address. As for a JS rule, a package learns
-/// nothing about a collection that it cannot address, not even that it does not exist.
+/// The collection of a row rule: the check of `channels.define` of JS ([`check_row_address`]), with the codes of the start.
 fn check_row_collection(
     package: &PackageName,
     channel: &str,
@@ -295,21 +281,14 @@ fn check_row_collection(
     schema: &Schema,
     access: &PackageAccess,
 ) -> Result<(), PackageError> {
-    let missing = || refusal(REGISTRATION, format!("the collection `{address}` of a row rule of `{channel}` does not exist in the schema"));
-    let parsed = CollectionName::parse(address).ok();
-    if parsed.as_ref().and_then(CollectionName::package).is_some_and(|owner| !access.is_installed(owner.as_str())) {
-        return Err(missing());
-    }
-    if let Some(collection) = &parsed
-        && !access.can_address(package, collection.package())
-    {
-        return Err(refusal(
+    match check_row_address(package, address, schema, access) {
+        Ok(_) => Ok(()),
+        Err(RowAddressFault::Missing) => {
+            Err(refusal(REGISTRATION, format!("the collection `{address}` of a row rule of `{channel}` does not exist in the schema")))
+        }
+        Err(RowAddressFault::NotAPeer) => Err(refusal(
             "collection_not_a_peer",
             format!("a row rule of `{channel}` names {address}, a collection of a package that is not a peer of {package}"),
-        ));
-    }
-    match parsed {
-        Some(collection) if schema.collections.contains_key(&collection) => Ok(()),
-        _ => Err(missing()),
+        )),
     }
 }

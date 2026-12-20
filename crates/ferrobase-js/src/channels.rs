@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use ferrobase_data::{CheckOperation, CollectionName, DbError, Origin, PackageName, is_ulid};
+use ferrobase_data::{CheckOperation, CollectionName, DbError, Origin, PackageAccess, PackageName, Schema, is_ulid};
 use serde_json::json;
 
 use crate::pool::Pool;
@@ -147,8 +147,86 @@ pub const MAX_CHANNEL_KEY_BYTES: usize = 128;
 
 /// Whether `key` (the text after the first `:`) is a valid key: 1 to [`MAX_CHANNEL_KEY_BYTES`] bytes, with no control
 /// character and no U+2028 or U+2029. The twin of the check of a `chsub` (`ferrobase_sync`, `channel_key_ok`).
-fn channel_key_ok(key: &str) -> bool {
+/// A Rust package (`ferrobase_packages::package_channels`) uses this check too, so both kinds of package have one rule.
+#[must_use]
+pub fn channel_key_ok(key: &str) -> bool {
     !key.is_empty() && key.len() <= MAX_CHANNEL_KEY_BYTES && !key.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
+}
+
+/// A refusal of a server publish: its code and a message with no prefix of the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishRefusal {
+    /// `invalid_channel_key` or `message_too_large`.
+    pub code: &'static str,
+    /// What is wrong.
+    pub message: String,
+}
+
+/// The checks of a server publish to the channel `name` (with no key) whose subscribe rule is a row rule when `row_key`,
+/// shared by `channels.publish` of JS and the publish of a Rust package: the key fits the rules of a `chsub`
+/// (`invalid_channel_key`; a channel with a row rule takes a row id), and the JSON text of `data` fits `max_bytes`, else
+/// `default_max` (`message_too_large`).
+///
+/// # Errors
+/// [`PublishRefusal`] with one of the codes above.
+pub fn check_publish_bounds(
+    name: &str,
+    (row_key, max_bytes, default_max): (bool, Option<usize>, usize),
+    key: Option<&str>,
+    data: &serde_json::Value,
+) -> Result<(), PublishRefusal> {
+    if key.is_some_and(|key| !channel_key_ok(key)) {
+        return Err(PublishRefusal {
+            code: "invalid_channel_key",
+            message: format!("a channel key has 1 to {MAX_CHANNEL_KEY_BYTES} bytes and no control character"),
+        });
+    }
+    if row_key && !key.is_some_and(is_ulid) {
+        return Err(PublishRefusal { code: "invalid_channel_key", message: format!("the key of the channel {name} is a row id") });
+    }
+    let max_bytes = max_bytes.unwrap_or(default_max);
+    // A `Value` always serializes; a failure counts as too large.
+    let bytes = serde_json::to_vec(data).map_or(usize::MAX, |text| text.len());
+    if bytes > max_bytes {
+        return Err(PublishRefusal {
+            code: "message_too_large",
+            message: format!("the data of a message of the channel {name} has at most {max_bytes} bytes of JSON text"),
+        });
+    }
+    Ok(())
+}
+
+/// Why the address of a row rule is refused ([`check_row_address`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAddressFault {
+    /// The address does not parse, names a package that is not installed, or names no collection of the schema.
+    Missing,
+    /// The collection is of an installed package that is not a peer of the package of the channel.
+    NotAPeer,
+}
+
+/// The collection of a row rule of a channel of `package`: a collection of `schema` that `package` can address. Shared by
+/// `channels.define` of JS and the start check of a Rust package. A package learns nothing about a collection that it
+/// cannot address, not even that it does not exist: a package that is not installed is `Missing` before the peer check.
+///
+/// # Errors
+/// [`RowAddressFault`].
+pub fn check_row_address(
+    package: &PackageName,
+    address: &str,
+    schema: &Schema,
+    access: &PackageAccess,
+) -> Result<CollectionName, RowAddressFault> {
+    let parsed = CollectionName::parse(address).ok();
+    if parsed.as_ref().and_then(CollectionName::package).is_some_and(|owner| !access.is_installed(owner.as_str())) {
+        return Err(RowAddressFault::Missing);
+    }
+    if let Some(collection) = &parsed
+        && !access.can_address(package, collection.package())
+    {
+        return Err(RowAddressFault::NotAPeer);
+    }
+    parsed.filter(|collection| schema.collections.contains_key(collection)).ok_or(RowAddressFault::Missing)
 }
 
 fn refusal(code: &'static str, message: String) -> DbError {
@@ -182,24 +260,9 @@ pub(crate) fn check_publish(
             ),
         ));
     }
-    if key.is_some_and(|key| !channel_key_ok(key)) {
-        return Err(refusal(
-            "invalid_channel_key",
-            format!("channels.publish: a channel key has 1 to {MAX_CHANNEL_KEY_BYTES} bytes and no control character"),
-        ));
-    }
-    if matches!(entry.subscribe, ChannelRuleSpec::Row { .. }) && !key.is_some_and(is_ulid) {
-        return Err(refusal("invalid_channel_key", format!("channels.publish: the key of the channel {name} is a row id")));
-    }
-    let max_bytes = entry.max_bytes.unwrap_or(default_max);
-    // A `Value` always serializes; a failure counts as too large.
-    let bytes = serde_json::to_vec(data).map_or(usize::MAX, |text| text.len());
-    if bytes > max_bytes {
-        return Err(refusal(
-            "message_too_large",
-            format!("channels.publish: the data of a message of the channel {name} has at most {max_bytes} bytes of JSON text"),
-        ));
-    }
+    let row_key = matches!(entry.subscribe, ChannelRuleSpec::Row { .. });
+    check_publish_bounds(name, (row_key, entry.max_bytes, default_max), key, data)
+        .map_err(|fault| refusal(fault.code, format!("channels.publish: {}", fault.message)))?;
     Ok((name.to_string(), key.map(str::to_string)))
 }
 
