@@ -80,11 +80,11 @@ axum = { version = "0.8", features = ["ws"] }
 tempfile = "3"
 # The document converter of `ferrobase-convert`, from its git source at one commit. Only `ferrobase-convert` and the
 # tests of `ferrobase` name these crates. When a `deny.toml` is added, it must list the source in `[sources] allow-git`.
-omnidoc = { git = "https://github.com/nathanstitt/omnidoc", rev = "e730bc8f126462ec6586ca3baec72d0440fd51e3" }
-omnidoc-docx = { git = "https://github.com/nathanstitt/omnidoc", rev = "e730bc8f126462ec6586ca3baec72d0440fd51e3" }
-omnidoc-xlsx = { git = "https://github.com/nathanstitt/omnidoc", rev = "e730bc8f126462ec6586ca3baec72d0440fd51e3" }
+omnidoc = { git = "https://github.com/nathanstitt/omnidoc", rev = "95d2972411061d3ce15209ec3fba8be15a0b155b" }
+omnidoc-docx = { git = "https://github.com/nathanstitt/omnidoc", rev = "95d2972411061d3ce15209ec3fba8be15a0b155b" }
+omnidoc-xlsx = { git = "https://github.com/nathanstitt/omnidoc", rev = "95d2972411061d3ce15209ec3fba8be15a0b155b" }
 # The ZIP writer of omnidoc: the tests of `ferrobase` make a zip bomb with it (the workspace has no other zip writer).
-omnidoc-zip = { git = "https://github.com/nathanstitt/omnidoc", rev = "e730bc8f126462ec6586ca3baec72d0440fd51e3" }
+omnidoc-zip = { git = "https://github.com/nathanstitt/omnidoc", rev = "95d2972411061d3ce15209ec3fba8be15a0b155b" }
 ferrobase-convert = { path = "crates/ferrobase-convert" }
 # The network filter of the convert worker (Linux only). `libc` gives the syscall numbers of the filter, as constants.
 # Pinned: `sandbox::refuse_x32` inserts instructions into the program that this version builds, so it depends on the
