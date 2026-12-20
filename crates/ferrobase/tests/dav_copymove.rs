@@ -466,3 +466,156 @@ fn the_hook_of_the_target_runs() {
     assert_eq!(rows[&dav.seeded.file_a]["parent"], Value::from(dav.seeded.shared_folder.as_str()), "the refused MOVE moves nothing");
     assert!(rows.values().any(|row| row["name"] == "Shared2"));
 }
+
+/// The staging mark of a COPY that is not done (fix round 1, I1): 1 ms after the epoch.
+const STAGING_MARK: i64 = 1;
+
+/// The id of the row named `name` in `rows` whose parent is `parent`.
+fn child_named(rows: &BTreeMap<String, Value>, parent: &str, name: &str) -> String {
+    let found = rows.values().find(|row| row["name"] == name && row["parent"] == parent);
+    found.and_then(|row| row["id"].as_str()).unwrap_or_else(|| panic!("no {name} below {parent}")).to_string()
+}
+
+/// Fix round 1, I1 (b): the server stops in the middle of a COPY (2 steps). Each staged row has the staging mark (1 ms
+/// after the epoch). Ann's web restore of the copy root (a sync write of `trashed_at: null`) is refused by the app
+/// (`dav_copy_in_progress`), and the root stays hidden. A row that Ann adds in `Documents` meanwhile stays after the next
+/// start, and the staged rows go.
+#[test]
+fn a_web_restore_in_the_middle_of_a_copy_is_refused() {
+    let dav = DavApp::start_env(|_| {}, &[(COPY_STEPS, "2")]);
+    let ann = dav.seeded.ann.clone();
+    insert_big_tree(&dav);
+    let before: BTreeSet<String> = rows_by_id(&dav, &ann).into_keys().collect();
+    let answer =
+        send_to(&dav.client(ANN), "COPY", &format!("/dav/files/{ann}/drive/big/"), &format!("/dav/files/{ann}/drive/big-copy/"), &[]);
+    assert_eq!(answer.status, 503, "{}", shown(&answer));
+    let rows = rows_by_id(&dav, &ann);
+    let staged: Vec<&Value> = rows.iter().filter(|(id, _)| !before.contains(*id)).map(|(_, row)| row).collect();
+    assert!(!staged.is_empty() && staged.iter().all(|row| row["trashed_at"] == STAGING_MARK), "{staged:?}");
+    let root = rows.values().find(|row| row["name"] == "big-copy").and_then(|row| row["id"].as_str()).unwrap().to_string();
+    let ops = json!([{ "op": "update", "collection": "drive/items", "id": root, "set": { "trashed_at": null } }]);
+    let answer = dav.sync_write(&ann, ops);
+    assert!(answer.to_string().contains("dav_copy_in_progress"), "the restore is refused: {answer}");
+    assert_eq!(rows_by_id(&dav, &ann)[&root]["trashed_at"], STAGING_MARK, "the root stays hidden");
+    insert_rows(&dav, &ann, vec![row_of(&ann, "mine.txt", Some(&dav.seeded.ann_root), false)]);
+
+    let dav = dav.restart(&[]);
+    let rows = dav.sync_rows_until(&ann, "drive/items", |rows| !rows.contains_key(&root));
+    assert!(rows.keys().all(|id| before.contains(id) || *id == test_id("mine.txt")), "only the staged rows go");
+    assert!(rows.contains_key(&test_id("mine.txt")), "the row that Ann added stays");
+}
+
+/// Fix round 1, I1 (a): on a copy whose app lets a user change the staging mark (the guard of the example is gone), the
+/// server stops after each row of a COPY of 250 rows landed (7 steps). Ann puts the copied file `b-0` in the trash on its
+/// own (another mark). After the next start the roll back deletes each other staged row (129 files, and `big-sub` with
+/// its 118 rows) and keeps `b-0` (it lost the staging mark), and so the copy root, which holds it. A walk that took each
+/// row would delete `b-0` with the files of the root before it reads `big-sub`, so the state of two copied rows never
+/// comes.
+#[test]
+fn a_roll_back_keeps_the_rows_that_lost_the_staging_mark() {
+    let dav = DavApp::start_env(
+        |app| replace_in(app, "packages/drive/server/index.ts", "if (user.session.kind !== 'server') throw", "if (false) throw"),
+        &[(COPY_STEPS, "7")],
+    );
+    let ann = dav.seeded.ann.clone();
+    insert_big_tree(&dav);
+    let before: BTreeSet<String> = rows_by_id(&dav, &ann).into_keys().collect();
+    let answer =
+        send_to(&dav.client(ANN), "COPY", &format!("/dav/files/{ann}/drive/big/"), &format!("/dav/files/{ann}/drive/big-copy/"), &[]);
+    assert_eq!(answer.status, 503, "{}", shown(&answer));
+    let rows = rows_by_id(&dav, &ann);
+    assert_eq!(rows.len(), before.len() + 250, "each row landed");
+    let root = rows.values().find(|row| row["name"] == "big-copy").and_then(|row| row["id"].as_str()).unwrap().to_string();
+    let kept = child_named(&rows, &root, "b-0");
+    let ops = json!([{ "op": "update", "collection": "drive/items", "id": kept, "set": { "trashed_at": 777 } }]);
+    let answer = dav.sync_write(&ann, ops);
+    assert!(answer["error"].is_null(), "{answer}");
+
+    let dav = dav.restart(&[]);
+    // The roll back only deletes, so the count goes down to the end state, and two copied rows are left only at the end.
+    let rows = dav.sync_rows_until(&ann, "drive/items", |rows| rows.len() <= before.len() + 2);
+    assert!(
+        rows.contains_key(&kept),
+        "the row that lost the mark stays: {:?}",
+        rows.keys().filter(|id| !before.contains(*id)).collect::<Vec<_>>()
+    );
+    assert_eq!(rows[&kept]["trashed_at"], 777, "the row that lost the mark stays as Ann left it");
+    assert!(rows.contains_key(&root), "the copy root holds it, so it stays");
+}
+
+/// The lines that fix round 1, M2 adds at the start of the `update` hook of the example in a copy: when the last pass of a
+/// COPY clears the mark of a `race-` row, the hook puts each later sibling that still has the staging mark in the trash
+/// (mark 4242), in the transaction of the clear: a trash between the page read and the clear of that sibling.
+const RACE_HOOK: &str = "\n    if (old.trashed_at === 1 && record.trashed_at == null && String(record.name).startsWith('race-')) {\n\
+        for (const sibling of await db.find('drive/items', { where: and(eq(item.parent, record.parent), gt(item.id, record.id)) })) {\n\
+            if (sibling.trashed_at === 1) await db.update('drive/items', sibling.id, { trashed_at: 4242 })\n\
+        }\n\
+    }";
+
+/// Fix round 1, M2: the last pass clears the mark with the version of its page read. A row that the user puts in the
+/// trash in that window (the hook of [`RACE_HOOK`]) keeps its trash: of the two copied `race-` files, one is visible and
+/// the other has the mark 4242.
+#[test]
+fn a_trash_in_the_last_pass_stays() {
+    let update = "hooks.before('drive/items', 'update', async ({ record, old, db }) => {\n    record.updated = Date.now()";
+    let dav = DavApp::start_edited(|app| replace_in(app, "packages/drive/server/index.ts", update, &format!("{update}{RACE_HOOK}")), &[]);
+    let ann = dav.seeded.ann.clone();
+    let folder = test_id("racefolder");
+    insert_rows(
+        &dav,
+        &ann,
+        vec![
+            row_of(&ann, "racefolder", None, true),
+            row_of(&ann, "race-a.txt", Some(&folder), false),
+            row_of(&ann, "race-b.txt", Some(&folder), false),
+        ],
+    );
+    let answer = send_to(
+        &dav.client(ANN),
+        "COPY",
+        &format!("/dav/files/{ann}/drive/racefolder/"),
+        &format!("/dav/files/{ann}/drive/racecopy/"),
+        &[],
+    );
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let rows = rows_by_id(&dav, &ann);
+    let root = rows.values().find(|row| row["name"] == "racecopy").and_then(|row| row["id"].as_str()).unwrap().to_string();
+    let mut marks: Vec<Value> =
+        ["race-a.txt", "race-b.txt"].iter().map(|name| rows[&child_named(&rows, &root, name)]["trashed_at"].clone()).collect();
+    marks.sort_by_key(Value::to_string);
+    assert_eq!(marks, [Value::from(4242), Value::Null], "the trash of the later sibling stays");
+}
+
+/// Fix round 1, M3: an entry with no `deletedAt` and no cascade on `parent`. Ann's COPY of `a.txt` onto the folder
+/// `Documents/Old` (which holds `in.txt`) with `Overwrite: T` is 204: the walk deletes the old tree, and the name is the
+/// copy of `a.txt`.
+#[test]
+fn an_overwrite_of_a_folder_with_no_cascade() {
+    let dav = DavApp::start_edited(
+        |app| {
+            replace_in(app, "packages/drive/server/index.ts", "deletedAt: 'trashed_at',", "");
+            replace_in(
+                app,
+                "packages/drive/schema.ts",
+                "parent: relation('items', { onDelete: 'cascade' })",
+                "parent: relation('items', { onDelete: 'setNull' })",
+            );
+            replace_in(
+                app,
+                "packages/drive/migrations/0001_init.sql",
+                "\"parent\" TEXT REFERENCES \"drive_items\"(\"id\") ON DELETE CASCADE",
+                "\"parent\" TEXT REFERENCES \"drive_items\"(\"id\") ON DELETE SET NULL",
+            );
+        },
+        &[],
+    );
+    let client = dav.client(ANN);
+    assert_eq!(client.send("MKCOL", &format!("{}/Old/", docs(&dav)), &[], b"").status, 201);
+    assert_eq!(client.send("PUT", &format!("{}/Old/in.txt", docs(&dav)), &[], b"in").status, 201);
+    let answer = send_to(&client, "COPY", &format!("{}/Shared/a.txt", docs(&dav)), &format!("{}/Old", docs(&dav)), &[]);
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    let rows = rows_by_name(&dav, &dav.seeded.ann);
+    assert!(!rows.contains_key("in.txt"), "the old tree is gone: {rows:?}");
+    assert_eq!(rows["Old"]["is_folder"], false, "the name is the copy now");
+    assert_eq!(get(&client, &format!("{}/Old", docs(&dav))).body, get(&client, &format!("{}/Shared/a.txt", docs(&dav))).body);
+}

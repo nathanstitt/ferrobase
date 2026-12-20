@@ -46,6 +46,17 @@ hooks.before('drive/items', 'update', async ({ record, old, db }) => {
     if ((moved || restored) && record.trashed_at == null) record.trashed_at = await markOfParent(db, record.parent)
 })
 
+// The `trashed_at` of a row of a DAV COPY that is not done: 1 ms after the epoch (DAV spec 13.2, plan dav-2 Task 9 fix
+// round 1). Such a row is not in the trash: the Trash list does not show it, and a user cannot clear the mark (a restore
+// in the middle of the COPY would show a part of the copy). The DAV package clears it as the copying user (a session of
+// the kind `server`) when the COPY is done, and the `drive-mark` job (full authority, no guard) may follow.
+const DAV_STAGING_MARK = 1
+
+hooks.guard('drive/items', 'update', ({ user, values, old }) => {
+    if (old?.trashed_at !== DAV_STAGING_MARK || values.trashed_at === undefined || values.trashed_at === DAV_STAGING_MARK) return
+    if (user.session.kind !== 'server') throw reject('dav_copy_in_progress', 'This folder is still being copied', { field: 'trashed_at' })
+})
+
 // The rows that one run of `drive-mark` reads (and so at most writes). Each run is one transaction of the job, and its
 // writes run the hooks of the collection; on a debug build a mark costs about 0.16 ms for each row (plan dav-2, Task 5
 // report), so a run of 100 rows stays far below the limits of a hook and of a transaction.

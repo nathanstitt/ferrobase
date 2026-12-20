@@ -24,6 +24,8 @@ pub struct DavState {
     pub clock: Arc<dyn Clock>,
     /// The tasks of the walks below deleted folders; the stop of the package ends them.
     pub walks: Walks,
+    /// The gate of a MOVE: the check of the folders above its target and its write run under it (Task 9 fix round 1, M1).
+    pub moves: tokio::sync::Mutex<()>,
     /// The context that the binary gave the package.
     pub cx: Arc<PackageContext>,
 }
@@ -40,6 +42,7 @@ impl DavState {
             mapping: MappingCache::default(),
             clock: Arc::new(SystemClock),
             walks: Walks::default(),
+            moves: tokio::sync::Mutex::new(()),
             cx: cx.clone(),
         }
     }

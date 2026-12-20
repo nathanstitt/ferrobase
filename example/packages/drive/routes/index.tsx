@@ -4,6 +4,9 @@ import { useEffect, useState } from 'react'
 import { Pressable, StyleSheet, Text, View } from 'react-native'
 import schema from '../schema'
 
+/** The `trashed_at` of a row of a DAV COPY that is not done (DAV spec 13.2): 1 ms after the epoch, not a trash. */
+const DAV_STAGING_MARK = 1
+
 // The mount `/drive`: the rows of `drive/items` that the user reads. The list shows the rows that are not in the trash,
 // with a button that moves a row to the trash. The trash shows each row that went to the trash on its own (not a row that
 // went with its folder), with a button that restores it and the rows that went with it. A DAV client (Finder, DAVx5) sees
@@ -75,9 +78,11 @@ export default function DriveIndex() {
     const sizes = useSizes(live.flatMap((row) => (row.file == null ? [] : [{ id: row.id, file: row.file }])))
     // A row that went with its folder has the folder's mark; only a row whose parent has another mark is shown.
     const markOf = new Map(rows.map((row) => [row.id, row.trashedAt ?? null]))
-    // A row whose folder is in the trash too comes back with the folder, not on its own: it has no Restore button.
+    // A row whose folder is in the trash too comes back with the folder, not on its own: it has no Restore button. A row of
+    // a DAV COPY that is not done has the staging mark (1 ms after the epoch): it is not in the trash, so it is not shown.
     const trashed = rows
-        .filter((row) => row.trashedAt != null && (row.parent == null || markOf.get(row.parent) !== row.trashedAt))
+        .filter((row) => row.trashedAt != null && row.trashedAt !== DAV_STAGING_MARK)
+        .filter((row) => row.parent == null || markOf.get(row.parent) !== row.trashedAt)
         .map((row) => ({ ...row, canRestore: row.parent == null || markOf.get(row.parent) == null }))
     return (
         <View style={styles.screen} testID="drive-items">

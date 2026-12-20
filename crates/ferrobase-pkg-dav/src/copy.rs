@@ -7,16 +7,20 @@
 //! goes away does not cut a COPY in the middle. `_dav_copies` records each COPY that is not done, in the transaction of
 //! its first row.
 //!
-//! - When the entry has `deletedAt`, each new row has a staging mark there (the time of the COPY, which `_dav_copies`
-//!   keeps), so the copy stays out of each view of live rows while it lands. A last pass then clears the mark, the root
+//! - When the entry has `deletedAt`, each new row has the staging mark there ([`STAGING_MARK`]: 1 ms after the epoch),
+//!   so the copy stays out of each view of live rows while it lands. An app tells it from a trash by its value: it does
+//!   not list it in a trash and does not let a user clear it (Task 9 fix round 1, I1; the `drive` example does both).
+//!   The rows of a COPY are found from the root that `_dav_copies` records, never by the value. A last pass clears the
+//!   mark, the root
 //!   first and then each folder down the tree: an app may give a new or restored row the mark of its folder (the `drive`
 //!   example does), so a row below can lose its mark only after its folder did. The pass is short, but between its first
 //!   and its last commit a client can see the copy root with some rows below it not yet there.
 //! - When the entry has no `deletedAt`, each row is visible when its step commits (a logged ruling of Task 9).
 //!
 //! A COPY that fails in the middle (a refusal of a rule or a hook, a fault of the server) and a COPY that a stop of the
-//! server cut before its last pass are rolled back: the walk of a hard delete ([`crate::tree`], `mark` empty) deletes the
-//! rows that landed, deepest first. A COPY that a stop cut in its last pass ends the pass at the next start
+//! server cut before its last pass are rolled back: the walk of a hard delete ([`crate::tree`], `mark` empty, `staged`
+//! the staging mark) deletes the rows that landed and still have the mark, deepest first. A row that lost the mark, and
+//! each row below it, stays (fix round 1, I1). A COPY that a stop cut in its last pass ends the pass at the next start
 //! ([`resume`]): its rows are all there.
 
 use std::collections::{BTreeSet, VecDeque};
@@ -42,6 +46,10 @@ use crate::tree::{self, WalkRow};
 
 /// The most rows that one step reads and writes: the page of [`crate::tree`].
 pub const PAGE: usize = tree::PAGE;
+
+/// The `deletedAt` value of each row of a COPY that is not done (Task 9 fix round 1, I1): 1970-01-01T00:00:00.001Z.
+/// An app does not list a row with it in a trash, and does not let a user clear it.
+pub const STAGING_MARK: i64 = 1;
 
 /// The phase of a COPY that writes its rows.
 const COPYING: &str = "copy";
@@ -385,13 +393,17 @@ async fn finish(state: &DavState, id: &str) -> Result<(), DavError> {
     .await
 }
 
+/// The walk `id` that rolls `copy` back: a hard delete of its new folder that takes only the rows that still have the
+/// staging mark of the COPY (with no `deletedAt`: each row).
+fn roll_back_walk(id: String, copy: &CopyRow) -> WalkRow {
+    WalkRow { id, user: copy.user.clone(), entry: copy.entry.clone(), root: copy.root.clone(), mark: None, staged: copy.mark }
+}
+
 /// Rolls `copy` back: its record becomes the walk of a hard delete of its new folder, in one transaction, and the walk
 /// starts. When the record cannot be written it stays, and the next start rolls the COPY back.
 async fn roll_back(state: &Arc<DavState>, entry: &FileEntry, copy: &CopyRow) {
-    let walk = match new_row_id(state) {
-        Ok(id) => WalkRow { id, user: copy.user.clone(), entry: copy.entry.clone(), root: copy.root.clone(), mark: None },
-        Err(_) => return,
-    };
+    let Ok(id) = new_row_id(state) else { return };
+    let walk = roll_back_walk(id, copy);
     if record_roll_back(state, copy, &walk).await {
         tree::spawn(state, entry.clone(), walk);
     }
@@ -431,27 +443,36 @@ async fn clear(
     steps: &mut Steps,
 ) -> Result<bool, DavError> {
     let Some(column) = entry.deleted_at.clone() else { return finish(state, &copy.id).await.map(|()| true) };
-    let unmark = |id: &str| DataOp::Update {
-        collection: entry.items.clone(),
-        id: id.to_string(),
-        set: Row::from([(column.clone(), Value::Null)]),
-        version: None,
+    // The version of the read (fix round 1, M2): a row that changed since the read (a trash in that window) is stale, and
+    // `unmark_page` reads it again.
+    let unmark = |row: &Row| -> Option<DataOp> {
+        Some(DataOp::Update {
+            collection: entry.items.clone(),
+            id: text_of(row, "id")?.to_string(),
+            set: Row::from([(column.clone(), Value::Null)]),
+            version: crate::files::version_of(row),
+        })
     };
-    let (reader, items, root) = (data.clone(), entry.items.clone(), copy.root.clone());
-    let root_row = blocking(move || reader.get(&items, &root).map_err(|error| read_error(&error))).await?;
-    let ops = match root_row.as_ref().map(|row| mark_of(row, &column)) {
-        Some(Some(own)) if own == mark => vec![unmark(&copy.root)],
-        _ => Vec::new(),
-    };
-    let (writer, id) = (data.clone(), copy.id.clone());
-    let written = blocking(move || {
-        Ok(writer.batch_also(ops, move |tx| {
-            tx.execute("UPDATE _dav_copies SET phase = ?2 WHERE id = ?1", rusqlite::params![id, CLEARING])
-                .map(|_| Ok::<(), ()>(()))
-                .map_err(|error| storage(&error))
-        }))
-    })
-    .await?;
+    // The root and the phase in one transaction; a root that changed since the read is read again one time.
+    let mut written = Err(DataError::Stale);
+    for _ in 0..2 {
+        let (reader, items, root) = (data.clone(), entry.items.clone(), copy.root.clone());
+        let root_row = blocking(move || reader.get(&items, &root).map_err(|error| read_error(&error))).await?;
+        let ops: Vec<DataOp> = root_row.as_ref().filter(|row| mark_of(row, &column) == Some(mark)).and_then(unmark).into_iter().collect();
+        let (writer, id) = (data.clone(), copy.id.clone());
+        written = blocking(move || {
+            Ok(writer.batch_also(ops, move |tx| {
+                tx.execute("UPDATE _dav_copies SET phase = ?2 WHERE id = ?1", rusqlite::params![id, CLEARING])
+                    .map(|_| Ok::<(), ()>(()))
+                    .map_err(|error| storage(&error))
+            }))
+        })
+        .await?
+        .map(drop);
+        if !matches!(written, Err(DataError::Stale)) {
+            break;
+        }
+    }
     if let Err(error) = written {
         return Err(write_refusal(&error));
     }
@@ -475,14 +496,14 @@ async fn clear(
                 let Some(id) = text_of(row, "id") else { continue };
                 let own = mark_of(row, &column);
                 if own == Some(mark) {
-                    ops.push(unmark(id));
+                    ops.extend(unmark(row));
                 }
                 let folder = matches!(row.get(&entry.folder), Some(Value::Bool(true)));
                 if folder && (own.is_none() || own == Some(mark)) && seen.insert(id.to_string()) {
                     queue.push_back(id.to_string());
                 }
             }
-            unmark_page(data, &copy.id, ops).await?;
+            unmark_page(data, entry, &copy.id, mark, ops).await?;
             if !steps.take() {
                 return Ok(false);
             }
@@ -503,10 +524,12 @@ fn mark_of(row: &Row, column: &str) -> Option<i64> {
     }
 }
 
-/// Clears the staging mark of the rows of `ops` in one transaction. When the batch fails for a reason that is not a fault
-/// of the server, each row is written in its own transaction: a row that is gone is skipped, and a row that a rule or a
-/// hook refuses gets one `dav_copy_row_failed` line (the COPY, the row id, the code) and keeps the mark.
-async fn unmark_page(data: &PackageData, copy: &str, ops: Vec<DataOp>) -> Result<(), DavError> {
+/// Clears the staging mark of the rows of `ops` (each with the version of the page read) in one transaction. When the
+/// batch fails for a reason that is not a fault of the server, each row is written in its own transaction: a row that is
+/// gone is skipped; a stale row is read again and, when it still has the staging mark `mark`, written one more time with
+/// its new version, else skipped (a user's trash in that window stays, fix round 1, M2); a row that a rule or a hook
+/// refuses gets one `dav_copy_row_failed` line (the COPY, the row id, the code) and keeps the mark.
+async fn unmark_page(data: &PackageData, entry: &FileEntry, copy: &str, mark: i64, ops: Vec<DataOp>) -> Result<(), DavError> {
     if ops.is_empty() {
         return Ok(());
     }
@@ -517,16 +540,27 @@ async fn unmark_page(data: &PackageData, copy: &str, ops: Vec<DataOp>) -> Result
         Err(_) => {}
     }
     for op in ops {
-        let id = match &op {
-            DataOp::Update { id, .. } => id.clone(),
-            _ => continue,
-        };
-        let writer = data.clone();
-        match blocking(move || Ok(writer.batch(vec![op]))).await? {
-            Ok(_) | Err(DataError::NotFound) => {}
-            Err(error @ (DataError::Busy | DataError::Storage(_))) => return Err(read_error(&error)),
-            Err(error) => {
-                tracing::warn!(event = "dav_copy_row_failed", copy = %copy, row = %id, code = error.code(), "a row of a COPY keeps its staging mark");
+        let DataOp::Update { id, set, collection, mut version } = op else { continue };
+        for attempt in 0..2 {
+            let (writer, one) =
+                (data.clone(), DataOp::Update { collection: collection.clone(), id: id.clone(), set: set.clone(), version });
+            match blocking(move || Ok(writer.batch(vec![one]))).await? {
+                Ok(_) | Err(DataError::NotFound) => break,
+                Err(error @ (DataError::Busy | DataError::Storage(_))) => return Err(read_error(&error)),
+                Err(DataError::Stale) if attempt == 0 => {
+                    let (reader, items, row_id) = (data.clone(), collection.clone(), id.clone());
+                    let again = blocking(move || reader.get(&items, &row_id).map_err(|error| read_error(&error))).await?;
+                    let column = entry.deleted_at.as_deref().unwrap_or_default();
+                    let Some(again) = again.filter(|row| mark_of(row, column) == Some(mark)) else {
+                        tracing::debug!(event = "dav_copy_row_changed", copy = %copy, row = %id, "a row of a COPY lost its staging mark in the last pass: it keeps its state");
+                        break;
+                    };
+                    version = crate::files::version_of(&again);
+                }
+                Err(error) => {
+                    tracing::warn!(event = "dav_copy_row_failed", copy = %copy, row = %id, code = error.code(), "a row of a COPY keeps its staging mark");
+                    break;
+                }
             }
         }
     }
@@ -569,7 +603,7 @@ pub async fn resume(state: &Arc<DavState>) {
             continue;
         }
         let Some(entry) = mapping.file(&copy.entry).cloned() else {
-            tracing::warn!(event = "dav_copy_dropped", copy = %copy.id, "the entry of a COPY is gone: the COPY is dropped");
+            tracing::warn!(event = "dav_copy_dropped", copy = %copy.id, "the entry of a COPY is gone: the COPY is dropped, and its staged rows stay hidden with the staging mark");
             let _ = finish(state, &copy.id).await;
             continue;
         };
@@ -581,8 +615,7 @@ pub async fn resume(state: &Arc<DavState>) {
             }
             _ => {
                 let Ok(id) = new_row_id(state) else { continue };
-                let walk = WalkRow { id, user: copy.user.clone(), entry: copy.entry.clone(), root: copy.root.clone(), mark: None };
-                record_roll_back(state, &copy, &walk).await;
+                record_roll_back(state, &copy, &roll_back_walk(id, &copy)).await;
             }
         }
     }

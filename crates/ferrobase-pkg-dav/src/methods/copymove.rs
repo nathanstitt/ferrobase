@@ -327,13 +327,19 @@ impl Request<'_> {
         }
     }
 
-    /// The removal of the row at the target (`Overwrite: T`), with the checks of a DELETE. A folder of a hard delete with
-    /// no cascade is deleted now, by its walk, before another row takes its name; a folder that still holds a row then
-    /// (one that the user may not delete) is 403 `need-privileges`.
+    /// The removal of the row at the target (`Overwrite: T`), with the checks of a DELETE.
     async fn remove_first(&self, entry: &FileEntry, row: &Row, folder: bool) -> Result<Removal, DavError> {
-        let removal = removal(self.target, entry, row, folder).await?;
+        removal(self.target, entry, row, folder).await
+    }
+
+    /// The removal of a folder of a hard delete with no cascade: its walk deletes the tree now, before another row takes
+    /// its name. Each write runs it as its last step before its transaction, after every check (fix round 1, M3). A folder
+    /// that still holds a row then (one that the user may not delete) is 403 `need-privileges`. Each other removal is
+    /// given back as it is.
+    async fn walk_first(&self, entry: &FileEntry, removal: Option<&Removal>) -> Result<Option<Removal>, DavError> {
+        let Some(removal) = removal.cloned() else { return Ok(None) };
         if !removal.walks_first() {
-            return Ok(removal);
+            return Ok(Some(removal));
         }
         record_walk(self.target, &removal).await?;
         if let Some(walk) = removal.walk.clone() {
@@ -342,7 +348,24 @@ impl Request<'_> {
         if self.place().await?.existing.is_some() {
             return Err(need_privileges());
         }
-        Ok(Removal { ops: Vec::new(), walk: None, ..removal })
+        Ok(Some(Removal { ops: Vec::new(), walk: None, ..removal }))
+    }
+
+    /// 403 `dav_into_itself` when the folder `id` is the target folder or one of its folders above it: a MOVE there would
+    /// cut a loop from the tree. The folders above are read by id with full authority (only their `parent` is read: a
+    /// shared root has a parent that the user cannot read), at most `maxTreeItems` of them.
+    async fn check_cycle(&self, entry: &FileEntry, id: &str, place: &Place) -> Result<(), DavError> {
+        let Some(system) = self.target.state.cx.system() else { return Err(crate::auth::server_error()) };
+        let (items, parent, start, id) = (entry.items.clone(), entry.parent.clone(), place.parent.clone(), id.to_string());
+        let bound = self.target.state.settings.max_tree_items;
+        let looped = blocking(move || {
+            reaches(start, &id, bound, |folder| {
+                let row = system.get(&items, folder).map_err(|error| crate::resolve::read_error(&error))?;
+                Ok(row.as_ref().and_then(|row| text_of(row, &parent)).map(str::to_string))
+            })
+        })
+        .await?;
+        if looped { Err(refusal(403, "dav_into_itself")) } else { Ok(()) }
     }
 
     /// The write of a MOVE in one transaction as the user: the removal, then the update with the row version. `false`
@@ -356,10 +379,19 @@ impl Request<'_> {
         removal: Option<&Removal>,
     ) -> Result<bool, DavError> {
         let Target { state, user, .. } = *self.target;
+        let removal = self.walk_first(entry, removal).await?;
+        let removal = removal.as_ref();
+        // One folder MOVE at a time in this instance: the check of the folders above the target and the write go under one
+        // gate, so two MOVEs cannot each pass the check and then make a loop together (fix round 1, M1).
+        let _gate = state.moves.lock().await;
+        let id = id_of(row)?;
+        if matches!(row.get(&entry.folder), Some(Value::Bool(true))) {
+            self.check_cycle(entry, &id, place).await?;
+        }
         let mut ops = removal.map(|removal| removal.ops.clone()).unwrap_or_default();
         let mut set = Request::move_set(entry, place);
         set.extend(hooked);
-        ops.push(DataOp::Update { collection: entry.items.clone(), id: id_of(row)?, set, version: version_of(row) });
+        ops.push(DataOp::Update { collection: entry.items.clone(), id, set, version: version_of(row) });
         let (data, also) = (user_data(state, user)?, removal.cloned());
         let written = blocking(move || {
             Ok(data.batch_also(ops, move |tx| {
@@ -392,6 +424,8 @@ impl Request<'_> {
             new.insert(entry.file.clone(), Value::Text(record.id));
         }
         new.extend(hooked);
+        let removal = self.walk_first(entry, removal).await?;
+        let removal = removal.as_ref();
         let mut ops = removal.map(|removal| removal.ops.clone()).unwrap_or_default();
         ops.push(DataOp::Insert { collection: entry.items.clone(), row: new });
         let (data, also, now) = (user_data(state, user)?, removal.cloned(), state.clock.now_ms());
@@ -435,7 +469,7 @@ impl Request<'_> {
     ) -> Result<bool, DavError> {
         let Target { state, user, mapping, .. } = *self.target;
         let root = new_row_id(state)?;
-        let mark = entry.deleted_at.as_ref().map(|_| state.clock.now_ms());
+        let mark = entry.deleted_at.as_ref().map(|_| copy::STAGING_MARK);
         if mark.is_none() {
             tracing::info!(event = "dav_copy_unstaged", entry = %entry.name, "the entry has no deletedAt: the rows of a COPY show as they land");
         }
@@ -445,6 +479,7 @@ impl Request<'_> {
         }
         root_row.extend(hooked);
         let record = CopyRow { id: new_row_id(state)?, user: user.id.as_str().to_string(), entry: entry.name.clone(), root, mark };
+        let removal = self.walk_first(entry, removal.as_ref()).await?;
         let tree_copy = TreeCopy {
             state: state.clone(),
             mapping: mapping.clone(),
@@ -465,10 +500,56 @@ impl Request<'_> {
     }
 }
 
+/// True when the folder `target` is `start` or a folder above it, by the parents that `parent_of` gives; also true when
+/// the chain of folders above `start` is longer than `bound` (it holds a loop already). `start` is `None` for the root
+/// folder of the entry.
+///
+/// # Errors
+/// The error of `parent_of`.
+fn reaches(
+    start: Option<String>,
+    target: &str,
+    bound: usize,
+    mut parent_of: impl FnMut(&str) -> Result<Option<String>, DavError>,
+) -> Result<bool, DavError> {
+    let mut folder = start;
+    for _ in 0..=bound {
+        let Some(current) = folder else { return Ok(false) };
+        if current == target {
+            return Ok(true);
+        }
+        folder = parent_of(&current)?;
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    /// Fix round 1, M1: the check of the folders above the target of a MOVE. A target below the moved folder (also one that
+    /// another MOVE put there since the request read the paths) is a loop; a long chain past the bound is one too. The
+    /// twins: a target beside it, and the root folder of the entry.
+    #[test]
+    fn a_move_into_its_own_tree_is_a_loop() {
+        // a <- b <- c (c's parent is b, b's parent is a); x is a root.
+        let parents = |id: &str| -> Result<Option<String>, DavError> {
+            Ok(match id {
+                "c" => Some("b".to_string()),
+                "b" => Some("a".to_string()),
+                _ => None,
+            })
+        };
+        assert_eq!(reaches(Some("c".to_string()), "a", 100, parents), Ok(true), "a into c, which is below a");
+        assert_eq!(reaches(Some("a".to_string()), "a", 100, parents), Ok(true), "a into itself");
+        assert_eq!(reaches(Some("x".to_string()), "a", 100, parents), Ok(false));
+        assert_eq!(reaches(Some("c".to_string()), "z", 100, parents), Ok(false));
+        assert_eq!(reaches(None, "a", 100, parents), Ok(false));
+        assert_eq!(reaches(Some("c".to_string()), "z", 1, parents), Ok(true), "a chain past the bound");
+        let looped = |id: &str| -> Result<Option<String>, DavError> { Ok(Some(if id == "p" { "q" } else { "p" }.to_string())) };
+        assert_eq!(reaches(Some("p".to_string()), "z", 100, looped), Ok(true), "a loop that does not hold the folder ends");
+    }
 
     fn entry() -> FileEntry {
         FileEntry {

@@ -70,6 +70,10 @@ pub struct WalkRow {
     pub root: String,
     /// The mark of a soft delete; `None` for a hard delete.
     pub mark: Option<i64>,
+    /// The staging mark of the roll back of a COPY ([`crate::copy`]; Task 9 fix round 1, I1): the hard delete takes only
+    /// the rows that still have this mark, and leaves a row that lost it and each row below that row. `None` for a
+    /// DELETE.
+    pub staged: Option<i64>,
 }
 
 /// The tasks of the walks of one start of the package: at most one task for each key (a walk id, or the resume), and none
@@ -130,8 +134,8 @@ impl Walks {
 /// A storage error of a statement.
 pub fn record(tx: &rusqlite::Transaction<'_>, walk: &WalkRow, now: i64) -> Result<(), WriteError> {
     tx.execute(
-        "INSERT INTO _dav_walks (id, user, entry, root, mark, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        rusqlite::params![walk.id, walk.user, walk.entry, walk.root, walk.mark, now],
+        "INSERT INTO _dav_walks (id, user, entry, root, mark, staged, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![walk.id, walk.user, walk.entry, walk.root, walk.mark, walk.staged, now],
     )
     .map_err(|error| storage(&error))?;
     tx.execute(
@@ -165,9 +169,16 @@ pub async fn resume(state: Arc<DavState>) {
     let db = state.cx.db().clone();
     let read = tokio::task::spawn_blocking(move || {
         db.read(|conn| {
-            let mut statement = conn.prepare("SELECT id, user, entry, root, mark FROM _dav_walks ORDER BY id")?;
+            let mut statement = conn.prepare("SELECT id, user, entry, root, mark, staged FROM _dav_walks ORDER BY id")?;
             let rows = statement.query_map([], |row| {
-                Ok(WalkRow { id: row.get(0)?, user: row.get(1)?, entry: row.get(2)?, root: row.get(3)?, mark: row.get(4)? })
+                Ok(WalkRow {
+                    id: row.get(0)?,
+                    user: row.get(1)?,
+                    entry: row.get(2)?,
+                    root: row.get(3)?,
+                    mark: row.get(4)?,
+                    staged: row.get(5)?,
+                })
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
         })
@@ -536,6 +547,10 @@ impl Walker {
             if self.walk.mark.is_some() && self.mark_of(&again).is_some() {
                 return Ok(RowEnd::Marked);
             }
+            // A row of a COPY that lost the staging mark is the user's now: the roll back leaves it.
+            if self.walk.staged.is_some() && self.mark_of(&again) != self.walk.staged {
+                return Ok(RowEnd::Marked);
+            }
             tracing::debug!(event = "dav_walk_row_again", code = error.code(), "a row below a deleted folder changed; it is written again");
             row.version = crate::files::version_of(&again);
         }
@@ -585,13 +600,31 @@ impl Walker {
     /// A step of a hard delete with no cascade: the files of one page of the deepest folder in the queue go and its
     /// folders go into the queue (deeper, so they come first); at the end of the folder, the folder goes, unless it still
     /// holds a row; the walk ends with the folder of the DELETE.
+    ///
+    /// The roll back of a COPY (`staged`) takes only the rows that still have the staging mark: a row that lost it (and so
+    /// each row below it) stays, and a folder that holds such a row stays too. A copy root that lost the mark ends it.
     fn delete_step(&self) -> Result<Step, Fault> {
+        if self.walk.staged.is_some() {
+            let root = self.data.get(&self.entry.items, &self.walk.root)?;
+            if root.as_ref().and_then(|root| self.mark_of(root)) != self.walk.staged {
+                return self.end();
+            }
+        }
         let Some(queued) = self.next_folder()? else { return self.end() };
         let page = self.page(&queued.folder, queued.after.as_deref())?;
         let (mut rows, mut queue) = (Vec::new(), Vec::new());
         if page.is_empty() {
             let last =
                 if queued.folder == self.walk.root { QueueChange::Finish } else { QueueChange::Drop { folder: queued.folder.clone() } };
+            let folder = self.data.get(&self.entry.items, &queued.folder)?;
+            if self.walk.staged.is_some() && folder.as_ref().and_then(|row| self.mark_of(row)) != self.walk.staged {
+                if matches!(last, QueueChange::Finish) {
+                    return self.end();
+                }
+                let (walk, entry) = (self.walk.id.clone(), self.entry.name.clone());
+                self.db.write(move |tx| Walker::changes_in(tx, &walk, &entry, &[], &[last]))?;
+                return Ok(Step::More);
+            }
             // A folder that still holds a row stays: a delete would cut the row from its tree (`setNull`) or fail
             // (`restrict`).
             if self.holds_rows(&queued.folder)? {
@@ -607,7 +640,7 @@ impl Walker {
                 self.db.write(move |tx| Walker::changes_in(tx, &walk, &entry, &[], &[last]))?;
                 return Ok(Step::More);
             }
-            let version = self.data.get(&self.entry.items, &queued.folder)?.as_ref().and_then(crate::files::version_of);
+            let version = folder.as_ref().and_then(crate::files::version_of);
             rows.push(RowWrite { id: queued.folder.clone(), version });
             queue.push(last);
             let (step, _) = self.write(rows, queue)?;
@@ -615,6 +648,9 @@ impl Walker {
         }
         for row in &page {
             let Some(id) = text_of(row, "id").map(str::to_string) else { continue };
+            if self.walk.staged.is_some() && self.mark_of(row) != self.walk.staged {
+                continue;
+            }
             if self.is_folder(row) {
                 queue.push(QueueChange::Add { folder: id, depth: queued.depth.saturating_add(1) });
             } else {

@@ -158,7 +158,14 @@ fn plan(target: &Target<'_>, entry: &FileEntry, row: &Row, folder: bool, kind: K
     let Target { state, user, .. } = *target;
     let (id, version) = (id_of(row)?, version_of(row));
     let walk_of = |mark| -> Result<WalkRow, DavError> {
-        Ok(WalkRow { id: new_row_id(state)?, user: user.id.as_str().to_string(), entry: entry.name.clone(), root: id.clone(), mark })
+        Ok(WalkRow {
+            id: new_row_id(state)?,
+            user: user.id.as_str().to_string(),
+            entry: entry.name.clone(),
+            root: id.clone(),
+            mark,
+            staged: None,
+        })
     };
     let walk = match (folder, kind) {
         (true, Kind::Mark(mark)) => Some(walk_of(Some(mark))?),
