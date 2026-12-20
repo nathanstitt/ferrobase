@@ -452,10 +452,10 @@ pub(crate) struct Backend {
 /// The longest time that the stop of a backend ([`Backend::stop_until`]) waits for the sync sockets and the database.
 pub(crate) const STOP_LIMIT: Duration = Duration::from_secs(30);
 
-/// Why [`Backend::stop_until`] did not stop the backend. After it the data directory must not open again in the process: the
-/// old database can still commit.
+/// Why the stop of a backend of `dev` (`Backend::stop_until`) or of an instance (`Instance::close`) failed. After it the
+/// data directory must not open again in the process: the old database can still commit.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum StopError {
+pub enum StopError {
     /// A connection task of the hub did not end in the limit.
     #[error("the sync connections did not end in {} s", STOP_LIMIT.as_secs())]
     Sockets,
@@ -468,6 +468,10 @@ pub(crate) enum StopError {
     /// The services of a Rust package did not end in the limit.
     #[error("the services of a Rust package did not stop in {} s", STOP_LIMIT.as_secs())]
     Packages,
+    /// The close of an instance failed: the database did not close in order, or a blocking step of the stop (the
+    /// database, the pool, the log) did not end. The text says which.
+    #[error("{0}")]
+    Close(String),
 }
 
 /// Why a backend stops: the close code and reason that its sync sockets get.

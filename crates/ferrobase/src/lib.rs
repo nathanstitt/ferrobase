@@ -30,6 +30,7 @@ pub mod grants_command;
 pub mod help_values;
 pub mod hermesc;
 mod http;
+mod instance;
 pub mod listen_throttle;
 pub mod listener_settings;
 pub(crate) mod live;
@@ -93,6 +94,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use app::App;
+pub use backend::StopError;
 use backend::{AuthInputs, BackendInputs, StartFailure};
 use ferrobase_auth::{Auth, http::HttpState, secrets::EnvValues, settings::AuthSettings};
 use ferrobase_build::{BuildOptions, SourceMaps};
@@ -105,6 +107,7 @@ use ferrobase_sync::{
     time::Timer,
 };
 pub use http::{CORE_API_SEGMENTS, CORE_PATH_PREFIXES};
+pub use instance::{Embedding, Instance, InstanceSpec, Opened};
 pub use schema::load_schema;
 pub use server_code_settings::{
     FilledFrom, LogFormat, MAX_AFTER_HOOK_BACKLOG, MAX_AFTER_HOOK_CONCURRENCY, MAX_FETCH_CALLS, MAX_FETCH_CONNECTIONS, MAX_IDLE_RUNTIMES,
@@ -756,7 +759,11 @@ pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> an
     match file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
-            bail!("the data directory {} is in use by another ferrobase server (it holds {})", data.display(), path.display())
+            bail!(
+                "data_dir_locked: the data directory {} is in use by another ferrobase server (it holds {})",
+                data.display(),
+                path.display()
+            )
         }
         Err(std::fs::TryLockError::Error(error)) => {
             return Err(anyhow::Error::new(error).context(format!("cannot lock {}", path.display())));
@@ -1082,16 +1089,8 @@ where
     S: Future<Output = &'static str>,
 {
     let Serve { app_dir, data, port, source_maps, prebuilt, settings, auth, engine_counts } = serve;
-    let harness = settings.harness.clone();
-    let route_settings = settings.server_code.routes();
-    let file_settings = settings.files.clone();
-    // `serve` does not reload its settings: SIGHUP builds the app again and nothing else, so the topic of the start is the
-    // current one for the life of the process.
-    let apns_topic = settings.push.apns_topic().map(str::to_owned);
-    let tls_settings = settings.tls.clone();
-    let AuthServe { timer: auth_timer, api, opened } = auth;
     #[cfg(feature = "test-support")]
-    let (kill_writer, hold_job_ends, panic_at_stop) = (settings.test.kill_writer, settings.test.hold_job_ends, settings.test.panic_at_stop);
+    let panic_at_stop = settings.test.panic_at_stop;
     let Ends { stop, ready } = ends;
     let kept = engine_counts.clone().full();
     tokio::pin!(stop);
@@ -1104,37 +1103,10 @@ where
         Some(hangups) => hangups,
         None => Hangups::new().context("cannot catch SIGHUP")?,
     };
-    let start = start(app_dir, data, port, source_maps, prebuilt, settings, StartParts { auth_timer, counts: engine_counts });
-    // `_lock` comes first, so that it drops last: the log delivery stops (a drop of its guard does it on an early
-    // exit) before the lock of the data directory is released.
-    let Started {
-        lock: _lock,
-        log,
-        database,
-        hub,
-        site,
-        listener,
-        seq,
-        build_id,
-        live,
-        operations,
-        jobs,
-        cron,
-        reloader,
-        ota,
-        updates,
-        auth,
-        files,
-        mailer,
-        push,
-        convert,
-        backup,
-        control,
-        tls,
-        rust,
-        listeners,
-    } = tokio::select! {
-        started = start => started?,
+    let spec =
+        InstanceSpec { app_dir, data, prebuilt, source_maps, settings, auth, engine_counts, embedding: Embedding::Standalone { port } };
+    let Opened { mut instance, ready: line } = tokio::select! {
+        opened = Instance::open(spec) => opened?,
         signal = &mut stop => {
             // The start future is dropped here, and with it the database: its drop is the orderly stop of the
             // writer. A blocking step of the start (a migration) ends first: the signal is seen at the next wait.
@@ -1147,167 +1119,24 @@ where
             bail!("kept_runtimes_full: the engine kept more runtimes than its bound; the server stopped in order");
         }
     };
-    let listener_port = listener.local_addr()?.port();
-    // `ferrobase test-server` listens on a free port and has no public URL of its own: the URLs of its files name the
-    // address of the listener, so that a client of the test server can fetch them.
-    if harness.is_some() {
-        files.bind_origin(format!("http://127.0.0.1:{listener_port}"));
+    if let Err(error) = ready(&line) {
+        instance.drop_unclosed();
+        return Err(error);
     }
-    opened(&auth);
-    // While no superuser exists: the setup token of this start (1c spec 16.2), on stderr directly and never through the
-    // logger, so it is not in Sentry or in the log database.
-    if let Some(line) = auth.setup_token_line().map_err(|error| anyhow::anyhow!(error.message))? {
-        eprintln!("{line}");
-    }
-    // The rule of plain HTTP of each route that reads or gives a session: loopback, a trusted proxy (which ends TLS in
-    // front of the server) or TLS. One value for `/api/auth`, the routes, the files and the sync socket.
-    let plain_http = http::serve_plain_http(&auth);
-    let mail = auth.clone();
-    let auth_http = HttpState::new(auth, hub.clone()).with_plain_http(plain_http.clone());
-    let url = format!("http://127.0.0.1:{listener_port}");
-    tracing::info!(%url, "listening");
-    // Each line of the start is in the log database when the ready line comes.
-    if let Some(log) = &log {
-        log.flush().await?;
-    }
-    let mut line = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
-    if let Some(updates) = updates {
-        line["updates"] = serde_json::Value::Object(updates);
-    }
-    if let Some(tls) = &tls {
-        let http_port = tls.http01.as_ref().map(|(_, port)| *port);
-        line["tls"] = serde_json::json!({"port": tls.tls_port, "httpPort": http_port});
-    }
-    if !listeners.is_empty() {
-        line["listeners"] = serde_json::json!(listeners);
-    }
-    ready(&line)?;
-    let _close_on_panic = CloseOnPanic(database.clone());
+    let Some(serving) = instance.take_serving() else {
+        instance.drop_unclosed();
+        bail!("a standalone instance has its listeners");
+    };
     // A writer that dies takes no more writes: the server stops, so that its supervisor starts it again (part 1 fixes,
-    // M3). The wait ends at the orderly stop below too (`WriterEnd::Closed`), and frees its thread then.
-    // The watch does not own the database: a panic that unwinds the server must still run the orderly stop.
-    let watched = database.writer_watch();
-    let writer_end = tokio::task::spawn_blocking(move || watched.wait());
-    #[cfg(feature = "test-support")]
-    if kill_writer {
-        let killed = database.clone();
-        tokio::spawn(async move {
-            let mut line = String::new();
-            let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
-            killed.kill_writer_for_tests();
-        });
-    }
-    #[cfg(feature = "test-support")]
-    if hold_job_ends {
-        jobs.hold_ends_for_tests();
-        let held = jobs.held_ends_for_tests(1);
-        tokio::spawn(async move {
-            held.await;
-            tracing::info!(event = "job_end_held", "a job run waits before the end of its row (--test-hold-job-ends)");
-        });
-        let released = Arc::downgrade(&jobs);
-        tokio::spawn(async move {
-            let mut line = String::new();
-            let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
-            if let Some(jobs) = released.upgrade() {
-                jobs.release_ends_for_tests();
-            }
-            tracing::info!(event = "job_ends_released", "the held job runs go on");
-        });
-    }
-    // The clock of the database: the system clock, or the shifted clock of `ferrobase test-server`.
-    let files_clock: Arc<dyn ferrobase_data::Clock> = match &harness {
-        Some(harness) => harness.clock.clone(),
-        None => Arc::new(ferrobase_data::SystemClock),
-    };
-    // The control routes of `ferrobase test-server`, and no other command (ruling 26).
-    let harness_control = harness.map(|harness| {
-        // `test-server` runs no operation: the pool of its start serves to its end.
-        let running = test_server::Running {
-            pool: live.current().pool.clone(),
-            jobs: Arc::downgrade(&jobs),
-            cron: cron.as_ref().map(Arc::downgrade),
-            clock: harness.clock,
-            auth: mail.clone(),
-        };
-        test_server::control_router(Arc::new(running), listener_port)
-    });
-    // The routes of the Rust packages: those of the live generation, which an operation replaces (a package that it installs
-    // is inactive until a restart, ruling 7 of plan 4c). Each request reads the generation once.
-    let rust_source: rust_runtime::RoutesSource = {
-        let live = Arc::downgrade(&live);
-        Arc::new(move || live.upgrade().map(|live| live.current().rust_routes.clone()).unwrap_or_default())
-    };
-    // The caller of a route is the identity of 1c's authenticator, and `request.url` has the public origin. The pool is the
-    // one of the live generation (fact C30).
-    let route_service = routes_http::RouteService::new(
-        Box::new({
-            let live = Arc::downgrade(&live);
-            move || live.upgrade().map(|live| live.current().pool.clone())
-        }),
-        Arc::new(routes_http::AuthRouteCaller::of(&mail)),
-        route_settings,
-        mail.settings().public_origin(),
-        Arc::new(ferrobase_data::SystemClock),
-    )
-    .with_plain_http(plain_http.clone())
-    .with_rust(rust_source.clone());
-    // The claimed paths of the Rust packages follow the pool of the live generation (plan dav-1c, ruling 8): a reload or an
-    // operation that changes the pool generation changes the claims at the next request.
-    let top_level = rust_runtime::TopLevel::new(rust_source, Arc::new(routes_http::AuthRouteCaller::of(&mail)), plain_http.clone())
-        .with_claims(live.weak_pool_source());
-    let routes = routes_http::router(Arc::new(route_service));
-    // The files service is one value of the start: no generation replaces it, and the pool of an operation gets it in its
-    // step 4 (`backend::attach_services`).
-    let redirect = matches!(file_settings.store, file_settings::StoreChoice::S3(ref keys) if keys.redirect);
-    let file_routes = files_http::router(Arc::new(
-        files_http::FileService::new(
-            Box::new({
-                let files = files.clone();
-                move || Some(files.clone())
-            }),
-            Arc::new(routes_http::AuthRouteCaller::of(&mail)),
-            &file_settings,
-            files_clock.clone(),
-        )
-        .with_redirect(redirect)
-        .with_plain_http(plain_http.clone()),
-    ));
-    // The push device routes: the same caller source and the same rule of plain HTTP as the file routes.
-    let push_routes = push_http::serve_router(&mail, files_clock.clone(), apns_topic);
-    // Ended at the stop below, before the database closes; dropped (aborted) at each other exit of this function.
-    let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
-    let help_routes = help_values::router(Arc::new(help_values::HelpRoutes {
-        values: live.help_source(),
-        caller: Arc::new(routes_http::AuthRouteCaller::of(&mail)),
-        plain_http: http::serve_plain_http(&mail),
-    }));
-    let routes = routes.merge(file_routes).merge(push_routes).merge(help_routes);
-    #[cfg(feature = "test-support")]
-    let routes = routes.merge(live::test_router(Arc::downgrade(&live))).merge(convert_settings::test_router(Arc::downgrade(&convert)));
-    let routes = match harness_control {
-        Some(control) => routes.merge(control),
-        None => routes,
-    };
-    // The auth guard and the throttle of routes read the peer address (`ConnectInfo`).
-    let port80_rule = plain_http.clone();
-    let app = http::app_router(hub.clone(), plain_http, api(auth_http), routes, site, ota, top_level);
-    // With TLS on, each answer carries HSTS (ruling 10), also the loopback one. An answer that hyper makes before the
-    // router sees the request (a head that does not parse, a head over the limit) cannot carry it: no layer is below hyper.
-    let (loopback_app, tls_handle, tls_guard, mut servers) = match tls {
-        Some(started) => {
-            let tls_serving = started.serve(&tls_settings, &port80_rule, app.clone());
-            (tls_http::hsts_layer(app), Some(tls_serving.tls), Some(tls_serving.guard), tls_serving.servers)
-        }
-        None => (app, None, None, Vec::new()),
-    };
-    servers.insert(0, tls_service::serving(ferrobase_sync::server::listener(listener), loopback_app));
+    // M3).
+    let writer_end = instance.writer_end();
     // The end of any listener ends the server, as the loopback listener alone did.
-    let mut served = futures_util::future::select_all(servers);
+    let mut served = futures_util::future::select_all(serving.servers);
     tokio::pin!(writer_end);
     let kept_full = loop {
         tokio::select! {
             (served, _, _) = &mut served => {
+                instance.drop_unclosed();
                 served?;
                 return Ok(());
             }
@@ -1325,107 +1154,20 @@ where
                 // The writer cannot remove the mark of an open database: the next start gives the database a new id,
                 // and each client takes new snapshots (spec 8.10, W5). `Closed` here has no orderly stop behind it
                 // either.
-                let end = end.map_or_else(|error| format!("the wait for the writer failed: {error}"), |end| format!("{end:?}"));
                 tracing::error!(event = "stopping", writer = %end, "writer_died: the writer of the database ended; the server stops");
+                instance.drop_unclosed();
                 bail!("writer_died: the writer of the database ended ({end}); the server stopped");
             }
-            () = hangups.next() => {
-                reloader.request();
-                // Files mode reads its two files again; ACME mode has nothing to read.
-                if let Some(tls) = &tls_handle {
-                    tls.reload();
-                }
-            }
+            // Files mode of TLS reads its two files again; ACME mode has nothing to read.
+            () = hangups.next() => instance.reload(),
         }
     };
-    // The listener stops with the dropped server; first each sync socket closes with 1001 (the hub takes no new upgrade
-    // from then on), as at the final stop of `dev`: a write on the way gets its real answer or none (the client sends it again with its key), never the
-    // `server_busy` of a closed writer, which makes a queued write with a later write on the wire end as overtaken
-    // (spec 2c). The wait is bounded: a hook ends within its limits, and a socket that does not close in time is cut
-    // when the process ends. No call of server code is waited for (spec section 8.10): the writer ends the command that
-    // runs and removes the mark of an open database. The runner stops first, so that it claims no job; a run that it
-    // cuts stays `running` and the next start recovers it (spec 11.5). The control socket goes first: a clean exit
-    // removes its file, and no CLI command reaches a server that stops. The trim ends before it, as in `dev`: no sweep
-    // runs when the database closes. The backup schedule ends before both: its cancel flag stops a copy within one step,
-    // and a set that was cut has no seal.
-    // A package operation ends before all of them (ruling 51 of plan 4c): a step before its hold is cancelled, its hold is
-    // waited for (never cut), and its drain is cut. Its `package.ops` waiter then gets the row before the socket stops.
-    if let Some(operations) = &operations {
-        operations.stop().await;
-    }
-    if let Some(backup) = backup {
-        backup.end().await;
-    }
-    trim.end().await;
-    control.stop().await;
-    if tokio::time::timeout(backend::STOP_LIMIT, hub.close_all(ferrobase_sync::server::CLOSE_GOING_AWAY, "the server stops")).await.is_err()
-    {
-        tracing::warn!(event = "sockets_not_closed", "the sync sockets did not close in time; the database closes now");
-    }
-    // The services of the Rust packages use the database and the pool: they end before both.
-    if tokio::time::timeout(backend::STOP_LIMIT, rust.stop()).await.is_err() {
-        tracing::warn!(event = "packages_not_stopped", "the services of a Rust package did not end in time; the database closes now");
-    }
-    // The TLS service ends after the Rust packages (the reverse of the start, mail-1a): a package can release a name while
-    // it stops. It ends before the database: its renewal tasks and the files check end, an order in progress is dropped,
-    // and no write of the store follows the end (plan 1e-8, ruling 21).
-    if let Some(guard) = tls_guard {
-        guard.end().await;
-    }
-    // Each mail that still waits for a worker is logged as dropped (1c review 22, item 4).
-    mail.close_mail();
-    drop(mail);
-    // This is one holder of the mail service. The pool (for server code) and the auth service (as its `Mailer`) hold it
-    // too, so the sender ends when the last of them drops, at the end of this function. `close_mail` above drops each
-    // mail that waits for a worker; a mail that a worker already sends ends with it or at that drop. The sender ends its
-    // runtime without a wait, so a send in progress is not waited for.
-    drop(mailer);
-    // A conversion that runs ends with its call; the service has no task of its own.
-    drop(convert);
-    // As the mail service: the pool holds the push service too, and a send in progress ends with its call.
-    drop(push);
-    // This is one holder of the files service, as in the stop of a backend of `dev`: the pool and the file router
-    // hold it too, and none of them stops the close of the database.
-    drop(files);
-    drop(tls_handle);
-    drop(hub);
-    drop(cron);
-    drop(jobs);
-    drop(operations);
-    tokio::task::spawn_blocking(move || database.close())
-        .await
-        .context("the stop of the database did not end")?
-        .context("the database did not close in order")?;
-    // The pool of the live generation ends on a blocking thread, never on this worker (ruling 30 of plan 4c).
-    let pool = live.current().pool.clone();
-    drop(live);
-    tokio::task::spawn_blocking(move || pool.retire()).await.context("the stop of the pool did not end")?;
-    // After the last line of the stop is logged, and before the lock is released: the writer of the log ends and the
-    // Sentry client closes (its own deadline).
-    if let Some(log) = log {
-        log.stop().await?;
-    }
+    // The listeners stop when the close drops them, before the lock of the data directory is released.
+    instance.close_holding(ferrobase_sync::server::CLOSE_GOING_AWAY, served).await?;
     if kept_full {
         bail!("kept_runtimes_full: the engine kept more runtimes than its bound; the server stopped in order");
     }
     Ok(())
-}
-
-/// Closes the database in order when a panic unwinds `serve` after its start. Without it, the close waits for the
-/// drop of the last holder of the database, which can be a task of the runtime (the job runner, a connection), and
-/// `main` gives the runtime 200 ms to end after a panic: a close that waits for the disk longer left the mark of an
-/// open database (`a_panic_at_the_stop_ends_the_process_with_a_failure_status`, a run on a loaded machine). Here the
-/// close runs on the thread of the panic, before the runtime ends.
-struct CloseOnPanic(Arc<Database>);
-
-impl Drop for CloseOnPanic {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            // A failed close leaves the mark of an open database, and the next start replaces the database id: safe,
-            // and there is no caller to tell during a panic.
-            let _ = self.0.close();
-        }
-    }
 }
 
 /// What the start of `serve` made: the lock of the data directory (held until the process ends), the open database,
@@ -1447,7 +1189,8 @@ struct Started {
     hub: Arc<Hub>,
     /// The web files; a reload replaces them.
     site: Arc<static_files::Site>,
-    listener: tokio::net::TcpListener,
+    /// The HTTP listener on 127.0.0.1; `None` for a supervised instance, which binds no socket.
+    listener: Option<tokio::net::TcpListener>,
     seq: u64,
     build_id: String,
     /// The reload on `SIGHUP` (spec 7.6).
@@ -1593,11 +1336,12 @@ struct StartParts {
     counts: Arc<ferrobase_js::EngineCounts>,
 }
 
-/// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users.
+/// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users. With no
+/// `port` (a supervised instance), it binds no socket: `tls.mode` on or a bind in `listeners.bind` refuses the start.
 async fn start(
     app_dir: &Path,
     data: &Path,
-    port: u16,
+    port: Option<u16>,
     source_maps: bool,
     prebuilt: Option<&Path>,
     mut settings: Settings,
@@ -1677,7 +1421,18 @@ async fn start(
     // The checks of the binds run here, before the database opens and before a migration runs; the sockets bind after the
     // backend is open, when the state of each package is known.
     let requested_binds = listener_settings::resolve(&package_layers, &registry)?;
-    listener_settings::check_binds(&app, &requested_binds, port, &settings.tls)?;
+    // A supervised instance binds no TCP or TLS socket (ruling 20 of plan 9-1); the listeners of a shard come later.
+    if port.is_none() {
+        if settings.tls.on() {
+            bail!("listener_in_shard: tls.mode is on, and a supervised instance starts no TLS service; set tls.mode off");
+        }
+        if let Some(bind) = requested_binds.first() {
+            bail!("listener_in_shard: listeners.bind binds {}, and a supervised instance binds no socket", bind.full());
+        }
+    }
+    // No conflict with the HTTP port of a supervised instance: it has none, and 0 is a free port.
+    let http_port = port.unwrap_or(0);
+    listener_settings::check_binds(&app, &requested_binds, http_port, &settings.tls)?;
     let base_set = reload::base_set_of(&app);
     let setting_keys = reload::setting_keys_of(&app);
     let package_settings = package_settings::resolve_package_settings(&app, &package_layers, &mut registry)?;
@@ -2000,7 +1755,7 @@ async fn start(
     let tls = tls_service::start_tls(&settings.tls, &static_names, &active, &auth, clock, acme_roots(&settings)?).await?;
     let conn_throttle = listen_throttle_of(&auth, &settings, &auth_inputs);
     let packages_started = async {
-        let listener_binds = listener_settings::bind(&inputs.app, &requested_binds, &states, port, &settings.tls)?;
+        let listener_binds = listener_settings::bind(&inputs.app, &requested_binds, &states, http_port, &settings.tls)?;
         // The Rust packages reach the pool of the current generation, not the pool of the start (row 55 of the pre-flight).
         let pool_of_live = live.weak_pool_source();
         let running = rust_runtime::start_rust_packages(rust_runtime::RustStart {
@@ -2147,8 +1902,12 @@ async fn start(
         .install(&auth)?;
         let backup = backup_open.map(|service| backup_service::start_schedule(&service, database.clock()));
         let control = backend::start_control(auth.clone(), data).await?;
-        let listener =
-            tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
+        let listener = match port {
+            Some(port) => Some(
+                tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?,
+            ),
+            None => None,
+        };
         anyhow::Ok((backup, control, listener, operations))
     }
     .await;
