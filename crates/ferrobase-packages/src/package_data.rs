@@ -734,8 +734,9 @@ impl PackageChanges {
         self.reach.parts.database.newest_in_scope(&collection, scope_column, &RowId::from(scope)).map_err(query_error)
     }
 
-    /// The horizon of the live watch (collection, scope column) (ruling 16): a token at or below it is not valid. `None` when
-    /// no watch named the pair, when an uninstall deleted the rows of the collection, and when the watch ended: an ended
+    /// The horizon of the live watch (collection, scope column) (ruling 16): the highest sequence number whose history can
+    /// be missing. Each departure above it is kept, so a token at the horizon is valid and a token below it is not. `None`
+    /// when no watch named the pair, when an uninstall deleted the rows of the collection, and when the watch ended: an ended
     /// watch writes no departure, so no token against it is valid.
     ///
     /// # Errors

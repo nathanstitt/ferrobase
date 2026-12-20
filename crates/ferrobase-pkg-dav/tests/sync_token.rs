@@ -30,13 +30,15 @@ fn the_token_parses_back() {
     }
 }
 
-/// The check of spec 17.2: the same database, entry and scope, and a `seq` above the horizon. A token at the horizon or
-/// below it is refused, and so is each token when the watch has no horizon (no live watch: no departure is written).
+/// The check of spec 17.2 (fix round 1, I1): the same database, entry and scope, and a `seq` at or above the horizon.
+/// The horizon is the highest number whose history can be missing: each departure above it is kept, so a token at the
+/// horizon misses nothing. A token below it is refused, and so is each token when the watch has no horizon (no live
+/// watch: no departure is written).
 #[test]
-fn the_check_needs_the_same_scope_above_the_horizon() {
+fn the_check_needs_the_same_scope_at_or_above_the_horizon() {
     let scope = "01JABCDEFGHJKMNPQRSTVWXYZ9";
     assert!(token(42).valid_for(7, "drive", scope, Some(41)));
-    assert!(!token(42).valid_for(7, "drive", scope, Some(42)), "at the horizon");
+    assert!(token(42).valid_for(7, "drive", scope, Some(42)), "at the horizon");
     assert!(!token(42).valid_for(7, "drive", scope, Some(43)), "below the horizon");
     assert!(!token(42).valid_for(7, "drive", scope, None), "no live watch");
     assert!(!token(42).valid_for(8, "drive", scope, Some(1)), "another database");

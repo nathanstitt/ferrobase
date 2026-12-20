@@ -64,11 +64,13 @@ impl SyncToken {
         format!("{PREFIX}{}:{}:{}:{}", self.database, self.entry, self.scope, self.seq)
     }
 
-    /// The check of spec 17.2: the same database, entry and scope, and `seq` above `horizon`. With no horizon there is no
-    /// live watch of the scope column, which writes no departure: no token is valid.
+    /// The check of spec 17.2: the same database, entry and scope, and `seq` at or above `horizon` (Task 11 fix round 1,
+    /// I1). The horizon is the highest number whose history can be missing: each departure above it is kept, so a token
+    /// at the horizon misses nothing, and a token below it is refused. With no horizon there is no live watch of the scope
+    /// column, which writes no departure: no token is valid.
     #[must_use]
     pub fn valid_for(&self, database: u64, entry: &str, scope: &str, horizon: Option<u64>) -> bool {
-        self.database == database && self.entry == entry && self.scope == scope && horizon.is_some_and(|horizon| self.seq > horizon)
+        self.database == database && self.entry == entry && self.scope == scope && horizon.is_some_and(|horizon| self.seq >= horizon)
     }
 }
 
@@ -146,8 +148,9 @@ fn changes_of(state: &DavState) -> Result<PackageChanges, DavError> {
 type Event = (String, u64, bool);
 
 /// The events of one page (spec 17.2): the rows and the departures in sequence order, cut at `cap` events on the end of
-/// a commit. A page never splits one commit, so it holds the first commit above `floor` whole. Each event at or below
-/// `floor` (the horizon) is in the page and does not count: a cut page ends above the horizon, so its token is valid.
+/// a commit. A page never splits one commit, so it holds the first commit at or above `floor` whole. Each event below
+/// `floor` (the horizon) is in the page and does not count: a cut page ends at or above the horizon, so its token is
+/// valid.
 /// `full` names each list whose read hit its limit: the events of that list after its last one were not read, so the
 /// page ends at the smallest last number of such a list. Gives the events of the page and true when events are left for
 /// a later page.
@@ -167,7 +170,7 @@ fn page(changed: &[(String, u64)], departed: &[(String, u64)], full: (bool, bool
     while index < events.len() {
         let seq = events[index].1;
         let end = events[index..].iter().position(|event| event.1 != seq).map_or(events.len(), |offset| index + offset);
-        let old = floor.is_some_and(|floor| seq <= floor);
+        let old = floor.is_some_and(|floor| seq < floor);
         let fits = old || counted == 0 || counted + (end - index) <= cap;
         if !fits || bound.is_some_and(|bound| seq > bound) {
             left = true;
@@ -251,17 +254,19 @@ struct Read {
     more: bool,
 }
 
-/// The rows of a first sync of `scope`, in sequence order, and true when rows are left that the read did not read: at
-/// least `cap + 1` rows when the scope has them, and each row at or below `horizon`, so that a cut page ends above the
-/// horizon and its token is valid. The read stops at `most` rows (`maxTreeItems`); when no row above the horizon was
-/// read by then, the rest is left out, with a `warn` line (a cut token at or below the horizon would be refused).
-fn first_rows(
-    changes: &PackageChanges,
-    scope: &SyncScope,
-    cap: usize,
-    horizon: Option<u64>,
-    most: usize,
-) -> Result<(Vec<(String, u64)>, bool), DavError> {
+/// The refusal of a first sync of a folder with more than `maxTreeItems` rows (Task 11 fix round 1, I2): 507 with
+/// `number-of-matches-within-limits` and no token. The answer never claims a full list that it is not; the client can
+/// list the folder by PROPFIND (RFC 6578 section 3.8).
+fn too_many_rows() -> DavError {
+    DavError::Status { status: 507, precondition: Some(Precondition::dav("number-of-matches-within-limits")), code: "dav_sync_too_large" }
+}
+
+/// Each row of a first sync of `scope`, in sequence order: the page needs each row below the horizon, so that a cut page
+/// ends at or above the horizon and its token is valid. The ids are read in pages of `MAX_SCOPE_READ`.
+///
+/// # Errors
+/// 507 [`too_many_rows`] past `most` rows (`maxTreeItems`); the refusals of the read.
+fn first_rows(changes: &PackageChanges, scope: &SyncScope, most: usize) -> Result<Vec<(String, u64)>, DavError> {
     let mut rows: Vec<(String, u64)> = Vec::new();
     loop {
         let after = rows.last().map_or(0, |(_, seq)| *seq);
@@ -270,16 +275,11 @@ fn first_rows(
             .map_err(|error| read_error(&error))?;
         let ended = page.rows.len() < MAX_SCOPE_READ;
         rows.extend(page.rows.into_iter().map(|(id, seq)| (id.as_str().to_string(), seq)));
-        let last = rows.last().map(|(_, seq)| *seq);
-        let past_horizon = last.is_some_and(|last| horizon.is_none_or(|horizon| last > horizon));
-        if ended || (rows.len() > cap && past_horizon) {
-            return Ok((rows, !ended));
+        if rows.len() > most {
+            return Err(too_many_rows());
         }
-        if rows.len() >= most {
-            if !past_horizon {
-                tracing::warn!(event = "dav_sync_cut", entry = %scope.entry, limit = most, "a first sync is cut at maxTreeItems rows");
-            }
-            return Ok((rows, past_horizon));
+        if ended {
+            return Ok(rows);
         }
     }
 }
@@ -288,26 +288,27 @@ fn first_rows(
 fn read_changes(changes: &PackageChanges, scope: &SyncScope, token: Option<&str>, cap: usize, most: usize) -> Result<Read, DavError> {
     let database = changes.database_id().map_err(|error| query_error(&error))?;
     let horizon = changes.horizon(&scope.collection, &scope.scope_column).map_err(|error| read_error(&error))?;
+    // The new token is the number read before the change read (spec 17.2): a commit during the read comes again at the
+    // next sync, and none is lost.
+    let newest = changes.newest_seq().map_err(|error| query_error(&error))?;
     let after = match token {
         None => None,
         Some(text) => {
             let token = SyncToken::parse(text).ok_or_else(invalid_token)?;
-            if !token.valid_for(database, &scope.entry, &scope.scope, horizon) {
+            // A token above the newest number was not given by this database (fix round 1, M1; the core's `AboveSeq`).
+            if !token.valid_for(database, &scope.entry, &scope.scope, horizon) || token.seq > newest {
                 return Err(invalid_token());
             }
             Some(token.seq)
         }
     };
-    // The new token is the number read before the change read (spec 17.2): a commit during the read comes again at the
-    // next sync, and none is lost.
-    let newest = changes.newest_seq().map_err(|error| query_error(&error))?;
     let read_limit = cap.saturating_add(1);
     let (collection, column, folder) = (&scope.collection, &scope.scope_column, &scope.scope);
     let Some(after) = after else {
         // A first sync lists the members only: a client with no token knows no member that could be gone. A cut page must
-        // end above the horizon, else its token would be refused at once: the rows at or below it come in one page.
-        let (rows, unread) = first_rows(changes, scope, cap, horizon, most)?;
-        let (events, more) = page(&rows, &[], (unread, false), cap, horizon);
+        // end at or above the horizon, else its token would be refused at once: the rows below it come in one page.
+        let rows = first_rows(changes, scope, most)?;
+        let (events, more) = page(&rows, &[], (false, false), cap, horizon);
         return Ok(Read { database, newest, events, more });
     };
     let changed = changes.changed(collection, column, folder, after, read_limit).map_err(|error| read_error(&error))?;
@@ -330,8 +331,9 @@ fn read_changes(changes: &PackageChanges, scope: &SyncScope, token: Option<&str>
 /// longer in the folder is gone. A member that a departure and a newer row both name is changed.
 ///
 /// # Errors
-/// 403 `valid-sync-token` for a token of another database, entry or scope, a malformed token, and a token at or below the
-/// horizon; 503 for a stopped read or a busy writer; 500 for a fault of the storage.
+/// 403 `valid-sync-token` for a token of another database, entry or scope, a malformed token, a token below the horizon
+/// and a token above the newest number; 507 `number-of-matches-within-limits` for a first sync of a folder with more than
+/// `maxTreeItems` rows; 503 for a stopped read or a busy writer; 500 for a fault of the storage.
 pub async fn sync_collection(
     state: &DavState,
     user: &VerifiedUser,
@@ -473,12 +475,13 @@ mod tests {
         assert!(more, "the departures after 7 were not read");
     }
 
-    /// The rows at or below the horizon are in the page and do not count, so a cut page ends above the horizon.
+    /// The rows below the horizon are in the page and do not count, so a cut page ends at or above the horizon (a row at
+    /// the horizon counts: a token at the horizon is valid).
     #[test]
-    fn a_cut_page_ends_above_the_horizon() {
-        let rows = ids(&[("a", 1), ("b", 2), ("c", 3), ("d", 8), ("e", 9)]);
+    fn a_cut_page_ends_at_or_above_the_horizon() {
+        let rows = ids(&[("a", 1), ("b", 2), ("c", 3), ("f", 5), ("d", 8), ("e", 9)]);
         let (events, more) = page(&rows, &[], (false, false), 1, Some(5));
-        assert_eq!(taken(&events), [("a", 1, true), ("b", 2, true), ("c", 3, true), ("d", 8, true)]);
+        assert_eq!(taken(&events), [("a", 1, true), ("b", 2, true), ("c", 3, true), ("f", 5, true)]);
         assert!(more);
         let (events, more) = page(&ids(&[("a", 1), ("b", 2)]), &[], (false, false), 1, Some(5));
         assert_eq!(events.len(), 2);

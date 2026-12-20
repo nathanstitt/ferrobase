@@ -88,17 +88,6 @@ fn database_id(dav: &DavApp) -> u64 {
     u64::from_le_bytes(id.to_le_bytes())
 }
 
-/// A server whose watch of `drive/items` by `parent` has started (the first DAV request builds the mapping, which starts
-/// it at the sequence number of that time) and has one commit after its start: a token of a first sync is then above
-/// the horizon of the watch (spec 17.2: a token at the horizon is refused).
-fn start_watched(edit: impl FnOnce(&Path)) -> DavApp {
-    let dav = DavApp::start_edited(edit, &[]);
-    let answer = dav.client(ANN).send("PROPFIND", "/dav/", &[("Depth", "0")], b"");
-    assert_eq!(answer.status, 207, "{}", shown(&answer));
-    update(&dav, &dav.seeded.bob, &seeded_row("bob-files"), json!({ "updated": 1 }));
-    dav
-}
-
 /// The parts of a token `urn:ferrobase:dav:sync:<database id>:<entry>:<scope id>:<seq>`.
 fn token_parts(token: &str) -> (u64, String, String, u64) {
     let rest = token.strip_prefix("urn:ferrobase:dav:sync:").unwrap_or_else(|| panic!("not a token: {token}"));
@@ -241,7 +230,7 @@ fn hide_by_name(app: &Path) {
 /// `a.txt` as 404; Bob gets only `a.txt` as 404, with no name or property of the hidden row.
 #[test]
 fn a_row_that_the_rule_hides_is_gone() {
-    let dav = start_watched(hide_by_name);
+    let dav = DavApp::start_edited(hide_by_name, &[]);
     let (ann, bob) = (dav.client(ANN), dav.client(BOB));
     let (ann_base, bob_base) = (ann_shared(&dav), bob_shared(&dav));
     let (_, ann_token) = sync(&ann, &ann_base, None);
@@ -263,9 +252,6 @@ fn a_staged_copy_is_not_a_member() {
     let dav = DavApp::start_env(|_| {}, &[("FERROBASE_TEST_DAV_COPY_STEPS", "1")]);
     let ann = dav.client(ANN);
     let documents = format!("/dav/files/{}/drive/Documents/", dav.seeded.ann);
-    let answer = ann.send("PROPFIND", "/dav/", &[("Depth", "0")], b"");
-    assert_eq!(answer.status, 207, "{}", shown(&answer));
-    update(&dav, &dav.seeded.bob, &seeded_row("bob-files"), json!({ "updated": 1 }));
     let (members, token) = sync(&ann, &documents, None);
     assert_eq!(members, expect(&documents, &[("Shared/", 200)]));
     let answer = ann.send("COPY", &ann_shared(&dav), &[("Destination", &format!("{documents}Copy/"))], b"");
@@ -276,20 +262,21 @@ fn a_staged_copy_is_not_a_member() {
     assert_eq!(sync(&ann, &documents, Some(&token)).0, BTreeMap::new());
 }
 
-/// Y3 (B7): a token at the horizon of the watch, a token of another folder, of another entry, a malformed token, a token
-/// of another database and a token below the horizon (seq 0) are 403 `valid-sync-token`. The first watch starts at the
-/// sequence number of its start (dav-1b ruling 16), so the token of a first sync with no commit after the start is at the
-/// horizon. The horizon rule itself has the crate test `sync_token.rs` too (B7: this binary has no route that moves the
-/// clock of the trim).
+/// Y3 (B7; fix round 1, I1 and M1): a token of another folder, of another entry, a malformed token, a token of another
+/// database, a token below the horizon (seq 0) and a token above the newest number of the database are 403
+/// `valid-sync-token`. A token at the horizon passes: the first watch starts at the sequence number of its start (dav-1b
+/// ruling 16), so the token of a first sync with no commit after the start is at the horizon, and it misses nothing. The
+/// horizon rule itself has the crate test `sync_token.rs` too (B7: this binary has no route that moves the clock of the
+/// trim).
 #[test]
 fn old_and_foreign_tokens_are_refused() {
     let dav = DavApp::start();
     let ann = dav.client(ANN);
     let base = ann_shared(&dav);
-    let (_, at_horizon) = sync(&ann, &base, None);
-    assert_refused(&report(&ann, &base, Some(&at_horizon), "1", None), 403, "valid-sync-token", "at the horizon");
-    update(&dav, &dav.seeded.bob, &seeded_row("bob-files"), json!({ "updated": 1 }));
     let (_, token) = sync(&ann, &base, None);
+    let answer = report(&ann, &base, Some(&token), "1", None);
+    assert_eq!(answer.status, 207, "a token at the horizon passes: {}", shown(&answer));
+    assert_eq!(members(&answer.xml()), BTreeMap::new());
     let (_, other_folder) = sync(&ann, &format!("/dav/files/{}/drive/Documents/", dav.seeded.ann), None);
     let (database, entry, scope, seq) = token_parts(&token);
     let form = |database: u64, entry: &str, scope: &str, seq: u64| format!("urn:ferrobase:dav:sync:{database}:{entry}:{scope}:{seq}");
@@ -301,6 +288,7 @@ fn old_and_foreign_tokens_are_refused() {
         ("not a number", format!("urn:ferrobase:dav:sync:{database}:{entry}:{scope}:x")),
         ("another database", form(database.wrapping_add(1), &entry, &scope, seq)),
         ("below the horizon", form(database, &entry, &scope, 0)),
+        ("above the newest number", form(database, &entry, &scope, seq + 1_000_000)),
     ];
     for (what, bad) in refused {
         assert_refused(&report(&ann, &base, Some(&bad), "1", None), 403, "valid-sync-token", what);
@@ -308,11 +296,26 @@ fn old_and_foreign_tokens_are_refused() {
     assert_eq!(report(&ann, &base, Some(&token), "1", None).status, 207, "the good token passes");
 }
 
+/// Y9 (fix round 1, I2): with `maxTreeItems=2`, a first sync of `Shared/` (3 members) is 507 with
+/// `number-of-matches-within-limits` and no token: the answer never claims a full list that it is not (RFC 6578 3.8: the
+/// client can list the folder by PROPFIND). A first sync of `Documents/` (1 member) passes.
+#[test]
+fn a_first_sync_over_max_tree_items_is_507() {
+    let dav = DavApp::start_with(&["pkg.dav.maxTreeItems=2"]);
+    let ann = dav.client(ANN);
+    let answer = report(&ann, &ann_shared(&dav), None, "1", None);
+    assert_refused(&answer, 507, "number-of-matches-within-limits", "a first sync over maxTreeItems");
+    assert!(!answer.xml().contains("sync-token"), "{}", answer.xml());
+    let documents = format!("/dav/files/{}/drive/Documents/", dav.seeded.ann);
+    let (members, _) = sync(&ann, &documents, None);
+    assert_eq!(members, expect(&documents, &[("Shared/", 200)]));
+}
+
 /// Y4: five changes in five commits and `nresults` 2: each answer has 2 members, a 507 `response` for the folder and a
 /// token, and the next sync with that token gives the next members; the last answer has no 507.
 #[test]
 fn limit_cuts_with_507() {
-    let dav = start_watched(|_| {});
+    let dav = DavApp::start();
     let ann = dav.client(ANN);
     let base = ann_shared(&dav);
     let (_, mut token) = sync(&ann, &base, None);
