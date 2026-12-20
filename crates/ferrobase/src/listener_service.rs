@@ -295,12 +295,18 @@ impl JsListeners {
         tracing::info!(event = "listeners_stopped", count, "listeners_stopped: the JS listeners stopped and closed {count} connections");
     }
 
+    /// `listeners.callLimitMs`: the time limit of one listener call.
+    #[must_use]
+    pub fn call_limit(&self) -> Duration {
+        self.served.calls.limit
+    }
+
     /// The swap stop of a `dev` restart (spec 8.9, 8.13): the listener stops accepting (a peer that connects now waits in
     /// the backlog of the kept socket for the next backend), each connection gets `StopKind::Swap` (an idle one gets the
-    /// close reply at once, a busy one closes when its call ends; `listeners.callLimitMs` bounds the call), and the wait
-    /// ends when no connection is open. Then the stop of [`JsListeners::stop`] runs, with no connection left. The caller
-    /// bounds the whole wait.
-    pub async fn swap_stop(self) {
+    /// close reply at once, a busy one closes when its call ends), and the wait ends when no connection is open, or when
+    /// `cut` ends (the caller's bound). Then the stop of [`JsListeners::stop`] runs: a call that still runs is cut as at a
+    /// stop. The swap is never refused because of listeners.
+    pub async fn swap_stop(self, cut: impl Future<Output = ()>) {
         let listener = self.served.listener().take();
         if let Some(listener) = &listener {
             listener.stop_accepts().await;
@@ -308,13 +314,26 @@ impl JsListeners {
         let count = listener.as_ref().map_or(0, |listener| listener.counts().open);
         self.served.calls.generations.retire();
         let mut live = self.served.live.subscribe();
-        // The sender lives in `served`, which `self` holds: the wait cannot fail.
-        let _ = live.wait_for(|running| *running == 0).await;
-        tracing::info!(
-            event = "listeners_swapped",
-            count,
-            "listeners_swapped: the JS listeners closed {count} connections of the old code"
-        );
+        let ended = tokio::select! {
+            biased;
+            // The sender lives in `served`, which `self` holds: the wait cannot fail.
+            _ = live.wait_for(|running| *running == 0) => true,
+            () = cut => false,
+        };
+        if ended {
+            tracing::info!(
+                event = "listeners_swapped",
+                count,
+                "listeners_swapped: the JS listeners closed {count} connections of the old code"
+            );
+        } else {
+            let running = *live.borrow();
+            tracing::warn!(
+                event = "listeners_cut",
+                count = running,
+                "listeners_cut: {running} calls of the old code did not end in the wait of the restart; they are cut"
+            );
+        }
         *self.served.listener() = listener;
         self.stop().await;
     }

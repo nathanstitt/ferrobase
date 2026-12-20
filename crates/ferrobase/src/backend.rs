@@ -472,10 +472,11 @@ pub(crate) enum StopError {
     /// The services of a Rust package did not end in the limit.
     #[error("the services of a Rust package did not stop in {} s", STOP_LIMIT.as_secs())]
     Packages,
-    /// The connections of the JS listeners did not end in the limit (a restart of `dev` waits for their calls).
-    #[error("the connections of the JS listeners did not end in {} s", STOP_LIMIT.as_secs())]
-    Listeners,
 }
+
+/// The longest wait of a restart for the JS calls of the old code: half of [`STOP_LIMIT`], so the steps after it keep the
+/// other half. A restart is never refused because of listeners (spec 8.9): at the end of the wait the calls are cut.
+pub(crate) const SWAP_LIMIT: Duration = Duration::from_secs(STOP_LIMIT.as_secs() / 2);
 
 /// Why a backend stops: the close code and reason that its sync sockets get.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -519,6 +520,22 @@ impl Backend {
     ///
     /// [`StopError`]: the backend did not stop, and its data directory must not open again in the process.
     pub(crate) async fn stop_until(self, stop: Stop, limit: impl Future<Output = ()>) -> Result<(), StopError> {
+        self.stop_with_cut(stop, limit, std::future::pending()).await
+    }
+
+    /// As [`Backend::stop_until`]; at a restart, `cut` also ends the wait for the JS calls of the old code (the test
+    /// hook of `dev`). That wait is bounded by the smaller of `listeners.callLimitMs` and [`SWAP_LIMIT`]; at its end the
+    /// calls that still run are cut as at a stop, and the restart goes on.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::stop_until`].
+    pub(crate) async fn stop_with_cut(
+        self,
+        stop: Stop,
+        limit: impl Future<Output = ()>,
+        cut: impl Future<Output = ()>,
+    ) -> Result<(), StopError> {
         tokio::pin!(limit);
         let (code, reason) = stop.close();
         let Backend { hub, database, pool, jobs, cron, auth, files, mail, push, rust, js_listeners, .. } = self;
@@ -528,16 +545,22 @@ impl Backend {
             () = &mut limit => return Err(StopError::Sockets),
         }
         // The JS listeners use the pool and the database, so they end before both, as in `serve`. A restart is the swap of
-        // `dev` (spec 8.9, 8.13): an idle connection gets the close reply at once, and a busy one closes when its call ends
-        // (`listeners.callLimitMs` bounds the call). The final stop is the stop of spec 8.9: a call in flight is cut at the
-        // grace time of the listen layer.
+        // `dev` (spec 8.9, 8.13): an idle connection gets the close reply at once, and a busy one closes when its call ends,
+        // for at most the smaller of `listeners.callLimitMs` and `SWAP_LIMIT`; then the rest is cut and the restart goes on
+        // (it is never refused because of listeners). The final stop is the stop of spec 8.9: a call in flight is cut at
+        // the grace time of the listen layer.
         if let Some(js_listeners) = js_listeners {
             match stop {
-                Stop::Restart => tokio::select! {
-                    biased;
-                    () = js_listeners.swap_stop() => {}
-                    () = &mut limit => return Err(StopError::Listeners),
-                },
+                Stop::Restart => {
+                    let bound = js_listeners.call_limit().min(SWAP_LIMIT);
+                    let cut = async move {
+                        tokio::select! {
+                            () = tokio::time::sleep(bound) => {}
+                            () = cut => {}
+                        }
+                    };
+                    js_listeners.swap_stop(cut).await;
+                }
                 Stop::Final => js_listeners.stop().await,
             }
         }

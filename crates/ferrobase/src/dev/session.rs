@@ -385,9 +385,29 @@ impl<T> Drop for OnItsThread<T> {
 struct Limit {
     #[cfg(feature = "test-support")]
     hook: tokio::sync::watch::Sender<StopLimit>,
+    /// The test hook [`BackendHooks::fire_listener_cut`]: true ends the wait of a restart for the JS calls.
+    #[cfg(feature = "test-support")]
+    cut: tokio::sync::watch::Sender<bool>,
 }
 
 impl Limit {
+    /// The test hook that ends the wait of a restart for the JS calls before its time ([`Backend::stop_with_cut`]).
+    #[cfg(feature = "test-support")]
+    fn listener_cut(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut cut = self.cut.subscribe();
+        async move {
+            if cut.wait_for(|cut| *cut).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// No test hook: the wait of a restart for the JS calls has only its own bound.
+    #[cfg(not(feature = "test-support"))]
+    fn listener_cut(&self) -> impl Future<Output = ()> + Send + 'static {
+        std::future::pending()
+    }
+
     /// The end of [`STOP_LIMIT`] from now, or the test hook [`BackendHooks::fire_stop_limit`]. The future holds no
     /// borrow (see `start_with`).
     #[cfg(feature = "test-support")]
@@ -461,6 +481,7 @@ pub struct BackendHooks {
     /// The auth service of the backend that runs, weak: a stopped backend is not kept alive.
     auth: Arc<std::sync::Mutex<std::sync::Weak<ferrobase_auth::Auth>>>,
     stop_limit: tokio::sync::watch::Sender<StopLimit>,
+    listener_cut: tokio::sync::watch::Sender<bool>,
     layout: Arc<std::sync::Mutex<Layout>>,
     /// The threads of the backend: the start hooks, and the waits for cancelled threads.
     threads: BackendThreads,
@@ -554,6 +575,7 @@ impl BackendHooks {
             database: Arc::default(),
             auth: Arc::default(),
             stop_limit: limit.hook.clone(),
+            listener_cut: limit.cut.clone(),
             layout: Arc::new(std::sync::Mutex::new(layout)),
             threads,
             checks: tokio::sync::watch::Sender::new(0),
@@ -712,6 +734,12 @@ impl BackendHooks {
     /// Fires the limit of each stop of a backend, now and later: a stop that cannot end fails at once.
     pub fn fire_stop_limit(&self) {
         self.stop_limit.send_replace(StopLimit::Fired);
+    }
+
+    /// Ends the wait of each restart for the JS calls of the old code, now and later, as the end of its bound would: the
+    /// calls that still run are cut, and the restart goes on.
+    pub fn fire_listener_cut(&self) {
+        self.listener_cut.send_replace(true);
     }
 
     /// The layout of the classes after the last batch.
@@ -2853,7 +2881,7 @@ impl DevSession {
     /// Stops `backend` for the reason `stop`, with the limit [`STOP_LIMIT`] (a test fires it through
     /// [`BackendHooks::fire_stop_limit`]).
     fn stop_backend(&self, backend: Backend, stop: Stop) -> impl Future<Output = Result<(), StopError>> + Send + 'static {
-        backend.stop_until(stop, self.limit())
+        backend.stop_with_cut(stop, self.limit(), self.stop_limit.listener_cut())
     }
 
     /// The end of [`STOP_LIMIT`] from now, or the test hook [`BackendHooks::fire_stop_limit`]. The future holds no

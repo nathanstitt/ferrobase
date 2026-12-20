@@ -1042,15 +1042,30 @@ async fn dev_binds_and_keeps_the_port_across_a_restart() {
     let not_defined: Vec<(tracing::Level, Option<String>)> =
         capture.named("listener_not_defined").iter().map(|line| (line.level, line.field("listener").map(str::to_owned))).collect();
     assert_eq!(not_defined, [(tracing::Level::WARN, Some("notes.second".to_owned()))]);
-    let bound: Vec<String> = capture.named("listener_bound").iter().filter_map(|line| line.field("name").map(str::to_owned)).collect();
-    assert_eq!(bound, [HELLO, "notes.second"], "each name is bound one time");
+    let bound: Vec<(String, Option<String>)> = capture
+        .named("listener_bound")
+        .iter()
+        .filter_map(|line| Some((line.field("name")?.to_owned(), line.field("source").map(str::to_owned))))
+        .collect();
+    let default = Some("default".to_owned());
+    assert_eq!(bound, [(HELLO.to_owned(), default.clone()), ("notes.second".to_owned(), default)], "each name is bound one time");
     assert!(capture.named("listener_not_bound").is_empty());
 }
 
-/// A `dev` session of the dev fixture with the files `added`, which binds a default for each JS listener (as `ferrobase
-/// dev` does).
+/// A `dev` session of the dev fixture with the files `added` and the settings `set` (as `--set`), which binds a default
+/// for each JS listener (as `ferrobase dev` does).
+async fn dev_session_with(added: &[(&str, &str)], set: &[(&str, &str)]) -> dev::Harness {
+    let set: Vec<(String, String)> = set.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect();
+    dev::Harness::start(&dev::repo().join("e2e/fixture-dev"), added, |options| {
+        options.settings.js_listener_defaults = true;
+        options.settings.auth.set.extend(set);
+    })
+    .await
+}
+
+/// [`dev_session_with`] with no settings.
 async fn dev_session(added: &[(&str, &str)]) -> dev::Harness {
-    dev::Harness::start(&dev::repo().join("e2e/fixture-dev"), added, |options| options.settings.js_listener_defaults = true).await
+    dev_session_with(added, &[]).await
 }
 
 /// The bytes of the output of one `GO` of [`DEV_BUSY`]: more than the output buffer (256 KiB) and the socket buffers of
@@ -1062,10 +1077,10 @@ const BUSY_BYTES: usize = 16 * 1024 * 1024;
 const DEV_BUSY: &str = "import { listeners } from 'ferrobase:server'\n\nlisteners.define('notes.hello', {\n    port: 7070,\n    closeReply: 'BYE closing\\r\\n',\n    async onConnect(ctx) {\n        await ctx.write('V1\\r\\n')\n    },\n    async onFrame(frame, ctx) {\n        await ctx.write('START\\r\\n')\n        for (let i = 0; i < 16; i++) await ctx.write('x'.repeat(1024 * 1024))\n        await ctx.write('\\r\\nEND\\r\\n')\n    },\n})\n";
 
 /// A `dev` session with [`DEV_BUSY`], one idle connection, and one connection whose call waits on the peer (it read
-/// `START` and nothing more).
-async fn busy_session() -> (dev::Harness, Client, Client) {
+/// `START` and nothing more); `set` are settings of the session.
+async fn busy_session(set: &[(&str, &str)]) -> (dev::Harness, Client, Client) {
     let added = [("packages/notes/manifest.ts", DEV_MANIFEST), ("packages/notes/server/index.ts", DEV_BUSY)];
-    let h = dev_session(&added).await;
+    let h = dev_session_with(&added, set).await;
     let port = dev_port(&h, HELLO).expect("dev binds the JS listener");
     let mut idle = Client::connect(port).await;
     assert_eq!(idle.line().await.as_deref(), Some("V1"));
@@ -1090,7 +1105,7 @@ async fn all_lines(client: &mut Client) -> Vec<String> {
 /// idle one reads its reply before the test reads the busy one, so the swap reached the busy call while it was busy.
 #[tokio::test]
 async fn a_dev_restart_lets_a_busy_call_end() {
-    let (mut h, mut idle, mut busy) = busy_session().await;
+    let (mut h, mut idle, mut busy) = busy_session(&[]).await;
     h.send_one(h.write("packages/notes/server/index.ts", DEV_V1));
     assert_eq!(idle.line().await.as_deref(), Some("BYE closing"), "the idle connection gets the close reply at once");
     assert_eq!(idle.rest().await, b"");
@@ -1106,7 +1121,7 @@ async fn a_dev_restart_lets_a_busy_call_end() {
 /// peer reads no `END`, and the close reply comes after a part of the output.
 #[tokio::test]
 async fn the_final_stop_of_dev_cuts_a_busy_call() {
-    let (h, mut idle, mut busy) = busy_session().await;
+    let (h, mut idle, mut busy) = busy_session(&[]).await;
     let read = async {
         assert_eq!(idle.line().await.as_deref(), Some("BYE closing"), "the stop reaches the idle connection");
         all_lines(&mut busy).await
@@ -1115,4 +1130,24 @@ async fn the_final_stop_of_dev_cuts_a_busy_call() {
     assert!(!lines.iter().any(|line| line == "END"), "the stop cut the call");
     let last = lines.last().expect("the busy connection read a line");
     assert!(last.ends_with("BYE closing") && last.len() < BUSY_BYTES, "a part of the output, then the reply: {} bytes", last.len());
+}
+
+/// Fix round 2, F4 (spec 8.9: a restart is never refused because of listeners): with `listeners.callLimitMs` 600000
+/// (10 minutes, above the stop limit of 30 s), a restart while a call waits on the peer still completes. The wait of the
+/// restart for the call is bounded by the smaller of `callLimitMs` and `SWAP_LIMIT`; the test ends it with the hook
+/// `fire_listener_cut` (no real time passes). The call is cut: the peer reads no `END`, a part of the output and the close
+/// reply, and the backend restarts. The twin is `a_dev_restart_lets_a_busy_call_end` (the call ends in the wait).
+#[tokio::test]
+async fn a_dev_restart_cuts_a_call_that_outlasts_its_wait() {
+    let (mut h, mut idle, mut busy) = busy_session(&[("listeners.callLimitMs", "600000")]).await;
+    h.send_one(h.write("packages/notes/server/index.ts", DEV_V1));
+    assert_eq!(idle.line().await.as_deref(), Some("BYE closing"), "the swap reached the connections");
+    assert_eq!(idle.rest().await, b"");
+    h.hooks.fire_listener_cut();
+    let lines = all_lines(&mut busy).await;
+    assert!(!lines.iter().any(|line| line == "END"), "the call was cut");
+    let last = lines.last().expect("the busy connection read a line");
+    assert!(last.ends_with("BYE closing") && last.len() < BUSY_BYTES, "a part of the output, then the reply: {} bytes", last.len());
+    assert_eq!(backend_state(&mut h).await, ferrobase::dev::events::BackendState::Restarted, "the restart goes on");
+    h.stop().await;
 }

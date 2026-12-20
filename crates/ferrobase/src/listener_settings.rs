@@ -212,6 +212,9 @@ pub struct ListenerBind {
     pub name: String,
     /// The form of the bind.
     pub form: BindForm,
+    /// True for the default bind of a JS listener that no value names (plan 3c-2, ruling 5); false for a value of
+    /// `listeners.bind`. The line `listener_bound` gives it as `source`.
+    pub from_default: bool,
 }
 
 impl ListenerBind {
@@ -246,6 +249,8 @@ pub struct BindPlan {
     pub default_bind: bool,
     /// The definition of a JS listener; `None` for a listener of a Rust package.
     pub js: Option<ListenerEntry>,
+    /// True for the default bind of a JS listener ([`ListenerBind::from_default`]).
+    pub from_default: bool,
 }
 
 /// Parses the values of `listeners.bind`. The checks that need the declaration or the TLS settings come in [`plan`].
@@ -275,7 +280,7 @@ fn parse_one(value: &str) -> anyhow::Result<ListenerBind> {
         .filter(|(_, name)| is_listener_name(name))
         .ok_or_else(|| invalid(value, "must start with <package>.<name>: a package name, a dot and a listener name"))?;
     let name = name.to_owned();
-    let Some(rest) = rest else { return Ok(ListenerBind { package, name, form: BindForm::Short }) };
+    let Some(rest) = rest else { return Ok(ListenerBind { package, name, form: BindForm::Short, from_default: false }) };
     let (address, plain) = match rest.strip_suffix("/plain") {
         Some(address) => (address, true),
         None => (rest, false),
@@ -283,14 +288,14 @@ fn parse_one(value: &str) -> anyhow::Result<ListenerBind> {
     let address: SocketAddr =
         address.parse().map_err(|_| invalid(value, "must have an IP address and a port: <address>:<port> or <address>:<port>/plain"))?;
     if !plain {
-        return Ok(ListenerBind { package, name, form: BindForm::Address(address) });
+        return Ok(ListenerBind { package, name, form: BindForm::Address(address), from_default: false });
     }
     if !address.ip().is_loopback() {
         return Err(anyhow!(
             "listener_needs_tls: the bind \"{value}\" of listeners.bind has an address that is not loopback: a plain listener is for the loopback only"
         ));
     }
-    Ok(ListenerBind { package, name, form: BindForm::Plain(address) })
+    Ok(ListenerBind { package, name, form: BindForm::Plain(address), from_default: false })
 }
 
 /// The binds of the layers: the values of `listeners.bind`, each text split at commas (an env value has one text).
@@ -424,12 +429,15 @@ fn plan_one(app: &App, bind: &ListenerBind, tls: &TlsSettings, js: Option<&JsDef
                 return Err(needs_tls("is a TLS form, but a JS listener takes only the form <address>:<port>/plain on a loopback address"));
             };
             let js = Some(entry.clone());
-            return Ok(Some(BindPlan { full, addresses: vec![address], mode: TlsMode::Plain, default_bind: false, js }));
+            let from_default = bind.from_default;
+            return Ok(Some(BindPlan { full, addresses: vec![address], mode: TlsMode::Plain, default_bind: false, js, from_default }));
         }
     };
     let address = match bind.form {
         BindForm::Plain(address) => {
-            return Ok(Some(BindPlan { full, addresses: vec![address], mode: TlsMode::Plain, default_bind: false, js: None }));
+            let plan =
+                BindPlan { full, addresses: vec![address], mode: TlsMode::Plain, default_bind: false, js: None, from_default: false };
+            return Ok(Some(plan));
         }
         BindForm::Address(address) => Some(address),
         BindForm::Short => None,
@@ -446,7 +454,7 @@ fn plan_one(app: &App, bind: &ListenerBind, tls: &TlsSettings, js: Option<&JsDef
         Some(address) => (vec![address], false),
         None => (tls.bind.iter().map(|ip| SocketAddr::new(*ip, decl.port)).collect(), tls.default_bind),
     };
-    Ok(Some(BindPlan { full, addresses, mode, default_bind, js: None }))
+    Ok(Some(BindPlan { full, addresses, mode, default_bind, js: None, from_default: false }))
 }
 
 /// Plans and checks each bind (ruling 19; B22): a name is given one time, or its ports differ; no nonzero port is used
@@ -553,7 +561,9 @@ fn bind_plan(plan: &BindPlan, bind_one: impl Fn(SocketAddr) -> std::io::Result<T
             Err(error) => return Err(bind_error(full, *requested, &error)),
         };
         let address = socket.local_addr().map_err(|error| anyhow!("listener_bind: cannot read the address of {full}: {error}"))?;
-        tracing::info!(event = "listener_bound", name = %full, address = %address.ip(), port = address.port(), tls = mode_name(plan.mode), "listener_bound: {full} listens on {address}");
+        // `source`: a value of `listeners.bind`, or the default of a JS listener that no value names (ruling 5).
+        let source = if plan.from_default { "default" } else { "value" };
+        tracing::info!(event = "listener_bound", name = %full, address = %address.ip(), port = address.port(), tls = mode_name(plan.mode), source, "listener_bound: {full} listens on {address}");
         sockets.push(socket);
     }
     if sockets.is_empty() {
@@ -619,7 +629,7 @@ fn defaults_of(binds: &[ListenerBind], js: &JsDefined) -> Vec<ListenerBind> {
             // The load checks that a full name starts with its package and a dot (plan 3c-2, ruling 2).
             let name = entry.name.strip_prefix(entry.package.as_str())?.strip_prefix('.')?;
             let form = BindForm::Plain(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
-            Some(ListenerBind { package: entry.package.clone(), name: name.to_owned(), form })
+            Some(ListenerBind { package: entry.package.clone(), name: name.to_owned(), form, from_default: true })
         })
         .collect()
 }
@@ -705,7 +715,14 @@ impl KeptListeners {
                 continue;
             }
             let BindForm::Plain(address) = bind.form else { continue };
-            let plan = BindPlan { full: full.clone(), addresses: vec![address], mode: TlsMode::Plain, default_bind: false, js: None };
+            let plan = BindPlan {
+                full: full.clone(),
+                addresses: vec![address],
+                mode: TlsMode::Plain,
+                default_bind: false,
+                js: None,
+                from_default: true,
+            };
             let sockets = bind_plan(&plan, ferrobase_tls::listener::bind_std)?;
             let port = local_port(&full, &sockets)?;
             self.defaults.insert(full, (entry.clone(), sockets, port));
@@ -933,8 +950,11 @@ mod tests {
         let mut js = defined("notes.hello");
         js.extend(defined("notes.second"));
         let given = binds_of(&["notes.hello=[::1]:0/plain", "listening.greet=127.0.0.1:0/plain"]);
-        let texts: Vec<String> = with_defaults(&given, &js).iter().map(ListenerBind::text).collect();
+        let all = with_defaults(&given, &js);
+        let texts: Vec<String> = all.iter().map(ListenerBind::text).collect();
         assert_eq!(texts, ["notes.hello=[::1]:0/plain", "listening.greet=127.0.0.1:0/plain", "notes.second=127.0.0.1:0/plain"]);
+        let defaults: Vec<bool> = all.iter().map(|bind| bind.from_default).collect();
+        assert_eq!(defaults, [false, false, true], "only the default is marked as one");
         let none: Vec<String> =
             with_defaults(&binds_of(&["listening.greet=127.0.0.1:0/plain"]), &JsDefined::new()).iter().map(ListenerBind::text).collect();
         assert_eq!(none, ["listening.greet=127.0.0.1:0/plain"]);
