@@ -624,6 +624,7 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
 
 /// What the direct path (no server) needs beyond the data directory: the flags that give the settings of auth, and the
 /// registry of the binary (so the secret keys are those of the binary that runs: `ferrobase-test` has the test keys).
+#[derive(Clone)]
 pub(crate) struct DirectInputs {
     /// The app directory, for the `package.json` settings.
     pub app: Option<PathBuf>,
@@ -946,14 +947,23 @@ fn direct_settings(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<
 /// # Errors
 /// A failure of the open; `Ok(Err(answer))` is the answer of a settings error that keeps its code.
 pub(crate) async fn open_direct(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<Arc<Auth>, Value>> {
-    Ok(open_direct_parts(data, inputs)?.map(|(auth, _)| auth))
+    Ok(open_direct_parts(data, inputs).await?.map(|(auth, _)| auth))
 }
 
 /// The service of the direct path and the cell of its user changes.
 type DirectAuth = (Arc<Auth>, Arc<UserChanges>);
 
-/// [`open_direct`] with the cell of the user changes, which a command that changes users settles before it closes.
-fn open_direct_parts(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<DirectAuth, Value>> {
+/// [`open_direct`] with the cell of the user changes, which a command that changes users settles before it closes. Each
+/// step reads or writes files and the database, so the work runs on the blocking pool (as `reset_directly` does).
+async fn open_direct_parts(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<DirectAuth, Value>> {
+    let (data, inputs) = (data.to_path_buf(), inputs.clone());
+    tokio::task::spawn_blocking(move || open_direct_blocking(&data, &inputs))
+        .await
+        .map_err(|_| anyhow::anyhow!("the open of the direct path stopped before its end"))?
+}
+
+/// The blocking work of [`open_direct_parts`].
+fn open_direct_blocking(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<DirectAuth, Value>> {
     // First: a refused command changes nothing on disk (fix round 1 of mail-1b Task 3, item R11).
     if let Some(refused) = unavailable_packages(data)? {
         return Ok(Err(refused));
@@ -1012,7 +1022,7 @@ fn unavailable_packages(data: &Path) -> anyhow::Result<Option<Value>> {
 }
 
 async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: std::fs::File) -> anyhow::Result<Value> {
-    let (auth, user_changes) = match open_direct_parts(data, inputs)? {
+    let (auth, user_changes) = match open_direct_parts(data, inputs).await? {
         Ok(opened) => opened,
         Err(answer) => return Ok(answer),
     };
