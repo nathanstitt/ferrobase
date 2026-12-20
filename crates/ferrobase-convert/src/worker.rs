@@ -354,6 +354,8 @@ fn data_frames(op: &Op) -> usize {
         Op::File { .. } | Op::Text { .. } | Op::Read { .. } => 1,
         Op::Write { has_source, .. } => 1 + usize::from(*has_source),
         #[cfg(feature = "test-support")]
+        Op::TestPeak { .. } => 1,
+        #[cfg(feature = "test-support")]
         _ => 0,
     }
 }
@@ -386,6 +388,8 @@ fn handle(op: Op, data: Vec<Vec<u8>>) -> Result<Vec<u8>, WorkerError> {
         Op::Text { format } => convert_bytes(&format, "text", &first),
         Op::Read { format } => read_model(format, &first),
         Op::Write { format, has_source } => write_model(format, &first, frames.next().filter(|_| has_source)),
+        #[cfg(feature = "test-support")]
+        Op::TestPeak { from, to } => test_ops::peak(&from, &to, &first),
         #[cfg(feature = "test-support")]
         test_op => test_ops::run(test_op),
     }
@@ -505,14 +509,23 @@ fn with_sources(error: &dyn std::error::Error) -> String {
     text
 }
 
+/// The most cells that the sheets of an XLSX, XLS, CSV or TSV input may lay out in one conversion (omnidoc's
+/// `OpenOptions::sheet_cell_budget`, summed over the sheets). Over the budget the open fails with `TooLarge`, before
+/// the layout. omnidoc's default is `omnidoc_xlsx::MAX_GRID_CELLS` (8,388,608). A laid-out cell takes about 4.6 KiB
+/// (measured on Linux), so the default lets an 11 KB hostile .xls of 310,284 cells take 1.5 GiB. 131,072 cells take
+/// about 645 MiB: a sheet that fills this budget fits the default `convert.memoryMb` of 1,024.
+pub const SHEET_CELL_BUDGET: usize = 1 << 17;
+
 /// One conversion of bytes to bytes. A format that omnidoc does not know, or a pair that it does not convert, is
-/// `UnsupportedFormat`; each other failure, and an output over `MAX_OUTPUT_BYTES`, is `Failed`.
+/// `UnsupportedFormat`; a file over a size limit of omnidoc (such as `SHEET_CELL_BUDGET`) is `TooLarge`; each other
+/// failure, and an output over `MAX_OUTPUT_BYTES`, is `Failed`.
 fn convert_bytes(from: &str, to: &str, input: &[u8]) -> Result<Vec<u8>, WorkerError> {
     let from = parse_format(from)?;
     let to = parse_format(to)?;
     omnidoc::can_convert(from, to).map_err(|error| from_omnidoc(&error))?;
     let mut out = BoundedOutput { bytes: Vec::new(), limit: MAX_OUTPUT_BYTES };
-    let options = omnidoc::ConvertOptions { from, to, ..Default::default() };
+    let open = omnidoc::OpenOptions::default().sheet_cell_budget(SHEET_CELL_BUDGET);
+    let options = omnidoc::ConvertOptions { from, to, open, ..Default::default() };
     omnidoc::convert(input, &mut out, &options).map_err(|error| from_omnidoc(&error))?;
     Ok(out.bytes)
 }
@@ -560,6 +573,32 @@ mod test_ops {
             Op::TestCrash => std::process::abort(),
             _ => Err(failed("not a test operation")),
         }
+    }
+
+    /// The conversion of `file`, then the kind of its error (or null) and the peak resident set size of this process.
+    pub(super) fn peak(from: &str, to: &str, input: &[u8]) -> Result<Vec<u8>, WorkerError> {
+        let (error, message) = match super::convert_bytes(from, to, input) {
+            Ok(_) => (None, None),
+            Err(WorkerError::UnsupportedFormat { message }) => (Some("unsupported_format"), Some(message)),
+            Err(WorkerError::TooLarge { message }) => (Some("too_large"), Some(message)),
+            Err(WorkerError::Failed { message }) => (Some("failed"), Some(message)),
+        };
+        let report = serde_json::json!({ "error": error, "message": message, "peakBytes": peak_resident_bytes()? });
+        serde_json::to_vec(&report).map_err(|error| failed(&error.to_string()))
+    }
+
+    /// The highest resident set size of this process, in bytes (`ru_maxrss`: bytes on macOS, KiB elsewhere).
+    #[cfg(unix)]
+    fn peak_resident_bytes() -> Result<u64, WorkerError> {
+        use nix::sys::resource::{UsageWho, getrusage};
+        let usage = getrusage(UsageWho::RUSAGE_SELF).map_err(|error| failed(&error.to_string()))?;
+        let raw = u64::try_from(usage.max_rss()).map_err(|_| failed("the peak is negative"))?;
+        Ok(if cfg!(target_os = "macos") { raw } else { raw.saturating_mul(1024) })
+    }
+
+    #[cfg(not(unix))]
+    fn peak_resident_bytes() -> Result<u64, WorkerError> {
+        Err(failed("no peak on this system"))
     }
 
     /// Wait for one byte on stdin, which the service writes when the test opens its gate.
@@ -924,5 +963,30 @@ mod tests {
         assert!(csv_error(4).is_none(), "four cells fit a budget of four");
         let other = convert_bytes("xlsx", "text", b"not a zip");
         assert!(matches!(other, Err(WorkerError::Failed { .. })), "result: {other:?}");
+    }
+
+    /// A small CSV whose padded table has `rows` x `widest` cells: one row of `widest` fields, then `rows - 1` rows of
+    /// one field. omnidoc counts the padded table against the budget before it pads.
+    fn ragged_csv(rows: usize, widest: usize) -> Vec<u8> {
+        let mut csv = vec![b','; widest.saturating_sub(1)];
+        csv.push(b'\n');
+        for _ in 1..rows {
+            csv.extend_from_slice(b"a\n");
+        }
+        csv
+    }
+
+    // The worker opens each input with `SHEET_CELL_BUDGET`, well below omnidoc's default (owner order, Task 10a).
+    #[test]
+    fn the_worker_has_its_own_sheet_cell_budget() {
+        const _: () = assert!(SHEET_CELL_BUDGET < omnidoc_xlsx::MAX_GRID_CELLS / 4);
+        let widest = 1024;
+        let over = ragged_csv(SHEET_CELL_BUDGET / widest + 1, widest);
+        assert!(over.len() < 8 << 10, "the CSV is small: {} bytes", over.len());
+        let result = convert_bytes("csv", "text", &over);
+        assert!(matches!(&result, Err(WorkerError::TooLarge { .. })), "result: {:?}", result.map(|text| text.len()));
+        // The twin: a CSV of a few cells converts.
+        let small = ragged_csv(3, 4);
+        assert!(convert_bytes("csv", "text", &small).is_ok(), "the small CSV converts");
     }
 }

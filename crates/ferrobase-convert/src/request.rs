@@ -114,6 +114,16 @@ pub enum Op {
         /// The raw data frame.
         data: Option<String>,
     },
+    /// Test operation: convert the one data frame from `from` to `to` as `file` does, then answer the error kind and
+    /// the message of the conversion (or null) and the peak resident set size of the worker, in bytes (`getrusage`).
+    #[cfg(feature = "test-support")]
+    #[serde(rename = "test.peak")]
+    TestPeak {
+        /// The format of the input.
+        from: String,
+        /// The format of the output.
+        to: String,
+    },
     /// Test operation: abort the process.
     #[cfg(feature = "test-support")]
     #[serde(rename = "test.crash")]

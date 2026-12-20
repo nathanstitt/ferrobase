@@ -820,6 +820,15 @@ impl Convert {
         Ok(Converted { bytes: reply.data, warnings: reply.warnings })
     }
 
+    /// [`Convert::run_test_op`] of an operation that takes one data frame, `data` (`test.peak`).
+    ///
+    /// # Errors
+    /// The [`Cause`] of the failure.
+    pub async fn run_test_op_with(&self, op: Op, data: Vec<u8>) -> Result<Converted, Cause> {
+        let reply = self.run(op, vec![data]).await?;
+        Ok(Converted { bytes: reply.data, warnings: reply.warnings })
+    }
+
     /// The count of workers that hold a place and have started. A test waits on it for an event, not a time.
     pub fn running_workers(&self) -> tokio::sync::watch::Receiver<usize> {
         self.state_ref().running.subscribe()

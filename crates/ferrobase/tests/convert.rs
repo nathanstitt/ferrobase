@@ -106,6 +106,108 @@ async fn a_zip_bomb_is_convert_failed() {
     file_and_text(&convert).await;
 }
 
+/// The fuzz output of omnidoc's `open_xls` target (11,264 fixed bytes; see `budget-bomb.xls.license`). With omnidoc's
+/// default cell budget its open took 1.96 GB.
+#[cfg(target_os = "linux")]
+fn budget_bomb() -> Vec<u8> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/convert/budget-bomb.xls");
+    std::fs::read(path).expect("the fixture is read")
+}
+
+/// A workbook of three small sheets, made by the editor of omnidoc from fixed values.
+#[cfg(target_os = "linux")]
+fn three_sheets() -> Vec<u8> {
+    let mut file = omnidoc_xlsx::File::new();
+    for (index, name) in ["Sheet1", "Costs", "Notes"].into_iter().enumerate() {
+        let mut sheet = if index == 0 { file.sheet(name) } else { file.add_sheet(name) }.expect("the sheet is there");
+        for (row, amount) in (1..=20).zip((1..=20u8).map(|step| f64::from(step) * 1.5)) {
+            sheet.set_string(row, 1, &format!("{name} {row}")).expect("a string is set");
+            sheet.set_number(row, 2, amount).expect("a number is set");
+        }
+    }
+    file.save().expect("the workbook is written")
+}
+
+/// The answer of `test.peak` for `input`: the error kind and the message of the conversion (or null), and the peak of
+/// the worker.
+#[cfg(target_os = "linux")]
+async fn peak_of(convert: &Convert, input: Vec<u8>, from: &str, to: &str) -> (Option<String>, String, u64) {
+    let op = Op::TestPeak { from: from.to_string(), to: to.to_string() };
+    let report = guarded(convert.run_test_op_with(op, input)).await.expect("the worker answers");
+    let report: serde_json::Value = serde_json::from_slice(&report.bytes).expect("the report is JSON");
+    let peak = report["peakBytes"].as_u64().expect("the peak is a number");
+    let message = report["message"].as_str().unwrap_or_default().to_string();
+    (report["error"].as_str().map(str::to_string), message, peak)
+}
+
+/// The bound on the peak resident set of a worker that refuses the bomb. Measured on Linux x86_64 (Task 10a): 28 MiB
+/// with `SHEET_CELL_BUDGET`; with omnidoc's default budget the bomb converts and the worker peaks at about 1.5 GiB.
+#[cfg(target_os = "linux")]
+const BOMB_PEAK_BYTES: u64 = 96 << 20;
+
+// Task 10a (owner order). A small hostile .xls whose one sheet has a used range of 25,857 x 12 places (310,284 cells,
+// under omnidoc's default budget): with the cell budget of the worker, each conversion is `TooLarge` under a memory
+// limit of 256 MiB (an answer, so not a kill at the memory limit), and the worker stays small. Linux only: macOS does
+// not enforce the memory limit (ruling 6).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sheet_over_the_cell_budget_is_too_large_in_little_memory() {
+    let bomb = budget_bomb();
+    assert_eq!(bomb.len(), 11_264, "the fixture is the fuzz output");
+    let convert = Convert::new(ConvertSettings { memory_mb: 256, ..settings() }, worker());
+    let limit = format!("past the limit of {} cells", ferrobase_convert::worker::SHEET_CELL_BUDGET);
+    for to in ["text", "pdf"] {
+        let (error, message, peak) = peak_of(&convert, bomb.clone(), "xls", to).await;
+        assert_eq!(error.as_deref(), Some("too_large"), "to {to}: {message}");
+        assert!(message.contains(&limit), "to {to}: the budget refused the bomb: {message}");
+        assert!(peak < BOMB_PEAK_BYTES, "to {to}: the worker peaked at {peak} bytes");
+    }
+    let text = convert.text(bomb.clone(), "xls").await.map(|_| ());
+    let pdf = convert.file(bomb.clone(), "xls", "pdf").await.map(|_| ());
+    for result in [text, pdf] {
+        assert!(matches!(result, Err(ConvertError::TooLarge)), "result: {result:?}");
+    }
+    // The twin: a normal workbook of a few sheets converts under the same settings.
+    let text = convert.text(three_sheets(), "xlsx").await.expect("the workbook converts to text");
+    assert!(text.text.contains("Costs 20"), "text: {:?}", text.text);
+    let pdf = convert.file(three_sheets(), "xlsx", "pdf").await.expect("the workbook converts to pdf");
+    assert!(pdf.bytes.starts_with(b"%PDF-"));
+    let (error, message, peak) = peak_of(&convert, three_sheets(), "xlsx", "pdf").await;
+    assert_eq!(error, None, "{message}");
+    assert!(peak > 1 << 20, "the peak is a real number: {peak}");
+}
+
+/// A small CSV whose padded table has `rows` x `widest` empty cells: one row of `widest` fields, then `rows - 1` rows
+/// of one field.
+#[cfg(target_os = "linux")]
+fn ragged_csv(rows: usize, widest: usize) -> Vec<u8> {
+    let mut csv = vec![b','; widest.saturating_sub(1)];
+    csv.push(b'\n');
+    for _ in 1..rows {
+        csv.extend_from_slice(b"a\n");
+    }
+    csv
+}
+
+// The budget agrees with the default memory limit: a sheet that fills `SHEET_CELL_BUDGET` converts under
+// `convert.memoryMb` 1,024 (measured: about 645 MiB at its peak, 4.6 KiB a laid-out cell). A larger budget fails here:
+// 1 << 20 cells take about 4.8 GB.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sheet_at_the_cell_budget_converts_under_the_default_memory_limit() {
+    use ferrobase_convert::worker::SHEET_CELL_BUDGET;
+    let widest = 64;
+    let csv = ragged_csv(SHEET_CELL_BUDGET / widest, widest);
+    let convert = Convert::new(settings(), worker());
+    assert_eq!(settings().memory_mb, 1024, "the default memory limit");
+    let (error, message, peak) = peak_of(&convert, csv, "csv", "text").await;
+    assert_eq!(error, None, "{message}");
+    assert!(peak > 256 << 20, "the sheet was laid out: the worker peaked at {peak} bytes");
+    // The twin: one row more is over the budget.
+    let (error, _, _) = peak_of(&convert, ragged_csv(SHEET_CELL_BUDGET / widest + 1, widest), "csv", "text").await;
+    assert_eq!(error.as_deref(), Some("too_large"));
+}
+
 // K2. The two places are held by `test.gate` workers, which answer only when the test opens the gate (the choice of
 // the gate over a small wall time: the third call is then `Busy` by an event, not by a race of two times).
 #[tokio::test]
