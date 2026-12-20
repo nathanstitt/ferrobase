@@ -39,6 +39,16 @@ fn key_text(byte: u8) -> String {
     BASE64URL_NOPAD.encode(&[byte; 32])
 }
 
+/// [`MasterKey::load`] with no wrapped table of a package.
+fn load_key(data: &Path, env: &EnvValues) -> ferrobase_auth::AuthResult<(MasterKey, KeySource)> {
+    MasterKey::load(data, env, &[])
+}
+
+/// [`MasterKey::load_offline`] with no wrapped table of a package.
+fn load_key_offline(data: &Path, env: &EnvValues) -> ferrobase_auth::AuthResult<(MasterKey, KeySource)> {
+    MasterKey::load_offline(data, env, &[])
+}
+
 fn process_env(value: &str) -> EnvValues {
     EnvValues::new(BTreeMap::from([("FERROBASE_SECRET_KEY".to_string(), value.to_string())]), BTreeMap::new())
 }
@@ -121,14 +131,14 @@ fn key_sources_fail_closed() {
     ] {
         let dir = tempfile::tempdir().expect("tempdir");
         let before = snapshot(dir.path());
-        let error = MasterKey::load(dir.path(), &env).err().unwrap_or_else(|| panic!("{case}: the key was taken"));
+        let error = load_key(dir.path(), &env).err().unwrap_or_else(|| panic!("{case}: the key was taken"));
         assert_names(&error.message, "FERROBASE_SECRET_KEY", &[&secret]);
         assert_eq!(snapshot(dir.path()), before, "{case}: a file was made or changed");
     }
     // The positive controls of the environment: a right key from each.
     for env in [process_env(&key_text(1)), file_env(&key_text(1))] {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (_key, source) = MasterKey::load(dir.path(), &env).expect("a right key");
+        let (_key, source) = load_key(dir.path(), &env).expect("a right key");
         assert!(matches!(source, KeySource::Env | KeySource::EnvFile), "{source:?}");
         assert!(snapshot(dir.path()).is_empty(), "a key file was made beside a key of the environment");
     }
@@ -158,28 +168,28 @@ fn key_sources_fail_closed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = make(dir.path());
         let before = snapshot(dir.path());
-        let error = MasterKey::load(dir.path(), &no_env()).err().unwrap_or_else(|| panic!("{case}: the key was taken"));
+        let error = load_key(dir.path(), &no_env()).err().unwrap_or_else(|| panic!("{case}: the key was taken"));
         assert_names(&error.message, &path.display().to_string(), &[&BASE64URL_NOPAD.encode(&[9_u8; 32])]);
         assert_eq!(snapshot(dir.path()), before, "{case}: a file was made or changed");
     }
     let dir = tempfile::tempdir().expect("tempdir");
     write_key_file(dir.path(), &[9; 32], 0o600);
-    let (_key, source) = MasterKey::load(dir.path(), &no_env()).expect("a right key file");
+    let (_key, source) = load_key(dir.path(), &no_env()).expect("a right key file");
     assert_eq!(source, KeySource::File(dir.path().join("secret.key")));
 
     // A key that does not match the check value of a database that holds a signing key.
     let dir = tempfile::tempdir().expect("tempdir");
     let database = open_database(dir.path());
-    let (first, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("key 1");
-    first.check(&database).expect("a database with no auth rows takes each key");
+    let (first, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("key 1");
+    first.check(&database, &[]).expect("a database with no auth rows takes each key");
     SigningKeys::load(&database, &first, clock_at(START).1).expect("the first signing key");
     let before = snapshot(dir.path());
-    let (second, _) = MasterKey::load(dir.path(), &process_env(&key_text(2))).expect("key 2 is a valid key");
-    let error = second.check(&database).expect_err("another key was taken by a database with a signing key");
+    let (second, _) = load_key(dir.path(), &process_env(&key_text(2))).expect("key 2 is a valid key");
+    let error = second.check(&database, &[]).expect_err("another key was taken by a database with a signing key");
     assert_names(&error.message, "ferrobase auth reset-secrets", &[&key_text(1), &key_text(2)]);
     assert_eq!(snapshot(dir.path()).keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>(), "a file was made");
     // The positive control: the right key passes the check.
-    first.check(&database).expect("the right key");
+    first.check(&database, &[]).expect("the right key");
 }
 
 #[test]
@@ -187,8 +197,8 @@ fn a_database_with_no_auth_rows_takes_each_key() {
     let dir = tempfile::tempdir().expect("tempdir");
     let database = open_database(dir.path());
     for byte in [1, 2, 1] {
-        let (key, _) = MasterKey::load(dir.path(), &process_env(&key_text(byte))).expect("a key");
-        key.check(&database).expect("no auth rows: each key is taken");
+        let (key, _) = load_key(dir.path(), &process_env(&key_text(byte))).expect("a key");
+        key.check(&database, &[]).expect("no auth rows: each key is taken");
     }
     // The check binds nothing: only the first keyed write does.
     assert_eq!(key_check(&database), None, "a check with no keyed row wrote a check value");
@@ -199,30 +209,30 @@ fn a_database_with_no_auth_rows_takes_each_key() {
 fn the_first_keyed_write_binds_the_key() {
     let dir = tempfile::tempdir().expect("tempdir");
     let database = open_database(dir.path());
-    let (first, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("key 1");
+    let (first, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("key 1");
     assert_eq!(key_check(&database), None);
     SigningKeys::load(&database, &first, clock_at(START).1).expect("the first signing key");
     assert!(key_check(&database).is_some(), "the first signing key did not bind the key");
-    let (second, _) = MasterKey::load(dir.path(), &process_env(&key_text(2))).expect("key 2");
-    assert!(second.check(&database).is_err(), "another key was taken after the first keyed write");
-    first.check(&database).expect("the bound key");
+    let (second, _) = load_key(dir.path(), &process_env(&key_text(2))).expect("key 2");
+    assert!(second.check(&database, &[]).is_err(), "another key was taken after the first keyed write");
+    first.check(&database, &[]).expect("the bound key");
 }
 
 #[test]
 fn master_key_file_is_made_once() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("secret.key");
-    let (first, source) = MasterKey::load(dir.path(), &no_env()).expect("a new key file");
+    let (first, source) = load_key(dir.path(), &no_env()).expect("a new key file");
     assert_eq!(source, KeySource::NewFile(path.clone()));
     let bytes = std::fs::read(&path).expect("the key file");
     assert_eq!(bytes.len(), 32);
-    let (second, source) = MasterKey::load(dir.path(), &no_env()).expect("the same key file");
+    let (second, source) = load_key(dir.path(), &no_env()).expect("the same key file");
     assert_eq!(source, KeySource::File(path.clone()));
     assert_eq!(fingerprint(&first), fingerprint(&second));
     assert_eq!(std::fs::read(&path).expect("the key file"), bytes, "the second load changed the file");
     // Another directory gets another key.
     let other = tempfile::tempdir().expect("tempdir");
-    let (third, _) = MasterKey::load(other.path(), &no_env()).expect("a new key file");
+    let (third, _) = load_key(other.path(), &no_env()).expect("a new key file");
     assert_ne!(fingerprint(&first), fingerprint(&third));
     // Only the key file is left: no temporary file.
     assert_eq!(std::fs::read_dir(dir.path()).expect("read").count(), 1);
@@ -237,13 +247,11 @@ fn no_new_key_beside_keyed_rows() {
     let dir = tempfile::tempdir().expect("tempdir");
     let database = open_database(dir.path());
     let path = dir.path().join("secret.key");
-    let (first, source) = MasterKey::load(dir.path(), &no_env()).expect("a new key file beside a database with no keyed row");
+    let (first, source) = load_key(dir.path(), &no_env()).expect("a new key file beside a database with no keyed row");
     assert_eq!(source, KeySource::NewFile(path.clone()));
     SigningKeys::load(&database, &first, clock_at(START).1).expect("a signing key: a keyed row");
     std::fs::remove_file(&path).expect("the key file goes");
-    for (what, loaded) in
-        [("load", MasterKey::load(dir.path(), &no_env())), ("load_offline", MasterKey::load_offline(dir.path(), &no_env()))]
-    {
+    for (what, loaded) in [("load", load_key(dir.path(), &no_env())), ("load_offline", load_key_offline(dir.path(), &no_env()))] {
         assert!(!path.exists(), "{what} made a new key file beside a database with keyed rows");
         let message = loaded.err().unwrap_or_else(|| panic!("{what} gave a key beside keyed rows")).message;
         let restore = message.find("Restore").unwrap_or_else(|| panic!("{what} does not say to restore the file: {message}"));
@@ -261,7 +269,7 @@ fn starts_that_race_to_make_the_key_file_get_one_key() {
     let loads: Vec<_> = (0..8)
         .map(|_| {
             let path = path.clone();
-            std::thread::spawn(move || MasterKey::load(&path, &no_env()).map(|(key, source)| (fingerprint(&key), source)))
+            std::thread::spawn(move || load_key(&path, &no_env()).map(|(key, source)| (fingerprint(&key), source)))
         })
         .collect();
     let results: Vec<_> = loads.into_iter().map(|load| load.join().expect("a thread").expect("each start gets the key")).collect();
@@ -279,13 +287,13 @@ fn an_offline_load_makes_no_key_file_while_the_directory_is_held() {
     let dir = tempfile::tempdir().expect("tempdir");
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.path().join("lock")).expect("the lock file");
     lock.try_lock().expect("take the lock as a server does");
-    let error = MasterKey::load_offline(dir.path(), &no_env()).expect_err("a key file was made beside a running server");
+    let error = load_key_offline(dir.path(), &no_env()).expect_err("a key file was made beside a running server");
     assert_names(&error.message, "server", &[]);
     assert!(!dir.path().join("secret.key").exists());
     // A key of the environment needs no file and is taken.
-    MasterKey::load_offline(dir.path(), &process_env(&key_text(1))).expect("a key of the environment");
+    load_key_offline(dir.path(), &process_env(&key_text(1))).expect("a key of the environment");
     drop(lock);
-    let (_key, source) = MasterKey::load_offline(dir.path(), &no_env()).expect("the directory is free");
+    let (_key, source) = load_key_offline(dir.path(), &no_env()).expect("the directory is free");
     assert_eq!(source, KeySource::NewFile(dir.path().join("secret.key")));
 }
 
@@ -295,13 +303,13 @@ fn an_offline_load_makes_no_key_file_while_the_directory_is_held() {
 fn an_offline_load_holds_the_directory_lock_while_it_makes_the_key_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let data = dir.path().join("data");
-    let (_key, source) = MasterKey::load_offline(&data, &no_env()).expect("a new key file");
+    let (_key, source) = load_key_offline(&data, &no_env()).expect("a new key file");
     assert_eq!(source, KeySource::NewFile(data.join("secret.key")));
     // The load made the lock file to take the lock; a server takes it after.
     let lock = std::fs::OpenOptions::new().write(true).open(data.join("lock")).expect("the lock file of the load");
     lock.try_lock().expect("the lock is free again");
     // With the key file there, a second offline load takes no lock: it only reads the file.
-    MasterKey::load_offline(&data, &no_env()).expect("the file is read while a server holds the lock");
+    load_key_offline(&data, &no_env()).expect("the file is read while a server holds the lock");
 }
 
 #[test]
@@ -314,20 +322,20 @@ fn env_wins_over_envfile_over_file() {
     );
     let reference = |byte: u8| {
         let empty = tempfile::tempdir().expect("tempdir");
-        fingerprint(&MasterKey::load(empty.path(), &process_env(&key_text(byte))).expect("a key").0)
+        fingerprint(&load_key(empty.path(), &process_env(&key_text(byte))).expect("a key").0)
     };
-    let (key, source) = MasterKey::load(dir.path(), &both).expect("the process env");
+    let (key, source) = load_key(dir.path(), &both).expect("the process env");
     assert_eq!((source, fingerprint(&key)), (KeySource::Env, reference(1)));
-    let (key, source) = MasterKey::load(dir.path(), &file_env(&key_text(2))).expect("the .env file");
+    let (key, source) = load_key(dir.path(), &file_env(&key_text(2))).expect("the .env file");
     assert_eq!((source, fingerprint(&key)), (KeySource::EnvFile, reference(2)));
-    let (key, source) = MasterKey::load(dir.path(), &no_env()).expect("the key file");
+    let (key, source) = load_key(dir.path(), &no_env()).expect("the key file");
     assert_eq!((source, fingerprint(&key)), (KeySource::File(dir.path().join("secret.key")), reference(3)));
 }
 
 #[test]
 fn sub_keys_differ() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (key, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("a key");
+    let (key, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("a key");
     let macs: Vec<[u8; 32]> = MAC_LABELS.iter().map(|label| key.mac_key(*label).mac(&[b"x"])).collect();
     for (i, a) in macs.iter().enumerate() {
         for b in &macs[i + 1..] {
@@ -360,7 +368,7 @@ fn key_holders_erase_their_bytes_on_drop() {
 #[test]
 fn seal_binds_table_and_row() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (key, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("a key");
+    let (key, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("a key");
     let wrap = key.wrap_key(WrapLabel::Totp);
     let sealed = wrap.seal("_totp", b"u1", b"the secret").expect("seal");
     assert_eq!(wrap.open("_totp", b"u1", &sealed).expect("open").as_slice(), b"the secret");
@@ -386,9 +394,9 @@ fn seal_binds_table_and_row() {
 fn secrets_wrapped() {
     let dir = tempfile::tempdir().expect("tempdir");
     let master_bytes = [5_u8; 32];
-    let (key, _) = MasterKey::load(dir.path(), &process_env(&BASE64URL_NOPAD.encode(&master_bytes))).expect("a key");
+    let (key, _) = load_key(dir.path(), &process_env(&BASE64URL_NOPAD.encode(&master_bytes))).expect("a key");
     let database = open_database(dir.path());
-    key.check(&database).expect("check");
+    key.check(&database, &[]).expect("check");
     SigningKeys::load(&database, &key, clock_at(START).1).expect("the first signing key");
     let rows: Vec<(String, Vec<u8>)> = database
         .with_writer(|conn| {
@@ -423,7 +431,7 @@ fn secrets_wrapped() {
 #[test]
 fn rotate_key() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (master, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("a key");
+    let (master, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("a key");
     let database = open_database(dir.path());
     let (clock, shared) = clock_at(START);
     let keys = SigningKeys::load(&database, &master, shared.clone()).expect("the first signing key");
@@ -487,7 +495,7 @@ fn rotate_key() {
 #[test]
 fn a_retired_key_stops_at_its_time_with_no_trim() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (master, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("a key");
+    let (master, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("a key");
     let database = open_database(dir.path());
     let (clock, shared) = clock_at(START);
     let keys = SigningKeys::load(&database, &master, shared).expect("the first signing key");
@@ -504,18 +512,18 @@ fn a_retired_key_stops_at_its_time_with_no_trim() {
 
 fn check_key_file_mode() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (_key, source) = MasterKey::load(dir.path(), &no_env()).expect("a new key file");
+    let (_key, source) = load_key(dir.path(), &no_env()).expect("a new key file");
     let path = dir.path().join("secret.key");
     assert_eq!(source, KeySource::NewFile(path.clone()));
     assert_eq!(std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777, 0o600);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
     let bytes = std::fs::read(&path).expect("read");
-    let error = MasterKey::load(dir.path(), &no_env()).expect_err("a key file that others can read was taken");
+    let error = load_key(dir.path(), &no_env()).expect_err("a key file that others can read was taken");
     assert_names(&error.message, &path.display().to_string(), &[&BASE64URL_NOPAD.encode(&bytes)]);
     assert_eq!(std::fs::read(&path).expect("read"), bytes, "the refused file changed");
     // The positive control: the same file with mode 0600.
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-    assert_eq!(MasterKey::load(dir.path(), &no_env()).expect("mode 0600").1, KeySource::File(path));
+    assert_eq!(load_key(dir.path(), &no_env()).expect("mode 0600").1, KeySource::File(path));
 }
 
 #[test]
@@ -559,8 +567,8 @@ fn signing_key_count(database: &Database) -> i64 {
 fn a_keyed_write_does_not_replace_the_check_of_another_key() {
     let dir = tempfile::tempdir().expect("tempdir");
     let database = open_database(dir.path());
-    let (first, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("key 1");
-    let (second, _) = MasterKey::load(dir.path(), &process_env(&key_text(2))).expect("key 2");
+    let (first, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("key 1");
+    let (second, _) = load_key(dir.path(), &process_env(&key_text(2))).expect("key 2");
     let second_check = bound_check(&second);
     // The first signing key, with the check of another key in place.
     set_key_check(&database, second_check.clone());
@@ -592,10 +600,10 @@ fn a_keyed_write_does_not_replace_the_check_of_another_key() {
 fn the_first_keyed_write_over_another_check_names_reset_secrets() {
     let dir = tempfile::tempdir().expect("tempdir");
     let database = open_database(dir.path());
-    let (first, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("key 1");
-    let (second, _) = MasterKey::load(dir.path(), &process_env(&key_text(2))).expect("key 2");
+    let (first, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("key 1");
+    let (second, _) = load_key(dir.path(), &process_env(&key_text(2))).expect("key 2");
     set_key_check(&database, bound_check(&second));
-    first.check(&database).expect("no keyed rows: the start check takes the key");
+    first.check(&database, &[]).expect("no keyed rows: the start check takes the key");
     let Err(error) = SigningKeys::load(&database, &first, clock_at(START).1) else {
         panic!("a keyed write over the check of another key");
     };
@@ -609,7 +617,7 @@ fn the_first_keyed_write_over_another_check_names_reset_secrets() {
 #[test]
 fn stale_temporary_key_files_are_removed() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (_key, _) = MasterKey::load(dir.path(), &no_env()).expect("a key file");
+    let (_key, _) = load_key(dir.path(), &no_env()).expect("a key file");
     for name in ["secret.key.new-0123456789abcdef", "secret.key.new-ffff", "secret.key.newer", "other.new-1"] {
         std::fs::write(dir.path().join(name), b"x").expect("write");
     }
@@ -632,7 +640,7 @@ fn a_fifo_key_file_is_refused_with_no_wait() {
     let data = dir.path().to_path_buf();
     let (done, result) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = done.send(MasterKey::load(&data, &no_env()).map(|_| ()).map_err(|error| error.message));
+        let _ = done.send(load_key(&data, &no_env()).map(|_| ()).map_err(|error| error.message));
     });
     let outcome = result.recv_timeout(ferrobase_sync::test_support::HANG_GUARD).expect("the load of a FIFO key file hung");
     let message = outcome.expect_err("a FIFO was taken as the key file");

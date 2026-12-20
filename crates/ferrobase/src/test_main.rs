@@ -25,9 +25,9 @@ enum Command {
         /// The data directory.
         #[arg(long)]
         data: PathBuf,
-        /// The port on 127.0.0.1; 0 is a free port.
-        #[arg(long, default_value_t = 0)]
-        port: u16,
+        /// The port on 127.0.0.1 (key http.port); 0 is a free port. With no flag and no value of http.port, a free port.
+        #[arg(long)]
+        port: Option<u16>,
         /// The public URL of the server (`http.publicUrl`).
         #[arg(long, value_name = "URL")]
         public_url: String,
@@ -185,23 +185,19 @@ async fn run(command: Command) -> anyhow::Result<u8> {
         ..defaults
     };
     let flags = vec![("http.publicUrl".to_string(), public_url)];
-    let settings = ferrobase::Settings {
-        retention: ferrobase::Retention::default(),
-        sync,
-        auth: ferrobase::AuthStart { flags, set, ..Default::default() },
-        allow_acl: false,
-        // The test binary does not resolve the keys `backup.*`: it names the default directory itself.
-        backup: ferrobase::backup_settings::BackupSettings {
-            target: ferrobase::backup_settings::BackupTargetChoice::Local {
-                dir: ferrobase::backup_settings::BackupSettings::default_dir(&data),
-            },
-            ..Default::default()
-        },
-        registry: Some(registry()?),
-        test: ferrobase::TestSeams { without_rust, hold_seed, ..ferrobase::TestSeams::default() },
-        ..ferrobase::Settings::default()
-    };
-    ferrobase::serve_for_tests(&app, &data, port, settings, provider.as_ref()).await.map(|()| 0)
+    let start = ferrobase::AuthStart { flags, set, ..Default::default() };
+    // The same read as `serve`: each `--set` key is read by its group, and a key that no group knows refuses the start.
+    // A `--port` flag and a `--set http.port` together are refused, as in `serve`. With no flag and no value of
+    // `http.port`, the port is 0 (a free port) in place of the 8080 of `serve`: the read and its check of the TLS ports
+    // see the port that this server binds.
+    let given = ferrobase::serve_settings::ServeGiven { port, default_port: Some(0), ..Default::default() };
+    let code = ferrobase::ServerCodeFlags::default();
+    ferrobase::serve_settings::refuse_doubled(&given, &code, &start.set)?;
+    let read = ferrobase::serve_settings::read(&given, code, start, (&data, &app, None), registry()?, sync)?;
+    let (port, source_maps) = (read.port, read.source_maps);
+    let settings =
+        ferrobase::Settings { test: ferrobase::TestSeams { without_rust, hold_seed, ..ferrobase::TestSeams::default() }, ..read.settings };
+    ferrobase::serve_for_tests(&app, &data, port, source_maps, settings, provider.as_ref()).await.map(|()| 0)
 }
 
 fn main() -> ExitCode {

@@ -1794,6 +1794,7 @@ async fn run(
             let registry = ferrobase::serve_settings::registry()?;
             let given = ferrobase::serve_settings::ServeGiven {
                 port,
+                default_port: None,
                 source_maps,
                 prebuilt: prebuilt.is_some(),
                 allow_origin,
@@ -1807,30 +1808,11 @@ async fn run(
                 channels,
             };
             ferrobase::serve_settings::refuse_doubled(&given, &server_code, &start.set)?;
-            let layers = ferrobase::serve_settings::layers(&data, Some(&app), prebuilt.as_deref(), &start)?;
-            ferrobase::serve_settings::check(&layers, &registry)?;
-            let values = ferrobase::serve_settings::resolve(&given, &layers, &registry)?;
-            let files = ferrobase::file_settings::FileSettings::resolve(&layers, &registry)?;
-            let mail = ferrobase::mail_settings::MailSettings::resolve(&layers, &registry)?;
-            let push = ferrobase::push_settings::PushSettings::resolve(&layers, &registry)?;
-            let log = ferrobase::log_settings::LogSettings::resolve(&layers, &registry)?;
-            let backup = ferrobase::backup_settings::BackupSettings::resolve(&layers, &registry, &data)?;
-            let tls = ferrobase::tls_settings::TlsSettings::resolve(&layers, &registry)?;
-            tls.check_http_port(values.port)?;
-            let mut server_code = *server_code;
-            let filled = server_code.fill_from(&layers, &registry)?;
             let defaults = ferrobase::SyncSettings::default();
             let ping_interval = ping_interval_ms.map_or(defaults.ping_interval, std::time::Duration::from_millis);
             let idle_timeout = idle_timeout_ms.map_or(defaults.idle_timeout, std::time::Duration::from_millis);
             check_keepalive(ping_interval, idle_timeout)?;
             let sync = ferrobase::SyncSettings {
-                max_connections: values.max_connections,
-                max_connections_per_user: values.max_connections_per_user,
-                max_closing_sockets: values.max_closing_sockets,
-                max_calls_in_flight: values.max_calls_in_flight,
-                channels: values.channels,
-                allowed_origins: values.allowed_origins,
-                local_origins: true,
                 ping_interval,
                 idle_timeout,
                 aggregate_interval: aggregate_interval_ms.map_or(defaults.aggregate_interval, std::time::Duration::from_millis),
@@ -1838,7 +1820,10 @@ async fn run(
                     let rows = usize::try_from(rows).unwrap_or(usize::MAX);
                     ferrobase_data::RowLimits { snapshot_rows: rows, delta_entries: rows }
                 }),
+                ..defaults
             };
+            let read = ferrobase::serve_settings::read(&given, *server_code, start, (&data, &app, prebuilt.as_deref()), registry, sync)?;
+            let (port, source_maps) = (read.port, read.source_maps);
             let native = ferrobase::NativeServe {
                 platforms: native,
                 channel: Some(native_channel),
@@ -1846,22 +1831,9 @@ async fn run(
                 allow_plain_js: ota_allow_plain_js,
             };
             let settings = ferrobase::Settings {
-                retention: values.retention,
-                sync,
-                storage: values.storage,
-                server_code: server_code.settings_with_sources(&filled)?,
-                files,
-                mail,
-                push,
-                log,
-                backup,
-                tls,
                 delivery,
                 native,
                 harness: None,
-                auth: start,
-                registry: Some(registry),
-                layers: Some(layers),
                 allow_acl,
                 seed: None,
                 seed_on_start: None,
@@ -1880,8 +1852,9 @@ async fn run(
                     hold_seed: false,
                     listen_limit: test_listen_limit,
                 },
+                ..read.settings
             };
-            ferrobase::serve(&app, &data, values.port, values.source_maps, prebuilt.as_deref(), settings).await.map(done)
+            ferrobase::serve(&app, &data, port, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
         Command::TestServer { app, prebuilt, env, routes } => {
             let server_code = ferrobase::ServerCodeFlags { routes, ..ferrobase::ServerCodeFlags::default() };

@@ -974,6 +974,7 @@ mod tests {
         listeners: &[],
         top_level_paths: &[],
         has_seed: false,
+        wrapped_tables: &[],
         ..ferrobase_pkg_fbtest::DECL
     };
 

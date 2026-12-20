@@ -753,7 +753,7 @@ async fn scripted_run() -> (TestAuth, Seen) {
     write_key(&stopped.data_dir().join("secret.key"), &[3_u8; 32]);
     {
         let (db, clock) = stopped.open_database();
-        ops::reset_secrets(stopped.data_dir(), &db, &clock).expect("the reset");
+        ops::reset_secrets(stopped.data_dir(), &db, &clock, &[]).expect("the reset");
     }
     let auth = stopped.start().await.unwrap_or_else(|(message, _)| panic!("a start after the reset: {message}"));
     (auth, seen)

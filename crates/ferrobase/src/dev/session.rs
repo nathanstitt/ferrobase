@@ -1141,6 +1141,7 @@ async fn start_rust(
         files: Some(backend.files.clone()),
         // `dev` has no TLS service (ruling 22): `KeptListeners` binds each listener with a TLS mode in the `/plain` form.
         tls: None,
+        push: Some(backend.push.clone() as Arc<dyn ferrobase_js::push::AppPush>),
         throttle: Arc::new(crate::listen_throttle::AuthConnThrottle::new(backend.auth.throttle().clone())),
         functions: backend.rust_functions.clone(),
         channels: backend.rust_channels.clone(),

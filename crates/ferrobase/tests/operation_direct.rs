@@ -317,7 +317,7 @@ fn a_rust_package_with_its_feature_off_uninstalls_with_files_gone() {
     let fixture = Fixture::started();
     fixture.op(&["install", "fbtest"]).done();
     assert_eq!(package_row(fixture.data(), "fbtest")[0][1..3], ["rust".to_string(), "operator".to_string()]);
-    assert_eq!(objects(fixture.data(), "_fbtest_"), ["_fbtest_tokens"]);
+    assert_eq!(objects(fixture.data(), "_fbtest_"), ["_fbtest_sealed", "_fbtest_tokens"]);
 
     // A binary without the package: the start stops, and the plain uninstall needs the flag.
     let app = fixture.app();
@@ -332,7 +332,11 @@ fn a_rust_package_with_its_feature_off_uninstalls_with_files_gone() {
     assert_eq!(refused["code"], "package_source_gone", "{refused}");
 
     let value = fixture.op_with(&["uninstall", "fbtest", "--files-gone"], &without).done();
-    assert_eq!(value["plan"]["down"], json!([["fbtest", "0003_shared"], ["fbtest", "0002_tokens"], ["fbtest", "0001_items"]]), "{value}");
+    assert_eq!(
+        value["plan"]["down"],
+        json!([["fbtest", "0004_sealed"], ["fbtest", "0003_shared"], ["fbtest", "0002_tokens"], ["fbtest", "0001_items"]]),
+        "{value}"
+    );
     assert_eq!(objects(fixture.data(), "fbtest_"), Vec::<String>::new());
     assert_eq!(objects(fixture.data(), "_fbtest_"), Vec::<String>::new());
     assert!(package_row(fixture.data(), "fbtest").is_empty());

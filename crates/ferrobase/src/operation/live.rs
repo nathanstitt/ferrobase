@@ -538,7 +538,7 @@ impl Operations {
         // The row names the uid of the peer of the socket (M5 of the review of Task 12).
         let actor = match actor {
             ferrobase_auth::Actor::Cli { uid } => Actor::CliPeer(*uid),
-            ferrobase_auth::Actor::User { .. } | ferrobase_auth::Actor::System => Actor::Cli,
+            ferrobase_auth::Actor::User { .. } | ferrobase_auth::Actor::System | ferrobase_auth::Actor::Package { .. } => Actor::Cli,
         };
         self.start(kind, args, actor).await
     }

@@ -11,7 +11,7 @@ use std::{
 use anyhow::Context;
 use ferrobase_auth::{
     Auth, AuthParts, UserChanges,
-    secrets::{EnvValues, KeySource, MasterKey},
+    secrets::{EnvValues, KeySource, MasterKey, PackageWrapped},
     settings::AuthSettings,
 };
 use ferrobase_backup::{copy::SystemPacer, manifest::Kind, target::LocalTarget};
@@ -68,17 +68,21 @@ pub(crate) struct AuthInputs {
     repeat_keys: std::collections::BTreeMap<String, ferrobase_auth::config_secrets::ItemKey>,
     /// The master key that the start loaded: the first backend takes it; a later one (a restart of `dev`) loads it again.
     first: std::sync::Mutex<Option<(MasterKey, KeySource)>>,
+    /// The wrapped tables of the Rust packages of the binary (ruling 5 of plan mail-1b): each load of the key and each
+    /// auth service gets them.
+    wrapped: Vec<PackageWrapped>,
     pub timer: Arc<dyn Timer>,
 }
 
 impl AuthInputs {
-    /// The inputs of the backends of a start in `data`.
+    /// The inputs of the backends of a start in `data`. `wrapped` is the list that loaded `master`.
     pub(crate) fn new(
         data: &Path,
         settings: AuthSettings,
         env: EnvValues,
         secret_keys: Vec<String>,
         master: (MasterKey, KeySource),
+        wrapped: Vec<PackageWrapped>,
         timer: Arc<dyn Timer>,
     ) -> AuthInputs {
         AuthInputs {
@@ -89,6 +93,7 @@ impl AuthInputs {
             secret_keys,
             restart_keys: BTreeSet::new(),
             first: std::sync::Mutex::new(Some(master)),
+            wrapped,
             timer,
         }
     }
@@ -128,7 +133,7 @@ impl AuthInputs {
     ///
     /// The key source is wrong (the message of `MasterKey::load`).
     pub(crate) fn reload_master(&self) -> anyhow::Result<()> {
-        let loaded = MasterKey::load(&self.data, &self.env).map_err(|error| anyhow::anyhow!(error.message))?;
+        let loaded = MasterKey::load(&self.data, &self.env, &self.wrapped).map_err(|error| anyhow::anyhow!(error.message))?;
         *self.first.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(loaded);
         Ok(())
     }
@@ -139,7 +144,7 @@ impl AuthInputs {
         if let Some(first) = self.first.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
             return Ok(first);
         }
-        MasterKey::load(&self.data, &self.env).map_err(|error| anyhow::anyhow!(error.message))
+        MasterKey::load(&self.data, &self.env, &self.wrapped).map_err(|error| anyhow::anyhow!(error.message))
     }
 }
 
@@ -1068,6 +1073,7 @@ fn open_auth(
         restart_keys: inputs.restart_keys.clone(),
         repeat_keys: inputs.repeat_keys.clone(),
         env: inputs.env.clone(),
+        package_wrapped: inputs.wrapped.clone(),
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
     // The changes that a stop left end their sessions, so the ended-session set has them before the first `hello`.
@@ -1727,9 +1733,9 @@ mod tests {
             ..Default::default()
         };
         let settings = AuthSettings::load(&layers, &AuthSettings::test_registry()).unwrap();
-        let master = MasterKey::load(data, &env).unwrap();
+        let master = MasterKey::load(data, &env, &[]).unwrap();
         let secret_keys = AuthSettings::test_registry().secret_keys().map(String::from).collect();
-        AuthInputs::new(data, settings, env, secret_keys, master, Arc::new(ferrobase_sync::time::SystemTimer))
+        AuthInputs::new(data, settings, env, secret_keys, master, Vec::new(), Arc::new(ferrobase_sync::time::SystemTimer))
     }
 
     /// The user `u1` of the rows of the tests, made through the auth service, and an access token of it.

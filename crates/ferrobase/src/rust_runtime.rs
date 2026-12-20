@@ -16,13 +16,16 @@ use ferrobase_config::{Layers, Registry};
 use ferrobase_data::files::Files;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{Busy, Database, HookSession, Op, PackageName, Row, ServerCode, User, WriteError};
+use ferrobase_js::push::AppPush;
 use ferrobase_js::{PackageConfig, PackageSecrets};
 use ferrobase_listen::{ConnThrottle, MailTls, TlsMode};
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_channels::{ChannelPublisher, PackageChannels, RustChannel, check_channels};
 use ferrobase_packages::package_data::{CodeSource, DataParts, EntryOwner, EntryReader, EntrySource, EntryValues, decl_values};
+use ferrobase_packages::package_handles::{PackageMac, PackagePush, PackageSeal, PackageUsers};
 use ferrobase_packages::package_rpc::{RustFunction, check_functions};
 use ferrobase_packages::package_tls::PackageTls;
+use ferrobase_packages::peer_handles::HandleTable;
 use ferrobase_packages::rust::{ListenerTls, PackageDecl, full_key};
 use ferrobase_packages::rust_package::{BoundListener, PackageContext, PackageHandle, PoolSource};
 use ferrobase_tls::service::Tls;
@@ -63,6 +66,9 @@ pub struct RustRoutes {
     /// Each installed Rust package of the start, active or inactive, in dependency order: the packages whose claimed paths
     /// the top-level dispatch reads (plan dav-1c, ruling 9).
     claimers: Arc<Claimers>,
+    /// The typed handles of the start (plan mail-1b, ruling 14): the same table as the contexts, so that the
+    /// `PackagePool` of `claimed_paths` gives the same handles as `PackageContext::pool`.
+    peers: HandleTable,
 }
 
 /// The routes of now, as a function: `dev` replaces its backend, and with it the routers that hold its database.
@@ -102,6 +108,11 @@ impl RustRoutes {
         &self.claimers
     }
 
+    /// The typed handles of the start that made these routes.
+    pub(crate) fn peers(&self) -> &HandleTable {
+        &self.peers
+    }
+
     /// Each declared top-level path with the package that declared it.
     pub(crate) fn declared(&self) -> &[(String, String)] {
         &self.top_level
@@ -133,7 +144,7 @@ impl RustRoutes {
             top_level.extend(paths.iter().map(|path| (path.clone(), name.clone())));
         }
         let claimers: Claimers = self.claimers.iter().filter(|(name, _)| !removed.contains(name)).cloned().collect();
-        RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level), claimers: Arc::new(claimers) }
+        RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level), claimers: Arc::new(claimers), peers: self.peers.clone() }
     }
 
     /// These routes with the package `name` inactive with `restart_needed` (a package that an operation stopped). Its
@@ -144,7 +155,12 @@ impl RustRoutes {
         if by_name.contains_key(name) {
             by_name.insert(name.to_string(), RustRoute::Inactive { missing: Vec::new(), restart_needed: true });
         }
-        RustRoutes { by_name: Arc::new(by_name), top_level: self.top_level.clone(), claimers: self.claimers.clone() }
+        RustRoutes {
+            by_name: Arc::new(by_name),
+            top_level: self.top_level.clone(),
+            claimers: self.claimers.clone(),
+            peers: self.peers.clone(),
+        }
     }
 }
 
@@ -325,9 +341,22 @@ pub struct RustRunning {
     functions: RustFunctions,
     /// The channels of the started packages, in the table that the channel service reads.
     channels: RustChannels,
+    /// The typed handles of the started packages (plan mail-1b, ruling 14), shared by each context of this start. The
+    /// entry of a package goes out before its services stop.
+    peers: HandleTable,
 }
 
 impl RustRunning {
+    /// The value of a start that failed, only to stop the packages that started before the failure.
+    fn stopping(
+        handles: Vec<(PackageName, PackageHandle)>,
+        functions: RustFunctions,
+        channels: RustChannels,
+        peers: HandleTable,
+    ) -> RustRunning {
+        RustRunning { states: Vec::new(), routes: RustRoutes::default(), handles: Mutex::new(handles), functions, channels, peers }
+    }
+
     /// Stops the services of the package `name` (plan 4c, ruling 7: a live uninstall stops them before the backup) and
     /// logs `package_stopped`. False when the package has no started services. A package that stopped has no function and
     /// no channel for a new request: a call of it is `unknown_function`, and a new `chsub` of its channel is
@@ -341,6 +370,8 @@ impl RustRunning {
         };
         self.functions.remove(name.as_str());
         self.channels.remove(name.as_str());
+        // No other package gets a handle of a package that stops.
+        self.peers.remove(name.as_str());
         handle.stop().await;
         tracing::info!(event = "package_stopped", package = %name, "package_stopped: the services of the package {name} ended");
         true
@@ -352,6 +383,7 @@ impl RustRunning {
         for (package, handle) in handles.into_iter().rev() {
             self.functions.remove(package.as_str());
             self.channels.remove(package.as_str());
+            self.peers.remove(package.as_str());
             handle.stop().await;
             tracing::info!(event = "package_stopped", package = %package, "package_stopped: the services of the package {package} ended");
         }
@@ -439,6 +471,9 @@ pub struct RustStart<'a> {
     /// The TLS service, `None` when `tls.mode` is off (and in `dev`, ruling 22). A listener with a TLS mode gets a
     /// `MailTls` over its resolver, and each active package gets the names handle (`PackageContext::tls`).
     pub tls: Option<Arc<Tls>>,
+    /// The one push service of the backend (the `PushService`), for `PackageContext::push` (plan mail-1b, ruling 10): a
+    /// package's send is in the same budget as a send of server code. `None` gives each context no push handle.
+    pub push: Option<Arc<dyn AppPush>>,
     /// The throttle of the new connections of each bound listener: class L of the auth throttle (ruling 9).
     pub throttle: Arc<dyn ConnThrottle>,
     /// The table of the functions that a client calls: each package that starts adds its functions to it.
@@ -625,6 +660,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
         code,
         files,
         tls,
+        push,
         throttle,
         functions,
         channels,
@@ -650,12 +686,21 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
     let mut top_level = Vec::new();
     let mut claimers: Claimers = Vec::new();
     let mut handles: Vec<(PackageName, PackageHandle)> = Vec::new();
+    // Ruling 14: an entry only for a package that started; an inactive package and one that failed have none.
+    let peers = HandleTable::default();
+    // Each state is decided before any package starts: a stored secret that cannot be read then stops the start with no
+    // package to stop. Each state is kept with its package, so no path between two starts can miss a state and return
+    // with no stop of the started packages (final wave of mail-1b, item R34).
+    let mut decided = Vec::new();
     for package in &app.packages {
-        let Some(rust) = package.rust() else { continue };
+        if let Some(rust) = package.rust() {
+            decided.push((package, rust, PackageState::of(&package.name, missing_of(rust.decl(), layers, registry, auth)?)));
+        }
+    }
+    for (package, rust, state) in decided {
         let decl = rust.decl();
         // Active or inactive: the claim of an inactive package answers 503 `package_inactive` (ruling 9).
         claimers.push((package.name.to_string(), rust.clone()));
-        let state = PackageState::of(&package.name, missing_of(decl, layers, registry, auth)?);
         tracing::info!(
             event = "package_state",
             package = %package.name,
@@ -683,18 +728,13 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
             let (plain, bound) = match split {
                 Ok(split) => split,
                 Err(error) => {
-                    let running = RustRunning {
-                        states: Vec::new(),
-                        routes: RustRoutes::default(),
-                        handles: Mutex::new(handles),
-                        functions,
-                        channels,
-                    };
-                    running.stop().await;
+                    RustRunning::stopping(handles, functions, channels, peers).stop().await;
                     return Err(error);
                 }
             };
             let own_channels = declared_channels.remove(&package.name).unwrap_or_default();
+            // The seal handle writes in the same scope as the package's database handle.
+            let seal = PackageSeal::new(package.name.clone(), auth.clone(), database.clone(), scope.clone());
             let context = PackageContext::new(
                 package.name.clone(),
                 PackageDb::new(database.clone(), scope),
@@ -704,6 +744,11 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                 plain,
             )
             .with_auth(PackageAuth::new(auth.clone()))
+            .with_seal(seal)
+            .with_mac(PackageMac::new(package.name.clone(), auth.clone()))
+            .with_users(PackageUsers::new(package.name.clone(), auth.clone()))
+            .with_follow(database.clone())
+            .with_handles(peers.clone())
             .with_data(DataParts {
                 database: database.clone(),
                 access: access.clone(),
@@ -717,26 +762,25 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                 Some(tls) => context.with_tls(PackageTls::new(package.name.clone(), Arc::clone(tls))),
                 None => context,
             };
+            // Each context holds the same service: a second one would split the budget of `push.sendsPerMinute`.
+            let context = match &push {
+                Some(push) => context.with_push(PackagePush::new(Arc::clone(push))),
+                None => context,
+            };
             let cx = Arc::new(context);
             let router = rust.router(&cx);
             match rust.start(cx.clone()).await {
                 Ok(handle) => {
                     by_name.insert(package.name.to_string(), RustRoute::Active(router));
                     handles.push((package.name.clone(), handle));
+                    peers.insert(package.name.as_str(), rust.handles(&cx));
                     // Only an active package that started has functions: a call of another is `unknown_function`.
                     functions.install(&package.name, &cx, declared.remove(&package.name).unwrap_or_default());
                     // The same for channels: a channel of a package that is not active is `unknown_channel`.
                     channels.install(&package.name, &cx, own_channels);
                 }
                 Err(error) => {
-                    let running = RustRunning {
-                        states: Vec::new(),
-                        routes: RustRoutes::default(),
-                        handles: Mutex::new(handles),
-                        functions,
-                        channels,
-                    };
-                    running.stop().await;
+                    RustRunning::stopping(handles, functions, channels, peers).stop().await;
                     return Err(anyhow::anyhow!("package_start_failed: the package {} did not start: {error}", package.name));
                 }
             }
@@ -745,8 +789,9 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
         }
         states.push(state);
     }
-    let routes = RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level), claimers: Arc::new(claimers) };
-    Ok(RustRunning { states, routes, handles: Mutex::new(handles), functions, channels })
+    let routes =
+        RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level), claimers: Arc::new(claimers), peers: peers.clone() };
+    Ok(RustRunning { states, routes, handles: Mutex::new(handles), functions, channels, peers })
 }
 
 /// The state of each Rust row of `rows`, computed with no server (ruling 23): the process env, the `.env` file and the
@@ -849,6 +894,7 @@ mod tests {
             capabilities: CapabilitiesDecl { fetch: &[], sql: false },
             has_seed: false,
             client: None,
+            wrapped_tables: &[],
         }
     }
 
@@ -923,6 +969,11 @@ mod tests {
                 }))
             })
         }
+
+        /// The probe gives its name as a typed handle of the type `str`.
+        fn handles(&self, _cx: &Arc<PackageContext>) -> ferrobase_packages::peer_handles::PackageHandles {
+            ferrobase_packages::peer_handles::PackageHandles::default().with::<str>(Arc::from(self.decl.name))
+        }
     }
 
     /// A package with two functions of the same name.
@@ -980,6 +1031,7 @@ mod tests {
             code: Arc::new(|| None),
             files: None,
             tls: None,
+            push: None,
             throttle: Arc::new(AdmitAll),
             functions: functions.clone(),
             channels: RustChannels::default(),
@@ -1044,6 +1096,7 @@ mod tests {
             code: Arc::new(|| None),
             files: None,
             tls: None,
+            push: None,
             throttle: Arc::new(AdmitAll),
             functions: RustFunctions::default(),
             channels: RustChannels::default(),
@@ -1087,6 +1140,7 @@ mod tests {
             code: Arc::new(|| None),
             files: None,
             tls: None,
+            push: None,
             throttle: Arc::new(AdmitAll),
             functions: RustFunctions::default(),
             channels: RustChannels::default(),
@@ -1191,6 +1245,7 @@ mod tests {
             code: Arc::new(|| None),
             files: None,
             tls,
+            push: None,
             throttle: Arc::new(AdmitAll),
             functions: RustFunctions::default(),
             channels: RustChannels::default(),
@@ -1241,6 +1296,102 @@ mod tests {
         assert!(ends.lock().unwrap().is_empty(), "no service ends before the stop");
         running.stop().await;
         assert_eq!(*ends.lock().unwrap(), ["zzprobe", "aaprobe"], "the stop runs in reverse order");
+    }
+
+    /// Ruling 14: a package that started has an entry with its handles; the entry goes out at `stop_one` (a live uninstall)
+    /// and at `stop` (the stop of `serve`, and of a `dev` backend before the next one starts). The twin: the other package
+    /// keeps its entry after the `stop_one`.
+    #[tokio::test]
+    async fn a_stop_removes_the_handles_of_the_package() {
+        let (result, _ends) = start_probes(false).await;
+        let running = result.expect("both start");
+        let name = |package: &str| running.peers.get::<str>(package).map(|handle| handle.to_string());
+        assert_eq!((name("aaprobe"), name("zzprobe")), (Some("aaprobe".to_string()), Some("zzprobe".to_string())));
+
+        assert!(running.stop_one(&PackageName::parse("aaprobe").unwrap()).await, "aaprobe had services");
+        assert_eq!((name("aaprobe"), name("zzprobe")), (None, Some("zzprobe".to_string())), "only aaprobe is out");
+
+        running.stop().await;
+        assert_eq!(name("zzprobe"), None, "no entry after the stop");
+    }
+
+    /// A package that records its start and gives no service.
+    struct Starter {
+        decl: &'static PackageDecl,
+        starts: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl RustPackage for Starter {
+        fn decl(&self) -> &'static PackageDecl {
+            self.decl
+        }
+
+        fn router(&self, _cx: &Arc<PackageContext>) -> axum::Router {
+            axum::Router::new()
+        }
+
+        fn start(&self, _cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+            self.starts.lock().unwrap().push(self.decl.name);
+            Box::pin(async { Ok(PackageHandle::none()) })
+        }
+    }
+
+    /// A package with a required secret. The test auth service does not know its key, so the read of the secret fails.
+    const SECRET_PROBE: PackageDecl = PackageDecl {
+        secrets: &[ferrobase_packages::rust::KeyDecl {
+            key: "token",
+            key_type: ferrobase_packages::manifest::ConfigType::String,
+            default: None,
+            description: "A secret whose read fails in the test",
+        }],
+        required: &["token"],
+        ..decl("zzsecret", &[])
+    };
+
+    /// Starts each package of `decls` as a `Starter`, in this order; gives the result and the starts.
+    async fn start_starters(decls: &[&'static PackageDecl]) -> (anyhow::Result<RustRunning>, Vec<&'static str>) {
+        let starts: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let packages = decls.iter().map(|decl| Arc::new(Starter { decl, starts: starts.clone() }) as Arc<dyn RustPackage>).collect();
+        let (_dir, app) = app_of(packages).await;
+        let auth = TestAuth::start(SettingsPatch::default()).await;
+        let (layers, registry, config) = (Layers::default(), Registry::new([]).unwrap(), PackageConfig::default());
+        let result = start_rust_packages(RustStart {
+            app: &app,
+            layers: &layers,
+            registry: &registry,
+            auth: auth.auth(),
+            database: auth.database(),
+            pool: Arc::new(|| None),
+            config: &config,
+            secrets: Arc::new(NoSecrets),
+            listeners: BTreeMap::new(),
+            code: Arc::new(|| None),
+            files: None,
+            tls: None,
+            push: None,
+            throttle: Arc::new(AdmitAll),
+            functions: RustFunctions::default(),
+            channels: RustChannels::default(),
+            publisher: Arc::new(NoPublisher),
+        })
+        .await;
+        let started = starts.lock().unwrap().clone();
+        (result, started)
+    }
+
+    /// A stored secret of a later package that cannot be read stops the start before any package starts: no package runs
+    /// with no stop, and none has an entry in the handle table. The twin: with no such package, each package starts.
+    #[tokio::test]
+    async fn a_failed_read_of_a_secret_starts_no_package() {
+        let (result, started) = start_starters(&[&FIRST, &SECRET_PROBE]).await;
+        let text = format!("{:#}", result.err().expect("the start fails"));
+        assert!(text.contains("pkg.zzsecret.token") && text.contains("cannot be read"), "{text}");
+        assert!(started.is_empty(), "no package started: {started:?}");
+
+        let (result, started) = start_starters(&[&FIRST, &LAST]).await;
+        let running = result.expect("both start");
+        assert_eq!(started, ["aaprobe", "zzprobe"], "each package starts");
+        running.stop().await;
     }
 
     const API: PackageDecl = decl("apix", &["/api/x"]);
@@ -1439,6 +1590,7 @@ mod tests {
             by_name: Arc::new(BTreeMap::from([("claimer".to_string(), RustRoute::Active(router))])),
             top_level: Arc::new(Vec::new()),
             claimers: Arc::new(vec![("claimer".to_string(), package)]),
+            ..Default::default()
         };
         let pool = pool.clone();
         TopLevel::new(Arc::new(move || routes.clone()), caller, PlainHttpPeers::loopback_only())
@@ -1492,6 +1644,7 @@ mod tests {
             )])),
             top_level: Arc::new(Vec::new()),
             claimers: Arc::new(vec![("claimer".to_string(), package)]),
+            ..Default::default()
         }
     }
 

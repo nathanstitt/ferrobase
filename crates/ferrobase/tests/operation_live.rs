@@ -858,6 +858,23 @@ async fn a_live_uninstall_stops_the_rust_package_first() {
     assert!(objects(fixture.data(), "fbtest_").is_empty());
 }
 
+/// Plan mail-1b, ruling 14: a live uninstall of a Rust package removes its typed handles before its services stop. The
+/// probe `fbitipprobe` (no peer) gets the `ItipReceiver` of `fbtest` before the uninstall, and `None` after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_uninstall_removes_the_handles_of_the_package() {
+    let fixture = Arc::new(Fixture::new());
+    let serving = fixture.serve(&[TOKEN_ENV], &[]);
+    fixture.op_async(&["install", "fbtest"]).await.done();
+    fixture.op_async(&["install", "fbitipprobe"]).await.done();
+    drop(serving);
+    let serving = fixture.serve(&[TOKEN_ENV], &[]);
+    let probe = serving.url("/api/fbitipprobe/receive?package=fbtest");
+    assert_eq!(get_json(&probe), (200, json!({ "handle": "received" })), "fbtest gives its handle before the uninstall");
+
+    fixture.op_async(&["uninstall", "fbtest"]).await.done();
+    assert_eq!(get_json(&probe), (200, json!({ "handle": "none" })), "no handle after the uninstall");
+}
+
 /// S14 (ruling 51): a stop of `serve` during an operation never cuts the hold (the operation ends `done`, then the process
 /// exits); a stop during the build ends the row `failed` with `stopped`, and no object of the package exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

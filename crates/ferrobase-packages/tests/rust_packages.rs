@@ -13,9 +13,11 @@ use ferrobase_js::channels::RowCan;
 use ferrobase_js::rpc::FunctionScope;
 use ferrobase_js::{PackageSecretError, PackageSecrets};
 use ferrobase_listen::{ConnThrottle, TlsMode};
+use ferrobase_packages::itip::{ItipIncoming, ItipOutgoing, ItipReceiver, ItipRefusal, ItipStatus, ItipTransport};
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_channels::{RustChannel, RustChannelRule, check_channels};
 use ferrobase_packages::package_rpc::{RustFunction, RustRpcError, check_functions};
+use ferrobase_packages::peer_handles::{HandleTable, PackageHandles};
 use ferrobase_packages::rust::{CapabilitiesDecl, PackageDecl};
 use ferrobase_packages::rust_package::{
     BoundListener, PackageContext, PackageError, PackageFuture, PackageHandle, PackagePool, RustPackage, RustPackages,
@@ -41,6 +43,7 @@ const DEMO: PackageDecl = PackageDecl {
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
     has_seed: false,
     client: None,
+    wrapped_tables: &[],
 };
 
 struct Demo;
@@ -185,7 +188,7 @@ fn the_default_claims_nothing() {
         ..ferrobase_js::PoolSettings::default()
     };
     let pool = ferrobase_js::Pool::start(ferrobase_js::Bundle::empty(), Arc::new(Schema::default()), settings).expect("the pool starts");
-    let claims = Demo.claimed_paths(&PackagePool::of(pool));
+    let claims = Demo.claimed_paths(&PackagePool::of(pool, HandleTable::default()));
     assert!(claims.is_empty());
 }
 
@@ -288,6 +291,53 @@ async fn a_context_with_no_auth_gives_none() {
     let peer = std::net::IpAddr::from([127, 0, 0, 1]);
     let refused = handle.verify_basic("nobody@example.test", "a password of no user", BasicProtocol::Dav, peer).await;
     assert_eq!(refused, Err(BasicRefusal::Invalid));
+}
+
+/// C1 `no_key_handles_without_auth` (plan mail-1b, Task 3): a context with no `with_seal` and no `with_mac` gives no key
+/// handle; its clock is the clock of its database (a test clock at 1000 gives 1000).
+#[test]
+fn no_key_handles_without_auth() {
+    let dir = tempfile::tempdir().expect("dir");
+    let options = Options { clock: Arc::new(ferrobase_data::TestClock::at(1000)), ..Options::default() };
+    let database = Database::open(&dir.path().join("clocked"), Schema::default(), options).expect("open");
+    let package = PackageName::parse("demo").expect("name");
+    let scope = PackageScope {
+        package: package.clone(),
+        private_tables: Default::default(),
+        access: Arc::new(PackageAccess::new(BTreeMap::new())),
+    };
+    let cx = PackageContext::new(
+        package,
+        PackageDb::new(Arc::new(database), scope),
+        Arc::new(|| None),
+        BTreeMap::new(),
+        Arc::new(Secrets),
+        BTreeMap::new(),
+    );
+    assert!(cx.seal().is_none(), "no seal handle was given");
+    assert!(cx.mac().is_none(), "no keyed hash handle was given");
+    assert!(cx.users().is_none(), "no users handle was given (Task 4)");
+    assert_eq!(cx.clock().now_ms(), 1000, "the clock of the database");
+    assert_eq!(cx.db().clock().now_ms(), 1000, "PackageDb::clock is the clock of the database");
+}
+
+/// A push service that sends nothing, for the handle of a context.
+struct NoPush;
+
+impl ferrobase_js::push::AppPush for NoPush {
+    fn send(&self, _request: ferrobase_js::push::AppPushRequest) -> ferrobase_js::push::AppPushFuture {
+        Box::pin(async { Ok(ferrobase_js::push::AppPushCounts { sent: 0, failed: 0, disabled: 0 }) })
+    }
+}
+
+/// P3 `no_push_without_the_service` (plan mail-1b, Task 5): a context with no `with_push` has no push handle; the twin: a
+/// context with one gives it.
+#[test]
+fn no_push_without_the_service() {
+    let dir = tempfile::tempdir().expect("dir");
+    assert!(context_of("nopush", &dir).push().is_none(), "no push handle was given");
+    let handle = ferrobase_packages::package_handles::PackagePush::new(Arc::new(NoPush));
+    assert!(context_of("withpush", &dir).with_push(handle).push().is_some(), "the twin: a given handle is there");
 }
 
 struct Admit;
@@ -523,4 +573,69 @@ fn bad_channel_declarations_stop_the_start() {
 
     assert_eq!(refused_channels(&ferrobase_pkg_fbtest::Fbtest::default().channels()), None, "the channels of fbtest start");
     assert_eq!(refused_channels(&[]), None, "a package with no channel");
+}
+
+/// A receiver of the tests that takes each message.
+struct TakeAll;
+
+impl ItipReceiver for TakeAll {
+    fn receive(&self, _message: ItipIncoming) -> PackageFuture<'_, Result<(), ItipRefusal>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A transport of the tests that sends nothing.
+struct SendNone;
+
+impl ItipTransport for SendNone {
+    fn send(&self, _message: ItipOutgoing) -> PackageFuture<'_, Vec<(String, ItipStatus)>> {
+        Box::pin(async { Vec::new() })
+    }
+}
+
+/// H1 (ruling 14): a handle is taken by its type. The value of `dyn ItipReceiver` is the same `Arc`; a type that the
+/// package does not give is `None`.
+#[test]
+fn a_handle_is_taken_by_its_type() {
+    let receiver: Arc<dyn ItipReceiver> = Arc::new(TakeAll);
+    let handles = PackageHandles::default().with::<dyn ItipReceiver>(receiver.clone());
+
+    let taken = handles.get::<dyn ItipReceiver>().expect("the package gives a receiver");
+    assert!(Arc::ptr_eq(&taken, &receiver), "the same Arc");
+    assert!(handles.get::<dyn ItipTransport>().is_none(), "the package gives no transport");
+}
+
+/// H5 (fact B5): an `Arc` of a concrete type and of two `dyn` types each come back as the same `Arc` from one set of
+/// handles; a type with no value is `None`.
+#[test]
+fn a_dyn_handle_round_trips() {
+    let concrete = Arc::new(TakeAll);
+    let receiver: Arc<dyn ItipReceiver> = Arc::new(TakeAll);
+    let transport: Arc<dyn ItipTransport> = Arc::new(SendNone);
+    let handles = PackageHandles::default()
+        .with::<TakeAll>(concrete.clone())
+        .with::<dyn ItipReceiver>(receiver.clone())
+        .with::<dyn ItipTransport>(transport.clone());
+
+    assert!(Arc::ptr_eq(&handles.get::<TakeAll>().expect("the concrete value"), &concrete));
+    assert!(Arc::ptr_eq(&handles.get::<dyn ItipReceiver>().expect("the receiver"), &receiver));
+    assert!(Arc::ptr_eq(&handles.get::<dyn ItipTransport>().expect("the transport"), &transport));
+    assert!(handles.get::<SendNone>().is_none(), "a concrete type with no value");
+}
+
+/// The table of handles (ruling 14): an entry gives its handles until it is removed; a package with no entry gives `None`.
+#[test]
+fn the_table_gives_the_handles_of_an_entry_until_it_is_removed() {
+    let receiver: Arc<dyn ItipReceiver> = Arc::new(TakeAll);
+    let table = HandleTable::default();
+    table.insert("dav", PackageHandles::default().with::<dyn ItipReceiver>(receiver.clone()));
+    let shared = table.clone();
+
+    let taken = shared.get::<dyn ItipReceiver>("dav").expect("the entry of dav");
+    assert!(Arc::ptr_eq(&taken, &receiver), "a clone of the table reads the same entry");
+    assert!(shared.get::<dyn ItipReceiver>("mail").is_none(), "no entry for mail");
+
+    assert!(table.remove("dav"), "the entry was there");
+    assert!(shared.get::<dyn ItipReceiver>("dav").is_none(), "no handle after the remove");
+    assert!(!table.remove("dav"), "the second remove finds no entry");
 }

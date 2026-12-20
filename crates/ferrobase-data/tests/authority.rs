@@ -438,6 +438,12 @@ const ENTRIES: &[(&str, Bound)] = &[
             "`package_scope::write` for the call of a function of a Rust package, with the claim of the call (no write commits after the call ended) and the commit sequence: the same system write under the statement layer of its scope",
         ),
     ),
+    (
+        "package_scope::write_after_core",
+        Bound::Unruled(
+            "a free function that takes the `Database` (no package handle gives one): `package_scope::write` with a step of core code before the statement layer (the key check of the seal handle of a package, plan mail-1b, Task 3); the work of the package runs under the layer",
+        ),
+    ),
     ("database::Database::user_changes_again", Bound::NoRows),
     (
         "database::Database::auth_read",
@@ -509,6 +515,8 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::failed_jobs", Bound::NoRows),
     ("database::Database::clock", Bound::NoRows),
     ("database::Database::row_limits", Bound::NoRows),
+    // It sets the owner role of the writer's SQL function (plan mail-1b, ruling R19); it reads no row.
+    ("database::Database::set_owner_role", Bound::NoRows),
     ("database::Database::kill_writer_for_tests", Bound::NoRows),
     ("database::Database::stop_unclean_for_tests", Bound::NoRows),
     ("database::Database::script_reads_for_tests", Bound::NoRows),
@@ -519,6 +527,12 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::seq", Bound::NoRows),
     ("database::Database::database_id", Bound::NoRows),
     ("database::Database::horizon", Bound::NoRows),
+    (
+        "database::Database::follow_read",
+        Bound::Unruled(
+            "the changes of the collections that a package follows (its own and the core groups), read with full authority for the server code of the package (ruling 11 of mail-1b); not for a client",
+        ),
+    ),
     ("database::Database::raise_horizon", Bound::NoRows),
     ("database::Database::drop", Bound::NoRows),
     (

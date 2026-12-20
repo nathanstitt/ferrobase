@@ -159,10 +159,8 @@ async fn prepare(args: &SeedArgs) -> anyhow::Result<Prepared> {
     serve_settings::check(&layers, &registry)?;
     let limit_ms = args.limit.map(|limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX));
     let plan = plan_of(&layers, &registry, args.env.as_deref(), limit_ms)?;
-    let mut flags = ServerCodeFlags::default();
-    let filled = flags.fill_from(&layers, &registry)?;
     let settings = Settings {
-        server_code: flags.settings_with_sources(&filled)?,
+        server_code: serve_settings::server_code_of(ServerCodeFlags::default(), &layers, &registry)?,
         files: FileSettings::resolve(&layers, &registry)?,
         mail: MailSettings::resolve(&layers, &registry)?,
         push: PushSettings::resolve(&layers, &registry)?,

@@ -164,8 +164,9 @@ fn ddl_on_users_and_private_tables_is_refused_outside_the_scope() {
         let table = if sql.contains("_sessions") { "_sessions" } else { "_credentials" };
         refused(&db, sql, table);
     }
-    // Each listed trigger is still there, and still holds: the last superuser stays.
-    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 7);
+    // Each listed trigger is still there, and still holds: the last superuser stays. (Nine: the two last-owner triggers
+    // of plan mail-1b, ruling R19, are on `users` too.)
+    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 9);
     let error = raw(&db, "DELETE FROM users WHERE id = ?1", &[&id("root")]).expect_err("the last superuser");
     assert!(error.contains("last_superuser"), "{error}");
     // The positive control: the same DDL on a table of the app passes.
@@ -192,7 +193,7 @@ fn ddl_before_the_guard_passes() {
     raw_batch(&db, "DROP TRIGGER users_auth_columns_insert; CREATE INDEX users_name ON users (name); DROP INDEX users_name")
         .expect("no guard yet");
     install(&db).expect("install");
-    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 7);
+    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 9);
 }
 
 /// Review item 2 (probes P4, P9): a view cannot take the name of a listed trigger, so its reads never pass as a
@@ -783,6 +784,56 @@ fn no_object_takes_the_name_of_app_passwords_outside_the_scope() {
     assert_eq!(temp, 0, "no temp object has the name");
     raw_batch(&db, "CREATE TEMP TABLE scratch (x TEXT); CREATE TEMP VIEW scratch_view AS SELECT 1 AS x").expect("other names pass");
     raw_batch(&db, "DROP VIEW scratch_view; DROP TABLE scratch").expect("the clean-up");
+}
+
+/// The names of the triggers on `user_groups`, sorted.
+fn group_triggers(db: &Database) -> Vec<String> {
+    db.auth_read(|c| {
+        c.prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'user_groups' ORDER BY name")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()
+    })
+    .expect("read")
+}
+
+/// Mail-1b, Task 0: the table `user_groups` holds the name-length triggers, so it is in `trigger_tables`. Outside the
+/// scope no statement drops, renames or alters it, or makes another trigger on it, or makes a temp table or a view
+/// with its name (an unqualified write would then miss the trigger). The twins: DDL on an app table, and raw row
+/// writes of `user_groups` pass, and the trigger still refuses a name that is too long.
+#[test]
+fn the_group_name_trigger_and_its_table_are_kept_outside_the_scope() {
+    assert!(ferrobase_auth::schema::AUTH_GUARD.trigger_tables.contains(&"user_groups"), "user_groups is a guarded trigger table");
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    let before = group_triggers(&db);
+    assert_eq!(before, ["user_groups_name_check_insert", "user_groups_name_check_update"]);
+    for sql in [
+        "DROP TABLE user_groups",
+        "DROP TABLE \"USER_GROUPS\"",
+        "ALTER TABLE user_groups RENAME TO old_groups",
+        "ALTER TABLE user_groups ADD COLUMN extra TEXT",
+        "ALTER TABLE user_groups RENAME COLUMN name TO label",
+        "ALTER TABLE user_groups DROP COLUMN description",
+        "CREATE TRIGGER user_groups_keep BEFORE INSERT ON user_groups BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TEMP TRIGGER user_groups_temp BEFORE INSERT ON main.user_groups BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TEMP TABLE user_groups (id TEXT, name TEXT)",
+        "CREATE TEMP TABLE \"USER_GROUPS\" (id TEXT)",
+        "CREATE TEMP VIEW user_groups AS SELECT 1 AS id",
+        "CREATE VIEW temp.user_groups AS SELECT 1 AS id",
+    ] {
+        let error = raw_batch(&db, sql).err().unwrap_or_default().to_ascii_lowercase();
+        assert!(error.contains("auth guard") && error.contains("user_groups"), "{sql} is refused: {error:?}");
+    }
+    assert_eq!(group_triggers(&db), before, "the triggers stay");
+    // The twins.
+    raw_batch(&db, "CREATE TABLE notes (x TEXT); ALTER TABLE notes ADD COLUMN y TEXT; ALTER TABLE notes RENAME TO old_notes")
+        .expect("DDL on an app table");
+    raw_batch(&db, "DROP TABLE old_notes").expect("a drop of an app table");
+    raw(&db, "INSERT INTO user_groups (id, name) VALUES ('g1', 'staff')", &[]).expect("a raw insert of a row");
+    raw(&db, "UPDATE user_groups SET name = 'crew' WHERE id = 'g1'", &[]).expect("a raw update of the name");
+    let too_long = "x".repeat(101);
+    assert!(raw(&db, "UPDATE user_groups SET name = ?1 WHERE id = 'g1'", &[&too_long]).is_err(), "the trigger refuses a long name");
+    raw(&db, "DELETE FROM user_groups WHERE id = 'g1'", &[]).expect("a raw delete of a row");
 }
 
 /// Review 7, items 2 and 3: each name compare of the guard ignores ASCII case, as SQLite's names do.

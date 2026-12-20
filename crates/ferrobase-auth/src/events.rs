@@ -112,6 +112,7 @@ pub fn record(tx: &Transaction<'_>, event: &str, fields: EventFields<'_>) -> Aut
             Some("cli".to_string())
         }
         Some(Actor::System) => Some("system".to_string()),
+        Some(Actor::Package { name }) => Some(format!("package:{name}")),
         None => None,
     };
     let detail = Value::Object(detail).to_string();

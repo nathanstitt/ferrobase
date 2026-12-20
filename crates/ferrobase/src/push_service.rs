@@ -195,7 +195,7 @@ impl PushService {
         if taken {
             return Ok(());
         }
-        Err(refusal("rate_limited", format!("server code sends at most {limit} pushes a minute (push.sendsPerMinute)")))
+        Err(refusal("rate_limited", format!("the server sends at most {limit} pushes a minute (push.sendsPerMinute)")))
     }
 
     /// Disables the devices that a service called invalid, in the same call (ruling 16), and counts the rows that this call

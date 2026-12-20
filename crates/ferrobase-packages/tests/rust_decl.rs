@@ -6,7 +6,7 @@ use ferrobase_js::{Cardinality, RegistryDecl, RegistryForm, ValueFault};
 use ferrobase_packages::manifest::{ClientParts, ConfigType, ManifestError, PackageKind, compile_js};
 use ferrobase_packages::rust::{
     CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl, SettingsDecl,
-    compile_rust, duration_ms, full_key,
+    WrappedTable, compile_rust, duration_ms, full_key,
 };
 use ferrobase_pkg_fbtest::CLIENT_PROBE_DECL;
 use serde_json::{Value, json};
@@ -48,10 +48,113 @@ const GOOD: PackageDecl = PackageDecl {
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
     has_seed: false,
     client: None,
+    wrapped_tables: &[],
 };
 
 fn refused(decl: &PackageDecl) -> ManifestError {
     compile_rust(decl).expect_err("the decl is refused")
+}
+
+/// A valid wrapped table of `GOOD`.
+const SEALED: WrappedTable = WrappedTable {
+    table: "_demo_state",
+    label: "state",
+    select: "SELECT id, aad, value FROM _demo_state WHERE value IS NOT NULL",
+    update: "UPDATE _demo_state SET value = ?1 WHERE id = ?2",
+    reset: "UPDATE _demo_state SET value = NULL",
+};
+
+/// D1 (plan mail-1b, ruling 4): each rule of a wrapped table is `manifest_wrapped`; `GOOD` with one valid entry
+/// compiles, and so does a `reset` that is a `DELETE` (the twins).
+#[test]
+fn wrapped_tables_are_checked() {
+    const TWO_TABLES: &[&str] = &["_demo_state", "_demo_other"];
+    let cases: Vec<(&str, PackageDecl)> = vec![
+        (
+            "a table that is not private",
+            PackageDecl {
+                wrapped_tables: &[WrappedTable {
+                    table: "_demo_gone",
+                    select: "SELECT id, aad, value FROM _demo_gone",
+                    update: "UPDATE _demo_gone SET value = ?1 WHERE id = ?2",
+                    reset: "DELETE FROM _demo_gone",
+                    ..SEALED
+                }],
+                ..GOOD
+            },
+        ),
+        ("a bad label", PackageDecl { wrapped_tables: &[WrappedTable { label: "Bad", ..SEALED }], ..GOOD }),
+        ("an empty label", PackageDecl { wrapped_tables: &[WrappedTable { label: "", ..SEALED }], ..GOOD }),
+        (
+            "a select that names another table",
+            PackageDecl {
+                private_tables: TWO_TABLES,
+                wrapped_tables: &[WrappedTable {
+                    select: "SELECT s.id, s.aad, s.value FROM _demo_state s JOIN _demo_other o ON o.id = s.id",
+                    ..SEALED
+                }],
+                ..GOOD
+            },
+        ),
+        (
+            "an update that names another table",
+            PackageDecl {
+                private_tables: TWO_TABLES,
+                wrapped_tables: &[WrappedTable {
+                    update: "UPDATE _demo_state SET value = ?1 WHERE id = (SELECT id FROM _demo_other)",
+                    ..SEALED
+                }],
+                ..GOOD
+            },
+        ),
+        (
+            "a reset that names another table",
+            PackageDecl {
+                private_tables: TWO_TABLES,
+                wrapped_tables: &[WrappedTable { reset: "DELETE FROM _demo_other", ..SEALED }],
+                ..GOOD
+            },
+        ),
+        (
+            "an update that does not name the table",
+            PackageDecl { wrapped_tables: &[WrappedTable { update: "UPDATE x SET value = ?1 WHERE id = ?2", ..SEALED }], ..GOOD },
+        ),
+        (
+            "an update that starts with DELETE",
+            PackageDecl { wrapped_tables: &[WrappedTable { update: "DELETE FROM _demo_state WHERE id = ?2", ..SEALED }], ..GOOD },
+        ),
+        (
+            "a select that starts with UPDATE",
+            PackageDecl { wrapped_tables: &[WrappedTable { select: "UPDATE _demo_state SET value = NULL", ..SEALED }], ..GOOD },
+        ),
+        (
+            "a reset that starts with INSERT",
+            PackageDecl { wrapped_tables: &[WrappedTable { reset: "INSERT INTO _demo_state (id) VALUES ('x')", ..SEALED }], ..GOOD },
+        ),
+        ("a table given two times", PackageDecl { wrapped_tables: &[SEALED, WrappedTable { label: "other", ..SEALED }], ..GOOD }),
+    ];
+    assert!(!cases.is_empty());
+    for (what, decl) in cases {
+        let Err(error) = compile_rust(&decl) else { panic!("{what}: the decl compiles") };
+        assert_eq!((error.code, error.field.as_str()), ("manifest_wrapped", "wrappedTables"), "{what}: {error}");
+        assert_eq!(error.file, "rust:demo-crate", "{what}");
+    }
+    compile_rust(&PackageDecl { wrapped_tables: &[SEALED], ..GOOD }).expect("one valid entry compiles");
+    compile_rust(&PackageDecl { wrapped_tables: &[WrappedTable { reset: "DELETE FROM _demo_state", ..SEALED }], ..GOOD })
+        .expect("a reset that deletes compiles");
+    compile_rust(&PackageDecl { private_tables: TWO_TABLES, wrapped_tables: &[SEALED], ..GOOD })
+        .expect("a second private table is no other table of a text");
+    const OTHER: WrappedTable = WrappedTable {
+        table: "_demo_other",
+        select: "SELECT id, aad, value FROM _demo_other",
+        update: "UPDATE _demo_other SET value = ?1 WHERE id = ?2",
+        reset: "DELETE FROM _demo_other",
+        ..SEALED
+    };
+    compile_rust(&PackageDecl { private_tables: TWO_TABLES, wrapped_tables: &[SEALED, OTHER], ..GOOD })
+        .expect("the twin of a table given two times: two tables compile");
+    compile_rust(&ferrobase_pkg_fbtest::DECL).expect("the decl of fbtest compiles");
+    assert_eq!(ferrobase_pkg_fbtest::DECL.wrapped_tables.len(), 1, "fbtest has its wrapped table");
 }
 
 #[test]

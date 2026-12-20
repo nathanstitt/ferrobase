@@ -284,7 +284,7 @@ async fn a_marker_failure_after_the_commit_keeps_its_state() {
     assert!(!key_file.exists(), "no new key file");
     {
         let (db, clock) = stopped.open_database();
-        let reset = ops::reset_secrets(stopped.data_dir(), &db, &clock).expect_err("the key is in the environment");
+        let reset = ops::reset_secrets(stopped.data_dir(), &db, &clock, &[]).expect_err("the key is in the environment");
         assert_eq!(reset.code, "invalid_request");
         assert!(reset.message.contains("FERROBASE_SECRET_KEY"), "{}", reset.message);
     }
@@ -307,7 +307,7 @@ async fn reset_secrets_refuses_the_env_marker() {
     {
         let (db, clock) = stopped.open_database();
         let before = files(stopped.data_dir());
-        let refused = ops::reset_secrets(stopped.data_dir(), &db, &clock).expect_err("the key is in the environment");
+        let refused = ops::reset_secrets(stopped.data_dir(), &db, &clock, &[]).expect_err("the key is in the environment");
         assert_eq!(refused.code, "invalid_request");
         assert!(refused.message.contains("FERROBASE_SECRET_KEY"), "{}", refused.message);
         assert_eq!(files(stopped.data_dir()), before, "nothing changed");
@@ -318,7 +318,7 @@ async fn reset_secrets_refuses_the_env_marker() {
     }
     write_key(&stopped.data_dir().join("secret.key"), &[4_u8; 32]);
     let (db, clock) = stopped.open_database();
-    ops::reset_secrets(stopped.data_dir(), &db, &clock).expect("the reset of a lost key");
+    ops::reset_secrets(stopped.data_dir(), &db, &clock, &[]).expect("the reset of a lost key");
 }
 
 /// Review 12, item 1 (probe R2): with `toEnv` the caller holds the key before it sends the op, so an answer that is
@@ -638,7 +638,7 @@ async fn reset_secrets_offline() {
         // changes nothing.
         let (db, clock) = stopped.open_database();
         let before = files(stopped.data_dir());
-        let refused = ops::reset_secrets(stopped.data_dir(), &db, &clock).expect_err("the key fits");
+        let refused = ops::reset_secrets(stopped.data_dir(), &db, &clock, &[]).expect_err("the key fits");
         assert_eq!(refused.code, "invalid_request");
         assert!(refused.message.contains("fits"), "{}", refused.message);
         assert_eq!(files(stopped.data_dir()), before, "nothing changed");
@@ -651,7 +651,7 @@ async fn reset_secrets_offline() {
     write_key(&stopped.data_dir().join("secret.key"), &[3_u8; 32]);
     {
         let (db, clock) = stopped.open_database();
-        ops::reset_secrets(stopped.data_dir(), &db, &clock).expect("the reset");
+        ops::reset_secrets(stopped.data_dir(), &db, &clock, &[]).expect("the reset");
         let count = |sql: &'static str| -> i64 { db.auth_read(move |conn| conn.query_row(sql, [], |row| row.get(0))).expect("a count") };
         assert_eq!(count("SELECT count(*) FROM _totp"), 0);
         assert_eq!(count("SELECT count(*) FROM _oauth_providers"), 0);
@@ -701,7 +701,7 @@ async fn reset_secrets_over_another_check_value() {
     };
     {
         let (db, clock) = stopped.open_database();
-        ops::reset_secrets(stopped.data_dir(), &db, &clock).expect("the reset");
+        ops::reset_secrets(stopped.data_dir(), &db, &clock, &[]).expect("the reset");
     }
     let auth = stopped.start().await.expect("a start after the reset");
     assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200);

@@ -14,6 +14,63 @@ pub fn compiled_in() -> Result<RustPackages, ManifestError> {
     RustPackages::new(packages())
 }
 
+/// The wrapped tables of the Rust packages that this binary holds (ruling 5 of plan mail-1b): a start reads them before
+/// it loads the master key, so that a sealed value of a package is a keyed row; the auth service seals them again at a
+/// master key rotation, and `reset-secrets` removes them. A package that is not installed has no table, and is skipped
+/// then.
+///
+/// # Errors
+/// A decl that fails its check (a bug of the binary).
+pub fn wrapped_tables() -> Result<Vec<ferrobase_auth::secrets::PackageWrapped>, ManifestError> {
+    let list = available()?;
+    Ok(list.names().filter_map(|name| list.find(name)).flat_map(|package| ferrobase_packages::rust::wrapped_of(package.decl())).collect())
+}
+
+/// The Rust packages of the binary. With the feature `test-support`, `FERROBASE_TEST_WITHOUT_RUST_PACKAGE` (read at each
+/// call) names a package that the binary behaves as if it lacked, as `serve --test-without-rust-package` does.
+///
+/// # Errors
+/// A decl that fails its check (a bug of the binary).
+pub(crate) fn available() -> Result<RustPackages, ManifestError> {
+    #[cfg_attr(not(feature = "test-support"), expect(unused_mut, reason = "only the test seam removes a package"))]
+    let mut rust = compiled_in()?;
+    #[cfg(feature = "test-support")]
+    if let Ok(name) = std::env::var("FERROBASE_TEST_WITHOUT_RUST_PACKAGE") {
+        rust = rust.without(&name);
+    }
+    Ok(rust)
+}
+
+/// The names of the Rust packages that the database of `data` has installed (a row of `_packages` of kind `rust`) and
+/// that this binary does not hold ([`available`]), by name. A database or a table that is not there has none. It makes
+/// no file and writes nothing.
+///
+/// # Errors
+/// The database cannot be read, or a decl fails its check.
+pub(crate) fn unavailable_installed(data: &std::path::Path) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context as _;
+    let file = ferrobase_data::database_file(&data.join("db"));
+    match std::fs::symlink_metadata(&file) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("the database {} cannot be read", file.display())),
+    }
+    let available = available()?;
+    // `open_unchanged` makes no file; the data directory may sit behind a link.
+    let conn = ferrobase_data::connection::open_unchanged(&file, false)
+        .with_context(|| format!("the database {} cannot be read", file.display()))?;
+    let table: bool =
+        conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_packages')", [], |row| row.get(0))?;
+    if !table {
+        return Ok(Vec::new());
+    }
+    let installed: Vec<String> = conn
+        .prepare("SELECT name FROM _packages WHERE kind = 'rust' ORDER BY name")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(installed.into_iter().filter(|name| available.find(name).is_none()).collect())
+}
+
 /// One statement for each package, under its feature (an attribute on an expression is not stable). A statement rebinds
 /// the list, so a build with no package has no `mut` that it does not use.
 fn packages() -> Vec<Arc<dyn RustPackage>> {
@@ -35,6 +92,8 @@ fn packages() -> Vec<Arc<dyn RustPackage>> {
             Arc::new(ferrobase_pkg_fbtest::StartProbe),
             // A package whose start always fails (mail-1a, E7): the start of the server stops, and the TLS service ends.
             Arc::new(ferrobase_pkg_fbtest::FailProbe),
+            // A package that takes the typed handle of another package (plan mail-1b, Task 7): an app installs it by name.
+            Arc::new(ferrobase_pkg_fbtest::ItipProbe),
         ],
     ]
     .concat();
@@ -50,7 +109,17 @@ mod tests {
         let list = compiled_in().expect("each decl passes its check");
         assert_eq!(
             list.names().collect::<Vec<_>>(),
-            ["fbtest", "fbputprobe", "fbscopeprobe", "fbserialprobe", "fbstopprobe", "fbclient", "fbstartprobe", "fbfailprobe"]
+            [
+                "fbtest",
+                "fbputprobe",
+                "fbscopeprobe",
+                "fbserialprobe",
+                "fbstopprobe",
+                "fbclient",
+                "fbstartprobe",
+                "fbfailprobe",
+                "fbitipprobe"
+            ]
         );
         assert!(list.find("fbtest").is_some());
     }

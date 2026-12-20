@@ -559,7 +559,10 @@ pub(crate) fn auth_start(
     let (auth_settings, env) = load_auth_settings(layers, registry)?;
     // The master key (spec 10): a wrong key source stops the start here, before anything is built. The first backend
     // takes it; a backend that `dev` starts again loads it again (`AuthInputs::master`).
-    let master = ferrobase_auth::secrets::MasterKey::load(data, &env).map_err(|error| anyhow::anyhow!(error.message))?;
+    // The wrapped tables of the Rust packages before the key (ruling 5 of plan mail-1b): a sealed value of a package is
+    // a keyed row, so a lost key file stops the start.
+    let wrapped = rust_packages::wrapped_tables()?;
+    let master = ferrobase_auth::secrets::MasterKey::load(data, &env, &wrapped).map_err(|error| anyhow::anyhow!(error.message))?;
     tracing::info!(source = ?master.1, "master key loaded");
     for range in auth_settings.open_trusted_proxies() {
         tracing::warn!(
@@ -573,7 +576,7 @@ pub(crate) fn auth_start(
         AllowedOrigin::parse(&public_origin).map_err(|error| anyhow::anyhow!("the origin {public_origin} of the public URL: {error}"))?,
     );
     tracing::info!(public_url = %public_origin, "start-time settings loaded");
-    Ok(AuthInputs::new(data, auth_settings, env, registry.secret_keys().map(String::from).collect(), master, timer))
+    Ok(AuthInputs::new(data, auth_settings, env, registry.secret_keys().map(String::from).collect(), master, wrapped, timer))
 }
 
 /// The native side of `serve`: the platforms whose bundles it builds and releases at start, their channel, prebuilt
@@ -959,7 +962,8 @@ pub async fn serve(
 /// the wall clock plus an offset, and `POST /api/auth/_test/clock` moves it. Never in the binary `ferrobase`.
 ///
 /// With `provider` (plan Task 35), the provider requests of auth also reach the plain HTTP origin of that test
-/// provider, and the provider signs its ID tokens on the server's clock.
+/// provider, and the provider signs its ID tokens on the server's clock. `port` and `source_maps` are the values that
+/// `serve_settings::read` gives, as for `serve`.
 ///
 /// # Errors
 ///
@@ -969,6 +973,7 @@ pub async fn serve_for_tests(
     app_dir: &Path,
     data: &Path,
     port: u16,
+    source_maps: bool,
     settings: Settings,
     provider: Option<&ferrobase_auth::test_provider::TestProvider>,
 ) -> anyhow::Result<()> {
@@ -986,7 +991,7 @@ pub async fn serve_for_tests(
     let api = Box::new(move |state: HttpState| ferrobase_auth::http::api_with_clock(state, clock));
     let auth = AuthServe { timer, api, opened };
     let engine_counts = ferrobase_js::EngineCounts::new();
-    serve_with(Serve { app_dir, data, port, source_maps: false, prebuilt: None, settings, auth, engine_counts }).await
+    serve_with(Serve { app_dir, data, port, source_maps, prebuilt: None, settings, auth, engine_counts }).await
 }
 
 /// [`serve`] with its parts: the signals of the process stop it, the ready line goes to stdout, and the counts of the
@@ -1990,6 +1995,8 @@ async fn start(
             code: code_of_live,
             files: Some(files.clone()),
             tls: tls.as_ref().map(|started| started.tls.clone()),
+            // The one push service of the backend (fact A9): a package's send is in the budget of server code.
+            push: Some(push.clone() as Arc<dyn ferrobase_js::push::AppPush>),
             throttle: conn_throttle,
             functions: rust_functions,
             channels: rust_channels,

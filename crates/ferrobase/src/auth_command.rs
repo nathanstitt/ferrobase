@@ -624,6 +624,7 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
 
 /// What the direct path (no server) needs beyond the data directory: the flags that give the settings of auth, and the
 /// registry of the binary (so the secret keys are those of the binary that runs: `ferrobase-test` has the test keys).
+#[derive(Clone)]
 pub(crate) struct DirectInputs {
     /// The app directory, for the `package.json` settings.
     pub app: Option<PathBuf>,
@@ -819,12 +820,20 @@ async fn reset_secrets(common: &Common, yes: bool) -> Value {
     }
 }
 
-/// The work of `reset-secrets` under the lock.
+/// The work of `reset-secrets` under the lock. Each step reads or writes files and the database, so the work runs on the
+/// blocking pool (fix rounds 1 and 2 of mail-1b Task 3, items R11b and R16).
 async fn reset_directly(common: &Common) -> anyhow::Result<Value> {
-    let data = common.data.as_path();
+    let data = common.data.clone();
     let registry = crate::serve_settings::registry()?;
     let inputs = DirectInputs::new(&common.app, &common.public_url, &common.env_file, &common.config, registry);
-    let (settings, env) = match direct_settings(data, &inputs)? {
+    tokio::task::spawn_blocking(move || reset_blocking(&data, &inputs))
+        .await
+        .map_err(|_| anyhow::anyhow!("the work of reset-secrets stopped before its end"))?
+}
+
+/// The blocking work of [`reset_directly`].
+fn reset_blocking(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Value> {
+    let (settings, env) = match direct_settings(data, inputs)? {
         Ok(loaded) => loaded,
         Err(answer) => return Ok(answer),
     };
@@ -835,12 +844,17 @@ async fn reset_directly(common: &Common) -> anyhow::Result<Value> {
         ));
     }
     drop(env);
+    if let Some(refused) = unavailable_packages(data)? {
+        return Ok(refused);
+    }
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
     // No `Auth` here (the key is lost): the user changes that are left stay in their table for the next start, and the
     // reset ends each session, which is more than any of them asks (review 15, item 1).
     let database = open_database(data, &settings.manager_roles, Box::new(|_| {}))?;
+    // The sealed values of the Rust packages go too (ruling 5 of plan mail-1b).
+    let wrapped = crate::rust_packages::wrapped_tables()?;
     // The op's code goes to the answer: `invalid_request` for a key that fits (review 12, item 8).
-    match ferrobase_auth::ops::reset_secrets(data, &database, &SystemTimer) {
+    match ferrobase_auth::ops::reset_secrets(data, &database, &SystemTimer, &wrapped) {
         Ok(deleted) => Ok(json!({"ok": true, "result": {"secretsDeleted": deleted}})),
         Err(error) => Ok(failure(error.code, &error.message)),
     }
@@ -933,20 +947,34 @@ fn direct_settings(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<
 /// # Errors
 /// A failure of the open; `Ok(Err(answer))` is the answer of a settings error that keeps its code.
 pub(crate) async fn open_direct(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<Arc<Auth>, Value>> {
-    Ok(open_direct_parts(data, inputs)?.map(|(auth, _)| auth))
+    Ok(open_direct_parts(data, inputs).await?.map(|(auth, _)| auth))
 }
 
 /// The service of the direct path and the cell of its user changes.
 type DirectAuth = (Arc<Auth>, Arc<UserChanges>);
 
-/// [`open_direct`] with the cell of the user changes, which a command that changes users settles before it closes.
-fn open_direct_parts(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<DirectAuth, Value>> {
+/// [`open_direct`] with the cell of the user changes, which a command that changes users settles before it closes. Each
+/// step reads or writes files and the database, so the work runs on the blocking pool (as `reset_directly` does).
+async fn open_direct_parts(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<DirectAuth, Value>> {
+    let (data, inputs) = (data.to_path_buf(), inputs.clone());
+    tokio::task::spawn_blocking(move || open_direct_blocking(&data, &inputs))
+        .await
+        .map_err(|_| anyhow::anyhow!("the open of the direct path stopped before its end"))?
+}
+
+/// The blocking work of [`open_direct_parts`].
+fn open_direct_blocking(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<DirectAuth, Value>> {
+    // First: a refused command changes nothing on disk (fix round 1 of mail-1b Task 3, item R11).
+    if let Some(refused) = unavailable_packages(data)? {
+        return Ok(Err(refused));
+    }
     let (settings, env) = match direct_settings(data, inputs)? {
         Ok(loaded) => loaded,
         Err(answer) => return Ok(Err(answer)),
     };
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
-    let (master, source) = MasterKey::load(data, &env).map_err(|error| anyhow::anyhow!(error.message))?;
+    let wrapped = crate::rust_packages::wrapped_tables()?;
+    let (master, source) = MasterKey::load(data, &env, &wrapped).map_err(|error| anyhow::anyhow!(error.message))?;
     // The env stays until `AuthParts` is built: the secrets service keeps the values of the secret keys.
     let secret_keys = inputs.secret_keys.clone();
     // The user changes that a stop left, and those of this command, reach the same handler as in `serve` (review 15,
@@ -969,14 +997,32 @@ fn open_direct_parts(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Resul
         restart_keys: std::collections::BTreeSet::new(),
         repeat_keys: crate::npm_settings::repeat_keys_of(&inputs.secret_keys),
         env,
+        package_wrapped: wrapped,
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
     user_changes.attach(&auth).map_err(|error| anyhow::anyhow!(error.message))?;
     Ok(Ok((auth, user_changes)))
 }
 
+/// The answer `package_unavailable` when the database of `data` has a Rust package installed that this binary does not
+/// hold (as `serve` refuses to start then): its wrapped table would not be in the list, so a rotation would leave its
+/// sealed values with the old key, a reset would leave them, and a key load could make a new key over them.
+fn unavailable_packages(data: &Path) -> anyhow::Result<Option<Value>> {
+    let missing = crate::rust_packages::unavailable_installed(data)?;
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(failure(
+        "package_unavailable",
+        &format!(
+            "the Rust packages {} are installed, and this binary does not have them; use the binary that has them",
+            missing.join(", ")
+        ),
+    )))
+}
+
 async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: std::fs::File) -> anyhow::Result<Value> {
-    let (auth, user_changes) = match open_direct_parts(data, inputs)? {
+    let (auth, user_changes) = match open_direct_parts(data, inputs).await? {
         Ok(opened) => opened,
         Err(answer) => return Ok(answer),
     };

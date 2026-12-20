@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::seed::{SeedSource, seed_row_id};
-use ferrobase_data::{CollectionName, Database, PackageName, User, WriteError};
+use ferrobase_data::{Clock, CollectionName, Database, PackageName, User, WriteError};
 use ferrobase_js::seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs};
 use ferrobase_js::{PackageSecretError, PackageSecrets, Pool, RegistryAnswer, RegistryError, RegistryValue};
 use zeroize::Zeroizing;
@@ -20,8 +20,10 @@ use crate::manifest::ManifestError;
 use crate::package_auth::PackageAuth;
 use crate::package_channels::{PackageChannels, RustChannel};
 use crate::package_data::{DataParts, EntryCache, PackageChanges, PackageData, PackageFiles};
+use crate::package_handles::{Follow, PackageMac, PackagePush, PackageSeal, PackageUsers};
 use crate::package_rpc::RustFunction;
 use crate::package_tls::PackageTls;
+use crate::peer_handles::{HandleTable, PackageHandles};
 use crate::rust::{PackageDecl, compile_rust};
 use crate::shared_path::SharedPath;
 
@@ -45,15 +47,23 @@ pub type PoolSource = Arc<dyn Fn() -> Option<Arc<Pool>> + Send + Sync>;
 /// replace its stores (the secrets of the packages, the token key, files, mail, push); this handle has none of them, and it
 /// does not give the `Pool` back. The secrets of a package are `PackageContext::secret`, which reads its own keys only.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// fn replace(pool: ferrobase_packages::rust_package::PackagePool, secrets: std::sync::Arc<dyn ferrobase_js::PackageSecrets>) {
 ///     pool.attach_package_secrets(secrets);
 /// }
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0616
 /// fn replace(pool: ferrobase_packages::rust_package::PackagePool) -> std::sync::Arc<ferrobase_js::Pool> {
-///     pool.0
+///     pool.pool
+/// }
+/// ```
+///
+/// A package reads the handle table through [`PackagePool::handle`] only: it cannot put or remove an entry.
+///
+/// ```compile_fail,E0616
+/// fn replace(pool: ferrobase_packages::rust_package::PackagePool) -> ferrobase_packages::peer_handles::HandleTable {
+///     pool.handles
 /// }
 /// ```
 ///
@@ -62,29 +72,41 @@ pub type PoolSource = Arc<dyn Fn() -> Option<Arc<Pool>> + Send + Sync>;
 /// ```
 /// fn read(pool: &ferrobase_packages::rust_package::PackagePool) -> u64 {
 ///     let _packages = pool.access();
+///     let _receiver = pool.handle::<dyn ferrobase_packages::itip::ItipReceiver>("dav");
 ///     pool.generation()
 /// }
 /// ```
 #[derive(Clone)]
-pub struct PackagePool(Arc<Pool>);
+pub struct PackagePool {
+    pool: Arc<Pool>,
+    handles: HandleTable,
+}
 
 impl PackagePool {
-    /// For the binary: the handle of `pool` that it gives to a package.
+    /// For the binary: the handle of `pool` that it gives to a package, with the peer handles of the start in `handles`.
     #[must_use]
-    pub fn of(pool: Arc<Pool>) -> PackagePool {
-        PackagePool(pool)
+    pub fn of(pool: Arc<Pool>, handles: HandleTable) -> PackagePool {
+        PackagePool { pool, handles }
     }
 
     /// The installed packages and the peers of each.
     #[must_use]
     pub fn access(&self) -> Arc<ferrobase_data::PackageAccess> {
-        self.0.access()
+        self.pool.access()
     }
 
     /// The number of the generation of the server code that the pool serves.
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.0.generation().0
+        self.pool.generation().0
+    }
+
+    /// The typed handle `T` that the Rust package `package` gives (ruling 14). `None` when `package` is not installed, is
+    /// inactive, failed to start, stopped, is a JS package, or gives no `T`. A handle is there only after its package
+    /// started: a package asks again at each use, and keeps no handle after the use.
+    #[must_use]
+    pub fn handle<T: ?Sized + Send + Sync + 'static>(&self, package: &str) -> Option<Arc<T>> {
+        self.handles.get::<T>(package)
     }
 
     /// The values that the packages provide to the data registry `name`.
@@ -92,7 +114,7 @@ impl PackagePool {
     /// # Errors
     /// `RegistryError::Unknown` when the catalogue has no `name`; `RegistryError::Form` for a function registry.
     pub fn registry_data(&self, name: &str) -> Result<Vec<RegistryValue>, RegistryError> {
-        self.0.registry_data(name)
+        self.pool.registry_data(name)
     }
 
     /// Calls the entries of the function registry `name`.
@@ -105,7 +127,7 @@ impl PackagePool {
         input: &serde_json::Value,
         caller: Option<&User>,
     ) -> Result<Vec<RegistryAnswer>, RegistryError> {
-        self.0.call_registry(name, input, caller).await
+        self.pool.call_registry(name, input, caller).await
     }
 
     /// Calls the entries of the function registry `name` that `package` gave (`Pool::call_registry_of`).
@@ -119,7 +141,7 @@ impl PackagePool {
         input: &serde_json::Value,
         caller: Option<&User>,
     ) -> Result<Vec<RegistryAnswer>, RegistryError> {
-        self.0.call_registry_of(name, package, input, caller).await
+        self.pool.call_registry_of(name, package, input, caller).await
     }
 }
 
@@ -137,6 +159,14 @@ pub struct PackageContext {
     bound: Mutex<BTreeMap<String, BoundListener>>,
     tls: Option<PackageTls>,
     channels: Option<PackageChannels>,
+    seal: Option<PackageSeal>,
+    mac: Option<PackageMac>,
+    users: Option<PackageUsers>,
+    push: Option<PackagePush>,
+    /// The database of [`PackageContext::follow`].
+    follow: Option<Arc<Database>>,
+    /// The typed handles of the started packages, shared by each context of one start (ruling 14).
+    handles: HandleTable,
 }
 
 /// A bound listener of a TLS mode: its sockets, its mode, its TLS configuration and its throttle. A listener that the
@@ -176,6 +206,12 @@ impl PackageContext {
             bound: Mutex::default(),
             tls: None,
             channels: None,
+            seal: None,
+            mac: None,
+            users: None,
+            push: None,
+            follow: None,
+            handles: HandleTable::default(),
         }
     }
 
@@ -221,7 +257,7 @@ impl PackageContext {
     /// attach or replace a service of the pool.
     #[must_use]
     pub fn pool(&self) -> Option<PackagePool> {
-        (self.pool)().map(PackagePool)
+        (self.pool)().map(|pool| PackagePool { pool, handles: self.handles.clone() })
     }
 
     /// A setting by its short key: `None` for an unknown key or no value.
@@ -255,7 +291,7 @@ impl PackageContext {
 /// listener, and this context holds no pool: a seed cannot call a registry (`PackagePool::call_registry`), so it cannot wait
 /// for a call of the serial seed pool that waits for it.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// fn pool(cx: &ferrobase_packages::rust_package::SeedContext) {
 ///     let _ = cx.pool();
 /// }
@@ -492,6 +528,16 @@ pub trait RustPackage: Send + Sync + 'static {
     fn channels(&self) -> Vec<RustChannel> {
         Vec::new()
     }
+
+    /// The typed handles that this package gives to other packages (ruling 14), for [`PackagePool::handle`]. The binary
+    /// calls it one time, after a successful `start`, with the context of that start; it removes the handles before the
+    /// package stops. The default gives none.
+    ///
+    /// A call of a handle can still come after the stop of this package: another package can hold a stale `Arc`, or a
+    /// call can be in flight at the stop. A giver must refuse or ignore work after its own stop.
+    fn handles(&self, _cx: &Arc<PackageContext>) -> PackageHandles {
+        PackageHandles::default()
+    }
 }
 
 /// The line that opens the module augmentation of a registry types text.
@@ -681,5 +727,89 @@ impl PackageContext {
     #[must_use]
     pub fn channels(&self) -> Option<&PackageChannels> {
         self.channels.as_ref()
+    }
+}
+
+impl PackageContext {
+    /// The same context with the seal handle of the package.
+    #[must_use]
+    pub fn with_seal(mut self, seal: PackageSeal) -> PackageContext {
+        self.seal = Some(seal);
+        self
+    }
+
+    /// The seal handle of the package (ruling 6), `None` when the binary gave none.
+    #[must_use]
+    pub fn seal(&self) -> Option<&PackageSeal> {
+        self.seal.as_ref()
+    }
+
+    /// The same context with the keyed hash handle of the package.
+    #[must_use]
+    pub fn with_mac(mut self, mac: PackageMac) -> PackageContext {
+        self.mac = Some(mac);
+        self
+    }
+
+    /// The keyed hash handle of the package (ruling 6), `None` when the binary gave none.
+    #[must_use]
+    pub fn mac(&self) -> Option<&PackageMac> {
+        self.mac.as_ref()
+    }
+
+    /// The same context with the users handle of the package.
+    #[must_use]
+    pub fn with_users(mut self, users: PackageUsers) -> PackageContext {
+        self.users = Some(users);
+        self
+    }
+
+    /// The users handle of the package (rulings 8, 9): a disable with a reason, and the list of the managers. `None` when
+    /// the binary gave none.
+    #[must_use]
+    pub fn users(&self) -> Option<&PackageUsers> {
+        self.users.as_ref()
+    }
+
+    /// The same context with the push handle of the package.
+    #[must_use]
+    pub fn with_push(mut self, push: PackagePush) -> PackageContext {
+        self.push = Some(push);
+        self
+    }
+
+    /// The push handle of the package (ruling 10): the one push service of the backend, in the budget of
+    /// `push.sendsPerMinute` of server code. `None` when the binary gave none.
+    #[must_use]
+    pub fn push(&self) -> Option<&PackagePush> {
+        self.push.as_ref()
+    }
+
+    /// The same context with the database that [`PackageContext::follow`] reads.
+    #[must_use]
+    pub fn with_follow(mut self, database: Arc<Database>) -> PackageContext {
+        self.follow = Some(database);
+        self
+    }
+
+    /// The changes of the package's collections and of `user_groups` and `group_members` after `after` (ruling 11); not of
+    /// `users`. `None` when the binary gave no database.
+    #[must_use]
+    pub fn follow(&self, after: u64) -> Option<Follow> {
+        self.follow.as_ref().map(|database| Follow::new(database.clone(), &self.package, after))
+    }
+
+    /// The same context with the handle table of its start (ruling 14): [`PackageContext::pool`] reads the handles of the
+    /// other packages from it.
+    #[must_use]
+    pub fn with_handles(mut self, table: HandleTable) -> PackageContext {
+        self.handles = table;
+        self
+    }
+
+    /// The clock of the database (ruling 13): the same time as its writer and its jobs.
+    #[must_use]
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        self.db.clock()
     }
 }

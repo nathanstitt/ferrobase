@@ -56,6 +56,31 @@ required-features = ["test-support"]
 name = "rust_groups"
 required-features = ["test-support"]
 
+# It runs `TestAuth` servers and `ferrobase-test serve` with the wrapped table of the test package `fbtest`.
+[[test]]
+name = "rust_sealed"
+required-features = ["test-support"]
+
+# It runs `ferrobase-test serve` with the users routes of the test package `fbtest` (`cx.users()`).
+[[test]]
+name = "rust_users"
+required-features = ["test-support"]
+
+# It runs `ferrobase serve` with the push route of the test package `fbtest` (`cx.push()`).
+[[test]]
+name = "rust_push"
+required-features = ["test-support"]
+
+# It runs `ferrobase-test serve` with the follow routes of the test package `fbtest` (`cx.follow()`).
+[[test]]
+name = "rust_follow"
+required-features = ["test-support"]
+
+# It runs `ferrobase-test serve` with the typed peer handles of the test packages `fbtest` and `fbitipprobe`.
+[[test]]
+name = "rust_handles"
+required-features = ["test-support"]
+
 [dependencies]
 tracing.workspace = true
 # `json`: `serve --log-format json` (spec 12.2 item 7).

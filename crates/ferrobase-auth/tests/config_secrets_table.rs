@@ -120,7 +120,7 @@ async fn k3_reset_secrets_deletes_secrets() {
     let stopped = auth.stop().await;
     write_key(&stopped.data_dir().join("secret.key"), &[3_u8; 32]);
     let (db, clock) = stopped.open_database();
-    let deleted = ops::reset_secrets(stopped.data_dir(), &db, &clock).expect("the reset");
+    let deleted = ops::reset_secrets(stopped.data_dir(), &db, &clock, &[]).expect("the reset");
     assert_eq!(deleted, ["probe.secret"]);
     let left: i64 = db.auth_read(|conn| conn.query_row("SELECT count(*) FROM _secrets", [], |row| row.get(0))).expect("a count");
     assert_eq!(left, 0);
@@ -152,14 +152,14 @@ async fn k4_a_database_with_only_secrets_keeps_its_key() {
     };
     bare(true);
     std::fs::remove_file(&key_file).expect("remove the key file");
-    let Err(refused) = MasterKey::load(stopped.data_dir(), &EnvValues::default()) else {
+    let Err(refused) = MasterKey::load(stopped.data_dir(), &EnvValues::default(), &[]) else {
         panic!("a new key was made over sealed rows");
     };
     assert!(refused.message.contains("reset-secrets") && refused.message.contains("missing"), "{}", refused.message);
     assert!(refused.message.contains("stored configuration secrets"), "M3: the refusal names what a reset deletes: {}", refused.message);
     assert!(!key_file.exists(), "no key file was made");
     bare(false);
-    MasterKey::load(stopped.data_dir(), &EnvValues::default()).expect("with no keyed row a new key is made");
+    MasterKey::load(stopped.data_dir(), &EnvValues::default(), &[]).expect("with no keyed row a new key is made");
     assert!(key_file.exists());
 }
 
@@ -173,7 +173,7 @@ async fn reset_secrets_deletes_tls() {
     let stopped = auth.stop().await;
     write_key(&stopped.data_dir().join("secret.key"), &[3_u8; 32]);
     let (db, clock) = stopped.open_database();
-    ops::reset_secrets(stopped.data_dir(), &db, &clock).expect("the reset");
+    ops::reset_secrets(stopped.data_dir(), &db, &clock, &[]).expect("the reset");
     for sql in ["SELECT count(*) FROM _tls_certs", "SELECT count(*) FROM _acme_accounts"] {
         let left: i64 = db.auth_read(move |conn| conn.query_row(sql, [], |row| row.get(0))).expect("a count");
         assert_eq!(left, 0, "{sql}");
@@ -207,7 +207,7 @@ async fn a_database_with_only_a_certificate_keeps_its_key() {
         .expect("only the wanted row");
         drop(db);
         let _ = std::fs::remove_file(&key_file);
-        let Err(refused) = MasterKey::load(stopped.data_dir(), &EnvValues::default()) else {
+        let Err(refused) = MasterKey::load(stopped.data_dir(), &EnvValues::default(), &[]) else {
             panic!("a new key was made over a sealed row: {row}");
         };
         assert!(refused.message.contains("reset-secrets") && refused.message.contains("missing"), "{}", refused.message);
@@ -220,7 +220,7 @@ async fn a_database_with_only_a_certificate_keeps_its_key() {
             Ok::<(), WriteError>(())
         })
         .expect("no rows");
-        MasterKey::load(stopped.data_dir(), &EnvValues::default()).expect("with no keyed row a new key is made");
+        MasterKey::load(stopped.data_dir(), &EnvValues::default(), &[]).expect("with no keyed row a new key is made");
         assert!(key_file.exists());
     }
 }
@@ -230,7 +230,7 @@ async fn a_database_with_only_a_certificate_keeps_its_key() {
 fn k5_a_value_cannot_move() {
     let dir = tempfile::tempdir().expect("dir");
     write_key(&dir.path().join("secret.key"), &[9_u8; 32]);
-    let (master, _) = MasterKey::load(dir.path(), &EnvValues::default()).expect("the key");
+    let (master, _) = MasterKey::load(dir.path(), &EnvValues::default(), &[]).expect("the key");
     let value = sealed(&master, "a.b", MARKER);
     let key = master.wrap_key(WrapLabel::ConfigSecret);
     assert_eq!(key.open("_secrets", b"a.b", &value).expect("its own row").as_slice(), MARKER.as_bytes());

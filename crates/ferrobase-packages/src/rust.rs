@@ -104,6 +104,43 @@ pub struct PackageDecl {
     /// The client parts (ruling 3 of plan 4e): routes, navigation, settings screens and help in a companion npm package.
     /// `None` for a package with no client part.
     pub client: Option<ClientDecl>,
+    /// The private tables that hold values sealed with a package key (ruling 4 of plan mail-1b): a master key rotation
+    /// seals them again, `secrets.reset` removes them, and a start with no key file stops when one is there.
+    pub wrapped_tables: &'static [WrappedTable],
+}
+
+/// One private table of a Rust package that holds values sealed with a package key (ruling 4 of plan mail-1b). The
+/// three statements are static texts of the decl: no statement text is built from a value. Each runs under an
+/// authorizer layer that lets it read and write `table` only.
+#[derive(Debug, Clone, Copy)]
+pub struct WrappedTable {
+    /// A private table of the package.
+    pub table: &'static str,
+    /// The package label of the seal (ruling 3): `^[a-z][a-z0-9-]{0,31}$`.
+    pub label: &'static str,
+    /// Gives `(key, aad, value)` for each sealed value.
+    pub select: &'static str,
+    /// Sets `?1` (the new value) where the key is `?2`.
+    pub update: &'static str,
+    /// Removes the sealed values (`secrets.reset`).
+    pub reset: &'static str,
+}
+
+/// The statements of the wrapped tables of `decl`, for the auth service (`AuthParts::package_wrapped`). Call it on a decl
+/// that [`compile_rust`] accepted.
+#[must_use]
+pub fn wrapped_of(decl: &PackageDecl) -> Vec<ferrobase_auth::secrets::PackageWrapped> {
+    decl.wrapped_tables
+        .iter()
+        .map(|wrapped| ferrobase_auth::secrets::PackageWrapped {
+            package: decl.name.to_string(),
+            table: wrapped.table,
+            label: wrapped.label,
+            select: wrapped.select,
+            update: wrapped.update,
+            reset: wrapped.reset,
+        })
+        .collect()
 }
 
 /// One navigation entry of a Rust package.
@@ -179,6 +216,7 @@ pub fn compile_rust(decl: &PackageDecl) -> Result<CompiledManifest, ManifestErro
     check_settings(&ctx, &config, &secrets)?;
     check_required(&ctx, decl, &config)?;
     check_private_tables(&ctx, decl)?;
+    check_wrapped_tables(&ctx, decl)?;
     check_registries(&ctx, decl)?;
     check_listeners(&ctx, decl)?;
     check_paths(&ctx, decl)?;
@@ -382,6 +420,59 @@ fn check_private_tables(ctx: &Ctx, decl: &PackageDecl) -> Checked<()> {
         }
         if !seen.insert(*table) {
             return Err(fail(format!("\"{}\" is given two times", clip(table))));
+        }
+    }
+    Ok(())
+}
+
+/// The names of a statement text, lower case: each run of `[A-Za-z0-9_]`. A table that a text names is one of them.
+fn names_of(text: &str) -> BTreeSet<String> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|name| !name.is_empty()).map(str::to_ascii_lowercase).collect()
+}
+
+/// True when the first word of `text` is one of `words` (case is ignored).
+fn starts_with_word(text: &str, words: &[&str]) -> bool {
+    let first = text.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
+    words.iter().any(|word| first.eq_ignore_ascii_case(word))
+}
+
+/// Ruling 4 of plan mail-1b: a wrapped table is a private table of the decl, its label has the form of a package label,
+/// each statement names the table and no other private table of the decl, and `select` starts with `SELECT`, `update`
+/// with `UPDATE` and `reset` with `DELETE` or `UPDATE`. At run, the layer of each statement holds it to its table.
+fn check_wrapped_tables(ctx: &Ctx, decl: &PackageDecl) -> Checked<()> {
+    let fail = |message: String| ctx.err("manifest_wrapped", "wrappedTables", message);
+    if decl.wrapped_tables.len() > MAX_ENTRIES {
+        return Err(fail(format!("more than {MAX_ENTRIES} wrapped tables")));
+    }
+    let mut seen = BTreeSet::new();
+    for wrapped in decl.wrapped_tables {
+        let table = wrapped.table;
+        if !decl.private_tables.contains(&table) {
+            return Err(fail(format!("\"{}\" is not a private table of the package", clip(table))));
+        }
+        // One entry for each table: a second entry would seal the values of the first one again with its own label.
+        if !seen.insert(table) {
+            return Err(fail(format!("\"{table}\" is given two times")));
+        }
+        if !ferrobase_auth::secrets::is_package_label(wrapped.label) {
+            return Err(fail(format!("the label of \"{table}\" must match ^[a-z][a-z0-9-]{{0,31}}$")));
+        }
+        let statements = [
+            ("select", wrapped.select, &["SELECT"][..]),
+            ("update", wrapped.update, &["UPDATE"][..]),
+            ("reset", wrapped.reset, &["DELETE", "UPDATE"][..]),
+        ];
+        for (field, text, words) in statements {
+            if !starts_with_word(text, words) {
+                return Err(fail(format!("the {field} statement of \"{table}\" must start with {}", words.join(" or "))));
+            }
+            let names = names_of(text);
+            if !names.contains(&table.to_ascii_lowercase()) {
+                return Err(fail(format!("the {field} statement of \"{table}\" does not name its table")));
+            }
+            if let Some(other) = decl.private_tables.iter().find(|other| **other != table && names.contains(&other.to_ascii_lowercase())) {
+                return Err(fail(format!("the {field} statement of \"{table}\" names the table \"{other}\"")));
+            }
         }
     }
     Ok(())

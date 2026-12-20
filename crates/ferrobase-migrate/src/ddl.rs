@@ -154,11 +154,7 @@ pub fn index_statement(table: &str, index: &Index) -> String {
 /// A default or an enum value with no SQL literal.
 pub fn column_definition(table: &str, name: &str, field: &Field) -> Result<String, DdlError> {
     let column = ident(name);
-    let sql_type = match field.field_type {
-        FieldType::Text | FieldType::Enum(_) | FieldType::Json | FieldType::Relation { .. } | FieldType::File(_) => "TEXT",
-        FieldType::Int | FieldType::Bool | FieldType::Date => "INTEGER",
-        FieldType::Real => "REAL",
-    };
+    let sql_type = field.field_type.column_type();
     let mut sql = format!("{column} {sql_type}");
     if !field.nullable() {
         sql.push_str(" NOT NULL");

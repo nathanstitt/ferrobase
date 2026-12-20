@@ -138,7 +138,7 @@ impl ClaimCache {
         {
             return Some(table.clone());
         }
-        let table = Arc::new(compute(claimers, routes.declared(), &PackagePool::of(pool)));
+        let table = Arc::new(compute(claimers, routes.declared(), &PackagePool::of(pool, routes.peers().clone())));
         let mut cached = self.table.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((other, stored)) = &*cached
             && other.same_source(&key)

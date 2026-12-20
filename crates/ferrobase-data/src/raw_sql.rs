@@ -125,6 +125,10 @@ pub const ALLOWED_SQL_FUNCTIONS: &[&str] = &[
     // The scope flag of the guard of part 1c (`guard::AUTH_SCOPE_FUNCTION`): it reads only the flag, which is 0 for each
     // raw statement. The insert trigger of `users` calls it, so a raw insert of a user is judged by that trigger.
     "ferrobase_auth_scope",
+    // The owner role of the last-owner triggers (`guard::OWNER_ROLE_FUNCTION`, plan mail-1b, ruling R19): it reads only
+    // the setting `auth.firstRole`, which is no secret. The update and delete triggers of `users` call it, so a raw
+    // write of a user is judged by them.
+    "ferrobase_owner_role",
     "first_value",
     "format",
     "fts5_get_locale",

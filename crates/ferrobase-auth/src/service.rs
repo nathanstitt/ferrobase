@@ -69,6 +69,9 @@ pub struct AuthParts {
     pub repeat_keys: std::collections::BTreeMap<String, crate::config_secrets::ItemKey>,
     /// The `FERROBASE_` values: the service keeps those of `secret_keys` only.
     pub env: EnvValues,
+    /// The wrapped tables of the Rust packages of the binary (ruling 5 of plan mail-1b): the key check of the open sees
+    /// their sealed values, and a master key rotation seals them again.
+    pub package_wrapped: Vec<crate::secrets::PackageWrapped>,
 }
 
 /// Who does an operation (decision P5).
@@ -94,6 +97,12 @@ pub enum Actor {
     },
     /// The server itself (a limit, a trim, a user change of another path).
     System,
+    /// A Rust package (plan mail-1b, ruling 7): the actor text `package:<name>`. It passes the act `Disable` only
+    /// ([`allow`](crate::manage::allow)).
+    Package {
+        /// The package name.
+        name: String,
+    },
 }
 
 /// What a route keeps of the client of a request.
@@ -276,6 +285,8 @@ pub struct Auth {
     master: RwLock<Arc<MasterKey>>,
     /// The key operations (`key.rotate`, `key.rotate_master`) run one at a time.
     pub(crate) key_ops: Mutex<()>,
+    /// The wrapped tables of the Rust packages (ruling 5 of plan mail-1b), which a master key rotation seals again.
+    package_wrapped: Arc<[crate::secrets::PackageWrapped]>,
     pub(crate) timer: Arc<dyn Timer>,
     pub(crate) mailer: Arc<dyn Mailer>,
     pub(crate) templates: Arc<ferrobase_mail::templates::Templates>,
@@ -402,6 +413,53 @@ impl fmt::Debug for Auth {
     }
 }
 
+/// The start check of the owner role (plan mail-1b, ruling R23): when accepted users exist (`invite::active`) and none
+/// of them holds the explicit owner role `role` and is enabled, one error event `owner_role_unheld`. A rename of the
+/// role in the settings can leave the org with no owner, and the last-owner rule then guards nobody. The start does not
+/// stop: an operator fixes the roles with the CLI. The event names the setting and the role, never a user.
+///
+/// The check never stops the start (ruling R25): when its read fails, it writes one error event
+/// `owner_role_check_failed` (the setting and SQLite's text of this fixed statement, which holds no user value) and the
+/// start goes on.
+fn warn_unheld_owner_role(db: &Database, role: &str) {
+    let role_value = role.to_string();
+    let read = db.auth_read(move |conn| {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM users AS u WHERE \
+                   EXISTS (SELECT 1 FROM _credentials AS c WHERE c.user = u.id \
+                     AND (c.password IS NOT NULL OR c.lost_method_at IS NOT NULL)) \
+                   OR EXISTS (SELECT 1 FROM _oauth_identities AS i WHERE i.user = u.id)) \
+                 AND NOT EXISTS (SELECT 1 FROM users AS u WHERE u.role = ?1 AND u.disabled = 0 \
+                   AND (EXISTS (SELECT 1 FROM _credentials AS c WHERE c.user = u.id \
+                     AND (c.password IS NOT NULL OR c.lost_method_at IS NOT NULL)) \
+                   OR EXISTS (SELECT 1 FROM _oauth_identities AS i WHERE i.user = u.id)))",
+            [role_value],
+            |row| row.get::<_, bool>(0),
+        )
+    });
+    let unheld = match read {
+        Ok(unheld) => unheld,
+        Err(error) => {
+            tracing::error!(
+                event = "owner_role_check_failed",
+                setting = "auth.firstRole",
+                error = %error,
+                "owner_role_check_failed: the start could not check that a user has the owner role of auth.firstRole"
+            );
+            return;
+        }
+    };
+    if unheld {
+        tracing::error!(
+            event = "owner_role_unheld",
+            setting = "auth.firstRole",
+            role = %role,
+            "owner_role_unheld: no accepted, enabled user has the owner role of auth.firstRole; give the role to a user \
+             with `ferrobase auth set-role`, or set auth.firstRole to the role of the owners"
+        );
+    }
+}
+
 impl Auth {
     /// The auth service of `parts`. Call it after `schema::install`, before the server listens.
     ///
@@ -410,11 +468,29 @@ impl Auth {
     /// `storage` when the master key does not fit the database, a signing key cannot be loaded or made, the hasher
     /// cannot be made, or the database cannot be read.
     pub fn open(parts: AuthParts) -> AuthResult<Arc<Auth>> {
-        let AuthParts { db, data, settings, master, timer, mailer, templates, sockets, secret_keys, restart_keys, repeat_keys, env } =
-            parts;
+        let AuthParts {
+            db,
+            data,
+            settings,
+            master,
+            timer,
+            mailer,
+            templates,
+            sockets,
+            secret_keys,
+            restart_keys,
+            repeat_keys,
+            env,
+            package_wrapped,
+        } = parts;
         let secrets = Secrets::new(secret_keys, restart_keys, repeat_keys, &env);
         drop(env);
-        master.check(&db)?;
+        master.check(&db, &package_wrapped)?;
+        // The last-owner triggers read the owner role of these settings (plan mail-1b, rulings R19, R20).
+        db.set_owner_role(settings.owner_role.clone());
+        if let Some(role) = &settings.owner_role {
+            warn_unheld_owner_role(&db, role);
+        }
         let clock: Arc<dyn Clock> = timer.clone();
         let keys = SigningKeys::load(&db, &master, clock)?;
         let hasher = Hasher::new(&settings)?;
@@ -433,6 +509,7 @@ impl Auth {
             settings: Arc::new(settings),
             master: RwLock::new(Arc::new(master)),
             key_ops: Mutex::default(),
+            package_wrapped: Arc::from(package_wrapped),
             timer,
             mailer,
             templates,
@@ -600,6 +677,11 @@ impl Auth {
     #[must_use]
     pub fn master(&self) -> Arc<MasterKey> {
         self.master.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The wrapped tables of the Rust packages that [`AuthParts::package_wrapped`] gave.
+    pub(crate) fn package_wrapped(&self) -> Arc<[crate::secrets::PackageWrapped]> {
+        self.package_wrapped.clone()
     }
 
     /// Puts `new` in place of the master key and its sub-keys, in one step (spec 10).
@@ -1180,5 +1262,48 @@ impl Auth {
     /// back keeps an entry longer, never shorter (the ruling after Task 9; review 9, item 4).
     pub(crate) fn forget_after(&self, ended_at: i64, tokens_until: i64) -> i64 {
         tokens_until.max(ended_at.saturating_add(self.longest_life_s().saturating_mul(1000)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use ferrobase_data::{Database, Options, Schema};
+
+    use super::warn_unheld_owner_role;
+
+    /// The log lines of one test thread.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Fix round 3, item 1 (ruling R25): a read of the owner check that fails (a database with no `users` and no auth
+    /// tables) writes one error event `owner_role_check_failed` and does not stop the start. The twin of the event is
+    /// `owner_role_start.rs` (the read passes and writes `owner_role_unheld` or nothing).
+    #[test]
+    fn a_failed_owner_check_is_logged_and_the_start_goes_on() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = Database::open(&dir.path().join("db"), Schema::default(), Options::default()).expect("open");
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).without_time().finish();
+        // The check gives the start nothing to stop on: it returns no value and no error (ruling R25).
+        tracing::subscriber::with_default(subscriber, || warn_unheld_owner_role(&db, "owner"));
+        let text = String::from_utf8_lossy(&lines.0.lock().unwrap_or_else(PoisonError::into_inner)).into_owned();
+        let failed: Vec<&str> = text.lines().filter(|line| line.contains("owner_role_check_failed")).collect();
+        assert_eq!(failed.len(), 1, "one event: {text}");
+        assert!(failed[0].contains("ERROR") && failed[0].contains("auth.firstRole"), "an error event that names the setting: {text}");
+        assert!(!text.contains("owner_role_unheld"), "no claim that the role is unheld: {text}");
     }
 }

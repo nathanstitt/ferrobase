@@ -27,7 +27,7 @@ use crate::{
     departures::{DEPARTURES_DDL, HORIZONS_DDL, ScopeChanges, Watch, WatchError, WatchSet},
     expand::{ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
-    guard::{AuthGuard, Denied, ScopeFlag},
+    guard::{AuthGuard, Denied, OwnerRole, ScopeFlag},
     keys::{KeyError, KeyField},
     names::{CollectionName, PackageName, RowId, UserId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
@@ -560,6 +560,47 @@ pub enum Resume {
 /// The tombstones of one collection (its address) after a sequence number, at most a number of them; the
 /// `(collection, seq)` index serves it.
 const TOMBSTONE_STATEMENT: &str = "SELECT id FROM _tombstones WHERE collection = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3";
+
+/// The tombstones of one collection (its address) in the window of a follow, `?2 < seq <= ?3`, in the order of the numbers,
+/// at most `?4` of them (ruling 12 of plan mail-1b); the `(collection, seq)` index serves it.
+const FOLLOW_TOMBSTONES: &str =
+    "SELECT id, seq FROM _tombstones WHERE collection = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq, id LIMIT ?4";
+
+/// The most changes of one read of [`Database::follow_read`], when they are of more than one commit. A read never splits
+/// one commit: when the limit ends inside the first commit of the window, the read gives each change of that commit.
+pub const FOLLOW_LIMIT: usize = 1000;
+
+/// One read of [`Database::follow_read`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FollowRead {
+    /// The sequence number to which the read is complete: each change of the followed collections with a number at or below
+    /// it, and above `after`, is in `changes`. The next read starts after it.
+    pub through: u64,
+    /// The changes, in the order of (sequence number, collection, id): the collection, the id, the sequence number and the
+    /// newest row (`None` when the row was deleted). A row that changed two times in the window is there one time.
+    pub changes: Vec<(CollectionName, String, u64, Option<Row>)>,
+}
+
+/// Why [`Database::follow_read`] gave no changes.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FollowError {
+    /// `after` is below the horizon of the database: a tombstone after it can be gone. The follower keeps `horizon`, then
+    /// reads its state again from the rows, then follows from `horizon`. A follow from a number above `horizon` can lose
+    /// the changes between the two numbers.
+    #[error("follow_below_horizon")]
+    BelowHorizon {
+        /// The horizon of the database.
+        horizon: u64,
+    },
+    /// The followed collections are not the ones of the schema now: an operation added or removed a collection (or one
+    /// runs while the read runs). The follower makes a new follow, which takes the collections of the new schema, and
+    /// reads its state again from the rows.
+    #[error("follow_collections_changed")]
+    CollectionsChanged,
+    /// The read failed: a SQLite failure.
+    #[error("storage")]
+    Storage(String),
+}
 
 /// Why a query failed.
 ///
@@ -3484,6 +3525,8 @@ pub struct Database {
     /// The fallback count of the ids of jobs and operations when the system gives no random bytes; the writer thread holds
     /// the same count. It belongs to the database, so two databases of one process never share it.
     pub(crate) next_job: Arc<AtomicU64>,
+    /// The owner role of the writer's function `ferrobase_owner_role()` (`Database::set_owner_role`).
+    owner_role: OwnerRole,
 }
 
 /// See `Database::use_state`.
@@ -3537,12 +3580,14 @@ fn wal_path(dir: &Path) -> PathBuf {
 /// (spec 1d section 21.3): SQL on the writer cannot write, empty or drop a shadow table of a virtual table (only FTS5
 /// writes the shadow tables of a search index), nor turn on `writable_schema`. Only the writer has it, not every
 /// connection of `crate::connection`: `data reindex` drops and makes again the shadow tables on a connection of its own.
-fn open_writer_connection(dir: &Path, scope: &ScopeFlag) -> Result<Connection, OpenError> {
+fn open_writer_connection(dir: &Path, scope: &ScopeFlag, owner: &OwnerRole) -> Result<Connection, OpenError> {
     std::fs::create_dir_all(dir).map_err(|source| OpenError::CreateDir { path: dir.to_path_buf(), source })?;
     let path = db_path(dir);
     let mut conn = crate::connection::open(&path).map_err(|source| OpenError::Open { path: path.clone(), source })?;
     // Before any statement: the insert trigger of `users` that the auth crate makes calls it (spec 5.5).
     crate::guard::register_scope_function(&conn, scope.clone()).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    // The last-owner triggers of the auth crate call it (plan mail-1b, ruling R19).
+    crate::guard::register_owner_role_function(&conn, owner.clone()).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // `CREATE TABLE IF NOT EXISTS` keeps a table of an older binary as it is. A table of the server whose shape
     // changed is checked first, before any write, so that an old data directory fails at open (and is left as
     // it was) and not at its first delete. A new file has no such table.
@@ -3688,6 +3733,10 @@ fn open_reader(dir: &Path) -> Result<Reader, OpenError> {
     // with the insert trigger of the auth crate, which calls the scope function (spec 5.5).
     let scope = ScopeFlag::default();
     crate::guard::register_scope_function(&conn, scope.clone()).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
+    // The same for the update and delete triggers of `users` that call the owner role (ruling R19). A reader runs no
+    // write, so its cell stays empty.
+    crate::guard::register_owner_role_function(&conn, OwnerRole::default())
+        .map_err(|source| OpenError::Reader { path: path.clone(), source })?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;").map_err(|source| OpenError::Reader { path, source })?;
     Ok(Reader { conn, scope, guarded: false, triggers: TriggerMap::default() })
 }
@@ -4341,6 +4390,9 @@ fn writer_loop(
                         served.install((schema.clone(), packages.clone()));
                         // A write that the hub decided before this point carries an older number: it is refused below.
                         stamp = served.stamp.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        // The commit watch keeps its number (the operation made no commit) but wakes each follow that
+                        // waits, so that it sees the new schema (fix round 2 of mail-1b Task 6).
+                        commit_wake.send_modify(|_| {});
                         // On the writer thread, before the next command: no command sees the old values after it.
                         match std::panic::catch_unwind(AssertUnwindSafe(swap)) {
                             Ok(()) => raised,
@@ -5122,6 +5174,178 @@ fn tombstones_after(conn: &Connection, collection: &CollectionName, since: u64, 
     Ok(ids)
 }
 
+/// One change of a follow read: the collection, the id, the sequence number and the newest row (`None`: deleted).
+type FollowEntry = (CollectionName, String, u64, Option<Row>);
+
+/// The statement of the live rows of a follow window and its bound values (fact B3 of plan mail-1b): the columns of the
+/// collection, `_version` and `_seq` of each row of the condition with `after < _seq <= through`, ordered by `_seq` then id,
+/// at most `limit`. The condition is the compiler's, with full authority and no filter, so it has no scope; only this text is
+/// new, as the one of `scope_statement`. The names come from the validated schema, and each value is bound.
+fn follow_statement(condition: &Condition<'_>, after: u64, through: u64, limit: usize) -> Result<(String, Vec<Scalar>), QueryError> {
+    let Condition { definition: collection, source, sql, params, .. } = condition;
+    let columns: Vec<String> = collection.fields.keys().map(|f| format!("{ROW_ALIAS}.\"{f}\"")).collect();
+    let mut values = params.clone();
+    values.push(Scalar::Int(i64::try_from(after).map_err(storage)?));
+    values.push(Scalar::Int(i64::try_from(through).map_err(storage)?));
+    values.push(sql_limit(limit));
+    let text = format!(
+        "SELECT {}, {ROW_ALIAS}.\"_version\", {ROW_ALIAS}.\"_seq\" FROM {source} WHERE {sql} AND {ROW_ALIAS}.\"_seq\" > ? AND {ROW_ALIAS}.\"_seq\" <= ? ORDER BY {ROW_ALIAS}.\"_seq\", {ROW_ALIAS}.\"id\" COLLATE BINARY LIMIT ?",
+        columns.join(", ")
+    );
+    Ok((text, values))
+}
+
+/// The columns of the table `?1` and their declared types in the snapshot of the read (fix rounds 1 and 2, M3; final
+/// wave, R32): an operation can drop the table or change its columns or their types, and commit, before it installs its
+/// schema. No row means no table. The limit that stays: a change that keeps the declared type (the values of an enum,
+/// the shape of a json field, a relation to another target) is not seen here. A read of the old schema then takes
+/// such a row as it is, and one batch can come late, until the next read after the install gives `CollectionsChanged`.
+const FOLLOW_COLUMNS: &str = "SELECT name, type FROM pragma_table_info(?1)";
+
+/// The type affinity of the declared column type `declared`, by the rules of SQLite (section 3.1 of its data types
+/// page), so that `INT` and `INTEGER` are one type.
+fn affinity(declared: &str) -> &'static str {
+    let upper = declared.to_ascii_uppercase();
+    if upper.contains("INT") {
+        "INTEGER"
+    } else if ["CHAR", "CLOB", "TEXT"].iter().any(|part| upper.contains(part)) {
+        "TEXT"
+    } else if upper.is_empty() || upper.contains("BLOB") {
+        "BLOB"
+    } else if ["REAL", "FLOA", "DOUB"].iter().any(|part| upper.contains(part)) {
+        "REAL"
+    } else {
+        "NUMERIC"
+    }
+}
+
+/// The end of a follow read on a reader's transaction.
+enum FollowOutcome {
+    /// The changes of the window.
+    Read(FollowRead),
+    /// `after` is below this horizon.
+    Below(u64),
+    /// A followed collection is not in the schema, or its table (or a column of a field, with the declared type of the
+    /// field) is not in the snapshot.
+    Changed,
+}
+
+/// The live rows and the tombstones of `collection` with `after < seq <= through`, at most `limit` of each, added to `out`.
+/// `false` (and nothing read) when the schema has no `collection`, or the snapshot has no table of it or no column of one
+/// of its fields with the declared type of that field.
+fn follow_collection(
+    conn: &Connection,
+    schema: &Schema,
+    collection: &CollectionName,
+    (after, through, limit): (u64, u64, usize),
+    out: &mut Vec<FollowEntry>,
+) -> Result<bool, QueryError> {
+    let definition = match definition_in(schema, collection) {
+        Ok(definition) => definition,
+        Err(QueryError::UnknownCollection(_)) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut statement = conn.prepare(FOLLOW_COLUMNS).map_err(storage)?;
+    let columns = statement
+        .query_map([collection.table()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(storage)?
+        .collect::<Result<std::collections::BTreeMap<String, String>, _>>()
+        .map_err(storage)?;
+    // No column: the snapshot has no table. A field with no column, or with a column of another type: the table is of
+    // another schema.
+    let expected = definition.fields.iter().map(|(field, spec)| (field.as_str(), spec.field_type.column_type()));
+    let fits = expected
+        .chain([("_version", "INTEGER"), ("_seq", "INTEGER")])
+        .all(|(field, column_type)| columns.get(field).is_some_and(|declared| affinity(declared) == column_type));
+    if !fits {
+        return Ok(false);
+    }
+    let condition = condition_in(schema, definition, &Authority::Full, collection, None, CheckedOrder::ID)?;
+    let (text, values) = follow_statement(&condition, after, through, limit)?;
+    let mut statement = conn.prepare(&text).map_err(storage)?;
+    let mut rows = statement.query(rusqlite::params_from_iter(values.iter())).map_err(storage)?;
+    let width = definition.fields.len();
+    while let Some(raw) = rows.next().map_err(storage)? {
+        let mut row = Row::new();
+        for (index, (field, spec)) in definition.fields.iter().enumerate() {
+            let value = Value::from_stored(&spec.field_type, raw.get_ref(index).map_err(storage)?)
+                .map_err(|e| QueryError::Storage(format!("collection \"{collection}\", field \"{field}\": {}", chain_text(&e))))?;
+            row.insert(field.clone(), value);
+        }
+        let version: i64 = raw.get(width).map_err(storage)?;
+        row.insert("_version".into(), Value::Int(version));
+        let seq: i64 = raw.get(width + 1).map_err(storage)?;
+        let seq = u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}")))?;
+        let id = match row.get("id") {
+            Some(Value::Text(id)) => id.clone(),
+            _ => return Err(storage(format!("collection \"{collection}\" has a row with no text id"))),
+        };
+        out.push((collection.clone(), id, seq, Some(row)));
+    }
+    let mut statement = conn.prepare(FOLLOW_TOMBSTONES).map_err(storage)?;
+    let bounds = (i64::try_from(after).map_err(storage)?, i64::try_from(through).map_err(storage)?);
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut tombstones = statement.query(rusqlite::params![collection.to_string(), bounds.0, bounds.1, limit]).map_err(storage)?;
+    while let Some(raw) = tombstones.next().map_err(storage)? {
+        let id: String = raw.get(0).map_err(storage)?;
+        let seq: i64 = raw.get(1).map_err(storage)?;
+        let seq = u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}")))?;
+        out.push((collection.clone(), id, seq, None));
+    }
+    Ok(true)
+}
+
+/// The changes of `collections` after `after` (ruling 12 of plan mail-1b), on `conn` (a reader's transaction), or the horizon
+/// when `after` is below it. The newest number is read first, so that it fixes the window. Each collection gives at most
+/// `FOLLOW_LIMIT + 1` rows and as many tombstones, so the first `FOLLOW_LIMIT + 1` changes of the merge are the first ones of
+/// the window. When the limit ends inside one commit, the read ends at the commit before it; when that commit is the first
+/// one of the window, the read gives each change of that commit (one commit is bounded by its write batch). Last, each row is
+/// kept one time (`one_each`).
+fn follow_on(conn: &Connection, schema: &Schema, collections: &[CollectionName], after: u64) -> Result<FollowOutcome, QueryError> {
+    let through = read_seq(conn)?;
+    let horizon = read_meta(conn, "horizon").map_err(storage)?;
+    if after < horizon {
+        return Ok(FollowOutcome::Below(horizon));
+    }
+    let mut changes = Vec::new();
+    for collection in collections {
+        if !follow_collection(conn, schema, collection, (after, through, FOLLOW_LIMIT + 1), &mut changes)? {
+            return Ok(FollowOutcome::Changed);
+        }
+    }
+    sort_follow(&mut changes);
+    let Some(cut) = changes.get(FOLLOW_LIMIT).map(|(_, _, seq, _)| *seq) else {
+        return Ok(FollowOutcome::Read(FollowRead { through, changes: one_each(changes) }));
+    };
+    if changes.first().is_some_and(|(_, _, seq, _)| *seq == cut) {
+        let mut whole = Vec::new();
+        for collection in collections {
+            if !follow_collection(conn, schema, collection, (cut.saturating_sub(1), cut, usize::MAX), &mut whole)? {
+                return Ok(FollowOutcome::Changed);
+            }
+        }
+        return Ok(FollowOutcome::Read(FollowRead { through: cut, changes: one_each(whole) }));
+    }
+    changes.retain(|(_, _, seq, _)| *seq < cut);
+    Ok(FollowOutcome::Read(FollowRead { through: cut.saturating_sub(1), changes: one_each(changes) }))
+}
+
+/// Sorts the changes of a follow by (sequence number, collection, id).
+fn sort_follow(changes: &mut [FollowEntry]) {
+    changes.sort_by(|a, b| (a.2, &a.0, &a.1).cmp(&(b.2, &b.0, &b.1)));
+}
+
+/// Keeps one change of each row (ruling R29): the one with the highest number. At an equal number the live row is kept: a
+/// row that is live at the end of the window was inserted again after its delete in that commit (the stamp keeps the
+/// delete's tombstone). Then sorts again. The step only removes changes, each of which a later change of the same row
+/// replaces, so the cut and the limit still hold.
+fn one_each(mut changes: Vec<FollowEntry>) -> Vec<FollowEntry> {
+    changes.sort_by(|a, b| (&a.0, &a.1, std::cmp::Reverse(a.2), a.3.is_none()).cmp(&(&b.0, &b.1, std::cmp::Reverse(b.2), b.3.is_none())));
+    changes.dedup_by(|later, kept| later.0 == kept.0 && later.1 == kept.1);
+    sort_follow(&mut changes);
+    changes
+}
+
 /// The end value of a window of `limit` rows: the first-term value of the `limit`-th row in the total
 /// order of `condition` (its masked value for a field with a read rule), or an open window when fewer
 /// rows match. One row is read, at `OFFSET limit - 1`.
@@ -5443,11 +5667,13 @@ impl Database {
         let writer_commit_wake = commit_wake.clone();
         let next_job = Arc::new(AtomicU64::new(1));
         let writer_next_job = next_job.clone();
+        let owner_role = OwnerRole::default();
+        let writer_owner_role = owner_role.clone();
         let writer_thread = std::thread::Builder::new()
             .name("ferrobase-writer".into())
             .spawn(move || {
                 let scope = ScopeFlag::default();
-                let opened = open_writer_connection(&data_dir, &scope).and_then(|mut conn| {
+                let opened = open_writer_connection(&data_dir, &scope, &writer_owner_role).and_then(|mut conn| {
                     if let Some((old_id, new_id)) = mark_open(&mut conn, durability)? {
                         tracing::warn!(
                             event = "unclean_stop",
@@ -5529,7 +5755,16 @@ impl Database {
             wake,
             commit_wake,
             next_job,
+            owner_role,
         })
+    }
+
+    /// Sets the owner role of the last-owner triggers of the auth crate (plan mail-1b, rulings R19 and R20): the role
+    /// whose last enabled, accepted user no write may disable, give another role or delete. `None` turns the rule off.
+    /// The writer's SQL function `ferrobase_owner_role()` reads it at each statement, so the change holds from the
+    /// next write. The auth service sets it from `auth.firstRole` when it opens.
+    pub fn set_owner_role(&self, role: Option<String>) {
+        self.owner_role.set(role);
     }
 
     /// The row limits of the reads of this database (`Options::row_limits`).
@@ -7750,6 +7985,45 @@ impl Database {
         self.with_reader(|conn| read_meta(conn, "horizon").map_err(storage))
     }
 
+    /// The changes of `collections` with `after < seq <= newest`, in commit order, at most [`FOLLOW_LIMIT`] (ruling 12 of
+    /// plan mail-1b). One read transaction gives the newest number, the live rows by `_seq` and the tombstones by `seq`.
+    /// The rows are read with full authority: the caller is server code that decides what to do with them.
+    ///
+    /// # Errors
+    ///
+    /// `FollowError::BelowHorizon` when `after` is below the horizon. `FollowError::CollectionsChanged` when the schema has
+    /// no collection of `collections` or the read has no table of one, and for a failed read while an operation installed a
+    /// new schema (the schema is taken before the read transaction, so the two can be of two generations). Else
+    /// `FollowError::Storage` for a SQLite failure.
+    pub fn follow_read(&self, collections: &[CollectionName], after: u64) -> Result<FollowRead, FollowError> {
+        let (stamp, schema) = (self.write_generation(), self.schema());
+        let read = self.with_reader(|conn| follow_on(conn, &schema, collections, after));
+        match read {
+            Ok(FollowOutcome::Read(read)) => {
+                tracing::debug!(
+                    collections = collections.len(),
+                    after,
+                    through = read.through,
+                    changes = read.changes.len(),
+                    "follow read"
+                );
+                Ok(read)
+            }
+            Ok(FollowOutcome::Below(horizon)) => {
+                tracing::debug!(after, horizon, "a follow read below the horizon is refused");
+                Err(FollowError::BelowHorizon { horizon })
+            }
+            Ok(FollowOutcome::Changed) => {
+                tracing::debug!(collections = collections.len(), "a followed collection is not in the schema or the database");
+                Err(FollowError::CollectionsChanged)
+            }
+            // The writer installs a schema before it raises the generation: a new schema or a new generation means that an
+            // operation ran during the read, and its error is the change of the set, not a fault of the storage.
+            Err(_) if self.write_generation() != stamp || !Arc::ptr_eq(&self.schema(), &schema) => Err(FollowError::CollectionsChanged),
+            Err(error) => Err(FollowError::Storage(chain_text(&error))),
+        }
+    }
+
     /// Sets the horizon to the current sequence number and returns it. [`Database::with_writer`]
     /// calls the same code itself after a closure that changed a row of a collection, so a caller of
     /// `with_writer` does not need this; it is for a change that the database cannot see, such as
@@ -7848,7 +8122,7 @@ mod tests {
     #[test]
     fn the_open_mark_commits_with_full_before_the_connection_changes_to_normal() {
         let dir = tempfile::tempdir().unwrap();
-        let mut conn = open_writer_connection(dir.path(), &ScopeFlag::default()).unwrap();
+        let mut conn = open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap();
         conn.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(trace));
         assert_eq!(mark_open(&mut conn, Durability::Normal).unwrap(), None, "a new database was not open");
         conn.trace_v2(rusqlite::trace::TraceEventCodes::empty(), None);
@@ -7868,7 +8142,7 @@ mod tests {
     #[test]
     fn close_open_transaction_closes_a_transaction_that_an_end_path_left_open_and_says_so() {
         let dir = tempfile::tempdir().unwrap();
-        let conn = open_writer_connection(dir.path(), &ScopeFlag::default()).unwrap();
+        let conn = open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap();
         assert_eq!(close_open_transaction(&conn, "unit"), Ok(false), "nothing to close");
         conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO _meta (key, value) VALUES ('left', 1);").unwrap();
         assert!(!conn.is_autocommit());
@@ -7896,7 +8170,7 @@ mod tests {
     fn the_writer_and_each_reader_enforce_foreign_keys() {
         let dir = tempfile::tempdir().unwrap();
         let pragma = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).unwrap();
-        assert_eq!(pragma(&open_writer_connection(dir.path(), &ScopeFlag::default()).unwrap()), 1);
+        assert_eq!(pragma(&open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap()), 1);
         assert_eq!(pragma(&open_reader(dir.path()).unwrap().conn), 1);
     }
 
@@ -7908,7 +8182,7 @@ mod tests {
         let quotes = |conn: &Connection| {
             (conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML).unwrap(), conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL).unwrap())
         };
-        assert_eq!(quotes(&open_writer_connection(dir.path(), &ScopeFlag::default()).unwrap()), (false, false));
+        assert_eq!(quotes(&open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap()), (false, false));
         assert_eq!(quotes(&open_reader(dir.path()).unwrap().conn), (false, false));
         let db = Database::open(dir.path(), Schema::default(), Options::default()).unwrap();
         let missing = db.with_reader(|conn| conn.query_row(r#"SELECT "missing""#, [], |r| r.get::<_, String>(0)).map_err(storage));

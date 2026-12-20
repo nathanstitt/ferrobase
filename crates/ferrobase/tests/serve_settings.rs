@@ -785,3 +785,56 @@ fn s13_the_routes_and_fetch_keys_of_the_file_reach_the_server_code_settings() {
     let error = format!("{:#}", flags.settings_with_sources(&filled).err().unwrap());
     assert!(error.contains("--route-wait-ms") && error.contains("largest"), "{error}");
 }
+
+/// A start with `--set` of each pair of `set`, with no configuration file.
+fn set_start(set: &[(&str, &str)]) -> AuthStart {
+    AuthStart {
+        flags: vec![("http.publicUrl".into(), "https://a.example".into())],
+        set: set.iter().map(|(key, value)| ((*key).to_string(), (*value).to_string())).collect(),
+        no_config: true,
+        ..Default::default()
+    }
+}
+
+/// Mail-1b ruling R38: the default port is a value of the given flags. With `default_port` 0 (the test server), a
+/// `--set http.port` value is the port, and no value gives 0. The twin: with no default (`serve`), no value gives 8080.
+/// Nothing binds a port.
+#[test]
+fn s18_the_default_port_is_given_by_the_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = serve_settings::registry().unwrap();
+    let test_server = ServeGiven { default_port: Some(0), ..ServeGiven::default() };
+    let port = |given: &ServeGiven, set: &[(&str, &str)]| {
+        let layers = serve_settings::layers(dir.path(), None, None, &set_start(set)).unwrap();
+        serve_settings::resolve(given, &layers, &registry).unwrap().port
+    };
+    assert_eq!(port(&test_server, &[("http.port", "40000")]), 40000, "a value of http.port is the port");
+    assert_eq!(port(&test_server, &[]), 0, "no value: the default of the test server");
+    assert_eq!(port(&ServeGiven::default(), &[]), 8080, "the twin: no value, the default of serve");
+    let flag = ServeGiven { port: Some(9100), ..test_server };
+    assert_eq!(port(&flag, &[]), 9100, "a flag wins over the default");
+}
+
+/// Mail-1b ruling R38: the check of the TLS ports compares with the port that the server binds. With `default_port` 0
+/// and no value of `http.port`, `tls.port = 8080` is not refused. The twin: with the default of `serve` (8080), the same
+/// layers are refused for `tls.port`.
+#[test]
+fn s19_the_tls_port_check_sees_the_default_port() {
+    let (data, app) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let read = |given: &ServeGiven| {
+        let start = set_start(&[("tls.mode", "acme"), ("tls.port", "8080")]);
+        let paths = (data.path(), app.path(), None);
+        serve_settings::read(
+            given,
+            ferrobase::ServerCodeFlags::default(),
+            start,
+            paths,
+            serve_settings::registry().unwrap(),
+            Default::default(),
+        )
+    };
+    let test_server = read(&ServeGiven { default_port: Some(0), ..ServeGiven::default() });
+    assert_eq!(test_server.as_ref().map(|read| read.port).map_err(|error| format!("{error:#}")), Ok(0), "the test server");
+    let serve = format!("{:#}", read(&ServeGiven::default()).err().expect("serve refuses tls.port = http.port"));
+    assert!(serve.contains("tls.port") && serve.contains("http.port"), "{serve}");
+}

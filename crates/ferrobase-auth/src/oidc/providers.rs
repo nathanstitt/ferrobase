@@ -361,7 +361,22 @@ fn lose_only_method(auth: &Auth, tx: &Transaction<'_>, id: &str, force: bool, no
     }
     let mut ended = Vec::new();
     for user in &users {
-        tx.execute("UPDATE _credentials SET lost_method_at = ?2 WHERE user = ?1", params![user, now])?;
+        // A user that server code wrote (raw SQL, a record write) has no `_credentials` row: the row is made here, so the
+        // mark is kept and the user stays accepted (`invite::active`). Else the last-owner triggers would see an owner
+        // whose only method was removed as a pending invite, and let it go (plan mail-1b, Task 4, fix round 3). An email
+        // or a username that the row of another user holds (server code changed `users` and left the old row) is not
+        // copied: the unique index would stop the forced remove. A user whose email is not copied cannot sign in by email,
+        // and R13 sends no reset mail for that address, until the other row is gone (final wave of mail-1b, item R26(a)).
+        tx.execute(
+            "INSERT INTO _credentials (user, email, username, password, password_at, lost_method_at) \
+             SELECT u.id, \
+             CASE WHEN EXISTS (SELECT 1 FROM _credentials c WHERE c.email = u.email AND c.user <> u.id) THEN NULL ELSE u.email END, \
+             CASE WHEN EXISTS (SELECT 1 FROM _credentials c WHERE c.username = u.username AND c.user <> u.id) THEN NULL \
+             ELSE u.username END, \
+             NULL, 0, ?2 FROM users u WHERE u.id = ?1 \
+             ON CONFLICT (user) DO UPDATE SET lost_method_at = excluded.lost_method_at",
+            params![user, now],
+        )?;
         // As in R14: the sign-in method is gone, so the push devices go with the sessions.
         tx.execute("DELETE FROM _push_devices WHERE user = ?1", [user])?;
         ended.extend(auth.end_all_in(tx, &UserId::from(user.clone()), "lost_method", now)?);
@@ -637,11 +652,13 @@ impl Auth {
     }
 }
 
-/// `forbidden` for a user who is not a superuser; the CLI and the server pass.
+/// `forbidden` for a user who is not a superuser, `not_allowed` for a package (plan mail-1b, item M5); the CLI and the
+/// server pass.
 fn superuser_only(actor: &Actor) -> AuthResult<()> {
     match actor {
         Actor::User { superuser: false, .. } => Err(AuthError::new("forbidden", 403, "only a superuser can change the providers")),
-        _ => Ok(()),
+        Actor::Package { .. } => Err(AuthError::new("not_allowed", 403, "a package cannot change the providers")),
+        Actor::User { .. } | Actor::Cli { .. } | Actor::System => Ok(()),
     }
 }
 
