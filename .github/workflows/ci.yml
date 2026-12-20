@@ -77,8 +77,8 @@ jobs:
                   tools/build-hermesc.sh
             - run: cargo fmt --all --check
               if: matrix.part == 'rest'
-            # crates/ferrobase-js/Cargo.toml copies [workspace.lints] (it changes `unsafe_code` only); a lint that one
-            # table gets and the other does not fails here.
+            # crates/ferrobase-js/Cargo.toml and crates/ferrobase-convert/Cargo.toml copy [workspace.lints] (each changes
+            # `unsafe_code` only); a lint that one table gets and another does not fails here.
             - run: tools/check-lint-table.sh
               if: matrix.part == 'rest'
             # Production code makes each temporary directory with private_tempdir (mode 0700), never with the umask.

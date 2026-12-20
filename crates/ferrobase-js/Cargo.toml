@@ -68,9 +68,10 @@ path = "examples/call_load.rs"
 required-features = ["test-support"]
 
 # A copy of `[workspace.lints]` (Cargo cannot inherit the table and change one lint), with one change: `unsafe_code` is
-# `deny`, not `forbid`, so that the one function `js_bytes_to_vec` (src/bytes.rs) can `#[allow(unsafe_code)]`. It is
-# the only unsafe of the workspace: the project owner approved it on 2026-12-12 (ruling 38 of the plan of part 3b, fact
-# F48), and any other unsafe needs a new owner approval. Keep the other lints equal to the workspace's.
+# `deny`, not `forbid`, so that the one function `js_bytes_to_vec` (src/bytes.rs) can `#[allow(unsafe_code)]`. The
+# project owner approved it on 2026-12-12 (ruling 38 of the plan of part 3b, fact F48). The only other unsafe of the
+# workspace is `close_inherited` of ferrobase-convert (approved 2026-12-19), and any other unsafe needs a new owner
+# approval. Keep the other lints equal to the workspace's (tools/check-lint-table.sh checks it).
 [lints.rust]
 unsafe_code = "deny"
 unexpected_cfgs = "warn"

@@ -68,12 +68,12 @@ pub struct Limits {
 }
 
 /// The worker: parse `--memory-mb` and `--cpu-ms` of argv, set the limits, then read one request from stdin and write
-/// one answer to stdout. The exit code is 0 after an answer (also a failed one), 2 for a bad argument, 3 when a limit
-/// or the network filter cannot be set (no request is read), 4 when the degradation collector cannot start (no request
-/// is read), and 1 when the answer cannot be written.
+/// one answer to stdout. The exit code is 0 after an answer (also a failed one), 2 for a bad argument, 3 when the
+/// inherited descriptors cannot be closed or a limit or the network filter cannot be set (no request is read), 4 when
+/// the degradation collector cannot start (no request is read), and 1 when the answer cannot be written.
 ///
-/// Call only as the first step of a process's main: it sets the limits, the network filter and the global `tracing`
-/// subscriber of the whole process.
+/// Call only as the first step of a process's main: it closes each descriptor above 2, and sets the limits, the network
+/// filter and the global `tracing` subscriber of the whole process.
 pub fn run() -> ExitCode {
     let limits = match parse_args(std::env::args_os().skip(2)) {
         Ok(limits) => limits,
@@ -82,6 +82,12 @@ pub fn run() -> ExitCode {
             return ExitCode::from(EXIT_BAD_ARGUMENT);
         }
     };
+    // Before each other step: a descriptor that the parent did not mark close-on-exec (a pipe of a concurrent spawn, a
+    // jobserver pipe) must not reach the code that reads a hostile file.
+    if let Err(message) = close_inherited() {
+        eprintln!("error: {message}");
+        return ExitCode::from(EXIT_LIMIT);
+    }
     if let Err(message) = apply_limits(&limits) {
         eprintln!("error: {message}");
         return ExitCode::from(EXIT_LIMIT);
@@ -135,6 +141,58 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Limits, String> {
     let memory_bytes = memory_mb.checked_mul(1024 * 1024).ok_or("--memory-mb is too large")?;
     // `RLIMIT_CPU` is in seconds, so a part of a second is rounded up.
     Ok(Limits { memory_bytes, cpu_seconds: cpu_ms.div_ceil(1000), file_bytes: MAX_OUTPUT_BYTES })
+}
+
+/// Close each descriptor above 2. On Linux one `close_range` call does it. A kernel older than 5.9 has no
+/// `close_range` (`ENOSYS`); then, as on macOS (which has no `close_range` and no `closefrom`), the worker lists its
+/// descriptors (`/proc/self/fd`, `/dev/fd`) and closes each one above 2.
+///
+/// This is the one unsafe function of the workspace outside ferrobase-js.
+#[cfg(unix)]
+#[allow(unsafe_code, reason = "approved by the owner 2026-12-19: the close of the inherited descriptors")]
+fn close_inherited() -> Result<(), String> {
+    // SAFETY: unsafe approved by the owner 2026-12-19 (.superpowers/owner-unsafe-approval-2026-12-19.txt) for closing
+    // inherited descriptors. `run` is the first step of the process's main (ruling 7), and this close is its first step
+    // after the argument parse, so no other thread exists yet, and no Rust object owns a descriptor above 2 at this
+    // point: the standard streams are 0, 1 and 2, the parse opens nothing, and the listing below is dropped before the
+    // first close. So no `File` or `OwnedFd` can later use or close a number that this function closed. The calls take
+    // integers only, no pointer.
+    #[cfg(target_os = "linux")]
+    {
+        let (first, last, flags): (libc::c_uint, libc::c_uint, libc::c_uint) = (3, libc::c_uint::MAX, 0);
+        // The raw system call, so that the close works on each libc (the wrapper needs glibc 2.34).
+        if unsafe { libc::syscall(libc::SYS_close_range, first, last, flags) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ENOSYS) {
+            return Err(format!("the inherited descriptors were not closed: {error}"));
+        }
+    }
+    let dir = if cfg!(target_os = "linux") { "/proc/self/fd" } else { "/dev/fd" };
+    let mut numbers = Vec::new();
+    let entries = std::fs::read_dir(dir).map_err(|error| format!("{dir} was not listed: {error}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("{dir} was not listed: {error}"))?;
+        if let Some(number) = entry.file_name().to_str().and_then(|name| name.parse::<libc::c_int>().ok()) {
+            numbers.push(number);
+        }
+    }
+    // The listing is closed now. Its own descriptor is in the list, so its close gives `EBADF`, which is not an error.
+    for number in numbers.into_iter().filter(|number| *number > 2) {
+        if unsafe { libc::close(number) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EBADF) {
+                return Err(format!("the inherited descriptor {number} was not closed: {error}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn close_inherited() -> Result<(), String> {
+    Err("the worker needs a Unix system to close its descriptors".to_string())
 }
 
 #[cfg(unix)]

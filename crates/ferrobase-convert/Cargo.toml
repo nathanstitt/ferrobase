@@ -31,18 +31,54 @@ tempfile.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["registry"] }
 
-# The limits of the worker: a safe wrapper of `setrlimit`, so that the workspace's `unsafe_code = "forbid"` holds.
+# The limits of the worker: a safe wrapper of `setrlimit`. `libc`: the one unsafe function of this crate
+# (`worker::close_inherited`) closes the inherited descriptors with it, and the network filter takes its syscall
+# numbers from it.
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.30.1", default-features = false, features = ["resource"] }
+libc.workspace = true
 
-# The network filter of the worker (ruling 5): a safe API over the filter install. `libc` only gives the syscall numbers.
+# The network filter of the worker (ruling 5): a safe API over the filter install.
 [target.'cfg(target_os = "linux")'.dependencies]
 seccompiler.workspace = true
-libc.workspace = true
 
 [dev-dependencies]
 # Names the workspace entry, as `ferrobase-sync` does.
 ferrobase-convert = { workspace = true, features = ["test-support"] }
 
-[lints]
-workspace = true
+# A copy of `[workspace.lints]` (Cargo cannot inherit the table and change one lint), with one change: `unsafe_code` is
+# `deny`, not `forbid`, so that the one function `close_inherited` (src/worker.rs) can `#[allow(unsafe_code)]`. It
+# closes the descriptors above 2 that the worker inherited. The project owner approved it on 2026-12-19
+# (.superpowers/owner-unsafe-approval-2026-12-19.txt), and any other unsafe needs a new owner approval. Keep the other
+# lints equal to the workspace's (tools/check-lint-table.sh checks it).
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = "warn"
+missing_docs = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "warn"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+ignore_without_reason = "warn"
+manual_let_else = "warn"
+map_unwrap_or = "warn"
+needless_continue = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+unnested_or_patterns = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
+cloned_instead_of_copied = "warn"
+redundant_else = "warn"
+missing_errors_doc = "warn"
+cast_lossless = "warn"
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_precision_loss = "warn"
+cast_sign_loss = "warn"

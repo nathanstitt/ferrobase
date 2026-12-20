@@ -273,6 +273,28 @@ fn the_worker_has_three_descriptors_and_no_env() {
     assert!(own.is_empty(), "variables: {names:?}");
 }
 
+// The twin of L4: a worker that inherits a descriptor above 2 closes it before it reads a request. The shell opens
+// descriptor 99 with no close-on-exec, and the exec gives it to the worker. Bash, because dash takes one-digit
+// descriptors only, and the tests that run at the same time hold the low numbers.
+#[test]
+fn an_inherited_descriptor_is_closed() {
+    let mut command = std::process::Command::new("/bin/bash");
+    let script = "exec 99</dev/null && exec \"$0\" convert-worker --memory-mb 1024 --cpu-ms 60000";
+    command.args(["-c", script, env!("CARGO_BIN_EXE_ferrobase")]);
+    let run = run_command(command, &request_bytes(Op::TestFds, None));
+    assert!(run.ok(), "answer: {:?}, status: {:?}", run.answer, run.status);
+    let listed: Vec<u64> = serde_json::from_slice(run.data()).expect("the descriptors are a JSON list");
+    assert_eq!(listed, [0, 1, 2]);
+    // The twin: the shell gives descriptor 99 to a program that keeps it.
+    let output = std::process::Command::new("/bin/bash")
+        .args(["-c", "exec 99</dev/null && ls /dev/fd/"])
+        .env_clear()
+        .output()
+        .expect("the shell runs");
+    let listed = String::from_utf8_lossy(&output.stdout);
+    assert!(listed.split_whitespace().any(|name| name == "99"), "the shell did not open 99: {listed}");
+}
+
 #[test]
 fn a_limit_that_cannot_be_set_is_exit_3() {
     // The limit of 10 s (soft and hard) is below the 60 s that the worker asks for, and a process cannot raise a hard
