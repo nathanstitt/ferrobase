@@ -1,9 +1,10 @@
 //! The WebDAV package of Ferrobase: the DAV server that serves the files, the calendars and the address books of an
 //! app. This crate holds the declaration of the package, its four registries and its settings, the XML layer, the Basic
 //! sign-in, the paths, the checked mapping, the resolver, the hook call, the router, the properties, the privileges and
-//! the methods `OPTIONS`, `PROPFIND`, `PROPPATCH`, `GET`, `HEAD`, `PUT`, `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK` and
-//! `UNLOCK` of files, the lock table and the `If` header, the durable walk below a deleted folder and the staged tree
-//! COPY; the other methods are added by the tasks that follow.
+//! the methods `OPTIONS`, `PROPFIND`, `PROPPATCH`, `GET`, `HEAD`, `PUT`, `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK`,
+//! `UNLOCK` and `REPORT` (`sync-collection` of a folder) of files, the lock table and the `If` header, the durable walk
+//! below a deleted folder, the staged tree COPY, and the sync token and the ctag of a folder; the other methods are added
+//! by the tasks that follow.
 
 pub mod auth;
 pub mod copy;
@@ -23,6 +24,7 @@ pub mod resolve;
 pub mod router;
 mod settings;
 pub mod state;
+pub mod sync;
 pub mod tree;
 pub mod xml;
 
@@ -49,7 +51,7 @@ pub const DECL: PackageDecl = PackageDecl {
     peer_versions: &[],
     schema: None,
     migrations: &[EmbeddedMigration { name: "0001_dav.sql", sql: include_str!("../migrations/0001_dav.sql") }],
-    private_tables: &["_dav_copies", "_dav_inbox", "_dav_props", "_dav_walk_folders", "_dav_walks"],
+    private_tables: &["_dav_copies", "_dav_inbox", "_dav_props", "_dav_sync_names", "_dav_walk_folders", "_dav_walks"],
     registries: &[CALENDARS, ADDRESSBOOKS, FILES, HOOKS],
     config: &[
         KeyDecl {

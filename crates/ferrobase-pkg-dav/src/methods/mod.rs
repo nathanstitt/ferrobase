@@ -10,6 +10,7 @@ pub mod options;
 pub mod propfind;
 pub mod proppatch;
 pub mod put_file;
+pub mod report;
 
 use std::sync::Arc;
 

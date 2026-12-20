@@ -1,0 +1,95 @@
+//! `REPORT` (spec 13.2): `sync-collection` of a folder (RFC 6578; spec 17.2; plan ruling 12). The file home and the root
+//! folder of an entry are not one scope, so they do not support it (403 `supported-report`), and no other report of a
+//! file resource exists in dav-2. A `Depth` other than `0` is 400 (RFC 6578 section 3.2).
+
+use axum::body::Body;
+use axum::http::HeaderMap;
+use axum::response::Response;
+
+use crate::error::{DavError, Precondition};
+use crate::methods::lock::Walker;
+use crate::methods::{Target, xml_body};
+use crate::path::{DavPath, Href};
+use crate::props::prop_values;
+use crate::resolve::{Resource, text_of};
+use crate::sync::{SyncMember, SyncScope, sync_collection};
+use crate::xml::read::{PropRequest, RequestBody};
+use crate::xml::write::{MsResponse, Multistatus};
+
+/// 403 `supported-report`: the resource does not support the report.
+fn unsupported() -> DavError {
+    DavError::Status { status: 403, precondition: Some(Precondition::dav("supported-report")), code: "supported_report" }
+}
+
+/// A `Depth` of a REPORT: none or `0`.
+fn check_depth(headers: &HeaderMap) -> Result<(), DavError> {
+    match headers.get("depth").map(|value| value.to_str().map(str::trim)) {
+        None | Some(Ok("0")) => Ok(()),
+        _ => Err(DavError::Status { status: 400, precondition: None, code: "dav_depth_invalid" }),
+    }
+}
+
+/// The answer of a `REPORT`.
+///
+/// # Errors
+/// 403 `supported-report` for another report or another resource than a folder; 403 `sync-traversal-supported` for
+/// the level `infinite`; 403 `valid-sync-token`; 400 for a bad depth, level or body; the refusals of the reads.
+pub async fn report(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Result<Response, DavError> {
+    let Target { state, user, root, path, resource, .. } = *target;
+    let request = xml_body(state, body).await?;
+    let Some(RequestBody::SyncCollection { token, level, limit, props }) = request else {
+        return Err(match request {
+            None => DavError::Status { status: 400, precondition: None, code: "dav_xml_invalid" },
+            Some(_) => unsupported(),
+        });
+    };
+    let (Resource::Folder(entry, row), DavPath::Files { user: path_user, entry: path_entry, names }) = (resource, path) else {
+        return Err(unsupported());
+    };
+    check_depth(headers)?;
+    match level.trim() {
+        "1" => {}
+        "infinite" => {
+            return Err(DavError::Status {
+                status: 403,
+                precondition: Some(Precondition::dav("sync-traversal-supported")),
+                code: "sync_traversal_supported",
+            });
+        }
+        _ => return Err(DavError::Status { status: 400, precondition: None, code: "dav_sync_level" }),
+    }
+    let Some(folder) = text_of(row, "id") else { return Err(crate::auth::server_error()) };
+    let scope = SyncScope::of_folder(entry, folder);
+    let (members, token, truncated) = sync_collection(state, user, entry, &scope, token.as_deref(), limit).await?;
+    let request_props = PropRequest::Prop(props);
+    let mut walker = Walker::default();
+    let mut responses = Vec::with_capacity(members.len() + 1);
+    for member in members {
+        let (name, folder) = match &member {
+            SyncMember::Changed { name, resource, .. } => (name.clone(), matches!(**resource, Resource::Folder(..))),
+            SyncMember::Gone { name, folder, .. } => (name.clone(), *folder),
+        };
+        let mut child = names.clone();
+        child.push(name);
+        let member_path = DavPath::Files { user: path_user.clone(), entry: path_entry.clone(), names: child };
+        let href = if folder { Href::collection(root, &member_path) } else { Href::of(root, &member_path) };
+        match member {
+            SyncMember::Changed { resource, .. } => {
+                let propstats = prop_values(state, user, root, &member_path, &resource, &request_props, &mut walker).await?;
+                if propstats.is_empty() {
+                    responses.push(MsResponse::Status { href, status: 200, error: None });
+                } else {
+                    responses.push(MsResponse::Props { href, propstats });
+                }
+            }
+            SyncMember::Gone { .. } => responses.push(MsResponse::Status { href, status: 404, error: None }),
+        }
+    }
+    if truncated {
+        // RFC 6578 section 3.6: a cut answer names the request URI with 507 and `number-of-matches-within-limits`.
+        let href = Href::collection(root, path);
+        responses.push(MsResponse::Status { href, status: 507, error: Some(Precondition::dav("number-of-matches-within-limits")) });
+    }
+    walker.report("REPORT", &crate::locks::lock_path(path));
+    Ok(Multistatus { responses, sync_token: Some(token.to_uri()) }.to_response())
+}

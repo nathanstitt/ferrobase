@@ -15,7 +15,7 @@ use crate::path::{DavPath, Href, Root};
 use crate::privileges::{Privileges, privileges_of};
 use crate::resolve::{Resource, UserView, blocking, text_of, user_view};
 use crate::state::DavState;
-use crate::xml::names::{NS_CALDAV, NS_CARDDAV, PropName};
+use crate::xml::names::{NS_CALDAV, NS_CALSERVER, NS_CARDDAV, PropName};
 use crate::xml::read::PropRequest;
 use crate::xml::text::esc;
 use crate::xml::write::{PropStat, PropValue};
@@ -70,6 +70,12 @@ const ROW_NAMES: [&str; 10] = [
 /// The `DAV:` names that only a file has.
 const FILE_NAMES: [&str; 3] = ["getcontentlength", "getcontenttype", "getetag"];
 
+/// The names that only a folder has (spec 17.3; plan ruling 12): its sync token and its ctag.
+const FOLDER_NAMES: [(&str, &str); 2] = [(crate::xml::names::NS_DAV, "sync-token"), (NS_CALSERVER, "getctag")];
+
+/// The value of `supported-report-set` of a folder: `sync-collection` (plan ruling 12).
+const FOLDER_REPORTS: &str = "<D:supported-report><D:report><D:sync-collection/></D:report></D:supported-report>";
+
 /// The names of the context root and of the principal, with their namespaces.
 const PRINCIPAL_NAMES: [(&str, &str); 10] = [
     (crate::xml::names::NS_DAV, "resourcetype"),
@@ -95,6 +101,7 @@ pub fn is_live_name(name: &PropName) -> bool {
     let dav = name.ns == crate::xml::names::NS_DAV;
     (dav && (ROW_NAMES.contains(&name.local.as_str()) || FILE_NAMES.contains(&name.local.as_str())))
         || PRINCIPAL_NAMES.iter().any(|(ns, local)| *ns == name.ns && *local == name.local)
+        || FOLDER_NAMES.iter().any(|(ns, local)| *ns == name.ns && *local == name.local)
 }
 
 /// The key of a resource in `_dav_props` (spec 13.5): `<entry>:<row id>`; `None` for a resource with no row.
@@ -212,6 +219,8 @@ pub struct Live<'a> {
     privileges: Option<Privileges>,
     /// The inner XML of `lockdiscovery`: empty for no lock.
     locks: String,
+    /// The `getctag` and the `sync-token` of a folder, when the request names one of them.
+    sync: Option<(String, String)>,
 }
 
 impl Live<'_> {
@@ -281,7 +290,11 @@ impl LiveProps for Live<'_> {
         let dav = |names: &[&str]| names.iter().map(|local| PropName::dav(local)).collect::<Vec<_>>();
         match self.resource {
             Resource::Context | Resource::Principal(_) => PRINCIPAL_NAMES.iter().map(|(ns, local)| PropName::new(ns, local)).collect(),
-            Resource::Folder(..) => dav(&ROW_NAMES),
+            Resource::Folder(..) => {
+                let mut names = dav(&ROW_NAMES);
+                names.extend(FOLDER_NAMES.iter().map(|(ns, local)| PropName::new(ns, local)));
+                names
+            }
             Resource::File(_, _, record) => {
                 let mut names = dav(&ROW_NAMES);
                 names.push(PropName::dav("getcontentlength"));
@@ -306,8 +319,12 @@ impl LiveProps for Live<'_> {
             "supportedlock" => return Some(PropValue::Xml(SUPPORTED_LOCK.to_string())),
             "lockdiscovery" if self.locks.is_empty() => return Some(PropValue::Empty),
             "lockdiscovery" => return Some(PropValue::Xml(self.locks.clone())),
-            // Task 11 fills the reports.
+            "supported-report-set" if matches!(self.resource, Resource::Folder(..)) => {
+                return Some(PropValue::Xml(FOLDER_REPORTS.to_string()));
+            }
             "supported-report-set" => return Some(PropValue::Empty),
+            "getctag" => return self.sync.as_ref().map(|(tag, _)| PropValue::Text(tag.clone())),
+            "sync-token" => return self.sync.as_ref().map(|(_, token)| PropValue::Text(token.clone())),
             _ => {}
         }
         match self.resource {
@@ -373,7 +390,15 @@ pub async fn prop_values(
         PropRequest::PropName => false,
     };
     let locks = if wants_locks { lock_xml(state, user.id.as_str(), root, path, resource, walker).await? } else { String::new() };
-    let live = Live { root, resource, user: user.id.as_str(), view, privileges, locks };
+    let wants_sync = named(request).iter().any(|name| FOLDER_NAMES.iter().any(|(ns, local)| name.ns == *ns && name.local == *local));
+    let sync = match resource {
+        Resource::Folder(entry, row) if wants_sync => match text_of(row, "id") {
+            Some(id) => Some(crate::sync::folder_values(state, entry, id).await?),
+            None => None,
+        },
+        _ => None,
+    };
+    let live = Live { root, resource, user: user.id.as_str(), view, privileges, locks, sync };
     let live_names = live.names();
     let needs_dead = !matches!(request, PropRequest::Prop(names) if names.iter().all(|name| live_names.contains(name)));
     let dead = match resource_key(resource) {

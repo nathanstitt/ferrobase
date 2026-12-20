@@ -23,6 +23,7 @@ use crate::methods::options::options;
 use crate::methods::propfind::propfind;
 use crate::methods::proppatch::proppatch;
 use crate::methods::put_file::put_file;
+use crate::methods::report::report;
 use crate::path::{DavPath, parse};
 use crate::resolve::{Resource, not_found, resolve};
 use crate::state::DavState;
@@ -81,8 +82,8 @@ async fn answer(state: &Arc<DavState>, request: Request) -> Result<Response, Dav
     }
     let (parts, body) = request.into_parts();
     let target = Target { state, user: &user, mapping: &mapping, root: &root, path: &dav_path, resource: &resource };
-    // REPORT comes in Task 11.
     match parts.method.as_str() {
+        "REPORT" => report(&target, &parts.headers, body).await,
         "COPY" => copy(&target, &parts.headers).await,
         "LOCK" => lock(&target, &parts.headers, body).await,
         "UNLOCK" => unlock(&target, &parts.headers).await,

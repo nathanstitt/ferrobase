@@ -235,6 +235,84 @@ pub(crate) async fn shown_rows(
     .await
 }
 
+/// A row of a sync read again as the user (spec 17.2).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reread {
+    /// A live row of the folder that the user reads: its id, the name that the user sees (plan ruling 15) and its
+    /// resource.
+    Member {
+        /// The row id.
+        id: String,
+        /// The name of the row in the folder.
+        name: String,
+        /// The resource of the row (boxed: it is the largest part of a row).
+        resource: Box<Resource>,
+    },
+    /// A row that is not a member for the user: hidden by the rules, gone, soft-deleted (the staging mark of a COPY
+    /// included) or in another folder. It carries no name: a gone member has the name that `dav` gave the user before
+    /// ([`crate::sync`]), never a name read now.
+    Gone {
+        /// The row id.
+        id: String,
+    },
+}
+
+/// The rows `ids` of `entry`, each read again as `user` through the act-as-user handle: a member when the row is live,
+/// in the folder `folder` and readable; else gone. The name of a member is the one that a listing of the folder gives
+/// it (plan ruling 15): one read of the rows of its real name, for each real name.
+///
+/// # Errors
+/// 503 for a stopped read; 500 for a fault of the storage or a context with no data parts.
+pub(crate) async fn reread(
+    state: &DavState,
+    user: &VerifiedUser,
+    entry: &FileEntry,
+    folder: &str,
+    ids: Vec<String>,
+) -> Result<Vec<Reread>, DavError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(data) = state.cx.as_user(user.user()) else {
+        tracing::error!(event = "dav_no_data", "the binary gave the package no data parts");
+        return Err(server_error());
+    };
+    let walk = Walk::new(state, data, entry.clone(), user.id.as_str())?;
+    let folder = folder.to_string();
+    blocking(move || {
+        let mut shown_of: std::collections::BTreeMap<String, Vec<(String, String)>> = std::collections::BTreeMap::new();
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(row) = walk.data.get(&walk.entry.items, &id).map_err(|error| read_error(&error))? else {
+                out.push(Reread::Gone { id });
+                continue;
+            };
+            let Some(name) = text_of(&row, &walk.entry.name_field).map(str::to_string) else {
+                out.push(Reread::Gone { id });
+                continue;
+            };
+            if !walk.is_live(&row) || text_of(&row, &walk.entry.parent) != Some(folder.as_str()) {
+                out.push(Reread::Gone { id });
+                continue;
+            }
+            if !shown_of.contains_key(&name) {
+                let rows = walk.children(&folder, Some(&name))?;
+                let shown = walk.shown(rows).into_iter().filter_map(|(shown, row)| Some((text_of(&row, "id")?.to_string(), shown)));
+                shown_of.insert(name.clone(), shown.collect());
+            }
+            let shown = shown_of.get(&name).and_then(|rows| rows.iter().find(|(row_id, _)| *row_id == id)).map(|(_, shown)| shown.clone());
+            match shown {
+                Some(shown) => out.push(Reread::Member { id, name: shown, resource: Box::new(walk.row_resource(row)?) }),
+                // A row that the list of its name does not hold (a list cut at `maxTreeItems`, or a write between the
+                // reads) has no name that a client sees.
+                None => out.push(Reread::Gone { id }),
+            }
+        }
+        Ok(out)
+    })
+    .await
+}
+
 /// The user of the principal of `user`, from the `users` row that the user reads.
 ///
 /// # Errors
