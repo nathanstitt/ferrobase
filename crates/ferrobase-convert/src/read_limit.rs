@@ -242,8 +242,8 @@ mod system {
             format!(r#"<?xml version="1.0"?><fontconfig>{body}</fontconfig>"#)
         }
 
-        // The entries that depend on the environment add nothing: an include and a `<dir>` with `~` or the prefix `xdg`,
-        // and a file outside the roots. The twin: an absolute `<dir>` and an include of the system folder count.
+        // The entries that depend on the environment add nothing: an include and a `<dir>` with `~` or the prefix
+        // `xdg`, and a file outside the roots. The twin: an absolute `<dir>` and an include of the system folder count.
         #[test]
         fn a_home_or_xdg_entry_adds_nothing() {
             let root = private_dir();

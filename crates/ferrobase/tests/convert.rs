@@ -519,8 +519,8 @@ fn raw_entries(bytes: &[u8]) -> std::collections::BTreeMap<String, Vec<u8>> {
 }
 
 /// The fixture `WithConditionalFormatting.xlsx` (three sheets, a theme, shared strings and a calcChain) with a chart on
-/// its second sheet. The editor of omnidoc has no call that adds a chart, so the zip writer of omnidoc copies each entry
-/// with its stored bytes and adds the drawing and the chart parts, from fixed text.
+/// its second sheet. The editor of omnidoc has no call that adds a chart, so the zip writer of omnidoc copies each
+/// entry with its stored bytes and adds the drawing and the chart parts, from fixed text.
 fn source_with_chart() -> Vec<u8> {
     const CHART_TYPE: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
     const DRAWING_TYPE: &str = "application/vnd.openxmlformats-officedocument.drawing+xml";
@@ -696,8 +696,8 @@ async fn docx_read_write_round_trips() {
 
 const OMNIDOC_NESTING: usize = 64;
 
-// D1-deep: omnidoc reads 64 nested tables, and the model of that document (457 levels) goes through `read`, `write` (with
-// no source and into the source) and `read` again.
+// D1-deep: omnidoc reads 64 nested tables, and the model of that document (457 levels) goes through `read`, `write`
+// (with no source and into the source) and `read` again.
 #[tokio::test]
 async fn a_docx_at_the_nesting_limit_of_omnidoc_round_trips() {
     let convert = service();

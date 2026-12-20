@@ -73,10 +73,10 @@ pub struct Limits {
 /// The worker: parse `--memory-mb` and `--cpu-ms` of argv, set the limits, then read one request from stdin and write
 /// one answer to stdout. The steps, in order: the argument parse, the close of each descriptor above 2, the resource
 /// limits, the read limit (Landlock, Linux only), the network filter, the degradation collector, then the first read.
-/// The exit code is 0 after an answer (also a failed one), 2 for a bad argument, 3 when the inherited descriptors cannot
-/// be closed, a resource limit, the read limit or the network filter cannot be set, or the kernel has no Landlock and
-/// `--landlock-optional` is not given (no request is read), 4 when the degradation collector cannot start (no request
-/// is read), and 1 when the answer cannot be written.
+/// The exit code is 0 after an answer (also a failed one), 2 for a bad argument, 3 when the inherited descriptors
+/// cannot be closed, a resource limit, the read limit or the network filter cannot be set, or the kernel has no
+/// Landlock and `--landlock-optional` is not given (no request is read), 4 when the degradation collector cannot start
+/// (no request is read), and 1 when the answer cannot be written.
 ///
 /// Call only as the first step of a process's main: it closes each descriptor above 2, and sets the limits, the read
 /// limit, the network filter and the global `tracing` subscriber of the whole process.
@@ -404,8 +404,8 @@ fn read_model(format: ModelFormat, input: &[u8]) -> Result<Vec<u8>, WorkerError>
             model_json(&workbook)
         }
         ModelFormat::Docx => {
-            // The model keeps the XML that it does not read (`RawXml`, `Kept`), so that a `write` into the source gives it
-            // back; a caller can so put any XML into its own output (accepted by ruling).
+            // The model keeps the XML that it does not read (`RawXml`, `Kept`), so that a `write` into the source gives
+            // it back; a caller can so put any XML into its own output (accepted by ruling).
             let options = omnidoc_docx::ReadOptions { keep_unknown: true };
             let document = omnidoc_docx::Document::open_bytes_with(input, options).map_err(|error| failed(&error.to_string()))?;
             model_json(&document)
@@ -423,8 +423,8 @@ fn model_json(model: &impl serde::Serialize) -> Result<Vec<u8>, WorkerError> {
     Ok(out.bytes)
 }
 
-/// The JSON `model` as a file: into `source` when it is given, else into a new file (rulings 15 and 16). The source keeps
-/// each part that the model does not change with its stored bytes.
+/// The JSON `model` as a file: into `source` when it is given, else into a new file (rulings 15 and 16). The source
+/// keeps each part that the model does not change with its stored bytes.
 fn write_model(format: ModelFormat, model: &[u8], source: Option<Vec<u8>>) -> Result<Vec<u8>, WorkerError> {
     match format {
         ModelFormat::Xlsx => {
@@ -749,9 +749,11 @@ mod test_ops {
 }
 
 /// The subscriber of the worker: `collector` gets the WARN and ERROR events only. The level filter turns each more
-/// verbose event of omnidoc off at its callsite, so the worker does not record it.
+/// verbose event of omnidoc off at its callsite, so the worker does not record it. The filter is global (a layer of
+/// its own), not a filter of the collector: the `enabled` of a subscriber with only a per-layer filter is true for a
+/// filtered level, so the answer for a callsite would depend on the other dispatchers of the process.
 fn subscriber(collector: Collector) -> impl Subscriber + Send + Sync {
-    tracing_subscriber::registry().with(collector.with_filter(LevelFilter::WARN))
+    tracing_subscriber::registry().with(LevelFilter::WARN).with(collector)
 }
 
 /// The WARN and ERROR events of the conversion, which are its degradations (ruling 11).
@@ -874,10 +876,14 @@ mod tests {
         collector.take()
     }
 
-    // The level filter: an event more verbose than WARN is off at its callsite, and WARN and ERROR are on.
+    // The level filter: an event more verbose than WARN is off at its callsite, and WARN and ERROR are on. A second
+    // live dispatcher that takes each event (as the subscriber of another test on another thread) makes the interest
+    // of a new callsite "sometimes", so the answer then comes from `enabled` of the worker's subscriber, not only from
+    // the interest.
     #[test]
     fn the_subscriber_takes_warn_and_error_only() {
         let collector = Collector::default();
+        let _other = tracing::Dispatch::new(tracing_subscriber::registry());
         tracing::subscriber::with_default(subscriber(collector.clone()), || {
             assert!(!tracing::enabled!(tracing::Level::INFO), "INFO is off");
             assert!(!tracing::enabled!(tracing::Level::DEBUG), "DEBUG is off");

@@ -1,5 +1,5 @@
-//! The nesting bound of the JSON text of a model. A docx model nests 7 levels for each nested table, and omnidoc reads 64
-//! nested tables (`omnidoc_docx::MAX_NESTING`): 9 + 7 x 64 = 457 levels. That is over the recursion limit of
+//! The nesting bound of the JSON text of a model. A docx model nests 7 levels for each nested table, and omnidoc reads
+//! 64 nested tables (`omnidoc_docx::MAX_NESTING`): 9 + 7 x 64 = 457 levels. That is over the recursion limit of
 //! `serde_json` (128), so the parse of a model turns that limit off, and this scan bounds the depth before the parse.
 
 /// The deepest nesting of arrays and objects in the JSON text of a model. It is over the 457 levels of a docx with 64

@@ -128,8 +128,8 @@ pub enum Op {
     #[cfg(feature = "test-support")]
     #[serde(rename = "test.crash")]
     TestCrash,
-    /// Test operation: read the file `path` whole, and answer the count of bytes, or the error kind and the raw OS error.
-    /// A refused read is also a degradation of the answer, with the path.
+    /// Test operation: read the file `path` whole, and answer the count of bytes, or the error kind and the raw OS
+    /// error. A refused read is also a degradation of the answer, with the path.
     #[cfg(feature = "test-support")]
     #[serde(rename = "test.read")]
     TestRead {
@@ -251,7 +251,8 @@ mod tests {
         assert_eq!(serde_json::from_str::<WorkerError>(too_large).unwrap(), WorkerError::TooLarge { message: "x".into() });
     }
 
-    // The answer comes from a worker that has read a hostile file, so a field that the service does not know is refused.
+    // The answer comes from a worker that has read a hostile file, so a field that the service does not know is
+    // refused.
     #[test]
     fn an_answer_with_an_unknown_field_is_refused() {
         let base = r#"{"ok":true,"warnings":[],"error":null,"hasData":true"#;

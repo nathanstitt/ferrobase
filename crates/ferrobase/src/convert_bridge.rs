@@ -1,5 +1,5 @@
-//! The convert service of server code (plan 2d-4, Task 6): [`AppConvertService`] gives the one `Convert` of the app or of
-//! the dev session to each pool, as `ferrobase_js::convert::AppConvert`.
+//! The convert service of server code (plan 2d-4, Task 6): [`AppConvertService`] gives the one `Convert` of the app or
+//! of the dev session to each pool, as `ferrobase_js::convert::AppConvert`.
 //!
 //! A failure reaches server code as its code and a fixed message: `unsupported_format` always has
 //! `ferrobase_convert::service::UNSUPPORTED_MESSAGE`, and the text of a worker goes only to the log of the service.

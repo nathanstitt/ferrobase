@@ -427,8 +427,8 @@ fn parse_value(text: &str) -> Result<serde_json::Value, Cause> {
     Ok(model)
 }
 
-/// The model text `model` of `write_text` as the bytes of the request: at most `room` bytes (else `InputTooLarge`), nested
-/// at most `MAX_MODEL_DEPTH` levels and one JSON value (else `Failed`, with a log line).
+/// The model text `model` of `write_text` as the bytes of the request: at most `room` bytes (else `InputTooLarge`),
+/// nested at most `MAX_MODEL_DEPTH` levels and one JSON value (else `Failed`, with a log line).
 fn checked_model_text(model: String, room: u64) -> Result<Vec<u8>, ConvertError> {
     if !u64::try_from(model.len()).is_ok_and(|length| length <= room) {
         tracing::warn!(model_bytes = model.len(), room, "the model of a write is over the input limit");
@@ -445,8 +445,8 @@ fn checked_model_text(model: String, room: u64) -> Result<Vec<u8>, ConvertError>
     Ok(model.into_bytes())
 }
 
-/// The JSON text of the model of `write`, at most `room` bytes (else `InputTooLarge`) and nested at most `MAX_MODEL_DEPTH`
-/// levels (else `Failed`, with a log line), so that the worker gets no request that it must refuse.
+/// The JSON text of the model of `write`, at most `room` bytes (else `InputTooLarge`) and nested at most
+/// `MAX_MODEL_DEPTH` levels (else `Failed`, with a log line), so that the worker gets no request that it must refuse.
 fn model_text(model: &serde_json::Value, room: u64) -> Result<Vec<u8>, ConvertError> {
     let mut out = LimitedBytes { bytes: Vec::new(), room };
     if let Err(error) = serde_json::to_writer(&mut out, model) {
@@ -968,8 +968,8 @@ mod tests {
         assert!(result.is_ok() && lines.is_empty(), "{lines:?}");
     }
 
-    // A size limit that the worker reports is `TooLarge` for the caller, with the fixed text, and the log line names the
-    // limit (the worker's text, escaped and cut).
+    // A size limit that the worker reports is `TooLarge` for the caller, with the fixed text, and the log line names
+    // the limit (the worker's text, escaped and cut).
     #[cfg(unix)]
     #[test]
     fn a_size_limit_of_the_worker_is_too_large_and_logged() {
