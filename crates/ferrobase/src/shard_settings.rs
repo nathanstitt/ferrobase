@@ -210,17 +210,71 @@ impl OrgLayers {
     /// An env file that the checks of a `.env` file refuse (its mode, its owner, its lines), a configuration file that
     /// its checks refuse, or a `package.json` that cannot be read or is not JSON.
     fn read(&self, data: &Path, app: &Path, prebuilt: Option<&Path>) -> anyhow::Result<Sources> {
-        let read = |path: &Path| ferrobase_auth::envfile::read_with(path, Some(app), prebuilt).map_err(|error| anyhow!(error.message));
-        let supervisor_env = read(&self.env_file)?;
-        let data_env_path = data.join(".env");
-        let data_env = if std::fs::symlink_metadata(&data_env_path).is_ok() { read(&data_env_path)? } else { BTreeMap::new() };
-        Ok(Sources {
-            supervisor_env,
-            data_env,
-            file: ConfigFile::find(data, None).map_err(anyhow::Error::new)?,
-            package_json: serve_settings::package_json(app)?,
-        })
+        read_sources(Some(&self.env_file), data, app, prebuilt)
     }
+}
+
+/// The sources of an org on `data` with the app `app`: the env file `env_file` of the supervisor (none: no values),
+/// `<data>/.env`, `<data>/ferrobase.toml` and the `package.json` of `app`. The environment of the process is not read.
+///
+/// # Errors
+/// As [`OrgLayers::read`].
+fn read_sources(env_file: Option<&Path>, data: &Path, app: &Path, prebuilt: Option<&Path>) -> anyhow::Result<Sources> {
+    let read = |path: &Path| ferrobase_auth::envfile::read_with(path, Some(app), prebuilt).map_err(|error| anyhow!(error.message));
+    let supervisor_env = match env_file {
+        Some(path) => read(path)?,
+        None => BTreeMap::new(),
+    };
+    let data_env_path = data.join(".env");
+    let data_env = if std::fs::symlink_metadata(&data_env_path).is_ok() { read(&data_env_path)? } else { BTreeMap::new() };
+    Ok(Sources {
+        supervisor_env,
+        data_env,
+        file: ConfigFile::find(data, None).map_err(anyhow::Error::new)?,
+        package_json: serve_settings::package_json(app)?,
+    })
+}
+
+/// The layers of the org on `data` for `ferrobase build --data` (plan 9-1, Task 9): the layers that the open of the org
+/// reads ([`org_start`]), from the supervisor's `set` and its env file `env_file` (none: no values), with the same checks.
+/// The environment of the process is not read, so the manager roles and the public env values of the build are the org's.
+/// `out` is the output of the build: an env file inside it is refused, as one inside the prebuilt directory of an open.
+///
+/// # Errors
+/// As [`org_start`].
+pub(crate) fn build_layers(
+    set: &BTreeMap<String, String>,
+    env_file: Option<&Path>,
+    data: &Path,
+    app: &Path,
+    out: &Path,
+) -> anyhow::Result<(Layers, Registry)> {
+    let registry = serve_settings::registry().map_err(anyhow::Error::new)?;
+    let mut all = OrgSizes::default().set_entries();
+    all.extend(set.iter().map(|(key, value)| (key.clone(), value.clone())));
+    let sources = read_sources(env_file, data, app, Some(out))?;
+    let layers = checked_layers(&sources, &all, &registry)?;
+    Ok((layers, registry))
+}
+
+/// The layers of an org from its `sources` under the supervisor's `set`, checked as an open checks them.
+///
+/// # Errors
+/// `shard_level_key`, `private_target`, or a refusal of the checks of the layers.
+fn checked_layers(sources: &Sources, set: &BTreeMap<String, String>, registry: &Registry) -> anyhow::Result<Layers> {
+    // Each error of `check_org_files` is a key of the shard in a file of the org; its text starts with the code.
+    sources.layers(set, &[]).check_org_files(registry, &[FETCH_ALLOW_CIDR]).map_err(|error| {
+        let message = error.message.strip_prefix(SHARD_LEVEL_KEY_PREFIX).unwrap_or(&error.message).to_string();
+        StartRefusal::new("shard_level_key", message)
+    })?;
+    // An org may narrow the ranges of the supervisor: each of its ranges must be inside one of the supervisor's. Its list
+    // then replaces the supervisor's, so the supervisor's is taken out of the upper layers.
+    let narrowed = narrow_fetch(sources, set, registry)?;
+    let dropped: &[&str] = if narrowed { &[FETCH_ALLOW_CIDR] } else { &[] };
+    let layers = sources.layers(set, dropped);
+    refuse_private_targets(&layers, registry)?;
+    serve_settings::check(&layers, registry)?;
+    Ok(layers)
 }
 
 /// The sources of an org that [`OrgLayers::read`] read.
@@ -305,18 +359,7 @@ pub(crate) fn org_start(org: &OrgLayers, data: &Path, app: &Path, prebuilt: Opti
     let mut set = OrgSizes::default().set_entries();
     set.extend(org.set.iter().map(|(key, value)| (key.clone(), value.clone())));
     let sources = org.read(data, app, prebuilt)?;
-    // Each error of `check_org_files` is a key of the shard in a file of the org; its text starts with the code.
-    sources.layers(&set, &[]).check_org_files(&registry, &[FETCH_ALLOW_CIDR]).map_err(|error| {
-        let message = error.message.strip_prefix(SHARD_LEVEL_KEY_PREFIX).unwrap_or(&error.message).to_string();
-        StartRefusal::new("shard_level_key", message)
-    })?;
-    // An org may narrow the ranges of the supervisor: each of its ranges must be inside one of the supervisor's. Its list
-    // then replaces the supervisor's, so the supervisor's is taken out of the upper layers.
-    let narrowed = narrow_fetch(&sources, &set, &registry)?;
-    let dropped: &[&str] = if narrowed { &[FETCH_ALLOW_CIDR] } else { &[] };
-    let layers = sources.layers(&set, dropped);
-    refuse_private_targets(&layers, &registry)?;
-    serve_settings::check(&layers, &registry)?;
+    let layers = checked_layers(&sources, &set, &registry)?;
     let given = serve_settings::ServeGiven { prebuilt: prebuilt.is_some(), ..serve_settings::ServeGiven::default() };
     let values = serve_settings::resolve(&given, &layers, &registry)?;
     let mut flags = ServerCodeFlags::default();

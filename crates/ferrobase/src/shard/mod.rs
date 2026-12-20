@@ -186,6 +186,9 @@ pub enum ShardCode {
     ListenerInShard,
     /// The open names no build that the org can serve (ruling 2b).
     PrebuiltRequired,
+    /// The build was made from another set or other layers than the org has now (ruling 2b, Task 9): its `build.json`
+    /// has no inputs of `ferrobase build --data`, or other ones.
+    PrebuiltMismatch,
     /// A file of the org points an egress target at a loopback or private host.
     PrivateTarget,
     /// The supervisor gave a value that an org of a shard cannot use.
@@ -224,6 +227,7 @@ impl ShardCode {
             ShardCode::ShardLevelKey => "shard_level_key",
             ShardCode::ListenerInShard => "listener_in_shard",
             ShardCode::PrebuiltRequired => "prebuilt_required",
+            ShardCode::PrebuiltMismatch => "prebuilt_mismatch",
             ShardCode::PrivateTarget => "private_target",
             ShardCode::InvalidConfig => "invalid_config",
             ShardCode::OpenFailed => "open_failed",
@@ -244,6 +248,7 @@ impl ShardCode {
             "shard_level_key" => ShardCode::ShardLevelKey,
             "listener_in_shard" => ShardCode::ListenerInShard,
             "prebuilt_required" => ShardCode::PrebuiltRequired,
+            "prebuilt_mismatch" => ShardCode::PrebuiltMismatch,
             "private_target" => ShardCode::PrivateTarget,
             "invalid_config" => ShardCode::InvalidConfig,
             _ => ShardCode::OpenFailed,
@@ -259,6 +264,7 @@ impl ShardCode {
             | ShardCode::ShardLevelKey
             | ShardCode::ListenerInShard
             | ShardCode::PrebuiltRequired
+            | ShardCode::PrebuiltMismatch
             | ShardCode::PrivateTarget
             | ShardCode::InvalidConfig => 400,
             ShardCode::AlreadyOpen | ShardCode::DataDirLocked | ShardCode::NotReadOnly => 409,

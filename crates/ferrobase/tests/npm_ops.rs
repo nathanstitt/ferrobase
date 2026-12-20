@@ -505,6 +505,34 @@ async fn an_install_records_the_package_and_its_lock() {
     assert_eq!(answer, "crm debug-4.0.0+ms-2.1.0 nanoid-5.0.0");
 }
 
+/// N2b (plan 9-1, Task 9): `ferrobase build --data` fills the store as a start does. After the install, the store, the
+/// module tree and the sources are gone (a restore to a new machine); the build fetches each tarball that the lock names
+/// from the registry of its `--set` (the environment of the process is not read), makes the tree again, and builds the
+/// set with `crm`. The lock does not change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_of_data_fills_the_store() {
+    let registry = registry().await;
+    let fixture = Fixture::started();
+    fixture.op(&["install", "@acme/crm"], &registry_env(&registry)).done();
+    let rows = lock(fixture.data());
+    make_writable_for_tests(fixture.data()).unwrap();
+    for name in ["store", "modules", "sources"] {
+        std::fs::remove_dir_all(fixture.data().join("packages").join(name)).unwrap();
+    }
+    let out = private_dir();
+    let (registry_set, cidr_set) = (format!("packages.npmRegistry={}", registry.url()), "fetch.allowCidr=127.0.0.0/8".to_string());
+    let mut command = ferrobase(&["build", "--app", fixture.app().to_str().unwrap(), "--data", fixture.data().to_str().unwrap()]);
+    command.args(["--out", out.path().to_str().unwrap(), "--json", "--set", &registry_set, "--set", &cidr_set]);
+    let run = Run::of(&mut command);
+    assert_eq!(run.code, Some(0), "{}\nstderr: {}", run.stdout, run.stderr);
+    let (store, modules, sources) = fixture.tree();
+    assert_eq!((store.len(), modules.len()), (4, 4), "the store and the tree of the lock: {store:?} {modules:?}");
+    assert_eq!(sources, [PathBuf::from("sources/crm/1.1.0")]);
+    assert_eq!(lock(fixture.data()), rows, "the lock is unchanged");
+    let packages = &run.json()["server"]["packages"];
+    assert!(packages.as_array().is_some_and(|list| list.iter().any(|entry| entry["name"] == "crm")), "{packages}");
+}
+
 // ---- N3 ----
 
 /// N3: a version that needs a missing peer installs the peer from its `peerSources`; the peer asks a capability, so the

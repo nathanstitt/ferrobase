@@ -228,7 +228,8 @@ pub struct ErrorAnswer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
     /// The code: `invalid_org`, `invalid_request`, `already_open`, `data_dir_locked`, `shard_full`, `memory_full`,
-    /// `stopping`, `shard_level_key`, `listener_in_shard`, `prebuilt_required`, `private_target`, `invalid_config`,
+    /// `stopping`, `shard_level_key`, `listener_in_shard`, `prebuilt_required`, `prebuilt_mismatch`, `private_target`,
+    /// `invalid_config`,
     /// `open_failed`, `stop_failed`, `not_open`, `not_read_only`, `read_only_failed` or `snapshot_failed`; `closing` for a
     /// request of a closing org.
     pub code: String,

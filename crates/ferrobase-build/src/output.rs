@@ -220,6 +220,10 @@ pub struct BuildOptions {
     /// the migration files). The build defines the global `__FERROBASE_SCHEMA_VERSION__` as this text for the client code,
     /// and the build ids cover it. `None`: no define, and the client sends no schema version.
     pub schema_version: Option<String>,
+    /// The inputs of the build that the caller records in `build.json` ([`BuildManifest::inputs`]): for `ferrobase build
+    /// --data`, the package set and the schema inputs of the data directory. The build ids do not cover it: the ids name
+    /// the output. `None`: no field.
+    pub inputs: Option<serde_json::Value>,
 }
 
 /// Whether the build runs React Compiler.
@@ -369,6 +373,10 @@ pub struct BuildManifest {
     pub files: BTreeMap<String, FileEntry>,
     /// The version of this format: [`FORMAT_VERSION`].
     pub format_version: u32,
+    /// The inputs that the caller of the build recorded ([`BuildOptions::inputs`]); the build ids do not cover them.
+    /// Absent when the caller gave none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<serde_json::Value>,
     /// One's route key (`/(tabs)/home`, `/notes/[id]`) to the chunk of the route, layouts included.
     pub routes: BTreeMap<String, String>,
     /// The server bundle, which is never served.
@@ -513,6 +521,7 @@ pub(crate) fn write_manifest(dir: &Path, parts: ManifestParts<'_>) -> Result<Bui
         entry: parts.entry,
         files,
         format_version: FORMAT_VERSION,
+        inputs: parts.options.inputs.clone(),
         routes: parts.routes,
         server: ServerFiles { files: server, ..parts.server },
         styles: parts.styles,

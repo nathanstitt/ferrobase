@@ -528,26 +528,36 @@ impl Operations {
     }
 
     /// A control op `package.*` of `actor` (the peer of the control socket). In an org of a shard each op that changes the
-    /// set or its grants is refused with `package_ops_supervised` before it reads its arguments (plan 9-1, ruling 2c): the
-    /// supervisor runs it with no server (close, `ferrobase package … --data`, `ferrobase build --data`, open). The read
-    /// `package.ops` still answers.
+    /// set or its grants (install, upgrade, downgrade, uninstall, grant, revoke) is refused with `package_ops_supervised`
+    /// before it reads its arguments (plan 9-1, ruling 2c): the supervisor runs it with no server (close, `ferrobase
+    /// package … --data`, `ferrobase build --data`, open). The read `package.ops` still answers, and an op that this
+    /// server does not have is `unknown_op`.
     pub(crate) async fn run(self: &Arc<Self>, actor: &ferrobase_auth::Actor, op: &str, args: Value) -> Result<Value, AuthError> {
-        if self.parts.supervised && op != "package.ops" {
+        /// A change of the set, or of the grants of a package.
+        enum Change {
+            Set(OpKind),
+            Grants(GrantChange),
+        }
+        let change = match op {
+            "package.ops" => return self.ops(args).await,
+            "package.install" => Change::Set(OpKind::Install),
+            "package.upgrade" => Change::Set(OpKind::Upgrade),
+            "package.downgrade" => Change::Set(OpKind::Downgrade),
+            "package.uninstall" => Change::Set(OpKind::Uninstall),
+            "package.revoke" => Change::Grants(GrantChange::Revoke),
+            "package.grant" => Change::Grants(GrantChange::Grant),
+            _ => return Err(AuthError::new("unknown_op", 400, "this server has no such op")),
+        };
+        if self.parts.supervised {
             return Err(AuthError::new(
                 "package_ops_supervised",
                 409,
                 "this server is an org of a shard: its supervisor runs each package operation with no server (close the org, `ferrobase package … --data`, `ferrobase build --data`, open)",
             ));
         }
-        let kind = match op {
-            "package.ops" => return self.ops(args).await,
-            "package.install" => OpKind::Install,
-            "package.upgrade" => OpKind::Upgrade,
-            "package.downgrade" => OpKind::Downgrade,
-            "package.uninstall" => OpKind::Uninstall,
-            "package.revoke" => return self.grant_change(GrantChange::Revoke, args).await,
-            "package.grant" => return self.grant_change(GrantChange::Grant, args).await,
-            _ => return Err(AuthError::new("unknown_op", 400, "this server has no such op")),
+        let kind = match change {
+            Change::Set(kind) => kind,
+            Change::Grants(grants) => return self.grant_change(grants, args).await,
         };
         // The row names the uid of the peer of the socket (M5 of the review of Task 12).
         let actor = match actor {
@@ -1546,7 +1556,7 @@ impl Operations {
             .map_err(|error| format!("the build directory {} cannot be made: {error}", ops_dir.display()))?;
         let fields_modules = crate::types_command::fields_modules(app).map_err(|error| format!("{error:#}"))?;
         let maps = if self.parts.source_maps { ferrobase_build::SourceMaps::Served } else { ferrobase_build::SourceMaps::None };
-        crate::build_web(app, fields_modules, ops_dir, false, maps, self.parts.data.join("cache"))
+        crate::build_web(app, fields_modules, ops_dir, false, maps, self.parts.data.join("cache"), crate::public_env(&dir.layers))
             .await
             .map_err(|error| format!("{error:#}"))?;
         crate::load_build(ops_dir, &dir.auth, app).await.map_err(|error| format!("{error:#}"))

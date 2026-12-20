@@ -303,6 +303,8 @@ pub(crate) struct ServeSource {
     /// The start-time settings of auth (1c): the manager roles of the core rules, and the policy of the HTML answers of
     /// the new site (its inline scripts can differ).
     pub(crate) auth: ferrobase_auth::settings::AuthSettings,
+    /// The public values of the build of the start ([`crate::public_env`]): a reload builds with the same ones.
+    pub(crate) public_env: ferrobase_build::BuildEnv,
 }
 
 /// The name and the version of each package of the base set of `app`, in the order of the base set.
@@ -375,7 +377,7 @@ impl ServeSource {
                 let fields_modules = crate::types_command::fields_modules(&app).map_err(|error| Refusal::new("app", &error))?;
                 // The cache of the start: the reload build reads and writes it, as the build of the start does.
                 let cache = self.data.join("cache");
-                if let Err(error) = crate::build_web(&app, fields_modules, &out, false, maps, cache).await {
+                if let Err(error) = crate::build_web(&app, fields_modules, &out, false, maps, cache, self.public_env.clone()).await {
                     remove_dir(Some(&out));
                     return Err(Refusal::new("build", &error));
                 }

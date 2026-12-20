@@ -42,13 +42,24 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
         /// Build the package set of this data directory (the base set of the app and the operator packages of its
-        /// database) as `serve` builds it into <data>/build: with the same options, the manager roles of the settings of
-        /// the data directory, and the same build id. A supervisor gives the output to an org of a shard as its prebuilt
-        /// directory. No server may hold the data directory: the build holds its lock. The public env values come from
-        /// the environment of this command and the `.env` files of the app, as for `serve`. The build writes nothing in
-        /// the data directory but its lock file; it makes the directory private, as a start does.
+        /// database) for an org of a shard, as `serve` builds it into <data>/build: with the same options and, for the
+        /// same values, the same build id. The settings are those of the open of the org: --set, --env-file,
+        /// <data>/.env, <data>/ferrobase.toml and the app's package.json, never the environment of this process; they
+        /// give the manager roles and the public env values (FERROBASE_PUBLIC_*). build.json records the inputs of the
+        /// set, and the open of the org refuses a build of other inputs (prebuilt_mismatch). No server may hold the data
+        /// directory: the build holds its lock. As a start, the build fills the npm store from the lockfile of the
+        /// database and makes the directory private.
         #[arg(long, value_name = "DIR", conflicts_with_all = ["source_maps", "no_minify", "no_react_compiler"])]
         data: Option<PathBuf>,
+        /// With --data: a setting of the supervisor, as the `set` of the open of the org. Any number of times.
+        #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set, requires = "data")]
+        set: Vec<(String, String)>,
+        /// With --data: the env file of the supervisor (mode 0600), as the `envFile` of the open of the org.
+        #[arg(long, value_name = "FILE", requires = "data")]
+        env_file: Option<PathBuf>,
+        /// With --data: build also when the data directory has an extended ACL (macOS), as for `serve`.
+        #[arg(long, requires = "data")]
+        allow_acl: bool,
         /// Write the source maps to this directory (they are not in --out, and the files have no
         /// sourceMappingURL comment). Without it, no source maps are written.
         #[arg(long, value_name = "DIR")]
@@ -1766,7 +1777,22 @@ async fn run(
             let code = ferrobase::shard::run(args, routes).await?;
             Ok(Outcome { code, stdout: String::new(), stderr: String::new() })
         }
-        Command::Build { app, out, data, source_maps, no_minify, max_memory, time_limit, json, no_react_compiler, cache } => {
+        Command::Build {
+            app,
+            out,
+            data,
+            set,
+            env_file,
+            allow_acl,
+            source_maps,
+            no_minify,
+            max_memory,
+            time_limit,
+            json,
+            no_react_compiler,
+            cache,
+        } => {
+            let data = data.map(|dir| ferrobase::build_command::DataBuild { dir, set: set.into_iter().collect(), env_file, allow_acl });
             let args = ferrobase::build_command::BuildArgs {
                 app,
                 out,

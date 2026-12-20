@@ -15,11 +15,13 @@ pub fn org_layers(dir: &Path, env: &str) -> ferrobase::shard_settings::OrgLayers
     ferrobase::shard_settings::OrgLayers::new(set, file)
 }
 
-/// A prebuilt directory of `app`: the output of `ferrobase build` (an org of a shard never builds, plan 9-1 ruling 2b).
-/// The build runs with the empty environment of [`super::ferrobase`].
+/// A prebuilt directory of `app` for an org with no operator package and no settings that change the set: the output of
+/// `ferrobase build --data` on a new data directory (an org of a shard never builds, and opens only a build of its own
+/// set, plan 9-1 ruling 2b). Orgs with that set share it.
 pub fn prebuilt_of(app: &Path) -> tempfile::TempDir {
-    let out = super::private_dir();
-    let mut build = super::ferrobase(&["build", "--app", app.to_str().unwrap(), "--out", out.path().to_str().unwrap()]);
+    let (out, data) = (super::private_dir(), super::private_dir());
+    let (app_text, data_text, out_text) = (app.to_str().unwrap(), data.path().to_str().unwrap(), out.path().to_str().unwrap());
+    let mut build = super::ferrobase(&["build", "--app", app_text, "--data", data_text, "--out", out_text]);
     let output = super::guarded_output(&mut build);
     assert!(output.status.success(), "the build of {}: {}", app.display(), String::from_utf8_lossy(&output.stderr));
     out

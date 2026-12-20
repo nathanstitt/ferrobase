@@ -51,6 +51,7 @@ pub mod ota_command;
 pub mod package_command;
 mod package_secrets;
 pub mod package_settings;
+mod prebuilt_inputs;
 mod private_temp;
 pub mod push_command;
 pub mod push_http;
@@ -314,6 +315,18 @@ impl Settings {
             None => serve_settings::registry().map_err(anyhow::Error::new),
         }
     }
+}
+
+/// The public values of a web build (`FERROBASE_PUBLIC_*`) that `layers` give: of `serve`, the environment of the
+/// process, then its `.env` file; of an org of a shard (and of `ferrobase build --data`), the env file of the supervisor,
+/// then `<data>/.env`. The first source of a name wins, as for each key. The build also reads the `.env` files of the app.
+pub(crate) fn public_env(layers: &ferrobase_config::Layers) -> ferrobase_build::BuildEnv {
+    layers
+        .env
+        .names()
+        .filter(|(name, _)| name.starts_with(ferrobase_build::PUBLIC_PREFIX))
+        .filter_map(|(name, _)| layers.env.get(name).map(|(value, _)| (name.to_string(), value.to_string())))
+        .collect()
 }
 
 /// The `FERROBASE_` variables of the process environment. A variable of another program is not read, also when it is
@@ -694,7 +707,8 @@ impl std::fmt::Debug for TestSeams {
 /// restart the server. A cache that the build refuses (`cache_dir_invalid`: a file at its place, or a place inside the
 /// app's sources) does not stop the server: it is one log line at `warn` with the code and the reason, and the build
 /// runs with no cache. The build refuses it before it writes anything. What React Compiler did is one log line at
-/// `info`.
+/// `info`. `env` holds the public values of the build: [`public_env`] of the layers of the start (never the whole
+/// environment of the process).
 async fn build_web(
     app: &App,
     server_fields_modules: std::collections::BTreeMap<String, String>,
@@ -702,6 +716,7 @@ async fn build_web(
     minify: bool,
     source_maps: SourceMaps,
     cache: PathBuf,
+    env: ferrobase_build::BuildEnv,
 ) -> anyhow::Result<()> {
     let app_argument = app.dir.to_string_lossy().into_owned();
     let (server, _) = backend::build_server_bundle(app, &server_fields_modules, &app_argument).await;
@@ -718,7 +733,7 @@ async fn build_web(
         watch,
         minify,
         source_maps,
-        env: ferrobase_build::process_environment(),
+        env,
         server_fields_modules,
         app_argument,
         cache: Some(cache),
@@ -1489,6 +1504,12 @@ async fn start(
     let package_config = package_settings.config;
     // A directory that does not verify stops the start before anything is built: no fallback to a build. It loads after
     // the app: the bundle of the build must have the packages of the app (plan 4a-2, ruling 14).
+    // An org of a shard opens only a build of its own set (plan 9-1, ruling 2b): the inputs that `ferrobase build --data`
+    // wrote into `build.json` must be those of the set and the layers of the org now (`prebuilt_mismatch`).
+    if let (Some(dir), Some(_)) = (prebuilt, &supervisor) {
+        let roles = auth_inputs.settings.manager_roles.clone();
+        seed_run::off_the_workers(|| prebuilt_inputs::check(dir, &app, &roles))?;
+    }
     let prebuilt_build = match prebuilt {
         Some(dir) => Some(load_build(dir, &auth_inputs.settings, &app).await?),
         None => None,
@@ -1513,7 +1534,7 @@ async fn start(
             }
             let maps = if source_maps { SourceMaps::Served } else { SourceMaps::None };
             let fields_modules = types_command::fields_modules(&app)?;
-            let built = build_web(&app, fields_modules, &build, false, maps, data.join("cache")).await;
+            let built = build_web(&app, fields_modules, &build, false, maps, data.join("cache"), public_env(&package_layers)).await;
             if let Some(types_command::ServeTypes::NotWritten(error)) = &types {
                 let command = types_command::types_command_line(&app.dir);
                 if let Err(build_error) = built {
@@ -1985,6 +2006,7 @@ async fn start(
         rust,
         builds: std::sync::atomic::AtomicU64::new(0),
         auth: reload_settings,
+        public_env: public_env(&package_layers),
     });
     let target = Arc::new(reload::ServeTarget {
         live: Arc::downgrade(&live),
@@ -2211,6 +2233,7 @@ mod tests {
             false,
             super::SourceMaps::None,
             data.path().join("cache"),
+            ferrobase_build::BuildEnv::new(),
         )
         .await
         .unwrap();
