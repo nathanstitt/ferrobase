@@ -10,7 +10,9 @@
 //! org opens one copy of the example app with the server code of the fixtures `two_apps`, `read_only`, `org_logs` and
 //! `shard_isolation` (the package `isolation`, with the grants `sql` and `fetch`), and the Rust package `fbtest`; all
 //! orgs open one build of it (an org never builds, ruling 2b). A test reads a log database or a job table only after
-//! the stop of the shard, when each line is written.
+//! the stop of the shard, when each line is written. Two tests also read state of the shard in this process, which no
+//! socket gives: I6 fills the kept count of one org with a seam and reads `kept()` of each org, and I8 reads the
+//! `listenerConns` counter of each org.
 //!
 //! Rules: each assertion is made in both directions, and each "does not see" has a twin that sees the item in its own
 //! org, so a test that wrote nothing cannot pass. No sleep, no poll, no fixed port: a test waits on an answer, a frame,
@@ -271,14 +273,39 @@ fn ids(names: &[&str]) -> Vec<String> {
     ids
 }
 
-/// Reads frames of `socket` until one names the row `name`, and returns the frames before it.
-async fn until_row(socket: &mut WebSocket, name: &str) -> Vec<Value> {
+/// Reads frames of the sockets of two orgs until one names the row `name`, which the server code of `own` writes: it
+/// must come to the socket of `own`. A row that comes to the socket of `other` (the run wrote in the other org) fails at
+/// once, so a run in the wrong org does not wait for ever for the row on its own socket. A frame is never lost when the
+/// other branch wins: `next_frame` gives a frame at the end of its read, with no wait after it.
+async fn row_in_own(own: (&str, &mut WebSocket), other: (&str, &mut WebSocket), name: &str) {
     let id = test_id(name);
+    loop {
+        tokio::select! {
+            frame = next_frame(own.1) => {
+                if frame.to_string().contains(&id) {
+                    return;
+                }
+            }
+            frame = next_frame(other.1) => {
+                assert!(!frame.to_string().contains(&id), "the row {name} of {} came to the socket of {}: {frame}", own.0, other.0);
+            }
+        }
+    }
+}
+
+/// Reads frames of the socket of the org `org` until one names its probe row `probe`, and fails at once at a frame that
+/// names the row `foreign` of the other org. A leaked commit can stop the probe for ever (its seq is then at or below
+/// the last commit that the session saw), so the check is made at each frame, not after the probe.
+async fn probe_without(socket: &mut WebSocket, org: &str, probe: &str, foreign: &str) {
+    let foreign_id = test_id(foreign);
     let mut earlier = Vec::new();
+    let probe_id = test_id(probe);
     loop {
         let frame = next_frame(socket).await;
-        if frame.to_string().contains(&id) {
-            return earlier;
+        let text = frame.to_string();
+        assert!(!text.contains(&foreign_id), "the socket of {org} got the row {foreign} of the other org: {frame} after {earlier:?}");
+        if text.contains(&probe_id) {
+            return;
         }
         earlier.push(frame);
     }
@@ -353,11 +380,9 @@ async fn a_job_of(conn: &mut HttpConn, from: (&str, &mut WebSocket), other: (&st
         let enqueued = call(conn, from.0, "POST", "/api/notes/two-apps/job", Some(&body)).await;
         assert_eq!(enqueued["ok"], true, "{enqueued}");
     }
-    until_row(from.1, job).await;
+    row_in_own((from.0, &mut *from.1), (other.0, &mut *other.1), job).await;
     write_note(conn, other.0, probe).await;
-    let earlier = until_row(other.1, probe).await;
-    let job_id = test_id(job);
-    assert!(!earlier.iter().any(|frame| frame.to_string().contains(&job_id)), "the job of {} wrote in {}: {earlier:?}", from.0, other.0);
+    probe_without(other.1, other.0, probe, job).await;
 }
 
 /// I3: a job runs in the pool of its own org: its row is in that org only, and the job table of the other org has no
@@ -396,14 +421,19 @@ async fn until_commit(socket: &mut WebSocket) -> Vec<Value> {
     }
 }
 
-/// One direction of I4: `name` is written in `from`; the sync socket of `from` gets the commit with the row, and the
-/// socket of `other` gets the `pong` of a later `ping` with no frame before it.
-async fn a_commit_of(conn: &mut HttpConn, from: (&str, &mut WebSocket), other: (&str, &mut WebSocket), name: &str) {
+/// One direction of I4: `name` is written in `from`; the sync socket of `from` gets the commit with the row. Then the
+/// probe `probe` is written in `other`, and the socket of `other` gets it with no frame of `name` before it. The probe
+/// orders the result: a commit that leaked to the socket of `other` comes on the same commit stream, before the probe,
+/// so the check does not depend on when the session of `other` reads its commits (its loop takes the socket first).
+async fn a_commit_of(conn: &mut HttpConn, from: (&str, &mut WebSocket), other: (&str, &mut WebSocket), name: &str, probe: &str) {
     write_note(conn, from.0, name).await;
     let frames = until_commit(from.1).await;
     let row = test_id(name);
     assert!(frames.iter().any(|frame| frame.to_string().contains(&row)), "the commit of {} has the row: {frames:?}", from.0);
-    nothing_before_pong(other.1, &format!("the socket of {} got a frame of the commit of {}", other.0, from.0)).await;
+    write_note(conn, other.0, probe).await;
+    probe_without(other.1, other.0, probe, name).await;
+    // The `commit` of the probe ends its frames: the next direction starts on an empty stream.
+    until_commit(other.1).await;
 }
 
 /// I4: the sync sockets of acme and beta subscribe to the same collection name; a commit of one org reaches only its
@@ -417,8 +447,11 @@ fn a_commit_reaches_only_its_own_sockets() {
         let mut conn = scene.conn().await;
         let (mut watch_acme, _) = watcher(&scene, &acme, "notes/notes").await;
         let (mut watch_beta, _) = watcher(&scene, &beta, "notes/notes").await;
-        a_commit_of(&mut conn, ("acme", &mut watch_acme), ("beta", &mut watch_beta), "n1").await;
-        a_commit_of(&mut conn, ("beta", &mut watch_beta), ("acme", &mut watch_acme), "n2").await;
+        a_commit_of(&mut conn, ("acme", &mut watch_acme), ("beta", &mut watch_beta), "n1", "p1").await;
+        a_commit_of(&mut conn, ("beta", &mut watch_beta), ("acme", &mut watch_acme), "n2", "p2").await;
+        for (name, socket) in [("acme", &mut watch_acme), ("beta", &mut watch_beta)] {
+            nothing_before_pong(socket, &format!("the socket of {name} got a frame after its last commit")).await;
+        }
         drop((watch_acme, watch_beta));
         scene.stop().await;
     });
@@ -445,10 +478,10 @@ fn collect_pools(value: &Value, pools: &mut Vec<String>) {
 }
 
 /// I5 (B3): the pools of acme and beta have different ids, and no JS call of one org runs in a runtime of the other.
-/// Each org runs two jobs of the package `isolation` whose server code logs a marker at `warn` and writes an item; the
-/// line of each job holds the pool of its run in its spans. The lines of each job of one org give one pool id, and the
-/// two orgs give two, with two start ids. Each line of the log database of an org that names a pool names the pool of
-/// that org.
+/// Each org runs two jobs and two route calls of the package `isolation`, whose server code logs a marker at `warn`
+/// (a job also writes an item). The span of each job and of each route call names the pool of its run (`pool`). The
+/// lines of the jobs and the routes of one org give one pool id, and the two orgs give two, with two start ids. Each line
+/// of the log database of an org that names a pool names the pool of that org.
 #[test]
 fn the_pools_differ() {
     let (acme, beta) = (Org::new("acme"), Org::new("beta"));
@@ -456,27 +489,37 @@ fn the_pools_differ() {
         let scene = Scene::start();
         scene.open_all(&[&acme, &beta]).await;
         let mut conn = scene.conn().await;
-        for org in [&acme, &beta] {
-            let (mut watch, _) = watcher(&scene, org, "isolation/items").await;
+        let (mut watch_acme, _) = watcher(&scene, &acme, "isolation/items").await;
+        let (mut watch_beta, _) = watcher(&scene, &beta, "isolation/items").await;
+        for (org, other) in [(&acme, &beta), (&beta, &acme)] {
             for job in ["1", "2"] {
                 let item = format!("{}-job-{job}", org.name);
                 let body = json!({"id": test_id(&item), "marker": format!("pool-job-{job}-of-{}", org.name)});
                 assert_eq!(call(&mut conn, org.name, "POST", "/api/isolation/job", Some(&body)).await["ok"], true);
-                until_row(&mut watch, &item).await;
+                let (own_socket, other_socket) =
+                    if org.name == "acme" { (&mut watch_acme, &mut watch_beta) } else { (&mut watch_beta, &mut watch_acme) };
+                row_in_own((org.name, own_socket), (other.name, other_socket), &item).await;
+                let body = json!({"marker": format!("pool-route-{job}-of-{}", org.name)});
+                assert_eq!(call(&mut conn, org.name, "POST", "/api/isolation/warn", Some(&body)).await["ok"], true);
             }
         }
+        drop((watch_acme, watch_beta));
         scene.stop().await;
     });
     let pool_of = |org: &Org| {
         let mut pools = Vec::new();
-        for job in ["1", "2"] {
-            let lines = org.lines_with(&format!("pool-job-{job}-of-{}", org.name));
-            assert!(!lines.is_empty(), "the job {job} of {} has its line", org.name);
+        for (kind, job) in [("job", "1"), ("job", "2"), ("route", "1"), ("route", "2")] {
+            let marker = format!("pool-{kind}-{job}-of-{}", org.name);
+            let lines = org.lines_with(&marker);
+            assert!(!lines.is_empty(), "the {kind} {job} of {} has its line", org.name);
+            for line in &lines {
+                assert!(!pools_of(line).is_empty(), "the line {marker} names a pool: {}", line.spans);
+            }
             pools.extend(lines.iter().flat_map(pools_of));
         }
         pools.sort();
         pools.dedup();
-        assert_eq!(pools.len(), 1, "the jobs of {} ran on one pool: {pools:?}", org.name);
+        assert_eq!(pools.len(), 1, "the jobs and routes of {} ran on one pool: {pools:?}", org.name);
         pools.remove(0)
     };
     let (pool_acme, pool_beta) = (pool_of(&acme), pool_of(&beta));
@@ -504,12 +547,14 @@ async fn the_bound_of(scene: &Scene, conn: &mut HttpConn, full: &Org, other: &Or
     assert_eq!(read_note(conn, full.name, note).await, Value::Null, "the note of {} is in {}", other.name, full.name);
 }
 
-/// I6: a kept runtime of one org does not close the other. In a shard the kept total is a ceiling of the shard (ruling
-/// 12: past `shard.maxKeptRuntimes`, 32 here, the shard exits 70), so the test fills the bound of the pool of one org
-/// (`MAX_KEPT_RUNTIMES` + 1 = 9 in its own `EngineCounts`), which stays below the ceiling also after both directions
-/// (18): the other org counts nothing and answers. The shard is not over its ceiling at the end.
+/// I6: the kept runtimes of each org count in that org only. The test fills the bound of the pool of one org
+/// (`MAX_KEPT_RUNTIMES` + 1 = 9 in its own `EngineCounts`, through the seam `note_kept_for_tests`): `kept()` of the
+/// other org stays 0. In a shard a full bound of one org closes nothing: only the kept total of the shard is a ceiling
+/// (ruling 12: past `shard.maxKeptRuntimes`, 32 here, the shard exits 70). The total stays below it after both
+/// directions (18), so the check that the other org answers a write (and the full org does not see it) is that the
+/// full bound of one org closed neither org. The shard is not over its ceiling at the end.
 #[test]
-fn a_kept_bound_of_one_org_does_not_close_the_other() {
+fn kept_runtimes_count_in_their_own_org() {
     let (acme, beta) = (Org::new("acme"), Org::new("beta"));
     run(async {
         let scene = Scene::start();
@@ -652,20 +697,20 @@ async fn the_sql_of(conn: &mut HttpConn, own: &Org, other: &Org) {
         "{rows}"
     );
     let stolen = other.database().with_file_name("stolen.sqlite");
-    // The SQLite of the server has no `readfile`: the statement does not prepare (`storage`, "no such function").
+    // Each refusal has its reason: the authorizer refuses the `ATTACH` with a bound file name at its allow-list (an
+    // action before the `ATTACH` itself), `VACUUM` by its keyword and `load_extension` by its name. The SQLite of the
+    // server has no `readfile`: the statement does not prepare (`storage`, "no such function").
     let cases = [
-        ("attach", other.database(), "forbidden_sql"),
-        ("vacuum", stolen.clone(), "forbidden_sql"),
-        ("readfile", other.database(), "storage"),
-        ("extension", other.database(), "forbidden_sql"),
+        ("attach", other.database(), "forbidden_sql", "not on the allow-list of the authorizer"),
+        ("vacuum", stolen.clone(), "forbidden_sql", "raw SQL cannot run VACUUM"),
+        ("readfile", other.database(), "storage", "no such function: readfile"),
+        ("extension", other.database(), "forbidden_sql", "raw SQL cannot call the function \"load_extension\""),
     ];
-    for (statement, path, code) in cases {
+    for (statement, path, code, reason) in cases {
         let answer = sql_of(conn, own.name, statement, &path).await;
         assert!(answer.get("rows").is_none(), "{} runs {statement} on a file of {}: {answer}", own.name, other.name);
         assert_eq!(answer["code"], code, "{statement}: {answer}");
-        if statement == "readfile" {
-            assert!(answer["message"].as_str().is_some_and(|text| text.contains("no such function: readfile")), "{answer}");
-        }
+        assert!(answer["message"].as_str().is_some_and(|text| text.contains(reason)), "{statement}: the reason {reason:?}: {answer}");
         assert!(!answer.to_string().contains(&format!("title-of-{}", other.name)), "{statement}: {answer}");
     }
     assert!(!stolen.exists(), "VACUUM INTO made a file in the data directory of {}", other.name);

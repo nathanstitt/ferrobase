@@ -739,6 +739,12 @@ impl Place {
         self.generation.build_id()
     }
 
+    /// The key of the pool of the place, for the `pool` field of the span of its call (plan 9-1, Task 10: each log line
+    /// of a call names the pool that ran it). `None` after the drop of the pool began.
+    pub(crate) fn pool_key(&self) -> Option<crate::PoolKey> {
+        self.shared.pool.get().and_then(Weak::upgrade).map(|pool| pool.key())
+    }
+
     /// The number of the generation of the place.
     pub(crate) fn generation(&self) -> &Arc<Generation> {
         &self.generation

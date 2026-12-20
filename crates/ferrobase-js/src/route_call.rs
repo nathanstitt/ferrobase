@@ -556,8 +556,7 @@ impl Pool {
         let Some(package) = place.registrations().package_of(entry.index).cloned() else {
             return busy("server_error", "the route has no package in the table of its generation");
         };
-        let span =
-            route_span(&package, &method, entry.pattern.text(), &request_id, user.as_ref().map(|user| user.id.as_str()), place.build_id());
+        let span = route_span(&package, &method, entry.pattern.text(), &request_id, user.as_ref().map(|user| user.id.as_str()), &place);
         let input = json!({
             "request": { "method": method, "url": url, "headers": headers, "body": body.as_ref().map(|_| 1) },
             "params": matched.params,

@@ -332,7 +332,7 @@ impl Pool {
         let user = identity.user.clone();
         let mark = identity.mark.clone();
         let input = json!({ "user": { "id": user.id.as_str(), "role": user.role }, "key": key });
-        let span = route_span(&package, "CHANNEL", name, &request_id, Some(user.id.as_str()), place.build_id());
+        let span = route_span(&package, "CHANNEL", name, &request_id, Some(user.id.as_str()), &place);
         // The record of the run: a recheck of `ctx.db` that finds the user gone marks it, as for a function call.
         let record = Arc::new(CallSeq::new());
         let call = TopCall {

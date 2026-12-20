@@ -242,7 +242,7 @@ impl Pool {
             "call": { "id": call_id },
         });
         let name = entry.full_name();
-        let span = route_span(&entry.package, "RPC", &name, &request_id, Some(user.id.as_str()), place.build_id());
+        let span = route_span(&entry.package, "RPC", &name, &request_id, Some(user.id.as_str()), &place);
         let seq = Arc::new(CallSeq::new());
         let call = TopCall {
             target: TopTarget::Rpc { entry },
