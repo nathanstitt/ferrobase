@@ -413,6 +413,44 @@ impl fmt::Debug for Auth {
     }
 }
 
+/// The start check of the owner role (plan mail-1b, ruling R23): when accepted users exist (`invite::active`) and none
+/// of them holds the explicit owner role `role` and is enabled, one error event `owner_role_unheld`. A rename of the
+/// role in the settings can leave the org with no owner, and the last-owner rule then guards nobody. The start does not
+/// stop: an operator fixes the roles with the CLI. The event names the setting and the role, never a user.
+///
+/// # Errors
+///
+/// `storage` when the users cannot be read.
+fn warn_unheld_owner_role(db: &Database, role: &str) -> AuthResult<()> {
+    let role_value = role.to_string();
+    let unheld: bool = db
+        .auth_read(move |conn| {
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM users AS u WHERE \
+                   EXISTS (SELECT 1 FROM _credentials AS c WHERE c.user = u.id \
+                     AND (c.password IS NOT NULL OR c.lost_method_at IS NOT NULL)) \
+                   OR EXISTS (SELECT 1 FROM _oauth_identities AS i WHERE i.user = u.id)) \
+                 AND NOT EXISTS (SELECT 1 FROM users AS u WHERE u.role = ?1 AND u.disabled = 0 \
+                   AND (EXISTS (SELECT 1 FROM _credentials AS c WHERE c.user = u.id \
+                     AND (c.password IS NOT NULL OR c.lost_method_at IS NOT NULL)) \
+                   OR EXISTS (SELECT 1 FROM _oauth_identities AS i WHERE i.user = u.id)))",
+                [role_value],
+                |row| row.get(0),
+            )
+        })
+        .map_err(|error| AuthError::storage(format!("the owner role cannot be checked: {error}")))?;
+    if unheld {
+        tracing::error!(
+            event = "owner_role_unheld",
+            setting = "auth.firstRole",
+            role = %role,
+            "owner_role_unheld: no accepted, enabled user has the owner role of auth.firstRole; give the role to a user \
+             with `ferrobase auth set-role`, or set auth.firstRole to the role of the owners"
+        );
+    }
+    Ok(())
+}
+
 impl Auth {
     /// The auth service of `parts`. Call it after `schema::install`, before the server listens.
     ///
@@ -441,6 +479,9 @@ impl Auth {
         master.check(&db, &package_wrapped)?;
         // The last-owner triggers read the owner role of these settings (plan mail-1b, rulings R19, R20).
         db.set_owner_role(settings.owner_role.clone());
+        if let Some(role) = &settings.owner_role {
+            warn_unheld_owner_role(&db, role)?;
+        }
         let clock: Arc<dyn Clock> = timer.clone();
         let keys = SigningKeys::load(&db, &master, clock)?;
         let hasher = Hasher::new(&settings)?;

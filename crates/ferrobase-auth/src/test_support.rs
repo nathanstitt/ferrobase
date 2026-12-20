@@ -326,6 +326,14 @@ impl StoppedAuth {
         self.dir.path()
     }
 
+    /// The next start has the settings of `patch` in place of the old ones: an operator who edits the settings and
+    /// starts the server again.
+    #[must_use]
+    pub fn with_settings(mut self, patch: SettingsPatch) -> StoppedAuth {
+        self.patch = Box::new(patch);
+        self
+    }
+
     /// The next start reads the master key from `FERROBASE_SECRET_KEY` with this value.
     #[must_use]
     pub fn with_env_key(mut self, key: &str) -> StoppedAuth {
