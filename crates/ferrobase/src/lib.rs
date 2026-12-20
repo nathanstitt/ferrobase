@@ -139,6 +139,11 @@ impl StartRefusal {
     }
 }
 
+/// An `invalid_config` [`StartRefusal`] with `message`, as an error.
+pub(crate) fn invalid_config(message: impl Into<String>) -> anyhow::Error {
+    StartRefusal::new("invalid_config", message).into()
+}
+
 /// How long the database keeps tombstones and write keys (`--tombstone-retention-days`,
 /// `--write-key-retention-days`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

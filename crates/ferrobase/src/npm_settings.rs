@@ -3,7 +3,7 @@
 //! the stored secrets), is a `Zeroizing<String>`, and is never in a message, a `Debug` text or a log line.
 use std::fmt;
 
-use anyhow::{anyhow, bail};
+use anyhow::anyhow;
 use ferrobase_config::{KeySpec, Layers, Level, Place, Raw, Registry};
 use ferrobase_packages::npm::{NpmError, RegistrySettings, UnpackLimits};
 use ipnet::IpNet;
@@ -77,7 +77,7 @@ impl NpmSettings {
     /// and never a token), `npm_registry_not_tls`.
     pub fn resolve(layers: &Layers, registry: &Registry, secrets: NpmSecrets, allow: Vec<IpNet>) -> anyhow::Result<NpmSettings> {
         let max_mb = whole(layers, registry, "packages.maxUnpackedMb", 1, MAX_UNPACKED_MB)
-            .map_err(|error| anyhow!("invalid_config: {error:#}"))?
+            .map_err(|error| crate::invalid_config(format!("{error:#}")))?
             .map_or(DEFAULT_MAX_UNPACKED_MB, |(value, _)| value);
         let max_bytes = max_mb.saturating_mul(1024 * 1024);
         let (default, source) = match scalar(layers, registry, "packages.npmRegistry")? {
@@ -91,7 +91,10 @@ impl NpmSettings {
         for (item, from) in scope_items(layers, registry)? {
             let Some((scope, url)) = item.split_once('=').filter(|(scope, _)| scope.trim().starts_with('@')) else {
                 let name = item.split('=').next().unwrap_or_default();
-                bail!("invalid_config: the setting packages.npmScopes ({from}): \"{}\" is not @<scope>=<registry URL>", clipped(name));
+                return Err(crate::invalid_config(format!(
+                    "the setting packages.npmScopes ({from}): \"{}\" is not @<scope>=<registry URL>",
+                    clipped(name)
+                )));
             };
             settings = settings
                 .with_scope(scope.trim(), url.trim())
@@ -101,23 +104,32 @@ impl NpmSettings {
         for (index, item) in secrets.host_tokens.iter().enumerate() {
             // An item without `=` can be a bare token: nothing of it is printed.
             let Some((host, token)) = item.split_once('=') else {
-                bail!(
-                    "invalid_config: the setting packages.npmTokens: item {} is not <host>=<token> (the items of an env value are \
-                     separated by commas, so a token must not hold a comma)",
+                return Err(crate::invalid_config(format!(
+                    "the setting packages.npmTokens: item {} is not <host>=<token> (the items of an env value are separated by \
+                     commas, so a token must not hold a comma)",
                     index + 1
-                );
+                )));
             };
             if token.is_empty() {
-                bail!("invalid_config: the setting packages.npmTokens: the item of \"{}\" has no token", clipped(host));
+                return Err(crate::invalid_config(format!(
+                    "the setting packages.npmTokens: the item of \"{}\" has no token",
+                    clipped(host)
+                )));
             }
             if token.contains(char::is_control) {
-                bail!("invalid_config: the setting packages.npmTokens: the token of \"{}\" holds a control character", clipped(host));
+                return Err(crate::invalid_config(format!(
+                    "the setting packages.npmTokens: the token of \"{}\" holds a control character",
+                    clipped(host)
+                )));
             }
             // The one key that the secret store uses: `h` and `h:443` are one host.
             if let Some(key) = ferrobase_packages::npm::host_token_key(host)
                 && !hosts.insert(key.clone())
             {
-                bail!("invalid_config: the setting packages.npmTokens: the host \"{}\" is given twice", clipped(&key));
+                return Err(crate::invalid_config(format!(
+                    "the setting packages.npmTokens: the host \"{}\" is given twice",
+                    clipped(&key)
+                )));
             }
             settings = settings
                 .with_host_token(host.trim(), Zeroizing::new(token.to_string()))
@@ -131,7 +143,9 @@ impl NpmSettings {
 fn scope_items(layers: &Layers, registry: &Registry) -> anyhow::Result<Vec<(String, String)>> {
     let key = "packages.npmScopes";
     let Some((raw, source)) = layers.raw(registry, key) else { return Ok(Vec::new()) };
-    let Raw::Texts(texts) = raw else { bail!("invalid_config: the setting {key} ({}): must be a list of texts", source.describe(key)) };
+    let Raw::Texts(texts) = raw else {
+        return Err(crate::invalid_config(format!("the setting {key} ({}): must be a list of texts", source.describe(key))));
+    };
     let from = source.describe(key);
     Ok(texts
         .iter()
@@ -154,6 +168,10 @@ fn as_invalid_config(error: NpmError) -> NpmError {
 
 /// A refusal with the code of `error`, the key and the source.
 fn refusal(error: &NpmError, key: &str, source: &str) -> anyhow::Error {
+    // `invalid_config` is a refusal of the settings, which a shard reads by its type.
+    if error.code == "invalid_config" {
+        return crate::invalid_config(format!("the setting {key} ({source}): {}", error.message));
+    }
     anyhow!("{}: the setting {key} ({source}): {}", error.code, error.message)
 }
 

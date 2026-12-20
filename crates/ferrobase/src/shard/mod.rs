@@ -646,7 +646,7 @@ impl Inner {
         let tally = Arc::new(KeptTally { counts: Arc::clone(&counts), seen: AtomicUsize::new(0), total: Arc::clone(&inner.kept_total) });
         // A worker of the shard: detached, so that its lines are of the shard, not of the org.
         let watcher = ferrobase_log::spawn_detached(Inner::watch_kept(Arc::clone(&inner), Arc::clone(&tally)));
-        let Opened { instance, .. } = match inner.open_instance(&request, Arc::clone(&counts)).await {
+        let Opened { instance, .. } = match inner.open_instance(&request, &data, Arc::clone(&counts)).await {
             Ok(opened) => opened,
             Err(error) => {
                 watcher.abort();
@@ -676,13 +676,14 @@ impl Inner {
         Ok(())
     }
 
-    /// Opens the `Instance` of `request` with `Supervised`: the `set` of the request with the sizes of the shard above
-    /// it, and the log routes of the shard.
-    async fn open_instance(&self, request: &OpenRequest, counts: Arc<EngineCounts>) -> anyhow::Result<Opened> {
+    /// Opens the `Instance` of `request` with `Supervised` on `data`, the canonical data directory that the checks of the
+    /// open used (a link made after the checks cannot send the boot to another directory): the `set` of the request with
+    /// the sizes of the shard above it, and the log routes of the shard.
+    async fn open_instance(&self, request: &OpenRequest, data: &Path, counts: Arc<EngineCounts>) -> anyhow::Result<Opened> {
         let layers = OrgLayers::new(request.set.clone(), request.env_file.clone()).with_sizes(&self.settings.org);
         let spec = InstanceSpec {
             app_dir: &request.app_dir,
-            data: &request.data,
+            data,
             prebuilt: Some(&request.prebuilt),
             source_maps: false,
             settings: Settings::default(),
@@ -743,19 +744,27 @@ impl Drop for LeaveOpening<'_> {
     }
 }
 
-/// The path `path` with each link resolved: the path itself when it exists, else its parent resolved and its last
-/// part (a data directory that the open makes).
+/// The path `path` with each link resolved: its nearest ancestor that exists (or the path itself), resolved, and the
+/// parts below it that do not exist yet (a data directory that the open makes, at any depth).
 ///
 /// # Errors
 ///
-/// `invalid_request` when neither the path nor its parent can be resolved.
+/// `invalid_request` when no ancestor can be resolved, or when a missing part is not a plain name (`..`).
 fn canonical(path: &Path) -> Result<PathBuf, ShardError> {
-    if let Ok(found) = std::fs::canonicalize(path) {
-        return Ok(found);
+    let mut missing = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(found) = std::fs::canonicalize(at) {
+            return Ok(missing.iter().rev().fold(found, |found, part| found.join(part)));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name);
+                at = parent;
+            }
+            _ => return Err(ShardError::invalid_request(format!("the path {} cannot be resolved", path.display()))),
+        }
     }
-    let resolved =
-        path.parent().zip(path.file_name()).and_then(|(parent, name)| std::fs::canonicalize(parent).ok().map(|parent| parent.join(name)));
-    resolved.ok_or_else(|| ShardError::invalid_request(format!("the path {} cannot be resolved", path.display())))
 }
 
 /// The memory that the orgs of `table` count, open and opening, in MiB.
@@ -1065,6 +1074,17 @@ mod tests {
         other.note_kept_for_tests();
         tally.flush();
         assert_eq!(total.load(Ordering::SeqCst), 2, "the runtimes of an org that left stay counted");
+    }
+
+    /// G2 of the re-review: a missing path resolves through its nearest ancestor that exists, at any depth; a missing
+    /// `..` is refused.
+    #[test]
+    fn a_missing_path_resolves_through_its_nearest_ancestor() {
+        let root = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(root.path()).unwrap();
+        assert_eq!(canonical(&root.path().join("a/b/c")), Ok(real.join("a/b/c")));
+        assert_eq!(canonical(root.path()), Ok(real.clone()));
+        assert_eq!(canonical(&root.path().join("a/..")).map_err(|error| error.code), Err(ShardCode::InvalidRequest));
     }
 
     /// Minor 2 of the review: a data directory that is, holds or is inside another is nested; a sibling is not.

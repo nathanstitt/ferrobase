@@ -629,6 +629,27 @@ fn the_open_refuses_a_bad_body_and_a_nested_data_directory() {
     assert_eq!(shard.org_names(), ["acme"]);
 }
 
+/// G1 and G2 of the re-review: a setting of the supervisor that its key refuses is `invalid_config` (400), not
+/// `open_failed`, so that the supervisor does not take it for a fault of the shard. The twin, and G2: the same org with
+/// valid settings opens on a data directory two levels below the first one that does not exist yet.
+#[test]
+fn a_bad_setting_is_invalid_config_and_a_deep_new_data_directory_opens() {
+    let shard = ShardChild::start(&[]);
+    let root = private_dir();
+    let acme = Org::on("acme", private_dir());
+    let mut body = acme.body();
+    body["data"] = json!(root.path().join("new/acme"));
+    let mut bad = body.clone();
+    // A bind that does not parse: `listener_settings::parse_binds` refuses it before the database opens.
+    bad["set"]["listeners.bind"] = json!("no-such-form");
+    let (status, answer) = shard.request("POST", "/shard/open", Some(&bad));
+    assert_eq!((status, code_of(&answer)), (400, "invalid_config"), "{answer}");
+    let (status, answer) = shard.request("POST", "/shard/open", Some(&body));
+    assert_eq!((status, answer), (200, json!({"opened": true})), "{}", shard.stderr.text());
+    assert!(root.path().join("new/acme/lock").is_file(), "the boot made the data directory");
+    assert_eq!(shard.org_names(), ["acme"]);
+}
+
 /// `POST /shard/open` with the raw body `body`.
 fn raw_open(shard: &ShardChild, body: &str) -> (u16, Value) {
     let mut stream = UnixStream::connect(&shard.paths[0]).unwrap();

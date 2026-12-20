@@ -33,7 +33,7 @@ pub fn seed_start_of(layers: &Layers, registry: &Registry) -> anyhow::Result<See
     match text.as_str() {
         "fixed" => Ok(SeedStart::Fixed),
         "today" => Ok(SeedStart::Today),
-        _ => Err(anyhow!("invalid_config: the setting seed.clock ({}): must be fixed or today", source.describe("seed.clock"))),
+        _ => Err(crate::invalid_config(format!("the setting seed.clock ({}): must be fixed or today", source.describe("seed.clock")))),
     }
 }
 
@@ -68,7 +68,7 @@ pub fn seed_limit_of(flag: Option<u64>, layers: &Layers, registry: &Registry) ->
     };
     match value {
         Some(ms) if (1..=MAX_LIMIT_MS).contains(&ms) => Ok(Duration::from_millis(ms)),
-        _ => Err(anyhow!("invalid_config: the seed limit ({from}) must be a whole number of ms from 1 to {MAX_LIMIT_MS}")),
+        _ => Err(crate::invalid_config(format!("the seed limit ({from}) must be a whole number of ms from 1 to {MAX_LIMIT_MS}"))),
     }
 }
 
@@ -79,7 +79,7 @@ fn text_of(layers: &Layers, registry: &Registry, key: &str) -> anyhow::Result<Op
         Some((Raw::Json(serde_json::Value::String(text)), source)) => Ok(Some((text, source))),
         Some((Raw::Json(serde_json::Value::Number(number)), source)) => Ok(Some((number.to_string(), source))),
         Some((Raw::Json(_), source)) => {
-            Err(anyhow!("invalid_config: the setting {key} ({}): must be a text or a number", source.describe(key)))
+            Err(crate::invalid_config(format!("the setting {key} ({}): must be a text or a number", source.describe(key))))
         }
         _ => scalar(layers, registry, key),
     }
