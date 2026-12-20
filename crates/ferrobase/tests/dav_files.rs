@@ -487,6 +487,10 @@ fn mkcol_rules() {
     assert_eq!(client.send("MKCOL", &format!("{}/Nope/x/", docs(&dav)), &[], b"").status, 409);
     let answer = client.send("MKCOL", &format!("{}/Body/", docs(&dav)), &[("Content-Type", "text/plain")], b"hello");
     assert_eq!(answer.status, 415, "{}", shown(&answer));
+    // Fix round 1, M4: a body over `maxXmlBytes` (1 MiB by default) is 413.
+    let large = vec![b' '; 1024 * 1024 + 1];
+    let answer = client.send("MKCOL", &format!("{}/Large/", docs(&dav)), &[("Content-Type", "application/xml")], &large);
+    assert_eq!(answer.status, 413, "{}", shown(&answer));
     let extended = |kind: &str| {
         format!(
             r#"<?xml version="1.0" encoding="utf-8"?><D:mkcol xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:set><D:prop><D:resourcetype><D:collection/>{kind}</D:resourcetype></D:prop></D:set></D:mkcol>"#
@@ -560,4 +564,178 @@ fn duplicate_names_are_shown_apart() {
     assert!(answer.xml().contains("dav_name_shown"), "{}", shown(&answer));
     assert_eq!(client.send("MKCOL", &format!("{folder}/{shown_name}/"), &[], b"").status, 409);
     assert_eq!(get(&client, &format!("{folder}/{shown_name}"), &[]).body, second_bytes, "the refused PUT writes nothing");
+}
+
+/// The start of the `update` hook of the example, which fix round 1 (I1) extends in a copy: the hook refuses the mark of
+/// `locked.txt` (a rule of the app), and the mark of `killer.txt` deletes `victim.txt` in its transaction (a row that is
+/// gone when the walk writes it).
+const UPDATE_HOOK: &str = "hooks.before('drive/items', 'update', async ({ record, old, db }) => {\n    record.updated = Date.now()";
+
+/// The lines that fix round 1 adds at the start of [`UPDATE_HOOK`].
+const UPDATE_HOOK_ADDED: &str = "\n    const trashed = old.trashed_at == null && record.trashed_at != null\n\
+    if (trashed && record.name === 'locked.txt') throw reject('locked', 'this row stays')\n\
+    if (trashed && record.name === 'killer.txt') {\n\
+        for (const victim of await db.find('drive/items', { where: eq(item.name, 'victim.txt') })) await db.delete('drive/items', victim.id)\n\
+    }";
+
+/// Fix round 1, I1 (the coordinator ruling): a walk below a deleted folder goes on past a row that the app refuses and
+/// past a row that is gone. A folder holds 8 rows: `locked.txt` (the app's hook refuses its mark), `killer.txt` (its
+/// mark deletes `victim.txt`, which comes after it in id order, so the walk finds it gone), and 5 other files. Each other
+/// row gets the folder's mark; `locked.txt` stays unmarked; the log has one `dav_walk_row_failed` line for it (with its
+/// id and the code, and no value of the row) and one `dav_walk_done` line with `failed` 1.
+#[test]
+fn a_refused_and_a_gone_row_do_not_stop_the_walk() {
+    let (dav, log) = DavApp::start_logged(|app| {
+        without_the_drive_job(app);
+        replace_in(app, "packages/drive/server/index.ts", UPDATE_HOOK, &format!("{UPDATE_HOOK}{UPDATE_HOOK_ADDED}"));
+    });
+    let ann = dav.seeded.ann.clone();
+    let folder = test_id("walk-f");
+    let pair = [test_id("walk-k1"), test_id("walk-k2")];
+    let (killer, victim) = if pair[0] < pair[1] { (pair[0].clone(), pair[1].clone()) } else { (pair[1].clone(), pair[0].clone()) };
+    let row = |id: &str, name: &str| json!({ "id": id, "name": name, "is_folder": false, "owner": ann, "parent": folder });
+    let mut rows = vec![json!({ "id": folder, "name": "walk-f", "is_folder": true, "owner": ann, "parent": null })];
+    rows.extend([row(&test_id("walk-l"), "locked.txt"), row(&killer, "killer.txt"), row(&victim, "victim.txt")]);
+    let others: Vec<String> = (0..5).map(|index| test_id(&format!("walk-o{index}"))).collect();
+    rows.extend(others.iter().enumerate().map(|(index, id)| row(id, &format!("other-{index}.txt"))));
+    insert_rows(&dav, &ann, rows);
+
+    let answer = dav.client(ANN).send("DELETE", &format!("/dav/files/{ann}/drive/walk-f/"), &[], b"");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    let marked: Vec<String> = others.iter().cloned().chain([killer.clone()]).collect();
+    let marks = marks_when(&dav, |marks| {
+        let mark = marks.get(&folder);
+        mark.is_some_and(Value::is_i64) && marked.iter().all(|id| marks.get(id) == mark) && !marks.contains_key(&victim)
+    });
+    assert_eq!(marks[&test_id("walk-l")], Value::Null, "the refused row stays unmarked");
+
+    let lines = log.stop(dav);
+    let failed: Vec<&Value> = lines.iter().filter(|line| line["fields"]["event"] == "dav_walk_row_failed").collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["fields"]["row"], Value::from(test_id("walk-l")), "{}", failed[0]);
+    assert_eq!(failed[0]["fields"]["code"], "locked", "{}", failed[0]);
+    assert!(!failed[0].to_string().contains("locked.txt"), "no value of the row: {}", failed[0]);
+    let faults: Vec<&Value> = lines.iter().filter(|line| line["fields"]["event"] == "dav_walk_fault").collect();
+    assert!(faults.is_empty(), "a refused or a gone row is no fault of the server: {faults:?}");
+    let done: Vec<&Value> = lines.iter().filter(|line| line["fields"]["event"] == "dav_walk_done").collect();
+    assert_eq!(done.len(), 1, "the walk ends: {done:?}");
+    assert_eq!(done[0]["fields"]["failed"], 1, "{}", done[0]);
+}
+
+/// A `PROPPATCH` that sets the dead property `X:color` of `path` to `value`; it must pass.
+fn set_color(client: &DavClient, path: &str, value: &str) {
+    let body = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:x"><D:set><D:prop><X:color>{value}</X:color></D:prop></D:set></D:propertyupdate>"#
+    );
+    let answer = client.send("PROPPATCH", path, &[("Content-Type", "application/xml")], body.as_bytes());
+    assert!(answer.status == 207 && answer.xml().contains("HTTP/1.1 200"), "{}", shown(&answer));
+}
+
+/// True when `path` has the dead property `X:color` for `client`.
+fn has_color(client: &DavClient, path: &str) -> bool {
+    let body =
+        r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><X:color xmlns:X="urn:x"/></D:prop></D:propfind>"#;
+    let answer = client.send("PROPFIND", path, &[("Depth", "0"), ("Content-Type", "application/xml")], body.as_bytes());
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    answer.xml().contains("<color xmlns=\"urn:x\">")
+}
+
+/// Fix round 1, M2 (the coordinator ruling: the `_dav_props` rows of each marked row go): on a copy with no `drive-mark`
+/// job, Ann's dead properties on `c.pdf`, on `Shared` and on `a.txt` (below it) are gone after her DELETE of `c.pdf` and
+/// of `Shared/` (the request and the walk), when the rows come back through the web app. The twin: a property that Ann
+/// sets on `b.txt` after it comes back stays.
+#[test]
+fn a_delete_removes_the_dead_properties() {
+    let dav = DavApp::start_edited(without_the_drive_job, &[]);
+    let seeded = &dav.seeded;
+    let client = dav.client(ANN);
+    let shared = format!("{}/Shared", docs(&dav));
+    for path in [format!("{shared}/c.pdf"), format!("{shared}/"), format!("{shared}/a.txt"), format!("{shared}/b.txt")] {
+        set_color(&client, &path, "red");
+    }
+    assert_eq!(client.send("DELETE", &format!("{shared}/c.pdf"), &[], b"").status, 204);
+    assert_eq!(client.send("DELETE", &format!("{shared}/"), &[], b"").status, 204);
+    let (a_txt, b_txt, c_pdf) = (seeded_row("a.txt"), seeded_row("b.txt"), seeded_row("c.pdf"));
+    marks_when(&dav, |marks| marks.get(&a_txt).is_some_and(Value::is_i64) && marks.get(&b_txt).is_some_and(Value::is_i64));
+    for id in [&seeded.shared_folder, &a_txt, &c_pdf, &b_txt] {
+        ann_sets(&dav, id, "trashed_at", Value::Null);
+    }
+    assert!(!has_color(&client, &format!("{shared}/c.pdf")), "the DELETE of a file removes its properties");
+    assert!(!has_color(&client, &format!("{shared}/")), "the DELETE of a folder removes its properties");
+    assert!(!has_color(&client, &format!("{shared}/a.txt")), "the walk removes the properties of a row below");
+    set_color(&client, &format!("{shared}/b.txt"), "blue");
+    assert!(has_color(&client, &format!("{shared}/b.txt")), "a property set after the walk stays");
+}
+
+/// Fix round 1, M3: a row below a deleted folder that the deleting user cannot read stays as it is, and the log counts it
+/// (one `dav_walk_rows_hidden` line with `count` 1 and no id of the row). Bob, a writer of `Shared`, puts `bobs.txt` there:
+/// Ann cannot read it (it is Bob's, and no share names her). Ann deletes `Documents/`; the rows that she reads get the
+/// mark, and `bobs.txt` does not.
+#[test]
+fn rows_that_the_user_cannot_read_are_counted() {
+    let (dav, log) = DavApp::start_logged(without_the_drive_job);
+    let seeded = &dav.seeded;
+    let set = json!({ "role": "writer" });
+    let ops = json!([{ "op": "update", "collection": "drive/shares", "id": seeded_row("shared-bob"), "set": set }]);
+    let answer = dav.sync_write(&seeded.ann, ops);
+    assert!(answer["error"].is_null(), "{answer}");
+    let answer = put(&dav.client(BOB), &format!("/dav/files/{}/drive/Shared/bobs.txt", seeded.bob), &[], b"bob");
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let bobs = rows_by_name(&dav, &seeded.bob)["bobs.txt"]["id"].as_str().unwrap().to_string();
+    assert!(!rows_by_name(&dav, &seeded.ann).contains_key("bobs.txt"), "Ann cannot read bobs.txt");
+
+    let answer = dav.client(ANN).send("DELETE", &format!("{}/", docs(&dav)), &[], b"");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    let below = [seeded.shared_folder.clone(), seeded_row("a.txt"), seeded_row("b.txt"), seeded_row("c.pdf")];
+    marks_when(&dav, |marks| below.iter().all(|id| marks.get(id).is_some_and(Value::is_i64)));
+    let bob_rows = rows_by_name(&dav, &seeded.bob);
+    assert_eq!(bob_rows["bobs.txt"]["trashed_at"], Value::Null, "the hidden row stays as it is");
+
+    let lines = log.stop(dav);
+    let hidden: Vec<&Value> = lines.iter().filter(|line| line["fields"]["event"] == "dav_walk_rows_hidden").collect();
+    assert_eq!(hidden.len(), 1, "{hidden:?}");
+    assert_eq!(hidden[0]["fields"]["count"], 1, "{}", hidden[0]);
+    assert!(!hidden[0].to_string().contains(&bobs), "no id of the hidden row: {}", hidden[0]);
+}
+
+/// A `dav.hooks` entry of `drive` for fix round 1, M6: at a PUT of the existing `swap.txt` whose file is not of 7 bytes,
+/// the hook stores the text `swapped` and puts it in the row: the row changes between the resolve and the write.
+const SWAP_HOOK: &str = "\nregistries.provide('dav.hooks', async (input, ctx) => {\n\
+    const name = input.set ? input.set.name : undefined\n\
+    if (name === 'swap.txt' && input.create === false && typeof input.resource === 'string') {\n\
+        const row = await ctx.db.get('drive/items', input.resource)\n\
+        if (row !== null && row.file != null) {\n\
+            const stored = await files.get(row.file)\n\
+            await stored.body.cancel()\n\
+            if (stored.file.size !== 7) {\n\
+                const swapped = await files.put('swapped', { name: 'swap.txt', type: 'text/plain' })\n\
+                await ctx.db.update('drive/items', input.resource, { file: swapped.id })\n\
+            }\n\
+        }\n\
+    }\n\
+    return { ok: true }\n\
+})\n";
+
+/// Fix round 1, M6: the retry of a stale PUT judges `If-None-Match` again on the row as it is then. The hook changes the
+/// file of `swap.txt` to `swapped` between the resolve and the write; a PUT with `If-None-Match` of the tag of `swapped`
+/// passes the first check, and its retry is 412, with nothing written. The twin: the same PUT with no condition is 204.
+#[test]
+fn a_stale_put_checks_if_none_match_again() {
+    let dav = DavApp::start_edited(
+        |app| {
+            let path = app.join("packages/drive/server/index.ts");
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, text + SWAP_HOOK).unwrap();
+        },
+        &[],
+    );
+    let client = dav.client(ANN);
+    let path = format!("{}/swap.txt", docs(&dav));
+    assert_eq!(put(&client, &path, &[], b"orig").status, 201);
+    let swapped = etag_of(b"swapped");
+    let answer = put(&client, &path, &[("If-None-Match", &swapped)], b"final");
+    assert_eq!(answer.status, 412, "{}", shown(&answer));
+    assert_eq!(get(&client, &path, &[]).body, b"swapped", "the refused PUT writes nothing");
+    assert_eq!(put(&client, &path, &[], b"final").status, 204);
+    assert_eq!(get(&client, &path, &[]).body, b"final");
 }

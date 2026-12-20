@@ -70,7 +70,7 @@ pub async fn put_file(target: &Target<'_>, headers: &HeaderMap, body: Body) -> R
     }
     let exists = matches!(place, Place::Existing { .. });
     check_conditions(headers, exists, record.as_ref())?;
-    let put = Put { target, entry, name, has_if_match: headers.contains_key(header::IF_MATCH) };
+    let put = Put { target, entry, name, headers };
     put.check_rule(&place).await?;
     let hooked = put.hook(&place).await?;
     let stored = put.store(headers, body).await?;
@@ -117,7 +117,8 @@ struct Put<'a> {
     target: &'a Target<'a>,
     entry: &'a FileEntry,
     name: String,
-    has_if_match: bool,
+    /// The headers of the request: the conditions are judged again on a stale row.
+    headers: &'a HeaderMap,
 }
 
 impl Put<'_> {
@@ -238,6 +239,8 @@ impl Put<'_> {
                     if attempt > 0 {
                         let Some(again) = self.reread(&current).await? else { return Err(refusal(409, "conflict")) };
                         current = again;
+                        // The conditions are judged again on the row as it is now (Task 8 fix round 1, M6).
+                        check_conditions(self.headers, true, self.record_of(&current).await?.as_ref())?;
                         let place = Place::Existing { row: current.clone() };
                         self.check_rule(&place).await?;
                         hooked = self.hook(&place).await?;
@@ -247,7 +250,7 @@ impl Put<'_> {
                     let (data, items, id, version) = (user_data(state, user)?, entry.items.clone(), id_of(&current)?, version_of(&current));
                     match blocking(move || Ok(data.update(&items, &id, set, version))).await? {
                         Ok(_) => return Ok(()),
-                        Err(DataError::Stale) if self.has_if_match => {
+                        Err(DataError::Stale) if self.headers.contains_key(header::IF_MATCH) => {
                             return Err(DavError::Status { status: 412, precondition: None, code: "precondition_failed" });
                         }
                         Err(DataError::Stale) => {}
@@ -257,6 +260,22 @@ impl Put<'_> {
                 Err(refusal(409, "conflict"))
             }
         }
+    }
+
+    /// The stored file of `row`; `None` for a row with no file.
+    async fn record_of(&self, row: &Row) -> Result<Option<FileRecord>, DavError> {
+        let Some(id) = text_of(row, &self.entry.file).map(str::to_string) else { return Ok(None) };
+        let Some(files) = self.target.state.cx.files() else {
+            tracing::error!(event = "dav_no_data", "the binary gave the package no files service");
+            return Err(server_error());
+        };
+        blocking(move || {
+            files.get(&id).map_err(|_| {
+                tracing::error!(event = "dav_read_failed", "the file record of a row cannot be read");
+                server_error()
+            })
+        })
+        .await
     }
 
     /// The row of `row` read again as the user; `None` for a row that is gone, hidden, soft-deleted or renamed.

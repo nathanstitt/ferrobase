@@ -62,7 +62,7 @@ pub async fn delete(target: &Target<'_>) -> Result<Response, DavError> {
         hook(target, entry, &row).await?;
         let Some(walk) = write(target, entry, &row, folder, kind).await? else { continue };
         if let Some(walk) = walk {
-            tree::spawn(target.state.cx.clone(), entry.clone(), walk);
+            tree::spawn(target.state, entry.clone(), walk);
         }
         let mut response = Response::new(Body::empty());
         *response.status_mut() = StatusCode::NO_CONTENT;

@@ -54,7 +54,7 @@ fn the_decl_compiles() {
     assert_eq!(manifest.name, "dav");
     assert_eq!(DECL.crate_name, "ferrobase-pkg-dav");
     assert!(DECL.schema.is_none());
-    assert_eq!(DECL.migrations.iter().map(|migration| migration.name).collect::<Vec<_>>(), ["0001_dav.sql", "0002_dav_walks.sql"]);
+    assert_eq!(DECL.migrations.iter().map(|migration| migration.name).collect::<Vec<_>>(), ["0001_dav.sql"]);
     assert_eq!(DECL.private_tables, ["_dav_inbox", "_dav_props", "_dav_walk_folders", "_dav_walks"]);
     assert_eq!(DECL.top_level_paths, ["/dav", "/.well-known/caldav", "/.well-known/carddav"]);
     assert_eq!(
@@ -155,8 +155,8 @@ fn the_keydecl_defaults_are_the_settings_defaults() {
 /// it has each registry of the decl.
 #[test]
 fn the_types_text_names_only_dav_registries() {
-    RustPackages::new(vec![Arc::new(Dav)]).expect("the types text passes");
-    let text = Dav.registry_types().expect("a types text");
+    RustPackages::new(vec![Arc::new(Dav::default())]).expect("the types text passes");
+    let text = Dav::default().registry_types().expect("a types text");
     for registry in DECL.registries {
         assert!(text.contains(&format!("'{}':", registry.name)), "the text names {}", registry.name);
     }

@@ -45,10 +45,7 @@ pub const DECL: PackageDecl = PackageDecl {
     description: "WebDAV, CalDAV and CardDAV for the files, calendars and address books of an app",
     peer_versions: &[],
     schema: None,
-    migrations: &[
-        EmbeddedMigration { name: "0001_dav.sql", sql: include_str!("../migrations/0001_dav.sql") },
-        EmbeddedMigration { name: "0002_dav_walks.sql", sql: include_str!("../migrations/0002_dav_walks.sql") },
-    ],
+    migrations: &[EmbeddedMigration { name: "0001_dav.sql", sql: include_str!("../migrations/0001_dav.sql") }],
     private_tables: &["_dav_inbox", "_dav_props", "_dav_walk_folders", "_dav_walks"],
     registries: &[CALENDARS, ADDRESSBOOKS, FILES, HOOKS],
     config: &[
@@ -124,17 +121,39 @@ pub const DECL: PackageDecl = PackageDecl {
 };
 
 /// The DAV package (spec 6.1).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Dav;
+///
+/// It holds the state that `router` made for a start until `start` takes it: the router and the walks below deleted
+/// folders of one start share it (Task 8 fix round 1, M1), so the stop of the package ends the walks that requests
+/// started. A value of the package is made for each list of the binary's packages; no `static` holds a state.
+#[derive(Default)]
+pub struct Dav {
+    made: std::sync::Mutex<Option<Arc<state::DavState>>>,
+}
+
+impl std::fmt::Debug for Dav {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dav").finish_non_exhaustive()
+    }
+}
+
+impl Dav {
+    /// The state that `router` made for `cx`, or a new one when `router` made none for it.
+    fn state_for(&self, cx: &Arc<PackageContext>) -> Arc<state::DavState> {
+        let made = self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        made.filter(|state| Arc::ptr_eq(&state.cx, cx)).unwrap_or_else(|| Arc::new(state::DavState::new(cx)))
+    }
+}
 
 impl RustPackage for Dav {
     fn decl(&self) -> &'static PackageDecl {
         &DECL
     }
 
-    /// The DAV router on a new state of this start (plan ruling 8).
+    /// The DAV router on a new state of this start (plan ruling 8); `start` takes the same state.
     fn router(&self, cx: &Arc<PackageContext>) -> Router {
-        router::router(Arc::new(state::DavState::new(cx)))
+        let state = Arc::new(state::DavState::new(cx));
+        *self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state.clone());
+        router::router(state)
     }
 
     /// The aliases of the entries of the three data registries, each one time, with the predicate of spec 10.3.
@@ -142,19 +161,15 @@ impl RustPackage for Dav {
         claims(pool)
     }
 
-    /// Resumes each walk below a deleted folder that a stop of the server left in the middle ([`tree::resume`]), in a task
-    /// that the stop of the package ends. The trim of the stores is made by a later task.
+    /// Resumes each walk below a deleted folder that a stop of the server left in the middle ([`tree::resume`]). The stop
+    /// of the package ends the resume and each walk of the start, also those that requests started. The trim of the
+    /// stores is made by a later task.
     fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+        let state = self.state_for(&cx);
         Box::pin(async move {
             let span = cx.span();
-            let task = tokio::spawn(tracing::Instrument::instrument(tree::resume(cx), span));
-            Ok(PackageHandle::new(move || {
-                Box::pin(async move {
-                    task.abort();
-                    // The task ends by the abort, or it had ended: its result is a cancellation or nothing.
-                    let _ = task.await;
-                })
-            }))
+            state.walks.start("resume", tracing::Instrument::instrument(tree::resume(state.clone()), span));
+            Ok(PackageHandle::new(move || Box::pin(async move { state.walks.stop().await })))
         })
     }
 

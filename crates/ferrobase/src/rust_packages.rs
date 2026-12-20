@@ -76,7 +76,7 @@ pub(crate) fn unavailable_installed(data: &std::path::Path) -> anyhow::Result<Ve
 fn packages() -> Vec<Arc<dyn RustPackage>> {
     let packages: Vec<Arc<dyn RustPackage>> = Vec::new();
     #[cfg(feature = "pkg-dav")]
-    let packages = [packages, vec![Arc::new(ferrobase_pkg_dav::Dav) as Arc<dyn RustPackage>]].concat();
+    let packages = [packages, vec![Arc::new(ferrobase_pkg_dav::Dav::default()) as Arc<dyn RustPackage>]].concat();
     #[cfg(feature = "pkg-fbtest")]
     let packages = [
         packages,

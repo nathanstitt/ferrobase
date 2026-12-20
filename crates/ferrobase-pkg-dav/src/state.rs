@@ -9,8 +9,10 @@ use ferrobase_packages::rust_package::PackageContext;
 use crate::locks::LockTable;
 use crate::mapping::MappingCache;
 use crate::settings::DavSettings;
+use crate::tree::Walks;
 
-/// The settings, the lock table, the mapping cache, the clock and the context of the package.
+/// The settings, the lock table, the mapping cache, the clock, the walks below deleted folders and the context of the
+/// package.
 pub struct DavState {
     /// The settings of the start.
     pub settings: DavSettings,
@@ -20,6 +22,8 @@ pub struct DavState {
     pub mapping: MappingCache,
     /// The clock of the lock times and of `_dav_props.updated_at`.
     pub clock: Arc<dyn Clock>,
+    /// The tasks of the walks below deleted folders; the stop of the package ends them.
+    pub walks: Walks,
     /// The context that the binary gave the package.
     pub cx: Arc<PackageContext>,
 }
@@ -30,6 +34,13 @@ impl DavState {
     pub fn new(cx: &Arc<PackageContext>) -> DavState {
         let settings = DavSettings::from_context(cx);
         let locks = LockTable::new(settings.max_locks, settings.lock_max_duration);
-        DavState { settings, locks, mapping: MappingCache::default(), clock: Arc::new(SystemClock), cx: cx.clone() }
+        DavState {
+            settings,
+            locks,
+            mapping: MappingCache::default(),
+            clock: Arc::new(SystemClock),
+            walks: Walks::default(),
+            cx: cx.clone(),
+        }
     }
 }

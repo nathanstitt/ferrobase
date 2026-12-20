@@ -59,8 +59,9 @@ pub async fn mkcol(target: &Target<'_>, body: Body) -> Result<Response, DavError
         }
         _ => return Err(refusal(405, "dav_exists")),
     };
-    let limit = state.settings.max_xml_bytes.saturating_add(1);
-    let bytes = axum::body::to_bytes(body, limit).await.map_err(|_| refusal(415, "dav_mkcol_body"))?;
+    // A body over `maxXmlBytes` is 413 (Task 8 fix round 1, M4); the read stops at the limit. A broken connection gets no
+    // answer, so its refusal does not matter.
+    let bytes = axum::body::to_bytes(body, state.settings.max_xml_bytes).await.map_err(|_| refusal(413, "dav_xml_too_large"))?;
     let props = properties_of(state, &bytes)?;
     if !is_valid_name(&name) {
         return Err(refusal(400, "dav_bad_name"));
