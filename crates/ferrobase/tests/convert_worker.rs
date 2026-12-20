@@ -383,6 +383,21 @@ fn the_worker_cannot_connect() {
     );
 }
 
+// The twin of L4 for the fallback of the close: `--test-close-by-listing` makes the worker close its descriptors by the
+// listing of `/proc/self/fd`, as on a kernel with no `close_range` (ENOSYS) or a seccomp profile that refuses it (EPERM).
+#[cfg(target_os = "linux")]
+#[test]
+fn an_inherited_descriptor_is_closed_by_the_listing() {
+    let tmpdir = private_dir();
+    let mut command = std::process::Command::new("/bin/bash");
+    let script = "exec 99</dev/null && exec \"$0\" convert-worker --memory-mb 1024 --cpu-ms 60000 --tmpdir \"$1\" --test-close-by-listing";
+    command.args(["-c", script, env!("CARGO_BIN_EXE_ferrobase")]).arg(tmpdir.path());
+    let run = run_command(command, &request_bytes(Op::TestFds, None));
+    assert!(run.ok(), "answer: {:?}, status: {:?}", run.answer, run.status);
+    let listed: Vec<u64> = serde_json::from_slice(run.data()).expect("the descriptors are a JSON list");
+    assert_eq!(listed, [0, 1, 2]);
+}
+
 /// The arguments of a worker that acts as on a kernel with no Landlock, and runs with no read limit.
 #[cfg(target_os = "linux")]
 const NO_LANDLOCK: [&str; 2] = ["--test-landlock-unsupported", "--landlock-optional"];

@@ -89,7 +89,7 @@ pub fn run() -> ExitCode {
     };
     // Before each other step: a descriptor that the parent did not mark close-on-exec (a pipe of a concurrent spawn, a
     // jobserver pipe) must not reach the code that reads a hostile file.
-    if let Err(message) = close_inherited() {
+    if let Err(message) = close_inherited(args.close_by_listing()) {
         eprintln!("error: {message}");
         return ExitCode::from(EXIT_LIMIT);
     }
@@ -138,6 +138,25 @@ struct Args {
     /// `--test-landlock-unsupported` (test-support only): the worker acts as on a kernel with no Landlock.
     #[cfg(feature = "test-support")]
     landlock_unsupported: bool,
+    /// `--test-close-by-listing` (test-support only): the worker closes its descriptors by the listing, as on a kernel
+    /// with no `close_range`.
+    #[cfg(feature = "test-support")]
+    close_by_listing: bool,
+}
+
+impl Args {
+    /// True when the descriptors are closed by the listing even where `close_range` exists. Only a test-support build
+    /// can ask for it.
+    #[cfg(feature = "test-support")]
+    fn close_by_listing(&self) -> bool {
+        self.close_by_listing
+    }
+
+    /// False: a product build has no test argument.
+    #[cfg(not(feature = "test-support"))]
+    fn close_by_listing(&self) -> bool {
+        false
+    }
 }
 
 /// Limit the reads of the worker (`read_limit`). A kernel with no Landlock is an error unless `--landlock-optional` is
@@ -169,6 +188,8 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Args, String> {
     let mut landlock_optional = false;
     #[cfg(feature = "test-support")]
     let mut landlock_unsupported = false;
+    #[cfg(feature = "test-support")]
+    let mut close_by_listing = false;
     let mut args = args;
     while let Some(name) = args.next() {
         let slot = match name.to_str() {
@@ -193,6 +214,11 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Args, String> {
                 landlock_unsupported = true;
                 continue;
             }
+            #[cfg(feature = "test-support")]
+            Some("--test-close-by-listing") if !close_by_listing => {
+                close_by_listing = true;
+                continue;
+            }
             _ => return Err(format!("unknown or repeated argument {name:?}")),
         };
         let value = args.next().and_then(|value| value.to_str().and_then(|text| text.parse::<u64>().ok()));
@@ -212,17 +238,20 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Args, String> {
         require_landlock: !landlock_optional,
         #[cfg(feature = "test-support")]
         landlock_unsupported,
+        #[cfg(feature = "test-support")]
+        close_by_listing,
     })
 }
 
 /// Close each descriptor above 2. On Linux one `close_range` call does it. A kernel older than 5.9 has no
-/// `close_range` (`ENOSYS`); then, as on macOS (which has no `close_range` and no `closefrom`), the worker lists its
-/// descriptors (`/proc/self/fd`, `/dev/fd`) and closes each one above 2.
+/// `close_range` (`ENOSYS`), and an old seccomp profile of a container refuses it (`EPERM`); then, as on macOS (which
+/// has no `close_range` and no `closefrom`), the worker lists its descriptors (`/proc/self/fd`, `/dev/fd`) and closes
+/// each one above 2. `by_listing` (a test-support argument) takes the listing on Linux too.
 ///
 /// This is the one unsafe function of the workspace outside ferrobase-js.
 #[cfg(unix)]
 #[allow(unsafe_code, reason = "approved by the owner 2026-12-19: the close of the inherited descriptors")]
-fn close_inherited() -> Result<(), String> {
+fn close_inherited(by_listing: bool) -> Result<(), String> {
     // SAFETY: unsafe approved by the owner 2026-12-19 (.superpowers/owner-unsafe-approval-2026-12-19.txt) for closing
     // inherited descriptors. `run` is the first step of the process's main (ruling 7), and this close is its first step
     // after the argument parse, so no other thread exists yet, and no Rust object owns a descriptor above 2 at this
@@ -230,17 +259,21 @@ fn close_inherited() -> Result<(), String> {
     // first close. So no `File` or `OwnedFd` can later use or close a number that this function closed. The calls take
     // integers only, no pointer.
     #[cfg(target_os = "linux")]
-    {
+    if !by_listing {
         let (first, last, flags): (libc::c_uint, libc::c_uint, libc::c_uint) = (3, libc::c_uint::MAX, 0);
         // The raw system call, so that the close works on each libc (the wrapper needs glibc 2.34).
         if unsafe { libc::syscall(libc::SYS_close_range, first, last, flags) } == 0 {
             return Ok(());
         }
         let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ENOSYS) {
+        // No `EINTR` is possible here: the process has installed no signal handler yet, so no signal can interrupt
+        // the call and return to it (a signal with the default action ends or stops the process).
+        if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) {
             return Err(format!("the inherited descriptors were not closed: {error}"));
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = by_listing;
     let dir = if cfg!(target_os = "linux") { "/proc/self/fd" } else { "/dev/fd" };
     let mut numbers = Vec::new();
     let entries = std::fs::read_dir(dir).map_err(|error| format!("{dir} was not listed: {error}"))?;
@@ -263,7 +296,7 @@ fn close_inherited() -> Result<(), String> {
 }
 
 #[cfg(not(unix))]
-fn close_inherited() -> Result<(), String> {
+fn close_inherited(_by_listing: bool) -> Result<(), String> {
     Err("the worker needs a Unix system to close its descriptors".to_string())
 }
 
