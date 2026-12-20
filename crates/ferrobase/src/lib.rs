@@ -747,12 +747,32 @@ fn needs_fields_module(error: &anyhow::Error) -> bool {
 /// [`ferrobase_data::restore_marker`]), so that the message comes before any other work of the command. This is a second
 /// check: the gate that no command can skip is `Database::open`, which refuses the same marker. Only the restore command
 /// itself goes past this one (`lock_data_dir_checked(data, false)`).
-pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
+pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<DataDirLock> {
     lock_data_dir_checked(data, true)
 }
 
+/// The lock of a data directory from [`lock_data_dir`]: an exclusive flock(2) of `<data>/lock`, which its drop unlocks
+/// before the close.
+///
+/// A close alone is not sufficient. A flock belongs to the open file description, and a child that another thread
+/// spawns (`posix_spawn` or fork) gets a copy of the descriptor until its exec closes it (`FD_CLOEXEC`). If the last
+/// close of this process comes in that window, the copy keeps the lock, and the next lock of the directory fails with
+/// "in use". An unlock through any descriptor of the description ends the lock at once, also for the copies.
+#[derive(Debug)]
+pub(crate) struct DataDirLock {
+    file: std::fs::File,
+}
+
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.file.unlock() {
+            tracing::warn!(error = %error, "the lock of the data directory was not unlocked before its close");
+        }
+    }
+}
+
 /// [`lock_data_dir`], with the check of the marker of a cut restore as a choice.
-pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> anyhow::Result<std::fs::File> {
+pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> anyhow::Result<DataDirLock> {
     std::fs::create_dir_all(data).with_context(|| format!("cannot create the data directory {}", data.display()))?;
     let path = data.join("lock");
     let file = std::fs::OpenOptions::new()
@@ -770,6 +790,8 @@ pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> an
             return Err(anyhow::Error::new(error).context(format!("cannot lock {}", path.display())));
         }
     }
+    // Before the check of the marker: its refusal drops the lock, and the drop unlocks.
+    let lock = DataDirLock { file };
     // After the lock: a restore that runs holds it, and its marker is then not a fault.
     if let Some(cut) = ferrobase_data::restore_marker::cut_restore(data).filter(|_| refuse_cut_restore) {
         bail!(
@@ -780,7 +802,7 @@ pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> an
             data.join(ferrobase_data::restore_marker::RESTORE_MARKER).display()
         );
     }
-    Ok(file)
+    Ok(lock)
 }
 
 /// A build output, verified and loaded: the web files to serve, the build id, and the server bundle.
@@ -1445,7 +1467,7 @@ impl Drop for CloseOnPanic {
 struct Started {
     /// The log delivery of `serve`. It comes first, so that it drops (and stops) before the lock is released.
     log: Option<log_service::LogGuard>,
-    lock: std::fs::File,
+    lock: DataDirLock,
     database: Arc<Database>,
     /// The live generation (ruling 16 of plan 4c): the pool, the routes and the inputs that each request reads.
     live: Arc<live::Live>,
@@ -2391,6 +2413,26 @@ mod tests {
         super::lock_data_dir_checked(&data, false).expect("the restore command takes the lock");
         std::fs::remove_file(&marker).unwrap();
         super::lock_data_dir(&data).expect("a finished restore lets the start go");
+    }
+
+    /// A child that holds a copy of the descriptor of the lock does not keep the lock after the drop. A child that
+    /// another thread spawns holds such a copy until its exec; here the copy is its stdin, so it stays until the kill.
+    #[test]
+    fn a_child_with_a_copy_of_the_descriptor_does_not_keep_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let lock = super::lock_data_dir(&data).unwrap();
+        let copy = lock.file.try_clone().unwrap();
+        let mut child = {
+            let mut command = std::process::Command::new("/bin/sleep");
+            command.arg("600").stdin(copy).stdout(std::process::Stdio::null());
+            command.spawn().unwrap()
+        };
+        drop(lock);
+        let again = super::lock_data_dir(&data).map(drop).map_err(|error| error.to_string());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(again, Ok(()), "the copy of the descriptor in the child kept the lock after the drop");
     }
 
     /// The native parts (SQLite with the preupdate hook, QuickJS, Rolldown) must build and run on each target.

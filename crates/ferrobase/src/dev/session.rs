@@ -63,7 +63,7 @@ use crate::backend::{
 #[cfg(feature = "test-support")]
 use crate::test_hooks::NativeHooks;
 use crate::{
-    Settings,
+    DataDirLock, Settings,
     build_command::{printable, printable_lines},
     files_http, lock_data_dir, push_http, routes_http,
     rust_runtime::{RoutesSource, RustRoutes, TopLevel},
@@ -128,7 +128,7 @@ pub struct BackendThreads {
 /// A thread of the backend whose future was dropped, with the lock of the data directory.
 struct Cancelled {
     thread: BackendThread,
-    _lock: Arc<std::fs::File>,
+    _lock: Arc<DataDirLock>,
 }
 
 /// The handle of a thread of the backend.
@@ -150,7 +150,7 @@ struct ThreadHooks {
     /// A hold of the session before its first web build: the test is told, and the start waits for the release.
     first_build: Arc<std::sync::Mutex<Option<FirstBuildHold>>>,
     /// The lock of the data directory of the session, weakly: a test counts its holders in this process.
-    lock: Arc<std::sync::Mutex<std::sync::Weak<std::fs::File>>>,
+    lock: Arc<std::sync::Mutex<std::sync::Weak<DataDirLock>>>,
     /// The trim tasks that the session started, to see that each one ended.
     trims: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
 }
@@ -309,8 +309,7 @@ impl BackendThreads {
     }
 
     /// The number of holders of the lock of the data directory in this process (the session, and each thread that it
-    /// cancelled). Zero means the process let go of it: the flock itself can stay held a short time by a child that a
-    /// parallel test spawned (a copy of the descriptor lives until its exec), so a test never reads the flock to see this.
+    /// cancelled). Zero means the process let go of it: the drop of the last holder unlocks the flock (`DataDirLock`).
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn lock_holders(&self) -> usize {
@@ -354,7 +353,7 @@ impl BackendThreads {
 struct OnItsThread<T> {
     handle: Option<tokio::task::JoinHandle<T>>,
     threads: BackendThreads,
-    lock: Arc<std::fs::File>,
+    lock: Arc<DataDirLock>,
     kind: fn(tokio::task::JoinHandle<T>) -> BackendThread,
 }
 
@@ -947,7 +946,7 @@ pub struct DevSession {
     source: Box<dyn ChangeSource>,
     /// The lock of the data directory, held until the session ends; each thread of the backend that a stop cancelled
     /// holds it too, until the end waited for it.
-    lock: Arc<std::fs::File>,
+    lock: Arc<DataDirLock>,
     /// The starts and the stops of a backend that a stop cancelled (review 27, rulings after Task 29).
     threads: BackendThreads,
     /// The engine counts of the session: the pool and the seed pools of each backend start get them (ruling 6 of plan
@@ -1289,7 +1288,7 @@ fn spawn_start(
     settings: &Settings,
     convert: &Arc<ferrobase_convert::service::Convert>,
     threads: &BackendThreads,
-    lock: &Arc<std::fs::File>,
+    lock: &Arc<DataDirLock>,
     counts: &Arc<ferrobase_js::EngineCounts>,
 ) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
     #[cfg(feature = "test-support")]

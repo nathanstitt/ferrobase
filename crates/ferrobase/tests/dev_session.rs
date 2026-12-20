@@ -1364,9 +1364,8 @@ async fn dev_seed_at_the_start() {
 }
 
 /// Fix round 1, item 9: a seed that fails in the in-place run of `dev --seed` fails the start, and the backend stops: the
-/// process holds the lock of the data directory no more. The test counts the holders in this process and never reads the
-/// OS lock (`BackendThreads::lock_holders`): a child that a parallel test starts can hold a copy of the descriptor until its
-/// exec.
+/// process holds the lock of the data directory no more. The test counts the holders in this process
+/// (`BackendThreads::lock_holders`).
 #[tokio::test]
 async fn dev_stops_when_the_in_place_seed_fails() {
     use common::seed::{column, db_of, table};
