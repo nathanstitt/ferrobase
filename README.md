@@ -1602,7 +1602,7 @@ The example app has a seed in `example/packages/notes/seed.ts`: the user `ann@ex
 
 ## Rust packages
 
-A Rust package is compiled into the binary. A Cargo feature `pkg-<name>` adds it. The product builds add the features of their packages. A build with no such feature has no Rust package.
+A Rust package is compiled into the binary. A Cargo feature `pkg-<name>` adds it. The product builds add the features of their packages. The default build has `pkg-dav` (see "DAV"). A build with no such feature has no Rust package.
 
 **Install.** Put the bare name of the package in `ferrobase.packages` in `package.json`:
 
@@ -1701,9 +1701,10 @@ A listener with a TLS mode gets its sockets, its mode, its TLS configuration and
 - *A reload.* The server computes the claims at the first request of each pool generation. A `SIGHUP` reload that changes the server code gives a new generation, so a label that a JS package adds or removes changes the claims at the next request.
 - *An inactive package.* A request that a claim admits answers 503 `package_inactive`, as a declared path does. A package that an operation installs while the server runs claims no path until the next start. A package that an operation removes claims no path after it.
 - *The package's router.* The router gets the full path of a claimed request. Claims can change at each generation, but the router is built one time. A package that claims paths from data gives its router a fallback that reads the path.
-- *Known limits.* A dot segment is not normalized: a request to `/fbalias/../api/x` reaches only the fallback of the claiming package. A panic in a predicate or in `claimed_paths` is caught, and the server writes one `error` line with the event `path_claim_panicked`. The panic hook of the process still prints the panic and sends it to Sentry.
+- *Dot segments.* The server removes the dot segments `.` and `..` (also `%2e`) from the path before it matches a declared path, a claim or a route of `/api/<package>/`. The package gets the path without them. A path that climbs above the root, or above the root of the package, is not given to the package. An encoded `/` (`%2f`) stays encoded, so `%2e%2e%2f` is a plain segment.
+- *Panics.* A panic in a predicate or in `claimed_paths` is caught, and the server writes one `error` line with the event `path_claim_panicked`. After a panic in a predicate, that claim sends each later request of the generation to the web shell with no run of the predicate. The panic hook of the process still prints the panic and sends it to Sentry.
 
-**The call of one package.** `PackagePool::call_registry_of(name, package, input, caller)` calls the function entries of the registry `name` that the package `package` gave, in the order of registration, on the generation that is current at its start. It runs no entry of another package. A package with no entry gives an empty list. The errors are those of `call_registry`. `PackagePool::of(pool)` makes the handle from a pool, for the binary.
+**The call of one package.** `PackagePool::call_registry_of(name, package, input, caller)` calls the function entries of the registry `name` that the package `package` gave, in the order of registration, on the generation that is current at its start. It runs no entry of another package. A package with no entry gives an empty list. The errors are those of `call_registry`. `PackagePool::of(pool)` makes the handle from a pool, for the binary. `PackagePool::pool_key()` gives the identity of the pool (`PoolKey::same` compares two). A live operation makes a new pool, whose generations count from 0 again, so a cache of a package keys on the pool and its generation.
 
 **Registry types.** A Rust package can give the types of its registries to JS packages. The trait method is `RustPackage::registry_types(&self) -> Option<&'static str>`. The default gives `None`. The text is a module augmentation. After optional lines of `//` comments, it starts with `declare module 'ferrobase:server' {` and holds `interface Registries {`, with its closing `}` on a line of its own. A member inside has a quoted name, and the name must be a registry of the package's declaration. The start refuses another form or another name with `manifest_registry_types`, so the types of a package never name the registry of another package. `ferrobase types` adds, for each Rust peer (required or optional) of a JS package that gives a text, one comment line `// The registries of the Rust package <peer>.` and the text at the end of the declaration file of that JS package. A JS package that has no such peer does not get them. The build sees a change of the text as a stale declaration file (`server_types_stale`). A member type must not have a line that is only `}`.
 
@@ -1764,7 +1765,7 @@ A Rust package gets a narrow handle to the server pool. The handle cannot replac
 
 - `as_user(user)` gives a `PackageData` that reads and writes as that user. The read rules, the write rules, the field rules, the guards and the hooks of the app all apply, as for a client write. A row that the user cannot read is absent, and a write to it is `not_found`.
 - `system()` gives a `PackageData` with full authority. No rule and no guard runs. The hooks run. Use it only where the package has its own access logic for the write. Put a comment at each call that says what the call skips and why it is safe.
-- `PackageData` has `get`, `find`, `insert`, `update`, `delete` and `batch` (one writer command, all or nothing). It has four checks: `can_read`, `can_create`, `can_update` and `can_delete`. A check on a `system()` handle runs the address check first, so it can be `Address`, or `Validation` for an address that does not parse. It does not read the id. After that check it is `true` and it reads no row. Thus it is `true` also for a row that does not exist.
+- `PackageData` has `get`, `find`, `insert`, `update`, `delete` and `batch` (one writer command, all or nothing). `batch_also(ops, also)` runs the ops and then the function `also` on the package's own private tables (static SQL only), in one transaction: all of it commits or none of it. `collection_def(collection)` gives the schema of a collection that the package can address. It has four checks: `can_read`, `can_create`, `can_update` and `can_delete`. A check on a `system()` handle runs the address check first, so it can be `Address`, or `Validation` for an address that does not parse. It does not read the id. After that check it is `true` and it reads no row. Thus it is `true` also for a row that does not exist.
 - A write that gives a version (`update` and `delete` take `Some(version)`) is refused with `stale` when the row has another `_version`. A row that the user cannot read is `not_found`, also with a wrong version.
 - A refusal is a `DataError`: `Rule`, `Hook { code, field }` (the core gives no HTTP status for a hook), `HookFailed`, `Conflict`, `Validation`, `Stale`, `NotFound`, `Busy`, `Address` and `Storage`. A write with no pool (the server starts or stops) is `Busy`.
 
@@ -1777,7 +1778,7 @@ A Rust package gets a narrow handle to the server pool. The handle cannot replac
 - `watch(watches)` replaces the live watches of the package. Each watch is a collection, a scope column (a `relation` or `text` field) and a retention of 1 to 365 days. The call is all or nothing. The errors are `collection_not_addressable`, `unknown_collection`, `watch_column`, `watch_retention`, `watch_duplicate`, `watch_taken`, `server_busy` and `storage`. A collection that the package cannot address is `collection_not_addressable`, also when it does not exist. A (collection, column) that a live watch of another package holds is `watch_taken`. A stopped writer is `server_busy`. The watches are stored, so they work at each start before the package calls `watch`.
 - A row that is deleted, or that moves to another scope or to no scope in a watched column, leaves a departure. The server writes it in the transaction of the cause.
 - `changed(collection, column, scope, after, limit)` gives the live rows of a scope after a sequence number. `departed(...)` gives the rows that left the scope. A page never splits the rows of one commit, so it can pass `limit` by the rows of one commit. `newest_in_scope`, `newest_seq` and `database_id` give the other numbers.
-- `horizon(collection, column)` is the number that a token must be above. A trim raises it. It also rises when a data step of a migration changes rows with no capture. It is `None` for a pair that no watch ever named, after an uninstall deleted the rows of the collection, and for a watch that ended. An ended watch writes no departure, so no token is valid for it. A watch that comes back after it ended starts at the current number.
+- `horizon(collection, column)` is the lowest number that a token can have: each departure above it is kept, so a token at the horizon is valid and a token below it is not. A trim raises it. It also rises when a data step of a migration changes rows with no capture. It is `None` for a pair that no watch ever named, after an uninstall deleted the rows of the collection, and for a watch that ended. An ended watch writes no departure, so no token is valid for it. A watch that comes back after it ended starts at the current number.
 - The trim keeps the departures of a watch, and the tombstones of its collection, for the longer of the core retention and the retention of the watch. Each other collection keeps them for the core retention. An uninstall removes the departures, the horizons and the watches of its collections. It also ends the live watches of the package on the collections of other packages.
 
 **Core handles.** `PackageContext` gives a Rust package these handles. As the data handles, each of `seal()`, `mac()`, `push()` and `users()` is `None` when the binary gave no parts. `clock()` is always there.
@@ -1831,6 +1832,140 @@ A Rust package gets a narrow handle to the server pool. The handle cannot replac
 Package boundaries stop mistakes. They are not a security boundary against code that you install.
 
 A data directory made before this version has a `_jobs` table with no package: delete it.
+
+## DAV
+
+The Rust package `dav` (crate `ferrobase-pkg-dav`, Cargo feature `pkg-dav`) serves WebDAV (RFC 4918, class 1 and 2) on the HTTP port of the server. The default build has the feature. A file client (Finder, DAVx5, litmus) signs in with HTTP Basic and reads and writes rows of the app as the signed-in user. In this version `dav` serves files only. CalDAV and CardDAV come in later versions.
+
+**Install.** A JS package that gives an entry to a `dav.*` registry names `dav` in `peerVersions`. The server then installs `dav` at start (see "Rust packages"). `dav` has no required key, so it is active when it is installed. With no entry, each home is empty. The example package `drive` (`example/packages/drive`) is the model:
+
+```ts
+// manifest.ts
+peerVersions: { ferrobase: '>=0.0.1 <1', dav: '>=0.0.1 <1' },
+```
+
+**Paths.** The user id in a path is the id of the signed-in user. A path with the id of another user answers 404.
+
+| Path | Resource |
+|---|---|
+| `/.well-known/caldav`, `/.well-known/carddav` | 301 to `/dav/`, with no sign-in |
+| `/dav/` | The context root. PROPFIND gives `current-user-principal` |
+| `/dav/principals/<user id>/` | The principal of the user |
+| `/dav/files/<user id>/` | The file home: one folder for each `dav.files` entry |
+| `/dav/files/<user id>/<entry>/<name>/<name>/…` | A folder or a file, by names |
+
+**Sign-in.** Each request needs HTTP Basic. The user name is the sign-in name (an email or a username). The password is an app password with the scope `dav`, or the account password of a user with no second factor while `requireMfa` is off (see "App passwords").
+
+- No `Authorization` header, another scheme (such as `Bearer`) or a refused sign-in: 401 with `WWW-Authenticate: Basic realm="<pkg.dav.realm>", charset="UTF-8"`. `OPTIONS` needs a sign-in too.
+- The sign-in throttle gives 429 with `Retry-After`. A full hash queue gives 503 with `Retry-After`.
+- The transport rule of the core runs before `dav`: a request with `Authorization` over plain HTTP from a peer that is not loopback and not in `--lan` gets 403 `insecure_transport`. So a Basic password does not cross plain HTTP from another host.
+- The session cookie and the bearer of the web app do not work on a DAV path.
+
+**The entry `dav.files`.** One call of `registries.provide` gives one entry. A bundle has at most 16 entries.
+
+```ts
+import { registries } from 'ferrobase:server'
+
+registries.provide('dav.files', {
+    name: 'drive',
+    aliases: ['/drive'],
+    items: {
+        collection: 'drive/items',
+        parent: 'parent',
+        name: 'name',
+        folder: 'is_folder',
+        file: 'file',
+        owner: 'owner',
+        members: { collection: 'drive/shares', item: 'item', user: 'user' },
+        deletedAt: 'trashed_at',
+        modified: 'updated',
+    },
+})
+```
+
+- `name` is the entry name: `^[a-z][a-z0-9-]{0,31}$`, not `inbox` or `outbox`. It is a segment of the path. Two entries of one name are both left out.
+- `items.collection` is a collection of the package that gives the entry. `parent` is a relation to that collection and the first field of an index (the scope of sync). `owner` is a relation to `users`. `name` is `text`, `folder` is `bool` and `file` is a `file` field.
+- `members` is optional. `members.item` is a relation to the items collection. `members.user` is a relation to `users` and the first field of an index. A member row puts a row of another user in the user's file home, when the user cannot read its parent (a shared root).
+- `deletedAt` and `modified` are optional `date` fields. With `deletedAt`, a DELETE sets the time there, in place of a delete, and a row with a value there is missing for DAV. `modified` gives `getlastmodified`.
+- At the first request of each generation of the server code, `dav` checks each entry against the schema. An entry that fails is left out, with one `error` line `dav_mapping_invalid` (the entry, the key and the reason). Its paths answer 404. The other entries serve.
+- The rules of the app decide each read and each write. `dav` reads and writes through `as_user`: the read rules, the write rules, the guards and the hooks of the collection all run. A row that the user cannot read answers 404. A write that a rule refuses answers 403 with `DAV:need-privileges`. `current-user-privilege-set` comes from the `can_*` checks.
+- **A soft delete hides the tree.** The rule language has no recursion, so a read rule cannot see that a folder above a row is in the trash. A DELETE of a folder marks the folder row and answers 204. A durable walk then marks each row below it, as the deleting user. The walk resumes after a restart. An app marks its own web trash the same way (the `drive` example does it with a job). A DELETE, a COPY and a MOVE have no size limit.
+- **The staging mark.** A COPY of a folder writes its rows with `deletedAt` = 1 ms after the epoch, and clears it when the copy is complete. An app must not show such a row in its trash, and must not let a user clear the mark. The `drive` example does both.
+- **Two rows of one name.** The web app can make two rows of one name in one folder. DAV shows the second and later rows (in id order) as `<stem> (<last 6 characters of the id>).<ext>`. A PUT, MKCOL, COPY or MOVE to such a name is 409 `dav_name_shown`.
+
+**Aliases.** An entry can have at most 4 aliases. An alias is `/` and one segment of 2 to 32 characters of `a-z`, `0-9` and `-`. It is another root of the whole DAV tree: `/drive/files/<user id>/…` is `/dav/files/<user id>/…`, and each href of the answer uses the root that the client used. An alias is a shared path (see "Shared paths"), so it is also the mount of the web routes of the package. A request goes to `dav` when its method is not `GET` or `HEAD`, or when it has `Authorization: Basic`. Each other request (a browser that opens the page) goes to the web shell. An alias cannot be `/dav`, a core path, a declared path or another claim (`path_claim_refused`).
+
+**The hooks `dav.hooks`.** A package can give one function entry, which `dav` calls before a write of an entry of that package. The call has a limit of 5 s.
+
+| `event` | When | Result |
+|---|---|---|
+| `beforeWrite` | Before a PUT, MKCOL, MOVE or COPY | `{ ok: true, set?: {…} }` adds columns to the write; `{ refuse: { status, reason } }` refuses |
+| `beforeDelete` | Before a DELETE | `{ ok: true }` or a refusal |
+
+- The input has `event`, `kind` (`files`), `entry`, `user`, `resource` (the parent id for a new row, else the row id), and for `beforeWrite` also `create`, `index` and `set` (the columns that `dav` writes; no file bytes).
+- A `set` key must be a column of the collection that the entry does not map. A refusal has the status 403, 409 or 507 and gives that status, with the code `dav_hook_refused` and the reason in the body.
+- A hook that throws, times out or gives a wrong result: 500 with an `F:error-id` in the body, and an `error` line `dav_hook_failed` with the same id, the package and the event. Nothing is written.
+- The hook runs before the write, not in its transaction. The write checks the row version, so a change between the hook and the write gives 412 to a client that sent `If-Match`.
+
+```ts
+import { registries } from 'ferrobase:server'
+
+registries.provide('dav.hooks', async (input) => {
+    const name = String(input.set?.name ?? '')
+    if (input.event === 'beforeWrite' && name.endsWith('.exe')) {
+        return { refuse: { status: 403, reason: 'This folder does not take programs' } }
+    }
+    return { ok: true }
+})
+```
+
+**What `dav` serves.** `OPTIONS`, `PROPFIND` (Depth 0 and 1), `PROPPATCH`, `GET` and `HEAD` (one byte range gives 206), a streamed `PUT`, `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK`, `UNLOCK` and `REPORT sync-collection` on each folder below the root folder of an entry.
+
+- A PROPFIND with `Depth: infinity`, or with no `Depth` header, is 403 `DAV:propfind-finite-depth`.
+- The ETag of a file is the first 32 hex characters of the SHA-256 of its content.
+- A dead property is private to the user who set it. A resource has at most 64, each value at most 4 KiB, each name at most 1 KiB. Above it: 507. A daily trim removes the properties of rows that are gone (the first trim 1 hour after the start).
+- A lock lives in memory: a restart loses each lock. A lock binds DAV clients only. The web app and server code do not see it. A write to a locked row with no token in its `If` header is 423.
+- A sync token is `urn:ferrobase:dav:sync:<database id>:<entry>:<folder id>:<seq>`. A token below the horizon, or of another database, entry or folder, is 403 `DAV:valid-sync-token`, and the client syncs again from the start. A restore of a backup makes each token invalid.
+- A MOVE or COPY to another entry is 502 `dav_cross_entry`, and to another host 502 `dav_cross_host`.
+
+**Settings.** Each key is `pkg.dav.<key>` (env `FERROBASE_PKG_DAV_<KEY>`). A change applies at a restart.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `realm` | string | `"Ferrobase"` | The realm of the Basic challenge |
+| `maxObjectBytes` | int | `10485760` | The most bytes of one calendar object or contact (CalDAV, CardDAV) |
+| `maxXmlBytes` | int | `1048576` | The most bytes of an XML request body |
+| `maxXmlDepth` | int | `64` | The deepest element nesting of an XML request |
+| `maxExpandInstances` | int | `1000` | The most recurrence instances that one query expands (CalDAV) |
+| `maxSeriesInstances` | int | `100000` | The most instances that the index computes for one series (CalDAV) |
+| `maxMultigetHrefs` | int | `1000` | The most hrefs in one multiget (CalDAV, CardDAV) |
+| `maxTreeItems` | int | `10000` | The most rows of one folder list and of one first sync, and the most folders above a row in a walk up the tree |
+| `syncRetention` | duration | `"30d"` | How long the departures and tombstones of a mapped collection are kept |
+| `lockMaxDuration` | duration | `"10m"` | The longest lock timeout. A longer or `Infinite` timeout gets this value |
+| `maxLocks` | int | `10000` | The most locks at one time |
+| `maxLocksPerUser` | int | `100` | The most locks of one user at one time |
+
+A PUT of a file has no `dav` limit: the limits are `files.maxUploadMb` and the `maxBytes` of the file field (413 above them). A full store is 507.
+
+**Codes.** An error body is `<D:error xmlns:D="DAV:">` with the precondition element, and `<F:code xmlns:F="urn:ferrobase:dav">` with the code. A 500 of a hook has `<F:error-id>`. A body never holds a value of another user's row. These codes need an action of the app or the operator:
+
+| Code | Status | Cause |
+|---|---|---|
+| `dav_hook_failed` | 500 | The `dav.hooks` entry failed. The log line has the same error id |
+| `dav_hook_refused` | 403, 409, 507 | The hook refused, with its reason |
+| `dav_mapping_invalid` | `error` line | An entry that the schema check left out |
+| `dav_locks_full` | 503 | The lock table has `maxLocks` locks |
+| `dav_user_locks_full` | 503 | The user has `maxLocksPerUser` locks |
+| `dav_lock_walk_too_large` | 503 | A LOCK of a row with more than `maxTreeItems` folders above it |
+| `dav_sync_too_large` | 507 | A first sync of a folder with more than `maxTreeItems` members. The client can list the folder with PROPFIND |
+| `dav_name_shown` | 409 | A write to a name that the server made for a duplicate |
+| `dav_cross_entry`, `dav_cross_host` | 502 | A COPY or MOVE to another entry or another host |
+| `dav_walk_row_failed` | `warn` line | A row below a deleted folder that a rule or a hook refused. The row stays as it was |
+| `dav_list_cut` | `warn` line | A folder list cut at `maxTreeItems` |
+
+The specification has the full list (`docs/specs/2026-12-17-dav-package-design.md`, section 20.3).
+
+**litmus in CI.** The CI job `dav` runs the litmus suite (groups `basic`, `copymove`, `props`, `locks` and `http`) on the release binary, with `tools/dav-conformance/litmus.sh <binary>`. The script seeds a copy of the example, starts `serve` on port 0, and runs litmus on Ann's folder `drive`. It fails on each failure and each warning. Set `LITMUS` to run another litmus program. One warning of `basic` is open (`delete_fragment`): the HTTP layer cuts the request target at `#` before `dav` sees it.
 
 ## Packages: client code
 
@@ -4131,7 +4266,7 @@ registries.provide('<registry name>', value)
 - A **data** registry takes a JSON value. The server reads it one time at load. The value is copied with its own data properties only: a getter, a function, a class instance, `NaN` or a cycle refuses the bundle with the path of the fault.
 - A **function** registry takes a function `(input, ctx) => result`. The server calls it when it needs it, on a shared thread, as an `after` hook runs: `ctx.db` has full authority, and `ctx.as` is `db.as(ctx.user)` when the server acts for a user (else `null`). `kv`, `jobs.enqueue`, `fetch` and the timers work. The result must be JSON that the registry accepts.
 - `registries.provide` works only while the entry module loads. After the load it throws `unavailable_here`.
-- The names come from the server, never from the app. The declarations in `ferrobase:server` list each registry that the server has (the interface `Registries`). This version of the server declares none, so each name refuses the bundle until a package of the server declares one.
+- The names come from the server, never from the app. The declarations in `ferrobase:server` list each registry that the server has (the interface `Registries`). The core declares none. The Rust package `dav` declares `dav.calendars`, `dav.addressbooks`, `dav.files` and `dav.hooks` (see "DAV"). Each other name refuses the bundle.
 
 The load refuses a bundle with one of these codes:
 

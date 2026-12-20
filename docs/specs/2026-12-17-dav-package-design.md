@@ -101,7 +101,7 @@ The owner made these decisions on 2026-12-17. They are approved. This section re
 | `peer_versions` | None |
 | `schema` | None. The package has no public collection |
 | `migrations` | `0001_dav.sql`: the private tables |
-| `private_tables` | `_dav_inbox` (scheduling messages, section 18), `_dav_props` (dead properties, section 13.5) |
+| `private_tables` | `_dav_inbox` (scheduling messages, section 18), `_dav_props` (dead properties, section 13.5), `_dav_walks` and `_dav_walk_folders` (the durable walk below a DELETE, section 13.2), `_dav_copies` (a COPY of a folder that is not done, section 13.2), `_dav_sync_names` (the name that a user saw for each member of a folder, section 17.2). All six are in `0001_dav.sql` |
 | `registries` | `dav.calendars`, `dav.addressbooks`, `dav.files` (data), `dav.hooks` (function). Section 9 |
 | `config` | Section 21 |
 | `secrets` | None |
@@ -249,7 +249,7 @@ Each row has `_seq` (the commit number). `_meta.seq` is the newest commit number
 ```ts
 import { registries } from 'ferrobase:server'
 
-registries.provide('dav.calendars', [{
+registries.provide('dav.calendars', {
     name: 'calendar',                       // the entry name: ^[a-z][a-z0-9-]{0,31}$, unique in the app
     parent: {
         collection: 'calendar/calendars',
@@ -275,9 +275,10 @@ registries.provide('dav.calendars', [{
     components: ['VEVENT', 'VTODO'],
     aliases: ['/calendar'],                 // optional: section 10.3
     schedulingDefault: true,                // optional: the default calendar for invitations of the owner
-}])
+})
 ```
 
+- One call of `registries.provide` gives one entry (an object, not a list). An app that has two entries calls `provide` two times. The registry takes at most 16 calls in one bundle (plan dav-2, ruling 5).
 - `parent.owner` is required. `parent.members` is optional; a member row puts the calendar in the member's home. The rules decide if the member can read it.
 - `objects.raw`, `objects.mark`, `objects.href` and `index.uid`, `index.component`, `index.start`, `index.end`, `index.allDay`, `index.recurrenceEnd` are required. The other index keys are optional.
 - Types: `start`, `end`, `due` and `recurrenceEnd` are `date` fields (ms since the epoch, UTC). `allDay` is `bool`. `component` is `text` or an `enum` with `VEVENT` and `VTODO`. A text index field gets at most 4,000 characters (a longer value is cut at a character boundary).
@@ -285,13 +286,14 @@ registries.provide('dav.calendars', [{
 
 ### 9.3 `dav.addressbooks`
 
-The same shape: `parent` (the address book row: `owner`, `members`, `name`, `description`, `deletedAt`), `objects` (`collection`, `parent`, `raw` for the `.vcf`, `mark`, `href`, `deletedAt`, `index`). The index keys: `uid` (required), `fullName`, `givenName`, `familyName`, `email` (the first EMAIL), `phone` (the first TEL), `org`, `title`, `note`, `kind` (`individual`, `group`). `versions` is `['3.0', '4.0']` or one of them: the version that `dav` writes when it builds a card from the index (default `4.0`).
+The same shape, and one object for each `provide` call, as in section 9.2: `parent` (the address book row: `owner`, `members`, `name`, `description`, `deletedAt`), `objects` (`collection`, `parent`, `raw` for the `.vcf`, `mark`, `href`, `deletedAt`, `index`). The index keys: `uid` (required), `fullName`, `givenName`, `familyName`, `email` (the first EMAIL), `phone` (the first TEL), `org`, `title`, `note`, `kind` (`individual`, `group`). `versions` is `['3.0', '4.0']` or one of them: the version that `dav` writes when it builds a card from the index (default `4.0`).
 
 ### 9.4 `dav.files`
 
 ```ts
-registries.provide('dav.files', [{
+registries.provide('dav.files', {
     name: 'drive',
+    aliases: ['/drive'],                   // optional: section 10.3
     items: {
         collection: 'drive/items',
         parent: 'parent',                  // self relation; empty for a root item
@@ -300,11 +302,15 @@ registries.provide('dav.files', [{
         deletedAt: 'trashed_at',           // optional: DELETE sets it in place of a delete
         modified: 'updated',               // optional: getlastmodified
     },
-}])
+})
 ```
 
-- `items.file` is a `file` field. `items.folder` is a `bool`.
+- One call of `registries.provide` gives one entry, as in section 9.2.
+- `items.file` is a `file` field. `items.folder` is a `bool`. `items.parent` is a relation to the items collection and the first field of an index. `items.owner` is a relation to `users`. `items.deletedAt` and `items.modified` are `date` fields.
+- `items.members` is optional. When it is given, `members.item` is a relation to the items collection, and `members.user` is a relation to `users` and the first field of an index (the resolver reads the shares of one user).
+- `aliases` is optional: at most 4, each `/` and one segment of 2 to 32 characters of `a-z`, `0-9` and `-`, not `/dav` (section 10.3).
 - A user's file home lists the root rows (empty `parent`) that the user owns, and each row that has a member row for the user and whose parent the user cannot read (a shared root).
+- **The staging mark** **[hard]**. A `deletedAt` value of exactly 1 ms after the epoch (`1970-01-01T00:00:00.001Z`) is a DAV staging mark: the row is part of a COPY that is not done (section 13.2). An app does not show such a row in its trash, and it does not let a user clear the mark. `dav` finds the rows of a COPY by the record of its root in `_dav_copies`, never by the value. The example `drive` does both: its Trash list leaves the value out, and its `guard` hook refuses a clear of the mark by a session that is not of the kind `server`.
 
 ### 9.5 `dav.hooks`
 
@@ -395,14 +401,30 @@ One function for each package. The input names the kind, the entry and the event
 | `PROPPATCH` | Mapped properties (`displayname`, `calendar-description`, `calendar-color`, `calendar-order`, `calendar-timezone`) write the parent row. Other properties are dead properties (section 13.5). All or nothing (RFC 4918) |
 | `GET`, `HEAD` | A file: the blob stream, with `Range`. A calendar object or a contact: the text (section 16) |
 | `PUT` | A file: streamed to the files service, then the row. A calendar object or a contact: section 16.1 |
-| `DELETE` | A row: delete through the handle, or set `deletedAt`. A folder: each row below it, in one batch, at most `maxTreeItems` rows |
+| `DELETE` | A row: delete through the handle, or set `deletedAt`. A folder of any size: the request writes the folder row only and answers 204; a durable walk does the rows below it (see below the table). No size limit |
 | `MKCOL` | A folder. Extended MKCOL (RFC 5689) with `resourcetype` `addressbook` makes an address book; with `calendar`, a calendar |
 | `MKCALENDAR` | A calendar row in the user's home, with its properties |
-| `COPY` | A file: a new row with a `duplicate` of the blob. A folder: its tree, at most `maxTreeItems` rows, in one batch. A calendar object or a contact: a new row in the target parent of the same entry |
-| `MOVE` | Changes the parent and the name of a row. Between two calendars (or two address books) of the same entry, it changes the scope column. Between entries, or to another host: 502 (RFC 4918) |
+| `COPY` | A file: a new row with a `duplicate_for` of the blob (the copier owns the new file row; one blob). A folder with `Depth: 0`: the folder row only. A folder: its tree, in steps, with no size limit; the answer comes when the copy is complete (see below the table). A calendar object or a contact: a new row in the target parent of the same entry |
+| `MOVE` | Changes the parent and the name of a row, with the row version. Between two calendars (or two address books) of the same entry, it changes the scope column. Between entries: 502 `dav_cross_entry`. To another host: 502 `dav_cross_host` (RFC 4918). A MOVE of a folder into itself or below itself: 403 `dav_into_itself` |
 | `LOCK`, `UNLOCK` | Section 13.4 |
 | `REPORT` | `sync-collection` (each kind), CalDAV and CardDAV reports, `expand-property` (RFC 3253, for the principal), `principal-property-search` (RFC 3744, for the users that the asker may read) |
 | `POST` | Only on the outbox (section 18) |
+
+**A DELETE of a folder** (dav-2). The request writes the folder row as the user, with its version, and answers 204. The work below it is durable: `dav` records the walk in `_dav_walks` and `_dav_walk_folders` in the same transaction, and `start` resumes each walk that is not done.
+
+- With `deletedAt`: the request sets it on the folder row. The walk sets the same value on each row below, as the deleting user, in steps of at most 50 rows. It skips a row that already has a mark, so an app job that marks the same tree does no harm.
+- With no `deletedAt`: the request deletes the folder row. When the parent relation has `onDelete: 'cascade'`, the schema deletes the rows below. Else the walk deletes them, deepest first, so the folder shows until the walk ends.
+- A step that fails runs again one row at a time. A row that is gone is skipped. A stale row is read again one time. A row that a rule or a hook refuses gets one `dav_walk_row_failed` log line (no row value) and is skipped. A busy store is tried again; then the walk waits for the next start. The walk always ends.
+- A row that the user cannot change stays unmarked or present. The dead properties of each row that the walk marks or deletes are deleted. The daily trim removes the properties of rows that a cascade deleted.
+
+**A COPY of a folder** (dav-2). The request copies the tree in steps (each one commit, well below the commit limit) and answers 201 or 204 when all steps are done. `_dav_copies` records each COPY that is not done.
+
+- With `deletedAt`: each new row has the staging mark (section 9.4) until the copy is complete. A last pass clears the mark, the root first and then each folder down the tree, so for a short time the root shows while rows below it are still hidden.
+- With no `deletedAt`: each row shows when its step commits.
+- A COPY that fails, and a COPY that a stop cut before its last pass, are rolled back at once or at the next start: the walk deletes only the rows that still have the staging mark of this COPY, deepest first. A row that lost the mark (a user restored it), and each row below it, stays. A COPY that a stop cut in its last pass ends that pass at the next start.
+- Each new row is the copying user's. The user's dead properties of each copied row go with it.
+
+**A MOVE** (dav-2). `dav` runs its own MOVEs one at a time in each instance, and checks the folders above the target by id under that gate (at most `maxTreeItems`). A web MOVE that makes a loop at the same time is the app's to prevent: no core API reads an app collection inside a user write.
 
 ### 13.3 Names and conflicts
 
@@ -418,14 +440,19 @@ One function for each package. The input names the kind, the entry and the event
 - A LOCK on a name that does not exist makes an empty file row (a lock-null resource of RFC 4918, section 7.3).
 - A locked resource refuses a write that has no matching `If` header: 423 with `DAV:lock-token-submitted`.
 - A lock binds only DAV clients. The web app and server code do not see it.
-- The table has at most 10,000 locks; a LOCK above it gives 503 `dav_locks_full`.
+- The table has at most `maxLocks` locks (10,000); a LOCK above it gives 503 `dav_locks_full`. One user has at most `maxLocksPerUser` locks (100); a LOCK above it gives 503 `dav_user_locks_full` (dav-2).
+- **Locks bind rows, not paths** (dav-2). A lock is keyed by its row. A lock on the root folder of an entry is keyed by the entry and the owner of the rows. At LOCK time, `dav` stores the chain of the folders above the row (ids only, read with full authority, at most `maxTreeItems`; past it the LOCK is 503 `dav_lock_walk_too_large` for that user only). A write checks the locks of its target row, of each folder above it, and (for a deep target) each lock whose stored chain holds the target. So a lock also binds the paths of another user's share roots to the same rows.
+- **Tokens.** An exclusive lock needs its own token in the `If` header. For shared locks, one token of a lock that covers the target and that the same user holds is enough (RFC 4918 section 6.2).
+- **MOVE and DELETE.** A MOVE drops each lock whose root is in the moved tree (RFC 4918 section 7.5). A DELETE of a folder sees each lock below it, and drops the locks of the deleted tree. A web move does not update a stored chain: until the lock ends, a lock below a folder that the web app moved may not bind a deep DELETE.
+- A DELETE, COPY or MOVE has no size limit (section 13.2). Their lock checks read no rows below the target: they use the stored chains.
 
 ### 13.5 Dead properties
 
 - `_dav_props (user, resource, name, value, updated_at)`, primary key (user, resource, name). `resource` is the entry and the row id (or the parent id). **[hard]**
-- At most 64 properties for each resource and 4 KiB for each value. Above it: 507 with `DAV:insufficient-storage` in the property's status.
+- At most 64 properties for each resource and 4 KiB for each value (its `xml:lang` included), and 1 KiB for each stored name (dav-2). Above it: 507 with `DAV:insufficient-storage` in the property's status.
+- A value keeps the attributes of its child elements (each prefix declared) and the `xml:lang` of the property element. Other attributes on the property element itself are not kept (RFC 4918 section 4.3 names `xml:lang` only) (dav-2).
 - The properties are private to the user who set them (Apple sets many view properties).
-- A delete of a row deletes its properties when `dav` makes the delete. A row that the web app deletes leaves rows in `_dav_props`; a daily trim of `dav` removes the rows whose resource is gone. This trim uses `system()` with its own logic: it reads only ids (section 8.2).
+- A delete of a row deletes its properties when `dav` makes the delete. A row that the web app deletes leaves rows in `_dav_props`; a daily trim of `dav` removes the rows whose resource is gone. This trim uses `system()` with its own logic: it reads only ids (section 8.2). The first trim runs 1 hour after the start, then one each 24 hours. The same trim removes the rows of a deleted user, and the rows of `_dav_sync_names` that no valid token can need (dav-2).
 
 ## 14. CalDAV
 
@@ -521,7 +548,7 @@ The web app writes the index columns (a title, a start), not the raw text. Then 
 ### 16.4 ETags
 
 - A calendar object or a contact: `"<first 32 hex characters of the SHA-256 of the answer text>"`, a strong ETag. For a stored raw text it is the hash of the raw text (owner decision 7). For a built or merged text it is the hash of that text.
-- A file: `"<SHA-256 of the blob>"`, from the files service.
+- A file: `"<first 32 hex characters of the SHA-256 of the blob>"` (128 bits), from the hash of the files service (dav-2). The full hash made an `If` header too long for litmus, which has a buffer of 200 bytes. GET, HEAD, PUT, `getetag`, `If-Match` and the `If` header all use this form.
 - A collection: no ETag; it has `getctag` and `sync-token`.
 
 ### 16.5 Index columns and the web app
@@ -540,14 +567,18 @@ The web app writes the index columns (a title, a start), not the raw text. Then 
 
 - `sync-level` 1 only. `infinite` gives 403 with `DAV:sync-traversal-supported`. A file folder supports `sync-collection` at level 1 too.
 - No token: the answer lists each member, and the new token is `newest_seq()` read before the list.
-- A token: `dav` checks it. A token of another database, entry or scope, a malformed token, or a `seq` at or below `horizon(collection, scope_column)`: 403 with `DAV:valid-sync-token`. The client then does a full sync (RFC 6578 section 3.2).
+- A token: `dav` checks it. A token of another database, entry or scope, a malformed token, a `seq` below `horizon(collection, scope_column)`, or a `seq` above `newest_seq()`: 403 with `DAV:valid-sync-token`. A token at the horizon is valid: each departure above the horizon is kept, so it misses nothing (dav-2). The client then does a full sync (RFC 6578 section 3.2).
+- A first sync (no token) of a folder with more than `maxTreeItems` members: 507 with `DAV:number-of-matches-within-limits` and no token. The client can list the folder with PROPFIND (RFC 6578 section 3.8) (dav-2).
+- The href of a departed member is the name that `dav` gave that user for it in an earlier `sync-collection` answer, kept in `_dav_sync_names`, so no hidden row is read. A member whose name the client learned only by PROPFIND gets no 404 for its departure (dav-2).
 - A valid token: the members with `_seq > seq` (`changed`), and a 404 `response` for each departure with `seq > seq` (`departed`). A member that a departure and a newer row both name is changed, not gone. A member that the user can no longer read (a rule change) is reported as gone: `dav` reads the changed rows through the act-as-user handle, and each departed or hidden id is a 404.
 - `DAV:limit` with `nresults` gives a partial answer with 507 for the request URI (RFC 6578 section 3.6). `dav` also limits one answer to 1000 changes in this way.
 - The new token is the `newest_seq()` that `dav` read before the change read (so a commit during the read is reported again at the next sync, never lost).
 
 ### 17.3 The ctag
 
-`getctag` of a calendar or an address book is the largest of: the newest `_seq` of the rows of the scope, the newest `seq` of the departures of the scope, and the `_seq` of the parent row. Two reads of an index. The value is opaque: `"<database id>-<seq>"`.
+`getctag` of a calendar or an address book is the largest of: the newest `_seq` of the rows of the scope, the newest `seq` of the departures of the scope, and the `_seq` of the parent row. Two reads of an index. The value is opaque: `"<database id>-<seq>"`. A file folder has a `getctag` of the same form (dav-2).
+
+The reads of the ctag and of the `sync-token` property have full authority, so a change of a row that the user cannot read also changes the user's ctag. It shows only that something changed, never a name or an id.
 
 ### 17.4 Retention
 
@@ -602,19 +633,20 @@ The writes of `dav` go through the act-as-user handle, so the app's own collecti
 | 301 | A well-known path (section 10.2) |
 | 400 | Bad text (`valid-calendar-data`, `valid-calendar-object-resource`, `valid-address-data`), bad XML, a bad name, an XML body over `maxXmlBytes` or deeper than `maxXmlDepth` |
 | 401 | No credentials, another scheme, or a refused sign-in; always with `WWW-Authenticate: Basic` |
-| 403 | A write that a rule or a hook refuses (`DAV:need-privileges`); `propfind-finite-depth`; `valid-sync-token`; `sync-traversal-supported`; `supported-calendar-component`; `min-date-time`, `max-date-time`, `max-instances`; a multiget over the cap; `insecure_transport` (core) |
+| 403 | A write that a rule or a hook refuses (`DAV:need-privileges`); `propfind-finite-depth`; `valid-sync-token`; `sync-traversal-supported`; `supported-calendar-component`; `min-date-time`, `max-date-time`, `max-instances`; a multiget over the cap; `insecure_transport` (core); a COPY or MOVE onto itself or below itself (`dav_same_target`, `dav_into_itself`); an `UNLOCK` of another user's lock (`dav_lock_not_owned`) |
 | 404 | A resource that is missing or that the user cannot read; another user's path |
 | 405 | MKCOL on a resource that exists; PUT on a collection |
-| 409 | A missing parent; `no-uid-conflict`; a second `Stale` (section 16.1) |
+| 409 | A missing parent; `no-uid-conflict`; a second `Stale` (section 16.1); a write to a name that the server made for a duplicate (`dav_name_shown`) |
 | 412 | A failed `If-Match`, `If-None-Match`, `If-Schedule-Tag-Match` or `If` header; `Overwrite: F` on a target that exists |
 | 413 | A body over `maxObjectBytes` (`max-resource-size`), or over the files limit |
-| 415 | `supported-calendar-data`, `supported-address-data` |
+| 415 | `supported-calendar-data`, `supported-address-data`; a MKCOL with a body that is not an extended MKCOL body (`dav_mkcol_body`) |
+| 416 | A `Range` past the end of a file |
 | 423 | A locked resource (`DAV:lock-token-submitted`) |
 | 429 | The sign-in throttle |
 | 500 | A failing `dav.hooks` call, with an error id (owner decision 8); an internal fault |
 | 502 | COPY or MOVE to another host or another entry |
-| 503 | `package_inactive` (core); the hash queue is full (`busy`); `dav_locks_full` |
-| 507 | `PutError::NoSpace`; a hook that refuses with 507 (an app quota); a query over the expansion cap or over the sync limit; a dead property over its limits |
+| 503 | `package_inactive` (core); the hash queue is full (`busy`); `dav_locks_full`; `dav_user_locks_full`; `dav_lock_walk_too_large` |
+| 507 | `PutError::NoSpace`; a hook that refuses with 507 (an app quota); a query over the expansion cap or over the sync limit; a first sync of a folder with more than `maxTreeItems` members (`dav_sync_too_large`); a dead property over its limits |
 
 The core has no quota. "507 over quota" (owner decision 8) is the hook path: the app knows its quota, and its `beforeWrite` hook refuses with 507.
 
@@ -629,9 +661,31 @@ A DAV error body is `<D:error xmlns:D="DAV:">` with the precondition element (RF
 | `dav_hook_failed` | 500 and an `error` log line, with the error id, the package and the event |
 | `dav_hook_refused` | The status of the hook, with its reason |
 | `dav_mapping_invalid` | An `error` log line at a generation (section 9.6) |
-| `dav_locks_full` | 503 |
-| `dav_tree_too_large` | 403: a DELETE, COPY or MOVE of more than `maxTreeItems` rows |
+| `dav_locks_full` | 503: the lock table has `maxLocks` locks |
+| `dav_user_locks_full` | 503: the user has `maxLocksPerUser` locks (dav-2) |
+| `dav_lock_walk_too_large` | 503: a LOCK whose row has more than `maxTreeItems` folders above it (dav-2) |
+| `dav_lock_conflict` | 423 with `DAV:no-conflicting-lock`: a LOCK that a held lock refuses (dav-2) |
+| `dav_locked` | 423 with `DAV:lock-token-submitted`: a write with no token of a lock that binds it (dav-2) |
+| `dav_lock_not_owned` | 403: an `UNLOCK` of another user's lock (dav-2) |
+| `dav_lock_token_mismatch` | 409 with `DAV:lock-token-matches-request-uri` (dav-2) |
+| `dav_lock_no_token`, `dav_lock_token_missing` | 400: a LOCK refresh with no `If` token, an `UNLOCK` with no `Lock-Token` (dav-2) |
+| `dav_lock_owner_too_large`, `dav_not_lockable` | 400 for a lock owner that is too long; 405 for a resource that cannot be locked (dav-2) |
 | `dav_cross_entry` | 502 |
+| `dav_cross_host` | 502: a `Destination` of another host (dav-2) |
+| `dav_same_target`, `dav_into_itself` | 403: a COPY or MOVE onto the source, or a folder into itself or below itself (dav-2) |
+| `dav_bad_destination`, `dav_bad_depth`, `dav_bad_overwrite` | 400 (or 403 for a `Destination` outside the user's file home): a bad header of COPY, MOVE or LOCK (dav-2) |
+| `dav_not_copyable`, `dav_not_movable`, `dav_not_deletable` | 403: a resource with no row, such as a home or the root folder of an entry (dav-2) |
+| `dav_name_shown` | 409: a write to a name that the server made for a duplicate (section 13.3, dav-2) |
+| `dav_parent_missing` | 409: a missing parent (dav-2) |
+| `dav_bad_name` | 400: a name that the files service refuses (dav-2) |
+| `dav_exists`, `dav_put_collection`, `dav_put_not_a_file` | 405: a MKCOL on a resource that exists; a PUT on a collection (dav-2) |
+| `dav_mkcol_body`, `dav_mkcol_kind`, `dav_mkcol_props` | 415, 403 with `DAV:valid-resourcetype`, 403: an extended MKCOL that dav-2 does not take (dav-2) |
+| `dav_xml_invalid`, `dav_xml_too_large`, `dav_xml_too_deep` | 400 (413 for a MKCOL body over `maxXmlBytes`): bad XML, or XML over the limits of section 21 (dav-2) |
+| `dav_depth_invalid`, `dav_if_invalid`, `dav_sync_level` | 400: a bad `Depth`, a bad `If` header, a bad `sync-level` (dav-2) |
+| `dav_sync_too_large` | 507 with `DAV:number-of-matches-within-limits` (section 17.2, dav-2) |
+| `dav_walk_row_failed` | `warn` line: a row below a deleted folder that a rule or a hook refused (section 13.2, dav-2) |
+| `dav_list_cut` | `warn` line: a list of rows cut at `maxTreeItems` (dav-2) |
+| `unauthorized`, `throttled`, `busy`, `not_implemented` | 401, 429, 503 and 501: the codes of the sign-in refusals and of a method that `dav` does not serve (dav-2) |
 | `dav_imip_unavailable` | `info` line (section 18.4) |
 | `dav_unsupported_component` | 403 with `supported-calendar-component` |
 | `path_claim_refused` | A core `warn` line (section 8.5) |
@@ -651,10 +705,11 @@ Each key is `pkg.dav.<key>` (env `FERROBASE_PKG_DAV_<KEY>`).
 | `maxExpandInstances` | int | `1000` | The most recurrence instances that one query or free-busy request expands |
 | `maxSeriesInstances` | int | `100000` | The most instances that the index computes for one series with COUNT |
 | `maxMultigetHrefs` | int | `1000` | The most hrefs in one multiget |
-| `maxTreeItems` | int | `10000` | The most rows of one folder DELETE, COPY or MOVE |
+| `maxTreeItems` | int | `10000` | The most rows of one list of a folder (PROPFIND `Depth: 1`; a longer list is cut with `dav_list_cut`), of one first sync (section 17.2), and the most folders above a row in a walk up the tree (a MOVE, a LOCK). A DELETE, COPY or MOVE has no size limit (dav-2) |
 | `syncRetention` | duration | `"30d"` | How long departures and tombstones of a mapped collection are kept |
 | `lockMaxDuration` | duration | `"10m"` | The longest lock timeout |
 | `maxLocks` | int | `10000` | The most locks at one time |
+| `maxLocksPerUser` | int | `100` | The most locks of one user at one time (dav-2) |
 
 - A WebDAV PUT of a file has no `dav` limit. The limit is `files.maxUploadMb` and the field's `maxBytes` (section 8.3), and the body is streamed.
 - The app password limit (50) and the credential cache (10,000 entries, 5 minutes) are core values of 1c's kind, not `dav` settings.
@@ -703,7 +758,7 @@ A test server with the example packages and their seed. For each method and each
 
 ### 23.3 Conformance suites
 
-- **litmus** (WebDAV) runs in CI against a test server, on `/dav/files/<user>/drive/`. Each group passes.
+- **litmus** (WebDAV) runs in CI against a test server, on `/dav/files/<user>/drive/`. Each group passes. In dav-2 the CI job `dav` runs `tools/dav-conformance/litmus.sh`, which fails on a failure or a warning. One warning of `basic` (`delete_fragment`) is open (section 29, dav-2).
 - **CalDAVTester** (Apple CalendarServer) runs in CI where practical: the suites for CalDAV reports, recurrence, sync and CardDAV. Its Python runtime is pinned in a CI image. The plan of dav-6 lists the suites that run and the tests that are skipped, with a reason for each. A skip needs the owner's approval.
 
 ### 23.4 Recorded client flows
@@ -791,11 +846,19 @@ Each item is decided as its ruling says. The owner can veto. **[hard]** marks th
 | Crate | Version | Part | Note |
 |---|---|---|---|
 | `calcard` | 0.3.14 | dav-3 | MIT or Apache-2.0. Vendored in `vendor/calcard`; Ferrobase owns fixes |
-| `quick-xml` | the newest at plan time | dav-2 | MIT. Vendored. Not in `Cargo.lock` today |
-| `dav-server` | 0.12 | not used (spike of dav-2, 2026-12-19): (c) fails | Apache-2.0. The spike (`spike/dav-litmus`): (a) litmus 0.13 passes in the five groups with `MemLs` (41/41 locks; `FakeLs` fails 11 of 39 lock tests); (b) an 8 MiB PUT streams to `write_bytes` with no full copy, but in chunks of up to 504 KiB (the frame size of hyper), not 64 KiB; (c) fails: a PROPFIND of `/cal/x/` can go to code outside `dav-server` by a route before it, but `dav-server` keeps its property writer private (`pub(crate)`, `xmltree`) and takes no live property from the trait, so the two layers have two property modules; `REPORT sync-collection` answers 501; (d) holds: the user name reaches `metadata`, `open` and each other call. `dav` has its own RFC 4918 layer on `quick-xml` |
+| `quick-xml` | 0.42.0 | dav-2 | MIT. Vendored in `vendor/quick-xml` (dav-2) |
+| `dav-server` | 0.12 | not used (spike of dav-2, 2026-12-19): (c) fails | Apache-2.0. The evidence of the spike is below the table |
 | `rrule` | the newest at plan time | dav-3 (fallback only) | MIT or Apache-2.0. Vendored only when used |
 | `chrono-tz` | the newest at plan time | dav-3 | MIT or Apache-2.0. IANA zones, when calcard's are not enough |
 | `sha2` | 0.11.3 | dav-1, dav-3 | In the workspace |
+
+The spike of `dav-server` (`spike/dav-litmus`):
+
+- (a) litmus 0.13 passes in the five groups with `MemLs` (41 of 41 lock tests). With `FakeLs`, 11 of 39 lock tests fail.
+- (b) An 8 MiB PUT streams to `write_bytes` with no full copy. The chunks are up to 504 KiB (the frame size of hyper), not 64 KiB.
+- (c) Fails. A PROPFIND of `/cal/x/` can go to code outside `dav-server` by a route before it. But `dav-server` keeps its property writer private (`pub(crate)`, `xmltree`) and takes no live property from the trait. So the two layers would have two property modules. `REPORT sync-collection` answers 501.
+- (d) Holds. The user name reaches `metadata`, `open` and each other call.
+- The decision: `dav` has its own RFC 4918 layer on `quick-xml`.
 
 No crate with an AGPL, GPL or LGPL licence. A plan that adds a crate checks its licence and its dependencies' licences with `cargo deny` (or the workspace's licence check).
 
@@ -857,7 +920,43 @@ This section lists what each part builds. Each part adds a "Built in" line and t
     - `call_registry_of` runs the entries of one package only; `PackagePool::of` makes the handle for the binary (ruling 12).
     - Known limits: a dot segment in a request path is not normalized (`/fbalias/../api/x` reaches only the claiming package's fallback). The panic hook of the process still prints a caught panic and sends it to Sentry.
     - Left to `dav` (dav-2, dav-6): an alias as another root of the whole DAV tree, and the hrefs of the root that a client used.
-- dav-2: not built. The litmus spike's decision (section 13.1): `dav-server` is not used; `dav` has its own RFC 4918 layer on `quick-xml` (section 28 has the evidence of tests (a)-(d); `spike/dav-litmus/README.md` has the details).
+- dav-2: built (plan `docs/plans/2026-12-18-dav-2.md`). The decisions of the plan and of its build, where they differ from the text above or add to it:
+  - The spike (section 13.1, plan ruling 2): `dav-server` is not used, because test (c) fails. `dav` has its own RFC 4918 layer on the vendored `quick-xml`. Section 28 has the evidence; `spike/dav-litmus/README.md` has the details.
+  - Ruling 3: "vendored" is the model of `vendor/oxc_react_compiler`: the published files, a `VENDORED.md` and a hash test.
+  - Ruling 4: the four registries and the full shape check of their values are in dav-2. dav-2 serves `dav.files` only. A `dav.calendars` or `dav.addressbooks` entry passes its check, and its home is empty until dav-3 and dav-4.
+  - Ruling 5: one `provide` call gives one entry, an object (sections 9.2 to 9.4).
+  - Ruling 6: `dav.hooks` is `Cardinality::One` (one entry for each package), with `max_entries` 64 for the bundle and a limit of 5 s.
+  - Ruling 9, changed in the build: the mapping is parsed and checked at the first request of each pool generation. The cache key is the pool identity (`PackagePool::pool_key`, a new core method) and the generation. A newer generation of the same pool wins. The build and its `watch` call run behind one async gate, so the watch set is always the set of the cached mapping.
+  - Ruling 10: a new core read `PackageData::collection_def` gives the schema of an addressable collection.
+  - Ruling 12: the file home and the root folder of an entry have no `sync-collection` (403 `DAV:supported-report`). Each folder below a root has it.
+  - Ruling 13, changed in the build: a DELETE or COPY has no size limit (section 13.2). DAV marks only the folder row in the request, and a durable walk marks the rows below. The `drive` example marks its own web trash with a durable job (`drive-mark`), one page of 100 children for each run, so a web trash of any size succeeds. `dav_tree_too_large` is not a code.
+  - Ruling 15: a duplicate name shows as `<stem> (<last 6 id characters>).<ext>` for the second and later rows in id order. A write to a shown name is 409 `dav_name_shown`.
+  - Ruling 16: one `Range` gives 206. More than one range, or a range that does not parse, gives 200 with the whole body. A range past the end gives 416.
+  - Ruling 18: litmus runs in the CI job `dav` on the release binary, in all five groups. The script fails on a failure and on a warning.
+  - Ruling 20: the `drive` collections and rules. A share is not inherited below one level, because the rule language has no recursion.
+  - Ruling 22: `dav.calendars` and `dav.addressbooks` take an optional `objects.modified` (a date column) for `DTSTAMP` and `REV`.
+  - Ruling 23: a collection made at a segment that is not a ULID gets a new ULID. The segment is a private property `{urn:ferrobase:dav}segment` of that user, and the resolver finds the collection by it (dav-3, dav-4).
+  - Optional keys where section 9 is silent: `parent.name`, `parent.description`, `parent.color`, `parent.timezone`, `parent.order` and `parent.members` of a calendar or an address book, and `items.members` of a file entry. An entry has at most 4 aliases.
+  - The private tables are six (section 6.1). `_dav_walks`, `_dav_walk_folders`, `_dav_copies` and `_dav_sync_names` are new. The JS job runner fails a job of a Rust package (`job_unknown`), so `dav` keeps its durable work in its own tables, and `start` resumes it.
+  - The `drive` package has no `ferrobase.packages` line in `example/package.json`: that key is for Rust and npm packages. A JS package in `example/packages` is found by its directory.
+  - A claim is made for the aliases of each value that passes the shape check. The alias of an entry that the schema check leaves out answers 404 after sign-in. A browser `GET` with no `Authorization` still gets the web shell.
+  - `dav_mapping_invalid` is one line for each left-out entry in a generation (two lines for two entries of one name). `members.user` must be the first field of an index.
+  - A `set` key of a hook must be a column of the object collection that the entry does not map, read from `collection_def`. Else the call is `dav_hook_failed`. A hook refusal with a status other than 403, 409 or 507 is a 500 that keeps the code `dav_hook_refused` and the reason.
+  - A dead property value keeps the attributes of its child elements and `xml:lang` (section 13.5). A stored name has at most 1 KiB.
+  - A row write and its `_dav_props` change go in one transaction: a new core method `PackageData::batch_also` runs the user write and static statements on the package's own private tables only. PROPPATCH, MKCOL, DELETE, COPY, MOVE and the walks use it.
+  - A stale row at a PROPPATCH, PUT, DELETE, COPY or MOVE is read and checked again one time, then 409. At a PROPPATCH the hook and the check of the sibling names run again.
+  - Privileges: the `unbind` of a folder is `can_delete` of the folder row. Dead properties need only `read` (`write-properties` is false for a reader). `allprop` gives `current-user-principal`. `read-current-user-privilege-set` is given when `read` holds.
+  - A PUT with no `Content-Type` stores the type that the files service sniffs, else `application/octet-stream`. Two PUT or MKCOL requests for one new name at the same time can make two rows; they show apart (ruling 15).
+  - COPY uses a new core method `PackageFiles::duplicate_for(record, owner)`: the copier owns the new file row, and the blob is shared. The caller reads the source as the user first.
+  - The staging mark of a COPY is a public value (section 9.4). A COPY whose entry is gone at the next start leaves its staged rows hidden.
+  - A MOVE checks the folders above its target under a gate of the instance. A web MOVE can still make a loop with a DAV MOVE at the same time (section 13.2). The check of a loop runs after an inline overwrite walk of an entry with no cascade.
+  - The ETag of a file is the first 32 hex characters of its SHA-256 (section 16.4).
+  - Locks bind rows by ancestry, with chains stored at LOCK time; a MOVE drops the locks in the moved tree; a new setting `maxLocksPerUser` (section 13.4). A LOCK that races with a lock of another client can leave an empty lock-null row. A root lock of a user does not bind the share roots that his root lists. A COPY of another user's root row makes rows of the copier.
+  - Sync: a token below the horizon is refused, a token at the horizon is valid; a first sync past `maxTreeItems` is 507; `_dav_sync_names` gives the hrefs of departures; the ctag reads have full authority (section 17).
+  - The daily trim of `_dav_props` and `_dav_sync_names` (section 13.5).
+  - New codes and refusals: section 20.3. The codes `unauthorized`, `throttled`, `busy` and `not_implemented` are the body codes of 401, 429, 503 and 501.
+  - The core changes of dav-2: a panicking predicate of a claim logs one `path_claim_panicked` line, and that claim then refuses each later request of the generation with no run of the predicate. The core removes dot segments (also `%2e`) from a request path before the match of a declared path, a claim or a route of `/api/<package>/`. A path that climbs above the root, or above the package root, is not given to the package. An encoded `/` (`%2f`) stays encoded. This ends the known limit of dav-1c.
+  - Open: litmus `basic` gives one warning, `delete_fragment`. The `http` crate cuts the request target at `#` before hyper makes the request, so no handler sees the fragment. The owner decides the fix.
 - dav-3: not built. The list of calcard gaps (section 27, risk 1) goes here.
 - dav-4: not built.
 - dav-5: not built.
