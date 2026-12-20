@@ -117,7 +117,7 @@ pub fn run() -> ExitCode {
     // A statement of its own: the lock of stdin ends here, so that an operation can read stdin again (`test.gate`).
     let request = read_request(&mut std::io::stdin().lock(), MAX_INPUT_BYTES);
     let reply = match request {
-        Ok((request, data)) => handle(request.op, data),
+        Ok((request, data)) => handle(request.op, data, args.sheet_cells),
         Err(error) => Err(error),
     };
     match write_answer(&mut std::io::stdout().lock(), reply, collector.take()) {
@@ -133,6 +133,8 @@ pub fn run() -> ExitCode {
 #[derive(Debug)]
 struct Args {
     limits: Limits,
+    /// The sheet budget of the conversion, from `--memory-mb` (`sheet_cell_budget`).
+    sheet_cells: usize,
     read_limit: ReadLimit,
     /// False with `--landlock-optional`: on a kernel with no Landlock the worker runs with no read limit.
     require_landlock: bool,
@@ -235,6 +237,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Args, String> {
     Ok(Args {
         // `RLIMIT_CPU` is in seconds, so a part of a second is rounded up.
         limits: Limits { memory_bytes, cpu_seconds: cpu_ms.div_ceil(1000), file_bytes: MAX_OUTPUT_BYTES },
+        sheet_cells: sheet_cell_budget(memory_mb),
         read_limit: ReadLimit { tmpdir, read_dirs },
         require_landlock: !landlock_optional,
         #[cfg(feature = "test-support")]
@@ -257,10 +260,10 @@ fn close_inherited(by_listing: bool) -> Result<(), String> {
     // inherited descriptors. The approval covers both paths of this item: the raw `close_range` call (Linux), and the
     // loop of `libc::close` over the listed descriptors (macOS, and the Linux fallback after ENOSYS or EPERM); the
     // owner confirmed on 2026-12-20 that the approval of 2026-12-19 covers the listing loop. `run` is the first step of
-    // the process's main (ruling 7), and this close is its first step after the argument parse, so no other thread exists yet, and no Rust object owns a descriptor above 2 at this
-    // point: the standard streams are 0, 1 and 2, the parse opens nothing, and the listing below is dropped before the
-    // first close. So no `File` or `OwnedFd` can later use or close a number that this function closed. The calls take
-    // integers only, no pointer.
+    // the process's main (ruling 7), and this close is its first step after the argument parse, so no other thread
+    // exists yet, and no Rust object owns a descriptor above 2 at this point: the standard streams are 0, 1 and 2, the
+    // parse opens nothing, and the listing below is dropped before the first close. So no `File` or `OwnedFd` can later
+    // use or close a number that this function closed. The calls take integers only, no pointer.
     #[cfg(target_os = "linux")]
     if !by_listing {
         let (first, last, flags): (libc::c_uint, libc::c_uint, libc::c_uint) = (3, libc::c_uint::MAX, 0);
@@ -380,39 +383,53 @@ fn write_answer(out: &mut impl Write, reply: Result<Vec<u8>, WorkerError>, warni
     Ok(())
 }
 
-/// Run one operation. Each failure is an answer; nothing here panics.
-fn handle(op: Op, data: Vec<Vec<u8>>) -> Result<Vec<u8>, WorkerError> {
+/// Run one operation, with the sheet budget `sheet_cells`. Each failure is an answer; nothing here panics.
+fn handle(op: Op, data: Vec<Vec<u8>>, sheet_cells: usize) -> Result<Vec<u8>, WorkerError> {
     // `read_request` read the number of frames that the operation takes.
     let mut frames = data.into_iter();
     let first = frames.next().unwrap_or_default();
     match op {
-        Op::File { from, to } => convert_bytes(&from, &to, &first),
-        Op::Text { format } => convert_bytes(&format, "text", &first),
-        Op::Read { format } => read_model(format, &first),
+        Op::File { from, to } => convert_bytes(&from, &to, &first, sheet_cells),
+        Op::Text { format } => convert_bytes(&format, "text", &first, sheet_cells),
+        Op::Read { format } => read_model(format, &first, sheet_cells),
         Op::Write { format, has_source } => write_model(format, &first, frames.next().filter(|_| has_source)),
         #[cfg(feature = "test-support")]
-        Op::TestPeak { from, to } => test_ops::peak(&from, &to, &first),
+        Op::TestPeak { from, to } => test_ops::peak(&from, &to, &first, sheet_cells),
         #[cfg(feature = "test-support")]
         test_op => test_ops::run(test_op),
     }
 }
 
 /// The model of the file `input` as JSON, in the form of omnidoc (spec ruling 47): Ferrobase adds no field and no
-/// wrapper.
-fn read_model(format: ModelFormat, input: &[u8]) -> Result<Vec<u8>, WorkerError> {
+/// wrapper. An xlsx model whose sheets hold more than `sheet_cells` cells together is `TooLarge`.
+fn read_model(format: ModelFormat, input: &[u8], sheet_cells: usize) -> Result<Vec<u8>, WorkerError> {
     match format {
         ModelFormat::Xlsx => {
-            let workbook = omnidoc_xlsx::Workbook::open_bytes(input).map_err(|error| failed(&error.to_string()))?;
+            let workbook = omnidoc_xlsx::Workbook::open_bytes(input).map_err(|error| model_failure(&error))?;
+            within_budget(&workbook, sheet_cells)?;
             model_json(&workbook)
         }
         ModelFormat::Docx => {
             // The model keeps the XML that it does not read (`RawXml`, `Kept`), so that a `write` into the source gives
             // it back; a caller can so put any XML into its own output (accepted by ruling).
             let options = omnidoc_docx::ReadOptions { keep_unknown: true };
-            let document = omnidoc_docx::Document::open_bytes_with(input, options).map_err(|error| failed(&error.to_string()))?;
+            let document = omnidoc_docx::Document::open_bytes_with(input, options).map_err(|error| model_failure(&error))?;
             model_json(&document)
         }
     }
+}
+
+/// `TooLarge` when the sheets of `workbook` hold more than `sheet_cells` cells together. The JSON form of a sheet
+/// writes each place of its range (`rows` x `cols`), also an empty one, so a small file with a far cell gives a large
+/// model; the reader has no budget of its own.
+fn within_budget(workbook: &omnidoc_xlsx::Workbook, sheet_cells: usize) -> Result<(), WorkerError> {
+    let cells = workbook.sheets.iter().fold(0usize, |sum, sheet| sum.saturating_add(sheet.cells.rows().saturating_mul(sheet.cells.cols())));
+    if cells > sheet_cells {
+        return Err(WorkerError::TooLarge {
+            message: format!("the sheets of the model hold {cells} cells, past the limit of {sheet_cells} cells"),
+        });
+    }
+    Ok(())
 }
 
 /// The JSON text of a model, at most `MAX_OUTPUT_BYTES`.
@@ -432,11 +449,11 @@ fn write_model(format: ModelFormat, model: &[u8], source: Option<Vec<u8>>) -> Re
         ModelFormat::Xlsx => {
             let workbook: omnidoc_xlsx::Workbook = model_of(model)?;
             let mut file = match source {
-                Some(source) => omnidoc_xlsx::File::edit(source).map_err(|error| failed(&error.to_string()))?,
+                Some(source) => omnidoc_xlsx::File::edit(source).map_err(|error| model_failure(&error))?,
                 None => omnidoc_xlsx::File::new(),
             };
-            file.apply_workbook(&workbook).map_err(|error| failed(&error.to_string()))?;
-            let bytes = file.save().map_err(|error| failed(&error.to_string()))?;
+            file.apply_workbook(&workbook).map_err(|error| model_failure(&error))?;
+            let bytes = file.save().map_err(|error| model_failure(&error))?;
             within_output(bytes, MAX_OUTPUT_BYTES)
         }
         ModelFormat::Docx => {
@@ -444,13 +461,13 @@ fn write_model(format: ModelFormat, model: &[u8], source: Option<Vec<u8>>) -> Re
             let bytes = match source {
                 // The editor reads the source with `keep_unknown`, as `read` does, so the model and the source agree.
                 Some(source) => {
-                    let mut editor = omnidoc_docx::Editor::open(&source).map_err(|error| failed(&error.to_string()))?;
+                    let mut editor = omnidoc_docx::Editor::open(&source).map_err(|error| model_failure(&error))?;
                     editor.set_document(document);
                     editor.save()
                 }
                 None => document.to_bytes(),
             }
-            .map_err(|error| failed(&error.to_string()))?;
+            .map_err(|error| model_failure(&error))?;
             within_output(bytes, MAX_OUTPUT_BYTES)
         }
     }
@@ -511,22 +528,45 @@ fn with_sources(error: &dyn std::error::Error) -> String {
     text
 }
 
-/// The most cells that the sheets of an XLSX, XLS, CSV or TSV input may lay out in one conversion (omnidoc's
-/// `OpenOptions::sheet_cell_budget`, summed over the sheets). Over the budget the open fails with `TooLarge`, before
-/// the layout. omnidoc's default is `omnidoc_xlsx::MAX_GRID_CELLS` (8,388,608). A laid-out cell takes about 4.6 KiB
-/// (measured on Linux), so the default lets an 11 KB hostile .xls of 310,284 cells take 1.5 GiB. 131,072 cells take
-/// about 645 MiB: a sheet that fills this budget fits the default `convert.memoryMb` of 1,024.
-pub const SHEET_CELL_BUDGET: usize = 1 << 17;
+/// The cells of the sheet budget for each MiB of `convert.memoryMb`. A laid-out cell takes about 4.6 KiB (measured on
+/// Linux), so 128 cells a MiB use about 60 % of the memory limit for the cells.
+pub const SHEET_CELLS_PER_MIB: u64 = 128;
+
+/// The most cells that the sheets of an input may hold in one conversion, summed over the sheets, for a worker with a
+/// memory limit of `memory_mb`: `memory_mb` x `SHEET_CELLS_PER_MIB`, at most omnidoc's own cap
+/// `omnidoc_xlsx::MAX_GRID_CELLS` (8,388,608). At the default 1,024 MiB it is 131,072 cells (about 645 MiB at the
+/// peak). It is omnidoc's `OpenOptions::sheet_cell_budget` for an XLSX, XLS, CSV or TSV input, and the bound of the
+/// dense grid of an xlsx model (`read`). With omnidoc's cap, an 11 KB hostile .xls of 310,284 cells took 1.5 GiB.
+pub fn sheet_cell_budget(memory_mb: u64) -> usize {
+    let cells = usize::try_from(memory_mb.saturating_mul(SHEET_CELLS_PER_MIB)).unwrap_or(usize::MAX);
+    cells.min(omnidoc_xlsx::MAX_GRID_CELLS)
+}
+
+/// `error` as the error of the worker: `TooLarge` when the error or one of its sources is a size limit of the docx,
+/// xlsx or zip crates of omnidoc, else `Failed`.
+fn model_failure(error: &(dyn std::error::Error + 'static)) -> WorkerError {
+    let mut cause = Some(error);
+    while let Some(current) = cause {
+        let too_large = matches!(current.downcast_ref(), Some(omnidoc_zip::Error::TooLarge))
+            || matches!(current.downcast_ref(), Some(omnidoc_docx::Error::TooLarge(_)))
+            || matches!(current.downcast_ref(), Some(omnidoc_xlsx::Error::GridTooLarge { .. }));
+        if too_large {
+            return WorkerError::TooLarge { message: with_sources(error) };
+        }
+        cause = current.source();
+    }
+    failed(&error.to_string())
+}
 
 /// One conversion of bytes to bytes. A format that omnidoc does not know, or a pair that it does not convert, is
-/// `UnsupportedFormat`; a file over a size limit of omnidoc (such as `SHEET_CELL_BUDGET`) is `TooLarge`; each other
-/// failure, and an output over `MAX_OUTPUT_BYTES`, is `Failed`.
-fn convert_bytes(from: &str, to: &str, input: &[u8]) -> Result<Vec<u8>, WorkerError> {
+/// `UnsupportedFormat`; a file over a size limit of omnidoc (such as the sheet budget `sheet_cells`) is `TooLarge`;
+/// each other failure, and an output over `MAX_OUTPUT_BYTES`, is `Failed`.
+fn convert_bytes(from: &str, to: &str, input: &[u8], sheet_cells: usize) -> Result<Vec<u8>, WorkerError> {
     let from = parse_format(from)?;
     let to = parse_format(to)?;
     omnidoc::can_convert(from, to).map_err(|error| from_omnidoc(&error))?;
     let mut out = BoundedOutput { bytes: Vec::new(), limit: MAX_OUTPUT_BYTES };
-    let open = omnidoc::OpenOptions::default().sheet_cell_budget(SHEET_CELL_BUDGET);
+    let open = omnidoc::OpenOptions::default().sheet_cell_budget(sheet_cells);
     let options = omnidoc::ConvertOptions { from, to, open, ..Default::default() };
     omnidoc::convert(input, &mut out, &options).map_err(|error| from_omnidoc(&error))?;
     Ok(out.bytes)
@@ -578,8 +618,8 @@ mod test_ops {
     }
 
     /// The conversion of `file`, then the kind of its error (or null) and the peak resident set size of this process.
-    pub(super) fn peak(from: &str, to: &str, input: &[u8]) -> Result<Vec<u8>, WorkerError> {
-        let (error, message) = match super::convert_bytes(from, to, input) {
+    pub(super) fn peak(from: &str, to: &str, input: &[u8], sheet_cells: usize) -> Result<Vec<u8>, WorkerError> {
+        let (error, message) = match super::convert_bytes(from, to, input, sheet_cells) {
             Ok(_) => (None, None),
             Err(WorkerError::UnsupportedFormat { message }) => (Some("unsupported_format"), Some(message)),
             Err(WorkerError::TooLarge { message }) => (Some("too_large"), Some(message)),
@@ -969,7 +1009,7 @@ mod tests {
         );
         // The twins: the same CSV converts under a budget of four, and an error of another kind stays `Failed`.
         assert!(csv_error(4).is_none(), "four cells fit a budget of four");
-        let other = convert_bytes("xlsx", "text", b"not a zip");
+        let other = convert_bytes("xlsx", "text", b"not a zip", sheet_cell_budget(1024));
         assert!(matches!(other, Err(WorkerError::Failed { .. })), "result: {other:?}");
     }
 
@@ -984,17 +1024,75 @@ mod tests {
         csv
     }
 
-    // The worker opens each input with `SHEET_CELL_BUDGET`, well below omnidoc's default (owner order, Task 10a).
+    // The worker opens each input with its sheet budget, well below omnidoc's default (owner order, Task 10a).
     #[test]
     fn the_worker_has_its_own_sheet_cell_budget() {
-        const _: () = assert!(SHEET_CELL_BUDGET < omnidoc_xlsx::MAX_GRID_CELLS / 4);
+        let budget = sheet_cell_budget(1024);
         let widest = 1024;
-        let over = ragged_csv(SHEET_CELL_BUDGET / widest + 1, widest);
+        let over = ragged_csv(budget / widest + 1, widest);
         assert!(over.len() < 8 << 10, "the CSV is small: {} bytes", over.len());
-        let result = convert_bytes("csv", "text", &over);
+        let result = convert_bytes("csv", "text", &over, budget);
         assert!(matches!(&result, Err(WorkerError::TooLarge { .. })), "result: {:?}", result.map(|text| text.len()));
         // The twin: a CSV of a few cells converts.
         let small = ragged_csv(3, 4);
-        assert!(convert_bytes("csv", "text", &small).is_ok(), "the small CSV converts");
+        assert!(convert_bytes("csv", "text", &small, budget).is_ok(), "the small CSV converts");
+    }
+
+    // The budget follows `convert.memoryMb` (128 cells a MiB), up to omnidoc's own cap.
+    #[test]
+    fn the_sheet_budget_follows_the_memory_limit() {
+        assert_eq!(sheet_cell_budget(64), 8_192);
+        assert_eq!(sheet_cell_budget(1024), 131_072);
+        assert_eq!(sheet_cell_budget(65_536), omnidoc_xlsx::MAX_GRID_CELLS);
+        assert_eq!(sheet_cell_budget(u64::MAX), omnidoc_xlsx::MAX_GRID_CELLS, "the cap holds past the range of the key");
+        let args = ["--memory-mb", "256", "--cpu-ms", "1000", "--tmpdir", "/tmp"].map(OsString::from);
+        let parsed = parse_args(args.into_iter()).expect("the arguments parse");
+        assert_eq!(parsed.sheet_cells, 32_768, "the worker takes the budget from --memory-mb");
+    }
+
+    /// An xlsx file whose one sheet has a value in `rows` x `cols`, so that its range is that size; and the cells of
+    /// the range as the reader gives it.
+    fn workbook_of(rows: i64, cols: i64) -> (Vec<u8>, usize) {
+        let mut file = omnidoc_xlsx::File::new();
+        let mut sheet = file.sheet("Sheet1").expect("the blank workbook has Sheet1");
+        sheet.set_string(1, 1, "first").expect("a string is set");
+        sheet.set_string(rows, cols, "far").expect("a string is set");
+        drop(sheet);
+        let bytes = file.save().expect("the workbook is written");
+        let workbook = omnidoc_xlsx::Workbook::open_bytes(&bytes).expect("the workbook is read");
+        let cells = workbook.sheets.iter().map(|sheet| sheet.cells.rows() * sheet.cells.cols()).sum();
+        (bytes, cells)
+    }
+
+    // The model of an xlsx `read` writes each place of the range of each sheet, so the sheet budget bounds it too.
+    #[test]
+    fn an_xlsx_model_over_the_sheet_budget_is_too_large() {
+        let (bytes, cells) = workbook_of(40, 5);
+        assert_eq!(cells, 200, "the range is 40 x 5");
+        let over = read_model(ModelFormat::Xlsx, &bytes, cells - 1);
+        let shown = over.as_ref().map(Vec::len);
+        assert!(matches!(&over, Err(WorkerError::TooLarge { message }) if message.contains("200")), "result: {shown:?}");
+        // The twin: a budget of the cells exactly reads the model.
+        let at = read_model(ModelFormat::Xlsx, &bytes, cells);
+        assert!(at.is_ok_and(|model| model.starts_with(b"{")), "the model at the budget is read");
+    }
+
+    // A size error of the zip, docx or xlsx crates of omnidoc, also under another error, is `TooLarge`.
+    #[test]
+    fn a_size_error_of_a_model_crate_is_too_large() {
+        let zip = omnidoc_zip::Error::TooLarge;
+        let docx = omnidoc_docx::Error::TooLarge(omnidoc_zip::Error::TooLarge);
+        let xlsx = omnidoc_xlsx::Error::Zip { op: "write", name: "xl/workbook.xml".to_string(), source: omnidoc_zip::Error::TooLarge };
+        let grid = omnidoc_xlsx::Error::GridTooLarge { rows: 2, cols: 2, limit: 3 };
+        for (name, error) in
+            [("zip", &zip as &(dyn std::error::Error + 'static)), ("docx", &docx), ("xlsx zip", &xlsx), ("xlsx grid", &grid)]
+        {
+            let mapped = model_failure(error);
+            assert!(matches!(mapped, WorkerError::TooLarge { .. }), "{name}: {mapped:?}");
+        }
+        // The twins: another error of the same crates stays `Failed`.
+        let corrupt = omnidoc_xlsx::Error::Zip { op: "write", name: "x".to_string(), source: omnidoc_zip::Error::Corrupt };
+        assert!(matches!(model_failure(&corrupt), WorkerError::Failed { .. }));
+        assert!(matches!(model_failure(&omnidoc_docx::Error::TooDeeplyNested), WorkerError::Failed { .. }));
     }
 }

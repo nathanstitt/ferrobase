@@ -141,21 +141,22 @@ async fn peak_of(convert: &Convert, input: Vec<u8>, from: &str, to: &str) -> (Op
 }
 
 /// The bound on the peak resident set of a worker that refuses the bomb. Measured on Linux x86_64 (Task 10a): 28 MiB
-/// with `SHEET_CELL_BUDGET`; with omnidoc's default budget the bomb converts and the worker peaks at about 1.5 GiB.
+/// with the sheet budget of the worker; with omnidoc's default budget the bomb converts and the worker peaks at about
+/// 1.5 GiB.
 #[cfg(target_os = "linux")]
 const BOMB_PEAK_BYTES: u64 = 96 << 20;
 
 // Task 10a (owner order). A small hostile .xls whose one sheet has a used range of 25,857 x 12 places (310,284 cells,
 // under omnidoc's default budget): with the cell budget of the worker, each conversion is `TooLarge` under a memory
-// limit of 256 MiB (an answer, so not a kill at the memory limit), and the worker stays small. Linux only: macOS does
-// not enforce the memory limit (ruling 6).
+// limit of 256 MiB, whose budget is 32,768 cells (an answer, so not a kill at the memory limit), and the worker stays
+// small. Linux only: macOS does not enforce the memory limit (ruling 6).
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_sheet_over_the_cell_budget_is_too_large_in_little_memory() {
     let bomb = budget_bomb();
     assert_eq!(bomb.len(), 11_264, "the fixture is the fuzz output");
     let convert = Convert::new(ConvertSettings { memory_mb: 256, ..settings() }, worker());
-    let limit = format!("past the limit of {} cells", ferrobase_convert::worker::SHEET_CELL_BUDGET);
+    let limit = format!("past the limit of {} cells", ferrobase_convert::worker::sheet_cell_budget(256));
     for to in ["text", "pdf"] {
         let (error, message, peak) = peak_of(&convert, bomb.clone(), "xls", to).await;
         assert_eq!(error.as_deref(), Some("too_large"), "to {to}: {message}");
@@ -189,22 +190,22 @@ fn ragged_csv(rows: usize, widest: usize) -> Vec<u8> {
     csv
 }
 
-// The budget agrees with the default memory limit: a sheet that fills `SHEET_CELL_BUDGET` converts under
-// `convert.memoryMb` 1,024 (measured: about 645 MiB at its peak, 4.6 KiB a laid-out cell). A larger budget fails here:
-// 1 << 20 cells take about 4.8 GB.
+// The budget agrees with the default memory limit: a sheet that fills the budget of `convert.memoryMb` 1,024 (131,072
+// cells) converts under it (measured: about 645 MiB at its peak, 4.6 KiB a laid-out cell). A larger budget fails
+// here: 1 << 20 cells take about 4.8 GB.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_sheet_at_the_cell_budget_converts_under_the_default_memory_limit() {
-    use ferrobase_convert::worker::SHEET_CELL_BUDGET;
+    let budget = ferrobase_convert::worker::sheet_cell_budget(settings().memory_mb);
+    assert_eq!((settings().memory_mb, budget), (1024, 131_072), "the default memory limit and its budget");
     let widest = 64;
-    let csv = ragged_csv(SHEET_CELL_BUDGET / widest, widest);
+    let csv = ragged_csv(budget / widest, widest);
     let convert = Convert::new(settings(), worker());
-    assert_eq!(settings().memory_mb, 1024, "the default memory limit");
     let (error, message, peak) = peak_of(&convert, csv, "csv", "text").await;
     assert_eq!(error, None, "{message}");
     assert!(peak > 256 << 20, "the sheet was laid out: the worker peaked at {peak} bytes");
     // The twin: one row more is over the budget.
-    let (error, _, _) = peak_of(&convert, ragged_csv(SHEET_CELL_BUDGET / widest + 1, widest), "csv", "text").await;
+    let (error, _, _) = peak_of(&convert, ragged_csv(budget / widest + 1, widest), "csv", "text").await;
     assert_eq!(error.as_deref(), Some("too_large"));
 }
 

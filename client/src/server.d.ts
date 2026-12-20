@@ -520,8 +520,8 @@ declare module 'ferrobase:server' {
 
     /**
      * Files of the server (a `file` field holds the id of one). Each call acts with full authority and has no owner. Like
-     * `fetch`, each call throws `unavailable_here` while the module loads, in a guard or a hook, and in `db.transaction`
-     * (it waits on the disk and the writer), and on a server that has no data directory.
+     * `fetch`, each call throws `unavailable_here` while the module loads, in a guard, a `before` or `beforeCommit` hook,
+     * or a migration step, and in `db.transaction` (it waits on the disk and the writer), and on a server that has no data directory.
      */
     export const files: {
         /**
@@ -553,8 +553,8 @@ declare module 'ferrobase:server' {
     }
 
     /**
-     * Mail of the server. Like `fetch`, a call throws `unavailable_here` while the module loads, in a guard or a hook, and in
-     * `db.transaction` (it waits on the network), and on a server that has no mail service.
+     * Mail of the server. Like `fetch`, a call throws `unavailable_here` while the module loads, in a guard, a `before` or
+     * `beforeCommit` hook, or a migration step, and in `db.transaction` (it waits on the network), and on a server that has no mail service.
      */
     export const mail: {
         /**
@@ -603,8 +603,8 @@ declare module 'ferrobase:server' {
     }
 
     /**
-     * Push notifications of the server. Like `fetch`, a call throws `unavailable_here` while the module loads, in a guard or
-     * a hook, and in `db.transaction` (it waits on the network), and on a server that has no push service. A value that the
+     * Push notifications of the server. Like `fetch`, a call throws `unavailable_here` while the module loads, in a guard,
+     * a `before` or `beforeCommit` hook, or a migration step, and in `db.transaction` (it waits on the network), and on a server that has no push service. A value that the
      * checks refuse is `invalid_request`.
      */
     export const push: {
@@ -622,8 +622,8 @@ declare module 'ferrobase:server' {
     /**
      * File conversion on the server. Each conversion runs in a worker process with limits of memory, CPU time and wall
      * time, and with no network. A format name is 1 to 16 lower-case letters (`docx`, `pdf`, `html`, ...). Like `fetch`, a
-     * call throws `unavailable_here` while the module loads, in a guard or a hook, and in `db.transaction` (a conversion
-     * can take minutes), and on a server that has no convert service. A wrong type is a `TypeError`. An option that the
+     * call throws `unavailable_here` while the module loads, in a guard, a `before` or `beforeCommit` hook, or a
+     * migration step, and in `db.transaction` (a conversion can take minutes), and on a server that has no convert service. A wrong type is a `TypeError`. An option that the
      * function does not have, and a model that is not JSON (a getter, a function, a cycle, a value that is not finite) or
      * that is nested deeper than 512 levels, are `invalid_request`. More than 8 calls in flight in one call (conversions,
      * fetches and mails together) is `limit_exceeded`. A format or a pair of formats that the converter does not support

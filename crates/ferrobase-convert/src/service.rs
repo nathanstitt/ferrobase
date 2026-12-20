@@ -191,7 +191,7 @@ pub enum Cause {
     Busy,
     /// The input is over `MAX_INPUT_BYTES`.
     #[error("the input is over the limit")]
-    TooLarge,
+    InputTooLarge,
     /// The worker reported an unsupported format. The text is the bounded, escaped form of the worker's text.
     #[error("unsupported format: {0}")]
     Unsupported(String),
@@ -235,7 +235,7 @@ impl From<Cause> for ConvertError {
     fn from(cause: Cause) -> ConvertError {
         match cause {
             Cause::Busy => ConvertError::Busy,
-            Cause::TooLarge => ConvertError::InputTooLarge,
+            Cause::InputTooLarge => ConvertError::InputTooLarge,
             Cause::Limit(_) => ConvertError::TooLarge,
             Cause::Unsupported(_) => ConvertError::UnsupportedFormat,
             _ => ConvertError::Failed,
@@ -369,14 +369,14 @@ impl Convert {
     }
 }
 
-/// `TooLarge`, with a log line, when the data frames of a request hold more than `limit` bytes together
+/// `InputTooLarge`, with a log line, when the data frames of a request hold more than `limit` bytes together
 /// (`MAX_INPUT_BYTES`; a unit test gives a small one). The limit holds for all the frames together: the model and the
 /// source of `write`. The log line has the sizes, no input byte.
 fn check_input(data: &[Vec<u8>], limit: u64) -> Result<(), Cause> {
     let total = data.iter().try_fold(0u64, |total, frame| u64::try_from(frame.len()).ok().and_then(|length| total.checked_add(length)));
     if total.is_none_or(|total| total > limit) {
         tracing::warn!(frames = data.len(), bytes = ?total, limit, "the input of a conversion is over the limit");
-        return Err(Cause::TooLarge);
+        return Err(Cause::InputTooLarge);
     }
     Ok(())
 }
@@ -929,7 +929,7 @@ mod tests {
     fn each_too_large_refusal_is_logged() {
         let data = vec![b"SECRET".to_vec(), b"SECRET".to_vec()];
         let (over, lines) = logged(|| check_input(&data, 11));
-        assert!(matches!(over, Err(Cause::TooLarge)));
+        assert!(matches!(over, Err(Cause::InputTooLarge)));
         assert!(one_warning(&lines, "the input of a conversion is over the limit", "SECRET"), "{lines:?}");
         let (at, lines) = logged(|| check_input(&data, 12));
         assert!(at.is_ok() && lines.is_empty(), "the twin at the limit passes with no line: {lines:?}");

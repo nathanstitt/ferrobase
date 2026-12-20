@@ -1902,6 +1902,7 @@ dependencies = [
  "omnidoc",
  "omnidoc-docx",
  "omnidoc-xlsx",
+ "omnidoc-zip",
  "seccompiler",
  "serde",
  "serde_json",

@@ -3570,33 +3570,39 @@ The message of each failure is fixed: no text of the worker reaches the caller, 
 | CPU time of a worker | `convert.cpuMs` (60 s), rounded up to whole seconds (`RLIMIT_CPU`) | The kernel ends the worker, `convert_failed` |
 | Wall time of a worker | `convert.timeoutMs` (120 s) | The server kills the worker and reads its exit, `convert_failed` |
 | A file that the worker writes | 256 MiB (`RLIMIT_FSIZE`); no core file (`RLIMIT_CORE` 0) | The write fails, `convert_failed` |
-| Input, source and output | 256 MiB each, in frames with a length; the input and the source together at most 256 MiB; an answer header at most 64 KiB | The frame is refused before the server or the worker reads its bytes, `convert_failed` |
-| Cells of a sheet input | `SHEET_CELL_BUDGET`: 131,072 laid-out cells over the sheets of an xlsx, xls, csv or tsv input | omnidoc refuses the file before the layout, `convert_failed` |
+| Input, source and output | 256 MiB each, in frames with a length. The input and the source together: 256 MiB. An answer header: 64 KiB | The frame is refused before its bytes are read, `convert_failed` |
+| Cells of the sheets | 128 cells for each MiB of `convert.memoryMb` (131,072 by default), the total over all sheets of an xlsx, xls, csv or tsv input, and of an xlsx model of `read` | omnidoc refuses the file before the layout, or the worker refuses the model before it writes it: `convert_failed` |
 | Depth of a model | 512 levels (`MAX_MODEL_DEPTH`), checked by a scan of the JSON text before each parse | `invalid_request` in server code, `convert_failed` in Rust |
 | Model text in server code | 8 MiB in each direction | `convert_failed`. A Rust package has no such limit |
 
 The keys `convert.*` are deployment values, and each has a flag of `serve` (see "Limits and flags"). `ferrobase dev` uses the defaults.
 
-**The cell budget.** omnidoc lays out each place of the used range of a sheet as a table cell, also an empty one. A laid-out cell takes about 4.6 KiB (measured on Linux x86_64). omnidoc's own budget is 8,388,608 cells, so an 11 KB hostile `.xls` (one sheet of 25,857 x 12 places, 310,284 cells) took 1.5 GiB. The worker sets a budget of 131,072 cells: the hostile file is refused at a peak of 28 MiB, and a sheet that fills the budget converts at a peak of about 645 MiB, under the default memory limit.
+**The cell budget.** omnidoc lays out each place of the used range of a sheet as a table cell, also an empty one. A laid-out cell takes about 4.6 KiB (measured on Linux x86_64). omnidoc's own budget is 8,388,608 cells. With it, an 11 KB hostile `.xls` (one sheet of 25,857 x 12 places) took 1.5 GiB.
+
+The worker sets a budget of 128 cells for each MiB of `convert.memoryMb`, at most 8,388,608. The budget is the total over all sheets of the file. At the default 1,024 MiB it is 131,072 cells. Then the hostile file is refused at a peak of 28 MiB. A sheet that fills the budget converts at a peak of about 645 MiB.
+
+The budget grows with `convert.memoryMb`. A large sheet also needs more CPU time: to convert one, you can also need to raise `convert.cpuMs` and `convert.timeoutMs`.
+
+The model of an xlsx `read` writes each place of the range of each sheet. So the worker refuses a model whose sheets hold more cells than the budget.
 
 ### The sandbox on Linux
 
 The worker sets its own limits in this order, before it reads a byte of the request:
 
-1. It closes each descriptor above 2: with `close_range`, or, when the kernel refuses it (`ENOSYS` before 5.9, or `EPERM`), with a loop of `close` over the descriptors that `/proc/self/fd` lists. A descriptor that the parent of the server leaked does not reach the worker. This is the one `unsafe` item of `ferrobase-convert`, approved by the owner (2026-12-19, and on 2026-12-20 for the listing loop).
+1. It closes each descriptor above 2 with `close_range`. When the kernel refuses `close_range` (`ENOSYS` before 5.9, or `EPERM`), it calls `close` for each descriptor that `/proc/self/fd` lists. So a descriptor that the parent of the server leaked does not reach the worker. This is the one `unsafe` item of `ferrobase-convert`. The owner approved it on 2026-12-19, and on 2026-12-20 confirmed that the approval covers the listing loop.
 2. The resource limits of the table above.
-3. A read limit with Landlock. The worker can read, write and make files only in its private folder (`TMPDIR`), and it can read the font folders. The font folders come from the system fontconfig only (`/etc/fonts` and `/usr/share/fontconfig`), with no entry of a home or an XDG folder. A font folder that is `/`, a folder with fewer than two names (`/usr`), or a folder that holds the temporary folder is refused, with a WARN line. Fonts in `~/.fonts` are not visible to the worker.
-4. A seccomp filter that refuses the network with `EPERM`: `socket`, `socketpair`, `connect`, `bind`, `listen`, `accept`, `accept4`, `sendto`, `sendmsg`, `sendmmsg`, the three io_uring calls (an io_uring could open a socket around the filter), and each call of the x32 ABI. Each other call is allowed.
+3. A read limit with Landlock. The worker can read, write and make files only in its private folder (`TMPDIR`). It can also read the font folders. The font folders come from the system fontconfig only (`/etc/fonts` and `/usr/share/fontconfig`). No entry of a home or an XDG folder counts. The worker refuses a font folder that is `/`, that has fewer than two names (`/usr`), or that holds the temporary folder. The server writes a WARN line for each. Fonts in `~/.fonts` are not visible to the worker.
+4. A seccomp filter refuses the network with `EPERM`: `socket`, `socketpair`, `connect`, `bind`, `listen`, `accept`, `accept4`, `sendto`, `sendmsg` and `sendmmsg`. It also refuses the three io_uring calls, because an io_uring could open a socket around the filter. It refuses each call of the x32 ABI too. Each other call is allowed.
 
-The server starts the worker with an empty environment (only `TMPDIR`), a new private folder (mode 0700) as `TMPDIR` and as the current folder, and stderr to `/dev/null`. It deletes the folder after the run.
+The server starts the worker with an empty environment: only `TMPDIR` is set. `TMPDIR` is a new private folder (mode 0700), and it is the current folder. The stderr of the worker goes to `/dev/null`. The server deletes the folder after the run.
 
-**`convert.requireLandlock`** (true by default). On a kernel with no Landlock (before 5.13, or with Landlock off), each worker refuses to start, and each conversion is `convert_failed`. The server writes one ERROR line at its start. Set the key to false to convert there with no read limit; the server then writes a WARN line.
+**`convert.requireLandlock`** (true by default). A kernel before 5.13, or with Landlock off, has no Landlock. There each worker refuses to start, and each conversion is `convert_failed`. The server writes one ERROR line at its start. To convert there with no read limit, set the key to false. The server then writes a WARN line.
 
 ### macOS
 
-A worker on macOS has the descriptor close (the loop of `close` over the descriptors that `/dev/fd` lists), the CPU time limit, the file size limit and the wall-time kill. It has no memory limit (macOS refuses each finite `RLIMIT_AS`, so a 2 GiB allocation passes a limit of 1,024 MiB), no network filter and no read limit. omnidoc reads bytes only and never opens the network, but a hostile file on macOS can use more memory. Deploy on Linux.
+A worker on macOS closes its descriptors: it calls `close` for each descriptor that `/dev/fd` lists. It has the CPU time limit, the file size limit and the wall-time kill. It has no memory limit: macOS refuses each finite `RLIMIT_AS`, so a 2 GiB allocation passes a limit of 1,024 MiB. It has no network filter and no read limit. omnidoc reads bytes only and never opens the network. But a hostile file on macOS can use more memory. Deploy on Linux.
 
-**The first start of a worker after a build can stall on macOS.** macOS (Gatekeeper and XProtect) scans each new binary at its first start. For the debug binary (about 300 MB) on a slow external disk, the scan took 60 to 70 s; on the internal disk it took 3 s, and the next start took no time. The worker is the binary itself, so the first conversion after a build waits for the scan, and a test can pass its time bound. To prevent it, add the terminal app to System Settings > Privacy & Security > Developer Tools, or keep `target/` on the internal disk. You can also run `target/debug/ferrobase --version` once after each build.
+**The first start of a worker after a build can stall on macOS.** macOS (Gatekeeper and XProtect) scans each new binary at its first start. On a slow external disk, the scan of the debug binary (about 300 MB) took 60 to 70 s. On the internal disk it took 3 s, and the next start took no time. The worker is the binary itself. So the first conversion after a build waits for the scan, and a test can pass its time bound. To prevent it, add the terminal app to System Settings > Privacy & Security > Developer Tools. Or keep `target/` on the internal disk. You can also run `target/debug/ferrobase --version` once after each build.
 
 ## Logs
 
@@ -4473,7 +4479,7 @@ A long read can keep the WAL file growing. The flag `--wal-ceiling-mb` (256 by d
 | Memory of a convert worker | `convert.memoryMb` (1 024, `--convert-memory-mb`; 64 to 65 536), Linux only | `convert_failed` |
 | CPU time of a convert worker | `convert.cpuMs` (60 000, `--convert-cpu-ms`; 1 000 to 3 600 000), in whole seconds | `convert_failed` |
 | Wall time of a convert worker | `convert.timeoutMs` (120 000, `--convert-timeout-ms`; 1 000 to 3 600 000) | The server kills the worker: `convert_failed` |
-| A file of a conversion | 256 MiB for the input, the source and the output; 131 072 cells of a sheet input | `convert_failed` |
+| A file of a conversion | 256 MiB for the input, the source and the output; 128 cells of its sheets for each MiB of `convert.memoryMb` (131 072 by default) | `convert_failed` |
 
 The two connection limits count a socket from its upgrade (and for its user from its `hello`) until the server ends it or sees that the client ended it. When the server ends a connection, it first frees all that the connection holds (its places in the limits, its subscriptions, its queues and the query permits that it waits for), and then sends the close frame. So a client that has read the close frame and connects again at once finds its places free. The frames before the close frame (such as the `error` of a refused `hello`) go out while the places are still held.
 
@@ -4624,7 +4630,7 @@ Each dependency comes from crates.io, except omnidoc.
 - **omnidoc** (`https://github.com/nathanstitt/omnidoc`): the document converter of the convert service. The root `Cargo.toml` names four of its crates (`omnidoc`, `omnidoc-docx`, `omnidoc-xlsx`, `omnidoc-zip`) from the git source at one commit, `rev = "95d2972411061d3ce15209ec3fba8be15a0b155b"`. That commit holds the fuzz targets of omnidoc (item O4: 25 targets, one for each parser that the worker runs on hostile files; no open crash after the acceptance run). Only `ferrobase-convert` and the tests of `ferrobase` name these crates. A build needs GitHub or a cargo cache that holds the commit. To move the pin, change the `rev` of the four entries together, to a commit of omnidoc `main`.
 - **`seccompiler`** (`=0.5.0`, Linux only): the network filter of the convert worker, from the Firecracker project. It is pinned, because the worker adds instructions to the program that this version builds (the refusal of the x32 ABI).
 - **`landlock`** (`=0.4.8`, Linux only): the read limit of the convert worker, from the Landlock project.
-- **`fontconfig-parser`** (Linux only): the font folders of the read limit, from the system fontconfig files. It is in the lock through omnidoc.
+- **`fontconfig-parser`** (`=0.5.9`, Linux only): the font folders of the read limit, from the system fontconfig files. It is in the lock through omnidoc.
 
 The repository has no `cargo deny` configuration. When a `deny.toml` is added, it must list `https://github.com/nathanstitt/omnidoc` in `[sources] allow-git`.
 
