@@ -369,8 +369,9 @@ fn key_files(data: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 /// R11 (fix round 1 of Task 3): a direct command that the package check refuses changes nothing on disk: a stale
-/// temporary key file (`secret.key.new-<x>`) and the key file stay, with the same names and bytes. The twin: the binary
-/// with `fbtest` runs the rotation, which removes the stale file.
+/// temporary key file (`secret.key.new-<x>`) and the key file stay, with the same names and bytes. The twins: the binary
+/// with `fbtest` runs the rotation, which removes the stale file; and it runs the reset (final wave of mail-1b, item
+/// T3), which removes a new stale file and writes a new key file.
 #[test]
 fn a_refused_direct_command_changes_no_key_file() {
     let (app, data) = (fbtest_app(), private_dir());
@@ -390,6 +391,19 @@ fn a_refused_direct_command_changes_no_key_file() {
     let rotated = cli(data.path(), &["rotate-master-key"]);
     assert_eq!(rotated["ok"], true, "the twin: the binary with fbtest rotates: {rotated}");
     assert!(!stale.exists(), "the twin removes the stale key file");
+
+    // A key that does not fit (the key is lost), so that the reset runs.
+    write_key(data.path(), 7);
+    std::fs::write(&stale, [6_u8; 32]).expect("a stale key file");
+    std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o600)).expect("mode 0600");
+    let before = key_files(data.path());
+    assert_eq!(before.len(), 2, "the positive control of the reset: the key file and the stale file");
+    let reset = cli(data.path(), &["reset-secrets", "--yes"]);
+    assert_eq!(reset["ok"], true, "the twin: the binary with fbtest resets: {reset}");
+    assert!(!stale.exists(), "the reset twin removes the stale key file");
+    let after = key_files(data.path());
+    assert_eq!(after.len(), 1, "the reset twin leaves one key file");
+    assert!(after[0].0 == before[0].0 && after[0].1 != before[0].1, "the reset twin writes a new key file");
 }
 
 /// A connection to the database of `data` with write access, while no server runs.

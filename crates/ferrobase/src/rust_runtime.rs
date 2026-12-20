@@ -689,20 +689,18 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
     // Ruling 14: an entry only for a package that started; an inactive package and one that failed have none.
     let peers = HandleTable::default();
     // Each state is decided before any package starts: a stored secret that cannot be read then stops the start with no
-    // package to stop.
+    // package to stop. Each state is kept with its package, so no path between two starts can miss a state and return
+    // with no stop of the started packages (final wave of mail-1b, item R34).
     let mut decided = Vec::new();
     for package in &app.packages {
         if let Some(rust) = package.rust() {
-            decided.push(PackageState::of(&package.name, missing_of(rust.decl(), layers, registry, auth)?));
+            decided.push((package, rust, PackageState::of(&package.name, missing_of(rust.decl(), layers, registry, auth)?)));
         }
     }
-    let mut decided = decided.into_iter();
-    for package in &app.packages {
-        let Some(rust) = package.rust() else { continue };
+    for (package, rust, state) in decided {
         let decl = rust.decl();
         // Active or inactive: the claim of an inactive package answers 503 `package_inactive` (ruling 9).
         claimers.push((package.name.to_string(), rust.clone()));
-        let Some(state) = decided.next() else { bail!("the state of the package {} was not decided", package.name) };
         tracing::info!(
             event = "package_state",
             package = %package.name,
