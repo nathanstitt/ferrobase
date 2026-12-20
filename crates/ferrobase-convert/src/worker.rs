@@ -16,7 +16,38 @@ use tracing_subscriber::layer::{Context, SubscriberExt};
 pub const WORKER_ARG: &str = "convert-worker";
 
 /// The most degradations that an answer lists. The rest is one last entry with the count.
-const MAX_DEGRADATIONS: usize = 1000;
+const MAX_DEGRADATIONS: usize = 20;
+/// The longest text of an answer header, in characters: the target and the message of a degradation, and the message of
+/// the error. A longer text is cut on a character boundary and ends with `...`.
+const MAX_ANSWER_TEXT: usize = 256;
+/// The most bytes of one text of the header in JSON: serde_json writes one character as at most 6 bytes (`\u0001`), and
+/// the text has two quotes.
+const MAX_TEXT_JSON: usize = 6 * MAX_ANSWER_TEXT + 2;
+/// The JSON of one degradation without its two texts: `{"target":,"message":},` is 23 bytes.
+const ENTRY_FRAMING: usize = 24;
+/// The JSON of the header without its degradations and its error text (91 bytes), with the count entry (at most 68
+/// bytes), and the error text.
+const HEADER_REST: usize = 256 + MAX_TEXT_JSON;
+// The largest header that the worker writes fits the header frame that the service reads.
+const _: () = assert!(MAX_DEGRADATIONS * (2 * MAX_TEXT_JSON + ENTRY_FRAMING) + HEADER_REST <= MAX_HEADER_BYTES as usize);
+
+/// `text`, cut to `MAX_ANSWER_TEXT` characters: a cut text keeps its first `MAX_ANSWER_TEXT - 3` and ends with `...`.
+fn cut(text: String) -> String {
+    if text.char_indices().nth(MAX_ANSWER_TEXT).is_none() {
+        return text;
+    }
+    let mut kept: String = text.chars().take(MAX_ANSWER_TEXT - 3).collect();
+    kept.push_str("...");
+    kept
+}
+
+/// `error` with its message cut to `MAX_ANSWER_TEXT` characters.
+fn cut_error(error: WorkerError) -> WorkerError {
+    match error {
+        WorkerError::UnsupportedFormat { message } => WorkerError::UnsupportedFormat { message: cut(message) },
+        WorkerError::Failed { message } => WorkerError::Failed { message: cut(message) },
+    }
+}
 /// The exit code of a bad argument.
 const EXIT_BAD_ARGUMENT: u8 = 2;
 /// The exit code of a limit that cannot be set.
@@ -166,7 +197,7 @@ fn frame_failure(what: &str, error: &FrameError) -> WorkerError {
 fn write_answer(out: &mut impl Write, reply: Result<Vec<u8>, WorkerError>, warnings: Vec<Degradation>) -> Result<(), FrameError> {
     let (answer, data) = match reply {
         Ok(data) => (Answer { ok: true, warnings, error: None, has_data: true }, Some(data)),
-        Err(error) => (Answer { ok: false, warnings, error: Some(error), has_data: false }, None),
+        Err(error) => (Answer { ok: false, warnings, error: Some(cut_error(error)), has_data: false }, None),
     };
     let header = serde_json::to_vec(&answer).map_err(std::io::Error::other)?;
     write_frame(out, &header)?;
@@ -512,8 +543,9 @@ impl<S: Subscriber> Layer<S> for Collector {
             collected.more += 1;
             return;
         }
-        let target = event.metadata().target().to_string();
-        collected.items.push(Degradation { target, message: message.0 });
+        // Each text is cut, so that the most degradations fit the answer header (`MAX_HEADER_BYTES`).
+        let target = cut(event.metadata().target().to_string());
+        collected.items.push(Degradation { target, message: cut(message.0) });
     }
 }
 
@@ -576,6 +608,61 @@ mod tests {
         // The twin: the bytes that fill the limit exactly pass.
         out.write_all(&[3; 4]).expect("the output is at the limit");
         assert_eq!(out.bytes.len(), 10);
+    }
+
+    #[test]
+    fn a_text_of_the_answer_is_cut_on_a_character_boundary() {
+        let at = "é".repeat(MAX_ANSWER_TEXT);
+        assert_eq!(cut(at.clone()), at, "a text at the limit is kept whole");
+        let over = cut("é".repeat(MAX_ANSWER_TEXT + 1));
+        assert_eq!(over.chars().count(), MAX_ANSWER_TEXT);
+        assert_eq!(over, format!("{}...", "é".repeat(MAX_ANSWER_TEXT - 3)));
+    }
+
+    /// The degradations of `count` WARN events of `message`, collected as the worker collects them.
+    fn collected(count: usize, message: &str) -> Vec<Degradation> {
+        let collector = Collector::default();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(collector.clone()), || {
+            for _ in 0..count {
+                tracing::warn!("{message}");
+            }
+            tracing::info!("not a degradation");
+        });
+        collector.take()
+    }
+
+    #[test]
+    fn the_degradations_are_bounded_in_count() {
+        let at = collected(MAX_DEGRADATIONS, "lost");
+        assert_eq!(at.len(), MAX_DEGRADATIONS, "the bound itself has no count entry");
+        assert!(at.iter().all(|item| item.message == "lost"));
+        let over = collected(MAX_DEGRADATIONS + 2, "lost");
+        assert_eq!(over.len(), MAX_DEGRADATIONS + 1);
+        assert_eq!(over[MAX_DEGRADATIONS], Degradation { target: "ferrobase_convert".to_string(), message: "2 more".to_string() });
+    }
+
+    #[test]
+    fn a_degradation_message_is_cut() {
+        let at = collected(1, &"x".repeat(MAX_ANSWER_TEXT));
+        assert_eq!(at[0].message, "x".repeat(MAX_ANSWER_TEXT));
+        let over = collected(1, &"x".repeat(MAX_ANSWER_TEXT + 1));
+        assert_eq!(over[0].message, format!("{}...", "x".repeat(MAX_ANSWER_TEXT - 3)));
+    }
+
+    // The largest answer header that the worker writes: the most degradations, each with long texts of characters that
+    // JSON writes as `\u0001`, the count entry, and a long error. The service reads it with `MAX_HEADER_BYTES`.
+    #[test]
+    fn the_largest_answer_header_fits_its_frame() {
+        let worst = "\u{1}".repeat(4 * MAX_ANSWER_TEXT);
+        let warnings = collected(MAX_DEGRADATIONS + 1, &worst);
+        let mut out = Vec::new();
+        write_answer(&mut out, Err(unsupported(&worst)), warnings).expect("the answer is written");
+        let header = read_frame(&mut out.as_slice(), MAX_HEADER_BYTES);
+        assert!(header.is_ok(), "the header is over MAX_HEADER_BYTES: {header:?}");
+        let header = header.expect("checked above");
+        let answer: Answer = serde_json::from_slice(&header).expect("the header is an answer");
+        assert_eq!(answer.warnings.len(), MAX_DEGRADATIONS + 1);
+        assert!(matches!(answer.error, Some(WorkerError::UnsupportedFormat { message }) if message.chars().count() == MAX_ANSWER_TEXT));
     }
 
     /// `levels` nested arrays around one number, as JSON text.
