@@ -1309,7 +1309,7 @@ No crate with an AGPL, GPL or LGPL licence; `viaspf` (GPL) is refused. No Stalwa
 
 This section lists what each part builds. Each part adds a "Built in" line and the decisions that its plan made, as packages-4, section 26 does. Where a decision differs from the text above, this section decides.
 
-- core-groups: built in branch `core-groups` (merge commit: the controller fills it in later). Decisions:
+- core-groups: built in branch `core-groups` (merge commit `0be3ce4e`, PR #54). Decisions:
   - Names (differ from sections 8.6 and 9): the collection is `user_groups` and the relation field is `group_id`, because `GROUP` and `GROUPS` are SQLite keywords and the name gate refuses them. The gate stays closed. The migration is `0005_groups.sql`. core-groups merged first, so the rebase of dav-1a renumbered its migration to `0006_app_passwords.sql`.
   - Reserved package names: `group`, `groups` and `user` (a package `group` or `user` would own the tables `group_members` and `user_groups`).
   - Ruling 2: the write rules are `inList(user.role, [MANAGER_ROLES_MARKER])`. The server puts the roles of `auth.managerRoles` in the list. The default of that setting is empty, so no user writes groups through sync until the app sets it. TinyCld sets `owner` and `admin`.
@@ -1352,7 +1352,23 @@ This section lists what each part builds. Each part adds a "Built in" line and t
   - `ferrobase_tls::listener::bind_std` is public. `bind_std` sets `FD_CLOEXEC` on each Unix host (`SOCK_CLOEXEC` on Linux and Android, `fcntl` after `socket()` on the others).
   - `main.rs` and the log-delivery filter hold the log target `rustls` at `error`, because a `warn` line of `rustls` can hold text of the client (Task 5).
   - `dev` and `test-server` bind each listener in plain mode with no `MailTls`, whatever the declaration says (ruling 22).
-- mail-1b: not built.
+- mail-1b: built in branch `mail-1b` (merge commit: the controller fills it in after the merge). Decisions:
+  - Names (R1): the code uses `user_groups` and `group_id`, as core-groups built them. The core migrations are `0005_groups.sql` and `0006_app_passwords.sql`.
+  - PRK (ruling 2): `MasterKey` keeps the HKDF-SHA-256 PRK (32 bytes, `Zeroizing`) and makes each package sub-key at each call with `from_prk`. The key equals the spec derivation. The process holds a value with the power of the master key for its life.
+  - Labels (ruling 3): a package label is 1 to 32 characters of `[a-z0-9-]`, first a letter. The HKDF labels are `ferrobase/1/wrap/pkg/<package>/<label>` and `ferrobase/1/mac/pkg/<package>/<label>`. The package name comes from the context.
+  - `wrapped_tables` (ruling 4): `WrappedTable { table, label, select, update, reset }`, static texts. `compile_rust` checks them (`manifest_wrapped`). Each statement runs under an authorizer layer for its table only.
+  - Rotation and reset (ruling 5): rotation runs the package statements after the core rows, in one transaction. `secrets.reset` runs each `reset`. The start reads the decls before it loads the key (B6). A sealed package value needs the key file.
+  - Key check (R8): `MasterKey::check` and `key_fits` also count the package rows.
+  - No seal outside a write (R10, R13, R14; changes ruling 6): `PackageSeal::seal` is gone. `PackageSeal::write` gives a `SealIn`, and `SealIn::seal` gives a `Sealed<'_>` that only a statement of that write can bind. The key of the write is checked against the key check of the database. `open` takes `(label, aad, &[u8])`.
+  - Trusted code (R15, R22, R33): Rust packages are compiled-in code. The types stop mistakes, not a hostile author. A peer handle needs no check at the taker. The giver refuses work after its own stop.
+  - A refused direct command changes no file (R11): the package refusal runs before any key file change. The blocking work of `reset_directly` runs in `spawn_blocking` (R16).
+  - `PackageDb::write_after_core` cannot be called by package code (R12).
+  - Actor and users (rulings 7 to 9): the actor is `package:<name>`; `Auth::permit` passes it for a disable only. `users().disable` never enables, deletes or changes a role. `admins()` gives the enabled users of `auth.managerRoles`.
+  - Last owner (R17, R19 to R21, R23 to R25): the rule is a set of triggers of `users` (role change, disable, delete) that abort with `last_owner` (409), so it holds on every path. It holds only when `auth.firstRole` is set explicitly. It counts accepted owners only: a pending invite can be revoked. At the start, an explicit owner role with no accepted, enabled user gives one `error` event, and the start goes on. A failed read of that check also goes on. No command writes `auth.roles` or `auth.firstRole`.
+  - Push (ruling 10, R27): `push()` uses the one push service and the window of `push.sendsPerMinute` of server code. `ferrobase-test serve` reads the start settings as `serve` does: one read for both.
+  - Follow (rulings 11 and 12, R29 to R31): `next` gives at most 1,000 changes, at commit edges. A batch has one entry for each row, the newest (R29). The collection list is fixed when the `Follow` is made. A change of the set or of a definition gives `CollectionsChanged` (R30). The column check and the `commit_wake` at an install keep a follower from missing rows or waiting forever (R31).
+  - Typed handles and iTIP (rulings 14 to 16): the table of handles is a field of the start, not a `static`. `PackagePool` holds it. `ferrobase_packages::itip` has types and traits only.
+  - dav-1b: mail-2 relies on the key `(collection, scope_column)` of `_horizons` that dav-1b made.
 - mail-2: not built. The measurement of risk 9 goes here.
 - mail-3: not built. The result of the `mail-auth` resolver spike goes here.
 - mail-4: not built. The result of the `lettre` low-level spike goes here.
