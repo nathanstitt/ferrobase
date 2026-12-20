@@ -213,7 +213,8 @@ impl Scene {
         let hub = &built.server.hub;
         hub.attach_channels(Arc::new(LiveChannels::new(source.clone(), authenticator.clone(), &settings)));
         hub.attach_calls(Arc::new(LiveCalls::new(source, authenticator, &settings)));
-        built.pool.attach_channels(Arc::new(HubChannels::new(hub, ferrobase_sync::limits::CHANNEL_MESSAGE_BYTES)));
+        let delivery = HubChannels::new(hub, ferrobase_sync::limits::CHANNEL_MESSAGE_BYTES, ferrobase_sync::limits::CHANNEL_QUEUE);
+        built.pool.attach_channels(Arc::new(delivery));
         Scene { built }
     }
 

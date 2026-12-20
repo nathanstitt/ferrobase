@@ -296,14 +296,15 @@ impl ChannelService for LiveChannels {
 pub struct HubChannels {
     hub: Weak<Hub>,
     max_message_bytes: usize,
+    queue_messages: usize,
 }
 
 impl HubChannels {
     /// The delivery to `hub`, with the bound `max_message_bytes` (`channels.maxMessageBytes`) for a channel with no
-    /// `maxBytes`.
+    /// `maxBytes`, and the bound `queue_messages` (`channels.queueMessages`) of the publishes that one transaction holds.
     #[must_use]
-    pub fn new(hub: &Arc<Hub>, max_message_bytes: usize) -> HubChannels {
-        HubChannels { hub: Arc::downgrade(hub), max_message_bytes }
+    pub fn new(hub: &Arc<Hub>, max_message_bytes: usize, queue_messages: usize) -> HubChannels {
+        HubChannels { hub: Arc::downgrade(hub), max_message_bytes, queue_messages }
     }
 }
 
@@ -318,6 +319,10 @@ impl AppChannels for HubChannels {
 
     fn max_message_bytes(&self) -> usize {
         self.max_message_bytes
+    }
+
+    fn queue_messages(&self) -> usize {
+        self.queue_messages
     }
 }
 

@@ -1255,7 +1255,8 @@ async fn serve_seed(
 /// `channels.publish` (plan 2d-2, Task 6): the checks of `check_publish` on the table of the generation of the call, for
 /// the package of the request. Outside a transaction the message goes to the channel service at once. Inside
 /// `db.transaction` it waits in the scope, and the commit hands it on after `TxReply::Committed` (ruling 6): a rollback,
-/// a failed commit and the drop of the scope drop it. With no channel service: `unavailable_here`.
+/// a failed commit and the drop of the scope drop it. A transaction holds at most `AppChannels::queue_messages`
+/// publishes (ruling AG): one more is `rate_limited`. With no channel service: `unavailable_here`.
 fn serve_publish(scope: &mut CallScope, outside: &Outside, name: &str, channel: &str, data: Value) -> TxReply {
     let Some(service) = outside.pool.channels() else {
         return TxReply::Failed(unavailable(name, "no channel service is attached to this server"));
@@ -1266,7 +1267,14 @@ fn serve_publish(scope: &mut CallScope, outside: &Outside, name: &str, channel: 
             Err(refusal) => return TxReply::Failed(refusal),
         };
     match scope {
-        CallScope::InTransaction { published, .. } => published.push((channel, key, data)),
+        CallScope::InTransaction { published, .. } => {
+            let bound = service.queue_messages();
+            if published.len() >= bound {
+                let message = format!("{name}: one db.transaction holds at most {bound} publishes until its commit");
+                return TxReply::Failed(error("rate_limited", message));
+            }
+            published.push((channel, key, data));
+        }
         _ => service.publish(&channel, key.as_deref(), data),
     }
     TxReply::Done

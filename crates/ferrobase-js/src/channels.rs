@@ -34,6 +34,11 @@ pub trait AppChannels: Send + Sync {
     /// `channels.maxMessageBytes`, the same bound as the hub's for a `chpub`. It has no default, so each service must give
     /// its setting.
     fn max_message_bytes(&self) -> usize;
+
+    /// The most publishes that one `db.transaction` holds until its commit: the setting `channels.queueMessages`, the size
+    /// of the queue of one connection (ruling AG of plan 2d-2). The held list is memory outside the JS heap, so it has a
+    /// bound; a publish past it is `rate_limited`. It has no default, so each service must give its setting.
+    fn queue_messages(&self) -> usize;
 }
 
 /// The operation of a row rule (`can`). Only these two: a create or a delete rule checked on a row that has only its id

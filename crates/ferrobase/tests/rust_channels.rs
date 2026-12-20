@@ -28,7 +28,7 @@ use ferrobase_packages::package_channels::PackageChannels;
 use ferrobase_packages::rust_package::{PackageContext, RustPackage};
 use ferrobase_pkg_fbtest::{DECL, FEED_MAX_BYTES, Fbtest, GATED_TITLE};
 use ferrobase_sync::auth::SessionKind;
-use ferrobase_sync::limits::CHANNEL_MESSAGE_BYTES;
+use ferrobase_sync::limits::{CHANNEL_MESSAGE_BYTES, CHANNEL_QUEUE};
 use ferrobase_sync::test_support::{Client, HANG_GUARD, TestAuthenticator, TestServer, start_with_schemas, test_id};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -71,7 +71,7 @@ impl Scene {
         };
         let fbtest = Fbtest::default();
         let list = fbtest.channels();
-        let publisher = Arc::new(HubChannels::new(&server.hub, CHANNEL_MESSAGE_BYTES));
+        let publisher = Arc::new(HubChannels::new(&server.hub, CHANNEL_MESSAGE_BYTES, CHANNEL_QUEUE));
         let cx = Arc::new(
             PackageContext::new(
                 name.clone(),

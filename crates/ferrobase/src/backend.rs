@@ -873,7 +873,7 @@ pub(crate) fn open_backend_checking(
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))
         .map_err(StartFailure::Unchanged)?;
     tracing::info!(db = %db_dir.display(), "database open");
-    let channels = Arc::new(HubChannels::new(&hub, sync.channels.max_message_bytes));
+    let channels = Arc::new(HubChannels::new(&hub, sync.channels.max_message_bytes, sync.channels.queue_messages));
     Ok(OpenedBackend {
         channels,
         hub,

@@ -686,11 +686,16 @@ rpc.define('notes.admin', async (args, ctx) => {{ const answer = JSON.parse(awai
 /// One publish that the channel service got: the channel, the key and the data.
 type Seen = (String, Option<String>, serde_json::Value);
 
-/// A channel service that records each publish. `max` is its bound for a channel with no `maxBytes`.
+/// A channel service that records each publish. `max` is its bound for a channel with no `maxBytes`; `queue` the most
+/// publishes that one transaction holds.
 struct Recorder {
     seen: Mutex<Vec<Seen>>,
     max: usize,
+    queue: usize,
 }
+
+/// The `queue` of `Recorder::attach`.
+const QUEUE: usize = 3;
 
 impl AppChannels for Recorder {
     fn publish(&self, channel: &str, key: Option<&str>, data: serde_json::Value) {
@@ -700,12 +705,16 @@ impl AppChannels for Recorder {
     fn max_message_bytes(&self) -> usize {
         self.max
     }
+
+    fn queue_messages(&self) -> usize {
+        self.queue
+    }
 }
 
 impl Recorder {
     /// A recorder that the pool of `server` uses.
     fn attach(server: &Server) -> Arc<Recorder> {
-        let recorder = Arc::new(Recorder { seen: Mutex::new(Vec::new()), max: 32 });
+        let recorder = Arc::new(Recorder { seen: Mutex::new(Vec::new()), max: 32, queue: QUEUE });
         server.pool.attach_channels(recorder.clone());
         recorder
     }
@@ -755,6 +764,13 @@ rpc.define('notes.rollback', async (args, ctx) => {
     }
     return 'committed'
 })
+rpc.define('notes.manyInTx', async (args, ctx) => ctx.db.transaction(async () => {
+    for (let n = 0; n < args.count; n++) {
+        const code = await attempt(() => channels.publish('notes.room', { n }))
+        if (code !== 'ok') return { sent: n, code }
+    }
+    return { sent: args.count, code: 'ok' }
+}))
 ";
 
 impl Server {
@@ -867,6 +883,24 @@ fn a_rollback_drops_the_publish() {
     assert_eq!(recorder.seen(), Vec::<Seen>::new(), "the publish of a rolled-back transaction went out");
     assert_eq!(server.publish("notes.room:k1", json!({ "n": 5 })), json!("ok"));
     assert_eq!(recorder.seen(), vec![seen("notes.room", Some("k1"), json!({ "n": 5 }))]);
+}
+
+/// T2b (ruling AG): one transaction holds at most `queueMessages` publishes (`QUEUE`, 3, here). The fourth throws
+/// `rate_limited`; the callback catches it and returns, and the commit hands on the three that the transaction held. The
+/// twin: a transaction of exactly three passes. Publishes outside a transaction have no such bound.
+#[test]
+fn the_publishes_that_a_transaction_holds_are_bounded() {
+    let server = server(PUBLISH);
+    let recorder = Recorder::attach(&server);
+    assert_eq!(server.call("notes.manyInTx", json!({ "count": QUEUE })), json!({ "sent": QUEUE, "code": "ok" }));
+    assert_eq!(recorder.seen().len(), QUEUE);
+    assert_eq!(server.call("notes.manyInTx", json!({ "count": QUEUE + 1 })), json!({ "sent": QUEUE, "code": "rate_limited" }));
+    let held: Vec<Seen> = (0..QUEUE).map(|n| seen("notes.room", None, json!({ "n": n }))).collect();
+    assert_eq!(recorder.seen()[QUEUE..], held[..], "the commit handed on the publishes that the transaction held");
+    for n in 0..=QUEUE {
+        assert_eq!(server.publish("notes.room", json!({ "n": n })), json!("ok"));
+    }
+    assert_eq!(recorder.seen().len(), 3 * QUEUE + 1);
 }
 
 /// T3: a package publishes only to its own channels: `crm` to a channel of `notes` is `channel_name_package`; a channel

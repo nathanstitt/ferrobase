@@ -311,7 +311,7 @@ await channels.publish('boards.cursors:' + boardId, { kind: 'reset' })
 
 - `maxBytes` (default `channels.maxMessageBytes`, 16 KiB; at most 64 KiB) bounds the JSON text of one `data`.
 - `publishPerSecond` (default `channels.publishPerSecond`, 10; at most 50) and a burst of two times it bound the client publishes of one subscription.
-- `channels.publish(channel, data)`: server code of the package publishes to a channel of its own package (`channel_name_package` else). It returns when the message is in the queues of the connections. Inside `db.transaction`, the message waits for the commit and is dropped on a rollback. This holds for a publish that the transaction callback awaits; a publish that runs after the callback ended goes out at once. A guard, a `before` or `beforeCommit` hook, a data step and a seed refuse it with `unavailable_here` (plan 2d-2, rulings U and W).
+- `channels.publish(channel, data)`: server code of the package publishes to a channel of its own package (`channel_name_package` else). It returns when the message is in the queues of the connections. Inside `db.transaction`, the message waits for the commit and is dropped on a rollback. This holds for a publish that the transaction callback awaits; a publish that runs after the callback ended goes out at once. One transaction holds at most `channels.queueMessages` publishes; one more is `rate_limited` (plan 2d-2, ruling AG). A guard, a `before` or `beforeCommit` hook, a data step and a seed refuse it with `unavailable_here` (plan 2d-2, rulings U and W).
 
 ### 9.2 The flow
 
