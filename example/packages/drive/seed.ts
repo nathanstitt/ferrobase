@@ -13,8 +13,11 @@ export default defineSeed(async (ctx) => {
     // A put runs one at a time: each one waits for the one before it. A parent comes before the rows below it.
     await ctx.put('drive/items', { id: documents, name: 'Documents', is_folder: true, owner: ann.id, parent: null })
     await ctx.put('drive/items', { id: shared, name: 'Shared', is_folder: true, owner: ann.id, parent: documents })
-    for (const name of ['a.txt', 'b.txt', 'c.pdf']) {
-        const stored = await ctx.files.put(await ctx.assets.read(name), { name })
+    // Each file claims its type: the files service finds no type in the bytes of a text file, and DAV gives the stored type
+    // as `getcontenttype`.
+    const files: [string, string][] = [['a.txt', 'text/plain'], ['b.txt', 'text/plain'], ['c.pdf', 'application/pdf']]
+    for (const [name, type] of files) {
+        const stored = await ctx.files.put(await ctx.assets.read(name), { name, type })
         await ctx.put('drive/items', { id: ctx.id(name), name, is_folder: false, file: stored.id, owner: ann.id, parent: shared })
     }
     await ctx.put('drive/shares', { id: ctx.id('shared-bob'), item: shared, user: bob.id, role: 'reader' })

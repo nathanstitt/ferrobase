@@ -18,6 +18,10 @@ axum.workspace = true
 data-encoding.workspace = true
 # The random part of the error id of a failed hook (plan ruling 17).
 getrandom.workspace = true
+# The dates of `getlastmodified` (RFC 9110) and `creationdate` (RFC 3339).
+jiff.workspace = true
+# The statements of `_dav_props` (`dead_props.rs`) through `PackageDb`.
+rusqlite.workspace = true
 # The decode of a path segment and the encode of an href.
 percent-encoding.workspace = true
 quick-xml = { workspace = true }

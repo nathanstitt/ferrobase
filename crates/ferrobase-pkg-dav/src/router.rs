@@ -10,15 +10,16 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use ferrobase_auth::basic::VerifiedUser;
 
 use crate::auth::{basic_user, server_error};
 use crate::error::DavError;
-use crate::path::{DavPath, Href, Root, parse};
+use crate::methods::Target;
+use crate::methods::options::options;
+use crate::methods::propfind::propfind;
+use crate::methods::proppatch::proppatch;
+use crate::path::parse;
 use crate::resolve::{Resource, not_found, resolve};
 use crate::state::DavState;
-use crate::xml::names::PropName;
-use crate::xml::write::{MsResponse, Multistatus, PropStat, PropValue};
 
 /// The two well-known paths of RFC 6764 (spec 10.2).
 const WELL_KNOWN: [&str; 2] = ["/.well-known/caldav", "/.well-known/carddav"];
@@ -70,37 +71,13 @@ async fn answer(state: &DavState, request: Request) -> Result<Response, DavError
     if matches!(resource, Resource::Missing { .. }) {
         return Err(not_found());
     }
-    // The other methods come in Tasks 7 to 11.
-    match request.method().as_str() {
-        "PROPFIND" => Ok(propfind(&root, &dav_path, &resource, &user)),
+    let (parts, body) = request.into_parts();
+    let target = Target { state, user: &user, mapping: &mapping, root: &root, path: &dav_path, resource: &resource };
+    // The other methods come in Tasks 8 to 11.
+    match parts.method.as_str() {
+        "OPTIONS" => Ok(options(&resource)),
+        "PROPFIND" => propfind(&target, &parts.headers, body).await,
+        "PROPPATCH" => proppatch(&target, body).await,
         _ => Err(DavError::NotImplemented),
     }
-}
-
-/// True for a resource that is a collection.
-fn is_collection(resource: &Resource) -> bool {
-    !matches!(resource, Resource::File(..) | Resource::Missing { .. })
-}
-
-/// The PROPFIND of this stage: `Depth: 0` with `resourcetype` and `current-user-principal`. The properties of spec 13.2
-/// replace it in Task 7.
-fn propfind(root: &Root, path: &DavPath, resource: &Resource, user: &VerifiedUser) -> Response {
-    let href = if is_collection(resource) { Href::collection(root, path) } else { Href::of(root, path) };
-    let mut types = Vec::new();
-    if is_collection(resource) {
-        types.push(PropName::dav("collection"));
-    }
-    if matches!(resource, Resource::Principal(_)) {
-        types.push(PropName::dav("principal"));
-    }
-    let principal = Href::of(root, &DavPath::Principal { user: user.id.as_str().to_string() });
-    let props = vec![
-        (PropName::dav("resourcetype"), PropValue::ResourceType(types)),
-        (PropName::dav("current-user-principal"), PropValue::Href(principal)),
-    ];
-    let body = Multistatus {
-        responses: vec![MsResponse::Props { href, propstats: vec![PropStat { status: 200, props, error: None }] }],
-        sync_token: None,
-    };
-    body.to_response()
 }

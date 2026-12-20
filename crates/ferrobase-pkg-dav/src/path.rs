@@ -139,6 +139,13 @@ fn decode(segment: &str) -> Option<String> {
     Some(text.into_owned())
 }
 
+/// True when `name` can be the name of a row in a folder (spec 13.3): the name check of the files service, and a name
+/// that is one path segment (no `/`, not `.` or `..`).
+#[must_use]
+pub fn is_valid_name(name: &str) -> bool {
+    ferrobase_data::files::check_name(name).is_ok() && !name.contains('/') && name != "." && name != ".."
+}
+
 /// The root and the parsed path of `path`; `None` for a path that is not in the tree of spec 10.1 below one of `roots`.
 /// A `/` at the end does not change the result.
 #[must_use]

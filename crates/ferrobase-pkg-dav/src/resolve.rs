@@ -4,7 +4,7 @@
 
 use ferrobase_auth::basic::VerifiedUser;
 use ferrobase_data::files::FileRecord;
-use ferrobase_data::{Direction, Expr, Nulls, OrderTerm, Row, Scalar, Value};
+use ferrobase_data::{Direction, Expr, MAX_LIMIT, Nulls, OrderTerm, Row, Scalar, Value};
 use ferrobase_packages::package_data::{DataError, PackageData, PackageFiles};
 
 use crate::auth::server_error;
@@ -51,13 +51,42 @@ pub enum Resource {
     },
 }
 
+impl Resource {
+    /// True for a resource that is a collection: each kind but a file and a missing resource.
+    #[must_use]
+    pub fn is_collection(&self) -> bool {
+        !matches!(self, Resource::File(..) | Resource::Missing { .. })
+    }
+}
+
+/// The row that `user` sees at `name` in the folder `parent` of `entry` (`None`: the root folder of the entry), by its real
+/// name or by its shown name (plan ruling 15).
+///
+/// # Errors
+/// 503 for a stopped read; 500 for a fault of the storage or a context with no data parts.
+pub async fn row_named(
+    state: &DavState,
+    user: &VerifiedUser,
+    entry: &FileEntry,
+    parent: Option<String>,
+    name: &str,
+) -> Result<Option<Row>, DavError> {
+    let Some(data) = state.cx.as_user(user.user()) else {
+        tracing::error!(event = "dav_no_data", "the binary gave the package no data parts");
+        return Err(server_error());
+    };
+    let walk = Walk::new(state, data, entry.clone(), user.id.as_str())?;
+    let name = name.to_string();
+    blocking(move || walk.named(parent.as_deref(), &name)).await
+}
+
 /// A 404 with no detail.
 pub(crate) fn not_found() -> DavError {
     DavError::Status { status: 404, precondition: None, code: "not_found" }
 }
 
 /// The refusal of a read of a data handle: 503 for a stopped read, else 500.
-fn read_error(error: &DataError) -> DavError {
+pub(crate) fn read_error(error: &DataError) -> DavError {
     if matches!(error, DataError::Busy) {
         return DavError::Busy { retry_after: 1 };
     }
@@ -108,11 +137,7 @@ pub async fn resolve(state: &DavState, user: &VerifiedUser, mapping: &Mapping, p
             if names.is_empty() {
                 return Ok(Resource::FileEntryRoot(entry));
             }
-            let Some(files) = state.cx.files() else {
-                tracing::error!(event = "dav_no_data", "the binary gave the package no files service");
-                return Err(server_error());
-            };
-            let walk = Walk { data, files, entry, user: own.to_string() };
+            let walk = Walk::new(state, data, entry, own)?;
             let names = names.clone();
             blocking(move || walk.resource(&names)).await
         }
@@ -121,8 +146,78 @@ pub async fn resolve(state: &DavState, user: &VerifiedUser, mapping: &Mapping, p
     }
 }
 
+/// The members of the collection `resource` at `path` for `user`, each with its path, in the order of a `Depth: 1`
+/// answer: the folder of each file entry (the file home), the roots and the shared roots of the user (the root folder of
+/// an entry), or the rows of a folder. A name that two rows have is shown with its id for the second and later rows (plan
+/// ruling 15). Each other resource has no members in dav-2.
+///
+/// A list has at most `maxTreeItems` rows: a longer list is cut, with a `warn` line `dav_list_cut`.
+///
+/// # Errors
+/// 503 for a stopped read; 500 for a fault of the storage or a context with no data parts.
+pub async fn members(
+    state: &DavState,
+    user: &VerifiedUser,
+    mapping: &Mapping,
+    path: &DavPath,
+    resource: &Resource,
+) -> Result<Vec<(DavPath, Resource)>, DavError> {
+    let own = user.id.as_str().to_string();
+    let (entry, names, folder) = match (path, resource) {
+        (DavPath::FileHome { .. }, Resource::FileHome) => {
+            let members = mapping.files.iter().map(|entry| {
+                let path = DavPath::Files { user: own.clone(), entry: entry.name.clone(), names: Vec::new() };
+                (path, Resource::FileEntryRoot(entry.clone()))
+            });
+            return Ok(members.collect());
+        }
+        (DavPath::Files { names, .. }, Resource::FileEntryRoot(entry)) => (entry.clone(), names.clone(), None),
+        (DavPath::Files { names, .. }, Resource::Folder(entry, row)) => {
+            let Some(id) = text_of(row, "id") else { return Err(server_error()) };
+            (entry.clone(), names.clone(), Some(id.to_string()))
+        }
+        _ => return Ok(Vec::new()),
+    };
+    let Some(data) = state.cx.as_user(user.user()) else {
+        tracing::error!(event = "dav_no_data", "the binary gave the package no data parts");
+        return Err(server_error());
+    };
+    let walk = Walk::new(state, data, entry, &own)?;
+    blocking(move || {
+        let rows = match &folder {
+            None => walk.roots(None)?,
+            Some(id) => walk.children(id, None)?,
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for (shown, row) in walk.shown(rows) {
+            let mut child = names.clone();
+            child.push(shown);
+            let path = DavPath::Files { user: own.clone(), entry: walk.entry.name.clone(), names: child };
+            out.push((path, walk.row_resource(row)?));
+        }
+        Ok(out)
+    })
+    .await
+}
+
+/// The user of the principal of `user`, from the `users` row that the user reads.
+///
+/// # Errors
+/// 503 for a stopped read; 500 for a fault of the storage or a context with no data parts.
+pub async fn user_view(state: &DavState, user: &VerifiedUser) -> Result<UserView, DavError> {
+    let Some(data) = state.cx.as_user(user.user()) else {
+        tracing::error!(event = "dav_no_data", "the binary gave the package no data parts");
+        return Err(server_error());
+    };
+    let id = user.id.as_str().to_string();
+    match blocking(move || principal(&data, &id)).await? {
+        Resource::Principal(view) => Ok(view),
+        _ => Err(server_error()),
+    }
+}
+
 /// Runs `work` in `spawn_blocking` (spec 7.3).
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DavError> + Send + 'static) -> Result<T, DavError> {
+pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DavError> + Send + 'static) -> Result<T, DavError> {
     tokio::task::spawn_blocking(work).await.map_err(|_| server_error())?
 }
 
@@ -170,7 +265,8 @@ fn by_id() -> [OrderTerm; 1] {
     [OrderTerm { field: "id".to_string(), direction: Direction::Asc, nulls: Nulls::First }]
 }
 
-fn text_of<'a>(row: &'a Row, key: &str) -> Option<&'a str> {
+/// The text of the column `key` of `row`; `None` for no value and for an empty text.
+pub(crate) fn text_of<'a>(row: &'a Row, key: &str) -> Option<&'a str> {
     match row.get(key) {
         Some(Value::Text(text)) if !text.is_empty() => Some(text),
         _ => None,
@@ -183,11 +279,47 @@ struct Walk {
     files: PackageFiles,
     entry: FileEntry,
     user: String,
+    /// The most rows of one read (`maxTreeItems`).
+    limit: usize,
 }
 
 impl Walk {
+    fn new(state: &DavState, data: PackageData, entry: FileEntry, user: &str) -> Result<Walk, DavError> {
+        let Some(files) = state.cx.files() else {
+            tracing::error!(event = "dav_no_data", "the binary gave the package no files service");
+            return Err(server_error());
+        };
+        Ok(Walk { data, files, entry, user: user.to_string(), limit: state.settings.max_tree_items })
+    }
+
+    /// The rows of `collection` that match `filter`, in id order, at most `limit`: a longer list is cut, with a `warn`
+    /// line (deferred finding M6 of Task 6: no read of a request is unbounded). The read goes in pages of at most
+    /// `MAX_LIMIT` rows (the most of one query), each after the last id of the page before.
+    fn bounded(&self, collection: &str, filter: &Expr) -> Result<Vec<Row>, DavError> {
+        let mut rows: Vec<Row> = Vec::new();
+        loop {
+            let want = self.limit.saturating_add(1).saturating_sub(rows.len()).min(MAX_LIMIT);
+            let mut page_filter = vec![filter.clone()];
+            if let Some(last) = rows.last().and_then(|row| text_of(row, "id")) {
+                page_filter.push(Expr::Gt(field("id"), Box::new(Expr::Value(Scalar::Text(last.to_string())))));
+            }
+            let page =
+                self.data.find(collection, Some(&Expr::And(page_filter)), &by_id(), Some(want)).map_err(|error| read_error(&error))?;
+            let full = page.len() == want;
+            rows.extend(page);
+            if !full || rows.len() > self.limit {
+                break;
+            }
+        }
+        if rows.len() > self.limit {
+            rows.truncate(self.limit);
+            tracing::warn!(event = "dav_list_cut", entry = %self.entry.name, limit = self.limit, "a list of rows is cut at maxTreeItems");
+        }
+        Ok(rows)
+    }
+
     fn find(&self, filter: Vec<Expr>) -> Result<Vec<Row>, DavError> {
-        self.data.find(&self.entry.items, Some(&Expr::And(filter)), &by_id(), None).map_err(|error| read_error(&error))
+        self.bounded(&self.entry.items, &Expr::And(filter))
     }
 
     /// The condition that a row is not soft-deleted, when the entry has the column.
@@ -203,21 +335,20 @@ impl Walk {
         matches!(row.get(&self.entry.folder), Some(Value::Bool(true)))
     }
 
-    /// The rows of the user's roots whose real name is `name`: the user's own rows with an empty parent, and each row that
-    /// a members row names for the user and whose parent the user cannot read (a shared root). In id order, each one time.
-    fn roots_named(&self, name: &str) -> Result<Vec<Row>, DavError> {
-        let mut filter = vec![Expr::IsNull(field(&self.entry.parent)), eq(&self.entry.owner, &self.user), eq(&self.entry.name_field, name)];
+    /// The user's roots, each one time in id order: the user's own rows with an empty parent, and each row that a members
+    /// row names for the user and whose parent the user cannot read (a shared root). With `name`, only the rows whose real
+    /// name it is. The share rows of the user are read one time, at most `maxTreeItems` of them.
+    fn roots(&self, name: Option<&str>) -> Result<Vec<Row>, DavError> {
+        let mut filter = vec![Expr::IsNull(field(&self.entry.parent)), eq(&self.entry.owner, &self.user)];
+        filter.extend(name.map(|name| eq(&self.entry.name_field, name)));
         filter.extend(self.live());
         let mut rows = self.find(filter)?;
         if let Some(members) = &self.entry.members {
-            let shares = self
-                .data
-                .find(&members.collection, Some(&eq(&members.user, &self.user)), &by_id(), None)
-                .map_err(|error| read_error(&error))?;
+            let shares = self.bounded(&members.collection, &eq(&members.user, &self.user))?;
             for share in &shares {
                 let Some(item) = text_of(share, &members.item) else { continue };
                 let Some(row) = self.data.get(&self.entry.items, item).map_err(|error| read_error(&error))? else { continue };
-                if !self.is_live(&row) || text_of(&row, &self.entry.name_field) != Some(name) {
+                if !self.is_live(&row) || name.is_some_and(|name| text_of(&row, &self.entry.name_field) != Some(name)) {
                     continue;
                 }
                 let parent_hidden = match text_of(&row, &self.entry.parent) {
@@ -234,19 +365,33 @@ impl Walk {
         Ok(rows)
     }
 
-    /// The rows of the folder `parent` whose real name is `name`, in id order.
-    fn children_named(&self, parent: &str, name: &str) -> Result<Vec<Row>, DavError> {
-        let mut filter = vec![eq(&self.entry.parent, parent), eq(&self.entry.name_field, name)];
+    /// The rows of the folder `parent`, in id order; with `name`, only the rows whose real name it is.
+    fn children(&self, parent: &str, name: Option<&str>) -> Result<Vec<Row>, DavError> {
+        let mut filter = vec![eq(&self.entry.parent, parent)];
+        filter.extend(name.map(|name| eq(&self.entry.name_field, name)));
         filter.extend(self.live());
         self.find(filter)
+    }
+
+    /// The name that a client sees for each row of `rows` (in id order): the first row of a real name keeps it, each later
+    /// row has its shown name (plan ruling 15).
+    fn shown(&self, rows: Vec<Row>) -> Vec<(String, Row)> {
+        let mut seen = std::collections::BTreeSet::new();
+        rows.into_iter()
+            .filter_map(|row| {
+                let (name, id) = (text_of(&row, &self.entry.name_field)?.to_string(), text_of(&row, "id")?.to_string());
+                let shown = if seen.insert(name.clone()) { name } else { shown_name(&name, &id) };
+                Some((shown, row))
+            })
+            .collect()
     }
 
     /// The row that a client sees at `name` in the folder `parent` (`None`: the root folder of the entry). The first row of
     /// a name in id order keeps the name; each later row has its shown name.
     fn named(&self, parent: Option<&str>, name: &str) -> Result<Option<Row>, DavError> {
         let rows_of = |real: &str| match parent {
-            None => self.roots_named(real),
-            Some(parent) => self.children_named(parent, real),
+            None => self.roots(Some(real)),
+            Some(parent) => self.children(parent, Some(real)),
         };
         if let Some(first) = rows_of(name)?.into_iter().next() {
             return Ok(Some(first));

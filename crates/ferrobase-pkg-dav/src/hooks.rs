@@ -10,6 +10,7 @@ use ferrobase_js::EntryOutcome;
 use serde_json::{Map, Value};
 
 use crate::error::DavError;
+use crate::mapping::Mapping;
 use crate::registries::HOOKS;
 use crate::state::DavState;
 
@@ -85,9 +86,9 @@ fn failed(state: &DavState, package: &PackageName, event: HookEvent, cause: &str
 }
 
 /// The columns that the entry of `input` (its `kind` and `entry`) maps, which a hook cannot set, and the address of its
-/// object collection. `None` when the mapping has no such entry.
-async fn mapped_columns(state: &DavState, input: &Value) -> Result<Option<(BTreeSet<String>, String)>, DavError> {
-    let mapping = state.mapping.current(state).await?;
+/// object collection, in `mapping` (the mapping of the request: one request sees one generation). `None` when the mapping
+/// has no such entry.
+fn mapped_columns(mapping: &Mapping, input: &Value) -> Option<(BTreeSet<String>, String)> {
     let name = input.get("entry").and_then(Value::as_str).unwrap_or_default();
     let strings_of = |raw: &Value| -> BTreeSet<String> {
         let objects = raw.get("objects");
@@ -110,12 +111,12 @@ async fn mapped_columns(state: &DavState, input: &Value) -> Result<Option<(BTree
         let collection = raw.get("objects").and_then(|objects| objects.get("collection")).and_then(Value::as_str);
         collection.map(|collection| (strings_of(raw), collection.to_string()))
     };
-    Ok(match input.get("kind").and_then(Value::as_str) {
+    match input.get("kind").and_then(Value::as_str) {
         Some("files") => mapping.file(name).map(|entry| (entry.mapped_columns(), entry.items.clone())),
         Some("calendars") => mapping.calendars.iter().find(|entry| entry.name == name).and_then(|entry| raw_of(&entry.raw)),
         Some("addressbooks") => mapping.books.iter().find(|entry| entry.name == name).and_then(|entry| raw_of(&entry.raw)),
         _ => None,
-    })
+    }
 }
 
 /// The fields of the collection `address`, read as the system (a schema read; no row is read).
@@ -128,12 +129,14 @@ async fn columns_of(state: &DavState, address: &str) -> Option<BTreeSet<String>>
 
 /// Calls the `dav.hooks` entry of `package` for `event`, as `caller`. No entry: an empty answer. `{ ok: true, … }`: the
 /// answer. `{ refuse }`: `HookRefused` with the hook's status. Each other outcome, a `set` for an event other than
-/// `beforeWrite` or with a column that the entry maps, and an `index` for an event other than `read`: `HookFailed`.
+/// `beforeWrite` or with a column that the entry maps, and an `index` for an event other than `read`: `HookFailed`. The
+/// mapped columns come from `mapping`, the mapping that the request parsed its path with.
 ///
 /// # Errors
-/// As above; also the refusals of [`crate::mapping::MappingCache::current`].
+/// As above.
 pub async fn call_hook(
     state: &DavState,
+    mapping: &Mapping,
     package: &PackageName,
     event: HookEvent,
     input: Value,
@@ -159,7 +162,7 @@ pub async fn call_hook(
         Err(Unusable::Failed(cause)) => return Err(failed(state, package, event, &cause)),
     };
     if !answer.set.is_empty() {
-        let Some((mapped, collection)) = mapped_columns(state, &input).await? else {
+        let Some((mapped, collection)) = mapped_columns(mapping, &input) else {
             return Err(failed(state, package, event, "the input names no entry of the mapping"));
         };
         let Some(columns) = columns_of(state, &collection).await else {
