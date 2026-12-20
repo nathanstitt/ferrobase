@@ -116,7 +116,7 @@ impl DavApp {
         // The reader starts before the wait for the ready line: a full pipe would stop the server before it is ready.
         let stderr = child.stderr.take().expect("the stderr of the server is a pipe");
         let (sent, lines) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             for line in std::io::BufRead::lines(std::io::BufReader::new(stderr)).map_while(Result::ok) {
                 if sent.send(serde_json::from_str(&line).unwrap_or(Value::String(line))).is_err() {
                     return;

@@ -545,7 +545,7 @@ async fn a_stop_that_fails_is_failed_and_opens_nothing_again() {
     // The stop closed the sync socket and waits for the held write. An upgrade waits for the new backend (the gap of a
     // restart), at most to the limit of the stop: when the test fires the limit, it gets 503.
     assert_eq!(client.read_close().await.map(|(code, _)| code), Some(1012));
-    let upgrade = tokio::spawn(Client::try_connect_raw(h.port, None));
+    let upgrade = ferrobase_log::spawn(Client::try_connect_raw(h.port, None));
     tokio::time::timeout(HANG_GUARD, h.hooks.until_upgrade_waits()).await.expect("the upgrade did not reach the gap");
     h.hooks.fire_stop_limit();
     let answer = tokio::time::timeout(HANG_GUARD, upgrade).await.expect("hang guard: the upgrade of /ws got no answer").unwrap();
@@ -691,7 +691,7 @@ async fn an_upgrade_in_the_gap_of_a_restart_gets_the_socket_of_the_new_backend()
     let (entered, release) = h.hooks.hold_start();
     h.send_one(replace(&h, SERVER, HOOK_RETURN, HOOK_NEW));
     tokio::time::timeout(HANG_GUARD, entered).await.expect("the start did not run").unwrap();
-    let upgrade = tokio::spawn(Client::try_connect_raw(h.port, None));
+    let upgrade = ferrobase_log::spawn(Client::try_connect_raw(h.port, None));
     tokio::time::timeout(HANG_GUARD, h.hooks.until_upgrade_waits()).await.expect("the upgrade did not reach the gap");
     drop(release);
     let answer = tokio::time::timeout(HANG_GUARD, upgrade).await.expect("hang guard: the upgrade of /ws got no answer").unwrap();
@@ -714,7 +714,7 @@ async fn an_upgrade_in_the_gap_of_a_restart_gets_503_at_the_bound() {
     let (entered, release) = h.hooks.hold_start();
     h.send_one(replace(&h, SERVER, HOOK_RETURN, HOOK_NEW));
     tokio::time::timeout(HANG_GUARD, entered).await.expect("the start did not run").unwrap();
-    let upgrade = tokio::spawn(Client::try_connect_raw(h.port, None));
+    let upgrade = ferrobase_log::spawn(Client::try_connect_raw(h.port, None));
     tokio::time::timeout(HANG_GUARD, h.hooks.until_upgrade_waits()).await.expect("the upgrade did not reach the gap");
     h.hooks.fire_stop_limit();
     let answer = tokio::time::timeout(HANG_GUARD, upgrade).await.expect("hang guard: the upgrade of /ws got no answer").unwrap();
