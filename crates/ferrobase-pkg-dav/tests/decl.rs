@@ -74,7 +74,7 @@ fn the_decl_compiles() {
     assert!(!DECL.has_seed && DECL.client.is_none());
 
     let keys: Vec<_> = DECL.config.iter().map(|key| (key.key, key.key_type)).collect();
-    assert_eq!(keys.len(), 11);
+    assert_eq!(keys.len(), 12);
     for (key, key_type) in &keys {
         let want = match *key {
             "realm" => ConfigType::String,
@@ -103,6 +103,7 @@ fn the_settings_have_the_spec_defaults() {
             sync_retention: Duration::from_secs(30 * 24 * 3600),
             lock_max_duration: Duration::from_secs(600),
             max_locks: 10_000,
+            max_locks_per_user: 100,
         }
     );
 
@@ -148,7 +149,8 @@ fn the_keydecl_defaults_are_the_settings_defaults() {
     assert_eq!(milliseconds("syncRetention"), settings.sync_retention);
     assert_eq!(milliseconds("lockMaxDuration"), settings.lock_max_duration);
     assert_eq!(number("maxLocks"), settings.max_locks as u64);
-    assert_eq!(DECL.config.len(), 11, "each key of the decl is compared above");
+    assert_eq!(number("maxLocksPerUser"), settings.max_locks_per_user as u64);
+    assert_eq!(DECL.config.len(), 12, "each key of the decl is compared above");
 }
 
 /// D3: the types text of the package passes the check of `RustPackages::new` (it names only registries of the decl), and

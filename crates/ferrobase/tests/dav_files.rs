@@ -31,10 +31,13 @@ fn shown(answer: &DavAnswer) -> String {
     format!("{} {}", answer.status, answer.xml())
 }
 
-/// The quoted SHA-256 of `bytes`: the ETag of a file (spec 16.4).
+/// The ETag of a file of `bytes` (spec 16.4 and the ETag ruling of Task 10): the quoted first 32 hex characters of the
+/// SHA-256, 34 characters in all.
 fn etag_of(bytes: &[u8]) -> String {
-    let hash: String = sha2::Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("\"{hash}\"")
+    let hash: String = sha2::Sha256::digest(bytes).iter().take(16).map(|byte| format!("{byte:02x}")).collect();
+    let etag = format!("\"{hash}\"");
+    assert_eq!(etag.len(), 34);
+    etag
 }
 
 /// `text` of the file `path` of `app` with `from` replaced by `to`; the file must hold `from`.

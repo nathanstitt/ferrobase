@@ -4,7 +4,9 @@
 //! A lock is on a lock path: the path of the resource below the root that the client used, percent-encoded, with no `/`
 //! at the end (`/files/<user>/<entry>/<name>/…`, [`lock_path`]); so each alias of the tree finds the same locks. A lock of
 //! a row also holds the `<entry>:<row id>` key of the row: the paths of one row differ for each user (a shared root is
-//! a root of the user that it is shared with), and the key makes a lock bind the row at each of its paths.
+//! a root of the user that it is shared with), and the key makes a lock bind the row at each of its paths. The caller
+//! of a check also gives the row keys of the folders above a target and of the locked rows below a deep target, read at
+//! the time of the check (fix round 1, I1), so that a lock of depth infinity binds each row below it at each path.
 //!
 //! The table is a field of the package instance (spec 7.4), behind one `std` mutex that no call holds across an await.
 //! A restart loses each lock (owner decision 3). The times are milliseconds of the clock of the state (plan ruling 14);
@@ -49,13 +51,32 @@ pub struct LockTarget {
     pub row: Option<String>,
     /// True when the write also changes each resource below the path.
     pub deep: bool,
+    /// The row keys of each folder above the resource, the nearest first, up to the root folder of the entry, read at
+    /// the time of the check (they are not stored on a lock: a write of the web app, which does not see locks, can move
+    /// a row). A lock of depth infinity on one of them covers the resource at each of its paths.
+    pub ancestors: Vec<String>,
+    /// For a deep target: the row keys of the locked rows below it, whose paths do not lie below its path (a lock at a
+    /// path of another user). The caller reads them at the time of the check.
+    pub below: Vec<String>,
 }
 
 impl LockTarget {
     /// The resource at the lock path `path`, with no row.
     #[must_use]
     pub fn at(path: &str) -> LockTarget {
-        LockTarget { path: path.to_string(), row: None, deep: false }
+        LockTarget { path: path.to_string(), row: None, deep: false, ancestors: Vec::new(), below: Vec::new() }
+    }
+
+    /// The same resource with the row keys of the folders above it.
+    #[must_use]
+    pub fn with_ancestors(self, ancestors: Vec<String>) -> LockTarget {
+        LockTarget { ancestors, ..self }
+    }
+
+    /// The same resource with the row keys of the locked rows below it.
+    #[must_use]
+    pub fn with_below(self, below: Vec<String>) -> LockTarget {
+        LockTarget { below, ..self }
     }
 
     /// The same resource with the row key `row`.
@@ -124,10 +145,19 @@ fn below(child: &str, parent: &str) -> bool {
 /// True when `lock` covers `target`: the lock is on the path, or on a folder above it with depth infinity, or (for a deep
 /// target) on a path below it, or on the row of the target at another path.
 fn covers(lock: &Lock, target: &LockTarget) -> bool {
+    let row_in = |rows: &[String]| lock.row.as_ref().is_some_and(|row| rows.contains(row));
     lock.path == target.path
         || (lock.depth == LockDepth::Infinity && below(&target.path, &lock.path))
         || (target.deep && below(&lock.path, &target.path))
         || (lock.row.is_some() && lock.row == target.row)
+        || (lock.depth == LockDepth::Infinity && row_in(&target.ancestors))
+        || (target.deep && row_in(&target.below))
+}
+
+/// True when `lock` covers `target` itself (its `deep` and `below` not read): the locks that a condition of the `If`
+/// header about the resource can name (RFC 4918 section 10.4).
+fn covers_itself(lock: &Lock, target: &LockTarget) -> bool {
+    covers(lock, &LockTarget { deep: false, below: Vec::new(), ..target.clone() })
 }
 
 /// A new lock token from 16 random bytes of the system (a UUID of version 4, RFC 9562).
@@ -173,14 +203,28 @@ fn precondition_failed() -> DavError {
 pub struct LockTable {
     locks: Mutex<BTreeMap<String, Lock>>,
     max: usize,
+    per_user: usize,
     max_duration: Duration,
 }
 
 impl LockTable {
-    /// An empty table that holds at most `max` locks, each for at most `max_duration`.
+    /// An empty table that holds at most `max` locks, each for at most `max_duration`; one user may hold all of them
+    /// until [`LockTable::with_per_user`] sets a bound.
     #[must_use]
     pub fn new(max: usize, max_duration: Duration) -> LockTable {
-        LockTable { locks: Mutex::new(BTreeMap::new()), max, max_duration }
+        LockTable { locks: Mutex::new(BTreeMap::new()), max, per_user: max, max_duration }
+    }
+
+    /// The same table where one user holds at most `per_user` live locks (`pkg.dav.maxLocksPerUser`).
+    #[must_use]
+    pub fn with_per_user(self, per_user: usize) -> LockTable {
+        LockTable { per_user, ..self }
+    }
+
+    /// The most live locks of one user.
+    #[must_use]
+    pub fn per_user(&self) -> usize {
+        self.per_user
     }
 
     /// The most locks at one time (`pkg.dav.maxLocks`).
@@ -213,26 +257,46 @@ impl LockTable {
     /// 423 `no-conflicting-lock` when a live lock conflicts with `request` at `now`: a lock that covers its root (or, for
     /// depth infinity, a resource below it), where one of the two is exclusive.
     ///
+    /// It also checks the places of the user and of the table, so a new name gets no row for a lock that cannot be made.
+    ///
     /// # Errors
-    /// 423 as above.
+    /// 423 as above; 503 `dav_user_locks_full` and `dav_locks_full` as for [`LockTable::lock`].
     pub fn can_lock(&self, now: i64, request: &LockRequest) -> Result<(), DavError> {
-        self.with_live(now, |locks| conflicts(locks, request))
+        self.with_live(now, |locks| self.admit(locks, request))
+    }
+
+    /// The checks of a new lock on the live `locks`: a conflict (423), the places of the user (503
+    /// `dav_user_locks_full`) and of the table (503 `dav_locks_full`).
+    fn admit(&self, locks: &BTreeMap<String, Lock>, request: &LockRequest) -> Result<(), DavError> {
+        conflicts(locks, request)?;
+        if locks.len() >= self.max {
+            tracing::warn!(event = "dav_locks_full", max = self.max, "the lock table is full");
+            return Err(DavError::Status { status: 503, precondition: None, code: "dav_locks_full" });
+        }
+        if locks.values().filter(|lock| lock.user == request.user).count() >= self.per_user {
+            tracing::warn!(event = "dav_user_locks_full", user = %request.user, max = self.per_user, "a user holds the most locks");
+            return Err(DavError::Status { status: 503, precondition: None, code: "dav_user_locks_full" });
+        }
+        Ok(())
+    }
+
+    /// The live locks at `now` that hold a row key: the locks that a check by row ancestry can need.
+    #[must_use]
+    pub fn row_locks(&self, now: i64) -> Vec<Lock> {
+        self.with_live(now, |locks| locks.values().filter(|lock| lock.row.is_some()).cloned().collect())
     }
 
     /// A new lock of `request` at `now` (RFC 4918 section 9.10).
     ///
     /// # Errors
-    /// 423 `no-conflicting-lock` for a conflict ([`LockTable::can_lock`]); 503 `dav_locks_full` when the table holds
-    /// `maxLocks` live locks; 500 when the system gives no random bytes for the token.
+    /// 423 `no-conflicting-lock` for a conflict ([`LockTable::can_lock`]); 503 `dav_user_locks_full` when the user holds
+    /// `maxLocksPerUser` live locks; 503 `dav_locks_full` when the table holds `maxLocks` live locks; 500 when the system
+    /// gives no random bytes for the token.
     pub fn lock(&self, now: i64, request: LockRequest) -> Result<Lock, DavError> {
         let token = new_token()?;
         let expires_at = self.expiry(now, request.timeout);
         self.with_live(now, |locks| {
-            conflicts(locks, &request)?;
-            if locks.len() >= self.max {
-                tracing::warn!(event = "dav_locks_full", max = self.max, "the lock table is full");
-                return Err(DavError::Status { status: 503, precondition: None, code: "dav_locks_full" });
-            }
+            self.admit(locks, &request)?;
             let lock = Lock {
                 token: token.clone(),
                 path: request.target.path,
@@ -299,7 +363,10 @@ impl LockTable {
     /// stays, and from now on binds the row of `to` (the moved row joins the lock of the target).
     pub fn moved(&self, from: &LockTarget, to: Option<&LockTarget>) {
         let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
-        locks.retain(|_, lock| !(lock.path == from.path || below(&lock.path, &from.path) || (from.row.is_some() && lock.row == from.row)));
+        locks.retain(|_, lock| {
+            let below_row = lock.row.as_ref().is_some_and(|row| from.below.contains(row));
+            !(lock.path == from.path || below(&lock.path, &from.path) || (from.row.is_some() && lock.row == from.row) || below_row)
+        });
         if let Some(to) = to {
             for lock in locks.values_mut().filter(|lock| lock.path == to.path) {
                 lock.row.clone_from(&to.row);
@@ -342,12 +409,15 @@ pub struct WriteCheck<'a> {
 /// The lock check of a write (spec 13.4; RFC 4918 sections 7.5 and 10.4).
 ///
 /// 1. The `If` header: the lists of each resource are judged on it (the untagged lists on the request URI); a resource
-///    with no true list is 412. A state token holds when a live lock with that token covers the resource; an entity tag
-///    holds when it is the current ETag (a strong comparison: a weak tag never holds); `Not` inverts a condition.
-/// 2. Each live lock that covers a target needs its token in the header (in a condition with no `Not`), and the lock
-///    must be of the signed-in user: the token of another user's lock does not unlock a write. Else 423
-///    `DAV:lock-token-submitted` with the href of the lock root (for a lock of another user, the href of the target: the
-///    refusal names no path of another user).
+///    with no true list is 412. A state token holds when a live lock with that token covers the resource itself (not a
+///    lock below it); an entity tag holds when it is the current ETag (a strong comparison: a weak tag never holds);
+///    `Not` inverts a condition.
+/// 2. The live locks that cover a target, in groups: the locks of the resource itself, and the locks of each lock root
+///    below a deep target. A group of shared locks passes with one token of a lock of the signed-in user in the header
+///    (in a condition with no `Not`); each exclusive lock needs its own token, and must be of the signed-in user. The
+///    token of another user's lock never unlocks a write. Else 423 `DAV:lock-token-submitted` with the href of each lock
+///    root of the group (for a lock of another user, the href of the target: the refusal names no path of another
+///    user).
 ///
 /// # Errors
 /// 412 and 423 as above.
@@ -359,14 +429,30 @@ pub fn check_write(table: &LockTable, now: i64, check: &WriteCheck<'_>) -> Resul
     let submitted: BTreeSet<&str> = check.header.map(IfHeader::tokens).unwrap_or_default().into_iter().collect();
     let mut hrefs: Vec<String> = Vec::new();
     for target in check.targets {
+        // The locks of the resource itself make one group; each lock root below a deep target makes its own group.
+        let mut groups: Vec<(Option<&str>, Vec<&Lock>)> = Vec::new();
         for lock in live.iter().filter(|lock| covers(lock, target)) {
-            let own = lock.user == check.user;
-            if own && submitted.contains(lock.token.as_str()) {
+            let key = if covers_itself(lock, target) { None } else { Some(lock.row.as_deref().unwrap_or(lock.path.as_str())) };
+            match groups.iter_mut().find(|(known, _)| *known == key) {
+                Some((_, locks)) => locks.push(lock),
+                None => groups.push((key, vec![lock])),
+            }
+        }
+        for (_, locks) in groups {
+            let unlocked = |lock: &&Lock| lock.user == check.user && submitted.contains(lock.token.as_str());
+            // A shared lock is a write permit that many hold (RFC 4918 section 6.2): one submitted token of the user's
+            // own is enough. An exclusive lock is the only lock of its resources, and needs its own token.
+            let exclusive: Vec<&&Lock> = locks.iter().filter(|lock| lock.scope == LockScope::Exclusive).collect();
+            let passes = if exclusive.is_empty() { locks.iter().any(unlocked) } else { exclusive.into_iter().all(unlocked) };
+            if passes {
                 continue;
             }
-            let href = format!("{}{}", check.root, if own { &lock.path } else { &target.path });
-            if !hrefs.contains(&href) {
-                hrefs.push(href);
+            for lock in locks {
+                let own = lock.user == check.user;
+                let href = format!("{}{}", check.root, if own { &lock.path } else { &target.path });
+                if !hrefs.contains(&href) {
+                    hrefs.push(href);
+                }
             }
         }
     }
@@ -402,7 +488,7 @@ fn judge(live: &[Lock], check: &WriteCheck<'_>, header: &IfHeader) -> Result<(),
             .unwrap_or_else(|| LockTarget::at(&path));
         let holds = |condition: &Condition| {
             let matched = match &condition.test {
-                Test::Token(token) => live.iter().any(|lock| lock.token == *token && covers(lock, &target)),
+                Test::Token(token) => live.iter().any(|lock| lock.token == *token && covers_itself(lock, &target)),
                 Test::Etag(etag) => !etag.starts_with("W/") && (check.etag_of)(&target.path).as_deref() == Some(etag.as_str()),
             };
             matched != condition.not

@@ -83,7 +83,8 @@ pub async fn proppatch(target: &Target<'_>, headers: &HeaderMap, body: Body) -> 
         return Err(DavError::Status { status: 400, precondition: None, code: "dav_xml_invalid" });
     };
     // The lock check of the resource (spec 13.4; RFC 4918 section 7.1: a write lock also guards the properties).
-    lock::check(target, headers, &[lock::target_of(path, resource)], &lock::etag_pair(path, resource).into_iter().collect::<Vec<_>>())?;
+    let etags: Vec<_> = lock::etag_pair(path, resource).into_iter().collect();
+    lock::check(target, headers, vec![lock::written(path, resource)], &etags).await?;
     let key = resource_key(resource);
     let row_of = match resource {
         Resource::Folder(entry, row) | Resource::File(entry, row, _) => Some((entry, row)),

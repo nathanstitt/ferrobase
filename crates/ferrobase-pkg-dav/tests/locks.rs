@@ -228,11 +228,20 @@ fn if_header_forms() {
                 ],
             },
         ),
+        // Fix round 1, M4: an entity tag may hold `]` (RFC 7232 `etagc`); `Not` may end a line.
+        ("([\"a]b\"])".to_string(), IfHeader { lists: vec![(None, vec![etag(false, "\"a]b\"")])] }),
+        ("([ W/\"w\" ])".to_string(), IfHeader { lists: vec![(None, vec![etag(false, "W/\"w\"")])] }),
+        (format!("(Not\r\n <{token}>)"), IfHeader { lists: vec![(None, vec![state(true, token)])] }),
     ];
     for (text, want) in cases {
         assert_eq!(parse_if(&text), Ok(want), "{text}");
     }
     for bad in [
+        "([ ])",
+        "([])",
+        "([abc])",
+        "([\"abc\" x])",
+        "([W/abc])",
         "",
         "   ",
         "()",
@@ -362,4 +371,103 @@ fn a_deep_write_needs_the_locks_below() {
     assert_eq!(refusal(&check(None).unwrap_err()), (423, "lock-token-submitted".to_string()));
     let header = parse_if(&format!("</dav/files/ann/drive/Docs/a.txt> (<{}>)", lock.token)).unwrap();
     assert_eq!(check(Some(&header)), Ok(()), "a token of a list that the server cannot place still counts as submitted");
+    // Fix round 1, M2: an untagged list is judged on the request URI itself (RFC 4918 section 10.4): the lock below the
+    // folder is not a lock of the folder.
+    let header = parse_if(&format!("(<{}>)", lock.token)).unwrap();
+    assert_eq!(refusal(&check(Some(&header)).unwrap_err()).0, 412, "the token of a lock below is not the folder's");
+}
+
+/// The lock check of `user` on the one target `target` (also the request URI) with the `If` header `header`.
+fn check_one(table: &LockTable, user: &str, target: &LockTarget, header: Option<&str>) -> Result<(), DavError> {
+    let parsed = header.map(|text| parse_if(text).unwrap());
+    let none = |_: &str| None;
+    let check = WriteCheck {
+        user,
+        root: "/dav",
+        request: target,
+        targets: std::slice::from_ref(target),
+        header: parsed.as_ref(),
+        tag_path: &none,
+        etag_of: &none,
+    };
+    check_write(table, 0, &check)
+}
+
+/// Fix round 1, I1 (RFC 4918 sections 6 and 7: a lock is on the resource at each URL): Ann's lock of depth infinity on
+/// `Documents` (row DOC) binds Carl's path to `a.txt` below his share root (ancestors SH, DOC). His write is 423 with
+/// his own href, and his exclusive LOCK there is 423. A depth-0 lock on DOC does not bind the row below it. Carl's lock
+/// on `b.txt` at his path binds Ann's deep write of `Documents` (the caller names the locked rows below it), conflicts
+/// with her LOCK of depth infinity there, and goes with her DELETE.
+#[test]
+fn a_lock_binds_the_rows_below_it_at_each_path() {
+    let table = table();
+    let documents = LockTarget::at("/files/ann/drive/Documents").with_row("drive:DOC");
+    let ann_lock = LockRequest { target: documents.clone(), ..request("", ANN, LockScope::Exclusive, LockDepth::Infinity) };
+    let ann_lock = table.lock(0, ann_lock).unwrap();
+    let carl_a = LockTarget::at("/files/carl/drive/Shared/a.txt")
+        .with_row("drive:A")
+        .with_ancestors(vec!["drive:SH".to_string(), "drive:DOC".to_string()]);
+    assert_eq!(tokens(&table.locks_on(0, &carl_a)), vec![ann_lock.token.clone()], "Ann's lock covers the row below");
+    let refused = check_one(&table, "carl", &carl_a, None).unwrap_err();
+    assert_eq!(refusal(&refused), (423, "lock-token-submitted".to_string()));
+    let DavError::Status { precondition: Some(precondition), .. } = &refused else { panic!("{refused:?}") };
+    assert_eq!(precondition.hrefs, vec!["/dav/files/carl/drive/Shared/a.txt".to_string()], "no path of Ann");
+    let carl_lock = LockRequest { target: carl_a.clone(), ..request("", "carl", LockScope::Exclusive, LockDepth::Zero) };
+    assert_eq!(refusal(&table.lock(0, carl_lock).unwrap_err()), (423, "no-conflicting-lock".to_string()));
+    table.unlock(0, &documents, ANN, &ann_lock.token).unwrap();
+
+    let flat = LockRequest { target: documents.clone(), ..request("", ANN, LockScope::Exclusive, LockDepth::Zero) };
+    let flat = table.lock(0, flat).unwrap();
+    assert!(table.locks_on(0, &carl_a).is_empty(), "a depth-0 lock does not cover the row below");
+    table.unlock(0, &documents, ANN, &flat.token).unwrap();
+
+    let carl_b = LockTarget::at("/files/carl/drive/Shared/b.txt").with_row("drive:B");
+    let carl_b = LockRequest { target: carl_b, ..request("", "carl", LockScope::Exclusive, LockDepth::Zero) };
+    let carl_b = table.lock(0, carl_b).unwrap();
+    let deep = documents.clone().deep().with_below(vec!["drive:B".to_string()]);
+    assert_eq!(refusal(&check_one(&table, ANN, &deep, None).unwrap_err()), (423, "lock-token-submitted".to_string()));
+    assert_eq!(check_one(&table, ANN, &documents.clone().deep(), None), Ok(()), "a row below that no lock holds");
+    let over = LockRequest { target: deep.clone(), ..request("", ANN, LockScope::Shared, LockDepth::Infinity) };
+    assert_eq!(refusal(&table.lock(0, over).unwrap_err()), (423, "no-conflicting-lock".to_string()));
+    table.moved(&deep, None);
+    let at_b = LockTarget::at("/files/carl/drive/Shared/b.txt").with_row("drive:B");
+    assert!(table.locks_on(0, &at_b).is_empty(), "the DELETE of Documents drops the lock below it: {}", carl_b.token);
+}
+
+/// Fix round 1, I2 (RFC 4918 section 6.2): a shared lock is a write permit that many hold together. With shared locks
+/// of Ann and Bob on one file, each writes with the token of a lock of their own; with no token each write is 423, and a
+/// token of the other user does not count. Two shared locks of one user: one token is enough.
+#[test]
+fn one_token_of_a_shared_lock_is_enough() {
+    let table = table();
+    let path = "/files/ann/drive/x.txt";
+    let ann = table.lock(0, request(path, ANN, LockScope::Shared, LockDepth::Zero)).unwrap();
+    let bob = table.lock(0, request(path, BOB, LockScope::Shared, LockDepth::Zero)).unwrap();
+    let target = at(path);
+    assert_eq!(check_one(&table, ANN, &target, Some(&format!("(<{}>)", ann.token))), Ok(()));
+    assert_eq!(check_one(&table, BOB, &target, Some(&format!("(<{}>)", bob.token))), Ok(()));
+    assert_eq!(refusal(&check_one(&table, ANN, &target, None).unwrap_err()).0, 423);
+    assert_eq!(refusal(&check_one(&table, ANN, &target, Some(&format!("(<{}>)", bob.token))).unwrap_err()).0, 423);
+    let again = table.lock(0, request(path, ANN, LockScope::Shared, LockDepth::Zero)).unwrap();
+    assert_eq!(check_one(&table, ANN, &target, Some(&format!("(<{}>)", again.token))), Ok(()), "one of two own locks");
+}
+
+/// Fix round 1, I4: with at most 10 locks and 2 for each user, Ann's 3rd lock is 503 `dav_user_locks_full` (also for
+/// `can_lock`, the check before the row of a new name); Bob's first lock passes. An UNLOCK, and the end of a time, give
+/// Ann a place again.
+#[test]
+fn each_user_has_a_bound() {
+    let clock = TestClock::at(0);
+    let table = LockTable::new(10, Duration::from_secs(600)).with_per_user(2);
+    let first = table.lock(clock.now_ms(), request("/files/ann/drive/a", ANN, LockScope::Exclusive, LockDepth::Zero)).unwrap();
+    table.lock(clock.now_ms(), request("/files/ann/drive/b", ANN, LockScope::Exclusive, LockDepth::Zero)).unwrap();
+    let third = request("/files/ann/drive/c", ANN, LockScope::Exclusive, LockDepth::Zero);
+    assert_eq!(refusal(&table.can_lock(clock.now_ms(), &third).unwrap_err()), (503, "dav_user_locks_full".to_string()));
+    assert_eq!(refusal(&table.lock(clock.now_ms(), third.clone()).unwrap_err()), (503, "dav_user_locks_full".to_string()));
+    table.lock(clock.now_ms(), request("/files/bob/drive/a", BOB, LockScope::Exclusive, LockDepth::Zero)).unwrap();
+    table.unlock(clock.now_ms(), &at("/files/ann/drive/a"), ANN, &first.token).unwrap();
+    table.lock(clock.now_ms(), third).unwrap();
+    clock.advance(Duration::from_secs(61));
+    let after = table.lock(clock.now_ms(), request("/files/ann/drive/d", ANN, LockScope::Exclusive, LockDepth::Zero));
+    assert!(after.is_ok(), "expired locks give their places back: {after:?}");
 }

@@ -146,15 +146,16 @@ fn privilege_xml(privileges: &Privileges) -> String {
 }
 
 /// The inner XML of the `lockdiscovery` of `resource` at `path` for `user`: one `activelock` for each live lock that
-/// covers it; empty outside the file tree.
-fn lock_xml(state: &DavState, user: &str, root: &Root, path: &DavPath, resource: &Resource) -> String {
+/// covers it, also a lock of depth infinity on a folder above it at the path of another user (fix round 1, I1); empty
+/// outside the file tree.
+async fn lock_xml(state: &DavState, user: &str, root: &Root, path: &DavPath, resource: &Resource) -> Result<String, DavError> {
     if !matches!(resource, Resource::FileEntryRoot(_) | Resource::Folder(..) | Resource::File(..)) {
-        return String::new();
+        return Ok(String::new());
     }
-    let now = state.clock.now_ms();
     let href = if resource.is_collection() { Href::collection(root, path) } else { Href::of(root, path) };
-    let target = crate::methods::lock::target_of(path, resource);
-    state.locks.locks_on(now, &target).iter().map(|lock| active_lock(lock, now, root, user, &href)).collect()
+    let target = crate::methods::lock::filled(state, crate::methods::lock::written(path, resource)).await?;
+    let now = state.clock.now_ms();
+    Ok(state.locks.locks_on(now, &target).iter().map(|lock| active_lock(lock, now, root, user, &href)).collect())
 }
 
 /// The whole seconds that `lock` has left at `now`, at least 1 (the value of a `Timeout`, RFC 4918 section 10.7).
@@ -230,7 +231,7 @@ impl Live<'_> {
             "displayname" => text_of(row, &entry.name_field).map(|name| PropValue::Text(name.to_string())),
             "getcontentlength" => Some(PropValue::Text(record.map_or(0, |record| record.size).to_string())),
             "getcontenttype" => record.map(|record| PropValue::Text(record.file_type.clone())),
-            "getetag" => record.map(|record| PropValue::Text(format!("\"{}\"", record.hash))),
+            "getetag" => record.map(|record| PropValue::Text(crate::files::etag_of(record))),
             "getlastmodified" => last_modified(entry, row, record).map(PropValue::Text),
             "creationdate" => ulid_ms(id).and_then(iso_date).map(PropValue::Text),
             "owner" => text_of(row, &entry.owner).map(|owner| PropValue::Href(self.principal_href(owner))),
@@ -353,7 +354,7 @@ pub async fn prop_values(
     };
     let privilege_name = PropName::dav("current-user-privilege-set");
     let privileges = if named(request).contains(&privilege_name) { Some(privileges_of(state, user, resource).await?) } else { None };
-    let locks = lock_xml(state, user.id.as_str(), root, path, resource);
+    let locks = lock_xml(state, user.id.as_str(), root, path, resource).await?;
     let live = Live { root, resource, user: user.id.as_str(), view, privileges, locks };
     let live_names = live.names();
     let needs_dead = !matches!(request, PropRequest::Prop(names) if names.iter().all(|name| live_names.contains(name)));

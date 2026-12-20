@@ -31,6 +31,8 @@ pub struct DavSettings {
     pub lock_max_duration: Duration,
     /// The most locks at one time.
     pub max_locks: usize,
+    /// The most locks of one user at one time.
+    pub max_locks_per_user: usize,
 }
 
 impl DavSettings {
@@ -60,6 +62,7 @@ impl DavSettings {
             sync_retention: duration("syncRetention", Duration::from_secs(30 * 24 * 3600)),
             lock_max_duration: duration("lockMaxDuration", Duration::from_secs(600)),
             max_locks: count("maxLocks", 10_000),
+            max_locks_per_user: count("maxLocksPerUser", 100),
         }
     }
 }

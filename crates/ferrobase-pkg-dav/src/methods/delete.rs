@@ -89,11 +89,13 @@ pub async fn delete(target: &Target<'_>, headers: &HeaderMap) -> Result<Response
         _ => return Err(DavError::Status { status: 403, precondition: None, code: "dav_not_deletable" }),
     };
     // The lock check (spec 13.4): the row and each resource below a folder, and the folder that loses a member.
-    let removed = lock::target_of(target.path, target.resource);
-    let removed = if folder { removed.deep() } else { removed };
-    let mut writes = vec![removed.clone()];
-    writes.extend(lock::parent_target(target.path, target.resource));
-    lock::check(target, headers, &writes, &lock::etag_pair(target.path, target.resource).into_iter().collect::<Vec<_>>())?;
+    let removed = lock::written(target.path, target.resource);
+    let mut writes = vec![if folder { removed.deep() } else { removed }];
+    writes.extend(lock::written_parent(target.path, target.resource));
+    let etags: Vec<_> = lock::etag_pair(target.path, target.resource).into_iter().collect();
+    let checked = lock::check(target, headers, writes, &etags).await?;
+    // The first target is the row; its rows below hold the locks of other users that the DELETE drops too.
+    let removed = checked.into_iter().next().ok_or_else(crate::auth::server_error)?;
     let kind = kind_of(target, entry, folder);
     let mut row = row;
     for attempt in 0..2 {

@@ -93,6 +93,21 @@ impl<'a> Reader<'a> {
         Ok(url)
     }
 
+    /// An entity tag `[W/]"<etagc>*"` (RFC 7232 section 2.3) and the `]` after it, after the `[`. A `]` inside the
+    /// quotes is part of the tag.
+    fn entity_tag(&mut self) -> Result<String, DavError> {
+        self.skip_space();
+        let weak = self.rest.starts_with("W/");
+        let body = if weak { &self.rest[2..] } else { self.rest };
+        let inner = body.strip_prefix('"').ok_or_else(invalid)?;
+        let close = inner.find('"').ok_or_else(invalid)?;
+        let tag = &self.rest[..self.rest.len() - inner.len() + close + 1];
+        self.rest = &inner[close + 1..];
+        self.skip_space();
+        self.rest = self.rest.strip_prefix(']').ok_or_else(invalid)?;
+        Ok(tag.to_string())
+    }
+
     /// One list `( 1*Condition )`.
     fn list(&mut self) -> Result<Vec<Condition>, DavError> {
         self.skip_space();
@@ -110,8 +125,8 @@ impl<'a> Reader<'a> {
                         return Err(invalid());
                     }
                     self.rest = &self.rest[3..];
-                    // `Not` is a word: a space or a bracket follows it.
-                    if !self.rest.starts_with([' ', '\t', '<', '[']) {
+                    // `Not` is a word: white space (LWS, also a line end) or a bracket follows it.
+                    if !self.rest.starts_with([' ', '\t', '\r', '\n', '<', '[']) {
                         return Err(invalid());
                     }
                     true
@@ -123,7 +138,7 @@ impl<'a> Reader<'a> {
                 Some('<') => Test::Token(self.coded_url()?.to_string()),
                 Some('[') => {
                     self.rest = &self.rest[1..];
-                    Test::Etag(self.until(']')?.trim().to_string())
+                    Test::Etag(self.entity_tag()?)
                 }
                 _ => return Err(invalid()),
             };

@@ -68,9 +68,9 @@ pub async fn mkcol(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Resu
         return Err(refusal(400, "dav_bad_name"));
     }
     // The lock check (spec 13.4): the new name, and the folder that gets a member.
-    let mut writes = vec![lock::target_of(path, resource)];
-    writes.extend(lock::parent_target(path, resource));
-    lock::check(target, headers, &writes, &[])?;
+    let mut writes = vec![lock::written(path, resource)];
+    writes.extend(lock::written_parent(path, resource));
+    lock::check(target, headers, writes, &[]).await?;
     let id = new_row_id(state)?;
     let parent_value = parent.clone().map_or(Value::Null, Value::Text);
     let mut row = Row::from([

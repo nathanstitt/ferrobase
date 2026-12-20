@@ -35,7 +35,7 @@ impl DavState {
     #[must_use]
     pub fn new(cx: &Arc<PackageContext>) -> DavState {
         let settings = DavSettings::from_context(cx);
-        let locks = LockTable::new(settings.max_locks, settings.lock_max_duration);
+        let locks = LockTable::new(settings.max_locks, settings.lock_max_duration).with_per_user(settings.max_locks_per_user);
         DavState {
             settings,
             locks,

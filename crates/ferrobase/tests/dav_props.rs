@@ -138,7 +138,8 @@ fn the_live_properties_of_a_file() {
     let dav = DavApp::start();
     let ann = &dav.seeded.ann;
     let bytes = std::fs::read(std::path::Path::new(common::EXAMPLE).join("packages/drive/seed-assets/a.txt")).unwrap();
-    let hash: String = sha2::Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+    // The ETag is the first 32 hex characters of the SHA-256 (the ETag ruling of Task 10).
+    let hash: String = sha2::Sha256::digest(&bytes).iter().take(16).map(|byte| format!("{byte:02x}")).collect();
     let client = dav.client(ANN);
     let file = format!("/dav/files/{ann}/drive/Documents/Shared/a.txt");
     let body = prop_body(

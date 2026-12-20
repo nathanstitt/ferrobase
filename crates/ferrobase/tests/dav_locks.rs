@@ -265,3 +265,113 @@ fn each_write_method_checks_the_lock() {
     let answer = put(&client, &a, &[], b"new a");
     assert_eq!(answer.status, 201, "a DELETE drops the lock: {}", shown(&answer));
 }
+
+/// Gives Carl a `writer` share of `Documents/Shared`: his share root `/dav/files/<carl>/drive/Shared/`.
+fn carl_writes(dav: &DavApp) {
+    let seeded = &dav.seeded;
+    let share = json!({ "id": test_id("carl-writes"), "item": seeded.shared_folder, "user": seeded.carl, "role": "writer" });
+    let answer = dav.sync_write(&seeded.ann, json!([{ "op": "insert", "collection": "drive/shares", "row": share }]));
+    assert!(answer["error"].is_null(), "{answer}");
+}
+
+/// L11 (fix round 1, I1; RFC 4918 sections 6 and 7: a lock is on the resource at each of its URLs): Ann's lock of depth
+/// infinity on `Documents/` binds `Shared/a.txt` at Carl's share-root path: his PUT is 423 and his exclusive LOCK is 423,
+/// and his PROPFIND shows the lock with no token. When Carl holds a lock on `a.txt` at his path, Ann's DELETE of
+/// `Documents/` is 423, and so is her LOCK of depth infinity there.
+#[test]
+fn a_folder_lock_binds_a_share_root_of_another_user() {
+    let dav = DavApp::start();
+    carl_writes(&dav);
+    let (ann, carl) = (dav.client(ANN), dav.client(CARL));
+    let answer = lock(&ann, &format!("{}/", docs(&dav)), "exclusive", &[("Depth", "infinity")]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    let ann_token = token_of(&answer);
+    let carl_file = format!("/dav/files/{}/drive/Shared/a.txt", dav.seeded.carl);
+    let answer = put(&carl, &carl_file, &[], b"carl");
+    assert_locked(&answer, "Carl's PUT below Ann's folder lock");
+    assert!(!answer.xml().contains(&dav.seeded.ann), "the refusal names no path of Ann: {}", shown(&answer));
+    let answer = lock(&carl, &carl_file, "exclusive", &[]);
+    assert_eq!(answer.status, 423, "{}", shown(&answer));
+    let body = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\"><D:prop><D:lockdiscovery/></D:prop></D:propfind>";
+    let found = carl.send("PROPFIND", &carl_file, &[("Depth", "0")], body.as_bytes());
+    assert!(found.xml().contains("<D:activelock>"), "{}", shown(&found));
+    assert!(!found.xml().contains(&ann_token) && !found.xml().contains(&dav.seeded.ann), "{}", shown(&found));
+    let answer = ann.send("UNLOCK", &format!("{}/", docs(&dav)), &[("Lock-Token", &format!("<{ann_token}>"))], b"");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+
+    let answer = lock(&carl, &carl_file, "exclusive", &[]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    let answer = ann.send("DELETE", &format!("{}/", docs(&dav)), &[], b"");
+    assert_locked(&answer, "Ann's DELETE above Carl's lock");
+    let answer = lock(&ann, &format!("{}/", docs(&dav)), "shared", &[("Depth", "infinity")]);
+    assert_eq!(answer.status, 423, "{}", shown(&answer));
+    assert!(answer.xml().contains("no-conflicting-lock"), "{}", shown(&answer));
+}
+
+/// L12 (fix round 1, I2): two shared locks of Ann on `b.txt`: a PUT with one of the two tokens is 204.
+#[test]
+fn one_token_of_two_shared_locks() {
+    let dav = DavApp::start();
+    let client = dav.client(ANN);
+    let b = format!("{}/Shared/b.txt", docs(&dav));
+    let first = token_of(&lock(&client, &b, "shared", &[]));
+    let second = lock(&client, &b, "shared", &[]);
+    assert_eq!(second.status, 200, "{}", shown(&second));
+    assert_locked(&put(&client, &b, &[], b"x"), "a PUT with no token");
+    let answer = put(&client, &b, &[("If", &if_token(&first))], b"x");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+}
+
+/// L13 (fix round 1, I4): with `pkg.dav.maxLocksPerUser=2`, Ann's third lock is 503 `dav_user_locks_full`, also for a
+/// new name (which then gets no row); Bob's first lock passes.
+#[test]
+fn each_user_has_a_lock_bound() {
+    let dav = DavApp::start_with(&["pkg.dav.maxLocksPerUser=2"]);
+    let client = dav.client(ANN);
+    for name in ["a.txt", "b.txt"] {
+        let answer = lock(&client, &format!("{}/Shared/{name}", docs(&dav)), "exclusive", &[]);
+        assert_eq!(answer.status, 200, "{}", shown(&answer));
+    }
+    for path in [format!("{}/Shared/c.pdf", docs(&dav)), format!("{}/new.doc", docs(&dav))] {
+        let answer = lock(&client, &path, "exclusive", &[]);
+        assert_eq!(answer.status, 503, "{path}: {}", shown(&answer));
+        assert!(answer.xml().contains("dav_user_locks_full"), "{}", shown(&answer));
+    }
+    assert_eq!(client.send("GET", &format!("{}/new.doc", docs(&dav)), &[], b"").status, 404, "no row for a refused lock");
+    let answer = lock(&dav.client(BOB), &format!("/dav/files/{}/drive/Bob%20files/", dav.seeded.bob), "exclusive", &[]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+}
+
+/// L14 (fix round 1, M3 and M7; RFC 4918 section 7.4): a lock of depth 0 on `Documents/Shared/` guards its members:
+/// a MOVE and a COPY into it, a MOVE out of it (an unbind) and a LOCK of a new name in it are 423 with no token; with
+/// the token each passes. A COPY with an entity tag of the target in a tagged list passes.
+#[test]
+fn a_folder_lock_guards_its_members() {
+    let dav = DavApp::start();
+    let client = dav.client(ANN);
+    let shared = format!("{}/Shared", docs(&dav));
+    let answer = lock(&client, &format!("{shared}/"), "exclusive", &[("Depth", "0")]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    let with = if_token(&token_of(&answer));
+    assert_eq!(put(&client, &format!("{}/outside.txt", docs(&dav)), &[], b"o").status, 201);
+    let outside = format!("{}/outside.txt", docs(&dav));
+    let to = |name: &str| format!("{shared}/{name}");
+    assert_locked(&client.send("MOVE", &outside, &[("Destination", &to("in.txt"))], b""), "a MOVE into the folder");
+    assert_locked(&client.send("COPY", &outside, &[("Destination", &to("in.txt"))], b""), "a COPY into the folder");
+    let out = format!("{}/out.txt", docs(&dav));
+    assert_locked(&client.send("MOVE", &to("a.txt"), &[("Destination", &out)], b""), "a MOVE out of the folder");
+    assert_locked(&lock(&client, &to("new.doc"), "exclusive", &[]), "a LOCK of a new name in the folder");
+
+    // The token of the folder goes in a list tagged with the folder: an untagged list is about the request URI (RFC 4918
+    // section 10.4), which is not the folder here.
+    let untagged = client.send("COPY", &outside, &[("Destination", &to("in.txt")), ("If", &with)], b"");
+    assert_eq!(untagged.status, 412, "an untagged token of the folder: {}", shown(&untagged));
+    let with = format!("<{shared}/> {with}");
+    assert_eq!(client.send("COPY", &outside, &[("Destination", &to("in.txt")), ("If", &with)], b"").status, 201);
+    assert_eq!(client.send("MOVE", &to("a.txt"), &[("Destination", &out), ("If", &with)], b"").status, 201);
+    assert_eq!(lock(&client, &to("new.doc"), "exclusive", &[("If", &with)]).status, 201);
+    let etag = client.send("GET", &to("in.txt"), &[], b"").header("ETag").unwrap_or_default().to_string();
+    let tagged = format!("<{}> ([{etag}]) {with}", to("in.txt"));
+    let answer = client.send("COPY", &outside, &[("Destination", &to("in.txt")), ("If", &tagged)], b"");
+    assert_eq!(answer.status, 204, "a tagged ETag of the target: {}", shown(&answer));
+}

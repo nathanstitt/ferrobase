@@ -113,6 +113,12 @@ pub const DECL: PackageDecl = PackageDecl {
             description: "The longest lock timeout",
         },
         KeyDecl { key: "maxLocks", key_type: ConfigType::Int, default: Some("10000"), description: "The most locks at one time" },
+        KeyDecl {
+            key: "maxLocksPerUser",
+            key_type: ConfigType::Int,
+            default: Some("100"),
+            description: "The most locks of one user at one time",
+        },
     ],
     secrets: &[],
     required: &[],

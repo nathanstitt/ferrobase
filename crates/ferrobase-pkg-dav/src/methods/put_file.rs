@@ -26,7 +26,7 @@ use crate::files::{allowed, etag_of, id_of, name_shown, need_privileges, new_row
 use crate::hooks::{HookEvent, call_hook};
 use crate::mapping::FileEntry;
 use crate::methods::Target;
-use crate::methods::lock::{self, etag_pair, parent_target, target_of};
+use crate::methods::lock::{self, etag_pair, written, written_parent};
 use crate::path::{DavPath, is_valid_name};
 use crate::resolve::{Resource, blocking, read_error, text_of};
 
@@ -73,11 +73,11 @@ pub async fn put_file(target: &Target<'_>, headers: &HeaderMap, body: Body) -> R
     let exists = matches!(place, Place::Existing { .. });
     check_conditions(headers, exists, record.as_ref())?;
     // The lock check (spec 13.4): the file, and for a new name the folder that gets a member.
-    let mut writes = vec![target_of(path, resource)];
+    let mut writes = vec![written(path, resource)];
     if !exists {
-        writes.extend(parent_target(path, resource));
+        writes.extend(written_parent(path, resource));
     }
-    lock::check(target, headers, &writes, &etag_pair(path, resource).into_iter().collect::<Vec<_>>())?;
+    lock::check(target, headers, writes, &etag_pair(path, resource).into_iter().collect::<Vec<_>>()).await?;
     let put = Put { target, entry, name, headers };
     put.check_rule(&place).await?;
     let hooked = put.hook(&place).await?;

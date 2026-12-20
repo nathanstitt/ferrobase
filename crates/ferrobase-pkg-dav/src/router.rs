@@ -85,7 +85,7 @@ async fn answer(state: &Arc<DavState>, request: Request) -> Result<Response, Dav
     match parts.method.as_str() {
         "COPY" => copy(&target, &parts.headers).await,
         "LOCK" => lock(&target, &parts.headers, body).await,
-        "UNLOCK" => unlock(&target, &parts.headers),
+        "UNLOCK" => unlock(&target, &parts.headers).await,
         "MOVE" => move_(&target, &parts.headers).await,
         "OPTIONS" => Ok(options(&resource)),
         "PROPFIND" => propfind(&target, &parts.headers, body).await,

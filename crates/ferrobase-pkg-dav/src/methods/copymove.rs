@@ -31,6 +31,7 @@ use crate::hooks::{HookEvent, call_hook};
 use crate::locks::{LockTarget, lock_path};
 use crate::mapping::FileEntry;
 use crate::methods::delete::{Removal, record_walk, removal};
+use crate::methods::lock::Written;
 use crate::methods::{Target, lock};
 use crate::path::{DavPath, has_root, is_valid_name, parse};
 use crate::resolve::{Resource, blocking, resolve, text_of};
@@ -59,12 +60,13 @@ pub async fn move_(target: &Target<'_>, headers: &HeaderMap) -> Result<Response,
     run(target, headers, Method::Move).await
 }
 
-/// The place at the target: the folder of the new name (`None`: the root folder of the entry), the name, and the row that
-/// is there.
+/// The place at the target: the folder of the new name (`None`: the root folder of the entry), the name, the row that
+/// is there, and its ETag (a file with a stored file), for the entity tags of the `If` header.
 struct Place {
     parent: Option<String>,
     name: String,
     existing: Option<(Row, bool)>,
+    etag: Option<String>,
 }
 
 /// The parts of one COPY or MOVE after its parse.
@@ -210,7 +212,7 @@ impl Request<'_> {
         if !is_valid_name(&place.name) {
             return Err(refusal(400, "dav_bad_name"));
         }
-        let source_lock = self.check_locks(&entry, source, folder, &place)?;
+        let source_lock = self.check_locks(&entry, source, folder, &place).await?;
         self.check_rule(&entry, &row, folder, &place).await?;
         let hooked = self.hook(&entry, &row, folder, &place).await?;
         let replaced = place.existing.is_some();
@@ -226,7 +228,7 @@ impl Request<'_> {
         if !written {
             return Ok(None);
         }
-        if self.method == Method::Move {
+        if let Some(source_lock) = source_lock {
             // A lock does not move with its resource; a lock at the target binds the moved row (RFC 4918 section 9.9.4).
             let moved = LockTarget::at(&lock_path(&self.path)).with_row(&props_key(&entry, &id));
             self.target.state.locks.moved(&source_lock, Some(&moved));
@@ -246,8 +248,10 @@ impl Request<'_> {
             Resource::Folder(_, row) => id_of(row).map(Some),
             _ => Err(refusal(409, "dav_parent_missing")),
         };
-        match resolve(state, user, mapping, &self.path).await? {
-            Resource::Missing { parent: Some(parent) } => Ok(Place { parent: parent_of(&parent)?, name, existing: None }),
+        let resource = resolve(state, user, mapping, &self.path).await?;
+        let etag = lock::etag_pair(&self.path, &resource).map(|(_, etag)| etag);
+        match resource {
+            Resource::Missing { parent: Some(parent) } => Ok(Place { parent: parent_of(&parent)?, name, existing: None, etag }),
             Resource::Missing { parent: None } => Err(refusal(409, "dav_parent_missing")),
             Resource::File(entry, row, _) | Resource::Folder(entry, row) => {
                 if text_of(&row, &entry.name_field) != Some(name.as_str()) {
@@ -255,7 +259,7 @@ impl Request<'_> {
                 }
                 let folder = matches!(row.get(&entry.folder), Some(Value::Bool(true)));
                 let parent = text_of(&row, &entry.parent).map(str::to_string);
-                Ok(Place { parent, name, existing: Some((row, folder)) })
+                Ok(Place { parent, name, existing: Some((row, folder)), etag })
             }
             _ => Err(refusal(403, "dav_bad_destination")),
         }
@@ -265,32 +269,25 @@ impl Request<'_> {
     /// that loses it (an unbind); the target (with each resource below a folder that `Overwrite` removes) and the folder
     /// that gets it (a bind). A COPY does not write its source. The lock target of the source comes back for the drop of
     /// its locks after a MOVE.
-    fn check_locks(&self, entry: &FileEntry, source: &Resource, folder: bool, place: &Place) -> Result<LockTarget, DavError> {
-        let source_lock = lock::target_of(self.target.path, source);
-        let source_lock = if folder { source_lock.deep() } else { source_lock };
+    async fn check_locks(&self, entry: &FileEntry, source: &Resource, folder: bool, place: &Place) -> Result<Option<LockTarget>, DavError> {
         let mut writes = Vec::new();
         if self.method == Method::Move {
-            writes.push(source_lock.clone());
-            writes.extend(lock::parent_target(self.target.path, source));
+            let source_lock = lock::written(self.target.path, source);
+            writes.push(if folder { source_lock.deep() } else { source_lock });
+            writes.extend(lock::written_parent(self.target.path, source));
         }
-        let mut at_target = LockTarget::at(&lock_path(&self.path));
-        if let Some((existing, existing_folder)) = &place.existing {
-            at_target = at_target.with_row(&props_key(entry, &id_of(existing)?));
-            if *existing_folder {
-                at_target = at_target.deep();
-            }
-        }
-        writes.push(at_target);
+        let existing = place.existing.as_ref().map(|(row, _)| id_of(row)).transpose()?;
+        let at_target = Written::at(&self.path, entry, existing.as_deref(), place.parent.clone());
+        let overwrites_folder = place.existing.as_ref().is_some_and(|(_, folder)| *folder);
+        writes.push(if overwrites_folder { at_target.deep() } else { at_target });
         if let Some(parent) = lock::parent_path(&self.path) {
-            let parent_lock = LockTarget::at(&lock_path(&parent));
-            writes.push(match &place.parent {
-                Some(id) => parent_lock.with_row(&props_key(entry, id)),
-                None => parent_lock,
-            });
+            writes.push(Written::folder(&parent, entry, place.parent.as_deref()));
         }
-        let etags: Vec<(String, String)> = lock::etag_pair(self.target.path, source).into_iter().collect();
-        lock::check(self.target, self.headers, &writes, &etags)?;
-        Ok(source_lock)
+        let mut etags: Vec<(String, String)> = lock::etag_pair(self.target.path, source).into_iter().collect();
+        // Fix round 1, M3: a tagged entity tag of the target is judged on the file that is there.
+        etags.extend(place.etag.clone().map(|etag| (lock_path(&self.path), etag)));
+        let checked = lock::check(self.target, self.headers, writes, &etags).await?;
+        Ok(if self.method == Method::Move { checked.into_iter().next() } else { None })
     }
 
     /// The row of a COPY at `place` (no file yet, no staging mark): the user's own.

@@ -60,9 +60,11 @@ pub(crate) fn version_of(row: &Row) -> Option<i64> {
     }
 }
 
-/// The ETag of a stored file (spec 16.4): the quoted SHA-256 of its blob.
+/// The ETag of a stored file (spec 16.4 and the ETag ruling of Task 10): the quoted first 32 hex characters (128 bits)
+/// of the SHA-256 of its blob. The full hash made an `If` header too long for a reference client (litmus has a buffer
+/// of 200 bytes). GET, HEAD, PUT, `getetag`, `If-Match` and the `If` header all use this one form.
 pub(crate) fn etag_of(record: &FileRecord) -> String {
-    format!("\"{}\"", record.hash)
+    format!("\"{}\"", record.hash.get(..32).unwrap_or(&record.hash))
 }
 
 /// The id of a row of `row`; 500 for a row with no id (a read always gives it).
