@@ -50,9 +50,9 @@ pub struct AuthGuard {
     /// of this name.
     pub triggers: &'static [&'static str],
     /// The tables other than `users` and the private tables that hold a trigger of [`AuthGuard::triggers`] (the core
-    /// table `app_passwords`). Outside the scope no statement drops, renames or alters one, or makes a trigger on one:
-    /// a drop fires no delete trigger, a rebuild drops the trigger, and another trigger can make a delete a no-op.
-    /// Their rows stay open to the normal writes. No statement outside the scope makes a temp table or a view with the
+    /// tables `app_passwords` and `user_groups`). Outside the scope no statement drops, renames or alters one, or makes a
+    /// trigger on one: a drop fires no delete trigger, a rebuild drops the trigger, and another trigger can make a delete a
+    /// no-op. Their rows stay open to the normal writes. No statement outside the scope makes a temp table or a view with the
     /// name of one: an unqualified name on the writer would then find that object first.
     pub trigger_tables: &'static [&'static str],
     /// The columns (table, column) of the tables of [`AuthGuard::trigger_tables`] that a listed trigger matches rows

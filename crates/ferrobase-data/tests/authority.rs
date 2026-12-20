@@ -527,6 +527,12 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::seq", Bound::NoRows),
     ("database::Database::database_id", Bound::NoRows),
     ("database::Database::horizon", Bound::NoRows),
+    (
+        "database::Database::follow_read",
+        Bound::Unruled(
+            "the changes of the collections that a package follows (its own and the core groups), read with full authority for the server code of the package (ruling 11 of mail-1b); not for a client",
+        ),
+    ),
     ("database::Database::raise_horizon", Bound::NoRows),
     ("database::Database::drop", Bound::NoRows),
     (

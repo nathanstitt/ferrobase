@@ -715,6 +715,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
             .with_seal(seal)
             .with_mac(PackageMac::new(package.name.clone(), auth.clone()))
             .with_users(PackageUsers::new(package.name.clone(), auth.clone()))
+            .with_follow(database.clone())
             .with_data(DataParts {
                 database: database.clone(),
                 access: access.clone(),

@@ -561,6 +561,41 @@ pub enum Resume {
 /// `(collection, seq)` index serves it.
 const TOMBSTONE_STATEMENT: &str = "SELECT id FROM _tombstones WHERE collection = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3";
 
+/// The tombstones of one collection (its address) in the window of a follow, `?2 < seq <= ?3`, in the order of the numbers,
+/// at most `?4` of them (ruling 12 of plan mail-1b); the `(collection, seq)` index serves it.
+const FOLLOW_TOMBSTONES: &str =
+    "SELECT id, seq FROM _tombstones WHERE collection = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq, id LIMIT ?4";
+
+/// The most changes of one read of [`Database::follow_read`], when they are of more than one commit. A read never splits
+/// one commit: when the limit ends inside the first commit of the window, the read gives each change of that commit.
+pub const FOLLOW_LIMIT: usize = 1000;
+
+/// One read of [`Database::follow_read`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FollowRead {
+    /// The sequence number to which the read is complete: each change of the followed collections with a number at or below
+    /// it, and above `after`, is in `changes`. The next read starts after it.
+    pub through: u64,
+    /// The changes, in the order of (sequence number, collection, id): the collection, the id, the sequence number and the
+    /// newest row (`None` when the row was deleted). A row that changed two times in the window is there one time.
+    pub changes: Vec<(CollectionName, String, u64, Option<Row>)>,
+}
+
+/// Why [`Database::follow_read`] gave no changes.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FollowError {
+    /// `after` is below the horizon of the database: a tombstone after it can be gone. The follower reads its state again
+    /// from the rows and follows from the horizon or later.
+    #[error("follow_below_horizon")]
+    BelowHorizon {
+        /// The horizon of the database.
+        horizon: u64,
+    },
+    /// The read failed: an unknown collection, or a SQLite failure.
+    #[error("storage")]
+    Storage(String),
+}
+
 /// Why a query failed.
 ///
 /// It derives `Clone` and `PartialEq` because it crosses a channel and tests compare it, so a
@@ -5130,6 +5165,112 @@ fn tombstones_after(conn: &Connection, collection: &CollectionName, since: u64, 
     Ok(ids)
 }
 
+/// One change of a follow read: the collection, the id, the sequence number and the newest row (`None`: deleted).
+type FollowEntry = (CollectionName, String, u64, Option<Row>);
+
+/// The statement of the live rows of a follow window and its bound values (fact B3 of plan mail-1b): the columns of the
+/// collection, `_version` and `_seq` of each row of the condition with `after < _seq <= through`, ordered by `_seq` then id,
+/// at most `limit`. The condition is the compiler's, with full authority and no filter, so it has no scope; only this text is
+/// new, as the one of `scope_statement`. The names come from the validated schema, and each value is bound.
+fn follow_statement(condition: &Condition<'_>, after: u64, through: u64, limit: usize) -> Result<(String, Vec<Scalar>), QueryError> {
+    let Condition { definition: collection, source, sql, params, .. } = condition;
+    let columns: Vec<String> = collection.fields.keys().map(|f| format!("{ROW_ALIAS}.\"{f}\"")).collect();
+    let mut values = params.clone();
+    values.push(Scalar::Int(i64::try_from(after).map_err(storage)?));
+    values.push(Scalar::Int(i64::try_from(through).map_err(storage)?));
+    values.push(sql_limit(limit));
+    let text = format!(
+        "SELECT {}, {ROW_ALIAS}.\"_version\", {ROW_ALIAS}.\"_seq\" FROM {source} WHERE {sql} AND {ROW_ALIAS}.\"_seq\" > ? AND {ROW_ALIAS}.\"_seq\" <= ? ORDER BY {ROW_ALIAS}.\"_seq\", {ROW_ALIAS}.\"id\" COLLATE BINARY LIMIT ?",
+        columns.join(", ")
+    );
+    Ok((text, values))
+}
+
+/// The live rows and the tombstones of `collection` with `after < seq <= through`, at most `limit` of each, added to `out`.
+fn follow_collection(
+    conn: &Connection,
+    schema: &Schema,
+    collection: &CollectionName,
+    (after, through, limit): (u64, u64, usize),
+    out: &mut Vec<FollowEntry>,
+) -> Result<(), QueryError> {
+    let definition = definition_in(schema, collection)?;
+    let condition = condition_in(schema, definition, &Authority::Full, collection, None, CheckedOrder::ID)?;
+    let (text, values) = follow_statement(&condition, after, through, limit)?;
+    let mut statement = conn.prepare(&text).map_err(storage)?;
+    let mut rows = statement.query(rusqlite::params_from_iter(values.iter())).map_err(storage)?;
+    let width = definition.fields.len();
+    while let Some(raw) = rows.next().map_err(storage)? {
+        let mut row = Row::new();
+        for (index, (field, spec)) in definition.fields.iter().enumerate() {
+            let value = Value::from_stored(&spec.field_type, raw.get_ref(index).map_err(storage)?)
+                .map_err(|e| QueryError::Storage(format!("collection \"{collection}\", field \"{field}\": {}", chain_text(&e))))?;
+            row.insert(field.clone(), value);
+        }
+        let version: i64 = raw.get(width).map_err(storage)?;
+        row.insert("_version".into(), Value::Int(version));
+        let seq: i64 = raw.get(width + 1).map_err(storage)?;
+        let seq = u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}")))?;
+        let id = match row.get("id") {
+            Some(Value::Text(id)) => id.clone(),
+            _ => return Err(storage(format!("collection \"{collection}\" has a row with no text id"))),
+        };
+        out.push((collection.clone(), id, seq, Some(row)));
+    }
+    let mut statement = conn.prepare(FOLLOW_TOMBSTONES).map_err(storage)?;
+    let bounds = (i64::try_from(after).map_err(storage)?, i64::try_from(through).map_err(storage)?);
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut tombstones = statement.query(rusqlite::params![collection.to_string(), bounds.0, bounds.1, limit]).map_err(storage)?;
+    while let Some(raw) = tombstones.next().map_err(storage)? {
+        let id: String = raw.get(0).map_err(storage)?;
+        let seq: i64 = raw.get(1).map_err(storage)?;
+        let seq = u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}")))?;
+        out.push((collection.clone(), id, seq, None));
+    }
+    Ok(())
+}
+
+/// The changes of `collections` after `after` (ruling 12 of plan mail-1b), on `conn` (a reader's transaction), or the horizon
+/// when `after` is below it. The newest number is read first, so that it fixes the window. Each collection gives at most
+/// `FOLLOW_LIMIT + 1` rows and as many tombstones, so the first `FOLLOW_LIMIT + 1` changes of the merge are the first ones of
+/// the window. When the limit ends inside one commit, the read ends at the commit before it; when that commit is the first
+/// one of the window, the read gives each change of that commit (one commit is bounded by its write batch).
+fn follow_on(
+    conn: &Connection,
+    schema: &Schema,
+    collections: &[CollectionName],
+    after: u64,
+) -> Result<Result<FollowRead, u64>, QueryError> {
+    let through = read_seq(conn)?;
+    let horizon = read_meta(conn, "horizon").map_err(storage)?;
+    if after < horizon {
+        return Ok(Err(horizon));
+    }
+    let mut changes = Vec::new();
+    for collection in collections {
+        follow_collection(conn, schema, collection, (after, through, FOLLOW_LIMIT + 1), &mut changes)?;
+    }
+    sort_follow(&mut changes);
+    let Some(cut) = changes.get(FOLLOW_LIMIT).map(|(_, _, seq, _)| *seq) else {
+        return Ok(Ok(FollowRead { through, changes }));
+    };
+    if changes.first().is_some_and(|(_, _, seq, _)| *seq == cut) {
+        let mut whole = Vec::new();
+        for collection in collections {
+            follow_collection(conn, schema, collection, (cut.saturating_sub(1), cut, usize::MAX), &mut whole)?;
+        }
+        sort_follow(&mut whole);
+        return Ok(Ok(FollowRead { through: cut, changes: whole }));
+    }
+    changes.retain(|(_, _, seq, _)| *seq < cut);
+    Ok(Ok(FollowRead { through: cut.saturating_sub(1), changes }))
+}
+
+/// Sorts the changes of a follow by (sequence number, collection, id).
+fn sort_follow(changes: &mut [FollowEntry]) {
+    changes.sort_by(|a, b| (a.2, &a.0, &a.1).cmp(&(b.2, &b.0, &b.1)));
+}
+
 /// The end value of a window of `limit` rows: the first-term value of the `limit`-th row in the total
 /// order of `condition` (its masked value for a field with a read rule), or an open window when fewer
 /// rows match. One row is read, at `OFFSET limit - 1`.
@@ -7767,6 +7908,36 @@ impl Database {
     /// A SQLite failure.
     pub fn horizon(&self) -> Result<u64, QueryError> {
         self.with_reader(|conn| read_meta(conn, "horizon").map_err(storage))
+    }
+
+    /// The changes of `collections` with `after < seq <= newest`, in commit order, at most [`FOLLOW_LIMIT`] (ruling 12 of
+    /// plan mail-1b). One read transaction gives the newest number, the live rows by `_seq` and the tombstones by `seq`.
+    /// The rows are read with full authority: the caller is server code that decides what to do with them.
+    ///
+    /// # Errors
+    ///
+    /// `FollowError::BelowHorizon` when `after` is below the horizon; `FollowError::Storage` for an unknown collection or a
+    /// SQLite failure.
+    pub fn follow_read(&self, collections: &[CollectionName], after: u64) -> Result<FollowRead, FollowError> {
+        let schema = self.schema();
+        let read = self.with_reader(|conn| follow_on(conn, &schema, collections, after));
+        match read {
+            Ok(Ok(read)) => {
+                tracing::debug!(
+                    collections = collections.len(),
+                    after,
+                    through = read.through,
+                    changes = read.changes.len(),
+                    "follow read"
+                );
+                Ok(read)
+            }
+            Ok(Err(horizon)) => {
+                tracing::debug!(after, horizon, "a follow read below the horizon is refused");
+                Err(FollowError::BelowHorizon { horizon })
+            }
+            Err(error) => Err(FollowError::Storage(chain_text(&error))),
+        }
     }
 
     /// Sets the horizon to the current sequence number and returns it. [`Database::with_writer`]

@@ -2,7 +2,7 @@
 //! with the package's own sub-keys of the master key, in a write only, and opens them; [`PackageMac`] makes and checks
 //! keyed hashes. The package name comes from the context, never from the package's input, so a package cannot use the
 //! label of another package. [`PackageUsers`] (Task 4) disables a user with a reason and lists the managers, with the
-//! actor `package:<name>`.
+//! actor `package:<name>`. [`Follow`] (Task 6) gives the changes of the package's own collections and of the core groups.
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -14,7 +14,7 @@ use ferrobase_js::push::{AppPush, AppPushCounts, AppPushRefusal, AppPushRequest}
 
 use crate::rust_package::PackageError;
 use ferrobase_data::package_scope::{PackageScope, write_after_core};
-use ferrobase_data::{Database, PackageName, WriteError};
+use ferrobase_data::{CollectionName, Database, FollowError, PackageName, Row, WriteError};
 use rusqlite::types::{ToSql, ToSqlOutput, ValueRef};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
@@ -288,5 +288,106 @@ impl PackagePush {
     /// The refusal of the push service: `invalid_request`, `limit_exceeded`, `rate_limited`, `unavailable_here`.
     pub async fn send(&self, request: PushRequest) -> Result<PushCount, AppPushRefusal> {
         self.push.send(request).await
+    }
+}
+
+/// The core collections that a follow covers next to the package's own collections (ruling 11): the groups and their
+/// members. `users` is not in the list: a package does not see the changes of the accounts.
+pub const FOLLOWED_CORE: [&str; 2] = ["user_groups", "group_members"];
+
+/// The changes of one [`Follow::next`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChangeBatch {
+    /// The sequence number to which the batch is complete; the next batch starts after it.
+    pub through: u64,
+    /// The changes, in commit order. Never empty.
+    pub changes: Vec<FollowChange>,
+}
+
+/// One change of a [`ChangeBatch`]: the newest state of one row. A row that changed two times in the window is there one
+/// time, at its newest sequence number. No old value is given.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FollowChange {
+    /// The collection of the row.
+    pub collection: CollectionName,
+    /// The id of the row.
+    pub id: String,
+    /// The sequence number of the commit of the change.
+    pub seq: u64,
+    /// The newest row, read with full authority; `None` when the row was deleted.
+    pub row: Option<Row>,
+}
+
+/// A follow of a package (ruling 11): the changes of its own collections and of the core collections of
+/// [`FOLLOWED_CORE`], after a sequence number. The rows are read with full authority: the package decides what to do with
+/// them.
+pub struct Follow {
+    database: Arc<Database>,
+    collections: Vec<CollectionName>,
+    after: u64,
+    wake: tokio::sync::watch::Receiver<u64>,
+}
+
+impl fmt::Debug for Follow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Follow").field("collections", &self.collections).field("after", &self.after).finish_non_exhaustive()
+    }
+}
+
+impl Follow {
+    /// A follow of `package` on `database` from `after`. The collections are the package's own collections of the schema
+    /// (by the package of their address) and the core collections of [`FOLLOWED_CORE`].
+    #[must_use]
+    pub fn new(database: Arc<Database>, package: &PackageName, after: u64) -> Follow {
+        let collections = database
+            .schema()
+            .collections
+            .keys()
+            .filter(|name| match name.package() {
+                Some(owner) => owner == package,
+                None => FOLLOWED_CORE.contains(&name.short()),
+            })
+            .cloned()
+            .collect();
+        let wake = database.commit_wake();
+        Follow { database, collections, after, wake }
+    }
+
+    /// The followed collections.
+    #[must_use]
+    pub fn collections(&self) -> &[CollectionName] {
+        &self.collections
+    }
+
+    /// The sequence number after which the next batch starts.
+    #[must_use]
+    pub fn after(&self) -> u64 {
+        self.after
+    }
+
+    /// The next changes (ruling 12): at most `FOLLOW_LIMIT` changes after [`Follow::after`], or the whole first commit
+    /// when it is larger. With no change, it waits for a commit and reads again. A future that is dropped loses nothing.
+    ///
+    /// # Errors
+    /// `FollowError::BelowHorizon` when [`Follow::after`] is below the horizon of the database: the package reads its state
+    /// again from the rows and follows again. `FollowError::Storage` for a failed read or a closed database.
+    pub async fn next(&mut self) -> Result<ChangeBatch, FollowError> {
+        loop {
+            // Marked as seen before the read: a commit after this point wakes the wait below, so no commit is lost.
+            self.wake.borrow_and_update();
+            let (database, collections, after) = (self.database.clone(), self.collections.clone(), self.after);
+            let read = tokio::task::spawn_blocking(move || database.follow_read(&collections, after))
+                .await
+                .map_err(|error| FollowError::Storage(format!("the read of the follow did not end: {error}")))??;
+            self.after = self.after.max(read.through);
+            if !read.changes.is_empty() {
+                let changes =
+                    read.changes.into_iter().map(|(collection, id, seq, row)| FollowChange { collection, id, seq, row }).collect();
+                return Ok(ChangeBatch { through: read.through, changes });
+            }
+            if self.wake.changed().await.is_err() {
+                return Err(FollowError::Storage("the database is closed".to_string()));
+            }
+        }
     }
 }

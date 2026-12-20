@@ -20,7 +20,7 @@ use crate::manifest::ManifestError;
 use crate::package_auth::PackageAuth;
 use crate::package_channels::{PackageChannels, RustChannel};
 use crate::package_data::{DataParts, EntryCache, PackageChanges, PackageData, PackageFiles};
-use crate::package_handles::{PackageMac, PackagePush, PackageSeal, PackageUsers};
+use crate::package_handles::{Follow, PackageMac, PackagePush, PackageSeal, PackageUsers};
 use crate::package_rpc::RustFunction;
 use crate::package_tls::PackageTls;
 use crate::rust::{PackageDecl, compile_rust};
@@ -142,6 +142,8 @@ pub struct PackageContext {
     mac: Option<PackageMac>,
     users: Option<PackageUsers>,
     push: Option<PackagePush>,
+    /// The database of [`PackageContext::follow`].
+    follow: Option<Arc<Database>>,
 }
 
 /// A bound listener of a TLS mode: its sockets, its mode, its TLS configuration and its throttle. A listener that the
@@ -185,6 +187,7 @@ impl PackageContext {
             mac: None,
             users: None,
             push: None,
+            follow: None,
         }
     }
 
@@ -746,6 +749,20 @@ impl PackageContext {
     #[must_use]
     pub fn push(&self) -> Option<&PackagePush> {
         self.push.as_ref()
+    }
+
+    /// The same context with the database that [`PackageContext::follow`] reads.
+    #[must_use]
+    pub fn with_follow(mut self, database: Arc<Database>) -> PackageContext {
+        self.follow = Some(database);
+        self
+    }
+
+    /// The changes of the package's collections and of `user_groups` and `group_members` after `after` (ruling 11); not of
+    /// `users`. `None` when the binary gave no database.
+    #[must_use]
+    pub fn follow(&self, after: u64) -> Option<Follow> {
+        self.follow.as_ref().map(|database| Follow::new(database.clone(), &self.package, after))
     }
 
     /// The clock of the database (ruling 13): the same time as its writer and its jobs.
