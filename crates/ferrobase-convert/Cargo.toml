@@ -12,9 +12,13 @@ test-support = []
 [dependencies]
 omnidoc.workspace = true
 omnidoc-docx.workspace = true
-omnidoc-xlsx.workspace = true
+# `serde`: the JSON form of the workbook model (`read` and `write` of xlsx).
+omnidoc-xlsx = { workspace = true, features = ["serde"] }
 serde.workspace = true
-serde_json.workspace = true
+# `float_roundtrip`: omnidoc-xlsx needs a correctly rounded float parser, or a number of a model can change by 1 ULP.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+# The path of the field of a model that does not deserialize, for the log line of the failure.
+serde_path_to_error.workspace = true
 tokio = { workspace = true, features = ["process", "io-util", "sync", "time"] }
 thiserror.workspace = true
 # The private directory of each worker (mode 0700, deleted after the run).

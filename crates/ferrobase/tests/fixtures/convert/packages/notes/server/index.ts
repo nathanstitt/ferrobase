@@ -1,4 +1,5 @@
-// The routes of the tests of `convert` in a served app (`tests/convert.rs`). Each route takes a docx file as its body.
+// The routes of the tests of `convert` in a served app (`tests/convert.rs`). Each route takes a file as its body: a docx,
+// or an xlsx for `/model-xlsx`.
 import { convert, routes } from 'ferrobase:server'
 
 const failure = (error: unknown) => {
@@ -38,6 +39,40 @@ routes.post(
             read: await outcome(() => convert.read(docx, { format: 'docx' })),
             write: await outcome(() => convert.write({ body: [] }, { format: 'docx', source: docx })),
         })
+    },
+    { public: true }
+)
+
+// `read` of the xlsx of the body, `write` of that model into the xlsx, and `read` of the result: `same` is true when the
+// two models are equal.
+routes.post(
+    '/model-xlsx',
+    async (request) => {
+        const xlsx = new Uint8Array(await request.arrayBuffer())
+        let model: unknown
+        let written = new Uint8Array(0)
+        const outcome = async (run: () => Promise<void>) => {
+            try {
+                await run()
+                return { code: 'worked' }
+            } catch (error) {
+                return failure(error)
+            }
+        }
+        const read = await outcome(async () => {
+            model = (await convert.read(xlsx, { format: 'xlsx' })).model
+        })
+        const write = await outcome(async () => {
+            written = (await convert.write(model, { format: 'xlsx', source: xlsx })).bytes
+        })
+        let same = false
+        try {
+            const again = (await convert.read(written, { format: 'xlsx' })).model
+            same = JSON.stringify(again) === JSON.stringify(model)
+        } catch {
+            same = false
+        }
+        return Response.json({ read, write, same })
     },
     { public: true }
 )

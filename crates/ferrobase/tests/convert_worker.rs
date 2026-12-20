@@ -148,10 +148,13 @@ fn a_degradation_comes_back() {
 }
 
 #[test]
-fn the_model_operations_wait_for_their_tasks() {
-    let read = run_op(Op::Read { format: ferrobase_convert::request::ModelFormat::Xlsx }, Some(b"x"));
+fn the_model_operations_of_docx_wait_for_their_task() {
+    let read = run_op(Op::Read { format: ferrobase_convert::request::ModelFormat::Docx }, Some(b"x"));
     assert!(matches!(read.error(), WorkerError::UnsupportedFormat { .. }));
-    let write = run_op(Op::Write { format: ferrobase_convert::request::ModelFormat::Docx, has_source: false }, None);
+    // The twin: the model of xlsx exists, so a file that is not an xlsx is a failure, not an unsupported format.
+    let read = run_op(Op::Read { format: ferrobase_convert::request::ModelFormat::Xlsx }, Some(b"x"));
+    assert!(matches!(read.error(), WorkerError::Failed { .. }), "{:?}", read.error());
+    let write = run_op(Op::Write { format: ferrobase_convert::request::ModelFormat::Docx, has_source: false }, Some(b"{}"));
     assert!(matches!(write.error(), WorkerError::UnsupportedFormat { .. }));
 }
 

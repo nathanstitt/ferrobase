@@ -1,7 +1,7 @@
 //! The worker: the hidden command `ferrobase convert-worker`. It sets its own limits before it reads a byte, then
 //! reads one request from stdin, runs it, and writes one answer to stdout. One process runs one conversion.
 use crate::frame::{FrameError, MAX_HEADER_BYTES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, read_frame, write_frame};
-use crate::request::{Answer, Degradation, Op, Request, WorkerError};
+use crate::request::{Answer, Degradation, ModelFormat, Op, Request, WorkerError};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::process::ExitCode;
@@ -132,19 +132,29 @@ fn failed(message: &str) -> WorkerError {
     WorkerError::Failed { message: message.to_string() }
 }
 
-/// The header frame, then the data frame of the operations that take one.
-fn read_request(input: &mut impl Read) -> Result<(Request, Vec<u8>), WorkerError> {
+/// The header frame, then the data frames of the operation: one input file, or the model of `write` and then its
+/// source. The data frames of one request hold at most `MAX_INPUT_BYTES` together.
+fn read_request(input: &mut impl Read) -> Result<(Request, Vec<Vec<u8>>), WorkerError> {
     let header = read_frame(input, MAX_HEADER_BYTES).map_err(|error| frame_failure("the request header", &error))?;
     let request: Request = serde_json::from_slice(&header).map_err(|_| failed("the request header is not valid"))?;
-    if !takes_data(&request.op) {
-        return Ok((request, Vec::new()));
+    let mut data = Vec::new();
+    let mut room = MAX_INPUT_BYTES;
+    for _ in 0..data_frames(&request.op) {
+        let frame = read_frame(input, room).map_err(|error| frame_failure("the request data", &error))?;
+        room = room.saturating_sub(u64::try_from(frame.len()).unwrap_or(u64::MAX));
+        data.push(frame);
     }
-    let data = read_frame(input, MAX_INPUT_BYTES).map_err(|error| frame_failure("the request data", &error))?;
     Ok((request, data))
 }
 
-fn takes_data(op: &Op) -> bool {
-    matches!(op, Op::File { .. } | Op::Text { .. } | Op::Read { .. })
+/// The number of data frames that follow the header of `op`.
+fn data_frames(op: &Op) -> usize {
+    match op {
+        Op::File { .. } | Op::Text { .. } | Op::Read { .. } => 1,
+        Op::Write { has_source, .. } => 1 + usize::from(*has_source),
+        #[cfg(feature = "test-support")]
+        _ => 0,
+    }
 }
 
 fn frame_failure(what: &str, error: &FrameError) -> WorkerError {
@@ -166,15 +176,69 @@ fn write_answer(out: &mut impl Write, reply: Result<Vec<u8>, WorkerError>, warni
 }
 
 /// Run one operation. Each failure is an answer; nothing here panics.
-fn handle(op: Op, data: Vec<u8>) -> Result<Vec<u8>, WorkerError> {
+fn handle(op: Op, data: Vec<Vec<u8>>) -> Result<Vec<u8>, WorkerError> {
+    // `read_request` read the number of frames that the operation takes.
+    let mut frames = data.into_iter();
+    let first = frames.next().unwrap_or_default();
     match op {
-        Op::File { from, to } => convert_bytes(&from, &to, &data),
-        Op::Text { format } => convert_bytes(&format, "text", &data),
-        // Task 7 and Task 8 fill the model operations.
-        Op::Read { .. } | Op::Write { .. } => Err(unsupported("the model operations are not available yet")),
+        Op::File { from, to } => convert_bytes(&from, &to, &first),
+        Op::Text { format } => convert_bytes(&format, "text", &first),
+        Op::Read { format } => read_model(format, &first),
+        Op::Write { format, has_source } => write_model(format, &first, frames.next().filter(|_| has_source)),
         #[cfg(feature = "test-support")]
         test_op => test_ops::run(test_op),
     }
+}
+
+/// The model of the file `input` as JSON, in the form of omnidoc (spec ruling 47): Ferrobase adds no field and no
+/// wrapper.
+fn read_model(format: ModelFormat, input: &[u8]) -> Result<Vec<u8>, WorkerError> {
+    match format {
+        ModelFormat::Xlsx => {
+            let workbook = omnidoc_xlsx::Workbook::open_bytes(input).map_err(|error| failed(&error.to_string()))?;
+            let mut out = BoundedOutput { bytes: Vec::new(), limit: MAX_OUTPUT_BYTES };
+            serde_json::to_writer(&mut out, &workbook).map_err(|_| failed("the model is over the output limit"))?;
+            Ok(out.bytes)
+        }
+        // Task 8 fills the model of docx.
+        ModelFormat::Docx => Err(unsupported("the model of docx is not available yet")),
+    }
+}
+
+/// The JSON `model` as a file: into `source` when it is given, else into a new file (ruling 15). The source keeps each
+/// part that the model does not change with its stored bytes.
+fn write_model(format: ModelFormat, model: &[u8], source: Option<Vec<u8>>) -> Result<Vec<u8>, WorkerError> {
+    match format {
+        ModelFormat::Xlsx => {
+            let workbook: omnidoc_xlsx::Workbook = model_of(model)?;
+            let mut file = match source {
+                Some(source) => omnidoc_xlsx::File::edit(source).map_err(|error| failed(&error.to_string()))?,
+                None => omnidoc_xlsx::File::new(),
+            };
+            file.apply_workbook(&workbook).map_err(|error| failed(&error.to_string()))?;
+            let bytes = file.save().map_err(|error| failed(&error.to_string()))?;
+            if u64::try_from(bytes.len()).is_ok_and(|length| length <= MAX_OUTPUT_BYTES) {
+                Ok(bytes)
+            } else {
+                Err(failed("the output is over the limit"))
+            }
+        }
+        ModelFormat::Docx => Err(unsupported("the model of docx is not available yet")),
+    }
+}
+
+/// The value of the JSON `model`. A model that does not deserialize is `Failed` with the path of the field, the kind of
+/// the error and its place. The message of serde can quote the model, so it is not in the text; the service puts this
+/// text only in its log line (bounded), never in the answer to the caller.
+fn model_of<T: serde::de::DeserializeOwned>(model: &[u8]) -> Result<T, WorkerError> {
+    let mut deserializer = serde_json::Deserializer::from_slice(model);
+    let value = serde_path_to_error::deserialize(&mut deserializer).map_err(|error| {
+        let (path, inner) = (error.path().to_string(), error.into_inner());
+        let (kind, line, column) = (inner.classify(), inner.line(), inner.column());
+        failed(&format!("the model does not deserialize at {path}: a {kind:?} error at line {line}, column {column}"))
+    })?;
+    deserializer.end().map_err(|_| failed("the model has more text after its value"))?;
+    Ok(value)
 }
 
 fn unsupported(message: &str) -> WorkerError {

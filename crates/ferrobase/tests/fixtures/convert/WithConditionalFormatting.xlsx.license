@@ -1,0 +1,1 @@
+WithConditionalFormatting.xlsx: SPDX-License-Identifier: Apache-2.0. From the Apache POI test corpus (https://github.com/apache/poi, test-data/spreadsheet/ at commit dfa53082b3e), through the omnidoc testdata (testdata/external/xlsx/ at omnidoc 370e465b). The licence text is LICENSE-apache-2.0.txt in this directory. The file is a test input only.

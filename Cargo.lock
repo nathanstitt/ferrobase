@@ -1883,6 +1883,7 @@ dependencies = [
  "seccompiler",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "tempfile",
  "thiserror",
  "tokio",
@@ -4169,7 +4170,7 @@ dependencies = [
 [[package]]
 name = "omnidoc"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "base64 0.22.1",
  "comrak",
@@ -4209,7 +4210,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-cfb"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "omnidoc-xml",
  "thiserror",
@@ -4218,7 +4219,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-content"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "omnidoc-pdf",
  "omnidoc-render",
@@ -4228,7 +4229,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-css"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "libm",
  "omnidoc-render",
@@ -4238,7 +4239,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-docx"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "omnidoc-xml",
  "omnidoc-zip",
@@ -4249,7 +4250,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-filter"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "miniz_oxide 0.8.9",
  "thiserror",
@@ -4258,7 +4259,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-filtereffects"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "omnidoc-xml",
 ]
@@ -4266,7 +4267,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-font"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "brotli-decompressor",
  "miniz_oxide 0.8.9",
@@ -4282,7 +4283,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-heif"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "omnidoc-hevc",
  "thiserror",
@@ -4291,7 +4292,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-hevc"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "thiserror",
 ]
@@ -4299,7 +4300,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-html"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "html5ever",
  "omnidoc-css",
@@ -4310,7 +4311,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-inline"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "harfrust",
  "omnidoc-font",
@@ -4323,7 +4324,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-layout"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "omnidoc-filtereffects",
  "omnidoc-font",
@@ -4333,7 +4334,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-layout-css"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "gif",
  "image-webp",
@@ -4359,7 +4360,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-layout-font"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "fontconfig-parser",
  "fontdb",
@@ -4374,7 +4375,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-layout-paint"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "omnidoc-filtereffects",
  "omnidoc-font",
@@ -4388,7 +4389,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-pdf"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "aes",
  "md-5",
@@ -4400,7 +4401,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-pdfwrite"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "miniz_oxide 0.8.9",
  "omnidoc-font",
@@ -4414,7 +4415,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-raster"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "hayro-jbig2",
  "libm",
@@ -4431,7 +4432,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-render"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "libm",
  "tracing",
@@ -4440,7 +4441,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-resource"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "thiserror",
  "ureq 2.12.1",
@@ -4449,7 +4450,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-svg"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "libm",
  "omnidoc-css",
@@ -4466,7 +4467,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-svg-draw"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "libm",
  "omnidoc-inline",
@@ -4481,7 +4482,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-svg-filter"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "libm",
  "omnidoc-render",
@@ -4490,7 +4491,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-xls"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "encoding_rs",
  "omnidoc-cfb",
@@ -4501,10 +4502,12 @@ dependencies = [
 [[package]]
 name = "omnidoc-xlsx"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
+ "base64 0.22.1",
  "omnidoc-xml",
  "omnidoc-zip",
+ "serde",
  "thiserror",
  "tracing",
 ]
@@ -4512,7 +4515,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-xml"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "libm",
  "quick-xml 0.42.0 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -4522,7 +4525,7 @@ dependencies = [
 [[package]]
 name = "omnidoc-zip"
 version = "0.0.0"
-source = "git+https://github.com/nathanstitt/omnidoc?rev=370e465b25368d55779c4b9b9f88bc5fc99d1c7d#370e465b25368d55779c4b9b9f88bc5fc99d1c7d"
+source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
  "miniz_oxide 0.8.9",
  "thiserror",

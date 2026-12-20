@@ -295,6 +295,183 @@ async fn too_large_input_is_refused_early() {
     assert!(convert.file(hello_docx(), "docx", "pdf").await.is_ok());
 }
 
+/// A workbook of fixed values, made by the editor of omnidoc: strings, numbers, a formula, a date, a merge and a column
+/// width.
+fn fixed_workbook() -> Vec<u8> {
+    use omnidoc_xlsx::{DateTime, File, Range, Value};
+    let mut file = File::new();
+    let mut sheet = file.sheet("Sheet1").expect("the blank workbook has Sheet1");
+    sheet.set_string(1, 1, "Item").expect("a string is set");
+    sheet.set_string(1, 2, "Amount").expect("a string is set");
+    sheet.set_string(2, 1, "Paper").expect("a string is set");
+    sheet.set_number(2, 2, 2.5).expect("a number is set");
+    sheet.set_string(3, 1, "Ink").expect("a string is set");
+    sheet.set_number(3, 2, -1.25).expect("a number is set");
+    sheet.set_formula(4, 2, "SUM(B2:B3)", &Value::Number(1.25)).expect("a formula is set");
+    sheet.set_date(5, 1, DateTime::new(2024, 1, 2, 0, 0, 0, 0).expect("the date is valid")).expect("a date is set");
+    sheet.set_merges(&[Range { start_row: 6, start_col: 1, end_row: 6, end_col: 2 }]);
+    sheet.set_col_width(1, 20.0).expect("a width is set");
+    drop(sheet);
+    file.save().expect("the workbook is written")
+}
+
+/// The nesting depth of a JSON value: a scalar is 0, and each array or object adds 1.
+fn depth(value: &serde_json::Value) -> usize {
+    let inner = match value {
+        serde_json::Value::Array(items) => items.iter().map(depth).max(),
+        serde_json::Value::Object(map) => map.values().map(depth).max(),
+        _ => return 0,
+    };
+    1 + inner.unwrap_or(0)
+}
+
+/// The most levels that `convert.write` of `ferrobase:server` takes (`MAX_MODEL_DEPTH` of `web/convert.js`).
+const MAX_JS_MODEL_DEPTH: usize = 100;
+
+// X1
+#[tokio::test]
+async fn xlsx_read_write_round_trips() {
+    let convert = service();
+    let first = convert.read(fixed_workbook(), ModelFormat::Xlsx).await;
+    assert!(first.is_ok(), "the first read: {:?}", first.as_ref().map(|_| ()));
+    let first = first.expect("checked above").model;
+    let cells = &first["sheets"][0]["cells"];
+    assert_eq!(cells[1][1]["value"], serde_json::json!({ "type": "number", "value": 2.5 }), "model: {first}");
+    assert_eq!(cells[3][1]["formula"], "SUM(B2:B3)", "model: {first}");
+    assert_eq!(cells[4][0]["value"]["type"], "date", "model: {first}");
+    assert_eq!(first["sheets"][0]["merges"].as_array().map(Vec::len), Some(1), "model: {first}");
+    // A real model fits in the nesting limit of the JavaScript half, with room.
+    let levels = depth(&first);
+    assert!(levels > 3 && levels < MAX_JS_MODEL_DEPTH / 4, "the model is nested {levels} levels");
+    let written = convert.write(&first, ModelFormat::Xlsx, None).await.expect("the model is written into a new workbook");
+    let second = convert.read(written.bytes, ModelFormat::Xlsx).await.expect("the written workbook is read").model;
+    assert_eq!(second, first);
+}
+
+/// The entries of the archive `bytes`, by name, each with its uncompressed bytes.
+fn entries(bytes: &[u8]) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let archive = omnidoc_zip::Archive::new(bytes).expect("the archive opens");
+    let entries: std::collections::BTreeMap<_, _> = archive
+        .files
+        .iter()
+        .map(|file| (String::from_utf8_lossy(&file.name).into_owned(), archive.read(file, 1 << 24).expect("the entry is read")))
+        .collect();
+    assert!(!entries.is_empty(), "the archive has entries");
+    entries
+}
+
+/// The fixture `WithConditionalFormatting.xlsx` (three sheets, a theme, shared strings and a calcChain) with a chart on
+/// its second sheet. The editor of omnidoc has no call that adds a chart, so the zip writer of omnidoc copies each entry
+/// with its stored bytes and adds the drawing and the chart parts, from fixed text.
+fn source_with_chart() -> Vec<u8> {
+    const CHART_TYPE: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+    const DRAWING_TYPE: &str = "application/vnd.openxmlformats-officedocument.drawing+xml";
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/convert/WithConditionalFormatting.xlsx");
+    let fixture = std::fs::read(fixture).expect("the fixture is read");
+    let archive = omnidoc_zip::Archive::new(&fixture).expect("the fixture opens");
+    let overrides = format!(
+        r#"<Override PartName="/xl/drawings/drawing1.xml" ContentType="{DRAWING_TYPE}"/><Override PartName="/xl/charts/chart1.xml" ContentType="{CHART_TYPE}"/></Types>"#
+    );
+    let sheet_rels = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="{RELS}"><Relationship Id="rId1" Type="{REL}/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#
+    );
+    let drawing = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="{REL}"><xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>6</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>14</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Chart 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rId1"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#
+    );
+    let drawing_rels = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="{RELS}"><Relationship Id="rId1" Type="{REL}/chart" Target="../charts/chart1.xml"/></Relationships>"#
+    );
+    let chart = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:layout/><c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:f>Sheet1!$A$1:$A$7</c:f></c:numRef></c:val></c:ser><c:axId val="1"/><c:axId val="2"/></c:barChart><c:catAx><c:axId val="1"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:axPos val="b"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:axPos val="l"/><c:crossAx val="1"/></c:valAx></c:plotArea></c:chart></c:chartSpace>"#;
+    let (time, date) = omnidoc_zip::dos_time(2026, 12, 19, 0, 0, 0);
+    let mut writer = omnidoc_zip::Writer::new();
+    for file in &archive.files {
+        let name = String::from_utf8_lossy(&file.name).into_owned();
+        let text = || String::from_utf8(archive.read(file, 1 << 24).expect("the entry is read")).expect("the entry is UTF-8");
+        let changed = match name.as_str() {
+            "[Content_Types].xml" => Some(text().replace("</Types>", &overrides)),
+            "xl/worksheets/sheet2.xml" => Some(text().replace("</worksheet>", r#"<drawing r:id="rId1"/></worksheet>"#)),
+            _ => None,
+        };
+        match changed {
+            Some(changed) => writer.add_deflated(&file.name, changed.as_bytes(), time, date).expect("the entry is added"),
+            None => writer.copy(file, archive.raw(file).expect("the entry is raw")).expect("the entry is copied"),
+        }
+    }
+    for (name, data) in [
+        ("xl/worksheets/_rels/sheet2.xml.rels", sheet_rels.as_str()),
+        ("xl/drawings/drawing1.xml", drawing.as_str()),
+        ("xl/drawings/_rels/drawing1.xml.rels", drawing_rels.as_str()),
+        ("xl/charts/chart1.xml", chart),
+    ] {
+        writer.add_deflated(name.as_bytes(), data.as_bytes(), time, date).expect("the entry is added");
+    }
+    writer.finish().expect("the archive is written")
+}
+
+// X2
+#[tokio::test]
+async fn the_patch_keeps_untouched_parts_byte_for_byte() {
+    let source = source_with_chart();
+    let before = entries(&source);
+    for part in ["xl/theme/theme1.xml", "xl/charts/chart1.xml", "xl/worksheets/sheet2.xml", "xl/calcChain.xml"] {
+        assert!(before.contains_key(part), "the source has {part}");
+    }
+    let convert = service();
+    let read = convert.read(source.clone(), ModelFormat::Xlsx).await;
+    assert!(read.is_ok(), "the read: {:?}", read.as_ref().map(|_| ()));
+    let mut model = read.expect("checked above").model;
+    assert_eq!(model["sheets"].as_array().map(Vec::len), Some(3), "model: {model}");
+    let levels = depth(&model);
+    assert!(levels < MAX_JS_MODEL_DEPTH / 4, "the model is nested {levels} levels");
+    let a1 = &mut model["sheets"][0]["cells"][0][0];
+    assert_eq!(a1["value"], serde_json::json!({ "type": "number", "value": 2.0 }), "A1 of the source");
+    a1["value"] = serde_json::json!({ "type": "number", "value": 7.0 });
+    a1["text"] = serde_json::json!("7");
+    let written = convert.write(&model, ModelFormat::Xlsx, Some(source)).await.expect("the model is written into the source");
+    let after = entries(&written.bytes);
+    // The parts that `apply_workbook` changes (omnidoc O3): the sheet of the cell; the first change of a value drops
+    // `xl/calcChain.xml` and its references in the content types and the workbook relationships. The shared strings
+    // stay, because the editor writes a string inline.
+    let changed = ["xl/worksheets/sheet1.xml", "[Content_Types].xml", "xl/_rels/workbook.xml.rels"];
+    assert!(!after.contains_key("xl/calcChain.xml"), "the calcChain is dropped");
+    for part in &changed[1..] {
+        let text = String::from_utf8_lossy(&after[*part]);
+        assert!(!text.contains("calcChain"), "{part} still names the calcChain: {text}");
+    }
+    let kept: Vec<&String> = before.keys().filter(|name| !changed.contains(&name.as_str()) && *name != "xl/calcChain.xml").collect();
+    assert!(kept.len() >= 12, "the kept parts: {kept:?}");
+    for name in kept {
+        assert!(after.get(name) == Some(&before[name]), "{name} is not kept byte for byte");
+    }
+    let names = |entries: &std::collections::BTreeMap<String, Vec<u8>>| entries.keys().cloned().collect::<Vec<_>>();
+    let mut want = names(&before);
+    want.retain(|name| name != "xl/calcChain.xml");
+    assert_eq!(names(&after), want);
+    let reread = convert.read(written.bytes, ModelFormat::Xlsx).await.expect("the patched workbook is read").model;
+    assert_eq!(reread["sheets"][0]["cells"][0][0]["value"], serde_json::json!({ "type": "number", "value": 7.0 }));
+    assert_eq!(reread["sheets"][1], model["sheets"][1], "the second sheet does not change");
+}
+
+// X3
+#[tokio::test]
+async fn a_bad_model_is_convert_failed() {
+    const MARKER: &str = "MARKER-x3";
+    let convert = service();
+    let bad = [serde_json::json!({ "sheets": MARKER }), serde_json::json!([MARKER]), serde_json::json!({ "sheets": [], MARKER: 1 })];
+    for model in &bad {
+        let error = convert.write(model, ModelFormat::Xlsx, None).await.map(|_| ()).expect_err("the model is refused");
+        assert!(matches!(error, ConvertError::Failed), "{model}: {error:?}");
+        assert_eq!(error.code(), "convert_failed");
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains(MARKER), "the caller sees {shown:?}");
+    }
+    // The twin: the model of a real workbook is written.
+    let model = convert.read(fixed_workbook(), ModelFormat::Xlsx).await.expect("the workbook is read").model;
+    assert!(convert.write(&model, ModelFormat::Xlsx, None).await.is_ok());
+}
+
 /// The status and the body of `POST <path>` of the package `notes` of `server`, with the body `body`.
 fn post(server: &common::Server, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
     let url = format!("{}/api/notes{path}", server.url);
@@ -325,12 +502,17 @@ fn a_route_converts_a_docx_to_pdf() {
     assert_eq!(failure["code"], "convert_failed", "{failure}");
 }
 
-// J8: pinned until Task 7 gives the model of a document.
+// J8 and X4: the model of xlsx goes through `ferrobase:server`; the model of docx is pinned until Task 8 gives it.
 #[test]
-fn read_and_write_are_unsupported_until_the_model() {
+fn a_route_reads_and_writes_the_model_of_xlsx() {
     let app = server_code::fixture_copy("convert");
     let data = common::private_dir();
     let server = common::start_app(app.path(), data.path());
+    let (status, body) = post(&server, "/model-xlsx", &source_with_chart());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let answer: serde_json::Value = serde_json::from_slice(&body).expect("the answer is JSON");
+    let worked = serde_json::json!({ "code": "worked" });
+    assert_eq!(answer, serde_json::json!({ "read": worked, "write": worked, "same": true }));
     let (status, body) = post(&server, "/model", &hello_docx());
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     let answer: serde_json::Value = serde_json::from_slice(&body).expect("the answer is JSON");
