@@ -53,6 +53,8 @@ fn schema() -> Schema {
     );
     let mut schema = core_schema();
     schema.merge(Schema::from_compiled(&PackageName::parse("fb").unwrap(), &json).unwrap()).unwrap();
+    // A package whose name starts with the name of `fb`: its collection is never in a read of `fb/items`.
+    schema.merge(Schema::from_compiled(&PackageName::parse("fbx").unwrap(), &json).unwrap()).unwrap();
     schema.validate().unwrap();
     schema
 }
@@ -142,8 +144,10 @@ fn changes_come_in_commit_order() {
     assert_eq!(newest.get("title"), Some(&text("second")), "the newest row of the item");
 
     // A collection that is not in the list gives no change, and a read with no change still moves to the newest number.
+    // `fbx/items` has the same short name and a package name that starts with `fb`: it is not `fb/items` (M6).
     let user = test_id("user-1");
     fx.write(vec![Op::Insert { collection: CollectionName::parse("users").unwrap(), row: row(&[("id", text(&user))]) }]);
+    fx.write(vec![Op::Insert { collection: CollectionName::parse("fbx/items").unwrap(), row: row(&[("id", text(&test_id("x-1")))]) }]);
     let after = fx.db.follow_read(&[items(), groups()], read.through).unwrap();
     assert!(after.changes.is_empty(), "{:?}", shape(&after.changes));
     assert_eq!(after.through, fx.db.seq().unwrap());
@@ -223,4 +227,65 @@ fn below_the_horizon_is_refused() {
     assert_eq!(fx.db.follow_read(&[items()], horizon - 1), Err(FollowError::BelowHorizon { horizon }));
     let read = fx.db.follow_read(&[items()], horizon).unwrap();
     assert_eq!(read.through, fx.db.seq().unwrap());
+}
+
+fn delete_item(id: &str) -> Op {
+    Op::Delete { collection: items(), id: id.into() }
+}
+
+/// F7 (fix round 1, I1, ruling R29): a row that changed two or more times in the window is there one time, its newest
+/// state at its newest number. A delete and a re-insert in two commits give the live row; a re-insert and a delete give
+/// the tombstone; a delete and a re-insert in one commit give the live row (it is live at `through`).
+#[test]
+fn a_row_is_there_one_time() {
+    let fx = open();
+    let (one, two, three) = (test_id("item-1"), test_id("item-2"), test_id("item-3"));
+    fx.write(vec![item(&one, "a"), item(&two, "a"), item(&three, "a")]);
+    let start = fx.db.seq().unwrap();
+
+    fx.write(vec![delete_item(&one)]);
+    let back = fx.write(vec![item(&one, "b")]);
+
+    fx.write(vec![delete_item(&two)]);
+    fx.write(vec![item(&two, "b")]);
+    let gone = fx.write(vec![delete_item(&two)]);
+
+    let same = fx.write(vec![delete_item(&three), item(&three, "b")]);
+
+    let read = fx.db.follow_read(&[items()], start).unwrap();
+    assert_eq!(
+        shape(&read.changes),
+        vec![
+            (items().to_string(), one.clone(), back, false),
+            (items().to_string(), two.clone(), gone, true),
+            (items().to_string(), three.clone(), same, false),
+        ]
+    );
+    // The twin: a row that changed one time is there with its one change.
+    let four = test_id("item-4");
+    let made = fx.write(vec![item(&four, "a")]);
+    let read = fx.db.follow_read(&[items()], read.through).unwrap();
+    assert_eq!(shape(&read.changes), vec![(items().to_string(), four, made, false)]);
+}
+
+/// F8 (fix round 1, I2 and M3): a collection that the schema does not have is `CollectionsChanged`, not a storage error.
+/// The twin: a collection of the schema passes.
+#[test]
+fn an_unknown_collection_is_a_changed_set() {
+    let fx = open();
+    let gone = CollectionName::parse("fb/notes").unwrap();
+    assert_eq!(fx.db.follow_read(&[items(), gone], 0), Err(FollowError::CollectionsChanged));
+    assert!(fx.db.follow_read(&[items()], 0).is_ok());
+}
+
+/// F9 (fix round 1, M3): a collection of the schema whose table the read does not have (an operation dropped it before
+/// it installed the new schema) is `CollectionsChanged`, not a storage error. The twin: a collection with its table passes.
+#[test]
+fn a_missing_table_is_a_changed_set() {
+    let fx = open();
+    fx.db.with_writer(|conn| conn.execute_batch(r#"DROP TABLE "fbx_items";"#)).unwrap().unwrap();
+    let after = fx.db.horizon().unwrap();
+    let fbx = CollectionName::parse("fbx/items").unwrap();
+    assert_eq!(fx.db.follow_read(&[items(), fbx], after), Err(FollowError::CollectionsChanged));
+    assert!(fx.db.follow_read(&[items()], after).is_ok());
 }

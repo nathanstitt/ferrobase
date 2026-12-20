@@ -323,6 +323,7 @@ pub struct FollowChange {
 /// them.
 pub struct Follow {
     database: Arc<Database>,
+    package: PackageName,
     collections: Vec<CollectionName>,
     after: u64,
     wake: tokio::sync::watch::Receiver<u64>,
@@ -330,27 +331,37 @@ pub struct Follow {
 
 impl fmt::Debug for Follow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Follow").field("collections", &self.collections).field("after", &self.after).finish_non_exhaustive()
+        f.debug_struct("Follow")
+            .field("package", &self.package)
+            .field("collections", &self.collections)
+            .field("after", &self.after)
+            .finish_non_exhaustive()
     }
 }
 
+/// The followed collections of `package` in the schema of now: its own collections (by the package of their address) and
+/// the core collections of [`FOLLOWED_CORE`], in the order of the schema.
+fn followed(database: &Database, package: &PackageName) -> Vec<CollectionName> {
+    database
+        .schema()
+        .collections
+        .keys()
+        .filter(|name| match name.package() {
+            Some(owner) => owner == package,
+            None => FOLLOWED_CORE.contains(&name.short()),
+        })
+        .cloned()
+        .collect()
+}
+
 impl Follow {
-    /// A follow of `package` on `database` from `after`. The collections are the package's own collections of the schema
-    /// (by the package of their address) and the core collections of [`FOLLOWED_CORE`].
+    /// A follow of `package` on `database` from `after`, with the collections of `followed`. Only
+    /// `PackageContext::follow` makes one, so the package name is always the one of the context.
     #[must_use]
-    pub fn new(database: Arc<Database>, package: &PackageName, after: u64) -> Follow {
-        let collections = database
-            .schema()
-            .collections
-            .keys()
-            .filter(|name| match name.package() {
-                Some(owner) => owner == package,
-                None => FOLLOWED_CORE.contains(&name.short()),
-            })
-            .cloned()
-            .collect();
+    pub(crate) fn new(database: Arc<Database>, package: &PackageName, after: u64) -> Follow {
+        let collections = followed(&database, package);
         let wake = database.commit_wake();
-        Follow { database, collections, after, wake }
+        Follow { database, package: package.clone(), collections, after, wake }
     }
 
     /// The followed collections.
@@ -367,14 +378,24 @@ impl Follow {
 
     /// The next changes (ruling 12): at most `FOLLOW_LIMIT` changes after [`Follow::after`], or the whole first commit
     /// when it is larger. With no change, it waits for a commit and reads again. A future that is dropped loses nothing.
+    /// Before each read it takes the followed collections from the schema again (fix round 1, I2).
+    ///
+    /// The sender of the commit watch lives as long as the `Database`, and the follow holds the database: on a shutdown a
+    /// task that waits here does not end by itself. The task that calls `next` must be aborted (or dropped) at the stop of
+    /// the package.
     ///
     /// # Errors
     /// `FollowError::BelowHorizon` when [`Follow::after`] is below the horizon of the database: the package reads its state
-    /// again from the rows and follows again. `FollowError::Storage` for a failed read or a closed database.
+    /// again from the rows and follows again. `FollowError::CollectionsChanged` when an operation added or removed a
+    /// followed collection: the package makes a new follow (`PackageContext::follow`) and reads its state again from the
+    /// rows; this follow gives the same error again. `FollowError::Storage` for a failed read.
     pub async fn next(&mut self) -> Result<ChangeBatch, FollowError> {
         loop {
             // Marked as seen before the read: a commit after this point wakes the wait below, so no commit is lost.
             self.wake.borrow_and_update();
+            if followed(&self.database, &self.package) != self.collections {
+                return Err(FollowError::CollectionsChanged);
+            }
             let (database, collections, after) = (self.database.clone(), self.collections.clone(), self.after);
             let read = tokio::task::spawn_blocking(move || database.follow_read(&collections, after))
                 .await
@@ -386,7 +407,8 @@ impl Follow {
                 return Ok(ChangeBatch { through: read.through, changes });
             }
             if self.wake.changed().await.is_err() {
-                return Err(FollowError::Storage("the database is closed".to_string()));
+                // The sender is a field of the database, which this follow holds: this path is not expected.
+                return Err(FollowError::Storage("the commit watch is gone".to_string()));
             }
         }
     }

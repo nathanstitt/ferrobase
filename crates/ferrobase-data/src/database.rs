@@ -591,7 +591,12 @@ pub enum FollowError {
         /// The horizon of the database.
         horizon: u64,
     },
-    /// The read failed: an unknown collection, or a SQLite failure.
+    /// The followed collections are not the ones of the schema now: an operation added or removed a collection (or one
+    /// runs while the read runs). The follower makes a new follow, which takes the collections of the new schema, and
+    /// reads its state again from the rows.
+    #[error("follow_collections_changed")]
+    CollectionsChanged,
+    /// The read failed: a SQLite failure.
     #[error("storage")]
     Storage(String),
 }
@@ -5186,15 +5191,38 @@ fn follow_statement(condition: &Condition<'_>, after: u64, through: u64, limit: 
     Ok((text, values))
 }
 
+/// Whether the table of a collection is in the snapshot of the read (fix round 1, M3): an operation can drop it after the
+/// read took the schema.
+const FOLLOW_TABLE: &str = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1";
+
+/// The end of a follow read on a reader's transaction.
+enum FollowOutcome {
+    /// The changes of the window.
+    Read(FollowRead),
+    /// `after` is below this horizon.
+    Below(u64),
+    /// A followed collection is not in the schema, or its table is not in the snapshot.
+    Changed,
+}
+
 /// The live rows and the tombstones of `collection` with `after < seq <= through`, at most `limit` of each, added to `out`.
+/// `false` (and nothing read) when the schema has no `collection` or the snapshot has no table of it.
 fn follow_collection(
     conn: &Connection,
     schema: &Schema,
     collection: &CollectionName,
     (after, through, limit): (u64, u64, usize),
     out: &mut Vec<FollowEntry>,
-) -> Result<(), QueryError> {
-    let definition = definition_in(schema, collection)?;
+) -> Result<bool, QueryError> {
+    let definition = match definition_in(schema, collection) {
+        Ok(definition) => definition,
+        Err(QueryError::UnknownCollection(_)) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let tables: i64 = conn.query_row(FOLLOW_TABLE, [collection.table()], |r| r.get(0)).map_err(storage)?;
+    if tables == 0 {
+        return Ok(false);
+    }
     let condition = condition_in(schema, definition, &Authority::Full, collection, None, CheckedOrder::ID)?;
     let (text, values) = follow_statement(&condition, after, through, limit)?;
     let mut statement = conn.prepare(&text).map_err(storage)?;
@@ -5227,48 +5255,58 @@ fn follow_collection(
         let seq = u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}")))?;
         out.push((collection.clone(), id, seq, None));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The changes of `collections` after `after` (ruling 12 of plan mail-1b), on `conn` (a reader's transaction), or the horizon
 /// when `after` is below it. The newest number is read first, so that it fixes the window. Each collection gives at most
 /// `FOLLOW_LIMIT + 1` rows and as many tombstones, so the first `FOLLOW_LIMIT + 1` changes of the merge are the first ones of
 /// the window. When the limit ends inside one commit, the read ends at the commit before it; when that commit is the first
-/// one of the window, the read gives each change of that commit (one commit is bounded by its write batch).
-fn follow_on(
-    conn: &Connection,
-    schema: &Schema,
-    collections: &[CollectionName],
-    after: u64,
-) -> Result<Result<FollowRead, u64>, QueryError> {
+/// one of the window, the read gives each change of that commit (one commit is bounded by its write batch). Last, each row is
+/// kept one time (`one_each`).
+fn follow_on(conn: &Connection, schema: &Schema, collections: &[CollectionName], after: u64) -> Result<FollowOutcome, QueryError> {
     let through = read_seq(conn)?;
     let horizon = read_meta(conn, "horizon").map_err(storage)?;
     if after < horizon {
-        return Ok(Err(horizon));
+        return Ok(FollowOutcome::Below(horizon));
     }
     let mut changes = Vec::new();
     for collection in collections {
-        follow_collection(conn, schema, collection, (after, through, FOLLOW_LIMIT + 1), &mut changes)?;
+        if !follow_collection(conn, schema, collection, (after, through, FOLLOW_LIMIT + 1), &mut changes)? {
+            return Ok(FollowOutcome::Changed);
+        }
     }
     sort_follow(&mut changes);
     let Some(cut) = changes.get(FOLLOW_LIMIT).map(|(_, _, seq, _)| *seq) else {
-        return Ok(Ok(FollowRead { through, changes }));
+        return Ok(FollowOutcome::Read(FollowRead { through, changes: one_each(changes) }));
     };
     if changes.first().is_some_and(|(_, _, seq, _)| *seq == cut) {
         let mut whole = Vec::new();
         for collection in collections {
-            follow_collection(conn, schema, collection, (cut.saturating_sub(1), cut, usize::MAX), &mut whole)?;
+            if !follow_collection(conn, schema, collection, (cut.saturating_sub(1), cut, usize::MAX), &mut whole)? {
+                return Ok(FollowOutcome::Changed);
+            }
         }
-        sort_follow(&mut whole);
-        return Ok(Ok(FollowRead { through: cut, changes: whole }));
+        return Ok(FollowOutcome::Read(FollowRead { through: cut, changes: one_each(whole) }));
     }
     changes.retain(|(_, _, seq, _)| *seq < cut);
-    Ok(Ok(FollowRead { through: cut.saturating_sub(1), changes }))
+    Ok(FollowOutcome::Read(FollowRead { through: cut.saturating_sub(1), changes: one_each(changes) }))
 }
 
 /// Sorts the changes of a follow by (sequence number, collection, id).
 fn sort_follow(changes: &mut [FollowEntry]) {
     changes.sort_by(|a, b| (a.2, &a.0, &a.1).cmp(&(b.2, &b.0, &b.1)));
+}
+
+/// Keeps one change of each row (ruling R29): the one with the highest number. At an equal number the live row is kept: a
+/// row that is live at the end of the window was inserted again after its delete in that commit (the stamp keeps the
+/// delete's tombstone). Then sorts again. The step only removes changes, each of which a later change of the same row
+/// replaces, so the cut and the limit still hold.
+fn one_each(mut changes: Vec<FollowEntry>) -> Vec<FollowEntry> {
+    changes.sort_by(|a, b| (&a.0, &a.1, std::cmp::Reverse(a.2), a.3.is_none()).cmp(&(&b.0, &b.1, std::cmp::Reverse(b.2), b.3.is_none())));
+    changes.dedup_by(|later, kept| later.0 == kept.0 && later.1 == kept.1);
+    sort_follow(&mut changes);
+    changes
 }
 
 /// The end value of a window of `limit` rows: the first-term value of the `limit`-th row in the total
@@ -7916,13 +7954,15 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// `FollowError::BelowHorizon` when `after` is below the horizon; `FollowError::Storage` for an unknown collection or a
-    /// SQLite failure.
+    /// `FollowError::BelowHorizon` when `after` is below the horizon. `FollowError::CollectionsChanged` when the schema has
+    /// no collection of `collections` or the read has no table of one, and for a failed read while an operation installed a
+    /// new schema (the schema is taken before the read transaction, so the two can be of two generations). Else
+    /// `FollowError::Storage` for a SQLite failure.
     pub fn follow_read(&self, collections: &[CollectionName], after: u64) -> Result<FollowRead, FollowError> {
-        let schema = self.schema();
+        let (stamp, schema) = (self.write_generation(), self.schema());
         let read = self.with_reader(|conn| follow_on(conn, &schema, collections, after));
         match read {
-            Ok(Ok(read)) => {
+            Ok(FollowOutcome::Read(read)) => {
                 tracing::debug!(
                     collections = collections.len(),
                     after,
@@ -7932,10 +7972,17 @@ impl Database {
                 );
                 Ok(read)
             }
-            Ok(Err(horizon)) => {
+            Ok(FollowOutcome::Below(horizon)) => {
                 tracing::debug!(after, horizon, "a follow read below the horizon is refused");
                 Err(FollowError::BelowHorizon { horizon })
             }
+            Ok(FollowOutcome::Changed) => {
+                tracing::debug!(collections = collections.len(), "a followed collection is not in the schema or the database");
+                Err(FollowError::CollectionsChanged)
+            }
+            // The writer installs a schema before it raises the generation: a new schema or a new generation means that an
+            // operation ran during the read, and its error is the change of the set, not a fault of the storage.
+            Err(_) if self.write_generation() != stamp || !Arc::ptr_eq(&self.schema(), &schema) => Err(FollowError::CollectionsChanged),
             Err(error) => Err(FollowError::Storage(chain_text(&error))),
         }
     }
