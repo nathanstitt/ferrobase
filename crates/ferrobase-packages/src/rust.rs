@@ -126,7 +126,7 @@ pub struct WrappedTable {
     pub reset: &'static str,
 }
 
-/// The statements of the wrapped tables of `decl`, for the auth service (`Auth::set_package_wrapped`). Call it on a decl
+/// The statements of the wrapped tables of `decl`, for the auth service (`AuthParts::package_wrapped`). Call it on a decl
 /// that [`compile_rust`] accepted.
 #[must_use]
 pub fn wrapped_of(decl: &PackageDecl) -> Vec<ferrobase_auth::secrets::PackageWrapped> {

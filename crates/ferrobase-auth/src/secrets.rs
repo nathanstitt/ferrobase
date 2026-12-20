@@ -1525,7 +1525,8 @@ fn open_package(master: &MasterKey, package: &str, label: &str, aad: &[u8], seal
 pub struct BoundKey(std::sync::Arc<MasterKey>);
 
 impl BoundKey {
-    /// Seals `plain` as [`Auth::package_seal`](crate::service::Auth::package_seal) does, with the key of the transaction.
+    /// Seals `plain` with the wrap key of (`package`, `label`) of the key of the transaction. The associated data is the
+    /// table text `pkg` and `aad`, so a value opens only with the same package, label and `aad`.
     ///
     /// # Errors
     ///
@@ -1548,16 +1549,19 @@ impl BoundKey {
 impl crate::service::Auth {
     /// Seals `plain` with the wrap key of (`package`, `label`). The associated data is the table text `pkg` and `aad`, so
     /// a value opens only with the same package, label and `aad`. The key is the key of now: a value to store is sealed
-    /// with [`Auth::bound_key`](crate::service::Auth::bound_key) in its write transaction.
+    /// with [`Auth::bound_key`](crate::service::Auth::bound_key) in its write transaction. A seal outside a write
+    /// transaction is for tests only (ruling R14 of mail-1b), so this function is only in a build with the feature
+    /// `test-support`.
     ///
     /// # Errors
     ///
     /// `InvalidLabel` for a label that is not allowed; `Storage` when the system gives no random bytes.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn package_seal(&self, package: &str, label: &str, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, PackageKeyError> {
         seal_package(&self.master(), package, label, aad, plain)
     }
 
-    /// Opens a value of [`Auth::package_seal`](crate::service::Auth::package_seal).
+    /// Opens a value that the wrap key of (`package`, `label`) sealed with the associated data of `aad`.
     ///
     /// # Errors
     ///

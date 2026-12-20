@@ -126,10 +126,11 @@ async fn the_package_actor_is_narrow() {
         Act::Reinvite,
     ];
     for act in acts {
-        let refused = auth.auth().permit(&package(), &bob.id, act).map_err(|error| error.code);
+        let refused = auth.auth().permit_for_tests(&package(), &bob.id, act).map_err(|error| error.code);
         assert_eq!(refused, Err("not_allowed"), "{act:?}");
     }
-    assert_eq!(auth.auth().permit(&package(), &bob.id, Act::Disable).map_err(|error| error.code), Ok(()), "the twin: Disable passes");
+    let passed = auth.auth().permit_for_tests(&package(), &bob.id, Act::Disable).map_err(|error| error.code);
+    assert_eq!(passed, Ok(()), "the twin: Disable passes");
     let events = auth.events().len();
     let code = |result: Result<(), ferrobase_auth::AuthError>| result.map_err(|error| error.code);
     let a = auth.auth();

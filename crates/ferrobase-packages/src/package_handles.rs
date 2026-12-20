@@ -30,19 +30,26 @@ const MAC_BYTES: usize = 32;
 /// would carry the old key, never open again, and stop each later rotation (ruling R10). The handle has no seal outside a
 /// write:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// fn early(seal: &ferrobase_packages::package_handles::PackageSeal) {
 ///     let _ = seal.seal("sealed", b"aad", b"value");
 /// }
 /// ```
 ///
-/// A seal of a write cannot leave its write, so it cannot be bound into another write later:
+/// A seal of a write cannot leave its write, so it cannot be bound into another write later. The error is E0521: the
+/// `Sealed` borrows the `SealIn` of the write and cannot escape the closure. A return of it from the closure is refused
+/// too, but with an error that has no code, so this test puts it in a slot:
 ///
-/// ```compile_fail
-/// fn smuggle(seal: &ferrobase_packages::package_handles::PackageSeal, db: &ferrobase_data::package_scope::PackageDb) {
-///     let Ok(sealed) = seal.write(|_tx, keys| Ok(keys.seal("sealed", b"aad", b"value").expect("a seal"))) else { return };
-///     let _ = db.write(move |tx| {
-///         tx.execute("INSERT INTO _demo_sealed (value) VALUES (?1)", [sealed])?;
+/// ```compile_fail,E0521
+/// use std::sync::{Arc, Mutex};
+/// use ferrobase_packages::package_handles::{PackageSeal, Sealed};
+///
+/// fn smuggle(seal: &PackageSeal) {
+///     let slot: Arc<Mutex<Option<Sealed<'static>>>> = Arc::new(Mutex::new(None));
+///     let kept = slot.clone();
+///     let _ = seal.write(move |_tx, keys| {
+///         let sealed = keys.seal("sealed", b"aad", b"value").expect("a seal");
+///         *kept.lock().expect("the slot") = Some(sealed);
 ///         Ok(())
 ///     });
 /// }
@@ -50,7 +57,7 @@ const MAC_BYTES: usize = 32;
 ///
 /// The package's own database handle has no write with a step before its scope (review I1):
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// fn bypass(db: &ferrobase_data::package_scope::PackageDb) {
 ///     let _ = db.write_after_core(|_tx| Ok(()), |_tx, ()| Ok(()));
 /// }
@@ -106,7 +113,8 @@ impl PackageSeal {
     /// transaction: the key is read on the writer, in the transaction, and checked against the key check of the database
     /// before `work` runs. A rotation changes the key on the writer, so a value that `work` seals and stores fits the key
     /// that commits with it. To store again a value that was sealed earlier, `work` opens it with [`SealIn::open`] and
-    /// seals the plain value again: a value of a replaced key does not open.
+    /// seals the plain value again: a value of a replaced key does not open. The call blocks the calling thread until the
+    /// write ends, as `PackageDb::write` does: an async package calls it in `tokio::task::spawn_blocking`.
     ///
     /// # Errors
     /// `SealWriteError::Key(OtherKey)` when the key does not fit the database (nothing is written); `SealWriteError::Write`
@@ -241,7 +249,7 @@ impl PackageUsers {
     ///
     /// # Errors
     /// The code of the auth error: `invalid_request` (a reason that is empty, longer than 200 characters or has a
-    /// control character), `not_found`, `last_owner`, `last_superuser`, `storage`.
+    /// control character (Cc) or a format character (Cf)), `not_found`, `last_owner`, `last_superuser`, `storage`.
     pub async fn disable(&self, user: &str, reason: &str) -> Result<bool, PackageError> {
         let actor = Actor::Package { name: self.package.as_str().to_string() };
         self.auth.disable_with_reason(&actor, user, reason).await.map_err(|error| PackageError { code: error.code, message: error.message })
@@ -331,7 +339,9 @@ pub struct Follow {
     schema: Arc<Schema>,
     after: u64,
     wake: tokio::sync::watch::Receiver<u64>,
-    /// How many times `next` began to wait for a commit: a test sees by it that a follow waits.
+    /// How many times `next` began to wait for a commit: a test sees by it that a follow waits. Only in a build with the
+    /// feature `test-support`.
+    #[cfg(any(test, feature = "test-support"))]
     waits: tokio::sync::watch::Sender<u64>,
 }
 
@@ -377,6 +387,7 @@ impl Follow {
             schema,
             after,
             wake,
+            #[cfg(any(test, feature = "test-support"))]
             waits: tokio::sync::watch::Sender::new(0),
         }
     }
@@ -430,8 +441,8 @@ impl Follow {
     /// the package.
     ///
     /// # Errors
-    /// `FollowError::BelowHorizon` when [`Follow::after`] is below the horizon of the database: the package reads its state
-    /// again from the rows and follows again. `FollowError::CollectionsChanged` when an operation added or removed a
+    /// `FollowError::BelowHorizon { horizon }` when [`Follow::after`] is below the horizon of the database: the package
+    /// keeps `horizon`, reads its state again from the rows, and follows from `horizon`. `FollowError::CollectionsChanged` when an operation added or removed a
     /// followed collection, or changed the definition of one: the package makes a new follow (`PackageContext::follow`) and reads its state again from the
     /// rows; this follow gives the same error again. `FollowError::Storage` for a failed read.
     pub async fn next(&mut self) -> Result<ChangeBatch, FollowError> {
@@ -451,6 +462,7 @@ impl Follow {
                     read.changes.into_iter().map(|(collection, id, seq, row)| FollowChange { collection, id, seq, row }).collect();
                 return Ok(ChangeBatch { through: read.through, changes });
             }
+            #[cfg(any(test, feature = "test-support"))]
             self.waits.send_modify(|count| *count += 1);
             if self.wake.changed().await.is_err() {
                 // The sender is a field of the database, which this follow holds: this path is not expected.

@@ -47,13 +47,13 @@ pub type PoolSource = Arc<dyn Fn() -> Option<Arc<Pool>> + Send + Sync>;
 /// replace its stores (the secrets of the packages, the token key, files, mail, push); this handle has none of them, and it
 /// does not give the `Pool` back. The secrets of a package are `PackageContext::secret`, which reads its own keys only.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// fn replace(pool: ferrobase_packages::rust_package::PackagePool, secrets: std::sync::Arc<dyn ferrobase_js::PackageSecrets>) {
 ///     pool.attach_package_secrets(secrets);
 /// }
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0616
 /// fn replace(pool: ferrobase_packages::rust_package::PackagePool) -> std::sync::Arc<ferrobase_js::Pool> {
 ///     pool.pool
 /// }
@@ -61,7 +61,7 @@ pub type PoolSource = Arc<dyn Fn() -> Option<Arc<Pool>> + Send + Sync>;
 ///
 /// A package reads the handle table through [`PackagePool::handle`] only: it cannot put or remove an entry.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0616
 /// fn replace(pool: ferrobase_packages::rust_package::PackagePool) -> ferrobase_packages::peer_handles::HandleTable {
 ///     pool.handles
 /// }
@@ -291,7 +291,7 @@ impl PackageContext {
 /// listener, and this context holds no pool: a seed cannot call a registry (`PackagePool::call_registry`), so it cannot wait
 /// for a call of the serial seed pool that waits for it.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// fn pool(cx: &ferrobase_packages::rust_package::SeedContext) {
 ///     let _ = cx.pool();
 /// }

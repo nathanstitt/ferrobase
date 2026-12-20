@@ -40,7 +40,7 @@ pub struct PushSettings {
     pub transport: PushTransport,
     /// `push.apns.teamId`, `push.apns.keyId` and `push.apns.topic`, all three or none.
     pub apns: Option<ApnsConfig>,
-    /// `push.sendsPerMinute`: the device notifications of server code in one minute.
+    /// `push.sendsPerMinute`: the budget of device notifications of server code and of Rust packages in one minute.
     pub sends_per_minute: u32,
 }
 

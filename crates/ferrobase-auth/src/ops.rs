@@ -932,7 +932,8 @@ impl Auth {
     ///
     /// # Errors
     ///
-    /// `invalid_request` (a reason that is empty, longer than 200 characters or has a control character), `not_found`,
+    /// `invalid_request` (a reason that is empty, longer than 200 characters or has a control character (Cc) or a format
+    /// character (Cf)), `not_found`,
     /// `not_allowed` / `forbidden` (the actor may not disable this user), `last_owner` (the last enabled user of the role
     /// `auth.firstRole`), `last_superuser`, `storage`.
     pub async fn disable_with_reason(&self, actor: &Actor, id: &str, reason: &str) -> AuthResult<bool> {
