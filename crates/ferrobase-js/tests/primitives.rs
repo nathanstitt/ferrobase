@@ -1190,7 +1190,7 @@ fn a_read_that_the_writer_stopped_throws_server_busy_in_the_job() {
     let server = server_with(
         "jobs.define('read', async () => {
     __test.mark('reading')
-    try { await db.sql`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) AS n FROM c`; return 'ended' } catch (error) { return error.code }
+    try { await db.sql`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) AS n FROM c`; return 'ended' } catch (error) { return error.code + ': ' + error.message }
 })
 ",
         settings(),
@@ -1217,7 +1217,8 @@ fn a_read_that_the_writer_stopped_throws_server_busy_in_the_job() {
         }
     }
     let answer = answer.unwrap_or_else(|| within_guard(&job, "the result of the read"));
-    assert_eq!(answer, Ok("\"server_busy\"".to_string()));
+    // The message names the cause of another code (SQLite's codes of a `storage` error).
+    assert!(answer.as_ref().is_ok_and(|text| text.starts_with("\"server_busy: ")), "{answer:?}");
 }
 
 // The fixes after the review of Task 13 (F1, F2, F3), and the review's probes as tests.
