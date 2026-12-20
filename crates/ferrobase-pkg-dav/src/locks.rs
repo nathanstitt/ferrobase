@@ -142,6 +142,12 @@ fn below(child: &str, parent: &str) -> bool {
     child.strip_prefix(parent).is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// True when the lock path `child` lies below the lock path `parent` (a path test of the lock check).
+#[must_use]
+pub fn lies_below(child: &str, parent: &str) -> bool {
+    below(child, parent)
+}
+
 /// True when `lock` covers `target`: the lock is on the path, or on a folder above it with depth infinity, or (for a deep
 /// target) on a path below it, or on the row of the target at another path.
 fn covers(lock: &Lock, target: &LockTarget) -> bool {

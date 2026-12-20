@@ -6,6 +6,7 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 
 use crate::error::{DavError, Precondition};
+use crate::methods::lock::Walker;
 use crate::methods::{Target, xml_body};
 use crate::path::{DavPath, Href, Root};
 use crate::props::prop_values;
@@ -56,10 +57,13 @@ pub async fn propfind(target: &Target<'_>, headers: &HeaderMap, body: Body) -> R
         targets.extend(members(state, user, mapping, path, resource).await?);
     }
     let mut responses = Vec::with_capacity(targets.len());
+    // One memo of folder rows for the request: the members of a listing share the chain of their folder.
+    let mut walker = Walker::default();
     for (path, resource) in &targets {
-        let propstats = prop_values(state, user, root, path, resource, &request).await?;
+        let propstats = prop_values(state, user, root, path, resource, &request, &mut walker).await?;
         responses.push(MsResponse::Props { href: href_of(root, path, resource), propstats });
     }
+    walker.report("PROPFIND");
     Ok(Multistatus { responses, sync_token: None }.to_response())
 }
 

@@ -49,7 +49,8 @@ hooks.before('drive/items', 'update', async ({ record, old, db }) => {
 // The `trashed_at` of a row of a DAV COPY that is not done: 1 ms after the epoch (DAV spec 13.2, plan dav-2 Task 9 fix
 // round 1). Such a row is not in the trash: the Trash list does not show it, and a user cannot clear the mark (a restore
 // in the middle of the COPY would show a part of the copy). The DAV package clears it as the copying user (a session of
-// the kind `server`) when the COPY is done, and the `drive-mark` job (full authority, no guard) may follow.
+// the kind `server`) when the COPY is done; a folder whose staging mark goes starts no `drive-mark` job (see the
+// `beforeCommit` hook below).
 const DAV_STAGING_MARK = 1
 
 hooks.guard('drive/items', 'update', ({ user, values, old }) => {
@@ -100,6 +101,10 @@ hooks.beforeCommit('drive/items', async ({ changes }) => {
         if (record === null || change.old === null || !record.is_folder) continue
         const from = change.old.trashed_at ?? null
         if (from === (record.trashed_at ?? null)) continue
+        // The rows below a folder of a DAV COPY have the staging mark, and the last pass of the COPY clears it on each of
+        // them with the version that it read. A job from the staging mark would race that pass, and its write would
+        // undo a trash that a user makes in that window (plan dav-2, Task 9 fix round 1, M2).
+        if (from === DAV_STAGING_MARK) continue
         await jobs.enqueue('drive-mark', { folder: record.id, from, after: null })
     }
 })

@@ -277,7 +277,9 @@ impl Request<'_> {
             writes.extend(lock::written_parent(self.target.path, source));
         }
         let existing = place.existing.as_ref().map(|(row, _)| id_of(row)).transpose()?;
-        let at_target = Written::at(&self.path, entry, existing.as_deref(), place.parent.clone());
+        // The target is in the user's own tree (`destination`): a name in the root folder is below the user's root.
+        let root_owner = Some(self.target.user.id.as_str().to_string());
+        let at_target = Written::at(&self.path, entry, existing.as_deref(), place.parent.clone(), root_owner);
         let overwrites_folder = place.existing.as_ref().is_some_and(|(_, folder)| *folder);
         writes.push(if overwrites_folder { at_target.deep() } else { at_target });
         if let Some(parent) = lock::parent_path(&self.path) {

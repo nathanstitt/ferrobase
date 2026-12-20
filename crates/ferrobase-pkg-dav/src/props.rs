@@ -10,6 +10,7 @@ use jiff::fmt::rfc2822::DateTimePrinter;
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::locks::{Lock, LockDepth, LockScope};
+use crate::methods::lock::Walker;
 use crate::path::{DavPath, Href, Root};
 use crate::privileges::{Privileges, privileges_of};
 use crate::resolve::{Resource, UserView, blocking, text_of, user_view};
@@ -147,13 +148,21 @@ fn privilege_xml(privileges: &Privileges) -> String {
 
 /// The inner XML of the `lockdiscovery` of `resource` at `path` for `user`: one `activelock` for each live lock that
 /// covers it, also a lock of depth infinity on a folder above it at the path of another user (fix round 1, I1); empty
-/// outside the file tree.
-async fn lock_xml(state: &DavState, user: &str, root: &Root, path: &DavPath, resource: &Resource) -> Result<String, DavError> {
+/// outside the file tree. The chains are read through `walker`, the memo of the request: the members of one listing
+/// share the chain of their folder (fix round 2, N1).
+async fn lock_xml(
+    state: &DavState,
+    user: &str,
+    root: &Root,
+    path: &DavPath,
+    resource: &Resource,
+    walker: &mut Walker,
+) -> Result<String, DavError> {
     if !matches!(resource, Resource::FileEntryRoot(_) | Resource::Folder(..) | Resource::File(..)) {
         return Ok(String::new());
     }
     let href = if resource.is_collection() { Href::collection(root, path) } else { Href::of(root, path) };
-    let target = crate::methods::lock::filled(state, crate::methods::lock::written(path, resource)).await?;
+    let target = crate::methods::lock::filled(state, crate::methods::lock::written(path, resource), walker).await?;
     let now = state.clock.now_ms();
     Ok(state.locks.locks_on(now, &target).iter().map(|lock| active_lock(lock, now, root, user, &href)).collect())
 }
@@ -335,10 +344,13 @@ fn named(request: &PropRequest) -> &[PropName] {
 /// user, 200 for each that the resource has and 404 for each other named one. The privileges are checked only when the
 /// request names `current-user-privilege-set`; the dead properties are read only when the request can need them.
 ///
-/// `lockdiscovery` holds each live lock that covers `resource` at `path` (spec 13.4).
+/// `lockdiscovery` holds each live lock that covers `resource` at `path` (spec 13.4). Its folder chain is read through
+/// `walker`, the memo of the request, and only when the answer holds `lockdiscovery` (`allprop`, or a `prop` that names
+/// it).
 ///
 /// # Errors
-/// 503 for a stopped read; 500 for a fault of the storage or a context with no data parts.
+/// 503 for a stopped read or past `maxTreeItems` folder reads of the request (`dav_lock_walk_too_large`); 500 for a
+/// fault of the storage or a context with no data parts.
 pub async fn prop_values(
     state: &DavState,
     user: &VerifiedUser,
@@ -346,6 +358,7 @@ pub async fn prop_values(
     path: &DavPath,
     resource: &Resource,
     request: &PropRequest,
+    walker: &mut Walker,
 ) -> Result<Vec<PropStat>, DavError> {
     let view = match resource {
         Resource::Principal(view) => Some(view.clone()),
@@ -354,7 +367,12 @@ pub async fn prop_values(
     };
     let privilege_name = PropName::dav("current-user-privilege-set");
     let privileges = if named(request).contains(&privilege_name) { Some(privileges_of(state, user, resource).await?) } else { None };
-    let locks = lock_xml(state, user.id.as_str(), root, path, resource).await?;
+    let wants_locks = match request {
+        PropRequest::AllProp { .. } => true,
+        PropRequest::Prop(names) => names.contains(&PropName::dav("lockdiscovery")),
+        PropRequest::PropName => false,
+    };
+    let locks = if wants_locks { lock_xml(state, user.id.as_str(), root, path, resource, walker).await? } else { String::new() };
     let live = Live { root, resource, user: user.id.as_str(), view, privileges, locks };
     let live_names = live.names();
     let needs_dead = !matches!(request, PropRequest::Prop(names) if names.iter().all(|name| live_names.contains(name)));

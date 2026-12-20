@@ -375,3 +375,51 @@ fn a_folder_lock_guards_its_members() {
     let answer = client.send("COPY", &outside, &[("Destination", &to("in.txt")), ("If", &tagged)], b"");
     assert_eq!(answer.status, 204, "a tagged ETag of the target: {}", shown(&answer));
 }
+
+/// The `reads` of each `dav_lock_walk` line of `method` in `lines`: the rows that the lock check of one request read
+/// for the folder chains (a line of the test seams).
+fn walk_reads(lines: &[serde_json::Value], method: &str) -> Vec<u64> {
+    lines
+        .iter()
+        .filter(|line| line["fields"]["event"] == "dav_lock_walk" && line["fields"]["method"] == method)
+        .map(|line| line["fields"]["reads"].as_u64().unwrap_or(u64::MAX))
+        .collect()
+}
+
+/// L15 (fix round 2, N1): with Ann's lock of depth infinity on `Documents/`, a `Depth: 1` PROPFIND of `Shared/` with
+/// `lockdiscovery` reads the chain of the folder one time (2 rows: `Shared` and `Documents`), not one chain for each
+/// member; each member shows the lock. A PROPFIND with no `lockdiscovery` reads no row for locks.
+#[test]
+fn a_listing_reads_one_chain() {
+    let (dav, log) = DavApp::start_logged(|_| {});
+    let client = dav.client(ANN);
+    let answer = lock(&client, &format!("{}/", docs(&dav)), "exclusive", &[("Depth", "infinity")]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    let shared = format!("{}/Shared/", docs(&dav));
+    let body = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\"><D:prop><D:lockdiscovery/></D:prop></D:propfind>";
+    let found = client.send("PROPFIND", &shared, &[("Depth", "1")], body.as_bytes());
+    assert_eq!(found.status, 207, "{}", shown(&found));
+    assert_eq!(found.xml().matches("<D:activelock>").count(), 4, "the folder and its 3 files: {}", shown(&found));
+    let etags = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\"><D:prop><D:getetag/></D:prop></D:propfind>";
+    assert_eq!(client.send("PROPFIND", &shared, &[("Depth", "1")], etags.as_bytes()).status, 207);
+    let lines = log.stop(dav);
+    assert_eq!(walk_reads(&lines, "PROPFIND"), vec![2, 0], "one chain for the listing, none with no lockdiscovery");
+}
+
+/// L16 (fix round 2, N2): a lock of depth infinity on the root folder of Ann's entry binds Ann's rows at Carl's
+/// share-root path: his PUT of `Shared/a.txt` is 423 and his exclusive LOCK there is 423. A new file at Carl's own root
+/// is not below Ann's root: 201.
+#[test]
+fn an_entry_root_lock_binds_a_share_root() {
+    let dav = DavApp::start();
+    carl_writes(&dav);
+    let (ann, carl) = (dav.client(ANN), dav.client(CARL));
+    let answer = lock(&ann, &format!("/dav/files/{}/drive/", dav.seeded.ann), "exclusive", &[("Depth", "infinity")]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    let carl_file = format!("/dav/files/{}/drive/Shared/a.txt", dav.seeded.carl);
+    assert_locked(&put(&carl, &carl_file, &[], b"carl"), "Carl's PUT below Ann's root lock");
+    let answer = lock(&carl, &carl_file, "exclusive", &[]);
+    assert_eq!(answer.status, 423, "{}", shown(&answer));
+    let answer = put(&carl, &format!("/dav/files/{}/drive/own.txt", dav.seeded.carl), &[], b"carl");
+    assert_eq!(answer.status, 201, "Carl's own root: {}", shown(&answer));
+}
