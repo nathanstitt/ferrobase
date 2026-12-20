@@ -1286,7 +1286,7 @@ capabilities: {
 
 - `fetch` is a list of host patterns: a host name, `*.<name>` (each name below it), or `*`. The server checks the host of each `fetch`, and of each redirect. The port, the scheme and the path take no part. A host that is an IP address matches only the same address or `*`. Without the capability, `fetch` fails with `capability_missing`.
 - `sql` is `true`. Without it, `sql` fails with `capability_missing`. The record API does not need it.
-- `listen` is a list of listener names. `listen` has no effect today: no load path checks it. When JS listeners exist (plan 3c-2, `listeners.define`), a JS listener of a name that is not granted will stop the load of the code.
+- `listen` is a list of listener names. A JS listener of a name that is not granted stops the load of the code with `capability_missing` (see "Listeners" in "Server code").
 - A bad value is the error `manifest_capability`.
 
 An app package (origin `app`) gets each capability that its manifest asks for. It must list each capability that its code uses. A package of the binary (Rust) is the same. An operator package needs a grant from the operator. A grant is all or nothing for each capability: `--grant crm:fetch` grants the whole host list that the manifest asks for.
@@ -1659,7 +1659,7 @@ A value has one of three forms:
 | `<package>.<name>=<address>:<port>` | Binds one address (any address, any port) in the TLS mode of the declaration |
 | `<package>.<name>=<loopback address>:<port>/plain` | Binds one loopback address in plain mode, with no TLS. A `StartTls` listener in this form offers no STARTTLS |
 
-A TLS form is the error `listener_needs_tls` when `tls.mode` is `off` (the text names the key and the value), and when the declaration has no TLS mode: a listener with no TLS mode takes the `/plain` form only. A `/plain` address that is not loopback is `listener_needs_tls` too. A JS package declares no listener in this version, so a name of a JS package is `listener_unknown`. Port 0 gives a port of the OS in the forms with an address; a declared port is never 0, so the short form has no free port. The two TLS forms need `tls.mode` `acme` or `files` (see "TLS"). An IPv6 address is bound with `IPV6_V6ONLY`. On a host with no IPv6, the short form with the default `tls.bind` leaves out `::` as the TLS listener does: one `warn` line `tls_ipv6_unavailable` with the name, and the listener binds IPv4 only; when no address of the bind can be bound, the start stops with `listener_bind`. An IPv6 address that the operator gives (the address form, or a `tls.bind` that is set) is never left out: a host with no IPv6 refuses it with `listener_bind`. The server binds each listener of an active package before the ready line, and the ready line has `"listeners": {"fbtest.greet": <port>}`. A bind of an inactive package is not bound; the server writes one `info` line, `listener_not_bound`. The other errors are `listener_unknown` (no installed package declares the name), `listener_port_conflict` (two binds, or a bind and `http.port`, `tls.port` or `tls.httpPort`, on one port) and `listener_bind` (the error of the OS). `ferrobase dev` and `ferrobase test-server` bind each listener in plain mode, with no TLS, whatever the declaration says (the `dev` server has no TLS service for packages, so a STARTTLS client cannot be tried there: the listener answers as a listener with no STARTTLS). A TLS form of a bind there is `listener_needs_tls`. The line `listener_bound` has the mode in `tls` (`implicit`, `starttls` or `plain`). A local TLS proxy in front of a plain listener makes each client a loopback peer: the caps and class L (below) then count the proxy as one address. The checks of the binds run before the database opens. A restart of `serve` closes the listeners: there is no socket hand-off yet. A restart of the backend of `ferrobase dev` keeps them, while the active binds stay the same.
+A TLS form is the error `listener_needs_tls` when `tls.mode` is `off` (the text names the key and the value), and when the declaration has no TLS mode: a listener with no TLS mode takes the `/plain` form only. A `/plain` address that is not loopback is `listener_needs_tls` too. A name of a JS package takes the `/plain` form only (see "Listeners" in "Server code"); its TLS forms are `listener_needs_tls`. A JS name that the bundle does not define is `listener_unknown` in each form. Port 0 gives a port of the OS in the forms with an address; a declared port is never 0, so the short form has no free port. The two TLS forms need `tls.mode` `acme` or `files` (see "TLS"). An IPv6 address is bound with `IPV6_V6ONLY`. On a host with no IPv6, the short form with the default `tls.bind` leaves out `::` as the TLS listener does: one `warn` line `tls_ipv6_unavailable` with the name, and the listener binds IPv4 only; when no address of the bind can be bound, the start stops with `listener_bind`. An IPv6 address that the operator gives (the address form, or a `tls.bind` that is set) is never left out: a host with no IPv6 refuses it with `listener_bind`. The server binds each listener of an active package before the ready line, and the ready line has `"listeners": {"fbtest.greet": <port>}`. A bind of an inactive package is not bound; the server writes one `info` line, `listener_not_bound`. The other errors are `listener_unknown` (no installed package declares the name), `listener_port_conflict` (two binds, or a bind and `http.port`, `tls.port` or `tls.httpPort`, on one port) and `listener_bind` (the error of the OS). `ferrobase dev` and `ferrobase test-server` bind each listener in plain mode, with no TLS, whatever the declaration says (the `dev` server has no TLS service for packages, so a STARTTLS client cannot be tried there: the listener answers as a listener with no STARTTLS). A TLS form of a bind there is `listener_needs_tls`. The line `listener_bound` has the mode in `tls` (`implicit`, `starttls` or `plain`). A local TLS proxy in front of a plain listener makes each client a loopback peer: the caps and class L (below) then count the proxy as one address. The checks of the binds run before the database opens. A restart of `serve` closes the listeners: there is no socket hand-off yet. A restart of the backend of `ferrobase dev` keeps them, while the active binds stay the same.
 
 **The TLS mode of a listener.** The declaration of a listener (`ListenerDecl`) has the field `tls`, with three values:
 
@@ -4290,7 +4290,7 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Memory of the runtime of one call on a shared thread | 16 MiB | `--shared-call-memory-mb` |
 | Memory of all call runtimes of one shared thread | 2 GiB | `--shared-thread-memory-mb` |
 | JS of one call with no `await`, on a shared thread | 1 s | `--shared-turn-limit-ms` |
-| Idle runtimes kept on a shared thread | 0 | `--shared-idle-runtimes` |
+| Idle runtimes kept on a shared thread | 0; 1 when a package of the app has the `listen` grant | `--shared-idle-runtimes` |
 | Write runtimes that `after` hooks and jobs hold at one time | Half of the write runtimes, at least 1, and always below the write runtimes: 0 with `--write-runtimes 1`. A given value must be below `--write-runtimes`. With 0, server code that has jobs or `after` hooks does not start | `--server-sessions` |
 | `after` runs at one time | Half of the places of the shared threads | `--after-hook-concurrency` |
 | Load of the bundle in one runtime | 5 s | `--runtime-load-limit-ms` |
@@ -4377,6 +4377,102 @@ The load refuses a bundle with one of these codes:
 | `registry_value` | A data value that is not JSON or that the registry does not accept, or a function for a data registry (and the reverse) |
 
 A function entry that fails does not stop the other entries of its registry. The log gets `registry_entry_failed` (error, with the stack), `registry_result_invalid` (warn, with the path of the fault), `registry_busy` (warn: no place on the shared threads in 5 s) or `registry_unavailable` (warn: the pool ended, or its generation has no thread). Registry calls hold at most a quarter of the places of the shared threads, and route calls and registry calls together hold at most half of them, so `after` runs keep the other half. The span of a call is `ferrobase.registry`.
+
+### Listeners
+
+A listener lets server code speak a protocol of its own on a TCP port: a line protocol, a protocol with counted frames, or a mail protocol. Rust accepts each connection, splits the bytes into frames, and runs one call of your function for each frame. Your code never sees a socket. A listener of this version has no TLS and binds a loopback address only.
+
+```typescript
+import { listeners } from 'ferrobase:server'
+
+listeners.define<{ greeted: boolean }>('notes.hello', {
+    port: 7000,
+    closeReply: 'BYE\r\n',
+    async onConnect(ctx) {
+        await ctx.write('HELLO\r\n')
+        return { state: { greeted: true } }
+    },
+    async onFrame(frame, ctx) {
+        const line = new TextDecoder().decode(frame)
+        if (line.startsWith('AUTH ')) {
+            const user = await ctx.authenticate(line.slice(5))
+            await ctx.write(`OK ${user.id}\r\n`)
+            return
+        }
+        if (line === 'QUIT') {
+            await ctx.write('BYE\r\n')
+            return { close: true }
+        }
+        await ctx.write('ERR\r\n')
+    },
+})
+```
+
+**Define.** `listeners.define(name, definition)` works only while the entry module loads. The name is `<package>.<name>`: the package part is the package of the module, and the rest matches `^[a-z][a-z0-9-]{0,31}$`. A package has at most 16 listeners. The manifest must list the short name in `capabilities.listen`, and the operator must grant it (see "Capabilities and grants"). Without the grant, the load stops with `capability_missing`. A bad option stops the load with `listener_definition`, and the text names the listener and the option. The options are:
+
+| Option | Default | Range |
+|---|---|---|
+| `port` | none | 1 to 65,535. The port that the listener asks for. The operator gives the real port |
+| `maxLine` | 8 KiB | 1 byte to 64 KiB. The longest line, with no line end |
+| `maxFrame` | 1 MiB | 1 byte to 8 MiB. The longest frame of the forms `bytes` and `until` |
+| `idleMs` | 5 minutes | 1 s to 1 hour. The longest time with no first byte of a frame |
+| `closeReply` | none | At most 512 bytes of UTF-8. Sent before each close that the server starts |
+
+**The frames.** The first frame of a connection is a line. A call chooses the form of the next frame with `next` in its result:
+
+| `next` | The frame |
+|---|---|
+| `'line'` (default) | The bytes up to the next LF. The LF and a CR before it are removed |
+| `{ bytes: n }` | Exactly `n` bytes, from 1 to `maxFrame` |
+| `{ until: text }` | The lines up to a line equal to `text` (1 to 64 bytes of ASCII, no CR, no LF). The frame holds those lines with their line ends. The terminator line is not in the frame |
+
+A frame reaches the function as a `Uint8Array`. A line longer than `maxLine`, or a frame longer than `maxFrame`, sends the close reply and closes the connection. A frame must end 60 s after its first byte (`listeners.frameMs`), so a client that sends one byte at a time is cut. A connection with no first byte of a frame for `idleMs` closes with the close reply. Rust reads no frame while a call of the connection runs, so the calls of one connection run one at a time, in the order of the frames.
+
+**The result.** `undefined` is the empty result. An object can have `state`, `next` and `close`. `close: true` sends what the call wrote, then closes. Any other value, an unknown member, a `next` out of range, or a `state` over 64 KiB of JSON closes the connection and writes the `warn` line `listener_result_invalid` with the name of the member at fault. A throw, a time-out or an out-of-memory error closes the connection too. The peer gets no error text.
+
+**The state.** Rust keeps the `state` of a connection and gives it to the next call as `ctx.state` (`null` before the first state). A result with no `state` keeps the old one. The state ends with the connection and is not stored. Rust never reads it. A state that holds a user id gives that user no right.
+
+**The identity.** A connection has no user until `ctx.authenticate(token)` succeeds. Before that, `ctx.user` is `null` and `ctx.db` throws `unavailable_here`. `ctx.admin.db` has full authority, as in a route. `authenticate` takes an API token or an access token, as a route takes its bearer. A mail client signs in with an API token (an app password): an access token ends after 10 minutes, which is short for a long connection. A wrong token throws `invalid_token` and counts one failure in the throttle class T for the address of the peer. An address over the limit of class T gets no check of its token: the call throws `invalid_token`, and the refusal does not count again. The identity applies from the next call: in the call that authenticates, `ctx.user` and `ctx.db` do not change. Rust holds the identity, never the state. Before each call, and before each write, `begin` and commit of a call, Rust checks it again. An ended session, a disabled user, a revoked token or a role that changed drops the identity: the next call has `ctx.user` `null`, and a write of the call that is running fails with `session_ended`. An API token with only the scope `read` cannot write.
+
+**Output.** `ctx.write(data)` sends a text (UTF-8) or bytes to this connection only. It resolves when the server has the bytes in the output buffer of the connection (256 KiB). When the buffer or the total of `listeners.bufferMb` is full, `write` waits for the peer to read. A peer that reads nothing holds the call until the call limit, and then the connection closes. A write of more than 1 MiB at one time goes out in pieces. Await each `write`: a write that is not awaited when the call ends fails the call. The rest of the output after a call must go out in `listeners.frameMs`, or the connection is cut. In `db.transaction`, `write` and `authenticate` throw `unavailable_here`.
+
+**The binds.** A listener accepts nothing until the operator binds it with the key `listeners.bind` (flag `--listen`, which repeats; env `FERROBASE_LISTENERS_BIND`; the value forms are in "Rust packages", "Listeners"). For a JS listener only the form `<package>.<name>=<loopback address>:<port>/plain` exists, for example:
+
+```sh
+ferrobase serve --listen notes.hello=127.0.0.1:7000/plain
+```
+
+An other form is `listener_needs_tls`: a JS listener has no TLS until a later version, and a plain bind needs a loopback address. A name that the bundle does not define is `listener_unknown`. The checks run before the ready line, and a bad value stops the start with its key. The ready line has the port of each bound JS listener in `listeners`, with the Rust listeners. The line `listener_bound` (`info`) has the name, the address, the port and the mode `plain`.
+
+`ferrobase dev` and `ferrobase test-server` bind each JS listener that no `--listen` value names on `127.0.0.1` with a free port. A `--listen` value wins. `test-server` binds on `127.0.0.1` only: a `--listen` value with another address is refused. The line `listener_bound` has `source`: `value` for a `--listen` value and `default` for an automatic bind. In `@ferrobase/client/testing`, `server.listeners['notes.hello']` is `{ host, port }`, and a test connects with `node:net`. In `test-server`, the idle limit and the frame limit of a connection run on the clock of the harness, so `server.clock.advance(ms)` moves them. The call limit runs on the real timer. A port below 1024 needs the capability `CAP_NET_BIND_SERVICE` on Linux (see "Rust packages", "Ports below 1024"); the error is `listener_bind`.
+
+**The settings.** Each key is a flag of `serve`, `dev` and `test-server`, and a key of the env, the `.env` file and the configuration file.
+
+| Key | Flag | Default | Largest | Meaning |
+|---|---|---|---|---|
+| `listeners.bind` | `--listen` | none | 64 values | The binds above |
+| `listeners.maxConnections` | `--listeners-max-connections` | 1,024 | 100,000 | Open connections of all JS listeners together |
+| `listeners.maxConnectionsPerAddress` | `--listeners-max-connections-per-address` | 32 | 10,000 | Open connections of one peer address on all JS listeners together |
+| `listeners.calls` | `--listeners-calls` | a quarter of the places | the places | Listener calls at one time |
+| `listeners.waitMs` | `--listeners-wait-ms` | 5,000 | 60,000 | Wait of a call for a place. 0 refuses at once when no place is free |
+| `listeners.callLimitMs` | `--listeners-call-limit-ms` | 10,000 | 600,000 | Time limit of one call. At least 1 |
+| `listeners.frameMs` | `--listeners-frame-ms` | 60,000 | 600,000 | Time from the first byte of a frame to its end, and time to send the rest of the output. At least 1 |
+| `listeners.bufferMb` | `--listeners-buffer-mb` | 256 | 65,536 | Bytes of frames and of output buffers that Rust holds for all connections |
+
+A connection over a cap, or over the budget of the class L of the throttle (600 connections in 5 minutes for one address), closes with no byte, before any call runs. Listener calls hold at most `listeners.calls` places. Route calls, registry calls and listener calls together hold at most half of the places, so `after` runs keep the other half. A call that waits more than `listeners.waitMs` for a place sends the close reply and closes, with the `warn` line `listener_busy`. When an app has a package with the `listen` grant, the default of `--shared-idle-runtimes` is 1, not 0: with no idle runtime, one frame costs about 5 ms on a shared thread (measured on macOS, Apple Silicon), and with one it costs under 0.1 ms. A value that you give wins.
+
+**A swap and a stop.** A connection runs on the code that was current when it opened. At a swap, a connection with no call running gets the close reply and closes at once. A connection with a call running closes when the call ends, at most `listeners.callLimitMs` later. A restart of `ferrobase dev` is a swap, and it waits at most 15 s for the calls that run. A listener that the new code does not define keeps its socket: each new connection on it closes with no byte, and the log gets one `warn` line `listener_not_defined`. A listener that the new code adds is not bound until a restart: one `warn` line `listener_not_bound` in `serve`. A swap is never refused because of listeners. At the stop of `serve`, each listener stops accepting, each connection gets the close reply, and the calls that run are cut after a short grace (5 s). The log gets one `info` line `listeners_stopped` with the count of closed connections.
+
+**The log.** No line holds a frame byte, an output byte, the state or a token. The peer address is in `debug` lines only. `debug` lines give each open and each close, with the reason: `peer`, `close`, `idle`, `frame_slow`, `frame_too_large`, `cap`, `address_cap`, `throttle`, `swap`, `stop`, `call_failed`, `session_ended`, `busy` or `not_defined`. The `warn` lines are `listener_busy`, `listener_result_invalid`, `listener_not_defined` and `listener_not_bound`. An `error` of a call (a throw) goes to Sentry with the call site only, with no frame and no state. The span of a call is `ferrobase.listener`, with `listener`, `connection` and `call` (`connect` or `frame`).
+
+**Risks to know.**
+
+- A plain loopback listener behind a local TLS proxy sees each client as a loopback peer. The caps per address, the class L and the class T then count all clients as one address.
+- `listeners.bufferMb` is one total for frames and output of all connections. A few connections that read slowly can fill it, and then the frames of other connections wait. The call limit frees the total in 10 s at most, but under such a load each connection is slow.
+- An IPv6 address counts by its /64 in the caps and in the throttle. A provider that gives one /64 to many users makes them share the caps.
+- A slow reader holds a place of the listener class until the call limit (10 s by default). Many slow readers can take all the listener places, and then new calls get `listener_busy`.
+
+The spec is `docs/specs/2026-12-14-js-3c-registries-listeners-design.md`, section 8, and section 18 for what the build changed.
 
 ### The log
 
