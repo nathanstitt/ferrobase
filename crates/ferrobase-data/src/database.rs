@@ -4389,6 +4389,9 @@ fn writer_loop(
                         served.install((schema.clone(), packages.clone()));
                         // A write that the hub decided before this point carries an older number: it is refused below.
                         stamp = served.stamp.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        // The commit watch keeps its number (the operation made no commit) but wakes each follow that
+                        // waits, so that it sees the new schema (fix round 2 of mail-1b Task 6).
+                        commit_wake.send_modify(|_| {});
                         // On the writer thread, before the next command: no command sees the old values after it.
                         match std::panic::catch_unwind(AssertUnwindSafe(swap)) {
                             Ok(()) => raised,
@@ -5191,9 +5194,9 @@ fn follow_statement(condition: &Condition<'_>, after: u64, through: u64, limit: 
     Ok((text, values))
 }
 
-/// Whether the table of a collection is in the snapshot of the read (fix round 1, M3): an operation can drop it after the
-/// read took the schema.
-const FOLLOW_TABLE: &str = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1";
+/// The columns of the table `?1` in the snapshot of the read (fix rounds 1 and 2, M3): an operation can drop the table or
+/// change its columns, and commit, before it installs its schema. No row means no table.
+const FOLLOW_COLUMNS: &str = "SELECT name FROM pragma_table_info(?1)";
 
 /// The end of a follow read on a reader's transaction.
 enum FollowOutcome {
@@ -5201,12 +5204,13 @@ enum FollowOutcome {
     Read(FollowRead),
     /// `after` is below this horizon.
     Below(u64),
-    /// A followed collection is not in the schema, or its table is not in the snapshot.
+    /// A followed collection is not in the schema, or its table (or a column of a field) is not in the snapshot.
     Changed,
 }
 
 /// The live rows and the tombstones of `collection` with `after < seq <= through`, at most `limit` of each, added to `out`.
-/// `false` (and nothing read) when the schema has no `collection` or the snapshot has no table of it.
+/// `false` (and nothing read) when the schema has no `collection`, or the snapshot has no table of it or no column of one
+/// of its fields.
 fn follow_collection(
     conn: &Connection,
     schema: &Schema,
@@ -5219,8 +5223,15 @@ fn follow_collection(
         Err(QueryError::UnknownCollection(_)) => return Ok(false),
         Err(error) => return Err(error),
     };
-    let tables: i64 = conn.query_row(FOLLOW_TABLE, [collection.table()], |r| r.get(0)).map_err(storage)?;
-    if tables == 0 {
+    let mut statement = conn.prepare(FOLLOW_COLUMNS).map_err(storage)?;
+    let columns = statement
+        .query_map([collection.table()], |r| r.get::<_, String>(0))
+        .map_err(storage)?
+        .collect::<Result<std::collections::BTreeSet<String>, _>>()
+        .map_err(storage)?;
+    // No column: the snapshot has no table. A field with no column: the table is of another schema.
+    let fits = definition.fields.keys().map(String::as_str).chain(["_version", "_seq"]).all(|field| columns.contains(field));
+    if !fits {
         return Ok(false);
     }
     let condition = condition_in(schema, definition, &Authority::Full, collection, None, CheckedOrder::ID)?;

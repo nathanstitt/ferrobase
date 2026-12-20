@@ -289,3 +289,16 @@ fn a_missing_table_is_a_changed_set() {
     assert_eq!(fx.db.follow_read(&[items(), fbx], after), Err(FollowError::CollectionsChanged));
     assert!(fx.db.follow_read(&[items()], after).is_ok());
 }
+
+/// F10 (fix round 2, a): a table whose columns are not the fields of the schema (an operation committed new columns and
+/// did not install its schema yet) is `CollectionsChanged`, not a storage error. The seam: the table is changed by the
+/// writer, and the schema is not. The twin: a table with the columns of its fields passes.
+#[test]
+fn changed_columns_are_a_changed_set() {
+    let fx = open();
+    fx.db.with_writer(|conn| conn.execute_batch(r#"ALTER TABLE "fbx_items" DROP COLUMN "title";"#)).unwrap().unwrap();
+    let after = fx.db.horizon().unwrap();
+    let fbx = CollectionName::parse("fbx/items").unwrap();
+    assert_eq!(fx.db.follow_read(&[items(), fbx], after), Err(FollowError::CollectionsChanged));
+    assert!(fx.db.follow_read(&[items()], after).is_ok());
+}

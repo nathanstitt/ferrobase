@@ -14,7 +14,7 @@ use ferrobase_js::push::{AppPush, AppPushCounts, AppPushRefusal, AppPushRequest}
 
 use crate::rust_package::PackageError;
 use ferrobase_data::package_scope::{PackageScope, write_after_core};
-use ferrobase_data::{CollectionName, Database, FollowError, PackageName, Row, WriteError};
+use ferrobase_data::{CollectionName, Database, FollowError, PackageName, Row, Schema, WriteError};
 use rusqlite::types::{ToSql, ToSqlOutput, ValueRef};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
@@ -325,8 +325,14 @@ pub struct Follow {
     database: Arc<Database>,
     package: PackageName,
     collections: Vec<CollectionName>,
+    /// The writer generation (`Database::write_generation`) of `schema`.
+    generation: u64,
+    /// The schema whose definitions of the followed collections this follow reads with.
+    schema: Arc<Schema>,
     after: u64,
     wake: tokio::sync::watch::Receiver<u64>,
+    /// How many times `next` began to wait for a commit: a test sees by it that a follow waits.
+    waits: tokio::sync::watch::Sender<u64>,
 }
 
 impl fmt::Debug for Follow {
@@ -341,9 +347,8 @@ impl fmt::Debug for Follow {
 
 /// The followed collections of `package` in the schema of now: its own collections (by the package of their address) and
 /// the core collections of [`FOLLOWED_CORE`], in the order of the schema.
-fn followed(database: &Database, package: &PackageName) -> Vec<CollectionName> {
-    database
-        .schema()
+fn followed(schema: &Schema, package: &PackageName) -> Vec<CollectionName> {
+    schema
         .collections
         .keys()
         .filter(|name| match name.package() {
@@ -359,9 +364,48 @@ impl Follow {
     /// `PackageContext::follow` makes one, so the package name is always the one of the context.
     #[must_use]
     pub(crate) fn new(database: Arc<Database>, package: &PackageName, after: u64) -> Follow {
-        let collections = followed(&database, package);
+        // The generation first: a schema of a later generation only makes the first `next` compare again.
+        let generation = database.write_generation();
+        let schema = database.schema();
+        let collections = followed(&schema, package);
         let wake = database.commit_wake();
-        Follow { database, package: package.clone(), collections, after, wake }
+        Follow {
+            database,
+            package: package.clone(),
+            collections,
+            generation,
+            schema,
+            after,
+            wake,
+            waits: tokio::sync::watch::Sender::new(0),
+        }
+    }
+
+    /// Whether the followed collections are still the ones of this follow (fix rounds 1 and 2): the same set in the schema
+    /// of now, and, after an operation (a new writer generation), the same definition of each. An operation writes its
+    /// backfill with no `_seq`, so a changed field is never in a batch: the package must read its state again.
+    fn same_collections(&mut self) -> bool {
+        let generation = self.database.write_generation();
+        let schema = self.database.schema();
+        if followed(&schema, &self.package) != self.collections {
+            return false;
+        }
+        if generation != self.generation {
+            let same = self.collections.iter().all(|name| self.schema.collections.get(name) == schema.collections.get(name));
+            if !same {
+                return false;
+            }
+            self.generation = generation;
+            self.schema = schema;
+        }
+        true
+    }
+
+    /// The count of the waits of `next` for a commit, as a watch: a test waits on it to know that a follow waits.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn waits(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.waits.subscribe()
     }
 
     /// The followed collections.
@@ -378,7 +422,8 @@ impl Follow {
 
     /// The next changes (ruling 12): at most `FOLLOW_LIMIT` changes after [`Follow::after`], or the whole first commit
     /// when it is larger. With no change, it waits for a commit and reads again. A future that is dropped loses nothing.
-    /// Before each read it takes the followed collections from the schema again (fix round 1, I2).
+    /// Before each read it takes the followed collections from the schema again (fix round 1, I2), and after an operation
+    /// it compares their definitions (fix round 2). An operation wakes a follow that waits.
     ///
     /// The sender of the commit watch lives as long as the `Database`, and the follow holds the database: on a shutdown a
     /// task that waits here does not end by itself. The task that calls `next` must be aborted (or dropped) at the stop of
@@ -387,13 +432,13 @@ impl Follow {
     /// # Errors
     /// `FollowError::BelowHorizon` when [`Follow::after`] is below the horizon of the database: the package reads its state
     /// again from the rows and follows again. `FollowError::CollectionsChanged` when an operation added or removed a
-    /// followed collection: the package makes a new follow (`PackageContext::follow`) and reads its state again from the
+    /// followed collection, or changed the definition of one: the package makes a new follow (`PackageContext::follow`) and reads its state again from the
     /// rows; this follow gives the same error again. `FollowError::Storage` for a failed read.
     pub async fn next(&mut self) -> Result<ChangeBatch, FollowError> {
         loop {
             // Marked as seen before the read: a commit after this point wakes the wait below, so no commit is lost.
             self.wake.borrow_and_update();
-            if followed(&self.database, &self.package) != self.collections {
+            if !self.same_collections() {
                 return Err(FollowError::CollectionsChanged);
             }
             let (database, collections, after) = (self.database.clone(), self.collections.clone(), self.after);
@@ -406,6 +451,7 @@ impl Follow {
                     read.changes.into_iter().map(|(collection, id, seq, row)| FollowChange { collection, id, seq, row }).collect();
                 return Ok(ChangeBatch { through: read.through, changes });
             }
+            self.waits.send_modify(|count| *count += 1);
             if self.wake.changed().await.is_err() {
                 // The sender is a field of the database, which this follow holds: this path is not expected.
                 return Err(FollowError::Storage("the commit watch is gone".to_string()));
