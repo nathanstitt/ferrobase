@@ -18,6 +18,7 @@ use ferrobase_listen::{ConnThrottle, MailTls, TlsMode};
 
 use crate::manifest::ManifestError;
 use crate::package_auth::PackageAuth;
+use crate::package_channels::{PackageChannels, RustChannel};
 use crate::package_data::{DataParts, EntryCache, PackageChanges, PackageData, PackageFiles};
 use crate::package_rpc::RustFunction;
 use crate::package_tls::PackageTls;
@@ -135,6 +136,7 @@ pub struct PackageContext {
     entries: Arc<EntryCache>,
     bound: Mutex<BTreeMap<String, BoundListener>>,
     tls: Option<PackageTls>,
+    channels: Option<PackageChannels>,
 }
 
 /// A bound listener of a TLS mode: its sockets, its mode, its TLS configuration and its throttle. A listener that the
@@ -173,6 +175,7 @@ impl PackageContext {
             entries: Arc::new(EntryCache::default()),
             bound: Mutex::default(),
             tls: None,
+            channels: None,
         }
     }
 
@@ -482,6 +485,13 @@ pub trait RustPackage: Send + Sync + 'static {
     fn functions(&self) -> Vec<RustFunction> {
         Vec::new()
     }
+
+    /// The channels of the package (plan 2d-2, ruling 17). The binary reads the list at the start of each installed
+    /// package, active or not, and checks it ([`crate::package_channels::check_channels`]); only an active package that
+    /// started has its channels in the table, so a channel of another is `unknown_channel`.
+    fn channels(&self) -> Vec<RustChannel> {
+        Vec::new()
+    }
 }
 
 /// The line that opens the module augmentation of a registry types text.
@@ -655,5 +665,21 @@ impl PackageContext {
     pub fn changes(&self) -> Option<PackageChanges> {
         let parts = self.data.clone()?;
         Some(PackageChanges::new(self.package.clone(), parts, self.entries.clone()))
+    }
+}
+
+/// The channels handle of a context (plan 2d-2, ruling 17).
+impl PackageContext {
+    /// The context with the publish handle of its channels.
+    #[must_use]
+    pub fn with_channels(self, channels: PackageChannels) -> PackageContext {
+        PackageContext { channels: Some(channels), ..self }
+    }
+
+    /// The publish handle of the channels of the package; `None` when the binary gave none (a context of a test or of a
+    /// tool with no hub).
+    #[must_use]
+    pub fn channels(&self) -> Option<&PackageChannels> {
+        self.channels.as_ref()
     }
 }

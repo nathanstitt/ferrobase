@@ -124,11 +124,13 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
             connection_key_values: 100_000,
             call_limit_ms: 10_000,
             max_calls_in_flight: 16,
+            max_channels: 64,
+            max_channel_bytes: 16_384,
         },
     };
     assert_eq!(
         serde_json::to_string(&ready).unwrap(),
-        r#"{"t":"ready","protocol":8,"seq":57,"schemaVersion":"4be1c0d9a2f37e6b18d5c4a09e7f2b61","session":"9f2c41d07a6be3184c55e0a2d7f1b936","resumed":true,"time":1765065600000,"user":{"id":"01JEXAMPLE0000000000000001","role":"member"},"auth":{"kind":"user","mfa":false,"scopes":null},"limits":{"maxFrameBytes":1048576,"maxLimit":1000,"maxSnapshotRows":10000,"maxSubscriptions":100,"writeKeyRetentionSeconds":604800,"ratePerSecond":50,"rateBurst":200,"keyValues":10000,"keySetBytes":1048576,"connectionKeyValues":100000,"callLimitMs":10000,"maxCallsInFlight":16}}"#
+        r#"{"t":"ready","protocol":8,"seq":57,"schemaVersion":"4be1c0d9a2f37e6b18d5c4a09e7f2b61","session":"9f2c41d07a6be3184c55e0a2d7f1b936","resumed":true,"time":1765065600000,"user":{"id":"01JEXAMPLE0000000000000001","role":"member"},"auth":{"kind":"user","mfa":false,"scopes":null},"limits":{"maxFrameBytes":1048576,"maxLimit":1000,"maxSnapshotRows":10000,"maxSubscriptions":100,"writeKeyRetentionSeconds":604800,"ratePerSecond":50,"rateBurst":200,"keyValues":10000,"keySetBytes":1048576,"connectionKeyValues":100000,"callLimitMs":10000,"maxCallsInFlight":16,"maxChannels":64,"maxChannelBytes":16384}}"#
     );
     assert_eq!(serde_json::to_string(&ServerMessage::Pong).unwrap(), r#"{"t":"pong"}"#);
     let refusal = ServerMessage::Error {
@@ -198,7 +200,7 @@ async fn protocol_8_gets_ready_with_every_field() {
             "maxFrameBytes": 1_048_576, "maxLimit": 1000, "maxSnapshotRows": 10_000, "maxSubscriptions": 100,
             "writeKeyRetentionSeconds": 604_800, "ratePerSecond": 50, "rateBurst": 200,
             "keyValues": 10_000, "keySetBytes": 1_048_576, "connectionKeyValues": 100_000,
-            "callLimitMs": 10_000, "maxCallsInFlight": 16
+            "callLimitMs": 10_000, "maxCallsInFlight": 16, "maxChannels": 64, "maxChannelBytes": 16_384
         }),
     );
     let mut keys: Vec<&str> = ready.as_object().unwrap().keys().map(String::as_str).collect();
@@ -444,6 +446,15 @@ async fn ready_limits_have_the_call_keys() {
     assert_eq!(ready["t"], "ready", "{ready}");
     assert_eq!(ready["limits"]["callLimitMs"], 10_000, "{ready}");
     assert_eq!(ready["limits"]["maxCallsInFlight"], 16, "{ready}");
+}
+
+#[tokio::test]
+async fn ready_limits_have_the_channel_keys() {
+    let server = serve().await;
+    let ready = ready_of(&server, json!({"t": "hello", "protocol": PROTOCOL_VERSION, "token": token("alice")})).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    assert_eq!(ready["limits"]["maxChannels"], 64, "{ready}");
+    assert_eq!(ready["limits"]["maxChannelBytes"], 16_384, "{ready}");
 }
 
 #[tokio::test]

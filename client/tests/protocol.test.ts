@@ -116,6 +116,8 @@ describe('parseServerMessage', () => {
         rateBurst: 200,
         callLimitMs: 10_000,
         maxCallsInFlight: 16,
+        maxChannels: 64,
+        maxChannelBytes: 16_384,
     }
     const user = { id: testId('alice'), role: 'member' }
     const auth = { kind: 'user', mfa: false, scopes: null }
@@ -197,6 +199,41 @@ describe('parseServerMessage', () => {
             { t: 'callResult', id: 'c8', ok: 'no', value: 1 },
         ]) {
             expect(parseServerMessage(JSON.stringify(wrong)), JSON.stringify(wrong)).toBeNull()
+        }
+    })
+
+    it('reads the four channel frames, and refuses one that lacks a field or has a wrong type', () => {
+        const frames = [
+            { t: 'chready', id: 'h1' },
+            { t: 'chmsg', id: 'h1', data: { x: 120, y: 44 }, from: '01JF8YZ0A1B2C3D4E5F6G7H8J9', at: 1_797_465_600_000 },
+            { t: 'chmsg', id: 'h1', data: null, from: null, at: 5 },
+            { t: 'chgap', id: 'h1', dropped: 12 },
+            { t: 'chclosed', id: 'h1', code: 'not_allowed', message: 'the user can no longer read the board' },
+        ]
+        for (const frame of frames) {
+            expect(parseServerMessage(JSON.stringify(frame)), JSON.stringify(frame)).toEqual(frame)
+        }
+        for (const wrong of [
+            { t: 'chready' },
+            { t: 'chmsg', id: 'h1', from: null, at: 5 },
+            { t: 'chmsg', id: 'h1', data: 1, at: 5 },
+            { t: 'chmsg', id: 'h1', data: 1, from: 7, at: 5 },
+            { t: 'chmsg', id: 'h1', data: 1, from: null, at: '5' },
+            { t: 'chgap', id: 'h1' },
+            { t: 'chgap', id: 'h1', dropped: '1' },
+            { t: 'chclosed', id: 'h1', code: 'not_allowed' },
+            { t: 'chclosed', id: 'h1', code: 1, message: 'm' },
+        ]) {
+            expect(parseServerMessage(JSON.stringify(wrong)), JSON.stringify(wrong)).toBeNull()
+        }
+    })
+
+    it('reads the channel limits of a ready, and refuses a ready without them', () => {
+        expect(parseServerMessage(JSON.stringify(fullReady))).toEqual(fullReady)
+        for (const key of ['maxChannels', 'maxChannelBytes']) {
+            const { [key]: _removed, ...without } = limits as Record<string, unknown>
+            expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: without })), key).toBeNull()
+            expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, [key]: '1' } })), key).toBeNull()
         }
     })
 

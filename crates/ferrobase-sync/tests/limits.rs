@@ -185,7 +185,7 @@ async fn ready_tells_the_limits_of_the_server() {
             "maxFrameBytes": 4096, "maxLimit": 1000, "maxSnapshotRows": 25, "maxSubscriptions": 100,
             "writeKeyRetentionSeconds": 172_800, "ratePerSecond": 7, "rateBurst": 30,
             "keyValues": 10_000, "keySetBytes": 1_048_576, "connectionKeyValues": 100_000,
-            "callLimitMs": 10_000, "maxCallsInFlight": 16
+            "callLimitMs": 10_000, "maxCallsInFlight": 16, "maxChannels": 64, "maxChannelBytes": 16_384
         }),
     );
 }
@@ -900,4 +900,101 @@ async fn a_rate_limited_call_and_a_call_that_does_not_parse_get_an_error_with_th
         (Some("error"), Some("rate_limited"), Some("c3")),
         "{limited}"
     );
+}
+
+/// The three channel frames of a client, with the id `id`.
+fn channel_frames(id: &str) -> [Value; 3] {
+    [
+        json!({"t": "chsub", "id": id, "channel": "notes.cursors:a"}),
+        json!({"t": "chunsub", "id": id}),
+        json!({"t": "chpub", "id": id, "data": {"x": 1}}),
+    ]
+}
+
+#[tokio::test]
+async fn a_chsub_gets_unknown_channel_and_a_chpub_gets_not_subscribed_with_their_ids() {
+    let server = serve(Limits::default()).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    client.send(json!({"t": "chsub", "id": "h1", "channel": "notes.cursors:a"})).await;
+    let refused = client.next().await;
+    assert_eq!(
+        (refused["t"].as_str(), refused["code"].as_str(), refused["id"].as_str()),
+        (Some("error"), Some("unknown_channel"), Some("h1")),
+        "{refused}"
+    );
+    client.send(json!({"t": "chpub", "id": "h1", "data": null})).await;
+    let refused = client.next().await;
+    assert_eq!(
+        (refused["t"].as_str(), refused["code"].as_str(), refused["id"].as_str()),
+        (Some("error"), Some("not_subscribed"), Some("h1")),
+        "{refused}"
+    );
+    // A `chunsub` has no answer: the next frame is the `pong` of the probe.
+    client.send(json!({"t": "chunsub", "id": "h1"})).await;
+    client.send(json!({"t": "ping"})).await;
+    assert_eq!(client.next().await["t"], "pong");
+}
+
+#[tokio::test]
+async fn a_chunsub_is_free_of_the_rate_and_a_chsub_takes_a_token() {
+    // `hello` takes one token of 3. The bucket never refills.
+    let server = serve(Limits { rate_per_second: 0, rate_burst: 3, ..Limits::default() }).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    for _ in 0..10 {
+        client.send(json!({"t": "chunsub", "id": "h1"})).await;
+    }
+    client.send(json!({"t": "ping"})).await;
+    assert_eq!(client.next().await["t"], "pong");
+    for id in ["h1", "h2"] {
+        client.send(json!({"t": "chsub", "id": id, "channel": "notes.cursors"})).await;
+        assert_eq!(client.next().await["code"], "unknown_channel");
+    }
+    client.send(json!({"t": "chsub", "id": "h3", "channel": "notes.cursors"})).await;
+    let limited = client.next().await;
+    assert_eq!((limited["code"].as_str(), limited["id"].as_str()), (Some("rate_limited"), Some("h3")), "{limited}");
+}
+
+#[tokio::test]
+async fn a_channel_frame_with_an_id_that_is_too_long_or_has_a_control_character_is_invalid_message_and_is_not_echoed() {
+    let server = serve(Limits::default()).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    let long = "x".repeat(MAX_ID_BYTES + 1);
+    for bad in [long.as_str(), "h\n1", "h\u{1b}[31m", "h\u{2028}1", "h\u{2029}1"] {
+        for frame in channel_frames(bad) {
+            client.send(frame.clone()).await;
+            let answer = client.next().await;
+            assert_eq!((answer["code"].as_str(), answer.get("id")), (Some("invalid_message"), None), "{frame}: {answer}");
+        }
+    }
+    // The twin: an id of exactly 128 bytes passes and is echoed.
+    let fits = "y".repeat(MAX_ID_BYTES);
+    client.send(json!({"t": "chsub", "id": fits, "channel": "notes.cursors"})).await;
+    let answer = client.next().await;
+    assert_eq!((answer["code"].as_str(), answer["id"].as_str()), (Some("unknown_channel"), Some(fits.as_str())), "{answer}");
+}
+
+#[tokio::test]
+async fn a_channel_frame_before_hello_gets_not_ready_with_its_id() {
+    let server = serve(Limits::default()).await;
+    let mut raw = Client::connect_raw(server.port).await;
+    for frame in channel_frames("h1") {
+        raw.send(frame.clone()).await;
+        assert_eq!(raw.next().await, json!({"t": "error", "code": "not_ready", "message": "send hello first", "id": "h1"}), "{frame}");
+    }
+}
+
+#[tokio::test]
+async fn a_channel_frame_that_does_not_parse_gets_invalid_message_with_its_id() {
+    let server = serve(Limits::default()).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    for frame in [
+        json!({"t": "chpub", "id": "h1"}),
+        json!({"t": "chpub", "id": "h1", "data": 1, "other": 2}),
+        json!({"t": "chsub", "id": "h1"}),
+        json!({"t": "chunsub", "id": "h1", "channel": "a.b"}),
+    ] {
+        client.send(frame.clone()).await;
+        let answer = client.next().await;
+        assert_eq!((answer["code"].as_str(), answer["id"].as_str()), (Some("invalid_message"), Some("h1")), "{frame}: {answer}");
+    }
 }

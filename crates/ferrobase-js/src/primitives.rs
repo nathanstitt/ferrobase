@@ -50,6 +50,10 @@ pub(crate) enum CallScope {
         /// The caller of a route, when `ctx.db.transaction` began the transaction: each request of it acts for the
         /// caller (the text names the caller, and Rust uses this user). `None` for each other transaction.
         bound: Option<User>,
+        /// The publishes of `channels.publish` in the transaction (channel, key, data), in their order: they go to the
+        /// channel service after `TxReply::Committed`; a rollback and the drop of the scope drop them (ruling 6 of plan
+        /// 2d-2).
+        published: Vec<(String, Option<String>, Value)>,
     },
 }
 
@@ -198,6 +202,13 @@ enum Request {
         collection: CollectionName,
         /// The id of the row.
         id: RowId,
+    },
+    /// `channels.publish` (plan 2d-2, ruling 5): a message of server code to a channel of the package of the call.
+    Publish {
+        /// The text of the channel: `<package>.<name>`, then `:` and the key when the channel has one.
+        channel: String,
+        /// The data of the message.
+        data: Value,
     },
 }
 
@@ -545,6 +556,13 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
             collection: collection_of(&message, &name)?,
             id: RowId::from(text_of(&message, "id", &name)?),
         },
+        // `channels.publish`: the JS half sends the data as JSON text; Rust checks the channel, the key and the size
+        // again (`serve_publish`).
+        "publish" => Request::Publish {
+            channel: text_of(&message, "channel", &name)?.to_string(),
+            data: serde_json::from_str(text_of(&message, "data", &name)?)
+                .map_err(|cause| invalid(&name, &format!("the data is not JSON: {cause}")))?,
+        },
         _ => return Err(invalid(&name, "the request names no known operation")),
     };
     let addressed = match &request {
@@ -687,7 +705,10 @@ fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed, fresh:
             &name,
             "the global db has no place in a route: use ctx.db, which acts for the caller, or ctx.admin.db, which has full authority",
         )),
-        View::Admin => Ok(()),
+        View::Admin if route.admin => Ok(()),
+        // A function rule of a channel acts only for its user (ruling 12 of plan 2d-2), also with an admin view that the
+        // module kept from another call.
+        View::Admin => Err(unavailable(&name, "a rule of a channel acts for its user: it has no ctx.admin.db")),
         View::Route => {
             let Some(identity) = fresh.or(route.caller.as_ref()) else {
                 return Err(unavailable(
@@ -1022,6 +1043,13 @@ pub(crate) fn hook_request(
             refuse(unavailable(name, "a guard, a hook or a data step reads no secret: secrets.get works in a route, a job or an after run"))
         }
         (_, _, Request::Seed { .. }) => refuse(unavailable(name, "only the transaction of a seed can send a seed request")),
+        // A guard, a `before` hook, a `beforeCommit` hook and a data step run inside a write that can still roll back, and
+        // the lease cannot hold a message to its commit: a message must not tell about a write that rolled back (spec
+        // ruling 11).
+        (_, _, Request::Publish { .. }) => refuse(unavailable(
+            name,
+            "a guard, a before hook, a beforeCommit hook and a data step cannot publish: publish in an after hook, or in db.transaction",
+        )),
         (CallScope::Guard { .. } | CallScope::Hook, View::Global, _) => {
             refuse(unavailable(name, "db is not available in a guard or a hook: use ctx.db; the call holds the single writer"))
         }
@@ -1139,6 +1167,7 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
         Request::Seed { mark, collection, id } => {
             return Answer::Reply(serve_seed(outside, &name, view, in_transaction, (mark, collection, id)).await);
         }
+        Request::Publish { channel, data } => return Answer::Reply(serve_publish(scope, outside, &name, &channel, data)),
         request => request,
     };
     // The writes of a job run that take a key (plan 2, Task 2B): a record write outside a transaction and the begin of
@@ -1154,11 +1183,22 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
         (_, _, Request::Secret(_)) => TxReply::Failed(invalid(&name, "a request of tokens or codes was not served first")),
         (_, _, Request::PackageSecret { .. }) => TxReply::Failed(invalid(&name, "a request of a secret was not served first")),
         (_, _, Request::Seed { .. }) => TxReply::Failed(invalid(&name, "a seed request was not served first")),
+        (_, _, Request::Publish { .. }) => TxReply::Failed(invalid(&name, "a publish request was not served first")),
         (Some(tx), View::Transaction, Request::Data(request)) => on_handle(tx, request, outside).await,
         (Some(tx), View::Transaction, Request::Commit) => {
-            *scope = CallScope::Outside;
+            // B1: the scope holds the publishes of the transaction; they leave it with the scope, and go out only after
+            // the commit is done, so the hub sees the commit before the message. A failed commit drops them, and so does
+            // the drop of this future (the call ended).
+            let published = match std::mem::replace(scope, CallScope::Outside) {
+                CallScope::InTransaction { published, .. } => published,
+                _ => Vec::new(),
+            };
             let commit = transaction_key.map(|key| JobCommit { key, result: result.unwrap_or_else(|| "null".to_string()) });
-            on_handle(tx, TxRequest::Commit { key: commit }, outside).await
+            let reply = on_handle(tx, TxRequest::Commit { key: commit }, outside).await;
+            if matches!(reply, TxReply::Committed(_)) {
+                deliver_published(outside, published);
+            }
+            reply
         }
         (Some(tx), View::Transaction, Request::Rollback) => {
             *scope = CallScope::Outside;
@@ -1176,7 +1216,7 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
             };
             match begin(outside).await {
                 Ok(tx) => {
-                    *scope = CallScope::InTransaction { tx: Arc::new(tx), key: job_key, bound };
+                    *scope = CallScope::InTransaction { tx: Arc::new(tx), key: job_key, bound, published: Vec::new() };
                     TxReply::Done
                 }
                 Err(refusal) => TxReply::Failed(refusal),
@@ -1210,6 +1250,46 @@ async fn serve_seed(
         TxRequest::SeedOwned { package, env, collection, id }
     };
     on_handle(tx, request, outside).await
+}
+
+/// `channels.publish` (plan 2d-2, Task 6): the checks of `check_publish` on the table of the generation of the call, for
+/// the package of the request. Outside a transaction the message goes to the channel service at once. Inside
+/// `db.transaction` it waits in the scope, and the commit hands it on after `TxReply::Committed` (ruling 6): a rollback,
+/// a failed commit and the drop of the scope drop it. A transaction holds at most `AppChannels::queue_messages`
+/// publishes (ruling AG): one more is `rate_limited`. With no channel service: `unavailable_here`.
+fn serve_publish(scope: &mut CallScope, outside: &Outside, name: &str, channel: &str, data: Value) -> TxReply {
+    let Some(service) = outside.pool.channels() else {
+        return TxReply::Failed(unavailable(name, "no channel service is attached to this server"));
+    };
+    let (channel, key) =
+        match crate::channels::check_publish(&outside.registrations, &outside.package, channel, &data, service.max_message_bytes()) {
+            Ok(checked) => checked,
+            Err(refusal) => return TxReply::Failed(refusal),
+        };
+    match scope {
+        CallScope::InTransaction { published, .. } => {
+            let bound = service.queue_messages();
+            if published.len() >= bound {
+                let message = format!("{name}: one db.transaction holds at most {bound} publishes until its commit");
+                return TxReply::Failed(error("rate_limited", message));
+            }
+            published.push((channel, key, data));
+        }
+        _ => service.publish(&channel, key.as_deref(), data),
+    }
+    TxReply::Done
+}
+
+/// Hands the publishes of a transaction that committed to the channel service, in their order (ruling 6).
+fn deliver_published(outside: &Outside, published: Vec<(String, Option<String>, Value)>) {
+    if published.is_empty() {
+        return;
+    }
+    // `serve_publish` held them only with a service attached, and a pool does not lose its service.
+    let Some(service) = outside.pool.channels() else { return };
+    for (channel, key, data) in published {
+        service.publish(&channel, key.as_deref(), data);
+    }
 }
 
 /// What the key of a `db.transaction` of a job run holds at its begin.
@@ -1697,5 +1777,31 @@ mod tests {
         assert_eq!(hook_code("route"), "unavailable_here");
         assert_eq!(hook_code("admin"), "unavailable_here");
         assert_eq!(hook_code("ctx"), "capability_missing");
+    }
+
+    /// `channels.publish` in a guard, a `before` or `beforeCommit` hook (both are `CallScope::Hook`) and a data step is
+    /// `unavailable_here`: the lease cannot hold the message to the commit of the write. The twins: a KV read of the
+    /// hook and a `get` of the guard pass.
+    #[test]
+    fn a_publish_in_a_lease_is_refused() {
+        let package = PackageName::parse("notes").unwrap();
+        let access = Arc::new(PackageAccess::single(package.clone()));
+        let grants = PackageGrants::default();
+        let publish =
+            json!({ "view": "ctx", "op": "publish", "name": "channels.publish", "as": null, "channel": "notes.room", "data": "{}" })
+                .to_string();
+        let guard = CallScope::Guard { user: User::server(ferrobase_data::UserId::from("u"), "member".to_string()) };
+        for scope in &[CallScope::Hook, guard, CallScope::DataStep] {
+            let Err(refusal) = hook_request(scope, &publish, None, (&package, &access, &grants)) else {
+                panic!("a publish in a lease must be refused")
+            };
+            assert_eq!(serde_json::from_str::<Value>(&refusal).unwrap()["error"]["code"], "unavailable_here", "{refusal}");
+            assert!(refusal.contains("beforeCommit"), "{refusal}");
+        }
+        let read = json!({ "view": "ctx", "op": "kv", "name": "kv.get", "as": null, "kind": "get", "key": "a" }).to_string();
+        assert!(hook_request(&CallScope::Hook, &read, None, (&package, &access, &grants)).is_ok());
+        let get = json!({ "view": "ctx", "op": "get", "name": "db.get", "as": null, "collection": "notes/notes", "id": "a" }).to_string();
+        let guard = CallScope::Guard { user: User::server(ferrobase_data::UserId::from("u"), "member".to_string()) };
+        assert!(hook_request(&guard, &get, None, (&package, &access, &grants)).is_ok());
     }
 }

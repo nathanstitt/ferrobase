@@ -51,6 +51,9 @@ pub struct TestAuthenticator {
 /// The kind of a test token of an API token with the scope `read` only ([`TestAuthenticator::read_only_api_token`]).
 const READ_ONLY_API_TOKEN: &str = "api_token_read";
 
+/// The kind of a test token of an API token with the scope `write` only ([`TestAuthenticator::write_only_api_token`]).
+const WRITE_ONLY_API_TOKEN: &str = "api_token_write";
+
 /// What a test changed in a [`TestAuthenticator`].
 #[derive(Debug, Default)]
 struct AuthState {
@@ -81,6 +84,12 @@ impl TestAuthenticator {
     #[must_use]
     pub fn read_only_api_token(user: &str, token: &str) -> String {
         format!("test:{user}:{READ_ONLY_API_TOKEN}:0:{token}")
+    }
+
+    /// The API token `token` of `user` with the scope `write` only.
+    #[must_use]
+    pub fn write_only_api_token(user: &str, token: &str) -> String {
+        format!("test:{user}:{WRITE_ONLY_API_TOKEN}:0:{token}")
     }
 
     /// Sets the database whose `users` rows give the roles. It holds the database weakly, so a restart can close it.
@@ -124,16 +133,17 @@ impl TestAuthenticator {
         self.state().issued.clone()
     }
 
-    /// The parts of a token: the user, the kind, the MFA state, and true for an API token with the scope `write`.
-    fn parse(token: &str) -> Option<(&str, SessionKind, bool, bool)> {
+    /// The parts of a token: the user, the kind, the MFA state, and the scopes `read` and `write` of an API token.
+    fn parse(token: &str) -> Option<(&str, SessionKind, bool, (bool, bool))> {
         let mut parts = token.strip_prefix("test:")?.split(':');
         let user = parts.next()?;
-        let Some(kind) = parts.next() else { return Some((user, SessionKind::User, false, true)) };
-        let (kind, write) = match kind {
-            "user" => (SessionKind::User, true),
-            "api_token" => (SessionKind::ApiToken, true),
-            READ_ONLY_API_TOKEN => (SessionKind::ApiToken, false),
-            "impersonation" => (SessionKind::Impersonation, true),
+        let Some(kind) = parts.next() else { return Some((user, SessionKind::User, false, (true, true))) };
+        let (kind, scopes) = match kind {
+            "user" => (SessionKind::User, (true, true)),
+            "api_token" => (SessionKind::ApiToken, (true, true)),
+            READ_ONLY_API_TOKEN => (SessionKind::ApiToken, (true, false)),
+            WRITE_ONLY_API_TOKEN => (SessionKind::ApiToken, (false, true)),
+            "impersonation" => (SessionKind::Impersonation, (true, true)),
             _ => return None,
         };
         let mfa = match parts.next()? {
@@ -142,7 +152,7 @@ impl TestAuthenticator {
             _ => return None,
         };
         let _session = parts.next()?;
-        parts.next().is_none().then_some((user, kind, mfa, write))
+        parts.next().is_none().then_some((user, kind, mfa, scopes))
     }
 
     /// The role of `user` in `users`, read as `hello`'s old path reads it; `None` with no row.
@@ -166,7 +176,7 @@ impl Authenticator for TestAuthenticator {
         if let Some(refusal) = self.state().refusals.get(token) {
             return Err(refusal.clone());
         }
-        let Some((user, kind, mfa, write)) = TestAuthenticator::parse(token) else { return Err(AuthRefusal::InvalidToken) };
+        let Some((user, kind, mfa, (read, write))) = TestAuthenticator::parse(token) else { return Err(AuthRefusal::InvalidToken) };
         if self.state().ended.contains(token) {
             return Err(AuthRefusal::SessionEnded);
         }
@@ -175,7 +185,7 @@ impl Authenticator for TestAuthenticator {
             return Err(AuthRefusal::UserDisabled);
         }
         let (scopes, binding) = match kind {
-            SessionKind::ApiToken => (Some(Scopes { read: true, write, admin: false }), Binding::ApiToken(token.to_string())),
+            SessionKind::ApiToken => (Some(Scopes { read, write, admin: false }), Binding::ApiToken(token.to_string())),
             SessionKind::User | SessionKind::Impersonation => (None, Binding::Session(token.to_string())),
         };
         // The sync tests have no auth guard, so a test identity carries no commit mark (a marked write needs the guard),
@@ -1422,6 +1432,170 @@ pub async fn start_with_calls(schema_json: &str, calls: Arc<dyn crate::calls::Ca
     server
 }
 
+/// One run of a function rule that a [`FakeChannels`] saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeDecision {
+    /// The channel, with no key.
+    pub channel: String,
+    /// The key of the subscription.
+    pub key: Option<String>,
+    /// The rule that ran.
+    pub rule: crate::channels::RuleUse,
+    /// The id of the user.
+    pub user: String,
+}
+
+/// The record of a [`FakeChannels`].
+#[derive(Default)]
+struct FakeChannelState {
+    defs: BTreeMap<String, crate::channels::ChannelDef>,
+    answers: BTreeMap<String, Result<bool, crate::protocol::ErrorBody>>,
+    gates: BTreeMap<String, Gate>,
+    decisions: Vec<FakeDecision>,
+    panics: BTreeMap<String, FakePanic>,
+}
+
+/// Where a function rule of a [`FakeChannels`] panics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FakePanic {
+    /// In the call of `decide`, before it returns a future.
+    AtCall,
+    /// In the future of the run.
+    InRun,
+}
+
+/// The counts of the runs of a [`FakeChannels`] that ended: (settled, completed). A run settles when its future is dropped,
+/// at its end or at a cancel; it completes only when it returned its answer.
+type RunCounts = Arc<tokio::sync::watch::Sender<(usize, usize)>>;
+
+/// Counts the end of one run in [`RunCounts`] when it is dropped.
+struct RunEnd {
+    counts: RunCounts,
+    completed: bool,
+}
+
+impl Drop for RunEnd {
+    fn drop(&mut self) {
+        let completed = self.completed;
+        self.counts.send_modify(|(settled, done)| {
+            *settled += 1;
+            if completed {
+                *done += 1;
+            }
+        });
+    }
+}
+
+/// A channel service for tests: channel definitions by name, and for each function rule a fixed answer and an optional
+/// [`Gate`]. It records each run of a function rule, without the binding.
+#[derive(Default)]
+pub struct FakeChannels {
+    state: Mutex<FakeChannelState>,
+    runs: RunCounts,
+}
+
+impl FakeChannels {
+    /// A service with no channel.
+    #[must_use]
+    pub fn new() -> Arc<FakeChannels> {
+        Arc::new(FakeChannels::default())
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, FakeChannelState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Adds the channel `def` (by its name), in place of a channel of the same name.
+    pub fn define(&self, def: crate::channels::ChannelDef) {
+        self.state().defs.insert(def.name.clone(), def);
+    }
+
+    /// Takes the channel `name` away.
+    pub fn remove(&self, name: &str) {
+        self.state().defs.remove(name);
+    }
+
+    /// The answer of each run of the function rule of the channel `name`. With none, a run answers `unknown_channel`.
+    pub fn answer(&self, name: &str, answer: Result<bool, crate::protocol::ErrorBody>) {
+        self.state().answers.insert(name.to_string(), answer);
+    }
+
+    /// The function rule of the channel `name` panics at `place`, after the run is recorded.
+    pub fn panic(&self, name: &str, place: FakePanic) {
+        self.state().panics.insert(name.to_string(), place);
+    }
+
+    /// The gate of the function rules of the channel `name`: a run waits at it, after it is recorded.
+    #[must_use]
+    pub fn gate(&self, name: &str) -> Gate {
+        self.state().gates.entry(name.to_string()).or_insert_with(Gate::new).clone()
+    }
+
+    /// Each run of a function rule, in order.
+    #[must_use]
+    pub fn decisions(&self) -> Vec<FakeDecision> {
+        self.state().decisions.clone()
+    }
+
+    /// The runs that returned their answer (a cancelled run does not count).
+    #[must_use]
+    pub fn completed(&self) -> usize {
+        self.runs.borrow().1
+    }
+
+    /// Waits until `n` runs have ended, by their answer or by a cancel (with `HANG_GUARD` as the limit of a hang).
+    ///
+    /// # Panics
+    ///
+    /// When they do not end within `HANG_GUARD`.
+    pub async fn wait_settled(&self, n: usize) {
+        let mut runs = self.runs.subscribe();
+        let waiting = runs.wait_for(|(settled, _)| *settled >= n);
+        if tokio::time::timeout(HANG_GUARD, waiting).await.is_err() {
+            panic!("{n} runs of a function rule did not end");
+        }
+    }
+}
+
+impl crate::channels::ChannelService for FakeChannels {
+    fn channel(&self, name: &str) -> Option<crate::channels::ChannelDef> {
+        self.state().defs.get(name).cloned()
+    }
+
+    fn decide(&self, request: crate::channels::RuleRequest) -> crate::channels::RuleFuture {
+        let (gate, answer, panics) = {
+            let mut state = self.state();
+            state.decisions.push(FakeDecision {
+                channel: request.channel.clone(),
+                key: request.key.clone(),
+                rule: request.rule,
+                user: request.user.id.as_str().to_string(),
+            });
+            let channel = &request.channel;
+            (state.gates.get(channel).cloned(), state.answers.get(channel).cloned(), state.panics.get(channel).copied())
+        };
+        assert_ne!(panics, Some(FakePanic::AtCall), "the fake rule panics at the call");
+        let end = RunEnd { counts: self.runs.clone(), completed: false };
+        Box::pin(async move {
+            // The whole guard moves into the future, so that its drop is the drop of the future.
+            let mut end = end;
+            if let Some(gate) = gate {
+                gate.pass().await;
+            }
+            assert_ne!(panics, Some(FakePanic::InRun), "the fake rule panics in its run");
+            end.completed = true;
+            answer.unwrap_or_else(|| Err(crate::protocol::ErrorBody::new("unknown_channel", "the fake has no answer".into())))
+        })
+    }
+}
+
+/// Like `start`, with `service` as the channel service of the hub.
+pub async fn start_with_channels(schema_json: &str, service: Arc<dyn crate::channels::ChannelService>) -> TestServer {
+    let server = start(schema_json).await;
+    server.hub.attach_channels(service);
+    server
+}
+
 /// Like `start`, with the writer's clock `clock` and the tombstone retention `tombstone_retention`, for a
 /// test of the trim. [`TestServer::restart`] opens the database again with the same settings.
 pub async fn start_with_clock(schema_json: &str, clock: TestClock, tombstone_retention: Duration) -> TestServer {
@@ -1579,6 +1753,8 @@ async fn start_with_options(
         .unwrap();
     let database = Arc::new(database);
     hub.attach(database.clone(), schema_version.to_string());
+    // The hub's channels read the clock of the writer: a `TestClock` drives the `at` of `chmsg` and the publish buckets.
+    hub.attach_clock(clock.clone());
     let authenticator = authenticate(&hub, &database);
     let (port, serve, current) = listen(&hub).await;
     let reopen = Some(Reopen { parts: parts.to_vec(), limits: hub.limits.clone(), clock, tombstone_retention, code: None });
@@ -1639,6 +1815,7 @@ impl TestServer {
         };
         let database = Arc::new(Database::open(&self._dir.path().join("data"), test_schema(&reopen.parts), options).unwrap());
         hub.attach(database.clone(), schema_version);
+        hub.attach_clock(reopen.clock.clone());
         if let Some(code) = &reopen.code {
             hub.attach_server_code(code.clone());
         }
@@ -2076,6 +2253,28 @@ impl Client {
     pub async fn next_ping(&mut self) -> Value {
         self.send(json!({"t": "ping"})).await;
         self.next().await
+    }
+
+    /// The next message, or `None` for a WebSocket ping of the server (the client library answers it with a pong). Panics
+    /// when the socket closes, or when nothing comes within `HANG_GUARD` (a hang).
+    pub async fn next_or_server_ping(&mut self) -> Option<Value> {
+        if let Some(message) = self.backlog.pop_front() {
+            return Some(message);
+        }
+        let end = tokio::time::Instant::now() + HANG_GUARD;
+        loop {
+            let frame = tokio::time::timeout_at(end, self.socket.next())
+                .await
+                .expect("no frame within the hang guard")
+                .expect("the socket closed")
+                .unwrap();
+            match frame {
+                Message::Text(text) => return Some(serde_json::from_str(text.as_str()).unwrap()),
+                Message::Ping(_) => return None,
+                Message::Pong(_) => {}
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
     }
 
     /// Reads WebSocket frames for `wait` and drops them: the client library answers a ping of the server

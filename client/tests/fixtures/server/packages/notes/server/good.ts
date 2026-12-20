@@ -28,6 +28,7 @@ import {
     type Where,
     authorize,
     can,
+    channels,
     cron,
     db,
     hooks,
@@ -246,6 +247,22 @@ export const rpcShape: NoteRpc = {
 }
 export const rpcName: 'notes.addNote' = addNote.name
 export const noName: 'notes.noResult' = noResult.name
+
+// Channels with each rule kind: a row rule, a text rule and function rules, which read the user, the key and `ctx.db`.
+channels.define('notes.cursors', {
+    subscribe: { row: 'notes/notes', can: 'read' },
+    publish: { row: 'notes/notes', can: 'update' },
+    maxBytes: 2048,
+    publishPerSecond: 20,
+})
+channels.define('notes.news', { subscribe: 'signedIn' })
+channels.define('notes.room', {
+    subscribe: async (ctx) => ctx.key !== null && (await ctx.db.get('notes/notes', ctx.key)) !== null,
+    publish: (ctx) => ctx.user.role === 'admin',
+})
+export async function announce(): Promise<void> {
+    await channels.publish('notes.news', { kind: 'reset' })
+}
 
 // A data step of a migration: `sql` only, with the package and the migration.
 export const step = {

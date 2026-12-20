@@ -56,6 +56,7 @@ import {
 } from './queue.ts'
 import type { QueueScope, QueueStorage, StoredMutation } from './queue-storage.ts'
 import type { UnknownRpc } from './rpc.ts'
+import { type ChannelHandle, type ChannelHandlers, createChannels } from './channel.ts'
 import type { Auth } from './auth/index.ts'
 import { type AuthLink, authLinkOf, type TokenReason } from './auth/link.ts'
 
@@ -255,6 +256,13 @@ export interface Connection<R extends UnknownRpc = UnknownRpc> {
      * when the function wrote before it failed.
      */
     call<N extends keyof R & string>(name: N, args: R[N]['args']): Promise<R[N]['result']>
+    /**
+     * Subscribes to the channel `name` (`<package>.<name>`) with `key`, or with no key when it is null (protocol 8, 2d spec
+     * section 9). The `chsub` goes through the paced send queue, and after each reconnect it goes again with a new id: a
+     * reconnect replays no message. A refusal of the server or a `chclosed` calls `onClose` once and ends the handle. On a
+     * connection that is closed for good, `onClose` gets the error after the call returns, and nothing is sent.
+     */
+    channel(name: string, key: string | null, handlers: ChannelHandlers): ChannelHandle
     /**
      * Subscribes to the rows of a collection that `query` selects; the result ends the subscription. On a connection
      * that is closed for good (`close()`, or a refusal of the server) it fails at once: `onError` gets the error
@@ -803,6 +811,20 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     // The loaded and adopted writes with no answer yet, by key.
     const restoredByKey = new Map<string, RestoredWrite>()
     const restoredListeners = new Set<(write: RestoredWrite) => void>()
+    // The channel handles of the app (protocol 8). Their `chsub` and `chpub` frames take a token of the send queue; a
+    // `chunsub` takes none, as an `unsub`. They need no load of the queue's store: they carry no rows.
+    const channels = createChannels({
+        ready: () => isReady && socket !== null,
+        newId,
+        sendPaced: (prepare) => sendPaced({ prepare }),
+        sendNow: (text) => socket?.send(text),
+        tooLarge: (text) => tooLarge(text),
+        frameTooLarge: (what) => frameTooLarge(what),
+        callHandler: (run) => {
+            callHandler(run)
+        },
+        afterRateRetry: (then) => afterRateRetry(then),
+    })
 
     function newId(prefix: string): string {
         return `${prefix}${nextId++}`
@@ -2276,6 +2298,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         clearOutbox()
         rejectTokenRequests()
         rejectCalls()
+        channels.socketClosed()
         if (code === 4001) {
             failPermanently(new FerrobaseError('unsupported_protocol', 'The server closed the connection: it does not serve this protocol version'))
             return
@@ -2589,6 +2612,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 if (loaded) {
                     sendSubscriptions()
                 }
+                // A reconnect replays no message (2d spec 9.3): each channel handle subscribes again, with a new id.
+                channels.socketReady()
                 for (const listener of [...readyListeners]) {
                     callHandler(() => listener(resumed))
                 }
@@ -2789,6 +2814,18 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 }
                 break
             }
+            case 'chready':
+                channels.chready(message.id)
+                break
+            case 'chmsg':
+                channels.chmsg(message.id, { data: message.data, from: message.from, at: message.at })
+                break
+            case 'chgap':
+                channels.chgap(message.id, message.dropped)
+                break
+            case 'chclosed':
+                channels.chclosed(message.id, new FerrobaseError(message.code, message.message))
+                break
             case 'token': {
                 const request = tokenRequests.get(message.id)
                 tokenRequests.delete(message.id)
@@ -2853,6 +2890,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             }
         }
         keys.fail(error)
+        channels.endAll(error)
         const failedAggs = [...aggs.values()]
         aggs.clear()
         aggByWireId.clear()
@@ -2916,6 +2954,10 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         if (tokenRequest !== undefined && message.id !== undefined) {
             tokenRequests.delete(message.id)
             tokenRequest.reject(error)
+            return
+        }
+        // A refusal of a `chsub` or a `chpub`, with the id of the channel subscription.
+        if (message.id !== undefined && channels.error(message.id, error)) {
             return
         }
         const agg = message.id === undefined ? undefined : aggByWireId.get(message.id)
@@ -3123,6 +3165,15 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 })
             })
         },
+        // Closed for good (by the server's refusal, or by the app): no socket will ever carry it. `onClose` gets the error
+        // after the call returns (see `failLater`), as a subscription does.
+        channel: entered((name: string, key: string | null, handlers: ChannelHandlers): ChannelHandle => {
+            const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null)
+            if (failure !== null) {
+                return channels.failed(handlers, failure, later)
+            }
+            return channels.open(name, key, handlers)
+        }),
         get user() {
             return readyUser
         },
@@ -3390,6 +3441,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             }
         }
         keys.fail(ended)
+        channels.endAll(new FerrobaseError('closed', 'The connection was closed'))
         for (const listener of [...closeListeners]) {
             callHandler(listener)
         }

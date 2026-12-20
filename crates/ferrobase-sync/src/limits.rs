@@ -72,6 +72,31 @@ pub const MAX_CALLS_IN_FLIGHT: usize = 16;
 /// The longest time that a server function runs by default (`serverCode.callLimitMs`): 10 seconds.
 pub const CALL_LIMIT: Duration = Duration::from_secs(10);
 
+/// The most channel subscriptions of one connection (`channels.maxSubscriptions`). A `chsub` beyond it gets
+/// `too_many_channels`.
+pub const MAX_CHANNELS: usize = 64;
+
+/// The largest message that a client can publish to a channel by default (`channels.maxBytes`): 16 KiB. A larger
+/// `data` gets `message_too_large`.
+pub const CHANNEL_MESSAGE_BYTES: usize = 16_384;
+
+/// The highest value that `channels.maxBytes` can take: 64 KiB.
+pub const MAX_CHANNEL_MESSAGE_BYTES: usize = 65_536;
+
+/// The messages that a client can publish to one channel subscription in each second by default
+/// (`channels.publishPerSecond`).
+pub const CHANNEL_PUBLISH_PER_SECOND: u32 = 10;
+
+/// The highest value that `channels.publishPerSecond` can take.
+pub const MAX_CHANNEL_PUBLISH_PER_SECOND: u32 = 50;
+
+/// The messages that the queue of one connection holds for its channel subscriptions (`channels.queueMessages`).
+/// When it is full, the oldest messages are dropped and a `chgap` tells the count.
+pub const CHANNEL_QUEUE: usize = 256;
+
+/// The longest key of a channel subscription, in bytes: the text after the `:` of a `chsub`.
+pub const MAX_CHANNEL_KEY_BYTES: usize = 128;
+
 /// What a hub bounds. `Limits::default()` has the values of the spec; the binary changes the two
 /// connection limits, and with hidden test flags the keepalive times and the aggregate interval; only
 /// tests change the others.
@@ -141,6 +166,14 @@ pub struct Limits {
     pub max_calls_in_flight: usize,
     /// The longest time that a server function runs ([`CALL_LIMIT`]); `ready` tells it as `callLimitMs`.
     pub call_limit: Duration,
+    /// The most channel subscriptions of one connection ([`MAX_CHANNELS`]); `ready` tells it as `maxChannels`.
+    pub max_channels: usize,
+    /// The largest message that a client can publish ([`CHANNEL_MESSAGE_BYTES`]); `ready` tells it as `maxChannelBytes`.
+    pub channel_message_bytes: usize,
+    /// The messages that a client can publish to one channel subscription in each second ([`CHANNEL_PUBLISH_PER_SECOND`]).
+    pub channel_publish_per_second: u32,
+    /// The messages that the queue of one connection holds for its channels ([`CHANNEL_QUEUE`]).
+    pub channel_queue: usize,
 }
 
 impl Default for Limits {
@@ -172,6 +205,10 @@ impl Default for Limits {
             search_ops: ferrobase_data::MAX_SEARCH_OPS,
             max_calls_in_flight: MAX_CALLS_IN_FLIGHT,
             call_limit: CALL_LIMIT,
+            max_channels: MAX_CHANNELS,
+            channel_message_bytes: CHANNEL_MESSAGE_BYTES,
+            channel_publish_per_second: CHANNEL_PUBLISH_PER_SECOND,
+            channel_queue: CHANNEL_QUEUE,
         }
     }
 }

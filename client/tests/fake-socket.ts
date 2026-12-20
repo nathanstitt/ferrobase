@@ -135,6 +135,8 @@ export const LIMITS = {
     rateBurst: 200,
     callLimitMs: 10_000,
     maxCallsInFlight: 16,
+    maxChannels: 64,
+    maxChannelBytes: 16_384,
 }
 
 /** The server's clock in the `ready` of `ready()` (ms since the Unix epoch). */

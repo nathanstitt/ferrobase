@@ -26,6 +26,9 @@ export {
     SESSION_CHANGED_JITTER_MS,
     STORAGE_RETRY_ATTEMPTS,
 } from './connection.ts'
+// Channels (protocol 8, sync 2d spec section 9): `connection.channel()`.
+export { MAX_CHANNEL_MESSAGE_BYTES, PUBLISH_ERROR_CODES } from './channel.ts'
+export type { ChannelHandle, ChannelHandlers, ChannelMessage } from './channel.ts'
 export type { AggregateHandlers, AggregateQuery, ConnectBase, Connection, ConnectionStatus, ConnectOptions, TokenSource, KeyHandlers, KeyQuery, KeyRows, KeySubscription, SubscriptionHandlers, SubscriptionQuery, WindowEnd, WriteOptions } from './connection.ts'
 // The offline write queue (sync 2c spec, section 6). The SQL adapter for native is `@ferrobase/client/sqlite-queue`, so
 // that this entry loads no SQLite binding.

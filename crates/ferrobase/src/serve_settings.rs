@@ -88,6 +88,7 @@ pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registr
         .chain(listener_settings::KEYS)
         .chain(crate::seed_settings::KEYS)
         .chain(crate::npm_settings::KEYS)
+        .chain(&crate::channel_settings::KEYS)
         .copied()
         .chain(AuthSettings::key_specs())
         .chain(extra);
@@ -122,6 +123,7 @@ pub fn dev_registry() -> Result<Registry, ConfigError> {
             .chain(PushSettings::KEYS)
             .chain(TlsSettings::KEYS)
             .chain(crate::npm_settings::KEYS)
+            .chain(&crate::channel_settings::KEYS)
             .map(|spec| spec.key),
     );
     Ok(registry)
@@ -152,7 +154,8 @@ impl ServeGiven {
             (self.wal_ceiling_mb.is_some(), "storage.walCeilingMb"),
             (self.rpc_max_in_flight.is_some(), "rpc.maxInFlight"),
         ];
-        given.into_iter().filter_map(|(is_given, key)| is_given.then_some(key)).collect()
+        let serve = given.into_iter().filter_map(|(is_given, key)| is_given.then_some(key));
+        serve.chain(self.channels.given_keys()).collect()
     }
 }
 
@@ -208,6 +211,8 @@ pub struct ServeGiven {
     pub wal_ceiling_mb: Option<u64>,
     /// `--rpc-max-in-flight`.
     pub rpc_max_in_flight: Option<u32>,
+    /// The flags of the keys `channels.*`.
+    pub channels: crate::channel_settings::ChannelFlags,
 }
 
 /// The values of the keys of [`SERVE_KEYS`].
@@ -231,6 +236,8 @@ pub struct ServeValues {
     pub storage: StorageSettings,
     /// `rpc.maxInFlight`.
     pub max_calls_in_flight: usize,
+    /// The keys `channels.*`.
+    pub channels: crate::channel_settings::ChannelSettings,
 }
 
 /// The one text of a value that the layers give, or an error that names the key and the source.
@@ -329,6 +336,7 @@ pub fn resolve(given: &ServeGiven, layers: &Layers, registry: &Registry) -> anyh
         retention: Retention { tombstones: days(tombstone_days), write_keys: days(write_key_days) },
         storage: storage_settings(wal_mb),
         max_calls_in_flight: usize::try_from(max_calls).with_context(|| "the setting rpc.maxInFlight does not fit this machine")?,
+        channels: crate::channel_settings::ChannelSettings::resolve(&given.channels, layers, registry)?,
     })
 }
 
@@ -363,7 +371,11 @@ fn origins(given: &ServeGiven, layers: &Layers, registry: &Registry) -> anyhow::
 /// The named flag of each key that has one, by key, for the messages of the layers.
 fn flag_names() -> BTreeMap<String, String> {
     let serve = SERVE_FLAGS.iter().map(|(key, flag)| ((*key).to_string(), (*flag).to_string()));
-    serve.chain(AuthSettings::flag_names()).chain(ServerCodeSettings::flag_names()).collect()
+    serve
+        .chain(AuthSettings::flag_names())
+        .chain(ServerCodeSettings::flag_names())
+        .chain(crate::channel_settings::ChannelSettings::flag_names())
+        .collect()
 }
 
 /// The layers of one start: the flags of `start`, the process env, the `.env` file, the configuration file and the

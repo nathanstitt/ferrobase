@@ -1739,6 +1739,25 @@ fn functions(&self) -> Vec<RustFunction> {
 - **The call limit.** A Rust function runs as a tokio task under `--call-limit-ms`. At the limit the server drops the future at its next `.await`. The writes that committed stay, and the answer is `timeout` with their `seq`. A handler that blocks a thread without an `.await` is not stopped. Do blocking work in `tokio::task::spawn_blocking`. `AdminDb::write` and `AdminDb::read` already do.
 - **The types.** The TypeScript text is not checked against the Rust types: check both by hand. `ferrobase types` writes the functions of a required Rust peer into the `ferrobase-rpc.ts` of the packages that name it as a peer.
 
+**Channels.** A Rust package defines channels, as a JS package does with `channels.define` (see "Channels" in "Sync protocol"). The package returns them from `RustPackage::channels`. The default is no channel. A `RustChannel` has a short `name` (the full name is `<package>.<name>`), a `subscribe` rule, an optional `publish` rule (`None`: no client can publish), and optional `max_bytes` (1 to 65,536) and `publish_per_second` (1 to 50). `None` for a bound takes the setting.
+
+```rust
+fn channels(&self) -> Vec<RustChannel> {
+    vec![RustChannel {
+        name: "notes",
+        subscribe: RustChannelRule::Row { collection: "crm/notes", can: RowCan::Read },
+        publish: Some(RustChannelRule::SignedIn),
+        max_bytes: Some(2048),
+        publish_per_second: None,
+    }]
+}
+```
+
+- **`RustChannelRule`** is `SignedIn`, `Row { collection, can }` (`RowCan::Read` or `RowCan::Update`) or `Function(handler)`. Each has the meaning and the checks of the JS rule. A row rule is checked again after commits, as in JS.
+- **A function rule** gets a `RustRuleCall`: `user()`, `key()`, `db()` (a `CallerDb` that acts for the user, as `RustCall::db()`) and `setting(key)`. It gets no `PackageContext` and no handle with full authority, as a JS rule has no `admin`. It runs as a tokio task under `--call-limit-ms`. `Ok(true)` passes. `Ok(false)`, an `Err`, a panic and a run past the limit refuse, with a log line. A rule whose `db()` check finds the user gone refuses. Do blocking work in `tokio::task::spawn_blocking`.
+- **The start checks** are those of `channels.define`: `channel_name_taken`, `channel_name_package`, and `registration` for a bad name, a bad bound or a row collection that does not exist. A row collection of a package that is not a peer is `collection_not_a_peer`. A failed check stops the start of the package. A channel of an inactive package is `unknown_channel`.
+- **Publish.** `PackageContext::channels()` gives a `PackageChannels` handle (`None` when the binary gave no hub). `publish(channel, key, data)` takes the full name of a channel of the package and sends the message at once, with `from: null`. Its errors are those of `channels.publish` of JS: `unknown_channel`, `channel_name_package` (a channel of another package, whether it exists or not), `invalid_channel_key` and `message_too_large`. A Rust package has no transaction open across an `.await`, so it does not hold a message for a commit. To publish about a write, call `publish` after `PackageDb::write` returns: the write has committed then, and a subscriber gets the `commit` frame of the write before the message.
+
 A Rust package gets a narrow handle to the server pool. The handle cannot replace the stores of the pool.
 
 **Data handles.** `PackageContext` gives a Rust package these handles. Each is `None` when the binary gave no parts.
@@ -3726,7 +3745,7 @@ The tests do not order from the real Let's Encrypt, validate from the internet (
 
 The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol). Spec 2a shows `where` in the old form; [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format) gives the form of version 3.
 
-The protocol version is 8. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. In version 4 `expand` is a prefetch: `delta`, `keyed` and `change` can carry `expanded`, the frame `cap` and the field `change.path` are gone, and the client keeps related rows live (see "Related rows"). Version 5 reads each `where` with three values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null (see "Rules and null"). Version 6 adds full-text search: the `search` of `sub`, the key `_snippets` of a row, the `ignored` of `snapshot`, the code `invalid_search` and the limit `search` of `too_many_rows`. Version 6 also adds `ready.time`, the server's clock in milliseconds (the offline queue reads it). Version 7 adds three fields to `hello`: `schemaVersion` (the schema version that the client was built for), `build` (the web build id, or the native update id) and `platform` (`web`, `ios` or `android`). It removes `bundleId`. The server closes a socket with 4005 (`generation_changed`) when a given `schemaVersion` or `build` is not the current one (see "Packages: operations"). Version 8 adds server functions that a client calls by name: the frames `call` and `callResult`, the field `seq` of an error in a `callResult`, and the keys `callLimitMs` and `maxCallsInFlight` of `ready.limits` (see "Calls of server functions" below). The server refuses a `hello` with protocol 1 to 7: it sends `unsupported_protocol` ("this server speaks protocol 8 to 8; the client sent protocol 7") and closes the socket with 4001. Upgrade the server and the clients together.
+The protocol version is 8. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. In version 4 `expand` is a prefetch: `delta`, `keyed` and `change` can carry `expanded`, the frame `cap` and the field `change.path` are gone, and the client keeps related rows live (see "Related rows"). Version 5 reads each `where` with three values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null (see "Rules and null"). Version 6 adds full-text search: the `search` of `sub`, the key `_snippets` of a row, the `ignored` of `snapshot`, the code `invalid_search` and the limit `search` of `too_many_rows`. Version 6 also adds `ready.time`, the server's clock in milliseconds (the offline queue reads it). Version 7 adds three fields to `hello`: `schemaVersion` (the schema version that the client was built for), `build` (the web build id, or the native update id) and `platform` (`web`, `ios` or `android`). It removes `bundleId`. The server closes a socket with 4005 (`generation_changed`) when a given `schemaVersion` or `build` is not the current one (see "Packages: operations"). Version 8 adds server functions that a client calls by name: the frames `call` and `callResult`, the field `seq` of an error in a `callResult`, and the keys `callLimitMs` and `maxCallsInFlight` of `ready.limits` (see "Calls of server functions" below). Version 8 also adds channels: the frames `chsub`, `chunsub`, `chpub`, `chready`, `chmsg`, `chgap` and `chclosed`, and the keys `maxChannels` and `maxChannelBytes` of `ready.limits` (see "Channels" below). The server refuses a `hello` with protocol 1 to 7: it sends `unsupported_protocol` ("this server speaks protocol 8 to 8; the client sent protocol 7") and closes the socket with 4001. Upgrade the server and the clients together.
 
 Upgrade notes for a wrapper of a client `Connection`:
 
@@ -3744,6 +3763,9 @@ The compiled schema has `formatVersion` 6. Format 6 adds the field type `file` (
 | `agg` | Asks for a live aggregate: `id`, `collection`, `where` (a condition, or `null`), `groupBy`, `measures` |
 | `write` | A batch of operations: `id`, `key` (the write key), `ops` |
 | `call` | Calls a server function: `id`, `name` (`<package>.<name>`), `args` (any JSON value; required, and `null` is a value) |
+| `chsub` | Subscribes to a channel: `id` (in the id space of `sub` and `agg`), `channel` (`<package>.<name>` or `<package>.<name>:<key>`) |
+| `chunsub` | Ends a channel subscription: `id`. It has no answer, and it takes no token of the rate |
+| `chpub` | Publishes to the channel of a live channel subscription: `id`, `data` (any JSON value; `null` is a value). It has no answer when the server accepts it |
 | `ping` | Asks for a `pong` |
 
 | Server to client | What it says |
@@ -3756,7 +3778,11 @@ The compiled schema has `formatVersion` 6. Format 6 adds the field type `file` (
 | `aggSnapshot`, `aggChange` | The groups of an aggregate at `seq`; then the groups that changed (`upserts`) and the keys that left (`deletes`) |
 | `writeResult` | `ok` with `seq`, or `error` |
 | `callResult` | The answer to a `call`: `id`, `ok`. With `ok` true: `value`, and `seq` when the call committed a write. With `ok` false: `error`, with the field `seq` when a write of the call stayed committed |
-| `error`, `pong` | An error with a code (an error that answers a `keys` frame also has its `n`, and the key subscription stays); the answer to `ping` |
+| `chready` | The channel subscription `id` is live |
+| `chmsg` | A message of a channel subscription: `id`, `data`, `from` (the user id of the sender, or `null` for server code), `at` (the server's clock in milliseconds) |
+| `chgap` | `dropped` messages of the subscription `id` were dropped because the queue of the connection was full. It comes before the next `chmsg` of that id |
+| `chclosed` | The server ended the channel subscription `id`: `code`, `message` |
+| `error`, `pong` | An error with a code (an error that answers a `keys` frame also has its `n`, and the key subscription stays; a refused `chsub` or `chpub` has the id of the subscription); the answer to `ping` |
 
 - **Write keys.** Each `write` carries a key of 16 to 64 characters (`[A-Za-z0-9_-]`); the client makes 32 random hex characters. The server stores the key with the commit, for each user, for 7 days by default. A write with a key that the server knows is not applied again: the answer is the stored one. The same key with another payload is `key_reused`.
 - **Pacing.** The client sends its `sub` and `write` frames no faster than the rate that `ready.limits` tells (`ratePerSecond`, `rateBurst`), with a margin. A frame that the server still refuses with `rate_limited` is sent again after 1 s; the app gets no error.
@@ -3784,6 +3810,30 @@ A client calls a server function with a `call` frame. A function is a `rpc.defin
 - **A swap.** A call runs on the generation of the server code that it started on. A swap during the call does not stop it. The close 4005 of the swap ends the socket, and the answer is lost (`unknown_outcome`).
 
 A frame that is not valid gives an `error` frame with the id of the call (`invalid_message`, `rate_limited`, `not_ready`). The other refusals are in a `callResult` with `ok` false: `unknown_function`, `too_many_calls`, `id_in_use` and `not_allowed`. So are the failures of the function (see "Sync errors"). The error of a function has one of the codes of a route. These are `rejected` (with its `reason` and `field`), `invalid_row`, `rule_denied`, `insufficient_scope`, `not_found`, `conflict`, `too_large`, `rate_limited`, `server_busy`, `hook_timeout` and `session_ended`. Any other error is `server_error` with a fixed message, also an error of the server that the function did not make. The log has the full text.
+
+### Channels
+
+A channel sends messages between the clients that subscribe to it, and from server code to them. The server does not store the messages. A package defines a channel with `channels.define` (see "The exports of `ferrobase:server`"), or a Rust package returns it from `RustPackage::channels` (see "Rust packages"). A client subscribes to a channel and a key: `<package>.<name>:<key>`, or `<package>.<name>` with no key. The client API is `connection.channel()` (see `client/README.md`, "Channels: `channel()`").
+
+```json
+{"t":"chsub","id":"h1","channel":"boards.cursors:01JF8Z5V7S3D2K0M4N6P8R1T9W"}
+{"t":"chready","id":"h1"}
+{"t":"chpub","id":"h1","data":{"x":120,"y":44}}
+{"t":"chmsg","id":"h1","data":{"x":120,"y":44},"from":"01JF8YZ0A1B2C3D4E5F6G7H8J9","at":1797465600000}
+{"t":"chgap","id":"h1","dropped":12}
+{"t":"chclosed","id":"h1","code":"not_allowed","message":"the user can no longer read the board"}
+{"t":"chunsub","id":"h1"}
+```
+
+- **`chsub`.** The server checks, in this sequence: the rate, the `read` scope of an API token (`insufficient_scope`), the id (a live id of a `sub`, an `agg` or a `chsub` is `id_in_use`), the name (`unknown_channel`), the key (1 to 128 bytes, with no control character and no U+2028 or U+2029; a row rule needs a row id; else `invalid_channel_key`), the count (`channels.maxSubscriptions`, 64; a subscription whose rule still runs counts too; `too_many_channels`) and the `subscribe` rule (`not_allowed`). Then it sends `chready`. A refusal is an `error` frame with the id. A `chsub` before `hello` is `not_ready`.
+- **`chpub`.** The server checks the rate, the `write` scope of an API token (`insufficient_scope`), that the id is a live channel subscription (`not_subscribed`), the size of the JSON text of `data` (the `maxBytes` of the channel; `message_too_large`), the rate of the subscription (the `publishPerSecond` of the channel, with a burst of two times it; `rate_limited`) and the `publish` rule (`not_allowed`). A channel with no `publish` rule refuses each `chpub`. The server stamps `from` (the user id) and `at` (its clock). A `chpub` that passes has no answer. A refusal is an `error` frame with the id of the subscription.
+- **The rules.** A `signedIn` rule passes for each connection with a user. A row rule checks the `read` or the `update` rule of the row whose id is the key, at the `chsub`, and for `publish` at each `chpub`. A function rule runs at the `chsub` (for `subscribe`) or at the first `chpub` of the subscription (for `publish`). Its answer holds for the life of the subscription. While a `publish` function rule runs, the later `chpub` frames of that subscription wait in order behind it, at most two times the rate; one more is `rate_limited`.
+- **The row rule is checked again.** After each commit that changes the collection of a `subscribe` row rule, or a collection that its rule reads (for `can: 'update'`, the collections that the update rule reads too), the server checks the subscription again. A deleted row ends it with `chclosed` `not_found`. A rule that no longer passes ends it with `chclosed` `not_allowed`. A fault of the check (`server_busy`, `storage`) also ends it with `chclosed` and that code: the server does not keep a subscription that it could not check. The client must subscribe again. A function rule is not checked again: it keeps its answer until the subscription ends.
+- **A swap checks the definitions.** A swap of the server code (a reload, or an operation) and the stop of a Rust package compare each live subscription with the channel definitions now. When the channel is gone, or one of its rules, its `maxBytes` or its `publishPerSecond` changed, the subscription ends with `chclosed` `channel_changed`. A `chsub` whose function rule still runs gets an `error` with that code. A subscription whose channel is the same stays. A JS function rule is the same only in the same build: a swap to a new build ends the subscriptions of each function rule, also when its code did not change. The stop of a Rust package ends the subscriptions of its channels. The client can subscribe again, under the new rule.
+- **`chunsub`** ends the subscription, or stops its rule while the rule runs. It has no answer, like `unsub`, and it takes no token of the message rate. An unknown id is ignored. The channel subscriptions of a connection end with its socket.
+- **Delivery.** A message goes to each subscription of the channel and key on each connection, except to the subscription that published it. The other connections of the same user get it. Messages of one publisher to one channel and key arrive in order. No order holds across publishers. A message comes after the `commit` frames that the connection has already queued, so a message that server code publishes after a write comes after the `commit` frame of that write.
+- **The queue.** A connection has one queue of `channels.queueMessages` (256) messages for all its channel subscriptions. When the queue is full, the server drops the oldest message, and before the next `chmsg` of that subscription it sends one `chgap` with the count. A slow client never closes the socket and never slows the commit feed.
+- **No replay.** A reconnect does not replay messages. The client sends `chsub` again for each live channel subscription.
 
 ## Server code
 
@@ -3905,6 +3955,35 @@ export const addNote = rpc.define('notes.add', async (args: { title: string }, c
 - **`scope`** is `'write'` by default: a call with an API token that has no `write` scope gets `not_allowed`. A function with `{ scope: 'read' }` can be called with a read token, and needs no `read` scope. A write through `ctx.db` is still refused for a token with no `write` scope.
 - **The arguments** are not checked against the TypeScript types. A function checks its own input (with zod, for example).
 - A function that is not exported from `server/rpc.ts` still works. Its call has the types `unknown`.
+
+`channels.define(name, options)` registers a channel (see "Channels" in "Sync protocol"). Like `rpc.define`, it works only while the entry module loads. `channels.publish(channel, data)` sends a message of server code to the subscribers of a channel of its own package.
+
+```ts
+import { channels, hooks } from 'ferrobase:server'
+
+channels.define('notes.cursors', {
+    subscribe: { row: 'notes/notes', can: 'read' },
+    publish: { row: 'notes/notes', can: 'read' },
+    maxBytes: 2048,
+    publishPerSecond: 20,
+})
+
+channels.define('notes.announcements', {
+    subscribe: async ({ user, key, db }) => user.role === 'admin' || key === 'all',
+})
+
+// The key of a channel with a row rule is the id of the row.
+// Server code can publish in an after hook, a job, a route, a function or a rule:
+hooks.after('notes/notes', 'update', async ({ record }) => {
+    await channels.publish(`notes.cursors:${record.id}`, { kind: 'reset' })
+})
+```
+
+- **The name** follows the rules of `rpc.define`: `<package>.<name>`, with the package of the module that calls `define` (`channel_name_package`), and a second `define` of a name is `channel_name_taken`.
+- **The options.** `subscribe` is required. `publish` is optional: with no `publish`, no client can publish. `maxBytes` (1 to 65,536; default `channels.maxMessageBytes`) bounds the JSON text of one message, from a client and from server code. `publishPerSecond` (1 to 50; default `channels.publishPerSecond`) bounds the client publishes of one subscription, with a burst of two times it. A bad value, a missing `subscribe`, a bad rule, an option key that is not one of these four, and a row rule of a collection that the package cannot address (also one that does not exist) are load errors with the code `registration`.
+- **The rules.** A rule is `'signedIn'` (each connection with a user; any key, or none), `{ row: '<package>/<collection>', can: 'read' | 'update' }` (the key is a row id, and the user passes when the rule of that operation passes on the row; it is checked again after each commit that can change it), or a function `async ({ user, key, db }) => boolean`. `key` is the text after the `:`, or `null`. `db` acts for the user, with the rules of the user, as `ctx.db` of a function; a rule has no `admin`. A function rule runs on a place of the shared threads under `--call-limit-ms`, as a function does. A throw, a result that is not a boolean, and a run past the limit refuse (`not_allowed`), with a log line. A function rule is not checked again.
+- **`channels.publish`** returns when the message is in the queues of the connections. `from` is `null`. It throws `unknown_channel`, `channel_name_package` (a channel of another package), `invalid_channel_key` (a key that a `chsub` cannot have; a channel with a row rule needs a row id) and `message_too_large` (over the `maxBytes` of the channel). It works in an `after` hook, a job, a route, a function and a channel rule. At the load, in a guard, in a `before` or a `beforeCommit` hook, in a data step and in a seed it throws `unavailable_here`: a guard, a `before` or a `beforeCommit` hook and a data step run inside a write that can roll back.
+- **In a transaction.** Inside `db.transaction`, a publish waits for the commit and is dropped on a rollback. This holds only for a publish that the callback awaits: a publish that runs after the callback ended (a promise that the callback did not await) goes out at once. One transaction holds at most `channels.queueMessages` publishes (256 by default). One more throws `rate_limited`; the publishes that the transaction holds still go out at its commit.
 
 ### The four hook kinds
 
@@ -4082,6 +4161,10 @@ A long read can keep the WAL file growing. The flag `--wal-ceiling-mb` (256 by d
 | Message rate of one connection | 50 a second, bursts of 200; `hello` counts | `rate_limited`; `unsub` and `ping` after `hello` are never refused |
 | Calls of one connection with no answer | 16 (`rpc.maxInFlight`, `--rpc-max-in-flight`; 1 to 1,000) | `callResult` with `too_many_calls` |
 | Answer of a call | One frame: 1 MiB, with the `callResult` text | `callResult` with `result_too_large` (and `seq`, when a write stayed) |
+| Channel subscriptions of one connection | 64 (`channels.maxSubscriptions`, `--channels-max-subscriptions`; 1 to 1,000). A subscription whose rule still runs counts | `error` `too_many_channels` |
+| One channel message | 16,384 bytes of JSON text (`channels.maxMessageBytes`, `--channels-max-message-bytes`; 1 to 65,536), for a channel with no `maxBytes` | `error` `message_too_large`; `channels.publish` throws it |
+| Client publishes of one channel subscription | 10 a second, bursts of 20 (`channels.publishPerSecond`, `--channels-publish-per-second`; 1 to 50), for a channel with no `publishPerSecond` | `error` `rate_limited` |
+| Channel queue of one connection | 256 messages (`channels.queueMessages`, `--channels-queue-messages`; 1 to 65,536) | The oldest message goes, and a `chgap` comes before the next `chmsg` |
 | Subscriptions of one connection | 100 (aggregates count) | `too_many_subscriptions` |
 | Live searches of one connection | 8 (they count as subscriptions too) | `too_many_subscriptions` |
 | The work of one answer of a search | 5 000 000 operations (`MAX_SEARCH_OPS`) | `too_many_rows` with `"limit": "search"` (see "Search") |
@@ -4127,6 +4210,7 @@ Flags of `serve`:
 - `--write-key-retention-days <n>` (7 by default, at least 1): how long the server keeps a write key. A write sent again after this time runs again.
 - `--wal-ceiling-mb <n>` (256 by default, at least 1): the ceiling of the WAL file of the database. When a long read keeps the WAL file growing above it, the server stops the reads that run, with `server_busy` (the client sends them again), and SQLite cuts the file back to the ceiling.
 
+- `--channels-max-subscriptions <n>`, `--channels-max-message-bytes <bytes>`, `--channels-publish-per-second <n>` and `--channels-queue-messages <n>`: the channel limits above. Each is also a deployment key (`channels.maxSubscriptions`, `channels.maxMessageBytes`, `channels.publishPerSecond`, `channels.queueMessages`) of the env, the flag or the file. The server tells the first two in `ready.limits.maxChannels` and `ready.limits.maxChannelBytes`. A channel can set its own `maxBytes` (up to 65,536) and `publishPerSecond` (up to 50).
 - `--rpc-max-in-flight <n>` (16 by default, 1 to 1,000): the calls of one connection that have no answer. The server tells the value in `ready.limits.maxCallsInFlight`, and the call limit in `ready.limits.callLimitMs`. The calls share the places, the wait and the call limit of the routes: `--route-calls`, `--route-wait-ms` and `--call-limit-ms` (see "Limits and their flags"). A call that gets no place in the wait is `server_busy`; a call that passes the call limit is `timeout`, with the `seq` of the writes that already committed.
 
 SIGTERM and SIGINT stop `serve` in order: the database closes, and its id stays. After any other stop (a kill, a crash, a power loss), the next start gives the database a new id, so every client takes full snapshots. A commit survives a crash of the server process; a power loss or a crash of the operating system can lose the last commits.
@@ -4227,6 +4311,29 @@ A `call()` of the client rejects with a `FerrobaseError`. The code is one of the
 | `rpc_name_taken`, `rpc_name_package` | The load of the server code, or the start of a Rust package | Two functions have one name; a name does not start with its package |
 
 The codes of a function itself (`rejected`, `rule_denied`, `invalid_row`, `not_found`, `conflict` and the others of a route) pass to the client with the `reason` and the `field` that the function gave. Any other error is `server_error` with a fixed message.
+
+### Errors of a channel
+
+A refusal of a `chsub` or a `chpub` is an `error` frame with the id of the subscription. The socket stays open. The client gives a refusal of a `chsub` and a `chclosed` to `onClose`, and a refusal of a `chpub` to `onPublishError` (see `client/README.md`).
+
+| Code | Where | Meaning |
+|---|---|---|
+| `unknown_channel` | `chsub`; `channels.publish` | No channel of the current generation has the name (also a channel of an inactive Rust package) |
+| `invalid_channel_key` | `chsub`; `channels.publish` | The key is empty, longer than 128 bytes or has a control character, or the channel has a row rule and the key is not a row id |
+| `too_many_channels` | `chsub` | The connection already has `channels.maxSubscriptions` channel subscriptions (with those whose rule still runs) |
+| `id_in_use` | `chsub` | A `sub`, an `agg` or a `chsub` with this id is live |
+| `not_allowed` | `chsub`, `chpub`; `chclosed` | The rule refused, or a row rule no longer passes after a commit (`chclosed`) |
+| `not_found` | `chclosed` | The row of a row rule was deleted |
+| `server_busy`, `storage` | `chclosed` | The check of a row rule after a commit failed. The subscription ends; subscribe again |
+| `channel_changed` | `chclosed`; `chsub` | A swap of the server code or the stop of a Rust package took the channel away or changed its definition. The subscription ends (a `chsub` whose function rule still runs gets an `error`); subscribe again, under the new rule |
+| `insufficient_scope` | `chsub`, `chpub` | The API token of the connection has no `read` scope (`chsub`) or no `write` scope (`chpub`) |
+| `not_subscribed` | `chpub` | The id is not a live channel subscription |
+| `message_too_large` | `chpub`; `channels.publish` | The JSON text of `data` is larger than the `maxBytes` of the channel |
+| `rate_limited` | `chsub`, `chpub`; `channels.publish` | The message rate of the connection, or the publish rate of the subscription. The client sends a refused `chsub` again after 1 s. For `channels.publish`: one `db.transaction` holds `channels.queueMessages` publishes already |
+| `not_ready` | `chsub`, `chpub` | The frame came before `hello` |
+| `unavailable_here` | `channels.publish` | A publish at the load, in a guard, a `before` or a `beforeCommit` hook, a data step or a seed |
+| `channel_name_taken`, `channel_name_package` | The load of the server code, or the start of a Rust package; `channels.publish` | Two channels have one name; a name does not start with its package, or a publish names a channel of another package |
+| `registration` | The load of the server code, or the start of a Rust package | A bad option of `channels.define` (a bad bound, a bad rule, an unknown key, a row collection that the package cannot address) |
 
 ## Checks
 

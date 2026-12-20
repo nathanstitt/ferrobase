@@ -171,6 +171,9 @@ pub enum RouteResponseBody {
 #[derive(Debug, Clone)]
 pub(crate) struct RouteScope {
     pub(crate) caller: Option<RouteIdentity>,
+    /// True when the call may use the view `admin` (full authority): a route and a function of `rpc.define`. A function
+    /// rule of a channel acts only for its user (ruling 12 of plan 2d-2), so its call has false.
+    pub(crate) admin: bool,
 }
 
 /// The head of a route answer, from the `respond` request.
@@ -227,6 +230,7 @@ impl HeadSlot {
 /// What `Pool::route` gives the attempt that starts the call: the caller, the body, and the head sender.
 pub struct RouteChannels {
     caller: Option<RouteIdentity>,
+    admin: bool,
     parts: Mutex<Option<(Option<RouteBody>, oneshot::Sender<RouteHead>)>>,
 }
 
@@ -238,18 +242,24 @@ impl std::fmt::Debug for RouteChannels {
 
 impl RouteChannels {
     fn new(caller: Option<RouteIdentity>, body: Option<RouteBody>, head: oneshot::Sender<RouteHead>) -> RouteChannels {
-        RouteChannels { caller, parts: Mutex::new(Some((body, head))) }
+        RouteChannels { caller, admin: true, parts: Mutex::new(Some((body, head))) }
     }
 
     /// The channels of a call of `rpc.define`: it has a caller and no body and no head. Its `respond` stays refused
     /// (`HeadState::NotRoute`), because `start` finds no head sender.
     pub(crate) fn for_caller(caller: RouteIdentity) -> RouteChannels {
-        RouteChannels { caller: Some(caller), parts: Mutex::new(None) }
+        RouteChannels { caller: Some(caller), admin: true, parts: Mutex::new(None) }
+    }
+
+    /// The channels of a run of a function rule of a channel: as [`RouteChannels::for_caller`], with no view `admin`, so
+    /// the rule reads and writes only with the rights of its user.
+    pub(crate) fn for_rule(caller: RouteIdentity) -> RouteChannels {
+        RouteChannels { caller: Some(caller), admin: false, parts: Mutex::new(None) }
     }
 
     /// The caller, for the primitives of the call.
     pub(crate) fn scope(&self) -> RouteScope {
-        RouteScope { caller: self.caller.clone() }
+        RouteScope { caller: self.caller.clone(), admin: self.admin }
     }
 
     /// The first attempt that starts takes the body (it becomes the incoming stream 1 of the attempt) and the head
@@ -453,6 +463,8 @@ pub(crate) enum Reported {
     Route,
     /// A call of a function (`rpc.define`): the event `rpc_failed`.
     Function,
+    /// A run of a function rule of a channel (`channels.define`): the event `channel_rule_failed`. The rule is `false`.
+    ChannelRule,
 }
 
 /// The `error` event of a call that ended with a failure that the client does not see. Its span is the one of the call.
@@ -473,6 +485,9 @@ pub(crate) fn report(error: &CallError, kind: Reported) {
     match kind {
         Reported::Route => tracing::error!(error = %detail, stack, "route_failed: the route {what}"),
         Reported::Function => tracing::error!(error = %detail, stack, "rpc_failed: the function {what}"),
+        Reported::ChannelRule => {
+            tracing::warn!(error = %detail, stack, "channel_rule_failed: the function rule {what}, so it refuses");
+        }
     }
 }
 

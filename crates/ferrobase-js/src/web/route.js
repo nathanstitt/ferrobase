@@ -96,6 +96,19 @@ async function runRpc(entry, input) {
     return { __proto__: null, result: result === undefined ? 'null' : result, record: null }
 }
 
+/**
+ * The run of a function rule of `channels.define` (ruling 12 of plan 2d-2): `rule(ctx)` with `ctx = { user, key, db }`,
+ * where `ctx.db` acts for the user; no `admin`. A result that is not a boolean (also a boxed `Boolean`) is a throw, which
+ * Rust takes as `false`.
+ */
+async function runChannelRule(entry, input) {
+    const base = callerContext(entry.P, input.user)
+    const ctx = { user: base.user, key: input.key, db: base.db }
+    const value = await entry.run(ctx)
+    if (typeof value !== 'boolean') throw new TypeErrorConstructor('channels.define: a rule must return true or false')
+    return { __proto__: null, result: value ? 'true' : 'false', record: null }
+}
+
 /** The call of a route: the context, the request, the function, then the answer. Rust sends the input as JSON text. */
 async function runRoute(entry, input) {
     const base = callerContext(entry.P, input.user)

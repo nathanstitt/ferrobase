@@ -9,10 +9,12 @@ use ferrobase_auth::app_passwords::BasicProtocol;
 use ferrobase_auth::basic::BasicRefusal;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{Database, Options, PackageAccess, PackageName, Schema};
+use ferrobase_js::channels::RowCan;
 use ferrobase_js::rpc::FunctionScope;
 use ferrobase_js::{PackageSecretError, PackageSecrets};
 use ferrobase_listen::{ConnThrottle, TlsMode};
 use ferrobase_packages::package_auth::PackageAuth;
+use ferrobase_packages::package_channels::{RustChannel, RustChannelRule, check_channels};
 use ferrobase_packages::package_rpc::{RustFunction, RustRpcError, check_functions};
 use ferrobase_packages::rust::{CapabilitiesDecl, PackageDecl};
 use ferrobase_packages::rust_package::{
@@ -439,4 +441,86 @@ fn duplicate_and_bad_names_stop_the_start() {
     assert_eq!(refused_names("demo", &["echo"]), None, "one echo starts");
     assert_eq!(refused_names("demo", &["echo", "addNote", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]), None);
     assert_eq!(refused_names("demo", &[]), None, "a package with no function");
+}
+
+/// A signed-in channel of the short name `name` with the bounds `max_bytes` and `publish_per_second`.
+fn channel(name: &'static str, max_bytes: Option<usize>, publish_per_second: Option<u32>) -> RustChannel {
+    RustChannel { name, subscribe: RustChannelRule::SignedIn, publish: Some(RustChannelRule::SignedIn), max_bytes, publish_per_second }
+}
+
+/// A channel whose subscribe rule is the row rule of `collection`.
+fn row_channel(name: &'static str, collection: &'static str, can: RowCan) -> RustChannel {
+    RustChannel { name, subscribe: RustChannelRule::Row { collection, can }, publish: None, max_bytes: None, publish_per_second: None }
+}
+
+/// The schema of `fbtest` and its access with no peer.
+fn fbtest_schema() -> (Schema, PackageAccess) {
+    let name = PackageName::parse("fbtest").expect("name");
+    let schema =
+        Schema::from_compiled(&name, ferrobase_pkg_fbtest::DECL.schema.expect("fbtest has a schema")).expect("the schema of fbtest");
+    (schema, PackageAccess::single(name))
+}
+
+/// The code of the refusal of the channels `channels` of `fbtest`, or `None` when they pass.
+fn refused_channels(channels: &[RustChannel]) -> Option<&'static str> {
+    let (schema, access) = fbtest_schema();
+    check_channels("fbtest", channels, &schema, &access).err().map(|error| error.code)
+}
+
+/// V6: the start checks the channels of a Rust package with the codes of `channels.define` (rulings 17, 20): two `feed`
+/// channels are `channel_name_taken`; a `max_bytes` of 65,537 or 0 and a `publish_per_second` of 51 or 0 are `registration`
+/// (the code of a bad registration option, fact B4); a row rule of `fbtest/none`, of a package that is not installed, or of
+/// an address that does not parse is `registration`; a row rule of a package that is installed and is not a peer is
+/// `collection_not_a_peer`; a name of another package is `channel_name_package`, and a name that is no short name is
+/// `registration`. The twins: the bounds 65,536 and 50 and 1 start, a row rule of `fbtest/shared` starts, and the channels
+/// of `fbtest` start.
+#[test]
+fn bad_channel_declarations_stop_the_start() {
+    assert_eq!(refused_channels(&[channel("feed", None, None), channel("feed", None, None)]), Some("channel_name_taken"));
+    let taken = {
+        let (schema, access) = fbtest_schema();
+        check_channels("fbtest", &[channel("feed", None, None), channel("feed", None, None)], &schema, &access).expect_err("refused")
+    };
+    assert_eq!(taken.code, "channel_name_taken");
+    assert!(taken.message.contains("fbtest.feed"), "the message names the channel: {}", taken.message);
+    assert_eq!(
+        refused_channels(&[channel("feed", None, None), channel("other", None, None), channel("feed", None, None)]),
+        Some("channel_name_taken")
+    );
+
+    assert_eq!(refused_channels(&[channel("feed", Some(65_537), None)]), Some("registration"), "max_bytes above 64 KiB");
+    assert_eq!(refused_channels(&[channel("feed", Some(0), None)]), Some("registration"), "max_bytes 0");
+    assert_eq!(refused_channels(&[channel("feed", None, Some(51))]), Some("registration"), "publish_per_second above 50");
+    assert_eq!(refused_channels(&[channel("feed", None, Some(0))]), Some("registration"), "publish_per_second 0");
+    assert_eq!(refused_channels(&[channel("feed", Some(65_536), Some(50))]), None, "the largest bounds start");
+    assert_eq!(refused_channels(&[channel("feed", Some(1), Some(1))]), None, "the smallest bounds start");
+
+    assert_eq!(refused_channels(&[row_channel("notes", "fbtest/none", RowCan::Read)]), Some("registration"), "no such collection");
+    assert_eq!(refused_channels(&[row_channel("notes", "crm/notes", RowCan::Read)]), Some("registration"), "a package not installed");
+    assert_eq!(refused_channels(&[row_channel("notes", "not an address", RowCan::Read)]), Some("registration"));
+    let publish_row = RustChannel {
+        publish: Some(RustChannelRule::Row { collection: "fbtest/none", can: RowCan::Update }),
+        ..channel("feed", None, None)
+    };
+    assert_eq!(refused_channels(&[publish_row]), Some("registration"), "the publish rule is checked too");
+    assert_eq!(refused_channels(&[row_channel("notes", "fbtest/shared", RowCan::Read)]), None, "a collection of the schema starts");
+    assert_eq!(refused_channels(&[row_channel("notes", "fbtest/items", RowCan::Update)]), None);
+
+    let (schema, _) = fbtest_schema();
+    let both = PackageAccess::new(BTreeMap::from([
+        (PackageName::parse("fbtest").expect("name"), Default::default()),
+        (PackageName::parse("crm").expect("name"), Default::default()),
+    ]));
+    let peer = check_channels("fbtest", &[row_channel("notes", "crm/notes", RowCan::Read)], &schema, &both).expect_err("refused");
+    assert_eq!(peer.code, "collection_not_a_peer", "{}", peer.message);
+
+    assert_eq!(refused_channels(&[channel("other.feed", None, None)]), Some("channel_name_package"));
+    // As `channels.define`: the form of the short part is checked before its package.
+    assert_eq!(refused_channels(&[channel("other.Bad", None, None)]), Some("registration"), "a bad short part of another package");
+    assert_eq!(refused_channels(&[channel("fbtest.feed", None, None)]), Some("registration"), "the name is the short name");
+    assert_eq!(refused_channels(&[channel("Feed", None, None)]), Some("registration"));
+    assert_eq!(refused_channels(&[channel("", None, None)]), Some("registration"));
+
+    assert_eq!(refused_channels(&ferrobase_pkg_fbtest::Fbtest::default().channels()), None, "the channels of fbtest start");
+    assert_eq!(refused_channels(&[]), None, "a package with no channel");
 }

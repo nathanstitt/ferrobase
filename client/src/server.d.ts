@@ -400,6 +400,53 @@ declare module 'ferrobase:server' {
         ): RpcFunction<Name, Args, Awaited<Result>>
     }
 
+    /** The context of a function rule of a channel. */
+    export interface ChannelRuleContext {
+        /** The user of the connection. */
+        readonly user: User
+        /** The key of the subscription (the text after the `:` of the channel), or null when it has none. */
+        readonly key: string | null
+        /** The rules of the user: each read of it is one that the user may make. */
+        readonly db: Db
+    }
+
+    /**
+     * A rule of a channel: `'signedIn'` (each connection with a user), `{ row, can }` (the key is a row id of the collection
+     * `row`, and the user passes when the `read` or the `update` rule of that row passes, also again after each commit that
+     * changes what the rule reads), or a function (server code decides at the subscribe, or at the first publish of the
+     * subscription; its answer holds for the life of the subscription). A function that throws, that does not give a
+     * boolean or that runs past the call limit refuses.
+     */
+    export type ChannelRule =
+        | 'signedIn'
+        | { readonly row: `${string}/${string}`; readonly can: 'read' | 'update' }
+        | ((ctx: ChannelRuleContext) => boolean | Promise<boolean>)
+
+    /**
+     * Channels: messages that the server does not store, from clients and from server code to the subscribers of a channel
+     * and key (`<package>.<name>:<key>`).
+     */
+    export const channels: {
+        /**
+         * Defines a channel; it works only while the entry module loads. `name` is `<package>.<name>` as for `rpc.define`; a
+         * name that two `define` calls give refuses the bundle. `subscribe` is required; with no `publish`, no client can
+         * publish. `maxBytes` (1 to 65,536) bounds the JSON text of one message; `publishPerSecond` (1 to 50) bounds the
+         * client publishes of one subscription. A value out of these bounds, or a `row` collection that the schema does not
+         * have, refuses the bundle.
+         */
+        define(
+            name: `${string}.${string}`,
+            options: {
+                readonly subscribe: ChannelRule
+                readonly publish?: ChannelRule
+                readonly maxBytes?: number
+                readonly publishPerSecond?: number
+            }
+        ): void
+        /** Publishes `data` (JSON) to the channel `<package>.<name>:<key>` of this package. */
+        publish(channel: string, data: unknown): Promise<void>
+    }
+
     /**
      * The registries of the server: a Rust package of the server adds each of its registries as a member, in its own
      * declaration file (interface merging), with the type of the value of a data registry or the function type of a

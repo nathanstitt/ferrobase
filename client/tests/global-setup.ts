@@ -92,6 +92,9 @@ function fill(ferrobase: string, copyRoot: string, remove: () => void): ExampleC
     const notesServer = join(app, 'packages/notes/server')
     cpSync(join(import.meta.dirname, 'fixtures/rpc/rpc.ts'), join(notesServer, 'rpc.ts'))
     appendFileSync(join(notesServer, 'index.ts'), "\nimport './rpc'\n")
+    // The channel of the channel tests: `notes.feed` in `server/channels.ts` of the notes package.
+    cpSync(join(import.meta.dirname, 'fixtures/channels/channels.ts'), join(notesServer, 'channels.ts'))
+    appendFileSync(join(notesServer, 'index.ts'), "\nimport './channels'\n")
     // The new packages change the generated types that the example's server code imports: `build` writes nothing in
     // the app and refuses a stale `server/ferrobase-fields.ts`, so the copy gets them first, as an app developer would.
     execFileSync(ferrobase, ['types', '--app', app], { stdio: ['ignore', 'ignore', 'inherit'] })

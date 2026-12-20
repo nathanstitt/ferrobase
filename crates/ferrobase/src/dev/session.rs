@@ -1143,6 +1143,8 @@ async fn start_rust(
         tls: None,
         throttle: Arc::new(crate::listen_throttle::AuthConnThrottle::new(backend.auth.throttle().clone())),
         functions: backend.rust_functions.clone(),
+        channels: backend.rust_channels.clone(),
+        publisher: backend.channels.clone(),
     })
     .await?;
     backend.rust = Some(running);
