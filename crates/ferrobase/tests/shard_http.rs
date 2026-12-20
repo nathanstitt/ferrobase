@@ -14,26 +14,28 @@
 mod common;
 
 use std::{
-    future::Future,
     net::{IpAddr, Ipv4Addr},
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock, atomic::Ordering},
     time::Duration,
 };
 
-use bytes::Bytes;
-use common::{PUBLIC_URL, copy_dir, example_copy, in_process::prebuilt_of, private_dir, token_for};
+use common::{
+    PUBLIC_URL, copy_dir, example_copy,
+    in_process::prebuilt_of,
+    private_dir,
+    shard::{HttpConn, WebSocket, guarded, next_frame, supervisor_dir, websocket},
+    token_for,
+};
 use ferrobase::shard::{HEADERS_PATH_FOR_TESTS, HOLD_PATH_FOR_TESTS, OpenRequest, OrgApp, OrgName, Shard, ShardSeams, serve_http};
 use ferrobase_auth::{
     http::address::limit_key,
     throttle::{LimitClass, ThrottleKey},
 };
-use ferrobase_sync::test_support::{HANG_GUARD, TestClock, test_id};
-use futures_util::{SinkExt as _, StreamExt as _};
-use http_body_util::{BodyExt as _, Full};
+use ferrobase_sync::test_support::{TestClock, test_id};
+use futures_util::SinkExt as _;
 use serde_json::{Value, json};
-use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
+use tokio_tungstenite::tungstenite::Message;
 
 /// The user of the sockets and the owner of each note.
 const USER: &str = "alice";
@@ -67,11 +69,7 @@ struct Org {
 
 impl Org {
     fn new(name: &str) -> Org {
-        let supervisor = private_dir();
-        let env = supervisor.path().join("supervisor.env");
-        std::fs::write(&env, "").unwrap();
-        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
-        Org { name: name.to_string(), data: private_dir(), supervisor }
+        Org { name: name.to_string(), data: private_dir(), supervisor: supervisor_dir("") }
     }
 
     fn org(&self) -> OrgName {
@@ -97,11 +95,6 @@ impl Org {
         let data = self.data.path().to_path_buf();
         ferrobase_log::spawn_blocking(move || token_for(&data, USER)).await.unwrap()
     }
-}
-
-/// `future` within the guard.
-async fn guarded<T>(what: &str, future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(HANG_GUARD, future).await.unwrap_or_else(|_| panic!("{what}: no end within the guard"))
 }
 
 /// A shard in this process whose timer is a test clock, and its HTTP socket, served on a Unix socket in a private
@@ -137,13 +130,8 @@ impl Scene {
     }
 
     /// A new connection to the HTTP socket.
-    async fn connect(&self) -> Conn {
-        let stream = tokio::net::UnixStream::connect(&self.socket).await.unwrap();
-        let (sender, connection) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await.unwrap();
-        ferrobase_log::spawn(async move {
-            let _ = connection.await;
-        });
-        Conn { sender }
+    async fn connect(&self) -> HttpConn {
+        HttpConn::connect(&self.socket).await
     }
 
     /// The counters of `org` in the report of the shard.
@@ -158,54 +146,21 @@ impl Scene {
     }
 }
 
-/// The status, the `Retry-After` header and the JSON body of an answer.
-#[derive(Debug)]
-struct Answer {
-    status: u16,
-    retry_after: Option<String>,
-    body: Value,
-    text: String,
-}
-
-impl Answer {
-    fn code(&self) -> &str {
-        self.body["error"]["code"].as_str().unwrap_or("none")
-    }
-}
-
-/// One HTTP/1.1 connection to the HTTP socket: each request waits for the answer before it, on the same connection.
-struct Conn {
-    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
-}
-
-impl Conn {
-    /// Sends a request with `headers` and a JSON `body`, and reads its answer.
-    async fn send(&mut self, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&Value>) -> Answer {
-        let mut builder = hyper::Request::builder().method(method).uri(path).header("host", "localhost");
-        for (name, value) in headers {
-            builder = builder.header(*name, *value);
-        }
-        let request = match body {
-            Some(body) => builder.header("content-type", "application/json").body(Full::new(Bytes::from(body.to_string()))).unwrap(),
-            None => builder.body(Full::new(Bytes::new())).unwrap(),
-        };
-        guarded("the connection", self.sender.ready()).await.unwrap();
-        let response = guarded("the answer", self.sender.send_request(request)).await.unwrap();
-        let status = response.status().as_u16();
-        let retry_after = response.headers().get("retry-after").map(|value| value.to_str().unwrap().to_string());
-        let bytes = guarded("the body", response.into_body().collect()).await.unwrap().to_bytes();
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "text": text }));
-        Answer { status, retry_after, body, text }
-    }
-
+/// The routes of the fixture `read_only` on a connection of the HTTP socket.
+trait Notes {
     /// A write of the note `name` in the org `org`, through the route of the fixture.
-    async fn write_note(&mut self, org: &str, name: &str) -> Answer {
+    async fn write_note(&mut self, org: &str, name: &str) -> common::shard::Answer;
+
+    /// The note `name` as the org `org` reads it: `null` when the org has no such note.
+    async fn read_note(&mut self, org: &str, name: &str) -> Value;
+}
+
+impl Notes for HttpConn {
+    async fn write_note(&mut self, org: &str, name: &str) -> common::shard::Answer {
         let body = json!({ "id": test_id(name), "owner": test_id(USER) });
         self.send("POST", "/api/notes/ro/note", &[("Ferrobase-Org", org)], Some(&body)).await
     }
 
-    /// The note `name` as the org `org` reads it: `null` when the org has no such note.
     async fn read_note(&mut self, org: &str, name: &str) -> Value {
         let answer = self.send("GET", &format!("/api/notes/ro/note/{}", test_id(name)), &[("Ferrobase-Org", org)], None).await;
         assert_eq!(answer.status, 200, "the read of {name} in {org}: {answer:?}");
@@ -344,38 +299,12 @@ async fn a_closing_org_is_503() {
     scene.stop().await;
 }
 
-/// A WebSocket on the HTTP socket of `scene` with the headers `headers`; the error is the status of a refused upgrade.
-async fn websocket(scene: &Scene, headers: &[(&str, &str)]) -> Result<tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>, u16> {
-    let stream = tokio::net::UnixStream::connect(&scene.socket).await.unwrap();
-    let mut request = "ws://localhost/ws".into_client_request().unwrap();
-    for (name, value) in headers {
-        request
-            .headers_mut()
-            .insert(tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes()).unwrap(), value.parse().unwrap());
-    }
-    match guarded("the upgrade", tokio_tungstenite::client_async(request, stream)).await {
-        Ok((socket, _)) => Ok(socket),
-        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => Err(response.status().as_u16()),
-        Err(error) => panic!("the upgrade failed: {error}"),
-    }
-}
-
-/// The next text frame of `socket`, as JSON.
-async fn next_frame(socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>) -> Value {
-    loop {
-        match guarded("a frame", socket.next()).await {
-            Some(Ok(Message::Text(text))) => return serde_json::from_str(&text).unwrap(),
-            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-            other => panic!("no text frame: {other:?}"),
-        }
-    }
-}
-
 /// Opens the sync socket of `org` through the HTTP socket, sends `hello` with a token of [`USER`], and gives the socket
 /// and its `ready`.
-async fn sync_socket(scene: &Scene, org: &Org) -> tokio_tungstenite::WebSocketStream<tokio::net::UnixStream> {
+async fn sync_socket(scene: &Scene, org: &Org) -> WebSocket {
     let token = org.token().await;
-    let mut socket = websocket(scene, &[("Ferrobase-Org", &org.name)]).await.unwrap_or_else(|status| panic!("the upgrade: {status}"));
+    let mut socket =
+        websocket(&scene.socket, &[("Ferrobase-Org", &org.name)]).await.unwrap_or_else(|status| panic!("the upgrade: {status}"));
     let hello = json!({"t": "hello", "protocol": ferrobase_sync::protocol::PROTOCOL_VERSION, "token": token});
     socket.send(Message::text(hello.to_string())).await.unwrap();
     let ready = next_frame(&mut socket).await;
@@ -384,7 +313,7 @@ async fn sync_socket(scene: &Scene, org: &Org) -> tokio_tungstenite::WebSocketSt
 }
 
 /// Subscribes `socket` to `notes/notes` (`s1`) and waits for its snapshot.
-async fn subscribe(socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>) {
+async fn subscribe(socket: &mut WebSocket) {
     socket.send(Message::text(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null}).to_string())).await.unwrap();
     loop {
         let frame = next_frame(socket).await;
@@ -397,7 +326,7 @@ async fn subscribe(socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::U
 /// Reads frames of `socket` until one names one of the notes `names`, and gives that name (the first of `names` that the
 /// frame names). A socket that gets a note of another org gives that name, so the test fails on its assertion, not at
 /// the guard.
-async fn first_note<'a>(socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>, names: &[&'a str]) -> &'a str {
+async fn first_note<'a>(socket: &mut WebSocket, names: &[&'a str]) -> &'a str {
     loop {
         let frame = next_frame(socket).await.to_string();
         if let Some(name) = names.iter().find(|name| frame.contains(&test_id(name))) {
@@ -416,7 +345,7 @@ async fn a_websocket_upgrade_works_through_the_socket() {
     let (acme, beta) = (Org::new("acme"), Org::new("beta"));
     scene.open(&acme).await;
     scene.open(&beta).await;
-    assert_eq!(websocket(&scene, &[]).await.err(), Some(421), "an upgrade with no org header");
+    assert_eq!(websocket(&scene.socket, &[]).await.err(), Some(421), "an upgrade with no org header");
     let mut acme_socket = sync_socket(&scene, &acme).await;
     let mut beta_socket = sync_socket(&scene, &beta).await;
     for socket in [&mut acme_socket, &mut beta_socket] {

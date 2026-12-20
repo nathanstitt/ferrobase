@@ -18,6 +18,9 @@ pub mod manifest;
 #[allow(dead_code, reason = "only tests/seed_run.rs runs the seed command")]
 pub mod seed;
 
+#[allow(dead_code, reason = "only the tests of a shard reach its sockets")]
+pub mod shard;
+
 pub const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
 
 /// A running server; dropping it stops the process in order (SIGTERM), as an operator does, so that the next

@@ -13,21 +13,24 @@
 mod common;
 
 use std::{
-    future::Future,
     net::SocketAddr,
-    os::unix::fs::PermissionsExt as _,
     path::PathBuf,
     sync::{Arc, OnceLock, atomic::Ordering},
     time::Duration,
 };
 
 use axum::{body::Body, extract::ConnectInfo, http::Request};
-use common::{PUBLIC_URL, example_copy, in_process::prebuilt_of, private_dir};
+use common::{
+    PUBLIC_URL, example_copy,
+    in_process::prebuilt_of,
+    private_dir,
+    shard::{guarded, read_all, supervisor_dir, text_of},
+};
 use ferrobase::shard::{
     EVENTS_WAIT, HOLD_PATH_FOR_TESTS, OpenRequest, OrgApp, OrgName, PREAMBLE_LIMIT, Shard, ShardCode, ShardSeams, config_router,
     protocol::preamble,
 };
-use ferrobase_sync::test_support::{HANG_GUARD, TestClock};
+use ferrobase_sync::test_support::TestClock;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
@@ -70,10 +73,7 @@ struct Org {
 
 impl Org {
     fn new(name: &str, active: bool) -> Org {
-        let supervisor = private_dir();
-        let env = supervisor.path().join("supervisor.env");
-        std::fs::write(&env, if active { "FERROBASE_PKG_FBTEST_TOKEN=t1\n" } else { "" }).unwrap();
-        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let supervisor = supervisor_dir(if active { "FERROBASE_PKG_FBTEST_TOKEN=t1\n" } else { "" });
         Org { name: name.to_string(), greeting: format!("from-{name}"), data: private_dir(), supervisor }
     }
 
@@ -137,31 +137,6 @@ impl Harness {
         guarded("the stop", self.shard.stop()).await.unwrap();
         self.serving.abort();
     }
-}
-
-/// `future` within the guard.
-async fn guarded<T>(what: &str, future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(HANG_GUARD, future).await.unwrap_or_else(|_| panic!("{what}: no end within the guard"))
-}
-
-/// Each byte of `stream` until its end; an error of the stream ends it too (a close with bytes unread can reset it).
-async fn read_all(stream: &mut UnixStream) -> Vec<u8> {
-    guarded("the end of the stream", async {
-        let mut bytes = Vec::new();
-        let mut chunk = [0_u8; 1024];
-        loop {
-            match stream.read(&mut chunk).await {
-                Ok(0) | Err(_) => break bytes,
-                Ok(read) => bytes.extend_from_slice(&chunk[..read]),
-            }
-        }
-    })
-    .await
-}
-
-/// The text of `stream` until its end.
-async fn text_of(stream: &mut UnixStream) -> String {
-    String::from_utf8(read_all(stream).await).unwrap()
 }
 
 /// The first line of the listener `listener` of `org`, from [`CLIENT`], with the server name `name`.

@@ -17,12 +17,11 @@ mod common;
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::OnceLock;
 
 use axum::{body::Body, extract::ConnectInfo, http::Request};
 use common::{
     copy_dir, example_copy,
-    in_process::{backup_in, org_layers, prebuilt_of},
+    in_process::{backup_in, org_layers, prebuilt_of, process_log_routes},
     private_dir,
 };
 use ferrobase::{AuthServe, Embedding, Instance, InstanceSpec, Settings};
@@ -38,13 +37,7 @@ const PEER: ([u8; 4], u16) = ([127, 0, 0, 1], 40_000);
 
 /// The log of the process of this binary: its dispatch is the global subscriber, set at the first call.
 fn routes() -> &'static ferrobase_log::LogRoutes {
-    static ROUTES: OnceLock<ferrobase_log::LogRoutes> = OnceLock::new();
-    ROUTES.get_or_init(|| {
-        ferrobase_testlog::keep_call_sites_open();
-        let routes = ferrobase_log::LogRoutes::new(false);
-        tracing::dispatcher::set_global_default(routes.dispatch().clone()).expect("the global subscriber");
-        routes
-    })
+    process_log_routes()
 }
 
 /// True for the panic event of ruling 13.
