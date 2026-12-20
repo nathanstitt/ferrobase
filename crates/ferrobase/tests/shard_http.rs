@@ -234,31 +234,52 @@ async fn one_header_reaches_its_org() {
     scene.stop().await;
 }
 
+/// A case of H2: what it is, its headers, and the count of the org headers that its log line gives.
+type RefusalCase = (&'static str, &'static [(&'static str, &'static str)], usize);
+
 /// H2 (ruling 18): no header, two headers (in two cases of the name), an org that is not open and a value that is no
 /// org name all get 421 with the code `misdirected`, and the answer names no org. The twin: one header, with the name
 /// in upper case (a header name has no case), passes. Each refusal comes on a connection that served the twin before:
-/// the refusal does not come from the state of the connection.
+/// the refusal does not come from the state of the connection. A comma list (`acme, beta`) and a value in upper case
+/// (`ACME`) are refused too: the value is the name of one org, as it is. Each refusal writes one warning of the shard
+/// (`misdirected`) with the count of the headers and the path, and never the value of a header; the twins write none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_header_two_headers_or_an_unknown_org_is_421() {
+    ferrobase_testlog::keep_call_sites_open();
+    // Before the start: the HTTP socket and its connections carry the dispatch of the capture.
+    let capture = ferrobase_testlog::Capturing::start();
     let scene = Scene::start().await;
     let acme = Org::new("acme");
     scene.open(&acme).await;
     let mut conn = scene.connect().await;
     let path = format!("/api/notes/ro/note/{}", test_id("none"));
-    let cases: [(&str, &[(&str, &str)]); 5] = [
-        ("no header", &[]),
-        ("two headers", &[("Ferrobase-Org", "acme"), ("ferrobase-org", "acme")]),
-        ("an org that is not open", &[("Ferrobase-Org", "other")]),
-        ("no org name", &[("Ferrobase-Org", "Acme!")]),
-        ("an empty value", &[("Ferrobase-Org", "")]),
+    let cases: [RefusalCase; 7] = [
+        ("no header", &[], 0),
+        ("two headers", &[("Ferrobase-Org", "acme"), ("ferrobase-org", "acme")], 2),
+        ("an org that is not open", &[("Ferrobase-Org", "other")], 1),
+        ("no org name", &[("Ferrobase-Org", "Acme!")], 1),
+        ("an empty value", &[("Ferrobase-Org", "")], 1),
+        ("a comma list", &[("Ferrobase-Org", "acme, beta")], 1),
+        ("a value in upper case", &[("Ferrobase-Org", "ACME")], 1),
     ];
-    for (what, headers) in cases {
+    for (what, headers, _) in cases {
         let twin = conn.send("GET", &path, &[("FERROBASE-ORG", "acme")], None).await;
         assert_eq!(twin.status, 200, "the twin before {what}: {twin:?}");
         let refused = conn.send("GET", &path, headers, None).await;
         assert_eq!((refused.status, refused.code()), (421, "misdirected"), "{what}: {refused:?}");
-        for name in ["acme", "other", "Acme"] {
+        for name in ["acme", "other", "Acme", "ACME", "beta"] {
             assert!(!refused.text.contains(name), "{what}: the answer names no org: {}", refused.text);
+        }
+    }
+    let lines = capture.named("a request of the HTTP socket names no open org");
+    assert_eq!(lines.len(), cases.len(), "one line for each refusal, none for a twin: {lines:?}");
+    for ((what, _, count), line) in cases.iter().zip(&lines) {
+        assert_eq!(line.level, tracing::Level::WARN, "{what}: {line:?}");
+        assert_eq!((line.field("event"), line.field("path")), (Some("misdirected"), Some(path.as_str())), "{what}: {line:?}");
+        assert_eq!(line.field("headers"), Some(count.to_string().as_str()), "{what}: {line:?}");
+        let text = format!("{line:?}");
+        for value in ["acme", "other", "Acme", "ACME", "beta"] {
+            assert!(!text.contains(value), "{what}: the line has no value of a header: {text}");
         }
     }
     scene.stop().await;
@@ -304,8 +325,16 @@ async fn a_closing_org_is_503() {
     // The close waits on the clock for the held request: the mark of the close is on.
     guarded("the wait of the drain", scene.clock.sleeping(1)).await;
     assert!(app.is_closing());
+    // The refusal is no request of the org: it moves no counter (as the admission of the tinycld shard).
+    app.counters().last_activity_ms.store(0, Ordering::SeqCst);
+    let before = scene.report("acme");
     let refused = conn.send("GET", &path, &[("Ferrobase-Org", "acme")], None).await;
     assert_eq!((refused.status, refused.retry_after.as_deref(), refused.code()), (503, Some("1"), "closing"), "{refused:?}");
+    let after = scene.report("acme");
+    for counter in ["requests", "requestNanos", "lastActivityMs"] {
+        assert_eq!(after[counter], before[counter], "{counter}: the refusal moves no counter: {before} -> {after}");
+    }
+    assert_eq!(before["requests"], 1, "the twin before the close counts: {before}");
     assert_eq!(conn.send("GET", &path, &[("Ferrobase-Org", "beta")], None).await.status, 200, "the other org answers");
     app.release_request_for_tests();
     assert_eq!(guarded("the held request", held).await.unwrap().status, 200);
@@ -354,18 +383,56 @@ async fn sync_socket(scene: &Scene, org: &Org) -> tokio_tungstenite::WebSocketSt
     socket
 }
 
-/// H5 (ruling 18): the sync socket of acme opens through the HTTP socket and gets `ready`, then answers a `ping`. The
-/// refusal: an upgrade with no org header gets 421.
+/// Subscribes `socket` to `notes/notes` (`s1`) and waits for its snapshot.
+async fn subscribe(socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>) {
+    socket.send(Message::text(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null}).to_string())).await.unwrap();
+    loop {
+        let frame = next_frame(socket).await;
+        if frame["t"] == "snapshot" {
+            return;
+        }
+    }
+}
+
+/// Reads frames of `socket` until one names one of the notes `names`, and gives that name (the first of `names` that the
+/// frame names). A socket that gets a note of another org gives that name, so the test fails on its assertion, not at
+/// the guard.
+async fn first_note<'a>(socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>, names: &[&'a str]) -> &'a str {
+    loop {
+        let frame = next_frame(socket).await.to_string();
+        if let Some(name) = names.iter().find(|name| frame.contains(&test_id(name))) {
+            return name;
+        }
+    }
+}
+
+/// H5 (ruling 18): the sync sockets of acme and beta open through the HTTP socket, get `ready` and answer a `ping`. A
+/// commit of each org reaches its own socket and not the socket of the other org, in both directions: the socket of
+/// beta gets its own later note with no frame of the note of acme before it, and the reverse. The refusal: an upgrade
+/// with no org header gets 421.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_websocket_upgrade_works_through_the_socket() {
     let scene = Scene::start().await;
-    let acme = Org::new("acme");
+    let (acme, beta) = (Org::new("acme"), Org::new("beta"));
     scene.open(&acme).await;
+    scene.open(&beta).await;
     assert_eq!(websocket(&scene, &[]).await.err(), Some(421), "an upgrade with no org header");
-    let mut socket = sync_socket(&scene, &acme).await;
-    socket.send(Message::text(json!({"t": "ping"}).to_string())).await.unwrap();
-    assert_eq!(next_frame(&mut socket).await, json!({"t": "pong"}));
-    drop(socket);
+    let mut acme_socket = sync_socket(&scene, &acme).await;
+    let mut beta_socket = sync_socket(&scene, &beta).await;
+    for socket in [&mut acme_socket, &mut beta_socket] {
+        socket.send(Message::text(json!({"t": "ping"}).to_string())).await.unwrap();
+        assert_eq!(next_frame(socket).await, json!({"t": "pong"}));
+        subscribe(socket).await;
+    }
+    let mut conn = scene.connect().await;
+    let notes = ["acme-live", "beta-live", "acme-later"];
+    assert_eq!(conn.write_note("acme", "acme-live").await.status, 200);
+    assert_eq!(first_note(&mut acme_socket, &notes).await, "acme-live", "acme gets its commit");
+    assert_eq!(conn.write_note("beta", "beta-live").await.status, 200);
+    assert_eq!(first_note(&mut beta_socket, &notes).await, "beta-live", "beta gets its commit and no commit of acme");
+    assert_eq!(conn.write_note("acme", "acme-later").await.status, 200);
+    assert_eq!(first_note(&mut acme_socket, &notes).await, "acme-later", "acme gets its commit and no commit of beta");
+    drop((acme_socket, beta_socket));
     scene.stop().await;
 }
 
@@ -390,6 +457,14 @@ async fn x_forwarded_for_is_the_client_address() {
     let from = |org: &'static str, address: &'static str| [("Ferrobase-Org", org), ("X-Forwarded-For", address)];
     let spent = conn.send("GET", "/api/auth/config", &from("acme", "203.0.113.7"), None).await;
     assert_eq!((spent.status, spent.code()), (429, "rate_limited"), "{spent:?}");
+    // A value that the client puts first cannot win: the right-most entry, from the supervisor, is the client, in one
+    // header line and in two.
+    let one_line =
+        conn.send("GET", "/api/auth/config", &[("Ferrobase-Org", "acme"), ("X-Forwarded-For", "6.6.6.6, 203.0.113.7")], None).await;
+    assert_eq!((one_line.status, one_line.code()), (429, "rate_limited"), "one line: {one_line:?}");
+    let two_lines = [("Ferrobase-Org", "acme"), ("X-Forwarded-For", "6.6.6.6"), ("X-Forwarded-For", "203.0.113.7")];
+    let two_lines = conn.send("GET", "/api/auth/config", &two_lines, None).await;
+    assert_eq!((two_lines.status, two_lines.code()), (429, "rate_limited"), "two lines: {two_lines:?}");
     let other = conn.send("GET", "/api/auth/config", &from("acme", "203.0.113.8"), None).await;
     assert_eq!(other.status, 200, "another address: {other:?}");
     let beta_answer = conn.send("GET", "/api/auth/config", &from("beta", "203.0.113.7"), None).await;

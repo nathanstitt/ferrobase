@@ -51,7 +51,8 @@ impl OrgSlot {
 /// sync sockets are not a counter here: the report reads them from the hub of the org.
 #[derive(Debug, Default)]
 pub struct OrgCounters {
-    /// The HTTP requests that ended: each answer of the org on the HTTP socket that is not the upgrade of a WebSocket.
+    /// The HTTP requests that ended: each answer of the org on the HTTP socket that is not the upgrade of a WebSocket,
+    /// and not the refusal 503 `closing` of a closing org (that refusal moves no counter).
     pub requests: AtomicU64,
     /// The time of those requests, in nanoseconds, up to the head of each answer: the body of a stream does not count.
     pub request_nanos: AtomicU64,
@@ -76,6 +77,14 @@ impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         self.0.send_modify(|flight| flight.in_flight = flight.in_flight.saturating_sub(1));
     }
+}
+
+/// The answer of [`OrgApp::serve_admitted`].
+pub(super) enum Served {
+    /// The router of the org gave the answer.
+    Admitted(axum::response::Response),
+    /// The org closes: the answer 503 `closing`, which the router did not see.
+    Refused(axum::response::Response),
 }
 
 /// The result of the close of an org, which each caller of the close awaits: the text of the error of a stop that did
@@ -174,7 +183,20 @@ impl OrgApp {
     /// gives the head of its answer: the body of a stream and a WebSocket after its upgrade do not count. The caller
     /// gives the `ConnectInfo` of the request.
     pub async fn serve(&self, request: axum::extract::Request) -> axum::response::Response {
-        let Some(_in_flight) = self.begin_request() else { return self.closing_answer() };
+        match self.serve_admitted(request).await {
+            Served::Admitted(response) | Served::Refused(response) => response,
+        }
+    }
+
+    /// [`OrgApp::serve`], with the refusal of a closing org apart: [`Served::Refused`] is the answer 503 `closing`,
+    /// which is no request of the org for its counters (ruling 21).
+    pub(super) async fn serve_admitted(&self, request: axum::extract::Request) -> Served {
+        let Some(_in_flight) = self.begin_request() else { return Served::Refused(self.closing_answer()) };
+        Served::Admitted(self.serve_in_flight(request).await)
+    }
+
+    /// The request in the router of the org, while it counts in flight.
+    async fn serve_in_flight(&self, request: axum::extract::Request) -> axum::response::Response {
         #[cfg(feature = "test-support")]
         if request.uri().path() == HOLD_PATH_FOR_TESTS {
             return self.hold_for_tests().await;

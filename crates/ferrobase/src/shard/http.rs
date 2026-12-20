@@ -32,6 +32,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use super::{
     OrgApp, Shard, ShardCode,
     protocol::{ErrorAnswer, ErrorBody, ORG_HEADER},
+    slot::Served,
 };
 
 /// The peer address of each request of the HTTP socket (ruling 18).
@@ -71,12 +72,26 @@ async fn serve_connection(stream: tokio::net::UnixStream, shard: Arc<Shard>) {
 /// connection after the upgrade of a WebSocket.
 async fn dispatch(shard: &Shard, upgraded: &OnceLock<Weak<OrgApp>>, mut request: Request) -> Response {
     // An org whose close started keeps its slot until the close ends: its requests get 503 `closing` in `serve`.
-    let Some(app) = super::config::org_of(request.headers()).ok().and_then(|org| shard.app(&org)) else { return misdirected() };
+    let Some(app) = super::config::org_of(request.headers()).ok().and_then(|org| shard.app(&org)) else {
+        // A defect of the supervisor or a race with a close: one line of the shard, with the count of the headers and
+        // the path. The value of a header is never in the line.
+        tracing::warn!(
+            event = "misdirected",
+            headers = request.headers().get_all(ORG_HEADER).iter().count(),
+            path = request.uri().path(),
+            "a request of the HTTP socket names no open org"
+        );
+        return misdirected();
+    };
     // The request has the peer `PEER` already (`serve_connection`).
     request.headers_mut().remove(ORG_HEADER);
-    app.note_activity();
     let started = Instant::now();
-    let response = app.serve(request).await;
+    // The refusal of a closing org (503 `closing`) is no request of the org: it moves no counter (ruling 21).
+    let response = match app.serve_admitted(request).await {
+        Served::Admitted(response) => response,
+        Served::Refused(refused) => return refused,
+    };
+    app.note_activity();
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         // After the upgrade the connection carries no more requests: each byte that comes is a frame of this org. A
         // connection upgrades one time only, so the cell is empty here.
