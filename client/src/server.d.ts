@@ -625,7 +625,7 @@ declare module 'ferrobase:server' {
      * call throws `unavailable_here` while the module loads, in a guard or a hook, and in `db.transaction` (a conversion
      * can take minutes), and on a server that has no convert service. A wrong type is a `TypeError`. An option that the
      * function does not have, and a model that is not JSON (a getter, a function, a cycle, a value that is not finite) or
-     * that is nested deeper than 100 levels, are `invalid_request`. More than 8 calls in flight in one call (conversions,
+     * that is nested deeper than 512 levels, are `invalid_request`. More than 8 calls in flight in one call (conversions,
      * fetches and mails together) is `limit_exceeded`. A format or a pair of formats that the converter does not support
      * is `unsupported_format`; no free worker within `convert.waitMs` is `server_busy`; each other failure (a damaged
      * file, a limit, an input over 256 MiB) is `convert_failed`.

@@ -12,6 +12,8 @@ use ferrobase_js::convert::{AppConvert, ConvertCall, ConvertFuture, ConvertReply
 
 // The JS half and the service refuse an input at the same size.
 const _: () = assert!(ferrobase_js::convert::MAX_INPUT_BYTES == MAX_INPUT_BYTES);
+// The JS half and the service refuse a model at the same depth.
+const _: () = assert!(ferrobase_js::convert::MAX_MODEL_DEPTH == ferrobase_convert::model_depth::MAX_MODEL_DEPTH);
 
 /// The convert service of the pools: the one `Convert` of the app.
 pub struct AppConvertService(pub Arc<Convert>);

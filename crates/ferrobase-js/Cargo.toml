@@ -13,7 +13,9 @@ test-support = ["ferrobase-data/test-support"]
 tracing.workspace = true
 thiserror.workspace = true
 rquickjs.workspace = true
-serde_json.workspace = true
+# `unbounded_depth`: the model of `convert.write` nests deeper than the recursion limit of serde_json (128). The parse
+# of a model turns that limit off on its own deserializer, after a scan has bounded the depth (`convert.rs`).
+serde_json = { workspace = true, features = ["unbounded_depth"] }
 # The answers of the seed requests (`seed.rs`) derive `Serialize`.
 serde.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }

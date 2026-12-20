@@ -9,6 +9,7 @@ mod server_code;
 mod common;
 
 use ferrobase_convert::frame::{FrameError, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES};
+use ferrobase_convert::model_depth::MAX_MODEL_DEPTH;
 use ferrobase_convert::request::{ModelFormat, Op};
 use ferrobase_convert::service::{Cause, Convert, ConvertError, ConvertSettings, UNSUPPORTED_MESSAGE, WorkerCommand};
 use ferrobase_sync::test_support::HANG_GUARD;
@@ -326,7 +327,7 @@ fn depth(value: &serde_json::Value) -> usize {
 }
 
 /// The most levels that `convert.write` of `ferrobase:server` takes (`MAX_MODEL_DEPTH` of `web/convert.js`).
-const MAX_JS_MODEL_DEPTH: usize = 100;
+const MAX_JS_MODEL_DEPTH: usize = 512;
 
 // X1
 #[tokio::test]
@@ -488,6 +489,200 @@ async fn a_bad_model_is_convert_failed() {
     assert!(convert.write(&model, ModelFormat::Xlsx, None).await.is_ok());
 }
 
+/// A document of fixed values: two paragraphs, a run with a style, a table of two rows and two cells.
+fn fixed_docx_model() -> omnidoc_docx::Document {
+    use omnidoc_docx::{Block, Color, Document, ParaChild, Paragraph, Run, RunContent, RunProps, Table, TableCell, TableRow, Twips};
+    let run = |text: &str, props: RunProps| ParaChild::Run(Run { props, content: RunContent::Text(text.to_string()), kept: None });
+    let paragraph = |children: Vec<ParaChild>| Block::Paragraph(Paragraph { props: Default::default(), content: children, kept: None });
+    let styled = RunProps {
+        bold: Some(true),
+        italic: Some(true),
+        size_half_pts: Some(28),
+        color: Some(Color { r: 0x11, g: 0x22, b: 0x33 }),
+        ..RunProps::default()
+    };
+    let cell = |text: &str| TableCell { blocks: vec![paragraph(vec![run(text, RunProps::default())])], ..TableCell::default() };
+    let row = |left: &str, right: &str| TableRow { cells: vec![cell(left), cell(right)], ..TableRow::default() };
+    let table = Table { grid: vec![Twips(2400), Twips(2400)], rows: vec![row("Item", "Amount"), row("Paper", "2.5")], ..Table::default() };
+    Document {
+        body: vec![
+            paragraph(vec![run("Plain ", RunProps::default()), run("styled", styled)]),
+            Block::Table(table),
+            paragraph(vec![run("After the table", RunProps::default())]),
+        ],
+        ..Document::default()
+    }
+}
+
+/// A document of `levels` nested tables: each cell holds the next table and an empty paragraph.
+fn nested_tables(levels: usize) -> Vec<u8> {
+    use omnidoc_docx::{Block, Document, ParaChild, Paragraph, Run, RunContent, Table, TableCell, TableRow, Twips};
+    let run = Run { props: Default::default(), content: RunContent::Text("inner".to_string()), kept: None };
+    let mut block = Block::Paragraph(Paragraph { props: Default::default(), content: vec![ParaChild::Run(run)], kept: None });
+    for _ in 0..levels {
+        let cell = TableCell { blocks: vec![block, Block::Paragraph(Paragraph::default())], ..TableCell::default() };
+        let row = TableRow { cells: vec![cell], ..TableRow::default() };
+        block = Block::Table(Table { grid: vec![Twips(1000)], rows: vec![row], ..Table::default() });
+    }
+    Document { body: vec![block], ..Document::default() }.to_bytes().expect("the document is written")
+}
+
+// D1
+#[tokio::test]
+async fn docx_read_write_round_trips() {
+    let convert = service();
+    let source = fixed_docx_model().to_bytes().expect("the document is written");
+    let first = convert.read(source, ModelFormat::Docx).await;
+    assert!(first.is_ok(), "the first read: {:?}", first.as_ref().map(|_| ()));
+    let first = first.expect("checked above").model;
+    let text = first.to_string();
+    for part in ["styled", "Paper", "After the table"] {
+        assert!(text.contains(part), "the model has {part}: {first}");
+    }
+    assert_eq!(first["body"][1]["type"], "table", "model: {first}");
+    let written = convert.write(&first, ModelFormat::Docx, None).await;
+    assert!(written.is_ok(), "the write: {:?}", written.as_ref().map(|_| ()));
+    let written = written.expect("checked above");
+    let second = convert.read(written.bytes, ModelFormat::Docx).await.expect("the written document is read").model;
+    assert_eq!(second, first);
+}
+
+const OMNIDOC_NESTING: usize = 64;
+
+// D1-deep: omnidoc reads 64 nested tables, and the model of that document (457 levels) goes through `read`, `write` (with
+// no source and into the source) and `read` again.
+#[tokio::test]
+async fn a_docx_at_the_nesting_limit_of_omnidoc_round_trips() {
+    let convert = service();
+    let source = nested_tables(OMNIDOC_NESTING);
+    let first = convert.read(source.clone(), ModelFormat::Docx).await;
+    assert!(first.is_ok(), "the first read: {:?}", first.as_ref().map(|_| ()));
+    let first = first.expect("checked above").model;
+    let levels = depth(&first);
+    assert_eq!(levels, 9 + 7 * OMNIDOC_NESTING, "the model is nested {levels} levels");
+    assert!(levels > 128 && levels <= MAX_MODEL_DEPTH, "the model is nested {levels} levels");
+    for source in [None, Some(source)] {
+        let patch = source.is_some();
+        let written = convert.write(&first, ModelFormat::Docx, source).await;
+        assert!(written.is_ok(), "the write (source: {patch}): {:?}", written.as_ref().map(|_| ()));
+        let written = written.expect("checked above");
+        let second = convert.read(written.bytes, ModelFormat::Docx).await.expect("the written document is read").model;
+        assert_eq!(second, first, "source: {patch}");
+    }
+    // The twin: one level more is over the limit of omnidoc, and the read fails.
+    let over = convert.read(nested_tables(OMNIDOC_NESTING + 1), ModelFormat::Docx).await.map(|_| ());
+    assert!(matches!(over, Err(ConvertError::Failed)), "result: {over:?}");
+}
+
+const W_MAIN: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const OFFICE_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+/// A docx made from fixed XML text: a header, a custom XML part with its properties, and an element that the model does
+/// not know (`w14:marker`) in the body, between two paragraphs.
+fn source_docx() -> Vec<u8> {
+    let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/><Override PartName="/customXml/itemProps1.xml" ContentType="application/vnd.openxmlformats-officedocument.customXmlProperties+xml"/></Types>"#.to_string();
+    let rels = |body: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{body}</Relationships>"#
+        )
+    };
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="{W_MAIN}" xmlns:r="{OFFICE_REL}" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body><w:p><w:r><w:t>First</w:t></w:r></w:p><w14:marker w14:val="kept"><w14:inner/></w14:marker><w:p><w:r><w:t>Second</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId1"/><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:body></w:document>"#
+    );
+    let parts = [
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", rels(&format!(r#"<Relationship Id="rId1" Type="{OFFICE_REL}/officeDocument" Target="word/document.xml"/>"#))),
+        ("word/document.xml", document),
+        (
+            "word/_rels/document.xml.rels",
+            rels(&format!(
+                r#"<Relationship Id="rId1" Type="{OFFICE_REL}/header" Target="header1.xml"/><Relationship Id="rId2" Type="{OFFICE_REL}/customXml" Target="../customXml/item1.xml"/>"#
+            )),
+        ),
+        (
+            "word/header1.xml",
+            format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="{W_MAIN}"><w:p><w:r><w:t>Head</w:t></w:r></w:p></w:hdr>"#),
+        ),
+        ("customXml/item1.xml", r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><data xmlns="urn:fixed"><v>1</v></data>"#.to_string()),
+        (
+            "customXml/itemProps1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><ds:datastoreItem xmlns:ds="http://schemas.openxmlformats.org/officeDocument/2006/customXml" ds:itemID="{1}"/>"#.to_string(),
+        ),
+        ("customXml/_rels/item1.xml.rels", rels(&format!(r#"<Relationship Id="rId1" Type="{OFFICE_REL}/customXmlProps" Target="itemProps1.xml"/>"#))),
+    ];
+    let (time, date) = omnidoc_zip::dos_time(2026, 12, 19, 0, 0, 0);
+    let mut writer = omnidoc_zip::Writer::new();
+    for (name, data) in &parts {
+        writer.add_deflated(name.as_bytes(), data.as_bytes(), time, date).expect("the entry is added");
+    }
+    writer.finish().expect("the archive is written")
+}
+
+/// Replace each string `from` in `value` with `to`; the count of the replaced strings.
+fn replace_text(value: &mut serde_json::Value, from: &str, to: &str) -> usize {
+    match value {
+        serde_json::Value::String(text) if text == from => {
+            *text = to.to_string();
+            1
+        }
+        serde_json::Value::Array(items) => items.iter_mut().map(|item| replace_text(item, from, to)).sum(),
+        serde_json::Value::Object(map) => map.values_mut().map(|item| replace_text(item, from, to)).sum(),
+        _ => 0,
+    }
+}
+
+// D2
+#[tokio::test]
+async fn the_docx_patch_keeps_untouched_parts_and_unknown_xml() {
+    let source = source_docx();
+    let before = entries(&source);
+    let raw_before = raw_entries(&source);
+    let kept = ["word/header1.xml", "customXml/item1.xml", "customXml/itemProps1.xml", "customXml/_rels/item1.xml.rels"];
+    let convert = service();
+    let read = convert.read(source.clone(), ModelFormat::Docx).await;
+    assert!(read.is_ok(), "the read: {:?}", read.as_ref().map(|_| ()));
+    let mut model = read.expect("checked above").model;
+    assert_eq!(replace_text(&mut model, "First", "Changed"), 1, "model: {model}");
+    let written = convert.write(&model, ModelFormat::Docx, Some(source)).await;
+    assert!(written.is_ok(), "the write: {:?}", written.as_ref().map(|_| ()));
+    let written = written.expect("checked above").bytes;
+    let after = entries(&written);
+    let raw_after = raw_entries(&written);
+    for name in kept {
+        assert!(after.get(name) == Some(&before[name]), "{name} is not kept byte for byte");
+        assert!(raw_after.get(name) == Some(&raw_before[name]), "the stored bytes of {name} are not kept");
+    }
+    let document = String::from_utf8_lossy(&after["word/document.xml"]).into_owned();
+    assert!(document.contains("w14:marker") && document.contains("w14:inner"), "the unknown element is lost: {document}");
+    assert!(document.contains("Changed") && !document.contains("First"), "the change is not written: {document}");
+    assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
+    let reread = convert.read(written, ModelFormat::Docx).await.expect("the patched document is read").model;
+    assert_eq!(reread, model);
+}
+
+// D3
+#[tokio::test]
+async fn a_bad_docx_model_is_convert_failed() {
+    const MARKER: &str = "MARKER-d3";
+    let convert = service();
+    let mut too_deep = serde_json::json!(MARKER);
+    for _ in 0..=MAX_MODEL_DEPTH {
+        too_deep = serde_json::Value::Array(vec![too_deep]);
+    }
+    let bad = [serde_json::json!({ "body": MARKER }), serde_json::json!([MARKER]), serde_json::json!({ "body": [], MARKER: 1 }), too_deep];
+    for model in &bad {
+        let error = convert.write(model, ModelFormat::Docx, None).await.map(|_| ()).expect_err("the model is refused");
+        assert!(matches!(error, ConvertError::Failed), "{error:?}");
+        assert_eq!(error.code(), "convert_failed");
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains(MARKER), "the caller sees {shown:?}");
+    }
+    // The twin: the model of a real document is written, with no source and into a source.
+    let model = convert.read(source_docx(), ModelFormat::Docx).await.expect("the document is read").model;
+    assert!(convert.write(&model, ModelFormat::Docx, None).await.is_ok());
+    assert!(convert.write(&model, ModelFormat::Docx, Some(source_docx())).await.is_ok());
+}
+
 /// The status and the body of `POST <path>` of the package `notes` of `server`, with the body `body`.
 fn post(server: &common::Server, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
     let url = format!("{}/api/notes{path}", server.url);
@@ -518,20 +713,27 @@ fn a_route_converts_a_docx_to_pdf() {
     assert_eq!(failure["code"], "convert_failed", "{failure}");
 }
 
-// J8 and X4: the model of xlsx goes through `ferrobase:server`; the model of docx is pinned until Task 8 gives it.
+// J8, X4 and D4: the models of xlsx and docx go through `ferrobase:server`: `read`, `write` into the source, and `read`
+// again gives the same model. The docx has 64 nested tables, so its model (457 levels) is over the general depth limit
+// of the runtime (64) and under the limit of a convert model (512).
 #[test]
-fn a_route_reads_and_writes_the_model_of_xlsx() {
+fn a_route_reads_and_writes_the_models() {
     let app = server_code::fixture_copy("convert");
     let data = common::private_dir();
     let server = common::start_app(app.path(), data.path());
-    let (status, body) = post(&server, "/model-xlsx", &source_with_chart());
-    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-    let answer: serde_json::Value = serde_json::from_slice(&body).expect("the answer is JSON");
     let worked = serde_json::json!({ "code": "worked" });
-    assert_eq!(answer, serde_json::json!({ "read": worked, "write": worked, "same": true }));
-    let (status, body) = post(&server, "/model", &hello_docx());
+    for (path, file) in
+        [("/model-xlsx", source_with_chart()), ("/model-docx", nested_tables(OMNIDOC_NESTING)), ("/model-docx", source_docx())]
+    {
+        let (status, body) = post(&server, path, &file);
+        assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&body));
+        let answer: serde_json::Value = serde_json::from_slice(&body).expect("the answer is JSON");
+        assert_eq!(answer, serde_json::json!({ "read": worked, "write": worked, "same": true }), "{path}");
+    }
+    // The twin: a format that has no model keeps its code.
+    let (status, body) = post(&server, "/model-pdf", &hello_docx());
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     let answer: serde_json::Value = serde_json::from_slice(&body).expect("the answer is JSON");
     let unsupported = serde_json::json!({ "code": "unsupported_format", "message": UNSUPPORTED_MESSAGE });
-    assert_eq!(answer, serde_json::json!({ "read": unsupported, "write": unsupported }));
+    assert_eq!(answer["read"], unsupported, "{answer}");
 }

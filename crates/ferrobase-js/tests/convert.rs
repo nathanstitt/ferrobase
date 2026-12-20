@@ -477,7 +477,7 @@ async fn the_js_half_checks_the_types_and_the_model() {
                 await attempt(() => convert.write(undefined, { format: 'docx' })),
                 await attempt(() => convert.write({ f() {} }, { format: 'docx' })),
                 await attempt(() => convert.write(cycle, { format: 'docx' })),
-                await attempt(() => convert.write(deep(101), { format: 'docx' })),
+                await attempt(() => convert.write(deep(513), { format: 'docx' })),
                 await attempt(() => convert.write({ get x() { ran += 1; return 1 } }, { format: 'docx' })),
                 await attempt(() => convert.write({ n: NaN }, { format: 'docx' })),
                 await attempt(() => convert.write({ d: new Date(0) }, { format: 'docx' })),
@@ -485,19 +485,58 @@ async fn the_js_half_checks_the_types_and_the_model() {
             ]
             return [out, ran]
         })
+        // The refusal of the JS half itself (the Rust half has its own text).
+        jobs.define('deep', async () => {
+            try {
+                await convert.write(deep(513), { format: 'docx' })
+                return 'worked'
+            } catch (error) {
+                return `${error.code}:${error.message}`
+            }
+        })
         jobs.define('twin', async () => [
-            await attempt(() => convert.write(deep(99), { format: 'docx' })),
+            await attempt(() => convert.write(deep(512), { format: 'docx' })),
             await attempt(() => convert.write({ list: [1, 'a', null, true] }, { format: 'docx', source: input.buffer })),
         ])
+        // The limit of a convert model (512) is not the general limit of the runtime: a value of a record at 101
+        // levels is still refused.
+        jobs.define('general', async () => {
+            try {
+                await db.create('notes/notes', { data: deep(101) })
+                return 'worked'
+            } catch (error) {
+                return `${error.code}:${error.message}`
+            }
+        })
         ",
     );
     assert_eq!(server.json("types", "{}").await, json!(vec!["TypeError:undefined"; 7]));
     let refused = "FerrobaseError:invalid_request";
     assert_eq!(server.json("options", "{}").await, json!(vec![refused; 2]));
     assert_eq!(server.json("model", "{}").await, json!([vec![refused; 8], 0]));
+    let deep = server.json("deep", "{}").await;
+    assert_eq!(deep, json!("invalid_request:the model is nested deeper than 512 levels, or has a cycle"));
     assert!(server.convert.recorded().is_empty(), "a refused call reached no service");
     assert_eq!(server.json("twin", "{}").await, json!(["worked", "worked"]));
-    assert_eq!(server.convert.recorded().len(), 2);
+    let recorded = server.convert.recorded();
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        matches!(&recorded[0], ConvertCall::Write { model, .. } if depth(model) == 512),
+        "the model at the limit reached the service whole"
+    );
+    let general = server.json("general", "{}").await;
+    let general = general.as_str().unwrap_or_default();
+    assert!(general.starts_with("invalid_row:") && general.contains("nested deeper than 64 levels"), "the general limit: {general}");
+}
+
+/// The nesting depth of a JSON value: a scalar is 0, and each array or object adds 1.
+fn depth(value: &Value) -> usize {
+    let inner = match value {
+        Value::Array(items) => items.iter().map(depth).max(),
+        Value::Object(map) => map.values().map(depth).max(),
+        _ => return 0,
+    };
+    1 + inner.unwrap_or(0)
 }
 
 /// A call has as many conversions in flight as it has fetches (8): the ninth is `limit_exceeded` and never reaches the

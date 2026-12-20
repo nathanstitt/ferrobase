@@ -1,6 +1,7 @@
 //! The worker: the hidden command `ferrobase convert-worker`. It sets its own limits before it reads a byte, then
 //! reads one request from stdin, runs it, and writes one answer to stdout. One process runs one conversion.
 use crate::frame::{FrameError, MAX_HEADER_BYTES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, read_frame, write_frame};
+use crate::model_depth::{MAX_MODEL_DEPTH, depth_within};
 use crate::request::{Answer, Degradation, ModelFormat, Op, Request, WorkerError};
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -197,20 +198,30 @@ fn read_model(format: ModelFormat, input: &[u8]) -> Result<Vec<u8>, WorkerError>
     match format {
         ModelFormat::Xlsx => {
             let workbook = omnidoc_xlsx::Workbook::open_bytes(input).map_err(|error| failed(&error.to_string()))?;
-            let mut out = BoundedOutput { bytes: Vec::new(), limit: MAX_OUTPUT_BYTES };
-            serde_json::to_writer(&mut out, &workbook).map_err(|error| {
-                // `BoundedOutput` is the only source of an I/O error here.
-                if error.is_io() { failed("the model is over the output limit") } else { failed("the model was not serialized") }
-            })?;
-            Ok(out.bytes)
+            model_json(&workbook)
         }
-        // Task 8 fills the model of docx.
-        ModelFormat::Docx => Err(unsupported("the model of docx is not available yet")),
+        ModelFormat::Docx => {
+            // The model keeps the XML that it does not read (`RawXml`, `Kept`), so that a `write` into the source gives it
+            // back; a caller can so put any XML into its own output (accepted by ruling).
+            let options = omnidoc_docx::ReadOptions { keep_unknown: true };
+            let document = omnidoc_docx::Document::open_bytes_with(input, options).map_err(|error| failed(&error.to_string()))?;
+            model_json(&document)
+        }
     }
 }
 
-/// The JSON `model` as a file: into `source` when it is given, else into a new file (ruling 15). The source keeps each
-/// part that the model does not change with its stored bytes.
+/// The JSON text of a model, at most `MAX_OUTPUT_BYTES`.
+fn model_json(model: &impl serde::Serialize) -> Result<Vec<u8>, WorkerError> {
+    let mut out = BoundedOutput { bytes: Vec::new(), limit: MAX_OUTPUT_BYTES };
+    serde_json::to_writer(&mut out, model).map_err(|error| {
+        // `BoundedOutput` is the only source of an I/O error here.
+        if error.is_io() { failed("the model is over the output limit") } else { failed("the model was not serialized") }
+    })?;
+    Ok(out.bytes)
+}
+
+/// The JSON `model` as a file: into `source` when it is given, else into a new file (rulings 15 and 16). The source keeps
+/// each part that the model does not change with its stored bytes.
 fn write_model(format: ModelFormat, model: &[u8], source: Option<Vec<u8>>) -> Result<Vec<u8>, WorkerError> {
     match format {
         ModelFormat::Xlsx => {
@@ -223,7 +234,20 @@ fn write_model(format: ModelFormat, model: &[u8], source: Option<Vec<u8>>) -> Re
             let bytes = file.save().map_err(|error| failed(&error.to_string()))?;
             within_output(bytes, MAX_OUTPUT_BYTES)
         }
-        ModelFormat::Docx => Err(unsupported("the model of docx is not available yet")),
+        ModelFormat::Docx => {
+            let document: omnidoc_docx::Document = model_of(model)?;
+            let bytes = match source {
+                // The editor reads the source with `keep_unknown`, as `read` does, so the model and the source agree.
+                Some(source) => {
+                    let mut editor = omnidoc_docx::Editor::open(&source).map_err(|error| failed(&error.to_string()))?;
+                    editor.set_document(document);
+                    editor.save()
+                }
+                None => document.to_bytes(),
+            }
+            .map_err(|error| failed(&error.to_string()))?;
+            within_output(bytes, MAX_OUTPUT_BYTES)
+        }
     }
 }
 
@@ -236,7 +260,13 @@ fn within_output(bytes: Vec<u8>, limit: u64) -> Result<Vec<u8>, WorkerError> {
 /// the error and its place. The message of serde can quote the model, so it is not in the text; the service puts this
 /// text only in its log line (bounded), never in the answer to the caller.
 fn model_of<T: serde::de::DeserializeOwned>(model: &[u8]) -> Result<T, WorkerError> {
+    // A docx model nests deeper than the recursion limit of serde_json (128), so this one parse has no limit, and the
+    // scan bounds the depth first.
+    if !depth_within(model, MAX_MODEL_DEPTH) {
+        return Err(failed(&format!("the model is nested deeper than {MAX_MODEL_DEPTH} levels")));
+    }
     let mut deserializer = serde_json::Deserializer::from_slice(model);
+    deserializer.disable_recursion_limit();
     let value = serde_path_to_error::deserialize(&mut deserializer).map_err(|error| {
         let (path, inner) = (error.path().to_string(), error.into_inner());
         let (kind, line, column) = (inner.classify(), inner.line(), inner.column());
@@ -546,5 +576,23 @@ mod tests {
         // The twin: the bytes that fill the limit exactly pass.
         out.write_all(&[3; 4]).expect("the output is at the limit");
         assert_eq!(out.bytes.len(), 10);
+    }
+
+    /// `levels` nested arrays around one number, as JSON text.
+    fn nested_arrays(levels: usize) -> Vec<u8> {
+        let mut text = vec![b'['; levels];
+        text.push(b'1');
+        text.extend(std::iter::repeat_n(b']', levels));
+        text
+    }
+
+    // The scan of the worker: a model over the depth limit is refused before the parse, which has no recursion limit.
+    #[test]
+    fn a_model_over_the_depth_limit_is_refused_before_the_parse() {
+        let over = model_of::<serde_json::Value>(&nested_arrays(MAX_MODEL_DEPTH + 1));
+        assert!(matches!(&over, Err(WorkerError::Failed { message }) if message.contains("nested deeper")), "result: {over:?}");
+        // The twin: a model at the limit is parsed, past the recursion limit of serde_json (128).
+        let at = model_of::<serde_json::Value>(&nested_arrays(MAX_MODEL_DEPTH));
+        assert!(at.is_ok(), "result: {:?}", at.map(|_| ()));
     }
 }

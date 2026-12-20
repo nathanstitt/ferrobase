@@ -11,13 +11,16 @@ test-support = []
 
 [dependencies]
 omnidoc.workspace = true
-omnidoc-docx.workspace = true
+# `serde`: the JSON form of the document model (`read` and `write` of docx).
+omnidoc-docx = { workspace = true, features = ["serde"] }
 # `serde`: the JSON form of the workbook model (`read` and `write` of xlsx).
 omnidoc-xlsx = { workspace = true, features = ["serde"] }
 serde.workspace = true
 # `float_roundtrip`: omnidoc-xlsx needs a correctly rounded float parser, or a number of a model can change by 1 ULP.
 # Cargo unifies features, so each binary that links this crate gets `float_roundtrip` for its one serde_json.
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+# `unbounded_depth`: a docx model nests deeper than the recursion limit of serde_json (128). The parse of a model turns
+# that limit off on its own deserializer, after `model_depth::depth_within` has bounded the depth.
+serde_json = { workspace = true, features = ["float_roundtrip", "unbounded_depth"] }
 # The path of the field of a model that does not deserialize, for the log line of the failure.
 serde_path_to_error.workspace = true
 tokio = { workspace = true, features = ["process", "io-util", "sync", "time"] }

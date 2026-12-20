@@ -4,6 +4,7 @@
 //! a wall time: at `convert.timeoutMs` the service kills it. Each failure of the worker is `convert_failed`, with a log
 //! line that has the cause and the exit status (ruling 12).
 use crate::frame::{FrameError, MAX_HEADER_BYTES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, read_frame_async, write_frame_async};
+use crate::model_depth::{MAX_MODEL_DEPTH, depth_within};
 use crate::request::{Answer, Degradation, ModelFormat, Op, Request, WorkerError};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -139,6 +140,9 @@ pub enum Cause {
     /// The data of the answer is not what the operation gives (JSON for `read`, UTF-8 for `text`).
     #[error("the answer data is not valid")]
     BadData,
+    /// The model of the answer is nested deeper than `MAX_MODEL_DEPTH`.
+    #[error("the model of the answer is nested deeper than {MAX_MODEL_DEPTH} levels")]
+    TooDeep,
     /// The worker did not answer within the wall time and was killed.
     #[error("the worker was killed at the wall time")]
     Timeout,
@@ -204,7 +208,7 @@ impl Convert {
     /// See [`ConvertError`].
     pub async fn read(&self, bytes: Vec<u8>, format: ModelFormat) -> Result<ConvertedModel, ConvertError> {
         let reply = self.call(Op::Read { format }, vec![bytes]).await?;
-        let model = serde_json::from_slice(&reply.data).map_err(|_| failed_after_answer(&Cause::BadData))?;
+        let model = answer_model(&reply.data).map_err(|cause| failed_after_answer(&cause))?;
         Ok(ConvertedModel { model, warnings: reply.warnings })
     }
 
@@ -217,15 +221,7 @@ impl Convert {
         let source_bytes = source.as_ref().map_or(0, Vec::len);
         // The model and the source share the input limit, so the model is written into what the source leaves.
         let room = u64::try_from(source_bytes).ok().and_then(|bytes| MAX_INPUT_BYTES.checked_sub(bytes)).ok_or(ConvertError::TooLarge)?;
-        let mut out = LimitedBytes { bytes: Vec::new(), room };
-        if let Err(error) = serde_json::to_writer(&mut out, model) {
-            if error.is_io() {
-                return Err(ConvertError::TooLarge);
-            }
-            tracing::warn!(%error, "the model was not serialized");
-            return Err(ConvertError::Failed);
-        }
-        let model = out.bytes;
+        let model = model_text(model, room)?;
         let op = Op::Write { format, has_source: source.is_some() };
         let mut data = vec![model];
         data.extend(source);
@@ -272,6 +268,37 @@ impl Convert {
             Err(Cause::Lost)
         })
     }
+}
+
+/// The model of a `read` answer. The worker has read a hostile file, so the depth of its JSON text is bounded by a scan
+/// (`MAX_MODEL_DEPTH`) before the parse, which has no recursion limit (a docx model nests deeper than 128 levels).
+fn answer_model(data: &[u8]) -> Result<serde_json::Value, Cause> {
+    if !depth_within(data, MAX_MODEL_DEPTH) {
+        return Err(Cause::TooDeep);
+    }
+    let mut deserializer = serde_json::Deserializer::from_slice(data);
+    deserializer.disable_recursion_limit();
+    let model = serde::Deserialize::deserialize(&mut deserializer).map_err(|_| Cause::BadData)?;
+    deserializer.end().map_err(|_| Cause::BadData)?;
+    Ok(model)
+}
+
+/// The JSON text of the model of `write`, at most `room` bytes (else `TooLarge`) and nested at most `MAX_MODEL_DEPTH`
+/// levels (else `Failed`, with a log line), so that the worker gets no request that it must refuse.
+fn model_text(model: &serde_json::Value, room: u64) -> Result<Vec<u8>, ConvertError> {
+    let mut out = LimitedBytes { bytes: Vec::new(), room };
+    if let Err(error) = serde_json::to_writer(&mut out, model) {
+        if error.is_io() {
+            return Err(ConvertError::TooLarge);
+        }
+        tracing::warn!(%error, "the model was not serialized");
+        return Err(ConvertError::Failed);
+    }
+    if !depth_within(&out.bytes, MAX_MODEL_DEPTH) {
+        tracing::warn!(limit = MAX_MODEL_DEPTH, "the model is nested deeper than the limit");
+        return Err(ConvertError::Failed);
+    }
+    Ok(out.bytes)
 }
 
 /// A buffer that refuses bytes past its room: the model of `write` is refused before it grows over the input limit.
@@ -649,5 +676,54 @@ mod tests {
         let long = bounded(&"é".repeat(1000));
         assert_eq!(long.chars().count(), MAX_WORKER_TEXT + 3);
         assert!(long.ends_with("..."));
+    }
+
+    /// `levels` nested arrays around one number.
+    fn nested(levels: usize) -> serde_json::Value {
+        let mut value = serde_json::json!(1);
+        for _ in 0..levels {
+            value = serde_json::Value::Array(vec![value]);
+        }
+        value
+    }
+
+    fn text(levels: usize) -> Vec<u8> {
+        serde_json::to_vec(&nested(levels)).expect("the value is written")
+    }
+
+    // The scan of the read answer.
+    #[test]
+    fn a_read_answer_over_the_depth_limit_is_refused() {
+        let over = answer_model(&text(MAX_MODEL_DEPTH + 1));
+        assert!(matches!(over, Err(Cause::TooDeep)), "result: {:?}", over.map(|_| ()));
+        // The twin: an answer at the limit is parsed, past the recursion limit of serde_json (128).
+        assert_eq!(answer_model(&text(MAX_MODEL_DEPTH)).ok(), Some(nested(MAX_MODEL_DEPTH)));
+        assert!(matches!(answer_model(b"[1"), Err(Cause::BadData)));
+    }
+
+    // The scan of the write request.
+    #[test]
+    fn a_written_model_over_the_depth_limit_is_refused() {
+        let over = model_text(&nested(MAX_MODEL_DEPTH + 1), u64::MAX);
+        assert!(matches!(over, Err(ConvertError::Failed)), "result: {:?}", over.map(|_| ()));
+        // The twin: a model at the limit is sent.
+        assert_eq!(model_text(&nested(MAX_MODEL_DEPTH), u64::MAX).ok(), Some(text(MAX_MODEL_DEPTH)));
+    }
+
+    // The service parses an answer on a thread of the runtime of the server, whose stack is smaller than that of the
+    // main thread: a model at the depth limit must fit in it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_model_at_the_depth_limit_parses_on_a_runtime_thread() {
+        let data = text(MAX_MODEL_DEPTH);
+        let test_thread = std::thread::current().id();
+        let (thread, parsed) = tokio::spawn(async move {
+            let thread = std::thread::current().id();
+            let parsed = answer_model(&data).map(|model| model == nested(MAX_MODEL_DEPTH));
+            (thread, parsed)
+        })
+        .await
+        .expect("the task ends");
+        assert_ne!(thread, test_thread, "the parse ran on a worker thread of the runtime");
+        assert!(matches!(parsed, Ok(true)), "result: {parsed:?}");
     }
 }

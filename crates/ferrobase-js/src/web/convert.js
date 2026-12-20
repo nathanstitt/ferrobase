@@ -7,8 +7,10 @@
 // a getter or an inherited value is never read. This half checks the types; Rust checks the format names and the sizes
 // again, on the bytes that arrived.
 
-// Deeper than this is refused: Rust reads the model with a nesting limit of 128.
-const MAX_MODEL_DEPTH = 100
+// Deeper than this is refused: `MAX_MODEL_DEPTH` of the Rust half (`convert.rs`) is the same. It is the limit of a convert
+// model only (a docx with 64 nested tables, the most that omnidoc reads, has a model of 457 levels); each other value of
+// the runtime keeps its own, lower limit.
+const MAX_MODEL_DEPTH = 512
 
 /** The checked options of the call `name`: a plain object whose own string keys are all in `keys`. */
 function convertOptions(name, options, keys) {

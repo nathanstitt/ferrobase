@@ -1,5 +1,5 @@
-// The routes of the tests of `convert` in a served app (`tests/convert.rs`). Each route takes a file as its body: a docx,
-// or an xlsx for `/model-xlsx`.
+// The routes of the tests of `convert` in a served app (`tests/convert.rs`). Each route takes a file as its body: a docx
+// for `/pdf`, or a file of the format of the route for `/model-<format>`.
 import { convert, routes } from 'ferrobase:server'
 
 const failure = (error: unknown) => {
@@ -22,57 +22,38 @@ routes.post(
     { public: true }
 )
 
-// `read` of the docx of the body, and `write` of a model with the docx as its source.
-routes.post(
-    '/model',
-    async (request) => {
-        const docx = new Uint8Array(await request.arrayBuffer())
-        const outcome = async (run: () => Promise<unknown>) => {
-            try {
-                await run()
-                return { code: 'worked' }
-            } catch (error) {
-                return failure(error)
-            }
-        }
-        return Response.json({
-            read: await outcome(() => convert.read(docx, { format: 'docx' })),
-            write: await outcome(() => convert.write({ body: [] }, { format: 'docx', source: docx })),
-        })
-    },
-    { public: true }
-)
-
-// `read` of the xlsx of the body, `write` of that model into the xlsx, and `read` of the result: `same` is true when the
+// `read` of the file of the body, `write` of that model into the file, and `read` of the result: `same` is true when the
 // two models are equal.
-routes.post(
-    '/model-xlsx',
-    async (request) => {
-        const xlsx = new Uint8Array(await request.arrayBuffer())
-        let model: unknown
-        let written = new Uint8Array(0)
-        const outcome = async (run: () => Promise<void>) => {
-            try {
-                await run()
-                return { code: 'worked' }
-            } catch (error) {
-                return failure(error)
-            }
-        }
-        const read = await outcome(async () => {
-            model = (await convert.read(xlsx, { format: 'xlsx' })).model
-        })
-        const write = await outcome(async () => {
-            written = (await convert.write(model, { format: 'xlsx', source: xlsx })).bytes
-        })
-        let same = false
+const roundTrip = (name: string) => async (request: Request) => {
+    // `/model-pdf` passes a name that the type does not allow, to see the refusal of the service.
+    const format = name as 'docx' | 'xlsx'
+    const file = new Uint8Array(await request.arrayBuffer())
+    let model: unknown
+    let written = new Uint8Array(0)
+    const outcome = async (run: () => Promise<void>) => {
         try {
-            const again = (await convert.read(written, { format: 'xlsx' })).model
-            same = JSON.stringify(again) === JSON.stringify(model)
-        } catch {
-            same = false
+            await run()
+            return { code: 'worked' }
+        } catch (error) {
+            return failure(error)
         }
-        return Response.json({ read, write, same })
-    },
-    { public: true }
-)
+    }
+    const read = await outcome(async () => {
+        model = (await convert.read(file, { format })).model
+    })
+    const write = await outcome(async () => {
+        written = (await convert.write(model, { format, source: file })).bytes
+    })
+    let same = false
+    try {
+        const again = (await convert.read(written, { format })).model
+        same = JSON.stringify(again) === JSON.stringify(model)
+    } catch {
+        same = false
+    }
+    return Response.json({ read, write, same })
+}
+
+routes.post('/model-docx', roundTrip('docx'), { public: true })
+routes.post('/model-xlsx', roundTrip('xlsx'), { public: true })
+routes.post('/model-pdf', roundTrip('pdf'), { public: true })

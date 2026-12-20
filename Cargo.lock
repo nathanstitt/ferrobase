@@ -4241,8 +4241,10 @@ name = "omnidoc-docx"
 version = "0.0.0"
 source = "git+https://github.com/nathanstitt/omnidoc?rev=e730bc8f126462ec6586ca3baec72d0440fd51e3#e730bc8f126462ec6586ca3baec72d0440fd51e3"
 dependencies = [
+ "base64 0.22.1",
  "omnidoc-xml",
  "omnidoc-zip",
+ "serde",
  "thiserror",
  "tracing",
 ]

@@ -143,6 +143,61 @@ fn is_format_name(name: &str) -> bool {
     (1..=MAX_FORMAT_BYTES).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_lowercase())
 }
 
+/// The deepest nesting of arrays and objects in the JSON text of a model: the limit of a convert model, not of other
+/// values (the general limit of the runtime is lower). A docx with 64 nested tables, the most that omnidoc reads, has a
+/// model of 457 levels. It is `ferrobase_convert::model_depth::MAX_MODEL_DEPTH` and `MAX_MODEL_DEPTH` of
+/// `web/convert.js`; the binary checks that the Rust two are equal.
+pub const MAX_MODEL_DEPTH: usize = 512;
+
+/// True when the arrays and objects of the JSON text `text` nest at most `limit` deep: the scan of
+/// `ferrobase_convert::model_depth::depth_within` (this crate does not link the converter). It counts `[` and `{` against
+/// `]` and `}` outside strings, and skips the character after each `\` in a string. It allocates nothing and cannot
+/// panic; the parse after it checks the rest of the text.
+fn depth_within(text: &[u8], limit: usize) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in text {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > limit {
+                    return false;
+                }
+            }
+            // A closer with no opener is not JSON; the parse refuses it. It never makes room for more openers.
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The model of the JSON text `text`, nested at most `MAX_MODEL_DEPTH` levels. The scan bounds the depth before the
+/// parse, so the parse runs with no recursion limit (a docx model nests deeper than the 128 levels of serde_json).
+fn parse_model(text: &str) -> Result<Value, String> {
+    if !depth_within(text.as_bytes(), MAX_MODEL_DEPTH) {
+        return Err(invalid(&format!("the model is nested deeper than {MAX_MODEL_DEPTH} levels")));
+    }
+    let not_json = |_| invalid("model is the well-formed JSON text of one value");
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    deserializer.disable_recursion_limit();
+    let model = serde::Deserialize::deserialize(&mut deserializer).map_err(not_json)?;
+    deserializer.end().map_err(not_json)?;
+    Ok(model)
+}
+
 /// True when `len` bytes are within `limit` bytes.
 fn within_limit(len: usize, limit: u64) -> bool {
     u64::try_from(len).is_ok_and(|len| len <= limit)
@@ -179,8 +234,7 @@ fn write_parts(json: &serde_json::Map<String, Value>, bytes: Option<Bytes>, limi
     if !within_limit(model.len(), limit) {
         return Err(too_large("the model", limit));
     }
-    let model = serde_json::from_str::<Value>(model)
-        .map_err(|_| invalid("model is the well-formed JSON text of one value, nested at most 128 levels"))?;
+    let model = parse_model(model)?;
     let source = match json.get("source") {
         Some(Value::Bool(true)) => Some(input(bytes, "the source", limit)?),
         Some(Value::Bool(false)) if bytes.as_ref().is_none_or(Bytes::is_empty) => None,
@@ -267,6 +321,39 @@ mod tests {
         let limit = usize::try_from(MAX_INPUT_BYTES).unwrap();
         assert!(within_limit(0, MAX_INPUT_BYTES) && within_limit(limit, MAX_INPUT_BYTES));
         assert!(!within_limit(limit + 1, MAX_INPUT_BYTES));
+    }
+
+    /// `levels` nested arrays around one number, as JSON text.
+    fn nested(levels: usize) -> String {
+        format!("{}1{}", "[".repeat(levels), "]".repeat(levels))
+    }
+
+    #[test]
+    fn the_depth_scan_counts_brackets_outside_strings() {
+        assert!(depth_within(nested(MAX_MODEL_DEPTH).as_bytes(), MAX_MODEL_DEPTH));
+        assert!(!depth_within(nested(MAX_MODEL_DEPTH + 1).as_bytes(), MAX_MODEL_DEPTH));
+        assert!(depth_within(br#"{"a":[1,{"b":[]}],"c":{}}"#, 4));
+        assert!(!depth_within(br#"{"a":[1,{"b":[]}],"c":{}}"#, 3));
+        assert!(depth_within(br#"["[[[[{{{{"]"#, 1));
+        assert!(depth_within(br#"["\"[[[[\"]"#, 1));
+        assert!(!depth_within(br#"["\\",[[1]]]"#, 2));
+        assert!(depth_within(br#"["\\",[[1]]]"#, 3));
+        assert!(depth_within(br#"["\\\"[[[["]"#, 1));
+        assert!(!depth_within(b"]]][[[", 2));
+        for text in [&b"\""[..], b"\"\\", b"", b"\xff["] {
+            let _ = depth_within(text, 2);
+        }
+    }
+
+    // The scan of the Rust half: a model over the convert limit is refused before the parse, and a model at the limit
+    // passes the recursion limit of serde_json (128).
+    #[test]
+    fn a_model_over_the_depth_limit_is_invalid_request() {
+        let model = |text: String| json!({ "op": "convert.write", "h": 1, "format": "docx", "model": text, "source": false }).to_string();
+        let over = refused(read_call(SideKind::ConvertWrite, &model(nested(MAX_MODEL_DEPTH + 1)), None, MAX_INPUT_BYTES));
+        assert_eq!(over, ("invalid_request".to_string(), format!("the model is nested deeper than {MAX_MODEL_DEPTH} levels")));
+        let at = read_call(SideKind::ConvertWrite, &model(nested(MAX_MODEL_DEPTH)), None, MAX_INPUT_BYTES);
+        assert!(at.is_ok(), "the twin: a model at the limit passes: {:?}", at.err());
     }
 
     /// The `error.code` and `error.message` of a refused request.
