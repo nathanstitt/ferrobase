@@ -185,23 +185,14 @@ async fn run(command: Command) -> anyhow::Result<u8> {
         ..defaults
     };
     let flags = vec![("http.publicUrl".to_string(), public_url)];
-    let settings = ferrobase::Settings {
-        retention: ferrobase::Retention::default(),
-        sync,
-        auth: ferrobase::AuthStart { flags, set, ..Default::default() },
-        allow_acl: false,
-        // The test binary does not resolve the keys `backup.*`: it names the default directory itself.
-        backup: ferrobase::backup_settings::BackupSettings {
-            target: ferrobase::backup_settings::BackupTargetChoice::Local {
-                dir: ferrobase::backup_settings::BackupSettings::default_dir(&data),
-            },
-            ..Default::default()
-        },
-        registry: Some(registry()?),
-        test: ferrobase::TestSeams { without_rust, hold_seed, ..ferrobase::TestSeams::default() },
-        ..ferrobase::Settings::default()
-    };
-    ferrobase::serve_for_tests(&app, &data, port, settings, provider.as_ref()).await.map(|()| 0)
+    let start = ferrobase::AuthStart { flags, set, ..Default::default() };
+    // The same read as `serve`: each `--set` key is read by its group, and a key that no group knows refuses the start.
+    let given = ferrobase::serve_settings::ServeGiven { port: Some(port), ..Default::default() };
+    let read =
+        ferrobase::serve_settings::read(&given, ferrobase::ServerCodeFlags::default(), start, (&data, &app, None), registry()?, sync)?;
+    let settings =
+        ferrobase::Settings { test: ferrobase::TestSeams { without_rust, hold_seed, ..ferrobase::TestSeams::default() }, ..read.settings };
+    ferrobase::serve_for_tests(&app, &data, read.port, settings, provider.as_ref()).await.map(|()| 0)
 }
 
 fn main() -> ExitCode {

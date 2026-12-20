@@ -139,6 +139,78 @@ pub fn check(layers: &Layers, registry: &Registry) -> anyhow::Result<()> {
     layers.check(registry).map_err(anyhow::Error::new)
 }
 
+/// The server code settings of the layers, with `code` as the flags of the command: the one read of the keys
+/// `serverCode.*`, for each command that starts server code.
+///
+/// # Errors
+/// A value that does not fit its key, or a count that is out of range (the message names the key and its source).
+pub fn server_code_of(mut code: crate::ServerCodeFlags, layers: &Layers, registry: &Registry) -> anyhow::Result<ServerCodeSettings> {
+    let filled = code.fill_from(layers, registry)?;
+    code.settings_with_sources(&filled)
+}
+
+/// What [`read`] gives: the settings of a start, and the two values that `serve` takes apart from them.
+pub struct StartRead {
+    /// The settings, with the layers and the registry that made them. The caller sets its own fields over them (the
+    /// delivery, the native parts, the test seams).
+    pub settings: crate::Settings,
+    /// `http.port`.
+    pub port: u16,
+    /// `http.sourceMaps`.
+    pub source_maps: bool,
+}
+
+/// The one read of the settings of `serve` and `ferrobase-test serve`: the layers of `start`, the checks of
+/// [`check`], and each `resolve` and `fill_from` of the groups of keys (`http`, `sync`, `channels`, `retention`,
+/// `storage`, server code, `files`, `mail`, `push`, `log`, `backup`, `tls`). A key that no group reads is refused here, so a binary that
+/// calls this never starts with a dropped value. `sync` holds the limits that a flag or a test sets (the ping, the idle
+/// time, the aggregate interval and the row limits); the keys of `sync.*` and `http.allowOrigin` are set over it.
+///
+/// # Errors
+/// A refusal of the layers, of a value, of the TLS port, or of a count of server code.
+pub fn read(
+    given: &ServeGiven,
+    code: crate::ServerCodeFlags,
+    start: AuthStart,
+    paths: (&Path, &Path, Option<&Path>),
+    registry: Registry,
+    sync: crate::SyncSettings,
+) -> anyhow::Result<StartRead> {
+    let (data, app, prebuilt) = paths;
+    let layers = layers(data, Some(app), prebuilt, &start)?;
+    check(&layers, &registry)?;
+    let values = resolve(given, &layers, &registry)?;
+    let tls = TlsSettings::resolve(&layers, &registry)?;
+    tls.check_http_port(values.port)?;
+    let sync = crate::SyncSettings {
+        max_connections: values.max_connections,
+        max_connections_per_user: values.max_connections_per_user,
+        max_closing_sockets: values.max_closing_sockets,
+        max_calls_in_flight: values.max_calls_in_flight,
+        channels: values.channels,
+        allowed_origins: values.allowed_origins,
+        local_origins: true,
+        ..sync
+    };
+    let settings = crate::Settings {
+        retention: values.retention,
+        sync,
+        storage: values.storage,
+        server_code: server_code_of(code, &layers, &registry)?,
+        files: FileSettings::resolve(&layers, &registry)?,
+        mail: MailSettings::resolve(&layers, &registry)?,
+        push: PushSettings::resolve(&layers, &registry)?,
+        log: LogSettings::resolve(&layers, &registry)?,
+        backup: BackupSettings::resolve(&layers, &registry, data)?,
+        tls,
+        auth: start,
+        registry: Some(registry),
+        layers: Some(layers),
+        ..crate::Settings::default()
+    };
+    Ok(StartRead { settings, port: values.port, source_maps: values.source_maps })
+}
+
 impl ServeGiven {
     /// The key of each flag that is given.
     fn given_keys(&self) -> Vec<&'static str> {

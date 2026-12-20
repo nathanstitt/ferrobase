@@ -432,9 +432,7 @@ fn entries(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Vec<Ent
     serve_settings::check(&layers, registry)?;
     let auth = AuthSettings::load(&layers, registry).map_err(|error| anyhow::anyhow!(error.message))?;
     let serve = serve_settings::resolve(&ServeGiven::default(), &layers, registry)?;
-    let mut flags = ServerCodeFlags::default();
-    let filled = flags.fill_from(&layers, registry)?;
-    let code = flags.settings_with_sources(&filled)?;
+    let code = serve_settings::server_code_of(ServerCodeFlags::default(), &layers, registry)?;
     let files = FileSettings::resolve(&layers, registry)?;
     let mail = MailSettings::resolve(&layers, registry)?;
     let push = PushSettings::resolve(&layers, registry)?;

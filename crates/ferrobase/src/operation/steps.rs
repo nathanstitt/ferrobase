@@ -228,10 +228,8 @@ fn dir_settings_with(app_dir: &Path, data: &Path, mut flags: Vec<(String, String
     let start = AuthStart { flags, ..AuthStart::default() };
     let layers = crate::serve_settings::layers(data, Some(app_dir), None, &start)?;
     crate::serve_settings::check(&layers, &registry)?;
-    let mut flags = ServerCodeFlags::default();
-    let filled = flags.fill_from(&layers, &registry)?;
     let settings = Settings {
-        server_code: flags.settings_with_sources(&filled)?,
+        server_code: crate::serve_settings::server_code_of(ServerCodeFlags::default(), &layers, &registry)?,
         files: FileSettings::resolve(&layers, &registry)?,
         ..Settings::default()
     };

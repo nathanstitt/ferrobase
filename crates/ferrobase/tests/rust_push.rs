@@ -1,5 +1,5 @@
 //! The push handle of a Rust package on a real binary (plan mail-1b, Task 5): the route `POST /api/fbtest/push` of the test
-//! package `fbtest` calls `cx.push()` on `ferrobase serve` with the capture transport. A send of the package reaches the
+//! package `fbtest` calls `cx.push()` on `ferrobase-test serve` with the capture transport. A send of the package reaches the
 //! capture file with its title and collapse key, and it is in the same window of `push.sendsPerMinute` as a send of server
 //! code (a route of the app).
 //!
@@ -9,8 +9,8 @@ mod common;
 
 use std::path::Path;
 
-use common::{Server, example_copy, private_dir, serve_command, start_command, token_for};
-use ferrobase_sync::test_support::test_id;
+use common::{PUBLIC_URL, Server, example_copy, exit_output, ferrobase_test, private_dir, start_command, token_for};
+use ferrobase_sync::test_support::{Client, test_id};
 use serde_json::{Value, json};
 
 const TITLE: &str = "Package title";
@@ -27,7 +27,13 @@ fn app() -> tempfile::TempDir {
     std::fs::write(
         server.join("push-route.ts"),
         "import { push, routes } from 'ferrobase:server'\n\
-         routes.post('/push', async (_request, ctx) => Response.json(await push.send({ users: [ctx.user.id], title: 'Hi' })))\n",
+         routes.post('/push', async (_request, ctx) => {\n\
+             try {\n\
+                 return Response.json(await push.send({ users: [ctx.user.id], title: 'Hi' }))\n\
+             } catch (error) {\n\
+                 return Response.json({ error: { code: error.code } }, { status: 429 })\n\
+             }\n\
+         })\n",
     )
     .expect("the route");
     let mut routes = std::fs::read_to_string(server.join("routes.ts")).expect("routes.ts");
@@ -36,11 +42,20 @@ fn app() -> tempfile::TempDir {
     app
 }
 
-/// `serve` of `app` with `fbtest` active and `push.sendsPerMinute` of `budget`.
+/// The command `ferrobase-test serve` of `app` with `fbtest` active and the `--set` pairs `set`.
+fn serve(app: &Path, data: &Path, set: &[&str]) -> std::process::Command {
+    let (app, data) = (app.to_str().expect("a path"), data.to_str().expect("a path"));
+    let mut command = ferrobase_test(&["serve", "--app", app, "--data", data, "--port", "0", "--public-url", PUBLIC_URL]);
+    for pair in set {
+        command.args(["--set", pair]);
+    }
+    command.env("FERROBASE_PKG_FBTEST_TOKEN", "t1");
+    command
+}
+
+/// `ferrobase-test serve` of `app` with `push.sendsPerMinute` of `budget`.
 fn start(app: &Path, data: &Path, budget: u32) -> Server {
-    let mut command = serve_command(app, data);
-    command.args(["--set", &format!("push.sendsPerMinute={budget}")]).env("FERROBASE_PKG_FBTEST_TOKEN", "t1");
-    start_command(&mut command)
+    start_command(&mut serve(app, data, &[&format!("push.sendsPerMinute={budget}")]))
 }
 
 /// The status and the JSON body of `POST <path>` with `body` and the optional bearer `token`.
@@ -109,7 +124,44 @@ fn the_package_shares_the_budget() {
     let (status, answer) = package_send(&server, &user);
     assert_eq!((status, answer["error"]["code"].as_str()), (429, Some("rate_limited")), "the third send of the package");
     let (status, answer) = post(&server, "/api/notes/push", Some(&token), &json!({}));
-    assert_ne!(status, 200, "the third send of server code is refused too");
-    assert!(answer.to_string().contains("rate_limited"), "the refusal of server code is rate_limited");
+    assert_eq!((status, answer["error"]["code"].as_str()), (429, Some("rate_limited")), "the third send of server code");
     assert_eq!(captured(data.path()).len(), 2, "the refused sends reach no device");
+}
+
+/// P4: `ferrobase-test serve` reads `--set` as `serve` does, also for the keys that are not auth keys: with
+/// `push.sendsPerMinute = 1` the second package send is `rate_limited`; the twin: the first one passes.
+#[test]
+fn the_test_server_applies_a_push_set() {
+    let (app, data) = (app(), private_dir());
+    let server = start(app.path(), data.path(), 1);
+    let (user, _token) = user_with_device(&server, data.path(), "push-p4");
+    let (status, answer) = package_send(&server, &user);
+    assert_eq!((status, &answer), (200, &json!({ "sent": 1, "failed": 0, "disabled": 0 })), "the first send passes");
+    let (status, answer) = package_send(&server, &user);
+    assert_eq!((status, answer["error"]["code"].as_str()), (429, Some("rate_limited")), "the second send");
+}
+
+/// P5: the twin of P4 for another group of keys (`sync.*`): with `sync.maxConnectionsPerUser = 1` the second socket of
+/// one user is `too_many_connections`; the first one is ready.
+#[tokio::test]
+async fn the_test_server_applies_a_sync_set() {
+    let (app, data) = (app(), private_dir());
+    let server = start_command(&mut serve(app.path(), data.path(), &["sync.maxConnectionsPerUser=1"]));
+    let port = server.port();
+    let token = token_for(data.path(), "push-p5");
+    let (_first, ready) = Client::hello_with_token(port, &token).await;
+    assert_eq!(ready["t"], "ready", "the first socket is ready");
+    let (_second, refused) = Client::hello_with_token(port, &token).await;
+    assert_eq!(refused["code"], "too_many_connections", "the second socket of the user");
+}
+
+/// P6: a misspelled key in `--set` refuses the start, as for `serve`, and the message names the key. The twin: the
+/// right key starts (P4).
+#[test]
+fn the_test_server_refuses_a_misspelled_set_key() {
+    let (app, data) = (app(), private_dir());
+    let output = exit_output(&mut serve(app.path(), data.path(), &["push.sendsPerMinut=1"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the start stops");
+    assert!(stderr.contains("push.sendsPerMinut"), "the message names the key: {stderr}");
 }
