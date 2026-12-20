@@ -8,11 +8,14 @@
 //!   the same transaction; with no cascade the walk deletes them, deepest first, and then the folder.
 //!
 //! A stale row is read and checked again one time, with the hook, then 409 (the rule of a PUT with no `If-Match`).
+//!
+//! A COPY or a MOVE with `Overwrite: T` onto a row that exists removes that row with the same checks and the same writes
+//! ([`removal`]), in the transaction of its own write (RFC 4918 sections 9.8.4 and 9.9.3).
 
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::Response;
-use ferrobase_data::{Row, Value};
+use ferrobase_data::{Row, Value, WriteError};
 use ferrobase_packages::package_data::{DataError, DataOp};
 use serde_json::json;
 
@@ -36,6 +39,43 @@ enum Kind {
     Walk,
 }
 
+/// The removal of one row, after its checks: the ops of the row, the walk below a folder, and the `_dav_props` rows to
+/// delete. The caller writes the ops and [`Removal::also_in`] in one transaction as the user.
+#[derive(Debug, Clone)]
+pub(crate) struct Removal {
+    /// The write of the row: the mark or the delete. Empty for a hard delete with no cascade, where the walk deletes the
+    /// rows below and then the folder ([`Removal::walks_first`]).
+    pub(crate) ops: Vec<DataOp>,
+    /// The walk below a removed folder.
+    pub(crate) walk: Option<WalkRow>,
+    /// The `_dav_props` key of the row.
+    pub(crate) key: String,
+    /// The time of the record of the walk.
+    pub(crate) now: i64,
+}
+
+impl Removal {
+    /// True when the walk must delete the tree before another row can take its name: a hard delete with no cascade.
+    pub(crate) fn walks_first(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// The statements of the removal in the open transaction `tx` of the write: the delete of the dead properties of the
+    /// row and the record of the walk below it.
+    ///
+    /// # Errors
+    /// A storage error of a statement.
+    pub(crate) fn also_in(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), WriteError> {
+        if !self.walks_first() {
+            DeadProps::delete_resource_in(tx, &self.key)?;
+        }
+        if let Some(walk) = &self.walk {
+            tree::record(tx, walk, self.now)?;
+        }
+        Ok(())
+    }
+}
+
 /// The answer of a `DELETE` of the resource of `target`.
 ///
 /// # Errors
@@ -47,11 +87,7 @@ pub async fn delete(target: &Target<'_>) -> Result<Response, DavError> {
         Resource::Folder(entry, row) => (entry, row.clone(), true),
         _ => return Err(DavError::Status { status: 403, precondition: None, code: "dav_not_deletable" }),
     };
-    let kind = match (&entry.deleted_at, folder && !entry.parent_cascades) {
-        (Some(_), _) => Kind::Mark(target.state.clock.now_ms()),
-        (None, false) => Kind::Delete,
-        (None, true) => Kind::Walk,
-    };
+    let kind = kind_of(target, entry, folder);
     let mut row = row;
     for attempt in 0..2 {
         if attempt > 0 {
@@ -60,8 +96,11 @@ pub async fn delete(target: &Target<'_>) -> Result<Response, DavError> {
         }
         check_rule(target, entry, &row, kind).await?;
         hook(target, entry, &row).await?;
-        let Some(walk) = write(target, entry, &row, folder, kind).await? else { continue };
-        if let Some(walk) = walk {
+        let removal = plan(target, entry, &row, folder, kind)?;
+        if !write(target, &removal).await? {
+            continue;
+        }
+        if let Some(walk) = removal.walk {
             tree::spawn(target.state, entry.clone(), walk);
         }
         let mut response = Response::new(Body::empty());
@@ -69,6 +108,28 @@ pub async fn delete(target: &Target<'_>) -> Result<Response, DavError> {
         return Ok(response);
     }
     Err(refusal(409, "conflict"))
+}
+
+/// The removal of the row `row` (a folder when `folder`) that a COPY or a MOVE with `Overwrite: T` replaces: the rule of
+/// the write as the user and the `beforeDelete` hook, as a DELETE has them.
+///
+/// # Errors
+/// 403 `need-privileges` for a refusal of a rule; the status of a refusing hook; 500 for a failed hook; 503 and 500 for
+/// the reads.
+pub(crate) async fn removal(target: &Target<'_>, entry: &FileEntry, row: &Row, folder: bool) -> Result<Removal, DavError> {
+    let kind = kind_of(target, entry, folder);
+    check_rule(target, entry, row, kind).await?;
+    hook(target, entry, row).await?;
+    plan(target, entry, row, folder, kind)
+}
+
+/// What a DELETE of a row of `entry` writes.
+fn kind_of(target: &Target<'_>, entry: &FileEntry, folder: bool) -> Kind {
+    match (&entry.deleted_at, folder && !entry.parent_cascades) {
+        (Some(_), _) => Kind::Mark(target.state.clock.now_ms()),
+        (None, false) => Kind::Delete,
+        (None, true) => Kind::Walk,
+    }
 }
 
 /// 403 `need-privileges` when a rule refuses the write as the user: the update of the mark, or the delete.
@@ -92,26 +153,16 @@ async fn hook(target: &Target<'_>, entry: &FileEntry, row: &Row) -> Result<(), D
     call_hook(state, mapping, &entry.package, HookEvent::BeforeDelete, input, &user.user()).await.map(drop)
 }
 
-/// The write of the DELETE in one transaction as the user. `Some(walk)` when it is done (with the walk to run, for a
-/// folder); `None` for a stale row.
-async fn write(target: &Target<'_>, entry: &FileEntry, row: &Row, folder: bool, kind: Kind) -> Result<Option<Option<WalkRow>>, DavError> {
+/// The ops and the walk of the removal of `row` with the row version that the read gave.
+fn plan(target: &Target<'_>, entry: &FileEntry, row: &Row, folder: bool, kind: Kind) -> Result<Removal, DavError> {
     let Target { state, user, .. } = *target;
     let (id, version) = (id_of(row)?, version_of(row));
+    let walk_of = |mark| -> Result<WalkRow, DavError> {
+        Ok(WalkRow { id: new_row_id(state)?, user: user.id.as_str().to_string(), entry: entry.name.clone(), root: id.clone(), mark })
+    };
     let walk = match (folder, kind) {
-        (true, Kind::Mark(mark)) => Some(WalkRow {
-            id: new_row_id(state)?,
-            user: user.id.as_str().to_string(),
-            entry: entry.name.clone(),
-            root: id.clone(),
-            mark: Some(mark),
-        }),
-        (true, Kind::Walk) => Some(WalkRow {
-            id: new_row_id(state)?,
-            user: user.id.as_str().to_string(),
-            entry: entry.name.clone(),
-            root: id.clone(),
-            mark: None,
-        }),
+        (true, Kind::Mark(mark)) => Some(walk_of(Some(mark))?),
+        (true, Kind::Walk) => Some(walk_of(None)?),
         _ => None,
     };
     let ops = match (kind, &entry.deleted_at) {
@@ -126,40 +177,37 @@ async fn write(target: &Target<'_>, entry: &FileEntry, row: &Row, folder: bool, 
         (Kind::Walk, _) => Vec::new(),
         _ => vec![DataOp::Delete { collection: entry.items.clone(), id: id.clone(), version }],
     };
-    let now = state.clock.now_ms();
-    let key = props_key(entry, &id);
-    if ops.is_empty() {
-        // A hard delete with no cascade: the walk writes each row, the folder last. The record is a write of the private
-        // tables only.
-        let (db, recorded) = (state.cx.db().clone(), walk.clone());
-        blocking(move || {
-            db.write(move |tx| match &recorded {
-                Some(walk) => tree::record(tx, walk, now),
-                None => Ok(()),
-            })
-            .map_err(|_| {
-                tracing::error!(event = "dav_walk_failed", "the walk below a deleted folder cannot be recorded");
-                crate::auth::server_error()
-            })
+    Ok(Removal { ops, walk, key: props_key(entry, &id), now: state.clock.now_ms() })
+}
+
+/// Records the walk of a hard delete with no cascade (a write of the private tables only): the walk writes each row, the
+/// folder last.
+///
+/// # Errors
+/// 500 when the record fails.
+pub(crate) async fn record_walk(target: &Target<'_>, removal: &Removal) -> Result<(), DavError> {
+    let (db, removal) = (target.state.cx.db().clone(), removal.clone());
+    blocking(move || {
+        db.write(move |tx| removal.also_in(tx)).map_err(|_| {
+            tracing::error!(event = "dav_walk_failed", "the walk below a deleted folder cannot be recorded");
+            crate::auth::server_error()
         })
-        .await?;
-        return Ok(Some(walk));
-    }
-    let data = user_data(state, user)?;
-    let recorded = walk.clone();
-    let written = blocking(move || {
-        Ok(data.batch_also(ops, move |tx| {
-            DeadProps::delete_resource_in(tx, &key)?;
-            if let Some(walk) = &recorded {
-                tree::record(tx, walk, now)?;
-            }
-            Ok(Ok::<(), ()>(()))
-        }))
     })
-    .await?;
+    .await
+}
+
+/// The write of the DELETE in one transaction as the user. `true` when it is done; `false` for a stale row.
+async fn write(target: &Target<'_>, removal: &Removal) -> Result<bool, DavError> {
+    if removal.walks_first() {
+        record_walk(target, removal).await?;
+        return Ok(true);
+    }
+    let data = user_data(target.state, target.user)?;
+    let (ops, also) = (removal.ops.clone(), removal.clone());
+    let written = blocking(move || Ok(data.batch_also(ops, move |tx| also.also_in(tx).map(Ok::<(), ()>)))).await?;
     match written {
-        Ok(_) => Ok(Some(walk)),
-        Err(DataError::Stale) => Ok(None),
+        Ok(_) => Ok(true),
+        Err(DataError::Stale) => Ok(false),
         Err(error) => Err(write_refusal(&error)),
     }
 }

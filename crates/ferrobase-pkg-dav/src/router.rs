@@ -14,6 +14,7 @@ use axum::routing::any;
 use crate::auth::{basic_user, server_error};
 use crate::error::DavError;
 use crate::methods::Target;
+use crate::methods::copymove::{copy, move_};
 use crate::methods::delete::delete;
 use crate::methods::get::get;
 use crate::methods::mkcol::mkcol;
@@ -58,7 +59,7 @@ async fn serve(State(state): State<Arc<DavState>>, request: Request) -> Response
 }
 
 /// The answer of one DAV request, or its refusal.
-async fn answer(state: &DavState, request: Request) -> Result<Response, DavError> {
+async fn answer(state: &Arc<DavState>, request: Request) -> Result<Response, DavError> {
     let path = request.uri().path().to_string();
     if WELL_KNOWN.iter().any(|known| below(&path, known)) {
         return Ok(well_known().await);
@@ -79,8 +80,10 @@ async fn answer(state: &DavState, request: Request) -> Result<Response, DavError
     }
     let (parts, body) = request.into_parts();
     let target = Target { state, user: &user, mapping: &mapping, root: &root, path: &dav_path, resource: &resource };
-    // The other methods come in Tasks 9 to 11.
+    // The other methods come in Tasks 10 and 11.
     match parts.method.as_str() {
+        "COPY" => copy(&target, &parts.headers).await,
+        "MOVE" => move_(&target, &parts.headers).await,
         "OPTIONS" => Ok(options(&resource)),
         "PROPFIND" => propfind(&target, &parts.headers, body).await,
         "PROPPATCH" => proppatch(&target, body).await,

@@ -8,8 +8,10 @@ CREATE INDEX "ix__dav_inbox:user" ON _dav_inbox (user, created_at);
 CREATE TABLE _dav_walks (id TEXT PRIMARY KEY, user TEXT NOT NULL, entry TEXT NOT NULL, root TEXT NOT NULL, mark INTEGER, failed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL) STRICT;
 CREATE TABLE _dav_walk_folders (walk TEXT NOT NULL, folder TEXT NOT NULL, depth INTEGER NOT NULL, after TEXT, PRIMARY KEY (walk, folder)) STRICT, WITHOUT ROWID;
 CREATE INDEX "ix__dav_walk_folders:walk,depth" ON _dav_walk_folders (walk, depth);
+CREATE TABLE _dav_copies (id TEXT PRIMARY KEY, user TEXT NOT NULL, entry TEXT NOT NULL, root TEXT NOT NULL, mark INTEGER, phase TEXT NOT NULL, created_at INTEGER NOT NULL) STRICT;
 -- down
--- This step loses the data of: _dav_inbox, _dav_props, _dav_walk_folders, _dav_walks
+-- This step loses the data of: _dav_copies, _dav_inbox, _dav_props, _dav_walk_folders, _dav_walks
+DROP TABLE _dav_copies;
 DROP TABLE _dav_walk_folders;
 DROP TABLE _dav_walks;
 DROP TABLE _dav_inbox;

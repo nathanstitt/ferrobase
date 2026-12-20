@@ -252,10 +252,11 @@ fn is_fault(error: &DataError) -> bool {
 }
 
 /// Runs the steps of `walk` until it is done or the server stops it. A step that faults runs again after a growing wait;
-/// after [`FAULT_TRIES`] faults in a row the walk stays for the next start.
-async fn run(cx: Arc<PackageContext>, entry: FileEntry, walk: WalkRow) {
+/// after [`FAULT_TRIES`] faults in a row the walk stays for the next start. A COPY or a MOVE with `Overwrite: T` onto a
+/// folder of a hard delete with no cascade awaits it: the tree must go before another row takes its name.
+pub(crate) async fn run(cx: Arc<PackageContext>, entry: FileEntry, walk: WalkRow) {
     let limit = step_limit();
-    let data = match user_handle(&cx, &walk).await {
+    let data = match user_handle(&cx, &walk.id, &walk.user).await {
         Ok(Some(data)) => data,
         Ok(None) => {
             let (db, id) = (cx.db().clone(), walk.id.clone());
@@ -289,26 +290,27 @@ async fn run(cx: Arc<PackageContext>, entry: FileEntry, walk: WalkRow) {
     }
 }
 
-/// The data handle of the deleting user of `walk`, with the role of the user now. `Ok(None)` (with a `warn` line) for a
-/// user that is gone or disabled: the walk is dropped. `Err` when the user cannot be read now (no data parts, a stopped
-/// read): the walk stays for the next start.
-async fn user_handle(cx: &Arc<PackageContext>, walk: &WalkRow) -> Result<Option<PackageData>, ()> {
-    let unread = || tracing::error!(event = "dav_walk_failed", walk = %walk.id, "the user of a walk cannot be read; it runs again at the next start");
+/// The data handle of the user `user` of the walk (or the COPY) `walk`, with the role of the user now. `Ok(None)` (with a
+/// `warn` line) for a user that is gone or disabled: the walk is dropped. `Err` when the user cannot be read now (no data
+/// parts, a stopped read): the walk stays for the next start.
+pub(crate) async fn user_handle(cx: &Arc<PackageContext>, walk: &str, user: &str) -> Result<Option<PackageData>, ()> {
+    let unread =
+        || tracing::error!(event = "dav_walk_failed", walk = %walk, "the user of a walk cannot be read; it runs again at the next start");
     let Some(system) = cx.system() else {
         unread();
         return Err(());
     };
-    let id = walk.user.clone();
+    let id = user.to_string();
     let Ok(Ok(row)) = tokio::task::spawn_blocking(move || system.get("users", &id)).await else {
         unread();
         return Err(());
     };
     let Some(row) = row.filter(|row| !matches!(row.get("disabled"), Some(Value::Bool(true)))) else {
-        tracing::warn!(event = "dav_walk_dropped", walk = %walk.id, "the user of a walk is gone or disabled: the walk is dropped");
+        tracing::warn!(event = "dav_walk_dropped", walk = %walk, "the user of a walk is gone or disabled: the walk is dropped");
         return Ok(None);
     };
     let role = text_of(&row, "role").unwrap_or_default().to_string();
-    cx.as_user(User::server(UserId::from(walk.user.as_str()), role)).map(Some).ok_or_else(unread)
+    cx.as_user(User::server(UserId::from(user), role)).map(Some).ok_or_else(unread)
 }
 
 /// Deletes the rows of the walk `id`.

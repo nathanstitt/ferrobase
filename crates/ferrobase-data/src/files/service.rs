@@ -463,8 +463,21 @@ impl Files {
     /// # Errors
     /// `not_found` when the source row is gone; `storage` when the database fails.
     pub fn duplicate(&self, record: &FileRecord) -> Result<FileRecord, DbError> {
+        self.duplicate_owned(record, None)
+    }
+
+    /// As [`Files::duplicate`], but the new row is `owner`'s (plan dav-2, Task 9): a user who copies a file that another
+    /// user owns gets a file of their own, which the attach check of a write as that user takes.
+    ///
+    /// # Errors
+    /// `not_found` when the source row is gone; `storage` when the database fails.
+    pub fn duplicate_for(&self, record: &FileRecord, owner: &UserId) -> Result<FileRecord, DbError> {
+        self.duplicate_owned(record, Some(owner.as_str().to_string()))
+    }
+
+    fn duplicate_owned(&self, record: &FileRecord, owner: Option<String>) -> Result<FileRecord, DbError> {
         let id = self.new_id()?;
-        match self.database.files(FilesOp::Duplicate { source: record.id.clone(), id })? {
+        match self.database.files(FilesOp::Duplicate { source: record.id.clone(), id, owner })? {
             FilesAnswer::Created(copy) => Ok(copy),
             _ => Err(db_failed("file")),
         }

@@ -1,6 +1,7 @@
 //! The methods of the DAV layer (spec 13.2). Each handler gets the request after the sign-in, the parse of the path and
 //! the resolve as the signed-in user.
 
+pub mod copymove;
 pub mod delete;
 pub mod get;
 pub mod mkcol;
@@ -8,6 +9,8 @@ pub mod options;
 pub mod propfind;
 pub mod proppatch;
 pub mod put_file;
+
+use std::sync::Arc;
 
 use axum::body::Body;
 use ferrobase_auth::basic::VerifiedUser;
@@ -20,15 +23,16 @@ use crate::state::DavState;
 use crate::xml::read::{RequestBody, read_body};
 
 /// The parts of one request that each method gets: the state, the signed-in user, the mapping that the request parsed its
-/// path with, the root that the client used, the path and its resource.
+/// path with, the root that the client used, the path and its resource. The state and the mapping are shared: a tree
+/// COPY runs in a task of its own ([`crate::copy`]) that keeps them.
 #[derive(Clone, Copy)]
 pub struct Target<'a> {
     /// The state of the package instance.
-    pub state: &'a DavState,
+    pub state: &'a Arc<DavState>,
     /// The signed-in user.
     pub user: &'a VerifiedUser,
     /// The mapping of the request (one request sees one generation).
-    pub mapping: &'a Mapping,
+    pub mapping: &'a Arc<Mapping>,
     /// The root that the client used.
     pub root: &'a Root,
     /// The parsed path.

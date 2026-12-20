@@ -28,4 +28,16 @@ impl LockTable {
     pub fn max_duration(&self) -> Duration {
         self.max_duration
     }
+
+    /// The lock check of a write (spec 13.4): a write to each of `resources` (the `<entry>:<row id>` keys of the rows
+    /// that it changes, removes or makes a member in) with the request `headers` (its `If` header). This is the one call
+    /// site of the check for COPY and MOVE; Task 10 fills it (423 `DAV:lock-token-submitted`). This stage holds no lock,
+    /// so each write passes.
+    ///
+    /// # Errors
+    /// None in this stage.
+    pub fn check_write(&self, headers: &axum::http::HeaderMap, resources: &[String]) -> Result<(), crate::DavError> {
+        let _ = (headers, resources);
+        Ok(())
+    }
 }

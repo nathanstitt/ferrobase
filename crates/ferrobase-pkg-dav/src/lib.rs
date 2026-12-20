@@ -1,10 +1,11 @@
 //! The WebDAV package of Ferrobase: the DAV server that serves the files, the calendars and the address books of an
 //! app. This crate holds the declaration of the package, its four registries and its settings, the XML layer, the Basic
 //! sign-in, the paths, the checked mapping, the resolver, the hook call, the router, the properties, the privileges and
-//! the methods `OPTIONS`, `PROPFIND`, `PROPPATCH`, `GET`, `HEAD`, `PUT`, `DELETE` and `MKCOL` of files, and the durable walk
-//! below a deleted folder; the other methods are added by the tasks that follow.
+//! the methods `OPTIONS`, `PROPFIND`, `PROPPATCH`, `GET`, `HEAD`, `PUT`, `DELETE`, `MKCOL`, `COPY` and `MOVE` of files, the
+//! durable walk below a deleted folder and the staged tree COPY; the other methods are added by the tasks that follow.
 
 pub mod auth;
+pub mod copy;
 pub mod dead_props;
 pub mod error;
 pub mod files;
@@ -46,7 +47,7 @@ pub const DECL: PackageDecl = PackageDecl {
     peer_versions: &[],
     schema: None,
     migrations: &[EmbeddedMigration { name: "0001_dav.sql", sql: include_str!("../migrations/0001_dav.sql") }],
-    private_tables: &["_dav_inbox", "_dav_props", "_dav_walk_folders", "_dav_walks"],
+    private_tables: &["_dav_copies", "_dav_inbox", "_dav_props", "_dav_walk_folders", "_dav_walks"],
     registries: &[CALENDARS, ADDRESSBOOKS, FILES, HOOKS],
     config: &[
         KeyDecl {
@@ -161,14 +162,20 @@ impl RustPackage for Dav {
         claims(pool)
     }
 
-    /// Resumes each walk below a deleted folder that a stop of the server left in the middle ([`tree::resume`]). The stop
-    /// of the package ends the resume and each walk of the start, also those that requests started. The trim of the
-    /// stores is made by a later task.
+    /// Ends each tree COPY that a stop of the server left in the middle ([`copy::resume`]: its staged rows go, or its
+    /// last pass ends), then resumes each walk below a deleted folder ([`tree::resume`]). The stop of the package ends the
+    /// resume and each walk and COPY of the start, also those that requests started. The trim of the stores is made by a
+    /// later task.
     fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
         let state = self.state_for(&cx);
         Box::pin(async move {
             let span = cx.span();
-            state.walks.start("resume", tracing::Instrument::instrument(tree::resume(state.clone()), span));
+            let resumed = state.clone();
+            let resume = async move {
+                copy::resume(&resumed).await;
+                tree::resume(resumed).await;
+            };
+            state.walks.start("resume", tracing::Instrument::instrument(resume, span));
             Ok(PackageHandle::new(move || Box::pin(async move { state.walks.stop().await })))
         })
     }

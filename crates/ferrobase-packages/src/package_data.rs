@@ -647,6 +647,16 @@ impl PackageFiles {
     pub fn duplicate(&self, record: &FileRecord) -> Result<FileRecord, DbError> {
         self.0.duplicate(record)
     }
+
+    /// As [`PackageFiles::duplicate`], but the new row is `owner`'s (plan dav-2, Task 9): the attach check of a write as a
+    /// user takes only a file of that user, so a COPY as a user needs a file of the user. The call blocks (the writer):
+    /// run it in `spawn_blocking`.
+    ///
+    /// # Errors
+    /// `not_found` when the source row is gone; `storage`.
+    pub fn duplicate_for(&self, record: &FileRecord, owner: &UserId) -> Result<FileRecord, DbError> {
+        self.0.duplicate_for(record, owner)
+    }
 }
 
 /// The change-sequence handle (spec 8.4). Each call checks the address of its collection at the time of the call

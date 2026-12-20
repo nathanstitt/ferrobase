@@ -129,6 +129,13 @@ fn split_root<'a>(path: &'a str, roots: &[String]) -> Option<(Root, &'a str)> {
     })
 }
 
+/// True when `path` is one of `roots` or lies below one of them: a path of the DAV tree, which [`parse`] may still refuse
+/// for a bad segment.
+#[must_use]
+pub fn has_root(path: &str, roots: &[String]) -> bool {
+    split_root(path, roots).is_some()
+}
+
 /// The decoded text of one segment; `None` for a segment that is empty, `.` or `..`, that holds `/` or NUL after the
 /// decode, or that is not UTF-8.
 fn decode(segment: &str) -> Option<String> {

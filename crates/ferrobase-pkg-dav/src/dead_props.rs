@@ -249,6 +249,22 @@ impl DeadProps {
         tx.execute("DELETE FROM _dav_props WHERE resource = ?1", [resource]).map(drop).map_err(|error| storage(&error))
     }
 
+    /// Copies the client properties of `user` on `from` to `to` in the open transaction `tx` (spec 13.2: a COPY copies
+    /// the user's properties of each copied row). The names of the server (plan ruling 23: the private segment) are not
+    /// copied, and the properties of other users stay with their resource.
+    ///
+    /// # Errors
+    /// A storage error of the statement.
+    pub fn copy_resource_in(tx: &rusqlite::Transaction<'_>, user: &str, from: &str, to: &str, now: i64) -> Result<(), WriteError> {
+        tx.execute(
+            "INSERT OR REPLACE INTO _dav_props (user, resource, name, value, updated_at) \
+             SELECT user, ?3, name, value, ?4 FROM _dav_props WHERE user = ?1 AND resource = ?2 AND name NOT LIKE '{urn:ferrobase:dav}%'",
+            rusqlite::params![user, from, to, now],
+        )
+        .map(drop)
+        .map_err(|error| storage(&error))
+    }
+
     /// The private segment of `user` for the collection `resource` (plan ruling 23), if the user has one.
     ///
     /// # Errors
