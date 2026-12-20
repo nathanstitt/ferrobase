@@ -595,6 +595,11 @@ const BUSY_RETRY_ATTEMPTS = STORAGE_RETRY_ATTEMPTS
 // throws again, and retries would only delay the app's error.
 const RESENT_WRITE_CODES: ReadonlySet<string> = new Set(['server_busy', 'hook_timeout'])
 
+// The refusal of a write by a server in read-only mode (Ferrobase plan 9-1, ruling 14): the server did not run the write
+// and did not keep the refusal with the key. The write stays in the queue, with the later writes behind it, and goes out
+// again after the next `ready`; no timer sends it again. Its wait limit still holds.
+const READ_ONLY = 'read_only'
+
 // The client's copy of the server's message bucket, from `ready.limits`, with the margin of RATE_MARGIN.
 interface SendBucket {
     tokens: number
@@ -1149,6 +1154,11 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                     refuseQueued(wireId, write, code, OVERTAKEN_UNKNOWN, true)
                 }
             })
+        }
+        if (code === READ_ONLY) {
+            // No timed resend: the server takes no write until it is open again, and then the next ready sends the write
+            // again (`holdWritesOnClose`).
+            return
         }
         const due = () => {
             if (write.heldBack) {
@@ -2771,6 +2781,9 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                     } else {
                         settleWrites()
                     }
+                } else if (message.error.code === READ_ONLY) {
+                    // The server did not run the write: it stays in the queue until the next ready (see READ_ONLY).
+                    holdBack(write, READ_ONLY)
                 } else if (write.entry !== null && answerKind(message.error.code) === 'refusal') {
                     const { field, reason } = message.error
                     refuseQueued(message.id, write, message.error.code, message.error.message, false, { field, reason })
@@ -3002,9 +3015,10 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             return
         }
         const write = message.id === undefined ? undefined : writes.get(message.id)
-        if (write && message.id !== undefined && write.entry !== null) {
-            // An error frame of a queued write is decided by the rule of a failed `writeResult`.
-            if (answerKind(message.code) === 'refusal') {
+        if (write && message.id !== undefined && (write.entry !== null || message.code === READ_ONLY)) {
+            // An error frame of a queued write, and a `read_only` of any write, is decided by the rule of a failed
+            // `writeResult`.
+            if (message.code !== READ_ONLY && answerKind(message.code) === 'refusal') {
                 refuseQueued(message.id, write, message.code, message.message)
             } else {
                 unanswered.delete(message.id)

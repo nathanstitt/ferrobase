@@ -428,6 +428,8 @@ async fn thumb_of(
             Ok(Some(stored)) => Ok(stored),
             // No file row names the blob any more: the file went while the thumbnail was made.
             Ok(None) => Err(Box::new(not_found())),
+            // Read-only mode (plan 9-1, ruling 14): the thumbnail is not stored, and the client asks again later.
+            Err(ferrobase_data::files::PutError::ReadOnly) => Err(Box::new(crate::routes_http::read_only())),
             Err(error) => Err(Box::new(thumb_fault(service, &record.id, &format!("the thumbnail could not be stored: {error:?}")))),
         },
         Ok(Err(error)) if error.is_permanent() => Err(failed(files, record, size_text, error).await),

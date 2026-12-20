@@ -178,6 +178,7 @@ fn put_answer(result: Result<FileRecord, PutError>) -> String {
         Err(PutError::Cut) => error_message("upload_cut", "the upload was cut: its body did not end"),
         Err(PutError::Invalid(message)) => invalid(&message),
         Err(PutError::NoSpace) => error_message("no_space", "the file store has no space left"),
+        Err(PutError::ReadOnly) => error_message("read_only", "the app is read-only now; send the upload again later"),
         Err(PutError::Storage(message)) => {
             // The text names a kind of failure only, never a name or a path.
             tracing::warn!(event = "files_put_failed", detail = %message, "an upload of server code failed");

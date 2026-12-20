@@ -429,6 +429,7 @@ pub fn answer_of(error: &CallError) -> RouteResponse {
         "too_large" => app(413),
         "rate_limited" => with_retry_after(429, app(429)),
         "server_busy" | "hook_timeout" => with_retry_after(503, app(503)),
+        "read_only" => with_wait(503, app(503), READ_ONLY_RETRY_AFTER_SECONDS),
         _ => server_error(),
     }
 }
@@ -436,10 +437,17 @@ pub fn answer_of(error: &CallError) -> RouteResponse {
 /// How long a client waits before it sends again a request that got a 503 or a 429.
 const RETRY_AFTER_SECONDS: u64 = 1;
 
+/// How long a client waits before it sends again a request that got `read_only` (plan 9-1, ruling 14).
+pub const READ_ONLY_RETRY_AFTER_SECONDS: u64 = 2;
+
 fn with_retry_after(status: u16, answer: RouteResponse) -> RouteResponse {
+    with_wait(status, answer, RETRY_AFTER_SECONDS)
+}
+
+fn with_wait(status: u16, answer: RouteResponse, seconds: u64) -> RouteResponse {
     match answer {
         RouteResponse::Error { code, message, field, reason, .. } => {
-            RouteResponse::Error { status, code, message, field, reason, retry_after: Some(RETRY_AFTER_SECONDS) }
+            RouteResponse::Error { status, code, message, field, reason, retry_after: Some(seconds) }
         }
         head @ RouteResponse::Head { .. } => head,
     }

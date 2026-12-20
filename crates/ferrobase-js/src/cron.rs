@@ -269,6 +269,8 @@ impl Inner {
                     self.failures.fetch_add(1, Ordering::SeqCst);
                     if error.code == "server_busy" {
                         tracing::debug!("cron_stopped: the writer has stopped; the scheduler waits for its own stop");
+                    } else if error.code == "read_only" {
+                        tracing::debug!(schedule = %name, "cron_read_only: the app became read-only before the fire; the fire waits for the end of the mode");
                     } else {
                         tracing::error!(schedule = %name, error = %error.message, "cron_fire_failed: a scheduled run could not be enqueued; the scheduler waits");
                     }
@@ -353,7 +355,11 @@ async fn run_loop(inner: Arc<Inner>, mut swaps: watch::Receiver<u64>) {
     // the top (`has_changed`); one that ends a wait is seen by the arm of `changed`.
     let mut needs_sync = false;
     let mut replaced = inner.replaced.subscribe();
+    let read_only = inner.database.read_only();
     loop {
+        // No run starts in read-only mode (plan 9-1, ruling 14): the pass waits until the mode ends, and then fires each
+        // schedule that came due meanwhile, as after a stop.
+        read_only.off().await;
         if replaced.has_changed().unwrap_or(false) {
             replaced.borrow_and_update();
             swaps = inner.pool().swapped();

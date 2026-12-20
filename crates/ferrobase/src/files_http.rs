@@ -38,8 +38,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::file_settings::FileSettings;
 use crate::routes_http::{
-    RouteCaller, bearer, before, busy, caller_with, closing, drain_later_with, drain_with, error_answer, master_mac, refuse, refused,
-    streamed,
+    RouteCaller, bearer, before, busy, caller_with, closing, drain_later_with, drain_with, error_answer, master_mac, read_only, refuse,
+    refused, streamed,
 };
 use crate::thumbs_http::ThumbWork;
 
@@ -288,6 +288,11 @@ async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, 
     }
     let recheck = identity.recheck;
     let Some(files) = (service.files)() else { return busy() };
+    // Before the body: in read-only mode the writer would refuse the row, so the bytes are not read or stored. A mode that
+    // comes on during the body is the `PutError::ReadOnly` below.
+    if files.database().read_only().is_on() {
+        return read_only();
+    }
     let limit = service.max_upload_bytes;
     let declared = headers.get(CONTENT_LENGTH).and_then(|value| value.to_str().ok()).and_then(|text| text.parse::<u64>().ok());
     if declared.is_some_and(|length| length > limit) {
@@ -345,6 +350,7 @@ async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, 
         Err(PutError::Cut) => closing(refuse(400, "upload_cut", "the upload was cut before its end")),
         Err(PutError::Invalid(message)) => refuse(400, "invalid_request", &message),
         Err(PutError::NoSpace) => refuse(507, "no_space", "the file store has no space left"),
+        Err(PutError::ReadOnly) => read_only(),
         Err(PutError::Storage(detail)) => {
             let request = service.request_id("upload");
             tracing::error!(%request, %detail, "an upload could not be stored");

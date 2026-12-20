@@ -923,6 +923,10 @@ pub enum WriteError {
         /// The app's code that the first refusal had (`rejected`).
         reason: Option<String>,
     },
+    /// The app is in read-only mode (plan 9-1, ruling 14): the writer did not run the write. It is not stored with the
+    /// write key, so the same write can go again after the mode ends. Its code is `read_only`.
+    #[error("the app is read-only now; send the write again later")]
+    ReadOnly,
 }
 
 impl WriteError {
@@ -946,6 +950,7 @@ impl WriteError {
             WriteError::Storage(_) => "storage",
             WriteError::KeyReused => "key_reused",
             WriteError::Stored { code, .. } => code,
+            WriteError::ReadOnly => "read_only",
         }
     }
 
@@ -973,8 +978,8 @@ impl WriteError {
     }
 
     /// Whether the refusal is a decision about this payload, which a retry would get again: the
-    /// writer stores it with the write key. `storage`, `server_error`, `hook_timeout` and `server_busy` can pass on a
-    /// retry, and `key_reused` and a stored answer are not new refusals, so none of them is stored.
+    /// writer stores it with the write key. `storage`, `server_error`, `hook_timeout`, `server_busy` and `read_only` can
+    /// pass on a retry, and `key_reused` and a stored answer are not new refusals, so none of them is stored.
     pub(crate) fn is_decided(&self) -> bool {
         !matches!(
             self,
@@ -982,6 +987,7 @@ impl WriteError {
                 | WriteError::ServerError(_)
                 | WriteError::HookTimeout { .. }
                 | WriteError::Busy
+                | WriteError::ReadOnly
                 | WriteError::KeyReused
                 | WriteError::Stored { .. }
         )
@@ -1119,6 +1125,9 @@ pub enum WriterError {
     /// that only it can give.
     #[error("the database writer was called from the writer thread; the call would wait for itself")]
     OnWriterThread,
+    /// The app is in read-only mode (plan 9-1, ruling 14): the writer did not run the closure.
+    #[error("the app is read-only now; the writer did not run the closure")]
+    ReadOnly,
 }
 
 /// What the database serves after an operation commits ([`Database::operation`]): the schema and the record layer of
@@ -3349,6 +3358,128 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<(), WatchError>>,
     },
+    /// Turns the read-only mode on (`Database::enter_read_only`). The writer takes it after the command before it, so the
+    /// batch in progress has ended; then it answers with the sequence number of the last commit.
+    EnterReadOnly {
+        reply: tokio::sync::oneshot::Sender<Result<u64, WriterError>>,
+    },
+}
+
+impl WriterCommand {
+    /// True for a command that writes the database: the writer refuses it while the read-only mode is on. An empty batch
+    /// with no key only reads the sequence number. The guard is set once at the start, and the stop must run.
+    fn writes(&self) -> bool {
+        match self {
+            WriterCommand::Write(write) => !(write.ops.is_empty() && write.key.is_none()),
+            WriterCommand::Transaction(_)
+            | WriterCommand::Sql(_)
+            | WriterCommand::Run { .. }
+            | WriterCommand::Operation { .. }
+            | WriterCommand::Trim { .. }
+            | WriterCommand::Jobs { .. }
+            | WriterCommand::StoreRefusal { .. }
+            | WriterCommand::System { .. }
+            | WriterCommand::Enqueue { .. }
+            | WriterCommand::Kv { .. }
+            | WriterCommand::Code { .. }
+            | WriterCommand::Cron { .. }
+            | WriterCommand::Files { .. }
+            | WriterCommand::Watch { .. } => true,
+            WriterCommand::Guard { .. } | WriterCommand::Shutdown { .. } | WriterCommand::EnterReadOnly { .. } => false,
+            #[cfg(any(test, feature = "test-support"))]
+            WriterCommand::StopUnclean | WriterCommand::PanicForTests => false,
+        }
+    }
+
+    /// The name of the command, for the hold of a test (`Database::hold_next_write_for_tests`).
+    #[cfg(any(test, feature = "test-support"))]
+    fn kind(&self) -> &'static str {
+        match self {
+            WriterCommand::Write(_) => "write",
+            WriterCommand::Transaction(_) => "transaction",
+            WriterCommand::Sql(_) => "sql",
+            WriterCommand::Run { .. } => "run",
+            WriterCommand::Operation { .. } => "operation",
+            WriterCommand::Trim { .. } => "trim",
+            WriterCommand::Jobs { .. } => "jobs",
+            WriterCommand::StoreRefusal { .. } => "store_refusal",
+            WriterCommand::System { .. } => "system",
+            WriterCommand::Enqueue { .. } => "enqueue",
+            WriterCommand::Kv { .. } => "kv",
+            WriterCommand::Code { .. } => "code",
+            WriterCommand::Cron { .. } => "cron",
+            WriterCommand::Files { .. } => "files",
+            WriterCommand::Watch { .. } => "watch",
+            WriterCommand::Guard { .. } => "guard",
+            WriterCommand::Shutdown { .. } => "shutdown",
+            WriterCommand::EnterReadOnly { .. } => "enter_read_only",
+            WriterCommand::StopUnclean => "stop_unclean",
+            WriterCommand::PanicForTests => "panic",
+        }
+    }
+
+    /// The read-only rule of the writer: a command of [`WriterCommand::writes`] gets the answer `read_only` and gives
+    /// `None` (nothing of it runs); each other command comes back to run.
+    fn refuse_read_only(self) -> Option<WriterCommand> {
+        if !self.writes() {
+            return Some(self);
+        }
+        let read_only = || DbError::from(&WriteError::ReadOnly);
+        match self {
+            WriterCommand::Write(write) => {
+                let WriteCommand { session, reply, .. } = *write;
+                drop(session);
+                let _ = reply.send(Err(WriteError::ReadOnly));
+            }
+            WriterCommand::Transaction(command) => {
+                let TransactionCommand { session, begun, .. } = *command;
+                drop(session);
+                let _ = begun.send(Err(WriteError::ReadOnly));
+            }
+            WriterCommand::Sql(command) => {
+                let _ = command.reply.send(Err(read_only()));
+            }
+            WriterCommand::Run { done, .. } | WriterCommand::Operation { done, .. } => {
+                let _ = done.send(Err(WriterError::ReadOnly));
+            }
+            WriterCommand::Trim { reply, .. } => {
+                let _ = reply.send(Err(WriterError::ReadOnly));
+            }
+            WriterCommand::Jobs { reply, .. } => {
+                let _ = reply.send(Err(WriteError::ReadOnly));
+            }
+            WriterCommand::StoreRefusal { reply, .. } => {
+                let _ = reply.send(Err(WriteError::ReadOnly));
+            }
+            WriterCommand::System { reply, .. } => {
+                let _ = reply.send(Err(WriteError::ReadOnly));
+            }
+            WriterCommand::Enqueue { reply, .. } => {
+                let _ = reply.send(Err(read_only()));
+            }
+            WriterCommand::Kv { reply, .. } => {
+                let _ = reply.send(Err(read_only()));
+            }
+            WriterCommand::Code { reply, .. } => {
+                let _ = reply.send(Err(read_only()));
+            }
+            WriterCommand::Cron { reply, .. } => {
+                let _ = reply.send(Err(read_only()));
+            }
+            WriterCommand::Files { reply, .. } => {
+                let _ = reply.send(Err(read_only()));
+            }
+            WriterCommand::Watch { reply, .. } => {
+                let _ = reply.send(Err(WatchError::ReadOnly));
+            }
+            command @ (WriterCommand::Guard { .. } | WriterCommand::Shutdown { .. } | WriterCommand::EnterReadOnly { .. }) => {
+                return Some(command);
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            command @ (WriterCommand::StopUnclean | WriterCommand::PanicForTests) => return Some(command),
+        }
+        None
+    }
 }
 
 /// The small write transaction of a write on the tables of files, as `cron_alone`.
@@ -3557,6 +3688,8 @@ pub struct Database {
     pub(crate) next_job: Arc<AtomicU64>,
     /// The owner role of the writer's function `ferrobase_owner_role()` (`Database::set_owner_role`).
     owner_role: OwnerRole,
+    /// The read-only mode of the app (plan 9-1, ruling 14); the writer thread holds the same value.
+    read_only: crate::ReadOnly,
 }
 
 /// See `Database::use_state`.
@@ -3997,6 +4130,8 @@ struct WriterSide {
     watched: WatchSet,
     /// The fallback count of the job ids: `Database::next_job`.
     next_job: Arc<AtomicU64>,
+    /// The read-only mode of the app (`Database::read_only`): the writer turns it on, and refuses each write while it is on.
+    read_only: crate::ReadOnly,
 }
 
 fn writer_loop(
@@ -4008,7 +4143,7 @@ fn writer_loop(
     wake: &tokio::sync::watch::Sender<u64>,
     side: WriterSide,
 ) -> WriterEnd {
-    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job } = side;
+    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job, read_only } = side;
     let mut watched = Arc::new(watched);
     #[cfg(any(test, feature = "test-support"))]
     let Options {
@@ -4077,7 +4212,34 @@ fn writer_loop(
     // The number of the generation of the writer (`Served::stamp`).
     let mut stamp = served.stamp.load(std::sync::atomic::Ordering::SeqCst);
     while let Ok(command) = commands.recv() {
+        // The read-only mode (plan 9-1, ruling 14): the one check of each write of the app, at the one place that commits.
+        let command = if read_only.is_on() {
+            match command.refuse_read_only() {
+                Some(command) => command,
+                None => {
+                    tracing::debug!("a write was refused: the app is read-only");
+                    continue;
+                }
+            }
+        } else {
+            command
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        if command.writes() {
+            read_only.hold_if_armed(command.kind());
+        }
         match command {
+            WriterCommand::EnterReadOnly { reply } => {
+                // Each command before this one has ended, so no batch is in progress: from here on each write is refused.
+                read_only.set(true);
+                let seq = conn.query_row("SELECT value FROM _meta WHERE key = 'seq'", [], |r| r.get::<_, i64>(0));
+                let answer = match seq {
+                    Ok(seq) => u64::try_from(seq).map_err(|_| WriterError::Storage(rusqlite::Error::IntegralValueOutOfRange(0, seq))),
+                    Err(error) => Err(WriterError::Storage(error)),
+                };
+                tracing::info!(seq = ?answer.as_ref().ok(), "the app is read-only now");
+                let _ = reply.send(answer);
+            }
             // An empty batch with a key runs the path below: its key must hold its answer (spec 2a section 9).
             WriterCommand::Write(write) if write.ops.is_empty() && write.key.is_none() && write.also.is_none() => {
                 let _ = write.reply.send(read_seq(&conn).map(|seq| Written { seq, records: Vec::new() }).map_err(write_storage));
@@ -5701,6 +5863,8 @@ impl Database {
         let writer_next_job = next_job.clone();
         let owner_role = OwnerRole::default();
         let writer_owner_role = owner_role.clone();
+        let read_only = crate::ReadOnly::default();
+        let writer_read_only = read_only.clone();
         let writer_thread = std::thread::Builder::new()
             .name("ferrobase-writer".into())
             .spawn(move || {
@@ -5740,6 +5904,7 @@ impl Database {
                                 commit_wake: writer_commit_wake,
                                 watched,
                                 next_job: writer_next_job,
+                                read_only: writer_read_only,
                             };
                             writer_loop(conn, writer_schema, columns, commands, options, &writer_wake, side)
                         }));
@@ -5788,6 +5953,7 @@ impl Database {
             commit_wake,
             next_job,
             owner_role,
+            read_only,
         })
     }
 
@@ -5797,6 +5963,47 @@ impl Database {
     /// next write. The auth service sets it from `auth.firstRole` when it opens.
     pub fn set_owner_role(&self, role: Option<String>) {
         self.owner_role.set(role);
+    }
+
+    /// The read-only mode of this app (plan 9-1, ruling 14). A clone shares the mode.
+    #[must_use]
+    pub fn read_only(&self) -> crate::ReadOnly {
+        self.read_only.clone()
+    }
+
+    /// Turns the read-only mode on. The writer takes the command after the commands before it, so a batch that began
+    /// before the call commits; from then on the writer refuses each write with `read_only`. Then the hooks of
+    /// [`crate::ReadOnly::on_enter`] run, one after the other. A second call when the mode is on runs the same steps.
+    ///
+    /// Returns the sequence number of the last commit: it does not move while the mode is on.
+    ///
+    /// # Errors
+    ///
+    /// [`WriterError::Stopped`] when the writer has stopped, and [`WriterError::Storage`] when the sequence number cannot be
+    /// read (the mode is on then).
+    pub async fn enter_read_only(&self) -> Result<u64, WriterError> {
+        self.not_on_writer()?;
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        self.writer.send(WriterCommand::EnterReadOnly { reply }).map_err(|_| WriterError::Stopped)?;
+        let seq = answer.await.map_err(|_| WriterError::Stopped)??;
+        self.read_only.run_hooks().await;
+        Ok(seq)
+    }
+
+    /// Turns the read-only mode off: the next write command runs again.
+    pub fn leave_read_only(&self) {
+        self.read_only.set(false);
+        tracing::info!("the app takes writes again");
+    }
+
+    /// Holds the next write command on the writer thread, before it runs: the first receiver ends when the writer holds
+    /// it, and the writer goes on when the test sends on (or drops) the sender. The commands after it wait in the queue.
+    /// `kind` names the command: `write` (a batch), `transaction`, `sql`, `system`, `enqueue`, `jobs`, and so on
+    /// (`WriterCommand::kind`).
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn hold_next_write_for_tests(&self, kind: &'static str) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        self.read_only.arm_hold(kind)
     }
 
     /// The row limits of the reads of this database (`Options::row_limits`).

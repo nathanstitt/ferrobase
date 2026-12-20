@@ -60,6 +60,8 @@ pub enum PutError {
     NoSpace,
     /// The disk or the database failed.
     Storage(String),
+    /// The app is in read-only mode (plan 9-1, ruling 14): no row was made.
+    ReadOnly,
 }
 
 /// A local copy of the bytes of a blob, for a decode. The temp file goes with the value.
@@ -226,6 +228,9 @@ pub struct Files {
 const DEFAULT_UPLOAD_SLOTS: usize = 64;
 
 fn storage_error(error: &DbError) -> PutError {
+    if error.code == "read_only" {
+        return PutError::ReadOnly;
+    }
     PutError::Storage(format!("the file store failed ({})", error.code))
 }
 

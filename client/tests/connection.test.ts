@@ -783,6 +783,40 @@ describe('reconnect by sequence number on a fake socket', () => {
         expect(sent()).toHaveLength(6)
         expect(seen.snapshots).toEqual([])
     })
+
+    // Ferrobase plan 9-1, R6 of Task 2: the server is read-only (a shard closes or moves the app). The write stays in the
+    // queue with no error for the app and no timed resend; the next ready sends it again with the same key.
+    it('a write that got read_only stays in the queue and goes again after the next ready', async () => {
+        const { connection, socket } = openFake()
+        const writes = (fake: FakeSocket) => fake.frames().filter((frame) => frame.t === 'write') as unknown as { id: string; key: string }[]
+        let outcome = 'pending'
+        const pending = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }]).then(
+            () => {
+                outcome = 'resolved'
+            },
+            (error: FerrobaseError) => {
+                outcome = `rejected ${error.code}`
+            }
+        )
+        const first = writes(socket(0))
+        expect(first).toHaveLength(1)
+        socket(0).receive({ t: 'writeResult', id: first[0]?.id, ok: false, error: { code: 'read_only', message: 'the app is read-only now' } })
+        await Promise.resolve()
+        // Longer than each timed resend of a refusal (RATE_RETRY_MS, doubled), shorter than the wait limit of a write.
+        vi.advanceTimersByTime(10_000)
+        await Promise.resolve()
+        expect(outcome).toBe('pending')
+        expect(writes(socket(0))).toHaveLength(1)
+
+        const second = reconnect(socket, 0, true, 0)
+        const again = writes(second)
+        expect(again).toHaveLength(1)
+        expect(again[0]?.key).toBe(first[0]?.key)
+        second.receive({ t: 'writeResult', id: again[0]?.id, ok: true, seq: 1 })
+        second.receive({ t: 'commit', seq: 1 })
+        await pending
+        expect(outcome).toBe('resolved')
+    })
 })
 
 describe('aggregate on a real connection', () => {

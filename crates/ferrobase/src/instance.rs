@@ -415,6 +415,41 @@ impl Instance {
         }
     }
 
+    /// The read-only mode of the app (plan 9-1, ruling 14): while it is on, each write is refused with `read_only`.
+    #[must_use]
+    pub fn read_only(&self) -> ferrobase_data::ReadOnly {
+        self.database.read_only()
+    }
+
+    /// Turns the read-only mode on: waits for the batch in progress of the writer, turns the mode on and runs the hooks
+    /// of `ReadOnly::on_enter`. Returns the sequence number of the last commit.
+    ///
+    /// # Errors
+    ///
+    /// The writer has stopped, or the sequence number cannot be read.
+    pub async fn enter_read_only(&self) -> Result<u64, ferrobase_data::WriterError> {
+        self.database.enter_read_only().await
+    }
+
+    /// Turns the read-only mode off: the app takes writes again, and the job runner and the scheduler go on.
+    pub fn leave_read_only(&self) {
+        self.database.leave_read_only();
+    }
+
+    /// Holds the next write command of the kind `kind` on the writer (`Database::hold_next_write_for_tests`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn hold_next_write_for_tests(&self, kind: &'static str) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        self.database.hold_next_write_for_tests(kind)
+    }
+
+    /// The job runner of the app, for the waits of a test (`Jobs::read_only_waits_for_tests`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn jobs_for_tests(&self) -> Arc<Jobs> {
+        self.jobs.clone()
+    }
+
     /// The listeners of a standalone instance, one time: `serve_until` serves them until the stop.
     pub(crate) fn take_serving(&mut self) -> Option<Serving> {
         self.serving.take()

@@ -430,6 +430,13 @@ pub(crate) fn busy() -> Response {
     error_answer(503, &json!({ "code": "server_busy", "message": "the server is busy; send the request again", "retryAfter": 1 }), Some(1))
 }
 
+/// `503 read_only` with `Retry-After: 2` (plan 9-1, ruling 14): the app is read-only now, and the write did not run.
+pub(crate) fn read_only() -> Response {
+    let seconds = ferrobase_js::READ_ONLY_RETRY_AFTER_SECONDS;
+    let error = json!({ "code": "read_only", "message": "the app is read-only now; send the request again later", "retryAfter": seconds });
+    error_answer(503, &error, Some(seconds))
+}
+
 /// An error answer: `{"error": {...}}` with the JSON content type; `Retry-After` for a wait, `WWW-Authenticate` for a 401.
 pub(crate) fn error_answer(status: u16, error: &Value, retry_after: Option<u64>) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

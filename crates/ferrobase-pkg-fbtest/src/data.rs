@@ -33,20 +33,26 @@ fn kind(error: &DataError) -> &'static str {
         DataError::Busy => "busy",
         DataError::Address { .. } => "address",
         DataError::Storage(_) => "storage",
+        DataError::ReadOnly => "read_only",
     }
 }
 
-/// The answer of a refusal: a status of its kind and a body with its kind and its code.
+/// The answer of a refusal: a status of its kind and a body with its kind and its code. `read_only` is 503 with
+/// `Retry-After: 2` (plan 9-1, ruling 14).
 fn refused(error: &DataError) -> Response {
     let status = match error {
         DataError::NotFound => StatusCode::NOT_FOUND,
         DataError::Rule | DataError::Hook { .. } | DataError::Address { .. } => StatusCode::FORBIDDEN,
         DataError::Conflict | DataError::Stale => StatusCode::CONFLICT,
         DataError::Validation { .. } => StatusCode::BAD_REQUEST,
-        DataError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+        DataError::Busy | DataError::ReadOnly => StatusCode::SERVICE_UNAVAILABLE,
         DataError::HookFailed { .. } | DataError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (status, Json(json!({ "error": { "kind": kind(error), "code": error.code(), "message": error.to_string() } }))).into_response()
+    let body = Json(json!({ "error": { "kind": kind(error), "code": error.code(), "message": error.to_string() } }));
+    match error {
+        DataError::ReadOnly => (status, [(axum::http::header::RETRY_AFTER, "2")], body).into_response(),
+        _ => (status, body).into_response(),
+    }
 }
 
 fn bad_request(message: &str) -> Response {
