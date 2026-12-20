@@ -16,9 +16,8 @@ use serde::de::DeserializeOwned;
 use super::{
     OpenRequest, OrgName, Shard, ShardError,
     protocol::{
-        CLOSE_PATH, CloseAnswer, CloseBody, DEFAULT_DRAIN_MS, EVENTS_PATH, ErrorAnswer, ErrorBody, EventsAnswer, MAX_DRAIN_MS, OPEN_PATH,
-        ORG_HEADER, ORGS_PATH, OpenAnswer, OpenBody, OrgsAnswer, READ_ONLY_PATH, ReadOnlyAnswer, ReadOnlyBody, SNAPSHOT_PATH, STATS_PATH,
-        SnapshotBody,
+        CLOSE_PATH, CloseAnswer, CloseBody, DEFAULT_DRAIN_MS, EVENTS_PATH, ErrorAnswer, ErrorBody, MAX_DRAIN_MS, OPEN_PATH, ORG_HEADER,
+        ORGS_PATH, OpenAnswer, OpenBody, OrgsAnswer, READ_ONLY_PATH, ReadOnlyAnswer, ReadOnlyBody, SNAPSHOT_PATH, STATS_PATH, SnapshotBody,
     },
 };
 
@@ -43,7 +42,7 @@ async fn events(State(shard): State<Arc<Shard>>, headers: HeaderMap) -> Response
         shard.next_events(&org).await
     };
     match polled.await {
-        Ok(events) => Json(EventsAnswer { events }).into_response(),
+        Ok(answer) => Json(answer).into_response(),
         Err(error) => refusal(&error),
     }
 }

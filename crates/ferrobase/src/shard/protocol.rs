@@ -93,10 +93,18 @@ pub enum OrgEvent {
 
 /// The answer of `GET /org/events`: the events of the org since the last poll, in order, each one time. Empty when no
 /// event came in [`EVENTS_WAIT_MS`].
+///
+/// Delivery is at most once: the shard takes the events out of the queue of the org before it writes the answer, so an
+/// answer that does not reach the supervisor (a write that fails, a client that goes away) loses its events. The queue of
+/// an org holds at most 1024 events; past it, a new event is dropped. After a loss, or when `dropped` is true, the
+/// supervisor reads the names of the org again from the org itself (part 9-2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventsAnswer {
     /// The events, in the order that the org sent them.
     pub events: Vec<OrgEvent>,
+    /// True when the cap of the queue dropped at least one event since the last answer.
+    #[serde(default)]
+    pub dropped: bool,
 }
 
 /// The one line that a shard writes on stdout when its three sockets accept (ruling 6).

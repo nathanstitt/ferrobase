@@ -199,7 +199,8 @@ pub struct PackageContext {
 /// A bound listener: its sources of connections, its mode, its TLS configuration and its throttle. A listener that the
 /// `/plain` form binds has the mode `Plain` and no `MailTls`. In an org of a shard (plan 9-1, ruling 20), each listener
 /// that the package declares is a bound listener with no socket and one channel source in `accepts`, in the mode `Plain`:
-/// the supervisor ended the TLS in front of it, and each connection carries a `FrontTls`.
+/// the supervisor ends the TLS in front of it. A connection of an `Implicit` listener carries a `FrontTls`; a connection
+/// of a `None` or `StartTls` listener is plain (and a `StartTls` listener of a shard cannot start TLS).
 ///
 /// Serve it with [`BoundListener::serve`], which serves both kinds of source.
 pub struct BoundListener {
@@ -296,6 +297,9 @@ impl PackageContext {
     }
 
     /// The bound listener `name` (the short name), one time.
+    ///
+    /// In an org of a shard, take each bound listener before `start` returns: after `start`, a declared listener that
+    /// the package did not take refuses the open with `listener_in_shard` (plan 9-1, ruling 20).
     #[must_use]
     pub fn take_bound(&self, name: &str) -> Option<BoundListener> {
         self.bound.lock().unwrap_or_else(PoisonError::into_inner).remove(name)

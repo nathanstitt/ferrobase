@@ -221,6 +221,43 @@ impl RustPackage for RawProbe {
     }
 }
 
+/// The declaration of `fbfrontprobe`: an active package with one `Implicit` listener `imaps` that serves the line protocol
+/// of `secure.rs`, to test a connection whose TLS the front of a shard ended (plan 9-1, the Task 8 ruling I1).
+pub const FRONT_PROBE_DECL: PackageDecl = PackageDecl {
+    name: "fbfrontprobe",
+    description: "This package has an implicit TLS listener, to test the TLS that the front of a shard ends",
+    peer_versions: &[],
+    listeners: &[ListenerDecl { name: "imaps", port: 7073, tls: ListenerTls::Implicit }],
+    has_seed: false,
+    ..PUT_PROBE_DECL
+};
+
+/// The test package with the `Implicit` listener `imaps`, taken as a bound listener.
+pub struct FrontProbe;
+
+impl RustPackage for FrontProbe {
+    fn decl(&self) -> &'static PackageDecl {
+        &FRONT_PROBE_DECL
+    }
+
+    fn router(&self, _cx: &Arc<PackageContext>) -> Router {
+        Router::new()
+    }
+
+    fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+        Box::pin(async move {
+            let Some(bound) = cx.take_bound("imaps") else { return Ok(PackageHandle::none()) };
+            let listener =
+                secure::serve(bound).map_err(|error| PackageError { code: "fbfrontprobe_listener", message: error.to_string() })?;
+            Ok(PackageHandle::new(move || {
+                Box::pin(async move {
+                    listener.stop(ferrobase_listen::DEFAULT_GRACE).await;
+                })
+            }))
+        })
+    }
+}
+
 /// The declaration of `fbclient`: a package with client parts in the companion npm package `@ferrobase/fbclient-client`
 /// (plan 4e, ruling 40). Its secret `token` is required and has no value in the tests, so the package is inactive: its
 /// client parts still mount (ruling 60). It has no seed.

@@ -39,7 +39,8 @@ const HTTP_PEER: ([u8; 4], u16) = ([127, 0, 0, 1], 40_000);
 /// The client address that the supervisor names in a first line.
 const CLIENT: &str = "203.0.113.7:50123";
 
-/// The app with the test package `fbtest` and its build, made once for this binary.
+/// The app with the test packages `fbtest` (the plain listener `greet`, the STARTTLS listener `secure`) and
+/// `fbfrontprobe` (the implicit TLS listener `imaps`, always active), and its build, made once for this binary.
 struct Shared {
     app: tempfile::TempDir,
     prebuilt: tempfile::TempDir,
@@ -51,7 +52,7 @@ fn shared() -> &'static Shared {
         let app = example_copy();
         let file = app.path().join("package.json");
         let mut package: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        package["ferrobase"]["packages"] = json!(["fbtest"]);
+        package["ferrobase"]["packages"] = json!(["fbtest", "fbfrontprobe"]);
         std::fs::write(file, package.to_string()).unwrap();
         let prebuilt = prebuilt_of(app.path());
         Shared { app, prebuilt }
@@ -189,11 +190,13 @@ async fn json_of(response: axum::response::Response) -> (u16, Value) {
     (status, serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "text": String::from_utf8_lossy(&bytes) })))
 }
 
-/// M1 (ruling 19): a good first line reaches the listener of its org. The listener `fbtest.secure` sees the address of
-/// the line as the peer and TLS that its front ended, with the server name of the line (`WHO`, `PEER`); STARTTLS is
-/// refused, as the connection is TLS already. The listener `fbtest.greet` writes the greeting of the org. The open
-/// connection counts in `listenerConns`, and the bytes of the client move `lastActivityMs` (ruling 21). The twin of the
-/// name: `-` gives no server name.
+/// M1 (ruling 19): a good first line reaches the listener of its org. On the implicit TLS listener `fbfrontprobe.imaps`,
+/// the listener sees the address of the line as the peer and TLS that its front ended, with the server name of the line
+/// (`WHO`, `PEER`); STARTTLS is refused, as the connection is TLS already. On the STARTTLS listener `fbtest.secure`, a
+/// line with `-` gives a plain connection: `Conn::tls()` is `None` (the Task 8 ruling of concern 4), and STARTTLS is
+/// refused (a listener of a shard has no TLS of its own). The listener `fbtest.greet` writes the greeting of the org.
+/// The open connection counts in `listenerConns`, and the bytes of the client move `lastActivityMs` (ruling 21).
+/// Mutation: a `FrontTls` for `-` makes the plain connection answer `front -`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_preamble_reaches_the_listener_of_its_org() {
     let harness = Harness::new();
@@ -201,22 +204,47 @@ async fn a_preamble_reaches_the_listener_of_its_org() {
     let app = harness.open(&acme).await;
     app.counters().last_activity_ms.store(0, Ordering::SeqCst);
 
-    let mut secure = harness.connect(line("acme", "fbtest.secure", Some("Mail.Example.org")).as_bytes()).await;
-    secure.write_all(b"WHO\r\n").await.unwrap();
+    let mut front = harness.connect(line("acme", "fbfrontprobe.imaps", Some("Mail.Example.org")).as_bytes()).await;
+    front.write_all(b"WHO\r\n").await.unwrap();
     let mut answer = [0_u8; 24];
-    let read = guarded("the answer of WHO", secure.read_exact(&mut answer)).await;
+    let read = guarded("the answer of WHO", front.read_exact(&mut answer)).await;
     assert!(read.is_ok(), "the listener gives an answer to WHO: {read:?}");
     assert_eq!(&answer, b"front mail.example.org\r\n");
     assert_eq!(app.counters().listener_conns.load(Ordering::SeqCst), 1, "the open connection counts");
     assert!(app.counters().last_activity_ms.load(Ordering::SeqCst) > 0, "the bytes of the client move the activity");
-    secure.write_all(b"PEER\r\nSTARTTLS\r\nQUIT\r\n").await.unwrap();
-    assert_eq!(text_of(&mut secure).await, format!("{CLIENT}\r\n502 no tls\r\n221 bye\r\n"));
+    front.write_all(b"PEER\r\nSTARTTLS\r\nQUIT\r\n").await.unwrap();
+    assert_eq!(text_of(&mut front).await, format!("{CLIENT}\r\n502 no tls\r\n221 bye\r\n"));
 
-    let mut nameless = harness.connect(format!("{}WHO\r\nQUIT\r\n", line("acme", "fbtest.secure", None)).as_bytes()).await;
-    assert_eq!(text_of(&mut nameless).await, "front -\r\n221 bye\r\n");
+    let mut plain = harness.connect(format!("{}WHO\r\nPEER\r\nSTARTTLS\r\nQUIT\r\n", line("acme", "fbtest.secure", None)).as_bytes()).await;
+    assert_eq!(text_of(&mut plain).await, format!("plain\r\n{CLIENT}\r\n502 no tls\r\n221 bye\r\n"));
 
     let mut greet = harness.connect(line("acme", "fbtest.greet", None).as_bytes()).await;
     assert_eq!(text_of(&mut greet).await, "from-acme\r\n");
+    harness.stop().await;
+}
+
+/// The Task 8 ruling I1: the line must fit the TLS kind that the package declares. A server name (TLS ended in front)
+/// on the plain listener `fbtest.greet` or on the STARTTLS listener `fbtest.secure`, and `-` (plain) on the implicit TLS
+/// listener `fbfrontprobe.imaps`, close with no byte. The twins: `-` on `greet` and `secure` and a name on `imaps` are
+/// served (also M1). Mutation: no check of the kind serves each of the three.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_line_that_does_not_fit_the_tls_kind_closes_with_no_byte() {
+    let harness = Harness::new();
+    let acme = Org::new("acme", true);
+    harness.open(&acme).await;
+    for (listener, name, expected) in [
+        ("fbtest.greet", Some("mail.example.org"), ""),
+        ("fbtest.greet", None, "from-acme\r\n"),
+        ("fbtest.secure", Some("mail.example.org"), ""),
+        ("fbtest.secure", None, "plain\r\n221 bye\r\n"),
+        ("fbfrontprobe.imaps", None, ""),
+        ("fbfrontprobe.imaps", Some("mail.example.org"), "front mail.example.org\r\n221 bye\r\n"),
+    ] {
+        // `greet` reads nothing: it gets no command, so that no byte waits unread when it closes.
+        let commands = if listener == "fbtest.greet" { "" } else { "WHO\r\nQUIT\r\n" };
+        let mut stream = harness.connect(format!("{}{commands}", line("acme", listener, name)).as_bytes()).await;
+        assert_eq!(text_of(&mut stream).await, expected, "{listener} {name:?}");
+    }
     harness.stop().await;
 }
 
@@ -262,14 +290,14 @@ async fn a_bad_line_closes_with_no_byte() {
         assert_eq!(read_all(&mut stream).await, b"", "{bad:?}");
     }
     // The longest line that passes: 256 bytes with its CRLF; the server name (three labels of 60 bytes and a last one)
-    // fills the room. One byte more is refused.
-    let room = 256 - line("acme", "fbtest.greet", Some("")).len();
+    // fills the room, on the implicit TLS listener (a name means TLS ended in front). One byte more is refused.
+    let room = 256 - line("acme", "fbfrontprobe.imaps", Some("")).len();
     let name = |last: usize| format!("{0}.{0}.{0}.{1}", "a".repeat(60), "a".repeat(last));
-    let full = line("acme", "fbtest.greet", Some(&name(room - 183)));
+    let full = line("acme", "fbfrontprobe.imaps", Some(&name(room - 183)));
     assert_eq!(full.len(), 256);
-    let mut longest = harness.connect(full.as_bytes()).await;
-    assert_eq!(text_of(&mut longest).await, "from-acme\r\n", "a line of 256 bytes");
-    let over = line("acme", "fbtest.greet", Some(&name(room - 182)));
+    let mut longest = harness.connect(format!("{full}QUIT\r\n").as_bytes()).await;
+    assert_eq!(text_of(&mut longest).await, "221 bye\r\n", "a line of 256 bytes");
+    let over = line("acme", "fbfrontprobe.imaps", Some(&name(room - 182)));
     assert_eq!(over.len(), 257);
     let mut too_long = harness.connect(over.as_bytes()).await;
     assert_eq!(read_all(&mut too_long).await, b"", "a line of 257 bytes");
@@ -322,6 +350,30 @@ async fn a_closing_org_closes_new_connections() {
     harness.stop().await;
 }
 
+/// Ruling 13, step 5: the close of an org stops its listeners. An open listener connection of `acme` sees `stopping`
+/// and ends (the protocol of `secure` ends at once; the listen layer cuts the rest after its grace), and the close ends;
+/// an open connection of `beta` still answers after the close of `acme`. The twin: before the close, both answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_stops_the_listener_connections_of_its_org_only() {
+    let harness = Harness::new();
+    let (acme, beta) = (Org::new("acme", true), Org::new("beta", true));
+    harness.open(&acme).await;
+    harness.open(&beta).await;
+    let mut of_acme = harness.connect(line("acme", "fbtest.secure", None).as_bytes()).await;
+    let mut of_beta = harness.connect(line("beta", "fbtest.secure", None).as_bytes()).await;
+    for stream in [&mut of_acme, &mut of_beta] {
+        stream.write_all(b"WHO\r\n").await.unwrap();
+        let mut answer = [0_u8; 7];
+        let read = guarded("the answer of WHO", stream.read_exact(&mut answer)).await;
+        assert!(read.is_ok() && &answer == b"plain\r\n", "the connection answers before the close: {read:?} {answer:?}");
+    }
+    guarded("the close", harness.shard.close(&acme.org(), Duration::from_secs(10))).await.unwrap();
+    assert_eq!(read_all(&mut of_acme).await, b"", "the connection of acme ends at its close, with no more bytes");
+    of_beta.write_all(b"WHO\r\nQUIT\r\n").await.unwrap();
+    assert_eq!(text_of(&mut of_beta).await, "plain\r\n221 bye\r\n", "the connection of beta still answers");
+    harness.stop().await;
+}
+
 /// Ruling 20 and the lane ruling F3: an org whose active Rust package takes its listener only as a socket of the
 /// process (`take_listener`), not as a bound listener, cannot run in a shard: its open is refused with
 /// `listener_in_shard`, and the shard holds no slot of it. The twin: `fbtest` takes each of its listeners as a bound
@@ -356,16 +408,17 @@ async fn a_package_with_a_socket_listener_refuses_the_open() {
 /// M5 (ruling 22): the events that a package of an org sends to its supervisor reach the long poll of that org, in
 /// order, each one time. Two events that wait come in one answer of `GET /org/events`; a poll that waits ends at the
 /// next event of its org with no move of the clock; the poll of another org gets nothing, and ends with no event after
-/// 30 s on the clock; a second poll does not get an event again. Mutation: one queue for all orgs gives `beta` the
-/// event of `acme`; a take that does not empty the queue gives the second poll the event again.
+/// 30 s on the clock; a second poll does not get an event again. The same in the other direction: an event of `beta`
+/// reaches the poll of `beta`, and the next poll of `acme` gets nothing. Mutation: one queue for all orgs gives `beta`
+/// the event of `acme`; a take that does not empty the queue gives the second poll the event again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn events_reach_the_long_poll_once() {
     let harness = Harness::new();
     let (acme, beta) = (Org::new("acme", true), Org::new("beta", true));
-    let app = harness.open(&acme).await;
-    harness.open(&beta).await;
-    let claim = |value: &str| {
-        let app = Arc::clone(&app);
+    let acme_app = harness.open(&acme).await;
+    let beta_app = harness.open(&beta).await;
+    let claim = |app: &Arc<OrgApp>, value: &str| {
+        let app = Arc::clone(app);
         let body = json!({"kind": "mail-domain", "value": value});
         async move {
             let (status, answer) = json_of(app.serve(json_request("POST", "/api/fbtest/claim", &[], Some(&body))).await).await;
@@ -373,29 +426,37 @@ async fn events_reach_the_long_poll_once() {
         }
     };
     let event = |value: &str| json!({"type": "claim", "kind": "mail-domain", "value": value});
-    claim("one.example").await;
-    claim("two.example").await;
+    let none = json!({"events": [], "dropped": false});
+    claim(&acme_app, "one.example").await;
+    claim(&acme_app, "two.example").await;
     let poll = json_request("GET", "/org/events", &[("Ferrobase-Org", "acme")], None);
     let (status, answer) = json_of(guarded("the poll", config_router(Arc::clone(&harness.shard)).oneshot(poll)).await.unwrap()).await;
     assert_eq!(status, 200, "{answer}");
-    assert_eq!(answer, json!({"events": [event("one.example"), event("two.example")]}));
+    assert_eq!(answer, json!({"events": [event("one.example"), event("two.example")], "dropped": false}));
 
     let waiting = |org: OrgName| {
         let shard = Arc::clone(&harness.shard);
         ferrobase_log::spawn(async move { shard.next_events(&org).await })
     };
+    let answer_of = |answer: Result<ferrobase::shard::protocol::EventsAnswer, ferrobase::shard::ShardError>| {
+        serde_json::to_value(answer.unwrap()).unwrap()
+    };
     let (of_acme, of_beta) = (waiting(acme.org()), waiting(beta.org()));
     guarded("the waits of the polls", harness.clock.sleeping(2)).await;
-    claim("three.example").await;
-    let events = guarded("the poll of acme", of_acme).await.unwrap().unwrap();
-    assert_eq!(serde_json::to_value(&events).unwrap(), json!([event("three.example")]));
+    claim(&acme_app, "three.example").await;
+    let events = answer_of(guarded("the poll of acme", of_acme).await.unwrap());
+    assert_eq!(events, json!({"events": [event("three.example")], "dropped": false}));
     assert!(!of_beta.is_finished(), "the poll of beta ended at an event of acme");
     harness.clock.advance(EVENTS_WAIT);
-    assert_eq!(guarded("the poll of beta", of_beta).await.unwrap().unwrap(), Vec::new(), "beta gets no event of acme");
+    assert_eq!(answer_of(guarded("the poll of beta", of_beta).await.unwrap()), none, "beta gets no event of acme");
 
+    // The other direction: an event of beta waits for beta only; the poll of acme, first, gets nothing.
+    claim(&beta_app, "beta.example").await;
     let again = waiting(acme.org());
     guarded("the wait of the poll", harness.clock.sleeping(1)).await;
     harness.clock.advance(EVENTS_WAIT);
-    assert_eq!(guarded("the second poll of acme", again).await.unwrap().unwrap(), Vec::new(), "an event comes one time");
+    assert_eq!(answer_of(guarded("the second poll of acme", again).await.unwrap()), none, "acme gets no event of beta, none again");
+    let of_beta = answer_of(guarded("the poll of beta", waiting(beta.org())).await.unwrap());
+    assert_eq!(of_beta, json!({"events": [event("beta.example")], "dropped": false}));
     harness.stop().await;
 }

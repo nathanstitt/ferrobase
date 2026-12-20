@@ -180,7 +180,7 @@ impl OrgApp {
     }
 
     /// The source of the listener `full` (`<package>.<name>`) of the org, when a started package of the org serves it.
-    pub(super) fn door(&self, full: &str) -> Option<tokio::sync::mpsc::Sender<ferrobase_listen::Accepted>> {
+    pub(super) fn door(&self, full: &str) -> Option<crate::rust_runtime::ListenerDoor> {
         self.doors.get(full).cloned()
     }
 

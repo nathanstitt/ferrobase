@@ -437,15 +437,25 @@ pub struct RustRunning {
 }
 
 /// The listeners of the started packages of an org of a shard, by full name (`<package>.<name>`, plan 9-1, ruling 19):
-/// the sender of the channel source of each one. The shard sends each connection of its listener socket through it. When
-/// the listener stops, its source drops, and a send fails.
+/// the sender of the channel source of each one and its declared kind. The shard sends each connection of its listener
+/// socket through it. When the listener stops, its source drops, and a send fails.
 #[derive(Clone, Default)]
-pub struct ListenerDoors(Arc<BTreeMap<String, tokio::sync::mpsc::Sender<Accepted>>>);
+pub struct ListenerDoors(Arc<BTreeMap<String, ListenerDoor>>);
+
+/// One listener of an org of a shard: the sender of its channel source and the TLS kind that its package declares.
+#[derive(Clone)]
+pub struct ListenerDoor {
+    /// The sender of the channel source.
+    pub sender: tokio::sync::mpsc::Sender<Accepted>,
+    /// The declared kind: the shard gives an `Implicit` listener only a connection whose TLS the front ended, and a
+    /// `None` or `StartTls` listener only a plain one (plan 9-1, the Task 8 ruling I1).
+    pub tls: ListenerTls,
+}
 
 impl ListenerDoors {
-    /// The sender of the listener `full` (`<package>.<name>`), when a started package serves it.
+    /// The listener `full` (`<package>.<name>`), when a started package serves it.
     #[must_use]
-    pub fn get(&self, full: &str) -> Option<&tokio::sync::mpsc::Sender<Accepted>> {
+    pub fn get(&self, full: &str) -> Option<&ListenerDoor> {
         self.0.get(full)
     }
 }
@@ -728,9 +738,9 @@ fn split_listeners(
 }
 
 /// The listeners of the package of `decl` in an org of a shard (plan 9-1, rulings 19 and 20): each declared listener is a
-/// bound listener in the mode `Plain` with one channel source and no socket (the supervisor ended the TLS in front of
-/// it), and the senders of the sources by full name. The local address of a source is the declared port on the
-/// unspecified address: the shard has no address of its own for it.
+/// bound listener in the mode `Plain` with one channel source and no socket (TLS, when there is TLS, ends at the
+/// supervisor in front of it), and the senders of the sources by full name, with the declared kind of each. The local
+/// address of a source is the declared port on the unspecified address: the shard has no address of its own for it.
 fn fronted_listeners(decl: &PackageDecl, throttle: &Arc<dyn ConnThrottle>) -> (BTreeMap<String, BoundListener>, Vec<Door>) {
     let (mut bound, mut doors) = (BTreeMap::new(), Vec::new());
     for listener in decl.listeners {
@@ -741,7 +751,11 @@ fn fronted_listeners(decl: &PackageDecl, throttle: &Arc<dyn ConnThrottle>) -> (B
             listener.name.to_string(),
             BoundListener { sockets: Vec::new(), accepts, mode: TlsMode::Plain, tls: None, throttle: Arc::clone(throttle) },
         );
-        doors.push(Door { short: listener.name.to_string(), full: format!("{}.{}", decl.name, listener.name), sender });
+        doors.push(Door {
+            short: listener.name.to_string(),
+            full: format!("{}.{}", decl.name, listener.name),
+            door: ListenerDoor { sender, tls: listener.tls },
+        });
     }
     (bound, doors)
 }
@@ -752,7 +766,7 @@ struct Door {
     short: String,
     /// The full name, `<package>.<name>`.
     full: String,
-    sender: tokio::sync::mpsc::Sender<Accepted>,
+    door: ListenerDoor,
 }
 
 /// The `MailTls` of the listeners of the package of `decl` (rulings 11 and 12), `None` when TLS is off.
@@ -949,7 +963,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                         RustRunning::stopping(handles, functions, channels, peers).stop().await;
                         return Err(crate::StartRefusal::new("listener_in_shard", message).into());
                     }
-                    doors.extend(package_doors.into_iter().map(|door| (door.full, door.sender)));
+                    doors.extend(package_doors.into_iter().map(|door| (door.full, door.door)));
                     by_name.insert(package.name.to_string(), RustRoute::Active(router));
                     handles.push((package.name.clone(), handle));
                     peers.insert(package.name.as_str(), rust.handles(&cx));
