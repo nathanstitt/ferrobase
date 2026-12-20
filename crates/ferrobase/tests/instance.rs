@@ -55,7 +55,11 @@ impl Org {
             settings,
             auth: AuthServe::product(),
             engine_counts: EngineCounts::new(),
-            embedding: Embedding::Supervised { org: org.to_string(), layers: org_layers(self.supervisor.path(), "") },
+            embedding: Embedding::Supervised {
+                org: org.to_string(),
+                layers: org_layers(self.supervisor.path(), ""),
+                log_routes: ferrobase_log::LogRoutes::new(false),
+            },
         }
     }
 }

@@ -86,7 +86,7 @@ fn g4_a_panic_is_an_event_and_the_old_hook_runs() {
     // Ruling 17: a panic of a thread that runs the work of an org (in its `org` span) goes to the client of the org,
     // not to the process.
     let org = routes.org("acme");
-    let org_delivery = org.delivery.clone().expect("a delivery of the org");
+    let org_delivery = org.delivery.clone();
     let org_transport = RecordingTransport::new();
     org_delivery.set_sentry(Some(client_of(&org_transport)));
     let worker = org.span.in_scope(|| ferrobase_log::thread("org-work").spawn(|| panic!("panic-marker-g4")).expect("a thread"));

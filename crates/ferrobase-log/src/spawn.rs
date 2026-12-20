@@ -6,6 +6,11 @@
 //!
 //! Tokio and `std` start a task or a thread with no current span: its lines go to the delivery of the process.
 //!
+//! Rule for each caller (Task 4b): a worker of the whole process (a thread or a task that a `OnceLock` or a `Lazy`
+//! starts, a shared pool, a shared resolver) must start with no span: `Span::none().in_scope(|| ferrobase_log::thread(..)
+//! .spawn(..))`, never in the span of its caller. A helper keeps the span of its caller for the whole life of the work,
+//! so a process-wide worker that the work of org A starts would give the lines of the later work of org B to A.
+//!
 //! The helpers also keep the default dispatch of the caller. In a shard the process has one subscriber, so that dispatch
 //! is the same one; a test that captures the lines of its own thread with a scoped dispatch still sees the lines of the
 //! work that it starts.

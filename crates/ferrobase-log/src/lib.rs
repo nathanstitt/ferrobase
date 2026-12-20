@@ -20,5 +20,5 @@ pub mod spawn;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
-pub use route::{LogRoutes, ORG_TARGET, OrgDispatch, org_dispatch};
+pub use route::{LogRoutes, ORG_TARGET, OrgDispatch};
 pub use spawn::{ThreadBuilder, spawn, spawn_blocking, thread};

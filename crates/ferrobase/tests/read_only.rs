@@ -128,7 +128,11 @@ async fn open() -> App {
         settings,
         auth: AuthServe::product(),
         engine_counts: EngineCounts::new(),
-        embedding: Embedding::Supervised { org: "acme".to_string(), layers: org_layers(supervisor.path(), "") },
+        embedding: Embedding::Supervised {
+            org: "acme".to_string(),
+            layers: org_layers(supervisor.path(), ""),
+            log_routes: ferrobase_log::LogRoutes::new(false),
+        },
     };
     let instance = tokio::time::timeout(HANG_GUARD, Instance::open(spec)).await.expect("the open ends").unwrap().instance;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

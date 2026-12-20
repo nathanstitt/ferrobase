@@ -34,6 +34,9 @@ pub enum Embedding {
         org: String,
         /// The settings and the env file that the supervisor gives (plan 9-1, ruling 7).
         layers: crate::shard_settings::OrgLayers,
+        /// The routing layer of the process (plan 9-1, ruling 16), whose dispatch is the global subscriber of the shard.
+        /// The instance registers its own delivery for its `org` span there.
+        log_routes: ferrobase_log::LogRoutes,
     },
 }
 
@@ -156,9 +159,9 @@ impl Instance {
     /// the pool, the services, the Rust packages, the control socket), then its router. With `Standalone`, also the TLS
     /// service, the listeners of `listeners.bind`, the HTTP listener, and the setup token on stderr.
     ///
-    /// A supervised instance holds a root span `org` (field `org = <name>`, plan 9-1, ruling 16). With
-    /// `settings.log_routes`, it also registers its own delivery for that span in the routing layer of the process: its
-    /// log database and its Sentry client from its env file. Its open, each request to its router, its read-only mode,
+    /// A supervised instance holds a root span `org` (field `org = <name>`, plan 9-1, ruling 16), and registers its own
+    /// delivery for that span in the routing layer of the process (`log_routes` of the embedding): its log database and
+    /// its Sentry client from its env file. Its open, each request to its router, its read-only mode,
     /// `writer_end` and its close run in the span, and the tasks and threads that they start with the helpers of
     /// `ferrobase_log` keep it, so the routing layer gives their lines to the org.
     ///
@@ -170,8 +173,8 @@ impl Instance {
     /// `tls.mode` on or a bind in `listeners.bind` that the supervisor gives, and a refusal of the test server.
     pub async fn open(spec: InstanceSpec<'_>) -> anyhow::Result<Opened> {
         match &spec.embedding {
-            Embedding::Supervised { org, .. } => {
-                let org_log = ferrobase_log::org_dispatch(spec.settings.log_routes.as_ref(), org);
+            Embedding::Supervised { org, log_routes, .. } => {
+                let org_log = log_routes.org(org);
                 let span = org_log.span.clone();
                 Instance::open_in(spec, Some(org_log)).instrument(span).await
             }
@@ -206,9 +209,8 @@ impl Instance {
             Embedding::Supervised { layers, .. } => {
                 let org = crate::shard_settings::org_start(layers, data, app_dir, prebuilt, settings)?;
                 let mut settings = org.settings;
-                // The start opens the log database of the org and binds its Sentry client on this delivery. With no
-                // routing layer, the org has no delivery of its own.
-                settings.delivery = org_log.as_ref().and_then(|org_log| org_log.delivery.clone());
+                // The start opens the log database of the org and binds its Sentry client on this delivery.
+                settings.delivery = org_log.as_ref().map(|org_log| org_log.delivery.clone());
                 (settings, Some(org.held))
             }
         };

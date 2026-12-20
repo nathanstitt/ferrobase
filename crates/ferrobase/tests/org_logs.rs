@@ -118,10 +118,14 @@ impl Two {
             data: org.data.path(),
             prebuilt: Some(self.prebuilt.path()),
             source_maps: false,
-            settings: Settings { backup: backup_in(org.data.path()), log_routes: Some(routes().clone()), ..Settings::default() },
+            settings: Settings { backup: backup_in(org.data.path()), ..Settings::default() },
             auth: AuthServe::product(),
             engine_counts: EngineCounts::new(),
-            embedding: Embedding::Supervised { org: org.name.to_string(), layers: org_layers(org.supervisor.path(), &env) },
+            embedding: Embedding::Supervised {
+                org: org.name.to_string(),
+                layers: org_layers(org.supervisor.path(), &env),
+                log_routes: routes().clone(),
+            },
         }
     }
 

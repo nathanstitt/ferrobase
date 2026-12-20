@@ -55,15 +55,45 @@ struct Routes {
     orgs: RwLock<HashMap<Id, Delivery>>,
     /// The `rank` of the most verbose level of all deliveries.
     level: AtomicU8,
+    /// Called once, after the first computation of the next `level_changed` (a test holds a caller there).
+    #[cfg(test)]
+    pause: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Routes {
-    /// Computes `level` again; when it changes, `tracing` asks each call site for its interest again.
-    fn level_changed(&self) {
+    /// The `rank` of the most verbose level of all deliveries now.
+    fn most(&self) -> u8 {
         let orgs = self.orgs.read().unwrap_or_else(PoisonError::into_inner);
-        let most = orgs.values().map(Delivery::threshold).fold(self.process.threshold(), LevelFilter::max);
-        drop(orgs);
-        if self.level.swap(rank(most), Ordering::SeqCst) != rank(most) {
+        rank(orgs.values().map(Delivery::threshold).fold(self.process.threshold(), LevelFilter::max))
+    }
+
+    /// Computes `level` again; when it changed, `tracing` asks each call site for its interest again.
+    ///
+    /// Two callers can run at once (an org that opens its log database, another org that leaves). A caller that
+    /// computed before a change of the other one can store an old value after it. So each caller computes again after
+    /// its store, and stores again until the value that it stored is the value now. The caller that stores last thus
+    /// stores a value that it computed after its store, and a caller that changed the value asks for the interest after
+    /// its last store.
+    fn level_changed(&self) {
+        let mut want = self.most();
+        #[cfg(test)]
+        {
+            // The lock is let go before the pause: another caller takes it meanwhile.
+            let pause = self.pause.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(pause) = pause {
+                pause();
+            }
+        }
+        let mut changed = false;
+        loop {
+            changed |= self.level.swap(want, Ordering::SeqCst) != want;
+            let now = self.most();
+            if now == want {
+                break;
+            }
+            want = now;
+        }
+        if changed {
             tracing::callsite::rebuild_interest_cache();
         }
     }
@@ -184,6 +214,8 @@ impl LogRoutes {
             process: Delivery::routed(Arc::clone(&clock), level_hook(weak.clone())),
             orgs: RwLock::new(HashMap::new()),
             level: AtomicU8::new(0),
+            #[cfg(test)]
+            pause: std::sync::Mutex::new(None),
         });
         let stderr = writer.map(|writer| {
             tracing_subscriber::fmt::layer().with_writer(writer).with_ansi(false).log_internal_errors(false).with_filter(STDERR_LEVEL)
@@ -215,7 +247,7 @@ impl LogRoutes {
             Registration { routes: Arc::clone(&self.routes), id }
         });
         self.routes.level_changed();
-        OrgDispatch { registration, span, delivery: Some(delivery) }
+        OrgDispatch { registration, span, delivery }
     }
 }
 
@@ -232,16 +264,17 @@ impl Drop for Registration {
     }
 }
 
-/// The log of one app: its `org` span and, when the process has a [`LogRoutes`], its own delivery (log database, Sentry
-/// client), registered for the span. The work of the app runs in `span`. The drop ends the registration: a line in the
-/// span after it goes to the process.
+/// The log of one app ([`LogRoutes::org`]): its `org` span and its own delivery (log database, Sentry client),
+/// registered for the span. The work of the app runs in `span`. The drop ends the registration: a line in the span after
+/// it goes to the process.
 pub struct OrgDispatch {
-    /// First, so that the entry leaves the table before the span can close.
+    /// First, so that the entry leaves the table before the span can close. None only when the dispatch of the routes
+    /// made no span, which its filter never does for the `org` span.
     registration: Option<Registration>,
     /// The `org` span (field `org = <name>`).
     pub span: Span,
-    /// The delivery of the app; none when the process has no [`LogRoutes`].
-    pub delivery: Option<Delivery>,
+    /// The delivery of the app.
+    pub delivery: Delivery,
 }
 
 impl std::fmt::Debug for OrgDispatch {
@@ -253,16 +286,6 @@ impl std::fmt::Debug for OrgDispatch {
 /// A new root `org` span of the app `org`, in the default dispatch of this thread.
 fn org_span(org: &str) -> Span {
     tracing::info_span!(target: ORG_TARGET, parent: None, "org", org = %org)
-}
-
-/// The log of the app `org`: registered in `routes` when the process has them, else only an `org` span (its lines go
-/// where each other line of the process goes).
-#[must_use]
-pub fn org_dispatch(routes: Option<&LogRoutes>, org: &str) -> OrgDispatch {
-    match routes {
-        Some(routes) => routes.org(org),
-        None => OrgDispatch { registration: None, span: org_span(org), delivery: None },
-    }
 }
 
 #[cfg(test)]
@@ -303,5 +326,49 @@ mod tests {
         assert_eq!(lines.len(), 2, "{text}");
         assert!(lines[0].contains("org{org=acme}") && lines[0].contains("line of acme"), "{text}");
         assert!(!lines[1].contains("org{") && lines[1].contains("line of the process"), "{text}");
+    }
+
+    /// The longest wait of a thread of the test below; a failure path only.
+    const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Review R1 of Task 4a: an org leaves (its `level_changed` computes the old level, then waits at the pause) while
+    /// another org opens its log database at `debug` (its `level_changed` stores the new level). The caller that waited
+    /// stores its old value last; it must compute again, so that the debug line of the open org still reaches its log
+    /// database. Mutation: one computation and one store (no second computation) -> the debug line is lost.
+    #[test]
+    fn a_level_that_a_late_caller_computed_before_a_change_is_not_kept() {
+        ferrobase_testlog::keep_call_sites_open();
+        let routes = super::LogRoutes::new(false);
+        let open = routes.org("open");
+        let leaving = routes.org("leaving");
+        let (paused, wait_paused) = std::sync::mpsc::channel();
+        let (go, wait_go) = std::sync::mpsc::channel::<()>();
+        *routes.routes.pause.lock().unwrap() = Some(Box::new(move || {
+            let _ = paused.send(());
+            // The test sends once; a drop of the sender also ends the wait.
+            let _ = wait_go.recv();
+        }));
+        let leaver = std::thread::spawn(move || drop(leaving));
+        wait_paused.recv_timeout(HANG_GUARD).expect("the caller that leaves waits at the pause");
+
+        let data = tempfile::tempdir().expect("a directory");
+        let config = crate::database::DatabaseConfig { level: tracing::level_filters::LevelFilter::DEBUG, keep_days: 14 };
+        open.delivery.open_database(data.path(), config).expect("the log database opens");
+        go.send(()).expect("the caller still waits");
+        leaver.join().expect("the caller that leaves ends");
+
+        tracing::dispatcher::with_default(routes.dispatch(), || {
+            open.span.in_scope(|| tracing::debug!(target: "ferrobase::test", marker = "debug-line-of-the-open-org", "routed"));
+        });
+        open.delivery.stop();
+        let data = std::fs::canonicalize(data.path()).expect("the directory");
+        let query = crate::read::Query {
+            min_level: tracing::Level::TRACE,
+            since: None,
+            grep: Some("debug-line-of-the-open-org".to_owned()),
+            limit: 10,
+        };
+        let (lines, _) = crate::read::read(&crate::database::log_file(&data), &query, 0).expect("the log rows");
+        assert_eq!(lines.len(), 1, "the debug line of the open org is in its log database");
     }
 }

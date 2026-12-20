@@ -249,7 +249,10 @@ async fn instance_open(
         Some(org) => {
             let Some(env_file) = env_file else { anyhow::bail!("--org needs --env-file") };
             let layers = ferrobase::shard_settings::OrgLayers::new(set.into_iter().collect(), env_file);
-            (ferrobase::Embedding::Supervised { org, layers }, ferrobase::AuthStart::default())
+            // Routes of its own: the global subscriber of this binary is its stderr layer, so the delivery of the org
+            // opens its log database but takes no line of the global subscriber; `instance-open` only opens and closes.
+            let log_routes = ferrobase_log::LogRoutes::new(false);
+            (ferrobase::Embedding::Supervised { org, layers, log_routes }, ferrobase::AuthStart::default())
         }
         None => (ferrobase::Embedding::Standalone { port }, ferrobase::AuthStart { set, ..Default::default() }),
     };
