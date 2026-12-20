@@ -1102,10 +1102,11 @@ async fn all_lines(client: &mut Client) -> Vec<String> {
 
 /// Item 1 of the review of Task 8 (spec 8.13: "a swap of dev follows section 8.9"): at a restart of `dev`, the idle
 /// connection gets the close reply at once; the busy one gets the whole output of its call, then the close reply. The
-/// idle one reads its reply before the test reads the busy one, so the swap reached the busy call while it was busy.
+/// idle one reads its reply before the test reads the busy one, so the swap reached the busy call while it was busy. The
+/// call limit is 10 minutes: the call runs while the change builds, and a slow host must not cut it.
 #[tokio::test]
 async fn a_dev_restart_lets_a_busy_call_end() {
-    let (mut h, mut idle, mut busy) = busy_session(&[]).await;
+    let (mut h, mut idle, mut busy) = busy_session(&[("listeners.callLimitMs", "600000")]).await;
     h.send_one(h.write("packages/notes/server/index.ts", DEV_V1));
     assert_eq!(idle.line().await.as_deref(), Some("BYE closing"), "the idle connection gets the close reply at once");
     assert_eq!(idle.rest().await, b"");
