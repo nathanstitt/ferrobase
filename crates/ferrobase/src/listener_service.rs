@@ -377,7 +377,13 @@ impl ListenerAuth for AuthListenerAuth {
             let check = authenticator.clone();
             let checked = tokio::task::spawn_blocking(move || check.authenticate(&checked)).await;
             if let Err(error) = &checked {
-                tracing::error!(%error, "the check of the token of a listener connection did not end");
+                // The payload of a panic can hold the text of the token (spec 8.12, 8.14): the line has only its kind.
+                tracing::error!(
+                    event = "listener_auth_not_ended",
+                    panic = error.is_panic(),
+                    cancelled = error.is_cancelled(),
+                    "listener_auth_not_ended: the check of the token of a listener connection did not end"
+                );
             }
             match checked {
                 Ok(Ok(identity)) => {

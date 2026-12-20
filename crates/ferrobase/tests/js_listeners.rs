@@ -490,9 +490,12 @@ async fn a_wrong_token_counts_in_t() {
     assert!(throttle.check(LimitClass::T, &key).is_ok(), "the count was more than 2");
     throttle.fail(LimitClass::T, &key);
     assert!(throttle.check(LimitClass::T, &key).is_err(), "the count was less than 2");
-    // Over the limit of class T, the good token of the twin above is refused: no check of a token runs.
+    assert_eq!(throttle.count_for_tests(LimitClass::T, &key), 30, "the count is at the limit");
+    // Over the limit of class T, the good token of the twin above is refused: no check of a token runs, and the refusal
+    // does not count again.
     client.send(&format!("AUTH {good}")).await;
     assert_eq!(client.line().await.as_deref(), Some("NO"), "an address over class T gets no check");
+    assert_eq!(throttle.count_for_tests(LimitClass::T, &key), 30, "a refusal over the limit does not count");
     client.send("QUIT").await;
     assert_eq!(client.line().await.as_deref(), Some("BYE"));
     server.stop().await;
