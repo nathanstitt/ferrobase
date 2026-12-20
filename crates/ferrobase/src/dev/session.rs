@@ -1230,6 +1230,7 @@ fn session_id() -> anyhow::Result<String> {
 /// `start_backend` with `inputs` on a blocking thread (it opens the database, runs the migrations and waits for the
 /// writer). When the future is dropped before the start ended, the thread goes on, and `threads` waits for it with
 /// `lock` held. A blocking task that did not end (a panic) is `Panicked`, with the text of the panic.
+#[expect(clippy::too_many_arguments, reason = "each argument is one input of the start; a struct would only rename them")]
 fn spawn_start(
     inputs: Arc<BackendInputs>,
     data: &Path,
@@ -1242,8 +1243,7 @@ fn spawn_start(
 ) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
     #[cfg(feature = "test-support")]
     let hook = threads.next_start();
-    let (data, auth, settings, convert, counts) =
-        (data.to_path_buf(), auth.clone(), settings.clone(), convert.clone(), counts.clone());
+    let (data, auth, settings, convert, counts) = (data.to_path_buf(), auth.clone(), settings.clone(), convert.clone(), counts.clone());
     let starting = threads.starting.clone();
     let started = tokio::task::spawn_blocking(move || {
         #[cfg(feature = "test-support")]

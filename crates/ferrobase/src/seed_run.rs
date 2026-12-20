@@ -1072,7 +1072,7 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
         let convert = Arc::new(crate::convert_settings::service_of(defaults.convert)?);
         let started =
             tokio::task::block_in_place(|| backend::start_backend_with(&inputs, &dir, &auth_inputs, &defaults, &counts, &convert, |_| {}))
-            .map_err(backend::StartFailure::into_error)?;
+                .map_err(backend::StartFailure::into_error)?;
         let handles = started.live_handles();
         let server_code = settings.server_code.clone();
         let run = SeedRun { inputs: &inputs, kind: RunKind::InPlace(handles), env, start_ms, limit, server_code, counts };
