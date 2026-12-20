@@ -246,8 +246,28 @@ async fn sync_socket(scene: &Scene, org: &Org) -> WebSocket {
     socket
 }
 
+/// A sync socket of an org with one subscription, and the last commit seq that it got: the seq of its snapshot, then the
+/// seq of each `commit` frame that the test read. A session drops each commit at or below the last one that it sent
+/// (`seq <= last_commit`), so a leaked commit can be seen only when its seq is above this value.
+struct Watch {
+    org: &'static str,
+    socket: WebSocket,
+    seq: u64,
+}
+
+impl Watch {
+    /// The next text frame; a `commit` frame moves `seq`.
+    async fn next(&mut self) -> Value {
+        let frame = next_frame(&mut self.socket).await;
+        if frame["t"] == "commit" {
+            self.seq = frame["seq"].as_u64().unwrap_or_else(|| panic!("a commit frame has a seq: {frame}"));
+        }
+        frame
+    }
+}
+
 /// A sync socket of `org` with the subscription `s1` to `collection`, and the sorted ids of its snapshot.
-async fn watcher(scene: &Scene, org: &Org, collection: &str) -> (WebSocket, Vec<String>) {
+async fn watcher(scene: &Scene, org: &Org, collection: &str) -> (Watch, Vec<String>) {
     let mut socket = sync_socket(scene, org).await;
     socket.send(Message::text(json!({"t": "sub", "id": "s1", "collection": collection, "where": null}).to_string())).await.unwrap();
     loop {
@@ -256,7 +276,8 @@ async fn watcher(scene: &Scene, org: &Org, collection: &str) -> (WebSocket, Vec<
             let mut ids: Vec<String> =
                 frame["rows"].as_array().unwrap().iter().map(|row| row["id"].as_str().unwrap().to_string()).collect();
             ids.sort();
-            return (socket, ids);
+            let seq = frame["seq"].as_u64().unwrap_or_else(|| panic!("a snapshot has a seq: {frame}"));
+            return (Watch { org: org.name, socket, seq }, ids);
         }
     }
 }
@@ -266,6 +287,18 @@ async fn notes_of(scene: &Scene, org: &Org) -> Vec<String> {
     watcher(scene, org, "notes/notes").await.1
 }
 
+/// Writes items of the package `isolation` in the org of `from` until the next write of that org has a seq above the
+/// last commit that `other` got: each write moves the seq of the org by one (the seq of `from` is at least
+/// `from.seq`). An item is not a note, so its commit gives the notes subscription of `from` a `commit` frame with no
+/// row, which the next wait of `from` reads. A leaked write of `from` is then new to the session of `other`, which does
+/// not drop it.
+async fn pass_the_seq_of(conn: &mut HttpConn, from: &Watch, other: &Watch) {
+    for index in 0..other.seq.saturating_sub(from.seq) {
+        let body = json!({"id": test_id(&format!("f-{}-{index}", from.org)), "title": "a filler"});
+        assert_eq!(call(conn, from.org, "POST", "/api/isolation/item", Some(&body)).await["ok"], true);
+    }
+}
+
 /// The sorted test ids of `names`.
 fn ids(names: &[&str]) -> Vec<String> {
     let mut ids: Vec<String> = names.iter().map(|name| test_id(name)).collect();
@@ -273,42 +306,63 @@ fn ids(names: &[&str]) -> Vec<String> {
     ids
 }
 
-/// Reads frames of the sockets of two orgs until one names the row `name`, which the server code of `own` writes: it
-/// must come to the socket of `own`. A row that comes to the socket of `other` (the run wrote in the other org) fails at
-/// once, so a run in the wrong org does not wait for ever for the row on its own socket. A frame is never lost when the
-/// other branch wins: `next_frame` gives a frame at the end of its read, with no wait after it.
-async fn row_in_own(own: (&str, &mut WebSocket), other: (&str, &mut WebSocket), name: &str) {
+/// Reads frames of the sockets of two orgs until the socket of `own` gets the row `name`, which the server code of `own`
+/// writes, and the `commit` after it; gives the seq of that commit. A row that comes to the socket of `other` fails at
+/// once. That branch catches a write into the database of the other org (a run in the wrong org), whose seq is new to
+/// that org; it does not prove that no commit fans out to the hub of the other org, as a leaked commit at or below the
+/// last seq of the other session is dropped (I4 covers the hub, with the seq check of `a_commit_of`). A frame is never
+/// lost when the other branch wins: `next_frame` gives a frame at the end of its read, with no wait after it.
+async fn row_in_own(own: &mut Watch, other: &mut Watch, name: &str) -> u64 {
     let id = test_id(name);
+    let mut seen = false;
     loop {
         tokio::select! {
-            frame = next_frame(own.1) => {
-                if frame.to_string().contains(&id) {
-                    return;
+            frame = own.next() => {
+                seen |= frame.to_string().contains(&id);
+                if seen && frame["t"] == "commit" {
+                    return own.seq;
                 }
             }
-            frame = next_frame(other.1) => {
-                assert!(!frame.to_string().contains(&id), "the row {name} of {} came to the socket of {}: {frame}", own.0, other.0);
+            frame = other.next() => {
+                assert!(!frame.to_string().contains(&id), "the row {name} of {} came to the socket of {}: {frame}", own.org, other.org);
             }
         }
     }
 }
 
-/// Reads frames of the socket of the org `org` until one names its probe row `probe`, and fails at once at a frame that
-/// names the row `foreign` of the other org. A leaked commit can stop the probe for ever (its seq is then at or below
-/// the last commit that the session saw), so the check is made at each frame, not after the probe.
-async fn probe_without(socket: &mut WebSocket, org: &str, probe: &str, foreign: &str) {
+/// Reads frames of the socket `watch` until its probe row `probe` and the `commit` after it, and fails at once at a
+/// frame that names the row `foreign` of the other org. A leaked commit can stop the probe for ever (the probe's seq is
+/// then at or below the last commit that the session sent), so the check is made at each frame, not after the probe.
+async fn probe_without(watch: &mut Watch, probe: &str, foreign: &str) {
     let foreign_id = test_id(foreign);
-    let mut earlier = Vec::new();
     let probe_id = test_id(probe);
+    let mut earlier = Vec::new();
+    let mut seen = false;
     loop {
-        let frame = next_frame(socket).await;
+        let frame = watch.next().await;
         let text = frame.to_string();
-        assert!(!text.contains(&foreign_id), "the socket of {org} got the row {foreign} of the other org: {frame} after {earlier:?}");
-        if text.contains(&probe_id) {
+        assert!(
+            !text.contains(&foreign_id),
+            "the socket of {} got the row {foreign} of the other org: {frame} after {earlier:?}",
+            watch.org
+        );
+        seen |= text.contains(&probe_id);
+        if seen && frame["t"] == "commit" {
             return;
         }
         earlier.push(frame);
     }
+}
+
+/// Asserts that the seq `leak` of a write of `from` is above the last commit that the socket of `other` got: a commit of
+/// that seq that leaked to the session of `other` would be sent, not dropped.
+fn assert_new_to(leak: u64, from: &str, other: &Watch) {
+    assert!(
+        leak > other.seq,
+        "the write of {from} has the seq {leak}, not above the last seq {} of {}: a leak would be dropped",
+        other.seq,
+        other.org
+    );
 }
 
 /// Sends a `ping` on `socket` and asserts that the first frame after it is its `pong`: no other frame came before.
@@ -372,17 +426,19 @@ fn jobs_in(org: &Org) -> Vec<String> {
 }
 
 /// One direction of I3: `from` enqueues a job that runs now (`job`) and one that waits (`later`); the row of `job` comes
-/// to the sync socket of `from`. Then `other` writes `probe`, and its socket sees it with no frame of the row of `job`
-/// before it.
-async fn a_job_of(conn: &mut HttpConn, from: (&str, &mut WebSocket), other: (&str, &mut WebSocket), job: &str, later: &str, probe: &str) {
+/// to the sync socket of `from`, with a seq above the last commit of the socket of `other` (fillers make it so). Then
+/// `other` writes `probe`, and its socket sees it with no frame of the row of `job` before it.
+async fn a_job_of(conn: &mut HttpConn, from: &mut Watch, other: &mut Watch, job: &str, later: &str, probe: &str) {
+    pass_the_seq_of(conn, from, other).await;
     let owner = test_id(USER);
     for body in [json!({"id": test_id(job), "owner": owner}), json!({"id": test_id(later), "owner": owner, "delay": 3_600_000})] {
-        let enqueued = call(conn, from.0, "POST", "/api/notes/two-apps/job", Some(&body)).await;
+        let enqueued = call(conn, from.org, "POST", "/api/notes/two-apps/job", Some(&body)).await;
         assert_eq!(enqueued["ok"], true, "{enqueued}");
     }
-    row_in_own((from.0, &mut *from.1), (other.0, &mut *other.1), job).await;
-    write_note(conn, other.0, probe).await;
-    probe_without(other.1, other.0, probe, job).await;
+    let leak = row_in_own(from, other, job).await;
+    assert_new_to(leak, from.org, other);
+    write_note(conn, other.org, probe).await;
+    probe_without(other, probe, job).await;
 }
 
 /// I3: a job runs in the pool of its own org: its row is in that org only, and the job table of the other org has no
@@ -397,8 +453,8 @@ fn a_job_runs_in_its_own_org() {
         let (mut watch_acme, empty_acme) = watcher(&scene, &acme, "notes/notes").await;
         let (mut watch_beta, empty_beta) = watcher(&scene, &beta, "notes/notes").await;
         assert_eq!((empty_acme, empty_beta), (ids(&[]), ids(&[])));
-        a_job_of(&mut conn, ("acme", &mut watch_acme), ("beta", &mut watch_beta), "j1", "j1-later", "p1").await;
-        a_job_of(&mut conn, ("beta", &mut watch_beta), ("acme", &mut watch_acme), "j2", "j2-later", "p2").await;
+        a_job_of(&mut conn, &mut watch_acme, &mut watch_beta, "j1", "j1-later", "p1").await;
+        a_job_of(&mut conn, &mut watch_beta, &mut watch_acme, "j2", "j2-later", "p2").await;
         assert_eq!(notes_of(&scene, &acme).await, ids(&["j1", "p2"]), "acme has its job row and its probe only");
         assert_eq!(notes_of(&scene, &beta).await, ids(&["j2", "p1"]), "beta has its job row and its probe only");
         drop((watch_acme, watch_beta));
@@ -408,32 +464,19 @@ fn a_job_runs_in_its_own_org() {
     assert_eq!(jobs_in(&beta), ids(&["j2-later"]), "the job table of beta has its waiting job only");
 }
 
-/// Reads frames of `socket` until a `commit`, and returns the frames with it.
-async fn until_commit(socket: &mut WebSocket) -> Vec<Value> {
-    let mut frames = Vec::new();
-    loop {
-        let frame = next_frame(socket).await;
-        let commit = frame["t"] == "commit";
-        frames.push(frame);
-        if commit {
-            return frames;
-        }
-    }
-}
-
-/// One direction of I4: `name` is written in `from`; the sync socket of `from` gets the commit with the row. Then the
+/// One direction of I4: `name` is written in `from`; the sync socket of `from` gets the commit with the row, with a seq
+/// above the last commit of the socket of `other` (fillers make it so: a leak of a lower seq would be dropped). Then the
 /// probe `probe` is written in `other`, and the socket of `other` gets it with no frame of `name` before it. The probe
 /// orders the result: a commit that leaked to the socket of `other` comes on the same commit stream, before the probe,
 /// so the check does not depend on when the session of `other` reads its commits (its loop takes the socket first).
-async fn a_commit_of(conn: &mut HttpConn, from: (&str, &mut WebSocket), other: (&str, &mut WebSocket), name: &str, probe: &str) {
-    write_note(conn, from.0, name).await;
-    let frames = until_commit(from.1).await;
-    let row = test_id(name);
-    assert!(frames.iter().any(|frame| frame.to_string().contains(&row)), "the commit of {} has the row: {frames:?}", from.0);
-    write_note(conn, other.0, probe).await;
-    probe_without(other.1, other.0, probe, name).await;
-    // The `commit` of the probe ends its frames: the next direction starts on an empty stream.
-    until_commit(other.1).await;
+async fn a_commit_of(conn: &mut HttpConn, from: &mut Watch, other: &mut Watch, name: &str, probe: &str) {
+    pass_the_seq_of(conn, from, other).await;
+    write_note(conn, from.org, name).await;
+    // `other` is read in the same wait: a frame of the row there fails at once.
+    let leak = row_in_own(from, other, name).await;
+    assert_new_to(leak, from.org, other);
+    write_note(conn, other.org, probe).await;
+    probe_without(other, probe, name).await;
 }
 
 /// I4: the sync sockets of acme and beta subscribe to the same collection name; a commit of one org reaches only its
@@ -447,10 +490,10 @@ fn a_commit_reaches_only_its_own_sockets() {
         let mut conn = scene.conn().await;
         let (mut watch_acme, _) = watcher(&scene, &acme, "notes/notes").await;
         let (mut watch_beta, _) = watcher(&scene, &beta, "notes/notes").await;
-        a_commit_of(&mut conn, ("acme", &mut watch_acme), ("beta", &mut watch_beta), "n1", "p1").await;
-        a_commit_of(&mut conn, ("beta", &mut watch_beta), ("acme", &mut watch_acme), "n2", "p2").await;
-        for (name, socket) in [("acme", &mut watch_acme), ("beta", &mut watch_beta)] {
-            nothing_before_pong(socket, &format!("the socket of {name} got a frame after its last commit")).await;
+        a_commit_of(&mut conn, &mut watch_acme, &mut watch_beta, "n1", "p1").await;
+        a_commit_of(&mut conn, &mut watch_beta, &mut watch_acme, "n2", "p2").await;
+        for watch in [&mut watch_acme, &mut watch_beta] {
+            nothing_before_pong(&mut watch.socket, &format!("the socket of {} got a frame after its last commit", watch.org)).await;
         }
         drop((watch_acme, watch_beta));
         scene.stop().await;
@@ -491,14 +534,14 @@ fn the_pools_differ() {
         let mut conn = scene.conn().await;
         let (mut watch_acme, _) = watcher(&scene, &acme, "isolation/items").await;
         let (mut watch_beta, _) = watcher(&scene, &beta, "isolation/items").await;
-        for (org, other) in [(&acme, &beta), (&beta, &acme)] {
-            for job in ["1", "2"] {
+        // The orgs take turns: acme 1, beta 1, acme 2, beta 2.
+        for job in ["1", "2"] {
+            for org in [&acme, &beta] {
                 let item = format!("{}-job-{job}", org.name);
                 let body = json!({"id": test_id(&item), "marker": format!("pool-job-{job}-of-{}", org.name)});
                 assert_eq!(call(&mut conn, org.name, "POST", "/api/isolation/job", Some(&body)).await["ok"], true);
-                let (own_socket, other_socket) =
-                    if org.name == "acme" { (&mut watch_acme, &mut watch_beta) } else { (&mut watch_beta, &mut watch_acme) };
-                row_in_own((org.name, own_socket), (other.name, other_socket), &item).await;
+                let (own, other) = if org.name == "acme" { (&mut watch_acme, &mut watch_beta) } else { (&mut watch_beta, &mut watch_acme) };
+                row_in_own(own, other, &item).await;
                 let body = json!({"marker": format!("pool-route-{job}-of-{}", org.name)});
                 assert_eq!(call(&mut conn, org.name, "POST", "/api/isolation/warn", Some(&body)).await["ok"], true);
             }
