@@ -1107,9 +1107,9 @@ struct HeldGuard {
 }
 
 /// The session of a `HeldGuard` write: no hook.
-struct NoHooks(ferrobase_data::HookTable);
+struct EmptySession(ferrobase_data::HookTable);
 
-impl ferrobase_data::HookSession for NoHooks {
+impl ferrobase_data::HookSession for EmptySession {
     fn table(&self) -> &ferrobase_data::HookTable {
         &self.0
     }
@@ -1126,7 +1126,7 @@ impl ferrobase_data::HookSession for NoHooks {
 
 impl ferrobase_data::ServerCode for HeldGuard {
     fn session(&self, _ops: &[ferrobase_data::Op]) -> Result<Option<Box<dyn ferrobase_data::HookSession>>, ferrobase_data::Busy> {
-        Ok(Some(Box::new(NoHooks(ferrobase_data::HookTable::default()))))
+        Ok(Some(Box::new(EmptySession(ferrobase_data::HookTable::default()))))
     }
 
     fn guard(
