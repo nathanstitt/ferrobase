@@ -23,7 +23,7 @@ use serde_json::json;
 use crate::auth::server_error;
 use crate::error::{DavError, Precondition};
 use crate::files::{allowed, etag_of, id_of, name_shown, need_privileges, new_row_id, refusal, user_data, version_of, write_refusal};
-use crate::hooks::{HookEvent, call_hook};
+use crate::hooks::{HookEvent, KIND_FILES, call_hook};
 use crate::mapping::FileEntry;
 use crate::methods::Target;
 use crate::methods::lock::{self, etag_pair, written, written_parent};
@@ -171,7 +171,7 @@ impl Put<'_> {
             Place::Existing { row } => (Some(id_of(row)?), false, text_of(row, &entry.parent).map(str::to_string)),
         };
         let input = json!({
-            "kind": "files",
+            "kind": KIND_FILES,
             "entry": entry.name,
             "user": user.id.as_str(),
             "resource": resource,

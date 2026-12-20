@@ -275,7 +275,7 @@ registries.provide('dav.files', {
 ```ts
 interface DavHookInput {
     event: 'beforeWrite' | 'beforeDelete' | 'read' | 'delivered'
-    kind?: 'calendar' | 'addressbook' | 'files'
+    kind: 'calendars' | 'addressbooks' | 'files' // the registry of the entry, with no `dav.`
     entry: string
     user: string
     resource?: string | null // the parent id for a new row, else the row id

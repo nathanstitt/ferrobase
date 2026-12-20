@@ -1,7 +1,7 @@
 //! The declaration of `dav`, its settings and its registry types text (plan dav-2, Task 3).
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -162,4 +162,46 @@ fn the_types_text_names_only_dav_registries() {
     for registry in DECL.registries {
         assert!(text.contains(&format!("'{}':", registry.name)), "the text names {}", registry.name);
     }
+}
+
+/// The key `kind` of `DavHookInput` in `text`: true when it is required (no `?`), and the members of its literal union.
+fn hook_kinds_of_text(text: &str) -> (bool, BTreeSet<String>) {
+    let input = text.split("interface DavHookInput {").nth(1).expect("the text has DavHookInput");
+    let body = input.split('}').next().unwrap_or_default();
+    let line = body.lines().map(str::trim).find(|line| line.starts_with("kind")).expect("DavHookInput has the key kind");
+    let line = line.split("//").next().unwrap_or_default();
+    let (key, union) = line.split_once(':').expect("the key kind has a type");
+    (key == "kind", union.split('|').map(|member| member.trim().trim_matches('\'').to_string()).collect())
+}
+
+/// D4 (final review I2): the `kind` of `DavHookInput` in the types text is required, and its values are the kinds that
+/// the hook call of `dav` matches (`hooks::HOOK_KINDS`): the registry suffixes. The client README has the same union.
+#[test]
+fn the_hook_kinds_of_the_types_text_are_the_kinds_of_the_hook_call() {
+    let kinds: BTreeSet<String> = ferrobase_pkg_dav::hooks::HOOK_KINDS.iter().map(|kind| (*kind).to_string()).collect();
+    let text = Dav::default().registry_types().expect("a types text");
+    assert_eq!(hook_kinds_of_text(text), (true, kinds.clone()), "the d.ts key");
+    let readme = include_str!("../../../client/README.md");
+    let block = readme.split("```ts\ninterface DavHookInput {").nth(1).expect("the README has DavHookInput");
+    assert_eq!(hook_kinds_of_text(&format!("interface DavHookInput {{{block}")), (true, kinds), "the README key");
+}
+
+/// D5 (final review M5): a `start` with a context that is not the one of `router` makes a new state, and writes the
+/// `error` line `dav_state_mismatch` (the walks of the router's state then do not stop with the package). The twin: a
+/// `start` with the context of `router` writes no such line.
+#[test]
+fn a_start_with_another_context_writes_a_line() {
+    let (first, _first_dir) = context(BTreeMap::new());
+    let (second, _second_dir) = context(BTreeMap::new());
+    let (first, second) = (Arc::new(first), Arc::new(second));
+    let mismatches = |start: &Arc<PackageContext>| {
+        let dav = Dav::default();
+        let (log, ()) = ferrobase_testlog::capture(|| {
+            let _router = dav.router(&first);
+            drop(dav.start(start.clone()));
+        });
+        log.events.iter().filter(|event| event.field("event") == Some("dav_state_mismatch") && event.level == tracing::Level::ERROR).count()
+    };
+    assert_eq!(mismatches(&second), 1, "another context");
+    assert_eq!(mismatches(&first), 0, "the context of the router");
 }

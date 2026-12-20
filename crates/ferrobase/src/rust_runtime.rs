@@ -134,10 +134,16 @@ pub(crate) fn with_path(mut request: Request, path: &str) -> Result<Request, Box
         return Ok(request);
     }
     let Some(uri) = uri_with_path(request.uri(), path) else { return Err(Box::new(request)) };
-    if let Some(original) = request.extensions_mut().get_mut::<axum::extract::OriginalUri>()
-        && let Some(normalized) = uri_with_path(&original.0, path)
-    {
-        original.0 = normalized;
+    if let Some(original) = request.extensions_mut().get_mut::<axum::extract::OriginalUri>() {
+        // The rebuild of the request URI passed, so this one fails only for parts that `OriginalUri` alone has. Then it
+        // keeps the raw value: a package that reads `OriginalUri` (not the URI) can see dot segments in it.
+        match uri_with_path(&original.0, path) {
+            Some(normalized) => original.0 = normalized,
+            None => tracing::debug!(
+                event = "original_uri_kept",
+                "the OriginalUri of a request keeps its raw path: no URI can be made with the normal path"
+            ),
+        }
     }
     *request.uri_mut() = uri;
     Ok(request)

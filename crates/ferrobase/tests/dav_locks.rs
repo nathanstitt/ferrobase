@@ -376,6 +376,28 @@ fn a_folder_lock_guards_its_members() {
     assert_eq!(answer.status, 204, "a tagged ETag of the target: {}", shown(&answer));
 }
 
+/// L20 (final review M2; RFC 4918 section 7.4): a `displayname` PROPPATCH renames, an unbind and a bind in the folder.
+/// So a depth-0 lock on `Documents/Shared/` makes the rename of `Shared/a.txt` 423 with no token; with the token of the
+/// folder in a list tagged with the folder it passes, and the file has the new name.
+#[test]
+fn a_folder_lock_guards_a_rename() {
+    let dav = DavApp::start();
+    let client = dav.client(ANN);
+    let shared = format!("{}/Shared", docs(&dav));
+    let answer = lock(&client, &format!("{shared}/"), "exclusive", &[("Depth", "0")]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    let with = format!("<{shared}/> {}", if_token(&token_of(&answer)));
+    let rename = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\"><D:set><D:prop><D:displayname>renamed.txt\
+                  </D:displayname></D:prop></D:set></D:propertyupdate>";
+    let a = format!("{shared}/a.txt");
+    assert_locked(&client.send("PROPPATCH", &a, &[], rename.as_bytes()), "a rename in the locked folder");
+    let answer = client.send("PROPPATCH", &a, &[("If", &with)], rename.as_bytes());
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    assert!(answer.xml().contains("200"), "{}", shown(&answer));
+    let answer = client.send("GET", &format!("{shared}/renamed.txt"), &[], b"");
+    assert_eq!(answer.status, 200, "the rename with the token: {}", shown(&answer));
+}
+
 /// The `reads` of each `dav_lock_walk` line of `method` in `lines`: the rows that the lock check of one request read
 /// for the folder chains (a line of the test seams).
 fn walk_reads(lines: &[serde_json::Value], method: &str) -> Vec<u64> {

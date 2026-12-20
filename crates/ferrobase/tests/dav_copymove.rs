@@ -505,6 +505,35 @@ fn a_web_restore_in_the_middle_of_a_copy_is_refused() {
     assert!(rows.contains_key(&test_id("mine.txt")), "the row that Ann added stays");
 }
 
+/// Final review, T9 N2: the server stops in the middle of a COPY (2 steps). A row that Ann puts into the staged copy root
+/// gets no mark: the staging mark of the folder is not a trash mark. So the roll back at the next start keeps her row,
+/// and the copy root that holds it, and deletes each other staged row.
+#[test]
+fn a_row_put_into_a_staged_folder_stays() {
+    let dav = DavApp::start_env(|_| {}, &[(COPY_STEPS, "2")]);
+    let ann = dav.seeded.ann.clone();
+    insert_big_tree(&dav);
+    let before: BTreeSet<String> = rows_by_id(&dav, &ann).into_keys().collect();
+    let answer =
+        send_to(&dav.client(ANN), "COPY", &format!("/dav/files/{ann}/drive/big/"), &format!("/dav/files/{ann}/drive/big-copy/"), &[]);
+    assert_eq!(answer.status, 503, "{}", shown(&answer));
+    let rows = rows_by_id(&dav, &ann);
+    let root = rows.values().find(|row| row["name"] == "big-copy").and_then(|row| row["id"].as_str()).unwrap().to_string();
+    assert_eq!(rows[&root]["trashed_at"], STAGING_MARK, "the root is staged");
+    insert_rows(&dav, &ann, vec![row_of(&ann, "in-copy.txt", Some(&root), false)]);
+    let mine = test_id("in-copy.txt");
+    assert_eq!(rows_by_id(&dav, &ann)[&mine]["trashed_at"], Value::Null, "the row takes no staging mark");
+
+    let dav = dav.restart(&[]);
+    // The roll back only deletes, so the count goes down to the end state: the rows before, the root and Ann's row.
+    let rows = dav.sync_rows_until(&ann, "drive/items", |rows| rows.len() <= before.len() + 2);
+    assert!(rows.contains_key(&mine), "Ann's row stays");
+    assert!(rows.contains_key(&root), "the copy root holds it, so it stays");
+}
+
+/// The first line of the update guard of the `drive` example; a copy that makes it `return` has no guard of the mark.
+const UPDATE_GUARD: &str = "if (user.session.kind === 'server' || values.trashed_at === undefined) return";
+
 /// Fix round 1, I1 (a): on a copy whose app lets a user change the staging mark (the guard of the example is gone), the
 /// server stops after each row of a COPY of 250 rows landed (7 steps). Ann puts the copied file `b-0` in the trash on its
 /// own (another mark). After the next start the roll back deletes each other staged row (129 files, and `big-sub` with
@@ -513,10 +542,7 @@ fn a_web_restore_in_the_middle_of_a_copy_is_refused() {
 /// comes.
 #[test]
 fn a_roll_back_keeps_the_rows_that_lost_the_staging_mark() {
-    let dav = DavApp::start_env(
-        |app| replace_in(app, "packages/drive/server/index.ts", "if (user.session.kind !== 'server') throw", "if (false) throw"),
-        &[(COPY_STEPS, "7")],
-    );
+    let dav = DavApp::start_env(|app| replace_in(app, "packages/drive/server/index.ts", UPDATE_GUARD, "return"), &[(COPY_STEPS, "7")]);
     let ann = dav.seeded.ann.clone();
     insert_big_tree(&dav);
     let before: BTreeSet<String> = rows_by_id(&dav, &ann).into_keys().collect();

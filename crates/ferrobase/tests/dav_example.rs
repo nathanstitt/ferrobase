@@ -254,6 +254,23 @@ fn a_row_restored_alone_in_a_trashed_folder_stays_hidden() {
     marks_when(&dav, |marks| all_marked(marks, &all, &Value::Null));
 }
 
+/// E12 (final review, T9 N1): a user cannot set the staging mark of a DAV COPY (1): no user can clear it later, so the
+/// row would stay hidden for good. Ann's update of `a.txt` to `trashed_at: 1` and her insert of a row with it are
+/// `rejected` with the reason `dav_staging_mark`; the twin, an update to `trashed_at: 2`, passes.
+#[test]
+fn a_user_cannot_set_the_staging_mark() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let refused = update_error(&dav, &seeded.ann, &seeded.file_a, json!({ "trashed_at": 1 }));
+    assert_eq!((&refused["code"], &refused["reason"]), (&json!("rejected"), &json!("dav_staging_mark")), "{refused}");
+    let mut row = ann_row(&dav, "staged.txt", Some(&seeded.ann_root), false);
+    row["trashed_at"] = Value::from(1);
+    let answer = dav.sync_write(&seeded.ann, json!([{ "op": "insert", "collection": "drive/items", "row": row }]));
+    let refused = &answer["error"];
+    assert_eq!((&refused["code"], &refused["reason"]), (&json!("rejected"), &json!("dav_staging_mark")), "{answer}");
+    assert_eq!(update_error(&dav, &seeded.ann, &seeded.file_a, json!({ "trashed_at": 2 })), Value::Null);
+}
+
 /// E10 (review C3): `drive.sizes` gives the size of each file that the caller reads, and nothing for a row that the caller
 /// cannot read or a folder; arguments of another form are `invalid_ids`.
 #[test]

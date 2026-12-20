@@ -13,7 +13,7 @@ use serde_json::json;
 use crate::dead_props::DeadProps;
 use crate::error::{DavError, Precondition};
 use crate::files::{allowed, id_of, name_shown, need_privileges, new_row_id, props_key, refusal, user_data, write_refusal};
-use crate::hooks::{HookEvent, call_hook};
+use crate::hooks::{HookEvent, KIND_FILES, call_hook};
 use crate::methods::{Target, lock};
 use crate::path::{DavPath, is_valid_name};
 use crate::resolve::{Resource, blocking, text_of};
@@ -85,7 +85,7 @@ pub async fn mkcol(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Resu
         return Err(need_privileges());
     }
     let input = json!({
-        "kind": "files",
+        "kind": KIND_FILES,
         "entry": entry.name,
         "user": user.id.as_str(),
         "resource": parent,

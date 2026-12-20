@@ -115,10 +115,13 @@ declare module 'ferrobase:server' {
         aliases?: string[]
     }
 
-    /** The kind is `calendar`, `addressbook` or `files`; the event is `beforeWrite`, `beforeDelete`, `read` or `delivered`. */
+    /**
+     * The kind is the registry of the entry, with no `dav.`: `calendars`, `addressbooks` or `files`. `dav` always sends
+     * it. The event is `beforeWrite`, `beforeDelete`, `read` or `delivered`.
+     */
     interface DavHookInput {
         event: 'beforeWrite' | 'beforeDelete' | 'read' | 'delivered'
-        kind?: 'calendar' | 'addressbook' | 'files'
+        kind: 'calendars' | 'addressbooks' | 'files'
         entry: string
         user: string
         resource?: string | null

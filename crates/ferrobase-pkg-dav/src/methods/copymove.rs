@@ -27,7 +27,7 @@ use crate::copy::{self, CopyRow, Ended, TreeCopy, create_hook, duplicate_of};
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::files::{allowed, id_of, name_shown, need_privileges, new_row_id, props_key, refusal, user_data, version_of, write_refusal};
-use crate::hooks::{HookEvent, call_hook};
+use crate::hooks::{HookEvent, KIND_FILES, call_hook};
 use crate::locks::{LockTarget, lock_path};
 use crate::mapping::FileEntry;
 use crate::methods::delete::{Removal, record_walk, removal};
@@ -337,7 +337,7 @@ impl Request<'_> {
             Method::Copy => create_hook(state, mapping, entry, &user.user(), place.parent.as_deref(), &place.name, folder).await,
             Method::Move => {
                 let input = json!({
-                    "kind": "files",
+                    "kind": KIND_FILES,
                     "entry": entry.name,
                     "user": user.id.as_str(),
                     "resource": id_of(row)?,

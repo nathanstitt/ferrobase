@@ -25,10 +25,13 @@ registries.provide('dav.files', {
 // The mark of a row that a write puts in `parent`: the `trashed_at` of the parent, or null. A row that is created in, or
 // moved into, a folder in the trash goes to the trash with it (plan dav-2, ruling 13: no row below a soft-deleted folder
 // stays visible).
+// The staging mark of a DAV COPY (below) is not a trash mark: a row that a user puts into a staged folder gets no mark.
+// So the roll back of a COPY that does not end keeps the row and its folder (a row that lost the mark stays).
 async function markOfParent(db: Tx, parent: string | null | undefined): Promise<number | null> {
     if (parent == null) return null
     const folder = await db.get('drive/items', parent)
-    return folder?.trashed_at ?? null
+    const mark = folder?.trashed_at ?? null
+    return mark === DAV_STAGING_MARK ? null : mark
 }
 
 // The time of the last write of a row (the `getlastmodified` of DAV), and the mark of a trashed parent.
@@ -53,9 +56,19 @@ hooks.before('drive/items', 'update', async ({ record, old, db }) => {
 // `beforeCommit` hook below).
 const DAV_STAGING_MARK = 1
 
+// Only the DAV package (a session of the kind `server`) sets the staging mark: a row that a user gives the mark stays
+// hidden for good, because no user can clear it.
+const refuseStagingMark = () => reject('dav_staging_mark', 'This value of trashed_at is kept for a DAV copy', { field: 'trashed_at' })
+
+hooks.guard('drive/items', 'create', ({ user, values }) => {
+    if (values.trashed_at === DAV_STAGING_MARK && user.session.kind !== 'server') throw refuseStagingMark()
+})
+
 hooks.guard('drive/items', 'update', ({ user, values, old }) => {
-    if (old?.trashed_at !== DAV_STAGING_MARK || values.trashed_at === undefined || values.trashed_at === DAV_STAGING_MARK) return
-    if (user.session.kind !== 'server') throw reject('dav_copy_in_progress', 'This folder is still being copied', { field: 'trashed_at' })
+    if (user.session.kind === 'server' || values.trashed_at === undefined) return
+    const staged = old?.trashed_at === DAV_STAGING_MARK
+    if (!staged && values.trashed_at === DAV_STAGING_MARK) throw refuseStagingMark()
+    if (staged && values.trashed_at !== DAV_STAGING_MARK) throw reject('dav_copy_in_progress', 'This folder is still being copied', { field: 'trashed_at' })
 })
 
 // The rows that one run of `drive-mark` reads (and so at most writes). Each run is one transaction of the job, and its

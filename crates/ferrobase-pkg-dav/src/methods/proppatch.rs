@@ -17,7 +17,7 @@ use serde_json::json;
 use crate::auth::server_error;
 use crate::dead_props::{DeadProps, Statuses};
 use crate::error::{DavError, Precondition};
-use crate::hooks::{HookEvent, call_hook};
+use crate::hooks::{HookEvent, KIND_FILES, call_hook};
 use crate::mapping::FileEntry;
 use crate::methods::{Target, lock, xml_body};
 use crate::path::{DavPath, Href, is_valid_name};
@@ -82,9 +82,6 @@ pub async fn proppatch(target: &Target<'_>, headers: &HeaderMap, body: Body) -> 
     let Some(RequestBody::Proppatch(ops)) = xml_body(state, body).await? else {
         return Err(DavError::Status { status: 400, precondition: None, code: "dav_xml_invalid" });
     };
-    // The lock check of the resource (spec 13.4; RFC 4918 section 7.1: a write lock also guards the properties).
-    let etags: Vec<_> = lock::etag_pair(path, resource).into_iter().collect();
-    lock::check(target, headers, vec![lock::written(path, resource)], &etags).await?;
     let key = resource_key(resource);
     let row_of = match resource {
         Resource::Folder(entry, row) | Resource::File(entry, row, _) => Some((entry, row)),
@@ -110,6 +107,14 @@ pub async fn proppatch(target: &Target<'_>, headers: &HeaderMap, body: Body) -> 
             }
         }
     }
+    // The lock check (spec 13.4): the resource (RFC 4918 section 7.1: a write lock also guards the properties), and for a
+    // rename the folder, which loses one member name and gets another (section 7.4).
+    let etags: Vec<_> = lock::etag_pair(path, resource).into_iter().collect();
+    let mut writes = vec![lock::written(path, resource)];
+    if rename.is_some() {
+        writes.extend(lock::written_parent(path, resource));
+    }
+    lock::check(target, headers, writes, &etags).await?;
     // A later `displayname` op wins; an earlier one has the outcome of the rename.
     if let Some(plan) = &rename {
         for (index, op) in ops.iter().enumerate() {
@@ -284,7 +289,7 @@ async fn write_once(target: &Target<'_>, plan: &Rename<'_>, dead: Option<(String
     let entry = plan.entry;
     let Some(id) = text_of(plan.row, "id").map(str::to_string) else { return Err(server_error()) };
     let input = json!({
-        "kind": "files",
+        "kind": KIND_FILES,
         "entry": entry.name,
         "user": user.id.as_str(),
         "resource": id,

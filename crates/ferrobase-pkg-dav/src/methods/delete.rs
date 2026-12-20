@@ -23,7 +23,7 @@ use serde_json::json;
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::files::{allowed, id_of, need_privileges, new_row_id, props_key, refusal, user_data, version_of, write_refusal};
-use crate::hooks::{HookEvent, call_hook};
+use crate::hooks::{HookEvent, KIND_FILES, call_hook};
 use crate::mapping::FileEntry;
 use crate::methods::{Target, lock};
 use crate::resolve::{Resource, blocking, read_error};
@@ -159,7 +159,7 @@ async fn check_rule(target: &Target<'_>, entry: &FileEntry, row: &Row, kind: Kin
 /// The `beforeDelete` hook of the entry's package (spec 9.5).
 async fn hook(target: &Target<'_>, entry: &FileEntry, row: &Row) -> Result<(), DavError> {
     let Target { state, user, mapping, .. } = *target;
-    let input = json!({ "kind": "files", "entry": entry.name, "user": user.id.as_str(), "resource": id_of(row)? });
+    let input = json!({ "kind": KIND_FILES, "entry": entry.name, "user": user.id.as_str(), "resource": id_of(row)? });
     call_hook(state, mapping, &entry.package, HookEvent::BeforeDelete, input, &user.user()).await.map(drop)
 }
 

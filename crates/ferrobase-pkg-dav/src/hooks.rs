@@ -85,6 +85,16 @@ fn failed(state: &DavState, package: &PackageName, event: HookEvent, cause: &str
     DavError::HookFailed { error_id }
 }
 
+/// The `kind` of the input of a hook for an entry of `dav.calendars`: the suffix of the registry name.
+pub const KIND_CALENDARS: &str = "calendars";
+/// The `kind` of the input of a hook for an entry of `dav.addressbooks`.
+pub const KIND_ADDRESSBOOKS: &str = "addressbooks";
+/// The `kind` of the input of a hook for an entry of `dav.files`.
+pub const KIND_FILES: &str = "files";
+/// Each `kind` that `dav` sends to a hook, and that the check of a hook's `set` matches. `DavHookInput` of
+/// `dav-registries.d.ts` gives the same union (`tests/decl.rs` compares them).
+pub const HOOK_KINDS: [&str; 3] = [KIND_CALENDARS, KIND_ADDRESSBOOKS, KIND_FILES];
+
 /// The columns that the entry of `input` (its `kind` and `entry`) maps, which a hook cannot set, and the address of its
 /// object collection, in `mapping` (the mapping of the request: one request sees one generation). `None` when the mapping
 /// has no such entry.
@@ -112,9 +122,9 @@ fn mapped_columns(mapping: &Mapping, input: &Value) -> Option<(BTreeSet<String>,
         collection.map(|collection| (strings_of(raw), collection.to_string()))
     };
     match input.get("kind").and_then(Value::as_str) {
-        Some("files") => mapping.file(name).map(|entry| (entry.mapped_columns(), entry.items.clone())),
-        Some("calendars") => mapping.calendars.iter().find(|entry| entry.name == name).and_then(|entry| raw_of(&entry.raw)),
-        Some("addressbooks") => mapping.books.iter().find(|entry| entry.name == name).and_then(|entry| raw_of(&entry.raw)),
+        Some(KIND_FILES) => mapping.file(name).map(|entry| (entry.mapped_columns(), entry.items.clone())),
+        Some(KIND_CALENDARS) => mapping.calendars.iter().find(|entry| entry.name == name).and_then(|entry| raw_of(&entry.raw)),
+        Some(KIND_ADDRESSBOOKS) => mapping.books.iter().find(|entry| entry.name == name).and_then(|entry| raw_of(&entry.raw)),
         _ => None,
     }
 }

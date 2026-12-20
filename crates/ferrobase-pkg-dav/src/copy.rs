@@ -37,7 +37,7 @@ use crate::auth::server_error;
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::files::{new_row_id, props_key, write_refusal};
-use crate::hooks::{HookEvent, call_hook};
+use crate::hooks::{HookEvent, KIND_FILES, call_hook};
 use crate::mapping::{FileEntry, Mapping};
 use crate::methods::delete::Removal;
 use crate::resolve::{blocking, read_error, text_of};
@@ -153,7 +153,7 @@ pub(crate) async fn create_hook(
     folder: bool,
 ) -> Result<Row, DavError> {
     let input = json!({
-        "kind": "files",
+        "kind": KIND_FILES,
         "entry": entry.name,
         "user": user.id.as_str(),
         "resource": parent,
@@ -240,6 +240,48 @@ async fn run(copy: TreeCopy, done: oneshot::Sender<Result<(), Ended>>) {
     let _ = done.send(ended);
 }
 
+/// The folders that a tree COPY reads, in order: each source folder with the id of its copy.
+///
+/// The check `dav_into_itself` is by path only. A concurrent MOVE can put the target below the source after that check,
+/// so a page of the source can hold the copy root, or a row that this COPY made below it. Such a row is not copied and
+/// not read (final review M1): else each level makes a new copy root, and a COPY with no `deletedAt` does not end.
+struct Folders {
+    queue: VecDeque<(String, String)>,
+    seen: BTreeSet<String>,
+    /// The ids of the rows that this COPY made, the copy root first.
+    made: BTreeSet<String>,
+}
+
+impl Folders {
+    /// The queue of a COPY of the folder `source` to the new folder `root`.
+    fn new(source: &str, root: &str) -> Folders {
+        Folders {
+            queue: VecDeque::from([(source.to_string(), root.to_string())]),
+            seen: BTreeSet::from([source.to_string()]),
+            made: BTreeSet::from([root.to_string()]),
+        }
+    }
+
+    /// False for a row `id` of a page that this COPY made: it is not copied.
+    fn copies(&self, id: &str) -> bool {
+        !self.made.contains(id)
+    }
+
+    /// Records the copy `new_id` of the row `id` of a page. A folder is read one time; a row that this COPY made is not
+    /// read.
+    fn add(&mut self, id: &str, new_id: &str, folder: bool) {
+        self.made.insert(new_id.to_string());
+        if folder && self.copies(id) && self.seen.insert(id.to_string()) {
+            self.queue.push_back((id.to_string(), new_id.to_string()));
+        }
+    }
+
+    /// The next source folder and the id of its copy.
+    fn next(&mut self) -> Option<(String, String)> {
+        self.queue.pop_front()
+    }
+}
+
 impl TreeCopy {
     /// The first step: the removal of the target row, the new folder row and the record of the COPY, in one transaction as
     /// the user. Then the walk below a removed folder starts.
@@ -274,9 +316,8 @@ impl TreeCopy {
     /// The rows below the source folder, as the user reads them (a row that the user cannot read, and a row in the trash,
     /// is not copied), one page of one folder in each step, each folder one time. `false` when the seam ends the COPY.
     async fn copy_rows(&self, data: &PackageData, steps: &mut Steps) -> Result<bool, DavError> {
-        let mut queue = VecDeque::from([(self.source.clone(), self.record.root.clone())]);
-        let mut seen = BTreeSet::from([self.source.clone()]);
-        while let Some((source, target)) = queue.pop_front() {
+        let mut folders = Folders::new(&self.source, &self.record.root);
+        while let Some((source, target)) = folders.next() {
             let mut after: Option<String> = None;
             loop {
                 let page = self.page(data, &source, after.as_deref()).await?;
@@ -285,6 +326,9 @@ impl TreeCopy {
                 let mut keys = Vec::with_capacity(page.len());
                 for row in &page {
                     let Some((id, name)) = text_of(row, "id").zip(text_of(row, &self.entry.name_field)) else { continue };
+                    if !folders.copies(id) {
+                        continue;
+                    }
                     let folder = matches!(row.get(&self.entry.folder), Some(Value::Bool(true)));
                     let new_id = new_row_id(&self.state)?;
                     let hooked = create_hook(&self.state, &self.mapping, &self.entry, &self.user, Some(&target), name, folder).await?;
@@ -293,9 +337,7 @@ impl TreeCopy {
                         new.insert(self.entry.file.clone(), Value::Text(record.id));
                     }
                     new.extend(hooked);
-                    if folder && seen.insert(id.to_string()) {
-                        queue.push_back((id.to_string(), new_id.clone()));
-                    }
+                    folders.add(id, &new_id, folder);
                     keys.push((props_key(&self.entry, id), props_key(&self.entry, &new_id)));
                     inserts.push(DataOp::Insert { collection: self.entry.items.clone(), row: new });
                 }
@@ -649,5 +691,27 @@ mod tests {
         assert!(!steps.take());
         let mut free = Steps { limit: None, taken: 0 };
         assert!((0..1000).all(|_| free.take()));
+    }
+
+    fn pair(source: &str, target: &str) -> Option<(String, String)> {
+        Some((source.to_string(), target.to_string()))
+    }
+
+    /// Final review M1: a concurrent MOVE can put the copy root below the source after the `dav_into_itself` check. Then
+    /// a page holds the copy root, and later a folder that this COPY made. No row that this COPY made is read as a
+    /// source, so the COPY ends.
+    #[test]
+    fn a_copy_reads_no_folder_that_it_made() {
+        let mut folders = Folders::new("source", "root");
+        assert_eq!(folders.next(), pair("source", "root"));
+        folders.add("sub", "sub-copy", true);
+        folders.add("root", "root-copy", true);
+        assert_eq!(folders.next(), pair("sub", "sub-copy"));
+        folders.add("sub-copy", "sub-copy-copy", true);
+        assert_eq!(folders.next(), None, "no folder that this COPY made is read");
+        for made in ["root", "sub-copy", "root-copy"] {
+            assert!(!folders.copies(made), "{made} is not copied");
+        }
+        assert!(folders.copies("sub"), "a source row is copied");
     }
 }

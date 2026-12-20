@@ -50,6 +50,8 @@ sha2.workspace = true
 tempfile.workspace = true
 # The `TestClock` of the lock tests (tests/locks.rs; plan ruling 14).
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
+# The log line of a start with another context (tests/decl.rs).
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 
 [lints]
 workspace = true

@@ -101,7 +101,7 @@ pub const DECL: PackageDecl = PackageDecl {
             key: "maxTreeItems",
             key_type: ConfigType::Int,
             default: Some("10000"),
-            description: "The most rows of one folder DELETE, COPY or MOVE",
+            description: "The most rows of one folder list and of one first sync, and the most folders above a row in a walk up the tree",
         },
         KeyDecl {
             key: "syncRetention",
@@ -150,10 +150,22 @@ impl std::fmt::Debug for Dav {
 }
 
 impl Dav {
-    /// The state that `router` made for `cx`, or a new one when `router` made none for it.
+    /// The state that `router` made for `cx`, or a new one when `router` made none for it. A state of `router` for another
+    /// context is dropped with an `error` line `dav_state_mismatch`: the stop of the package does not stop the walks that
+    /// the requests of that router start.
     fn state_for(&self, cx: &Arc<PackageContext>) -> Arc<state::DavState> {
         let made = self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        made.filter(|state| Arc::ptr_eq(&state.cx, cx)).unwrap_or_else(|| Arc::new(state::DavState::new(cx)))
+        match made {
+            Some(state) if Arc::ptr_eq(&state.cx, cx) => state,
+            Some(_) => {
+                tracing::error!(
+                    event = "dav_state_mismatch",
+                    "the start has another context than the router: the stop of the package does not stop the walks of the router"
+                );
+                Arc::new(state::DavState::new(cx))
+            }
+            None => Arc::new(state::DavState::new(cx)),
+        }
     }
 }
 
