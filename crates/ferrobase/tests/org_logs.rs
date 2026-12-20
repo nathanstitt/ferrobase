@@ -131,6 +131,7 @@ impl Two {
                 org: org.name.to_string(),
                 layers: org_layers(org.supervisor.path(), &env),
                 log_routes: routes().clone(),
+                supervisor: std::sync::Arc::new(ferrobase_packages::supervisor::NoSupervisor),
             },
         }
     }

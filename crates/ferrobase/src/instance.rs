@@ -36,6 +36,8 @@ pub enum Embedding {
         /// The routing layer of the process (plan 9-1, ruling 16), whose dispatch is the global subscriber of the shard.
         /// The instance registers its own delivery for its `org` span there.
         log_routes: ferrobase_log::LogRoutes,
+        /// The supervisor of the org (plan 9-1, ruling 22): the events of its packages go there.
+        supervisor: Arc<dyn ferrobase_packages::Supervisor>,
     },
 }
 
@@ -209,7 +211,8 @@ impl Instance {
     /// As `serve`; `data_dir_locked` for a data directory that another instance or process holds; with `Supervised`,
     /// `prebuilt_required` with no `prebuilt`, `shard_level_key` for a key of the shard in a file of the org,
     /// `private_target` for an egress target of an org file on a loopback or private host, `invalid_config` for
-    /// `tls.mode` on or a bind in `listeners.bind` that the supervisor gives, and a refusal of the test server.
+    /// `tls.mode` on or a bind in `listeners.bind` that the supervisor gives, `listener_in_shard` for an active Rust
+    /// package that does not take each listener that it declares as a bound listener, and a refusal of the test server.
     pub async fn open(spec: InstanceSpec<'_>) -> anyhow::Result<Opened> {
         match &spec.embedding {
             Embedding::Supervised { org, log_routes, .. } => {
@@ -266,7 +269,11 @@ impl Instance {
         let AuthServe { timer: auth_timer, api, opened } = auth;
         #[cfg(feature = "test-support")]
         let (kill_writer, hold_job_ends) = (settings.test.kill_writer, settings.test.hold_job_ends);
-        let parts = StartParts { auth_timer, counts: engine_counts.clone(), held };
+        let supervisor = match &embedding {
+            Embedding::Standalone { .. } => None,
+            Embedding::Supervised { supervisor, .. } => Some(Arc::clone(supervisor)),
+        };
+        let parts = StartParts { auth_timer, counts: engine_counts.clone(), held, supervisor };
         let Started {
             lock,
             log,
@@ -505,6 +512,19 @@ impl Instance {
     /// The full app router, with `ConnectInfo` expected on each request.
     pub fn router(&self) -> axum::Router {
         self.router.clone()
+    }
+
+    /// The listeners of the started Rust packages of a supervised instance, by full name (plan 9-1, ruling 19); none for
+    /// `serve`. The listener socket of a shard sends each connection of the org through them.
+    #[must_use]
+    pub fn listener_doors(&self) -> rust_runtime::ListenerDoors {
+        self.rust.doors.clone()
+    }
+
+    /// The `org` span of a supervised instance; `Span::none()` for `serve`.
+    #[must_use]
+    pub fn span(&self) -> tracing::Span {
+        self.span.clone()
     }
 
     /// The sync sockets of the hub that are open now (`Hub::open_sockets`).

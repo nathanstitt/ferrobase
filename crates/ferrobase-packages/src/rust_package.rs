@@ -14,7 +14,9 @@ use ferrobase_js::seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, See
 use ferrobase_js::{PackageSecretError, PackageSecrets, Pool, RegistryAnswer, RegistryError, RegistryValue};
 use zeroize::Zeroizing;
 
-use ferrobase_listen::{ConnThrottle, MailTls, TlsMode};
+use ferrobase_listen::{Accept, ConnThrottle, Handler, ListenError, ListenLimits, Listener, MailTls, TlsMode};
+
+use crate::supervisor::{NoSupervisor, Supervisor};
 
 use crate::manifest::ManifestError;
 use crate::package_auth::PackageAuth;
@@ -190,19 +192,51 @@ pub struct PackageContext {
     /// The typed handles of the started packages, shared by each context of one start (ruling 14).
     handles: HandleTable,
     convert: Option<PackageConvert>,
+    /// The supervisor of the server: the events of the package go to it (plan 9-1, ruling 22).
+    supervisor: Arc<dyn Supervisor>,
 }
 
-/// A bound listener of a TLS mode: its sockets, its mode, its TLS configuration and its throttle. A listener that the
-/// `/plain` form binds has the mode `Plain` and no `MailTls`.
+/// A bound listener: its sources of connections, its mode, its TLS configuration and its throttle. A listener that the
+/// `/plain` form binds has the mode `Plain` and no `MailTls`. In an org of a shard (plan 9-1, ruling 20), each listener
+/// that the package declares is a bound listener with no socket and one channel source in `accepts`, in the mode `Plain`:
+/// the supervisor ended the TLS in front of it, and each connection carries a `FrontTls`.
+///
+/// Serve it with [`BoundListener::serve`], which serves both kinds of source.
 pub struct BoundListener {
     /// One socket for each bound address.
     pub sockets: Vec<TcpListener>,
+    /// The sources of connections that are not sockets of this process (the listener socket of a shard).
+    pub accepts: Vec<Box<dyn Accept>>,
     /// The mode of the listener.
     pub mode: TlsMode,
     /// The TLS configuration, `None` for the mode `Plain`.
     pub tls: Option<MailTls>,
     /// The throttle of the new connections.
     pub throttle: Arc<dyn ConnThrottle>,
+}
+
+impl BoundListener {
+    /// Serves each socket and each source of the listener with `limits` and `handler`, as [`Listener::serve`]; `stop`
+    /// stops it as there. Call it inside a Tokio runtime.
+    ///
+    /// # Errors
+    /// The errors of [`Listener::serve`]: `Socket` when there is no runtime or a socket cannot be used; `NoTls` for an
+    /// `Implicit` listener with no `MailTls`.
+    pub fn serve(
+        self,
+        limits: ListenLimits,
+        handler: Arc<dyn Handler>,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Listener, ListenError> {
+        let BoundListener { sockets, mut accepts, mode, tls, throttle } = self;
+        if mode == TlsMode::Implicit && tls.is_none() {
+            return Err(ListenError::NoTls);
+        }
+        for socket in sockets {
+            accepts.push(Listener::tcp_accept(socket)?);
+        }
+        Ok(Listener::serve_from(accepts, mode, tls, limits, throttle, handler, stop))
+    }
 }
 
 impl PackageContext {
@@ -236,10 +270,25 @@ impl PackageContext {
             follow: None,
             handles: HandleTable::default(),
             convert: None,
+            supervisor: Arc::new(NoSupervisor),
         }
     }
 
-    /// The same context with the bound listeners of a TLS mode, by short name.
+    /// The same context with the supervisor of the server (plan 9-1, ruling 22).
+    #[must_use]
+    pub fn with_supervisor(mut self, supervisor: Arc<dyn Supervisor>) -> PackageContext {
+        self.supervisor = supervisor;
+        self
+    }
+
+    /// The supervisor of the server: a package sends it a `Claim` when it verifies a name (a mail domain), and a
+    /// `Release` when it gives the name up. A server with no supervisor (`serve`) drops each event.
+    #[must_use]
+    pub fn supervisor(&self) -> Arc<dyn Supervisor> {
+        Arc::clone(&self.supervisor)
+    }
+
+    /// The same context with the bound listeners, by short name.
     #[must_use]
     pub fn with_bound(mut self, bound: BTreeMap<String, BoundListener>) -> PackageContext {
         self.bound = Mutex::new(bound);

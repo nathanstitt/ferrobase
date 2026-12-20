@@ -30,6 +30,7 @@ use axum::routing::get;
 use ferrobase_data::WriteError;
 use ferrobase_js::seed::SeedUserArgs;
 use ferrobase_js::{Cardinality, EntryOutcome, RegistryDecl, RegistryForm, ValueFault};
+use ferrobase_packages::SupervisorEvent;
 use ferrobase_packages::itip::ItipReceiver;
 use ferrobase_packages::manifest::ConfigType;
 use ferrobase_packages::package_rpc::RustFunction;
@@ -187,6 +188,39 @@ pub const FAIL_PROBE_DECL: PackageDecl = PackageDecl {
     ..PUT_PROBE_DECL
 };
 
+/// The declaration of `fbrawprobe`: an active package with one plain listener that it takes only as a socket of this
+/// process (`take_listener`), never as a bound listener, to test that an org of a shard refuses it (plan 9-1, ruling 20).
+pub const RAW_PROBE_DECL: PackageDecl = PackageDecl {
+    name: "fbrawprobe",
+    description: "This package takes its listener as a socket only, to test the refusal of an org of a shard",
+    peer_versions: &[],
+    listeners: &[ListenerDecl { name: "raw", port: 7072, tls: ListenerTls::None }],
+    has_seed: false,
+    ..PUT_PROBE_DECL
+};
+
+/// The test package that takes its listener `raw` only as a socket of this process: in an org of a shard it gets none,
+/// and serves nothing.
+pub struct RawProbe;
+
+impl RustPackage for RawProbe {
+    fn decl(&self) -> &'static PackageDecl {
+        &RAW_PROBE_DECL
+    }
+
+    fn router(&self, _cx: &Arc<PackageContext>) -> Router {
+        Router::new()
+    }
+
+    fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+        Box::pin(async move {
+            // The socket closes when it drops: the probe serves no connection, it only takes the socket.
+            drop(cx.take_listener("raw"));
+            Ok(PackageHandle::none())
+        })
+    }
+}
+
 /// The declaration of `fbclient`: a package with client parts in the companion npm package `@ferrobase/fbclient-client`
 /// (plan 4e, ruling 40). Its secret `token` is required and has no value in the tests, so the package is inactive: its
 /// client parts still mount (ruling 60). It has no seed.
@@ -288,6 +322,7 @@ impl RustPackage for Fbtest {
         Router::new()
             .route("/api/fbtest/state", get(state))
             .route("/api/fbtest/tokens", axum::routing::post(add_token))
+            .route("/api/fbtest/claim", axum::routing::post(claim))
             .route("/api/fbtest/echo", get(echo))
             .route("/api/fbtest/labels", get(labels))
             .route("/api/fbtest/convert-text", axum::routing::post(convert_text))
@@ -325,23 +360,32 @@ impl RustPackage for Fbtest {
 
     fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
         Box::pin(async move {
+            let greeting = cx.setting("greeting").and_then(Value::as_str).unwrap_or_default().to_string();
+            let listen_fault = |error: ferrobase_listen::ListenError| PackageError { code: "fbtest_listener", message: error.to_string() };
             let mut task = match cx.take_listener("greet") {
                 Some(socket) => {
                     let fault = |error: std::io::Error| PackageError { code: "fbtest_listener", message: error.to_string() };
                     socket.set_nonblocking(true).map_err(fault)?;
                     let listener = tokio::net::TcpListener::from_std(socket).map_err(fault)?;
-                    let greeting = cx.setting("greeting").and_then(Value::as_str).unwrap_or_default().to_string();
-                    Some(AbortOnDrop(ferrobase_spawn::spawn(greet(listener, greeting).instrument(cx.span()))))
+                    Some(AbortOnDrop(ferrobase_spawn::spawn(greet(listener, greeting.clone()).instrument(cx.span()))))
+                }
+                None => None,
+            };
+            // In an org of a shard, `greet` is a bound listener with the source of the shard (plan 9-1, ruling 20).
+            let greet_bound = match cx.take_bound("greet") {
+                Some(bound) => {
+                    let (_never, stop) = tokio::sync::watch::channel(false);
+                    let greet = Arc::new(Greet { line: format!("{greeting}\r\n") });
+                    Some(bound.serve(ferrobase_listen::ListenLimits::mail(), greet, stop).map_err(listen_fault)?)
                 }
                 None => None,
             };
             let secure = match cx.take_bound("secure") {
-                Some(bound) => {
-                    Some(secure::serve(bound).map_err(|error| PackageError { code: "fbtest_listener", message: error.to_string() })?)
-                }
+                Some(bound) => Some(secure::serve(bound).map_err(listen_fault)?),
                 None => None,
             };
-            if task.is_none() && secure.is_none() {
+            let listeners: Vec<ferrobase_listen::Listener> = greet_bound.into_iter().chain(secure).collect();
+            if task.is_none() && listeners.is_empty() {
                 return Ok(PackageHandle::none());
             }
             Ok(PackageHandle::new(move || {
@@ -351,7 +395,7 @@ impl RustPackage for Fbtest {
                         // The task ends by the abort; its result is a cancellation.
                         let _ = (&mut task.0).await;
                     }
-                    if let Some(listener) = secure {
+                    for listener in listeners {
                         listener.stop(ferrobase_listen::DEFAULT_GRACE).await;
                     }
                 })
@@ -627,6 +671,40 @@ async fn greet(listener: tokio::net::TcpListener, greeting: String) {
             tracing::debug!(%error, "a connection was not closed clean");
         }
     }
+}
+
+/// The protocol of the bound listener `greet` (an org of a shard): it writes the greeting to each connection and closes
+/// it, as [`greet`] does on a socket of this process.
+struct Greet {
+    line: String,
+}
+
+impl ferrobase_listen::Handler for Greet {
+    fn serve(&self, mut conn: ferrobase_listen::Conn) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let line = self.line.clone();
+        Box::pin(async move {
+            if let Err(error) = conn.write_all(line.as_bytes()).await {
+                tracing::debug!(%error, "a greeting was not written");
+                return;
+            }
+            if let Err(error) = conn.shutdown().await {
+                tracing::debug!(%error, "a connection was not closed clean");
+            }
+        })
+    }
+}
+
+/// `POST /api/fbtest/claim` with `{kind, value}`: sends a `Claim` of the name to the supervisor of the server (plan 9-1,
+/// ruling 22), as a package does when it verifies a domain. A server with no supervisor drops it.
+async fn claim(State(cx): State<Arc<PackageContext>>, body: String) -> Response {
+    let Ok(body) = serde_json::from_str::<Value>(&body) else {
+        return failure(StatusCode::BAD_REQUEST, "fbtest_claim", "the body is not JSON");
+    };
+    let (Some(kind), Some(value)) = (body["kind"].as_str(), body["value"].as_str()) else {
+        return failure(StatusCode::BAD_REQUEST, "fbtest_claim", "the body has no kind and value texts");
+    };
+    cx.supervisor().send(SupervisorEvent::Claim { kind: kind.to_string(), value: value.to_string() });
+    Json(json!({ "sent": true })).into_response()
 }
 
 fn failure(status: StatusCode, code: &str, message: &str) -> Response {

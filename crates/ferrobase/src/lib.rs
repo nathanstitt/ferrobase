@@ -1366,11 +1366,15 @@ struct StartParts {
     /// The keys that an admin write must not change in an org of a shard (`Auth::supervise`, plan 9-1, ruling 3).
     /// `None` for a standalone start.
     held: Option<std::collections::BTreeSet<String>>,
+    /// The supervisor of an org of a shard (plan 9-1, ruling 22); `None` for a standalone start, whose packages send
+    /// their events to no one.
+    supervisor: Option<Arc<dyn ferrobase_packages::Supervisor>>,
 }
 
 /// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users. With no
 /// `port` (a supervised instance), it binds no socket: `tls.mode` on or a bind in `listeners.bind` (which only the
-/// supervisor can give) refuses the start.
+/// supervisor can give) refuses the start, and each listener of an active Rust package gets a channel source that the
+/// listener socket of the shard feeds (plan 9-1, rulings 19 and 20).
 async fn start(
     app_dir: &Path,
     data: &Path,
@@ -1380,7 +1384,7 @@ async fn start(
     mut settings: Settings,
     parts: StartParts,
 ) -> anyhow::Result<Started> {
-    let StartParts { auth_timer, counts, held } = parts;
+    let StartParts { auth_timer, counts, held, supervisor } = parts;
     let timer = hook_timer(&settings);
     // The one convert service of the process; a worker is this binary again (`convert-worker`). Each backend, each live
     // operation and the test route share it. No other path starts one.
@@ -1825,6 +1829,7 @@ async fn start(
             channels: rust_channels,
             publisher: channels.clone(),
             convert: convert.clone(),
+            supervised: supervisor.clone(),
         })
         .await?;
         anyhow::Ok((Arc::new(running), listener_binds.ports))

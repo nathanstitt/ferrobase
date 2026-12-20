@@ -7,14 +7,15 @@
 //! sockets, prints the ready line (ruling 6), and serves until SIGTERM or SIGINT (ruling 23), until the kept runtimes
 //! of all orgs pass `shard.maxKeptRuntimes` (ruling 12, exit 70), or until the stop of an org fails or the writer of an
 //! org dies (ruling 10, exit 70). [`Shard`] is the table of the orgs: the lib API that the command and the tests in the
-//! process use. The close of one org, its read-only mode and its snapshot are in `shard/close.rs` (Task 6).
-//!
-//! Until Task 8, the listener socket is bound and in the ready line, but each connection that it accepts is closed with
-//! no byte.
+//! process use. The close of one org, its read-only mode and its snapshot are in `shard/close.rs` (Task 6). The listener
+//! socket ([`serve_listen`], Task 8) gives each protocol connection to the listener of its org, and the long poll
+//! `/org/events` ([`Shard::next_events`]) gives the supervisor the events of each org.
 
 mod close;
 mod config;
+mod events;
 mod http;
+mod listen;
 pub mod protocol;
 mod slot;
 
@@ -22,7 +23,9 @@ mod slot;
 pub use crate::instance::HEADERS_PATH_FOR_TESTS;
 pub use close::READ_ONLY_HOOKS_LIMIT;
 pub use config::router as config_router;
+pub use events::EVENTS_WAIT;
 pub use http::{PEER as HTTP_PEER, TRUSTED_PROXY, serve as serve_http};
+pub use listen::{PREAMBLE_LIMIT, serve as serve_listen};
 #[cfg(feature = "test-support")]
 pub use slot::HOLD_PATH_FOR_TESTS;
 
@@ -178,7 +181,8 @@ pub enum ShardCode {
     Stopping,
     /// A file of the org names a key of the shard (ruling 8).
     ShardLevelKey,
-    /// The org has a JS listener, which a shard cannot serve (ruling 20).
+    /// The org has a listener that a shard cannot serve (ruling 20): a JS listener, or a listener that a Rust package
+    /// takes only as a socket of the process.
     ListenerInShard,
     /// The open names no build that the org can serve (ruling 2b).
     PrebuiltRequired,
@@ -330,6 +334,9 @@ struct Table {
     /// live writer, so neither opens again in this process (the Task 5 ruling I3).
     quarantined_orgs: HashSet<OrgName>,
     quarantined_data: HashSet<PathBuf>,
+    /// The queue of the supervisor events of each org that the shard opened, until a poll takes the last event of an
+    /// org that left (ruling 22).
+    events: HashMap<OrgName, Arc<events::OrgEvents>>,
     /// True after the stop started: each open is refused with `stopping`.
     stopping: bool,
     /// True after the stop took the slots to close them: a boot that ends later closes its own instance.
@@ -808,6 +815,7 @@ impl Inner {
     async fn open_instance(&self, request: &OpenRequest, data: &Path, counts: Arc<EngineCounts>) -> anyhow::Result<Opened> {
         let mut layers = OrgLayers::new(request.set.clone(), request.env_file.clone()).with_sizes(&self.settings.org);
         layers.set.insert(http::TRUSTED_PROXY_KEY.to_string(), TRUSTED_PROXY.to_string());
+        let supervisor = self.events_for(&request.org);
         let spec = InstanceSpec {
             app_dir: &request.app_dir,
             data,
@@ -816,9 +824,35 @@ impl Inner {
             settings: Settings::default(),
             auth: AuthServe::product(),
             engine_counts: counts,
-            embedding: Embedding::Supervised { org: request.org.as_str().to_string(), layers, log_routes: self.log_routes.clone() },
+            embedding: Embedding::Supervised {
+                org: request.org.as_str().to_string(),
+                layers,
+                log_routes: self.log_routes.clone(),
+                supervisor,
+            },
         };
         Instance::open(spec).await
+    }
+
+    /// The queue of the supervisor events of `org`, made at its first open; a later open of the org adds to the same
+    /// queue (ruling 22).
+    fn events_for(&self, org: &OrgName) -> Arc<events::OrgEvents> {
+        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(table.events.entry(org.clone()).or_insert_with(|| Arc::new(events::OrgEvents::new(org.clone()))))
+    }
+
+    /// The queue of the supervisor events of `org`, if the shard has one.
+    fn events_of(&self, org: &OrgName) -> Option<Arc<events::OrgEvents>> {
+        self.table.lock().unwrap_or_else(PoisonError::into_inner).events.get(org).cloned()
+    }
+
+    /// Drops the queue of `org` when the org is not open or opening and no event waits: a later poll is then `not_open`.
+    fn forget_events(&self, org: &OrgName) {
+        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        let gone = !table.slots.contains_key(org) && !table.opening.contains_key(org);
+        if gone && table.events.get(org).is_some_and(|events| events.is_empty()) {
+            table.events.remove(org);
+        }
     }
 
     /// Adds each kept runtime of the org of `tally` to the total of the shard as it comes, until the close of the org
@@ -987,7 +1021,7 @@ pub async fn run(args: ShardArgs, log_routes: ferrobase_log::LogRoutes) -> anyho
     // Workers of the whole process: detached, with no span of an org.
     let config = ferrobase_log::spawn_detached(axum::serve(config_listener, config::router(shard.clone())).into_future());
     let http = ferrobase_log::spawn_detached(http::serve(http_listener, Arc::clone(&shard)));
-    let listen = ferrobase_log::spawn_detached(accept_each("listen", listen_listener, drop));
+    let listen = ferrobase_log::spawn_detached(listen::serve(listen_listener, Arc::clone(&shard)));
     let ready = protocol::Ready {
         event: protocol::READY_EVENT.to_string(),
         config_socket: args.config_socket.clone(),
@@ -1124,8 +1158,7 @@ fn bind_socket(path: &Path, dir: &SocketDir, bound: &mut BoundSockets) -> anyhow
     Ok(listener)
 }
 
-/// The accept loop of the socket `socket`: `serve` takes each connection. The listener socket gives `drop` until Task 8:
-/// each connection is then closed with no byte.
+/// The accept loop of the socket `socket`: `serve` takes each connection.
 async fn accept_each(socket: &'static str, listener: tokio::net::UnixListener, mut serve: impl FnMut(tokio::net::UnixStream)) {
     loop {
         match listener.accept().await {

@@ -1,7 +1,7 @@
 //! The config socket of a shard (plan 9-1, Tasks 5 and 6): HTTP/1.1 over a Unix socket with JSON bodies.
 //! `POST /shard/open` opens an org, `POST /shard/close` closes one, `GET /shard/orgs` lists the orgs with their counters,
 //! `GET /shard/stats` gives the totals and the ceilings. `POST /org/read-only` and `POST /org/snapshot` act on the org
-//! of their one `Ferrobase-Org` header.
+//! of their one `Ferrobase-Org` header, and `GET /org/events` (Task 8) is the long poll of its events.
 use std::sync::Arc;
 
 use axum::{
@@ -16,8 +16,9 @@ use serde::de::DeserializeOwned;
 use super::{
     OpenRequest, OrgName, Shard, ShardError,
     protocol::{
-        CLOSE_PATH, CloseAnswer, CloseBody, DEFAULT_DRAIN_MS, ErrorAnswer, ErrorBody, MAX_DRAIN_MS, OPEN_PATH, ORG_HEADER, ORGS_PATH,
-        OpenAnswer, OpenBody, OrgsAnswer, READ_ONLY_PATH, ReadOnlyAnswer, ReadOnlyBody, SNAPSHOT_PATH, STATS_PATH, SnapshotBody,
+        CLOSE_PATH, CloseAnswer, CloseBody, DEFAULT_DRAIN_MS, EVENTS_PATH, ErrorAnswer, ErrorBody, EventsAnswer, MAX_DRAIN_MS, OPEN_PATH,
+        ORG_HEADER, ORGS_PATH, OpenAnswer, OpenBody, OrgsAnswer, READ_ONLY_PATH, ReadOnlyAnswer, ReadOnlyBody, SNAPSHOT_PATH, STATS_PATH,
+        SnapshotBody,
     },
 };
 
@@ -30,7 +31,21 @@ pub fn router(shard: Arc<Shard>) -> Router {
         .route(STATS_PATH, get(stats))
         .route(READ_ONLY_PATH, post(read_only))
         .route(SNAPSHOT_PATH, post(snapshot))
+        .route(EVENTS_PATH, get(events))
         .with_state(shard)
+}
+
+/// `GET /org/events`: the org is in the header. The answer comes when an event comes, or after the wait of the long
+/// poll with no event (ruling 22).
+async fn events(State(shard): State<Arc<Shard>>, headers: HeaderMap) -> Response {
+    let polled = async {
+        let org = org_of(&headers)?;
+        shard.next_events(&org).await
+    };
+    match polled.await {
+        Ok(events) => Json(EventsAnswer { events }).into_response(),
+        Err(error) => refusal(&error),
+    }
 }
 
 /// The JSON body `body` as a `T`; `invalid_request` with `what` when it is not one.

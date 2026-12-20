@@ -113,7 +113,12 @@ impl Org {
             settings: Settings { backup: backup_in(self.data.path()), ..Settings::default() },
             auth: AuthServe::product(),
             engine_counts: EngineCounts::new(),
-            embedding: Embedding::Supervised { org: "acme".to_string(), layers, log_routes: ferrobase_log::LogRoutes::new(false) },
+            embedding: Embedding::Supervised {
+                org: "acme".to_string(),
+                layers,
+                log_routes: ferrobase_log::LogRoutes::new(false),
+                supervisor: std::sync::Arc::new(ferrobase_packages::supervisor::NoSupervisor),
+            },
         }
     }
 }

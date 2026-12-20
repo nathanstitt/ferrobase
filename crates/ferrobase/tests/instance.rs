@@ -59,6 +59,7 @@ impl Org {
                 org: org.to_string(),
                 layers: org_layers(self.supervisor.path(), ""),
                 log_routes: ferrobase_log::LogRoutes::new(false),
+                supervisor: Arc::new(ferrobase_packages::supervisor::NoSupervisor),
             },
         }
     }

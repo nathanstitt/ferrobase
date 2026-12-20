@@ -107,6 +107,11 @@ pub struct OrgApp {
     /// The instance until its close takes it.
     instance: Mutex<Option<Instance>>,
     router: axum::Router,
+    /// The listeners of the started Rust packages of the org, by full name (ruling 19). A send fails after the close
+    /// stopped the listener.
+    doors: crate::rust_runtime::ListenerDoors,
+    /// The `org` span of the instance.
+    span: tracing::Span,
     /// The read-only mode of the instance; it stays after the close takes the instance.
     read_only: ReadOnlyHandle,
     /// The sequence number of the last commit while the mode is on (the answer of the enter). The lock makes the enters
@@ -142,6 +147,8 @@ impl OrgApp {
             name,
             data,
             router: instance.router(),
+            doors: instance.listener_doors(),
+            span: instance.span(),
             read_only: instance.read_only_handle(),
             instance: Mutex::new(Some(instance)),
             mode: tokio::sync::Mutex::new(None),
@@ -164,6 +171,17 @@ impl OrgApp {
     #[must_use]
     pub fn name(&self) -> &OrgName {
         &self.name
+    }
+
+    /// The `org` span of the org: the work of a listener connection of the org runs in it.
+    #[must_use]
+    pub fn span(&self) -> tracing::Span {
+        self.span.clone()
+    }
+
+    /// The source of the listener `full` (`<package>.<name>`) of the org, when a started package of the org serves it.
+    pub(super) fn door(&self, full: &str) -> Option<tokio::sync::mpsc::Sender<ferrobase_listen::Accepted>> {
+        self.doors.get(full).cloned()
     }
 
     /// The data directory of the org, canonical.

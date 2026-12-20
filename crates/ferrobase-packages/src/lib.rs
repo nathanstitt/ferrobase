@@ -20,4 +20,7 @@ pub mod rust_package;
 pub mod set;
 pub mod shared_path;
 pub mod solve;
+pub mod supervisor;
 pub mod version;
+
+pub use supervisor::{Supervisor, SupervisorEvent};

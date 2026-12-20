@@ -4,9 +4,14 @@
 //! The config socket is HTTP/1.1 over a Unix socket with JSON bodies: `POST /shard/open` takes an [`OpenBody`] and gives
 //! an [`OpenAnswer`]; `POST /shard/close` takes a [`CloseBody`] and gives a [`CloseAnswer`]; `GET /shard/orgs` gives an
 //! [`OrgsAnswer`]; `GET /shard/stats` gives a [`ShardReport`]. `POST /org/read-only` takes a [`ReadOnlyBody`] and gives
-//! a [`ReadOnlyAnswer`]; `POST /org/snapshot` takes a [`SnapshotBody`] and gives a [`SnapshotAnswer`]; each names its
-//! org with one [`ORG_HEADER`]. A refusal has a status that is not 2xx and an [`ErrorAnswer`].
-use std::{collections::BTreeMap, path::PathBuf};
+//! a [`ReadOnlyAnswer`]; `POST /org/snapshot` takes a [`SnapshotBody`] and gives a [`SnapshotAnswer`]; `GET /org/events`
+//! gives an [`EventsAnswer`]; each names its org with one [`ORG_HEADER`]. A refusal has a status that is not 2xx and an
+//! [`ErrorAnswer`].
+//!
+//! The listener socket carries raw connections (ruling 19). The first line of each one, of at most
+//! [`MAX_PREAMBLE_BYTES`] bytes with its CRLF, is `FERROBASE-ORG <org> <listener> <peer address> <server name or ->\r\n`
+//! ([`preamble`] writes it); the bytes after it are the bytes of the client.
+use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +50,54 @@ pub const ORG_HEADER: &str = "Ferrobase-Org";
 
 /// The first word of the first line of a connection on the listener socket (ruling 19).
 pub const PREAMBLE_WORD: &str = "FERROBASE-ORG";
+
+/// The most bytes of the first line of a connection on the listener socket, with its CRLF (ruling 19).
+pub const MAX_PREAMBLE_BYTES: usize = 256;
+
+/// The longest time that the shard waits for the first line of a connection on the listener socket, in ms (ruling 19).
+pub const PREAMBLE_LIMIT_MS: u64 = 5_000;
+
+/// The path of the long poll of the events of an org on the config socket (ruling 22). The request names its org with
+/// one [`ORG_HEADER`].
+pub const EVENTS_PATH: &str = "/org/events";
+
+/// The longest wait of one long poll of `/org/events` for an event, in ms (ruling 22).
+pub const EVENTS_WAIT_MS: u64 = 30_000;
+
+/// The first line of a connection on the listener socket for the listener `listener` (`<package>.<name>`) of the org
+/// `org`, with the address of the client and the TLS server name that it sent (`None`: `-`).
+#[must_use]
+pub fn preamble(org: &str, listener: &str, peer: SocketAddr, server_name: Option<&str>) -> String {
+    format!("{PREAMBLE_WORD} {org} {listener} {peer} {}\r\n", server_name.unwrap_or("-"))
+}
+
+/// One event of an org for its supervisor (ruling 22): a name that the org now owns, or no longer owns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum OrgEvent {
+    /// The org owns the name `value` of the kind `kind` (`mail-domain`, `hostname`).
+    Claim {
+        /// The kind of the name.
+        kind: String,
+        /// The name.
+        value: String,
+    },
+    /// The org no longer owns the name `value` of the kind `kind`.
+    Release {
+        /// The kind of the name.
+        kind: String,
+        /// The name.
+        value: String,
+    },
+}
+
+/// The answer of `GET /org/events`: the events of the org since the last poll, in order, each one time. Empty when no
+/// event came in [`EVENTS_WAIT_MS`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventsAnswer {
+    /// The events, in the order that the org sent them.
+    pub events: Vec<OrgEvent>,
+}
 
 /// The one line that a shard writes on stdout when its three sockets accept (ruling 6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

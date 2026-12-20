@@ -252,7 +252,9 @@ async fn instance_open(
             // Routes of its own: the global subscriber of this binary is its stderr layer, so the delivery of the org
             // opens its log database but takes no line of the global subscriber; `instance-open` only opens and closes.
             let log_routes = ferrobase_log::LogRoutes::new(false);
-            (ferrobase::Embedding::Supervised { org, layers, log_routes }, ferrobase::AuthStart::default())
+            // `instance-open` has no supervisor that reads the events of the org: they go nowhere.
+            let supervisor = std::sync::Arc::new(ferrobase_packages::supervisor::NoSupervisor);
+            (ferrobase::Embedding::Supervised { org, layers, log_routes, supervisor }, ferrobase::AuthStart::default())
         }
         None => (ferrobase::Embedding::Standalone { port }, ferrobase::AuthStart { set, ..Default::default() }),
     };

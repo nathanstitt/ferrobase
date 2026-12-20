@@ -2,10 +2,13 @@
 //! (ruling 15) of an open org.
 //!
 //! The close runs in this order: (1) the org is marked closing, so each new HTTP request gets 503 with `Retry-After: 1`,
-//! and a snapshot copy that runs stops; (2) the read-only mode turns on (hooks past their limit are dropped, and the mode
-//! turns on all the same); (3) the close waits up to its drain for the HTTP requests in flight (not the sync sockets and
-//! the streams); (4) the instance closes in order, which first closes each sync socket with 1012 ("service restart"), so
-//! that its client connects again at once; (5) the slot of the org goes. The other orgs are not touched. The close runs
+//! each new connection of the listener socket is closed with no byte (Task 8), and a snapshot copy that runs stops; (2)
+//! the read-only mode turns on (hooks past their limit are dropped, and the mode turns on all the same); (3) the close
+//! waits up to its drain for the HTTP requests in flight (not the sync sockets and the streams); (4) the instance closes
+//! in order, which first closes each sync socket with 1012 ("service restart"), so that its client connects again at
+//! once, (5) then stops the services of its Rust packages, whose listeners stop with their grace (`Listener::stop`: the
+//! accepts end, each open connection sees `stopping`, and the rest is cut after the grace), (6) then the rest of the stop
+//! of `serve`; (7) the slot of the org goes. The other orgs are not touched. The close runs
 //! on a task of its own: a caller that goes away does not stop it, and a second caller awaits the same close. A close
 //! whose stop fails (`StopError`) or that panics quarantines the org and its data directory, and marks the shard failed:
 //! the shard then closes the other orgs and exits 70 (ruling 10).

@@ -132,6 +132,7 @@ async fn open() -> App {
             org: "acme".to_string(),
             layers: org_layers(supervisor.path(), ""),
             log_routes: ferrobase_log::LogRoutes::new(false),
+            supervisor: std::sync::Arc::new(ferrobase_packages::supervisor::NoSupervisor),
         },
     };
     let instance = tokio::time::timeout(HANG_GUARD, Instance::open(spec)).await.expect("the open ends").unwrap().instance;

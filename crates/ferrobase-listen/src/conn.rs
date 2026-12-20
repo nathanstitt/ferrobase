@@ -9,11 +9,11 @@ use std::time::Duration;
 use ferrobase_tls::conn_cap::ConnPermit;
 use ferrobase_tls::mail::{MailTls, TlsInfo};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::time::Sleep;
 use tokio_rustls::server::TlsStream;
 
+use crate::accept::{FrontTls, Stream};
 use crate::counts::Counters;
 use crate::tls::{Handshakes, drop_ready};
 use crate::{ListenError, TlsMode};
@@ -22,37 +22,37 @@ use crate::{ListenError, TlsMode};
 const CHUNK: usize = 4096;
 
 /// The stream of a connection.
-enum Stream {
-    Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
+enum ConnStream {
+    Plain(Box<dyn Stream>),
+    Tls(Box<TlsStream<Box<dyn Stream>>>),
 }
 
-impl Stream {
+impl ConnStream {
     fn poll_read(&mut self, context: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         match self {
-            Stream::Plain(stream) => Pin::new(stream).poll_read(context, buf),
-            Stream::Tls(stream) => Pin::new(stream.as_mut()).poll_read(context, buf),
+            ConnStream::Plain(stream) => Pin::new(stream).poll_read(context, buf),
+            ConnStream::Tls(stream) => Pin::new(stream.as_mut()).poll_read(context, buf),
         }
     }
 
     fn poll_write(&mut self, context: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         match self {
-            Stream::Plain(stream) => Pin::new(stream).poll_write(context, buf),
-            Stream::Tls(stream) => Pin::new(stream.as_mut()).poll_write(context, buf),
+            ConnStream::Plain(stream) => Pin::new(stream).poll_write(context, buf),
+            ConnStream::Tls(stream) => Pin::new(stream.as_mut()).poll_write(context, buf),
         }
     }
 
     fn poll_flush(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self {
-            Stream::Plain(stream) => Pin::new(stream).poll_flush(context),
-            Stream::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(context),
+            ConnStream::Plain(stream) => Pin::new(stream).poll_flush(context),
+            ConnStream::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(context),
         }
     }
 
     fn poll_shutdown(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self {
-            Stream::Plain(stream) => Pin::new(stream).poll_shutdown(context),
-            Stream::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(context),
+            ConnStream::Plain(stream) => Pin::new(stream).poll_shutdown(context),
+            ConnStream::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(context),
         }
     }
 }
@@ -74,9 +74,11 @@ struct Idle {
 
 /// What a listener gives a connection.
 pub(crate) struct Parts {
-    pub(crate) stream: TcpStream,
+    pub(crate) stream: Box<dyn Stream>,
     pub(crate) peer: SocketAddr,
     pub(crate) local: SocketAddr,
+    /// The TLS that a front ended, if any.
+    pub(crate) front_tls: Option<FrontTls>,
     pub(crate) mode: TlsMode,
     pub(crate) tls: Option<MailTls>,
     pub(crate) stopping: watch::Receiver<bool>,
@@ -87,7 +89,7 @@ pub(crate) struct Parts {
 
 /// One connection that a listener admitted. It holds its place of the caps until it drops.
 pub struct Conn {
-    stream: Stream,
+    stream: ConnStream,
     /// The bytes read from the socket that the handler has not read yet.
     buffer: Vec<u8>,
     peer: SocketAddr,
@@ -108,11 +110,12 @@ pub struct Conn {
 impl Conn {
     pub(crate) fn plain(parts: Parts) -> Conn {
         Conn {
-            stream: Stream::Plain(parts.stream),
+            stream: ConnStream::Plain(parts.stream),
             buffer: Vec::new(),
             peer: parts.peer,
             local: parts.local,
-            info: None,
+            // A connection whose TLS a front ended is TLS for the handler: no STARTTLS, and the name of the front.
+            info: parts.front_tls.map(|front| TlsInfo::in_front(front.server_name)),
             mode: parts.mode,
             tls: parts.tls,
             idle: Idle::default(),
@@ -127,14 +130,14 @@ impl Conn {
     /// comes back when the handshake ends. The read buffer and a timer of the idle limit do not go to the TLS
     /// connection; the idle limit does.
     pub(crate) async fn upgrade(self, tls: &MailTls, place: OwnedSemaphorePermit) -> Result<Conn, ListenError> {
-        let Conn { stream, peer, local, mode, tls: listener_tls, idle, stopping, counters, handshakes, _permit, .. } = self;
-        let Stream::Plain(tcp) = stream else { return Err(ListenError::AlreadyTls) };
-        let secure = handshakes.handshake(tls, tcp, peer, &counters).await;
+        let Conn { stream, peer, local, info, mode, tls: listener_tls, idle, stopping, counters, handshakes, _permit, .. } = self;
+        let (ConnStream::Plain(plain), None) = (stream, info) else { return Err(ListenError::AlreadyTls) };
+        let secure = handshakes.handshake(tls, plain, peer, &counters).await;
         drop(place);
         let secure = secure.ok_or(ListenError::Handshake)?;
         let info = TlsInfo::of(secure.get_ref().1);
         Ok(Conn {
-            stream: Stream::Tls(Box::new(secure)),
+            stream: ConnStream::Tls(Box::new(secure)),
             buffer: Vec::new(),
             peer,
             local,
@@ -192,9 +195,9 @@ impl Conn {
         if self.mode != TlsMode::StartTls {
             return Err(ListenError::NotStartTls);
         }
-        let Stream::Plain(tcp) = &self.stream else { return Err(ListenError::AlreadyTls) };
+        let (ConnStream::Plain(plain), None) = (&mut self.stream, &self.info) else { return Err(ListenError::AlreadyTls) };
         let Some(tls) = self.tls.clone() else { return Err(ListenError::NoTls) };
-        let ready = drop_ready(tcp).map_err(|error| ListenError::Io(error.kind()))?;
+        let ready = drop_ready(plain.as_mut()).await.map_err(|error| ListenError::Io(error.kind()))?;
         let dropped = self.buffer.len() + ready;
         self.buffer.clear();
         if dropped > 0 {
@@ -212,13 +215,15 @@ impl Conn {
     /// that the bytes are in the socket and not in the buffer of the connection.
     ///
     /// # Errors
-    /// `Io` for an error of the socket.
+    /// `Io` for an error of the socket; `Socket` for a stream that is not TCP.
     #[cfg(feature = "test-support")]
     pub async fn wait_socket_bytes(&self) -> Result<(), ListenError> {
-        match &self.stream {
-            Stream::Plain(stream) => stream.peek(&mut [0_u8; 1]).await.map(drop).map_err(|error| ListenError::Io(error.kind())),
-            Stream::Tls(stream) => stream.get_ref().0.peek(&mut [0_u8; 1]).await.map(drop).map_err(|error| ListenError::Io(error.kind())),
-        }
+        let stream = match &self.stream {
+            ConnStream::Plain(stream) => crate::accept::tcp_of(stream.as_ref()),
+            ConnStream::Tls(stream) => crate::accept::tcp_of(stream.get_ref().0.as_ref()),
+        };
+        let Some(stream) = stream else { return Err(ListenError::Socket) };
+        stream.peek(&mut [0_u8; 1]).await.map(drop).map_err(|error| ListenError::Io(error.kind()))
     }
 
     /// Sets the idle limit of each later read: a read that waits longer than `limit` writes `close`, closes the
@@ -384,13 +389,14 @@ mod tests {
         let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, peer) = listener.accept().unwrap();
         server.set_nonblocking(true).unwrap();
-        let stream = TcpStream::from_std(server).unwrap();
+        let stream = tokio::net::TcpStream::from_std(server).unwrap();
         let local = stream.local_addr().unwrap();
         let permit = ConnCap::new(1, 1).admit(peer).unwrap();
         let parts = Parts {
-            stream,
+            stream: Box::new(stream),
             peer,
             local,
+            front_tls: None,
             mode: TlsMode::Plain,
             tls: None,
             stopping: watch::channel(false).1,
