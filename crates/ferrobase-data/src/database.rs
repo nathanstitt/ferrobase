@@ -3394,10 +3394,11 @@ pub(crate) enum WriterCommand {
 
 impl WriterCommand {
     /// True for a command that writes the database: the writer refuses it while the read-only mode is on. An empty batch
-    /// with no key only reads the sequence number. The guard is set once at the start, and the stop must run.
+    /// with no key and no `also` step only reads the sequence number (an `also` step can write private tables with no op).
+    /// The guard is set once at the start, and the stop must run.
     fn writes(&self) -> bool {
         match self {
-            WriterCommand::Write(write) => !(write.ops.is_empty() && write.key.is_none()),
+            WriterCommand::Write(write) => !(write.ops.is_empty() && write.key.is_none() && write.also.is_none()),
             WriterCommand::Transaction(_)
             | WriterCommand::Sql(_)
             | WriterCommand::Run { .. }

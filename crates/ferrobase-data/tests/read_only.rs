@@ -57,6 +57,11 @@ fn code<T, E>(result: Result<T, E>, of: impl Fn(&E) -> String) -> String {
     result.map_or_else(|error| of(&error), |_| "ok".to_string())
 }
 
+/// The `also` step of a write: a raw update of the notes.
+fn also_write(tx: &rusqlite::Transaction<'_>) -> Result<(), WriteError> {
+    tx.execute("UPDATE demo_notes SET title = 'also'", []).map(drop).map_err(|error| WriteError::Storage(error.to_string()))
+}
+
 fn debug<E: std::fmt::Debug>(error: &E) -> String {
     format!("{error:?}")
 }
@@ -74,6 +79,11 @@ fn write_each(db: &Database, tag: &str) -> Vec<(&'static str, String)> {
     let demo = PackageName::parse("demo").unwrap();
     vec![
         ("write", code(db.write_as(&Authority::Full, insert(&format!("{tag}-w"))), write_code)),
+        // A batch with no op whose `also` step writes (`Database::write_checked_also`) is a write too.
+        (
+            "write_also",
+            code(db.write_checked_also(&Authority::Full, origin(), (Vec::new(), Vec::new()), (None, None), also_write), write_code),
+        ),
         ("system", code(db.system_write(insert(&format!("{tag}-s")), |_| Ok(())), write_code)),
         ("kv", code(db.kv(kv_set(tag), None), |e| e.code.to_string())),
         ("enqueue", code(db.enqueue_job(&origin(), job, None), |e| e.code.to_string())),
@@ -90,7 +100,7 @@ fn write_each(db: &Database, tag: &str) -> Vec<(&'static str, String)> {
 }
 
 fn all_ok() -> Vec<(&'static str, String)> {
-    let mut ok: Vec<(&'static str, String)> = ["write", "system", "kv", "enqueue", "jobs", "code", "cron", "sql", "watch"]
+    let mut ok: Vec<(&'static str, String)> = ["write", "write_also", "system", "kv", "enqueue", "jobs", "code", "cron", "sql", "watch"]
         .into_iter()
         .map(|kind| (kind, "ok".to_string()))
         .collect();
@@ -101,7 +111,7 @@ fn all_ok() -> Vec<(&'static str, String)> {
 
 fn all_refused() -> Vec<(&'static str, String)> {
     let mut refused: Vec<(&'static str, String)> =
-        ["write", "system", "kv", "enqueue", "jobs", "code", "cron", "sql", "watch", "store_refusal"]
+        ["write", "write_also", "system", "kv", "enqueue", "jobs", "code", "cron", "sql", "watch", "store_refusal"]
             .into_iter()
             .map(|kind| (kind, "read_only".to_string()))
             .collect();
