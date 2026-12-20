@@ -385,12 +385,14 @@ impl PackageData {
 
     /// [`PackageData::batch`] and the statements `also` of the package on its own tables, in one transaction (fix round 2
     /// of Task 7 of plan dav-2): the ops run as the handle's authority (the rules, the guards and the hooks of a client
-    /// write), then `also` runs in the scope of the package (its private tables, its own collections and those of its
-    /// peers, static SQL with bound values), then the commit. All of it commits or none of it.
+    /// write), then `also` runs in the scope of the package, which holds it to the package's own private tables (no
+    /// collection: a raw statement on one would skip the rules and the hooks of the write; static SQL with bound values),
+    /// then the commit. All of it commits or none of it.
     ///
     /// `also` answers `Ok(value)` to commit, or `Err(reason)` to refuse: the whole write then rolls back, and the reason
     /// comes back as `Ok(Err(reason))`. A statement that fails or that the scope refuses rolls the write back too, and is
-    /// the error of the call (`Storage`; a refusal of the scope names `package_scope`).
+    /// the error of the call (`Storage`; a refusal of the scope names `package_scope`). A refusal of the scope wins over a
+    /// reason that `also` gave after it ignored the refused statement.
     ///
     /// # Errors
     /// Each refusal of ruling 7 (as [`PackageData::batch`]); `Storage` for a failure or a refusal of `also`.
@@ -419,6 +421,8 @@ impl PackageData {
         );
         match answer {
             Ok((written, value)) => Ok(Ok((written.records, value))),
+            // The refusal of the scope is the first refusal: the reason of the step comes after it.
+            Err(error @ WriteError::PackageScope(_)) => Err(write_error(error)),
             Err(error) => match refused_rx.try_recv() {
                 Ok(reason) => Ok(Err(reason)),
                 Err(_) => Err(write_error(error)),

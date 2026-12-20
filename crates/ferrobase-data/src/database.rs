@@ -7504,7 +7504,8 @@ impl Database {
 
     /// [`Database::write_checked`] with `also`, which runs on the same transaction after the ops and the `beforeCommit`
     /// hooks, before the commit: its statements commit with the ops or not at all. An error of `also` rolls the whole
-    /// batch back and is the error of the write. The caller gives `also` its scope (a Rust package: `PackageDb::scoped`).
+    /// batch back and is the error of the write. `also` itself has no scope and no rule: it runs as the writer, so each
+    /// caller must give it a scope (a Rust package: `PackageDb::scoped`, which holds it to the package's private tables).
     /// When only `also` changed a table (the ops had no net change), the transaction commits with no new number.
     ///
     /// # Errors

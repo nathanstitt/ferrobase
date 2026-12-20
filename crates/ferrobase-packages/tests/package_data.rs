@@ -695,12 +695,32 @@ fn p12_the_private_statements_are_in_the_scope_of_the_package() {
         ("another package's private table", statement("INSERT INTO _other_notes (id, note) VALUES ('x', 'x')")),
         ("a core table", statement("DELETE FROM _meta WHERE key = 'none'")),
         ("a collection of another package", statement("DELETE FROM other_things WHERE id = 'none'")),
+        // Fix round 3, M1: the step reaches the package's private tables only. A raw write of a collection would skip the
+        // rules and the hooks of the user write, also for the package's own collections and the collections of the core.
+        ("the package's own collection", statement("UPDATE crm_deals SET title = 'raw' WHERE id = 'none'")),
+        ("a collection of the core", statement("DELETE FROM users WHERE id = 'none'")),
     ];
     for (case, job) in cases {
         let refused = data.batch_also(vec![retitle("d-alice", case)], job);
         assert!(matches!(&refused, Err(DataError::Storage(message)) if message.contains("package_scope")), "{case}: {refused:?}");
         assert_eq!(deal_title(&fx, "d-alice"), Some(text("d-alice")), "{case}: the row write rolled back");
     }
+}
+
+/// Fix round 3, M2: a step that ignores the error of a refused statement and then refuses with its own reason gets the
+/// refusal of the scope, not its reason: the first refusal wins. The write rolls back.
+#[test]
+fn p13_a_refusal_of_the_scope_wins_over_the_reason_of_the_step() {
+    let fx = open();
+    let cx = notes_context(&fx);
+    let data = cx.as_user(alice()).unwrap();
+    let hiding = |tx: &rusqlite::Transaction<'_>| -> Result<Result<(), String>, WriteError> {
+        let _ignored = tx.execute("INSERT INTO _other_notes (id, note) VALUES ('x', 'x')", []);
+        Ok(Err("a reason of the step".to_string()))
+    };
+    let refused = data.batch_also(vec![retitle("d-alice", "hidden")], hiding);
+    assert!(matches!(&refused, Err(DataError::Storage(message)) if message.contains("package_scope")), "{refused:?}");
+    assert_eq!(deal_title(&fx, "d-alice"), Some(text("d-alice")));
 }
 
 #[test]
