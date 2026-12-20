@@ -3,11 +3,15 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
+use std::time::Duration;
+
+use ferrobase_data::read_only::PastLimit;
 use ferrobase_js::EngineCounts;
+use ferrobase_sync::time::Timer;
 use tower::ServiceExt as _;
 
 use super::{
@@ -110,6 +114,10 @@ pub struct OrgApp {
     watchers: Mutex<Vec<tokio::task::AbortHandle>>,
     /// The close of the org, after its start.
     close: Mutex<Option<CloseTask>>,
+    /// True from the mark of the close: a snapshot copy that runs stops at its next step (the Task 6 ruling M4).
+    cancel_copies: Arc<AtomicBool>,
+    /// The same mark, for a wait (the seam `ShardSeams::hold_snapshots`).
+    copies_cancelled: tokio::sync::watch::Sender<bool>,
     /// The requests of [`HOLD_PATH_FOR_TESTS`] that wait, and their release.
     #[cfg(feature = "test-support")]
     held: tokio::sync::watch::Sender<usize>,
@@ -135,6 +143,8 @@ impl OrgApp {
             need_mb,
             watchers: Mutex::new(Vec::new()),
             close: Mutex::new(None),
+            cancel_copies: Arc::new(AtomicBool::new(false)),
+            copies_cancelled: tokio::sync::watch::Sender::new(false),
             #[cfg(feature = "test-support")]
             held: tokio::sync::watch::Sender::new(0),
             #[cfg(feature = "test-support")]
@@ -186,14 +196,19 @@ impl OrgApp {
             }
             began
         });
-        began.then_some(InFlight(&self.flight))
+        // `then`, not `then_some`: an `InFlight` made for a refused request would end a request of another caller at its
+        // drop.
+        began.then(|| InFlight(&self.flight))
     }
 
     /// The answer of a request after the mark of the close: 503, `Retry-After: 1`, the code `closing`.
     fn closing_answer(&self) -> axum::response::Response {
         use axum::response::IntoResponse as _;
         let body = ErrorAnswer {
-            error: ErrorBody { code: "closing".to_string(), message: format!("the org {} closes; send the request again", self.name) },
+            error: ErrorBody {
+                code: ShardCode::Closing.as_str().to_string(),
+                message: format!("the org {} closes; send the request again", self.name),
+            },
         };
         (axum::http::StatusCode::SERVICE_UNAVAILABLE, [(axum::http::header::RETRY_AFTER, "1")], axum::Json(body)).into_response()
     }
@@ -296,6 +311,14 @@ impl OrgApp {
     /// Marks the org closing (step 1 of ruling 13): each request from now on gets 503.
     pub(super) fn mark_closing(&self) {
         self.flight.send_modify(|flight| flight.closing = true);
+        // A snapshot copy that runs stops at its next step: the close must not wait for it (the Task 6 ruling M4).
+        self.cancel_copies.store(true, Ordering::SeqCst);
+        self.copies_cancelled.send_replace(true);
+    }
+
+    /// The cancel flag of the snapshot copies, and its watch.
+    pub(super) fn copy_cancel(&self) -> (Arc<AtomicBool>, tokio::sync::watch::Receiver<bool>) {
+        (Arc::clone(&self.cancel_copies), self.copies_cancelled.subscribe())
     }
 
     /// The flight of the requests of the org, to wait for their end.
@@ -309,17 +332,14 @@ impl OrgApp {
     }
 
     /// Turns the read-only mode on or off, one enter or leave of the org at a time (ruling 14). An enter waits for the
-    /// writes in progress and runs the hooks of the app up to `limit`; it gives the sequence number of the last commit.
+    /// writes in progress and runs the hooks of the app up to `limit` on `timer`, from the moment it holds the lock of the
+    /// mode; it gives the sequence number of the last commit.
     ///
     /// # Errors
     ///
-    /// `not_open` after the close started; `read_only_failed` when the writer stopped or the hooks did not end before
+    /// `not_open` after the close started; `read_only_failed` when the writer stopped or the hooks did not end in
     /// `limit` (the mode is then as it was before).
-    pub(super) async fn set_read_only(
-        &self,
-        on: bool,
-        limit: ferrobase_data::read_only::BoxFuture<'static, ()>,
-    ) -> Result<Option<u64>, ShardError> {
+    pub(super) async fn set_read_only(&self, on: bool, timer: &dyn Timer, limit: Duration) -> Result<Option<u64>, ShardError> {
         let mut mode = self.mode.lock().await;
         // The mark of the close comes before the close takes this lock: a leave after it would let writes pass during
         // the drain.
@@ -331,23 +351,29 @@ impl OrgApp {
             *mode = None;
             return Ok(None);
         }
-        let seq = self.enter(&mut mode, limit).await?;
+        let seq = self.enter(&mut mode, timer.sleep(limit), PastLimit::Fail).await?;
         Ok(Some(seq))
     }
 
-    /// The enter of the close (step 2 of ruling 13), after the mark of the close.
+    /// The enter of the close (step 2 of ruling 13), after the mark of the close. Hooks that pass `limit` are dropped and
+    /// the mode turns on all the same (the Task 6 ruling K0): the drain runs with the mode on.
     ///
     /// # Errors
     ///
-    /// `read_only_failed`, as [`OrgApp::set_read_only`].
-    pub(super) async fn enter_for_close(&self, limit: ferrobase_data::read_only::BoxFuture<'static, ()>) -> Result<u64, ShardError> {
+    /// `read_only_failed` when the writer stopped.
+    pub(super) async fn enter_for_close(&self, timer: &dyn Timer, limit: Duration) -> Result<u64, ShardError> {
         let mut mode = self.mode.lock().await;
-        self.enter(&mut mode, limit).await
+        self.enter(&mut mode, timer.sleep(limit), PastLimit::TurnOn).await
     }
 
     /// The enter, with the lock of the mode held.
-    async fn enter(&self, mode: &mut Option<u64>, limit: ferrobase_data::read_only::BoxFuture<'static, ()>) -> Result<u64, ShardError> {
-        match self.read_only.enter_within(limit).await {
+    async fn enter(
+        &self,
+        mode: &mut Option<u64>,
+        limit: ferrobase_data::read_only::BoxFuture<'static, ()>,
+        past_limit: PastLimit,
+    ) -> Result<u64, ShardError> {
+        match self.read_only.enter_within(limit, past_limit).await {
             Ok(seq) => {
                 *mode = Some(seq);
                 Ok(seq)

@@ -259,35 +259,53 @@ async fn close_drains_in_flight_requests() {
     stop(&shard).await;
 }
 
-/// C2 (ruling 13): the sync socket of the closed org gets 1012 ("service restart"); the socket of the other org answers
-/// a `ping` after it, and its HTTP requests still pass.
+/// A sync socket of [`USER`] on the router of `app`, served on a loopback listener of port 0.
+async fn socket_of(app: &OrgApp, org: &Org) -> Client {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let router = app.router();
+    ferrobase_log::spawn(async move {
+        let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
+    });
+    let token = org.token().await;
+    let (client, ready) = Client::connect_with_token_resuming(port, &token, None).await;
+    assert_eq!(ready["t"], "ready", "{}: {ready}", org.name);
+    client
+}
+
+/// The close code of `client`, after the frames that came before the close (the commits of earlier writes).
+async fn close_code_after_frames(client: &mut Client) -> Option<u16> {
+    loop {
+        if let Err(code) = client.next_or_close().await {
+            return code;
+        }
+    }
+}
+
+/// C2 (ruling 13), in both directions: the sync socket of the closed org gets 1012 ("service restart"); the socket of
+/// the other org answers a `ping` after it, and its HTTP requests still pass. First acme closes while beta stays, then
+/// acme opens again and beta closes while acme stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn close_sends_1012_and_other_orgs_stay() {
+    assert_eq!(ferrobase_sync::server::CLOSE_SERVICE_RESTART, 1012);
     let (shard, _clock) = shard();
     let (acme, beta) = (Org::new("acme"), Org::new("beta"));
-    let mut sockets = Vec::new();
-    for org in [&acme, &beta] {
-        let app = open(&shard, org).await;
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let router = app.router();
-        ferrobase_log::spawn(async move {
-            let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
-        });
-        let token = org.token().await;
-        let (client, ready) = Client::connect_with_token_resuming(port, &token, None).await;
-        assert_eq!(ready["t"], "ready", "{}: {ready}", org.name);
-        sockets.push(client);
-    }
-    let mut beta_socket = sockets.pop().unwrap();
-    let mut acme_socket = sockets.pop().unwrap();
+    let acme_app = open(&shard, &acme).await;
+    let beta_app = open(&shard, &beta).await;
+    let mut acme_socket = socket_of(&acme_app, &acme).await;
+    let mut beta_socket = socket_of(&beta_app, &beta).await;
     guarded("the close", shard.close(&acme.org(), Duration::from_secs(10))).await.unwrap();
-    assert_eq!(acme_socket.close_code().await, Some(ferrobase_sync::server::CLOSE_SERVICE_RESTART));
-    assert_eq!(ferrobase_sync::server::CLOSE_SERVICE_RESTART, 1012);
-    assert_eq!(beta_socket.next_ping().await, json!({"t": "pong"}), "the socket of the other org stays");
-    let beta_app = shard.app(&beta.org()).unwrap();
-    assert_eq!(serve(&beta_app, read_request()).await.status, 200, "the requests of the other org pass");
-    assert_eq!(write_note(&beta_app, "beta-after").await.status, 200, "the other org takes writes");
+    assert_eq!(close_code_after_frames(&mut acme_socket).await, Some(1012), "acme");
+    assert_eq!(beta_socket.next_ping().await, json!({"t": "pong"}), "the socket of beta stays");
+    assert_eq!(serve(&beta_app, read_request()).await.status, 200, "the requests of beta pass");
+    assert_eq!(write_note(&beta_app, "beta-after").await.status, 200, "beta takes writes");
+    let acme_app = open(&shard, &acme).await;
+    let mut acme_socket = socket_of(&acme_app, &acme).await;
+    guarded("the close", shard.close(&beta.org(), Duration::from_secs(10))).await.unwrap();
+    assert_eq!(close_code_after_frames(&mut beta_socket).await, Some(1012), "beta");
+    assert_eq!(acme_socket.next_ping().await, json!({"t": "pong"}), "the socket of acme stays");
+    assert_eq!(serve(&acme_app, read_request()).await.status, 200, "the requests of acme pass");
+    assert_eq!(write_note(&acme_app, "acme-after").await.status, 200, "acme takes writes");
     stop(&shard).await;
 }
 
@@ -308,6 +326,13 @@ async fn requests_during_close_get_503_retry_after_1() {
     let states: Vec<(String, Value)> = shard.orgs().into_iter().map(|org| (org.org, serde_json::to_value(org.state).unwrap())).collect();
     assert_eq!(states, [("acme".to_string(), json!("closing")), ("beta".to_string(), json!("open"))]);
     assert_eq!(serve(&beta_app, read_request()).await.status, 200, "the other org answers");
+    // The review I4: the read-only mode and the snapshot of a closing org are `not_open`.
+    let target = private_dir();
+    for (path, body) in [("/org/read-only", json!({"on": false})), ("/org/snapshot", json!({"dir": target.path()}))] {
+        let answer = config(&shard, path, Some("acme"), &body).await;
+        assert_eq!((answer.status, answer.code()), (404, "not_open"), "{path}: {answer:?}");
+    }
+    assert!(app.read_only().unwrap().is_on(), "the closing org stays read-only");
     app.release_request_for_tests();
     guarded("the held request", held).await.unwrap();
     guarded("the close", closing).await.unwrap().unwrap();
@@ -372,15 +397,16 @@ async fn snapshot_needs_read_only() {
         assert_eq!(write_note(&app, name).await.status, 200);
     }
     std::fs::write(acme.data.path().join("secret.key.new"), "a key of a rotation").unwrap();
-    let target = tempfile::Builder::new().tempdir_in(acme.data.path()).unwrap();
-    std::fs::set_permissions(target.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    // A stray file of the directory of the databases is not a database of the org (the review M6).
+    std::fs::write(acme.data.path().join("db/stray.sqlite"), "").unwrap();
+    let target = private_dir();
     let body = json!({"dir": target.path()});
     let refused = config(&shard, "/org/snapshot", Some("acme"), &body).await;
     assert_eq!((refused.status, refused.code()), (409, "not_read_only"), "{refused:?}");
     assert!(names_in(target.path()).is_empty(), "a refused snapshot writes nothing");
     let entered = config(&shard, "/org/read-only", Some("acme"), &json!({"on": true})).await;
     assert_eq!(entered.status, 200, "{entered:?}");
-    let open_dir = tempfile::Builder::new().tempdir_in(acme.data.path()).unwrap();
+    let open_dir = private_dir();
     std::fs::set_permissions(open_dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     let full = private_dir();
     std::fs::write(full.path().join("file"), "").unwrap();
@@ -410,6 +436,151 @@ async fn snapshot_needs_read_only() {
     let logs = ferrobase_data::connection::open_with_flags(target.path().join("logs.sqlite"), read_only).unwrap();
     let integrity: String = logs.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
     assert_eq!(integrity, "ok", "the copy of the log database opens");
+    stop(&shard).await;
+}
+
+/// Opens `org` in a new shard and turns its read-only mode on.
+async fn read_only_org(seams: ShardSeams) -> (Arc<Shard>, Org, Arc<OrgApp>) {
+    let (shard, _clock) = shard_with(seams);
+    let acme = Org::new("acme");
+    let app = open(&shard, &acme).await;
+    let entered = config(&shard, "/org/read-only", Some("acme"), &json!({"on": true})).await;
+    assert_eq!(entered.status, 200, "{entered:?}");
+    (shard, acme, app)
+}
+
+/// A snapshot into `dir` of the org `acme`.
+async fn snapshot_into(shard: &Arc<Shard>, dir: &Path) -> Answer {
+    config(shard, "/org/snapshot", Some("acme"), &json!({"dir": dir})).await
+}
+
+/// The review I4: a snapshot directory that is a link to a good directory is refused. The twin: the target of the link
+/// itself. Mutation: no `O_NOFOLLOW` → the link is copied into.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_dir_that_is_a_link_is_refused() {
+    let (shard, _acme, _app) = read_only_org(ShardSeams::default()).await;
+    let (target, links) = (private_dir(), private_dir());
+    let link = links.path().join("link");
+    std::os::unix::fs::symlink(target.path(), &link).unwrap();
+    let refused = snapshot_into(&shard, &link).await;
+    assert_eq!((refused.status, refused.code()), (400, "invalid_request"), "{refused:?}");
+    assert!(names_in(target.path()).is_empty(), "nothing is written through the link");
+    assert_eq!(snapshot_into(&shard, target.path()).await.status, 200, "the twin: the target itself");
+    stop(&shard).await;
+}
+
+/// The review I4: a snapshot "directory" that is a file (of mode 0700) is refused as not a directory. The twin is the
+/// good directory of `a_snapshot_dir_that_is_a_link_is_refused`. Mutation: no `O_DIRECTORY` → the refusal comes later,
+/// with another text.
+///
+/// Not tested here: a directory of another user (a test runs as one user and cannot make a file of another uid without
+/// root), and a directory on another file system (a test has no second file system that it may use). Each check is one
+/// comparison of the `fstat` of the directory (`check_snapshot_dir`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_dir_that_is_a_file_is_refused() {
+    let (shard, _acme, _app) = read_only_org(ShardSeams::default()).await;
+    let parent = private_dir();
+    let file = parent.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let refused = snapshot_into(&shard, &file).await;
+    assert_eq!((refused.status, refused.code()), (400, "invalid_request"), "{refused:?}");
+    let message = refused.body["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("cannot be read as a directory that is not a link"), "{message}");
+    stop(&shard).await;
+}
+
+/// The review I3 (ruling): a snapshot directory in the data directory of the org itself, or of another open org, is
+/// refused. The twin: a private directory outside each data directory (C5). Mutation: no check of the data
+/// directories → the copy lands in the data directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_dir_in_a_data_dir_is_refused() {
+    let (shard, acme, _app) = read_only_org(ShardSeams::default()).await;
+    let beta = Org::new("beta");
+    open(&shard, &beta).await;
+    for (what, org) in [("its own data directory", &acme), ("the data directory of another org", &beta)] {
+        let inside = tempfile::Builder::new().tempdir_in(org.data.path()).unwrap();
+        std::fs::set_permissions(inside.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let refused = snapshot_into(&shard, inside.path()).await;
+        assert_eq!((refused.status, refused.code()), (400, "invalid_request"), "{what}: {refused:?}");
+        assert!(names_in(inside.path()).is_empty(), "{what}: nothing is written");
+    }
+    stop(&shard).await;
+}
+
+/// The Task 6 ruling M4: the close of an org cancels a snapshot copy that runs, and the snapshot answers `closing`; the
+/// close does not wait for the copy. The twin: C5, where no close comes. Mutation: the mark of the close does not set
+/// the cancel flag of the copy → the snapshot answers 200.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_cancels_a_running_snapshot() {
+    let (shard, acme, _app) = read_only_org(ShardSeams { hold_snapshots: true, ..ShardSeams::default() }).await;
+    let target = private_dir();
+    let copying = {
+        let (shard, dir) = (Arc::clone(&shard), target.path().to_path_buf());
+        ferrobase_log::spawn(async move { snapshot_into(&shard, &dir).await })
+    };
+    guarded("the hold of the snapshot", shard.snapshots_held_for_tests(1)).await;
+    guarded("the close", shard.close(&acme.org(), Duration::from_secs(10))).await.unwrap();
+    let cancelled = guarded("the snapshot", copying).await.unwrap();
+    assert_eq!((cancelled.status, cancelled.code()), (503, "closing"), "{cancelled:?}");
+    stop(&shard).await;
+}
+
+/// The Task 6 ruling M1: a close of an org whose boot runs awaits the boot, then closes the org. Mutation: the close
+/// reads only the open slots → `not_open` at once, and the org stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_of_a_booting_org_closes_it_after_the_boot() {
+    let (shard, _clock) = shard_with(ShardSeams { hold_boots: true, ..ShardSeams::default() });
+    let acme = Org::new("acme");
+    let opening = {
+        let (shard, request) = (Arc::clone(&shard), acme.request());
+        ferrobase_log::spawn(async move { shard.open(request).await })
+    };
+    guarded("the hold of the boot", shard.boots_held_for_tests(1)).await;
+    let org = acme.org();
+    let closing = shard.close(&org, Duration::from_secs(10));
+    tokio::pin!(closing);
+    assert!(poll_once(&mut closing).await.is_pending(), "the close waits for the boot");
+    shard.release_boot_for_tests();
+    guarded("the open", opening).await.unwrap().unwrap();
+    guarded("the close", closing).await.unwrap();
+    assert!(shard.orgs().is_empty(), "the org closed after its boot");
+    stop(&shard).await;
+}
+
+/// The Task 6 ruling K0: a close whose hooks pass their limit turns the mode on all the same, and drains with writes
+/// refused. The twin: `/org/read-only` with the same hook fails and leaves the mode off
+/// (`a_hook_past_its_limit_fails_the_enter_and_the_mode_stays_off`). Mutation: the close fails its enter as
+/// `/org/read-only` does → a write during the drain passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_past_the_hook_limit_drains_with_the_mode_on() {
+    let (shard, clock) = shard();
+    let acme = Org::new("acme");
+    let app = open(&shard, &acme).await;
+    let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    app.read_only().unwrap().on_enter(Box::new(move || {
+        let _ = called.send(());
+        Box::pin(std::future::pending())
+    }));
+    let held = hold_request(&app, 1).await;
+    let closing = {
+        let (shard, org) = (Arc::clone(&shard), acme.org());
+        ferrobase_log::spawn(async move { shard.close(&org, Duration::from_secs(10)).await })
+    };
+    guarded("the hook", calls.recv()).await.unwrap();
+    guarded("the wait of the limit", clock.sleeping(1)).await;
+    clock.advance(ferrobase::shard::READ_ONLY_HOOKS_LIMIT);
+    // The next wait on the clock is the drain, which comes after the enter.
+    guarded("the wait of the drain", clock.sleeping(1)).await;
+    assert!(app.read_only().unwrap().is_on(), "the mode is on during the drain");
+    // The router of the org, past the closing mark of `OrgApp::serve`: the write meets the writer itself.
+    let body = json!({ "id": test_id("during-drain"), "owner": test_id(USER) });
+    let response = app.router().oneshot(json_request("POST", "/api/notes/ro/note", &[], Some(&body))).await.unwrap();
+    let refused = answer_of(response).await;
+    assert_eq!((refused.status, refused.code()), (503, "read_only"), "{refused:?}");
+    app.release_request_for_tests();
+    guarded("the held request", held).await.unwrap();
+    guarded("the close", closing).await.unwrap().unwrap();
     stop(&shard).await;
 }
 
@@ -443,11 +614,17 @@ async fn a_hook_past_its_limit_fails_the_enter_and_the_mode_stays_off() {
     let (shard, clock) = shard();
     let acme = Org::new("acme");
     let app = open(&shard, &acme).await;
-    app.read_only().unwrap().on_enter(Box::new(|| Box::pin(std::future::pending())));
+    // The hook tells each run: the limit sleeps from before the hold, so the test waits for the hook, not for the sleep.
+    let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    app.read_only().unwrap().on_enter(Box::new(move || {
+        let _ = called.send(());
+        Box::pin(std::future::pending())
+    }));
     let entering = {
         let shard = Arc::clone(&shard);
         ferrobase_log::spawn(async move { config(&shard, "/org/read-only", Some("acme"), &json!({"on": true})).await })
     };
+    guarded("the hook", calls.recv()).await.unwrap();
     guarded("the wait of the limit", clock.sleeping(1)).await;
     assert!(app.read_only().unwrap().is_held(), "the hooks run with the hold");
     clock.advance(ferrobase::shard::READ_ONLY_HOOKS_LIMIT);
@@ -461,6 +638,7 @@ async fn a_hook_past_its_limit_fails_the_enter_and_the_mode_stays_off() {
         let shard = Arc::clone(&shard);
         ferrobase_log::spawn(async move { shard.stop().await })
     };
+    guarded("the hook of the close", calls.recv()).await.unwrap();
     guarded("the wait of the limit of the close", clock.sleeping(1)).await;
     clock.advance(ferrobase::shard::READ_ONLY_HOOKS_LIMIT);
     guarded("the stop", stopping).await.unwrap().unwrap();
@@ -506,6 +684,60 @@ async fn enters_and_leaves_of_one_org_run_one_at_a_time() {
     stop(&shard).await;
 }
 
+/// The review I4: a request of the read-only mode or of a snapshot is `not_open` after the mark of a close, in both
+/// layers. (a) A leave and a snapshot that passed the slot check before the mark, and wait for the lock of the mode
+/// behind an enter whose hook runs, are `not_open` when they get the lock. Mutation: no closing check under the lock of
+/// the mode (`OrgApp::set_read_only`, `OrgApp::with_read_only`) → the leave is `Ok` and the snapshot is `closing`. (b) A
+/// new enter after the mark is `not_open` at once, and does not wait for the lock. Mutation: the slot check lets a
+/// closing org pass (`Shard::open_app`) → the enter waits for the lock. The twin: a leave behind an enter with no close
+/// is `Ok` (`enters_and_leaves_of_one_org_run_one_at_a_time`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mode_requests_after_the_mark_of_a_close_are_not_open() {
+    let (shard, _clock) = shard();
+    let acme = Org::new("acme");
+    let app = open(&shard, &acme).await;
+    let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let hook_gate = Arc::clone(&gate);
+    app.read_only().unwrap().on_enter(Box::new(move || {
+        let (called, gate) = (called.clone(), Arc::clone(&hook_gate));
+        Box::pin(async move {
+            let _ = called.send(());
+            if let Ok(permit) = gate.acquire().await {
+                permit.forget();
+            }
+        })
+    }));
+    let org = acme.org();
+    let entering = {
+        let (shard, org) = (Arc::clone(&shard), org.clone());
+        ferrobase_log::spawn(async move { shard.set_read_only(&org, true).await })
+    };
+    guarded("the hook", calls.recv()).await.unwrap();
+    let target = private_dir();
+    let leaving = shard.set_read_only(&org, false);
+    let copying = shard.snapshot(&org, target.path());
+    tokio::pin!(leaving, copying);
+    assert!(poll_once(&mut leaving).await.is_pending(), "the leave waits for the lock of the mode");
+    assert!(poll_once(&mut copying).await.is_pending(), "the snapshot waits for the lock of the mode");
+    let closing = shard.close(&org, Duration::from_secs(10));
+    tokio::pin!(closing);
+    assert!(poll_once(&mut closing).await.is_pending(), "the close waits for the lock of the mode");
+    assert!(app.is_closing(), "the first poll of the close marks the org");
+    let late = shard.set_read_only(&org, true);
+    tokio::pin!(late);
+    let late = poll_once(&mut late).await.map(|entered| entered.map_err(|error| error.code));
+    assert_eq!(late, Poll::Ready(Err(ShardCode::NotOpen)), "a new enter after the mark");
+    // One permit for the enter that runs, one for the enter of the close.
+    gate.add_permits(2);
+    assert!(guarded("the enter", entering).await.unwrap().unwrap().is_some());
+    assert_eq!(guarded("the leave", leaving).await.map_err(|error| error.code), Err(ShardCode::NotOpen));
+    assert_eq!(guarded("the snapshot", copying).await.err().map(|error| error.code), Some(ShardCode::NotOpen));
+    assert!(names_in(target.path()).is_empty(), "the refused snapshot writes nothing");
+    guarded("the close", closing).await.unwrap();
+    stop(&shard).await;
+}
+
 /// A carried item of Tasks 1 and 5: the shard watches the writer of each org. When the writer of an org dies, the shard
 /// fails as after a failed stop (ruling 10): `failed` resolves, and its stop closes the other org. The twin: the close
 /// of an org in order does not fail the shard.
@@ -528,7 +760,9 @@ async fn a_dead_writer_fails_the_shard() {
 }
 
 /// A carried item of Task 5: the stop waits for a boot that runs for up to the drain of the stop on the clock, then
-/// closes the orgs. The boot that ends later closes its own instance, and its open answers `stopping`.
+/// closes the orgs. The boot that ends later closes its own instance, and its open answers `stopping`. The review M2: a
+/// boot that did not end in the wait makes the stop fail (exit 70), since the process may end before that close.
+/// Mutation: the late boot is not counted → the stop is `Ok`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_stop_bounds_its_wait_for_a_boot() {
     let (shard, clock) = shard_with(ShardSeams { hold_boots: true, ..ShardSeams::default() });
@@ -544,7 +778,8 @@ async fn the_stop_bounds_its_wait_for_a_boot() {
     };
     guarded("the wait of the stop", clock.sleeping(1)).await;
     clock.advance(Duration::from_millis(ferrobase::shard::protocol::DEFAULT_DRAIN_MS));
-    guarded("the stop", stopping).await.unwrap().unwrap();
+    let stopped = guarded("the stop", stopping).await.unwrap();
+    assert_eq!(stopped.map_err(|error| error.code), Err(ShardCode::StopFailed));
     shard.release_boot_for_tests();
     let opened = guarded("the open", opening).await.unwrap();
     assert_eq!(opened.map_err(|error| error.code), Err(ShardCode::Stopping));
@@ -579,6 +814,16 @@ impl Lines {
     fn text(&self) -> String {
         self.0.0.lock().unwrap_or_else(PoisonError::into_inner).join("\n")
     }
+
+    /// Waits for a line that holds each of `needles`; the wait ends at `HANG_GUARD` with a failure.
+    fn wait_for(&self, needles: &[&str]) {
+        let (list, changed) = &*self.0;
+        let list = list.lock().unwrap_or_else(PoisonError::into_inner);
+        let (list, timeout) = changed
+            .wait_timeout_while(list, HANG_GUARD, |list| !list.iter().any(|line| needles.iter().all(|needle| line.contains(needle))))
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(!timeout.timed_out(), "no line with {needles:?} in the stderr of the shard:\n{}", list.join("\n"));
+    }
 }
 
 /// A shard in a child process.
@@ -592,6 +837,11 @@ struct ShardChild {
 impl ShardChild {
     /// Starts `ferrobase shard` with the environment `env` and waits for its ready line.
     fn start(env: &[(&str, &str)]) -> ShardChild {
+        ShardChild::start_with(env, &[])
+    }
+
+    /// Starts `ferrobase shard` with the environment `env` and the arguments `more`, and waits for its ready line.
+    fn start_with(env: &[(&str, &str)], more: &[&str]) -> ShardChild {
         let sockets = private_dir();
         let paths = ["config.sock", "http.sock", "listen.sock"].map(|name| sockets.path().join(name));
         let mut args = vec!["shard".to_string()];
@@ -599,6 +849,7 @@ impl ShardChild {
             args.push((*flag).to_string());
             args.push(path.to_str().unwrap().to_string());
         }
+        args.extend(more.iter().map(|arg| (*arg).to_string()));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut command = ferrobase(&args);
         command.envs(env.iter().copied());
@@ -670,6 +921,33 @@ fn a_failed_stop_ends_the_shard_with_70() {
     }
     let (status, answer) = shard.request("/shard/close", &json!({"org": "acme"}));
     assert_eq!((status, answer["error"]["code"].as_str()), (500, Some("stop_failed")), "{answer}");
+    let exit = shard.wait();
+    assert_eq!(exit.code(), Some(70), "{}", shard.stderr.text());
+    assert_eq!(shard.stderr.count(&["event=\"org_stop_failed\"", "org=acme"]), 1, "{}", shard.stderr.text());
+    assert_eq!(shard.stderr.count(&["event=\"org_closed\"", "org=beta"]), 1, "the other org closed:\n{}", shard.stderr.text());
+}
+
+/// The review I2: a close that panics, whose caller went away, still quarantines its org and fails the shard: the
+/// shard closes its other org and exits 70 with no request that waits. The twin: C6's shard with no fault exits 0.
+/// A mutation that handles the panic only in the future of the caller leaves the shard open (it fails at the guard: a
+/// liveness property, ruling F6).
+#[test]
+fn a_panic_in_a_close_with_no_caller_ends_the_shard_with_70() {
+    let (acme, beta) = (Org::new("acme"), Org::new("beta"));
+    let mut shard = ShardChild::start_with(&[], &["--test-panic-close", "acme"]);
+    for org in [&acme, &beta] {
+        assert_eq!(shard.request("/shard/open", &org.body()), (200, json!({"opened": true})), "{}", shard.stderr.text());
+    }
+    let mut stream = UnixStream::connect(&shard.config).unwrap();
+    let body = json!({"org": "acme"}).to_string();
+    let head = format!(
+        "POST /shard/close HTTP/1.1\r\nhost: shard\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(body.as_bytes()).unwrap();
+    shard.stderr.wait_for(&["event=\"org_closing\"", "org=acme"]);
+    drop(stream);
     let exit = shard.wait();
     assert_eq!(exit.code(), Some(70), "{}", shard.stderr.text());
     assert_eq!(shard.stderr.count(&["event=\"org_stop_failed\"", "org=acme"]), 1, "{}", shard.stderr.text());

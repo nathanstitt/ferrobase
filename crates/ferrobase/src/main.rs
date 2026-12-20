@@ -383,6 +383,10 @@ enum Command {
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true, value_name = "ORG")]
         test_panic_boot: Option<String>,
+        /// Each close of the org of this name panics after its instance closed.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true, value_name = "ORG")]
+        test_panic_close: Option<String>,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -1736,11 +1740,18 @@ async fn run(
             test_kept_at_open,
             #[cfg(feature = "test-support")]
             test_panic_boot,
+            #[cfg(feature = "test-support")]
+            test_panic_close,
         } => {
             let Some(routes) = routes else { bail!("the shard started with no log routes") };
             #[cfg(feature = "test-support")]
-            let seams =
-                ferrobase::shard::ShardSeams { hold_boots: test_hold_boot, kept_at_open: test_kept_at_open, panic_boot: test_panic_boot };
+            let seams = ferrobase::shard::ShardSeams {
+                hold_boots: test_hold_boot,
+                kept_at_open: test_kept_at_open,
+                panic_boot: test_panic_boot,
+                panic_close: test_panic_close,
+                ..ferrobase::shard::ShardSeams::default()
+            };
             #[cfg(not(feature = "test-support"))]
             let seams = ferrobase::shard::ShardSeams::default();
             let args = ferrobase::shard::ShardArgs { config_socket, http_socket, listen_socket, set, seams };

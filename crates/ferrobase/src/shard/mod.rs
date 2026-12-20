@@ -195,6 +195,8 @@ pub enum ShardCode {
     ReadOnlyFailed,
     /// The copy of a snapshot failed.
     SnapshotFailed,
+    /// The close of the org started: a request of the org, or a snapshot that the close cancelled.
+    Closing,
 }
 
 impl ShardCode {
@@ -220,6 +222,7 @@ impl ShardCode {
             ShardCode::NotReadOnly => "not_read_only",
             ShardCode::ReadOnlyFailed => "read_only_failed",
             ShardCode::SnapshotFailed => "snapshot_failed",
+            ShardCode::Closing => "closing",
         }
     }
 
@@ -249,7 +252,7 @@ impl ShardCode {
             | ShardCode::InvalidConfig => 400,
             ShardCode::AlreadyOpen | ShardCode::DataDirLocked | ShardCode::NotReadOnly => 409,
             ShardCode::NotOpen => 404,
-            ShardCode::ShardFull | ShardCode::MemoryFull | ShardCode::Stopping => 503,
+            ShardCode::ShardFull | ShardCode::MemoryFull | ShardCode::Stopping | ShardCode::Closing => 503,
             ShardCode::OpenFailed | ShardCode::StopFailed | ShardCode::ReadOnlyFailed | ShardCode::SnapshotFailed => 500,
         }
     }
@@ -351,6 +354,13 @@ pub struct ShardSeams {
     /// Each boot of the org of this name panics after its line `org_boot`.
     #[cfg(feature = "test-support")]
     pub panic_boot: Option<String>,
+    /// Each close of the org of this name panics after its instance closed.
+    #[cfg(feature = "test-support")]
+    pub panic_close: Option<String>,
+    /// Each snapshot waits before its first copy until the close of its org marks it closing
+    /// ([`Shard::snapshots_held_for_tests`]).
+    #[cfg(feature = "test-support")]
+    pub hold_snapshots: bool,
 }
 
 /// The kept runtimes of one org that the total of the shard has counted. The total only grows: a kept runtime is never
@@ -392,6 +402,9 @@ struct Inner {
     /// The count of the boots that waited for their release.
     #[cfg(feature = "test-support")]
     boots_held: tokio::sync::watch::Sender<usize>,
+    /// The count of the snapshots that waited ([`ShardSeams::hold_snapshots`]).
+    #[cfg(feature = "test-support")]
+    snapshots_held: tokio::sync::watch::Sender<usize>,
 }
 
 /// The table of the orgs of a shard, its ceilings and its log. Its org table, counters and ceilings are fields of this
@@ -440,8 +453,18 @@ impl Shard {
                 held_boots: tokio::sync::Semaphore::new(0),
                 #[cfg(feature = "test-support")]
                 boots_held: tokio::sync::watch::Sender::new(0),
+                #[cfg(feature = "test-support")]
+                snapshots_held: tokio::sync::watch::Sender::new(0),
             }),
         }
+    }
+
+    /// Resolves when `count` snapshots have waited ([`ShardSeams::hold_snapshots`]).
+    #[cfg(feature = "test-support")]
+    pub async fn snapshots_held_for_tests(&self, count: usize) {
+        let mut held = self.inner.snapshots_held.subscribe();
+        // The sender lives as long as `self`.
+        let _ = held.wait_for(|held| *held >= count).await;
     }
 
     /// Lets one held boot go on ([`ShardSeams::hold_boots`]).
@@ -615,7 +638,7 @@ impl Shard {
     ///
     /// # Errors
     ///
-    /// `stop_failed` with each org whose stop did not end in order (ruling 10).
+    /// `stop_failed` with each org whose stop did not end in order (ruling 10), and when a boot did not end in the wait.
     pub async fn stop(&self) -> Result<(), ShardError> {
         let drain = std::time::Duration::from_millis(protocol::DEFAULT_DRAIN_MS);
         let boots: Vec<Boot> = {
@@ -624,12 +647,15 @@ impl Shard {
             table.opening.values().map(|opening| opening.boot.clone()).collect()
         };
         // An org whose boot ends now takes its slot: it closes below with the others. With no boot, no wait starts on the
-        // timer.
+        // timer. A boot that does not end in the drain closes its own org at its end, which the process may not wait
+        // for: the stop is then not in order (exit 70).
+        let mut failed = Vec::new();
         if !boots.is_empty() {
             tokio::select! {
                 _ = futures_util::future::join_all(boots) => {}
                 () = self.inner.timer.sleep(drain) => {
                     tracing::warn!(event = "boots_not_ended", "a boot did not end in the drain of the stop; it closes its own org at its end");
+                    failed.push("a boot did not end in the drain of the stop".to_string());
                 }
             }
         }
@@ -647,7 +673,6 @@ impl Shard {
                 .collect();
             apps.iter().map(|app| (app.name().clone(), Inner::start_close(&self.inner, app, drain))).collect()
         };
-        let mut failed = Vec::new();
         for (org, closed) in futures_util::future::join_all(closes.into_iter().map(|(org, close)| async move { (org, close.await) })).await
         {
             if let Err(error) = closed {

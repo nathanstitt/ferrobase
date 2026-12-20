@@ -55,6 +55,17 @@ struct Inner {
     hold: Mutex<Option<WriteHold>>,
 }
 
+/// What an enter of the read-only mode does when its hooks do not end before its limit
+/// (`Database::enter_read_only_within`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PastLimit {
+    /// The enter fails with `HooksLimit`, and the mode stays as it was (a request of the supervisor).
+    Fail,
+    /// The hooks that still run are dropped (their flush is lost) and the mode turns on (the close of an org: ruling 13
+    /// needs the mode on during the drain).
+    TurnOn,
+}
+
 /// The hold of an enter until its command reaches the writer: its drop releases the hold, unless the app was held
 /// before the enter (the mode stays as it was) or [`UndoHold::keep`] was called.
 pub(crate) struct UndoHold<'a> {

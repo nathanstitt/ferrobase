@@ -6025,18 +6025,26 @@ impl Database {
     /// [`WriterError::Stopped`] when the writer has stopped, and [`WriterError::Seq`] when the sequence number cannot be
     /// read (the mode is on then).
     pub async fn enter_read_only(&self) -> Result<u64, WriterError> {
-        self.enter_read_only_within(Box::pin(std::future::pending())).await
+        self.enter_read_only_within(Box::pin(std::future::pending()), crate::read_only::PastLimit::Fail).await
     }
 
-    /// [`Database::enter_read_only`], with `limit` as the end of the time of the hooks (plan 9-1, Task 6). An enter whose
-    /// hooks do not end before `limit`, that fails before its command reaches the writer, or whose future is dropped
-    /// before then, undoes its hold: the mode is then as it was before the enter (off, or on from an earlier enter). After
-    /// the command reaches the writer, the writer turns the mode on also when the caller is gone.
+    /// [`Database::enter_read_only`], with `limit` as the end of the time of the hooks (plan 9-1, Task 6). With
+    /// [`PastLimit::Fail`](crate::read_only::PastLimit::Fail), an enter whose hooks do not end before `limit` fails; with
+    /// [`PastLimit::TurnOn`](crate::read_only::PastLimit::TurnOn) (the close of an org), the hooks that still run are
+    /// dropped, their flush is lost (a line at `warn`), and the mode turns on. An enter that fails before its command
+    /// reaches the writer, or whose future is dropped before then, undoes its hold: the mode is then as it was before the
+    /// enter (off, or on from an earlier enter). After the command reaches the writer, the writer turns the mode on also
+    /// when the caller is gone.
     ///
     /// # Errors
     ///
-    /// As [`Database::enter_read_only`]; [`WriterError::HooksLimit`] when the hooks did not end before `limit`.
-    pub async fn enter_read_only_within(&self, limit: crate::read_only::BoxFuture<'static, ()>) -> Result<u64, WriterError> {
+    /// As [`Database::enter_read_only`]; [`WriterError::HooksLimit`] when the hooks did not end before `limit` with
+    /// `PastLimit::Fail`.
+    pub async fn enter_read_only_within(
+        &self,
+        limit: crate::read_only::BoxFuture<'static, ()>,
+        past_limit: crate::read_only::PastLimit,
+    ) -> Result<u64, WriterError> {
         self.not_on_writer()?;
         let undo = crate::read_only::UndoHold::hold(&self.read_only);
         {
@@ -6045,10 +6053,18 @@ impl Database {
             tokio::pin!(hooks);
             tokio::select! {
                 () = &mut hooks => {}
-                () = limit => {
-                    tracing::warn!(event = "read_only_hooks_limit", "the hooks of the read-only mode did not end in their limit; the enter fails");
-                    return Err(WriterError::HooksLimit);
-                }
+                () = limit => match past_limit {
+                    crate::read_only::PastLimit::Fail => {
+                        tracing::warn!(event = "read_only_hooks_limit", "the hooks of the read-only mode did not end in their limit; the enter fails");
+                        return Err(WriterError::HooksLimit);
+                    }
+                    crate::read_only::PastLimit::TurnOn => {
+                        tracing::warn!(
+                            event = "read_only_hooks_limit",
+                            "the hooks of the read-only mode did not end in their limit; their flush is lost and the mode turns on"
+                        );
+                    }
+                },
             }
         }
         let (reply, answer) = tokio::sync::oneshot::channel();

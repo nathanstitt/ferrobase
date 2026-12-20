@@ -138,16 +138,20 @@ impl ReadOnlyHandle {
         self.database.upgrade().map(|database| database.read_only())
     }
 
-    /// Turns the mode on as [`Instance::enter_read_only`], with `limit` as the end of the time of the hooks
-    /// (`Database::enter_read_only_within`).
+    /// Turns the mode on as [`Instance::enter_read_only`], with `limit` as the end of the time of the hooks and
+    /// `past_limit` as what happens after it (`Database::enter_read_only_within`).
     ///
     /// # Errors
     ///
     /// `Stopped` for a closed database or a writer that stopped; `HooksLimit` when the hooks did not end before `limit`
-    /// (the mode is then as it was before the enter); `Seq`.
-    pub async fn enter_within(&self, limit: ferrobase_data::read_only::BoxFuture<'static, ()>) -> Result<u64, ferrobase_data::WriterError> {
+    /// with `PastLimit::Fail` (the mode is then as it was before the enter); `Seq`.
+    pub async fn enter_within(
+        &self,
+        limit: ferrobase_data::read_only::BoxFuture<'static, ()>,
+        past_limit: ferrobase_data::read_only::PastLimit,
+    ) -> Result<u64, ferrobase_data::WriterError> {
         let Some(database) = self.database.upgrade() else { return Err(ferrobase_data::WriterError::Stopped) };
-        database.enter_read_only_within(limit).instrument(self.span.clone()).await
+        database.enter_read_only_within(limit, past_limit).instrument(self.span.clone()).await
     }
 
     /// Turns the mode off, as [`Instance::leave_read_only`]. Does nothing after the close.
