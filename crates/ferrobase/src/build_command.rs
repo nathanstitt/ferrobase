@@ -556,6 +556,8 @@ struct DataLoaded {
     manager_roles: Vec<String>,
     /// The public env values of the layers of the org ([`crate::public_env`]).
     public_env: ferrobase_build::BuildEnv,
+    /// The data directory, whose npm lock the inputs record.
+    data: PathBuf,
 }
 
 /// The app of `--data`: the app `app_dir` with the operator packages that `_packages` of the data directory names and the
@@ -596,7 +598,7 @@ async fn load_with_data(app_dir: &std::path::Path, out: &std::path::Path, data: 
     let rust = crate::rust_packages::available().map_err(|e| failure_of(&anyhow::Error::new(e), "app_invalid"))?;
     let app = App::load_in(app_dir, dir, &auth.manager_roles, rust, &operator).await.map_err(|e| failure_of(&e, "app_invalid"))?;
     let public_env = crate::public_env(&layers);
-    Ok((app, DataLoaded { _lock: lock, manager_roles: auth.manager_roles, public_env }))
+    Ok((app, DataLoaded { _lock: lock, manager_roles: auth.manager_roles, public_env, data: data.dir.clone() }))
 }
 
 /// The failure for an error of the data directory: the code of a [`crate::StartRefusal`] in its chain (such as
@@ -623,7 +625,9 @@ fn data_options(options: &mut BuildOptions, app: &App, loaded: &DataLoaded) -> R
     options.react_compiler = ferrobase_build::ReactCompiler::FromApp;
     options.env = loaded.public_env.clone();
     options.schema_version = Some(crate::backend::schema_version_of(app).map_err(|e| failure_of(&e, "app_invalid"))?);
-    let inputs = crate::seed_run::off_the_workers(|| crate::prebuilt_inputs::of_app(app, &loaded.manager_roles));
+    let beside =
+        crate::prebuilt_inputs::Beside { manager_roles: &loaded.manager_roles, public_env: &loaded.public_env, data: &loaded.data };
+    let inputs = crate::seed_run::off_the_workers(|| crate::prebuilt_inputs::of_app(app, &beside));
     options.inputs = Some(inputs.map_err(|e| failure_of(&e, "app_invalid"))?);
     Ok(())
 }

@@ -531,6 +531,16 @@ async fn a_build_of_data_fills_the_store() {
     assert_eq!(lock(fixture.data()), rows, "the lock is unchanged");
     let packages = &run.json()["server"]["packages"];
     assert!(packages.as_array().is_some_and(|list| list.iter().any(|entry| entry["name"] == "crm")), "{packages}");
+    // The inputs of the build name each row of the lock, the dependencies of crm included (Task 9 fix round 2).
+    let locked: Vec<String> = run.json()["inputs"]["npmLock"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|entry| format!("{}@{}", entry["name"].as_str().unwrap_or(""), entry["version"].as_str().unwrap_or("")))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(locked, rows, "the inputs hold the lock rows");
 }
 
 // ---- N3 ----

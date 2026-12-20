@@ -6,10 +6,14 @@
 //! The inputs: the version of the binary (its Rust packages are compiled in), the schema version and the manager roles
 //! (the schema version is a define of the client code), and for each package of the set, in load order, its name,
 //! version, origin, source and grants, and a SHA-256 of the files of its directory (a JS package), so that a local
-//! directory whose files changed with no new version is another set.
+//! directory whose files changed with no new version is another set. Also the parts of the bundle that come from outside
+//! the package directories: a SHA-256 of the public env values (`FERROBASE_PUBLIC_*`, which the client code holds), and the
+//! rows of the npm lock of the data directory (name, version and integrity of each npm package, the dependencies that the
+//! server code of an npm package bundles included).
 use std::path::Path;
 
 use anyhow::Context as _;
+use ferrobase_data::package_lock::LockRow;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -18,11 +22,21 @@ use crate::{StartRefusal, app::App};
 /// The name of the field of the inputs in `build.json`.
 const FIELD: &str = "inputs";
 
-/// The inputs of `app`, loaded with the manager roles `manager_roles`.
+/// What the inputs read beside the app: the layers and the data directory of the org.
+pub(crate) struct Beside<'a> {
+    /// The manager roles that the app was loaded with.
+    pub(crate) manager_roles: &'a [String],
+    /// The public env values of the layers of the org ([`crate::public_env`]).
+    pub(crate) public_env: &'a ferrobase_build::BuildEnv,
+    /// The data directory, whose `_package_lock` is read.
+    pub(crate) data: &'a Path,
+}
+
+/// The inputs of `app` with the layers and the data directory of `beside`.
 ///
 /// # Errors
-/// A schema version that cannot be computed, or a package directory that cannot be read.
-pub(crate) fn of_app(app: &App, manager_roles: &[String]) -> anyhow::Result<Value> {
+/// A schema version that cannot be computed, a package directory or a database that cannot be read.
+pub(crate) fn of_app(app: &App, beside: &Beside<'_>) -> anyhow::Result<Value> {
     let mut packages = Vec::with_capacity(app.packages.len());
     for package in &app.packages {
         let files = match package.local_dir() {
@@ -41,18 +55,51 @@ pub(crate) fn of_app(app: &App, manager_roles: &[String]) -> anyhow::Result<Valu
     Ok(json!({
         "binary": env!("CARGO_PKG_VERSION"),
         "schemaVersion": crate::backend::schema_version_of(app)?,
-        "managerRoles": manager_roles,
+        "managerRoles": beside.manager_roles,
+        "publicEnv": public_env_digest(beside.public_env),
+        "npmLock": lock_entries(&lock_rows(beside.data)?),
         "packages": packages,
     }))
 }
 
-/// Refuses the prebuilt directory `dir` for the org whose app is `app` (loaded with `manager_roles`) when its
-/// `build.json` has no inputs or other inputs than [`of_app`] gives now (`prebuilt_mismatch`). A `build.json` that cannot
-/// be read passes here: the load of the build refuses it with its own message.
+/// A SHA-256 of the public env values: each name and value, in order of name, each with its length. The values are not
+/// written as text: `build.json` stays free of them.
+fn public_env_digest(env: &ferrobase_build::BuildEnv) -> String {
+    let mut hasher = Sha256::new();
+    for (name, value) in env {
+        for text in [name, value] {
+            hasher.update(u64::try_from(text.len()).unwrap_or(u64::MAX).to_le_bytes());
+            hasher.update(text.as_bytes());
+        }
+    }
+    data_encoding::HEXLOWER.encode(&hasher.finalize())
+}
+
+/// The rows of `_package_lock` of `data`, in order of name and version; none with no database or no table.
 ///
 /// # Errors
-/// `prebuilt_mismatch`, with the parts that differ; a package directory that cannot be read.
-pub(crate) fn check(dir: &Path, app: &App, manager_roles: &[String]) -> anyhow::Result<()> {
+/// A database that cannot be read.
+fn lock_rows(data: &Path) -> anyhow::Result<Vec<LockRow>> {
+    use crate::operation::record::{has_table, read_only};
+    let Some(conn) = read_only(data)? else { return Ok(Vec::new()) };
+    if !has_table(&conn, "_package_lock")? {
+        return Ok(Vec::new());
+    }
+    Ok(ferrobase_data::package_lock::lock_rows_on(&conn)?)
+}
+
+/// The name, the version and the integrity of each lock row, in the order of `rows`.
+fn lock_entries(rows: &[LockRow]) -> Value {
+    rows.iter().map(|row| json!({ "name": row.name, "version": row.version, "integrity": row.integrity })).collect()
+}
+
+/// Refuses the prebuilt directory `dir` for the org whose app is `app` (with the layers and the data directory of
+/// `beside`) when its `build.json` has no inputs or other inputs than [`of_app`] gives now (`prebuilt_mismatch`). A
+/// `build.json` that cannot be read passes here: the load of the build refuses it with its own message.
+///
+/// # Errors
+/// `prebuilt_mismatch`, with the parts that differ; a package directory or a database that cannot be read.
+pub(crate) fn check(dir: &Path, app: &App, beside: &Beside<'_>) -> anyhow::Result<()> {
     let Some(manifest) = std::fs::read(dir.join("build.json")).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else {
         return Ok(());
     };
@@ -63,7 +110,7 @@ pub(crate) fn check(dir: &Path, app: &App, manager_roles: &[String]) -> anyhow::
         );
         return Err(StartRefusal::new("prebuilt_mismatch", message).into());
     };
-    let now = of_app(app, manager_roles)?;
+    let now = of_app(app, beside)?;
     if *built == now {
         return Ok(());
     }
@@ -77,7 +124,7 @@ pub(crate) fn check(dir: &Path, app: &App, manager_roles: &[String]) -> anyhow::
 
 /// The parts that differ between the inputs `built` and `now`: each top field by name, and each package by name.
 fn differences(built: &Value, now: &Value) -> Vec<String> {
-    let mut out: Vec<String> = ["binary", "schemaVersion", "managerRoles"]
+    let mut out: Vec<String> = ["binary", "schemaVersion", "managerRoles", "publicEnv", "npmLock"]
         .into_iter()
         .filter(|field| built.get(field) != now.get(field))
         .map(str::to_string)
@@ -132,4 +179,55 @@ fn dir_digest(dir: &Path) -> anyhow::Result<String> {
         hasher.update(&bytes);
     }
     Ok(data_encoding::HEXLOWER.encode(&hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(name: &str, version: &str, integrity: &str) -> LockRow {
+        LockRow {
+            name: name.to_string(),
+            version: version.to_string(),
+            integrity: integrity.to_string(),
+            resolved: format!("http://127.0.0.1:1/{name}-{version}.tgz"),
+            package: None,
+            dependencies: "{}".to_string(),
+            peers: "{}".to_string(),
+            optional: false,
+            os: Vec::new(),
+            cpu: Vec::new(),
+            libc: Vec::new(),
+        }
+    }
+
+    /// A lock row with another version or another integrity gives other inputs, and `differences` names `npmLock`; the
+    /// twin: equal rows give equal entries.
+    #[test]
+    fn another_lock_row_is_another_set() {
+        let base = [row("crm", "1.1.0", "sha512-a"), row("debug", "4.0.0", "sha512-b")];
+        let inputs = |rows: &[LockRow]| json!({ "npmLock": lock_entries(rows), "packages": [] });
+        assert_eq!(inputs(&base), inputs(&base.clone()), "the twin: equal rows");
+        let version = [row("crm", "1.1.0", "sha512-a"), row("debug", "4.0.1", "sha512-b")];
+        let integrity = [row("crm", "1.1.0", "sha512-a"), row("debug", "4.0.0", "sha512-c")];
+        for other in [&version, &integrity] {
+            assert_ne!(inputs(&base), inputs(other), "{other:?}");
+            assert_eq!(differences(&inputs(&base), &inputs(other)), ["npmLock"]);
+        }
+    }
+
+    /// Another public value, another name or one more value gives another digest; the twin: equal values give the same.
+    #[test]
+    fn another_public_value_is_another_digest() {
+        let env = |pairs: &[(&str, &str)]| -> ferrobase_build::BuildEnv {
+            pairs.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect()
+        };
+        let base = public_env_digest(&env(&[("FERROBASE_PUBLIC_A", "1")]));
+        assert_eq!(base, public_env_digest(&env(&[("FERROBASE_PUBLIC_A", "1")])), "the twin: equal values");
+        for other in
+            [&[("FERROBASE_PUBLIC_A", "2")][..], &[("FERROBASE_PUBLIC_B", "1")], &[("FERROBASE_PUBLIC_A", "1"), ("FERROBASE_PUBLIC_B", "")]]
+        {
+            assert_ne!(base, public_env_digest(&env(other)), "{other:?}");
+        }
+    }
 }

@@ -513,6 +513,27 @@ async fn a_build_of_other_inputs_is_refused() {
     scene.stop().await;
 }
 
+/// P2 (the Task 9 rulings I1 and I3): the public env values of the bundle are inputs too. The build of acme has
+/// `FERROBASE_PUBLIC_GREETING=hello` from `<data>/.env`; after the build the file gives another value, and the open is
+/// refused with `prebuilt_mismatch` (`publicEnv`). The twin: the file gives the same value again, and the same build
+/// opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_public_value_after_the_build_is_refused() {
+    let fixture = Fixture::new();
+    let scene = Scene::start();
+    let acme = Org::new("acme");
+    let env = acme.data().join(".env");
+    write_private(&env, &format!("{PUBLIC_NAME}=hello\n"));
+    let build = prebuilt(&fixture.app(), &acme).await;
+    write_private(&env, &format!("{PUBLIC_NAME}=another\n"));
+    let (code, text) = scene.refused(&acme, &fixture.app(), build.path()).await;
+    assert_eq!(code, "prebuilt_mismatch", "{text}");
+    assert!(text.contains("publicEnv"), "{text}");
+    write_private(&env, &format!("{PUBLIC_NAME}=hello\n"));
+    scene.open(&acme, &fixture.app(), build.path()).await;
+    scene.stop().await;
+}
+
 /// D4 (ruling 2c): each package operation of an org of a shard is refused with `package_ops_supervised` through the
 /// control socket of the org (the CLI reaches the open org there), and changes no row; the reads (`package list`, and
 /// `package ops`, which reaches the operations of the org) still answer, and an op that the server does not have is

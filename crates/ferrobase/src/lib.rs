@@ -1507,8 +1507,9 @@ async fn start(
     // An org of a shard opens only a build of its own set (plan 9-1, ruling 2b): the inputs that `ferrobase build --data`
     // wrote into `build.json` must be those of the set and the layers of the org now (`prebuilt_mismatch`).
     if let (Some(dir), Some(_)) = (prebuilt, &supervisor) {
-        let roles = auth_inputs.settings.manager_roles.clone();
-        seed_run::off_the_workers(|| prebuilt_inputs::check(dir, &app, &roles))?;
+        let public_env = public_env(&package_layers);
+        let beside = prebuilt_inputs::Beside { manager_roles: &auth_inputs.settings.manager_roles, public_env: &public_env, data };
+        seed_run::off_the_workers(|| prebuilt_inputs::check(dir, &app, &beside))?;
     }
     let prebuilt_build = match prebuilt {
         Some(dir) => Some(load_build(dir, &auth_inputs.settings, &app).await?),
