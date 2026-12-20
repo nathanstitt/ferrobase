@@ -333,8 +333,10 @@ pub async fn run(state: &Arc<DavState>) -> Result<Trimmed, DavError> {
     blocking(move || Ok(Trimmed { props: trim_props(&cx, &mapping, now)?, names: trim_sync_names(&cx, &mapping)? })).await
 }
 
-/// The time from the start of the package to its first trim. A trim at the start itself would race the first requests,
-/// and a server that runs for less than this time does no trim: the rows stay until a start that runs longer.
+/// The time from the start of the package to its first trim. A trim at any time is safe beside requests; the delay keeps
+/// the binary tests deterministic: no scheduled trim runs while a test runs, so only the test route (`POST
+/// /dav/_test/trim`) removes rows, and its counts are exact. The cost: a server that runs for less than this time does no
+/// trim, and the rows stay (with no wrong answer) until a start that runs longer.
 const FIRST: Duration = Duration::from_secs(60 * 60);
 
 /// The time between two trims.

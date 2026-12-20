@@ -133,8 +133,9 @@ if grep -E '^-> [0-9]+ warnings? (was|were) issued' "$work/litmus.out"; then
     failed=1
 fi
 if [ "$status" -ne 0 ] || [ "$failed" -ne 0 ]; then
-    echo "error: litmus did not pass (exit $status); its debug.log follows" >&2
-    tail -n 200 "$run/debug.log" >&2 || true
+    # neon writes each request header into debug.log, the Basic `Authorization` header too: no such line is printed.
+    echo "error: litmus did not pass (exit $status); its debug.log (with no Authorization line) follows" >&2
+    grep -iv 'authorization:' "$run/debug.log" | tail -n 200 >&2 || true
     exit 1
 fi
 echo "litmus passed: each group with no failure and no warning"
