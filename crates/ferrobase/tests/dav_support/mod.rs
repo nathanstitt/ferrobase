@@ -75,12 +75,36 @@ impl DavApp {
     /// As [`DavApp::start_with`], on a copy that `edit` changes before the seed.
     pub fn start_edited(edit: impl FnOnce(&Path), set: &[&str]) -> DavApp {
         let (app, data, seed_log) = DavApp::seeded_copy(edit);
+        let server = DavApp::serve(&app, &data, set, &[]);
+        DavApp { app, data, server, seeded: Seeded::ids(), seed_log }
+    }
+
+    /// As [`DavApp::start_edited`] with no setting, and the environment variables `env` for the server.
+    pub fn start_env(edit: impl FnOnce(&Path), env: &[(&str, &str)]) -> DavApp {
+        let (app, data, seed_log) = DavApp::seeded_copy(edit);
+        let server = DavApp::serve(&app, &data, &[], env);
+        DavApp { app, data, server, seeded: Seeded::ids(), seed_log }
+    }
+
+    /// Stops the server in order (SIGTERM, then the wait for its end) and starts a new one on the same copy and data
+    /// directory, with the environment variables `env`.
+    pub fn restart(self, env: &[(&str, &str)]) -> DavApp {
+        let DavApp { app, data, server, seeded, seed_log } = self;
+        drop(server);
+        let server = DavApp::serve(&app, &data, &[], env);
+        DavApp { app, data, server, seeded, seed_log }
+    }
+
+    /// A running `serve` on `app` and `data`, with one `--set` flag for each item of `set` and the environment `env`.
+    fn serve(app: &tempfile::TempDir, data: &tempfile::TempDir, set: &[&str], env: &[(&str, &str)]) -> Server {
         let mut serve = serve_command(app.path(), data.path());
         for item in set {
             serve.args(["--set", item]);
         }
-        let server = common::start_command(&mut serve);
-        DavApp { app, data, server, seeded: Seeded::ids(), seed_log }
+        for (name, value) in env {
+            serve.env(name, value);
+        }
+        common::start_command(&mut serve)
     }
 
     /// As [`DavApp::start_edited`] with no setting, and the log of the server in JSON, which the second value gives.

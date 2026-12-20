@@ -200,6 +200,41 @@ pub async fn members(
     .await
 }
 
+/// The rows that `user` sees in the folder `parent` of `entry` (`None`: the root folder of the entry), each with the name
+/// that a client sees (plan ruling 15) and its stored file, in id order; at most `maxTreeItems` rows.
+///
+/// # Errors
+/// 503 for a stopped read; 500 for a fault of the storage or a context with no data parts.
+pub(crate) async fn shown_rows(
+    state: &DavState,
+    user: &VerifiedUser,
+    entry: &FileEntry,
+    parent: Option<&str>,
+) -> Result<Vec<(String, Row, Option<FileRecord>)>, DavError> {
+    let Some(data) = state.cx.as_user(user.user()) else {
+        tracing::error!(event = "dav_no_data", "the binary gave the package no data parts");
+        return Err(server_error());
+    };
+    let walk = Walk::new(state, data, entry.clone(), user.id.as_str())?;
+    let parent = parent.map(str::to_string);
+    blocking(move || {
+        let rows = match &parent {
+            None => walk.roots(None)?,
+            Some(id) => walk.children(id, None)?,
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for (shown, row) in walk.shown(rows) {
+            let record = match walk.row_resource(row.clone())? {
+                Resource::File(_, _, record) => record.map(|record| *record),
+                _ => None,
+            };
+            out.push((shown, row, record));
+        }
+        Ok(out)
+    })
+    .await
+}
+
 /// The user of the principal of `user`, from the `users` row that the user reads.
 ///
 /// # Errors

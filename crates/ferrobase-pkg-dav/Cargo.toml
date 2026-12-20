@@ -6,6 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# The test seams of the binary (`ferrobase/test-support`): the env variable `FERROBASE_TEST_DAV_WALK_STEPS` ends each walk
+# below a deleted folder after its count of steps (a stop in the middle of the walk), and the line `dav_put_streamed` of
+# a PUT is at `info`. A release build has neither.
+test-support = []
+
 # Cargo warns about an unused dependency, and CI denies warnings. Each task adds the dependency that it first uses.
 [dependencies]
 ferrobase-packages = { path = "../ferrobase-packages" }
@@ -14,6 +20,10 @@ ferrobase-data = { path = "../ferrobase-data" }
 # The Basic sign-in (`auth.rs`): `VerifiedUser` and `BasicRefusal` of `PackageAuth::verify_basic`.
 ferrobase-auth = { path = "../ferrobase-auth" }
 axum.workspace = true
+# The chunks of a PUT body on their way to `PackageFiles::put`.
+bytes.workspace = true
+# The frames of a request body and the chunks of a GET body (`methods/put_file.rs`, `methods/get.rs`).
+futures-util.workspace = true
 # The base64 of a Basic header.
 data-encoding.workspace = true
 # The random part of the error id of a failed hook (plan ruling 17).

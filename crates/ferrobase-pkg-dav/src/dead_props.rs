@@ -236,8 +236,17 @@ impl DeadProps {
     /// 503 when the writer is busy; 500 for a fault of the storage.
     pub fn delete_resource(db: &PackageDb, resource: &str) -> Result<(), DavError> {
         let resource = resource.to_string();
-        db.write(move |tx| tx.execute("DELETE FROM _dav_props WHERE resource = ?1", [&resource]).map(drop).map_err(|error| storage(&error)))
-            .map_err(|error| write_error(&error))
+        db.write(move |tx| DeadProps::delete_resource_in(tx, &resource)).map_err(|error| write_error(&error))
+    }
+
+    /// The step of [`DeadProps::delete_resource`] on an open transaction in the scope of the package: a DELETE and the walk
+    /// below a deleted folder run it in the transaction of the row write (`PackageData::batch_also`), so that both commit
+    /// or neither does.
+    ///
+    /// # Errors
+    /// A storage error of the statement.
+    pub fn delete_resource_in(tx: &rusqlite::Transaction<'_>, resource: &str) -> Result<(), WriteError> {
+        tx.execute("DELETE FROM _dav_props WHERE resource = ?1", [resource]).map(drop).map_err(|error| storage(&error))
     }
 
     /// The private segment of `user` for the collection `resource` (plan ruling 23), if the user has one.

@@ -3,6 +3,7 @@
 
 use ferrobase_auth::basic::VerifiedUser;
 use ferrobase_data::Value;
+use ferrobase_data::files::FileRecord;
 use jiff::Timestamp;
 use jiff::fmt::rfc2822::DateTimePrinter;
 
@@ -119,6 +120,19 @@ fn http_date(ms: i64) -> Option<String> {
     DateTimePrinter::new().timestamp_to_rfc9110_string(&at).ok()
 }
 
+/// The HTTP date of the last change of a row (`getlastmodified`, and the `Last-Modified` of a GET): the entry's
+/// `modified` column, else the time of its stored file, else the time part of its id.
+pub(crate) fn last_modified(entry: &crate::mapping::FileEntry, row: &ferrobase_data::Row, record: Option<&FileRecord>) -> Option<String> {
+    let modified = entry.modified.as_ref().and_then(|column| match row.get(column) {
+        Some(Value::Int(ms)) => Some(*ms),
+        _ => None,
+    });
+    let ms = modified
+        .or_else(|| record.map(|record| record.attached_at.unwrap_or(record.created_at)))
+        .or_else(|| text_of(row, "id").and_then(ulid_ms))?;
+    http_date(ms)
+}
+
 /// An RFC 3339 time in UTC with no fraction of `ms` (the form of `creationdate`, RFC 4918 section 15.1).
 fn iso_date(ms: i64) -> Option<String> {
     Some(Timestamp::from_millisecond(ms).ok()?.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
@@ -165,15 +179,7 @@ impl Live<'_> {
             "getcontentlength" => Some(PropValue::Text(record.map_or(0, |record| record.size).to_string())),
             "getcontenttype" => record.map(|record| PropValue::Text(record.file_type.clone())),
             "getetag" => record.map(|record| PropValue::Text(format!("\"{}\"", record.hash))),
-            "getlastmodified" => {
-                let modified = entry.modified.as_ref().and_then(|column| match row.get(column) {
-                    Some(Value::Int(ms)) => Some(*ms),
-                    _ => None,
-                });
-                let ms =
-                    modified.or_else(|| record.map(|record| record.attached_at.unwrap_or(record.created_at))).or_else(|| ulid_ms(id))?;
-                http_date(ms).map(PropValue::Text)
-            }
+            "getlastmodified" => last_modified(entry, row, record).map(PropValue::Text),
             "creationdate" => ulid_ms(id).and_then(iso_date).map(PropValue::Text),
             "owner" => text_of(row, &entry.owner).map(|owner| PropValue::Href(self.principal_href(owner))),
             _ => None,

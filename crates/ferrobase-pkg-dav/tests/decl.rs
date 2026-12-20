@@ -54,8 +54,8 @@ fn the_decl_compiles() {
     assert_eq!(manifest.name, "dav");
     assert_eq!(DECL.crate_name, "ferrobase-pkg-dav");
     assert!(DECL.schema.is_none());
-    assert_eq!(DECL.migrations.iter().map(|migration| migration.name).collect::<Vec<_>>(), ["0001_dav.sql"]);
-    assert_eq!(DECL.private_tables, ["_dav_inbox", "_dav_props"]);
+    assert_eq!(DECL.migrations.iter().map(|migration| migration.name).collect::<Vec<_>>(), ["0001_dav.sql", "0002_dav_walks.sql"]);
+    assert_eq!(DECL.private_tables, ["_dav_inbox", "_dav_props", "_dav_walk_folders", "_dav_walks"]);
     assert_eq!(DECL.top_level_paths, ["/dav", "/.well-known/caldav", "/.well-known/carddav"]);
     assert_eq!(
         DECL.registries.iter().map(|registry| (registry.name, registry.form)).collect::<Vec<_>>(),

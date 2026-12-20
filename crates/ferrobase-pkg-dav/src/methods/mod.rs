@@ -1,9 +1,13 @@
 //! The methods of the DAV layer (spec 13.2). Each handler gets the request after the sign-in, the parse of the path and
 //! the resolve as the signed-in user.
 
+pub mod delete;
+pub mod get;
+pub mod mkcol;
 pub mod options;
 pub mod propfind;
 pub mod proppatch;
+pub mod put_file;
 
 use axum::body::Body;
 use ferrobase_auth::basic::VerifiedUser;

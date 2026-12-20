@@ -1,11 +1,13 @@
 //! The WebDAV package of Ferrobase: the DAV server that serves the files, the calendars and the address books of an
 //! app. This crate holds the declaration of the package, its four registries and its settings, the XML layer, the Basic
 //! sign-in, the paths, the checked mapping, the resolver, the hook call, the router, the properties, the privileges and
-//! the methods `OPTIONS`, `PROPFIND` and `PROPPATCH`; the other methods are added by the tasks that follow.
+//! the methods `OPTIONS`, `PROPFIND`, `PROPPATCH`, `GET`, `HEAD`, `PUT`, `DELETE` and `MKCOL` of files, and the durable walk
+//! below a deleted folder; the other methods are added by the tasks that follow.
 
 pub mod auth;
 pub mod dead_props;
 pub mod error;
+pub mod files;
 pub mod hooks;
 pub mod locks;
 pub mod mapping;
@@ -18,6 +20,7 @@ pub mod resolve;
 pub mod router;
 mod settings;
 pub mod state;
+pub mod tree;
 pub mod xml;
 
 use std::collections::BTreeSet;
@@ -42,8 +45,11 @@ pub const DECL: PackageDecl = PackageDecl {
     description: "WebDAV, CalDAV and CardDAV for the files, calendars and address books of an app",
     peer_versions: &[],
     schema: None,
-    migrations: &[EmbeddedMigration { name: "0001_dav.sql", sql: include_str!("../migrations/0001_dav.sql") }],
-    private_tables: &["_dav_inbox", "_dav_props"],
+    migrations: &[
+        EmbeddedMigration { name: "0001_dav.sql", sql: include_str!("../migrations/0001_dav.sql") },
+        EmbeddedMigration { name: "0002_dav_walks.sql", sql: include_str!("../migrations/0002_dav_walks.sql") },
+    ],
+    private_tables: &["_dav_inbox", "_dav_props", "_dav_walk_folders", "_dav_walks"],
     registries: &[CALENDARS, ADDRESSBOOKS, FILES, HOOKS],
     config: &[
         KeyDecl {
@@ -136,9 +142,20 @@ impl RustPackage for Dav {
         claims(pool)
     }
 
-    /// No service yet: the trim of the stores is made by a later task.
-    fn start(&self, _cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
-        Box::pin(async { Ok(PackageHandle::none()) })
+    /// Resumes each walk below a deleted folder that a stop of the server left in the middle ([`tree::resume`]), in a task
+    /// that the stop of the package ends. The trim of the stores is made by a later task.
+    fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+        Box::pin(async move {
+            let span = cx.span();
+            let task = tokio::spawn(tracing::Instrument::instrument(tree::resume(cx), span));
+            Ok(PackageHandle::new(move || {
+                Box::pin(async move {
+                    task.abort();
+                    // The task ends by the abort, or it had ended: its result is a cancellation or nothing.
+                    let _ = task.await;
+                })
+            }))
+        })
     }
 
     fn registry_types(&self) -> Option<&'static str> {

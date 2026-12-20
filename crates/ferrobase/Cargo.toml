@@ -24,6 +24,7 @@ test-support = [
     "ferrobase-js/test-support",
     "ferrobase-config/test-support",
     "ferrobase-packages/test-support",
+    "ferrobase-pkg-dav?/test-support",
     "pkg-fbtest",
 ]
 

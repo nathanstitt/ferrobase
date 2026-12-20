@@ -14,10 +14,14 @@ use axum::routing::any;
 use crate::auth::{basic_user, server_error};
 use crate::error::DavError;
 use crate::methods::Target;
+use crate::methods::delete::delete;
+use crate::methods::get::get;
+use crate::methods::mkcol::mkcol;
 use crate::methods::options::options;
 use crate::methods::propfind::propfind;
 use crate::methods::proppatch::proppatch;
-use crate::path::parse;
+use crate::methods::put_file::put_file;
+use crate::path::{DavPath, parse};
 use crate::resolve::{Resource, not_found, resolve};
 use crate::state::DavState;
 
@@ -68,16 +72,23 @@ async fn answer(state: &DavState, request: Request) -> Result<Response, DavError
     let mapping = state.mapping.current(state).await?;
     let Some((root, dav_path)) = parse(&path, &mapping.roots()) else { return Err(not_found()) };
     let resource = resolve(state, &user, &mapping, &dav_path).await?;
-    if matches!(resource, Resource::Missing { .. }) {
+    // A PUT and a MKCOL make a resource at a missing path of a file entry; each other method needs a resource.
+    let makes = matches!(request.method().as_str(), "PUT" | "MKCOL") && matches!(dav_path, DavPath::Files { .. });
+    if matches!(resource, Resource::Missing { .. }) && !makes {
         return Err(not_found());
     }
     let (parts, body) = request.into_parts();
     let target = Target { state, user: &user, mapping: &mapping, root: &root, path: &dav_path, resource: &resource };
-    // The other methods come in Tasks 8 to 11.
+    // The other methods come in Tasks 9 to 11.
     match parts.method.as_str() {
         "OPTIONS" => Ok(options(&resource)),
         "PROPFIND" => propfind(&target, &parts.headers, body).await,
         "PROPPATCH" => proppatch(&target, body).await,
+        "GET" => get(&target, &parts.headers, false).await,
+        "HEAD" => get(&target, &parts.headers, true).await,
+        "PUT" => put_file(&target, &parts.headers, body).await,
+        "DELETE" => delete(&target).await,
+        "MKCOL" => mkcol(&target, body).await,
         _ => Err(DavError::NotImplemented),
     }
 }

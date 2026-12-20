@@ -77,6 +77,8 @@ pub struct FileEntry {
     pub modified: Option<String>,
     /// The most bytes of the file field, from its schema.
     pub file_max_bytes: Option<u64>,
+    /// True when the schema deletes the rows below a deleted row (`onDelete: 'cascade'` on `parent`).
+    pub parent_cascades: bool,
 }
 
 impl FileEntry {
@@ -291,6 +293,10 @@ impl Reader<'_> {
             Some(FieldType::File(options)) => options.max_bytes,
             _ => None,
         };
+        entry.parent_cascades = matches!(
+            def.fields.get(&entry.parent).map(|field| &field.field_type),
+            Some(FieldType::Relation { on_delete: ferrobase_data::schema::OnDelete::Cascade, .. })
+        );
         Ok(entry)
     }
 }
@@ -332,6 +338,7 @@ fn parse_file_value(value: &RegistryValue) -> Result<FileEntry, (String, String)
         deleted_at: at(&["items", "deletedAt"]),
         modified: at(&["items", "modified"]),
         file_max_bytes: None,
+        parent_cascades: false,
     })
 }
 
