@@ -40,6 +40,9 @@ pub struct BuildArgs {
     pub app: PathBuf,
     /// The output directory.
     pub out: PathBuf,
+    /// `--data`: build the package set of this data directory with the options of the build of `serve` (see
+    /// [`data_options`]); `source_maps`, `minify` and `react_compiler` are then not read.
+    pub data: Option<PathBuf>,
     /// The directory for the source maps; none means no source maps.
     pub source_maps: Option<PathBuf>,
     /// Minify the JavaScript and the CSS.
@@ -459,17 +462,29 @@ pub(crate) async fn run_limited<T: Send + 'static>(
 /// The steps: the schemas, the server code, the web app.
 async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch) -> Result<ferrobase_build::WebOutput, BuildFailure> {
     tracing::info!("loading the app");
-    // A build checks the schemas and writes no schema version; the manager roles are a setting of `serve`.
-    let rust = crate::rust_packages::compiled_in().map_err(|e| failure_of(&anyhow::Error::new(e), "app_invalid"))?;
-    // A build has no data directory, so no operator rows: an operator package is built at the start that loads it.
-    let app = App::load(&args.app, &[], rust).await.map_err(|e| failure_of(&e, "app_invalid"))?;
+    // With `--data`, the lock of the data directory is held to the end of the steps: no server starts on it, and no
+    // operation changes its set, while the set is built.
+    let (app, _lock) = match &args.data {
+        Some(data) => {
+            let (app, lock) = load_with_data(&args.app, data).await?;
+            (app, Some(lock))
+        }
+        None => {
+            // A build with no data directory writes no schema version; the manager roles are a setting of `serve`.
+            let rust = crate::rust_packages::compiled_in().map_err(|e| failure_of(&anyhow::Error::new(e), "app_invalid"))?;
+            // No data directory, so no operator rows: an operator package is built at the start that loads it.
+            (App::load(&args.app, &[], rust).await.map_err(|e| failure_of(&e, "app_invalid"))?, None)
+        }
+    };
+    // The app argument of the bundles: `serve` gives the directory of the loaded app, so a build of `--data` does too.
+    let app_argument = if args.data.is_some() { app.dir.clone() } else { args.app.clone() };
     // The build writes nothing in the app: it checks the generated files of `ferrobase types` (spec 6.9). A stale
     // declaration file is a warning (only `tsc` reads it); a stale field module that server code imports is an error
     // of the server module build (it is code of the bundle).
     let fields_modules = crate::types_command::fields_modules(&app).map_err(|e| failure_of(&e, "app_invalid"))?;
     set_step(&step, "loading the server code");
     tracing::info!("loading the server code");
-    let server_bundle = check_server_code(&app, &fields_modules, &args.app).await?;
+    let server_bundle = check_server_code(&app, &fields_modules, &app_argument).await?;
     // The same load as `serve`: a bad mail template fails the build before the output is written, and the output (which
     // holds no template) does not change (plan 1e-3, ruling 5).
     crate::backend::load_templates(&app).map_err(|e| failure_of(&e, "mail_template_invalid"))?;
@@ -477,13 +492,13 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
     tracing::info!("building the web app");
     let stale_types = crate::types_command::stale_declaration_warnings(&app, &args.app).map_err(|e| failure_of(&e, "app_invalid"))?;
     crate::backend::set_watch_packages(&watch, &app);
-    let options = BuildOptions {
+    let mut options = BuildOptions {
         minify: args.minify,
         source_maps: args.source_maps.clone().map_or(SourceMaps::None, SourceMaps::Directory),
         env: ferrobase_build::process_environment(),
         cancel,
         server_fields_modules: fields_modules,
-        app_argument: args.app.to_string_lossy().into_owned(),
+        app_argument: app_argument.to_string_lossy().into_owned(),
         // The one build of the server code: the output gets the modules that the check loaded.
         server_bundle: Some(server_bundle),
         react_compiler: react_compiler_option(args.react_compiler),
@@ -495,10 +510,61 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
         // any field-less socket when the generation changes). `serve` builds its own output with the define.
         schema_version: None,
     };
+    if args.data.is_some() {
+        data_options(&mut options, &app)?;
+    }
     let mut output = ferrobase_build::build_web_with_report(&app.dir, &args.out, &options).await.map_err(BuildFailure::of)?;
     output.warnings.extend(stale_types);
 
     Ok(output)
+}
+
+/// The app of `--data` and the lock of the data directory: the app `app_dir` with the operator packages that `_packages` of
+/// `data` names and the manager roles of the settings of `data`, as the start of `serve` loads it (`App::load_in`). The
+/// settings are the layers that an operation with no server reads: the env of this process, `<data>/.env`,
+/// `<data>/ferrobase.toml` and the app's `package.json`. A data directory with no database has no operator rows: its
+/// set is the base set of the app. Nothing is written in the data directory but its lock file (the directory is made
+/// private, as a start does); an npm package whose module tree is not there fails the load (`ferrobase package fetch`
+/// makes it again).
+///
+/// # Errors
+/// `data_dir_locked` when a server holds the directory; the failures of the settings and of the load of the app.
+async fn load_with_data(app_dir: &std::path::Path, data: &std::path::Path) -> Result<(App, std::fs::File), BuildFailure> {
+    let read = crate::seed_run::off_the_workers(|| -> anyhow::Result<_> {
+        crate::check_data_dir(data, false)?;
+        let lock = crate::lock_data_dir(data)?;
+        let dir = crate::operation::steps::dir_settings(app_dir, data)?;
+        let operator = crate::operation::record::operator_rows(data)?;
+        Ok((lock, dir.auth.manager_roles, operator))
+    });
+    let (lock, manager_roles, operator) = read.map_err(|e| refusal_failure(&e, "data_dir_invalid"))?;
+    let rust = crate::rust_packages::available().map_err(|e| failure_of(&anyhow::Error::new(e), "app_invalid"))?;
+    let app = App::load_in(app_dir, data, &manager_roles, rust, &operator).await.map_err(|e| failure_of(&e, "app_invalid"))?;
+    Ok((app, lock))
+}
+
+/// The failure for an error of the data directory: the code of a [`crate::StartRefusal`] in its chain (such as
+/// `data_dir_locked`), else as [`failure_of`].
+fn refusal_failure(error: &anyhow::Error, fallback_code: &str) -> BuildFailure {
+    match error.chain().find_map(|cause| cause.downcast_ref::<crate::StartRefusal>()) {
+        Some(refusal) => BuildFailure::one(Diagnostic::new(refusal.code, refusal.message.clone())),
+        None => failure_of(error, fallback_code),
+    }
+}
+
+/// The options of a build of `--data`: those of the build that `serve` makes into `<data>/build` (`crate::build_web`), so
+/// that the build id is the same. No minify, no source maps, React Compiler as the app sets it, and the schema version of
+/// the app as a define. The public env values stay those of this process and of the `.env` files of the app, as for
+/// `serve`; the cache stays the one of `--cache`, which changes no output.
+///
+/// # Errors
+/// A schema version that cannot be computed.
+fn data_options(options: &mut BuildOptions, app: &App) -> Result<(), BuildFailure> {
+    options.minify = false;
+    options.source_maps = SourceMaps::None;
+    options.react_compiler = ferrobase_build::ReactCompiler::FromApp;
+    options.schema_version = Some(crate::backend::schema_version_of(app).map_err(|e| failure_of(&e, "app_invalid"))?);
+    Ok(())
 }
 
 /// The React Compiler option of a build command: the app's setting, or off (`--no-react-compiler`).
@@ -631,6 +697,7 @@ mod tests {
             let args = BuildArgs {
                 app: PathBuf::from("/nonexistent-app-directory"),
                 out: PathBuf::from("/nonexistent-out-directory/web"),
+                data: None,
                 source_maps: None,
                 minify: true,
                 max_memory_mb: None,

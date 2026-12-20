@@ -403,6 +403,7 @@ The server bundle is the app's server code: for each package that has server cod
 |---|---|
 | `--app <dir>` | The app directory. |
 | `--out <dir>` | The output directory. It must be absent, empty, or an earlier Ferrobase build; it is replaced only when the build succeeds. |
+| `--data <dir>` | Build the package set of this data directory (the packages of the app and the operator packages of its database), as `serve` builds it into `<data>/build`: no minify, no source maps, React Compiler as the app sets it, the schema version of the manager roles of the data directory's settings, and thus the `buildId` that `serve` gives. A supervisor gives the output to an org of a shard as its prebuilt directory. No server may hold the directory (`data_dir_locked`). The public env values come from the environment of the command and the `.env` files of the app, as for `serve`. With `--source-maps`, `--no-minify` or `--no-react-compiler` it is a usage error. Default: no data directory, no operator packages. |
 | `--source-maps <dir>` | Write the source maps of the web files to this directory. The output then has no map of a web file, and no `sourceMappingURL`. Default: no maps. The server bundle always has its maps, `server/<package>.js.map` and the maps of its chunks, which are never served. |
 | `--no-minify` | Do not minify. |
 | `--time-limit <s>` | Stop after this many seconds (a decimal is allowed; `0` is no limit; default 600). |
@@ -1182,7 +1183,7 @@ ferrobase package ops --data /var/lib/ferrobase
 - `--skip-memory-check` skips the memory check (a `warn` line says so).
 - `ops [id]` shows the record of the operations, newest first, or one row with its plan. It works with and without a server.
 - Exit 0: the plan, or an operation that ended `done`. Exit 1: a refusal, or an operation that did not end `done`.
-- With a server on `<data>`, the command asks the server to run the operation. It waits for the end, unless `--no-wait`. With no server, the command runs steps 1 to 6 itself under the lock of the data directory, with no swap: the next start builds and serves the new set. `serve --prebuilt` refuses an operation (`needs_app_source`). `dev` and `test-server` run no operation: the CLI prints `operations_need_serve`.
+- With a server on `<data>`, the command asks the server to run the operation. It waits for the end, unless `--no-wait`. With no server, the command runs steps 1 to 6 itself under the lock of the data directory, with no swap: the next start builds and serves the new set. `serve --prebuilt` refuses an operation (`needs_app_source`). An org of a shard refuses each operation, and each `package grant` and `package revoke`, with `package_ops_supervised`: its supervisor closes the org, runs the command with no server, builds the new set with `ferrobase build --data`, and opens the org with that build. `dev` and `test-server` run no operation: the CLI prints `operations_need_serve`.
 
 ### What an operation checks
 

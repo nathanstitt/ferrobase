@@ -41,6 +41,14 @@ enum Command {
         /// The output directory: absent, empty, or an earlier Ferrobase build.
         #[arg(long)]
         out: PathBuf,
+        /// Build the package set of this data directory (the base set of the app and the operator packages of its
+        /// database) as `serve` builds it into <data>/build: with the same options, the manager roles of the settings of
+        /// the data directory, and the same build id. A supervisor gives the output to an org of a shard as its prebuilt
+        /// directory. No server may hold the data directory: the build holds its lock. The public env values come from
+        /// the environment of this command and the `.env` files of the app, as for `serve`. The build writes nothing in
+        /// the data directory but its lock file; it makes the directory private, as a start does.
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["source_maps", "no_minify", "no_react_compiler"])]
+        data: Option<PathBuf>,
         /// Write the source maps to this directory (they are not in --out, and the files have no
         /// sourceMappingURL comment). Without it, no source maps are written.
         #[arg(long, value_name = "DIR")]
@@ -1758,10 +1766,11 @@ async fn run(
             let code = ferrobase::shard::run(args, routes).await?;
             Ok(Outcome { code, stdout: String::new(), stderr: String::new() })
         }
-        Command::Build { app, out, source_maps, no_minify, max_memory, time_limit, json, no_react_compiler, cache } => {
+        Command::Build { app, out, data, source_maps, no_minify, max_memory, time_limit, json, no_react_compiler, cache } => {
             let args = ferrobase::build_command::BuildArgs {
                 app,
                 out,
+                data,
                 source_maps,
                 minify: !no_minify,
                 max_memory_mb: max_memory,

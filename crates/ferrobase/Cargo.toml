@@ -96,6 +96,11 @@ required-features = ["test-support"]
 name = "shard_open"
 required-features = ["test-support"]
 
+# It runs `ferrobase build --data`, `ferrobase package` and `serve --test-held-limits` beside a shard of this process.
+[[test]]
+name = "build_data"
+required-features = ["test-support"]
+
 [dependencies]
 tracing.workspace = true
 # `json`: `serve --log-format json` (spec 12.2 item 7).

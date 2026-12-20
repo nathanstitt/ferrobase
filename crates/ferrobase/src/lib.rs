@@ -1939,6 +1939,8 @@ async fn start(
                 rust_packages: rust.clone(),
                 source_maps,
                 prebuilt: prebuilt.is_some(),
+                // An org of a shard has a supervisor (plan 9-1, ruling 2c).
+                supervised: supervisor.is_some(),
                 native: settings.native.clone(),
                 prebuilt_platforms: prebuilt_platforms.clone(),
                 ota: ota.clone(),

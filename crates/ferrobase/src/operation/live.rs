@@ -75,6 +75,8 @@ pub(crate) struct OperationsParts {
     pub(crate) source_maps: bool,
     /// `serve --prebuilt`: each operation is refused with `needs_app_source` (ruling 27).
     pub(crate) prebuilt: bool,
+    /// An org of a shard: each operation is refused with `package_ops_supervised` (plan 9-1, ruling 2c).
+    pub(crate) supervised: bool,
     /// The native side of `serve`: step 3 builds the bundles of its platforms, the hold releases them (Task 14).
     pub(crate) native: crate::NativeServe,
     /// The platforms of the `--prebuilt-native` directories, read at the start: an operation does not build them.
@@ -525,8 +527,18 @@ impl Operations {
         })
     }
 
-    /// A control op `package.*` of `actor` (the peer of the control socket).
+    /// A control op `package.*` of `actor` (the peer of the control socket). In an org of a shard each op that changes the
+    /// set or its grants is refused with `package_ops_supervised` before it reads its arguments (plan 9-1, ruling 2c): the
+    /// supervisor runs it with no server (close, `ferrobase package … --data`, `ferrobase build --data`, open). The read
+    /// `package.ops` still answers.
     pub(crate) async fn run(self: &Arc<Self>, actor: &ferrobase_auth::Actor, op: &str, args: Value) -> Result<Value, AuthError> {
+        if self.parts.supervised && op != "package.ops" {
+            return Err(AuthError::new(
+                "package_ops_supervised",
+                409,
+                "this server is an org of a shard: its supervisor runs each package operation with no server (close the org, `ferrobase package … --data`, `ferrobase build --data`, open)",
+            ));
+        }
         let kind = match op {
             "package.ops" => return self.ops(args).await,
             "package.install" => OpKind::Install,
