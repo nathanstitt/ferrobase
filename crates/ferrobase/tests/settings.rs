@@ -129,7 +129,7 @@ fn the_defaults_are_those_of_the_spec() {
         listeners,
     } = settings.clone();
     assert_eq!(listeners, ferrobase::listener_settings::ListenerSettings::default());
-    assert_eq!(settings.pool().listener_calls, (shared_threads * 128 / 4).max(1), "a quarter of the places");
+    assert_eq!(settings.pool_of(&[]).listener_calls, (shared_threads * 128 / 4).max(1), "a quarter of the places");
     assert_eq!(got_write_runtimes, write_runtimes);
     assert_eq!(got_shared_threads, shared_threads);
     assert_eq!(runtime_memory_mb, 128);
@@ -165,7 +165,7 @@ fn the_defaults_are_those_of_the_spec() {
     assert!(fetch_allow_cidr.is_empty());
     assert_eq!(fetch_calls, 8);
     assert_eq!(fetch_connections, 256);
-    assert_eq!(settings.pool().places_of_a_thread(), 128);
+    assert_eq!(settings.pool_of(&[]).places_of_a_thread(), 128);
     assert!(write_runtimes + shared_threads >= 3);
     // No flag gives the defaults.
     assert_eq!(settings_of(&[]), settings);
@@ -188,7 +188,7 @@ fn a_thread_total_below_the_memory_of_a_call_is_refused() {
     let error = format!("{:#}", flags.settings().unwrap_err());
     assert!(error.contains("--shared-thread-memory-mb") && error.contains("--shared-call-memory-mb"), "{error}");
     let one_place = settings_of(&["--shared-call-memory-mb", "16", "--shared-thread-memory-mb", "16"]);
-    assert_eq!(one_place.pool().places_of_a_thread(), 1);
+    assert_eq!(one_place.pool_of(&[]).places_of_a_thread(), 1);
 }
 
 /// The ruling after review 5 of 3a: a first retry delay above the largest is refused at start, with a message that
@@ -488,7 +488,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         fetch_connections: 77,
         ..ServerCodeSettings::default()
     };
-    let pool = settings.pool();
+    let pool = settings.pool_of(&[]);
     assert_eq!(pool.places_of_a_thread(), 7);
     let PoolSettings {
         write_runtimes,
@@ -571,10 +571,10 @@ fn the_pool_settings_come_from_the_server_code_settings() {
 fn the_default_route_calls_follow_the_places() {
     let two = settings_of(&["--shared-threads", "2", "--shared-call-memory-mb", "9", "--shared-thread-memory-mb", "63"]);
     // 2 shared threads of 7 places: half of 14.
-    assert_eq!((two.route_calls, two.pool().route_calls), (7, 7));
+    assert_eq!((two.route_calls, two.pool_of(&[]).route_calls), (7, 7));
     let derived = settings_of(&["--shared-threads", "256", "--shared-call-memory-mb", "1", "--shared-thread-memory-mb", "1048576"]);
     assert_eq!(derived.route_calls, ferrobase::MAX_ROUTE_CALLS);
-    assert_eq!(settings_of(&["--route-calls", "5"]).pool().route_calls, 5);
+    assert_eq!(settings_of(&["--route-calls", "5"]).pool_of(&[]).route_calls, 5);
 }
 
 /// The route flags are the limits of the HTTP side of routes (`ServerCodeSettings::routes`).
@@ -618,7 +618,7 @@ fn the_fetch_flags_are_the_limits_of_fetch() {
     let want: Vec<ipnet::IpNet> = vec!["10.0.0.0/8".parse().unwrap(), "fd00::/8".parse().unwrap()];
     let egress = settings.egress();
     assert_eq!((egress.allow.clone(), egress.per_call, egress.connections), (want.clone(), 3, 77));
-    let pool = settings.pool().egress;
+    let pool = settings.pool_of(&[]).egress;
     assert_eq!((pool.allow, pool.per_call, pool.connections), (want, 3, 77));
 }
 

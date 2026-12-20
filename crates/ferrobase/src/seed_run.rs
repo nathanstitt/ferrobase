@@ -239,7 +239,7 @@ async fn fresh(
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
     let settings = Settings { seed: Some(source.clone()), ..settings };
     let timer = crate::hook_timer(&settings);
-    let base = seed_pool_settings(settings.server_code.pool(), source.clone(), true, limit);
+    let base = seed_pool_settings(settings.server_code.pool(&inputs.app), source.clone(), true, limit);
     let pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
@@ -286,7 +286,7 @@ async fn in_place(
     limit: Duration,
 ) -> anyhow::Result<SeedReport> {
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
-    let base = seed_pool_settings(server_code.pool(), source.clone(), false, limit);
+    let base = seed_pool_settings(server_code.pool(&inputs.app), source.clone(), false, limit);
     let mut pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
     // The database keeps the clock of the system, so a timer of a seed call waits in system time (ruling 33).
     pool_settings.seed_timers = Some(SeedTimers(Arc::new(SystemClock)));

@@ -195,12 +195,13 @@ async function control(url: string, path: string, body: unknown): Promise<unknow
 }
 
 /**
- * Starts `ferrobase test-server` for `app`; the binary is `FERROBASE_BIN`, else `ferrobase` on the PATH. `env` is the seed
- * environment (`--env`; left out: the setting `seed.env`, else `test`): an app that a package seeds starts with the seeded
- * rows of that environment.
+ * Starts `ferrobase test-server` for `app`. The binary is `binary`, else `FERROBASE_BIN`, else `ferrobase` on the PATH. A
+ * test gives `binary`, so that it does not change the environment of its own process. `env` is the seed environment
+ * (`--env`; left out: the setting `seed.env`, else `test`): an app that a package seeds starts with the seeded rows of that
+ * environment.
  */
-export async function startServer(options: { app: string; prebuilt?: string; env?: string }): Promise<TestServer> {
-    const binary = process.env.FERROBASE_BIN ?? 'ferrobase'
+export async function startServer(options: { app: string; prebuilt?: string; env?: string; binary?: string }): Promise<TestServer> {
+    const binary = options.binary ?? process.env.FERROBASE_BIN ?? 'ferrobase'
     const args = ['test-server', '--app', options.app]
     if (options.prebuilt !== undefined) args.push('--prebuilt', options.prebuilt)
     if (options.env !== undefined) args.push('--env', options.env)

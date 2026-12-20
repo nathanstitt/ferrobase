@@ -340,7 +340,8 @@ impl ServerCode for LiveCode {
 }
 
 /// The test route `GET /_test/live` (feature `test-support`): the number, the build ids and the schema version of the
-/// current generation, the generation of its pool, and the counts of each pool that an operation retired.
+/// current generation, the generation and the idle runtimes of its pool, and the counts of each pool that an operation
+/// retired.
 #[cfg(feature = "test-support")]
 pub(crate) fn test_router(live: Weak<Live>) -> axum::Router {
     let state = move || -> serde_json::Value {
@@ -370,6 +371,7 @@ pub(crate) fn test_router(live: Weak<Live>) -> axum::Router {
             "clientBuildId": current.client_build_id,
             "schemaVersion": current.schema_version,
             "pool": current.pool.generation(),
+            "idleRuntimes": current.pool.idle_runtimes_for_tests(),
             "retired": retired,
         })
     };

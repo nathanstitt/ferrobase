@@ -14,7 +14,10 @@ use ferrobase_data::HookLimits;
 use ferrobase_js::{EgressSettings, JobSettings, PoolSettings, RuntimeSettings};
 use ipnet::IpNet;
 
-use crate::routes_http::RouteSettings;
+use crate::{
+    app::{App, Package},
+    routes_http::RouteSettings,
+};
 
 /// One MiB.
 const MIB: usize = 1024 * 1024;
@@ -214,18 +217,25 @@ impl ServerCodeSettings {
             .collect()
     }
 
-    /// The settings of the pool for an app with no JS listener.
+    /// The settings of the pool of `app`. Each pool of an app gets its settings here or from [`ServerCodeSettings::pool_of`],
+    /// so that no caller can skip the idle default of ruling 20 of plan 3c-2.
     #[must_use]
-    pub fn pool(&self) -> PoolSettings {
-        self.pool_for(false)
+    pub fn pool(&self, app: &App) -> PoolSettings {
+        self.pool_of(&app.packages)
+    }
+
+    /// The settings of the pool of the package set `packages` (an empty set has no JS listener). `config show` uses it,
+    /// as it loads the set but no schema.
+    #[must_use]
+    pub fn pool_of(&self, packages: &[Package]) -> PoolSettings {
+        self.pool_for(crate::app::can_define_listeners(packages))
     }
 
     /// The settings of the pool. `listeners` is true when the app can define a JS listener (a package has the `listen`
     /// grant). The frame of a listener runs one call on a shared thread, and a call with no idle runtime costs about 5 ms
     /// (measured, plan 3c-2, fact B6), so then the default of `serverCode.sharedIdleRuntimes` is
     /// [`IDLE_RUNTIMES_WITH_LISTENERS`], not 0. A value that the operator gave wins.
-    #[must_use]
-    pub fn pool_for(&self, listeners: bool) -> PoolSettings {
+    fn pool_for(&self, listeners: bool) -> PoolSettings {
         let mut pool = PoolSettings {
             write_runtimes: self.write_runtimes,
             shared_threads: self.shared_threads,
@@ -904,7 +914,7 @@ mod tests {
         assert!(!unset.shared_idle_runtimes_given);
         assert_eq!(unset.pool_for(true).idle_runtimes, IDLE_RUNTIMES_WITH_LISTENERS);
         assert_eq!(unset.pool_for(false).idle_runtimes, 0);
-        assert_eq!(unset.pool().idle_runtimes, 0);
+        assert_eq!(unset.pool_of(&[]).idle_runtimes, 0);
         let zero = flags(Some(0)).resolve();
         assert!(zero.shared_idle_runtimes_given);
         assert_eq!(zero.pool_for(true).idle_runtimes, 0, "a given 0 wins");

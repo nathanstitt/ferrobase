@@ -701,9 +701,9 @@ impl KeptListeners {
     /// kept socket, and each JS socket with the definition of `js`. At the first start the values are checked against
     /// `js`, as `serve` checks them (`listener_unknown`). At a later start a JS name that the session holds and `js` no
     /// longer defines keeps its socket, with its last definition (the service closes its new connections with no byte),
-    /// and gets one `warn` line `listener_not_defined`: a restart is never refused because of listeners (spec 8.9). The
-    /// old sockets of the values close and the new ones bind first when the binds of the active packages differ from the
-    /// last start. Each JS listener that no value names and that has no socket yet is bound on `127.0.0.1` with a free
+    /// and gets one `warn` line `listener_not_defined`: a restart is never refused because of listeners (spec 8.9). When
+    /// the binds of the active Rust packages differ from the last start, only the old sockets of the Rust values close and
+    /// the new ones bind first; the sockets of the JS values stay. Each JS listener that no value names and that has no socket yet is bound on `127.0.0.1` with a free
     /// port.
     ///
     /// # Errors
@@ -831,6 +831,14 @@ mod tests {
         texts.iter().map(|text| (*text).to_owned()).collect()
     }
 
+    /// A tempdir with mode 0700.
+    fn private_dir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
     fn code_of(texts: &[&str]) -> String {
         let message = parse_binds(&values(texts)).map_or_else(|error| error.to_string(), |_| String::from("(passed)"));
         message.split(':').next().unwrap_or_default().to_owned()
@@ -942,7 +950,7 @@ mod tests {
     /// same, and binds again when they change: the twin is the session with no socket while the package is inactive.
     #[tokio::test]
     async fn kept_sockets_stay_until_the_active_binds_change() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_dir();
         std::fs::write(dir.path().join("package.json"), serde_json::json!({"ferrobase": {"packages": ["listening"]}}).to_string()).unwrap();
         // No data directory: no operator rows.
         let rust = RustPackages::new(vec![Arc::new(Listening) as Arc<dyn RustPackage>]).unwrap();
@@ -1098,7 +1106,7 @@ mod tests {
 
     /// An app with the Rust package `listening` and the JS package `notes`.
     async fn app() -> (tempfile::TempDir, App) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_dir();
         std::fs::write(dir.path().join("package.json"), serde_json::json!({"ferrobase": {"packages": ["listening"]}}).to_string()).unwrap();
         std::fs::create_dir_all(dir.path().join("packages/notes")).unwrap();
         std::fs::write(

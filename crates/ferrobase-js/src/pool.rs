@@ -942,6 +942,13 @@ impl Pool {
         self.shared.swaps.subscribe()
     }
 
+    /// The idle runtimes that each shared thread of this pool keeps (`PoolSettings::idle_runtimes`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn idle_runtimes_for_tests(&self) -> usize {
+        self.settings.idle_runtimes
+    }
+
     /// The number of the current generation (0 at the start) and its build id.
     #[must_use]
     pub fn generation(&self) -> (u64, String) {

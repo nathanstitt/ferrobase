@@ -41,7 +41,7 @@ const BIND_SECOND: &str = "notes.second=127.0.0.1:0/plain";
 
 /// The app of the fixture: its `packages/` and the dependencies of the example.
 fn app() -> tempfile::TempDir {
-    let app = tempfile::tempdir().unwrap();
+    let app = private_dir();
     copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/listeners/packages"), &app.path().join("packages"));
     std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
     app

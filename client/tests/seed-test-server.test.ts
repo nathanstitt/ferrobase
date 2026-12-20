@@ -20,7 +20,6 @@ let web = ''
 // The app: a copy of the example copy of tests/global-setup.ts with the package `demo` of the fixture, its migration made by
 // the binary (as an app developer would), its types and its web build.
 beforeAll(() => {
-    process.env.FERROBASE_BIN = binary
     root = mkdtempSync(join(tmpdir(), 'ferrobase-seeded-'))
     app = join(root, 'app')
     web = join(root, 'web')
@@ -39,7 +38,7 @@ afterAll(() => {
 })
 
 it('signInAs signs in as a seeded user, and a sync client of its session reads the seeded row', async () => {
-    const server = await startServer({ app, prebuilt: web })
+    const server = await startServer({ app, prebuilt: web, binary })
     try {
         const ann = await server.signInAs('ann@example.test')
         expect(ann.id).toMatch(/^[0-9A-Z]{26}$/)

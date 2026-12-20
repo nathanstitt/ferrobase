@@ -981,6 +981,30 @@ async fn a_prebuilt_server_refuses_an_operation() {
     assert!(ops_rows(fixture.data()).is_empty());
 }
 
+/// Ruling 20 of plan 3c-2 after a live operation: the pool of the new set keeps one idle runtime when a JS package of the
+/// set has a `listen` grant and no value of `serverCode.sharedIdleRuntimes` is given. The twin
+/// `the_pool_after_an_operation_keeps_no_idle_runtime_with_no_listen_grant` installs a package with no such grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pool_after_an_operation_keeps_the_idle_runtime_of_a_listen_grant() {
+    let fixture = Arc::new(Fixture::new());
+    let serving = fixture.serve(&[], &[]);
+    assert_eq!(serving.live()["idleRuntimes"], 0, "the start set has no JS package with a listen grant");
+    fixture.op_async(&["install", &fixture.spec("listening"), "--grant", "listening:listen"]).await.done();
+    let live = serving.live();
+    assert_eq!((&live["number"], &live["idleRuntimes"]), (&json!(1), &json!(1)), "{live}");
+}
+
+/// The twin of `the_pool_after_an_operation_keeps_the_idle_runtime_of_a_listen_grant`: with no `listen` grant in the new
+/// set, the pool after the operation keeps no idle runtime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pool_after_an_operation_keeps_no_idle_runtime_with_no_listen_grant() {
+    let fixture = Arc::new(Fixture::new());
+    let serving = fixture.serve(&[], &[]);
+    fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await.done();
+    let live = serving.live();
+    assert_eq!((&live["number"], &live["idleRuntimes"]), (&json!(1), &json!(0)), "{live}");
+}
+
 /// M8 of the review of Task 12 (ruling 27): `ferrobase dev` runs no package operation: the op is `unknown_op`, which the
 /// CLI shows as `operations_need_serve`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -327,3 +327,39 @@ fn x11_an_empty_provider_secret_is_shown_as_empty() {
     let stdout = String::from_utf8(show(&data, &[("FERROBASE_AUTH_PROVIDER_GOOGLE_CLIENT_SECRET", "x")]).stdout).unwrap();
     assert!(stdout.contains("FERROBASE_AUTH_PROVIDER_GOOGLE_CLIENT_SECRET: secret  # "), "twin: {stdout}");
 }
+
+/// The line of `key` in the text output of `show`.
+fn key_line(output: &std::process::Output, key: &str) -> String {
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let found = stdout.lines().find(|line| line.starts_with(&format!("{key} = ")));
+    found.unwrap_or_else(|| panic!("no line of {key}: {stdout}")).to_string()
+}
+
+/// Ruling 20 of plan 3c-2: `show` gives the value of `serverCode.sharedIdleRuntimes` that the pool of `serve` takes. It is
+/// 1 for an app with a JS package that has a `listen` grant and no given value, and a given value wins. The twin: an app
+/// with no such package shows 0.
+#[test]
+fn x12_the_idle_runtimes_follow_a_listen_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/listeners/packages/notes");
+    let listening = dir.path().join("listening");
+    let notes = listening.join("packages/notes");
+    std::fs::create_dir_all(notes.join("server")).unwrap();
+    for file in ["manifest.ts", "server/index.ts"] {
+        std::fs::copy(fixture.join(file), notes.join(file)).unwrap();
+    }
+    let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
+    std::os::unix::fs::symlink(modules, listening.join("node_modules")).unwrap();
+    let plain = dir.path().join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let key = "serverCode.sharedIdleRuntimes";
+    let shown = |app: &Path| key_line(&show_with(&data, &["--app", app.to_str().unwrap()], &[]), key);
+    assert_eq!(shown(&listening), format!("{key} = <derived: 1>  # the default"));
+    assert_eq!(shown(&plain), format!("{key} = <derived: 0>  # the default"), "the twin: no listen grant");
+    let path = config(&data, "[serverCode]\nsharedIdleRuntimes = 0\n");
+    assert_eq!(shown(&listening), format!("{key} = 0  # {} (the configuration file)", path.display()), "a given 0 wins");
+}

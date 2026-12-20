@@ -24,7 +24,7 @@ pub enum CloseReason {
     CallFailed,
     /// The session of the server code ended.
     SessionEnded,
-    /// The byte budget was full.
+    /// No call place came in the wait (`listeners.waitMs`).
     Busy,
     /// The generation does not define the listener.
     NotDefined,

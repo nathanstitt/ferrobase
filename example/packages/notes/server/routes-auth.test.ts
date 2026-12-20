@@ -26,7 +26,6 @@ let web = ''
 
 // A copy of the example with the seed route; its web build is the prebuilt directory of the servers of the tests.
 beforeAll(() => {
-    process.env.FERROBASE_BIN = binary
     root = mkdtempSync(join(tmpdir(), 'ferrobase-example-auth-'))
     app = join(root, 'app')
     web = join(root, 'web')
@@ -45,7 +44,7 @@ afterAll(() => {
 const started: TestServer[] = []
 
 async function start(): Promise<TestServer> {
-    const server = await startServer({ app, prebuilt: web })
+    const server = await startServer({ app, prebuilt: web, binary })
     started.push(server)
     return server
 }

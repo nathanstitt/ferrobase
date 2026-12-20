@@ -302,12 +302,12 @@ The types `DavCalendarEntry` (`dav.calendars`) and `DavAddressbookEntry` (`dav.a
 
 ### Tests
 
-`@ferrobase/client/testing` starts `ferrobase test-server` for the tests of an app. Set `FERROBASE_BIN` to the binary.
+`@ferrobase/client/testing` starts `ferrobase test-server` for the tests of an app. To use a binary that is not `ferrobase` on the PATH, give its path as the option `binary` of `startServer`. If you do not give `binary`, `startServer` uses `FERROBASE_BIN`. A test that gives `binary` does not change the environment of its own process.
 
 ```ts
 import { startServer } from '@ferrobase/client/testing'
 
-const server = await startServer({ app: '/path/to/app', prebuilt: '/path/to/web-build' })
+const server = await startServer({ app: '/path/to/app', prebuilt: '/path/to/web-build', binary: '/path/to/ferrobase' })
 await server.clock.advance(60_000) // moves the clock of jobs, cron and timers
 await server.jobs.idle() // no schedule is due and no job runs
 await server.hooks.settled() // no `after` hook is queued or running

@@ -18,14 +18,13 @@ let server: TestServer | undefined
 
 // A copy of the example and its web build, so that the test writes nothing into the example.
 beforeAll(async () => {
-    process.env.FERROBASE_BIN = binary
     root = mkdtempSync(join(tmpdir(), 'ferrobase-hello-'))
     const app = join(root, 'app')
     const web = join(root, 'web')
     cpSync(example, app, { recursive: true, filter: (path) => !/\/(node_modules|dist)$/.test(path) && !path.endsWith('/vite.config.ts') })
     symlinkSync(join(example, 'node_modules'), join(app, 'node_modules'))
     execFileSync(binary, ['build', '--app', app, '--out', web], { stdio: ['ignore', 'ignore', 'inherit'] })
-    server = await startServer({ app, prebuilt: web })
+    server = await startServer({ app, prebuilt: web, binary })
 })
 
 afterAll(async () => {

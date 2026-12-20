@@ -16,7 +16,7 @@ pub enum NextFrame {
 /// The limits of one listener: `maxLine` and `maxFrame`.
 #[derive(Debug, Clone, Copy)]
 pub struct FrameLimits {
-    /// The most bytes of a line before its LF.
+    /// The most bytes of a line without its end (the LF and a CR just before it).
     pub max_line: usize,
     /// The most bytes of an `Until` frame before its terminator.
     pub max_frame: usize,
@@ -91,15 +91,19 @@ impl Framer {
         FrameEvent::Overflow
     }
 
+    /// `maxLine` counts the line without its end (spec 7): a CR just before the LF, or a last CR that can still get its
+    /// LF, does not count.
     fn next_line(&mut self) -> FrameEvent {
         let Some(lf) = self.find_lf(self.searched) else {
-            if self.buffer.len() > self.limits.max_line {
+            let data = self.buffer.len() - usize::from(self.buffer.last() == Some(&b'\r'));
+            if data > self.limits.max_line {
                 return self.overflow();
             }
             self.searched = self.buffer.len();
             return FrameEvent::NeedMore;
         };
-        if lf > self.limits.max_line {
+        let data = lf - usize::from(lf > 0 && self.buffer[lf - 1] == b'\r');
+        if data > self.limits.max_line {
             return self.overflow();
         }
         let line = self.take_line(lf);
@@ -227,6 +231,37 @@ mod tests {
         let mut f = framer();
         f.push(b"12345678");
         assert_eq!(f.next_frame(), FrameEvent::NeedMore);
+    }
+
+    /// Spec 7: `maxLine` counts a line without its end, so a CR just before the LF does not count.
+    #[test]
+    fn f12_max_line_counts_no_cr_of_the_line_end() {
+        // A CRLF line of max_line data bytes passes, also when its CR waits for the LF.
+        let mut f = framer();
+        f.push(b"12345678\r\n");
+        assert_eq!(f.next_frame(), frame(b"12345678"));
+        let mut f = framer();
+        f.push(b"12345678\r");
+        assert_eq!(f.next_frame(), FrameEvent::NeedMore);
+        f.push(b"\n");
+        assert_eq!(f.next_frame(), frame(b"12345678"));
+
+        // An LF line of max_line data bytes passes.
+        let mut f = framer();
+        f.push(b"12345678\n");
+        assert_eq!(f.next_frame(), frame(b"12345678"));
+
+        // max_line + 1 data bytes overflow, with a CRLF end, with a CR that waits, and with a CR that is data.
+        let mut f = framer();
+        f.push(b"123456789\r\n");
+        assert_eq!(f.next_frame(), FrameEvent::Overflow);
+        let mut f = framer();
+        f.push(b"123456789\r");
+        assert_eq!(f.next_frame(), FrameEvent::Overflow);
+        let mut f = framer();
+        f.push(b"12345678\rx");
+        assert_eq!(f.next_frame(), FrameEvent::Overflow);
+        assert_eq!(f.held(), 0);
     }
 
     #[test]

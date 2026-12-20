@@ -1789,8 +1789,7 @@ async fn start(
     let schema_version = backend::schema_version_of(&inputs.app).context("the schema version was not computed")?;
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
     log_server_code_settings(&settings.server_code);
-    let pool_settings =
-        inputs.app.pool_settings(settings.server_code.pool_for(inputs.app.can_define_listeners()), package_config, &counts)?;
+    let pool_settings = inputs.app.pool_settings(settings.server_code.pool(&inputs.app), package_config, &counts)?;
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
@@ -2420,19 +2419,31 @@ mod tests {
     /// another thread spawns holds such a copy until its exec; here the copy is its stdin, so it stays until the kill.
     #[test]
     fn a_child_with_a_copy_of_the_descriptor_does_not_keep_the_lock() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        /// Kills and waits for the child also when the test panics, so that no `sleep` stays.
+        struct Reaped(std::process::Child);
+        impl Drop for Reaped {
+            fn drop(&mut self) {
+                // The child can be gone already; the kill then fails, and the wait still reaps it.
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let data = dir.path().join("data");
         let lock = super::lock_data_dir(&data).unwrap();
         let copy = lock.file.try_clone().unwrap();
-        let mut child = {
+        let child = {
             let mut command = std::process::Command::new("/bin/sleep");
             command.arg("600").stdin(copy).stdout(std::process::Stdio::null());
-            command.spawn().unwrap()
+            Reaped(command.spawn().unwrap())
         };
         drop(lock);
         let again = super::lock_data_dir(&data).map(drop).map_err(|error| error.to_string());
-        child.kill().unwrap();
-        child.wait().unwrap();
+        drop(child);
         assert_eq!(again, Ok(()), "the copy of the descriptor in the child kept the lock after the drop");
     }
 
