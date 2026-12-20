@@ -602,7 +602,8 @@ impl Walker {
     /// holds a row; the walk ends with the folder of the DELETE.
     ///
     /// The roll back of a COPY (`staged`) takes only the rows that still have the staging mark: a row that lost it (and so
-    /// each row below it) stays, and a folder that holds such a row stays too. A copy root that lost the mark ends it.
+    /// each row below it) stays, and a folder that holds such a row stays too and loses the staging mark
+    /// (`unstage`). A copy root that lost the mark ends it.
     fn delete_step(&self) -> Result<Step, Fault> {
         if self.walk.staged.is_some() {
             let root = self.data.get(&self.entry.items, &self.walk.root)?;
@@ -628,11 +629,15 @@ impl Walker {
             // A folder that still holds a row stays: a delete would cut the row from its tree (`setNull`) or fail
             // (`restrict`).
             if self.holds_rows(&queued.folder)? {
-                tracing::warn!(event = "dav_walk_row_failed", walk = %self.walk.id, row = %queued.folder, code = "not_empty", "a folder below a deleted folder still holds rows: it stays");
-                let id = self.walk.id.clone();
-                self.db.write(move |tx| {
-                    tx.execute("UPDATE _dav_walks SET failed = failed + 1 WHERE id = ?1", [&id]).map(drop).map_err(|error| storage(&error))
-                })?;
+                match (self.walk.staged, folder.as_ref()) {
+                    // The roll back of a COPY keeps a staged folder that holds a row of the user. It clears the staging
+                    // mark of the folder, else nobody can reach the folder and the row in it (re-review N-a).
+                    (Some(_), Some(row)) => self.unstage(row)?,
+                    _ => {
+                        tracing::warn!(event = "dav_walk_row_failed", walk = %self.walk.id, row = %queued.folder, code = "not_empty", "a folder below a deleted folder still holds rows: it stays");
+                        self.count_failed()?;
+                    }
+                }
                 if matches!(last, QueueChange::Finish) {
                     return self.end();
                 }
@@ -661,6 +666,50 @@ impl Walker {
             queue.push(QueueChange::After { folder: queued.folder.clone(), after: last.to_string() });
         }
         Ok(self.write(rows, queue)?.0)
+    }
+
+    /// Adds one to the count of the rows that the walk could not write.
+    fn count_failed(&self) -> Result<(), Fault> {
+        let id = self.walk.id.clone();
+        Ok(self.db.write(move |tx| {
+            tx.execute("UPDATE _dav_walks SET failed = failed + 1 WHERE id = ?1", [&id]).map(drop).map_err(|error| storage(&error))
+        })?)
+    }
+
+    /// Clears the staging mark of the folder `row`, which the roll back of a COPY keeps because it holds a row of the
+    /// user. The folder takes the trash mark of its parent, else no mark (the parent of a kept folder below the copy root
+    /// is kept too, and its mark is cleared after it). One write, as the copying user; a stale folder is read again one
+    /// time. A refusal gives one `dav_walk_row_failed` line and counts as failed: the folder keeps the mark.
+    fn unstage(&self, row: &Row) -> Result<(), Fault> {
+        let Some(column) = self.entry.deleted_at.clone() else { return Ok(()) };
+        let mut row = row.clone();
+        for attempt in 0..2 {
+            let Some(id) = text_of(&row, "id").map(str::to_string) else { return Ok(()) };
+            let parent = match text_of(&row, &self.entry.parent) {
+                Some(parent) => self.data.get(&self.entry.items, parent)?,
+                None => None,
+            };
+            let mark = parent.as_ref().and_then(|parent| self.mark_of(parent)).filter(|mark| Some(*mark) != self.walk.staged);
+            let set = Row::from([(column.clone(), mark.map_or(Value::Null, Value::Int))]);
+            let op = DataOp::Update { collection: self.entry.items.clone(), id: id.clone(), set, version: crate::files::version_of(&row) };
+            let error = match self.data.batch_also(vec![op], |_| Ok(Ok::<(), ()>(()))) {
+                Ok(_) | Err(DataError::NotFound) => return Ok(()),
+                Err(error) if is_fault(&error) => return Err(error.into()),
+                Err(DataError::Stale | DataError::Conflict) if attempt == 0 => {
+                    match self.data.get(&self.entry.items, &id)? {
+                        // A folder that lost the staging mark is the user's now: it keeps its state.
+                        Some(again) if self.mark_of(&again) == self.walk.staged => row = again,
+                        _ => return Ok(()),
+                    }
+                    continue;
+                }
+                Err(error) => error.code().to_string(),
+            };
+            tracing::warn!(event = "dav_walk_row_failed", walk = %self.walk.id, row = %id, code = error, "a folder that the roll back of a COPY keeps cannot lose its staging mark");
+            return self.count_failed();
+        }
+        tracing::warn!(event = "dav_walk_row_failed", walk = %self.walk.id, code = "stale", "a folder that the roll back of a COPY keeps cannot lose its staging mark");
+        self.count_failed()
     }
 
     /// Ends the walk: one `dav_walk_done` line with the count of the rows that it could not write, and its rows go.

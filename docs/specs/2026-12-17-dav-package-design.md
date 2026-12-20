@@ -760,7 +760,7 @@ A test server with the example packages and their seed. For each method and each
 
 ### 23.3 Conformance suites
 
-- **litmus** (WebDAV) runs in CI against a test server, on `/dav/files/<user>/drive/`. Each group passes. In dav-2 the CI job `dav` runs `tools/dav-conformance/litmus.sh`, which fails on a failure or a warning. One warning of `basic` (`delete_fragment`) is open (section 29, dav-2).
+- **litmus** (WebDAV) runs in CI against a test server, on `/dav/files/<user>/drive/`. Each group passes. In dav-2 the CI job `dav` runs `tools/dav-conformance/litmus.sh`, which fails on a failure or a warning. One warning of `basic` (`delete_fragment`) is open (section 29, dav-2). So the CI job `dav` fails now, until the owner rules on it.
 - **CalDAVTester** (Apple CalendarServer) runs in CI where practical: the suites for CalDAV reports, recurrence, sync and CardDAV. Its Python runtime is pinned in a CI image. The plan of dav-6 lists the suites that run and the tests that are skipped, with a reason for each. A skip needs the owner's approval.
 
 ### 23.4 Recorded client flows
@@ -959,9 +959,9 @@ This section lists what each part builds. Each part adds a "Built in" line and t
   - New codes and refusals: section 20.3. The codes `unauthorized`, `throttled`, `busy` and `not_implemented` are the body codes of 401, 429, 503 and 501.
   - The core changes of dav-2: a panicking predicate of a claim logs one `path_claim_panicked` line, and that claim then refuses each later request of the generation with no run of the predicate. The core removes dot segments (also `%2e`) from a request path before the match of a declared path, a claim or a route of `/api/<package>/`. A path that climbs above the root, or above the package root, is not given to the package. An encoded `/` (`%2f`) stays encoded. This ends the known limit of dav-1c.
   - A DAV soft delete (a DELETE of an entry with `deletedAt`) removes the dead properties of each user of the row, and the walk removes those of the rows below it. A web restore then brings the rows back with no dead properties.
-  - The fixes of the final review: a PROPPATCH of `displayname` also checks the locks of the folder (a rename is an unbind and a bind, RFC 4918 section 7.4). A tree COPY does not copy or read a row that it made, because a MOVE at the same time can put the target below the source. The hook `kind` is required, and its values are `calendars`, `addressbooks` and `files` (section 9.5). A `start` with another context than `router` writes an `error` line `dav_state_mismatch`.
+  - The fixes of the final review: a PROPPATCH of `displayname` also checks the locks of the folder (a rename is an unbind and a bind, RFC 4918 section 7.4). A tree COPY does not copy or read a folder that it made, because a MOVE at the same time can put the target below the source. The roll back of a COPY clears the staging mark of each folder that it keeps (a folder that holds a row of the user): the folder takes the trash mark of its parent, else no mark. The hook `kind` is required, and its values are `calendars`, `addressbooks` and `files` (section 9.5). A `start` with another context than `router` writes an `error` line `dav_state_mismatch`.
   - The `drive` example: a user cannot set the staging mark (`dav_staging_mark`), and a row that a user puts into a staged folder gets no mark. So the roll back of a COPY keeps the row and its folder.
-  - Open: litmus `basic` gives one warning, `delete_fragment`. The `http` crate cuts the request target at `#` before hyper makes the request, so no handler sees the fragment. The owner decides the fix.
+  - Open: litmus `basic` gives one warning, `delete_fragment`. The `http` crate cuts the request target at `#` before hyper makes the request, so no handler sees the fragment. The owner decides the fix. So the CI job `dav` fails now, until the owner rules on it.
 - dav-3: not built. The list of calcard gaps (section 27, risk 1) goes here.
 - dav-4: not built.
 - dav-5: not built.

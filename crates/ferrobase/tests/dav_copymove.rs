@@ -525,10 +525,27 @@ fn a_row_put_into_a_staged_folder_stays() {
     assert_eq!(rows_by_id(&dav, &ann)[&mine]["trashed_at"], Value::Null, "the row takes no staging mark");
 
     let dav = dav.restart(&[]);
-    // The roll back only deletes, so the count goes down to the end state: the rows before, the root and Ann's row.
-    let rows = dav.sync_rows_until(&ann, "drive/items", |rows| rows.len() <= before.len() + 2);
+    // The roll back deletes the staged rows, then clears the mark of the root that it keeps (re-review N-a). The end
+    // state: the rows before, the root and Ann's row, and the root has no staging mark.
+    let rows = dav.sync_rows_until(&ann, "drive/items", |rows| {
+        rows.len() <= before.len() + 2 && rows.get(&root).is_none_or(|row| row["trashed_at"] != STAGING_MARK)
+    });
     assert!(rows.contains_key(&mine), "Ann's row stays");
     assert!(rows.contains_key(&root), "the copy root holds it, so it stays");
+    assert_kept_root_is_reachable(&dav, &rows, &root, Some("in-copy.txt"));
+}
+
+/// The copy root `root` that a roll back kept has no mark, so the web list (the rows with no `trashed_at`, as
+/// `routes/index.tsx` filters them) shows it. A PROPFIND of `big-copy/` with `Depth: 1` is 207 and lists `child` (a
+/// child with no mark).
+fn assert_kept_root_is_reachable(dav: &DavApp, rows: &BTreeMap<String, Value>, root: &str, child: Option<&str>) {
+    assert_eq!(rows[root]["trashed_at"], Value::Null, "the kept root has no mark: {}", rows[root]);
+    let ann = &dav.seeded.ann;
+    let answer = dav.client(ANN).send("PROPFIND", &format!("/dav/files/{ann}/drive/big-copy/"), &[("Depth", "1")], b"");
+    assert_eq!(answer.status, 207, "the kept root is reachable through DAV: {}", shown(&answer));
+    if let Some(child) = child {
+        assert!(answer.xml().contains(child), "the kept root lists {child}: {}", shown(&answer));
+    }
 }
 
 /// The first line of the update guard of the `drive` example; a copy that makes it `return` has no guard of the mark.
@@ -559,7 +576,10 @@ fn a_roll_back_keeps_the_rows_that_lost_the_staging_mark() {
 
     let dav = dav.restart(&[]);
     // The roll back only deletes, so the count goes down to the end state, and two copied rows are left only at the end.
-    let rows = dav.sync_rows_until(&ann, "drive/items", |rows| rows.len() <= before.len() + 2);
+    // Then it clears the mark of the root that it keeps (re-review N-a).
+    let rows = dav.sync_rows_until(&ann, "drive/items", |rows| {
+        rows.len() <= before.len() + 2 && rows.get(&root).is_none_or(|row| row["trashed_at"] != STAGING_MARK)
+    });
     assert!(
         rows.contains_key(&kept),
         "the row that lost the mark stays: {:?}",
@@ -567,6 +587,8 @@ fn a_roll_back_keeps_the_rows_that_lost_the_staging_mark() {
     );
     assert_eq!(rows[&kept]["trashed_at"], 777, "the row that lost the mark stays as Ann left it");
     assert!(rows.contains_key(&root), "the copy root holds it, so it stays");
+    // `b-0` is in Ann's trash (her own mark), so the list of the root does not need to show it.
+    assert_kept_root_is_reachable(&dav, &rows, &root, None);
 }
 
 /// The lines that fix round 1, M2 adds at the start of the `update` hook of the example in a copy: when the last pass of a

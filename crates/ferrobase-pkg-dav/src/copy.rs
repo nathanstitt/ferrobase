@@ -20,7 +20,8 @@
 //! A COPY that fails in the middle (a refusal of a rule or a hook, a fault of the server) and a COPY that a stop of the
 //! server cut before its last pass are rolled back: the walk of a hard delete ([`crate::tree`], `mark` empty, `staged`
 //! the staging mark) deletes the rows that landed and still have the mark, deepest first. A row that lost the mark, and
-//! each row below it, stays (fix round 1, I1). A COPY that a stop cut in its last pass ends the pass at the next start
+//! each row below it, stays (fix round 1, I1). A folder that holds such a row stays, and loses the staging mark
+//! (re-review N-a). A COPY that a stop cut in its last pass ends the pass at the next start
 //! ([`resume`]): its rows are all there.
 
 use std::collections::{BTreeSet, VecDeque};
@@ -243,12 +244,14 @@ async fn run(copy: TreeCopy, done: oneshot::Sender<Result<(), Ended>>) {
 /// The folders that a tree COPY reads, in order: each source folder with the id of its copy.
 ///
 /// The check `dav_into_itself` is by path only. A concurrent MOVE can put the target below the source after that check,
-/// so a page of the source can hold the copy root, or a row that this COPY made below it. Such a row is not copied and
-/// not read (final review M1): else each level makes a new copy root, and a COPY with no `deletedAt` does not end.
+/// so a page of the source can hold the copy root, or a folder that this COPY made below it. Such a folder is not copied
+/// and not read (final review M1): else each level makes a new copy root, and a COPY with no `deletedAt` does not end.
+/// A file that this COPY made is below a made folder, so no source page holds it: only the folder ids are kept, and the
+/// set grows with the folders of the COPY, not with its files (re-review N-b).
 struct Folders {
     queue: VecDeque<(String, String)>,
     seen: BTreeSet<String>,
-    /// The ids of the rows that this COPY made, the copy root first.
+    /// The ids of the folders that this COPY made, the copy root first.
     made: BTreeSet<String>,
 }
 
@@ -262,16 +265,19 @@ impl Folders {
         }
     }
 
-    /// False for a row `id` of a page that this COPY made: it is not copied.
+    /// False for a folder `id` of a page that this COPY made: it is not copied.
     fn copies(&self, id: &str) -> bool {
         !self.made.contains(id)
     }
 
-    /// Records the copy `new_id` of the row `id` of a page. A folder is read one time; a row that this COPY made is not
-    /// read.
+    /// Records the copy `new_id` of the folder `id` of a page (a file needs no record). A folder is read one time; a
+    /// folder that this COPY made is not read.
     fn add(&mut self, id: &str, new_id: &str, folder: bool) {
+        if !folder {
+            return;
+        }
         self.made.insert(new_id.to_string());
-        if folder && self.copies(id) && self.seen.insert(id.to_string()) {
+        if self.copies(id) && self.seen.insert(id.to_string()) {
             self.queue.push_back((id.to_string(), new_id.to_string()));
         }
     }
@@ -713,5 +719,8 @@ mod tests {
             assert!(!folders.copies(made), "{made} is not copied");
         }
         assert!(folders.copies("sub"), "a source row is copied");
+        // Re-review N-b: only a made folder can come back as a source, so the set holds only folder ids.
+        folders.add("file", "file-copy", false);
+        assert_eq!(folders.made.len(), 4, "the made folders only: {:?}", folders.made);
     }
 }

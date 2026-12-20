@@ -1966,7 +1966,7 @@ A PUT of a file has no `dav` limit: the limits are `files.maxUploadMb` and the `
 
 The specification has the full list (`docs/specs/2026-12-17-dav-package-design.md`, section 20.3).
 
-**litmus in CI.** The CI job `dav` runs the litmus suite (groups `basic`, `copymove`, `props`, `locks` and `http`) on the release binary, with `tools/dav-conformance/litmus.sh <binary>`. The script seeds a copy of the example, starts `serve` on port 0, and runs litmus on Ann's folder `drive`. It fails on each failure and each warning. Set `LITMUS` to run another litmus program. One warning of `basic` is open (`delete_fragment`): the HTTP layer cuts the request target at `#` before `dav` sees it.
+**litmus in CI.** The CI job `dav` runs the litmus suite (groups `basic`, `copymove`, `props`, `locks` and `http`) on the release binary, with `tools/dav-conformance/litmus.sh <binary>`. The script seeds a copy of the example, starts `serve` on port 0, and runs litmus on Ann's folder `drive`. It fails on each failure and each warning. Set `LITMUS` to run another litmus program. One warning of `basic` is open (`delete_fragment`): the HTTP layer cuts the request target at `#` before `dav` sees it. So the CI job `dav` fails now, until the owner rules on it.
 
 ## Packages: client code
 
