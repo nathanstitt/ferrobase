@@ -668,7 +668,7 @@ struct Fence<'c> {
 impl<'c> Fence<'c> {
     /// Pushes the raw layer on the authorizer chain, and installs a progress handler that stops a statement at `end` on
     /// the clock of `timer`, and the limits of `raw_limits`. `auth_triggers`: the triggers of the auth guard of the
-    /// database (none before the guard is set).
+    /// database (none before the guard is set). `peers`: the scope check of the package of the statement.
     ///
     /// # Errors
     ///
@@ -679,14 +679,10 @@ impl<'c> Fence<'c> {
         end: Instant,
         timer: Arc<dyn HookTimer>,
         auth_triggers: &'static [&'static str],
-        scope: Option<(&SqlScope, &TriggerMap)>,
+        mut peers: Option<PeerCheck>,
     ) -> Result<Fence<'c>, RawFailure> {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let sink = seen.clone();
-        let mut peers = scope
-            .map(|(scope, triggers)| PeerCheck::new(scope.clone(), "raw SQL", conn, triggers))
-            .transpose()
-            .map_err(|error| RawFailure::Fatal(write_storage(format!("the triggers of the database cannot be read: {error}"))))?;
         let layer = authorizer::push(Box::new(move |context: &AuthContext<'_>| {
             let mut seen = sink.lock().unwrap_or_else(PoisonError::into_inner);
             seen.actions += 1;
@@ -781,7 +777,18 @@ fn prepare_error(error: &rusqlite::Error, limit: Limit) -> RawFailure {
             RawFailure::Fatal(WriteError::HookTimeout { limit })
         }
         Some(ErrorCode::TooBig) => forbidden(format!("the text is longer than {MAX_SQL_TEXT_BYTES} bytes")),
-        _ => refused("storage", format!("the statement cannot be prepared: {error}"), None),
+        _ => refused("storage", format!("the statement cannot be prepared: {error}{}", sqlite_codes(error)), None),
+    }
+}
+
+/// SQLite's primary and extended code of `error`, for the cause of a `storage` error (empty for an error that is not
+/// SQLite's): a failure seen only as `storage` then names its cause.
+pub(crate) fn sqlite_codes(error: &rusqlite::Error) -> String {
+    match error {
+        rusqlite::Error::SqliteFailure(failure, _) | rusqlite::Error::SqlInputError { error: failure, .. } => {
+            format!(" (SQLite code {}, extended code {})", failure.extended_code & 0xff, failure.extended_code)
+        }
+        _ => String::new(),
     }
 }
 
@@ -821,7 +828,14 @@ pub(crate) fn prepare_raw<'c>(
     if first_keyword(text).is_some_and(|keyword| keyword.eq_ignore_ascii_case("vacuum")) {
         return Err(forbidden("raw SQL cannot run VACUUM"));
     }
-    let fence = Fence::install(conn, end.at, timer.clone(), auth_triggers, scope)?;
+    // The read of the triggers is a statement of the read: a stop round can interrupt it as it interrupts the raw
+    // statement.
+    let peers = scope.map(|(scope, triggers)| PeerCheck::new(scope.clone(), "raw SQL", conn, triggers)).transpose().map_err(|error| {
+        stopped_read(stopped, &error).unwrap_or_else(|| {
+            RawFailure::Fatal(write_storage(format!("the triggers of the database cannot be read: {error}{}", sqlite_codes(&error))))
+        })
+    })?;
+    let fence = Fence::install(conn, end.at, timer.clone(), auth_triggers, peers)?;
     let mut batch = Batch::new(conn, text);
     let first = batch.next();
     let (actions, denied) = fence.seen();
@@ -918,7 +932,7 @@ fn step_error(error: rusqlite::Error, limit: Limit) -> RawFailure {
         (ErrorCode::ConstraintViolation, _) => {
             refused("invalid_row", format!("a raw statement broke a constraint of its table: {}", detail()), None)
         }
-        _ => RawFailure::Fatal(write_storage(format!("a raw statement failed: {error}"))),
+        _ => RawFailure::Fatal(write_storage(format!("a raw statement failed: {error}{}", sqlite_codes(&error)))),
     }
 }
 
@@ -1186,6 +1200,39 @@ mod tests {
         let step =
             prepare_raw(&conn, "SELECT json('{') AS j", &[], far(), &timer(), Some(&stopped), &[], None).unwrap().run(None).unwrap_err();
         assert!(matches!(&step, RawFailure::Fatal(WriteError::Storage(_))), "{step:?}");
+    }
+
+    /// The cause of a `storage` error names SQLite's primary and extended code, so that a failure seen only as
+    /// `storage` names its cause.
+    #[test]
+    fn a_storage_cause_names_the_codes_of_sqlite() {
+        let conn = connection();
+        let step = prepare_raw(&conn, "SELECT json('{') AS j", &[], far(), &timer(), None, &[], None).unwrap().run(None).unwrap_err();
+        let RawFailure::Fatal(WriteError::Storage(cause)) = &step else { panic!("{step:?}") };
+        assert!(cause.contains("(SQLite code 1, extended code 1)"), "{cause}");
+        let syntax = prepare_raw(&conn, "SELEC 1", &[], far(), &timer(), None, &[], None).map(|_| ()).unwrap_err();
+        let RawFailure::Refused(DbError { message, .. }) = &syntax else { panic!("{syntax:?}") };
+        assert!(message.contains("(SQLite code 1, extended code 1)"), "{message}");
+    }
+
+    /// A stop round that interrupts the read of the triggers (the scope check of a package, before the prepare of the
+    /// statement) stops the read: `server_busy`, not `storage`. While a statement of the connection is active, SQLite's
+    /// interrupt holds for each statement that starts (`sqlite3_interrupt`), so the read of the triggers meets it.
+    #[test]
+    fn a_stop_round_during_the_read_of_the_triggers_is_server_busy() {
+        let conn = connection();
+        let package = PackageName::parse("demo").unwrap();
+        let scope = SqlScope { package: package.clone(), access: Arc::new(PackageAccess::single(package)) };
+        let triggers = TriggerMap::default();
+        let mut active = conn.prepare("SELECT 1 UNION ALL SELECT 2").unwrap();
+        let mut rows = active.query([]).unwrap();
+        assert!(rows.next().unwrap().is_some());
+        let stopped = Arc::new(AtomicBool::new(true));
+        conn.get_interrupt_handle().interrupt();
+        let failure = prepare_raw(&conn, "SELECT 1 AS one", &[], far(), &timer(), Some(&stopped), &[], Some((&scope, &triggers)))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(failure, RawFailure::Refused(DbError::from(&QueryError::Stopped)));
     }
 
     /// The fence is removed after a refusal, after a success and after a panic: the next statement of the server

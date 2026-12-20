@@ -714,20 +714,30 @@ impl QueryError {
 /// a stop round of the writer interrupts a statement, and only on a reader (spec section 8.10): the writer
 /// connection is never interrupted, and the progress handler of raw SQL has its own path (`raw_sql`).
 pub(crate) fn storage(error: impl StorageCause) -> QueryError {
-    if error.interrupted() { QueryError::Stopped } else { QueryError::Storage(error.to_string()) }
+    if error.interrupted() { QueryError::Stopped } else { QueryError::Storage(error.cause()) }
 }
 
-/// A cause of a storage error: whether it is the interrupt of a statement.
+/// A cause of a storage error: whether it is the interrupt of a statement, and its text.
 pub(crate) trait StorageCause: std::fmt::Display {
     /// Whether SQLite's interrupt stopped the statement.
     fn interrupted(&self) -> bool {
         false
+    }
+
+    /// The text of the cause.
+    fn cause(&self) -> String {
+        self.to_string()
     }
 }
 
 impl StorageCause for rusqlite::Error {
     fn interrupted(&self) -> bool {
         self.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+    }
+
+    /// SQLite's message with its primary and extended code.
+    fn cause(&self) -> String {
+        format!("{self}{}", crate::raw_sql::sqlite_codes(self))
     }
 }
 
@@ -8108,6 +8118,14 @@ impl Drop for Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cause of a `storage` error of a read names SQLite's primary and extended code.
+    #[test]
+    fn a_storage_error_of_sqlite_names_its_codes() {
+        let busy = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT), None);
+        let QueryError::Storage(cause) = storage(busy) else { panic!("not a storage error") };
+        assert!(cause.contains("(SQLite code 5, extended code 517)"), "{cause}");
+    }
 
     thread_local! {
         static TRACED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
