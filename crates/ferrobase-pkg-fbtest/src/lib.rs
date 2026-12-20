@@ -6,6 +6,7 @@
 mod basic;
 mod channels;
 mod keys;
+mod push;
 mod rpc;
 mod secure;
 mod users;
@@ -293,6 +294,7 @@ impl RustPackage for Fbtest {
             .merge(routing::routes(cx))
             .merge(keys::routes(cx))
             .merge(users::routes(cx))
+            .merge(push::routes(cx))
     }
 
     fn claimed_paths(&self, pool: &PackagePool) -> Vec<SharedPath> {

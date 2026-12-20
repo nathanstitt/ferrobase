@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use ferrobase_auth::secrets::{BoundKey, PackageKeyError};
 use ferrobase_auth::service::{Actor, Auth};
+use ferrobase_js::push::{AppPush, AppPushCounts, AppPushRefusal, AppPushRequest};
 
 use crate::rust_package::PackageError;
 use ferrobase_data::package_scope::{PackageScope, write_after_core};
@@ -252,5 +253,40 @@ impl PackageUsers {
     /// `storage`.
     pub async fn admins(&self) -> Result<Vec<String>, PackageError> {
         self.auth.manager_ids().await.map_err(|error| PackageError { code: error.code, message: error.message })
+    }
+}
+
+/// One send of a package: the same value as one send of server code.
+pub type PushRequest = AppPushRequest;
+/// The counts of one send: the same value as for server code.
+pub type PushCount = AppPushCounts;
+
+/// The push handle of a package (plan mail-1b, ruling 10): it holds the one push service of the backend, so a send of a
+/// package is in the same window of `push.sendsPerMinute` as a send of server code. A busy package can spend the budget of
+/// server code. No title, body or data value is in a `Debug` output or an error message of this handle.
+#[derive(Clone)]
+pub struct PackagePush {
+    push: Arc<dyn AppPush>,
+}
+
+impl fmt::Debug for PackagePush {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PackagePush(..)")
+    }
+}
+
+impl PackagePush {
+    /// The handle over `push`, the one push service of the backend.
+    #[must_use]
+    pub fn new(push: Arc<dyn AppPush>) -> PackagePush {
+        PackagePush { push }
+    }
+
+    /// Sends one message to the devices of users or to devices.
+    ///
+    /// # Errors
+    /// The refusal of the push service: `invalid_request`, `limit_exceeded`, `rate_limited`, `unavailable_here`.
+    pub async fn send(&self, request: PushRequest) -> Result<PushCount, AppPushRefusal> {
+        self.push.send(request).await
     }
 }

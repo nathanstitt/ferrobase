@@ -16,12 +16,13 @@ use ferrobase_config::{Layers, Registry};
 use ferrobase_data::files::Files;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{Busy, Database, HookSession, Op, PackageName, Row, ServerCode, User, WriteError};
+use ferrobase_js::push::AppPush;
 use ferrobase_js::{PackageConfig, PackageSecrets};
 use ferrobase_listen::{ConnThrottle, MailTls, TlsMode};
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_channels::{ChannelPublisher, PackageChannels, RustChannel, check_channels};
 use ferrobase_packages::package_data::{CodeSource, DataParts, EntryOwner, EntryReader, EntrySource, EntryValues, decl_values};
-use ferrobase_packages::package_handles::{PackageMac, PackageSeal, PackageUsers};
+use ferrobase_packages::package_handles::{PackageMac, PackagePush, PackageSeal, PackageUsers};
 use ferrobase_packages::package_rpc::{RustFunction, check_functions};
 use ferrobase_packages::package_tls::PackageTls;
 use ferrobase_packages::rust::{ListenerTls, PackageDecl, full_key};
@@ -440,6 +441,9 @@ pub struct RustStart<'a> {
     /// The TLS service, `None` when `tls.mode` is off (and in `dev`, ruling 22). A listener with a TLS mode gets a
     /// `MailTls` over its resolver, and each active package gets the names handle (`PackageContext::tls`).
     pub tls: Option<Arc<Tls>>,
+    /// The one push service of the backend (the `PushService`), for `PackageContext::push` (plan mail-1b, ruling 10): a
+    /// package's send is in the same budget as a send of server code. `None` gives each context no push handle.
+    pub push: Option<Arc<dyn AppPush>>,
     /// The throttle of the new connections of each bound listener: class L of the auth throttle (ruling 9).
     pub throttle: Arc<dyn ConnThrottle>,
     /// The table of the functions that a client calls: each package that starts adds its functions to it.
@@ -626,6 +630,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
         code,
         files,
         tls,
+        push,
         throttle,
         functions,
         channels,
@@ -721,6 +726,11 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
             .with_channels(PackageChannels::new(package.name.clone(), publisher.clone(), &own_channels));
             let context = match &tls {
                 Some(tls) => context.with_tls(PackageTls::new(package.name.clone(), Arc::clone(tls))),
+                None => context,
+            };
+            // Each context holds the same service: a second one would split the budget of `push.sendsPerMinute`.
+            let context = match &push {
+                Some(push) => context.with_push(PackagePush::new(Arc::clone(push))),
                 None => context,
             };
             let cx = Arc::new(context);
@@ -987,6 +997,7 @@ mod tests {
             code: Arc::new(|| None),
             files: None,
             tls: None,
+            push: None,
             throttle: Arc::new(AdmitAll),
             functions: functions.clone(),
             channels: RustChannels::default(),
@@ -1051,6 +1062,7 @@ mod tests {
             code: Arc::new(|| None),
             files: None,
             tls: None,
+            push: None,
             throttle: Arc::new(AdmitAll),
             functions: RustFunctions::default(),
             channels: RustChannels::default(),
@@ -1094,6 +1106,7 @@ mod tests {
             code: Arc::new(|| None),
             files: None,
             tls: None,
+            push: None,
             throttle: Arc::new(AdmitAll),
             functions: RustFunctions::default(),
             channels: RustChannels::default(),
@@ -1198,6 +1211,7 @@ mod tests {
             code: Arc::new(|| None),
             files: None,
             tls,
+            push: None,
             throttle: Arc::new(AdmitAll),
             functions: RustFunctions::default(),
             channels: RustChannels::default(),

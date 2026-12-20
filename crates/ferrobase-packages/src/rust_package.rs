@@ -20,7 +20,7 @@ use crate::manifest::ManifestError;
 use crate::package_auth::PackageAuth;
 use crate::package_channels::{PackageChannels, RustChannel};
 use crate::package_data::{DataParts, EntryCache, PackageChanges, PackageData, PackageFiles};
-use crate::package_handles::{PackageMac, PackageSeal, PackageUsers};
+use crate::package_handles::{PackageMac, PackagePush, PackageSeal, PackageUsers};
 use crate::package_rpc::RustFunction;
 use crate::package_tls::PackageTls;
 use crate::rust::{PackageDecl, compile_rust};
@@ -141,6 +141,7 @@ pub struct PackageContext {
     seal: Option<PackageSeal>,
     mac: Option<PackageMac>,
     users: Option<PackageUsers>,
+    push: Option<PackagePush>,
 }
 
 /// A bound listener of a TLS mode: its sockets, its mode, its TLS configuration and its throttle. A listener that the
@@ -183,6 +184,7 @@ impl PackageContext {
             seal: None,
             mac: None,
             users: None,
+            push: None,
         }
     }
 
@@ -730,6 +732,20 @@ impl PackageContext {
     #[must_use]
     pub fn users(&self) -> Option<&PackageUsers> {
         self.users.as_ref()
+    }
+
+    /// The same context with the push handle of the package.
+    #[must_use]
+    pub fn with_push(mut self, push: PackagePush) -> PackageContext {
+        self.push = Some(push);
+        self
+    }
+
+    /// The push handle of the package (ruling 10): the one push service of the backend, in the budget of
+    /// `push.sendsPerMinute` of server code. `None` when the binary gave none.
+    #[must_use]
+    pub fn push(&self) -> Option<&PackagePush> {
+        self.push.as_ref()
     }
 
     /// The clock of the database (ruling 13): the same time as its writer and its jobs.

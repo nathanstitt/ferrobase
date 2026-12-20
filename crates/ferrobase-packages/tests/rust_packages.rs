@@ -319,6 +319,25 @@ fn no_key_handles_without_auth() {
     assert_eq!(cx.db().clock().now_ms(), 1000, "PackageDb::clock is the clock of the database");
 }
 
+/// A push service that sends nothing, for the handle of a context.
+struct NoPush;
+
+impl ferrobase_js::push::AppPush for NoPush {
+    fn send(&self, _request: ferrobase_js::push::AppPushRequest) -> ferrobase_js::push::AppPushFuture {
+        Box::pin(async { Ok(ferrobase_js::push::AppPushCounts { sent: 0, failed: 0, disabled: 0 }) })
+    }
+}
+
+/// P3 `no_push_without_the_service` (plan mail-1b, Task 5): a context with no `with_push` has no push handle; the twin: a
+/// context with one gives it.
+#[test]
+fn no_push_without_the_service() {
+    let dir = tempfile::tempdir().expect("dir");
+    assert!(context_of("nopush", &dir).push().is_none(), "no push handle was given");
+    let handle = ferrobase_packages::package_handles::PackagePush::new(Arc::new(NoPush));
+    assert!(context_of("withpush", &dir).with_push(handle).push().is_some(), "the twin: a given handle is there");
+}
+
 struct Admit;
 
 impl ConnThrottle for Admit {

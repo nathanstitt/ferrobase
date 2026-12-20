@@ -1993,6 +1993,8 @@ async fn start(
             code: code_of_live,
             files: Some(files.clone()),
             tls: tls.as_ref().map(|started| started.tls.clone()),
+            // The one push service of the backend (fact A9): a package's send is in the budget of server code.
+            push: Some(push.clone() as Arc<dyn ferrobase_js::push::AppPush>),
             throttle: conn_throttle,
             functions: rust_functions,
             channels: rust_channels,

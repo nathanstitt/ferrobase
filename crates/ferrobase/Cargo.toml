@@ -66,6 +66,11 @@ required-features = ["test-support"]
 name = "rust_users"
 required-features = ["test-support"]
 
+# It runs `ferrobase serve` with the push route of the test package `fbtest` (`cx.push()`).
+[[test]]
+name = "rust_push"
+required-features = ["test-support"]
+
 [dependencies]
 tracing.workspace = true
 # `json`: `serve --log-format json` (spec 12.2 item 7).
