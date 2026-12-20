@@ -173,18 +173,20 @@ impl SentryServer {
     /// When a line of a body is no JSON.
     #[must_use]
     pub fn events(&self) -> Vec<serde_json::Value> {
-        let mut events = Vec::new();
-        for body in self.bodies() {
-            let text = String::from_utf8_lossy(&body).into_owned();
-            let mut lines = text.lines().skip(1);
-            while let (Some(header), Some(payload)) = (lines.next(), lines.next()) {
-                let header: serde_json::Value = serde_json::from_str(header).expect("an item header");
-                if header["type"] == "event" {
-                    events.push(serde_json::from_str(payload).expect("an event payload"));
-                }
-            }
-        }
-        events
+        events_of(&self.bodies())
+    }
+
+    /// Returns when at least `n` events for which `matches` is true came.
+    ///
+    /// # Panics
+    ///
+    /// When they did not come within `limit`, or when a line of a body is no JSON.
+    pub fn reach_events_within(&self, matches: impl Fn(&serde_json::Value) -> bool, n: usize, limit: std::time::Duration) {
+        let count = |seen: &Seen| events_of(&seen.bodies).iter().filter(|event| matches(event)).count();
+        let seen = self.state.lock();
+        let (seen, timeout) =
+            self.state.arrived.wait_timeout_while(seen, limit, |seen| count(seen) < n).unwrap_or_else(PoisonError::into_inner);
+        assert!(!timeout.timed_out(), "{n} events did not reach the test Sentry server; it has {}", count(&seen));
     }
 
     /// Returns when at least `n` bodies came.
@@ -221,6 +223,22 @@ impl Drop for SentryServer {
             runtime.shutdown_background();
         }
     }
+}
+
+/// The payload of each `event` item of each of `bodies` (see [`SentryServer::events`]).
+fn events_of(bodies: &[Vec<u8>]) -> Vec<serde_json::Value> {
+    let mut events = Vec::new();
+    for body in bodies {
+        let text = String::from_utf8_lossy(body).into_owned();
+        let mut lines = text.lines().skip(1);
+        while let (Some(header), Some(payload)) = (lines.next(), lines.next()) {
+            let header: serde_json::Value = serde_json::from_str(header).expect("an item header");
+            if header["type"] == "event" {
+                events.push(serde_json::from_str(payload).expect("an event payload"));
+            }
+        }
+    }
+    events
 }
 
 /// Runs `work` on this thread with a subscriber whose one layer makes a line of each event (at each level) with the

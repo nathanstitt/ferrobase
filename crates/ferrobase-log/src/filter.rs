@@ -31,12 +31,12 @@ impl DeliveryFilter {
     }
 
     /// The most verbose level that one of the two outputs wants.
-    fn threshold(&self) -> LevelFilter {
+    pub(crate) fn threshold(&self) -> LevelFilter {
         let sentry = if self.sentry { LevelFilter::INFO } else { LevelFilter::OFF };
         self.sqlite.max(sentry)
     }
 
-    fn allows(&self, meta: &tracing::Metadata<'_>) -> bool {
+    pub(crate) fn allows(&self, meta: &tracing::Metadata<'_>) -> bool {
         if meta.is_span() {
             return self.is_on() && meta.target().starts_with(SPAN_TARGET);
         }

@@ -118,6 +118,9 @@ struct Inner {
     run_ends: watch::Sender<u64>,
     /// The subscriber of the log of the runner: the one of the caller of `start`.
     dispatch: tracing::Dispatch,
+    /// The span of the caller of `start` (in a shard, the `org` span of the app, plan 9-1): the runner and each run
+    /// run in it, so that their lines go to the log of the app.
+    span: tracing::Span,
     /// The hold of the runner after a claim, before it takes the generation of the run (feature `test-support`).
     #[cfg(feature = "test-support")]
     claims: ClaimHold,
@@ -181,6 +184,7 @@ impl Jobs {
             state: watch::Sender::new(0),
             run_ends: watch::Sender::new(0),
             dispatch: tracing::dispatcher::get_default(Clone::clone),
+            span: tracing::Span::current(),
             #[cfg(feature = "test-support")]
             claims: ClaimHold::default(),
             #[cfg(feature = "test-support")]
@@ -188,7 +192,8 @@ impl Jobs {
             #[cfg(feature = "test-support")]
             places: ClaimHold::default(),
         });
-        let runner = handle.spawn(run_loop(inner.clone()).with_subscriber(inner.dispatch.clone())).abort_handle();
+        let runner =
+            handle.spawn(run_loop(inner.clone()).instrument(inner.span.clone()).with_subscriber(inner.dispatch.clone())).abort_handle();
         Ok(Arc::new(Jobs { inner, runner }))
     }
 
@@ -450,7 +455,11 @@ async fn run_loop(inner: Arc<Inner>) {
                     (place, key) = (next, next_key);
                 }
                 claim.on_pool(key);
-                runs.spawn(run_job(inner.clone(), job, place, permit, claim).with_subscriber(inner.dispatch.clone()));
+                runs.spawn(
+                    run_job(inner.clone(), job, place, permit, claim)
+                        .instrument(inner.span.clone())
+                        .with_subscriber(inner.dispatch.clone()),
+                );
                 continue;
             }
             Ok(None) => backoff = None,

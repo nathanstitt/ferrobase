@@ -174,11 +174,13 @@ pub(crate) fn flush_bounded(client: Arc<Client>, cut: impl FnOnce(std::sync::mps
 }
 
 /// Installs the panic hook of ruling 13 once for the process. The hook holds no delivery: it writes the panic as an
-/// `error` event of the target [`PANIC_TARGET`] to the default dispatch of the thread that panics (plan 9-1, ruling 17),
-/// then runs the hook that was there. While the work of an app runs, that dispatch is the app's (the helpers of
-/// [`crate::spawn`] set it), else it is the dispatch of the process.
+/// `error` event of the target [`PANIC_TARGET`] to the default dispatch of the thread that panics, in the current span
+/// scope of that thread (plan 9-1, ruling 17), then runs the hook that was there. In a shard, the routing layer
+/// ([`crate::route`]) gives the event to the delivery of the nearest `org` span of that scope (the helpers of
+/// [`crate::spawn`] keep the span in the work of an app), else to the delivery of the process. In `serve`, the one
+/// delivery takes it.
 ///
-/// The delivery layer of that dispatch keeps the event in its log database, and sends the event of [`panic_event`] on
+/// The delivery that takes the event keeps the event in its log database, and sends the event of [`panic_event`] on
 /// the hub of its bound client and flushes for at most 2 s. It takes the lock of the client with `try_read`: a panic
 /// while the lock is held is not sent. A panic inside a subscriber reaches no dispatch (`tracing` does not enter a
 /// dispatch again on the same thread).
@@ -203,7 +205,9 @@ fn log_panic(info: &std::panic::PanicHookInfo<'_>) {
     tracing::error!(target: PANIC_TARGET, location = location.as_deref(), thread, "{message}");
 }
 
-/// Sends the panic event of `line` (an event of [`PANIC_TARGET`]) on `hub` and flushes `client` for at most 2 s.
+/// Sends the panic event of `line` (an event of [`PANIC_TARGET`]) on `hub` and flushes `client` for at most 2 s. This
+/// runs inside the dispatch of the event, so the `sentry_flush_deadline` line of a flush that passes its deadline reaches
+/// no subscriber (`tracing` does not enter a dispatch again), and the `sentry-flush` thread starts with no dispatch.
 pub(crate) fn deliver_panic(hub: &Hub, client: Arc<Client>, line: &Line) {
     let location = line.fields.get("location").and_then(Value::as_str);
     hub.capture_event(panic_event(location));

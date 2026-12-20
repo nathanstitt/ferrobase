@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use ferrobase_data::{Clock, CronRow, Database, DbError, Origin, PackageName, UlidMaker};
 use tokio::sync::watch;
+use tracing::Instrument as _;
 use tracing::instrument::WithSubscriber;
 
 use crate::{CronSpec, Pool};
@@ -54,6 +55,8 @@ struct Inner {
     read_only_waits: AtomicU64,
     ids: Mutex<UlidMaker>,
     dispatch: tracing::Dispatch,
+    /// The span of the caller of `start` (in a shard, the `org` span of the app, plan 9-1): the task runs in it.
+    span: tracing::Span,
 }
 
 impl Cron {
@@ -96,9 +99,12 @@ impl Cron {
             read_only_waits: AtomicU64::new(0),
             ids: Mutex::new(UlidMaker::default()),
             dispatch: tracing::dispatcher::get_default(Clone::clone),
+            span: tracing::Span::current(),
         });
         inner.sync()?;
-        let task = handle.spawn(run_loop(inner.clone(), swaps).with_subscriber(inner.dispatch.clone())).abort_handle();
+        let task = handle
+            .spawn(run_loop(inner.clone(), swaps).instrument(inner.span.clone()).with_subscriber(inner.dispatch.clone()))
+            .abort_handle();
         Ok(Arc::new(Cron { inner, task }))
     }
 

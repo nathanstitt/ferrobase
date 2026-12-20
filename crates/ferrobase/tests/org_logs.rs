@@ -1,9 +1,11 @@
-//! The log dispatch of each org (plan 9-1, Task 4, rulings 16 and 17) [Security]: a line of the work of org A goes to
-//! the log database and the Sentry client of A, never to those of B or of the process, and a panic goes to the org that
+//! The log of each org (plan 9-1, Task 4, rulings 16 and 17) [Security]: a line of the work of org A goes to the log
+//! database and the Sentry client of A, never to those of B or of the process, and a panic goes to the org that
 //! panicked.
 //!
+//! The binary has the one subscriber of a shard as its global subscriber: the routing layer of a `LogRoutes` (`routes`).
 //! Each test opens two supervised instances, A and B, in this process, of one copy of the example with the server code
-//! of `tests/fixtures/org_logs`. Each org has its own data directory and its own env file, whose DSN names its own test
+//! of `tests/fixtures/org_logs`; each registers its delivery for its `org` span. Each org has its own data directory and
+//! its own env file, whose DSN names its own test
 //! Sentry server (`ferrobase_log::test_support::SentryServer`, an HTTP server on loopback port 0 that keeps each
 //! envelope). Requests go to the router of each instance with `oneshot`, as a shard gives them. A test reads the log
 //! database of each org after the close of both, when each line is written.
@@ -15,6 +17,7 @@ mod common;
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use axum::{body::Body, extract::ConnectInfo, http::Request};
 use common::{
@@ -32,6 +35,22 @@ use tower::ServiceExt as _;
 /// The peer of each request: a loopback address, as the shard front gives it.
 const PEER: ([u8; 4], u16) = ([127, 0, 0, 1], 40_000);
 
+/// The log of the process of this binary: its dispatch is the global subscriber, set at the first call.
+fn routes() -> &'static ferrobase_log::LogRoutes {
+    static ROUTES: OnceLock<ferrobase_log::LogRoutes> = OnceLock::new();
+    ROUTES.get_or_init(|| {
+        ferrobase_testlog::keep_call_sites_open();
+        let routes = ferrobase_log::LogRoutes::new(false);
+        tracing::dispatcher::set_global_default(routes.dispatch().clone()).expect("the global subscriber");
+        routes
+    })
+}
+
+/// True for the panic event of ruling 13.
+fn is_panic(event: &Value) -> bool {
+    event["exception"]["values"][0]["type"] == "panic"
+}
+
 /// One org: its data directory, the private directory of its supervisor (the env file) and its Sentry server.
 struct Org {
     name: &'static str,
@@ -47,20 +66,26 @@ impl Org {
 
     /// The lines of the log database of this org that hold `marker`.
     fn lines_with(&self, marker: &str) -> Vec<ferrobase_log::read::ReadLine> {
-        lines_in(self.data.path(), marker)
+        lines_in(self.data.path(), Some(marker))
     }
 
     /// The panic events that came to the Sentry server of this org.
     fn panic_events(&self) -> Vec<Value> {
-        self.sentry.events().into_iter().filter(|event| event["exception"]["values"][0]["type"] == "panic").collect()
+        self.sentry.events().into_iter().filter(is_panic).collect()
+    }
+
+    /// Returns when `n` panic events came to the Sentry server of this org, within the hang guard.
+    fn reach_panics(&self, n: usize) {
+        self.sentry.reach_events_within(is_panic, n, HANG_GUARD);
     }
 }
 
-/// The lines of the log database of the data directory `data` that hold `marker`.
-fn lines_in(data: &Path, marker: &str) -> Vec<ferrobase_log::read::ReadLine> {
+/// The lines of the log database of the data directory `data` that hold `marker` (each line for none).
+fn lines_in(data: &Path, marker: Option<&str>) -> Vec<ferrobase_log::read::ReadLine> {
     // The read follows no link, and the temporary directory of macOS is below the link `/var`.
     let data = std::fs::canonicalize(data).unwrap();
-    let query = ferrobase_log::read::Query { min_level: tracing::Level::TRACE, since: None, grep: Some(marker.to_string()), limit: 100 };
+    let grep = marker.map(str::to_string);
+    let query = ferrobase_log::read::Query { min_level: tracing::Level::TRACE, since: None, grep, limit: 100_000 };
     let (lines, _) = ferrobase_log::read::read(&ferrobase_log::database::log_file(&data), &query, 0).expect("the log rows");
     lines
 }
@@ -93,7 +118,7 @@ impl Two {
             data: org.data.path(),
             prebuilt: Some(self.prebuilt.path()),
             source_maps: false,
-            settings: Settings { backup: backup_in(org.data.path()), ..Settings::default() },
+            settings: Settings { backup: backup_in(org.data.path()), log_routes: Some(routes().clone()), ..Settings::default() },
             auth: AuthServe::product(),
             engine_counts: EngineCounts::new(),
             embedding: Embedding::Supervised { org: org.name.to_string(), layers: org_layers(org.supervisor.path(), &env) },
@@ -180,12 +205,14 @@ async fn panics(two: &Two) {
     let (a, b) = two.open().await;
     let answer = post(&a, "/_test/log/panic-in-task", json!({})).await;
     assert_eq!(answer["panicked"], true, "{answer}");
-    // The hook flushes the client of the org before the task ends, so the envelope is at the server after the answer.
+    // The hook flushes the client of the org before the task ends; the wait is a failure path only.
+    two.a.reach_panics(1);
     assert_eq!(two.a.panic_events().len(), 1, "the panic of A is in the Sentry of A");
     assert!(two.b.panic_events().is_empty(), "the panic of A is in the Sentry of B");
 
     let answer = post(&b, "/_test/log/panic-in-task", json!({})).await;
     assert_eq!(answer["panicked"], true, "{answer}");
+    two.b.reach_panics(1);
     assert_eq!(two.b.panic_events().len(), 1, "the panic of B is in the Sentry of B");
     assert_eq!(two.a.panic_events().len(), 1, "the panic of B is in the Sentry of A");
     close(a).await;
@@ -222,16 +249,15 @@ async fn blocking_and_js_lines(two: &Two) {
     }
 }
 
-/// L4: a line that no org's work logs goes to the dispatch of the process (here the global subscriber of the test
-/// binary, with its own log database), not to an org; and a line of an org does not go to the process.
+/// L4: a line that no org's work logs goes to the delivery of the process (with its own log database here), not to an
+/// org; a line of an org does not go to the process; and the opens and closes of two orgs under the global subscriber
+/// cause no panic (review C1 of Task 4a: with a dispatch for each org, a span of a dependency task crossed span stores).
 #[test]
 fn a_line_with_no_org_goes_to_the_process() {
     let process_data = private_dir();
-    let process = ferrobase_log::org_dispatch(None, false);
     let config = ferrobase_log::database::DatabaseConfig { level: tracing::level_filters::LevelFilter::INFO, keep_days: 14 };
-    process.delivery.open_database(process_data.path(), config).expect("the log database of the process opens");
-    // The one test of this binary that sets the global subscriber.
-    tracing::dispatcher::set_global_default(process.dispatch.clone()).expect("the global subscriber");
+    // The one test of this binary that opens the log database of the process.
+    routes().process().open_database(process_data.path(), config).expect("the log database of the process opens");
     let two = Two::new();
     run(async {
         let (a, b) = two.open().await;
@@ -243,11 +269,14 @@ fn a_line_with_no_org_goes_to_the_process() {
         close(b).await;
     });
     // Later lines of the process are dropped: its directory goes at the end of the test.
-    process.delivery.stop();
-    assert!(!lines_in(process_data.path(), "line-of-the-process").is_empty(), "the line with no org is in the log of the process");
+    routes().process().stop();
+    let process_lines = lines_in(process_data.path(), None);
+    let panics: Vec<_> = process_lines.iter().filter(|line| line.target == ferrobase_log::sentry::PANIC_TARGET).collect();
+    assert!(panics.is_empty(), "the opens and closes made panics: {:?}", panics.iter().map(|line| &line.message).collect::<Vec<_>>());
+    assert!(!lines_in(process_data.path(), Some("line-of-the-process")).is_empty(), "the line with no org is in the log of the process");
     for org in [&two.a, &two.b] {
         assert!(org.lines_with("line-of-the-process").is_empty(), "the line with no org is in the log database of org {}", org.name);
     }
     assert!(!two.a.lines_with("blocking-line-of-org-a").is_empty(), "the line of A is in the log database of A");
-    assert!(lines_in(process_data.path(), "blocking-line-of-org-a").is_empty(), "the line of A is in the log of the process");
+    assert!(lines_in(process_data.path(), Some("blocking-line-of-org-a")).is_empty(), "the line of A is in the log of the process");
 }

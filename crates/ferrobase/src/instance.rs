@@ -10,7 +10,7 @@ use ferrobase_auth::{Auth, http::HttpState};
 use ferrobase_data::Database;
 use ferrobase_js::{Cron, EngineCounts, Jobs};
 use ferrobase_sync::server::{CLOSE_SERVICE_RESTART, Hub};
-use tracing::instrument::WithSubscriber as _;
+use tracing::Instrument as _;
 
 use crate::{
     AuthServe, Settings, StartParts, Started, backend, backend::StopError, backup_service, file_settings, files_http, help_values, http,
@@ -111,8 +111,11 @@ pub struct Instance {
     live: Arc<live::Live>,
     /// The log delivery. Before `lock`, so that it drops (and stops) before the lock is released.
     log: Option<log_service::LogGuard>,
-    /// The log dispatch of a supervised instance (plan 9-1, ruling 16); none for `serve`, which logs to the global one.
-    dispatch: Option<tracing::Dispatch>,
+    /// The `org` span of a supervised instance (plan 9-1, ruling 16); `Span::none()` for `serve`.
+    span: tracing::Span,
+    /// The log of a supervised instance: the registration of its delivery for its span. The close drops it last, after
+    /// the log stops.
+    org_log: Option<ferrobase_log::OrgDispatch>,
     /// The lock of the data directory. Last, so that it drops last.
     lock: std::fs::File,
 }
@@ -134,7 +137,8 @@ impl Drop for MustClose {
 /// drop of the last holder of the database, which can be a task of the runtime (the job runner, a connection), and
 /// `main` gives the runtime 200 ms to end after a panic: a close that waits for the disk longer left the mark of an
 /// open database (`a_panic_at_the_stop_ends_the_process_with_a_failure_status`, a run on a loaded machine). Here the
-/// close runs on the thread of the panic, before the runtime ends.
+/// close runs on the thread of the panic, before the runtime ends. It runs outside the `org` span of a supervised
+/// instance, so its lines go to the log of the process.
 struct CloseOnPanic(Arc<Database>);
 
 impl Drop for CloseOnPanic {
@@ -152,10 +156,11 @@ impl Instance {
     /// the pool, the services, the Rust packages, the control socket), then its router. With `Standalone`, also the TLS
     /// service, the listeners of `listeners.bind`, the HTTP listener, and the setup token on stderr.
     ///
-    /// A supervised instance makes its own log dispatch (plan 9-1, ruling 16): its log database, its Sentry client from
-    /// its env file, and a stderr layer that names the org. Its open, each request to its router, its read-only mode and
-    /// its close run in that dispatch, and the tasks and threads that they start with the helpers of `ferrobase_log`
-    /// keep it.
+    /// A supervised instance holds a root span `org` (field `org = <name>`, plan 9-1, ruling 16). With
+    /// `settings.log_routes`, it also registers its own delivery for that span in the routing layer of the process: its
+    /// log database and its Sentry client from its env file. Its open, each request to its router, its read-only mode,
+    /// `writer_end` and its close run in the span, and the tasks and threads that they start with the helpers of
+    /// `ferrobase_log` keep it, so the routing layer gives their lines to the org.
     ///
     /// # Errors
     ///
@@ -166,15 +171,15 @@ impl Instance {
     pub async fn open(spec: InstanceSpec<'_>) -> anyhow::Result<Opened> {
         match &spec.embedding {
             Embedding::Supervised { org, .. } => {
-                let org_log = ferrobase_log::org_dispatch(Some(org), true);
-                let dispatch = org_log.dispatch.clone();
-                Instance::open_in(spec, Some(org_log)).with_subscriber(dispatch).await
+                let org_log = ferrobase_log::org_dispatch(spec.settings.log_routes.as_ref(), org);
+                let span = org_log.span.clone();
+                Instance::open_in(spec, Some(org_log)).instrument(span).await
             }
             Embedding::Standalone { .. } => Instance::open_in(spec, None).await,
         }
     }
 
-    /// The open of `spec`; `org_log` is the dispatch of a supervised instance, which the caller has entered.
+    /// The open of `spec`; `org_log` is the log of a supervised instance, whose span the caller has entered.
     async fn open_in(spec: InstanceSpec<'_>, org_log: Option<ferrobase_log::OrgDispatch>) -> anyhow::Result<Opened> {
         let InstanceSpec { app_dir, data, prebuilt, source_maps, settings, auth, engine_counts, embedding } = spec;
         let port = match &embedding {
@@ -201,12 +206,13 @@ impl Instance {
             Embedding::Supervised { layers, .. } => {
                 let org = crate::shard_settings::org_start(layers, data, app_dir, prebuilt, settings)?;
                 let mut settings = org.settings;
-                // The start opens the log database of the org and binds its Sentry client on this delivery.
-                settings.delivery = org_log.as_ref().map(|org_log| org_log.delivery.clone());
+                // The start opens the log database of the org and binds its Sentry client on this delivery. With no
+                // routing layer, the org has no delivery of its own.
+                settings.delivery = org_log.as_ref().and_then(|org_log| org_log.delivery.clone());
                 (settings, Some(org.held))
             }
         };
-        let dispatch = org_log.map(|org_log| org_log.dispatch);
+        let span = org_log.as_ref().map_or_else(tracing::Span::none, |org_log| org_log.span.clone());
         let harness = settings.harness.clone();
         let route_settings = settings.server_code.routes();
         let file_settings = settings.files.clone();
@@ -397,9 +403,9 @@ impl Instance {
         // The auth guard and the throttle of routes read the peer address (`ConnectInfo`).
         let port80_rule = plain_http.clone();
         let router = http::app_router(hub.clone(), plain_http, api(auth_http), routes, site, ota, top_level);
-        // Each request of a supervised instance runs in the dispatch of its org (ruling 16).
-        let router = match &dispatch {
-            Some(dispatch) => router.layer(axum::middleware::from_fn_with_state(dispatch.clone(), in_dispatch)),
+        // Each request of a supervised instance runs in the `org` span of its org (ruling 16).
+        let router = match &org_log {
+            Some(_) => router.layer(axum::middleware::from_fn_with_state(span.clone(), in_org_span)),
             None => router,
         };
         // With TLS on, each answer carries HSTS (ruling 10), also the loopback one. An answer that hyper makes before the
@@ -441,7 +447,8 @@ impl Instance {
             database,
             live,
             log,
-            dispatch,
+            span,
+            org_log,
             lock,
         };
         Ok(Opened { instance, ready })
@@ -462,13 +469,13 @@ impl Instance {
     /// thread then. The wait does not own the database: a panic that unwinds the caller still closes it in order.
     pub fn writer_end(&self) -> impl Future<Output = String> + Send + 'static {
         let watched = self.database.writer_watch();
-        let dispatch = self.dispatch.clone();
-        in_dispatch_of(dispatch, async move {
+        async move {
             match ferrobase_log::spawn_blocking(move || watched.wait()).await {
                 Ok(end) => format!("{end:?}"),
                 Err(error) => format!("the wait for the writer failed: {error}"),
             }
-        })
+        }
+        .instrument(self.span.clone())
     }
 
     /// The read-only mode of the app (plan 9-1, ruling 14): while it is on, each write is refused with `read_only`.
@@ -484,15 +491,12 @@ impl Instance {
     ///
     /// The writer has stopped, or the sequence number cannot be read.
     pub async fn enter_read_only(&self) -> Result<u64, ferrobase_data::WriterError> {
-        in_dispatch_of(self.dispatch.clone(), self.database.enter_read_only()).await
+        self.database.enter_read_only().instrument(self.span.clone()).await
     }
 
     /// Turns the read-only mode off: the app takes writes again, and the job runner and the scheduler go on.
     pub fn leave_read_only(&self) {
-        match &self.dispatch {
-            Some(dispatch) => tracing::dispatcher::with_default(dispatch, || self.database.leave_read_only()),
-            None => self.database.leave_read_only(),
-        }
+        self.span.in_scope(|| self.database.leave_read_only());
     }
 
     /// Holds the next write command of the kind `kind` on the writer (`Database::hold_next_write_for_tests`).
@@ -549,16 +553,19 @@ impl Instance {
     /// [`Instance::close`], with `held` dropped after the log stops and before the lock of the data directory is
     /// released: `serve_until` gives its listeners, so that the port is free only when the data directory is.
     pub(crate) async fn close_holding<H: Send>(self, close_code: u16, held: H) -> Result<(), StopError> {
-        let dispatch = self.dispatch.clone();
-        in_dispatch_of(dispatch, self.close_in(close_code, held)).await
+        let span = self.span.clone();
+        self.close_in(close_code, held).instrument(span).await
     }
 
-    /// The close of [`Instance::close_holding`], in the dispatch of the instance.
+    /// The close of [`Instance::close_holding`], in the `org` span of the instance.
     async fn close_in<H: Send>(self, close_code: u16, held: H) -> Result<(), StopError> {
         // `lock` comes first, so that it drops last: the log delivery stops (a drop of its guard does it on an early exit)
-        // before the lock of the data directory is released.
+        // before the lock of the data directory is released. The registration of the log of the org comes next, so that
+        // it ends after the log stops.
         let Instance {
             lock: _lock,
+            org_log: _org_log,
+            span: _,
             mut must_close,
             _close_on_panic,
             router,
@@ -583,7 +590,6 @@ impl Instance {
             database,
             live,
             log,
-            dispatch: _,
         } = self;
         // A local after `_lock`, so that it drops before the lock also at an early return.
         let held = held;
@@ -667,22 +673,16 @@ impl Instance {
     }
 }
 
-/// `work`, whose each poll runs with `dispatch` as the default dispatch, when one is given (a supervised instance).
-async fn in_dispatch_of<F: Future>(dispatch: Option<tracing::Dispatch>, work: F) -> F::Output {
-    match dispatch {
-        Some(dispatch) => work.with_subscriber(dispatch).await,
-        None => work.await,
-    }
-}
-
-/// The layer of the router of a supervised instance: the request runs in the dispatch of its org, so that its lines,
-/// and the tasks that it starts with the helpers of `ferrobase_log`, go to the org (plan 9-1, ruling 16).
-async fn in_dispatch(
-    axum::extract::State(dispatch): axum::extract::State<tracing::Dispatch>,
+/// The layer of the router of a supervised instance: the request runs in the `org` span of its org, so that its lines,
+/// and the tasks that it starts with the helpers of `ferrobase_log`, go to the org (plan 9-1, ruling 16). `Instrumented`
+/// also drops the handler future in the span, when a client goes away. A body that hyper polls after the handler
+/// returns runs outside the span (Task 4b).
+async fn in_org_span(
+    axum::extract::State(span): axum::extract::State<tracing::Span>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    next.run(request).with_subscriber(dispatch).await
+    next.run(request).instrument(span).await
 }
 
 /// The test routes of the log dispatch (`tests/org_logs.rs`, plan 9-1, Task 4): a task that panics, and a blocking task

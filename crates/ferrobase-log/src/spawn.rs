@@ -1,30 +1,36 @@
-//! The spawn helpers of plan 9-1, ruling 16: a task, a blocking task or a thread that our code starts runs with the
-//! default `tracing` dispatch of the code that starts it. In a shard, the work of an org then logs to the dispatch of the
-//! org (its log database and its Sentry client), never to the dispatch of the process or of another org. A panic of the
-//! work goes there too (ruling 17): the panic hook writes to the default dispatch of the thread that panics.
+//! The spawn helpers of plan 9-1, ruling 16 (as the controller changed it in Task 4a): a task, a blocking task or a
+//! thread that our code starts runs in the current span of the code that starts it. In a shard, the work of an org runs
+//! in the `org` span of the org, so the routing layer ([`crate::route`]) sends its lines, and its panics (ruling 17), to
+//! the delivery of that org, never to another org. A future is also dropped in that span, so a line of its drop keeps
+//! its org.
 //!
-//! Tokio and `std` start a task or a thread with no default dispatch of its own: its lines go to the global dispatch.
+//! Tokio and `std` start a task or a thread with no current span: its lines go to the delivery of the process.
+//!
+//! The helpers also keep the default dispatch of the caller. In a shard the process has one subscriber, so that dispatch
+//! is the same one; a test that captures the lines of its own thread with a scoped dispatch still sees the lines of the
+//! work that it starts.
 
 use std::future::Future;
 use std::io;
 
-use tracing::Dispatch;
 use tracing::instrument::WithSubscriber;
+use tracing::{Dispatch, Instrument, Span};
 
 /// The default dispatch of this thread, or none when no subscriber is set (the new work then keeps its own).
 fn current() -> Option<Dispatch> {
     tracing::dispatcher::get_default(|dispatch| (!dispatch.is::<tracing::subscriber::NoSubscriber>()).then(|| dispatch.clone()))
 }
 
-/// Runs `work` with `dispatch` as the default dispatch of this thread, if one is given.
-fn within<T>(dispatch: Option<&Dispatch>, work: impl FnOnce() -> T) -> T {
+/// Runs `work` in `span`, with `dispatch` as the default dispatch of this thread if one is given.
+fn within<T>(dispatch: Option<&Dispatch>, span: &Span, work: impl FnOnce() -> T) -> T {
     match dispatch {
-        Some(dispatch) => tracing::dispatcher::with_default(dispatch, work),
-        None => work(),
+        Some(dispatch) => tracing::dispatcher::with_default(dispatch, || span.in_scope(work)),
+        None => span.in_scope(work),
     }
 }
 
-/// `tokio::spawn` with the current default dispatch: each poll of `future` runs with it.
+/// `tokio::spawn` in the current span: each poll of `future`, and its drop, run in it (`Instrumented` drops its inner
+/// future in the span), with the default dispatch of the caller.
 ///
 /// # Panics
 ///
@@ -34,13 +40,14 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    let future = future.instrument(Span::current());
     match current() {
         Some(dispatch) => tokio::spawn(future.with_subscriber(dispatch)),
         None => tokio::spawn(future),
     }
 }
 
-/// `tokio::task::spawn_blocking` with the current default dispatch: `work` runs with it.
+/// `tokio::task::spawn_blocking` in the current span: `work` runs in it, with the default dispatch of the caller.
 ///
 /// # Panics
 ///
@@ -50,12 +57,12 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    let dispatch = current();
-    tokio::task::spawn_blocking(move || within(dispatch.as_ref(), work))
+    let (dispatch, span) = (current(), Span::current());
+    tokio::task::spawn_blocking(move || within(dispatch.as_ref(), &span, work))
 }
 
-/// A `std::thread::Builder` with the name `name`. The thread that it starts runs with the default dispatch of the
-/// thread that calls [`ThreadBuilder::spawn`].
+/// A `std::thread::Builder` with the name `name`. The thread that it starts runs in the current span of the thread that
+/// calls [`ThreadBuilder::spawn`], with its default dispatch.
 #[must_use]
 pub fn thread(name: &str) -> ThreadBuilder {
     ThreadBuilder { builder: std::thread::Builder::new().name(name.to_owned()) }
@@ -74,7 +81,7 @@ impl ThreadBuilder {
         ThreadBuilder { builder: self.builder.stack_size(size) }
     }
 
-    /// Starts the thread; `work` runs with the default dispatch of the caller.
+    /// Starts the thread; `work` runs in the current span of the caller, with its default dispatch.
     ///
     /// # Errors
     ///
@@ -84,8 +91,8 @@ impl ThreadBuilder {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        let dispatch = current();
-        self.builder.spawn(move || within(dispatch.as_ref(), work))
+        let (dispatch, span) = (current(), Span::current());
+        self.builder.spawn(move || within(dispatch.as_ref(), &span, work))
     }
 }
 
@@ -95,12 +102,13 @@ mod tests {
 
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    /// A dispatch that keeps the message of each event, and the messages.
+    /// A dispatch that keeps, for each event, the name of its innermost span ("" for none).
     fn recording() -> (tracing::Dispatch, Arc<Mutex<Vec<String>>>) {
         struct Keep(Arc<Mutex<Vec<String>>>);
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Keep {
-            fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-                self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(event.metadata().name().to_owned());
+        impl<S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>> tracing_subscriber::Layer<S> for Keep {
+            fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
+                let span = ctx.event_span(event).map(|span| span.name().to_owned()).unwrap_or_default();
+                self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(span);
             }
         }
         ferrobase_testlog::keep_call_sites_open();
@@ -109,29 +117,32 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_runs_with_the_dispatch_of_its_caller() {
+    fn a_thread_runs_in_the_span_of_its_caller() {
         let (dispatch, seen) = recording();
         let thread = tracing::dispatcher::with_default(&dispatch, || {
-            super::thread("spawn-test").spawn(|| tracing::warn!("from the thread")).expect("a thread")
+            tracing::info_span!("caller")
+                .in_scope(|| super::thread("spawn-test").spawn(|| tracing::warn!("from the thread")).expect("a thread"))
         });
         thread.join().expect("the thread ends");
-        assert_eq!(seen.lock().unwrap().len(), 1, "the line of the thread reached the dispatch of its caller");
+        assert_eq!(*seen.lock().unwrap(), ["caller"], "the line of the thread is in the span of its caller");
     }
 
     #[test]
-    fn a_task_and_a_blocking_task_run_with_the_dispatch_of_their_caller() {
+    fn a_task_and_a_blocking_task_run_in_the_span_of_their_caller() {
         let (dispatch, seen) = recording();
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().expect("a runtime");
         runtime.block_on(async {
             let (task, blocking) = tracing::dispatcher::with_default(&dispatch, || {
-                (
-                    super::spawn(async { tracing::warn!("from the task") }),
-                    super::spawn_blocking(|| tracing::warn!("from the blocking task")),
-                )
+                tracing::info_span!("caller").in_scope(|| {
+                    (
+                        super::spawn(async { tracing::warn!("from the task") }),
+                        super::spawn_blocking(|| tracing::warn!("from the blocking task")),
+                    )
+                })
             });
             task.await.expect("the task ends");
             blocking.await.expect("the blocking task ends");
         });
-        assert_eq!(seen.lock().unwrap().len(), 2, "both lines reached the dispatch of their caller");
+        assert_eq!(*seen.lock().unwrap(), ["caller", "caller"], "both lines are in the span of their caller");
     }
 }

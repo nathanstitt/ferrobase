@@ -230,8 +230,12 @@ pub struct Settings {
     pub convert: ferrobase_convert::service::ConvertSettings,
     /// The delivery of log lines that `serve` starts with; `None` for each other start. Its layer is on the subscriber
     /// from the first step of `main`, with its filter off until the start opens the log database. A supervised instance
-    /// puts the delivery of its own dispatch here (`Instance::open`, plan 9-1, ruling 16).
+    /// puts its own delivery here when `log_routes` is given (`Instance::open`, plan 9-1, ruling 16).
     pub delivery: Option<ferrobase_log::layer::Delivery>,
+    /// The routing layer of the process of a shard, whose dispatch is the global subscriber (plan 9-1, ruling 16): a
+    /// supervised instance registers its own delivery for its `org` span there. `None` for `serve`, and for a supervised
+    /// instance whose lines go where each other line of the process goes.
+    pub log_routes: Option<ferrobase_log::LogRoutes>,
     /// The native bundles of `serve` and the update store.
     pub native: NativeServe,
     /// Set only by `ferrobase test-server`: the shifted clock of the writer, and the control routes (`test_server`).
