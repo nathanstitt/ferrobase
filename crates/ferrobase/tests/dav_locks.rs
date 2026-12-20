@@ -482,27 +482,41 @@ fn a_deep_write_reads_only_its_own_chain() {
     assert_eq!(reads, vec![1, 1], "the MKCOL and the DELETE read only the chain above Other");
 }
 
-/// L19 (fix round 3, N4): Ann locks `Shared/A/f.txt` and moves `Shared/A/` into `Shared/Dest/` with her token. The lock
-/// stays on the file at its new path (Ann's PUT there is 423 with no token and 204 with it), and its stored chain now
-/// holds `Dest`: Carl's DELETE of `Dest/` at his share-root path (not a path below the lock's) is 423.
+/// L19 (fix round 4, I6; RFC 4918 section 7.5: a MOVE does not move a write lock with its resource): Ann and Carl hold
+/// shared locks on `Shared/a.txt`, Ann at her path and Carl at his share-root path. Ann moves `Documents/Shared/` into
+/// `Documents/Dest/` (also shared with Carl) with her token. Both locks are dropped: Ann's by its path, and Carl's (at a
+/// path that is not below the source) by its stored chain. So a PUT with no token is 204 for each of them (Carl's at
+/// `Dest/Shared/a.txt`: `Shared` is no longer a root of his, because its folder is shared with him). A new lock of
+/// Ann at the new path gets the chain of the new place: Carl's DELETE of `Dest/` at his share-root path is then 423.
 #[test]
-fn a_move_keeps_the_chain_of_a_lock_below_it() {
+fn a_move_drops_the_locks_below_it() {
     let dav = DavApp::start();
     carl_writes(&dav);
-    let ann = dav.client(ANN);
-    let shared = format!("{}/Shared", docs(&dav));
-    assert_eq!(ann.send("MKCOL", &format!("{shared}/A/"), &[], b"").status, 201);
-    assert_eq!(put(&ann, &format!("{shared}/A/f.txt"), &[], b"ann").status, 201);
-    let token = token_of(&lock(&ann, &format!("{shared}/A/f.txt"), "exclusive", &[]));
-    assert_eq!(ann.send("MKCOL", &format!("{shared}/Dest/"), &[], b"").status, 201);
+    let (ann, carl) = (dav.client(ANN), dav.client(CARL));
+    let dest = format!("{}/Dest", docs(&dav));
+    assert_eq!(ann.send("MKCOL", &format!("{dest}/"), &[], b"").status, 201);
+    let rows = dav.sync_rows(&dav.seeded.ann, "drive/items");
+    let dest_id = rows.iter().find(|row| row["name"] == "Dest").and_then(|row| row["id"].as_str()).unwrap_or_else(|| panic!("{rows:?}"));
+    let share = json!({ "id": test_id("carl-dest"), "item": dest_id, "user": dav.seeded.carl, "role": "writer" });
+    let answer = dav.sync_write(&dav.seeded.ann, json!([{ "op": "insert", "collection": "drive/shares", "row": share }]));
+    assert!(answer["error"].is_null(), "{answer}");
+    let ann_file = format!("{}/Shared/a.txt", docs(&dav));
+    let token = token_of(&lock(&ann, &ann_file, "shared", &[]));
+    let carl_file = carl_shared(&dav, "a.txt");
+    let answer = lock(&carl, &carl_file, "shared", &[]);
+    assert_eq!(answer.status, 200, "Carl's shared lock: {}", shown(&answer));
     // The token of the lock below the moved folder goes in a list tagged with the file (RFC 4918 section 10.4).
-    let tagged = format!("<{shared}/A/f.txt> {}", if_token(&token));
-    let answer = ann.send("MOVE", &format!("{shared}/A/"), &[("Destination", &format!("{shared}/Dest/A/")), ("If", &tagged)], b"");
+    let tagged = format!("<{ann_file}> {}", if_token(&token));
+    let source = format!("{}/Shared/", docs(&dav));
+    let answer = ann.send("MOVE", &source, &[("Destination", &format!("{dest}/Shared/")), ("If", &tagged)], b"");
     assert_eq!(answer.status, 201, "{}", shown(&answer));
-    let moved = format!("{shared}/Dest/A/f.txt");
-    assert_locked(&put(&ann, &moved, &[], b"x"), "Ann's PUT with no token");
-    let answer = put(&ann, &moved, &[("If", &if_token(&token))], b"x");
-    assert_eq!(answer.status, 204, "{}", shown(&answer));
-    let carl = dav.client(CARL);
-    assert_locked(&carl.send("DELETE", &carl_shared(&dav, "Dest/"), &[], b""), "Carl's DELETE of the new parent");
+    let moved = format!("{dest}/Shared/a.txt");
+    let answer = put(&ann, &moved, &[], b"x");
+    assert_eq!(answer.status, 204, "Ann's PUT with no token: {}", shown(&answer));
+    let carl_dest = format!("/dav/files/{}/drive/Dest", dav.seeded.carl);
+    let answer = put(&carl, &format!("{carl_dest}/Shared/a.txt"), &[], b"y");
+    assert_eq!(answer.status, 204, "Carl's PUT with no token: {}", shown(&answer));
+    let answer = lock(&ann, &moved, "exclusive", &[]);
+    assert_eq!(answer.status, 200, "a new lock at the new path: {}", shown(&answer));
+    assert_locked(&carl.send("DELETE", &format!("{carl_dest}/"), &[], b""), "Carl's DELETE of the new parent");
 }

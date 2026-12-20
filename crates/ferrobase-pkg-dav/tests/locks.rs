@@ -157,7 +157,7 @@ fn unlock_needs_the_path_and_the_user() {
     assert!(table.locks_on(0, &at("/files/ann/drive/Docs")).is_empty());
 }
 
-/// A MOVE or a DELETE drops the locks at the source and below it (RFC 4918 section 9.9.4: a lock does not move with its
+/// A MOVE or a DELETE drops the locks at the source and below it (RFC 4918 section 7.5: a lock does not move with its
 /// resource); the locks at the target stay and bind the moved row.
 #[test]
 fn a_move_drops_the_locks_of_the_source() {
@@ -175,29 +175,33 @@ fn a_move_drops_the_locks_of_the_source() {
     assert_ne!(source.token, target.token);
 }
 
-/// Fix round 3, N4: a MOVE of the folder M (chain [A, root]) to below N keeps the lock of the row X below M and changes
-/// its path and its stored chain: [M, A, root] becomes [M, N, root]. A deep write of N then sees the lock, and one of A
-/// does not.
+/// Fix round 4, I6 (RFC 4918 section 7.5: a MOVE does not move a write lock with its resource; section 9.9: a MOVE is
+/// a COPY, then a DELETE of the source): a MOVE of the folder M (chain [A, root]) to below N drops each lock whose root
+/// is in the moved tree, by path (`A/M/y.txt`) and by a stored chain at another path (the row X at Carl's path). A lock
+/// whose chain holds only A (beside M) stays. No lock then binds a deep write of N, and A is bound only by the lock
+/// beside M.
 #[test]
-fn a_move_changes_the_chains_below_it() {
+fn a_move_drops_the_locks_below_it() {
     let table = table();
-    let below = LockTarget::at("/files/carl/drive/M/x.txt").with_row("drive:X").with_ancestors(vec![
-        "drive:M".to_string(),
-        "drive:A".to_string(),
-        "drive:@ann".to_string(),
-    ]);
-    let lock = table.lock(0, LockRequest { target: below, ..request("", "carl", LockScope::Exclusive, LockDepth::Zero) }).unwrap();
-    let from = LockTarget::at("/files/carl/drive/M").with_row("drive:M").deep();
-    let to =
-        LockTarget::at("/files/carl/drive/N/M").with_row("drive:M").with_ancestors(vec!["drive:N".to_string(), "drive:@ann".to_string()]);
+    let chain = |keys: &[&str]| keys.iter().map(|key| (*key).to_string()).collect::<Vec<_>>();
+    let by_chain =
+        LockTarget::at("/files/carl/drive/M/x.txt").with_row("drive:X").with_ancestors(chain(&["drive:M", "drive:A", "drive:@ann"]));
+    table.lock(0, LockRequest { target: by_chain, ..request("", "carl", LockScope::Exclusive, LockDepth::Zero) }).unwrap();
+    let by_path =
+        LockTarget::at("/files/ann/drive/A/M/y.txt").with_row("drive:Y").with_ancestors(chain(&["drive:M", "drive:A", "drive:@ann"]));
+    table.lock(0, LockRequest { target: by_path, ..request("", ANN, LockScope::Exclusive, LockDepth::Zero) }).unwrap();
+    let beside = LockTarget::at("/files/ann/drive/A/z.txt").with_row("drive:Z").with_ancestors(chain(&["drive:A", "drive:@ann"]));
+    let beside = table.lock(0, LockRequest { target: beside, ..request("", ANN, LockScope::Exclusive, LockDepth::Zero) }).unwrap();
+    let from = LockTarget::at("/files/ann/drive/A/M").with_row("drive:M").deep();
+    let to = LockTarget::at("/files/ann/drive/N/M").with_row("drive:M").with_ancestors(chain(&["drive:N", "drive:@ann"]));
     table.moved(&from, Some(&to));
-    let moved = table.locks_on(0, &at("/files/carl/drive/N/M/x.txt"));
-    assert_eq!(tokens(&moved), vec![lock.token.clone()], "the lock goes with the path below the moved folder");
-    assert_eq!(moved[0].chain, vec!["drive:M".to_string(), "drive:N".to_string(), "drive:@ann".to_string()]);
+    assert!(table.locks_on(0, &at("/files/carl/drive/M/x.txt").with_row("drive:X")).is_empty(), "the lock by chain is dropped");
+    assert!(table.locks_on(0, &at("/files/ann/drive/N/M/y.txt").with_row("drive:Y")).is_empty(), "the lock by path is dropped");
     let at_n = LockTarget::at("/files/ann/drive/N").with_row("drive:N").deep();
-    assert_eq!(refusal(&check_one(&table, ANN, &at_n, None).unwrap_err()).0, 423, "a deep write of the new parent");
+    assert_eq!(check_one(&table, ANN, &at_n, None), Ok(()), "no lock binds the new parent");
     let at_a = LockTarget::at("/files/ann/drive/A").with_row("drive:A").deep();
-    assert_eq!(check_one(&table, ANN, &at_a, None), Ok(()), "the old parent no longer holds it");
+    assert_eq!(refusal(&check_one(&table, ANN, &at_a, None).unwrap_err()).0, 423, "the lock beside M stays");
+    assert_eq!(tokens(&table.locks_on(0, &at("/files/ann/drive/A/z.txt"))), vec![beside.token]);
 }
 
 /// The examples of RFC 4918 section 10.4 (10.4.6 to 10.4.12) parse; a bad header is 400.

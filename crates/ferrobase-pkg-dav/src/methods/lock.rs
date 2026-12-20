@@ -74,8 +74,7 @@ impl Written {
         Written { target: self.target.deep(), ..self }
     }
 
-    /// The same resource whose chain is always read: the target of a new lock (the lock keeps the chain) and the target
-    /// of a MOVE (the locks below the moved row get its chain).
+    /// The same resource whose chain is always read: the target of a new lock (the lock keeps the chain).
     pub(crate) fn chained(self) -> Written {
         Written { always: true, ..self }
     }

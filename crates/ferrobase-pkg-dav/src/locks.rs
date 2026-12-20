@@ -7,8 +7,8 @@
 //! a root of the user that it is shared with), and the key makes a lock bind the row at each of its paths. The caller
 //! of a check gives the row keys of the folders above a target, read at the time of the check (fix round 1, I1), so a
 //! lock of depth infinity binds each row below it at each path. Each lock keeps the chain of the row keys above its own
-//! root, read at LOCK time (fix round 3, N4), so a deep target finds the locks below it with no read; the MOVEs and
-//! DELETEs of `dav` keep the chains in step ([`LockTable::moved`]). A web write does not see locks (spec 13.4), so a web
+//! root, read at LOCK time (fix round 3, N4), so a deep target finds the locks below it with no read; a MOVE or a DELETE
+//! of `dav` drops each lock whose chain holds the source row ([`LockTable::moved`]). A web write does not see locks (spec 13.4), so a web
 //! MOVE of a folder above a lock is not in its chain until the lock ends.
 //!
 //! The table is a field of the package instance (spec 7.4), behind one `std` mutex that no call holds across an await.
@@ -113,7 +113,7 @@ pub struct Lock {
     /// The time in milliseconds when the lock ends.
     pub expires_at: i64,
     /// The row keys of the folders above the lock root, the nearest first, up to the root key (fix round 3, N4): read
-    /// at LOCK time and kept in step by the MOVEs and DELETEs of `dav`. A deep target finds the locks below it here,
+    /// at LOCK time. A MOVE or a DELETE of a row in the chain drops the lock. A deep target finds the locks below it here,
     /// with no read.
     pub chain: Vec<String>,
 }
@@ -359,33 +359,21 @@ impl LockTable {
     }
 
     /// After a MOVE (with its target `to`) or a DELETE (`to` is `None`) of `from`, for each lock of the table (at most
-    /// `maxLocks`):
-    /// - A lock at `from` or on its row is dropped (RFC 4918 section 9.9.4: a lock does not move with its resource).
-    /// - DELETE: each lock below `from` (by path, or by a chain that holds the row of `from`) is dropped too.
-    /// - MOVE (fix round 3, N4): each lock below `from` stays with its row. A path below `from` gets the path of `to` in
-    ///   its place, and a chain that holds the row of `from` gets the rows above `to` after it. Each lock at the path of
-    ///   `to` stays, and from now on binds the row of `to` (the moved row joins the lock of the target).
+    /// `maxLocks`): each lock whose root is in the tree of `from` is dropped: at `from`, on its row, below it by path, or
+    /// below it by a stored chain that holds the row of `from` (RFC 4918 section 7.5: a MOVE does not move a write lock
+    /// with its resource; section 9.9: a MOVE is a COPY, then a DELETE of the source; fix round 4, I6). Each lock at the
+    /// path of `to` stays, and from now on binds the row of `to` (the moved row joins the lock of the target).
     pub fn moved(&self, from: &LockTarget, to: Option<&LockTarget>) {
         let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
         let holds_from = |lock: &Lock| from.row.as_ref().is_some_and(|row| lock.chain.contains(row));
         locks.retain(|_, lock| {
             let at = lock.path == from.path || (from.row.is_some() && lock.row == from.row);
             let under = below(&lock.path, &from.path) || holds_from(lock);
-            !(at || (to.is_none() && under))
+            !(at || under)
         });
         let Some(to) = to else { return };
-        for lock in locks.values_mut() {
-            if lock.path == to.path {
-                lock.row.clone_from(&to.row);
-            }
-            if let Some(rest) = lock.path.strip_prefix(&from.path).filter(|rest| rest.starts_with('/')) {
-                lock.path = format!("{}{rest}", to.path);
-            }
-            let at_from = from.row.as_ref().and_then(|row| lock.chain.iter().position(|key| key == row));
-            if let Some(index) = at_from {
-                lock.chain.truncate(index + 1);
-                lock.chain.extend(to.ancestors.iter().cloned());
-            }
+        for lock in locks.values_mut().filter(|lock| lock.path == to.path) {
+            lock.row.clone_from(&to.row);
         }
     }
 }
