@@ -4,9 +4,11 @@
 //! take the user from the request, with no sign-in, for the tests of the data handles.
 
 mod basic;
+mod channels;
 mod rpc;
 mod secure;
 
+pub use channels::{FEED_MAX_BYTES, GATED_TITLE};
 pub use rpc::Probes;
 
 use std::collections::{BTreeMap, HashMap};
@@ -253,6 +255,10 @@ impl RustPackage for Fbtest {
         rpc::functions(&self.gate, &self.probes)
     }
 
+    fn channels(&self) -> Vec<ferrobase_packages::package_channels::RustChannel> {
+        channels::channels()
+    }
+
     fn router(&self, cx: &Arc<PackageContext>) -> Router {
         Router::new()
             .route("/api/fbtest/state", get(state))
@@ -266,6 +272,7 @@ impl RustPackage for Fbtest {
             .route("/.well-known/fbtest/{*rest}", get(well_known))
             .with_state(cx.clone())
             .merge(basic::routes(cx))
+            .merge(channels::routes(cx))
             .merge(routing::routes(cx))
     }
 

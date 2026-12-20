@@ -1846,6 +1846,7 @@ async fn start(
         push,
         rust: _,
         rust_functions,
+        rust_channels,
         commit,
         channels,
     } = backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, push_settings, pre_migration.as_ref())
@@ -1867,12 +1868,17 @@ async fn start(
         Arc::new(move || live.upgrade().map(|live| live.current().pool.clone()))
     };
     // A `chsub` reads the channels of the live generation, and a function rule runs on its pool as a route call (plan 2d-2,
-    // ruling 4). A swap changes what a new `chsub` finds; a subscription keeps the definition that it had.
-    hub.attach_channels(Arc::new(channel_service::LiveChannels::new(
-        calls_pool.clone(),
-        Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())),
-        &settings.server_code.routes(),
-    )));
+    // ruling 4). A swap changes what a new `chsub` finds; a subscription keeps the definition that it had. The channels of the
+    // active Rust packages come after those of the generation (Task 8).
+    hub.attach_channels(Arc::new(
+        channel_service::LiveChannels::new(
+            calls_pool.clone(),
+            Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())),
+            &settings.server_code.routes(),
+        )
+        .with_rust(rust_channels.clone())
+        .with_code(server_code.clone()),
+    ));
     hub.attach_calls(Arc::new(
         calls_service::LiveCalls::new(
             calls_pool,
@@ -1985,6 +1991,8 @@ async fn start(
             tls: tls.as_ref().map(|started| started.tls.clone()),
             throttle: conn_throttle,
             functions: rust_functions,
+            channels: rust_channels,
+            publisher: channels.clone(),
         })
         .await?;
         anyhow::Ok((Arc::new(running), listener_binds.ports))

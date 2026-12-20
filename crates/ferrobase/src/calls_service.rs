@@ -126,7 +126,7 @@ fn error_of(failure: &RpcFailure) -> ErrorBody {
 }
 
 /// A task that ends when its guard drops: a call whose connection went away stops at its next `.await`.
-struct Aborting<T>(tokio::task::JoinHandle<T>);
+pub(crate) struct Aborting<T>(pub(crate) tokio::task::JoinHandle<T>);
 
 impl<T> Drop for Aborting<T> {
     fn drop(&mut self) {
@@ -135,7 +135,7 @@ impl<T> Drop for Aborting<T> {
 }
 
 /// Abandons the unsettled writes of a call when the future of the call is dropped.
-struct AbandonOnDrop(Arc<CallRecord>);
+pub(crate) struct AbandonOnDrop(pub(crate) Arc<CallRecord>);
 
 impl Drop for AbandonOnDrop {
     fn drop(&mut self) {

@@ -19,6 +19,7 @@ use ferrobase_data::{Busy, Database, HookSession, Op, PackageName, Row, ServerCo
 use ferrobase_js::{PackageConfig, PackageSecrets};
 use ferrobase_listen::{ConnThrottle, MailTls, TlsMode};
 use ferrobase_packages::package_auth::PackageAuth;
+use ferrobase_packages::package_channels::{ChannelPublisher, PackageChannels, RustChannel, check_channels};
 use ferrobase_packages::package_data::{CodeSource, DataParts, EntryOwner, EntryReader, EntrySource, EntryValues, decl_values};
 use ferrobase_packages::package_rpc::{RustFunction, check_functions};
 use ferrobase_packages::package_tls::PackageTls;
@@ -30,6 +31,7 @@ use tower::ServiceExt as _;
 
 use crate::app::App;
 use crate::calls_service::RustFunctions;
+use crate::channel_service::RustChannels;
 use crate::claims::{ClaimCache, Claimers};
 use crate::dev::native::{is_bundle_path, is_refused_path};
 use crate::files_http;
@@ -321,12 +323,14 @@ pub struct RustRunning {
     handles: Mutex<Vec<(PackageName, PackageHandle)>>,
     /// The functions of the started packages, in the table that the call service reads.
     functions: RustFunctions,
+    /// The channels of the started packages, in the table that the channel service reads.
+    channels: RustChannels,
 }
 
 impl RustRunning {
     /// Stops the services of the package `name` (plan 4c, ruling 7: a live uninstall stops them before the backup) and
-    /// logs `package_stopped`. False when the package has no started services. A package that stopped has no function: a
-    /// call of it is `unknown_function`.
+    /// logs `package_stopped`. False when the package has no started services. A package that stopped has no function and
+    /// no channel: a call of it is `unknown_function`, and a `chsub` of its channel is `unknown_channel`.
     pub async fn stop_one(&self, name: &PackageName) -> bool {
         let handle = {
             let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
@@ -334,6 +338,7 @@ impl RustRunning {
             handles.remove(index).1
         };
         self.functions.remove(name.as_str());
+        self.channels.remove(name.as_str());
         handle.stop().await;
         tracing::info!(event = "package_stopped", package = %name, "package_stopped: the services of the package {name} ended");
         true
@@ -344,6 +349,7 @@ impl RustRunning {
         let handles = std::mem::take(&mut *self.handles.lock().unwrap_or_else(PoisonError::into_inner));
         for (package, handle) in handles.into_iter().rev() {
             self.functions.remove(package.as_str());
+            self.channels.remove(package.as_str());
             handle.stop().await;
             tracing::info!(event = "package_stopped", package = %package, "package_stopped: the services of the package {package} ended");
         }
@@ -435,6 +441,10 @@ pub struct RustStart<'a> {
     pub throttle: Arc<dyn ConnThrottle>,
     /// The table of the functions that a client calls: each package that starts adds its functions to it.
     pub functions: RustFunctions,
+    /// The table of the channels that a client subscribes to: each package that starts adds its channels to it.
+    pub channels: RustChannels,
+    /// The publish of a Rust package (`PackageContext::channels`): the delivery to the hub.
+    pub publisher: Arc<dyn ChannelPublisher>,
 }
 
 /// Server code with the generation of the writer that it belongs to: its `pinned` gives both (plan dav-1b, ruling
@@ -600,18 +610,39 @@ pub fn package_states(app: &App, layers: &Layers, registry: &Registry, auth: &Ar
 /// # Errors
 /// `package_start_failed`: a package that is active did not start. The packages that started are stopped.
 pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRunning> {
-    let RustStart { app, layers, registry, auth, database, pool, config, secrets, mut listeners, code, files, tls, throttle, functions } =
-        start;
-    // The names of the functions are checked before any package starts (ruling 17), for each installed package, active or
-    // not: a wrong name stops the start with nothing to stop.
+    let RustStart {
+        app,
+        layers,
+        registry,
+        auth,
+        database,
+        pool,
+        config,
+        secrets,
+        mut listeners,
+        code,
+        files,
+        tls,
+        throttle,
+        functions,
+        channels,
+        publisher,
+    } = start;
+    let access = Arc::new(app.access()?);
+    // The names of the functions and the channels are checked before any package starts (rulings 17 and 20 of plan 2d-2),
+    // for each installed package, active or not: a wrong name or option stops the start with nothing to stop.
     let mut declared: BTreeMap<PackageName, Vec<RustFunction>> = BTreeMap::new();
+    let mut declared_channels: BTreeMap<PackageName, Vec<RustChannel>> = BTreeMap::new();
     for package in &app.packages {
         let Some(rust) = package.rust() else { continue };
         let list = rust.functions();
         check_functions(rust.decl().name, &list).map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
         declared.insert(package.name.clone(), list);
+        let list = rust.channels();
+        check_channels(rust.decl().name, &list, &app.schema, &access)
+            .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
+        declared_channels.insert(package.name.clone(), list);
     }
-    let access = Arc::new(app.access()?);
     let mut states = Vec::new();
     let mut by_name = BTreeMap::new();
     let mut top_level = Vec::new();
@@ -650,10 +681,18 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
             let (plain, bound) = match split {
                 Ok(split) => split,
                 Err(error) => {
-                    RustRunning { states: Vec::new(), routes: RustRoutes::default(), handles: Mutex::new(handles), functions }.stop().await;
+                    let running = RustRunning {
+                        states: Vec::new(),
+                        routes: RustRoutes::default(),
+                        handles: Mutex::new(handles),
+                        functions,
+                        channels,
+                    };
+                    running.stop().await;
                     return Err(error);
                 }
             };
+            let own_channels = declared_channels.remove(&package.name).unwrap_or_default();
             let context = PackageContext::new(
                 package.name.clone(),
                 PackageDb::new(database.clone(), scope),
@@ -670,7 +709,8 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                 entries: entry_source(pool.clone(), decl),
                 files: files.clone(),
             })
-            .with_bound(bound);
+            .with_bound(bound)
+            .with_channels(PackageChannels::new(package.name.clone(), publisher.clone(), &own_channels));
             let context = match &tls {
                 Some(tls) => context.with_tls(PackageTls::new(package.name.clone(), Arc::clone(tls))),
                 None => context,
@@ -683,9 +723,18 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                     handles.push((package.name.clone(), handle));
                     // Only an active package that started has functions: a call of another is `unknown_function`.
                     functions.install(&package.name, &cx, declared.remove(&package.name).unwrap_or_default());
+                    // The same for channels: a channel of a package that is not active is `unknown_channel`.
+                    channels.install(&package.name, &cx, own_channels);
                 }
                 Err(error) => {
-                    RustRunning { states: Vec::new(), routes: RustRoutes::default(), handles: Mutex::new(handles), functions }.stop().await;
+                    let running = RustRunning {
+                        states: Vec::new(),
+                        routes: RustRoutes::default(),
+                        handles: Mutex::new(handles),
+                        functions,
+                        channels,
+                    };
+                    running.stop().await;
                     return Err(anyhow::anyhow!("package_start_failed: the package {} did not start: {error}", package.name));
                 }
             }
@@ -695,7 +744,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
         states.push(state);
     }
     let routes = RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level), claimers: Arc::new(claimers) };
-    Ok(RustRunning { states, routes, handles: Mutex::new(handles), functions })
+    Ok(RustRunning { states, routes, handles: Mutex::new(handles), functions, channels })
 }
 
 /// The state of each Rust row of `rows`, computed with no server (ruling 23): the process env, the `.env` file and the
@@ -775,6 +824,7 @@ mod tests {
     use super::{
         Activity, RoutesSource, RustRoute, RustRoutes, RustRunning, RustStart, TopLevel, check_paths, default_name, start_rust_packages,
     };
+    use super::{ChannelPublisher, RustChannels};
     use crate::app::App;
     use crate::routes_http::{self, CallerRefusal, RouteCaller};
 
@@ -797,6 +847,17 @@ mod tests {
             capabilities: CapabilitiesDecl { fetch: &[], sql: false },
             has_seed: false,
             client: None,
+        }
+    }
+
+    /// A publisher with no hub: the tests of this module publish nothing.
+    struct NoPublisher;
+
+    impl ChannelPublisher for NoPublisher {
+        fn publish(&self, _channel: &str, _key: Option<&str>, _data: serde_json::Value) {}
+
+        fn max_message_bytes(&self) -> usize {
+            ferrobase_js::channels::MAX_CHANNEL_MESSAGE_BYTES
         }
     }
 
@@ -919,11 +980,76 @@ mod tests {
             tls: None,
             throttle: Arc::new(AdmitAll),
             functions: functions.clone(),
+            channels: RustChannels::default(),
+            publisher: Arc::new(NoPublisher),
         })
         .await;
         let text = format!("{:#}", result.err().expect("the start fails"));
         assert!(text.contains("rpc_name_taken") && text.contains("twins.same"), "{text}");
         assert!(functions.scope("twins.same").is_none(), "no function is installed");
+        assert!(ends.lock().unwrap().is_empty(), "no package started, so none ended");
+    }
+
+    /// A package with two channels of the same name.
+    struct ChannelTwins;
+
+    impl RustPackage for ChannelTwins {
+        fn decl(&self) -> &'static PackageDecl {
+            &CHANNEL_TWINS
+        }
+
+        fn router(&self, _cx: &Arc<PackageContext>) -> axum::Router {
+            axum::Router::new()
+        }
+
+        fn start(&self, _cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+            Box::pin(async { Ok(PackageHandle::none()) })
+        }
+
+        fn channels(&self) -> Vec<ferrobase_packages::package_channels::RustChannel> {
+            let one = || ferrobase_packages::package_channels::RustChannel {
+                name: "same",
+                subscribe: ferrobase_packages::package_channels::RustChannelRule::SignedIn,
+                publish: None,
+                max_bytes: None,
+                publish_per_second: None,
+            };
+            vec![one(), one()]
+        }
+    }
+
+    const CHANNEL_TWINS: PackageDecl = decl("chtwins", &[]);
+
+    /// Two channels with one name stop the start with `channel_name_taken` before any package starts (plan 2d-2, ruling
+    /// 20), and nothing is installed.
+    #[tokio::test]
+    async fn a_duplicate_channel_name_stops_the_start() {
+        let ends: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let first = Arc::new(Probe { decl: &FIRST, ends: ends.clone(), fails: false }) as Arc<dyn RustPackage>;
+        let (_dir, app) = app_of(vec![first, Arc::new(ChannelTwins)]).await;
+        let auth = TestAuth::start(SettingsPatch::default()).await;
+        let (layers, registry, config) = (Layers::default(), Registry::new([]).unwrap(), PackageConfig::default());
+        let result = start_rust_packages(RustStart {
+            app: &app,
+            layers: &layers,
+            registry: &registry,
+            auth: auth.auth(),
+            database: auth.database(),
+            pool: Arc::new(|| None),
+            config: &config,
+            secrets: Arc::new(NoSecrets),
+            listeners: BTreeMap::new(),
+            code: Arc::new(|| None),
+            files: None,
+            tls: None,
+            throttle: Arc::new(AdmitAll),
+            functions: RustFunctions::default(),
+            channels: RustChannels::default(),
+            publisher: Arc::new(NoPublisher),
+        })
+        .await;
+        let text = result.err().map(|error| format!("{error:#}")).unwrap_or_default();
+        assert!(text.contains("channel_name_taken") && text.contains("chtwins.same"), "the start fails: {text}");
         assert!(ends.lock().unwrap().is_empty(), "no package started, so none ended");
     }
 
@@ -961,6 +1087,8 @@ mod tests {
             tls: None,
             throttle: Arc::new(AdmitAll),
             functions: RustFunctions::default(),
+            channels: RustChannels::default(),
+            publisher: Arc::new(NoPublisher),
         })
         .await;
         (result, ends)
@@ -1063,6 +1191,8 @@ mod tests {
             tls,
             throttle: Arc::new(AdmitAll),
             functions: RustFunctions::default(),
+            channels: RustChannels::default(),
+            publisher: Arc::new(NoPublisher),
         })
         .await
         .expect("the package starts");

@@ -33,7 +33,7 @@ use crate::{
     Settings,
     app::{App, Package},
     calls_service::RustFunctions,
-    channel_service::{HubChannels, LiveChannels},
+    channel_service::{HubChannels, LiveChannels, RustChannels},
     core_package,
     file_settings::{FileSettings, StoreChoice},
     files_http::MasterFileKey,
@@ -431,11 +431,14 @@ pub(crate) struct Backend {
     /// the start of the Rust packages (of `serve` and of `dev`) fills it. It is a field of the backend, so a new backend of
     /// `dev` starts with no function of the old one.
     pub rust_functions: RustFunctions,
+    /// The channels of the Rust packages, as [`Backend::rust_functions`]: the channel service of the hub reads this table,
+    /// and the start of the Rust packages fills it.
+    pub rust_channels: RustChannels,
     /// The cell whose pool gets each commit: the swap of an operation of `serve` replaces its pool.
     pub commit: Arc<CommitCell>,
     /// The delivery of a server publish to the hub of this backend: each pool of the backend gets it, also the pool of an
-    /// operation of `serve`.
-    pub channels: Arc<dyn AppChannels>,
+    /// operation of `serve`, and each Rust package publishes through it.
+    pub channels: Arc<HubChannels>,
 }
 
 /// The longest time that the stop of a backend ([`Backend::stop_until`]) waits for the sync sockets and the database.
@@ -664,8 +667,13 @@ pub(crate) fn start_backend_with(
     let code: Arc<dyn ferrobase_data::ServerCode> = pool.clone();
     let source: crate::calls_service::PoolSource = Arc::new(move || Some(pool.clone()));
     let authenticator = Arc::new(ferrobase_auth::AuthAuthenticator::new(backend.auth.clone()));
-    // A `chsub` of a dev socket reads the channels of this backend's pool, with the limits of a route call.
-    backend.hub.attach_channels(Arc::new(LiveChannels::new(source.clone(), authenticator.clone(), &settings.server_code.routes())));
+    // A `chsub` of a dev socket reads the channels of this backend's pool, then those of its Rust packages, with the limits
+    // of a route call.
+    backend.hub.attach_channels(Arc::new(
+        LiveChannels::new(source.clone(), authenticator.clone(), &settings.server_code.routes())
+            .with_rust(backend.rust_channels.clone())
+            .with_code(code.clone()),
+    ));
     backend.hub.attach_calls(Arc::new(
         crate::calls_service::LiveCalls::new(source, authenticator, &settings.server_code.routes())
             .with_rust(backend.rust_functions.clone())
@@ -699,7 +707,7 @@ pub(crate) struct OpenedBackend {
     /// run on the pool of this backend.
     pub(crate) source: Option<ferrobase_js::JobsPoolSource>,
     /// The delivery of a server publish to `hub`, with the bound `channels.maxMessageBytes`.
-    pub(crate) channels: Arc<dyn AppChannels>,
+    pub(crate) channels: Arc<HubChannels>,
 }
 
 /// The services of a backend that a pool gets (ruling 41 of plan 4c): the start attaches them to its pool, and a live
@@ -865,7 +873,7 @@ pub(crate) fn open_backend_checking(
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))
         .map_err(StartFailure::Unchanged)?;
     tracing::info!(db = %db_dir.display(), "database open");
-    let channels: Arc<dyn AppChannels> = Arc::new(HubChannels::new(&hub, sync.channels.max_message_bytes));
+    let channels = Arc::new(HubChannels::new(&hub, sync.channels.max_message_bytes));
     Ok(OpenedBackend {
         channels,
         hub,
@@ -977,6 +985,7 @@ pub(crate) fn finish_backend(
                 push,
                 rust: None,
                 rust_functions,
+                rust_channels: RustChannels::default(),
                 commit,
                 channels,
             })
