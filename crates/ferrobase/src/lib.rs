@@ -109,7 +109,7 @@ use ferrobase_sync::{
     time::Timer,
 };
 pub use http::{CORE_API_SEGMENTS, CORE_PATH_PREFIXES};
-pub use instance::{Embedding, Instance, InstanceSpec, Opened};
+pub use instance::{Embedding, Instance, InstanceSpec, Opened, ReadOnlyHandle};
 pub use schema::load_schema;
 pub use server_code_settings::{
     FilledFrom, LogFormat, MAX_AFTER_HOOK_BACKLOG, MAX_AFTER_HOOK_CONCURRENCY, MAX_FETCH_CALLS, MAX_FETCH_CONNECTIONS, MAX_IDLE_RUNTIMES,

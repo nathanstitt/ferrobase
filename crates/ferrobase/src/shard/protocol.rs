@@ -2,8 +2,10 @@
 //! names only, with no server code, so that the supervisor (part 9-2) uses the same types.
 //!
 //! The config socket is HTTP/1.1 over a Unix socket with JSON bodies: `POST /shard/open` takes an [`OpenBody`] and gives
-//! an [`OpenAnswer`]; `GET /shard/orgs` gives an [`OrgsAnswer`]; `GET /shard/stats` gives a [`ShardReport`]. A refusal
-//! has a status that is not 2xx and an [`ErrorAnswer`].
+//! an [`OpenAnswer`]; `POST /shard/close` takes a [`CloseBody`] and gives a [`CloseAnswer`]; `GET /shard/orgs` gives an
+//! [`OrgsAnswer`]; `GET /shard/stats` gives a [`ShardReport`]. `POST /org/read-only` takes a [`ReadOnlyBody`] and gives
+//! a [`ReadOnlyAnswer`]; `POST /org/snapshot` takes a [`SnapshotBody`] and gives a [`SnapshotAnswer`]; each names its
+//! org with one [`ORG_HEADER`]. A refusal has a status that is not 2xx and an [`ErrorAnswer`].
 use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -20,7 +22,25 @@ pub const ORGS_PATH: &str = "/shard/orgs";
 /// The path of the totals and the ceilings of the shard on the config socket.
 pub const STATS_PATH: &str = "/shard/stats";
 
-/// The header of a request on the HTTP socket that names its org (ruling 18).
+/// The path of the close of an org on the config socket (ruling 13).
+pub const CLOSE_PATH: &str = "/shard/close";
+
+/// The path of the read-only mode of an org on the config socket (ruling 14). The request names its org with one
+/// [`ORG_HEADER`].
+pub const READ_ONLY_PATH: &str = "/org/read-only";
+
+/// The path of the snapshot of an org on the config socket (ruling 15). The request names its org with one
+/// [`ORG_HEADER`].
+pub const SNAPSHOT_PATH: &str = "/org/snapshot";
+
+/// The drain of a close when the request gives none, in ms (ruling 13).
+pub const DEFAULT_DRAIN_MS: u64 = 10_000;
+
+/// The longest drain of a close, in ms (ruling 13).
+pub const MAX_DRAIN_MS: u64 = 60_000;
+
+/// The header of a request on the HTTP socket that names its org (ruling 18), and of a request of `/org/*` on the
+/// config socket.
 pub const ORG_HEADER: &str = "Ferrobase-Org";
 
 /// The first word of the first line of a connection on the listener socket (ruling 19).
@@ -80,6 +100,62 @@ pub struct OpenAnswer {
     pub opened: bool,
 }
 
+/// The body of `POST /shard/close` (ruling 13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CloseBody {
+    /// The name of the org.
+    pub org: String,
+    /// The longest wait for the HTTP requests in flight, in ms: [`DEFAULT_DRAIN_MS`] when absent, at most
+    /// [`MAX_DRAIN_MS`].
+    #[serde(default)]
+    pub drain_ms: Option<u64>,
+}
+
+/// The answer of a close that ended in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseAnswer {
+    /// Always true.
+    pub closed: bool,
+}
+
+/// The body of `POST /org/read-only` (ruling 14).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadOnlyBody {
+    /// True turns the mode on, false turns it off.
+    pub on: bool,
+}
+
+/// The answer of `POST /org/read-only`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadOnlyAnswer {
+    /// The mode after the request.
+    pub read_only: bool,
+    /// With the mode on: the sequence number of the last commit, which does not move while the mode is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
+/// The body of `POST /org/snapshot` (ruling 15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotBody {
+    /// An empty directory of mode 0700, of the user of the shard, on the file system of the data directory of the org.
+    pub dir: PathBuf,
+}
+
+/// The answer of `POST /org/snapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotAnswer {
+    /// The sequence number of the last commit of the copy.
+    pub seq: u64,
+    /// The name of each file in the directory: one copy of each database of `<data>/db` (`data.sqlite`,
+    /// `logs.sqlite`, …), by name.
+    pub files: Vec<String>,
+}
+
 /// The answer of a refused request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorAnswer {
@@ -91,8 +167,9 @@ pub struct ErrorAnswer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
     /// The code: `invalid_org`, `invalid_request`, `already_open`, `data_dir_locked`, `shard_full`, `memory_full`,
-    /// `stopping`, `shard_level_key`, `listener_in_shard`, `prebuilt_required`, `private_target`, `invalid_config` or
-    /// `open_failed`.
+    /// `stopping`, `shard_level_key`, `listener_in_shard`, `prebuilt_required`, `private_target`, `invalid_config`,
+    /// `open_failed`, `stop_failed`, `not_open`, `not_read_only`, `read_only_failed` or `snapshot_failed`; `closing` for a
+    /// request of a closing org.
     pub code: String,
     /// A text for the operator.
     pub message: String,

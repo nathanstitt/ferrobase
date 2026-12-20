@@ -192,6 +192,16 @@ pub(crate) fn grant_gate(path: &Path) -> std::io::Result<()> {
     remove()
 }
 
+/// The variable of [`stop_fault`].
+const STOP_FAULT: &str = "FERROBASE_TEST_STOP_FAULT";
+
+/// True when `FERROBASE_TEST_STOP_FAULT` names the org `org` (plan 9-1, Task 6): the close of that org of a shard ends
+/// with a `StopError` after its instance closed in order, as a stop that did not end in order would. The variable is
+/// read at each use.
+pub(crate) fn stop_fault(org: &str) -> bool {
+    std::env::var(STOP_FAULT).is_ok_and(|named| named == org)
+}
+
 /// The variable of [`hold_schema_evaluation`].
 const HOLD_SCHEMA_EVALUATION: &str = "FERROBASE_TEST_HOLD_SCHEMA_EVALUATION";
 

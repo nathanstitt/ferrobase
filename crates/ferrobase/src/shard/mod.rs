@@ -4,16 +4,23 @@
 //! listener socket (Task 8).
 //!
 //! [`run`] is the command `ferrobase shard`: it checks the directory of each socket (ruling 5), binds the three
-//! sockets, prints the ready line (ruling 6), and serves until SIGTERM or SIGINT (ruling 23) or until the kept runtimes
-//! of all orgs pass `shard.maxKeptRuntimes` (ruling 12, exit 70). [`Shard`] is the table of the orgs: the lib API that
-//! the command and the tests in the process use.
+//! sockets, prints the ready line (ruling 6), and serves until SIGTERM or SIGINT (ruling 23), until the kept runtimes
+//! of all orgs pass `shard.maxKeptRuntimes` (ruling 12, exit 70), or until the stop of an org fails or the writer of an
+//! org dies (ruling 10, exit 70). [`Shard`] is the table of the orgs: the lib API that the command and the tests in the
+//! process use. The close of one org, its read-only mode and its snapshot are in `shard/close.rs` (Task 6).
 //!
 //! Until Task 7 and Task 8, the HTTP socket and the listener socket are bound and in the ready line, but each connection
 //! that they accept is closed with no byte.
 
+mod close;
 mod config;
 pub mod protocol;
 mod slot;
+
+pub use close::READ_ONLY_HOOKS_LIMIT;
+pub use config::router as config_router;
+#[cfg(feature = "test-support")]
+pub use slot::HOLD_PATH_FOR_TESTS;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -180,6 +187,14 @@ pub enum ShardCode {
     OpenFailed,
     /// The stop of an org did not end in order (ruling 10).
     StopFailed,
+    /// The org is not open, or its close runs.
+    NotOpen,
+    /// A snapshot needs the read-only mode (ruling 15).
+    NotReadOnly,
+    /// The read-only mode cannot be turned on: the writer stopped, or the hooks did not end in their limit.
+    ReadOnlyFailed,
+    /// The copy of a snapshot failed.
+    SnapshotFailed,
 }
 
 impl ShardCode {
@@ -201,6 +216,10 @@ impl ShardCode {
             ShardCode::InvalidConfig => "invalid_config",
             ShardCode::OpenFailed => "open_failed",
             ShardCode::StopFailed => "stop_failed",
+            ShardCode::NotOpen => "not_open",
+            ShardCode::NotReadOnly => "not_read_only",
+            ShardCode::ReadOnlyFailed => "read_only_failed",
+            ShardCode::SnapshotFailed => "snapshot_failed",
         }
     }
 
@@ -228,9 +247,10 @@ impl ShardCode {
             | ShardCode::PrebuiltRequired
             | ShardCode::PrivateTarget
             | ShardCode::InvalidConfig => 400,
-            ShardCode::AlreadyOpen | ShardCode::DataDirLocked => 409,
+            ShardCode::AlreadyOpen | ShardCode::DataDirLocked | ShardCode::NotReadOnly => 409,
+            ShardCode::NotOpen => 404,
             ShardCode::ShardFull | ShardCode::MemoryFull | ShardCode::Stopping => 503,
-            ShardCode::OpenFailed | ShardCode::StopFailed => 500,
+            ShardCode::OpenFailed | ShardCode::StopFailed | ShardCode::ReadOnlyFailed | ShardCode::SnapshotFailed => 500,
         }
     }
 }
@@ -301,6 +321,8 @@ struct Table {
     quarantined_data: HashSet<PathBuf>,
     /// True after the stop started: each open is refused with `stopping`.
     stopping: bool,
+    /// True after the stop took the slots to close them: a boot that ends later closes its own instance.
+    collected: bool,
 }
 
 impl Table {
@@ -359,10 +381,17 @@ struct Inner {
     kept_total: Arc<AtomicUsize>,
     /// True when `kept_total` passed `shard.maxKeptRuntimes`.
     kept_over: tokio::sync::watch::Sender<bool>,
+    /// True when the stop of an org failed or the writer of an org died (ruling 10).
+    failed: tokio::sync::watch::Sender<bool>,
+    /// The timer of the drains and of the limits of the shard.
+    timer: Arc<dyn ferrobase_sync::time::Timer>,
     #[cfg(feature = "test-support")]
     seams: ShardSeams,
     #[cfg(feature = "test-support")]
     held_boots: tokio::sync::Semaphore,
+    /// The count of the boots that waited for their release.
+    #[cfg(feature = "test-support")]
+    boots_held: tokio::sync::watch::Sender<usize>,
 }
 
 /// The table of the orgs of a shard, its ceilings and its log. Its org table, counters and ceilings are fields of this
@@ -382,6 +411,17 @@ impl Shard {
     /// A shard as [`Shard::new`], with the seams of the tests.
     #[must_use]
     pub fn with_seams(settings: ShardSettings, log_routes: ferrobase_log::LogRoutes, seams: ShardSeams) -> Shard {
+        Shard::with_timer(settings, log_routes, seams, Arc::new(ferrobase_sync::time::SystemTimer))
+    }
+
+    /// A shard as [`Shard::with_seams`], whose drains and limits wait on `timer` (a test gives a clock that it moves).
+    #[must_use]
+    pub fn with_timer(
+        settings: ShardSettings,
+        log_routes: ferrobase_log::LogRoutes,
+        seams: ShardSeams,
+        timer: Arc<dyn ferrobase_sync::time::Timer>,
+    ) -> Shard {
         // A build without the feature `test-support` has seams with no field.
         #[cfg(not(feature = "test-support"))]
         let ShardSeams {} = seams;
@@ -392,10 +432,14 @@ impl Shard {
                 log_routes,
                 kept_total: Arc::new(AtomicUsize::new(0)),
                 kept_over: tokio::sync::watch::Sender::new(false),
+                failed: tokio::sync::watch::Sender::new(false),
+                timer,
                 #[cfg(feature = "test-support")]
                 seams,
                 #[cfg(feature = "test-support")]
                 held_boots: tokio::sync::Semaphore::new(0),
+                #[cfg(feature = "test-support")]
+                boots_held: tokio::sync::watch::Sender::new(0),
             }),
         }
     }
@@ -404,6 +448,14 @@ impl Shard {
     #[cfg(feature = "test-support")]
     pub fn release_boot_for_tests(&self) {
         self.inner.held_boots.add_permits(1);
+    }
+
+    /// Resolves when `count` boots have waited for their release ([`ShardSeams::hold_boots`]).
+    #[cfg(feature = "test-support")]
+    pub async fn boots_held_for_tests(&self, count: usize) {
+        let mut held = self.inner.boots_held.subscribe();
+        // The sender lives as long as `self`.
+        let _ = held.wait_for(|held| *held >= count).await;
     }
 
     /// The settings of the shard.
@@ -556,24 +608,35 @@ impl Shard {
         }
     }
 
-    /// The stop of the shard (ruling 23): each open is refused from now on, each boot that runs ends, then each org
-    /// closes in order, all in parallel. Its sync sockets get 1012 ("service restart"), so that their clients connect
-    /// again at once.
+    /// The stop of the shard (ruling 23): each open is refused from now on, and the stop waits for each boot that runs
+    /// for up to the default drain (10 s). Then each org closes as `close` does, with the default drain, all in parallel;
+    /// a close that runs already is awaited. The sync sockets get 1012 ("service restart"), so that their clients
+    /// connect again at once. A boot that ends after the wait closes its own instance.
     ///
     /// # Errors
     ///
     /// `stop_failed` with each org whose stop did not end in order (ruling 10).
     pub async fn stop(&self) -> Result<(), ShardError> {
+        let drain = std::time::Duration::from_millis(protocol::DEFAULT_DRAIN_MS);
         let boots: Vec<Boot> = {
             let mut table = self.inner.table.lock().unwrap_or_else(PoisonError::into_inner);
             table.stopping = true;
             table.opening.values().map(|opening| opening.boot.clone()).collect()
         };
-        // An org whose boot ends now takes its slot: it closes below with the others.
-        futures_util::future::join_all(boots).await;
-        let apps: Vec<Arc<OrgApp>> = {
+        // An org whose boot ends now takes its slot: it closes below with the others. With no boot, no wait starts on the
+        // timer.
+        if !boots.is_empty() {
+            tokio::select! {
+                _ = futures_util::future::join_all(boots) => {}
+                () = self.inner.timer.sleep(drain) => {
+                    tracing::warn!(event = "boots_not_ended", "a boot did not end in the drain of the stop; it closes its own org at its end");
+                }
+            }
+        }
+        let closes: Vec<(OrgName, slot::CloseTask)> = {
             let mut table = self.inner.table.lock().unwrap_or_else(PoisonError::into_inner);
-            table
+            table.collected = true;
+            let apps: Vec<Arc<OrgApp>> = table
                 .slots
                 .values_mut()
                 .map(|slot| {
@@ -581,18 +644,14 @@ impl Shard {
                     *slot = OrgSlot::Closing(Arc::clone(&app));
                     app
                 })
-                .collect()
+                .collect();
+            apps.iter().map(|app| (app.name().clone(), Inner::start_close(&self.inner, app, drain))).collect()
         };
-        let closes = apps.iter().map(|app| async move { (app, app.close(CLOSE_SERVICE_RESTART).await) });
         let mut failed = Vec::new();
-        for (app, closed) in futures_util::future::join_all(closes).await {
-            let org = app.name();
-            match closed {
-                Ok(()) => tracing::info!(event = "org_closed", %org, "the org closed in order"),
-                Err(error) => {
-                    tracing::error!(event = "org_stop_failed", %org, %error, "the stop of the org did not end in order");
-                    failed.push(format!("{org}: {error}"));
-                }
+        for (org, closed) in futures_util::future::join_all(closes.into_iter().map(|(org, close)| async move { (org, close.await) })).await
+        {
+            if let Err(error) = closed {
+                failed.push(format!("{org}: {error}"));
             }
         }
         self.inner.check_kept();
@@ -637,6 +696,7 @@ impl Inner {
         #[cfg(feature = "test-support")]
         if inner.seams.hold_boots {
             tracing::info!(event = "org_boot_held", %org, "the boot of the org waits for a line on stdin (--test-hold-boot)");
+            inner.boots_held.send_modify(|held| *held += 1);
             if let Ok(permit) = inner.held_boots.acquire().await {
                 permit.forget();
             }
@@ -657,14 +717,45 @@ impl Inner {
                 return Err(refusal);
             }
         };
+        let writer_end = instance.writer_end();
         let app = Arc::new(OrgApp::new(org.clone(), data, instance, Arc::clone(&tally), need, now_ms()));
-        app.set_watcher(watcher.abort_handle());
-        {
+        app.add_watcher(watcher.abort_handle());
+        let collected = {
             let mut table = inner.table.lock().unwrap_or_else(PoisonError::into_inner);
-            table.opening.remove(&org);
-            table.slots.insert(org.clone(), OrgSlot::Open(Arc::clone(&app)));
+            if table.collected {
+                true
+            } else {
+                table.opening.remove(&org);
+                table.slots.insert(org.clone(), OrgSlot::Open(Arc::clone(&app)));
+                false
+            }
+        };
+        if collected {
+            // The stop took the slots before this boot ended: the boot closes its own instance (its entry in `opening`
+            // goes at the drop of `leave`).
+            app.mark_closing();
+            if let Err(error) = app.stop_instance(CLOSE_SERVICE_RESTART).await {
+                tracing::error!(event = "org_stop_failed", %org, %error, "the stop of the org did not end in order");
+                inner.failed.send_replace(true);
+            }
+            return Err(ShardError::new(ShardCode::Stopping, "the shard stops: it opens no org"));
         }
         leave.org = None;
+        // A worker of the shard: an org whose writer died takes no more writes, so the shard stops as after a failed
+        // stop (ruling 10). The close of the org ends the wait too; that end is not a failure.
+        let watched = Arc::downgrade(&app);
+        let shard = Arc::downgrade(&inner);
+        let ender = ferrobase_log::spawn_detached(async move {
+            let end = writer_end.await;
+            if let Some(app) = watched.upgrade()
+                && !app.is_closing()
+                && let Some(shard) = shard.upgrade()
+            {
+                tracing::error!(event = "org_writer_ended", org = %app.name(), %end, "the writer of the org ended; the shard must stop");
+                shard.failed.send_replace(true);
+            }
+        });
+        app.add_watcher(ender.abort_handle());
         tracing::info!(event = "org_open", %org, "the org is open");
         #[cfg(feature = "test-support")]
         for _ in 0..inner.seams.kept_at_open {
@@ -884,6 +975,7 @@ pub async fn run(args: ShardArgs, log_routes: ferrobase_log::LogRoutes) -> anyho
     tokio::select! {
         signal = stop => tracing::info!(event = "shard_stop", %signal, "the shard stops"),
         () = shard.kept_past_bound() => {}
+        () = shard.failed() => tracing::error!(event = "shard_stop", "the stop of an org failed or its writer died; the shard stops (ruling 10)"),
     }
     // The shard stops accepting on its three sockets, and their files go. A connection of the config socket that is
     // open already is not cut (axum serves each connection on its own task): an open on it gets `stopping`.
@@ -895,7 +987,7 @@ pub async fn run(args: ShardArgs, log_routes: ferrobase_log::LogRoutes) -> anyho
     if let Err(error) = &stopped {
         tracing::error!(event = "shard_stop_failed", %error, "the stop of the shard did not end in order");
     }
-    Ok(if shard.kept_is_over() || stopped.is_err() { EXIT_STOP_FAILED } else { 0 })
+    Ok(if shard.kept_is_over() || shard.has_failed() || stopped.is_err() { EXIT_STOP_FAILED } else { 0 })
 }
 
 /// The settings of the shard from its `--set` values: each key must be a key `shard.*`. The settings of an org come in

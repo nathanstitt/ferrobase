@@ -9,8 +9,10 @@
 //! hooks. A write of another caller during the hooks passes too, and is in that number: the window is the time of the
 //! hooks. After the enter answers, no write passes.
 //!
-//! The enter and the leave are not serialized here, and the hooks have no time limit: the caller (the shard) does one
-//! enter or leave at a time, and bounds the hooks. A leave during the hooks of an enter is undone by the end of that enter.
+//! The enter and the leave are not serialized here: the caller (the shard) does one enter or leave at a time. A leave
+//! during the hooks of an enter is undone by the end of that enter. The caller gives the limit of the hooks
+//! (`Database::enter_read_only_within`); an enter past its limit, or one that fails or is dropped before its command
+//! reaches the writer, undoes its hold (`UndoHold`).
 //!
 //! The value belongs to one `Database`: two apps of one process have two values.
 use std::future::Future;
@@ -51,6 +53,36 @@ struct Inner {
     /// The hold of the next write command of the writer (`Database::hold_next_write_for_tests`).
     #[cfg(any(test, feature = "test-support"))]
     hold: Mutex<Option<WriteHold>>,
+}
+
+/// The hold of an enter until its command reaches the writer: its drop releases the hold, unless the app was held
+/// before the enter (the mode stays as it was) or [`UndoHold::keep`] was called.
+pub(crate) struct UndoHold<'a> {
+    read_only: &'a ReadOnly,
+    undo: bool,
+}
+
+impl<'a> UndoHold<'a> {
+    /// The first step of an enter (`ReadOnly::hold`), undone at the drop.
+    pub(crate) fn hold(read_only: &'a ReadOnly) -> UndoHold<'a> {
+        let was_held = read_only.is_held();
+        read_only.hold();
+        UndoHold { read_only, undo: !was_held }
+    }
+
+    /// The command of the enter reached the writer: the hold stays.
+    pub(crate) fn keep(mut self) {
+        self.undo = false;
+    }
+}
+
+impl Drop for UndoHold<'_> {
+    fn drop(&mut self) {
+        if self.undo {
+            self.read_only.release();
+            tracing::info!("the enter of the read-only mode did not end; the app takes writes again");
+        }
+    }
 }
 
 /// A hold of one write command of the kind `kind` on the writer thread: the writer tells `held`, then waits for `release`.

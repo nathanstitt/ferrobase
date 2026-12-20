@@ -1,41 +1,115 @@
-//! The config socket of a shard (plan 9-1, Task 5): HTTP/1.1 over a Unix socket with JSON bodies. `POST /shard/open`
-//! opens an org, `GET /shard/orgs` lists the orgs with their counters, `GET /shard/stats` gives the totals and the
-//! ceilings. The close of an org (`POST /shard/close`) comes in Task 6.
+//! The config socket of a shard (plan 9-1, Tasks 5 and 6): HTTP/1.1 over a Unix socket with JSON bodies.
+//! `POST /shard/open` opens an org, `POST /shard/close` closes one, `GET /shard/orgs` lists the orgs with their counters,
+//! `GET /shard/stats` gives the totals and the ceilings. `POST /org/read-only` and `POST /org/snapshot` act on the org
+//! of their one `Ferrobase-Org` header.
 use std::sync::Arc;
 
 use axum::{
     Json, Router,
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use serde::de::DeserializeOwned;
 
 use super::{
-    OpenRequest, Shard, ShardError,
-    protocol::{ErrorAnswer, ErrorBody, OPEN_PATH, ORGS_PATH, OpenAnswer, OpenBody, OrgsAnswer, STATS_PATH},
+    OpenRequest, OrgName, Shard, ShardError,
+    protocol::{
+        CLOSE_PATH, CloseAnswer, CloseBody, DEFAULT_DRAIN_MS, ErrorAnswer, ErrorBody, MAX_DRAIN_MS, OPEN_PATH, ORG_HEADER, ORGS_PATH,
+        OpenAnswer, OpenBody, OrgsAnswer, READ_ONLY_PATH, ReadOnlyAnswer, ReadOnlyBody, SNAPSHOT_PATH, STATS_PATH, SnapshotBody,
+    },
 };
 
 /// The router of the config socket of `shard`.
-pub(crate) fn router(shard: Arc<Shard>) -> Router {
-    Router::new().route(OPEN_PATH, post(open)).route(ORGS_PATH, get(orgs)).route(STATS_PATH, get(stats)).with_state(shard)
+pub fn router(shard: Arc<Shard>) -> Router {
+    Router::new()
+        .route(OPEN_PATH, post(open))
+        .route(CLOSE_PATH, post(close))
+        .route(ORGS_PATH, get(orgs))
+        .route(STATS_PATH, get(stats))
+        .route(READ_ONLY_PATH, post(read_only))
+        .route(SNAPSHOT_PATH, post(snapshot))
+        .with_state(shard)
+}
+
+/// The JSON body `body` as a `T`; `invalid_request` with `what` when it is not one.
+fn body_of<T: DeserializeOwned>(body: &[u8], what: &str) -> Result<T, ShardError> {
+    serde_json::from_slice(body).map_err(|error| ShardError::invalid_request(format!("the body is not {what}: {error}")))
 }
 
 /// `POST /shard/open`: the body is an [`OpenBody`]. The answer comes when the boot of the org ended. A client that goes
 /// away does not stop the boot (ruling 9).
 async fn open(State(shard): State<Arc<Shard>>, body: axum::body::Bytes) -> Response {
-    let body: OpenBody = match serde_json::from_slice(&body) {
-        Ok(body) => body,
-        Err(error) => return refusal(&ShardError::invalid_request(format!("the body is not an open request: {error}"))),
+    let opened = async {
+        let request = OpenRequest::from_body(body_of::<OpenBody>(&body, "an open request")?)?;
+        shard.open(request).await
     };
-    let request = match OpenRequest::from_body(body) {
-        Ok(request) => request,
-        Err(error) => return refusal(&error),
-    };
-    match shard.open(request).await {
+    match opened.await {
         Ok(()) => Json(OpenAnswer { opened: true }).into_response(),
         Err(error) => refusal(&error),
     }
+}
+
+/// `POST /shard/close`: the body is a [`CloseBody`]. The answer comes when the close ended. A client that goes away does
+/// not stop the close (ruling 13).
+async fn close(State(shard): State<Arc<Shard>>, body: axum::body::Bytes) -> Response {
+    let closed = async {
+        let body: CloseBody = body_of(&body, "a close request")?;
+        let org = OrgName::parse(&body.org)?;
+        let drain_ms = body.drain_ms.unwrap_or(DEFAULT_DRAIN_MS);
+        if drain_ms > MAX_DRAIN_MS {
+            return Err(ShardError::invalid_request(format!("drainMs is {drain_ms}; it is at most {MAX_DRAIN_MS}")));
+        }
+        shard.close(&org, std::time::Duration::from_millis(drain_ms)).await
+    };
+    match closed.await {
+        Ok(()) => Json(CloseAnswer { closed: true }).into_response(),
+        Err(error) => refusal(&error),
+    }
+}
+
+/// `POST /org/read-only`: the body is a [`ReadOnlyBody`], the org is in the header.
+async fn read_only(State(shard): State<Arc<Shard>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let set = async {
+        let org = org_of(&headers)?;
+        let body: ReadOnlyBody = body_of(&body, "a read-only request")?;
+        let seq = shard.set_read_only(&org, body.on).await?;
+        Ok::<_, ShardError>(ReadOnlyAnswer { read_only: body.on, seq })
+    };
+    match set.await {
+        Ok(answer) => Json(answer).into_response(),
+        Err(error) => refusal(&error),
+    }
+}
+
+/// `POST /org/snapshot`: the body is a [`SnapshotBody`], the org is in the header.
+async fn snapshot(State(shard): State<Arc<Shard>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let copied = async {
+        let org = org_of(&headers)?;
+        let body: SnapshotBody = body_of(&body, "a snapshot request")?;
+        shard.snapshot(&org, &body.dir).await
+    };
+    match copied.await {
+        Ok(answer) => Json(answer).into_response(),
+        Err(error) => refusal(&error),
+    }
+}
+
+/// The org of a request of `/org/*`: its one [`ORG_HEADER`] (a header name has no case).
+///
+/// # Errors
+///
+/// `invalid_request` for no header, more than one, or a value that is not text; `invalid_org` for a value that is not
+/// the name of an org.
+fn org_of(headers: &HeaderMap) -> Result<OrgName, ShardError> {
+    let mut values = headers.get_all(ORG_HEADER).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        let count = headers.get_all(ORG_HEADER).iter().count();
+        return Err(ShardError::invalid_request(format!("the request has {count} {ORG_HEADER} headers; it must have exactly one")));
+    };
+    let text = value.to_str().map_err(|_| ShardError::invalid_request(format!("the {ORG_HEADER} header is not text")))?;
+    OrgName::parse(text)
 }
 
 /// `GET /shard/orgs`.

@@ -1,19 +1,20 @@
-//! One org of a shard: its slot in the table of the shard and the open app that it holds (plan 9-1, Task 5).
+//! One org of a shard: its slot in the table of the shard and the open app that it holds (plan 9-1, Tasks 5 and 6).
 use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 
 use ferrobase_js::EngineCounts;
+use tower::ServiceExt as _;
 
 use super::{
-    KeptTally, OrgName,
-    protocol::{OrgReport, OrgState},
+    KeptTally, OrgName, ShardCode, ShardError,
+    protocol::{ErrorAnswer, ErrorBody, OrgReport, OrgState},
 };
-use crate::{Instance, StopError};
+use crate::{Instance, ReadOnlyHandle, StopError};
 
 /// The place of an org in the table of a shard.
 pub enum OrgSlot {
@@ -57,8 +58,36 @@ pub struct OrgCounters {
     pub last_activity_ms: AtomicU64,
 }
 
-/// One open org: its instance, its router, its engine counts, its counters, its closing flag and its count of requests
-/// in flight. The log of the org (its `OrgDispatch`) is a part of the instance, which ends it after its log stops.
+/// The HTTP requests of an org in flight, and its closing mark, under one lock: a request that starts after the mark is
+/// refused, so the drain of the close waits only for requests that started before it (ruling 13).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Flight {
+    pub(super) closing: bool,
+    pub(super) in_flight: usize,
+}
+
+/// One HTTP request in flight: its drop ends it.
+struct InFlight<'a>(&'a tokio::sync::watch::Sender<Flight>);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|flight| flight.in_flight = flight.in_flight.saturating_sub(1));
+    }
+}
+
+/// The result of the close of an org, which each caller of the close awaits: the text of the error of a stop that did
+/// not end in order.
+pub(super) type CloseResult = Result<(), String>;
+
+/// The close of an org that runs, which each caller awaits.
+pub(super) type CloseTask = futures_util::future::Shared<futures_util::future::BoxFuture<'static, CloseResult>>;
+
+/// The path of the test route that a test holds in flight ([`OrgApp::serve`], feature `test-support`).
+#[cfg(feature = "test-support")]
+pub const HOLD_PATH_FOR_TESTS: &str = "/_test/shard/hold";
+
+/// One open org: its instance, its router, its engine counts, its counters, its requests in flight, its read-only mode
+/// and its close. The log of the org (its `OrgDispatch`) is a part of the instance, which ends it after its log stops.
 pub struct OrgApp {
     name: OrgName,
     /// The data directory, canonical.
@@ -66,15 +95,26 @@ pub struct OrgApp {
     /// The instance until its close takes it.
     instance: Mutex<Option<Instance>>,
     router: axum::Router,
+    /// The read-only mode of the instance; it stays after the close takes the instance.
+    read_only: ReadOnlyHandle,
+    /// The sequence number of the last commit while the mode is on (the answer of the enter). The lock makes the enters
+    /// and the leaves of the org one at a time, and holds the mode during a snapshot.
+    mode: tokio::sync::Mutex<Option<u64>>,
     /// The kept runtimes of the org and their part in the total of the shard.
     tally: Arc<KeptTally>,
     counters: OrgCounters,
-    closing: AtomicBool,
-    in_flight: AtomicUsize,
+    flight: tokio::sync::watch::Sender<Flight>,
     /// The memory that the open counts, in MiB.
     need_mb: u64,
-    /// The task that adds the kept runtimes of the org to the total of the shard; the close ends it.
-    watcher: Mutex<Option<tokio::task::AbortHandle>>,
+    /// The tasks that watch the org (its kept runtimes, the end of its writer); the close ends them.
+    watchers: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// The close of the org, after its start.
+    close: Mutex<Option<CloseTask>>,
+    /// The requests of [`HOLD_PATH_FOR_TESTS`] that wait, and their release.
+    #[cfg(feature = "test-support")]
+    held: tokio::sync::watch::Sender<usize>,
+    #[cfg(feature = "test-support")]
+    release: tokio::sync::Semaphore,
 }
 
 impl OrgApp {
@@ -86,13 +126,19 @@ impl OrgApp {
             name,
             data,
             router: instance.router(),
+            read_only: instance.read_only_handle(),
             instance: Mutex::new(Some(instance)),
+            mode: tokio::sync::Mutex::new(None),
             tally,
             counters,
-            closing: AtomicBool::new(false),
-            in_flight: AtomicUsize::new(0),
+            flight: tokio::sync::watch::Sender::new(Flight::default()),
             need_mb,
-            watcher: Mutex::new(None),
+            watchers: Mutex::new(Vec::new()),
+            close: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            held: tokio::sync::watch::Sender::new(0),
+            #[cfg(feature = "test-support")]
+            release: tokio::sync::Semaphore::new(0),
         }
     }
 
@@ -108,9 +154,81 @@ impl OrgApp {
         &self.data
     }
 
-    /// The full app router of the org.
+    /// The full app router of the org. A request through it is not counted in flight: the HTTP socket uses
+    /// [`OrgApp::serve`].
     pub fn router(&self) -> axum::Router {
         self.router.clone()
+    }
+
+    /// Serves one HTTP request of the org (ruling 13): after the close started, the answer is 503 with `Retry-After: 1`
+    /// and the code `closing`. Else the request goes to the router of the org, and it counts in flight until the router
+    /// gives the head of its answer: the body of a stream and a WebSocket after its upgrade do not count. The caller
+    /// gives the `ConnectInfo` of the request.
+    pub async fn serve(&self, request: axum::extract::Request) -> axum::response::Response {
+        let Some(_in_flight) = self.begin_request() else { return self.closing_answer() };
+        #[cfg(feature = "test-support")]
+        if request.uri().path() == HOLD_PATH_FOR_TESTS {
+            return self.hold_for_tests().await;
+        }
+        match self.router.clone().oneshot(request).await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Counts a request in flight, or `None` after the mark of the close.
+    fn begin_request(&self) -> Option<InFlight<'_>> {
+        let mut began = false;
+        self.flight.send_if_modified(|flight| {
+            began = !flight.closing;
+            if began {
+                flight.in_flight += 1;
+            }
+            began
+        });
+        began.then_some(InFlight(&self.flight))
+    }
+
+    /// The answer of a request after the mark of the close: 503, `Retry-After: 1`, the code `closing`.
+    fn closing_answer(&self) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        let body = ErrorAnswer {
+            error: ErrorBody { code: "closing".to_string(), message: format!("the org {} closes; send the request again", self.name) },
+        };
+        (axum::http::StatusCode::SERVICE_UNAVAILABLE, [(axum::http::header::RETRY_AFTER, "1")], axum::Json(body)).into_response()
+    }
+
+    /// A request of [`HOLD_PATH_FOR_TESTS`]: it counts as held, and answers 200 at its release.
+    #[cfg(feature = "test-support")]
+    async fn hold_for_tests(&self) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        self.held.send_modify(|held| *held += 1);
+        if let Ok(permit) = self.release.acquire().await {
+            permit.forget();
+        }
+        axum::http::StatusCode::OK.into_response()
+    }
+
+    /// Resolves when `count` requests of [`HOLD_PATH_FOR_TESTS`] have come (released ones too).
+    #[cfg(feature = "test-support")]
+    pub async fn held_requests_for_tests(&self, count: usize) {
+        let mut held = self.held.subscribe();
+        // The sender lives as long as `self`.
+        let _ = held.wait_for(|held| *held >= count).await;
+    }
+
+    /// Lets one held request of [`HOLD_PATH_FOR_TESTS`] answer.
+    #[cfg(feature = "test-support")]
+    pub fn release_request_for_tests(&self) {
+        self.release.add_permits(1);
+    }
+
+    /// Makes the writer of the instance panic (`Instance::kill_writer_for_tests`). Does nothing after the close.
+    #[cfg(feature = "test-support")]
+    pub fn kill_writer_for_tests(&self) {
+        if let Some(instance) = self.instance.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            instance.kill_writer_for_tests();
+        }
     }
 
     /// The counters of the org.
@@ -137,21 +255,27 @@ impl OrgApp {
         self.need_mb
     }
 
+    /// The read-only mode of the org; `None` after the close.
+    #[must_use]
+    pub fn read_only(&self) -> Option<ferrobase_data::ReadOnly> {
+        self.read_only.read_only()
+    }
+
     /// True after the close of the org started.
     #[must_use]
     pub fn is_closing(&self) -> bool {
-        self.closing.load(Ordering::SeqCst)
+        self.flight.borrow().closing
     }
 
     /// The HTTP requests of the org in flight.
     #[must_use]
     pub fn in_flight(&self) -> usize {
-        self.in_flight.load(Ordering::SeqCst)
+        self.flight.borrow().in_flight
     }
 
-    /// Keeps the task that watches the kept runtimes of the org, so that the close ends it.
-    pub(crate) fn set_watcher(&self, watcher: tokio::task::AbortHandle) {
-        *self.watcher.lock().unwrap_or_else(PoisonError::into_inner) = Some(watcher);
+    /// Keeps a task that watches the org, so that the close ends it.
+    pub(crate) fn add_watcher(&self, watcher: tokio::task::AbortHandle) {
+        self.watchers.lock().unwrap_or_else(PoisonError::into_inner).push(watcher);
     }
 
     /// The report of the org in the state `state`.
@@ -169,15 +293,105 @@ impl OrgApp {
         }
     }
 
-    /// Marks the org closing and closes its instance in order with `close_code` for its sync sockets. A second call does
-    /// nothing. The kept runtimes of the org stay in the total of the shard.
+    /// Marks the org closing (step 1 of ruling 13): each request from now on gets 503.
+    pub(super) fn mark_closing(&self) {
+        self.flight.send_modify(|flight| flight.closing = true);
+    }
+
+    /// The flight of the requests of the org, to wait for their end.
+    pub(super) fn flight(&self) -> tokio::sync::watch::Receiver<Flight> {
+        self.flight.subscribe()
+    }
+
+    /// The close of the org that runs, or the close that `start` gives, kept so that each later caller awaits it.
+    pub(super) fn close_task(&self, start: impl FnOnce() -> CloseTask) -> CloseTask {
+        self.close.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(start).clone()
+    }
+
+    /// Turns the read-only mode on or off, one enter or leave of the org at a time (ruling 14). An enter waits for the
+    /// writes in progress and runs the hooks of the app up to `limit`; it gives the sequence number of the last commit.
+    ///
+    /// # Errors
+    ///
+    /// `not_open` after the close started; `read_only_failed` when the writer stopped or the hooks did not end before
+    /// `limit` (the mode is then as it was before).
+    pub(super) async fn set_read_only(
+        &self,
+        on: bool,
+        limit: ferrobase_data::read_only::BoxFuture<'static, ()>,
+    ) -> Result<Option<u64>, ShardError> {
+        let mut mode = self.mode.lock().await;
+        // The mark of the close comes before the close takes this lock: a leave after it would let writes pass during
+        // the drain.
+        if self.is_closing() {
+            return Err(ShardError::new(ShardCode::NotOpen, format!("the org {} closes", self.name)));
+        }
+        if !on {
+            self.read_only.leave();
+            *mode = None;
+            return Ok(None);
+        }
+        let seq = self.enter(&mut mode, limit).await?;
+        Ok(Some(seq))
+    }
+
+    /// The enter of the close (step 2 of ruling 13), after the mark of the close.
+    ///
+    /// # Errors
+    ///
+    /// `read_only_failed`, as [`OrgApp::set_read_only`].
+    pub(super) async fn enter_for_close(&self, limit: ferrobase_data::read_only::BoxFuture<'static, ()>) -> Result<u64, ShardError> {
+        let mut mode = self.mode.lock().await;
+        self.enter(&mut mode, limit).await
+    }
+
+    /// The enter, with the lock of the mode held.
+    async fn enter(&self, mode: &mut Option<u64>, limit: ferrobase_data::read_only::BoxFuture<'static, ()>) -> Result<u64, ShardError> {
+        match self.read_only.enter_within(limit).await {
+            Ok(seq) => {
+                *mode = Some(seq);
+                Ok(seq)
+            }
+            Err(error) => Err(ShardError::new(
+                ShardCode::ReadOnlyFailed,
+                format!("the read-only mode of the org {} cannot be turned on: {error}", self.name),
+            )),
+        }
+    }
+
+    /// Runs `copy` with the sequence number of the read-only mode, while the lock of the mode holds the mode on (ruling
+    /// 15).
+    ///
+    /// # Errors
+    ///
+    /// `not_open` after the close started; `not_read_only` when the mode is off; the error of `copy`.
+    pub(super) async fn with_read_only<T, F>(&self, copy: impl FnOnce(u64) -> F) -> Result<T, ShardError>
+    where
+        F: std::future::Future<Output = Result<T, ShardError>>,
+    {
+        let mode = self.mode.lock().await;
+        if self.is_closing() {
+            return Err(ShardError::new(ShardCode::NotOpen, format!("the org {} closes", self.name)));
+        }
+        let on = self.read_only().is_some_and(|read_only| read_only.is_on());
+        let Some(seq) = mode.filter(|_| on) else {
+            return Err(ShardError::new(
+                ShardCode::NotReadOnly,
+                format!("the org {} is not read-only: turn the mode on first ({})", self.name, super::protocol::READ_ONLY_PATH),
+            ));
+        };
+        copy(seq).await
+    }
+
+    /// Closes the instance in order with `close_code` for its sync sockets (steps 4 to 6 of ruling 13), after it ends
+    /// the tasks that watch the org. A second call does nothing. The kept runtimes of the org stay in the total of the
+    /// shard.
     ///
     /// # Errors
     ///
     /// A stop that failed (`StopError`): after it the data directory must not open again in the process (ruling 10).
-    pub(crate) async fn close(&self, close_code: u16) -> Result<(), StopError> {
-        self.closing.store(true, Ordering::SeqCst);
-        if let Some(watcher) = self.watcher.lock().unwrap_or_else(PoisonError::into_inner).take() {
+    pub(super) async fn stop_instance(&self, close_code: u16) -> Result<(), StopError> {
+        for watcher in self.watchers.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
             watcher.abort();
         }
         let instance = self.instance.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -187,6 +401,10 @@ impl OrgApp {
         };
         // A runtime that the close kept counts too: the watcher ended before the close.
         self.tally.flush();
+        #[cfg(feature = "test-support")]
+        if closed.is_ok() && crate::test_hooks::stop_fault(self.name.as_str()) {
+            return Err(StopError::Close("the stop fault of the test (FERROBASE_TEST_STOP_FAULT)".to_string()));
+        }
         closed
     }
 }

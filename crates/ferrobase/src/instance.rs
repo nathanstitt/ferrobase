@@ -122,6 +122,42 @@ pub struct Instance {
     lock: std::fs::File,
 }
 
+/// The read-only mode of an instance, apart from the instance (plan 9-1, Task 6). It does not keep the database open:
+/// after the close of the instance, each call fails with `WriterError::Stopped`.
+#[derive(Clone)]
+pub struct ReadOnlyHandle {
+    database: std::sync::Weak<Database>,
+    /// The `org` span of the instance, for the lines of the enter and the leave.
+    span: tracing::Span,
+}
+
+impl ReadOnlyHandle {
+    /// The mode, while the database is open.
+    #[must_use]
+    pub fn read_only(&self) -> Option<ferrobase_data::ReadOnly> {
+        self.database.upgrade().map(|database| database.read_only())
+    }
+
+    /// Turns the mode on as [`Instance::enter_read_only`], with `limit` as the end of the time of the hooks
+    /// (`Database::enter_read_only_within`).
+    ///
+    /// # Errors
+    ///
+    /// `Stopped` for a closed database or a writer that stopped; `HooksLimit` when the hooks did not end before `limit`
+    /// (the mode is then as it was before the enter); `Seq`.
+    pub async fn enter_within(&self, limit: ferrobase_data::read_only::BoxFuture<'static, ()>) -> Result<u64, ferrobase_data::WriterError> {
+        let Some(database) = self.database.upgrade() else { return Err(ferrobase_data::WriterError::Stopped) };
+        database.enter_read_only_within(limit).instrument(self.span.clone()).await
+    }
+
+    /// Turns the mode off, as [`Instance::leave_read_only`]. Does nothing after the close.
+    pub fn leave(&self) {
+        if let Some(database) = self.database.upgrade() {
+            self.span.in_scope(|| database.leave_read_only());
+        }
+    }
+}
+
 /// The debug assertion of an [`Instance`] that drops without [`Instance::close`] (or the drop of `serve_until` at an exit
 /// that has no stop in order, `Instance::drop_unclosed`). A drop during a panic is not a defect of the caller.
 struct MustClose {
@@ -298,6 +334,11 @@ impl Instance {
         if !listeners.is_empty() {
             ready["listeners"] = serde_json::json!(listeners);
         }
+        // The hooks of the tests below read stdin. A shard holds many supervised instances on one stdin, so they start only
+        // for a standalone instance (plan 9-1, Task 6); a test of a supervised instance calls the seams directly
+        // (`Instance::kill_writer_for_tests`, `Instance::jobs_for_tests`).
+        #[cfg(feature = "test-support")]
+        let (kill_writer, hold_job_ends) = (kill_writer && port.is_some(), hold_job_ends && port.is_some());
         #[cfg(feature = "test-support")]
         if kill_writer {
             let killed = database.clone();
@@ -473,7 +514,22 @@ impl Instance {
     pub fn writer_end(&self) -> impl Future<Output = String> + Send + 'static {
         let watched = self.database.writer_watch();
         async move {
-            match ferrobase_log::spawn_blocking(move || watched.wait()).await {
+            // A thread of its own, not of the blocking pool of the runtime: the end of a runtime waits for each task of
+            // its pool, and this wait ends only with the writer (plan 9-1, Task 6: an org of a shard that a test does not
+            // close would hold the end of the runtime).
+            let (sent, ended) = tokio::sync::oneshot::channel();
+            let on_thread = watched.clone();
+            let spawned = ferrobase_log::thread("writer-end").spawn(move || {
+                let _ = sent.send(on_thread.wait());
+            });
+            if spawned.is_err() {
+                // No thread for the wait: the blocking pool waits in its place.
+                return match ferrobase_log::spawn_blocking(move || watched.wait()).await {
+                    Ok(end) => format!("{end:?}"),
+                    Err(error) => format!("the wait for the writer failed: {error}"),
+                };
+            }
+            match ended.await {
                 Ok(end) => format!("{end:?}"),
                 Err(error) => format!("the wait for the writer failed: {error}"),
             }
@@ -500,6 +556,19 @@ impl Instance {
     /// Turns the read-only mode off: the app takes writes again, and the job runner and the scheduler go on.
     pub fn leave_read_only(&self) {
         self.span.in_scope(|| self.database.leave_read_only());
+    }
+
+    /// A handle of the read-only mode that does not hold the instance (plan 9-1, Task 6): the shard keeps it beside the
+    /// instance, so that a close can take the instance while the handle stays.
+    #[must_use]
+    pub fn read_only_handle(&self) -> ReadOnlyHandle {
+        ReadOnlyHandle { database: Arc::downgrade(&self.database), span: self.span.clone() }
+    }
+
+    /// Makes the writer thread of the database panic (`Database::kill_writer_for_tests`), as a defect of the writer would.
+    #[cfg(feature = "test-support")]
+    pub fn kill_writer_for_tests(&self) {
+        self.database.kill_writer_for_tests();
     }
 
     /// Holds the next write command of the kind `kind` on the writer (`Database::hold_next_write_for_tests`).

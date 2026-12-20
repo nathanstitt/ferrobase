@@ -12,7 +12,7 @@ use std::time::Duration;
 use ferrobase_data::departures::Watch;
 use ferrobase_data::{
     Authority, CollectionName, Database, KvOp, NewJob, NextGeneration, Op, Options, Origin, PackageName, Row, Schema, Value, WriteError,
-    WriteKey, test_id, test_user,
+    WriteKey, WriterError, test_id, test_user,
 };
 
 const SCHEMA: &str = r#"{
@@ -157,4 +157,52 @@ fn the_writes_of_a_hook_pass_and_are_in_the_number_of_the_enter() {
     assert!(db.read_only().is_on());
     assert_eq!(db.write_as(&Authority::Full, insert("after-enter")).map_err(|error| error.code()), Err("read_only"));
     assert_eq!(db.seq().unwrap(), seq);
+}
+
+/// Polls `future` one time.
+async fn poll_once<F: std::future::Future>(future: &mut std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await
+}
+
+/// Plan 9-1, Task 6 (a carried item of Task 2): an enter that is dropped while its hooks run undoes its hold, and an enter
+/// whose hooks pass their limit fails with `HooksLimit` and undoes its hold: the runs start again and each write passes.
+/// The twin: an enter whose hooks end before the limit holds the app and turns the mode on. Mutation: no undo → the app
+/// stays held.
+#[test]
+fn an_enter_that_is_dropped_or_past_its_limit_undoes_its_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    db.read_only().on_enter(Box::new(|| Box::pin(std::future::pending())));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let entering = db.enter_read_only();
+        tokio::pin!(entering);
+        assert!(poll_once(&mut entering).await.is_pending(), "the hook does not end");
+        assert!(db.read_only().is_held(), "the hooks run with the hold");
+    });
+    assert!(!db.read_only().is_held(), "a dropped enter undoes its hold");
+    let limited = runtime.block_on(db.enter_read_only_within(Box::pin(std::future::ready(()))));
+    assert!(matches!(limited, Err(WriterError::HooksLimit)), "{limited:?}");
+    assert!(!db.read_only().is_held() && !db.read_only().is_on(), "an enter past its limit undoes its hold");
+    assert_eq!(db.write_as(&Authority::Full, insert("after-limit")).map(drop).map_err(|error| error.code()), Ok(()));
+    let twin = tempfile::tempdir().unwrap();
+    let db = open(twin.path());
+    db.read_only().on_enter(Box::new(|| Box::pin(std::future::ready(()))));
+    let entered = runtime.block_on(db.enter_read_only_within(Box::pin(std::future::pending())));
+    assert!(entered.is_ok(), "{entered:?}");
+    assert!(db.read_only().is_held() && db.read_only().is_on());
+}
+
+/// Plan 9-1, Task 6: an enter whose hooks pass their limit while the mode is on from an earlier enter leaves the mode on:
+/// the undo restores the state before the enter, not "off".
+#[test]
+fn an_enter_past_its_limit_keeps_a_mode_that_was_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    enter(&db);
+    db.read_only().on_enter(Box::new(|| Box::pin(std::future::pending())));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let limited = runtime.block_on(db.enter_read_only_within(Box::pin(std::future::ready(()))));
+    assert!(matches!(limited, Err(WriterError::HooksLimit)), "{limited:?}");
+    assert!(db.read_only().is_held() && db.read_only().is_on(), "the mode of the earlier enter stays on");
 }

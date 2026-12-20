@@ -1151,6 +1151,10 @@ pub enum WriterError {
     /// The sequence number of the last commit cannot be read ([`Database::enter_read_only`]).
     #[error("the sequence number cannot be read: {0}")]
     Seq(#[source] QueryError),
+    /// The hooks of the read-only mode did not end in the limit of the enter ([`Database::enter_read_only_within`]): the
+    /// enter undid its hold.
+    #[error("the hooks of the read-only mode did not end in their limit")]
+    HooksLimit,
 }
 
 /// What the database serves after an operation commits ([`Database::operation`]): the schema and the record layer of
@@ -6021,11 +6025,35 @@ impl Database {
     /// [`WriterError::Stopped`] when the writer has stopped, and [`WriterError::Seq`] when the sequence number cannot be
     /// read (the mode is on then).
     pub async fn enter_read_only(&self) -> Result<u64, WriterError> {
+        self.enter_read_only_within(Box::pin(std::future::pending())).await
+    }
+
+    /// [`Database::enter_read_only`], with `limit` as the end of the time of the hooks (plan 9-1, Task 6). An enter whose
+    /// hooks do not end before `limit`, that fails before its command reaches the writer, or whose future is dropped
+    /// before then, undoes its hold: the mode is then as it was before the enter (off, or on from an earlier enter). After
+    /// the command reaches the writer, the writer turns the mode on also when the caller is gone.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::enter_read_only`]; [`WriterError::HooksLimit`] when the hooks did not end before `limit`.
+    pub async fn enter_read_only_within(&self, limit: crate::read_only::BoxFuture<'static, ()>) -> Result<u64, WriterError> {
         self.not_on_writer()?;
-        self.read_only.hold();
-        self.read_only.run_hooks().await;
+        let undo = crate::read_only::UndoHold::hold(&self.read_only);
+        {
+            // The limit is dropped with this block: after the hooks, it is no wait of its clock any more.
+            let hooks = self.read_only.run_hooks();
+            tokio::pin!(hooks);
+            tokio::select! {
+                () = &mut hooks => {}
+                () = limit => {
+                    tracing::warn!(event = "read_only_hooks_limit", "the hooks of the read-only mode did not end in their limit; the enter fails");
+                    return Err(WriterError::HooksLimit);
+                }
+            }
+        }
         let (reply, answer) = tokio::sync::oneshot::channel();
         self.writer.send(WriterCommand::EnterReadOnly { reply }).map_err(|_| WriterError::Stopped)?;
+        undo.keep();
         answer.await.map_err(|_| WriterError::Stopped)?
     }
 

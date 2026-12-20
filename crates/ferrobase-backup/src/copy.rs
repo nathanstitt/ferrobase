@@ -79,7 +79,22 @@ pub fn copy_database(
     hooks: Option<&dyn CopyHooks>,
 ) -> Result<DbCopy, BackupError> {
     std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dest)?;
-    let result = copy_into(source, dest, cancel, pacer, hooks);
+    let result = copy_into(source, dest, cancel, pacer, hooks, true);
+    if result.is_err() {
+        remove_partial(dest);
+    }
+    result
+}
+
+/// Copies a database that has no `_meta` table (the log database of a data directory) into the new file `dest`, as
+/// [`copy_database`] does: in steps, checked and closed. Its [`DbCopy::database_id`] is empty (plan 9-1, Task 6: the
+/// snapshot of an org copies each database of the org).
+///
+/// # Errors
+/// As [`copy_database`].
+pub fn copy_database_without_id(source: &Connection, dest: &Path, cancel: &AtomicBool, pacer: &dyn Pacer) -> Result<DbCopy, BackupError> {
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dest)?;
+    let result = copy_into(source, dest, cancel, pacer, None, false);
     if result.is_err() {
         remove_partial(dest);
     }
@@ -124,12 +139,13 @@ fn copy_into(
     cancel: &AtomicBool,
     pacer: &dyn Pacer,
     hooks: Option<&dyn CopyHooks>,
+    with_id: bool,
 ) -> Result<DbCopy, BackupError> {
     let mut target = ferrobase_data::connection::open(dest).map_err(sqlite_error)?;
     target.busy_timeout(Duration::ZERO).map_err(sqlite_error)?;
     let (steps, restarts) = run_steps(source, &mut target, cancel, pacer, hooks)?;
     check_integrity(&target)?;
-    let database_id = read_database_id(&target)?;
+    let database_id = if with_id { read_database_id(&target)? } else { String::new() };
     target.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get::<_, String>(0)).map_err(sqlite_error)?;
     target.close().map_err(|(_, error)| sqlite_error(error))?;
     let (bytes, sha256) = seal_file(dest)?;
