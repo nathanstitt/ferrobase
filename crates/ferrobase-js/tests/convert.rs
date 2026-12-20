@@ -64,7 +64,7 @@ fn reply_of(call: &ConvertCall) -> ConvertReply {
     let warnings = vec![("omnidoc_xlsx".to_string(), "a merged cell is not kept".to_string())];
     match call {
         ConvertCall::File { .. } => ConvertReply { bytes: Some(b"%PDF-out".to_vec()), warnings, ..ConvertReply::default() },
-        ConvertCall::Read { .. } => ConvertReply { model: Some(json!({ "blocks": [1, "two"] })), warnings, ..ConvertReply::default() },
+        ConvertCall::Read { .. } => ConvertReply { model: Some(r#"{"blocks":[1,"two"]}"#.to_string()), warnings, ..ConvertReply::default() },
         ConvertCall::Write { .. } => ConvertReply { bytes: Some(vec![0, 255, 7]), warnings: Vec::new(), ..ConvertReply::default() },
         ConvertCall::Text { .. } => ConvertReply { text: Some("Hello".to_string()), warnings: Vec::new(), ..ConvertReply::default() },
     }
@@ -255,7 +255,7 @@ async fn each_function_reaches_the_service() {
         vec![
             ConvertCall::File { from: "docx".to_string(), to: "pdf".to_string(), bytes: input.clone() },
             ConvertCall::Read { format: "docx".to_string(), bytes: input.clone() },
-            ConvertCall::Write { format: "xlsx".to_string(), model: json!({ "blocks": [1, "two", null, { "deep": true }] }), source: None },
+            ConvertCall::Write { format: "xlsx".to_string(), model: r#"{"blocks":[1,"two",null,{"deep":true}]}"#.to_string(), source: None },
             ConvertCall::Text { format: "html".to_string(), bytes: input },
         ]
     );
@@ -324,10 +324,10 @@ async fn write_with_a_source_sends_both() {
         vec![
             ConvertCall::Write {
                 format: "docx".to_string(),
-                model: json!({ "title": "T", "cells": [[1.5, "x"]] }),
+                model: r#"{"title":"T","cells":[[1.5,"x"]]}"#.to_string(),
                 source: Some(vec![8, 7])
             },
-            ConvertCall::Write { format: "docx".to_string(), model: json!({ "title": "U" }), source: None },
+            ConvertCall::Write { format: "docx".to_string(), model: r#"{"title":"U"}"#.to_string(), source: None },
         ]
     );
 }
@@ -441,7 +441,7 @@ async fn a_bad_format_name_is_refused_in_rust() {
         vec![
             ConvertCall::File { from: "docx".to_string(), to: "pdf".to_string(), bytes: Vec::new() },
             ConvertCall::Read { format: "xlsx".to_string(), bytes: Vec::new() },
-            ConvertCall::Write { format: "docx".to_string(), model: json!({ "a": [1] }), source: None },
+            ConvertCall::Write { format: "docx".to_string(), model: r#"{"a":[1]}"#.to_string(), source: None },
             ConvertCall::Text { format: "abcdefghijklmnop".to_string(), bytes: Vec::new() },
         ]
     );
@@ -529,11 +529,19 @@ async fn the_js_half_checks_the_types_and_the_model() {
     assert!(general.starts_with("invalid_row:") && general.contains("nested deeper than 64 levels"), "the general limit: {general}");
 }
 
+/// The nesting depth of the JSON text `text`. The parse has no recursion limit: the model nests deeper than 128 levels.
+fn depth(text: &str) -> usize {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    deserializer.disable_recursion_limit();
+    let value = <Value as serde::Deserialize>::deserialize(&mut deserializer).expect("the model is JSON");
+    value_depth(&value)
+}
+
 /// The nesting depth of a JSON value: a scalar is 0, and each array or object adds 1.
-fn depth(value: &Value) -> usize {
+fn value_depth(value: &Value) -> usize {
     let inner = match value {
-        Value::Array(items) => items.iter().map(depth).max(),
-        Value::Object(map) => map.values().map(depth).max(),
+        Value::Array(items) => items.iter().map(value_depth).max(),
+        Value::Object(map) => map.values().map(value_depth).max(),
         _ => return 0,
     };
     1 + inner.unwrap_or(0)

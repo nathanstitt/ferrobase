@@ -629,6 +629,12 @@ declare module 'ferrobase:server' {
      * fetches and mails together) is `limit_exceeded`. A format or a pair of formats that the converter does not support
      * is `unsupported_format`; no free worker within `convert.waitMs` is `server_busy`; each other failure (a damaged
      * file, a limit, an input over 256 MiB) is `convert_failed`.
+     *
+     * The limits for server code: the input, the source and the output file are each at most 256 MiB; a larger output
+     * is `convert_failed`. The JSON text of a model is at most 8 MiB in each direction: a `read` whose model is larger,
+     * and a `write` whose model text is larger, are `convert_failed` with a fixed message. A call on a shared thread has
+     * a memory limit of 16 MiB for all its values, so an output or a model that does not fit in it ends the call at its
+     * memory limit. Convert a larger document with `file`, or in a Rust package, which has no 8 MiB model limit.
      */
     export const convert: {
         /** The file `bytes` of the format `from`, as a file of the format `to`. */

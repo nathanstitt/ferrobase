@@ -63,13 +63,35 @@ pub struct Converted {
     pub warnings: Vec<Degradation>,
 }
 
-/// The model of a document that `read` gives.
-#[derive(Debug, Clone, PartialEq)]
+/// The model of a document that `read` gives, as the JSON text of the worker. The service has checked the text: it is
+/// one JSON value, nested at most `MAX_MODEL_DEPTH` levels. The text is never parsed into a tree in the service, so a
+/// small hostile file cannot make the server hold a tree of a large model; [`ConvertedModel::model`] parses it for a
+/// caller that needs the value.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvertedModel {
-    /// The model, as JSON.
-    pub model: serde_json::Value,
+    text: String,
     /// The parts of the document that the model does not keep.
     pub warnings: Vec<Degradation>,
+}
+
+impl ConvertedModel {
+    /// The checked JSON text of the model.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The checked JSON text of the model, with no copy.
+    pub fn into_text(self) -> String {
+        self.text
+    }
+
+    /// The model as a JSON value. The parse makes a tree in memory that is some times the size of the text.
+    ///
+    /// # Errors
+    /// `Failed` when the text does not parse. The service has checked it, so this does not occur.
+    pub fn model(&self) -> Result<serde_json::Value, ConvertError> {
+        parse_value(&self.text).map_err(|cause| failed_after_answer(&cause))
+    }
 }
 
 /// The text of a document.
@@ -208,20 +230,33 @@ impl Convert {
     /// See [`ConvertError`].
     pub async fn read(&self, bytes: Vec<u8>, format: ModelFormat) -> Result<ConvertedModel, ConvertError> {
         let reply = self.call(Op::Read { format }, vec![bytes]).await?;
-        let model = answer_model(&reply.data).map_err(|cause| failed_after_answer(&cause))?;
-        Ok(ConvertedModel { model, warnings: reply.warnings })
+        let text = answer_model(reply.data).map_err(|cause| failed_after_answer(&cause))?;
+        Ok(ConvertedModel { text, warnings: reply.warnings })
     }
 
     /// Write `model` into a file of `format`, into `source` when it is given. The request has the model in its first
-    /// data frame and the source in a second one.
+    /// data frame and the source in a second one. The JSON text of the model is nested at most `MAX_MODEL_DEPTH` levels
+    /// (else `Failed`).
     ///
     /// # Errors
     /// See [`ConvertError`].
     pub async fn write(&self, model: &serde_json::Value, format: ModelFormat, source: Option<Vec<u8>>) -> Result<Converted, ConvertError> {
-        let source_bytes = source.as_ref().map_or(0, Vec::len);
-        // The model and the source share the input limit, so the model is written into what the source leaves.
-        let room = u64::try_from(source_bytes).ok().and_then(|bytes| MAX_INPUT_BYTES.checked_sub(bytes)).ok_or(ConvertError::TooLarge)?;
-        let model = model_text(model, room)?;
+        let model = model_text(model, input_room(source.as_ref())?)?;
+        self.write_bytes(model, format, source).await
+    }
+
+    /// [`Convert::write`] of the JSON text `model`, with no tree of the model in memory. The text is one JSON value
+    /// (else `Failed`), nested at most `MAX_MODEL_DEPTH` levels (else `Failed`), within the input limit with the source
+    /// (else `TooLarge`).
+    ///
+    /// # Errors
+    /// See [`ConvertError`].
+    pub async fn write_text(&self, model: String, format: ModelFormat, source: Option<Vec<u8>>) -> Result<Converted, ConvertError> {
+        let model = checked_model_text(model, input_room(source.as_ref())?)?;
+        self.write_bytes(model, format, source).await
+    }
+
+    async fn write_bytes(&self, model: Vec<u8>, format: ModelFormat, source: Option<Vec<u8>>) -> Result<Converted, ConvertError> {
         let op = Op::Write { format, has_source: source.is_some() };
         let mut data = vec![model];
         data.extend(source);
@@ -270,17 +305,63 @@ impl Convert {
     }
 }
 
-/// The model of a `read` answer. The worker has read a hostile file, so the depth of its JSON text is bounded by a scan
-/// (`MAX_MODEL_DEPTH`) before the parse, which has no recursion limit (a docx model nests deeper than 128 levels).
-fn answer_model(data: &[u8]) -> Result<serde_json::Value, Cause> {
-    if !depth_within(data, MAX_MODEL_DEPTH) {
+/// The bytes that the model of `write` can have: the input limit less the source.
+fn input_room(source: Option<&Vec<u8>>) -> Result<u64, ConvertError> {
+    let source_bytes = source.map_or(0, Vec::len);
+    // The model and the source share the input limit, so the model is written into what the source leaves.
+    u64::try_from(source_bytes).ok().and_then(|bytes| MAX_INPUT_BYTES.checked_sub(bytes)).ok_or(ConvertError::TooLarge)
+}
+
+/// The model text of a `read` answer, checked with no tree in memory. The worker has read a hostile file, so the depth
+/// of its JSON text is bounded by a scan (`MAX_MODEL_DEPTH`) before the check, which has no recursion limit (a docx
+/// model nests deeper than 128 levels).
+fn answer_model(data: Vec<u8>) -> Result<String, Cause> {
+    if !depth_within(&data, MAX_MODEL_DEPTH) {
         return Err(Cause::TooDeep);
     }
-    let mut deserializer = serde_json::Deserializer::from_slice(data);
+    let text = String::from_utf8(data).map_err(|_| Cause::BadData)?;
+    if !is_one_json_value(&text) {
+        return Err(Cause::BadData);
+    }
+    Ok(text)
+}
+
+/// True when `text` is the JSON text of one value. The check makes no tree (`IgnoredAny`) and runs with no recursion
+/// limit, so the caller bounds the depth first (`depth_within`).
+fn is_one_json_value(text: &str) -> bool {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    deserializer.disable_recursion_limit();
+    <serde::de::IgnoredAny as serde::Deserialize>::deserialize(&mut deserializer).is_ok() && deserializer.end().is_ok()
+}
+
+/// The value of the checked model text `text`. The depth of the text is bounded (`answer_model`), so the parse runs
+/// with no recursion limit.
+fn parse_value(text: &str) -> Result<serde_json::Value, Cause> {
+    if !depth_within(text.as_bytes(), MAX_MODEL_DEPTH) {
+        return Err(Cause::TooDeep);
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(text);
     deserializer.disable_recursion_limit();
     let model = serde::Deserialize::deserialize(&mut deserializer).map_err(|_| Cause::BadData)?;
     deserializer.end().map_err(|_| Cause::BadData)?;
     Ok(model)
+}
+
+/// The model text `model` of `write_text` as the bytes of the request: at most `room` bytes (else `TooLarge`), nested
+/// at most `MAX_MODEL_DEPTH` levels and one JSON value (else `Failed`, with a log line).
+fn checked_model_text(model: String, room: u64) -> Result<Vec<u8>, ConvertError> {
+    if !u64::try_from(model.len()).is_ok_and(|length| length <= room) {
+        return Err(ConvertError::TooLarge);
+    }
+    if !depth_within(model.as_bytes(), MAX_MODEL_DEPTH) {
+        tracing::warn!(limit = MAX_MODEL_DEPTH, "the model is nested deeper than the limit");
+        return Err(ConvertError::Failed);
+    }
+    if !is_one_json_value(&model) {
+        tracing::warn!("the model is not the JSON text of one value");
+        return Err(ConvertError::Failed);
+    }
+    Ok(model.into_bytes())
 }
 
 /// The JSON text of the model of `write`, at most `room` bytes (else `TooLarge`) and nested at most `MAX_MODEL_DEPTH`
@@ -694,11 +775,40 @@ mod tests {
     // The scan of the read answer.
     #[test]
     fn a_read_answer_over_the_depth_limit_is_refused() {
-        let over = answer_model(&text(MAX_MODEL_DEPTH + 1));
+        let over = answer_model(text(MAX_MODEL_DEPTH + 1));
         assert!(matches!(over, Err(Cause::TooDeep)), "result: {:?}", over.map(|_| ()));
-        // The twin: an answer at the limit is parsed, past the recursion limit of serde_json (128).
-        assert_eq!(answer_model(&text(MAX_MODEL_DEPTH)).ok(), Some(nested(MAX_MODEL_DEPTH)));
-        assert!(matches!(answer_model(b"[1"), Err(Cause::BadData)));
+        // The twin: an answer at the limit is checked, past the recursion limit of serde_json (128), and kept as text.
+        let at = answer_model(text(MAX_MODEL_DEPTH)).ok();
+        assert_eq!(at.as_deref().map(str::as_bytes), Some(text(MAX_MODEL_DEPTH).as_slice()));
+    }
+
+    // The read answer is kept as text, so the check of the text is the only check that it is JSON.
+    #[test]
+    fn a_read_answer_that_is_not_one_json_value_is_refused() {
+        for bad in [&b"[1"[..], b"[1] [2]", b"[1,]", b"{\"a\" 1}", b"\"\xff\"", b"", b"nul"] {
+            let refused = answer_model(bad.to_vec());
+            assert!(matches!(refused, Err(Cause::BadData)), "{:?}: {refused:?}", String::from_utf8_lossy(bad));
+        }
+        // The twin: the text of one value passes as it is, with its spaces and its number text.
+        let good = b" {\"a\": [1.50, \"\\u00e9\", null, true]} ";
+        assert_eq!(answer_model(good.to_vec()).ok().as_deref().map(str::as_bytes), Some(&good[..]));
+        let model = ConvertedModel { text: String::from_utf8(good.to_vec()).expect("UTF-8"), warnings: Vec::new() };
+        let parsed = model.model().expect("the text parses");
+        assert_eq!(parsed["a"][1], serde_json::json!("é"));
+    }
+
+    // The model text of `write_text`: within the room, one JSON value, and within the depth limit.
+    #[test]
+    fn a_written_model_text_is_checked() {
+        assert!(matches!(checked_model_text("[12]".to_string(), 3), Err(ConvertError::TooLarge)));
+        assert_eq!(checked_model_text("[12]".to_string(), 4).ok(), Some(b"[12]".to_vec()), "the twin at the room passes");
+        for bad in ["[1", "[1] [2]", "", "{]"] {
+            assert!(matches!(checked_model_text(bad.to_string(), u64::MAX), Err(ConvertError::Failed)), "{bad:?}");
+        }
+        let deep = String::from_utf8(text(MAX_MODEL_DEPTH + 1)).expect("UTF-8");
+        assert!(matches!(checked_model_text(deep, u64::MAX), Err(ConvertError::Failed)));
+        let at = String::from_utf8(text(MAX_MODEL_DEPTH)).expect("UTF-8");
+        assert_eq!(checked_model_text(at, u64::MAX).ok(), Some(text(MAX_MODEL_DEPTH)), "the twin at the depth limit passes");
     }
 
     // The scan of the write request.
@@ -718,7 +828,9 @@ mod tests {
         let test_thread = std::thread::current().id();
         let (thread, parsed) = tokio::spawn(async move {
             let thread = std::thread::current().id();
-            let parsed = answer_model(&data).map(|model| model == nested(MAX_MODEL_DEPTH));
+            let parsed = answer_model(data)
+                .and_then(|text| parse_value(&text))
+                .map(|model| model == nested(MAX_MODEL_DEPTH));
             (thread, parsed)
         })
         .await

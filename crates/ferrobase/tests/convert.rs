@@ -335,7 +335,7 @@ async fn xlsx_read_write_round_trips() {
     let convert = service();
     let first = convert.read(fixed_workbook(), ModelFormat::Xlsx).await;
     assert!(first.is_ok(), "the first read: {:?}", first.as_ref().map(|_| ()));
-    let first = first.expect("checked above").model;
+    let first = first.expect("checked above").model().expect("the model parses");
     let cells = &first["sheets"][0]["cells"];
     assert_eq!(cells[1][1]["value"], serde_json::json!({ "type": "number", "value": 2.5 }), "model: {first}");
     assert_eq!(cells[3][1]["formula"], "SUM(B2:B3)", "model: {first}");
@@ -345,7 +345,7 @@ async fn xlsx_read_write_round_trips() {
     let levels = depth(&first);
     assert!(levels > 3 && levels < MAX_JS_MODEL_DEPTH / 4, "the model is nested {levels} levels");
     let written = convert.write(&first, ModelFormat::Xlsx, None).await.expect("the model is written into a new workbook");
-    let second = convert.read(written.bytes, ModelFormat::Xlsx).await.expect("the written workbook is read").model;
+    let second = convert.read(written.bytes, ModelFormat::Xlsx).await.expect("the written workbook is read").model().expect("the model parses");
     assert_eq!(second, first);
 }
 
@@ -435,7 +435,7 @@ async fn the_patch_keeps_untouched_parts_byte_for_byte() {
     let convert = service();
     let read = convert.read(source.clone(), ModelFormat::Xlsx).await;
     assert!(read.is_ok(), "the read: {:?}", read.as_ref().map(|_| ()));
-    let mut model = read.expect("checked above").model;
+    let mut model = read.expect("checked above").model().expect("the model parses");
     assert_eq!(model["sheets"].as_array().map(Vec::len), Some(3), "model: {model}");
     let levels = depth(&model);
     assert!(levels < MAX_JS_MODEL_DEPTH / 4, "the model is nested {levels} levels");
@@ -466,7 +466,7 @@ async fn the_patch_keeps_untouched_parts_byte_for_byte() {
     let mut want = names(&before);
     want.retain(|name| name != "xl/calcChain.xml");
     assert_eq!(names(&after), want);
-    let reread = convert.read(written.bytes, ModelFormat::Xlsx).await.expect("the patched workbook is read").model;
+    let reread = convert.read(written.bytes, ModelFormat::Xlsx).await.expect("the patched workbook is read").model().expect("the model parses");
     assert_eq!(reread["sheets"][0]["cells"][0][0]["value"], serde_json::json!({ "type": "number", "value": 7.0 }));
     assert_eq!(reread["sheets"][1], model["sheets"][1], "the second sheet does not change");
 }
@@ -485,7 +485,7 @@ async fn a_bad_model_is_convert_failed() {
         assert!(!shown.contains(MARKER), "the caller sees {shown:?}");
     }
     // The twin: the model of a real workbook is written.
-    let model = convert.read(fixed_workbook(), ModelFormat::Xlsx).await.expect("the workbook is read").model;
+    let model = convert.read(fixed_workbook(), ModelFormat::Xlsx).await.expect("the workbook is read").model().expect("the model parses");
     assert!(convert.write(&model, ModelFormat::Xlsx, None).await.is_ok());
 }
 
@@ -534,7 +534,7 @@ async fn docx_read_write_round_trips() {
     let source = fixed_docx_model().to_bytes().expect("the document is written");
     let first = convert.read(source, ModelFormat::Docx).await;
     assert!(first.is_ok(), "the first read: {:?}", first.as_ref().map(|_| ()));
-    let first = first.expect("checked above").model;
+    let first = first.expect("checked above").model().expect("the model parses");
     let text = first.to_string();
     for part in ["styled", "Paper", "After the table"] {
         assert!(text.contains(part), "the model has {part}: {first}");
@@ -543,7 +543,7 @@ async fn docx_read_write_round_trips() {
     let written = convert.write(&first, ModelFormat::Docx, None).await;
     assert!(written.is_ok(), "the write: {:?}", written.as_ref().map(|_| ()));
     let written = written.expect("checked above");
-    let second = convert.read(written.bytes, ModelFormat::Docx).await.expect("the written document is read").model;
+    let second = convert.read(written.bytes, ModelFormat::Docx).await.expect("the written document is read").model().expect("the model parses");
     assert_eq!(second, first);
 }
 
@@ -557,7 +557,7 @@ async fn a_docx_at_the_nesting_limit_of_omnidoc_round_trips() {
     let source = nested_tables(OMNIDOC_NESTING);
     let first = convert.read(source.clone(), ModelFormat::Docx).await;
     assert!(first.is_ok(), "the first read: {:?}", first.as_ref().map(|_| ()));
-    let first = first.expect("checked above").model;
+    let first = first.expect("checked above").model().expect("the model parses");
     let levels = depth(&first);
     assert_eq!(levels, 9 + 7 * OMNIDOC_NESTING, "the model is nested {levels} levels");
     assert!(levels > 128 && levels <= MAX_MODEL_DEPTH, "the model is nested {levels} levels");
@@ -566,7 +566,7 @@ async fn a_docx_at_the_nesting_limit_of_omnidoc_round_trips() {
         let written = convert.write(&first, ModelFormat::Docx, source).await;
         assert!(written.is_ok(), "the write (source: {patch}): {:?}", written.as_ref().map(|_| ()));
         let written = written.expect("checked above");
-        let second = convert.read(written.bytes, ModelFormat::Docx).await.expect("the written document is read").model;
+        let second = convert.read(written.bytes, ModelFormat::Docx).await.expect("the written document is read").model().expect("the model parses");
         assert_eq!(second, first, "source: {patch}");
     }
     // The twin: one level more is over the limit of omnidoc, and the read fails.
@@ -641,7 +641,7 @@ async fn the_docx_patch_keeps_untouched_parts_and_unknown_xml() {
     let convert = service();
     let read = convert.read(source.clone(), ModelFormat::Docx).await;
     assert!(read.is_ok(), "the read: {:?}", read.as_ref().map(|_| ()));
-    let mut model = read.expect("checked above").model;
+    let mut model = read.expect("checked above").model().expect("the model parses");
     assert_eq!(replace_text(&mut model, "First", "Changed"), 1, "model: {model}");
     let written = convert.write(&model, ModelFormat::Docx, Some(source)).await;
     assert!(written.is_ok(), "the write: {:?}", written.as_ref().map(|_| ()));
@@ -656,7 +656,7 @@ async fn the_docx_patch_keeps_untouched_parts_and_unknown_xml() {
     assert!(document.contains("w14:marker") && document.contains("w14:inner"), "the unknown element is lost: {document}");
     assert!(document.contains("Changed") && !document.contains("First"), "the change is not written: {document}");
     assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
-    let reread = convert.read(written, ModelFormat::Docx).await.expect("the patched document is read").model;
+    let reread = convert.read(written, ModelFormat::Docx).await.expect("the patched document is read").model().expect("the model parses");
     assert_eq!(reread, model);
 }
 
@@ -678,7 +678,7 @@ async fn a_bad_docx_model_is_convert_failed() {
         assert!(!shown.contains(MARKER), "the caller sees {shown:?}");
     }
     // The twin: the model of a real document is written, with no source and into a source.
-    let model = convert.read(source_docx(), ModelFormat::Docx).await.expect("the document is read").model;
+    let model = convert.read(source_docx(), ModelFormat::Docx).await.expect("the document is read").model().expect("the model parses");
     assert!(convert.write(&model, ModelFormat::Docx, None).await.is_ok());
     assert!(convert.write(&model, ModelFormat::Docx, Some(source_docx())).await.is_ok());
 }

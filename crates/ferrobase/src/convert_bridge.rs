@@ -14,6 +14,8 @@ use ferrobase_js::convert::{AppConvert, ConvertCall, ConvertFuture, ConvertReply
 const _: () = assert!(ferrobase_js::convert::MAX_INPUT_BYTES == MAX_INPUT_BYTES);
 // The JS half and the service refuse a model at the same depth.
 const _: () = assert!(ferrobase_js::convert::MAX_MODEL_DEPTH == ferrobase_convert::model_depth::MAX_MODEL_DEPTH);
+// The model limit of server code is within the input limit of the service.
+const _: () = assert!(ferrobase_js::convert::MAX_JS_MODEL_BYTES <= MAX_INPUT_BYTES);
 
 /// The convert service of the pools: the one `Convert` of the app.
 pub struct AppConvertService(pub Arc<Convert>);
@@ -45,11 +47,13 @@ async fn run(convert: &Convert, call: ConvertCall) -> Result<ConvertReply, Conve
             Ok(ConvertReply { bytes: Some(converted.bytes), warnings: warnings(converted.warnings), ..ConvertReply::default() })
         }
         ConvertCall::Read { format, bytes } => {
-            let read = convert.read(bytes, model_format(&format)?).await?;
-            Ok(ConvertReply { model: Some(read.model), warnings: warnings(read.warnings), ..ConvertReply::default() })
+            // The model stays the checked text of the worker: server code gets it with no tree in this process.
+            let mut read = convert.read(bytes, model_format(&format)?).await?;
+            let warnings = warnings(std::mem::take(&mut read.warnings));
+            Ok(ConvertReply { model: Some(read.into_text()), warnings, ..ConvertReply::default() })
         }
         ConvertCall::Write { format, model, source } => {
-            let written = convert.write(&model, model_format(&format)?, source).await?;
+            let written = convert.write_text(model, model_format(&format)?, source).await?;
             Ok(ConvertReply { bytes: Some(written.bytes), warnings: warnings(written.warnings), ..ConvertReply::default() })
         }
         ConvertCall::Text { format, bytes } => {
