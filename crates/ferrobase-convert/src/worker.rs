@@ -70,6 +70,9 @@ pub struct Limits {
 /// one answer to stdout. The exit code is 0 after an answer (also a failed one), 2 for a bad argument, 3 when a limit
 /// or the network filter cannot be set (no request is read), 4 when the degradation collector cannot start (no request
 /// is read), and 1 when the answer cannot be written.
+///
+/// Call only as the first step of a process's main: it sets the limits, the network filter and the global `tracing`
+/// subscriber of the whole process.
 pub fn run() -> ExitCode {
     let limits = match parse_args(std::env::args_os().skip(2)) {
         Ok(limits) => limits,
