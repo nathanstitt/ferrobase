@@ -4,7 +4,7 @@
 use std::fmt;
 
 use anyhow::{anyhow, bail};
-use ferrobase_config::{KeySpec, Layers, Place, Raw, Registry};
+use ferrobase_config::{KeySpec, Layers, Level, Place, Raw, Registry};
 use ferrobase_packages::npm::{NpmError, RegistrySettings, UnpackLimits};
 use ipnet::IpNet;
 use zeroize::Zeroizing;
@@ -21,13 +21,13 @@ const MAX_UNPACKED_MB: u64 = 4096;
 const MAX_TARBALL_ENTRIES: u32 = 100_000;
 
 /// `packages.npmRegistry`, `packages.npmScopes` (repeat), `packages.maxUnpackedMb` (Deployment); `packages.npmToken`,
-/// `packages.npmTokens` (repeat) (Secret) (ruling 14).
+/// `packages.npmTokens` (repeat) (Secret) (ruling 14). Each is a key of the org: the packages of an org are its own.
 pub const KEYS: &[KeySpec] = &[
-    KeySpec { key: "packages.npmRegistry", place: Place::Deployment, repeat: false },
-    KeySpec { key: "packages.npmScopes", place: Place::Deployment, repeat: true },
-    KeySpec { key: "packages.maxUnpackedMb", place: Place::Deployment, repeat: false },
-    KeySpec { key: "packages.npmToken", place: Place::Secret, repeat: false },
-    KeySpec { key: "packages.npmTokens", place: Place::Secret, repeat: true },
+    KeySpec { key: "packages.npmRegistry", place: Place::Deployment, repeat: false, level: Level::Org },
+    KeySpec { key: "packages.npmScopes", place: Place::Deployment, repeat: true, level: Level::Org },
+    KeySpec { key: "packages.maxUnpackedMb", place: Place::Deployment, repeat: false, level: Level::Org },
+    KeySpec { key: "packages.npmToken", place: Place::Secret, repeat: false, level: Level::Org },
+    KeySpec { key: "packages.npmTokens", place: Place::Secret, repeat: true, level: Level::Org },
 ];
 
 /// The key of the hosts of the list secret `key`: `None` for a key that holds one value. Each repeated secret key of

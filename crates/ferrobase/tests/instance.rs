@@ -9,7 +9,11 @@ mod common;
 use std::{net::SocketAddr, path::Path, sync::Arc};
 
 use axum::{body::Body, extract::ConnectInfo, http::Request};
-use common::{PUBLIC_URL, copy_dir, example_copy, in_process::backup_in, private_dir};
+use common::{
+    PUBLIC_URL, copy_dir, example_copy,
+    in_process::{backup_in, org_layers},
+    private_dir,
+};
 use ferrobase::{AuthServe, Embedding, Instance, InstanceSpec, Opened, Settings};
 use ferrobase_js::EngineCounts;
 use ferrobase_sync::test_support::HANG_GUARD;
@@ -35,9 +39,18 @@ fn spec<'a>(app: &'a Path, data: &'a Path, embedding: Embedding) -> InstanceSpec
     }
 }
 
-/// A supervised spec, with the org `org`.
+/// A supervised spec, with the org `org`: the public URL comes from the `set` of the supervisor, and its env file is in
+/// the data directory.
 fn supervised<'a>(app: &'a Path, data: &'a Path, org: &str) -> InstanceSpec<'a> {
-    spec(app, data, Embedding::Supervised { org: org.to_string() })
+    spec(app, data, Embedding::Supervised { org: org.to_string(), layers: org_layers(data, "") })
+}
+
+/// The layers of a supervised `spec`.
+fn layers_of<'a, 'b>(spec: &'b mut InstanceSpec<'a>) -> &'b mut ferrobase::shard_settings::OrgLayers {
+    match &mut spec.embedding {
+        Embedding::Supervised { layers, .. } => layers,
+        Embedding::Standalone { .. } => panic!("the spec is not supervised"),
+    }
 }
 
 /// Opens `spec` within the hang guard.
@@ -132,8 +145,9 @@ async fn two_instances_in_one_process() {
     close(b).await;
 }
 
-/// Ruling 20: a supervised instance binds no socket. A bind in `listeners.bind` refuses the open with
-/// `listener_in_shard`; the twin with no bind is N1.
+/// Ruling 20: a supervised instance binds no socket. A bind in `listeners.bind` that the supervisor gives refuses the
+/// open with `invalid_config` (a bind in a file of the org is `shard_level_key`, `tests/shard_settings.rs`); the twin
+/// with no bind is N1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_listener_bind_refuses_a_supervised_open() {
     let (app, data) = (example_copy(), private_dir());
@@ -142,21 +156,24 @@ async fn a_listener_bind_refuses_a_supervised_open() {
     package["ferrobase"]["packages"] = json!(["fbtest"]);
     std::fs::write(file, package.to_string()).unwrap();
     let mut spec = supervised(app.path(), data.path(), "acme");
-    spec.settings.auth.set.push(("listeners.bind".to_string(), "fbtest.greet=127.0.0.1:0/plain".to_string()));
+    layers_of(&mut spec).set.insert("listeners.bind".to_string(), "fbtest.greet=127.0.0.1:0/plain".to_string());
     let refused = open(spec).await.err().expect("a bind refuses the open");
-    assert!(format!("{refused:#}").contains("listener_in_shard"), "{refused:#}");
+    assert!(format!("{refused:#}").contains("invalid_config: the supervisor gives listeners.bind"), "{refused:#}");
 }
 
-/// Ruling 20: a supervised instance starts no TLS service. `tls.mode` on refuses the open with `listener_in_shard`,
-/// before the files are read; the twin with `tls.mode` off is N1.
+/// Ruling 20: a supervised instance starts no TLS service. `tls.mode` on from the supervisor refuses the open with
+/// `invalid_config`, before the files are read; the twin with `tls.mode` off is N1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tls_on_refuses_a_supervised_open() {
     let (app, data) = (example_copy(), private_dir());
     let mut spec = supervised(app.path(), data.path(), "acme");
-    spec.settings.tls.mode =
-        ferrobase::tls_settings::TlsModeSetting::Files { cert: data.path().join("no.crt"), key: data.path().join("no.key") };
+    let set = &mut layers_of(&mut spec).set;
+    set.insert("http.publicUrl".to_string(), "https://acme.example.com".to_string());
+    set.insert("tls.mode".to_string(), "files".to_string());
+    set.insert("tls.certFile".to_string(), data.path().join("no.crt").display().to_string());
+    set.insert("tls.keyFile".to_string(), data.path().join("no.key").display().to_string());
     let refused = open(spec).await.err().expect("tls.mode on refuses the open");
-    assert!(format!("{refused:#}").contains("listener_in_shard"), "{refused:#}");
+    assert!(format!("{refused:#}").contains("invalid_config: the supervisor gives tls.mode on"), "{refused:#}");
 }
 
 /// The engine counts of a spec are the ones that `kept_full` watches: counts past their bound end it.

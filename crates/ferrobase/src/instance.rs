@@ -26,10 +26,13 @@ pub enum Embedding {
         port: u16,
     },
     /// One org of a shard: no TCP socket, no TLS service, no SIGHUP, no ready line and no setup token. The control socket
-    /// stays, for the data directory. `tls.mode` on, or a bind in `listeners.bind`, refuses the open (`listener_in_shard`).
+    /// stays, for the data directory. The settings come from `layers` and the files of the org, never from the flags or
+    /// the environment of the process; a key of the shard in a file of the org refuses the open (`shard_level_key`).
     Supervised {
         /// The name of the org.
         org: String,
+        /// The settings and the env file that the supervisor gives (plan 9-1, ruling 7).
+        layers: crate::shard_settings::OrgLayers,
     },
 }
 
@@ -43,7 +46,8 @@ pub struct InstanceSpec<'a> {
     pub prebuilt: Option<&'a Path>,
     /// Whether the web build has source maps that are served.
     pub source_maps: bool,
-    /// The settings with a default.
+    /// The settings with a default. With `Supervised`, each section of keys is resolved from the layers of the org in the
+    /// place of the value here; the parts that are not keys stay (`shard_settings::org_start`).
     pub settings: Settings,
     /// The parts of auth that differ between the binaries.
     pub auth: AuthServe,
@@ -148,7 +152,8 @@ impl Instance {
     /// # Errors
     ///
     /// As `serve`; `data_dir_locked` for a data directory that another instance or process holds; with `Supervised`,
-    /// `listener_in_shard` for `tls.mode` on or a bind in `listeners.bind`, and a refusal of the test server.
+    /// `shard_level_key` for a key of the shard in a file of the org, `invalid_config` for `tls.mode` on or a bind in
+    /// `listeners.bind` that the supervisor gives, and a refusal of the test server.
     pub async fn open(spec: InstanceSpec<'_>) -> anyhow::Result<Opened> {
         let InstanceSpec { app_dir, data, prebuilt, source_maps, settings, auth, engine_counts, embedding } = spec;
         let port = match &embedding {
@@ -158,6 +163,14 @@ impl Instance {
         if port.is_none() && settings.harness.is_some() {
             bail!("invalid_config: the test server listens on a port; a supervised instance has none");
         }
+        // An org of a shard reads its own layers, before the lock and before the database opens (plan 9-1, ruling 7).
+        let (settings, held) = match &embedding {
+            Embedding::Standalone { .. } => (settings, None),
+            Embedding::Supervised { layers, .. } => {
+                let org = crate::shard_settings::org_start(layers, data, app_dir, prebuilt, settings)?;
+                (org.settings, Some(org.held))
+            }
+        };
         let harness = settings.harness.clone();
         let route_settings = settings.server_code.routes();
         let file_settings = settings.files.clone();
@@ -168,7 +181,7 @@ impl Instance {
         let AuthServe { timer: auth_timer, api, opened } = auth;
         #[cfg(feature = "test-support")]
         let (kill_writer, hold_job_ends) = (settings.test.kill_writer, settings.test.hold_job_ends);
-        let parts = StartParts { auth_timer, counts: engine_counts.clone() };
+        let parts = StartParts { auth_timer, counts: engine_counts.clone(), held };
         let Started {
             lock,
             log,
@@ -204,10 +217,8 @@ impl Instance {
         }
         opened(&auth);
         // While no superuser exists: the setup token of this start (1c spec 16.2), on stderr directly and never through
-        // the logger, so it is not in Sentry or in the log database. A supervised instance prints none.
-        if port.is_some()
-            && let Some(line) = auth.setup_token_line().map_err(|error| anyhow::anyhow!(error.message))?
-        {
+        // the logger, so it is not in Sentry or in the log database. A supervised instance has none (`Auth::supervise`).
+        if let Some(line) = auth.setup_token_line().map_err(|error| anyhow::anyhow!(error.message))? {
             eprintln!("{line}");
         }
         // The rule of plain HTTP of each route that reads or gives a session: loopback, a trusted proxy (which ends TLS in
@@ -218,7 +229,7 @@ impl Instance {
         let url = listener_port.map(|port| format!("http://127.0.0.1:{port}"));
         match (&url, &embedding) {
             (Some(url), _) => tracing::info!(%url, "listening"),
-            (None, Embedding::Supervised { org }) => tracing::info!(%org, "the instance is open; it listens on no port"),
+            (None, Embedding::Supervised { org, .. }) => tracing::info!(%org, "the instance is open; it listens on no port"),
             (None, Embedding::Standalone { .. }) => {}
         }
         // Each line of the start is in the log database when the ready line comes.
@@ -441,6 +452,15 @@ impl Instance {
     #[must_use]
     pub fn hold_next_write_for_tests(&self, kind: &'static str) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
         self.database.hold_next_write_for_tests(kind)
+    }
+
+    /// The settings of the pool of the live generation, the sizes of the pool of database readers, and the readers that
+    /// it holds idle now: a test reads the sizes that an open gave (plan 9-1, Task 3).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn sizes_for_tests(&self) -> (ferrobase_js::PoolSettings, ferrobase_data::Readers, usize) {
+        let pool = self.live.current().pool.settings().clone();
+        (pool, self.database.readers(), self.database.idle_readers_for_tests())
     }
 
     /// The job runner of the app, for the waits of a test (`Jobs::read_only_waits_for_tests`).

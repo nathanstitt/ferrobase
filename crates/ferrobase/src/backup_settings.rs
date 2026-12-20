@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail};
-use ferrobase_config::{EnvSource, EnvValues, KeySpec, Layers, Place, Registry, Source};
+use ferrobase_config::{EnvSource, EnvValues, KeySpec, Layers, Level, Place, Registry, Source};
 use ferrobase_js::CronSpec;
 use ferrobase_s3::{S3Error, S3Secret};
 use zeroize::Zeroizing;
@@ -20,8 +20,9 @@ pub use ferrobase_backup::BACKUP_KEY_ENV;
 /// The env name of the S3 secret of the backups, for the commands with no database (ruling 17).
 pub const S3_SECRET_KEY: &str = "backup.s3.secretAccessKey";
 
+/// A key of the backups: of the org, as each org has its own backups.
 const fn backup_key_spec(key: &'static str, place: Place) -> KeySpec {
-    KeySpec { key, place, repeat: false }
+    KeySpec { key, place, repeat: false, level: Level::Org }
 }
 
 /// The store of the sets.
@@ -238,6 +239,7 @@ pub fn backup_key(env: &EnvValues) -> anyhow::Result<Option<ferrobase_backup::Ba
     let Some((text, from)) = env.get(BACKUP_KEY_ENV) else { return Ok(None) };
     let place = match from {
         EnvSource::Process => "the process environment",
+        EnvSource::Supervisor => "the env file of the supervisor",
         EnvSource::File => "the .env file",
     };
     // The error of the parser holds no part of the text.

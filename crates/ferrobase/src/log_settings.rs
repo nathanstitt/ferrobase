@@ -2,7 +2,7 @@
 //! never in the configuration file and never in a message. A refusal names the key, its source and the rule; it holds
 //! no value.
 use anyhow::anyhow;
-use ferrobase_config::{KeySpec, Layers, Place, Registry, Source};
+use ferrobase_config::{KeySpec, Layers, Level, Place, Registry, Source};
 use ferrobase_log::{database::DatabaseConfig, line::parse_level};
 use tracing::level_filters::LevelFilter;
 
@@ -11,8 +11,10 @@ use crate::serve_settings::{scalar, whole};
 const MAX_KEEP_DAYS: u64 = 3650;
 const MAX_ENVIRONMENT_CHARS: usize = 64;
 
-const fn log_key(key: &'static str, place: Place) -> KeySpec {
-    KeySpec { key, place, repeat: false }
+/// A key of the log. The keys `log.sentry.*` are of the shard (plan 9-1, ruling 8): only the supervisor gives the
+/// Sentry of an org.
+const fn log_key(key: &'static str, place: Place, level: Level) -> KeySpec {
+    KeySpec { key, place, repeat: false, level }
 }
 
 /// The settings of the log. `Debug` is derived: no field holds a secret.
@@ -42,11 +44,11 @@ fn refusal(key: &str, source: &Source, rule: &str) -> anyhow::Error {
 impl LogSettings {
     /// The keys `log.*`: four deployment values and the secret `log.sentry.dsn`.
     pub const KEYS: &'static [KeySpec] = &[
-        log_key("log.sqliteLevel", Place::Deployment),
-        log_key("log.keepDays", Place::Deployment),
-        log_key("log.sentry.dsn", Place::Secret),
-        log_key("log.sentry.environment", Place::Deployment),
-        log_key("log.sentry.sampleRate", Place::Deployment),
+        log_key("log.sqliteLevel", Place::Deployment, Level::Org),
+        log_key("log.keepDays", Place::Deployment, Level::Org),
+        log_key("log.sentry.dsn", Place::Secret, Level::Shard),
+        log_key("log.sentry.environment", Place::Deployment, Level::Shard),
+        log_key("log.sentry.sampleRate", Place::Deployment, Level::Shard),
     ];
 
     /// The settings from the layers: a key that no layer gives has its default. The DSN is not read here: the secret

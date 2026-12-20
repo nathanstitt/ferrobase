@@ -1734,6 +1734,12 @@ impl Pool {
         Ok(Lease::new(shared.clone(), slot, kind, thread, generation))
     }
 
+    /// The settings that the pool started with: its sizes and its limits.
+    #[must_use]
+    pub fn settings(&self) -> &PoolSettings {
+        &self.settings
+    }
+
     /// The counts of the pool now.
     #[must_use]
     pub fn counts(&self) -> PoolCounts {

@@ -8,7 +8,7 @@
 //! (`http.publicUrl`, `http.trustedProxy`) is never read from `package.json`.
 use std::{collections::BTreeMap, fmt};
 
-use ferrobase_config::{KeySpec, Layers, Place, Raw, Registry, Source};
+use ferrobase_config::{KeySpec, Layers, Level, Place, Raw, Registry, Source};
 use ipnet::IpNet;
 use serde_json::Value;
 use url::Url;
@@ -327,12 +327,14 @@ impl AuthSettings {
         Self::from_raw(&raw, provider_secrets(&layers.env)?)
     }
 
-    /// The `KeySpec` of each key of [`Self::KEYS`].
+    /// The `KeySpec` of each key of [`Self::KEYS`]. `http.trustedProxy` is a key of the shard (plan 9-1, ruling 8): the
+    /// supervisor is the proxy of each org of a shard. Each other key is of the org.
     pub fn key_specs() -> impl Iterator<Item = KeySpec> {
         Self::KEYS.iter().map(|setting| KeySpec {
             key: setting.key,
             place: if setting.from_package_json { Place::Start } else { Place::Deployment },
             repeat: setting.key == "http.trustedProxy",
+            level: if setting.key == "http.trustedProxy" { Level::Shard } else { Level::Org },
         })
     }
 
@@ -556,7 +558,11 @@ fn provider_secrets(env: &EnvValues) -> AuthResult<ProviderSecrets> {
         if !name.ends_with(PROVIDER_SECRET_SUFFIX) {
             continue;
         }
-        let place = if source == EnvSource::Process { "the process environment" } else { "the .env file" };
+        let place = match source {
+            EnvSource::Process => "the process environment",
+            EnvSource::Supervisor => "the env file of the supervisor",
+            EnvSource::File => "the .env file",
+        };
         let id = rest.strip_suffix(PROVIDER_SECRET_SUFFIX).map(str::to_ascii_lowercase);
         let fits =
             id.as_deref().is_some_and(|id| crate::oidc::providers::is_provider_id(id) && rest.bytes().all(|b| !b.is_ascii_lowercase()));

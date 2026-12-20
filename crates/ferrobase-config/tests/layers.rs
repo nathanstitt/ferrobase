@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt as _, path::PathBuf};
 
-use ferrobase_config::{ConfigFile, EnvSource, EnvValues, KeySpec, Layers, Place, Raw, Registry, Source, test_keys};
+use ferrobase_config::{ConfigFile, EnvSource, EnvValues, KeySpec, Layers, Level, Place, Raw, Registry, Source, test_keys};
 use serde_json::json;
 
 fn env(process: &[(&str, &str)], file: &[(&str, &str)]) -> EnvValues {
@@ -133,7 +133,7 @@ fn l5_unknown_names_of_a_section_stop_and_others_pass() {
 fn l6_a_json_key_is_one_string_and_debug_holds_no_value() {
     let dir = tempfile::tempdir().unwrap();
     let mut keys = test_keys();
-    keys.push(KeySpec { key: "probe.csp", place: Place::Start, repeat: false });
+    keys.push(KeySpec { key: "probe.csp", place: Place::Start, repeat: false, level: Level::Org });
     let registry = Registry::new(keys).unwrap();
     let table = Layers { file: Some(file(dir.path(), "[probe.csp]\nscript-src = [\"'self'\"]\n")), ..Layers::default() };
     let error = table.check(&registry).err().unwrap();
@@ -217,7 +217,7 @@ fn l8b_a_set_flag_does_not_take_the_name_of_the_named_flag() {
 fn l9_the_shapes_of_a_file() {
     let dir = tempfile::tempdir().unwrap();
     let mut keys = test_keys();
-    keys.push(KeySpec { key: "probe.csp", place: Place::Start, repeat: false });
+    keys.push(KeySpec { key: "probe.csp", place: Place::Start, repeat: false, level: Level::Org });
     let registry = Registry::new(keys).unwrap();
     let ok = Layers { file: Some(file(dir.path(), "[probe]\nnumber = 1\nlist = [\"a\", \"b\"]\n")), ..Layers::default() };
     ok.check(&registry).unwrap();

@@ -7,7 +7,7 @@
 use std::{collections::BTreeMap, fmt, path::PathBuf};
 
 use crate::{
-    ConfigError, ConfigFile, EnvSource, EnvValues, FileValue, KeyInfo, Place, Registry,
+    ConfigError, ConfigFile, EnvSource, EnvValues, FileValue, KeyInfo, Level, Place, Registry,
     registry::{is_below, shown_key as shown},
 };
 
@@ -35,6 +35,8 @@ impl fmt::Debug for Raw {
 pub enum Source {
     /// A flag, as written: `--public-url` or `--set <key>`.
     Flag(String),
+    /// The settings that the supervisor gives to an org of a shard (`set` of the open), with the key.
+    Supervisor(String),
     /// An env name, and the place that gave it.
     Env(String, EnvSource),
     /// The configuration file.
@@ -51,7 +53,9 @@ impl Source {
     pub fn describe(&self, key: &str) -> String {
         match self {
             Source::Flag(name) => format!("the flag {name}"),
+            Source::Supervisor(name) => format!("{name} of the settings of the supervisor"),
             Source::Env(name, EnvSource::Process) => format!("{name} of the process environment"),
+            Source::Env(name, EnvSource::Supervisor) => format!("{name} of the env file of the supervisor"),
             Source::Env(name, EnvSource::File) => format!("{name} of the .env file"),
             Source::File(path) => format!("{} (the configuration file)", path.display()),
             Source::Package => format!("package.json ferrobase.{key}"),
@@ -71,7 +75,10 @@ pub struct Layers {
     /// The `--set <key>=<value>` flags. A value here has the source `--set <key>` also when the key has a named flag,
     /// so that a message names the flag that the operator typed. It ranks as `flags`.
     pub set_flags: Vec<(String, String)>,
-    /// The process env and the `.env` file.
+    /// True when `set_flags` holds the settings of the supervisor of an org of a shard (plan 9-1, ruling 7): their
+    /// source is then [`Source::Supervisor`].
+    pub set_by_supervisor: bool,
+    /// The process env (or the env file of the supervisor) and the `.env` file.
     pub env: EnvValues,
     /// The configuration file.
     pub file: Option<ConfigFile>,
@@ -169,6 +176,36 @@ impl Layers {
         self.check_env(registry)?;
         self.check_file(registry)?;
         self.check_package(registry)
+    }
+
+    /// Refuses a key of the shard ([`Level::Shard`]) in a file of an org of a shard (plan 9-1, ruling 8): the `.env`
+    /// file, the configuration file and `package.json`. The settings and the env file of the supervisor may hold such a
+    /// key; they are not checked here.
+    ///
+    /// # Errors
+    /// A `ConfigError` that starts with `shard_level_key` and names the key and the file, never the value.
+    pub fn check_org_files(&self, registry: &Registry) -> Result<(), ConfigError> {
+        let of_shard = |key: &str| registry.spec(key).is_some_and(|spec| spec.level == Level::Shard);
+        let refused = |key: &str, source: &Source| {
+            refuse(format!(
+                "shard_level_key: the key {key} in {} is a key of the shard: only the supervisor sets it for an org",
+                source.describe(key)
+            ))
+        };
+        for (name, from) in self.env.names().filter(|(_, from)| *from == EnvSource::File) {
+            if let Some(spec) = registry.by_env_name(name).filter(|spec| spec.level == Level::Shard) {
+                return Err(refused(spec.key, &Source::Env(name.to_string(), from)));
+            }
+        }
+        if let Some(file) = &self.file
+            && let Some(key) = file.entries().keys().find(|key| of_shard(key))
+        {
+            return Err(refused(key, &Source::File(file.path().to_path_buf())));
+        }
+        if let Some(spec) = registry.keys().find(|spec| spec.level == Level::Shard && self.package_value(spec.key).is_some()) {
+            return Err(refused(spec.key, &Source::Package));
+        }
+        Ok(())
     }
 
     /// Checks each key and env name of the section `pkg` against the package keys of `registry`. A key of an added
@@ -310,6 +347,9 @@ impl Layers {
 
     /// The flag of `key` as it was written: the named flag, else `--set <key>`.
     fn flag_source(&self, key: &str, set: bool) -> Source {
+        if set && self.set_by_supervisor {
+            return Source::Supervisor(shown(key).to_string());
+        }
         let named = if set { None } else { self.flag_names.get(key).cloned() };
         Source::Flag(named.unwrap_or_else(|| format!("--set {}", shown(key))))
     }

@@ -873,6 +873,7 @@ pub(crate) fn open_backend_checking(
         failed_job_retention: jobs.failed_retention,
         durability: Durability::Normal,
         wal_ceiling: storage.wal_ceiling,
+        readers: storage.readers,
         row_limits,
         hook_limits: server_code.hooks(),
         hook_timer: timer,

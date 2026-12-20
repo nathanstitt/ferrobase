@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 
 use anyhow::{anyhow, bail};
-use ferrobase_config::{KeySpec, Layers, Place, Raw, Registry};
+use ferrobase_config::{KeySpec, Layers, Level, Place, Raw, Registry};
 use ferrobase_data::PackageName;
 use ferrobase_listen::TlsMode;
 use ferrobase_packages::manifest::is_listener_name;
@@ -19,8 +19,8 @@ use crate::tls_settings::{TlsModeSetting, TlsSettings};
 /// The most values that `listeners.bind` takes.
 const MAX_BINDS: usize = 64;
 
-/// The key `listeners.bind` (ruling 19).
-pub const KEYS: &[KeySpec] = &[KeySpec { key: "listeners.bind", place: Place::Deployment, repeat: true }];
+/// The key `listeners.bind` (ruling 19). A key of the shard (plan 9-1, ruling 20): an org binds no socket.
+pub const KEYS: &[KeySpec] = &[KeySpec { key: "listeners.bind", place: Place::Deployment, repeat: true, level: Level::Shard }];
 
 /// The three forms of one bind (spec 8.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

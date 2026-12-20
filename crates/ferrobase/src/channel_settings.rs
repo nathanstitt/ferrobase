@@ -4,13 +4,14 @@
 use std::collections::BTreeMap;
 
 use anyhow::Context as _;
-use ferrobase_config::{KeySpec, Layers, Place, Registry};
+use ferrobase_config::{KeySpec, Layers, Level, Place, Registry};
 use ferrobase_sync::limits::{CHANNEL_MESSAGE_BYTES, CHANNEL_PUBLISH_PER_SECOND, CHANNEL_QUEUE, MAX_CHANNELS};
 
 use crate::serve_settings::whole;
 
+/// A key of the org (plan 9-1, ruling 8): the limits of the channels of one app, as `sync.maxConnections`.
 const fn key(key: &'static str) -> KeySpec {
-    KeySpec { key, place: Place::Deployment, repeat: false }
+    KeySpec { key, place: Place::Deployment, repeat: false, level: Level::Org }
 }
 
 /// The four keys of channels, each a deployment value (env, flag or file).

@@ -4,6 +4,17 @@ use std::{path::Path, sync::Arc};
 
 use super::PUBLIC_URL;
 
+/// The layers of an org of a shard (plan 9-1, ruling 7): the public URL [`PUBLIC_URL`] in `set`, and the env file
+/// `<dir>/supervisor.env` (mode 0600) with the lines `env`. `dir` must be a private directory outside the app.
+pub fn org_layers(dir: &Path, env: &str) -> ferrobase::shard_settings::OrgLayers {
+    use std::os::unix::fs::PermissionsExt as _;
+    let file = dir.join("supervisor.env");
+    std::fs::write(&file, env).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let set = [("http.publicUrl".to_string(), PUBLIC_URL.to_string())].into_iter().collect();
+    ferrobase::shard_settings::OrgLayers::new(set, file)
+}
+
 /// The backup settings with the default directory of `data` (`Settings::default` has no data directory to resolve).
 pub fn backup_in(data: &Path) -> ferrobase::backup_settings::BackupSettings {
     ferrobase::backup_settings::BackupSettings {

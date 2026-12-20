@@ -22,7 +22,11 @@ use std::task::Poll;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::Request;
-use common::{PUBLIC_URL, copy_dir, example_copy, in_process::backup_in, private_dir, token_for};
+use common::{
+    copy_dir, example_copy,
+    in_process::{backup_in, org_layers},
+    private_dir, token_for,
+};
 use ferrobase::{AuthServe, Embedding, Instance, InstanceSpec, Settings};
 use ferrobase_js::EngineCounts;
 use ferrobase_sync::test_support::{Client, HANG_GUARD, test_id};
@@ -111,9 +115,8 @@ async fn open() -> App {
     let env = data.path().join(".env");
     std::fs::write(&env, "FERROBASE_PKG_FBTEST_TOKEN=t1\n").unwrap();
     std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let flags = vec![("http.publicUrl".to_string(), PUBLIC_URL.to_string())];
-    let settings =
-        Settings { auth: ferrobase::AuthStart { flags, ..Default::default() }, backup: backup_in(data.path()), ..Settings::default() };
+    // The public URL comes from the `set` of the supervisor (plan 9-1, ruling 7).
+    let settings = Settings { backup: backup_in(data.path()), ..Settings::default() };
     let spec = InstanceSpec {
         app_dir: app.path(),
         data: data.path(),
@@ -122,7 +125,7 @@ async fn open() -> App {
         settings,
         auth: AuthServe::product(),
         engine_counts: EngineCounts::new(),
-        embedding: Embedding::Supervised { org: "acme".to_string() },
+        embedding: Embedding::Supervised { org: "acme".to_string(), layers: org_layers(data.path(), "") },
     };
     let instance = tokio::time::timeout(HANG_GUARD, Instance::open(spec)).await.expect("the open ends").unwrap().instance;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

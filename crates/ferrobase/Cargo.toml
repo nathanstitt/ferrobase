@@ -86,6 +86,11 @@ required-features = ["test-support"]
 name = "rust_handles"
 required-features = ["test-support"]
 
+# It runs `ferrobase-test instance-open` and reads the sizes of an instance (`Instance::sizes_for_tests`).
+[[test]]
+name = "shard_settings"
+required-features = ["test-support"]
+
 [dependencies]
 tracing.workspace = true
 # `json`: `serve --log-format json` (spec 12.2 item 7).

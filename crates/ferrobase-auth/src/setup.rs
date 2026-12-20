@@ -108,7 +108,8 @@ impl SetupSlot {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|held| bool::from(held.hash.ct_eq(&given)))
     }
 
-    fn clear(&self) {
+    /// Removes the setup token: no token matches from then on, and no line is printed.
+    pub(crate) fn clear(&self) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }

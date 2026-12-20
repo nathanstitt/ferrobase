@@ -70,6 +70,7 @@ pub mod seed_snapshot;
 pub mod serve_settings;
 mod server_code_settings;
 pub mod server_ops;
+pub mod shard_settings;
 mod static_files;
 pub mod store_service;
 #[cfg(feature = "test-support")]
@@ -190,11 +191,14 @@ pub struct StorageSettings {
     /// `Options::wal_ceiling`: the size of the WAL file above which the writer stops the reads that run. The default
     /// is [`ferrobase_data::DEFAULT_WAL_CEILING`].
     pub wal_ceiling: u64,
+    /// `Options::readers`: the database readers of the open and the most idle ones (`storage.readers`,
+    /// `storage.maxIdleReaders`; plan 9-1, ruling 11).
+    pub readers: ferrobase_data::Readers,
 }
 
 impl Default for StorageSettings {
     fn default() -> Self {
-        StorageSettings { wal_ceiling: ferrobase_data::DEFAULT_WAL_CEILING }
+        StorageSettings { wal_ceiling: ferrobase_data::DEFAULT_WAL_CEILING, readers: ferrobase_data::Readers::default() }
     }
 }
 
@@ -1334,10 +1338,14 @@ struct StartParts {
     auth_timer: Arc<dyn Timer>,
     /// The engine counts of the start: each pool of the start gets them.
     counts: Arc<ferrobase_js::EngineCounts>,
+    /// The keys that an admin write must not change in an org of a shard (`Auth::supervise`, plan 9-1, ruling 3).
+    /// `None` for a standalone start.
+    held: Option<std::collections::BTreeSet<String>>,
 }
 
 /// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users. With no
-/// `port` (a supervised instance), it binds no socket: `tls.mode` on or a bind in `listeners.bind` refuses the start.
+/// `port` (a supervised instance), it binds no socket: `tls.mode` on or a bind in `listeners.bind` (which only the
+/// supervisor can give) refuses the start.
 async fn start(
     app_dir: &Path,
     data: &Path,
@@ -1347,7 +1355,7 @@ async fn start(
     mut settings: Settings,
     parts: StartParts,
 ) -> anyhow::Result<Started> {
-    let StartParts { auth_timer, counts } = parts;
+    let StartParts { auth_timer, counts, held } = parts;
     let timer = hook_timer(&settings);
     // The one convert service of the process; a worker is this binary again (`convert-worker`). Each backend, each live
     // operation and the test route share it. No other path starts one.
@@ -1421,13 +1429,15 @@ async fn start(
     // The checks of the binds run here, before the database opens and before a migration runs; the sockets bind after the
     // backend is open, when the state of each package is known.
     let requested_binds = listener_settings::resolve(&package_layers, &registry)?;
-    // A supervised instance binds no TCP or TLS socket (ruling 20 of plan 9-1); the listeners of a shard come later.
+    // A supervised instance binds no TCP or TLS socket (ruling 20 of plan 9-1). `tls.*` and `listeners.bind` are keys of
+    // the shard: a file of the org that names one was refused with `shard_level_key`, so a value here is one that the
+    // supervisor gave, which it must not.
     if port.is_none() {
         if settings.tls.on() {
-            bail!("listener_in_shard: tls.mode is on, and a supervised instance starts no TLS service; set tls.mode off");
+            bail!("invalid_config: the supervisor gives tls.mode on, and an org of a shard starts no TLS service");
         }
         if let Some(bind) = requested_binds.first() {
-            bail!("listener_in_shard: listeners.bind binds {}, and a supervised instance binds no socket", bind.full());
+            bail!("invalid_config: the supervisor gives listeners.bind {}, and an org of a shard binds no socket", bind.full());
         }
     }
     // No conflict with the HTTP port of a supervised instance: it has none, and 0 is a free port.
@@ -1632,6 +1642,11 @@ async fn start(
         pre_migration.as_ref(),
     )
     .map_err(StartFailure::into_error)?;
+    // Before the control socket binds and before the router serves: no admin write of an org of a shard changes a key of
+    // the shard or of its supervisor, and no setup token exists (plan 9-1, ruling 3).
+    if let Some(held) = held {
+        auth.supervise(held);
+    }
     // The client of this start was built with the schema version of the migration files of the app (ruling 22); the hub
     // gives the one of the ledger. After the migrations they are one value; a difference (a ledger with rows of another
     // set) would refuse each client of this build with 4005, so the start stops (review of Task 9, I3).

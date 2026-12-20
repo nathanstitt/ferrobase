@@ -48,11 +48,28 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 
+/// The readers that the open makes, by default ([`Readers::open`]).
 const READERS: usize = 4;
 
-/// The most idle readers that the pool keeps. A read when the pool is empty opens one more reader; when
-/// it ends and the pool holds this many already, the reader is closed.
+/// The most idle readers that the pool keeps, by default ([`Readers::max_idle`]). A read when the pool is empty opens
+/// one more reader; when it ends and the pool holds this many already, the reader is closed.
 const MAX_IDLE_READERS: usize = 8;
+
+/// The sizes of the pool of readers (plan 9-1, ruling 11): an org of a shard has a small one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Readers {
+    /// The readers that the open makes (4 by default).
+    pub open: usize,
+    /// The most idle readers that the pool keeps (8 by default). A read when the pool is empty opens one more reader;
+    /// when it ends and the pool holds this many already, the reader is closed.
+    pub max_idle: usize,
+}
+
+impl Default for Readers {
+    fn default() -> Self {
+        Readers { open: READERS, max_idle: MAX_IDLE_READERS }
+    }
+}
 
 /// The most rows of a snapshot (the default of [`RowLimits::snapshot_rows`]): `Database::query` and
 /// `Database::query_ordered` refuse a larger result,
@@ -260,6 +277,8 @@ pub struct Options {
     /// The size of the WAL file above which the writer stops the reads that run ([`DEFAULT_WAL_CEILING`]; spec
     /// section 8.10). It is also SQLite's `journal_size_limit`.
     pub wal_ceiling: u64,
+    /// The sizes of the pool of readers ([`Readers::default`]: 4 at the open, 8 idle at most).
+    pub readers: Readers,
     /// The most rows of a snapshot and the most entries of a delta ([`RowLimits::default`]).
     pub row_limits: RowLimits,
     /// The time limits of the hooks of a session and the hook depth ([`HookLimits::default`]).
@@ -404,6 +423,7 @@ impl Default for Options {
             clock: Arc::new(SystemClock),
             durability: Durability::Normal,
             wal_ceiling: DEFAULT_WAL_CEILING,
+            readers: Readers::default(),
             row_limits: RowLimits::default(),
             on_user_changes: Box::new(|_| {}),
             packages: None,
@@ -3661,6 +3681,8 @@ pub struct Database {
     /// The id of the writer thread: a call of the writer from it would wait for itself.
     writer_thread_id: std::thread::ThreadId,
     readers: Mutex<Vec<Reader>>,
+    /// The sizes of the pool of readers (`Options::readers`).
+    reader_sizes: Readers,
     /// The guard of the auth tables, once the auth crate gave it: each reader gets it before its next use.
     guard: OnceLock<AuthGuard>,
     /// Set by [`Database::user_changes_again`]; the writer reads it at its next write path.
@@ -4157,6 +4179,7 @@ fn writer_loop(
         clock,
         durability: _,
         wal_ceiling: _,
+        readers: _,
         row_limits: _,
         hook_limits,
         hook_timer,
@@ -4175,6 +4198,7 @@ fn writer_loop(
             clock,
             durability: _,
             wal_ceiling: _,
+            readers: _,
             row_limits: _,
             hook_limits,
             hook_timer,
@@ -5845,7 +5869,7 @@ impl Database {
         let served =
             Arc::new(Served { current: RwLock::new((schema, options.packages.clone())), stamp: std::sync::atomic::AtomicU64::new(0) });
         let writer_served = served.clone();
-        let (durability, wal_ceiling, rows) = (options.durability, options.wal_ceiling, options.row_limits);
+        let (durability, wal_ceiling, rows, reader_sizes) = (options.durability, options.wal_ceiling, options.row_limits, options.readers);
         let again = Arc::new(AtomicBool::new(false));
         let writer_again = again.clone();
         let (timer, limits, clock) = (options.hook_timer.clone(), options.hook_limits, options.clock.clone());
@@ -5929,7 +5953,7 @@ impl Database {
             .map_err(OpenError::Spawn)?;
         let writer_thread_id = writer_thread.thread().id();
         ready_rx.recv().map_err(|_| OpenError::WriterStopped)??;
-        let readers = (0..READERS).map(|_| open_reader(dir)).collect::<Result<Vec<_>, _>>()?;
+        let readers = (0..reader_sizes.open).map(|_| open_reader(dir)).collect::<Result<Vec<_>, _>>()?;
         Ok(Database {
             dir: dir.to_path_buf(),
             served,
@@ -5937,6 +5961,7 @@ impl Database {
             writer_thread_id,
             writer_thread: Mutex::new(Some(writer_thread)),
             readers: Mutex::new(readers),
+            reader_sizes,
             guard: OnceLock::new(),
             again,
             use_state: Mutex::default(),
@@ -5968,6 +5993,19 @@ impl Database {
     #[must_use]
     pub fn read_only(&self) -> crate::ReadOnly {
         self.read_only.clone()
+    }
+
+    /// The sizes of the pool of readers of this database (`Options::readers`).
+    #[must_use]
+    pub fn readers(&self) -> Readers {
+        self.reader_sizes
+    }
+
+    /// The readers that the pool holds idle now.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn idle_readers_for_tests(&self) -> usize {
+        self.readers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
     }
 
     /// Turns the read-only mode on, in two steps (`crate::read_only`). First no job run or scheduled fire starts, and the
@@ -6958,7 +6996,7 @@ impl Database {
         }
         let mut readers = self.readers.lock().map_err(storage)?;
         // A burst opens readers beyond the bound; they close here, so the pool does not keep them.
-        if readers.len() < MAX_IDLE_READERS {
+        if readers.len() < self.reader_sizes.max_idle {
             readers.push(reader);
         }
         drop(readers);
@@ -8517,6 +8555,34 @@ mod tests {
         let idle = db.readers.lock().unwrap().len();
         assert!((1..=MAX_IDLE_READERS).contains(&idle), "{idle} idle readers");
         assert_eq!(db.seq().unwrap(), 0, "a kept reader still works");
+    }
+
+    /// Plan 9-1, ruling 11: `Options::readers` sizes the pool of readers. The open makes `open` readers, and after a
+    /// burst the pool keeps `max_idle` of them.
+    #[test]
+    fn the_readers_of_the_options_size_the_pool() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const BURST: usize = 20;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
+        let readers = Readers { open: 3, max_idle: 5 };
+        let db = Database::open(dir.path(), schema, Options { readers, ..Options::default() }).unwrap();
+        assert_eq!(db.readers(), readers);
+        assert_eq!(db.readers.lock().unwrap().len(), 3, "the open makes `open` readers");
+        let all_open = std::sync::Barrier::new(BURST);
+        std::thread::scope(|scope| {
+            for _ in 0..BURST {
+                scope.spawn(|| {
+                    db.with_reader(|conn| {
+                        all_open.wait();
+                        read_seq(conn)
+                    })
+                    .unwrap()
+                });
+            }
+        });
+        assert_eq!(db.readers.lock().unwrap().len(), 5, "the pool keeps `max_idle` readers after the burst");
     }
 
     /// Review of Task 21, item 3: a writer thread that panicked makes `shutdown` fail with `WriterPanicked`, so a

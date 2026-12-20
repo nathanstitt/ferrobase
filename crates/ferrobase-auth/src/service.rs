@@ -324,6 +324,9 @@ pub struct Auth {
     secrets: Secrets,
     /// The ops of another part of the server, set once at its start (1e-6 ruling 21).
     extra_ops: std::sync::OnceLock<Arc<dyn crate::control::ExtraOps>>,
+    /// The keys that an admin write must not change, set once when the service is the auth of an org of a shard
+    /// ([`Auth::supervise`]). Empty when unset.
+    held_keys: std::sync::OnceLock<BTreeSet<String>>,
     data: PathBuf,
     /// The client of the provider requests (spec 20.3), made at its first use: a command of the CLI that reaches no
     /// provider makes no TLS client. A test sets one that also reaches the test provider.
@@ -532,6 +535,7 @@ impl Auth {
             outbox: Arc::default(),
             secrets,
             extra_ops: std::sync::OnceLock::new(),
+            held_keys: std::sync::OnceLock::new(),
             data,
             provider_http: Mutex::default(),
             #[cfg(feature = "test-support")]
@@ -732,6 +736,37 @@ impl Auth {
     /// The extra ops, if a hook was set.
     pub(crate) fn extra_ops(&self) -> Option<&Arc<dyn crate::control::ExtraOps>> {
         self.extra_ops.get()
+    }
+
+    /// Makes the service the auth of an org of a shard (plan 9-1, ruling 3), once (a second call is ignored and gives
+    /// false). An admin write of a key of `held` (a key of the shard, or a key that the supervisor set) is refused with
+    /// `shard_level_key` from then on, and the setup token of this start goes: the supervisor makes the first superuser
+    /// through the control socket, so no token is printed and R21 takes none.
+    pub fn supervise(&self, held: BTreeSet<String>) -> bool {
+        let first = self.held_keys.set(held).is_ok();
+        if first {
+            self.setup.clear();
+        }
+        first
+    }
+
+    /// Refuses an admin write of `key` when the service holds it ([`Auth::supervise`]).
+    ///
+    /// # Errors
+    ///
+    /// `shard_level_key` (403), with the key.
+    pub(crate) fn refuse_held_key(&self, key: &str) -> AuthResult<()> {
+        if self.held_keys.get().is_some_and(|held| held.contains(key)) {
+            return Err(AuthError::new(
+                "shard_level_key",
+                403,
+                format!(
+                    "the key {} is a key of the shard or of the supervisor of this org: an admin of the org cannot change it",
+                    ferrobase_config::shown_key(key)
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// The gate of the tests inside `control::dispatch`, if one is set.

@@ -39,8 +39,11 @@ fn x1_show_prints_each_key_with_its_source() {
     assert!(stdout.contains("http.port = 8080  # the default"), "{stdout}");
     assert!(stdout.contains("serverCode.writeRuntimes = <derived: "), "{stdout}");
     // 4d added seed.clock, seed.env and seed.limitMs; 4g added packages.npmRegistry, npmScopes and maxUnpackedMb; 2d-1 added
-    // rpc.maxInFlight; 2d-2 added the four keys channels.*; 2d-4 added the six convert.* keys.
-    assert_eq!(stdout.lines().filter(|line| line.contains(" = ")).count(), 157);
+    // rpc.maxInFlight; 2d-2 added the four keys channels.*; 2d-4 added the six convert.* keys; 9-1 added storage.readers,
+    // storage.maxIdleReaders and the 9 keys shard.*.
+    assert_eq!(stdout.lines().filter(|line| line.contains(" = ")).count(), 168);
+    assert!(stdout.lines().any(|line| line == "storage.readers = 4  # the default"), "{stdout}");
+    assert!(stdout.lines().any(|line| line == "shard.org.readers = 2  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "rpc.maxInFlight = 16  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "packages.npmRegistry = \"https://registry.npmjs.org/\"  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "packages.maxUnpackedMb = 256  # the default"), "{stdout}");

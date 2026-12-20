@@ -4,18 +4,18 @@
 use std::time::Duration;
 
 use anyhow::anyhow;
-use ferrobase_config::{KeySpec, Layers, Place, Raw, Registry, Source};
+use ferrobase_config::{KeySpec, Layers, Level, Place, Raw, Registry, Source};
 use ferrobase_data::seed::SeedStart;
 use ferrobase_js::seed::SeedEnv;
 
 use crate::serve_settings::scalar;
 
 /// The keys `seed.clock`, `seed.env` and `seed.limitMs` (rulings 13, 18, 46). `serve_settings::registry()` and
-/// `dev_registry()` add them.
+/// `dev_registry()` add them. Each is a key of the org.
 pub const KEYS: &[KeySpec] = &[
-    KeySpec { key: "seed.clock", place: Place::Start, repeat: false },
-    KeySpec { key: "seed.env", place: Place::Start, repeat: false },
-    KeySpec { key: "seed.limitMs", place: Place::Start, repeat: false },
+    KeySpec { key: "seed.clock", place: Place::Start, repeat: false, level: Level::Org },
+    KeySpec { key: "seed.env", place: Place::Start, repeat: false, level: Level::Org },
+    KeySpec { key: "seed.limitMs", place: Place::Start, repeat: false, level: Level::Org },
 ];
 
 /// The default call limit and turn limit of a seed, in ms (ruling 46).

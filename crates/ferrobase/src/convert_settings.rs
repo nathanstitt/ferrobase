@@ -4,20 +4,21 @@
 use std::time::Duration;
 
 use anyhow::Context as _;
-use ferrobase_config::{KeySpec, Layers, Place, Registry};
+use ferrobase_config::{KeySpec, Layers, Level, Place, Registry};
 use ferrobase_convert::service::{Convert, ConvertSettings, WorkerCommand};
 
 use crate::serve_settings::{boolean, whole};
 
 /// `convert.workers`, `convert.waitMs`, `convert.memoryMb`, `convert.cpuMs`, `convert.timeoutMs`,
-/// `convert.requireLandlock`.
+/// `convert.requireLandlock`. Each is a key of the shard: the process has one convert service, and its places, limits
+/// and sandbox are the same for each org.
 pub(crate) const KEYS: [KeySpec; 6] = [
-    KeySpec { key: "convert.workers", place: Place::Deployment, repeat: false },
-    KeySpec { key: "convert.waitMs", place: Place::Deployment, repeat: false },
-    KeySpec { key: "convert.memoryMb", place: Place::Deployment, repeat: false },
-    KeySpec { key: "convert.cpuMs", place: Place::Deployment, repeat: false },
-    KeySpec { key: "convert.timeoutMs", place: Place::Deployment, repeat: false },
-    KeySpec { key: "convert.requireLandlock", place: Place::Deployment, repeat: false },
+    KeySpec { key: "convert.workers", place: Place::Deployment, repeat: false, level: Level::Shard },
+    KeySpec { key: "convert.waitMs", place: Place::Deployment, repeat: false, level: Level::Shard },
+    KeySpec { key: "convert.memoryMb", place: Place::Deployment, repeat: false, level: Level::Shard },
+    KeySpec { key: "convert.cpuMs", place: Place::Deployment, repeat: false, level: Level::Shard },
+    KeySpec { key: "convert.timeoutMs", place: Place::Deployment, repeat: false, level: Level::Shard },
+    KeySpec { key: "convert.requireLandlock", place: Place::Deployment, repeat: false, level: Level::Shard },
 ];
 
 /// The flag of each key of [`KEYS`].
