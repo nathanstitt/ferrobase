@@ -2,6 +2,7 @@ import { hooks, jobs, kv, log, reject } from 'ferrobase:server'
 import { and, eq } from '@ferrobase/client/filter'
 import { fields } from './ferrobase-fields'
 import './routes'
+import './hello-listener'
 
 const author = fields['notes/authors']
 const note = fields['notes/notes']

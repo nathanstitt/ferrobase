@@ -8,6 +8,11 @@ import { createInterface } from 'node:readline'
 export interface TestServer {
     /** The base URL of the server, `http://127.0.0.1:<port>`. */
     readonly url: string
+    /**
+     * The JS listeners of the app, by full name (`notes.hello`): `test-server` binds each one on `127.0.0.1` with a free
+     * port, plain (no TLS). A test connects with `node:net`: `net.connect(server.listeners['notes.hello'])`.
+     */
+    readonly listeners: Readonly<Record<string, ListenerAddress>>
     /** `fetch` of `path` against `url`. */
     fetch(path: string, init?: RequestInit): Promise<Response>
     readonly jobs: {
@@ -39,6 +44,12 @@ export interface TestServer {
     stop(): Promise<void>
 }
 
+/** The address of a JS listener of a `TestServer`. */
+export interface ListenerAddress {
+    readonly host: string
+    readonly port: number
+}
+
 /** A user that `TestServer.signIn` made. */
 export interface SignedIn {
     readonly id: string
@@ -68,8 +79,43 @@ function isReady(event: unknown): event is { event: 'ready'; url: string } {
     return typeof event === 'object' && event !== null && 'event' in event && event.event === 'ready' && 'url' in event && typeof event.url === 'string'
 }
 
-/** The child: its url, once it printed the ready line. A child that exits before it rejects with what it wrote to stderr. */
-function launch(binary: string, args: string[]): Promise<{ child: ChildProcess; url: string; exited: Promise<Exit>; stderr: () => string }> {
+/** The host of each JS listener of `test-server`: it binds each one on the IPv4 loopback address. */
+const LISTENER_HOST = '127.0.0.1'
+
+/**
+ * The JS listeners of a ready line (`"listeners": {"<package>.<name>": port}`), each on `LISTENER_HOST`; an empty map
+ * when the line has none. A value that is not a map of names to ports throws: the harness does not guess a port.
+ */
+function listenersOf(event: object): Record<string, ListenerAddress> {
+    if (!('listeners' in event) || event.listeners === undefined) return {}
+    const given = event.listeners
+    if (typeof given !== 'object' || given === null || Array.isArray(given)) {
+        throw new Error(`the ready line has listeners that are not a map: ${JSON.stringify(given)}`)
+    }
+    const listeners: Record<string, ListenerAddress> = {}
+    for (const [name, port] of Object.entries(given)) {
+        if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+            throw new Error(`the ready line has listeners with no port for ${name}: ${JSON.stringify(port)}`)
+        }
+        listeners[name] = { host: LISTENER_HOST, port }
+    }
+    return listeners
+}
+
+/** What `launch` gives once the child printed its ready line. */
+interface Launched {
+    child: ChildProcess
+    url: string
+    listeners: Record<string, ListenerAddress>
+    exited: Promise<Exit>
+    stderr: () => string
+}
+
+/**
+ * The child, once it printed the ready line. A child that exits before it rejects with what it wrote to stderr; a ready
+ * line with bad listeners rejects, and the child gets SIGTERM.
+ */
+function launch(binary: string, args: string[]): Promise<Launched> {
     const child = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'] })
     running.add(child)
     const exited = new Promise<Exit>((resolveExit) => {
@@ -101,7 +147,16 @@ function launch(binary: string, args: string[]): Promise<{ child: ChildProcess; 
             } catch {
                 return
             }
-            if (isReady(event)) resolveStart({ child, url: event.url, exited, stderr: () => stderr })
+            if (!isReady(event)) return
+            let listeners: Record<string, ListenerAddress>
+            try {
+                listeners = listenersOf(event)
+            } catch (error) {
+                child.kill('SIGTERM')
+                rejectStart(error)
+                return
+            }
+            resolveStart({ child, url: event.url, listeners, exited, stderr: () => stderr })
         })
     })
 }
@@ -149,9 +204,10 @@ export async function startServer(options: { app: string; prebuilt?: string; env
     const args = ['test-server', '--app', options.app]
     if (options.prebuilt !== undefined) args.push('--prebuilt', options.prebuilt)
     if (options.env !== undefined) args.push('--env', options.env)
-    const { child, url, exited, stderr } = await launch(binary, args)
+    const { child, url, listeners, exited, stderr } = await launch(binary, args)
     return {
         url,
+        listeners,
         fetch: (path, init) => fetch(new URL(path, url), init),
         jobs: {
             async idle() {

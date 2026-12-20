@@ -145,6 +145,9 @@ impl Session<'_> {
 
     /// The next frame in the form that the last call gave.
     async fn read_frame(&mut self) -> Result<HeldFrame, End> {
+        // After the end of the last call: the idle limit runs from a time before this line, so a test that moves the clock
+        // after it knows that the move counts (plan 3c-2, T13). No byte of a frame is in it.
+        tracing::trace!(listener = %self.info.listener, connection = %self.info.connection, "a framed connection waits for a frame");
         loop {
             match self.framer.next_frame() {
                 FrameEvent::Frame(frame) => {

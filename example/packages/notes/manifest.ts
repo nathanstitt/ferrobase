@@ -6,6 +6,8 @@ export default defineManifest({
     description: 'Notes, tags and authors of the example app',
     peerVersions: { ferrobase: '>=0.0.1 <1' },
     server: 'server/index.ts',
+    // The listener `notes.hello` (`server/hello-listener.ts`).
+    capabilities: { listen: ['hello'] },
     config: {
         host: { type: 'string', description: 'The host that the help names' },
         hideTips: { type: 'bool', default: false, description: 'Hide the tips topic' },

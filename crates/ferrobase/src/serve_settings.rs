@@ -106,10 +106,14 @@ pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registr
 /// # Errors
 /// As [`registry`].
 pub fn dev_registry() -> Result<Registry, ConfigError> {
-    // `listeners.bind` is a key of `dev` too (plan 4b, ruling 24): `dev` binds the listeners of its active Rust packages.
-    // `dev --seed` and `ferrobase seed` read the keys `seed.*` (plan 4d, rulings 13, 18, 46).
+    // `listeners.bind` and the limits `listeners.*` are keys of `dev` too (plan 4b, ruling 24; plan 3c-2, ruling 4): `dev`
+    // binds the listeners of its active Rust packages and of its bundle. `dev --seed` and `ferrobase seed` read the keys
+    // `seed.*` (plan 4d, rulings 13, 18, 46).
     let mut registry = Registry::new(
-        AuthSettings::key_specs().chain(listener_settings::KEYS.iter().copied()).chain(crate::seed_settings::KEYS.iter().copied()),
+        AuthSettings::key_specs()
+            .chain(listener_settings::KEYS.iter().copied())
+            .chain(listener_settings::LIMIT_KEYS.iter().copied())
+            .chain(crate::seed_settings::KEYS.iter().copied()),
     )?;
     registry.allow_env_family(PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX);
     registry.allow_env_name(BACKUP_KEY_ENV);
@@ -127,8 +131,6 @@ pub fn dev_registry() -> Result<Registry, ConfigError> {
             .chain(crate::npm_settings::KEYS)
             .chain(&crate::channel_settings::KEYS)
             .chain(&crate::convert_settings::KEYS)
-            // `dev` binds no JS listener yet (plan 3c-2, Task 8), so it does not read their limits.
-            .chain(listener_settings::LIMIT_KEYS)
             .map(|spec| spec.key),
     );
     Ok(registry)

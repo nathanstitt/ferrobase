@@ -435,6 +435,10 @@ pub(crate) struct Backend {
     /// The Rust packages that run on this backend. `None` from [`finish_backend`]: `dev` starts them after the backend
     /// (they start asynchronously), and its stop ends them before the pool, the jobs and the database. `serve` keeps its own.
     pub rust: Option<RustRunning>,
+    /// The JS listeners that run on this backend (plan 3c-2, Task 8). `None` from [`finish_backend`]: `dev` starts them
+    /// with its Rust packages, on the pool of this backend, and its stop ends them before the Rust packages, the pool and
+    /// the database. `serve` keeps its own.
+    pub js_listeners: Option<crate::listener_service::JsListeners>,
     /// The functions of the Rust packages that a client calls over the socket. The call service of the hub reads this table;
     /// the start of the Rust packages (of `serve` and of `dev`) fills it. It is a field of the backend, so a new backend of
     /// `dev` starts with no function of the old one.
@@ -514,11 +518,17 @@ impl Backend {
     pub(crate) async fn stop_until(self, stop: Stop, limit: impl Future<Output = ()>) -> Result<(), StopError> {
         tokio::pin!(limit);
         let (code, reason) = stop.close();
-        let Backend { hub, database, pool, jobs, cron, auth, files, mail, push, rust, .. } = self;
+        let Backend { hub, database, pool, jobs, cron, auth, files, mail, push, rust, js_listeners, .. } = self;
         tokio::select! {
             biased;
             () = hub.close_all(code, reason) => {}
             () = &mut limit => return Err(StopError::Sockets),
+        }
+        // The JS listeners (spec 8.9): each connection gets the close reply, and a call in flight is cut at the grace time
+        // of the listen layer, which bounds the wait. They use the pool and the database, so they end before both, as in
+        // `serve`.
+        if let Some(js_listeners) = js_listeners {
+            js_listeners.stop().await;
         }
         // The services of the Rust packages use the database and the pool: they end before both.
         if let Some(rust) = rust {
@@ -1015,6 +1025,7 @@ pub(crate) fn finish_backend(
                 push,
                 convert: convert.clone(),
                 rust: None,
+                js_listeners: None,
                 rust_functions,
                 rust_channels,
                 commit,

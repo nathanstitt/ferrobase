@@ -964,7 +964,8 @@ pub struct DevSession {
     /// The layers of the start (the flags, the env, the file): each backend start resolves the settings of the packages
     /// from them again, so a package or a setting key that the session adds gets its value and its checks.
     package_layers: ferrobase_config::Layers,
-    /// The sockets of the listeners of the Rust packages (`listeners.bind`): kept across the restarts of the backend.
+    /// The sockets of the listeners of the Rust packages (`listeners.bind`) and of the JS listeners (a value, or the
+    /// default of plan 3c-2, ruling 5): kept across the restarts of the backend.
     listeners: Arc<Mutex<crate::listener_settings::KeptListeners>>,
     /// The secret keys of the packages that the auth service of the start knows. Auth keeps no later key, so a change of
     /// this set needs a restart of dev.
@@ -1128,12 +1129,34 @@ async fn start_rust(
     backend: &mut Backend,
     layers: &ferrobase_config::Layers,
     listeners: &Mutex<crate::listener_settings::KeptListeners>,
+    limits: &crate::listener_settings::ListenerSettings,
 ) -> anyhow::Result<()> {
     let mut registry = crate::serve_settings::dev_registry()?;
     crate::package_settings::resolve_package_settings(&inputs.app, layers, &mut registry)?;
     let states = crate::rust_runtime::package_states(&inputs.app, layers, &registry, &backend.auth)?;
-    // The lock is not held across an `await`: the sockets are clones, taken here.
-    let sockets = listeners.lock().unwrap_or_else(PoisonError::into_inner).sockets(&inputs.app, &states)?;
+    // The JS listeners of the bundle of this backend (plan 3c-2, ruling 5): each one that no value names has a default
+    // socket. The lock is not held across an `await`: the sockets are clones, taken here.
+    let defined = backend.pool.registrations().listeners.clone();
+    let (sockets, js_sockets) = listeners.lock().unwrap_or_else(PoisonError::into_inner).sockets(&inputs.app, &states, &defined)?;
+    let throttle = Arc::new(crate::listen_throttle::AuthConnThrottle::new(backend.auth.throttle().clone()));
+    // A change of the code starts a new backend, so the service has the one pool of this backend; the stop of the backend
+    // stops it first, which closes each connection of the old code with its close reply (spec 8.9, 8.13). The time limits
+    // run on the system clock (ruling 17). Before the Rust packages, as in `serve`: a package that fails to start stops
+    // the backend, and so the listeners.
+    let listener_auth = Arc::new(crate::listener_service::AuthListenerAuth::new(
+        Arc::new(ferrobase_auth::AuthAuthenticator::new(backend.auth.clone())),
+        backend.auth.throttle().clone(),
+    ));
+    let js_listeners = crate::listener_service::JsListeners::start(
+        js_sockets,
+        crate::listener_service::CodeSource::pool(&backend.pool),
+        listener_auth,
+        throttle.clone(),
+        limits,
+        Arc::new(ferrobase_data::SystemClock),
+    )
+    .map_err(|error| anyhow::anyhow!("listener_bind: the JS listeners cannot serve their sockets: {error}"))?;
+    backend.js_listeners = Some(js_listeners);
     let pool = Arc::downgrade(&backend.pool);
     let code_pool = pool.clone();
     let running = crate::rust_runtime::start_rust_packages(crate::rust_runtime::RustStart {
@@ -1153,7 +1176,7 @@ async fn start_rust(
         // `dev` has no TLS service (ruling 22): `KeptListeners` binds each listener with a TLS mode in the `/plain` form.
         tls: None,
         push: Some(backend.push.clone() as Arc<dyn ferrobase_js::push::AppPush>),
-        throttle: Arc::new(crate::listen_throttle::AuthConnThrottle::new(backend.auth.throttle().clone())),
+        throttle,
         functions: backend.rust_functions.clone(),
         channels: backend.rust_channels.clone(),
         publisher: backend.channels.clone(),
@@ -1408,6 +1431,10 @@ impl DevSession {
             BackendInputs::load(&app, &auth_inputs.settings.manager_roles, rust, Arc::default(), &operator, Some(&data)).await?;
         crate::rust_runtime::check_paths(&loaded.app)?;
         let binds = crate::listener_settings::resolve(&package_layers, &registry)?;
+        // The limits of the JS listeners, from the layers as for `serve` (plan 3c-2, ruling 4): the pool takes
+        // `listeners.calls` at each start of the backend.
+        settings.server_code.listeners =
+            crate::listener_settings::ListenerSettings::resolve(&package_layers, &registry, settings.server_code.places())?;
         let kept_listeners = Arc::new(Mutex::new(crate::listener_settings::KeptListeners::new(binds, port)));
         kept_listeners.lock().unwrap_or_else(PoisonError::into_inner).check(&loaded.app)?;
         let package_settings = crate::package_settings::resolve_package_settings(&loaded.app, &package_layers, &mut registry)?;
@@ -1467,7 +1494,7 @@ impl DevSession {
             eprintln!("{line}");
         }
         // The packages start first: the op `package.list` of the control socket answers their states.
-        if let Err(error) = start_rust(&inputs, &mut backend, &package_layers, &kept_listeners).await {
+        if let Err(error) = start_rust(&inputs, &mut backend, &package_layers, &kept_listeners, &settings.server_code.listeners).await {
             let _ = backend.stop_until(Stop::Final, Limit::default().start()).await;
             return Err(error);
         }
@@ -1688,7 +1715,7 @@ impl DevSession {
         KeptCounts { site: self.shared.site.clone(), pages: self.kept_pages.clone(), engine: self.kept_engine.clone() }
     }
 
-    /// The kept sockets of the listeners of the Rust packages (their ports). A test hook.
+    /// The kept sockets of the listeners of the Rust packages and of the JS listeners (their ports). A test hook.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn listener_hook(&self) -> Arc<Mutex<crate::listener_settings::KeptListeners>> {
@@ -2776,7 +2803,8 @@ impl DevSession {
     /// The Rust packages start first: when one that is active does not start, the backend stops in order, the slot stays
     /// `None`, and the text of the failure is the error.
     async fn run_backend(&mut self, inputs: Arc<BackendInputs>, mut backend: Backend) -> Result<(), String> {
-        if let Err(error) = start_rust(&inputs, &mut backend, &self.package_layers, &self.listeners).await {
+        let limits = self.settings.server_code.listeners.clone();
+        if let Err(error) = start_rust(&inputs, &mut backend, &self.package_layers, &self.listeners, &limits).await {
             let message = format!("{error:#}");
             if let Err(stop) = backend.stop_until(Stop::Restart, self.limit()).await {
                 let message = format!("{message}; the backend did not stop: {stop}");

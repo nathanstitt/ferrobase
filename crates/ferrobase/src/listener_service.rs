@@ -50,6 +50,33 @@ use crate::routes_http::{recheck_of, route_identity};
 /// The handshake limit of a JS listener: no handshake runs in `TlsMode::Plain` (ruling 22).
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
+/// The pool of the current code, or `None` when the server stops.
+type CurrentPool = Arc<dyn Fn() -> Option<Arc<Pool>> + Send + Sync>;
+
+/// Where the service finds the code of a new connection: the pool of the current code, and the count of the swaps of the
+/// code (spec 8.9). `serve` reads its live generation, which an operation or a reload replaces; a backend of `dev` has
+/// one pool, and a change of the code starts a new backend with a new service, so it has no swaps.
+#[derive(Clone)]
+pub(crate) struct CodeSource {
+    pool: CurrentPool,
+    /// `None`: the code never changes under the service.
+    swaps: Option<watch::Receiver<u64>>,
+}
+
+impl CodeSource {
+    /// The live generation of `serve`: its watch of the replacements is the count of the swaps.
+    pub(crate) fn live(live: &Arc<Live>) -> CodeSource {
+        let weak = Arc::downgrade(live);
+        CodeSource { pool: Arc::new(move || weak.upgrade().map(|live| live.current().pool.clone())), swaps: Some(live.replaced()) }
+    }
+
+    /// One pool, which never swaps (a backend of `dev`). The service does not keep the pool alive.
+    pub(crate) fn pool(pool: &Arc<Pool>) -> CodeSource {
+        let weak = Arc::downgrade(pool);
+        CodeSource { pool: Arc::new(move || weak.upgrade()), swaps: None }
+    }
+}
+
 /// What the service and its handles share.
 struct Served {
     /// The one listener of all JS names, until the stop takes it; `None` when no JS name is bound.
@@ -137,23 +164,26 @@ impl Handler for ByName {
 impl JsListeners {
     /// Serves the sockets of each bound JS name of `sockets`: one mail-1a `Listener` in `TlsMode::Plain` (ruling 22) with
     /// the caps of `settings` for all names together (spec 8.10), the throttle `throttle` (class L), and the framed handler
-    /// of each name over the pool of `live`. `auth` checks the bearers of `ctx.authenticate`; the time limits of the
+    /// of each name over the pool of `code`. `auth` checks the bearers of `ctx.authenticate`; the time limits of the
     /// connections run on `clock`.
     ///
     /// # Errors
     /// A socket that the layer cannot use, or whose local address cannot be read (`ListenError::Socket`), or no Tokio
-    /// runtime.
+    /// runtime (`ListenError::Socket`).
     pub(crate) fn start(
         sockets: Vec<(ListenerEntry, Vec<TcpListener>)>,
-        live: Weak<Live>,
+        code: CodeSource,
         auth: Arc<dyn ListenerAuth>,
         throttle: Arc<dyn ConnThrottle>,
         settings: &ListenerSettings,
         clock: Arc<dyn Clock>,
     ) -> Result<JsListeners, ListenError> {
+        // The task of the swaps and the listener need a runtime; without one `spawn` panics (also with no bound name).
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| ListenError::Socket)?;
+        let CodeSource { pool, swaps } = code;
         let calls = Arc::new(LiveListenerCalls {
-            generations: Arc::new(Generations::new(live.clone())),
-            live,
+            generations: Arc::new(Generations::new(pool.clone())),
+            pool,
             auth,
             limit: settings.call_limit,
             wait: settings.wait,
@@ -205,12 +235,10 @@ impl JsListeners {
             Some(Listener::serve(all, TlsMode::Plain, None, limits, throttle, handler, stops)?)
         };
         // The swaps (spec 8.9, fact B5): the task ends when the live value drops (its watch ends), or at the stop.
-        let swaps = calls.live.upgrade().map(|live| {
-            let replaced = live.replaced();
-            let defined = defined_names(&live);
-            drop(live);
+        let swaps = swaps.and_then(|replaced| {
+            let defined = defined_names(&*(calls.pool)()?);
             let bound = framed.keys().cloned().collect();
-            tokio::spawn(watch_swaps(calls.live.clone(), replaced, calls.generations.clone(), bound, defined))
+            Some(runtime.spawn(watch_swaps(calls.pool.clone(), replaced, calls.generations.clone(), bound, defined)))
         });
         let served = Arc::new(Served { listener: Mutex::new(listener), framed, ended, calls });
         Ok(JsListeners { served, kind, swaps, _stop: stop })
@@ -246,9 +274,9 @@ impl JsListeners {
     }
 }
 
-/// The full names of the listeners that the current generation of `live` defines.
-fn defined_names(live: &Live) -> BTreeSet<String> {
-    live.current().pool.registrations().listeners.keys().cloned().collect()
+/// The full names of the listeners that the code of `pool` defines.
+fn defined_names(pool: &Pool) -> BTreeSet<String> {
+    pool.registrations().listeners.keys().cloned().collect()
 }
 
 /// The task of the swaps (spec 8.9, ruling 26, fact B5): after each replacement of the live generation, each connection
@@ -256,7 +284,7 @@ fn defined_names(live: &Live) -> BTreeSet<String> {
 /// generation drops gets one `warn` line `listener_not_defined`, and a listener that it adds and that has no socket one
 /// `warn` line `listener_not_bound`. `defined` is what the generation before defines. It ends when the live value drops.
 async fn watch_swaps(
-    live: Weak<Live>,
+    pool: CurrentPool,
     mut replaced: watch::Receiver<u64>,
     generations: Arc<Generations>,
     bound: BTreeSet<String>,
@@ -264,7 +292,7 @@ async fn watch_swaps(
 ) {
     while replaced.changed().await.is_ok() {
         generations.sweep();
-        let Some(now) = live.upgrade().map(|live| defined_names(&live)) else { return };
+        let Some(now) = pool().map(|pool| defined_names(&pool)) else { return };
         for name in bound.iter().filter(|name| defined.contains(*name) && !now.contains(*name)) {
             tracing::warn!(
                 event = "listener_not_defined",
@@ -289,7 +317,7 @@ async fn watch_swaps(
 /// generations does not do: its value stays `Swap` after a swap, so a connection of the new generation would read it and
 /// close.
 struct Generations {
-    live: Weak<Live>,
+    pool: CurrentPool,
     state: Mutex<GenerationState>,
 }
 
@@ -316,8 +344,8 @@ impl GenerationWatch {
 }
 
 impl Generations {
-    fn new(live: Weak<Live>) -> Generations {
-        Generations { live, state: Mutex::new(GenerationState::default()) }
+    fn new(pool: CurrentPool) -> Generations {
+        Generations { pool, state: Mutex::new(GenerationState::default()) }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, GenerationState> {
@@ -326,7 +354,7 @@ impl Generations {
 
     /// The current pool and the number of its code; `None` when the server stops.
     fn current(&self) -> Option<(Arc<Pool>, u64)> {
-        let pool = self.live.upgrade()?.current().pool.clone();
+        let pool = (self.pool)()?;
         let number = pool.generation().0;
         Some((pool, number))
     }
@@ -381,9 +409,9 @@ impl Generations {
     }
 }
 
-/// The bridge from the framed handler to the pool of the live generation (ruling 13).
+/// The bridge from the framed handler to the pool of the current code (ruling 13).
 pub struct LiveListenerCalls {
-    live: Weak<Live>,
+    pool: CurrentPool,
     /// The stop watch of each generation that a connection holds.
     generations: Arc<Generations>,
     auth: Arc<dyn ListenerAuth>,
@@ -397,7 +425,7 @@ pub struct LiveListenerCalls {
 
 impl ListenerCalls for LiveListenerCalls {
     fn connect(&self, info: &ConnInfo) -> Option<Box<dyn ListenerConnection>> {
-        let pool = self.live.upgrade()?.current().pool.clone();
+        let pool = (self.pool)()?;
         let (hold, entry) = pool.hold_listener(&info.listener)?;
         // After the hold: a swap after this point either is seen here or sends `Swap` on the watch.
         let stop = self.generations.watch(&pool, hold.generation());
@@ -607,10 +635,51 @@ impl ListenerProbe {
 #[cfg(test)]
 mod tests {
     //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time, no random input.
-    use ferrobase_js::{CallError, ListenerCallFailure};
-    use ferrobase_listen::framed::{CallFailure, CloseReason};
+    use std::net::{IpAddr, SocketAddr};
+    use std::sync::Arc;
 
-    use super::failure_of;
+    use ferrobase_js::listener_call::AuthFuture;
+    use ferrobase_js::{CallError, ListenerAuth, ListenerAuthError, ListenerCallFailure};
+    use ferrobase_listen::framed::{CallFailure, CloseReason};
+    use ferrobase_listen::{ConnThrottle, ListenError};
+    use zeroize::Zeroizing;
+
+    use super::{CodeSource, JsListeners, failure_of};
+    use crate::listener_settings::ListenerSettings;
+
+    struct NoAuth;
+
+    impl ListenerAuth for NoAuth {
+        fn authenticate(&self, _token: Zeroizing<String>, _peer: IpAddr) -> AuthFuture {
+            Box::pin(async { Err(ListenerAuthError::Invalid) })
+        }
+
+        fn refused(&self, _peer: IpAddr) {}
+    }
+
+    struct Admit;
+
+    impl ConnThrottle for Admit {
+        fn admit(&self, _peer: SocketAddr) -> bool {
+            true
+        }
+    }
+
+    fn start_with_no_socket() -> Result<JsListeners, ListenError> {
+        let code = CodeSource { pool: Arc::new(|| None), swaps: None };
+        let clock = Arc::new(ferrobase_data::SystemClock);
+        JsListeners::start(Vec::new(), code, Arc::new(NoAuth), Arc::new(Admit), &ListenerSettings::default(), clock)
+    }
+
+    /// The start needs a Tokio runtime also when no JS name is bound (its doc says so): outside one it is
+    /// `ListenError::Socket`, not a panic of `tokio::spawn`. The twin: in a runtime it starts.
+    #[test]
+    fn the_start_needs_a_runtime() {
+        assert!(matches!(start_with_no_socket(), Err(ListenError::Socket)), "no runtime: refused");
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let started = runtime.block_on(async { start_with_no_socket().map(drop) });
+        assert!(started.is_ok(), "in a runtime: {started:?}");
+    }
 
     /// Ruling 24: each failure of a listener call closes with its own reason.
     #[test]

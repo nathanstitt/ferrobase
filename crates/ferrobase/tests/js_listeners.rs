@@ -5,13 +5,18 @@
 //! of `tests/fixtures/listeners/swapped`.
 //!
 //! The servers are `ferrobase serve` (a process: its log is the whole stderr at `debug`) or `serve_until` in this
-//! process with the probe of the listener service (`TestSeams::listeners`: the auth throttle and the counts).
+//! process with the probe of the listener service (`TestSeams::listeners`: the auth throttle and the counts). Task 8
+//! adds `ferrobase test-server` (a process, spec 8.13: a free port for each JS listener, the shifted clock) and a `dev`
+//! session in this process (the harness of `tests/common/dev.rs`).
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time; the one time bound is `HANG_GUARD`, on a
 //! failure path. No random input. Each server and each listener binds `127.0.0.1:0`; the fixed port of a bind that must
 //! fail is never bound, since the start fails before it binds.
 #[allow(dead_code, reason = "this binary uses a part of the helpers")]
 mod common;
+#[path = "common/dev.rs"]
+#[allow(dead_code, reason = "this binary uses a part of the harness of the dev session")]
+mod dev;
 
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::net::IpAddr;
@@ -809,4 +814,217 @@ async fn an_added_listener_is_not_bound() {
     assert_eq!(third.line().await.as_deref(), Some("THIRD"), "the twin: after a restart the new listener is bound");
     let log = restarted.stop();
     assert!(events(&log, "listener_not_bound").is_empty());
+}
+
+/// The app of the fixture with the Rust package `fbtest` too.
+fn app_with_fbtest() -> tempfile::TempDir {
+    let app = app();
+    std::fs::write(app.path().join("package.json"), json!({"ferrobase": {"packages": ["fbtest"]}}).to_string()).unwrap();
+    app
+}
+
+/// `ferrobase test-server` of `app` with `more` arguments, the log `log`, and the token of `fbtest` (so that the package is
+/// active). Its stdin is a pipe that the test holds: the server stops at the end of its stdin.
+fn test_server_command(app: &Path, more: &[&str], log: &str) -> Command {
+    let mut command = ferrobase(&["test-server", "--app", app.to_str().unwrap()]);
+    command.args(more).env("RUST_LOG", log).env("FERROBASE_PKG_FBTEST_TOKEN", "t1").stdin(Stdio::piped());
+    command
+}
+
+/// The names of the listeners of a ready line, sorted.
+fn listener_names(ready: &Value) -> Vec<String> {
+    let mut names: Vec<String> = ready["listeners"].as_object().map(|listeners| listeners.keys().cloned().collect()).unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// T12 (plan 3c-2, ruling 5; spec 8.13): `test-server` with no `listeners.bind` binds each JS listener of the bundle on
+/// `127.0.0.1` with a free port, and its ready line has each one; the Rust listener `fbtest.greet` of an active package
+/// has no value, so it is not bound. The twin: with `--listen` it is bound, a `--listen` of a JS name wins over its
+/// default (no second bind), and a flag of a limit reaches the listeners (`--listeners-max-connections 1` refuses a
+/// second connection with no byte).
+#[test]
+fn test_server_binds_each_js_listener() {
+    let app = app_with_fbtest();
+    let server = Logged::start(test_server_command(app.path(), &[], "ferrobase=info"));
+    assert_eq!(listener_names(&server.ready), ["notes.hello", "notes.second"], "{}", server.ready);
+    let (hello, second) = (server.port(HELLO), server.port("notes.second"));
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut client = Client::connect(hello).await;
+        assert_eq!(client.line().await.as_deref(), Some("HELLO 127.0.0.1"));
+        let mut client = Client::connect(second).await;
+        assert_eq!(client.line().await.as_deref(), Some("SECOND"));
+    });
+    let log = server.stop();
+    assert_eq!(log.lines().filter(|line| line.contains("listener_bound")).count(), 2, "{log}");
+
+    let args = listen_args(&["fbtest.greet=127.0.0.1:0/plain", BIND_HELLO]);
+    let mut more = as_strs(&args);
+    more.extend(["--listeners-max-connections", "1"]);
+    let server = Logged::start(test_server_command(app.path(), &more, "ferrobase=info"));
+    assert_eq!(listener_names(&server.ready), ["fbtest.greet", "notes.hello", "notes.second"], "{}", server.ready);
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut greet = Client::connect(server.port("fbtest.greet")).await;
+        assert_eq!(greet.line().await.as_deref(), Some("hello"), "the Rust package serves its bound listener");
+        let mut client = Client::connect(server.port(HELLO)).await;
+        assert_eq!(client.line().await.as_deref(), Some("HELLO 127.0.0.1"));
+        refused(server.port("notes.second")).await;
+    });
+    let log = server.stop();
+    assert_eq!(log.lines().filter(|line| line.contains("listener_bound")).count(), 3, "one bind for each name: {log}");
+}
+
+/// Ruling 4 for `test-server`: a bad value of a flag of the listeners stops the start with its code and its key (a name
+/// that the bundle does not define, a limit out of range). The twin is the second server of T12.
+#[test]
+fn test_server_refuses_a_bad_listener_flag() {
+    let app = app();
+    for (args, wanted) in [
+        (vec!["--listen", "notes.nope=127.0.0.1:0/plain"], ["listener_unknown", "listeners.bind"]),
+        (vec!["--listeners-max-connections", "0"], ["listeners.maxConnections", "must be a whole number"]),
+    ] {
+        let output = exit_output(&mut test_server_command(app.path(), &args, "ferrobase=info"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}: {stderr}");
+        for text in wanted {
+            assert!(stderr.contains(text), "{args:?}: no {text}: {stderr}");
+        }
+    }
+}
+
+/// A server process whose stderr a thread sends line by line, with its ready line.
+struct Lines {
+    server: Server,
+    ready: Value,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl Lines {
+    fn start(mut command: Command) -> Lines {
+        let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        let (sent, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stderr.lines() {
+                let Ok(line) = line else { break };
+                if sent.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let Ok(ready) = serde_json::from_str::<Value>(&line) else {
+            drop(child.kill());
+            panic!("no ready line: {line:?}");
+        };
+        assert_eq!(ready["event"], "ready", "{ready}");
+        let url = ready["url"].as_str().unwrap().to_owned();
+        Lines { server: Server { child, url }, ready, lines }
+    }
+
+    /// Waits for the next line that holds `text`. `HANG_GUARD` is a failure path only.
+    fn wait_for(&self, text: &str) -> String {
+        loop {
+            let line = self.lines.recv_timeout(HANG_GUARD).unwrap_or_else(|error| panic!("no line with {text:?}: {error}"));
+            if line.contains(text) {
+                return line;
+            }
+        }
+    }
+
+    /// `POST /_test/clock`: the shifted clock moves forward by `ms`.
+    fn advance(&self, ms: u64) {
+        let response = ureq::post(&format!("{}/_test/clock", self.server.url))
+            .set("Content-Type", "application/json")
+            .send_string(&json!({"advanceMs": ms}).to_string())
+            .unwrap_or_else(|error| panic!("the clock: {error}"));
+        assert_eq!(response.status(), 200);
+    }
+}
+
+/// The `trace` line of a framed connection that waits for its next frame: the idle limit runs from the end of the last
+/// call, which came before it.
+const WAITS: &str = "a framed connection waits for a frame";
+
+/// The idle limit of `notes.hello` (it gives no `idleMs`: the default, 5 minutes).
+const HELLO_IDLE_MS: u64 = 5 * 60 * 1000;
+
+/// T13 (spec test 13, spec 8.13, ruling 17; fact B4): in `test-server` the idle limit runs on the shifted clock. After the
+/// clock moves half of `idleMs`, a frame still gets its answer (the twin: the connection stays open); after it moves
+/// `idleMs` past the end of that call, the peer reads the close reply and the end of the stream. Each move comes after the
+/// line that says the connection waits, so the idle limit runs from a time before the move.
+#[test]
+fn clock_advance_closes_an_idle_connection() {
+    let app = app();
+    let server = Lines::start(test_server_command(app.path(), &[], "ferrobase=info,ferrobase_listen=trace"));
+    let port = port_in(&server.ready, HELLO);
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut client = Client::connect(port).await;
+        assert_eq!(client.line().await.as_deref(), Some("HELLO 127.0.0.1"));
+        server.wait_for(WAITS);
+        server.advance(HELLO_IDLE_MS / 2);
+        client.send("PING").await;
+        assert_eq!(client.line().await.as_deref(), Some("OK"), "less than idleMs: the connection stays open");
+        server.wait_for(WAITS);
+        server.advance(HELLO_IDLE_MS);
+        assert_eq!(client.line().await.as_deref(), Some("BYE closing"), "past idleMs: the close reply");
+        assert_eq!(client.rest().await, b"", "then the end of the stream");
+    });
+    server.wait_for("listener_idle");
+}
+
+/// The manifest of `notes` in the dev fixture, with the grant of its two listeners.
+const DEV_MANIFEST: &str = "export default { name: 'notes', version: '1.0.0', description: 'Test package notes', peerVersions: { ferrobase: '*' }, server: 'server/index.ts', capabilities: { listen: ['hello', 'second'] } }\n";
+
+/// The code of `notes` in the dev fixture before the change: `notes.hello` greets with `V1`.
+const DEV_V1: &str = "import { listeners } from 'ferrobase:server'\n\nlisteners.define('notes.hello', {\n    port: 7070,\n    closeReply: 'BYE closing\\r\\n',\n    async onConnect(ctx) {\n        await ctx.write('V1\\r\\n')\n    },\n    onFrame() {},\n})\n";
+
+/// The code after the change: `notes.hello` greets with `V2`, and `notes.second` is new.
+const DEV_V2: &str = "import { listeners } from 'ferrobase:server'\n\nlisteners.define('notes.hello', {\n    port: 7070,\n    closeReply: 'BYE closing\\r\\n',\n    async onConnect(ctx) {\n        await ctx.write('V2\\r\\n')\n    },\n    onFrame() {},\n})\n\nlisteners.define('notes.second', {\n    port: 7071,\n    async onConnect(ctx) {\n        await ctx.write('SECOND\\r\\n')\n    },\n    onFrame() {},\n})\n";
+
+/// The port of the listener `name` that the `dev` session holds, or `None`.
+fn dev_port(h: &dev::Harness, name: &str) -> Option<u16> {
+    h.listeners.lock().unwrap().ports().get(name).copied()
+}
+
+/// The state of the next `backend` event of the session; the events before it are skipped.
+async fn backend_state(h: &mut dev::Harness) -> ferrobase::dev::events::BackendState {
+    loop {
+        if let ferrobase::dev::events::Event::Backend { state, .. } = h.event().await {
+            return state;
+        }
+    }
+}
+
+/// T14 (plan 3c-2, ruling 5; spec 8.13): `dev` binds the JS listener of the bundle with no value, on a free loopback
+/// port. A change of the code restarts the backend: the connection of the old code gets the close reply, the session
+/// keeps the socket (the same port, bound one time), the new code serves it, and a listener that the new code adds is
+/// bound at that restart (so `dev` has no `listener_not_bound`). The twin of "added": before the change, `notes.second`
+/// is not bound.
+#[tokio::test]
+async fn dev_binds_and_keeps_the_port_across_a_restart() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let added = [("packages/notes/manifest.ts", DEV_MANIFEST), ("packages/notes/server/index.ts", DEV_V1)];
+    let mut h = dev::Harness::start(&dev::repo().join("e2e/fixture-dev"), &added, |_| {}).await;
+    let port = dev_port(&h, HELLO).expect("dev binds the JS listener with no value");
+    assert_eq!(dev_port(&h, "notes.second"), None, "the code defines no notes.second yet");
+    let mut old = Client::connect(port).await;
+    assert_eq!(old.line().await.as_deref(), Some("V1"));
+
+    h.send_one(h.write("packages/notes/server/index.ts", DEV_V2));
+    assert_eq!(backend_state(&mut h).await, ferrobase::dev::events::BackendState::Restarted);
+    assert_eq!(old.line().await.as_deref(), Some("BYE closing"), "the restart closes the connection of the old code");
+    assert_eq!(old.rest().await, b"");
+    assert_eq!(dev_port(&h, HELLO), Some(port), "the restart keeps the socket");
+    let mut new = Client::connect(port).await;
+    assert_eq!(new.line().await.as_deref(), Some("V2"), "the new code serves the kept socket");
+    let second = dev_port(&h, "notes.second").expect("a listener that the new code adds is bound at the restart");
+    let mut added = Client::connect(second).await;
+    assert_eq!(added.line().await.as_deref(), Some("SECOND"));
+    drop((new, added));
+    h.stop().await;
+    let bound: Vec<String> = capture.named("listener_bound").iter().filter_map(|line| line.field("name").map(str::to_owned)).collect();
+    assert_eq!(bound, [HELLO, "notes.second"], "each name is bound one time");
+    assert!(capture.named("listener_not_bound").is_empty());
 }

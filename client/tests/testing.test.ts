@@ -162,6 +162,45 @@ it('stop rejects when the server exits with a failure, with what it wrote to std
     }
 })
 
+/** `startServer` with a stub of the binary that prints `ready` and waits for the end of its stdin. */
+async function withReadyLine(name: string, ready: string, run: () => Promise<void>): Promise<void> {
+    const stub = join(root, name)
+    writeFileSync(stub, `#!/bin/sh\necho '${ready}'\ncat > /dev/null\n`)
+    chmodSync(stub, 0o755)
+    const real = process.env.FERROBASE_BIN
+    process.env.FERROBASE_BIN = stub
+    try {
+        await run()
+    } finally {
+        process.env.FERROBASE_BIN = real
+    }
+}
+
+// T11 (plan 3c-2; spec 8.13): the ports of the JS listeners in the ready line are `server.listeners`, each on the loopback
+// address that `test-server` binds. The twin: a ready line with no listeners gives an empty map. The ports are text of a
+// stub: no socket is bound on them.
+it('ready_line_listeners_are_read', async () => {
+    const ready = '{"event":"ready","url":"http://127.0.0.1:1","listeners":{"notes.hello":4321,"notes.second":4322}}'
+    await withReadyLine('listening-server.sh', ready, async () => {
+        const server = await startServer({ app })
+        expect(server.listeners).toEqual({ 'notes.hello': { host: '127.0.0.1', port: 4321 }, 'notes.second': { host: '127.0.0.1', port: 4322 } })
+        await server.stop()
+    })
+    await withReadyLine('quiet-server.sh', '{"event":"ready","url":"http://127.0.0.1:1"}', async () => {
+        const server = await startServer({ app })
+        expect(server.listeners).toEqual({})
+        await server.stop()
+    })
+})
+
+// A ready line whose `listeners` is not a map of names to ports is refused: the harness does not guess a port.
+it('a ready line with a bad listener port rejects', async () => {
+    const ready = '{"event":"ready","url":"http://127.0.0.1:1","listeners":{"notes.hello":"4321"}}'
+    await withReadyLine('bad-listener-server.sh', ready, async () => {
+        await expect(startServer({ app })).rejects.toThrow(/listeners.*notes\.hello/s)
+    })
+})
+
 it('signIn gives a fetch that reaches a private route as that user', async () => {
     const server = await start()
     expect((await server.fetch('/api/notes/whoami')).status).toBe(401)

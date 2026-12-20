@@ -89,11 +89,16 @@ pub struct TestServerArgs {
     /// comes from the layers, as for `serve` (the process env; the data directory is new, so it has no `.env`): a test
     /// can raise the limit of an `after` hook that waits for the test.
     pub server_code: crate::ServerCodeFlags,
+    /// The binds and the limits of the listeners (`--listen`, `--listeners-*`; plan 3c-2, ruling 4). Each key that no flag
+    /// gives comes from the layers, as for `serve`. Each JS listener that no `--listen` names is bound on 127.0.0.1 with a
+    /// free port (ruling 5).
+    pub listeners: crate::listener_settings::ListenerFlags,
 }
 
 /// `ferrobase test-server --app <dir> [--prebuilt <dir>]`: `serve` with a temporary data directory, the shifted clock and
-/// the control routes. It prints one ready line `{"event":"ready","url":...,"buildId":...}` and stops at the end of its
-/// stdin or at SIGTERM or SIGINT, then removes its data directory.
+/// the control routes. It prints one ready line `{"event":"ready","url":...,"buildId":...}` (with `"listeners":
+/// {"<package>.<name>": port}` when a listener is bound) and stops at the end of its stdin or at SIGTERM or SIGINT, then
+/// removes its data directory.
 ///
 /// # Errors
 ///
@@ -121,11 +126,10 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     // As `dev` (1c spec 24): the public URL is the server's own address. The port is 0 (a free one) and not known yet, so
     // the URL has none; a local origin may open a socket on any port. The URLs of files must be exact: `serve_until` gives
     // them the port of the listener once it is bound.
-    let auth = crate::AuthStart {
-        flags: vec![("http.publicUrl".to_string(), "http://127.0.0.1".to_string())],
-        no_config: true,
-        ..crate::AuthStart::default()
-    };
+    let mut flags = vec![("http.publicUrl".to_string(), "http://127.0.0.1".to_string())];
+    // The flags of the listeners are flags of their keys: the layers check each value as the value of its key.
+    flags.extend(args.listeners.flags());
+    let auth = crate::AuthStart { flags, no_config: true, ..crate::AuthStart::default() };
     // The environment of the seed (ruling 20): `--env`, else `seed.env`, else `test`. The start seeds only an app that a
     // package seeds; an app with no seed writes no cache. The layers are the start's own, read one time here.
     let registry = crate::serve_settings::registry().context("cannot make the registry of the settings")?;
@@ -133,9 +137,12 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     let seed_on_start = crate::seed_snapshot::on_start_of(args.env.as_deref(), &args.app, &layers, &registry, "test")?;
     let mut server_code = args.server_code;
     let filled = server_code.fill_from(&layers, &registry)?;
+    let mut server_code = server_code.settings_with_sources(&filled)?;
+    server_code.listeners = crate::listener_settings::ListenerSettings::resolve(&layers, &registry, server_code.places())?;
     let settings = Settings {
+        // The clock of the writer and of the JS listeners (their idle and frame limits; plan 3c-2, ruling 17, fact B4).
         harness: Some(Harness { clock: Arc::new(ShiftedClock::new()) }),
-        server_code: server_code.settings_with_sources(&filled)?,
+        server_code,
         auth,
         layers: Some(layers),
         seed_on_start: Some(seed_on_start),

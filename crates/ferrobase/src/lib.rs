@@ -1881,6 +1881,7 @@ async fn start(
         // `serve` holds the one convert service of the process itself (`convert`).
         convert: _,
         rust: _,
+        js_listeners: _,
         rust_functions,
         rust_channels,
         commit,
@@ -2016,7 +2017,13 @@ async fn start(
     let tls = tls_service::start_tls(&settings.tls, &static_names, &active, &auth, clock.clone(), acme_roots(&settings)?).await?;
     let conn_throttle = listen_throttle_of(&auth, &settings, &auth_inputs);
     let packages_started = async {
-        let listener_binds = listener_settings::bind(&inputs.app, &requested_binds, &states, port, &settings.tls, &js_defined)?;
+        // `test-server` binds each JS listener that no value names on 127.0.0.1 with a free port (plan 3c-2, ruling 5;
+        // spec 8.13); `serve` binds only the values.
+        let binds = match settings.harness {
+            Some(_) => listener_settings::with_defaults(&requested_binds, &js_defined),
+            None => requested_binds.clone(),
+        };
+        let listener_binds = listener_settings::bind(&inputs.app, &binds, &states, port, &settings.tls, &js_defined)?;
         // The JS listeners (plan 3c-2, ruling 22): the caps of `listeners.*`, class L of the same throttle as the Rust
         // listeners, and class T of the auth throttle for `ctx.authenticate`.
         let listener_auth = Arc::new(listener_service::AuthListenerAuth::new(
@@ -2025,7 +2032,7 @@ async fn start(
         ));
         let js_listeners = listener_service::JsListeners::start(
             listener_binds.js,
-            Arc::downgrade(&live),
+            listener_service::CodeSource::live(&live),
             listener_auth,
             conn_throttle.clone(),
             &settings.server_code.listeners,
