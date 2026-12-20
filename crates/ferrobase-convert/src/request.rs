@@ -155,6 +155,12 @@ pub enum WorkerError {
         /// The text for the caller.
         message: String,
     },
+    /// The file passes a size limit or a budget of the converter (omnidoc's `ErrorKind::TooLarge`), such as the cell
+    /// budget of a sheet.
+    TooLarge {
+        /// The text of omnidoc, which names the limit.
+        message: String,
+    },
     /// Any other failure.
     Failed {
         /// The text for the caller.
@@ -230,6 +236,9 @@ mod tests {
         assert_eq!(serde_json::from_str::<Answer>(json).unwrap(), answer);
         let failed = serde_json::to_string(&WorkerError::Failed { message: "x".into() }).unwrap();
         assert_eq!(failed, r#"{"kind":"failed","message":"x"}"#);
+        let too_large = r#"{"kind":"too_large","message":"x"}"#;
+        assert_eq!(serde_json::to_string(&WorkerError::TooLarge { message: "x".into() }).unwrap(), too_large);
+        assert_eq!(serde_json::from_str::<WorkerError>(too_large).unwrap(), WorkerError::TooLarge { message: "x".into() });
     }
 
     // The answer comes from a worker that has read a hostile file, so a field that the service does not know is refused.

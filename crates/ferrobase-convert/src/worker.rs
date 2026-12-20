@@ -48,6 +48,7 @@ fn cut(text: String) -> String {
 fn cut_error(error: WorkerError) -> WorkerError {
     match error {
         WorkerError::UnsupportedFormat { message } => WorkerError::UnsupportedFormat { message: cut(message) },
+        WorkerError::TooLarge { message } => WorkerError::TooLarge { message: cut(message) },
         WorkerError::Failed { message } => WorkerError::Failed { message: cut(message) },
     }
 }
@@ -484,7 +485,24 @@ fn parse_format(name: &str) -> Result<omnidoc::Format, WorkerError> {
 }
 
 fn from_omnidoc(error: &omnidoc::Error) -> WorkerError {
-    if error.kind() == omnidoc::ErrorKind::UnsupportedFormat { unsupported(&error.to_string()) } else { failed(&error.to_string()) }
+    match error.kind() {
+        omnidoc::ErrorKind::UnsupportedFormat => unsupported(&error.to_string()),
+        // The text of the error alone can be only the step ("read CSV"); its sources name the limit.
+        omnidoc::ErrorKind::TooLarge => WorkerError::TooLarge { message: with_sources(error) },
+        _ => failed(&error.to_string()),
+    }
+}
+
+/// The text of `error` and of each of its sources, joined with `: `. The answer cuts it to `MAX_ANSWER_TEXT`.
+fn with_sources(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
 }
 
 /// One conversion of bytes to bytes. A format that omnidoc does not know, or a pair that it does not convert, is
@@ -882,5 +900,29 @@ mod tests {
         // The twin: a model at the limit is parsed, past the recursion limit of serde_json (128).
         let at = model_of::<serde_json::Value>(&nested_arrays(MAX_MODEL_DEPTH));
         assert!(at.is_ok(), "result: {:?}", at.map(|_| ()));
+    }
+
+    /// The error of omnidoc for the CSV `a,b` / `1,2` (four cells) under a cell budget of `budget`.
+    fn csv_error(budget: usize) -> Option<omnidoc::Error> {
+        let open = omnidoc::OpenOptions::default().sheet_cell_budget(budget);
+        let options = omnidoc::ConvertOptions { from: omnidoc::Format::Csv, to: omnidoc::Format::Text, open, ..Default::default() };
+        omnidoc::convert(&b"a,b\n1,2\n"[..], &mut Vec::new(), &options).err()
+    }
+
+    // A file that passes a size limit of omnidoc (`ErrorKind::TooLarge`) is `TooLarge`, not `Failed`.
+    #[test]
+    fn a_size_limit_of_omnidoc_is_too_large() {
+        let error = csv_error(3).expect("four cells are over a budget of three");
+        assert_eq!(error.kind(), omnidoc::ErrorKind::TooLarge, "error: {error}");
+        let mapped = from_omnidoc(&error);
+        // The text names the limit (from the source of the error), not only the step.
+        assert!(
+            matches!(&mapped, WorkerError::TooLarge { message } if message.contains("read CSV: ") && message.contains('3')),
+            "mapped: {mapped:?}"
+        );
+        // The twins: the same CSV converts under a budget of four, and an error of another kind stays `Failed`.
+        assert!(csv_error(4).is_none(), "four cells fit a budget of four");
+        let other = convert_bytes("xlsx", "text", b"not a zip");
+        assert!(matches!(other, Err(WorkerError::Failed { .. })), "result: {other:?}");
     }
 }

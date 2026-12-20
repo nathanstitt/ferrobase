@@ -225,7 +225,7 @@ async fn an_inconsistent_answer_is_convert_failed() {
 async fn a_worker_text_does_not_reach_the_caller() {
     const MARKER: &str = "MARKER-7f3a";
     let convert = service();
-    for kind in ["unsupported_format", "failed"] {
+    for kind in ["unsupported_format", "too_large", "failed"] {
         let header = format!(r#"{{"ok":false,"warnings":[],"error":{{"kind":"{kind}","message":"{MARKER}\nnext"}},"hasData":false}}"#);
         let cause = guarded(convert.run_test_op(raw_answer(&header, None))).await.expect_err("the answer is a failure");
         // The log gets the escaped form of the text (no line break).
@@ -330,7 +330,7 @@ async fn too_large_input_is_refused_early() {
     assert!(gate.is_ok(), "gate: {gate:?}");
     let (file, text, write) = (file.map(|_| ()), text.map(|_| ()), write.map(|_| ()));
     for result in [&file, &text, &write] {
-        assert!(matches!(result, Err(ConvertError::TooLarge)), "result: {result:?}");
+        assert!(matches!(result, Err(ConvertError::InputTooLarge)), "result: {result:?}");
     }
     assert_eq!(file.unwrap_err().code(), "convert_failed");
     assert!(matches!(busy, Err(ConvertError::Busy)), "a normal input waits for the place: {busy:?}");

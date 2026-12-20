@@ -79,7 +79,9 @@ mod tests {
         assert_eq!(refusal(&ConvertError::UnsupportedFormat), ("unsupported_format", UNSUPPORTED_MESSAGE.to_string()));
         assert_eq!(refusal(&ConvertError::Failed), ("convert_failed", "the conversion failed".to_string()));
         assert_eq!(refusal(&ConvertError::Busy), ("server_busy", "the server is busy".to_string()));
-        assert_eq!(refusal(&ConvertError::TooLarge).0, "convert_failed");
+        assert_eq!(refusal(&ConvertError::InputTooLarge).0, "convert_failed");
+        let too_large = ("convert_failed", ferrobase_convert::service::TOO_LARGE_MESSAGE.to_string());
+        assert_eq!(refusal(&ConvertError::TooLarge), too_large);
         assert!(matches!(model_format("pdf"), Err(ConvertError::UnsupportedFormat)));
         assert_eq!(model_format("docx").ok(), Some(ModelFormat::Docx));
         assert_eq!(model_format("xlsx").ok(), Some(ModelFormat::Xlsx));

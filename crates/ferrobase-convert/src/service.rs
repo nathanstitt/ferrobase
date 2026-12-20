@@ -161,14 +161,22 @@ pub enum ConvertError {
     Busy,
     /// The input is over `MAX_INPUT_BYTES`.
     #[error("the input is over the limit of {MAX_INPUT_BYTES} bytes")]
+    InputTooLarge,
+    /// The file passes a size limit or a budget of the converter, such as the cell budget of a sheet. The text is
+    /// [`TOO_LARGE_MESSAGE`]: the worker's own text, which names the limit, goes only to the log.
+    #[error("{}", TOO_LARGE_MESSAGE)]
     TooLarge,
 }
 
+/// The text of each [`ConvertError::TooLarge`] error: fixed, so that no text of the worker reaches the caller.
+pub const TOO_LARGE_MESSAGE: &str = "the file passes a size limit of the converter";
+
 impl ConvertError {
-    /// The error code of the API (spec 18.2).
+    /// The error code of the API (spec 18.2). Spec 24 has no code of its own for a size limit, so each one is
+    /// `convert_failed`.
     pub fn code(&self) -> &'static str {
         match self {
-            ConvertError::Failed | ConvertError::TooLarge => "convert_failed",
+            ConvertError::Failed | ConvertError::InputTooLarge | ConvertError::TooLarge => "convert_failed",
             ConvertError::UnsupportedFormat => "unsupported_format",
             ConvertError::Busy => "server_busy",
         }
@@ -187,6 +195,10 @@ pub enum Cause {
     /// The worker reported an unsupported format. The text is the bounded, escaped form of the worker's text.
     #[error("unsupported format: {0}")]
     Unsupported(String),
+    /// The worker reported a size limit or a budget of omnidoc. The text is the bounded, escaped form of the worker's
+    /// text, which names the limit.
+    #[error("the file passes a size limit of the converter: {0}")]
+    Limit(String),
     /// The worker reported a failure. The text is the bounded, escaped form of the worker's text.
     #[error("the worker reported a failure: {0}")]
     Worker(String),
@@ -223,7 +235,8 @@ impl From<Cause> for ConvertError {
     fn from(cause: Cause) -> ConvertError {
         match cause {
             Cause::Busy => ConvertError::Busy,
-            Cause::TooLarge => ConvertError::TooLarge,
+            Cause::TooLarge => ConvertError::InputTooLarge,
+            Cause::Limit(_) => ConvertError::TooLarge,
             Cause::Unsupported(_) => ConvertError::UnsupportedFormat,
             _ => ConvertError::Failed,
         }
@@ -296,7 +309,7 @@ impl Convert {
 
     /// [`Convert::write`] of the JSON text `model`, with no tree of the model in memory. The text is one JSON value
     /// (else `Failed`), nested at most `MAX_MODEL_DEPTH` levels (else `Failed`), within the input limit with the source
-    /// (else `TooLarge`).
+    /// (else `InputTooLarge`).
     ///
     /// # Errors
     /// See [`ConvertError`].
@@ -369,13 +382,13 @@ fn check_input(data: &[Vec<u8>], limit: u64) -> Result<(), Cause> {
 }
 
 /// The bytes that the model of `write` can have: `limit` (`MAX_INPUT_BYTES`; a unit test gives a small one) less the
-/// source. A source over the limit is `TooLarge`, with a log line.
+/// source. A source over the limit is `InputTooLarge`, with a log line.
 fn input_room(source: Option<&Vec<u8>>, limit: u64) -> Result<u64, ConvertError> {
     let source_bytes = source.map_or(0, Vec::len);
     // The model and the source share the input limit, so the model is written into what the source leaves.
     u64::try_from(source_bytes).ok().and_then(|bytes| limit.checked_sub(bytes)).ok_or_else(|| {
         tracing::warn!(source_bytes, limit, "the source of a write is over the input limit");
-        ConvertError::TooLarge
+        ConvertError::InputTooLarge
     })
 }
 
@@ -414,12 +427,12 @@ fn parse_value(text: &str) -> Result<serde_json::Value, Cause> {
     Ok(model)
 }
 
-/// The model text `model` of `write_text` as the bytes of the request: at most `room` bytes (else `TooLarge`), nested
+/// The model text `model` of `write_text` as the bytes of the request: at most `room` bytes (else `InputTooLarge`), nested
 /// at most `MAX_MODEL_DEPTH` levels and one JSON value (else `Failed`, with a log line).
 fn checked_model_text(model: String, room: u64) -> Result<Vec<u8>, ConvertError> {
     if !u64::try_from(model.len()).is_ok_and(|length| length <= room) {
         tracing::warn!(model_bytes = model.len(), room, "the model of a write is over the input limit");
-        return Err(ConvertError::TooLarge);
+        return Err(ConvertError::InputTooLarge);
     }
     if !depth_within(model.as_bytes(), MAX_MODEL_DEPTH) {
         tracing::warn!(limit = MAX_MODEL_DEPTH, "the model is nested deeper than the limit");
@@ -432,14 +445,14 @@ fn checked_model_text(model: String, room: u64) -> Result<Vec<u8>, ConvertError>
     Ok(model.into_bytes())
 }
 
-/// The JSON text of the model of `write`, at most `room` bytes (else `TooLarge`) and nested at most `MAX_MODEL_DEPTH`
+/// The JSON text of the model of `write`, at most `room` bytes (else `InputTooLarge`) and nested at most `MAX_MODEL_DEPTH`
 /// levels (else `Failed`, with a log line), so that the worker gets no request that it must refuse.
 fn model_text(model: &serde_json::Value, room: u64) -> Result<Vec<u8>, ConvertError> {
     let mut out = LimitedBytes { bytes: Vec::new(), room };
     if let Err(error) = serde_json::to_writer(&mut out, model) {
         if error.is_io() {
             tracing::warn!(room, "the model of a write is over the input limit");
-            return Err(ConvertError::TooLarge);
+            return Err(ConvertError::InputTooLarge);
         }
         tracing::warn!(%error, "the model was not serialized");
         return Err(ConvertError::Failed);
@@ -670,6 +683,11 @@ fn finish(answer: Result<(Answer, Option<Vec<u8>>), Cause>, status: std::io::Res
             tracing::warn!(%message, "the convert worker reported an unsupported format");
             Err(Cause::Unsupported(message))
         }
+        Some(WorkerError::TooLarge { message }) => {
+            let limit = bounded(&message);
+            tracing::warn!(%limit, "the file passes a size limit of the converter");
+            Err(Cause::Limit(limit))
+        }
         Some(WorkerError::Failed { message }) => {
             let message = bounded(&message);
             tracing::warn!(%message, "the convert worker reported a failure");
@@ -857,7 +875,10 @@ mod tests {
     #[test]
     fn each_error_has_its_code() {
         assert_eq!(ConvertError::Failed.code(), "convert_failed");
+        assert_eq!(ConvertError::InputTooLarge.code(), "convert_failed");
         assert_eq!(ConvertError::TooLarge.code(), "convert_failed");
+        assert_eq!(ConvertError::TooLarge.to_string(), TOO_LARGE_MESSAGE);
+        assert!(matches!(ConvertError::from(Cause::Limit("x".into())), ConvertError::TooLarge));
         assert_eq!(ConvertError::UnsupportedFormat.code(), "unsupported_format");
         assert_eq!(ConvertError::UnsupportedFormat.to_string(), UNSUPPORTED_MESSAGE);
         assert_eq!(ConvertError::Busy.code(), "server_busy");
@@ -906,17 +927,17 @@ mod tests {
 
         let source = b"SECRET".to_vec();
         let (over, lines) = logged(|| input_room(Some(&source), 5));
-        assert!(matches!(over, Err(ConvertError::TooLarge)));
+        assert!(matches!(over, Err(ConvertError::InputTooLarge)));
         assert!(one_warning(&lines, "the source of a write is over the input limit", "SECRET"), "{lines:?}");
         let (at, lines) = logged(|| input_room(Some(&source), 6));
         assert!(matches!(at, Ok(0)) && lines.is_empty(), "the twin: {lines:?}");
 
         let (over, lines) = logged(|| checked_model_text(r#"["SECRET"]"#.to_string(), 9));
-        assert!(matches!(over, Err(ConvertError::TooLarge)));
+        assert!(matches!(over, Err(ConvertError::InputTooLarge)));
         assert!(one_warning(&lines, "the model of a write is over the input limit", "SECRET"), "{lines:?}");
 
         let (over, lines) = logged(|| model_text(&serde_json::json!(["SECRET"]), 9));
-        assert!(matches!(over, Err(ConvertError::TooLarge)));
+        assert!(matches!(over, Err(ConvertError::InputTooLarge)));
         assert!(one_warning(&lines, "the model of a write is over the input limit", "SECRET"), "{lines:?}");
         let (at, lines) = logged(|| model_text(&serde_json::json!(["SECRET"]), 10));
         assert!(at.is_ok() && lines.is_empty(), "the twin at the room passes with no line: {lines:?}");
@@ -936,6 +957,29 @@ mod tests {
         let good = Answer { ok: true, warnings: Vec::new(), error: None, has_data: true };
         let (result, lines) = logged(|| finish(Ok((good, Some(b"x".to_vec()))), Ok(std::process::ExitStatus::from_raw(0))));
         assert!(result.is_ok() && lines.is_empty(), "{lines:?}");
+    }
+
+    // A size limit that the worker reports is `TooLarge` for the caller, with the fixed text, and the log line names the
+    // limit (the worker's text, escaped and cut).
+    #[cfg(unix)]
+    #[test]
+    fn a_size_limit_of_the_worker_is_too_large_and_logged() {
+        use std::os::unix::process::ExitStatusExt;
+        let answer = |error| Answer { ok: false, warnings: Vec::new(), error: Some(error), has_data: false };
+        let limit = format!("grid too large: 65536 rows x 256 cols, limit 1048576\n{}", "x".repeat(1000));
+        let too_large = WorkerError::TooLarge { message: limit };
+        let (result, lines) = logged(|| finish(Ok((answer(too_large), None)), Ok(std::process::ExitStatus::from_raw(0))));
+        let cause = result.err().expect("the answer is a failure");
+        assert!(matches!(&cause, Cause::Limit(text) if text.contains("limit 1048576") && !text.contains('\n')), "{cause:?}");
+        assert!(one_warning(&lines, "limit 1048576", "\n"), "{lines:?}");
+        assert!(lines[0].len() < 400, "the log line is bounded: {} bytes", lines[0].len());
+        let error = ConvertError::from(cause);
+        assert!(matches!(error, ConvertError::TooLarge), "{error:?}");
+        assert_eq!((error.code(), error.to_string().as_str()), ("convert_failed", TOO_LARGE_MESSAGE));
+        // The twin: a failure that is not a size limit stays `Failed`.
+        let failed = WorkerError::Failed { message: "read XLS: bad record".to_string() };
+        let result = finish(Ok((answer(failed), None)), Ok(std::process::ExitStatus::from_raw(0)));
+        assert!(matches!(result.map(|_| ()).map_err(ConvertError::from), Err(ConvertError::Failed)));
     }
 
     // M3: on Linux the worker is `/proc/self/exe`, the binary that runs, also when the file on disk was replaced.
@@ -1014,7 +1058,7 @@ mod tests {
     // The model text of `write_text`: within the room, one JSON value, and within the depth limit.
     #[test]
     fn a_written_model_text_is_checked() {
-        assert!(matches!(checked_model_text("[12]".to_string(), 3), Err(ConvertError::TooLarge)));
+        assert!(matches!(checked_model_text("[12]".to_string(), 3), Err(ConvertError::InputTooLarge)));
         assert_eq!(checked_model_text("[12]".to_string(), 4).ok(), Some(b"[12]".to_vec()), "the twin at the room passes");
         for bad in ["[1", "[1] [2]", "", "{]"] {
             assert!(matches!(checked_model_text(bad.to_string(), u64::MAX), Err(ConvertError::Failed)), "{bad:?}");
